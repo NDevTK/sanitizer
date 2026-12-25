@@ -2,12 +2,23 @@
 // benchmark-precision-recall.js — labelled precision/recall/audit benchmark
 // for jsanalyze and its security consumers.
 //
-//   node jsanalyze/scripts/benchmark-precision-recall.js [--json] [--verbose] [--corpus]
+//   node jsanalyze/scripts/benchmark-precision-recall.js [--json] [--verbose] [--corpus] [--oracle]
 //
 // Measures:
 //   - TP / FP / FN / TN, Precision, Recall, F1 on vulnerable/patched pairs
 //     across OWASP DOM-XSS, language/interproc, prototype pollution, and
 //     async/event/storage flows.
+//   - Non-vacuous reachability & expected-sink verification on every core case:
+//     every TP asserts the exact target sink kind/prop, every reachable TN
+//     verifies the safe sink/sanitizer/guard actually executed (preventing
+//     vacuous passes), and dead-branch TNs verify the dead sink was NOT reached.
+//   - Empirical V8 differential ground-truth oracle (`vm.Context` sandboxes)
+//     proving vulnerable vs patched runtime behavior on pure-JS prototype-
+//     pollution snippets and (under `--corpus` or `--oracle`) on all 7 real
+//     minified pure-JS CVE A/B library pairs.
+//   - Explicit `sound-warning` classification for sound traces into internal
+//     HTML parsers (e.g. DOMPurify / Bootstrap sanitizeHtml `parseFromString`)
+//     so sound findings are never misclassified as false positives.
 //   - Per-value opaque-call assumption linkage (Review §2.1): ensures sink
 //     values affected by unknown calls (return values, mutated object args,
 //     and callbacks of opaque callees) carry `opaque-call` assumption IDs,
@@ -17,16 +28,35 @@
 //   - Runtime (total & per-category) and peak RSS.
 //
 // Exits non-zero if any regression occurs (FP > 0, FN > 0, partial > 0 on
-// core cases, or any audit/consumer check fails).
+// core cases, or any verify/oracle/audit/consumer/corpus check fails).
 
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const api = require('../index.js');
 const { cspDerive, domConvert, taintReport } = api.security;
 
 const { REASONS } = api;
+
+function hasFlowSink(trace, kind, prop) {
+  return trace.taintFlows.some(f =>
+    f.sink && f.sink.kind === kind && (prop == null || f.sink.prop === prop)
+  );
+}
+
+function hasCall(trace, name) {
+  return trace.calls.some(c =>
+    c.callee && (c.callee.methodName === name || c.callee.name === name)
+  );
+}
+
+function hasDomMut(trace, kind, domCell) {
+  return trace.domMutations.some(m =>
+    m.kind === kind && (domCell == null || (m.target && m.target.domCell === domCell))
+  );
+}
 
 // ---------------------------------------------------------------------------
 // 1. Labelled TP / TN vulnerability pairs
@@ -38,6 +68,7 @@ const FLOW_CASES = [
     id: 'dom-xss-hash-innerhtml',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       document.getElementById('out').innerHTML = location.hash.slice(1);
     `,
@@ -46,6 +77,8 @@ const FLOW_CASES = [
     id: 'dom-xss-hash-textcontent',
     category: 'dom-xss',
     expectedVuln: false,
+    verify: (trace) => hasDomMut(trace, 'textContent', 'dom:getElementById(out)')
+      ? null : 'textContent mutation on #out not reached (vacuous)',
     code: `
       document.getElementById('out').textContent = location.hash.slice(1);
     `,
@@ -54,6 +87,7 @@ const FLOW_CASES = [
     id: 'dom-xss-search-eval',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'code', prop: 'eval.arg0' },
     code: `
       const code = new URLSearchParams(location.search).get('code') || '';
       eval(code);
@@ -63,6 +97,8 @@ const FLOW_CASES = [
     id: 'dom-xss-search-parseint',
     category: 'dom-xss',
     expectedVuln: false,
+    verify: (trace) => trace.innerHtmlAssignments.length >= 1
+      ? null : 'innerHTML assignment after parseInt not reached (vacuous)',
     code: `
       const n = parseInt(new URLSearchParams(location.search).get('id'), 10);
       document.getElementById('out').innerHTML = '<span>' + n + '</span>';
@@ -72,6 +108,8 @@ const FLOW_CASES = [
     id: 'dom-xss-dead-branch',
     category: 'dom-xss',
     expectedVuln: false,
+    verify: (trace) => trace.innerHtmlAssignments.length === 0
+      ? null : 'dead if(false) branch unexpectedly reached innerHTML',
     code: `
       if (false) {
         document.getElementById('out').innerHTML = location.hash;
@@ -82,6 +120,8 @@ const FLOW_CASES = [
     id: 'dom-xss-overwritten',
     category: 'dom-xss',
     expectedVuln: false,
+    verify: (trace) => trace.innerHtmlAssignments.length >= 1
+      ? null : 'innerHTML assignment with overwritten literal not reached (vacuous)',
     code: `
       let x = location.hash;
       x = '<b>safe</b>';
@@ -92,6 +132,7 @@ const FLOW_CASES = [
     id: 'dom-xss-href-javascript',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'url', prop: 'href' },
     code: `
       const a = document.createElement('a');
       a.href = new URLSearchParams(location.search).get('next') || '';
@@ -102,6 +143,7 @@ const FLOW_CASES = [
     id: 'dom-xss-href-html-schema-id',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'url', prop: 'href' },
     options: { inputType: 'html' },
     code: `
       <!doctype html>
@@ -115,6 +157,8 @@ const FLOW_CASES = [
     id: 'dom-xss-href-https-prefix',
     category: 'dom-xss',
     expectedVuln: false,
+    verify: (trace) => (hasDomMut(trace, 'href') && hasDomMut(trace, 'appendChild'))
+      ? null : 'safe https:// a.href assignment / appendChild not reached (vacuous)',
     code: `
       const q = new URLSearchParams(location.search).get('q') || '';
       const a = document.createElement('a');
@@ -126,6 +170,8 @@ const FLOW_CASES = [
     id: 'dom-xss-href-url-allowlist',
     category: 'dom-xss',
     expectedVuln: false,
+    verify: (trace) => (hasDomMut(trace, 'href') && hasDomMut(trace, 'appendChild'))
+      ? null : 'allowlisted https: a.href assignment / appendChild not reached (vacuous)',
     code: `
       const raw = new URLSearchParams(location.search).get('next') || '';
       const u = new URL(raw, location.origin);
@@ -140,6 +186,7 @@ const FLOW_CASES = [
     id: 'dom-xss-href-url-denylist-bypass',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'url', prop: 'href' },
     code: `
       const raw = new URLSearchParams(location.search).get('next') || '';
       const u = new URL(raw, location.origin);
@@ -154,6 +201,7 @@ const FLOW_CASES = [
     id: 'dom-xss-script-src',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'url', prop: 'src' },
     code: `
       const s = document.createElement('script');
       s.src = new URLSearchParams(location.search).get('plugin') || '';
@@ -164,6 +212,7 @@ const FLOW_CASES = [
     id: 'dom-xss-iframe-srcdoc',
     category: 'dom-xss',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'srcdoc' },
     code: `
       const f = document.createElement('iframe');
       f.srcdoc = '<p>' + (new URLSearchParams(location.search).get('msg') || '') + '</p>';
@@ -176,6 +225,7 @@ const FLOW_CASES = [
     id: 'lang-object-dynamic-key-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const q = new URLSearchParams(location.search).get('v') || '';
       const k = 'bio';
@@ -188,6 +238,8 @@ const FLOW_CASES = [
     id: 'lang-object-sibling-field-tn',
     category: 'language',
     expectedVuln: false,
+    verify: (trace) => trace.innerHtmlAssignments.length >= 1
+      ? null : 'sibling field box.good innerHTML assignment not reached (vacuous)',
     code: `
       const q = new URLSearchParams(location.search).get('v') || '';
       const box = { bad: q, good: 'hello' };
@@ -198,6 +250,7 @@ const FLOW_CASES = [
     id: 'lang-map-tainted-roundtrip-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const q = new URLSearchParams(location.search).get('v') || '';
       const m = new Map();
@@ -209,6 +262,8 @@ const FLOW_CASES = [
     id: 'lang-map-literal-roundtrip-tn',
     category: 'language',
     expectedVuln: false,
+    verify: (trace) => (trace.innerHtmlAssignments.length >= 1 && hasCall(trace, 'set'))
+      ? null : 'Map literal roundtrip innerHTML assignment not reached (vacuous)',
     code: `
       const q = new URLSearchParams(location.search).get('v') || '';
       const m = new Map();
@@ -221,6 +276,7 @@ const FLOW_CASES = [
     id: 'lang-array-map-join-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const q = new URLSearchParams(location.search).get('item') || '';
       const html = ['static', q].map(x => '<li>' + x + '</li>').join('');
@@ -231,6 +287,7 @@ const FLOW_CASES = [
     id: 'lang-loop-accum-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const items = [new URLSearchParams(location.search).get('a') || '', 'ok'];
       let out = '';
@@ -244,6 +301,7 @@ const FLOW_CASES = [
     id: 'lang-class-closure-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       class Renderer {
         constructor(el) { this.el = el; }
@@ -258,6 +316,7 @@ const FLOW_CASES = [
     id: 'lang-recursion-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       function flatten(node) {
         if (typeof node === 'string') return node;
@@ -271,6 +330,15 @@ const FLOW_CASES = [
     id: 'lang-regex-html-escape-tn',
     category: 'language',
     expectedVuln: false,
+    verify: (trace) => {
+      if (!hasCall(trace, 'replace')) return 'HTML escape .replace() not reached (vacuous)';
+      const ih = trace.innerHtmlAssignments[0];
+      if (!ih) return 'escaped innerHTML assignment not reached (vacuous)';
+      if (!ih.value || !ih.value.labels || !ih.value.labels.has('url')) {
+        return 'innerHTML value lost url label before sanitization check (vacuous)';
+      }
+      return null;
+    },
     code: `
       const bio = new URLSearchParams(location.search).get('bio') || '';
       const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -282,6 +350,7 @@ const FLOW_CASES = [
     id: 'lang-regex-escape-attr-breakout-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const bio = new URLSearchParams(location.search).get('bio') || '';
       const esc = bio.replace(/[<>]/g, '');
@@ -292,6 +361,8 @@ const FLOW_CASES = [
     id: 'lang-regex-alnum-guard-tn',
     category: 'language',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'test') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'regex alnum guard innerHTML branch not reached (vacuous)',
     code: `
       const slug = new URLSearchParams(location.search).get('slug') || '';
       if (/^[a-z0-9_-]+$/i.test(slug)) {
@@ -303,6 +374,7 @@ const FLOW_CASES = [
     id: 'lang-regex-stateful-global-tp',
     category: 'language',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const bio = new URLSearchParams(location.search).get('bio') || '';
       const re = /[&<>"']/g;
@@ -317,6 +389,7 @@ const FLOW_CASES = [
     id: 'pp-deep-extend-vuln',
     category: 'proto-pollution',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     options: { z3: false },
     code: `
       function extend(target, src) {
@@ -340,6 +413,8 @@ const FLOW_CASES = [
     id: 'pp-deep-extend-patched',
     category: 'proto-pollution',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'parse') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'patched deep-extend innerHTML sink not reached (vacuous)',
     options: { z3: false },
     code: `
       function extend(target, src) {
@@ -364,6 +439,7 @@ const FLOW_CASES = [
     id: 'pp-set-path-vuln',
     category: 'proto-pollution',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     options: { z3: false },
     code: `
       function setPath(obj, path, val) {
@@ -382,6 +458,8 @@ const FLOW_CASES = [
     id: 'pp-set-path-patched',
     category: 'proto-pollution',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'split') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'patched setPath innerHTML sink not reached (vacuous)',
     options: { z3: false },
     code: `
       function setPath(obj, path, val) {
@@ -403,6 +481,8 @@ const FLOW_CASES = [
     id: 'pp-reflect-proto-guard-patched',
     category: 'proto-pollution',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'getPrototypeOf') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'Reflect.getPrototypeOf guard / innerHTML sink not reached (vacuous)',
     options: { z3: false },
     code: `
       const p = new URLSearchParams(location.search);
@@ -422,6 +502,7 @@ const FLOW_CASES = [
     id: 'pp-minified-isplainobject-vuln',
     category: 'proto-pollution',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     options: { z3: false },
     code: `
       var o = Object.prototype.toString;
@@ -468,6 +549,8 @@ const FLOW_CASES = [
     id: 'pp-minified-isplainobject-patched',
     category: 'proto-pollution',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'isPlainObject') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'patched minified isPlainObject innerHTML sink not reached (vacuous)',
     options: { z3: false },
     code: `
       var o = Object.prototype.toString;
@@ -514,6 +597,8 @@ const FLOW_CASES = [
     id: 'pp-null-proto-dict-patched',
     category: 'proto-pollution',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'create') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'Object.create(null) dict / innerHTML sink not reached (vacuous)',
     options: { z3: false },
     code: `
       const p = new URLSearchParams(location.search);
@@ -532,6 +617,7 @@ const FLOW_CASES = [
     id: 'async-promise-then-tp',
     category: 'async-events',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const q = new URLSearchParams(location.search).get('msg') || '';
       Promise.resolve(q).then(v => {
@@ -543,6 +629,8 @@ const FLOW_CASES = [
     id: 'async-await-textcontent-tn',
     category: 'async-events',
     expectedVuln: false,
+    verify: (trace) => hasDomMut(trace, 'textContent', 'dom:getElementById(out)')
+      ? null : 'async/await textContent mutation on #out not reached (vacuous)',
     code: `
       async function run() {
         const q = new URLSearchParams(location.search).get('msg') || '';
@@ -556,6 +644,7 @@ const FLOW_CASES = [
     id: 'async-postmessage-no-origin-tp',
     category: 'async-events',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       window.addEventListener('message', function (e) {
         document.getElementById('out').innerHTML = e.data;
@@ -566,6 +655,8 @@ const FLOW_CASES = [
     id: 'async-postmessage-origin-check-tn',
     category: 'async-events',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'addEventListener') && trace.innerHtmlAssignments.length >= 1)
+      ? null : 'origin-checked postMessage handler innerHTML branch not reached (vacuous)',
     code: `
       window.addEventListener('message', function (e) {
         if (e.origin === location.origin) {
@@ -578,6 +669,7 @@ const FLOW_CASES = [
     id: 'async-storage-read-tp',
     category: 'async-events',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       document.getElementById('out').innerHTML = localStorage.getItem('note') || '';
     `,
@@ -586,6 +678,7 @@ const FLOW_CASES = [
     id: 'async-click-handler-tp',
     category: 'async-events',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       document.getElementById('btn').addEventListener('click', function () {
         document.getElementById('out').innerHTML = location.hash.slice(1);
@@ -596,6 +689,7 @@ const FLOW_CASES = [
     id: 'async-fetch-response-tp',
     category: 'async-events',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'innerHTML' },
     code: `
       const id = new URLSearchParams(location.search).get('id') || '';
       fetch('/api/item?id=' + encodeURIComponent(id))
@@ -607,6 +701,8 @@ const FLOW_CASES = [
     id: 'async-fetch-textcontent-tn',
     category: 'async-events',
     expectedVuln: false,
+    verify: (trace) => hasDomMut(trace, 'textContent', 'dom:getElementById(out)')
+      ? null : 'fetch().then() textContent mutation on #out not reached (vacuous)',
     code: `
       const id = new URLSearchParams(location.search).get('id') || '';
       fetch('/api/item?id=' + encodeURIComponent(id))
@@ -620,6 +716,7 @@ const FLOW_CASES = [
     id: 'node-argv-execsync-tp',
     category: 'node',
     expectedVuln: true,
+    expectedSink: { kind: 'command', prop: 'execSync.arg0' },
     options: { platform: 'node', z3: false },
     code: `
       const { execSync } = require('node:child_process');
@@ -630,6 +727,8 @@ const FLOW_CASES = [
     id: 'node-execsync-const-tn',
     category: 'node',
     expectedVuln: false,
+    verify: (trace) => hasCall(trace, 'execSync')
+      ? null : 'execSync const call not reached (vacuous)',
     options: { platform: 'node', z3: false },
     code: `
       const { execSync } = require('node:child_process');
@@ -640,6 +739,8 @@ const FLOW_CASES = [
     id: 'node-execfilesync-argv-array-tn',
     category: 'node',
     expectedVuln: false,
+    verify: (trace) => hasCall(trace, 'execFileSync')
+      ? null : 'execFileSync call not reached (vacuous)',
     options: { platform: 'node', z3: false },
     code: `
       const { execFileSync } = require('node:child_process');
@@ -650,6 +751,7 @@ const FLOW_CASES = [
     id: 'node-env-fs-traversal-tp',
     category: 'node',
     expectedVuln: true,
+    expectedSink: { kind: 'path', prop: 'readFileSync.arg0' },
     options: { platform: 'node', z3: false },
     code: `
       const fs = require('node:fs');
@@ -661,6 +763,8 @@ const FLOW_CASES = [
     id: 'node-fs-parseint-id-tn',
     category: 'node',
     expectedVuln: false,
+    verify: (trace) => hasCall(trace, 'readFileSync')
+      ? null : 'readFileSync after parseInt not reached (vacuous)',
     options: { platform: 'node', z3: false },
     code: `
       const fs = require('node:fs');
@@ -672,6 +776,8 @@ const FLOW_CASES = [
     id: 'node-fs-allowlist-tn',
     category: 'node',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'includes') && hasCall(trace, 'readFileSync'))
+      ? null : 'allowlisted readFileSync branch not reached (vacuous)',
     options: { platform: 'node', z3: false },
     code: `
       const fs = require('node:fs');
@@ -685,6 +791,7 @@ const FLOW_CASES = [
     id: 'node-http-req-vm-rce-tp',
     category: 'node',
     expectedVuln: true,
+    expectedSink: { kind: 'code', prop: 'runInNewContext.arg0' },
     options: { platform: 'node', z3: false },
     code: `
       const http = require('node:http');
@@ -699,6 +806,7 @@ const FLOW_CASES = [
     id: 'node-http-req-res-xss-tp',
     category: 'node',
     expectedVuln: true,
+    expectedSink: { kind: 'html', prop: 'end.arg0' },
     options: { platform: 'node', z3: false },
     code: `
       const http = require('node:http');
@@ -711,6 +819,8 @@ const FLOW_CASES = [
     id: 'node-http-req-res-escaped-tn',
     category: 'node',
     expectedVuln: false,
+    verify: (trace) => (hasCall(trace, 'replace') && hasCall(trace, 'end'))
+      ? null : 'escaped http res.end() not reached (vacuous)',
     options: { platform: 'node', z3: false },
     code: `
       const http = require('node:http');
@@ -725,6 +835,8 @@ const FLOW_CASES = [
     id: 'node-cjs-top-return-dead-tn',
     category: 'node',
     expectedVuln: false,
+    verify: (trace) => !hasCall(trace, 'execSync')
+      ? null : 'unreachable execSync after CJS top-level return was unexpectedly reached',
     options: { platform: 'node', z3: false },
     code: `
       const cp = require('node:child_process');
@@ -737,6 +849,7 @@ const FLOW_CASES = [
     id: 'node-modules-transitive-cjs-tp',
     category: 'node',
     expectedVuln: true,
+    expectedSink: { kind: 'command', prop: 'execSync.arg0' },
     options: { platform: 'node', z3: false },
     code: {
       'src/app.js': `
@@ -761,6 +874,7 @@ const FLOW_CASES = [
     id: 'node-esm-imports-cjs-fs-tp',
     category: 'node',
     expectedVuln: true,
+    expectedSink: { kind: 'path', prop: 'readFileSync.arg0' },
     options: { platform: 'node', z3: false },
     code: {
       'package.json': JSON.stringify({
@@ -1472,6 +1586,7 @@ const CORPUS_CASES = [
   },
   {
     id: 'cve-dompurify-3.1.6-tainted-sound',
+    classification: 'sound-warning',
     bundle: 'cve-ab/dompurify-3.1.6.min.js',
     bodyHtml: '<div id="out"></div>',
     appJs: 'document.getElementById("out").innerHTML = DOMPurify.sanitize(location.hash.slice(1));',
@@ -1487,10 +1602,11 @@ const CORPUS_CASES = [
     },
   },
   // 9. Bootstrap 4.3.0 vs 4.5.3 + jQuery 3.5.0 — CVE-2019-8331 Tooltip XSS
-  //    (allowPartial: true while Bootstrap's 11 global $(document).on('click.bs.*') plugins
-  //     await 3-tier global BFS fair callback scheduling).
+  //    (`allowPartial: true`: Bootstrap registers 11+ global `$(document).on('click.bs.*')`
+  //     plugin handlers explored fairly via Tier 3 round-robin callback slicing within 30s).
   {
     id: 'cve-bootstrap-4.3.0-tooltip-html-vuln',
+    classification: 'vuln',
     bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.min.js'],
     bodyHtml: '<button id="tip">t</button>',
     preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
@@ -1514,6 +1630,7 @@ const CORPUS_CASES = [
   },
   {
     id: 'cve-bootstrap-4.3.0-tooltip-text-tn',
+    classification: 'safe',
     bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.min.js'],
     bodyHtml: '<button id="tip">t</button>',
     preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
@@ -1529,6 +1646,7 @@ const CORPUS_CASES = [
   },
   {
     id: 'cve-bootstrap-4.5.3-tooltip-sanitize-check',
+    classification: 'sound-warning',
     bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.min.js'],
     bodyHtml: '<button id="tip">t</button>',
     preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
@@ -1547,6 +1665,7 @@ const CORPUS_CASES = [
   },
   {
     id: 'cve-bootstrap-4.5.3-tooltip-text-tn',
+    classification: 'safe',
     bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.min.js'],
     bodyHtml: '<button id="tip">t</button>',
     preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
@@ -1558,6 +1677,276 @@ const CORPUS_CASES = [
     verify: (trace) => {
       const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'setContent');
       return hit ? null : 'app script did not invoke t.setContent() (vacuous)';
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
+// 5. Empirical V8 differential ground-truth oracle (isolated vm.Context)
+// ---------------------------------------------------------------------------
+//
+// Proves ground truth empirically by executing each vulnerable/patched pure-JS
+// snippet or minified CVE A/B bundle in a fresh V8 `vm.Context` with a concrete
+// adversarial payload, ensuring benchmark labels reflect actual ECMAScript
+// runtime exploitability rather than assumption-based guesswork.
+
+function runCoreCaseInVm(caseId, searchQuery) {
+  const entry = FLOW_CASES.find(c => c.id === caseId);
+  if (!entry || typeof entry.code !== 'string') {
+    throw new Error('core case not found: ' + caseId);
+  }
+  const outEl = { innerHTML: '', textContent: '' };
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    location: { search: searchQuery, hash: '', origin: 'https://example.com', href: 'https://example.com/' + searchQuery },
+    URL,
+    URLSearchParams,
+    document: {
+      getElementById: () => outEl,
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  const ctx = vm.createContext(sandbox);
+  let threw = false;
+  try {
+    vm.runInContext(entry.code, ctx, { filename: caseId + '.js', timeout: 2000 });
+  } catch (e) {
+    threw = true;
+  }
+  return { innerHTML: outEl.innerHTML, textContent: outEl.textContent, threw };
+}
+
+const CORE_ORACLE_PAIRS = [
+  {
+    id: 'oracle-core-pp-deep-extend',
+    run() {
+      const q = '?p=' + encodeURIComponent('{"__proto__":{"polluted":"<img src=x>"}}');
+      const v = runCoreCaseInVm('pp-deep-extend-vuln', q);
+      const p = runCoreCaseInVm('pp-deep-extend-patched', q);
+      if (v.innerHTML !== '<img src=x>') return 'expected pp-deep-extend-vuln to pollute Object.prototype in V8';
+      if (p.innerHTML !== '') return 'expected pp-deep-extend-patched to block prototype pollution in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-core-pp-set-path',
+    run() {
+      const q = '?path=__proto__.polluted&val=' + encodeURIComponent('<img src=x>');
+      const v = runCoreCaseInVm('pp-set-path-vuln', q);
+      const p = runCoreCaseInVm('pp-set-path-patched', q);
+      if (v.innerHTML !== '<img src=x>') return 'expected pp-set-path-vuln to pollute Object.prototype in V8';
+      if (p.innerHTML !== '') return 'expected pp-set-path-patched to block prototype pollution in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-core-pp-minified-isplainobject',
+    run() {
+      const q = '?p=' + encodeURIComponent('{"__proto__":{"polluted":"<img src=x>"}}');
+      const v = runCoreCaseInVm('pp-minified-isplainobject-vuln', q);
+      const p = runCoreCaseInVm('pp-minified-isplainobject-patched', q);
+      if (v.innerHTML !== '<img src=x>') return 'expected pp-minified-isplainobject-vuln to pollute Object.prototype in V8';
+      if (p.innerHTML !== '') return 'expected pp-minified-isplainobject-patched to block prototype pollution in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-core-pp-guards',
+    run() {
+      const q = '?k1=__proto__&k2=polluted&val=' + encodeURIComponent('<img src=x>');
+      const r1 = runCoreCaseInVm('pp-reflect-proto-guard-patched', q);
+      const r2 = runCoreCaseInVm('pp-null-proto-dict-patched', q);
+      if (!r1.threw || r1.innerHTML !== '') return 'expected pp-reflect-proto-guard-patched to throw and block pollution in V8';
+      if (r2.innerHTML !== '') return 'expected pp-null-proto-dict-patched to block pollution in V8';
+      return null;
+    },
+  },
+];
+
+function runBundleInFreshVm(cacheDir, relFile, harnessCode, cjsFactoryMode) {
+  const code = fs.readFileSync(path.join(cacheDir, relFile), 'utf8');
+  const sandbox = cjsFactoryMode
+    ? { console: { log() {}, warn() {}, error() {} }, module: { exports: {} } }
+    : { console: { log() {}, warn() {}, error() {} }, setTimeout() {}, clearTimeout() {} };
+  if (cjsFactoryMode) {
+    sandbox.exports = sandbox.module.exports;
+  } else {
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+  }
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(code, ctx, { filename: path.basename(relFile), timeout: 3000 });
+  return vm.runInContext(harnessCode, ctx, { filename: 'oracle.js', timeout: 3000 });
+}
+
+const CORPUS_ORACLE_PAIRS = [
+  {
+    id: 'oracle-cve-lodash-defaultsDeep',
+    bundles: ['cve-ab/lodash-4.17.11.min.js', 'cve-ab/lodash-4.17.15.min.js'],
+    run(cacheDir) {
+      const probe = `
+        _.defaultsDeep({}, JSON.parse('{"constructor":{"prototype":{"polluted":"<img src=x>"}}}'));
+        ({ polluted: ({}).polluted || null });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
+      if (v.polluted !== '<img src=x>') return 'lodash 4.17.11 did not trigger CVE-2019-10744 in V8';
+      if (p.polluted !== null) return 'lodash 4.17.15 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-underscore-template',
+    bundles: ['cve-ab/underscore-1.12.0.min.js', 'cve-ab/underscore-1.12.1.min.js'],
+    run(cacheDir) {
+      const probe = `
+        var __pwned = false, threw = false;
+        try {
+          var fn = _.template("hello", { variable: "x = (__pwned = true)" });
+          fn();
+        } catch (e) { threw = true; }
+        ({ pwned: __pwned, threw });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
+      if (!v.pwned || v.threw) return 'underscore 1.12.0 did not trigger CVE-2021-23358 in V8';
+      if (p.pwned || !p.threw) return 'underscore 1.12.1 did not block CVE-2021-23358 in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-jquery-extend',
+    bundles: ['cve-ab/jquery-3.3.1.min.js', 'cve-ab/jquery-3.4.1.min.js'],
+    run(cacheDir) {
+      const probe = `
+        var mkEl = function(tag) {
+          return {
+            nodeType: 1, nodeName: (tag || 'DIV').toUpperCase(), style: {}, childNodes: [],
+            get firstChild() { return this.childNodes[0] || null; },
+            get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; },
+            ownerDocument: null, parentNode: null, value: '', checked: false, selected: false,
+            set innerHTML(s) { var c = mkEl('INPUT'); c.checked = true; this.childNodes = [c]; },
+            get innerHTML() { return ''; },
+            setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+            getAttributeNode() { return null; },
+            getElementsByTagName() { return []; }, querySelectorAll() { return []; },
+            matches() { return false; },
+            appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+            removeChild(c) { return c; },
+            cloneNode() { var cl = mkEl(tag); cl.childNodes = this.childNodes.map(c => c.cloneNode()); return cl; },
+            addEventListener() {}, removeEventListener() {},
+            compareDocumentPosition() { return 0; },
+          };
+        };
+        var doc = {
+          nodeType: 9, nodeName: '#document', readyState: 'complete',
+          documentElement: mkEl('HTML'), head: mkEl('HEAD'), body: mkEl('BODY'),
+          createElement(t) { var e = mkEl(t); e.ownerDocument = doc; return e; },
+          createDocumentFragment() { var e = mkEl('#document-fragment'); e.nodeType = 11; e.ownerDocument = doc; return e; },
+          createComment() { var e = mkEl('#comment'); e.nodeType = 8; e.ownerDocument = doc; return e; },
+          createTextNode() { var e = mkEl('#text'); e.nodeType = 3; e.ownerDocument = doc; return e; },
+          getElementsByTagName() { return []; }, getElementById() { return null; }, addEventListener() {},
+        };
+        doc.implementation = { createHTMLDocument() { return doc; } };
+        doc.documentElement.ownerDocument = doc;
+        var win = { document: doc, location: { href: 'https://example.com/' }, navigator: { userAgent: '' }, setTimeout() {}, clearTimeout() {} };
+        win.window = win;
+        var $ = module.exports(win);
+        $.extend(true, {}, JSON.parse('{"__proto__":{"polluted":"<img src=x>"}}'));
+        ({ polluted: ({}).polluted || null });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, true);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, true);
+      if (v.polluted !== '<img src=x>') return 'jquery 3.3.1 did not trigger CVE-2019-11358 in V8';
+      if (p.polluted !== null) return 'jquery 3.4.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-qs-proto-override',
+    bundles: ['cve-ab/qs-6.10.1.js', 'cve-ab/qs-6.10.3.js'],
+    run(cacheDir) {
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], `
+        var r = Qs.parse('a[__proto__][x]=<svg>', { allowPrototypes: true });
+        ({ val: r.a && r.a.x, ownX: Object.prototype.hasOwnProperty.call(r.a, 'x') });
+      `, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], `
+        ({
+          safe: Qs.parse('msg=safe').msg,
+          tainted: Qs.parse('msg=<svg>').msg,
+          protoBlocked: (Qs.parse('a[__proto__][x]=<svg>').a || {}).x || null,
+        });
+      `, false);
+      if (v.val !== '<svg>' || v.ownX) return 'qs 6.10.1 allowPrototypes did not override prototype in V8';
+      if (p.safe !== 'safe' || p.tainted !== '<svg>' || p.protoBlocked !== null) {
+        return 'qs 6.10.3 default parse behavior diverged in V8';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-immer-applyPatches',
+    bundles: ['cve-ab/immer-9.0.5.min.js', 'cve-ab/immer-9.0.6.min.js'],
+    run(cacheDir) {
+      const probe = `
+        var threw = false;
+        try {
+          immer.enablePatches();
+          immer.applyPatches({}, [{ op: "replace", path: [["__proto__"], "polluted"], value: "<svg>" }]);
+        } catch (e) { threw = true; }
+        ({ polluted: ({}).polluted || null, threw });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
+      if (v.polluted !== '<svg>' || v.threw) return 'immer 9.0.5 did not trigger CVE-2021-3757 in V8';
+      if (p.polluted !== null || !p.threw) return 'immer 9.0.6 did not block CVE-2021-3757 in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-handlebars-proto-and-stache',
+    bundles: ['cve-ab/handlebars-4.5.2.min.js', 'cve-ab/handlebars-4.7.7.min.js'],
+    run(cacheDir) {
+      const probe = `
+        function User() {}
+        User.prototype.secret = "<svg onload=1>";
+        ({
+          protoOut: Handlebars.compile("{{{secret}}}")(new User()),
+          tripleOut: Handlebars.compile("{{{name}}}")({ name: "<svg>" }),
+          doubleOut: Handlebars.compile("{{name}}")({ name: "<svg>" }),
+        });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
+      if (v.protoOut !== '<svg onload=1>') return 'handlebars 4.5.2 did not expose prototype property in V8';
+      if (p.protoOut !== '') return 'handlebars 4.7.7 did not block prototype property access in V8';
+      if (p.tripleOut !== '<svg>' || p.doubleOut !== '&lt;svg&gt;') {
+        return 'handlebars 4.7.7 triple/double stache escaping diverged in V8';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-marked-renderer-image',
+    bundles: ['cve-ab/marked-0.3.19.min.js', 'cve-ab/marked-4.3.0.min.js'],
+    run(cacheDir) {
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], `
+        var r = new marked.Renderer({ sanitize: true });
+        ({ html: r.image('x" onerror="alert(1)', '', 'alt') });
+      `, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], `
+        var r = new marked.Renderer();
+        ({ html: r.image('x" onerror="alert(1)', '', 'alt') });
+      `, false);
+      if (!v.html.includes('onerror="alert(1)"')) {
+        return 'marked 0.3.19 did not emit raw attribute breakout in V8';
+      }
+      if (p.html.includes('" onerror="') || !p.html.includes('%22')) {
+        return 'marked 4.3.0 did not percent-encode quote breakout in V8';
+      }
+      return null;
     },
   },
 ];
@@ -1575,9 +1964,10 @@ async function main() {
   const wantJson = args.has('--json');
   const verbose = args.has('--verbose');
   const wantCorpus = args.has('--corpus');
+  const wantOracle = args.has('--oracle') || wantCorpus;
 
   const tStart = Date.now();
-  let tp = 0, fp = 0, fn = 0, tn = 0, partialCount = 0;
+  let tp = 0, fp = 0, fn = 0, tn = 0, partialCount = 0, verifyFailures = 0;
   let peakRssBytes = process.memoryUsage().rss;
   const flowResults = [];
   const byCategory = Object.create(null);
@@ -1598,6 +1988,17 @@ async function main() {
     else tn++;
     if (trace.partial) partialCount++;
 
+    let verifyError = null;
+    if (outcome === 'TP' && c.expectedSink &&
+        !hasFlowSink(trace, c.expectedSink.kind, c.expectedSink.prop)) {
+      verifyError = 'expected sink ' + c.expectedSink.kind + ':' + c.expectedSink.prop +
+        ' not found in emitted flows';
+    }
+    if (!verifyError && typeof c.verify === 'function') {
+      verifyError = c.verify(trace) || null;
+    }
+    if (verifyError) verifyFailures++;
+
     if (!byCategory[c.category]) {
       byCategory[c.category] = { tp: 0, fp: 0, fn: 0, tn: 0, ms: 0 };
     }
@@ -1612,15 +2013,18 @@ async function main() {
       flows: trace.taintFlows.length,
       partial: !!trace.partial,
       outcome,
+      verifyOk: !verifyError,
+      verifyError,
       ms,
     };
     flowResults.push(entry);
-    if (!wantJson && (verbose || outcome === 'FP' || outcome === 'FN' || trace.partial)) {
+    if (!wantJson && (verbose || outcome === 'FP' || outcome === 'FN' || trace.partial || verifyError)) {
       console.log(
         outcome.padEnd(4) + c.id.padEnd(40) +
         ('flows=' + trace.taintFlows.length).padEnd(10) +
         (trace.partial ? 'PARTIAL ' : '        ') +
-        ms + ' ms'
+        ms + ' ms' +
+        (verifyError ? ' — VERIFY: ' + verifyError : '')
       );
     }
   }
@@ -1652,11 +2056,46 @@ async function main() {
     }
   }
 
+  const oracleResults = [];
+  let oracleFailures = 0;
+  let oracleSkipped = 0;
+  for (const c of CORE_ORACLE_PAIRS) {
+    const t0 = Date.now();
+    const err = c.run();
+    const ms = Date.now() - t0;
+    if (err) oracleFailures++;
+    oracleResults.push({ id: c.id, scope: 'core', ok: !err, error: err, ms });
+    if (!wantJson && (verbose || err)) {
+      console.log((err ? 'FAIL' : 'OK  ') + ' ' + c.id.padEnd(40) + ms + ' ms' + (err ? ' — ' + err : ''));
+    }
+  }
+  const cacheDir = path.join(__dirname, '..', '.corpus');
+  if (wantOracle) {
+    for (const c of CORPUS_ORACLE_PAIRS) {
+      const missing = c.bundles.some(b => !fs.existsSync(path.join(cacheDir, b)));
+      if (missing) {
+        oracleSkipped++;
+        oracleResults.push({ id: c.id, scope: 'corpus', skipped: true, reason: 'bundle not cached' });
+        if (!wantJson && verbose) console.log('SKIP ' + c.id + ' (not cached in jsanalyze/.corpus/)');
+        continue;
+      }
+      const t0 = Date.now();
+      const err = c.run(cacheDir);
+      const ms = Date.now() - t0;
+      if (err) oracleFailures++;
+      oracleResults.push({ id: c.id, scope: 'corpus', ok: !err, error: err, ms });
+      if (!wantJson && (verbose || err)) {
+        console.log((err ? 'FAIL' : 'OK  ') + ' ' + c.id.padEnd(40) + ms + ' ms' + (err ? ' — ' + err : ''));
+      }
+    }
+  }
+
   const corpusResults = [];
   let corpusFailures = 0;
+  const corpusCounts = { vuln: 0, safe: 0, soundWarning: 0, skipped: 0 };
   if (wantCorpus) {
-    const cacheDir = path.join(__dirname, '..', '.corpus');
     for (const c of CORPUS_CASES) {
+      const classification = c.classification || (c.expectedMinFlows != null ? 'vuln' : 'safe');
       const bundleList = Array.isArray(c.bundles) ? c.bundles : [c.bundle];
       let missing = false;
       for (const b of bundleList) {
@@ -1666,7 +2105,8 @@ async function main() {
         }
       }
       if (missing) {
-        corpusResults.push({ id: c.id, skipped: true, reason: 'bundle not cached' });
+        corpusCounts.skipped++;
+        corpusResults.push({ id: c.id, classification, skipped: true, reason: 'bundle not cached' });
         if (!wantJson) console.log('SKIP ' + c.id + ' (not cached in jsanalyze/.corpus/)');
         continue;
       }
@@ -1699,8 +2139,12 @@ async function main() {
         if (vErr) err = vErr;
       }
       if (err) corpusFailures++;
+      if (classification === 'vuln') corpusCounts.vuln++;
+      else if (classification === 'sound-warning') corpusCounts.soundWarning++;
+      else corpusCounts.safe++;
       corpusResults.push({
         id: c.id,
+        classification,
         ok: !err,
         error: err,
         flows: trace.taintFlows.length,
@@ -1710,6 +2154,7 @@ async function main() {
       if (!wantJson) {
         console.log(
           (err ? 'FAIL' : 'OK  ') + ' ' + c.id.padEnd(40) +
+          ('[' + classification + ']').padEnd(16) +
           ('flows=' + trace.taintFlows.length).padEnd(10) +
           (trace.partial ? 'PARTIAL ' : 'FULL    ') +
           ms + ' ms' + (err ? ' — ' + err : '')
@@ -1723,6 +2168,8 @@ async function main() {
   const recall = (tp + fn) > 0 ? tp / (tp + fn) : 1;
   const f1 = (precision + recall) > 0 ? (2 * precision * recall) / (precision + recall) : 0;
   const peakRssMb = Math.round(peakRssBytes / (1024 * 1024));
+  const oracleRan = oracleResults.length - oracleSkipped;
+  const corpusRan = corpusResults.length - corpusCounts.skipped;
 
   const summary = {
     totalCases: FLOW_CASES.length,
@@ -1731,17 +2178,25 @@ async function main() {
     recall,
     f1,
     partialCount,
+    verifyPassed: FLOW_CASES.length - verifyFailures,
+    verifyTotal: FLOW_CASES.length,
+    oraclePassed: oracleRan - oracleFailures,
+    oracleTotal: oracleRan,
+    oracleSkipped,
     auditPassed: AUDIT_CASES.length - auditFailures,
     auditTotal: AUDIT_CASES.length,
     consumerPassed: CONSUMER_CASES.length - consumerFailures,
     consumerTotal: CONSUMER_CASES.length,
+    corpusPassed: corpusRan - corpusFailures,
+    corpusTotal: corpusRan,
+    corpusCounts,
     totalMs,
     peakRssMb,
     byCategory,
   };
 
   if (wantJson) {
-    console.log(JSON.stringify({ summary, flowResults, auditResults, consumerResults, corpusResults }, null, 2));
+    console.log(JSON.stringify({ summary, flowResults, auditResults, consumerResults, oracleResults, corpusResults }, null, 2));
   } else {
     console.log('\nPrecision/Recall Benchmark Summary');
     console.log('----------------------------------');
@@ -1749,9 +2204,20 @@ async function main() {
       'Flows:     TP=' + tp + '  FP=' + fp + '  FN=' + fn + '  TN=' + tn +
       '  (Precision=' + fmtPct(precision) + ', Recall=' + fmtPct(recall) + ', F1=' + fmtPct(f1) + ')'
     );
+    console.log('Verify:    ' + summary.verifyPassed + '/' + summary.verifyTotal + ' core reachability & expected-sink checks passed');
     console.log('Partial:   ' + partialCount + '/' + FLOW_CASES.length);
+    console.log('Oracle:    ' + summary.oraclePassed + '/' + summary.oracleTotal + ' V8 differential ground-truth pairs verified' +
+      (oracleSkipped > 0 ? ' (' + oracleSkipped + ' skipped)' : ''));
     console.log('Audit:     ' + summary.auditPassed + '/' + summary.auditTotal + ' opaque-call linkage checks passed');
     console.log('Consumers: ' + summary.consumerPassed + '/' + summary.consumerTotal + ' security contract checks passed');
+    if (wantCorpus) {
+      console.log(
+        'Corpus:    ' + summary.corpusPassed + '/' + summary.corpusTotal + ' passed' +
+        ' (' + corpusCounts.vuln + ' vuln, ' + corpusCounts.safe + ' safe/patched, ' +
+        corpusCounts.soundWarning + ' sound-warning' +
+        (corpusCounts.skipped > 0 ? ', ' + corpusCounts.skipped + ' skipped' : '') + ')'
+      );
+    }
     console.log('Runtime:   ' + totalMs + ' ms  |  Peak RSS: ' + peakRssMb + ' MB');
     console.log('By category:');
     for (const cat of Object.keys(byCategory)) {
@@ -1767,8 +2233,8 @@ async function main() {
     }
   }
 
-  const ok = fp === 0 && fn === 0 && partialCount === 0 &&
-    auditFailures === 0 && consumerFailures === 0 && corpusFailures === 0;
+  const ok = fp === 0 && fn === 0 && partialCount === 0 && verifyFailures === 0 &&
+    oracleFailures === 0 && auditFailures === 0 && consumerFailures === 0 && corpusFailures === 0;
   process.exit(ok ? 0 : 1);
 }
 
