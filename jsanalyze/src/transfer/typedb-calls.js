@@ -52,6 +52,10 @@ function createTypedbCalls(deps) {
     domSubtreeLinkChild,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
+    extractRequiredTopLevelSelectorPredicates,
+    isDetachedCelCell,
+    markDomDocDirty,
+    isStaticDocQueryEmpty,
     markDomAttrsDirty,
   } = deps;
 
@@ -623,11 +627,49 @@ function createTypedbCalls(deps) {
     });
     let returnType = TDB.resolveReturnType(desc, argStrings);
 
+    const collectConcreteSelectorStrings = (argVal) => {
+      if (!argVal || argVal.kind === D.V.BOTTOM) return null;
+      const out = [];
+      const vs = D.disjunctVariants(unwrapPromiseValue(argVal));
+      for (let i = 0; i < vs.length; i++) {
+        const v = vs[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+          out.push(v.value);
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+            v.values.every(x => typeof x === 'string')) {
+          for (let j = 0; j < v.values.length; j++) out.push(v.values[j]);
+        } else {
+          return null;
+        }
+      }
+      return out.length > 0 ? out : null;
+    };
+
     // Selector, HTML-schema, & tag-name narrowing for DOM queries:
     const callName = resolved.prop || instr.methodName || instr.calleeName || '';
     const domIdx = ctx.htmlDomIndex || null;
     let multiReturnTypes = null;
     let inferredInnerTypes = null;
+    let staticDocQueryEmpty = false;
+    if ((callName === 'querySelector' || callName === 'querySelectorAll') && argValues.length >= 1) {
+      const selStrings = collectConcreteSelectorStrings(argValues[0]);
+      if (selStrings) {
+        const parsedList = [];
+        let allParsed = true;
+        for (let si = 0; si < selStrings.length; si++) {
+          const parsed = extractRequiredTopLevelSelectorPredicates(selStrings[si]);
+          if (!parsed) { allParsed = false; break; }
+          parsedList.push(parsed);
+        }
+        if (allParsed && isStaticDocQueryEmpty(ctx, state, thisValue, parsedList)) {
+          if (callName === 'querySelector') {
+            return { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
+          }
+          staticDocQueryEmpty = true;
+        }
+      }
+    }
     if ((callName === 'querySelector' || callName === 'closest') &&
         returnType === 'HTMLElement' && argStrings[0]) {
       const selTypes = resolveSelectorElementTypes(db, argStrings[0], domIdx);
@@ -1077,6 +1119,9 @@ function createTypedbCalls(deps) {
         }
       }
     }
+    if (staticDocQueryEmpty && result && result.kind === D.V.OPAQUE && !result.domEmpty) {
+      result = Object.freeze(Object.assign({}, result, { domEmpty: true }));
+    }
 
     if (desc.smtOp) {
       const recvFormula = formulaForValue(ctx, thisValue, loc);
@@ -1214,6 +1259,7 @@ function createTypedbCalls(deps) {
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
         if (!isUnattachedDetachedParent(state, pv)) {
           state = markChildAttachedToDoc(state, inserted);
+          state = markDomDocDirty(state);
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
@@ -1251,11 +1297,13 @@ function createTypedbCalls(deps) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
-        if (!isUnattachedDetachedParent(state, pv) &&
-            callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
-          const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
-          for (let ai = startArg; ai < argValues.length; ai++) {
-            state = markChildAttachedToDoc(state, argValues[ai]);
+        if (!isUnattachedDetachedParent(state, pv)) {
+          state = markDomDocDirty(state);
+          if (callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
+            const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
+            for (let ai = startArg; ai < argValues.length; ai++) {
+              state = markChildAttachedToDoc(state, argValues[ai]);
+            }
           }
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
@@ -1332,12 +1380,12 @@ function createTypedbCalls(deps) {
       state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
     } else if (callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe' ||
         callName === 'replaceChildren' || callName === 'replaceWith' || callName === 'replaceChild' ||
-        callName === 'write' || callName === 'writeln' ||
+        callName === 'write' || callName === 'writeln' || callName === 'open' || callName === 'execCommand' ||
         (callName === 'remove' && thisValue && D.disjunctVariants(thisValue).some(v =>
           v && v.kind === D.V.OPAQUE && v.typeName && D.typeChainIncludes(db, v.typeName, 'Node')))) {
       const allDetachedCel = thisValue && D.disjunctVariants(thisValue).every(v =>
         v && v.kind === D.V.OPAQUE && typeof v.domCell === 'string' &&
-        (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')));
+        (isDetachedCelCell(state, v.domCell) || v.domCell.startsWith('celdoc:')));
       if (!allDetachedCel) {
         state = markDomAttrsDirty(state, thisValue, 'innerHTML', true, null, ctx);
       }

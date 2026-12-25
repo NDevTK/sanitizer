@@ -585,22 +585,37 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
       htmlDomIndex.hasFrameset = true;
     }
     if (!tok.attrs || tok.attrs.length === 0) continue;
+    const isLiveHtmlElem = !tok.ignored && !tok.inert;
     let rawStaticId = null;
     for (const attr of tok.attrs) {
-      if (!attr || !attr.name || !attr.value) continue;
+      if (!attr || !attr.name) continue;
       const an = attr.name.toLowerCase();
+      if (isLiveHtmlElem && htmlDomIndex.allAttrNames) {
+        htmlDomIndex.allAttrNames.add(an);
+      }
+      if (!attr.value) continue;
       if (an === 'id') {
-        recordDomIndexTag(htmlDomIndex.byId, attr.value.trim(), tagLower);
+        const trimmedId = attr.value.trim();
+        recordDomIndexTag(htmlDomIndex.byId, trimmedId, tagLower);
+        if (isLiveHtmlElem && htmlDomIndex.allIdsLower) {
+          htmlDomIndex.allIdsLower.add(trimmedId.toLowerCase());
+          htmlDomIndex.allIdsLower.add(attr.value.toLowerCase());
+        }
         if (rawStaticId === null && attr.value.length > 0) rawStaticId = attr.value;
       } else if (an === 'name') {
         recordDomIndexTag(htmlDomIndex.byName, attr.value.trim(), tagLower);
       } else if (an === 'class') {
         for (const cls of attr.value.trim().split(/\s+/)) {
-          if (cls) recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
+          if (cls) {
+            recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
+            if (isLiveHtmlElem && htmlDomIndex.allClassNamesLower) {
+              htmlDomIndex.allClassNamesLower.add(cls.toLowerCase());
+            }
+          }
         }
       }
     }
-    if (rawStaticId !== null && htmlDomIndex.attrsById && !tok.ignored && !tok.inert) {
+    if (rawStaticId !== null && htmlDomIndex.attrsById && isLiveHtmlElem) {
       if (htmlDomIndex.attrsById.has(rawStaticId)) {
         htmlDomIndex.attrsById.set(rawStaticId, null);
       } else {
@@ -1520,6 +1535,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     attrsById: new Map(),
     byClass: new Map(),
     byName: new Map(),
+    allAttrNames: new Set(),
+    allClassNamesLower: new Set(),
+    allIdsLower: new Set(),
     isHtmlDocument: false,
     hasFrameset: false,
     hasUnloadedExternalScripts: false,

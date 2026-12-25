@@ -1224,6 +1224,51 @@ function createCells(deps) {
 
   const DOM_ATTRS_DIRTY_CELL = 'dom:__attrsDirty';
 
+  function isDetachedCelCell(state, domCell) {
+    if (typeof domCell !== 'string') return false;
+    if (domCell.startsWith('cel:')) {
+      const c = state && state.heap ? D.overlayGet(state.heap, domCell) : null;
+      return !(c && c.meta && c.meta.attachedToDoc);
+    }
+    if (domCell.startsWith('celchild:cel:')) {
+      const rootId = domCell.slice('celchild:'.length);
+      const rc = state && state.heap ? D.overlayGet(state.heap, rootId) : null;
+      return !(rc && rc.meta && rc.meta.attachedToDoc);
+    }
+    return false;
+  }
+
+  function markDomDocDirty(state) {
+    if (!state || !state.heap) return state;
+    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
+    if (existing && existing.fields && existing.fields['doc:*']) return state;
+    return writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+  }
+
+  function camelToKebabAttr(prop) {
+    return 'data-' + prop.replace(/[A-Z]/g, ch => '-' + ch.toLowerCase()).toLowerCase();
+  }
+
+  function docAttrKeyForWrite(variant, attrOrPropName) {
+    if (variant && variant.typeName === 'CSSStyleDeclaration') return 'docAttr:style';
+    if (variant && variant.typeName === 'DOMTokenList') {
+      return (variant.domCell && variant.domCell.endsWith('.classList')) ? 'docAttr:class' : 'doc:*';
+    }
+    if (variant && (variant.typeName === 'NamedNodeMap' || variant.typeName === 'Attr')) return 'doc:*';
+    if (typeof attrOrPropName !== 'string' || attrOrPropName.length === 0) return 'doc:*';
+    if (variant && variant.typeName === 'DOMStringMap') {
+      return 'docAttr:' + camelToKebabAttr(attrOrPropName);
+    }
+    const lower = attrOrPropName.toLowerCase();
+    if (lower === 'innerhtml' || lower === 'outerhtml' || lower === 'insertadjacenthtml' ||
+        lower === 'sethtmlunsafe') {
+      return 'doc:*';
+    }
+    if (lower === 'classname') return 'docAttr:class';
+    if (lower === 'htmlfor') return 'docAttr:for';
+    return 'docAttr:' + lower;
+  }
+
   function staticDomAttrsForId(ctx, state, id) {
     if (!id || !ctx || ctx.closedWorld === false) return null;
     const domIdx = ctx.htmlDomIndex;
@@ -1239,11 +1284,90 @@ function createCells(deps) {
     return attrs;
   }
 
+  function isStaticDocQueryEmpty(ctx, state, thisValue, requiredBranchesList) {
+    if (!ctx || ctx.closedWorld === false || !state || !state.heap) return false;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.allAttrNames) {
+      return false;
+    }
+    if (!Array.isArray(requiredBranchesList) || requiredBranchesList.length === 0) return false;
+    if (!thisValue || thisValue.kind === D.V.BOTTOM) return false;
+    // Receiver MUST provably belong to the main HTML document (never an
+    // off-document `celdoc:` from DOMParser/createHTMLDocument, a detached
+    // `cel:`/`celchild:`/DocumentFragment/ShadowRoot, or an untracked node).
+    let sawNonNull = false;
+    const rVars = D.disjunctVariants(thisValue);
+    for (let i = 0; i < rVars.length; i++) {
+      const rv = rVars[i];
+      if (!rv || rv.kind === D.V.BOTTOM ||
+          (rv.kind === D.V.CONCRETE && (rv.value === null || rv.value === undefined))) {
+        continue;
+      }
+      sawNonNull = true;
+      if (rv.kind !== D.V.OPAQUE || typeof rv.domCell !== 'string') return false;
+      const dc = rv.domCell;
+      if (dc !== 'dom:global:document' &&
+          !/^dom:Document\.(?:documentElement|head|body)$/.test(dc) &&
+          !/^dom:getElementById\([^()]+\)$/.test(dc)) {
+        return false;
+      }
+    }
+    if (!sawNonNull) return false;
+    // Read via `D.overlayGet` (NOT `overlayGetRaw`) so summary-cache and
+    // callback `readLog` footprints automatically record this dependency.
+    const dirty = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
+    const df = dirty && dirty.fields;
+    if (df && (df['doc:*'] || df['*'])) return false;
+    const classDirty = !!(df && df['docAttr:class']);
+    const idDirty = !!(df && df['docAttr:id']);
+    for (let qi = 0; qi < requiredBranchesList.length; qi++) {
+      const branches = requiredBranchesList[qi];
+      if (!Array.isArray(branches) || branches.length === 0) return false;
+      for (let bi = 0; bi < branches.length; bi++) {
+        const br = branches[bi];
+        let branchImpossible = false;
+        for (let ai = 0; ai < br.attrs.length; ai++) {
+          const an = br.attrs[ai];
+          if (!domIdx.allAttrNames.has(an) && !(df && df['docAttr:' + an])) {
+            branchImpossible = true;
+            break;
+          }
+        }
+        if (!branchImpossible && !classDirty && domIdx.allClassNamesLower) {
+          for (let ci = 0; ci < br.classes.length; ci++) {
+            if (!domIdx.allClassNamesLower.has(br.classes[ci])) {
+              branchImpossible = true;
+              break;
+            }
+          }
+        }
+        if (!branchImpossible && !idDirty && domIdx.allIdsLower) {
+          for (let ii = 0; ii < br.ids.length; ii++) {
+            if (!domIdx.allIdsLower.has(br.ids[ii])) {
+              branchImpossible = true;
+              break;
+            }
+          }
+        }
+        if (!branchImpossible) return false;
+      }
+    }
+    return true;
+  }
+
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
     const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    if (existing && existing.fields && existing.fields['*']) return state;
-    const markAll = () => writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+    if (existing && existing.fields && existing.fields['*'] && existing.fields['doc:*']) return state;
+    const markAll = () => {
+      let cur = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+      return writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+    };
+    const markDocKey = (st, key) => {
+      const ex = D.overlayGet(st.heap, DOM_ATTRS_DIRTY_CELL);
+      if (ex && ex.fields && (ex.fields['doc:*'] || ex.fields[key])) return st;
+      return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
+    };
     if (forceAll) return markAll();
     if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
     const propLower = typeof attrOrPropName === 'string' ? attrOrPropName.toLowerCase() : null;
@@ -1256,8 +1380,12 @@ function createCells(deps) {
           (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
         continue;
       }
+      const docKey = docAttrKeyForWrite(v, attrOrPropName);
       if (v.domCell) {
         if (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) {
+          if (!isDetachedCelCell(state, v.domCell)) {
+            state = markDocKey(state, docKey);
+          }
           if (propLower === 'id') {
             const pat = writtenVal ? strPatternOfKey(writtenVal) : null;
             const attrsMap = ctx && ctx.htmlDomIndex && ctx.htmlDomIndex.attrsById;
@@ -1277,14 +1405,17 @@ function createCells(deps) {
         if (m) {
           if (propLower === 'id' || propLower === 'outerhtml') return markAll();
           state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + m[1], D.concrete(true, 'boolean'));
+          state = markDocKey(state, docKey);
           continue;
         }
         if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
           if (isHtmlOrId) return markAll();
+          state = markDocKey(state, docKey);
           continue;
         }
         if (v.domCell === 'dom:global:document' || v.domCell === 'dom:global:window') {
           if (isHtmlOrId) return markAll();
+          state = markDocKey(state, docKey);
           continue;
         }
         return markAll();
@@ -1295,7 +1426,13 @@ function createCells(deps) {
   }
 
   function applyOpaqueCallArgEffects(ctx, state, roots, assumptionId, loc) {
-    if (!state || !state.heap || assumptionId == null || !Array.isArray(roots) || roots.length === 0) {
+    if (!state || !state.heap || assumptionId == null) {
+      return state;
+    }
+    // Arbitrary unanalysed code has ambient access to the global `document`
+    // and may insert elements or mutate attributes even with zero arguments.
+    state = markDomDocDirty(state);
+    if (!Array.isArray(roots) || roots.length === 0) {
       return state;
     }
     const opqVal = D.opaque([assumptionId], null, loc);
@@ -1495,6 +1632,9 @@ function createCells(deps) {
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
     staticDomAttrsForId,
+    isDetachedCelCell,
+    markDomDocDirty,
+    isStaticDocQueryEmpty,
     markDomAttrsDirty,
     coerceTypedArrayWriteVal,
   };

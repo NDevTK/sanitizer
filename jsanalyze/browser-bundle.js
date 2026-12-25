@@ -26948,6 +26948,18 @@ async function applyCall(ctx, state, instr) {
       unresolvedCalleeReason(ctx, callee), a.id);
     const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
     state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
+  } else if (unmodelledOwner !== 'String' && unmodelledOwner !== 'Number' &&
+      unmodelledOwner !== 'Boolean' && unmodelledOwner !== 'Symbol' &&
+      unmodelledOwner !== 'BigInt' && unmodelledOwner !== 'Array' &&
+      unmodelledOwner !== 'Map' && unmodelledOwner !== 'Set' &&
+      unmodelledOwner !== 'WeakMap' && unmodelledOwner !== 'WeakSet' &&
+      unmodelledOwner !== 'Date' && unmodelledOwner !== 'RegExp' &&
+      unmodelledOwner !== 'Math' && unmodelledOwner !== 'JSON' &&
+      unmodelledOwner !== 'Promise' && unmodelledOwner !== 'Error' &&
+      unmodelledOwner !== 'ArrayBuffer' && unmodelledOwner !== 'SharedArrayBuffer' &&
+      unmodelledOwner !== 'DataView' && unmodelledOwner !== 'Function' &&
+      unmodelledOwner !== 'Object' && !unmodelledOwner.endsWith('Array')) {
+    state = markDomDocDirty(state);
   }
   state = markMayThrow(state);
   let opaqueRet = D.opaque(conservativeChain, null, loc, conservativeLabels);
@@ -27139,6 +27151,7 @@ const {
   domPoolWrite,
   domAttrFallbackRead,
   canonicalDomCell,
+  markDomDocDirty,
 } = _reg.register('cells', createCells(_reg.scopedView('cells', [
   'hasOwn', 'dbType', 'siteObjId', 'markEscapedObjIds',
   'stateRegsMentionObjId', 'isObjIdDeadGarbage', 'domCellRead',
@@ -27181,7 +27194,8 @@ const {
   'RAW_TEXT_TAG_NAMES', 'EPHEMERAL_SOURCE_LABELS', 'hasOwn', 'dbType',
   'mergeLabelSets', 'unwrapPromiseValue', 'collectReachableHeapTaint',
   'iteratedElementTypeForValue', 'siteObjId', 'resolveDomIndexTagSet',
-  'intersectTagSets', 'resolveSelectorElementTypes', 'allocSourceSym',
+  'intersectTagSets', 'resolveSelectorElementTypes',
+  'extractRequiredTopLevelSelectorPredicates', 'allocSourceSym',
   'recordSourceDelivery', 'domCellKey',
   'domStateField', 'domCellRead', 'readTypeToSort', 'sourceLabelToReason',
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',
@@ -27189,7 +27203,8 @@ const {
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
   'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
-  'invalidateAllCelDomSubtreeHtml', 'markDomAttrsDirty',
+  'invalidateAllCelDomSubtreeHtml', 'isDetachedCelCell', 'markDomDocDirty',
+  'isStaticDocQueryEmpty', 'markDomAttrsDirty',
 ])));
 
 const {
@@ -68471,22 +68486,37 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
       htmlDomIndex.hasFrameset = true;
     }
     if (!tok.attrs || tok.attrs.length === 0) continue;
+    const isLiveHtmlElem = !tok.ignored && !tok.inert;
     let rawStaticId = null;
     for (const attr of tok.attrs) {
-      if (!attr || !attr.name || !attr.value) continue;
+      if (!attr || !attr.name) continue;
       const an = attr.name.toLowerCase();
+      if (isLiveHtmlElem && htmlDomIndex.allAttrNames) {
+        htmlDomIndex.allAttrNames.add(an);
+      }
+      if (!attr.value) continue;
       if (an === 'id') {
-        recordDomIndexTag(htmlDomIndex.byId, attr.value.trim(), tagLower);
+        const trimmedId = attr.value.trim();
+        recordDomIndexTag(htmlDomIndex.byId, trimmedId, tagLower);
+        if (isLiveHtmlElem && htmlDomIndex.allIdsLower) {
+          htmlDomIndex.allIdsLower.add(trimmedId.toLowerCase());
+          htmlDomIndex.allIdsLower.add(attr.value.toLowerCase());
+        }
         if (rawStaticId === null && attr.value.length > 0) rawStaticId = attr.value;
       } else if (an === 'name') {
         recordDomIndexTag(htmlDomIndex.byName, attr.value.trim(), tagLower);
       } else if (an === 'class') {
         for (const cls of attr.value.trim().split(/\s+/)) {
-          if (cls) recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
+          if (cls) {
+            recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
+            if (isLiveHtmlElem && htmlDomIndex.allClassNamesLower) {
+              htmlDomIndex.allClassNamesLower.add(cls.toLowerCase());
+            }
+          }
         }
       }
     }
-    if (rawStaticId !== null && htmlDomIndex.attrsById && !tok.ignored && !tok.inert) {
+    if (rawStaticId !== null && htmlDomIndex.attrsById && isLiveHtmlElem) {
       if (htmlDomIndex.attrsById.has(rawStaticId)) {
         htmlDomIndex.attrsById.set(rawStaticId, null);
       } else {
@@ -69406,6 +69436,9 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     attrsById: new Map(),
     byClass: new Map(),
     byName: new Map(),
+    allAttrNames: new Set(),
+    allClassNamesLower: new Set(),
+    allIdsLower: new Set(),
     isHtmlDocument: false,
     hasFrameset: false,
     hasUnloadedExternalScripts: false,
@@ -75142,6 +75175,51 @@ function createCells(deps) {
 
   const DOM_ATTRS_DIRTY_CELL = 'dom:__attrsDirty';
 
+  function isDetachedCelCell(state, domCell) {
+    if (typeof domCell !== 'string') return false;
+    if (domCell.startsWith('cel:')) {
+      const c = state && state.heap ? D.overlayGet(state.heap, domCell) : null;
+      return !(c && c.meta && c.meta.attachedToDoc);
+    }
+    if (domCell.startsWith('celchild:cel:')) {
+      const rootId = domCell.slice('celchild:'.length);
+      const rc = state && state.heap ? D.overlayGet(state.heap, rootId) : null;
+      return !(rc && rc.meta && rc.meta.attachedToDoc);
+    }
+    return false;
+  }
+
+  function markDomDocDirty(state) {
+    if (!state || !state.heap) return state;
+    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
+    if (existing && existing.fields && existing.fields['doc:*']) return state;
+    return writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+  }
+
+  function camelToKebabAttr(prop) {
+    return 'data-' + prop.replace(/[A-Z]/g, ch => '-' + ch.toLowerCase()).toLowerCase();
+  }
+
+  function docAttrKeyForWrite(variant, attrOrPropName) {
+    if (variant && variant.typeName === 'CSSStyleDeclaration') return 'docAttr:style';
+    if (variant && variant.typeName === 'DOMTokenList') {
+      return (variant.domCell && variant.domCell.endsWith('.classList')) ? 'docAttr:class' : 'doc:*';
+    }
+    if (variant && (variant.typeName === 'NamedNodeMap' || variant.typeName === 'Attr')) return 'doc:*';
+    if (typeof attrOrPropName !== 'string' || attrOrPropName.length === 0) return 'doc:*';
+    if (variant && variant.typeName === 'DOMStringMap') {
+      return 'docAttr:' + camelToKebabAttr(attrOrPropName);
+    }
+    const lower = attrOrPropName.toLowerCase();
+    if (lower === 'innerhtml' || lower === 'outerhtml' || lower === 'insertadjacenthtml' ||
+        lower === 'sethtmlunsafe') {
+      return 'doc:*';
+    }
+    if (lower === 'classname') return 'docAttr:class';
+    if (lower === 'htmlfor') return 'docAttr:for';
+    return 'docAttr:' + lower;
+  }
+
   function staticDomAttrsForId(ctx, state, id) {
     if (!id || !ctx || ctx.closedWorld === false) return null;
     const domIdx = ctx.htmlDomIndex;
@@ -75157,11 +75235,90 @@ function createCells(deps) {
     return attrs;
   }
 
+  function isStaticDocQueryEmpty(ctx, state, thisValue, requiredBranchesList) {
+    if (!ctx || ctx.closedWorld === false || !state || !state.heap) return false;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.allAttrNames) {
+      return false;
+    }
+    if (!Array.isArray(requiredBranchesList) || requiredBranchesList.length === 0) return false;
+    if (!thisValue || thisValue.kind === D.V.BOTTOM) return false;
+    // Receiver MUST provably belong to the main HTML document (never an
+    // off-document `celdoc:` from DOMParser/createHTMLDocument, a detached
+    // `cel:`/`celchild:`/DocumentFragment/ShadowRoot, or an untracked node).
+    let sawNonNull = false;
+    const rVars = D.disjunctVariants(thisValue);
+    for (let i = 0; i < rVars.length; i++) {
+      const rv = rVars[i];
+      if (!rv || rv.kind === D.V.BOTTOM ||
+          (rv.kind === D.V.CONCRETE && (rv.value === null || rv.value === undefined))) {
+        continue;
+      }
+      sawNonNull = true;
+      if (rv.kind !== D.V.OPAQUE || typeof rv.domCell !== 'string') return false;
+      const dc = rv.domCell;
+      if (dc !== 'dom:global:document' &&
+          !/^dom:Document\.(?:documentElement|head|body)$/.test(dc) &&
+          !/^dom:getElementById\([^()]+\)$/.test(dc)) {
+        return false;
+      }
+    }
+    if (!sawNonNull) return false;
+    // Read via `D.overlayGet` (NOT `overlayGetRaw`) so summary-cache and
+    // callback `readLog` footprints automatically record this dependency.
+    const dirty = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
+    const df = dirty && dirty.fields;
+    if (df && (df['doc:*'] || df['*'])) return false;
+    const classDirty = !!(df && df['docAttr:class']);
+    const idDirty = !!(df && df['docAttr:id']);
+    for (let qi = 0; qi < requiredBranchesList.length; qi++) {
+      const branches = requiredBranchesList[qi];
+      if (!Array.isArray(branches) || branches.length === 0) return false;
+      for (let bi = 0; bi < branches.length; bi++) {
+        const br = branches[bi];
+        let branchImpossible = false;
+        for (let ai = 0; ai < br.attrs.length; ai++) {
+          const an = br.attrs[ai];
+          if (!domIdx.allAttrNames.has(an) && !(df && df['docAttr:' + an])) {
+            branchImpossible = true;
+            break;
+          }
+        }
+        if (!branchImpossible && !classDirty && domIdx.allClassNamesLower) {
+          for (let ci = 0; ci < br.classes.length; ci++) {
+            if (!domIdx.allClassNamesLower.has(br.classes[ci])) {
+              branchImpossible = true;
+              break;
+            }
+          }
+        }
+        if (!branchImpossible && !idDirty && domIdx.allIdsLower) {
+          for (let ii = 0; ii < br.ids.length; ii++) {
+            if (!domIdx.allIdsLower.has(br.ids[ii])) {
+              branchImpossible = true;
+              break;
+            }
+          }
+        }
+        if (!branchImpossible) return false;
+      }
+    }
+    return true;
+  }
+
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
     const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    if (existing && existing.fields && existing.fields['*']) return state;
-    const markAll = () => writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+    if (existing && existing.fields && existing.fields['*'] && existing.fields['doc:*']) return state;
+    const markAll = () => {
+      let cur = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+      return writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+    };
+    const markDocKey = (st, key) => {
+      const ex = D.overlayGet(st.heap, DOM_ATTRS_DIRTY_CELL);
+      if (ex && ex.fields && (ex.fields['doc:*'] || ex.fields[key])) return st;
+      return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
+    };
     if (forceAll) return markAll();
     if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
     const propLower = typeof attrOrPropName === 'string' ? attrOrPropName.toLowerCase() : null;
@@ -75174,8 +75331,12 @@ function createCells(deps) {
           (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
         continue;
       }
+      const docKey = docAttrKeyForWrite(v, attrOrPropName);
       if (v.domCell) {
         if (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) {
+          if (!isDetachedCelCell(state, v.domCell)) {
+            state = markDocKey(state, docKey);
+          }
           if (propLower === 'id') {
             const pat = writtenVal ? strPatternOfKey(writtenVal) : null;
             const attrsMap = ctx && ctx.htmlDomIndex && ctx.htmlDomIndex.attrsById;
@@ -75195,14 +75356,17 @@ function createCells(deps) {
         if (m) {
           if (propLower === 'id' || propLower === 'outerhtml') return markAll();
           state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + m[1], D.concrete(true, 'boolean'));
+          state = markDocKey(state, docKey);
           continue;
         }
         if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
           if (isHtmlOrId) return markAll();
+          state = markDocKey(state, docKey);
           continue;
         }
         if (v.domCell === 'dom:global:document' || v.domCell === 'dom:global:window') {
           if (isHtmlOrId) return markAll();
+          state = markDocKey(state, docKey);
           continue;
         }
         return markAll();
@@ -75213,7 +75377,13 @@ function createCells(deps) {
   }
 
   function applyOpaqueCallArgEffects(ctx, state, roots, assumptionId, loc) {
-    if (!state || !state.heap || assumptionId == null || !Array.isArray(roots) || roots.length === 0) {
+    if (!state || !state.heap || assumptionId == null) {
+      return state;
+    }
+    // Arbitrary unanalysed code has ambient access to the global `document`
+    // and may insert elements or mutate attributes even with zero arguments.
+    state = markDomDocDirty(state);
+    if (!Array.isArray(roots) || roots.length === 0) {
       return state;
     }
     const opqVal = D.opaque([assumptionId], null, loc);
@@ -75413,6 +75583,9 @@ function createCells(deps) {
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
     staticDomAttrsForId,
+    isDetachedCelCell,
+    markDomDocDirty,
+    isStaticDocQueryEmpty,
     markDomAttrsDirty,
     coerceTypedArrayWriteVal,
   };
@@ -90746,6 +90919,157 @@ function createSelectors(deps) {
     return specific;
   }
 
+  // CSS Syntax Level 3 §4.3.7: unescape a CSS identifier (`ng\:app` -> `ng:app`,
+  // `\3a ` -> `:`). Returns null on invalid / unterminated escape sequences.
+  function unescapeCssIdent(raw) {
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch !== '\\') {
+        out += ch;
+        continue;
+      }
+      if (i + 1 >= raw.length) return null;
+      const next = raw[i + 1];
+      if (next === '\n' || next === '\r' || next === '\f') return null;
+      if (/[0-9a-fA-F]/.test(next)) {
+        let j = i + 1;
+        while (j < raw.length && j < i + 7 && /[0-9a-fA-F]/.test(raw[j])) j++;
+        const cp = parseInt(raw.slice(i + 1, j), 16);
+        if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          out += '\ufffd';
+        } else {
+          out += String.fromCodePoint(cp);
+        }
+        if (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\n' || raw[j] === '\r' || raw[j] === '\f')) {
+          if (raw[j] === '\r' && raw[j + 1] === '\n') j += 2;
+          else j++;
+        }
+        i = j - 1;
+      } else {
+        out += next;
+        i++;
+      }
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  // Extract top-level required attribute, class, and ID predicates from every
+  // comma-separated selector branch in `selector` (strictly outside `(...)`
+  // functional pseudo-classes like `:not(...)` / `:is(...)` / `:where(...)`).
+  //
+  // Any matched element in a document MUST satisfy at least one branch, and to
+  // satisfy a branch EVERY top-level `[attr]`, `.class`, or `#id` appearing
+  // anywhere in that complex selector (on the subject or an ancestor/sibling)
+  // must exist on some element in the document. Returns `null` conservatively
+  // if the selector is empty/malformed or if ANY comma-branch has zero
+  // extracted top-level predicates.
+  function extractRequiredTopLevelSelectorPredicates(selector) {
+    if (typeof selector !== 'string') return null;
+    const trimmed = selector.trim();
+    if (!trimmed) return null;
+    const branches = splitTopLevelSelectorList(trimmed);
+    if (branches.length === 0) return null;
+    const result = [];
+    for (let bi = 0; bi < branches.length; bi++) {
+      const br = branches[bi];
+      if (!br) return null;
+      const attrs = [];
+      const classes = [];
+      const ids = [];
+      let paren = 0;
+      let quote = null;
+      let malformed = false;
+      for (let i = 0; i < br.length; i++) {
+        const ch = br[i];
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '\'' || ch === '"') { quote = ch; continue; }
+        if (ch === '\\') { i++; continue; }
+        if (ch === '(') { paren++; continue; }
+        if (ch === ')') {
+          if (paren === 0) { malformed = true; break; }
+          paren--;
+          continue;
+        }
+        if (paren > 0) continue;
+        if (ch === '[') {
+          // Find matching unquoted `]` while extracting the leading attr name.
+          let j = i + 1;
+          while (j < br.length && (br[j] === ' ' || br[j] === '\t' || br[j] === '\n' || br[j] === '\r' || br[j] === '\f')) j++;
+          const nameStart = j;
+          let hasNamespace = false;
+          while (j < br.length) {
+            const c2 = br[j];
+            if (c2 === '\\') { j += 2; continue; }
+            if (c2 === ']' || c2 === '=' || c2 === '~' || c2 === '^' || c2 === '$' || c2 === '*' ||
+                c2 === ' ' || c2 === '\t' || c2 === '\n' || c2 === '\r' || c2 === '\f') {
+              break;
+            }
+            if (c2 === '|') {
+              // `|=` is dash-match operator; `<ns>|<name>` is a namespace prefix.
+              if (br[j + 1] === '=') break;
+              hasNamespace = true;
+              break;
+            }
+            j++;
+          }
+          const rawAttrName = br.slice(nameStart, j);
+          // Advance to matching `]`, respecting quotes/escapes.
+          let endBracket = j;
+          let bQuote = null;
+          while (endBracket < br.length) {
+            const c2 = br[endBracket];
+            if (bQuote) {
+              if (c2 === '\\') { endBracket += 2; continue; }
+              if (c2 === bQuote) bQuote = null;
+              endBracket++;
+              continue;
+            }
+            if (c2 === '\'' || c2 === '"') { bQuote = c2; endBracket++; continue; }
+            if (c2 === '\\') { endBracket += 2; continue; }
+            if (c2 === ']') break;
+            endBracket++;
+          }
+          if (endBracket >= br.length || br[endBracket] !== ']') { malformed = true; break; }
+          if (!hasNamespace && rawAttrName.length > 0) {
+            const unesc = unescapeCssIdent(rawAttrName);
+            if (unesc) attrs.push(unesc.toLowerCase());
+          }
+          i = endBracket;
+          continue;
+        }
+        if (ch === '.' || ch === '#') {
+          let j = i + 1;
+          while (j < br.length) {
+            const c2 = br[j];
+            if (c2 === '\\') { j += 2; continue; }
+            if (/[a-zA-Z0-9_\-\u0080-\uffff]/.test(c2)) { j++; continue; }
+            break;
+          }
+          const rawIdent = br.slice(i + 1, j);
+          if (rawIdent.length > 0) {
+            const unesc = unescapeCssIdent(rawIdent);
+            if (unesc) {
+              if (ch === '.') classes.push(unesc.toLowerCase());
+              else ids.push(unesc.toLowerCase());
+            }
+          }
+          i = j - 1;
+          continue;
+        }
+      }
+      if (malformed || paren !== 0 || quote !== null) return null;
+      if (attrs.length === 0 && classes.length === 0 && ids.length === 0) return null;
+      result.push({ attrs, classes, ids });
+    }
+    return result;
+  }
+
   return {
     parseSimpleCaptureRegex,
     classifyBlobMime,
@@ -90755,6 +91079,7 @@ function createSelectors(deps) {
     resolveDomIndexTagSet,
     intersectTagSets,
     resolveSelectorElementTypes,
+    extractRequiredTopLevelSelectorPredicates,
   };
 }
 
@@ -92977,6 +93302,10 @@ function createTypedbCalls(deps) {
     domSubtreeLinkChild,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
+    extractRequiredTopLevelSelectorPredicates,
+    isDetachedCelCell,
+    markDomDocDirty,
+    isStaticDocQueryEmpty,
     markDomAttrsDirty,
   } = deps;
 
@@ -93548,11 +93877,49 @@ function createTypedbCalls(deps) {
     });
     let returnType = TDB.resolveReturnType(desc, argStrings);
 
+    const collectConcreteSelectorStrings = (argVal) => {
+      if (!argVal || argVal.kind === D.V.BOTTOM) return null;
+      const out = [];
+      const vs = D.disjunctVariants(unwrapPromiseValue(argVal));
+      for (let i = 0; i < vs.length; i++) {
+        const v = vs[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+          out.push(v.value);
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+            v.values.every(x => typeof x === 'string')) {
+          for (let j = 0; j < v.values.length; j++) out.push(v.values[j]);
+        } else {
+          return null;
+        }
+      }
+      return out.length > 0 ? out : null;
+    };
+
     // Selector, HTML-schema, & tag-name narrowing for DOM queries:
     const callName = resolved.prop || instr.methodName || instr.calleeName || '';
     const domIdx = ctx.htmlDomIndex || null;
     let multiReturnTypes = null;
     let inferredInnerTypes = null;
+    let staticDocQueryEmpty = false;
+    if ((callName === 'querySelector' || callName === 'querySelectorAll') && argValues.length >= 1) {
+      const selStrings = collectConcreteSelectorStrings(argValues[0]);
+      if (selStrings) {
+        const parsedList = [];
+        let allParsed = true;
+        for (let si = 0; si < selStrings.length; si++) {
+          const parsed = extractRequiredTopLevelSelectorPredicates(selStrings[si]);
+          if (!parsed) { allParsed = false; break; }
+          parsedList.push(parsed);
+        }
+        if (allParsed && isStaticDocQueryEmpty(ctx, state, thisValue, parsedList)) {
+          if (callName === 'querySelector') {
+            return { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
+          }
+          staticDocQueryEmpty = true;
+        }
+      }
+    }
     if ((callName === 'querySelector' || callName === 'closest') &&
         returnType === 'HTMLElement' && argStrings[0]) {
       const selTypes = resolveSelectorElementTypes(db, argStrings[0], domIdx);
@@ -94002,6 +94369,9 @@ function createTypedbCalls(deps) {
         }
       }
     }
+    if (staticDocQueryEmpty && result && result.kind === D.V.OPAQUE && !result.domEmpty) {
+      result = Object.freeze(Object.assign({}, result, { domEmpty: true }));
+    }
 
     if (desc.smtOp) {
       const recvFormula = formulaForValue(ctx, thisValue, loc);
@@ -94139,6 +94509,7 @@ function createTypedbCalls(deps) {
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
         if (!isUnattachedDetachedParent(state, pv)) {
           state = markChildAttachedToDoc(state, inserted);
+          state = markDomDocDirty(state);
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
@@ -94176,11 +94547,13 @@ function createTypedbCalls(deps) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
-        if (!isUnattachedDetachedParent(state, pv) &&
-            callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
-          const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
-          for (let ai = startArg; ai < argValues.length; ai++) {
-            state = markChildAttachedToDoc(state, argValues[ai]);
+        if (!isUnattachedDetachedParent(state, pv)) {
+          state = markDomDocDirty(state);
+          if (callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
+            const startArg = callName === 'insertAdjacentElement' ? 1 : 0;
+            for (let ai = startArg; ai < argValues.length; ai++) {
+              state = markChildAttachedToDoc(state, argValues[ai]);
+            }
           }
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
@@ -94257,12 +94630,12 @@ function createTypedbCalls(deps) {
       state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
     } else if (callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe' ||
         callName === 'replaceChildren' || callName === 'replaceWith' || callName === 'replaceChild' ||
-        callName === 'write' || callName === 'writeln' ||
+        callName === 'write' || callName === 'writeln' || callName === 'open' || callName === 'execCommand' ||
         (callName === 'remove' && thisValue && D.disjunctVariants(thisValue).some(v =>
           v && v.kind === D.V.OPAQUE && v.typeName && D.typeChainIncludes(db, v.typeName, 'Node')))) {
       const allDetachedCel = thisValue && D.disjunctVariants(thisValue).every(v =>
         v && v.kind === D.V.OPAQUE && typeof v.domCell === 'string' &&
-        (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')));
+        (isDetachedCelCell(state, v.domCell) || v.domCell.startsWith('celdoc:')));
       if (!allDetachedCel) {
         state = markDomAttrsDirty(state, thisValue, 'innerHTML', true, null, ctx);
       }

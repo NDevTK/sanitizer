@@ -487,6 +487,157 @@ function createSelectors(deps) {
     return specific;
   }
 
+  // CSS Syntax Level 3 §4.3.7: unescape a CSS identifier (`ng\:app` -> `ng:app`,
+  // `\3a ` -> `:`). Returns null on invalid / unterminated escape sequences.
+  function unescapeCssIdent(raw) {
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch !== '\\') {
+        out += ch;
+        continue;
+      }
+      if (i + 1 >= raw.length) return null;
+      const next = raw[i + 1];
+      if (next === '\n' || next === '\r' || next === '\f') return null;
+      if (/[0-9a-fA-F]/.test(next)) {
+        let j = i + 1;
+        while (j < raw.length && j < i + 7 && /[0-9a-fA-F]/.test(raw[j])) j++;
+        const cp = parseInt(raw.slice(i + 1, j), 16);
+        if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          out += '\ufffd';
+        } else {
+          out += String.fromCodePoint(cp);
+        }
+        if (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\n' || raw[j] === '\r' || raw[j] === '\f')) {
+          if (raw[j] === '\r' && raw[j + 1] === '\n') j += 2;
+          else j++;
+        }
+        i = j - 1;
+      } else {
+        out += next;
+        i++;
+      }
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  // Extract top-level required attribute, class, and ID predicates from every
+  // comma-separated selector branch in `selector` (strictly outside `(...)`
+  // functional pseudo-classes like `:not(...)` / `:is(...)` / `:where(...)`).
+  //
+  // Any matched element in a document MUST satisfy at least one branch, and to
+  // satisfy a branch EVERY top-level `[attr]`, `.class`, or `#id` appearing
+  // anywhere in that complex selector (on the subject or an ancestor/sibling)
+  // must exist on some element in the document. Returns `null` conservatively
+  // if the selector is empty/malformed or if ANY comma-branch has zero
+  // extracted top-level predicates.
+  function extractRequiredTopLevelSelectorPredicates(selector) {
+    if (typeof selector !== 'string') return null;
+    const trimmed = selector.trim();
+    if (!trimmed) return null;
+    const branches = splitTopLevelSelectorList(trimmed);
+    if (branches.length === 0) return null;
+    const result = [];
+    for (let bi = 0; bi < branches.length; bi++) {
+      const br = branches[bi];
+      if (!br) return null;
+      const attrs = [];
+      const classes = [];
+      const ids = [];
+      let paren = 0;
+      let quote = null;
+      let malformed = false;
+      for (let i = 0; i < br.length; i++) {
+        const ch = br[i];
+        if (quote) {
+          if (ch === '\\') { i++; continue; }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '\'' || ch === '"') { quote = ch; continue; }
+        if (ch === '\\') { i++; continue; }
+        if (ch === '(') { paren++; continue; }
+        if (ch === ')') {
+          if (paren === 0) { malformed = true; break; }
+          paren--;
+          continue;
+        }
+        if (paren > 0) continue;
+        if (ch === '[') {
+          // Find matching unquoted `]` while extracting the leading attr name.
+          let j = i + 1;
+          while (j < br.length && (br[j] === ' ' || br[j] === '\t' || br[j] === '\n' || br[j] === '\r' || br[j] === '\f')) j++;
+          const nameStart = j;
+          let hasNamespace = false;
+          while (j < br.length) {
+            const c2 = br[j];
+            if (c2 === '\\') { j += 2; continue; }
+            if (c2 === ']' || c2 === '=' || c2 === '~' || c2 === '^' || c2 === '$' || c2 === '*' ||
+                c2 === ' ' || c2 === '\t' || c2 === '\n' || c2 === '\r' || c2 === '\f') {
+              break;
+            }
+            if (c2 === '|') {
+              // `|=` is dash-match operator; `<ns>|<name>` is a namespace prefix.
+              if (br[j + 1] === '=') break;
+              hasNamespace = true;
+              break;
+            }
+            j++;
+          }
+          const rawAttrName = br.slice(nameStart, j);
+          // Advance to matching `]`, respecting quotes/escapes.
+          let endBracket = j;
+          let bQuote = null;
+          while (endBracket < br.length) {
+            const c2 = br[endBracket];
+            if (bQuote) {
+              if (c2 === '\\') { endBracket += 2; continue; }
+              if (c2 === bQuote) bQuote = null;
+              endBracket++;
+              continue;
+            }
+            if (c2 === '\'' || c2 === '"') { bQuote = c2; endBracket++; continue; }
+            if (c2 === '\\') { endBracket += 2; continue; }
+            if (c2 === ']') break;
+            endBracket++;
+          }
+          if (endBracket >= br.length || br[endBracket] !== ']') { malformed = true; break; }
+          if (!hasNamespace && rawAttrName.length > 0) {
+            const unesc = unescapeCssIdent(rawAttrName);
+            if (unesc) attrs.push(unesc.toLowerCase());
+          }
+          i = endBracket;
+          continue;
+        }
+        if (ch === '.' || ch === '#') {
+          let j = i + 1;
+          while (j < br.length) {
+            const c2 = br[j];
+            if (c2 === '\\') { j += 2; continue; }
+            if (/[a-zA-Z0-9_\-\u0080-\uffff]/.test(c2)) { j++; continue; }
+            break;
+          }
+          const rawIdent = br.slice(i + 1, j);
+          if (rawIdent.length > 0) {
+            const unesc = unescapeCssIdent(rawIdent);
+            if (unesc) {
+              if (ch === '.') classes.push(unesc.toLowerCase());
+              else ids.push(unesc.toLowerCase());
+            }
+          }
+          i = j - 1;
+          continue;
+        }
+      }
+      if (malformed || paren !== 0 || quote !== null) return null;
+      if (attrs.length === 0 && classes.length === 0 && ids.length === 0) return null;
+      result.push({ attrs, classes, ids });
+    }
+    return result;
+  }
+
   return {
     parseSimpleCaptureRegex,
     classifyBlobMime,
@@ -496,6 +647,7 @@ function createSelectors(deps) {
     resolveDomIndexTagSet,
     intersectTagSets,
     resolveSelectorElementTypes,
+    extractRequiredTopLevelSelectorPredicates,
   };
 }
 

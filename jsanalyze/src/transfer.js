@@ -1159,6 +1159,18 @@ async function applyCall(ctx, state, instr) {
       unresolvedCalleeReason(ctx, callee), a.id);
     const argPool = thisValue ? [thisValue, ...effectiveArgs] : effectiveArgs;
     state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
+  } else if (unmodelledOwner !== 'String' && unmodelledOwner !== 'Number' &&
+      unmodelledOwner !== 'Boolean' && unmodelledOwner !== 'Symbol' &&
+      unmodelledOwner !== 'BigInt' && unmodelledOwner !== 'Array' &&
+      unmodelledOwner !== 'Map' && unmodelledOwner !== 'Set' &&
+      unmodelledOwner !== 'WeakMap' && unmodelledOwner !== 'WeakSet' &&
+      unmodelledOwner !== 'Date' && unmodelledOwner !== 'RegExp' &&
+      unmodelledOwner !== 'Math' && unmodelledOwner !== 'JSON' &&
+      unmodelledOwner !== 'Promise' && unmodelledOwner !== 'Error' &&
+      unmodelledOwner !== 'ArrayBuffer' && unmodelledOwner !== 'SharedArrayBuffer' &&
+      unmodelledOwner !== 'DataView' && unmodelledOwner !== 'Function' &&
+      unmodelledOwner !== 'Object' && !unmodelledOwner.endsWith('Array')) {
+    state = markDomDocDirty(state);
   }
   state = markMayThrow(state);
   let opaqueRet = D.opaque(conservativeChain, null, loc, conservativeLabels);
@@ -1350,6 +1362,7 @@ const {
   domPoolWrite,
   domAttrFallbackRead,
   canonicalDomCell,
+  markDomDocDirty,
 } = _reg.register('cells', createCells(_reg.scopedView('cells', [
   'hasOwn', 'dbType', 'siteObjId', 'markEscapedObjIds',
   'stateRegsMentionObjId', 'isObjIdDeadGarbage', 'domCellRead',
@@ -1392,7 +1405,8 @@ const {
   'RAW_TEXT_TAG_NAMES', 'EPHEMERAL_SOURCE_LABELS', 'hasOwn', 'dbType',
   'mergeLabelSets', 'unwrapPromiseValue', 'collectReachableHeapTaint',
   'iteratedElementTypeForValue', 'siteObjId', 'resolveDomIndexTagSet',
-  'intersectTagSets', 'resolveSelectorElementTypes', 'allocSourceSym',
+  'intersectTagSets', 'resolveSelectorElementTypes',
+  'extractRequiredTopLevelSelectorPredicates', 'allocSourceSym',
   'recordSourceDelivery', 'domCellKey',
   'domStateField', 'domCellRead', 'readTypeToSort', 'sourceLabelToReason',
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',
@@ -1400,7 +1414,8 @@ const {
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
   'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
-  'invalidateAllCelDomSubtreeHtml', 'markDomAttrsDirty',
+  'invalidateAllCelDomSubtreeHtml', 'isDetachedCelCell', 'markDomDocDirty',
+  'isStaticDocQueryEmpty', 'markDomAttrsDirty',
 ])));
 
 const {

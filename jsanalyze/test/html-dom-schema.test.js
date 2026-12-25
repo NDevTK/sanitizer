@@ -386,6 +386,103 @@ const tests = [
         'attaching detached subtree to document.body must invalidate celchild isolation');
     },
   },
+
+  {
+    name: 'Closed-world static HTML querySelector/querySelectorAll attribute/class/id emptiness folding and soundness invalidations',
+    async fn() {
+      const baseHtml = '<!doctype html><html><body><div id="out"></div><script src="app.js"></script></body></html>';
+
+      // 1. Absent attributes (including CSS backslash-escaped `ng\:app`, OneOf loops,
+      //    absent classes/ids) fold to null / empty NodeList even after unrelated attr writes.
+      const tAbsent = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'var raw = location.hash.slice(1);',
+          'document.getElementById("out").setAttribute("href", "https://example.com");',
+          'document.body.setAttribute("title", "ok");',
+          'var sels = ["[ng-app]", "[data-ng-app]", "[ng\\\\:app]", "[x-ng-app]", ".ng-app", "#missing"];',
+          'for (var i = 0; i < sels.length; i++) {',
+          '  if (document.querySelector(sels[i])) eval(raw);',
+          '}',
+          'if (document.querySelectorAll("[ng-app], .missing-cls").length > 0) eval(raw);',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tAbsent.taintFlows.length, 0,
+        'absent static HTML attributes/classes/ids must fold querySelector to null and querySelectorAll to empty');
+
+      // 2. Valueless boolean attribute `<html ng-app>` MUST NOT fold to null.
+      const tBoolAttr = await analyze({
+        'index.html': '<!doctype html><html ng-app><body><div id="out"></div><script src="app.js"></script></body></html>',
+        'app.js': 'if (document.querySelector("[ng-app]")) eval(location.hash.slice(1));',
+      }, { z3: false });
+      assertEqual(tBoolAttr.taintFlows.length, 1, 'valueless boolean attribute in HTML must prevent null folding');
+
+      // 3. `getElementById("out").innerHTML = ...` MUST invalidate doc:* folding.
+      const tInnerHtml = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'document.getElementById("out").innerHTML = location.hash.slice(1);',
+          'if (document.querySelector("[ng-app]")) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      assert(tInnerHtml.taintFlows.some(f => f.sink && f.sink.kind === 'code'),
+        'innerHTML write on getElementById element must invalidate document querySelector null folding');
+
+      // 4. `document.body.setAttribute("ng-app", "")` and `dataset.ngApp = ""` MUST invalidate matching attrs.
+      const tBodyAttr = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'document.body.setAttribute("ng-app", "");',
+          'if (document.querySelector("[ng-app]")) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tBodyAttr.taintFlows.length, 1, 'document.body.setAttribute("ng-app") must invalidate [ng-app] folding');
+
+      const tDataset = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'document.body.dataset.ngApp = "";',
+          'if (document.querySelector("[data-ng-app]")) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tDataset.taintFlows.length, 1, 'document.body.dataset.ngApp write must invalidate [data-ng-app] folding');
+
+      // 5. Detached element created, given attr, then attached via appendChild MUST invalidate folding.
+      const tAppend = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'var d = document.createElement("div");',
+          'd.setAttribute("ng-app", "");',
+          'document.body.appendChild(d);',
+          'if (document.querySelector("[ng-app]")) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tAppend.taintFlows.length, 1, 'appendChild onto connected parent must invalidate document querySelector folding');
+
+      // 6. Zero-arg opaque call MUST invalidate doc:* folding.
+      const tOpaque = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'externalBootstrap();',
+          'if (document.querySelector("[ng-app]")) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tOpaque.taintFlows.length, 1, 'zero-arg opaque call must invalidate document querySelector folding');
+
+      // 7. `:not([ng-app])`, comma-branch with bare tag `'div, [ng-app]'`, and `DOMParser` `celdoc:` MUST NOT fold.
+      const tEdge = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'var raw = location.hash.slice(1);',
+          'if (document.querySelector(":not([ng-app])")) eval(raw);',
+          'if (document.querySelector("div, [ng-app]")) eval(raw);',
+          'var pdoc = new DOMParser().parseFromString("<div ng-app></div>", "text/html");',
+          'if (pdoc.querySelector("[ng-app]")) eval(raw);',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tEdge.taintFlows.length, 3, ':not([attr]), tag comma-branch, and DOMParser celdoc must never fold to null');
+    },
+  },
 ];
 
 module.exports = { tests };
