@@ -915,6 +915,8 @@ const tests = [
         'taint-facts.js', 'generations.js', 'smt.js', 'smt/ast.js',
         'smt/builders.js', 'smt/eval.js', 'smt/transforms.js', 'z3.js', 'typedb.js',
         'transfer/operators.js', 'transfer/selectors.js', 'transfer/sinks.js',
+        'transfer/sinks/symbols-and-dom.js', 'transfer/sinks/call-sites.js',
+        'transfer/sinks/dom-observations.js', 'transfer/sinks/taint-flows.js',
         'transfer/builtins/core.js', 'transfer/builtins/core-clone.js',
         'transfer/builtins/core-json.js', 'transfer/builtins/core-promise.js',
         'transfer/builtins/core-globals.js', 'transfer/builtins/string-regexp-helpers.js',
