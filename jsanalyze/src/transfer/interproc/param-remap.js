@@ -301,6 +301,7 @@ function attachParamValId(v, vid) {
 
 const _valValIdsCache = new WeakMap();
 const _cellValIdsCache = new WeakMap();
+const _valIdTrieCache = new WeakMap();
 
 function getValValIds(root) {
   if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return null;
@@ -322,21 +323,26 @@ function getValValIds(root) {
     if (!idSet) idSet = new Set(ids);
     if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
   };
+  const addFromSubVal = (v) => {
+    if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return;
+    if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+      if (typeof v.valId === 'string' && v.valId) addId(v.valId);
+      return;
+    }
+    if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return;
+    const sub = getValValIds(v);
+    if (sub) {
+      for (let j = 0; j < sub.length; j++) addId(sub[j]);
+    }
+  };
   if (root.kind === D.V.DISJUNCT && Array.isArray(root.variants)) {
     for (let i = 0; i < root.variants.length; i++) {
-      const sub = getValValIds(root.variants[i]);
-      if (sub) {
-        for (let j = 0; j < sub.length; j++) addId(sub[j]);
-      }
+      addFromSubVal(root.variants[i]);
     }
   } else if (root.kind === D.V.CLOSURE && Array.isArray(root.captures)) {
     for (let i = 0; i < root.captures.length; i++) {
       const c = root.captures[i];
-      if (!c || !c.value) continue;
-      const sub = getValValIds(c.value);
-      if (sub) {
-        for (let j = 0; j < sub.length; j++) addId(sub[j]);
-      }
+      if (c && c.value) addFromSubVal(c.value);
     }
   }
   _valValIdsCache.set(root, ids);
@@ -349,19 +355,25 @@ function getCellValIds(cell) {
   if (cached !== undefined) return cached;
   let ids = null;
   let idSet = null;
+  const addId = (id) => {
+    if (!ids) { ids = [id]; return; }
+    if (ids.length === 1) {
+      if (ids[0] !== id) ids.push(id);
+      return;
+    }
+    if (!idSet) idSet = new Set(ids);
+    if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
+  };
   const addFromVal = (v) => {
+    if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return;
+    if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+      if (typeof v.valId === 'string' && v.valId) addId(v.valId);
+      return;
+    }
+    if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return;
     const sub = getValValIds(v);
     if (!sub) return;
-    for (let j = 0; j < sub.length; j++) {
-      const id = sub[j];
-      if (!ids) { ids = [id]; continue; }
-      if (ids.length === 1) {
-        if (ids[0] !== id) ids.push(id);
-        continue;
-      }
-      if (!idSet) idSet = new Set(ids);
-      if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
-    }
+    for (let j = 0; j < sub.length; j++) addId(sub[j]);
   };
   if (cell.fields) {
     for (const k in cell.fields) addFromVal(cell.fields[k]);
@@ -393,6 +405,14 @@ function getCellValIds(cell) {
   return ids;
 }
 
+function cellHasValId(cell) {
+  return getCellValIds(cell) !== null;
+}
+
+function findValIdDiffKeys(baseHeap, curHeap) {
+  return D.overlayMatchingDiffKeys(baseHeap, curHeap, cellHasValId, _valIdTrieCache);
+}
+
 function valIdsNeedRemap(ids, vidMap, stripPrefix) {
   if (!ids) return false;
   for (let i = 0; i < ids.length; i++) {
@@ -404,6 +424,18 @@ function valIdsNeedRemap(ids, vidMap, stripPrefix) {
 }
 
 function collectValIdsFromVal(root, vidToCanon, canonToVid) {
+  if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return false;
+  if (root.kind === D.V.OPAQUE || root.kind === D.V.OBJECT) {
+    const id = root.valId;
+    if (typeof id !== 'string' || !id) return false;
+    if (!vidToCanon.has(id)) {
+      const canon = '$v' + canonToVid.length;
+      vidToCanon.set(id, canon);
+      canonToVid.push(id);
+    }
+    return true;
+  }
+  if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
   const ids = getValValIds(root);
   if (!ids) return false;
   for (let i = 0; i < ids.length; i++) {
@@ -433,14 +465,16 @@ function collectValIdsFromCell(cell, vidToCanon, canonToVid) {
 
 function remapSingleValId(u, vidMap, stripPrefix) {
   if (!u || typeof u !== 'object') return u;
-  if ((u.kind === D.V.OPAQUE || u.kind === D.V.OBJECT) && typeof u.valId === 'string' && u.valId) {
-    let nextId = u.valId;
-    if (stripPrefix && nextId.startsWith(stripPrefix)) {
+  if (u.kind === D.V.OPAQUE || u.kind === D.V.OBJECT) {
+    const curId = u.valId;
+    if (typeof curId !== 'string' || !curId) return u;
+    let nextId = curId;
+    if (stripPrefix && curId.startsWith(stripPrefix)) {
       nextId = null;
-    } else if (vidMap && vidMap.has(nextId)) {
-      nextId = vidMap.get(nextId);
+    } else if (vidMap && vidMap.has(curId)) {
+      nextId = vidMap.get(curId);
     }
-    if (nextId === u.valId) return u;
+    if (nextId === curId) return u;
     const copy = Object.assign({}, u);
     if (nextId) copy.valId = nextId;
     else delete copy.valId;
@@ -465,7 +499,23 @@ function remapSingleValId(u, vidMap, stripPrefix) {
 }
 
 function remapValIdInVal(v, vidMap, stripPrefix) {
-  if (!v || v.kind === D.V.BOTTOM) return v;
+  if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return v;
+  if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+    const curId = v.valId;
+    if (typeof curId !== 'string' || !curId) return v;
+    let nextId = curId;
+    if (stripPrefix && curId.startsWith(stripPrefix)) {
+      nextId = null;
+    } else if (vidMap && vidMap.has(curId)) {
+      nextId = vidMap.get(curId);
+    }
+    if (nextId === curId) return v;
+    const copy = Object.assign({}, v);
+    if (nextId) copy.valId = nextId;
+    else delete copy.valId;
+    return Object.freeze(copy);
+  }
+  if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return v;
   if (!valIdsNeedRemap(getValValIds(v), vidMap, stripPrefix)) return v;
   if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
     let changed = false;
@@ -563,6 +613,7 @@ module.exports = Object.freeze({
   remapHeapDeltaKeyOwners,
   shouldMintParamValId,
   attachParamValId,
+  findValIdDiffKeys,
   collectValIdsFromVal,
   collectValIdsFromCell,
   remapValIdInVal,

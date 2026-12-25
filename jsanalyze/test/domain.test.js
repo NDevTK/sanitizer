@@ -288,6 +288,76 @@ const tests = [
       assertEqual(plain.typeName, 'String');
     },
   },
+  {
+    name: 'hamt: overlayMatchingDiffKeys matches overlaysDelta filtered by predicate across mutations, deletions, and cache reuse',
+    fn: () => {
+      const pred = (v) => !!(v && v.tagged);
+      const cache = new WeakMap();
+      let base = D.overlayEmpty();
+      for (let i = 0; i < 80; i++) {
+        base = D.overlaySet(base, 'k' + i, Object.freeze({ id: i, tagged: i % 17 === 0 }));
+      }
+      // Identical overlay -> empty
+      assertEqual(D.overlayMatchingDiffKeys(base, base, pred, cache).length, 0);
+
+      // Mutate: untagged->tagged, tagged->untagged, tagged->new tagged, add new tagged, add new untagged, delete tagged
+      let cur = base;
+      cur = D.overlaySet(cur, 'k5', Object.freeze({ id: 5, tagged: true }));      // untagged -> tagged (match)
+      cur = D.overlaySet(cur, 'k17', Object.freeze({ id: 17, tagged: false }));   // tagged -> untagged (exclude)
+      cur = D.overlaySet(cur, 'k34', Object.freeze({ id: 34, tagged: true }));    // tagged -> new tagged (match)
+      cur = D.overlaySet(cur, 'kNew1', Object.freeze({ id: 101, tagged: true })); // added tagged (match)
+      cur = D.overlaySet(cur, 'kNew2', Object.freeze({ id: 102, tagged: false }));// added untagged (exclude)
+      cur = D.overlayDelete(cur, 'k51');                                          // deleted tagged (exclude)
+
+      const checkAgainstDelta = (a, b) => {
+        const expected = [];
+        for (const k of D.overlaysDelta(a, b).keys) {
+          const v = D.overlayGetRaw(b, k);
+          if (v !== D.overlayGetRaw(a, k) && pred(v)) expected.push(k);
+        }
+        expected.sort();
+        const actual = D.overlayMatchingDiffKeys(a, b, pred, cache).slice().sort();
+        assertEqual(actual.join(','), expected.join(','));
+      };
+
+      checkAgainstDelta(base, cur);
+      // Second call exercises warm WeakMap cache across the same immutable trie nodes.
+      checkAgainstDelta(base, cur);
+      // Empty base against populated cur
+      checkAgainstDelta(D.overlayEmpty(), cur);
+      // Populated base against empty cur
+      checkAgainstDelta(cur, D.overlayEmpty());
+      // Leaf-only overlay against deep branch overlay and vice versa
+      const singleTagged = D.overlaySet(D.overlayEmpty(), 'k5', Object.freeze({ id: 5, tagged: true }));
+      checkAgainstDelta(singleTagged, cur);
+      checkAgainstDelta(cur, singleTagged);
+    },
+  },
+  {
+    name: 'heap: buildCellFieldDeltaPatch captures field, maybeAbsentFields, and absentOwn deltas accurately',
+    fn: () => {
+      const mkCell = (fields, ma, ao) => Object.freeze({
+        fields: Object.freeze(Object.assign(Object.create(null), fields)),
+        maybeAbsentFields: ma ? D.freezeSet(new Set(ma)) : null,
+        absentOwn: ao ? D.freezeSet(new Set(ao)) : null,
+      });
+      const v1 = D.concrete(1, 'number');
+      const v2 = D.concrete(2, 'number');
+      const pre = mkCell({ a: v1, b: v1 }, ['b', 'c'], ['d']);
+      const post = mkCell({ a: v1, b: v2, e: v2 }, ['b', 'f'], ['g']);
+      assertEqual(D.buildCellFieldDeltaPatch(pre, pre).keys.length, 0);
+      const patch = D.buildCellFieldDeltaPatch(pre, post);
+      assertEqual(patch.keys.slice().sort().join(','), 'b,c,d,e,f,g');
+      const byKey = new Map(patch.entries.map((e) => [e.key, e]));
+      assertEqual(byKey.get('b').val, v2);
+      assertEqual(byKey.get('b').ma, true);
+      assertEqual(byKey.get('c').ma, false);
+      assertEqual(byKey.get('d').ao, false);
+      assertEqual(byKey.get('e').hasVal, true);
+      assertEqual(byKey.get('f').ma, true);
+      assertEqual(byKey.get('g').ao, true);
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -979,6 +979,145 @@ function overlaysDelta(a, b) {
   return { shared: null, keys };
 }
 
+// WeakMap-cached subtree summary: returns true iff at least one leaf in
+// immutable HAMT node `root` satisfies `valPredicate(leaf.val)`. Strictly
+// iterative with short-circuiting on the first matching child.
+function trieNodeHasMatch(root, valPredicate, nodeCache) {
+  if (!root) return false;
+  const cached = nodeCache.get(root);
+  if (cached !== undefined) return cached;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack[stack.length - 1];
+    if (nodeCache.has(n)) { stack.pop(); continue; }
+    if (n.tag === TAG_LEAF) {
+      nodeCache.set(n, !!valPredicate(n.val));
+      stack.pop();
+    } else if (n.tag === TAG_COLLISION) {
+      let found = false;
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (valPredicate(entries[i][1])) { found = true; break; }
+      }
+      nodeCache.set(n, found);
+      stack.pop();
+    } else {
+      const ch = n.children;
+      let found = false;
+      let missing = null;
+      for (let i = 0; i < ch.length; i++) {
+        const c = ch[i];
+        const cv = nodeCache.get(c);
+        if (cv === true) { found = true; break; }
+        if (cv === undefined && !missing) missing = c;
+      }
+      if (found) {
+        nodeCache.set(n, true);
+        stack.pop();
+      } else if (missing) {
+        stack.push(missing);
+      } else {
+        nodeCache.set(n, false);
+        stack.pop();
+      }
+    }
+  }
+  return nodeCache.get(root) === true;
+}
+
+// Return an array of every key `k` present in `curOverlay` where
+// `curOverlay.get(k) !== baseOverlay.get(k)` AND `valPredicate(curOverlay.get(k))`
+// is true. Skips both shared subtrees (`a === b`) and immutable subtrees whose
+// cached `nodeCache` summary is false in O(1).
+function overlayMatchingDiffKeys(baseOverlay, curOverlay, valPredicate, nodeCache) {
+  if (baseOverlay === curOverlay) return [];
+  const rootA = overlayToTrie(baseOverlay);
+  const rootB = overlayToTrie(curOverlay);
+  if (rootA === rootB || !rootB) return [];
+  if (!trieNodeHasMatch(rootB, valPredicate, nodeCache)) return [];
+  const out = [];
+  const stack = [rootA, rootB];
+  while (stack.length > 0) {
+    const b = stack.pop();
+    const a = stack.pop();
+    if (a === b || !b) continue;
+    if (!trieNodeHasMatch(b, valPredicate, nodeCache)) continue;
+    if (!a) {
+      const sub = [b];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n || !trieNodeHasMatch(n, valPredicate, nodeCache)) continue;
+        if (n.tag === TAG_LEAF) {
+          out.push(n.key);
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            if (valPredicate(entries[i][1])) out.push(entries[i][0]);
+          }
+        } else {
+          const ch = n.children;
+          for (let i = ch.length - 1; i >= 0; i--) sub.push(ch[i]);
+        }
+      }
+      continue;
+    }
+    if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+      const bmA = a.bitmap;
+      const bmB = b.bitmap;
+      const ca = a.children;
+      const cb = b.children;
+      let mask = bmB;
+      let ib = 0;
+      while (mask !== 0) {
+        const bit = mask & -mask;
+        mask ^= bit;
+        const childB = cb[ib++];
+        const childA = (bmA & bit) !== 0 ? ca[bitIndex(bmA, bit)] : null;
+        if (childA !== childB) stack.push(childA, childB);
+      }
+      continue;
+    }
+    if (b.tag === TAG_LEAF) {
+      if (a.tag === TAG_LEAF) {
+        if (a.key !== b.key || a.val !== b.val) out.push(b.key);
+      } else {
+        const av = trieGet(rootA, b.key);
+        if (av !== b.val || (b.val === undefined && !trieHas(rootA, b.key))) {
+          out.push(b.key);
+        }
+      }
+      continue;
+    }
+    const sub = [b];
+    while (sub.length > 0) {
+      const n = sub.pop();
+      if (!n || !trieNodeHasMatch(n, valPredicate, nodeCache)) continue;
+      if (n.tag === TAG_LEAF) {
+        const av = trieGet(rootA, n.key);
+        if (av !== n.val || (n.val === undefined && !trieHas(rootA, n.key))) {
+          out.push(n.key);
+        }
+      } else if (n.tag === TAG_COLLISION) {
+        const entries = n.entries;
+        for (let i = 0; i < entries.length; i++) {
+          const ek = entries[i][0];
+          const ev = entries[i][1];
+          if (valPredicate(ev)) {
+            const av = trieGet(rootA, ek);
+            if (av !== ev || (ev === undefined && !trieHas(rootA, ek))) {
+              out.push(ek);
+            }
+          }
+        }
+      } else {
+        const ch = n.children;
+        for (let i = ch.length - 1; i >= 0; i--) sub.push(ch[i]);
+      }
+    }
+  }
+  return out;
+}
+
 module.exports = {
   trieGet,
   trieForEachDiff,
@@ -1014,4 +1153,5 @@ module.exports = {
   overlayFlatten,
   overlayEqual,
   overlaysDelta,
+  overlayMatchingDiffKeys,
 };

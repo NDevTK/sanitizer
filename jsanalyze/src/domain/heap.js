@@ -1889,27 +1889,55 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
   const postMa = postCell.maybeAbsentFields || null;
   const preAo = preCell.absentOwn || null;
   const postAo = postCell.absentOwn || null;
-  const allKeys = new Set();
-  if (preF) for (const k in preF) if (Object.prototype.hasOwnProperty.call(preF, k)) allKeys.add(k);
-  if (postF) for (const k in postF) if (Object.prototype.hasOwnProperty.call(postF, k)) allKeys.add(k);
-  if (preMa) for (const k of preMa) allKeys.add(k);
-  if (postMa) for (const k of postMa) allKeys.add(k);
-  if (preAo) for (const k of preAo) allKeys.add(k);
-  if (postAo) for (const k of postAo) allKeys.add(k);
+  if (preF === postF && preMa === postMa && preAo === postAo) {
+    return { entries: [], keys: [] };
+  }
   const entries = [];
   const keys = [];
-  for (const k of allKeys) {
-    const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, k));
-    const hasPost = !!(postF && Object.prototype.hasOwnProperty.call(postF, k));
+  let seenExtra = null;
+  const checkKey = (k, hadPre, hasPost) => {
     const preV = hadPre ? preF[k] : undefined;
     const postV = hasPost ? postF[k] : undefined;
     const preM = !!(preMa && preMa.has(k));
     const postM = !!(postMa && postMa.has(k));
     const preA = !!(preAo && preAo.has(k));
     const postA = !!(postAo && postAo.has(k));
-    if (hadPre === hasPost && preV === postV && preM === postM && preA === postA) continue;
+    if (hadPre === hasPost && preV === postV && preM === postM && preA === postA) return;
     entries.push({ key: k, hasVal: hasPost, val: postV, ma: postM, ao: postA });
     keys.push(k);
+  };
+  if (postF) {
+    for (const k in postF) {
+      if (!Object.prototype.hasOwnProperty.call(postF, k)) continue;
+      const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, k));
+      checkKey(k, hadPre, true);
+    }
+  }
+  if (preF && preF !== postF) {
+    for (const k in preF) {
+      if (!Object.prototype.hasOwnProperty.call(preF, k)) continue;
+      if (postF && Object.prototype.hasOwnProperty.call(postF, k)) continue;
+      checkKey(k, true, false);
+    }
+  }
+  const checkFlagSet = (s) => {
+    if (!s) return;
+    for (const k of s) {
+      if ((postF && Object.prototype.hasOwnProperty.call(postF, k)) ||
+          (preF && Object.prototype.hasOwnProperty.call(preF, k))) continue;
+      if (seenExtra && seenExtra.has(k)) continue;
+      if (!seenExtra) seenExtra = new Set();
+      seenExtra.add(k);
+      checkKey(k, false, false);
+    }
+  };
+  if (preMa !== postMa) {
+    checkFlagSet(preMa);
+    checkFlagSet(postMa);
+  }
+  if (preAo !== postAo) {
+    checkFlagSet(preAo);
+    checkFlagSet(postAo);
   }
   return { entries, keys };
 }

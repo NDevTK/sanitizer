@@ -6189,6 +6189,7 @@ module.exports = {
   overlayFreeze: hamt.overlayFreeze,
   overlayChild: hamt.overlayChild,
   overlaysDelta: hamt.overlaysDelta,
+  overlayMatchingDiffKeys: hamt.overlayMatchingDiffKeys,
   inferTypeName: valueCore.inferTypeName,
   canonKey: valueCore.canonKey,
   valueFingerprint: valueCore.valueFingerprint,
@@ -33459,6 +33460,145 @@ function overlaysDelta(a, b) {
   return { shared: null, keys };
 }
 
+// WeakMap-cached subtree summary: returns true iff at least one leaf in
+// immutable HAMT node `root` satisfies `valPredicate(leaf.val)`. Strictly
+// iterative with short-circuiting on the first matching child.
+function trieNodeHasMatch(root, valPredicate, nodeCache) {
+  if (!root) return false;
+  const cached = nodeCache.get(root);
+  if (cached !== undefined) return cached;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack[stack.length - 1];
+    if (nodeCache.has(n)) { stack.pop(); continue; }
+    if (n.tag === TAG_LEAF) {
+      nodeCache.set(n, !!valPredicate(n.val));
+      stack.pop();
+    } else if (n.tag === TAG_COLLISION) {
+      let found = false;
+      const entries = n.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (valPredicate(entries[i][1])) { found = true; break; }
+      }
+      nodeCache.set(n, found);
+      stack.pop();
+    } else {
+      const ch = n.children;
+      let found = false;
+      let missing = null;
+      for (let i = 0; i < ch.length; i++) {
+        const c = ch[i];
+        const cv = nodeCache.get(c);
+        if (cv === true) { found = true; break; }
+        if (cv === undefined && !missing) missing = c;
+      }
+      if (found) {
+        nodeCache.set(n, true);
+        stack.pop();
+      } else if (missing) {
+        stack.push(missing);
+      } else {
+        nodeCache.set(n, false);
+        stack.pop();
+      }
+    }
+  }
+  return nodeCache.get(root) === true;
+}
+
+// Return an array of every key `k` present in `curOverlay` where
+// `curOverlay.get(k) !== baseOverlay.get(k)` AND `valPredicate(curOverlay.get(k))`
+// is true. Skips both shared subtrees (`a === b`) and immutable subtrees whose
+// cached `nodeCache` summary is false in O(1).
+function overlayMatchingDiffKeys(baseOverlay, curOverlay, valPredicate, nodeCache) {
+  if (baseOverlay === curOverlay) return [];
+  const rootA = overlayToTrie(baseOverlay);
+  const rootB = overlayToTrie(curOverlay);
+  if (rootA === rootB || !rootB) return [];
+  if (!trieNodeHasMatch(rootB, valPredicate, nodeCache)) return [];
+  const out = [];
+  const stack = [rootA, rootB];
+  while (stack.length > 0) {
+    const b = stack.pop();
+    const a = stack.pop();
+    if (a === b || !b) continue;
+    if (!trieNodeHasMatch(b, valPredicate, nodeCache)) continue;
+    if (!a) {
+      const sub = [b];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n || !trieNodeHasMatch(n, valPredicate, nodeCache)) continue;
+        if (n.tag === TAG_LEAF) {
+          out.push(n.key);
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            if (valPredicate(entries[i][1])) out.push(entries[i][0]);
+          }
+        } else {
+          const ch = n.children;
+          for (let i = ch.length - 1; i >= 0; i--) sub.push(ch[i]);
+        }
+      }
+      continue;
+    }
+    if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+      const bmA = a.bitmap;
+      const bmB = b.bitmap;
+      const ca = a.children;
+      const cb = b.children;
+      let mask = bmB;
+      let ib = 0;
+      while (mask !== 0) {
+        const bit = mask & -mask;
+        mask ^= bit;
+        const childB = cb[ib++];
+        const childA = (bmA & bit) !== 0 ? ca[bitIndex(bmA, bit)] : null;
+        if (childA !== childB) stack.push(childA, childB);
+      }
+      continue;
+    }
+    if (b.tag === TAG_LEAF) {
+      if (a.tag === TAG_LEAF) {
+        if (a.key !== b.key || a.val !== b.val) out.push(b.key);
+      } else {
+        const av = trieGet(rootA, b.key);
+        if (av !== b.val || (b.val === undefined && !trieHas(rootA, b.key))) {
+          out.push(b.key);
+        }
+      }
+      continue;
+    }
+    const sub = [b];
+    while (sub.length > 0) {
+      const n = sub.pop();
+      if (!n || !trieNodeHasMatch(n, valPredicate, nodeCache)) continue;
+      if (n.tag === TAG_LEAF) {
+        const av = trieGet(rootA, n.key);
+        if (av !== n.val || (n.val === undefined && !trieHas(rootA, n.key))) {
+          out.push(n.key);
+        }
+      } else if (n.tag === TAG_COLLISION) {
+        const entries = n.entries;
+        for (let i = 0; i < entries.length; i++) {
+          const ek = entries[i][0];
+          const ev = entries[i][1];
+          if (valPredicate(ev)) {
+            const av = trieGet(rootA, ek);
+            if (av !== ev || (ev === undefined && !trieHas(rootA, ek))) {
+              out.push(ek);
+            }
+          }
+        }
+      } else {
+        const ch = n.children;
+        for (let i = ch.length - 1; i >= 0; i--) sub.push(ch[i]);
+      }
+    }
+  }
+  return out;
+}
+
 module.exports = {
   trieGet,
   trieForEachDiff,
@@ -33494,6 +33634,7 @@ module.exports = {
   overlayFlatten,
   overlayEqual,
   overlaysDelta,
+  overlayMatchingDiffKeys,
 };
 
   };
@@ -35390,27 +35531,55 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
   const postMa = postCell.maybeAbsentFields || null;
   const preAo = preCell.absentOwn || null;
   const postAo = postCell.absentOwn || null;
-  const allKeys = new Set();
-  if (preF) for (const k in preF) if (Object.prototype.hasOwnProperty.call(preF, k)) allKeys.add(k);
-  if (postF) for (const k in postF) if (Object.prototype.hasOwnProperty.call(postF, k)) allKeys.add(k);
-  if (preMa) for (const k of preMa) allKeys.add(k);
-  if (postMa) for (const k of postMa) allKeys.add(k);
-  if (preAo) for (const k of preAo) allKeys.add(k);
-  if (postAo) for (const k of postAo) allKeys.add(k);
+  if (preF === postF && preMa === postMa && preAo === postAo) {
+    return { entries: [], keys: [] };
+  }
   const entries = [];
   const keys = [];
-  for (const k of allKeys) {
-    const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, k));
-    const hasPost = !!(postF && Object.prototype.hasOwnProperty.call(postF, k));
+  let seenExtra = null;
+  const checkKey = (k, hadPre, hasPost) => {
     const preV = hadPre ? preF[k] : undefined;
     const postV = hasPost ? postF[k] : undefined;
     const preM = !!(preMa && preMa.has(k));
     const postM = !!(postMa && postMa.has(k));
     const preA = !!(preAo && preAo.has(k));
     const postA = !!(postAo && postAo.has(k));
-    if (hadPre === hasPost && preV === postV && preM === postM && preA === postA) continue;
+    if (hadPre === hasPost && preV === postV && preM === postM && preA === postA) return;
     entries.push({ key: k, hasVal: hasPost, val: postV, ma: postM, ao: postA });
     keys.push(k);
+  };
+  if (postF) {
+    for (const k in postF) {
+      if (!Object.prototype.hasOwnProperty.call(postF, k)) continue;
+      const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, k));
+      checkKey(k, hadPre, true);
+    }
+  }
+  if (preF && preF !== postF) {
+    for (const k in preF) {
+      if (!Object.prototype.hasOwnProperty.call(preF, k)) continue;
+      if (postF && Object.prototype.hasOwnProperty.call(postF, k)) continue;
+      checkKey(k, true, false);
+    }
+  }
+  const checkFlagSet = (s) => {
+    if (!s) return;
+    for (const k of s) {
+      if ((postF && Object.prototype.hasOwnProperty.call(postF, k)) ||
+          (preF && Object.prototype.hasOwnProperty.call(preF, k))) continue;
+      if (seenExtra && seenExtra.has(k)) continue;
+      if (!seenExtra) seenExtra = new Set();
+      seenExtra.add(k);
+      checkKey(k, false, false);
+    }
+  };
+  if (preMa !== postMa) {
+    checkFlagSet(preMa);
+    checkFlagSet(postMa);
+  }
+  if (preAo !== postAo) {
+    checkFlagSet(preAo);
+    checkFlagSet(postAo);
   }
   return { entries, keys };
 }
@@ -84243,6 +84412,7 @@ const {
   isFiniteTableDispatchKey,
 } = require('./interproc/param-analysis.js');
 const {
+  findValIdDiffKeys,
   collectValIdsFromVal,
   collectValIdsFromCell,
   remapValIdInVal,
@@ -84819,15 +84989,13 @@ function createInterproc(deps) {
       const effPreVid = effectSummaryOf(ctx, calleeFn);
       const calleeNeedsHeapValId = !(effPreVid && effPreVid.pure && !effPreVid.accessesProps);
       if (calleeNeedsHeapValId && ctx.walk.valIdBaseHeap && rawInitH && rawInitH !== ctx.walk.valIdBaseHeap) {
-        const dk = D.overlaysDelta(ctx.walk.valIdBaseHeap, rawInitH).keys;
-        if (dk && dk.size > 0) {
-          const sortedKeys = Array.from(dk).sort();
-          for (let ki = 0; ki < sortedKeys.length; ki++) {
-            const k = sortedKeys[ki];
-            const c = D.overlayGetRaw(rawInitH, k);
-            if (c && collectValIdsFromCell(c, vidToCanon, canonToVid)) {
-              vidDeltaKeys.push(k);
-            }
+        const matchedKeys = findValIdDiffKeys(ctx.walk.valIdBaseHeap, rawInitH);
+        if (matchedKeys.length > 1) matchedKeys.sort();
+        for (let ki = 0; ki < matchedKeys.length; ki++) {
+          const k = matchedKeys[ki];
+          const c = D.overlayGetRaw(rawInitH, k);
+          if (c && collectValIdsFromCell(c, vidToCanon, canonToVid)) {
+            vidDeltaKeys.push(k);
           }
         }
       }
@@ -122257,6 +122425,7 @@ const {
 } = require('./rec-obs-widen.js');
 const {
   attachParamValId,
+  findValIdDiffKeys,
   remapHeapDeltaKeyOwners,
   remapValIdInHeapKeys,
   remapValIdInVal,
@@ -122713,8 +122882,8 @@ async function runCalleeWalkAndFixpoint(args) {
           const rl = h._readLog;
           const raw = D.overlayWithoutReadLog(h);
           if (!raw || raw === walkBaseHeap) return h;
-          const dk = D.overlaysDelta(walkBaseHeap, raw).keys;
-          if (!dk || dk.size === 0) return h;
+          const dk = findValIdDiffKeys(walkBaseHeap, raw);
+          if (dk.length === 0) return h;
           const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix);
           if (nextRaw === raw) return h;
           return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
@@ -126254,6 +126423,7 @@ function attachParamValId(v, vid) {
 
 const _valValIdsCache = new WeakMap();
 const _cellValIdsCache = new WeakMap();
+const _valIdTrieCache = new WeakMap();
 
 function getValValIds(root) {
   if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return null;
@@ -126275,21 +126445,26 @@ function getValValIds(root) {
     if (!idSet) idSet = new Set(ids);
     if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
   };
+  const addFromSubVal = (v) => {
+    if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return;
+    if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+      if (typeof v.valId === 'string' && v.valId) addId(v.valId);
+      return;
+    }
+    if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return;
+    const sub = getValValIds(v);
+    if (sub) {
+      for (let j = 0; j < sub.length; j++) addId(sub[j]);
+    }
+  };
   if (root.kind === D.V.DISJUNCT && Array.isArray(root.variants)) {
     for (let i = 0; i < root.variants.length; i++) {
-      const sub = getValValIds(root.variants[i]);
-      if (sub) {
-        for (let j = 0; j < sub.length; j++) addId(sub[j]);
-      }
+      addFromSubVal(root.variants[i]);
     }
   } else if (root.kind === D.V.CLOSURE && Array.isArray(root.captures)) {
     for (let i = 0; i < root.captures.length; i++) {
       const c = root.captures[i];
-      if (!c || !c.value) continue;
-      const sub = getValValIds(c.value);
-      if (sub) {
-        for (let j = 0; j < sub.length; j++) addId(sub[j]);
-      }
+      if (c && c.value) addFromSubVal(c.value);
     }
   }
   _valValIdsCache.set(root, ids);
@@ -126302,19 +126477,25 @@ function getCellValIds(cell) {
   if (cached !== undefined) return cached;
   let ids = null;
   let idSet = null;
+  const addId = (id) => {
+    if (!ids) { ids = [id]; return; }
+    if (ids.length === 1) {
+      if (ids[0] !== id) ids.push(id);
+      return;
+    }
+    if (!idSet) idSet = new Set(ids);
+    if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
+  };
   const addFromVal = (v) => {
+    if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return;
+    if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+      if (typeof v.valId === 'string' && v.valId) addId(v.valId);
+      return;
+    }
+    if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return;
     const sub = getValValIds(v);
     if (!sub) return;
-    for (let j = 0; j < sub.length; j++) {
-      const id = sub[j];
-      if (!ids) { ids = [id]; continue; }
-      if (ids.length === 1) {
-        if (ids[0] !== id) ids.push(id);
-        continue;
-      }
-      if (!idSet) idSet = new Set(ids);
-      if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
-    }
+    for (let j = 0; j < sub.length; j++) addId(sub[j]);
   };
   if (cell.fields) {
     for (const k in cell.fields) addFromVal(cell.fields[k]);
@@ -126346,6 +126527,14 @@ function getCellValIds(cell) {
   return ids;
 }
 
+function cellHasValId(cell) {
+  return getCellValIds(cell) !== null;
+}
+
+function findValIdDiffKeys(baseHeap, curHeap) {
+  return D.overlayMatchingDiffKeys(baseHeap, curHeap, cellHasValId, _valIdTrieCache);
+}
+
 function valIdsNeedRemap(ids, vidMap, stripPrefix) {
   if (!ids) return false;
   for (let i = 0; i < ids.length; i++) {
@@ -126357,6 +126546,18 @@ function valIdsNeedRemap(ids, vidMap, stripPrefix) {
 }
 
 function collectValIdsFromVal(root, vidToCanon, canonToVid) {
+  if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return false;
+  if (root.kind === D.V.OPAQUE || root.kind === D.V.OBJECT) {
+    const id = root.valId;
+    if (typeof id !== 'string' || !id) return false;
+    if (!vidToCanon.has(id)) {
+      const canon = '$v' + canonToVid.length;
+      vidToCanon.set(id, canon);
+      canonToVid.push(id);
+    }
+    return true;
+  }
+  if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
   const ids = getValValIds(root);
   if (!ids) return false;
   for (let i = 0; i < ids.length; i++) {
@@ -126386,14 +126587,16 @@ function collectValIdsFromCell(cell, vidToCanon, canonToVid) {
 
 function remapSingleValId(u, vidMap, stripPrefix) {
   if (!u || typeof u !== 'object') return u;
-  if ((u.kind === D.V.OPAQUE || u.kind === D.V.OBJECT) && typeof u.valId === 'string' && u.valId) {
-    let nextId = u.valId;
-    if (stripPrefix && nextId.startsWith(stripPrefix)) {
+  if (u.kind === D.V.OPAQUE || u.kind === D.V.OBJECT) {
+    const curId = u.valId;
+    if (typeof curId !== 'string' || !curId) return u;
+    let nextId = curId;
+    if (stripPrefix && curId.startsWith(stripPrefix)) {
       nextId = null;
-    } else if (vidMap && vidMap.has(nextId)) {
-      nextId = vidMap.get(nextId);
+    } else if (vidMap && vidMap.has(curId)) {
+      nextId = vidMap.get(curId);
     }
-    if (nextId === u.valId) return u;
+    if (nextId === curId) return u;
     const copy = Object.assign({}, u);
     if (nextId) copy.valId = nextId;
     else delete copy.valId;
@@ -126418,7 +126621,23 @@ function remapSingleValId(u, vidMap, stripPrefix) {
 }
 
 function remapValIdInVal(v, vidMap, stripPrefix) {
-  if (!v || v.kind === D.V.BOTTOM) return v;
+  if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return v;
+  if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+    const curId = v.valId;
+    if (typeof curId !== 'string' || !curId) return v;
+    let nextId = curId;
+    if (stripPrefix && curId.startsWith(stripPrefix)) {
+      nextId = null;
+    } else if (vidMap && vidMap.has(curId)) {
+      nextId = vidMap.get(curId);
+    }
+    if (nextId === curId) return v;
+    const copy = Object.assign({}, v);
+    if (nextId) copy.valId = nextId;
+    else delete copy.valId;
+    return Object.freeze(copy);
+  }
+  if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return v;
   if (!valIdsNeedRemap(getValValIds(v), vidMap, stripPrefix)) return v;
   if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
     let changed = false;
@@ -126516,6 +126735,7 @@ module.exports = Object.freeze({
   remapHeapDeltaKeyOwners,
   shouldMintParamValId,
   attachParamValId,
+  findValIdDiffKeys,
   collectValIdsFromVal,
   collectValIdsFromCell,
   remapValIdInVal,
@@ -152380,66 +152600,239 @@ function computeBlockLiveIn(fn, defs) {
   // `liveAfterPhis(S)`. Dead loop-header PHI cycles (e.g. function-
   // scoped `var`s declared inside an `if` inside a `for` loop and
   // never read outside the `if`) stay dead and never bloat variants.
-  const liveAfterPhis = new Map();
-  const wl = [];
-  const inWl = new Set();
+  // Uses flat Uint32Array bitsets so large CFGs with hundreds of hoisted
+  // captures converge via bitwise word ops instead of Set string iteration.
+  const numLiveBlocks = cfg.blocks.size;
+  const lBidList = new Array(numLiveBlocks);
+  const lBidToIdx = new Map();
+  let lBSeq = 0;
   for (const [bid] of cfg.blocks) {
-    const seed = new Set(bodyUse.get(bid));
-    const rk = retKeepRegs && retKeepRegs.get(bid);
-    if (rk) {
-      for (const r of rk) seed.add(r);
-    }
-    liveAfterPhis.set(bid, seed);
-    wl.push(bid);
-    inWl.add(bid);
+    lBidList[lBSeq] = bid;
+    lBidToIdx.set(bid, lBSeq++);
   }
 
-  while (wl.length > 0) {
-    const bid = wl.pop();
-    inWl.delete(bid);
-    const block = cfg.blocks.get(bid);
-    if (!block) continue;
-    const cur = liveAfterPhis.get(bid);
-    const def = bodyDef.get(bid);
-    let grew = false;
-
-    const bUses = branchPhiPredUses.get(bid);
-    if (bUses) {
-      for (const r of bUses) {
-        if (!def.has(r) && !cur.has(r)) { cur.add(r); grew = true; }
+  const regToIdx = new Map();
+  const regList = [];
+  const internReg = (r) => {
+    let id = regToIdx.get(r);
+    if (id === undefined) {
+      id = regList.length;
+      regToIdx.set(r, id);
+      regList.push(r);
+    }
+    return id;
+  };
+  for (let bi = 0; bi < numLiveBlocks; bi++) {
+    const bid = lBidList[bi];
+    const u = bodyUse.get(bid);
+    if (u) for (const r of u) internReg(r);
+    const rk = retKeepRegs && retKeepRegs.get(bid);
+    if (rk) for (const r of rk) internReg(r);
+    const bu = branchPhiPredUses.get(bid);
+    if (bu) for (const r of bu) internReg(r);
+    const phis = blockPhis.get(bid);
+    if (phis) {
+      for (let pi = 0; pi < phis.length; pi++) {
+        const phi = phis[pi];
+        if (!phi || phi.dest == null) continue;
+        internReg(phi.dest);
+        const incs = phi.incoming;
+        if (incs) {
+          for (let ii = 0; ii < incs.length; ii++) {
+            const inc = incs[ii];
+            if (inc && typeof inc.value === 'string') internReg(inc.value);
+          }
+        }
       }
     }
-    for (const succId of block.succs || []) {
-      const sLive = liveAfterPhis.get(succId);
-      if (!sLive) continue;
-      const sPhiDefs = phiDefs.get(succId);
-      for (const r of sLive) {
-        if (sPhiDefs && sPhiDefs.has(r)) continue;
-        if (!def.has(r) && !cur.has(r)) { cur.add(r); grew = true; }
+  }
+
+  const numRegs = regList.length;
+  const words = (numRegs + 31) >>> 5;
+  const liveAfterPhis = new Map();
+  if (words === 0) {
+    for (let bi = 0; bi < numLiveBlocks; bi++) liveAfterPhis.set(lBidList[bi], new Set());
+  } else {
+    const liveBits = new Int32Array(numLiveBlocks * words);
+    const notDefBits = new Int32Array(numLiveBlocks * words);
+    const notPhiDefBits = new Int32Array(numLiveBlocks * words);
+    notDefBits.fill(-1);
+    notPhiDefBits.fill(-1);
+
+    const succIndices = new Array(numLiveBlocks);
+    const predIndices = new Array(numLiveBlocks);
+    const edgePhis = new Array(numLiveBlocks); // bi -> flat Int32 triples [succIdx, destRegIdx, incRegIdx, ...]
+
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const bid = lBidList[bi];
+      const base = bi * words;
+      const def = bodyDef.get(bid);
+      if (def) {
+        for (const r of def) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) notDefBits[base + (rid >>> 5)] &= ~(1 << (rid & 31));
+        }
       }
-      const sPhis = blockPhis.get(succId);
-      if (sPhis && sPhis.length > 0) {
+      const pDef = phiDefs.get(bid);
+      if (pDef) {
+        for (const r of pDef) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) notPhiDefBits[base + (rid >>> 5)] &= ~(1 << (rid & 31));
+        }
+      }
+      const u = bodyUse.get(bid);
+      if (u) {
+        for (const r of u) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
+        }
+      }
+      const rk = retKeepRegs && retKeepRegs.get(bid);
+      if (rk) {
+        for (const r of rk) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
+        }
+      }
+      const bu = branchPhiPredUses.get(bid);
+      if (bu) {
+        for (const r of bu) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) {
+            const w = rid >>> 5;
+            const mask = 1 << (rid & 31);
+            if ((notDefBits[base + w] & mask) !== 0) liveBits[base + w] |= mask;
+          }
+        }
+      }
+
+      const blk = cfg.blocks.get(bid);
+      const sc = blk && blk.succs;
+      if (sc && sc.length > 0) {
+        const sArr = [];
+        for (let si = 0; si < sc.length; si++) {
+          const sIdx = lBidToIdx.get(sc[si]);
+          if (sIdx !== undefined) sArr.push(sIdx);
+        }
+        succIndices[bi] = sArr.length > 0 ? sArr : null;
+      } else {
+        succIndices[bi] = null;
+      }
+      const pr = blk && blk.preds;
+      if (pr && pr.length > 0) {
+        const pArr = [];
+        for (let pi = 0; pi < pr.length; pi++) {
+          const pIdx = lBidToIdx.get(pr[pi]);
+          if (pIdx !== undefined) pArr.push(pIdx);
+        }
+        predIndices[bi] = pArr.length > 0 ? pArr : null;
+      } else {
+        predIndices[bi] = null;
+      }
+    }
+
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const sc = succIndices[bi];
+      if (!sc) continue;
+      const bid = lBidList[bi];
+      for (let i = 0; i < sc.length; i++) {
+        const si = sc[i];
+        const sPhis = blockPhis.get(lBidList[si]);
+        if (!sPhis || sPhis.length === 0) continue;
         for (let pi = 0; pi < sPhis.length; pi++) {
           const phi = sPhis[pi];
-          if (!phi || phi.dest == null || !sLive.has(phi.dest)) continue;
-          for (const inc of phi.incoming || []) {
-            if (inc && inc.pred === bid && typeof inc.value === 'string') {
-              if (!def.has(inc.value) && !cur.has(inc.value)) {
-                cur.add(inc.value);
-                grew = true;
-              }
+          if (!phi || phi.dest == null) continue;
+          const destId = regToIdx.get(phi.dest);
+          if (destId === undefined) continue;
+          const incs = phi.incoming;
+          if (!incs) continue;
+          for (let ii = 0; ii < incs.length; ii++) {
+            const inc = incs[ii];
+            if (!inc || inc.pred !== bid || typeof inc.value !== 'string') continue;
+            const incId = regToIdx.get(inc.value);
+            if (incId === undefined) continue;
+            let ep = edgePhis[bi];
+            if (!ep) { ep = []; edgePhis[bi] = ep; }
+            ep.push(si, destId, incId);
+          }
+        }
+      }
+    }
+
+    const wl = new Int32Array(numLiveBlocks);
+    const inWl = new Uint8Array(numLiveBlocks);
+    let wlTop = 0;
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      wl[wlTop++] = bi;
+      inWl[bi] = 1;
+    }
+
+    while (wlTop > 0) {
+      const bi = wl[--wlTop];
+      inWl[bi] = 0;
+      const base = bi * words;
+      let grew = false;
+      const sc = succIndices[bi];
+      if (sc) {
+        for (let i = 0; i < sc.length; i++) {
+          const sBase = sc[i] * words;
+          for (let w = 0; w < words; w++) {
+            const add = (liveBits[sBase + w] & notPhiDefBits[sBase + w]) & notDefBits[base + w];
+            const prev = liveBits[base + w];
+            const next = prev | add;
+            if (next !== prev) {
+              liveBits[base + w] = next;
+              grew = true;
+            }
+          }
+        }
+      }
+      const ep = edgePhis[bi];
+      if (ep) {
+        for (let i = 0; i < ep.length; i += 3) {
+          const sIdx = ep[i];
+          const destId = ep[i + 1];
+          if ((liveBits[sIdx * words + (destId >>> 5)] & (1 << (destId & 31))) === 0) continue;
+          const incId = ep[i + 2];
+          const iw = incId >>> 5;
+          const imask = 1 << (incId & 31);
+          if ((notDefBits[base + iw] & imask) === 0) continue;
+          const prev = liveBits[base + iw];
+          const next = prev | imask;
+          if (next !== prev) {
+            liveBits[base + iw] = next;
+            grew = true;
+          }
+        }
+      }
+      if (grew) {
+        const pr = predIndices[bi];
+        if (pr) {
+          for (let i = 0; i < pr.length; i++) {
+            const pIdx = pr[i];
+            if (!inWl[pIdx]) {
+              inWl[pIdx] = 1;
+              wl[wlTop++] = pIdx;
             }
           }
         }
       }
     }
-    if (grew) {
-      for (const predId of block.preds || []) {
-        if (!inWl.has(predId)) {
-          inWl.add(predId);
-          wl.push(predId);
+
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const base = bi * words;
+      const set = new Set();
+      for (let w = 0; w < words; w++) {
+        let bits = liveBits[base + w];
+        const wBase = w << 5;
+        while (bits !== 0) {
+          const lsb = bits & -bits;
+          const bitIdx = 31 - Math.clz32(lsb);
+          set.add(regList[wBase + bitIdx]);
+          bits ^= lsb;
         }
       }
+      liveAfterPhis.set(lBidList[bi], set);
     }
   }
 

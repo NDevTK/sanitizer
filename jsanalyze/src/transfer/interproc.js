@@ -20,6 +20,7 @@ const {
   isFiniteTableDispatchKey,
 } = require('./interproc/param-analysis.js');
 const {
+  findValIdDiffKeys,
   collectValIdsFromVal,
   collectValIdsFromCell,
   remapValIdInVal,
@@ -596,15 +597,13 @@ function createInterproc(deps) {
       const effPreVid = effectSummaryOf(ctx, calleeFn);
       const calleeNeedsHeapValId = !(effPreVid && effPreVid.pure && !effPreVid.accessesProps);
       if (calleeNeedsHeapValId && ctx.walk.valIdBaseHeap && rawInitH && rawInitH !== ctx.walk.valIdBaseHeap) {
-        const dk = D.overlaysDelta(ctx.walk.valIdBaseHeap, rawInitH).keys;
-        if (dk && dk.size > 0) {
-          const sortedKeys = Array.from(dk).sort();
-          for (let ki = 0; ki < sortedKeys.length; ki++) {
-            const k = sortedKeys[ki];
-            const c = D.overlayGetRaw(rawInitH, k);
-            if (c && collectValIdsFromCell(c, vidToCanon, canonToVid)) {
-              vidDeltaKeys.push(k);
-            }
+        const matchedKeys = findValIdDiffKeys(ctx.walk.valIdBaseHeap, rawInitH);
+        if (matchedKeys.length > 1) matchedKeys.sort();
+        for (let ki = 0; ki < matchedKeys.length; ki++) {
+          const k = matchedKeys[ki];
+          const c = D.overlayGetRaw(rawInitH, k);
+          if (c && collectValIdsFromCell(c, vidToCanon, canonToVid)) {
+            vidDeltaKeys.push(k);
           }
         }
       }

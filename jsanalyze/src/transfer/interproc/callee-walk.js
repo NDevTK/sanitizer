@@ -25,6 +25,7 @@ const {
 } = require('./rec-obs-widen.js');
 const {
   attachParamValId,
+  findValIdDiffKeys,
   remapHeapDeltaKeyOwners,
   remapValIdInHeapKeys,
   remapValIdInVal,
@@ -481,8 +482,8 @@ async function runCalleeWalkAndFixpoint(args) {
           const rl = h._readLog;
           const raw = D.overlayWithoutReadLog(h);
           if (!raw || raw === walkBaseHeap) return h;
-          const dk = D.overlaysDelta(walkBaseHeap, raw).keys;
-          if (!dk || dk.size === 0) return h;
+          const dk = findValIdDiffKeys(walkBaseHeap, raw);
+          if (dk.length === 0) return h;
           const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix);
           if (nextRaw === raw) return h;
           return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;

@@ -213,6 +213,7 @@ module.exports = {
   overlayFreeze: hamt.overlayFreeze,
   overlayChild: hamt.overlayChild,
   overlaysDelta: hamt.overlaysDelta,
+  overlayMatchingDiffKeys: hamt.overlayMatchingDiffKeys,
   inferTypeName: valueCore.inferTypeName,
   canonKey: valueCore.canonKey,
   valueFingerprint: valueCore.valueFingerprint,

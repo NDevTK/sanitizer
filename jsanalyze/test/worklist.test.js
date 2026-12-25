@@ -195,6 +195,30 @@ const tests = [
       assertEqual(unimpl.severity, 'soundness');
     },
   },
+  {
+    name: 'analyse: liveness bitset preserves >64 live registers across branches and phis (bit-31 boundary)',
+    fn: async () => {
+      const decls = [];
+      const sumTerms = [];
+      for (let i = 0; i < 70; i++) {
+        decls.push('var v' + i + ' = ' + (i + 1) + ';');
+        sumTerms.push('v' + i);
+      }
+      const src =
+        'function f(c) {\n' +
+        decls.join('\n') + '\n' +
+        'var pick = 0;\n' +
+        'if (c) { pick = v31 + v63; } else { pick = v30 + v62; }\n' +
+        'return pick + ' + sumTerms.join(' + ') + ';\n' +
+        '}\n' +
+        'var out = f(true);\n';
+      const r = await analyse(src);
+      const expected = 32 + 64 + (70 * 71) / 2;
+      const v = lastRegWithValue(r.module, r.result.exitState,
+        val => val.kind === 'concrete' && val.value === expected);
+      assert(v, 'expected concrete sum ' + expected + ' across >64 live registers');
+    },
+  },
 ];
 
 module.exports = { tests };

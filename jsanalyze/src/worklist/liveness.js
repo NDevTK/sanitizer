@@ -408,66 +408,239 @@ function computeBlockLiveIn(fn, defs) {
   // `liveAfterPhis(S)`. Dead loop-header PHI cycles (e.g. function-
   // scoped `var`s declared inside an `if` inside a `for` loop and
   // never read outside the `if`) stay dead and never bloat variants.
-  const liveAfterPhis = new Map();
-  const wl = [];
-  const inWl = new Set();
+  // Uses flat Uint32Array bitsets so large CFGs with hundreds of hoisted
+  // captures converge via bitwise word ops instead of Set string iteration.
+  const numLiveBlocks = cfg.blocks.size;
+  const lBidList = new Array(numLiveBlocks);
+  const lBidToIdx = new Map();
+  let lBSeq = 0;
   for (const [bid] of cfg.blocks) {
-    const seed = new Set(bodyUse.get(bid));
-    const rk = retKeepRegs && retKeepRegs.get(bid);
-    if (rk) {
-      for (const r of rk) seed.add(r);
-    }
-    liveAfterPhis.set(bid, seed);
-    wl.push(bid);
-    inWl.add(bid);
+    lBidList[lBSeq] = bid;
+    lBidToIdx.set(bid, lBSeq++);
   }
 
-  while (wl.length > 0) {
-    const bid = wl.pop();
-    inWl.delete(bid);
-    const block = cfg.blocks.get(bid);
-    if (!block) continue;
-    const cur = liveAfterPhis.get(bid);
-    const def = bodyDef.get(bid);
-    let grew = false;
-
-    const bUses = branchPhiPredUses.get(bid);
-    if (bUses) {
-      for (const r of bUses) {
-        if (!def.has(r) && !cur.has(r)) { cur.add(r); grew = true; }
+  const regToIdx = new Map();
+  const regList = [];
+  const internReg = (r) => {
+    let id = regToIdx.get(r);
+    if (id === undefined) {
+      id = regList.length;
+      regToIdx.set(r, id);
+      regList.push(r);
+    }
+    return id;
+  };
+  for (let bi = 0; bi < numLiveBlocks; bi++) {
+    const bid = lBidList[bi];
+    const u = bodyUse.get(bid);
+    if (u) for (const r of u) internReg(r);
+    const rk = retKeepRegs && retKeepRegs.get(bid);
+    if (rk) for (const r of rk) internReg(r);
+    const bu = branchPhiPredUses.get(bid);
+    if (bu) for (const r of bu) internReg(r);
+    const phis = blockPhis.get(bid);
+    if (phis) {
+      for (let pi = 0; pi < phis.length; pi++) {
+        const phi = phis[pi];
+        if (!phi || phi.dest == null) continue;
+        internReg(phi.dest);
+        const incs = phi.incoming;
+        if (incs) {
+          for (let ii = 0; ii < incs.length; ii++) {
+            const inc = incs[ii];
+            if (inc && typeof inc.value === 'string') internReg(inc.value);
+          }
+        }
       }
     }
-    for (const succId of block.succs || []) {
-      const sLive = liveAfterPhis.get(succId);
-      if (!sLive) continue;
-      const sPhiDefs = phiDefs.get(succId);
-      for (const r of sLive) {
-        if (sPhiDefs && sPhiDefs.has(r)) continue;
-        if (!def.has(r) && !cur.has(r)) { cur.add(r); grew = true; }
+  }
+
+  const numRegs = regList.length;
+  const words = (numRegs + 31) >>> 5;
+  const liveAfterPhis = new Map();
+  if (words === 0) {
+    for (let bi = 0; bi < numLiveBlocks; bi++) liveAfterPhis.set(lBidList[bi], new Set());
+  } else {
+    const liveBits = new Int32Array(numLiveBlocks * words);
+    const notDefBits = new Int32Array(numLiveBlocks * words);
+    const notPhiDefBits = new Int32Array(numLiveBlocks * words);
+    notDefBits.fill(-1);
+    notPhiDefBits.fill(-1);
+
+    const succIndices = new Array(numLiveBlocks);
+    const predIndices = new Array(numLiveBlocks);
+    const edgePhis = new Array(numLiveBlocks); // bi -> flat Int32 triples [succIdx, destRegIdx, incRegIdx, ...]
+
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const bid = lBidList[bi];
+      const base = bi * words;
+      const def = bodyDef.get(bid);
+      if (def) {
+        for (const r of def) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) notDefBits[base + (rid >>> 5)] &= ~(1 << (rid & 31));
+        }
       }
-      const sPhis = blockPhis.get(succId);
-      if (sPhis && sPhis.length > 0) {
+      const pDef = phiDefs.get(bid);
+      if (pDef) {
+        for (const r of pDef) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) notPhiDefBits[base + (rid >>> 5)] &= ~(1 << (rid & 31));
+        }
+      }
+      const u = bodyUse.get(bid);
+      if (u) {
+        for (const r of u) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
+        }
+      }
+      const rk = retKeepRegs && retKeepRegs.get(bid);
+      if (rk) {
+        for (const r of rk) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
+        }
+      }
+      const bu = branchPhiPredUses.get(bid);
+      if (bu) {
+        for (const r of bu) {
+          const rid = regToIdx.get(r);
+          if (rid !== undefined) {
+            const w = rid >>> 5;
+            const mask = 1 << (rid & 31);
+            if ((notDefBits[base + w] & mask) !== 0) liveBits[base + w] |= mask;
+          }
+        }
+      }
+
+      const blk = cfg.blocks.get(bid);
+      const sc = blk && blk.succs;
+      if (sc && sc.length > 0) {
+        const sArr = [];
+        for (let si = 0; si < sc.length; si++) {
+          const sIdx = lBidToIdx.get(sc[si]);
+          if (sIdx !== undefined) sArr.push(sIdx);
+        }
+        succIndices[bi] = sArr.length > 0 ? sArr : null;
+      } else {
+        succIndices[bi] = null;
+      }
+      const pr = blk && blk.preds;
+      if (pr && pr.length > 0) {
+        const pArr = [];
+        for (let pi = 0; pi < pr.length; pi++) {
+          const pIdx = lBidToIdx.get(pr[pi]);
+          if (pIdx !== undefined) pArr.push(pIdx);
+        }
+        predIndices[bi] = pArr.length > 0 ? pArr : null;
+      } else {
+        predIndices[bi] = null;
+      }
+    }
+
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const sc = succIndices[bi];
+      if (!sc) continue;
+      const bid = lBidList[bi];
+      for (let i = 0; i < sc.length; i++) {
+        const si = sc[i];
+        const sPhis = blockPhis.get(lBidList[si]);
+        if (!sPhis || sPhis.length === 0) continue;
         for (let pi = 0; pi < sPhis.length; pi++) {
           const phi = sPhis[pi];
-          if (!phi || phi.dest == null || !sLive.has(phi.dest)) continue;
-          for (const inc of phi.incoming || []) {
-            if (inc && inc.pred === bid && typeof inc.value === 'string') {
-              if (!def.has(inc.value) && !cur.has(inc.value)) {
-                cur.add(inc.value);
-                grew = true;
-              }
+          if (!phi || phi.dest == null) continue;
+          const destId = regToIdx.get(phi.dest);
+          if (destId === undefined) continue;
+          const incs = phi.incoming;
+          if (!incs) continue;
+          for (let ii = 0; ii < incs.length; ii++) {
+            const inc = incs[ii];
+            if (!inc || inc.pred !== bid || typeof inc.value !== 'string') continue;
+            const incId = regToIdx.get(inc.value);
+            if (incId === undefined) continue;
+            let ep = edgePhis[bi];
+            if (!ep) { ep = []; edgePhis[bi] = ep; }
+            ep.push(si, destId, incId);
+          }
+        }
+      }
+    }
+
+    const wl = new Int32Array(numLiveBlocks);
+    const inWl = new Uint8Array(numLiveBlocks);
+    let wlTop = 0;
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      wl[wlTop++] = bi;
+      inWl[bi] = 1;
+    }
+
+    while (wlTop > 0) {
+      const bi = wl[--wlTop];
+      inWl[bi] = 0;
+      const base = bi * words;
+      let grew = false;
+      const sc = succIndices[bi];
+      if (sc) {
+        for (let i = 0; i < sc.length; i++) {
+          const sBase = sc[i] * words;
+          for (let w = 0; w < words; w++) {
+            const add = (liveBits[sBase + w] & notPhiDefBits[sBase + w]) & notDefBits[base + w];
+            const prev = liveBits[base + w];
+            const next = prev | add;
+            if (next !== prev) {
+              liveBits[base + w] = next;
+              grew = true;
+            }
+          }
+        }
+      }
+      const ep = edgePhis[bi];
+      if (ep) {
+        for (let i = 0; i < ep.length; i += 3) {
+          const sIdx = ep[i];
+          const destId = ep[i + 1];
+          if ((liveBits[sIdx * words + (destId >>> 5)] & (1 << (destId & 31))) === 0) continue;
+          const incId = ep[i + 2];
+          const iw = incId >>> 5;
+          const imask = 1 << (incId & 31);
+          if ((notDefBits[base + iw] & imask) === 0) continue;
+          const prev = liveBits[base + iw];
+          const next = prev | imask;
+          if (next !== prev) {
+            liveBits[base + iw] = next;
+            grew = true;
+          }
+        }
+      }
+      if (grew) {
+        const pr = predIndices[bi];
+        if (pr) {
+          for (let i = 0; i < pr.length; i++) {
+            const pIdx = pr[i];
+            if (!inWl[pIdx]) {
+              inWl[pIdx] = 1;
+              wl[wlTop++] = pIdx;
             }
           }
         }
       }
     }
-    if (grew) {
-      for (const predId of block.preds || []) {
-        if (!inWl.has(predId)) {
-          inWl.add(predId);
-          wl.push(predId);
+
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const base = bi * words;
+      const set = new Set();
+      for (let w = 0; w < words; w++) {
+        let bits = liveBits[base + w];
+        const wBase = w << 5;
+        while (bits !== 0) {
+          const lsb = bits & -bits;
+          const bitIdx = 31 - Math.clz32(lsb);
+          set.add(regList[wBase + bitIdx]);
+          bits ^= lsb;
         }
       }
+      liveAfterPhis.set(lBidList[bi], set);
     }
   }
 
