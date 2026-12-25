@@ -6,6 +6,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
 const {
   strPatternOfKey,
   strPatternsCouldOverlap,
@@ -170,7 +171,12 @@ function createDeleteProp(deps, hooks) {
       return { state, result: accRes || D.opaque([], 'Boolean', loc) };
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
-      if (ctx) ctx.tamper.builtinProtoTouched = true;
+      if (ctx) {
+        if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
+          profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, objVal, propName, 'delete-prop');
+        }
+        ctx.tamper.builtinProtoTouched = true;
+      }
       const baseCell = cell || Object.freeze({
         kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
       });
@@ -231,7 +237,12 @@ function createDeleteProp(deps, hooks) {
         if (ctx && instr.propKind !== 'symbol' &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
-          ctx.opaque.jsonPropMutated = true;
+          if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
+            profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, instr.propName, 'delete-prop');
+          }
+          ctx.opaque.jsonPropDeleted = true;
+          ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
+          nextState = D.stripKeyFreshFromState(nextState, true);
           if ((v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) &&
               /^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) < 4294967295) {
             ctx.opaque.arraySparseMutated = true;
@@ -294,6 +305,7 @@ function createDeleteProp(deps, hooks) {
             for (const tr of chain.traps) {
               const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
               nextState = r.state;
+              if (!r.value || r.value.kind === D.V.BOTTOM) continue;
               const trBool = D.truthiness(r.value);
               const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
               if (trBool !== true) nextState = markMayThrow(nextState);
@@ -302,7 +314,12 @@ function createDeleteProp(deps, hooks) {
           } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
           } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
-            if (ctx) ctx.tamper.builtinProtoTouched = true;
+            if (ctx) {
+              if (!ctx.tamper.builtinProtoTouched && ctx.profiler) {
+                profilerRecordPrecisionEvent(ctx.profiler, 'builtinProtoTouched', loc, v, key, 'delete-index');
+              }
+              ctx.tamper.builtinProtoTouched = true;
+            }
             const baseVc = vc || Object.freeze({
               kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
             });
@@ -335,7 +352,12 @@ function createDeleteProp(deps, hooks) {
         } else if (ctx && !isSymKey && v &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
-          ctx.opaque.jsonPropMutated = true;
+          if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
+            profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, key, 'delete-index');
+          }
+          ctx.opaque.jsonPropDeleted = true;
+          ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
+          nextState = D.stripKeyFreshFromState(nextState, true);
           if (v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) {
             ctx.opaque.arraySparseMutated = true;
           }
@@ -374,7 +396,12 @@ function createDeleteProp(deps, hooks) {
         if (ctx && !isSymKey &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
-          ctx.opaque.jsonPropMutated = true;
+          if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
+            profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, key, 'delete-index-known');
+          }
+          ctx.opaque.jsonPropDeleted = true;
+          ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
+          nextState = D.stripKeyFreshFromState(nextState, true);
           if ((v.kind === D.V.TOP || (!v.notArray && (!v.typeName || v.typeName === 'Object' || v.typeName === 'Array'))) &&
               propNames.some(pn => /^(?:0|[1-9]\d*)$/.test(pn) && Number(pn) < 4294967295)) {
             ctx.opaque.arraySparseMutated = true;

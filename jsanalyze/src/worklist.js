@@ -248,7 +248,9 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   // around the whole walk so recursive / interprocedural calls
   // restore the outer function's id on return.
   const _savedFnId = ctx.step.currentFnId;
+  const _savedIdxDedup = ctx.step.idxProtoDedup;
   ctx.step.currentFnId = fn.id;
+  ctx.step.idxProtoDedup = null;
   // A walk that starts while no other function is being walked is a JOB:
   // the module top level, or one invocation of a registered callback.
   // Callback jobs see the values earlier invocations stored as distinct
@@ -288,6 +290,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
     }
     ctx.walk.walkDepth = depth;
     ctx.step.currentFnId = _savedFnId;
+    ctx.step.idxProtoDedup = _savedIdxDedup;
   }
 }
 
@@ -295,7 +298,8 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 // through all 5 layers in order, stopping at the first layer that can decide.
 async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit) {
   const varPath = state.path;
-  const cond = D.getReg(state, term.cond);
+  const rawCond = term.cond ? D.overlayGet(state.regs, term.cond) : undefined;
+  const cond = rawCond || D.bottom();
   const recordBranchProbe = (thenTaken, elseTaken) => {
     if (!ctx || !ctx.probes) return;
     const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
@@ -311,6 +315,10 @@ async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, 
       elseTaken: !!elseTaken,
     });
   };
+  if (rawCond && rawCond.kind === D.V.BOTTOM) {
+    recordBranchProbe(false, false);
+    return;
+  }
   // Layer 2 (constant fold): concrete truthiness decides
   // the branch unambiguously.
   const truthy = D.truthiness(cond);

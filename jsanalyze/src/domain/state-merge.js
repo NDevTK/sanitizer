@@ -905,6 +905,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           if (!cur || cur.kind === V.BOTTOM || seenVals.has(cur)) continue;
           seenVals.add(cur);
           if (cur.kind === V.OBJECT && cur.objId) addId(cur.objId);
+          else if (cur._proxyRevokeTarget) addId(cur._proxyRevokeTarget);
           else if (cur.kind === V.CLOSURE) {
             if (cur.fnCell) addId(cur.fnCell);
             if (Array.isArray(cur.captures)) {

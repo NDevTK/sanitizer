@@ -92,9 +92,10 @@ function createCells(deps) {
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
-    const existing = D.overlayGet(state.heap, objId);
+    const existing = D.overlayGetRaw(state.heap, objId);
     let finalCell;
     if (existing) {
+      D.overlayGet(state.heap, objId);
       const rhs = (!preserveNonSummary && tagged && !tagged.isSummary)
         ? Object.freeze(Object.assign({}, tagged, { isSummary: true }))
         : tagged;
@@ -129,7 +130,7 @@ function createCells(deps) {
 
   function replaceHeapCell(state, objId, cell, weak) {
     if (weak) return writeHeapCell(state, objId, cell, true);
-    const prevCell = D.overlayGet(state.heap, objId);
+    const prevCell = D.overlayGetRaw(state.heap, objId);
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
@@ -620,6 +621,10 @@ function createCells(deps) {
       const pc = D.overlayGet(state.heap, cur);
       if (!pc) continue;
       if (pc.protoUnknown || pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'any')) return false;
+      if (pc.kind && pc.kind !== 'Object' && pc.kind !== 'object' && pc.kind !== 'Arguments' &&
+          !(isArr && pc.kind === 'Array') && !(isClosedCollection && pc.kind === cell.kind)) {
+        return false;
+      }
       const nextIds = D.cellProtoIds(pc);
       for (let ni = 0; ni < nextIds.length; ni++) {
         if (!seen.has(nextIds[ni])) protoWork.push(nextIds[ni]);
@@ -878,7 +883,7 @@ function createCells(deps) {
       const hid = queue.shift();
       if (!hid || visited.has(hid)) continue;
       visited.add(hid);
-      const hc = D.overlayGet(state.heap, hid);
+      const hc = D.overlayGetField(state.heap, hid, trapName);
       if (!hc) {
         if (hid !== 'builtin:Object.prototype') mayFallThrough = true;
         continue;
@@ -943,8 +948,9 @@ function createCells(deps) {
       const cur = stack.pop();
       if (!cur || cur.kind === D.V.BOTTOM) continue;
       if (cur.kind === D.V.OBJECT && cur.objId) {
-        const cell = D.overlayGet(state.heap, cur.objId);
-        if (cell && cell.kind === 'Proxy') {
+        const rawCell = D.overlayGetRaw(state.heap, cur.objId);
+        if (rawCell && rawCell.kind === 'Proxy') {
+          const cell = D.overlayGetStruct(state.heap, cur.objId) || rawCell;
           hadProxy = true;
           const rk = proxyRevokedKind(cell);
           if (rk === 'definite') {
@@ -1235,6 +1241,35 @@ function createCells(deps) {
       if (ac.isDomCell || ac.kind === 'ClosureCell' || ac.kind === 'Env' ||
           ac.kind === 'ModuleNamespace' || ac.kind === 'RegExp' || ac.kind === 'Date' ||
           ac.kind === 'Promise' || ac.kind === 'Function' || ac.kind === 'Generator') {
+        continue;
+      }
+      if (ac.kind === 'Proxy') {
+        // ECMA-262 §10.5: [[ProxyTarget]] and [[ProxyHandler]] are private
+        // internal slots. An opaque callee can never read or mutate
+        // [[ProxyHandler]] directly, and cannot mutate [[ProxyTarget]] when
+        // every handler variant intercepts writes via `set` / `defineProperty` /
+        // `deleteProperty` traps; only a transparent pass-through proxy allows
+        // direct mutation of [[ProxyTarget]].
+        const hVal = D.cellMeta(ac, 'proxyHandler');
+        const tVal = D.cellMeta(ac, 'proxyTarget');
+        if (tVal) {
+          let hasMutatingTrap = false;
+          const hVars = hVal ? D.disjunctVariants(hVal) : [];
+          if (hVars.length > 0) {
+            hasMutatingTrap = true;
+            for (let hi = 0; hi < hVars.length; hi++) {
+              const hv = hVars[hi];
+              const hc = (hv && hv.kind === D.V.OBJECT && hv.objId)
+                ? D.overlayGet(nextState.heap, hv.objId) : null;
+              if (!hc || !hc.fields ||
+                  (!hc.fields.set && !hc.fields.defineProperty && !hc.fields.deleteProperty)) {
+                hasMutatingTrap = false;
+                break;
+              }
+            }
+          }
+          if (!hasMutatingTrap) enqueueVal(tVal);
+        }
         continue;
       }
       D.forEachCellValue(ac, enqueueVal);

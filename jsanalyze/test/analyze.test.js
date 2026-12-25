@@ -221,6 +221,35 @@ const tests = [
       assert(Array.isArray(serialized.probes) && serialized.probes.length === tr.probes.length, 'serializeTrace preserves trace.probes');
     },
   },
+  {
+    name: 'analyze: closedWorld skips uncalled global exports and top-level onCall/onFlow hooks compose with watchers',
+    fn: async () => {
+      const code = [
+        'window.unusedLibFn = function(x) { document.body.innerHTML = x; };',
+        'window.usedLibFn = function(y) { document.getElementById("out").innerHTML = y; };',
+        'window.usedLibFn(location.hash);',
+      ].join('\n');
+      const seenCalls = [];
+      const seenFlowsTop = [];
+      const seenFlowsWatcher = [];
+      const trClosed = await analyze(code, {
+        z3: false,
+        closedWorld: true,
+        onCall(info) { seenCalls.push(info); },
+        onFlow(flow) { seenFlowsTop.push(flow); },
+        watchers: {
+          onFinding(flow) { seenFlowsWatcher.push(flow); },
+        },
+      });
+      assertEqual(trClosed.partial, false);
+      assertEqual(trClosed.taintFlows.length, 1, 'closedWorld skips uncalled window.unusedLibFn and analyzes called window.usedLibFn');
+      assert(trClosed.assumptions.some(a => a.reason === 'environmental' && /closed-world/i.test(a.details)),
+        'closedWorld records an explicit environmental assumption when skipping synthetic entry points');
+      assert(seenCalls.length >= 1, 'top-level options.onCall fired during analysis');
+      assertEqual(seenFlowsTop.length, 1, 'top-level options.onFlow fired for emitted finding');
+      assertEqual(seenFlowsWatcher.length, 1, 'watchers.onFinding composed alongside options.onFlow');
+    },
+  },
 ];
 
 module.exports = { tests };

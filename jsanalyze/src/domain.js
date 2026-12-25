@@ -125,6 +125,7 @@ module.exports = {
   invalidateDynIdxForObj: dynIdxMod.invalidateDynIdxForObj,
   invalidateDynIdxForHeap: dynIdxMod.invalidateDynIdxForHeap,
   dropOpaqueDynIdx: stateMod.dropOpaqueDynIdx,
+  stripKeyFreshFromState: stateMod.stripKeyFreshFromState,
   OPAQUE_JSON_COV_ID: dynIdxMod.OPAQUE_JSON_COV_ID,
   OPAQUE_JSON_OR_PROTO_COV_ID: dynIdxMod.OPAQUE_JSON_OR_PROTO_COV_ID,
   DYN_IDX_STD_CTORS: dynIdxMod.DYN_IDX_STD_CTORS,

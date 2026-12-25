@@ -1140,7 +1140,8 @@ function createAlloc(deps) {
     }
     const cell = Object.freeze(cellObj);
     noteObjectAllocation(ctx, state, objId);
-    const existingCell = D.overlayGet(state.heap, objId);
+    const existingCell = D.overlayGetRaw(state.heap, objId);
+    if (existingCell) D.overlayGet(state.heap, objId);
     let inRecReentry = false;
     if (existingCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;

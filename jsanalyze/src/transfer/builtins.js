@@ -36,6 +36,7 @@ function createBuiltins(deps) {
   const {
     hasOwn, resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
     propLookupForVariant, isDefinitelyNotCallable, isArrayCell, inspectArrayCell,
+    replaceHeapCell,
   } = deps;
   const baseDeps = Object.assign(Object.create(deps), {
     decodeBase64Strict,
@@ -294,13 +295,80 @@ function createBuiltins(deps) {
       return null;
     }
     const isDirectMemberCall = !!(callee && callee.kind !== D.V.BOUND_METHOD && instr.thisArg);
+    const isFunctionProtoInvoke = !!(callee && callee.kind === D.V.BOUND_METHOD &&
+      callee.ownerType === 'Function' &&
+      (callee.methodName === 'call' || callee.methodName === 'apply' || callee.methodName === 'bind'));
     if (isDirectMemberCall && isDefinitelyNotCallable(ctx, state, instr, callee, thisValue)) {
       return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
     }
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 1) {
+      if (isFunctionProtoInvoke && isDefinitelyNotCallable(ctx, state, { methodName: null }, variants[0], null)) {
+        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
       const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
-      return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
+      if (singleRes) return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
+      const v0 = variants[0];
+      if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
+          v0 && v0.kind === D.V.OBJECT && v0.objId && callee && callee.kind !== D.V.BOTTOM) {
+        const tvCell = D.overlayGet(state.heap, v0.objId);
+        if (tvCell && !tvCell.isDomCell && (tvCell.kind === 'Object' || tvCell.kind === 'object')) {
+          const cVars = D.disjunctVariants(callee);
+          let hasArrayBm = false;
+          let hasOtherCallable = false;
+          let hasNonCallable = false;
+          for (let ci = 0; ci < cVars.length; ci++) {
+            const cv = cVars[ci];
+            if (!cv || cv.kind === D.V.BOTTOM) continue;
+            if (cv.kind === D.V.BOUND_METHOD && cv.ownerType === 'Array' && cv.methodName === instr.methodName) {
+              hasArrayBm = true;
+            } else if (isDefinitelyNotCallable(ctx, state, { methodName: null }, cv, null)) {
+              hasNonCallable = true;
+            } else {
+              hasOtherCallable = true;
+              break;
+            }
+          }
+          if (hasArrayBm && !hasOtherCallable) {
+            const kArgs = effectiveArgs.length;
+            const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
+            let nextStateObj = state;
+            if (!tvCell.frozen) {
+              const nf = Object.assign(Object.create(null), tvCell.fields);
+              if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
+                nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
+              }
+              const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
+              if (kArgs > 0) {
+                const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
+                if (argAcc && argAcc.kind !== D.V.BOTTOM) {
+                  nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
+                  nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
+                  delete nextMeta.computedWriteKey;
+                  delete nextMeta.cwSpecialTracked;
+                  delete nextMeta.cwCopiedFrom;
+                }
+              }
+              const updatedCell = Object.freeze(Object.assign({}, tvCell, {
+                fields: Object.freeze(nf),
+                meta: Object.freeze(nextMeta),
+              }));
+              nextStateObj = replaceHeapCell(state, v0.objId, updatedCell, false);
+            }
+            const mayThrow = hasNonCallable || !!(tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable);
+            if (mayThrow) nextStateObj = D.setMayThrow(nextStateObj, true);
+            return propagateBuiltinVia(ctx, { state: nextStateObj, value: retLen, mayThrow }, thisValue, effectiveArgs, state, loc);
+          }
+        }
+      }
+      const canExpandV0 = !!(v0 && v0.kind === D.V.OPAQUE && !v0.domCell && (
+        (v0.typeNames && v0.typeNames.size > 1) ||
+        ((!v0.typeName || (v0.typeName === 'Object' && !v0.notArray)) && (
+          (v0.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) ||
+          (v0.jsonOrProto && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
+        ))
+      ));
+      if (!canExpandV0) return null;
     }
     state = D.freezeState(state);
     const savedInstrThrew = ctx.step.instrThrew;
@@ -349,10 +417,87 @@ function createBuiltins(deps) {
       }
       loopVariants = coalesced.remaining;
     }
-    for (const tv of loopVariants) {
+    const expandedVariants = [];
+    const jsonTypesClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated));
+    const jsonOrProtoClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated));
+    for (let li = 0; li < loopVariants.length; li++) {
+      const lv = loopVariants[li];
+      if (lv && lv.kind === D.V.OPAQUE && !lv.domCell) {
+        if (lv.typeNames && lv.typeNames.size > 1) {
+          const hasArr = lv.typeNames.has('Array');
+          for (const tn of lv.typeNames) {
+            const copy = Object.assign({}, lv, { typeName: tn });
+            delete copy.typeNames;
+            if (tn === 'Object' && hasArr) copy.notArray = true;
+            if (tn !== 'Object' && tn !== 'Array') delete copy.objectOrNull;
+            expandedVariants.push(Object.freeze(copy));
+          }
+          continue;
+        }
+        const expandJson = !!(lv.jsonDecoded && jsonTypesClean);
+        const expandJp = !expandJson && !!(lv.jsonOrProto && jsonOrProtoClean);
+        if (expandJson || expandJp) {
+          if (!lv.typeName) {
+            if (!lv.notArray) {
+              const ca = Object.assign({}, lv, { typeName: 'Array' });
+              delete ca.objectOrNull;
+              expandedVariants.push(Object.freeze(ca));
+            }
+            const co = Object.assign({}, lv, { typeName: 'Object', notArray: true });
+            delete co.objectOrNull;
+            expandedVariants.push(Object.freeze(co));
+            if (expandJp) {
+              const cf = Object.assign({}, lv, { typeName: 'Function' });
+              delete cf.notArray;
+              delete cf.objectOrNull;
+              expandedVariants.push(Object.freeze(cf));
+            }
+            if (!lv.objectOrNull) {
+              for (const ptn of ['String', 'Number', 'Boolean']) {
+                const cp = Object.assign({}, lv, { typeName: ptn });
+                delete cp.notArray;
+                delete cp.notNull;
+                expandedVariants.push(Object.freeze(cp));
+              }
+            }
+            if (!lv.notNull) {
+              expandedVariants.push(D.concrete(null, 'null', loc, lv.labels));
+            }
+            continue;
+          }
+          if (lv.typeName === 'Object' && !lv.notArray) {
+            const ca = Object.assign({}, lv, { typeName: 'Array' });
+            delete ca.objectOrNull;
+            expandedVariants.push(Object.freeze(ca));
+            const co = Object.assign({}, lv, { typeName: 'Object', notArray: true });
+            delete co.objectOrNull;
+            expandedVariants.push(Object.freeze(co));
+            continue;
+          }
+        }
+      }
+      expandedVariants.push(lv);
+    }
+    const checkPerVariantCallee = isDirectMemberCall &&
+      (callee.kind === D.V.DISJUNCT || (variants.length === 1 && expandedVariants.length > 1));
+    // Pre-check non-callable variants against the pre-call state before any
+    // surviving disjunct arm mutates `ctx.opaque` flags (mutually exclusive
+    // receiver variants do not execute sequentially).
+    const runnableVariants = [];
+    for (let evi = 0; evi < expandedVariants.length; evi++) {
+      const tv = expandedVariants[evi];
+      if (isFunctionProtoInvoke && isDefinitelyNotCallable(ctx, state, { methodName: null }, tv, null)) {
+        anyHandled = true;
+        anyThrew = true;
+        throwingThis.push(tv);
+        joinThrowState(state);
+        const te = D.opaque([], 'TypeError', loc);
+        thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+        continue;
+      }
       let cachedTvCallee;
       let hasCachedTvCallee = false;
-      if (isDirectMemberCall && callee.kind === D.V.DISJUNCT) {
+      if (checkPerVariantCallee) {
         cachedTvCallee = propLookupForVariant(ctx, state, tv, {
           object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
         }, loc);
@@ -367,6 +512,10 @@ function createBuiltins(deps) {
           continue;
         }
       }
+      runnableVariants.push({ tv, cachedTvCallee, hasCachedTvCallee });
+    }
+    for (let rvi = 0; rvi < runnableVariants.length; rvi++) {
+      const { tv, cachedTvCallee, hasCachedTvCallee } = runnableVariants[rvi];
       ctx.step.instrThrew = false;
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
       if (r) {
@@ -408,25 +557,162 @@ function createBuiltins(deps) {
           joinVariantState(s2);
           outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
         } else {
-          const tvCallee = hasCachedTvCallee ? cachedTvCallee : propLookupForVariant(ctx, state, tv, {
+          let tvCallee = hasCachedTvCallee ? cachedTvCallee : propLookupForVariant(ctx, state, tv, {
             object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
           }, loc);
-          if (isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
+          let tvState = state;
+          let isProxyTv = false;
+          if (isDirectMemberCall && tv && tv.kind === D.V.OBJECT && tv.objId) {
+            const tvCell = D.overlayGetRaw(state.heap, tv.objId);
+            if (tvCell && tvCell.kind === 'Proxy') {
+              isProxyTv = true;
+              const pr = await _arrayHelpers.readProxyProp(ctx, state, instr, tv, instr.methodName, loc);
+              tvState = pr.state;
+              if (pr.revoked) {
+                anyThrew = true;
+                throwingThis.push(tv);
+                joinThrowState(tvState);
+                const te = D.opaque([], 'TypeError', loc);
+                thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+                continue;
+              }
+              if (pr.value) tvCallee = pr.value;
+            }
+          }
+          if (isDefinitelyNotCallable(ctx, tvState, isProxyTv ? { methodName: null } : instr, tvCallee, isProxyTv ? null : tv)) {
             anyThrew = true;
             throwingThis.push(tv);
-            joinThrowState(state);
+            joinThrowState(tvState);
             const te = D.opaque([], 'TypeError', loc);
             thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
             continue;
           }
+          if (isProxyTv && _arrayHelpers.PROXY_ARRAY_MUTATE_METHODS.has(instr.methodName) &&
+              tvCallee && tvCallee.kind !== D.V.BOTTOM) {
+            const cVars = D.disjunctVariants(tvCallee);
+            let hasArrayBm = false;
+            let hasOtherCallable = false;
+            let hasNonCallable = false;
+            for (let ci = 0; ci < cVars.length; ci++) {
+              const cv = cVars[ci];
+              if (!cv || cv.kind === D.V.BOTTOM) continue;
+              if (cv.kind === D.V.BOUND_METHOD && cv.ownerType === 'Array' && cv.methodName === instr.methodName) {
+                hasArrayBm = true;
+              } else if (isDefinitelyNotCallable(ctx, tvState, { methodName: null }, cv, null)) {
+                hasNonCallable = true;
+              } else {
+                hasOtherCallable = true;
+                break;
+              }
+            }
+            if (hasArrayBm && !hasOtherCallable) {
+              const gr = await _arrayHelpers.handleProxyArray(
+                ctx, tvState, instr, tv, effectiveArgs, loc, true, instr.methodName, null, true
+              );
+              if (gr) {
+                anyHandled = true;
+                if (hasNonCallable) {
+                  anyThrew = true;
+                  anyMayThrow = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+                }
+                const gDefThrew = !!(gr.threw || ctx.step.instrThrew || D.isDefiniteThrow(gr.state));
+                if (gDefThrew) {
+                  anyThrew = true;
+                  throwingThis.push(tv);
+                  joinThrowState(gr.state);
+                  const gErr = gr.thrownValue || D.pendingThrown(gr.state) || D.opaque([], 'Error', loc);
+                  thrownAcc = thrownAcc ? D.join(thrownAcc, gErr, ctx.typeDB) : gErr;
+                } else {
+                  survivingThis.push(tv);
+                  joinVariantState(gr.state);
+                  allThrew = false;
+                  if (gr.mayThrow || D.mayThrow(gr.state)) anyMayThrow = true;
+                  if (gr.value && gr.value.kind !== D.V.BOTTOM) {
+                    outVal = outVal ? D.join(outVal, gr.value, ctx.typeDB) : gr.value;
+                  }
+                }
+                continue;
+              }
+            }
+          }
+          // ECMA-262 §23.1.3.20 / §23.1.3.32: `Array.prototype.push` and
+          // `Array.prototype.unshift` are generic and operate on any ordinary
+          // Object inheriting from `Array.prototype` (e.g. `Object.create(arr)`),
+          // writing elements by numeric index and updating `length` to a Number.
+          if (!isProxyTv && (instr.methodName === 'push' || instr.methodName === 'unshift') &&
+              tv && tv.kind === D.V.OBJECT && tv.objId && tvCallee && tvCallee.kind !== D.V.BOTTOM) {
+            const tvCell = D.overlayGet(tvState.heap, tv.objId);
+            if (tvCell && !tvCell.isDomCell && (tvCell.kind === 'Object' || tvCell.kind === 'object')) {
+              const cVars = D.disjunctVariants(tvCallee);
+              let hasArrayBm = false;
+              let hasOtherCallable = false;
+              let hasNonCallable = false;
+              for (let ci = 0; ci < cVars.length; ci++) {
+                const cv = cVars[ci];
+                if (!cv || cv.kind === D.V.BOTTOM) continue;
+                if (cv.kind === D.V.BOUND_METHOD && cv.ownerType === 'Array' && cv.methodName === instr.methodName) {
+                  hasArrayBm = true;
+                } else if (isDefinitelyNotCallable(ctx, tvState, { methodName: null }, cv, null)) {
+                  hasNonCallable = true;
+                } else {
+                  hasOtherCallable = true;
+                  break;
+                }
+              }
+              if (hasArrayBm && !hasOtherCallable) {
+                anyHandled = true;
+                if (hasNonCallable) {
+                  anyThrew = true;
+                  anyMayThrow = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
+                }
+                if (tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable) {
+                  anyMayThrow = true;
+                }
+                const kArgs = effectiveArgs.length;
+                const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
+                let nextStateObj = tvState;
+                if (!tvCell.frozen) {
+                  const nf = Object.assign(Object.create(null), tvCell.fields);
+                  if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
+                    nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
+                  }
+                  const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
+                  if (kArgs > 0) {
+                    const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
+                    if (argAcc && argAcc.kind !== D.V.BOTTOM) {
+                      nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
+                      nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
+                      delete nextMeta.computedWriteKey;
+                      delete nextMeta.cwSpecialTracked;
+                      delete nextMeta.cwCopiedFrom;
+                    }
+                  }
+                  const updatedCell = Object.freeze(Object.assign({}, tvCell, {
+                    fields: Object.freeze(nf),
+                    meta: Object.freeze(nextMeta),
+                  }));
+                  nextStateObj = replaceHeapCell(tvState, tv.objId, updatedCell, true);
+                }
+                survivingThis.push(tv);
+                joinVariantState(nextStateObj);
+                allThrew = false;
+                outVal = outVal ? D.join(outVal, retLen, ctx.typeDB) : retLen;
+                continue;
+              }
+            }
+          }
           allThrew = false;
           survivingThis.push(tv);
-          joinVariantState(state);
+          joinVariantState(tvState);
           const reached = collectReachableHeapTaint(state, [tv, ...effectiveArgs]);
           let v2 = D.opaque(reached.chainIds, null, loc, reached.labels);
           if (tv && tv.kind === D.V.OPAQUE && tv.jsonDecoded && !tv.domCell &&
               instr.methodName === 'slice' &&
-              !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.arrayNonIdxMutated))) {
+              !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.arrayNonIdxMutated || ctx.opaque.arraySparseMutated))) {
             const sliceTampered = (pid) => {
               const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
               if (!pc) return false;

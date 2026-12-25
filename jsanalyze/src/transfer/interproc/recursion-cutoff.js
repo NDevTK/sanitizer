@@ -12,6 +12,7 @@ const D = require('../../domain.js');
 const BOUNDS = require('../../bounds.js');
 const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
+const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const {
   canParamBeMutatedAtCall,
   delegateSccMember,
@@ -364,14 +365,14 @@ function handleRecursionCutoff(args) {
             if (kv.kind === D.V.CONCRETE) return typeof kv.value === 'number' || (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
             if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) return kv.values.every(x => typeof x === 'number' || (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
             if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+            if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
+                !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) return true;
             return false;
           });
           if (keyMayBeNonIdx) {
-            const prevCw = D.cellMeta(nc, 'computedWrite');
-            nc = D.cellWithMeta(nc, 'computedWrite', prevCw ? D.join(prevCw, writeVal, ctx.typeDB) : writeVal);
             const keyMeta = D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB);
-            const prevCwKey = D.cellMeta(nc, 'computedWriteKey');
-            nc = D.cellWithMeta(nc, 'computedWriteKey', prevCw ? (prevCwKey ? D.join(prevCwKey, keyMeta, ctx.typeDB) : D.opaque([], 'String', loc)) : keyMeta);
+            const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB);
+            nc = D.cellPatchMaps(nc, { meta: cwPatch });
           }
         }
         nc = applySymDelta(applyProtoDelta(nc));
@@ -384,10 +385,10 @@ function handleRecursionCutoff(args) {
         if (!writeVal && !protoMut && !symMut) return true;
         let nc = c;
         if (writeVal) {
-          nc = D.cellWithMeta(nc, 'computedWrite', writeVal);
-          if (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM) {
-            nc = D.cellWithMeta(nc, 'computedWriteKey', D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB));
-          }
+          const keyMeta = (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM)
+            ? D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB) : null;
+          const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB);
+          nc = D.cellPatchMaps(nc, { meta: cwPatch });
         }
         nc = applySymDelta(applyProtoDelta(nc));
         state = D.withHeap(state, D.overlaySet(state.heap, oid, nc));

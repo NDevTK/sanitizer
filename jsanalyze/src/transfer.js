@@ -1467,7 +1467,7 @@ const {
   'iteratedElementTypeForValue', 'getCapturedSlotKeySet',
   'currentEnvCellId', 'evalObjectHasKey', 'markMayThrow', 'markDefiniteThrow',
   'markEscapedArgsValue', 'recordCallTaintEscapes',
-  'unresolvedCalleeReason', 'isDefinitelyNotCallable', 'resolveCallReturnViaDB', 'applyCallWrites',
+  'unresolvedCalleeReason', 'isNonCallableValue', 'isDefinitelyNotCallable', 'resolveCallReturnViaDB', 'applyCallWrites',
   'siteObjId', 'applyConstructValue', 'getSpreadTail', 'withSpreadTail', 'allocRestArray', 'writeHeapCell',
   'implicitCallInstr',
   'recordSourceDelivery', 'sourceLabelToReason', 'maybeEmitSinkFlowForCall',

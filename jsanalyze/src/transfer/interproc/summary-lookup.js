@@ -183,6 +183,28 @@ function lookupCallSummary(args) {
           if (va === vb) continue;
           if (valueFlowMetaSig(va) !== valueFlowMetaSig(vb)) return false;
         }
+        for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+          const mName = D.CELL_VALUE_MAPS[mi];
+          if (mName === 'fields') continue;
+          const ma = ca[mName];
+          const mb = cb[mName];
+          if (ma === mb) continue;
+          if (!ma || !mb) {
+            const m = ma || mb;
+            for (const k in m) {
+              if (Object.prototype.hasOwnProperty.call(m, k) && valueFlowMetaSig(m[k]) !== '') return false;
+            }
+            continue;
+          }
+          for (const k in ma) {
+            if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+            if (ma[k] !== mb[k] && valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
+          }
+          for (const k in mb) {
+            if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
+            if (valueFlowMetaSig(mb[k]) !== '') return false;
+          }
+        }
         return true;
       };
       const recordGuardMiss = () => {
@@ -680,10 +702,15 @@ function lookupCallSummary(args) {
                 }
               }
               if (h.obsInc && (h.obsSnap || h.sccObsSnap)) {
-                if (liveRf !== h.rf) {
+                if (liveRf !== h.rf || liveRf.pass !== h.pass) {
                   if (h.obsSnap) mergeRecPassObs(liveRf.obs, h.obsSnap, ctx.typeDB);
                   if (h.sccObsSnap) {
+                    if (!liveRf.sccMembers) liveRf.sccMembers = new Set();
                     for (const [mk, mSnap] of h.sccObsSnap) {
+                      if (!liveRf.sccMembers.has(mk)) {
+                        liveRf.sccMembers.add(mk);
+                        liveRf.sccMemberAddedThisPass = true;
+                      }
                       mergeRecPassObs(getOrCreateSccObs(liveRf, mk), mSnap, ctx.typeDB);
                     }
                   }
@@ -705,6 +732,37 @@ function lookupCallSummary(args) {
     else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id }, missDetail);
   }
   if (cacheHit) {
+    if (calleeResult && calleeResult.obsReplayList && calleeResult.obsReplayList.length > 0 &&
+        state.callStack && state.callStack.length > 0) {
+      const obsList = calleeResult.obsReplayList;
+      for (let oi = 0; oi < obsList.length; oi++) {
+        const h = obsList[oi];
+        if (!h.obsInc || (!h.obsSnap && !h.sccObsSnap)) continue;
+        let liveRf = null;
+        for (let ai = 0; ai < state.callStack.length; ai++) {
+          const af = state.callStack[ai];
+          if (af && af.recFixpoint && af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey) {
+            liveRf = af.recFixpoint;
+            break;
+          }
+        }
+        if (!liveRf) continue;
+        if (liveRf !== h.rf || liveRf.pass !== h.pass) {
+          if (h.obsSnap) mergeRecPassObs(liveRf.obs, h.obsSnap, ctx.typeDB);
+          if (h.sccObsSnap) {
+            if (!liveRf.sccMembers) liveRf.sccMembers = new Set();
+            for (const [mk, mSnap] of h.sccObsSnap) {
+              if (!liveRf.sccMembers.has(mk)) {
+                liveRf.sccMembers.add(mk);
+                liveRf.sccMemberAddedThisPass = true;
+              }
+              mergeRecPassObs(getOrCreateSccObs(liveRf, mk), mSnap, ctx.typeDB);
+            }
+          }
+        }
+        liveRf.obsCount = (liveRf.obsCount || 0) + 1;
+      }
+    }
     if (isAlphaHit && hitAlphaCanon && calleeResult &&
         (calleeResult.alphaRetRenamed || calleeResult.alphaSplitRenamed ||
          calleeResult.alphaPatchRenamed || calleeResult.alphaThrownRenamed)) {

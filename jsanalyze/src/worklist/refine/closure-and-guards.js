@@ -590,11 +590,19 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
     (v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) &&
       (v.typeName === 'Function' || v.boundCall || isGlobalCtorTypeName(v.typeName)))
   );
-  const isDefNonCallableObj = (v) => {
+  const isDefNonCallableObj = (v, _depth) => {
     if (v.kind === D.V.OBJECT) {
       if (v.objId && v.objId.startsWith('builtin:')) return v.objId !== 'builtin:Function.prototype';
       const c = cellOf(v);
-      return !!(c && c.kind !== 'Function' && c.kind !== 'Proxy' && !c.callable);
+      if (!c) return false;
+      if (c.kind === 'Proxy') {
+        // ECMA-262 §10.5.14: a Proxy has [[Call]] iff its [[ProxyTarget]] is callable.
+        const pt = D.cellMeta(c, 'proxyTarget');
+        if ((_depth || 0) >= 4 || !pt) return false;
+        const tvs = D.disjunctVariants(pt);
+        return tvs.length > 0 && tvs.every(tv => isDefNonCallableObj(tv, (_depth || 0) + 1));
+      }
+      return !!(c.kind !== 'Function' && !c.callable);
     }
     if (v.kind === D.V.OPAQUE) {
       if (v.jsonDecoded && (v.typeName === 'Object' || v.typeName === 'Array' || (!v.typeName && v.objectOrNull && v.notNull))) {
@@ -609,6 +617,24 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
   if ((isDefCallable(av) && isDefNonCallableObj(bv)) || (isDefCallable(bv) && isDefNonCallableObj(av))) {
     return true;
   }
+  // ECMA-262 §7.2.15: a realm intrinsic BOUND_METHOD or global constructor
+  // (`Object`, `Array`, `Function`, etc.) is never strictly equal to any user
+  // heap OBJECT (including a callable Proxy) or user CLOSURE; a CLOSURE is
+  // never strictly equal to an OBJECT cell other than its own `fnCell`.
+  const isNonDomHeapObj = (v) => !!(v.kind === D.V.OBJECT && v.objId && !D.isDomCellKey(v.objId));
+  const isIntrinsicGlobalCtor = (v) => !!(v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) && isGlobalCtorTypeName(v.typeName));
+  if ((isNonDomHeapObj(av) && isIntrinsicGlobalCtor(bv)) ||
+      (isNonDomHeapObj(bv) && isIntrinsicGlobalCtor(av))) {
+    return true;
+  }
+  if ((av.kind === D.V.OBJECT && bv.kind === D.V.BOUND_METHOD) ||
+      (bv.kind === D.V.OBJECT && av.kind === D.V.BOUND_METHOD)) {
+    return true;
+  }
+  if ((av.kind === D.V.OBJECT && bv.kind === D.V.CLOSURE && (!bv.fnCell || av.objId !== bv.fnCell)) ||
+      (bv.kind === D.V.OBJECT && av.kind === D.V.CLOSURE && (!av.fnCell || bv.objId !== av.fnCell))) {
+    return true;
+  }
   if (av.kind === D.V.CLOSURE && bv.kind === D.V.CLOSURE && av.fnCell && bv.fnCell && av.fnCell !== bv.fnCell) {
     return true;
   }
@@ -621,10 +647,10 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
       av.typeName !== bv.typeName) {
     return true;
   }
-  const jsonTreeClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonTreeMutated));
-  if (jsonTreeClean) {
-    const isEscapedIntoJson = (oid) => !!(oid && ctx &&
-      ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(oid));
+  const isEscapedIntoJson = (oid) => !!(oid && ctx &&
+    ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(oid));
+  const jsonClosureClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated));
+  if (jsonClosureClean) {
     const isJsonDisjFromNonJsonObj = (v) => !!(
       (v.kind === D.V.OBJECT && !isEscapedIntoJson(v.objId)) ||
       v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD ||
@@ -641,7 +667,9 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
         (bv.kind === D.V.OPAQUE && bv.jsonDecoded && isJsonDisjFromNonJsonObj(av))) {
       return true;
     }
-    if (av.kind === D.V.OPAQUE && av.jsonDecoded && av.jsonDepth &&
+    const jsonTreeClean = !(ctx && ctx.opaque.jsonTreeMutated);
+    if (jsonTreeClean &&
+        av.kind === D.V.OPAQUE && av.jsonDecoded && av.jsonDepth &&
         bv.kind === D.V.OPAQUE && bv.jsonDecoded && bv.jsonDepth &&
         (av.jsonDepth.hi < bv.jsonDepth.lo || bv.jsonDepth.hi < av.jsonDepth.lo)) {
       const isDefJsonObj = (v) => !!(
@@ -649,6 +677,128 @@ function strictEqVariantsDisjoint(av, bv, state, ctx) {
         (!v.typeName && !!(v.objectOrNull && v.notNull))
       );
       if (isDefJsonObj(av) || isDefJsonObj(bv)) return true;
+    }
+  }
+  // ECMA-262 §7.2.15 + §25.5.1: a `jsonOrProto` value comes either from
+  // `JSON.parse` or from a property of `Object`/`Array`/`Function`/`String`/
+  // `Number`/`Boolean` prototypes or constructors. Moving/splicing JSON values
+  // (`jsonTreeMutated`) or deleting properties (`jsonPropMutated`) can never
+  // introduce a non-escaped user heap object or Proxy into a `jsonOrProto`
+  // value as long as `!metaMutated`, `!jsonOrProtoMutated`, and those built-in
+  // prototypes/constructors contain no user-written objects or opaque/dynamic writes.
+  const jsonOrProtoClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated));
+  if (jsonOrProtoClean) {
+    const isEscapedIntoJsonOrProto = (oid) => !!(oid && ctx && (
+      (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(oid)) ||
+      (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(oid))
+    ));
+    const jsonOrProtoBuiltinsMaySupplyObjId = (targetId) => {
+      if (!state || !state.heap || !targetId) return true;
+      const builtinIds = [
+        'builtin:Object.prototype', 'builtin:Array.prototype', 'builtin:Function.prototype',
+        'builtin:String.prototype', 'builtin:Number.prototype', 'builtin:Boolean.prototype',
+        'dom:global:Object', 'dom:global:Array', 'dom:global:Function',
+        'dom:global:String', 'dom:global:Number', 'dom:global:Boolean',
+      ];
+      const visited = new Set();
+      const queue = [];
+      let maySupply = false;
+      const checkVal = (val) => {
+        if (maySupply || !val || val.kind === D.V.BOTTOM) return;
+        const vs = D.disjunctVariants(val);
+        for (let vi = 0; vi < vs.length; vi++) {
+          const vv = vs[vi];
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          if (vv.kind === D.V.CONCRETE || vv.kind === D.V.ONE_OF ||
+              vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN ||
+              vv.kind === D.V.BOUND_METHOD || vv.kind === D.V.CLOSURE ||
+              vv.kind === D.V.KEY_LIST) {
+            continue;
+          }
+          if (vv.kind === D.V.TOP) { maySupply = true; return; }
+          if (vv.kind === D.V.OBJECT) {
+            if (!vv.objId) { maySupply = true; return; }
+            if (vv.objId === targetId) { maySupply = true; return; }
+            if (!vv.objId.startsWith('builtin:') && !vv.objId.startsWith('dom:') &&
+                !visited.has(vv.objId)) {
+              visited.add(vv.objId);
+              queue.push(vv.objId);
+            }
+            continue;
+          }
+          if (vv.kind === D.V.OPAQUE) {
+            if (vv.jsonDecoded && jsonClosureClean && !isEscapedIntoJson(targetId)) continue;
+            if (vv.jsonOrProto && !isEscapedIntoJsonOrProto(targetId)) continue;
+            if (vv.typeName && !(vv.typeNames && vv.typeNames.size > 1) &&
+                (STRICT_EQ_PRIM_TNS.has(vv.typeName) || isGlobalCtorTypeName(vv.typeName))) {
+              continue;
+            }
+            maySupply = true;
+            return;
+          }
+        }
+      };
+      const inspectCell = (cid, isBuiltinRoot) => {
+        const c = D.overlayGet(state.heap, cid);
+        if (!c) return;
+        if (c.kind === 'Proxy') { maySupply = true; return; }
+        if (D.cellMeta(c, 'widened') && c.kind !== 'Array' &&
+            !D.cellMeta(c, 'any') && !D.cellMeta(c, 'computedWrite')) {
+          maySupply = true;
+          return;
+        }
+        if (c.protoUnknown) {
+          const po = D.cellMeta(c, 'protoOpaque');
+          if (!po || po.kind === D.V.BOTTOM) { maySupply = true; return; }
+          checkVal(po);
+          if (maySupply) return;
+        }
+        if (c.getters) {
+          for (const gk in c.getters) {
+            if (isBuiltinRoot && gk === '__proto__' && cid === 'builtin:Object.prototype') continue;
+            maySupply = true;
+            return;
+          }
+        }
+        if (c.symbolGetters && Object.keys(c.symbolGetters).length > 0) {
+          maySupply = true;
+          return;
+        }
+        D.forEachCellValue(c, (fv, mName, mk) => {
+          if (maySupply) return;
+          if (mName === 'fields' || mName === 'symbols') {
+            checkVal(fv);
+          } else if (mName === 'meta' &&
+              (mk === 'computedWrite' || mk === 'any' || mk === 'anySymbol' || mk === 'opaqueSource')) {
+            checkVal(fv);
+          }
+        });
+      };
+      for (let bi = 0; bi < builtinIds.length; bi++) {
+        const bid = builtinIds[bi];
+        visited.add(bid);
+        inspectCell(bid, true);
+        if (maySupply) return true;
+      }
+      while (queue.length > 0) {
+        const nextId = queue.pop();
+        inspectCell(nextId, false);
+        if (maySupply) return true;
+      }
+      return false;
+    };
+    const isFreshUserHeapObj = (v) => !!(
+      v && v.kind === D.V.OBJECT && v.objId &&
+      !v.objId.startsWith('builtin:') && !v.objId.startsWith('dom:') &&
+      !D.isDomCellKey(v.objId) && !isEscapedIntoJsonOrProto(v.objId)
+    );
+    if (av.kind === D.V.OPAQUE && av.jsonOrProto && isFreshUserHeapObj(bv) &&
+        !jsonOrProtoBuiltinsMaySupplyObjId(bv.objId)) {
+      return true;
+    }
+    if (bv.kind === D.V.OPAQUE && bv.jsonOrProto && isFreshUserHeapObj(av) &&
+        !jsonOrProtoBuiltinsMaySupplyObjId(av.objId)) {
+      return true;
     }
   }
   const isDefArray = (v) => !!(
@@ -1511,7 +1661,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
     }
     if (v.kind === D.V.OBJECT && v.objId && state.heap) {
-      const c = D.overlayGet(state.heap, v.objId);
+      const c = D.overlayGetField(state.heap, v.objId, prop);
       if (!c || c.kind === 'ClosureCell' || cellMayHaveGetterForProp(c, prop)) return v;
       const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
       const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));

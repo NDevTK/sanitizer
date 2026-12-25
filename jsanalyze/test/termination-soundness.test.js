@@ -897,10 +897,10 @@ const tests = [
         '}',
         'var out = walk({}, JSON.parse(location.hash.slice(1)));',
         'document.body.innerHTML = out.x;',
-      ].join('\n'), { z3: false, traceRecFixpoints: true });
+      ].join('\n'), { z3: false, profile: true });
       assertEqual(tFallback.partial, false, 'unseenArgKind fallback promotion must converge cleanly');
       assert(tFallback.taintFlows.length >= 1, 'unseenArgKind fallback must preserve taint flow');
-      const rfs = tFallback.recFixpoints || [];
+      const rfs = (tFallback.stats && tFallback.stats.worklist && tFallback.stats.worklist.recFixpoints) || [];
       assert(rfs.length === 0 || rfs[rfs.length - 1].converged,
         'recursive walk fixpoint must report converged=true (not exhaust maxRecPasses)');
     },

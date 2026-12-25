@@ -128,36 +128,46 @@ function cellWithMap(cell, mapName, key, value) {
   const hadAbsent = !!(absentProp && cell[absentProp] && cell[absentProp].has(key));
   const hadPrevKey = !!(prev && Object.prototype.hasOwnProperty.call(prev, key));
   const prevVal = hadPrevKey ? prev[key] : undefined;
-  if (!hadAbsent && hadPrevKey) {
+  const droppingCwSpecial = !!(mapName === 'meta' && key === 'computedWrite' &&
+    prev && Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked'));
+  if (!hadAbsent && hadPrevKey && !droppingCwSpecial) {
     if (prevVal === value || (valueEquivalentForMerge(prevVal, value) && sameAssumptionIds(prevVal, value))) {
       return cell;
     }
   }
   const next = Object.assign(Object.create(null), prev || null);
   next[key] = value;
+  if (droppingCwSpecial) {
+    delete next.cwSpecialTracked;
+    delete next.cwProto;
+    delete next.cwCtor;
+    delete next.cwPrototype;
+  }
   const frozenNext = Object.freeze(next);
-  if (prev) {
-    const ph = _valueMapHashMemo.get(prev);
-    if (ph) {
-      let h1 = ph.h1;
-      let h2 = ph.h2;
-      let count = ph.count;
-      if (hadPrevKey) {
-        h1 = (h1 - mapEntryHash1(key, prevVal)) >>> 0;
-        h2 = (h2 - mapEntryHash2(key, prevVal)) >>> 0;
-      } else {
-        count++;
+  if (!droppingCwSpecial) {
+    if (prev) {
+      const ph = _valueMapHashMemo.get(prev);
+      if (ph) {
+        let h1 = ph.h1;
+        let h2 = ph.h2;
+        let count = ph.count;
+        if (hadPrevKey) {
+          h1 = (h1 - mapEntryHash1(key, prevVal)) >>> 0;
+          h2 = (h2 - mapEntryHash2(key, prevVal)) >>> 0;
+        } else {
+          count++;
+        }
+        h1 = (h1 + mapEntryHash1(key, value)) >>> 0;
+        h2 = (h2 + mapEntryHash2(key, value)) >>> 0;
+        _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
       }
-      h1 = (h1 + mapEntryHash1(key, value)) >>> 0;
-      h2 = (h2 + mapEntryHash2(key, value)) >>> 0;
-      _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
+    } else {
+      _valueMapHashMemo.set(frozenNext, {
+        count: 1,
+        h1: mapEntryHash1(key, value),
+        h2: mapEntryHash2(key, value),
+      });
     }
-  } else {
-    _valueMapHashMemo.set(frozenNext, {
-      count: 1,
-      h1: mapEntryHash1(key, value),
-      h2: mapEntryHash2(key, value),
-    });
   }
   const out = Object.assign({}, cell);
   out[mapName] = frozenNext;
@@ -324,6 +334,15 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
         const k = keys[ki];
         if (upd[k] === undefined) delete next[k];
         else next[k] = upd[k];
+      }
+      if (mName === 'meta' &&
+          Object.prototype.hasOwnProperty.call(upd, 'computedWrite') &&
+          upd.computedWrite !== undefined &&
+          !Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked')) {
+        delete next.cwSpecialTracked;
+        delete next.cwProto;
+        delete next.cwCtor;
+        delete next.cwPrototype;
       }
       if (mName === 'fields' || Object.keys(next).length > 0) {
         out[mName] = Object.freeze(next);
@@ -772,6 +791,17 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
       if (!bothDh) {
         if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
         delete nextMeta.domSubtreeHtml;
+      }
+    }
+    if (hasOwnProp(cell.meta, 'cwSpecialTracked')) {
+      const aCwOk = !hasOwnProp(a.meta, 'computedWrite') || hasOwnProp(a.meta, 'cwSpecialTracked');
+      const bCwOk = !hasOwnProp(b.meta, 'computedWrite') || hasOwnProp(b.meta, 'cwSpecialTracked');
+      if (!(aCwOk && bCwOk)) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.cwSpecialTracked;
+        delete nextMeta.cwProto;
+        delete nextMeta.cwCtor;
+        delete nextMeta.cwPrototype;
       }
     }
     if (nextMeta) {
@@ -1229,6 +1259,9 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
       const aUnboundedProto = !!(ca.protoUnknown && !(ma && hasOwnProp(ma, 'protoOpaque')));
       const bUnboundedProto = !!(cb.protoUnknown && !(mb && hasOwnProp(mb, 'protoOpaque')));
       if (aUnboundedProto && !bUnboundedProto) return false;
+      const aUnboundedCw = !!(ma && hasOwnProp(ma, 'computedWrite') && !hasOwnProp(ma, 'cwSpecialTracked'));
+      const bUnboundedCw = !!(mb && hasOwnProp(mb, 'computedWrite') && !hasOwnProp(mb, 'cwSpecialTracked'));
+      if (aUnboundedCw && !bUnboundedCw) return false;
       if (mb && (hasOwnProp(mb, 'splitSource') || hasOwnProp(mb, 'splitSep'))) {
         if (!ma || !hasOwnProp(ma, 'splitSource') || !hasOwnProp(ma, 'splitSep')) return false;
       }
@@ -1247,6 +1280,9 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
             continue;
           }
           if (f === 'protoOpaque' && bUnboundedProto) continue;
+          if ((f === 'cwSpecialTracked' || f === 'cwProto' || f === 'cwCtor' || f === 'cwPrototype') && bUnboundedCw) {
+            continue;
+          }
           const va = ma[f] || bottom();
           const vb = (mb && mb[f]) || bottom();
           if (!leq(va, vb, db, null, ignoreAssumptions)) return false;

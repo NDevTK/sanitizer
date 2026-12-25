@@ -480,6 +480,10 @@ function collectFunctionExitSummary(
 
   if (isTopFn && exitState) ctx.walk.liveTopState = exitState;
 
+  if (exitVariants.length > 0 && !returnValue) {
+    returnValue = D.bottom();
+  }
+
   return {
     exitState,
     exitVariants,

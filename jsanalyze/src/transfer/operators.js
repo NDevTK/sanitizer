@@ -708,58 +708,103 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   }
 
   // Strict equality (`===` / `!==`) between values of provably disjoint JS
-  // runtime `typeof` / null tags (e.g. `false === Opaque('String')`,
-  // `void 0 !== strPattern`, `42 === Opaque('String')`) always folds to a
-  // definite boolean and never emits a cross-sort SMT formula.
+  // runtime `typeof` / null tag sets (e.g. `Disj(Object|Array) === Disj(1|undefined)`,
+  // `false === Opaque('String')`, `Symbol === Opaque(jsonDecoded)`) always folds
+  // to a definite boolean and never emits a cross-sort SMT formula.
   if (op === '===' || op === '!==') {
-    const exactJsTypeTag = (v) => {
-      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return null;
+    const T_UNDEF = 1, T_NULL = 2, T_BOOL = 4, T_NUM = 8, T_BIGINT = 16,
+          T_STR = 32, T_SYM = 64, T_OBJ = 128, T_FN = 256;
+    const tagMaskForPrimValue = (x) => {
+      if (x === null) return T_NULL;
+      switch (typeof x) {
+        case 'undefined': return T_UNDEF;
+        case 'boolean':   return T_BOOL;
+        case 'number':    return T_NUM;
+        case 'bigint':    return T_BIGINT;
+        case 'string':    return T_STR;
+        case 'symbol':    return T_SYM;
+        case 'function':  return T_FN;
+        case 'object':    return T_OBJ;
+        default:          return 0;
+      }
+    };
+    const tagMaskForTypeName = (tn, jsonDecoded) => {
+      if (!tn) return 0;
+      if (tn === 'String' || tn === 'string') return T_STR;
+      if (tn === 'Number' || tn === 'number') return T_NUM;
+      if (tn === 'Boolean' || tn === 'boolean') return T_BOOL;
+      if (tn === 'BigInt' || tn === 'bigint') return T_BIGINT;
+      if (tn === 'Symbol' || tn === 'symbol') return T_SYM;
+      if (tn === 'undefined') return T_UNDEF;
+      if (tn === 'null') return T_NULL;
+      if (tn === 'Function') return T_FN;
+      if (tn === 'Object') return jsonDecoded ? T_OBJ : (T_OBJ | T_FN);
+      if (tn === 'Array' || tn === 'RegExp' || tn === 'Date' || tn === 'Map' || tn === 'Set' ||
+          tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Error' || tn === 'Promise' ||
+          tn === 'ArrayBuffer' || tn === 'DataView') return T_OBJ;
+      if (tn.startsWith('Global')) {
+        return (tn.endsWith('Ctor') || tn === 'GlobalNumber' || tn === 'GlobalBoolean' || tn === 'GlobalBigInt')
+          ? T_FN : T_OBJ;
+      }
+      return 0;
+    };
+    const jsTypeTagsOf = (v) => {
+      if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.TOP) return 0;
       if (v.kind === D.V.DISJUNCT) {
-        if (!Array.isArray(v.variants) || v.variants.length === 0) return null;
-        let tag = null;
+        if (!Array.isArray(v.variants) || v.variants.length === 0) return 0;
+        let mask = 0;
         for (let i = 0; i < v.variants.length; i++) {
-          const t = exactJsTypeTag(v.variants[i]);
-          if (!t) return null;
-          if (tag === null) tag = t;
-          else if (tag !== t) return null;
+          const m = jsTypeTagsOf(v.variants[i]);
+          if (!m) return 0;
+          mask |= m;
         }
-        return tag;
+        return mask;
       }
-      if (v.kind === D.V.CONCRETE) {
-        return v.value === null ? 'null' : typeof v.value;
-      }
+      if (v.kind === D.V.CONCRETE) return tagMaskForPrimValue(v.value);
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
-        const t0 = v.values[0] === null ? 'null' : typeof v.values[0];
-        for (let i = 1; i < v.values.length; i++) {
-          const ti = v.values[i] === null ? 'null' : typeof v.values[i];
-          if (ti !== t0) return null;
+        let mask = 0;
+        for (let i = 0; i < v.values.length; i++) {
+          const m = tagMaskForPrimValue(v.values[i]);
+          if (!m) return 0;
+          mask |= m;
         }
-        return t0;
+        return mask;
       }
-      if (v.kind === D.V.INTERVAL) return 'number';
-      if (v.kind === D.V.STR_PATTERN) return 'string';
-      if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
-      if (v.kind === D.V.KEY_LIST) return 'object';
+      if (v.kind === D.V.INTERVAL) return T_NUM;
+      if (v.kind === D.V.STR_PATTERN) return T_STR;
+      if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return T_FN;
+      if (v.kind === D.V.KEY_LIST) return T_OBJ;
       if (v.kind === D.V.OBJECT) {
-        if (v.typeName === 'Proxy') return null;
-        return ((v.typeName && v.typeName.startsWith('class:')) || v.objId === 'builtin:Function.prototype') ? 'function' : 'object';
+        if (v.typeName === 'Proxy') return T_OBJ | T_FN;
+        return ((v.typeName && v.typeName.startsWith('class:')) || v.objId === 'builtin:Function.prototype') ? T_FN : T_OBJ;
       }
       if (v.kind === D.V.OPAQUE) {
-        if (v.boundCall || v.typeName === 'Function') return 'function';
-        if (v.strPattern || v.typeName === 'String') return 'string';
-        if (v.typeName === 'Number') return 'number';
-        if (v.typeName === 'Boolean') return 'boolean';
-        if (v.typeName === 'BigInt') return 'bigint';
-        if (v.typeName === 'Symbol') return 'symbol';
-        if (v.typeName && v.typeName.startsWith('Global')) {
-          return v.typeName.endsWith('Ctor') ? 'function' : 'object';
+        if (v.typeNames && v.typeNames.size > 0) {
+          const tns = D.allTypeNames(v);
+          let mask = 0;
+          if (!tns || tns.size === 0) return 0;
+          for (const tn of tns) {
+            const m = tagMaskForTypeName(tn, v.jsonDecoded);
+            if (!m) return 0;
+            mask |= m;
+          }
+          return mask;
         }
+        if (v.boundCall) return T_FN;
+        if (v.strPattern) return T_STR;
+        if (v.typeName) {
+          const m = tagMaskForTypeName(v.typeName, v.jsonDecoded);
+          if (m) return m;
+        }
+        if (v.domCell) return T_OBJ;
+        if (v.objectOrNull) return v.notNull ? (T_OBJ | T_FN) : (T_NULL | T_OBJ | T_FN);
+        if (v.jsonDecoded) return T_NULL | T_BOOL | T_NUM | T_STR | T_OBJ;
       }
-      return null;
+      return 0;
     };
-    const tagA = exactJsTypeTag(a);
-    const tagB = exactJsTypeTag(b);
-    if (tagA && tagB && tagA !== tagB) {
+    const tagsA = jsTypeTagsOf(a);
+    const tagsB = jsTypeTagsOf(b);
+    if (tagsA && tagsB && (tagsA & tagsB) === 0) {
       return D.withFormula(D.concrete(op === '!==', 'boolean', loc), SMT.mkConst(op === '!=='));
     }
     const isNullVal = (v) => !!(v && v.kind === D.V.CONCRETE && v.value === null);

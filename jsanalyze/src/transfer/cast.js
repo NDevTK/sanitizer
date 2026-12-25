@@ -1151,7 +1151,10 @@ function createCast(deps) {
       }
       const dynKeysExtra = { innerType: 'String' };
       if (forInExcl.length > 0) dynKeysExtra.sanitizedFor = D.freezeSet(forInExcl);
-      if (forInOwners) dynKeysExtra.forInOf = forInOwners;
+      if (forInOwners) {
+        dynKeysExtra.forInOf = forInOwners;
+        dynKeysExtra.keyFresh = true;
+      }
       if (keySourceSym) dynKeysExtra._keySourceSym = keySourceSym;
       const dynKeys = Object.freeze(Object.assign(
         {}, D.opaque([a.id], 'Array', loc, keyLabels), dynKeysExtra

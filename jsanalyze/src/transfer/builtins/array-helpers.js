@@ -59,9 +59,12 @@ function createArrayHelpers(deps) {
       } else if (x.kind === D.V.OBJECT && x.objId) {
         const c = D.overlayGet(state.heap, x.objId);
         if (c && c.kind !== 'Proxy' && !isCallableValue(ctx, x)) isNon = true;
-      } else if (x.kind === D.V.OPAQUE && x.typeName &&
-                 (x.typeName === 'String' || x.typeName === 'Number' || x.typeName === 'Boolean' ||
-                  x.typeName === 'BigInt' || x.typeName === 'Symbol' || x.typeName === 'Array')) {
+      } else if (x.kind === D.V.OPAQUE && (
+                  x.jsonDecoded ||
+                  (x.jsonOrProto && x.typeName === 'Object' && !(x.typeNames && x.typeNames.has('Function'))) ||
+                  (x.typeName && !(x.typeNames && x.typeNames.size > 1) &&
+                   (x.typeName === 'String' || x.typeName === 'Number' || x.typeName === 'Boolean' ||
+                    x.typeName === 'BigInt' || x.typeName === 'Symbol' || x.typeName === 'Array')))) {
         isNon = true;
       }
       if (isNon) anyNon = true;
@@ -262,6 +265,8 @@ function createArrayHelpers(deps) {
     }
     if (arrayTargets.length === 0) return null;
     if (targetChain.revoked) state = markMayThrow(state);
+    const getChain = resolveProxyChain(state, proxyVal, 'get');
+    const hasGetTrap = getChain.traps.length > 0;
     const lenRead = await readProxyProp(ctx, state, instr, proxyVal, 'length', loc);
     state = lenRead.state;
     if (lenRead.revoked) return { state, items: [], exact: true, revoked: true };
@@ -273,7 +278,7 @@ function createArrayHelpers(deps) {
           typeof lenRead.value.value === 'number' &&
           Number.isInteger(lenRead.value.value) && lenRead.value.value >= 0) {
         exactLen = lenRead.value.value;
-      } else if (info.exactLen !== null) {
+      } else if (!hasGetTrap && info.exactLen !== null) {
         exactLen = info.exactLen;
       }
     }
@@ -289,18 +294,28 @@ function createArrayHelpers(deps) {
     }
     exact = false;
     let joined = null;
-    for (let ai = 0; ai < arrayTargets.length; ai++) {
-      const info = inspectArrayCell(arrayTargets[ai].cell);
-      if (info.joinedElems) joined = joined ? D.join(joined, info.joinedElems, ctx.typeDB) : info.joinedElems;
+    for (let ai = 0; ai < getChain.targets.length; ai++) {
+      const gt = getChain.targets[ai];
+      if (gt && gt.kind === D.V.OBJECT && gt.objId) {
+        const gtc = D.overlayGet(state.heap, gt.objId);
+        if (isArrayCell(gt, gtc)) {
+          const info = inspectArrayCell(gtc);
+          if (info.joinedElems) joined = joined ? D.join(joined, info.joinedElems, ctx.typeDB) : info.joinedElems;
+        }
+      }
     }
-    const getChain = resolveProxyChain(state, proxyVal, 'get');
-    const dynIdx = D.opaque([], 'Number', loc);
-    for (let gi = 0; gi < getChain.traps.length; gi++) {
-      const tr = getChain.traps[gi];
-      const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, dynIdx, proxyVal], loc);
-      state = r.state;
-      if (r.value && r.value.kind !== D.V.BOTTOM) {
-        joined = joined ? D.join(joined, r.value, ctx.typeDB) : r.value;
+    if (hasGetTrap) {
+      const dynIdxKey = D.withSanitizedFor(
+        D.opaque([], 'String', loc),
+        D.freezeSet(['arr-idx', 'num', '!__proto__', '!constructor', '!prototype', '!str:length'])
+      );
+      for (let gi = 0; gi < getChain.traps.length; gi++) {
+        const tr = getChain.traps[gi];
+        const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, dynIdxKey, proxyVal], loc);
+        state = r.state;
+        if (r.value && r.value.kind !== D.V.BOTTOM) {
+          joined = joined ? D.join(joined, r.value, ctx.typeDB) : r.value;
+        }
       }
     }
     if (joined) items.push(joined);
@@ -308,7 +323,7 @@ function createArrayHelpers(deps) {
   }
 
 
-  async function handleProxyArray(ctx, state, instr, tv, effectiveArgs, loc, weak, m, dispatchCell) {
+  async function handleProxyArray(ctx, state, instr, tv, effectiveArgs, loc, weak, m, dispatchCell, allowGeneric) {
     if (!PROXY_ARRAY_READ_METHODS.has(m) && !PROXY_ARRAY_MUTATE_METHODS.has(m)) return null;
     const targetChain = resolveProxyChain(state, tv, null);
     if (targetChain.revoked && targetChain.targets.length === 0) {
@@ -322,7 +337,8 @@ function createArrayHelpers(deps) {
         if (isArrayCell(pt, ptc)) arrayTargets.push(pt);
       }
     }
-    if (arrayTargets.length > 0) {
+    const genericMutate = !!(allowGeneric && PROXY_ARRAY_MUTATE_METHODS.has(m));
+    if (arrayTargets.length > 0 || genericMutate) {
       if (targetChain.revoked) state = markMayThrow(state);
       if (PROXY_ARRAY_READ_METHODS.has(m)) {
         const mat = await materializeProxyArray(ctx, state, instr, tv, loc);
@@ -341,8 +357,10 @@ function createArrayHelpers(deps) {
         if (setChain.revoked && setChain.traps.length === 0 && setChain.targets.length === 0) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
+        if (genericMutate && setChain.traps.length === 0 && arrayTargets.length === 0) return null;
         if (setChain.revoked) state = markMayThrow(state);
         if (m === 'push' && setChain.traps.length > 0) {
+          const getChainPush = resolveProxyChain(state, tv, 'get');
           const lenRead = await readProxyProp(ctx, state, instr, tv, 'length', loc);
           state = lenRead.state;
           if (lenRead.revoked) {
@@ -353,7 +371,7 @@ function createArrayHelpers(deps) {
               typeof lenRead.value.value === 'number' &&
               Number.isInteger(lenRead.value.value) && lenRead.value.value >= 0) {
             exactLen = lenRead.value.value;
-          } else if (arrayTargets.length === 1) {
+          } else if (getChainPush.traps.length === 0 && arrayTargets.length === 1) {
             const ptc = D.overlayGet(state.heap, arrayTargets[0].objId);
             if (ptc) exactLen = inspectArrayCell(ptc).exactLen;
           }
@@ -374,10 +392,24 @@ function createArrayHelpers(deps) {
           state = await writePropCore(ctx, state, tv, 'length', retLen, loc, true);
           return { state, value: retLen };
         }
-        const multiWeak = weak || arrayTargets.length > 1;
+        // ECMA-262 §23.1.3 + §10.5.9: Array.prototype mutators only mutate the
+        // underlying target directly when no `set` trap intercepts `[[Set]]`.
+        // Any Proxy variant with a `set` trap MUST route element/length updates
+        // exclusively through `get`/`set`/`deleteProperty` traps so an opaque
+        // backing target (such as a metadata tuple `[state]` behind a handler)
+        // is never corrupted by direct target mutation.
+        const untrappedArrayTargets = [];
+        for (let ti = 0; ti < setChain.targets.length; ti++) {
+          const st = setChain.targets[ti];
+          if (st && st.kind === D.V.OBJECT && st.objId) {
+            const stc = D.overlayGet(state.heap, st.objId);
+            if (isArrayCell(st, stc)) untrappedArrayTargets.push(st);
+          }
+        }
+        const multiWeak = weak || untrappedArrayTargets.length > 1 || setChain.traps.length > 0;
         let retVal = null;
-        for (let ai = 0; ai < arrayTargets.length; ai++) {
-          const r = await dispatchCell(ctx, state, instr, arrayTargets[ai], effectiveArgs, loc, multiWeak, m);
+        for (let ai = 0; ai < untrappedArrayTargets.length; ai++) {
+          const r = await dispatchCell(ctx, state, instr, untrappedArrayTargets[ai], effectiveArgs, loc, multiWeak, m);
           if (r) {
             state = r.state;
             if (r.threw) return r;
@@ -385,19 +417,99 @@ function createArrayHelpers(deps) {
           }
         }
         if (setChain.traps.length > 0) {
-          const writtenArgs = m === 'unshift' ? effectiveArgs
-            : (m === 'fill' && effectiveArgs.length > 0 ? [effectiveArgs[0]]
-              : (m === 'splice' && effectiveArgs.length > 2 ? effectiveArgs.slice(2) : []));
-          for (let wi = 0; wi < writtenArgs.length; wi++) {
+          const idxKey = D.withSanitizedFor(
+            D.opaque([], 'String', loc),
+            D.freezeSet(['arr-idx', 'num', '!__proto__', '!constructor', '!prototype', '!str:length'])
+          );
+          const needsElemRead = (m === 'pop' || m === 'shift' || m === 'unshift' ||
+            m === 'splice' || m === 'reverse' || m === 'sort' || m === 'copyWithin');
+          let elemVal = null;
+          if (needsElemRead) {
+            const getChainMut = resolveProxyChain(state, tv, 'get');
+            if (getChainMut.revoked) state = markMayThrow(state);
+            for (let gi = 0; gi < getChainMut.traps.length; gi++) {
+              const gtr = getChainMut.traps[gi];
+              const gr = await invokeCalleeValue(ctx, state, instr, gtr.trap, gtr.handler, [gtr.target, idxKey, tv], loc);
+              state = gr.state;
+              if (gr.value && gr.value.kind !== D.V.BOTTOM) {
+                elemVal = elemVal ? D.join(elemVal, gr.value, ctx.typeDB) : gr.value;
+              }
+            }
+            for (let ti = 0; ti < getChainMut.targets.length; ti++) {
+              const gt = getChainMut.targets[ti];
+              if (gt && gt.kind === D.V.OBJECT && gt.objId) {
+                const gtc = D.overlayGet(state.heap, gt.objId);
+                if (isArrayCell(gt, gtc)) {
+                  const info = inspectArrayCell(gtc);
+                  if (info.joinedElems) elemVal = elemVal ? D.join(elemVal, info.joinedElems, ctx.typeDB) : info.joinedElems;
+                }
+              }
+            }
+          }
+          const writtenParts = [];
+          if (m === 'unshift') {
+            for (let i = 0; i < effectiveArgs.length; i++) writtenParts.push(effectiveArgs[i]);
+            if (elemVal) writtenParts.push(elemVal);
+          } else if (m === 'fill') {
+            writtenParts.push(effectiveArgs.length > 0 ? effectiveArgs[0] : D.concrete(undefined, undefined, loc));
+          } else if (m === 'splice') {
+            for (let i = 2; i < effectiveArgs.length; i++) writtenParts.push(effectiveArgs[i]);
+            if (elemVal) writtenParts.push(elemVal);
+          } else if (m === 'shift' || m === 'reverse' || m === 'sort' || m === 'copyWithin') {
+            if (elemVal) writtenParts.push(elemVal);
+          }
+          const writeVal = writtenParts.length === 1
+            ? writtenParts[0]
+            : (writtenParts.length > 1 ? D.joinMany(writtenParts, ctx.typeDB) : null);
+          if (writeVal && writeVal.kind !== D.V.BOTTOM) {
             for (let ti = 0; ti < setChain.traps.length; ti++) {
               const tr = setChain.traps[ti];
               const r = await invokeCalleeValue(
                 ctx, state, instr, tr.trap, tr.handler,
-                [tr.target, D.concrete(String(wi), 'string', loc), writtenArgs[wi], tv], loc
+                [tr.target, idxKey, writeVal, tv], loc
               );
               state = r.state;
             }
           }
+          if (m === 'pop' || m === 'shift' || m === 'splice') {
+            const delChain = resolveProxyChain(state, tv, 'deleteProperty');
+            if (delChain.revoked) state = markMayThrow(state);
+            for (let di = 0; di < delChain.traps.length; di++) {
+              const dtr = delChain.traps[di];
+              const dr = await invokeCalleeValue(
+                ctx, state, instr, dtr.trap, dtr.handler, [dtr.target, idxKey], loc
+              );
+              state = dr.state;
+            }
+          }
+          if (m === 'pop' || m === 'shift' || m === 'unshift' || m === 'splice') {
+            const lenKey = D.concrete('length', 'string', loc);
+            const lenVal = D.interval(0, Infinity, loc, undefined, true);
+            for (let ti = 0; ti < setChain.traps.length; ti++) {
+              const tr = setChain.traps[ti];
+              const r = await invokeCalleeValue(
+                ctx, state, instr, tr.trap, tr.handler,
+                [tr.target, lenKey, lenVal, tv], loc
+              );
+              state = r.state;
+            }
+          }
+          let trapRet = null;
+          if (m === 'splice') {
+            const delElem = elemVal || D.concrete(undefined, undefined, loc);
+            const spArr = allocArrayFromValues(ctx, state, instr, 'pa_splice', [], null, loc, { anyElem: delElem });
+            state = spArr.state;
+            trapRet = spArr.ref;
+          } else if (m === 'pop' || m === 'shift') {
+            trapRet = elemVal
+              ? D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB)
+              : D.concrete(undefined, undefined, loc);
+          } else if (m === 'unshift') {
+            trapRet = D.interval(0, Infinity, loc, undefined, true);
+          } else {
+            trapRet = tv;
+          }
+          retVal = retVal ? D.join(retVal, trapRet, ctx.typeDB) : trapRet;
         }
         return { state, value: retVal || D.concrete(undefined, undefined, loc) };
       }

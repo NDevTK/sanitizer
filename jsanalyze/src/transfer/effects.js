@@ -62,6 +62,21 @@ const NON_CALLBACK_GLOBAL_METHODS = Object.freeze({
   Date: new Set(['now', 'parse', 'UTC']),
 });
 
+const READONLY_GLOBAL_METHODS = Object.freeze({
+  Object: new Set(['create', 'getPrototypeOf', 'hasOwn', 'keys', 'values', 'entries', 'getOwnPropertyNames', 'getOwnPropertySymbols', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors', 'isFrozen', 'isSealed', 'isExtensible', 'is', 'fromEntries']),
+  Array: new Set(['isArray', 'of']),
+  Math: NON_CALLBACK_GLOBAL_METHODS.Math,
+  Number: NON_CALLBACK_GLOBAL_METHODS.Number,
+  Date: NON_CALLBACK_GLOBAL_METHODS.Date,
+});
+const READONLY_CONSTRUCTORS = new Set(['Map', 'Set', 'Array', 'Object', 'Date', 'RegExp', 'Error', 'TypeError', 'RangeError']);
+const READONLY_PROTO_METHODS = new Set([
+  'entries', 'values', 'keys', 'slice', 'concat', 'indexOf', 'lastIndexOf',
+  'includes', 'join', 'flat', 'toString', 'valueOf', 'hasOwnProperty',
+  'isPrototypeOf', 'propertyIsEnumerable', 'has',
+]);
+const READONLY_CALLBACK_PROTO_METHODS = new Set(['map', 'filter', 'flatMap', 'every', 'some', 'find', 'findIndex']);
+
 function computeModuleEffectSummaries(mod) {
   if (!mod || !Array.isArray(mod.functions)) return new Map();
   if (mod._effectSummaries instanceof Map) return mod._effectSummaries;
@@ -170,11 +185,62 @@ function computeModuleEffectSummaries(mod) {
     return targetId;
   }
 
+  // Propagate immutable static function captures across multi-level nested
+  // closures (e.g. IIFE -> helper -> recursive worker) to a fixed point.
+  let staticCapChanged = true;
+  while (staticCapChanged) {
+    staticCapChanged = false;
+    for (const [fnId, fn] of byId) {
+      const fmap = funcRegByFn.get(fnId);
+      if (!fmap) continue;
+      let fnAdded = false;
+      if (fn.selfReg != null && !fmap.has(fn.selfReg)) {
+        fmap.set(fn.selfReg, fnId);
+        fnAdded = true;
+      }
+      if (Array.isArray(fn.captures)) {
+        for (let ci = 0; ci < fn.captures.length; ci++) {
+          const c = fn.captures[ci];
+          if (!c || c.innerReg == null || fmap.has(c.innerReg)) continue;
+          const tid = staticCapturedFunctionId(c);
+          if (tid) {
+            fmap.set(c.innerReg, tid);
+            fnAdded = true;
+          }
+        }
+      }
+      if (fnAdded) {
+        staticCapChanged = true;
+        if (fn.cfg && fn.cfg.blocks) {
+          let copyChanged = true;
+          while (copyChanged) {
+            copyChanged = false;
+            for (const [, blk] of fn.cfg.blocks) {
+              const instrs = blk.instructions || [];
+              for (let i = 0; i < instrs.length; i++) {
+                const ins = instrs[i];
+                if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
+                  const tid = fmap.get(ins.src);
+                  if (tid && !fmap.has(ins.dest)) {
+                    fmap.set(ins.dest, tid);
+                    copyChanged = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Local pass: collect direct instruction effects and statically resolved
   // call edges per function.
   const local = new Map();
   const directEdges = new Map(); // fnId -> Set<calleeFnId>
   const localSlotKeys = new Map(); // fnId -> Set<slotKey>
+  const readonlyMethodsByFn = new Map(); // fnId -> Set<string>
+  const nonLocalMutEdges = new Map(); // fnId -> Set<calleeFnId> (includes static callback callees)
 
   for (const [fnId, fn] of byId) {
     const funcRegToId = new Map(funcRegByFn.get(fnId) || []);
@@ -207,13 +273,19 @@ function computeModuleEffectSummaries(mod) {
       readsClosureSlots: hasNonStaticCapture,
       writesClosureSlots: false,
       mutatesHeap: false,
+      mutatesNonLocalHeap: false,
       accessesProps: false,
       invokesDynamic: false,
       callsDynamicUserFn: false,
       hasNestedFunc: false,
     };
     const edges = new Set();
+    const mutEdges = new Set();
+    const checkedRoMethods = new Set();
     const globalNameByReg = new Map();
+    const globalProtoByReg = new Map(); // reg -> 'Object'|'Function'|'Array'|... for `X.prototype`
+    const builtinMethodByReg = new Map(); // reg -> methodName for `Object.prototype.hasOwnProperty` / `Object.hasOwnProperty` / `Function.toString`
+    const localAllocRegs = new Set();
 
     if (fn.cfg && fn.cfg.blocks) {
       // Propagate `OP.COPY` of captured static function registers too.
@@ -235,6 +307,74 @@ function computeModuleEffectSummaries(mod) {
         }
       }
 
+      // Pass A: identify locally-allocated registers and clean global/builtin method refs.
+      for (const [, blk] of fn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          const op = ins.op;
+          if (op === OP.GET_GLOBAL && ins.dest != null && typeof ins.name === 'string') {
+            globalNameByReg.set(ins.dest, ins.name);
+          } else if (op === OP.ALLOC && ins.dest != null &&
+              ins.kind !== 'Proxy' && ins.kind !== 'ClosureCell') {
+            localAllocRegs.add(ins.dest);
+          } else if (op === OP.GET_PROP && ins.dest != null && ins.object != null) {
+            const gn = globalNameByReg.get(ins.object);
+            if (gn && !setGlobalNames.has(gn)) {
+              if (ins.propName === 'prototype') {
+                globalProtoByReg.set(ins.dest, gn);
+              } else if (READONLY_PROTO_METHODS.has(ins.propName)) {
+                builtinMethodByReg.set(ins.dest, ins.propName);
+              }
+            } else {
+              const gp = globalProtoByReg.get(ins.object);
+              if (gp && READONLY_PROTO_METHODS.has(ins.propName)) {
+                builtinMethodByReg.set(ins.dest, ins.propName);
+              }
+            }
+          }
+        }
+      }
+      for (const [, blk] of fn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          if (ins.dest == null) continue;
+          if (ins.op === OP.NEW && ins.ctor != null) {
+            const gn = globalNameByReg.get(ins.ctor);
+            if (gn && !setGlobalNames.has(gn) && READONLY_CONSTRUCTORS.has(gn)) {
+              localAllocRegs.add(ins.dest);
+            }
+          } else if (ins.op === OP.CALL && ins.thisArg != null) {
+            const gn = globalNameByReg.get(ins.thisArg);
+            if (gn && !setGlobalNames.has(gn) &&
+                ((gn === 'Object' && ins.methodName === 'create') ||
+                 (gn === 'Array' && (ins.methodName === 'from' || ins.methodName === 'of')))) {
+              localAllocRegs.add(ins.dest);
+            }
+          }
+        }
+      }
+      let allocChanged = true;
+      while (allocChanged) {
+        allocChanged = false;
+        for (const [, blk] of fn.cfg.blocks) {
+          const instrs = blk.instructions || [];
+          for (let i = 0; i < instrs.length; i++) {
+            const ins = instrs[i];
+            if (ins.dest == null || localAllocRegs.has(ins.dest)) continue;
+            if (ins.op === OP.COPY && ins.src != null && localAllocRegs.has(ins.src)) {
+              localAllocRegs.add(ins.dest);
+              allocChanged = true;
+            } else if (ins.op === OP.PHI && Array.isArray(ins.incoming) && ins.incoming.length > 0 &&
+                ins.incoming.every(e => e && localAllocRegs.has(e.reg))) {
+              localAllocRegs.add(ins.dest);
+              allocChanged = true;
+            }
+          }
+        }
+      }
+
       for (const [, blk] of fn.cfg.blocks) {
         const instrs = blk.instructions || [];
         for (let i = 0; i < instrs.length; i++) {
@@ -244,13 +384,11 @@ function computeModuleEffectSummaries(mod) {
             eff.usesThis = true;
           } else if (op === OP.GET_GLOBAL) {
             eff.readsGlobalHeap = true;
-            if (ins.dest != null && typeof ins.name === 'string') {
-              globalNameByReg.set(ins.dest, ins.name);
-            }
           } else if (op === OP.SET_GLOBAL) {
             eff.readsGlobalHeap = true;
             eff.writesGlobalHeap = true;
             eff.mutatesHeap = true;
+            eff.mutatesNonLocalHeap = true;
           } else if (op === OP.FUNC) {
             eff.hasNestedFunc = true;
             if (Array.isArray(ins.captures) && ins.captures.length > 0) {
@@ -266,6 +404,9 @@ function computeModuleEffectSummaries(mod) {
                      op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
             eff.accessesProps = true;
             eff.mutatesHeap = true;
+            if (!localAllocRegs.has(ins.object)) {
+              eff.mutatesNonLocalHeap = true;
+            }
             if (capturedRegs.has(ins.object)) {
               eff.writesClosureSlots = true;
             }
@@ -275,6 +416,7 @@ function computeModuleEffectSummaries(mod) {
               : null;
             if (targetId && byId.has(targetId)) {
               edges.add(targetId);
+              mutEdges.add(targetId);
             } else {
               // Indirect, method, constructor, or external call: conservatively
               // assume it may read globals/closures or mutate heap. Note: we do
@@ -293,6 +435,47 @@ function computeModuleEffectSummaries(mod) {
               if (!(knownSafeMethods && typeof ins.methodName === 'string' && knownSafeMethods.has(ins.methodName))) {
                 eff.callsDynamicUserFn = true;
               }
+              let callIsReadonly = false;
+              if (op === OP.NEW && ins.ctor != null) {
+                const ctorG = globalNameByReg.get(ins.ctor);
+                if (ctorG && !setGlobalNames.has(ctorG) && READONLY_CONSTRUCTORS.has(ctorG)) {
+                  callIsReadonly = true;
+                }
+              } else if (op === OP.CALL) {
+                const roGlobal = (recvGlobal && !setGlobalNames.has(recvGlobal)) ? READONLY_GLOBAL_METHODS[recvGlobal] : null;
+                if (roGlobal && typeof ins.methodName === 'string' && roGlobal.has(ins.methodName)) {
+                  callIsReadonly = true;
+                  checkedRoMethods.add(ins.methodName);
+                } else if (recvGlobal === 'Array' && !setGlobalNames.has('Array') && ins.methodName === 'from') {
+                  const args = Array.isArray(ins.args) ? ins.args : [];
+                  if (args.length <= 1) {
+                    callIsReadonly = true;
+                    checkedRoMethods.add('from');
+                  } else if (args.length >= 2 && funcRegToId.has(args[1])) {
+                    callIsReadonly = true;
+                    checkedRoMethods.add('from');
+                    mutEdges.add(funcRegToId.get(args[1]));
+                  }
+                } else if (ins.thisArg != null && (ins.methodName === 'call' || ins.methodName === 'apply') &&
+                    builtinMethodByReg.has(ins.thisArg)) {
+                  callIsReadonly = true;
+                  checkedRoMethods.add(ins.methodName);
+                  checkedRoMethods.add(builtinMethodByReg.get(ins.thisArg));
+                } else if (ins.thisArg != null && typeof ins.methodName === 'string' &&
+                    READONLY_PROTO_METHODS.has(ins.methodName)) {
+                  callIsReadonly = true;
+                  checkedRoMethods.add(ins.methodName);
+                } else if (ins.thisArg != null && typeof ins.methodName === 'string' &&
+                    READONLY_CALLBACK_PROTO_METHODS.has(ins.methodName) &&
+                    Array.isArray(ins.args) && ins.args.length >= 1 && funcRegToId.has(ins.args[0])) {
+                  callIsReadonly = true;
+                  checkedRoMethods.add(ins.methodName);
+                  mutEdges.add(funcRegToId.get(ins.args[0]));
+                }
+              }
+              if (!callIsReadonly) {
+                eff.mutatesNonLocalHeap = true;
+              }
             }
           }
         }
@@ -302,6 +485,8 @@ function computeModuleEffectSummaries(mod) {
     eff.staticFuncRegs = funcRegToId;
     local.set(fnId, eff);
     directEdges.set(fnId, edges);
+    nonLocalMutEdges.set(fnId, mutEdges);
+    readonlyMethodsByFn.set(fnId, checkedRoMethods);
     localSlotKeys.set(fnId, slotKeys);
   }
 
@@ -311,25 +496,46 @@ function computeModuleEffectSummaries(mod) {
     changed = false;
     for (const [fnId, eff] of local) {
       const edges = directEdges.get(fnId);
-      if (!edges || edges.size === 0) continue;
       const myKeys = localSlotKeys.get(fnId);
-      for (const calleeId of edges) {
-        const ce = local.get(calleeId);
-        if (!ce) continue;
-        if (ce.readsGlobalHeap && !eff.readsGlobalHeap) { eff.readsGlobalHeap = true; changed = true; }
-        if (ce.writesGlobalHeap && !eff.writesGlobalHeap) { eff.writesGlobalHeap = true; changed = true; }
-        if (ce.readsClosureSlots && !eff.readsClosureSlots) { eff.readsClosureSlots = true; changed = true; }
-        if (ce.writesClosureSlots && !eff.writesClosureSlots) { eff.writesClosureSlots = true; changed = true; }
-        if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
-        if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; changed = true; }
-        if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
-        if (ce.callsDynamicUserFn && !eff.callsDynamicUserFn) { eff.callsDynamicUserFn = true; changed = true; }
-        if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
-        if (!eff.callsDynamicUserFn) {
-          const cKeys = localSlotKeys.get(calleeId);
-          if (cKeys && cKeys.size > 0) {
-            for (const sk of cKeys) {
-              if (!myKeys.has(sk)) { myKeys.add(sk); changed = true; }
+      if (edges && edges.size > 0) {
+        for (const calleeId of edges) {
+          const ce = local.get(calleeId);
+          if (!ce) continue;
+          if (ce.readsGlobalHeap && !eff.readsGlobalHeap) { eff.readsGlobalHeap = true; changed = true; }
+          if (ce.writesGlobalHeap && !eff.writesGlobalHeap) { eff.writesGlobalHeap = true; changed = true; }
+          if (ce.readsClosureSlots && !eff.readsClosureSlots) { eff.readsClosureSlots = true; changed = true; }
+          if (ce.writesClosureSlots && !eff.writesClosureSlots) { eff.writesClosureSlots = true; changed = true; }
+          if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
+          if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; changed = true; }
+          if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
+          if (ce.callsDynamicUserFn && !eff.callsDynamicUserFn) { eff.callsDynamicUserFn = true; changed = true; }
+          if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
+          if (!eff.callsDynamicUserFn) {
+            const cKeys = localSlotKeys.get(calleeId);
+            if (cKeys && cKeys.size > 0) {
+              for (const sk of cKeys) {
+                if (!myKeys.has(sk)) { myKeys.add(sk); changed = true; }
+              }
+            }
+          }
+        }
+      }
+      const mEdges = nonLocalMutEdges.get(fnId);
+      if (mEdges && mEdges.size > 0) {
+        const myRo = readonlyMethodsByFn.get(fnId);
+        for (const calleeId of mEdges) {
+          const ce = local.get(calleeId);
+          if (!ce) continue;
+          if (ce.mutatesNonLocalHeap && !eff.mutatesNonLocalHeap) {
+            eff.mutatesNonLocalHeap = true;
+            changed = true;
+          }
+          if (!eff.mutatesNonLocalHeap) {
+            const cRo = readonlyMethodsByFn.get(calleeId);
+            if (cRo && cRo.size > 0) {
+              for (const mn of cRo) {
+                if (!myRo.has(mn)) { myRo.add(mn); changed = true; }
+              }
             }
           }
         }
@@ -344,6 +550,7 @@ function computeModuleEffectSummaries(mod) {
       !eff.mutatesHeap && !eff.invokesDynamic;
     const frozenSlots = freezeSet(localSlotKeys.get(fnId));
     eff.usedSlotKeys = eff.callsDynamicUserFn ? null : frozenSlots;
+    eff.checkedReadonlyMethods = eff.mutatesNonLocalHeap ? null : freezeSet(readonlyMethodsByFn.get(fnId));
     frozen.set(fnId, Object.freeze(eff));
   }
   mod._effectSummaries = frozen;
@@ -357,12 +564,14 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
   readsClosureSlots: true,
   writesClosureSlots: true,
   mutatesHeap: true,
+  mutatesNonLocalHeap: true,
   accessesProps: true,
   invokesDynamic: true,
   callsDynamicUserFn: true,
   hasNestedFunc: true,
   pure: false,
   usedSlotKeys: null,
+  checkedReadonlyMethods: null,
 });
 
 // Record closure slot keys transitively reachable by an installed getter,
@@ -450,6 +659,7 @@ function snapshotEpochs(ctx) {
   const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
   const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
   const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
+  const opaqueJsonPropDeleted = !!(ctx.opaque && ctx.opaque.jsonPropDeleted);
   const opaqueJsonTreeMutated = !!(ctx.opaque && ctx.opaque.jsonTreeMutated);
   const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
@@ -466,6 +676,7 @@ function snapshotEpochs(ctx) {
       rec.builtinProtoTouched === builtinProtoTouched &&
       rec.opaqueNonEnumMutated === opaqueNonEnumMutated &&
       rec.opaqueArraySparseMutated === opaqueArraySparseMutated &&
+      rec.opaqueJsonPropDeleted === opaqueJsonPropDeleted &&
       rec.opaqueJsonTreeMutated === opaqueJsonTreeMutated &&
       rec.jiRef === jiRef &&
       rec.jiSize === jiSize &&
@@ -486,6 +697,7 @@ function snapshotEpochs(ctx) {
     (builtinProtoTouched ? '|bp=1' : '') +
     (opaqueNonEnumMutated ? '|one=1' : '') +
     (opaqueArraySparseMutated ? '|oas=1' : '') +
+    (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
     (opaqueJsonTreeMutated ? '|ojt=1' : '');
   const tagMc = mutCount
     ? ((hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
@@ -496,6 +708,7 @@ function snapshotEpochs(ctx) {
         (builtinProtoTouched ? '|bp=1' : '') +
         (opaqueNonEnumMutated ? '|one=1' : '') +
         (opaqueArraySparseMutated ? '|oas=1' : '') +
+        (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
         (opaqueJsonTreeMutated ? '|ojt=1' : ''))
     : tagBase;
   const snap = Object.freeze({
@@ -508,6 +721,7 @@ function snapshotEpochs(ctx) {
     builtinProtoTouched,
     opaqueNonEnumMutated,
     opaqueArraySparseMutated,
+    opaqueJsonPropDeleted,
     opaqueJsonTreeMutated,
     jobInvalidatedKey,
     tamperedMethodsKey,
@@ -518,7 +732,7 @@ function snapshotEpochs(ctx) {
     rec = {
       mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
       flowEmitCount, builtinProtoTouched, opaqueNonEnumMutated, opaqueArraySparseMutated,
-      opaqueJsonTreeMutated, jiRef, jiSize, tmRef, tmSize, snap,
+      opaqueJsonPropDeleted, opaqueJsonTreeMutated, jiRef, jiSize, tmRef, tmSize, snap,
     };
     _epochSnapCache.set(ctx, rec);
   } else {
@@ -531,6 +745,7 @@ function snapshotEpochs(ctx) {
     rec.builtinProtoTouched = builtinProtoTouched;
     rec.opaqueNonEnumMutated = opaqueNonEnumMutated;
     rec.opaqueArraySparseMutated = opaqueArraySparseMutated;
+    rec.opaqueJsonPropDeleted = opaqueJsonPropDeleted;
     rec.opaqueJsonTreeMutated = opaqueJsonTreeMutated;
     rec.jiRef = jiRef;
     rec.jiSize = jiSize;
@@ -551,6 +766,7 @@ function epochsChanged(before, after, opts) {
   if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
   if (before.opaqueNonEnumMutated !== after.opaqueNonEnumMutated) return true;
   if (before.opaqueArraySparseMutated !== after.opaqueArraySparseMutated) return true;
+  if (before.opaqueJsonPropDeleted !== after.opaqueJsonPropDeleted) return true;
   if (before.opaqueJsonTreeMutated !== after.opaqueJsonTreeMutated) return true;
   if (before.jobInvalidatedKey !== after.jobInvalidatedKey) return true;
   if (before.tamperedMethodsKey !== after.tamperedMethodsKey) return true;
@@ -569,6 +785,7 @@ function epochCacheTag(ep, includeMutCount) {
     (ep.builtinProtoTouched ? '|bp=1' : '') +
     (ep.opaqueNonEnumMutated ? '|one=1' : '') +
     (ep.opaqueArraySparseMutated ? '|oas=1' : '') +
+    (ep.opaqueJsonPropDeleted ? '|ojpd=1' : '') +
     (ep.opaqueJsonTreeMutated ? '|ojt=1' : '');
 }
 

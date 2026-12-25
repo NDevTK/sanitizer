@@ -28,7 +28,7 @@ const {
 
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const rawExitHeapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ||
@@ -285,6 +285,7 @@ function storeCallSummary(args) {
               for (const [pi, val] of b.pNarrow) paramNarrowings.push({ pi, val });
             }
             let bWrittenPatch = null;
+            let bFreshWriteKeys = null;
             let bDeletedKeys = null;
             if (b.heap) {
               const bDelta = Array.from(D.overlaysDelta(rawPreCallHeap, b.heap).keys);
@@ -292,13 +293,21 @@ function storeCallSummary(args) {
                 bWrittenPatch = new Map();
                 for (let di = 0; di < bDelta.length; di++) {
                   const dk = bDelta[di];
-                  splitExtraFpKeys.add(dk);
                   const dv = D.overlayGetRaw(b.heap, dk);
                   if (dv === undefined) {
+                    splitExtraFpKeys.add(dk);
                     if (!bDeletedKeys) bDeletedKeys = [];
                     bDeletedKeys.push(dk);
                   } else {
                     bWrittenPatch.set(dk, dv);
+                    if (D.overlayGetRaw(rawPreCallHeap, dk) === undefined &&
+                        !(calleeReadLog && calleeReadLog.has(dk)) &&
+                        !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:')) {
+                      if (!bFreshWriteKeys) bFreshWriteKeys = new Set();
+                      bFreshWriteKeys.add(dk);
+                    } else {
+                      splitExtraFpKeys.add(dk);
+                    }
                   }
                 }
               }
@@ -311,6 +320,7 @@ function storeCallSummary(args) {
               absPath: dRes.ok ? null : b.path,
               paramNarrowings,
               writtenPatch: bWrittenPatch,
+              freshWriteKeys: bFreshWriteKeys,
               deletedKeys: bDeletedKeys,
             };
           }
@@ -360,26 +370,39 @@ function storeCallSummary(args) {
     let readSnap = null;
     let fieldReadSnap = null;
     let writtenPatch = null;
+    let freshWriteKeys = null;
     let writtenFieldPatch = null;
     let deletedKeys = null;
     let thrownPatch = null;
+    let freshThrownWriteKeys = null;
     let thrownFieldPatch = null;
     const mutatedRefinements = postEp.mutCount !== preEp.mutCount;
     const canFpCache = !isPureStore && canFpCacheBase;
     if (canFpCache) {
       const fpKeys = new Set(calleeReadLog);
       for (const sk of splitExtraFpKeys) fpKeys.add(sk);
+      const isFreshWriteOnly = (k) =>
+        D.overlayGetRaw(rawPreCallHeap, k) === undefined &&
+        !(calleeReadLog && calleeReadLog.has(k)) &&
+        !splitExtraFpKeys.has(k) &&
+        !k.startsWith('builtin:') && !k.startsWith('dom:') && !k.startsWith('env:');
       if (writtenHeapKeys && !localAllocOnly) {
         writtenPatch = new Map();
         for (let wi = 0; wi < writtenHeapKeys.length; wi++) {
           const wk = writtenHeapKeys[wi];
-          fpKeys.add(wk);
           const nv = D.overlayGetRaw(rawExitHeap, wk);
           if (nv === undefined) {
+            fpKeys.add(wk);
             if (!deletedKeys) deletedKeys = [];
             deletedKeys.push(wk);
           } else {
             writtenPatch.set(wk, nv);
+            if (isFreshWriteOnly(wk)) {
+              if (!freshWriteKeys) freshWriteKeys = new Set();
+              freshWriteKeys.add(wk);
+            } else {
+              fpKeys.add(wk);
+            }
           }
         }
       }
@@ -387,9 +410,18 @@ function storeCallSummary(args) {
         thrownPatch = new Map();
         for (let ti = 0; ti < thrownHeapKeys.length; ti++) {
           const tk = thrownHeapKeys[ti];
-          fpKeys.add(tk);
           const tv = D.overlayGetRaw(rawThrownHeap, tk);
-          if (tv !== undefined) thrownPatch.set(tk, tv);
+          if (tv !== undefined) {
+            thrownPatch.set(tk, tv);
+            if (isFreshWriteOnly(tk)) {
+              if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
+              freshThrownWriteKeys.add(tk);
+            } else {
+              fpKeys.add(tk);
+            }
+          } else {
+            fpKeys.add(tk);
+          }
         }
       }
       const snapKeys = [];
@@ -455,10 +487,12 @@ function storeCallSummary(args) {
           }
         }
         if (useFieldGranular) {
-          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc && rc.fields) {
+          if (rc && rc.fields) {
             for (let fi = 0; fi < fieldNames.length; fi++) {
               const fk = fieldNames[fi];
-              if (Object.prototype.hasOwnProperty.call(rc.fields, fk) && valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
+              if (!Object.prototype.hasOwnProperty.call(rc.fields, fk)) continue;
+              const fv = rc.fields[fk];
+              if (!readCellHasRefinedProps && ctx.gens.hasRefinements && valHasRefinedProps(fv, preEp.mutCount)) {
                 readCellHasRefinedProps = true;
                 break;
               }
@@ -490,10 +524,14 @@ function storeCallSummary(args) {
             }
           }
         } else {
-          if (!readCellHasRefinedProps && ctx.gens.hasRefinements && rc) {
+          if (rc && !readCellHasRefinedProps && ctx.gens.hasRefinements) {
             if (rc.fields) {
               for (const fk in rc.fields) {
-                if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) { readCellHasRefinedProps = true; break; }
+                const fv = rc.fields[fk];
+                if (valHasRefinedProps(fv, preEp.mutCount)) {
+                  readCellHasRefinedProps = true;
+                  break;
+                }
               }
             }
             if (!readCellHasRefinedProps && rc.meta) {
@@ -704,10 +742,13 @@ function storeCallSummary(args) {
     if (sideEffBefore) {
       const bpFlipped = !sideEffBefore.bpTouched && !!ctx.tamper.builtinProtoTouched;
       const omFlipped = !sideEffBefore.opaqueMeta && !!ctx.opaque.metaMutated;
+      const oiFlipped = !sideEffBefore.opaqueIntegrity && !!ctx.opaque.integrityMutated;
       const oneFlipped = !sideEffBefore.opaqueNonEnum && !!ctx.opaque.nonEnumMutated;
       const otsFlipped = !sideEffBefore.opaqueToStringTag && !!ctx.opaque.toStringTagMutated;
       const oanFlipped = !sideEffBefore.opaqueArrayNonIdx && !!ctx.opaque.arrayNonIdxMutated;
       const oasFlipped = !sideEffBefore.opaqueArraySparse && !!ctx.opaque.arraySparseMutated;
+      const ojpdFlipped = ((ctx.opaque.jsonPropDeletedEpoch || 0) > (sideEffBefore.opaqueJsonPropDeletedEpoch || 0)) ||
+        (!sideEffBefore.opaqueJsonPropDeleted && !!ctx.opaque.jsonPropDeleted);
       const ojpFlipped = !sideEffBefore.opaqueJsonProp && !!ctx.opaque.jsonPropMutated;
       const ojtFlipped = !sideEffBefore.opaqueJsonTree && !!ctx.opaque.jsonTreeMutated;
       const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx.opaque.jsonOrProtoMutated;
@@ -744,15 +785,17 @@ function storeCallSummary(args) {
           }
         }
       }
-      if (bpFlipped || omFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpFlipped || ojtFlipped || ojopFlipped ||
+      if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped ||
           pwDelta || jsonEscDelta || jsonProtoEscDelta) {
         ctxSideEffects = {
           bpTouched: bpFlipped,
           opaqueMeta: omFlipped,
+          opaqueIntegrity: oiFlipped,
           opaqueNonEnum: oneFlipped,
           opaqueToStringTag: otsFlipped,
           opaqueArrayNonIdx: oanFlipped,
           opaqueArraySparse: oasFlipped,
+          opaqueJsonPropDeleted: ojpdFlipped,
           opaqueJsonProp: ojpFlipped,
           opaqueJsonTree: ojtFlipped,
           opaqueJsonOrProto: ojopFlipped,
@@ -778,9 +821,11 @@ function storeCallSummary(args) {
       exitHeap: effHeapClean ? null : rawExitHeap,
       writtenHeapKeys: effHeapClean ? null : writtenHeapKeys,
       writtenPatch,
+      freshWriteKeys,
       writtenFieldPatch,
       deletedKeys,
       thrownPatch,
+      freshThrownWriteKeys,
       thrownFieldPatch,
       readSnap,
       fieldReadSnap,
@@ -831,8 +876,13 @@ function storeCallSummary(args) {
       cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
       cacheEntry.exactFlowInputKey = getFlowInputKey();
     }
-    const isPassCacheStore = !ancestorCutoffsClean && !!passCacheStoreRf;
-    if (isPassCacheStore) {
+    const canPromoteObsOnly = !ancestorCutoffsClean && !passCacheHasCutoff &&
+      !deferredOwnRecFixpoint && siteFreeEntry &&
+      Array.isArray(passCacheHitList) && passCacheHitList.length > 0;
+    const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
+    if (canPromoteObsOnly) {
+      cacheEntry.obsReplayList = passCacheHitList;
+    } else if (isPassCacheStore) {
       cacheEntry.passMeta = {
         hitList: passCacheHitList,
         ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns),

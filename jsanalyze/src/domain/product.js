@@ -1874,6 +1874,34 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 
+  // Freshness of an enumerated key (`ownKeyOf` / `forInOf`) relative to opaque
+  // JSON deletes along the current execution path. Height-2 boolean lattice
+  // (`true` = fresh snapshot; `undefined` = Top / possibly invalidated by delete).
+  keyFresh: Object.freeze({
+    name: 'keyFresh',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      return (a && a.keyFresh && b && b.keyFresh) ? true : undefined;
+    },
+    leq(a, b) {
+      if (!b || !b.keyFresh) return true;
+      return !!(a && a.keyFresh);
+    },
+    attach(out, val) {
+      if (val === true) {
+        if (out.keyFresh === true) return false;
+        out.keyFresh = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'keyFresh')) {
+        delete out.keyFresh;
+        return true;
+      }
+      return false;
+    },
+  }),
+
   // Relational bounds facet: set of dense Array heap `objId`s for which this
   // non-negative integer value is proven strictly `< arr.length` on the current
   // branch (invalidated at read time if the cell has `hasDeletedProp`,
@@ -2659,6 +2687,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.execMatchPrefix && !SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) return false;
     if (b.ownKeyOf && !SEMANTIC_FACETS.ownKeyOf.leq(a, b)) return false;
     if (b.forInOf && !SEMANTIC_FACETS.forInOf.leq(a, b)) return false;
+    if (b.keyFresh && !SEMANTIC_FACETS.keyFresh.leq(a, b)) return false;
     if (b.inBoundsOf && !SEMANTIC_FACETS.inBoundsOf.leq(a, b)) return false;
     if (b.inBoundsNextOf && !SEMANTIC_FACETS.inBoundsNextOf.leq(a, b)) return false;
     if (b.freshRandom && !SEMANTIC_FACETS.freshRandom.leq(a, b)) return false;

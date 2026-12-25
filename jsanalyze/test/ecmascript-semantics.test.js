@@ -517,6 +517,95 @@ const tests = [
       assertEqual(r.taintFlows[0].sink.location.line, 18);
     },
   },
+
+  {
+    name: 'ECMA: keyFresh soundness (pre-delete vs mid-loop delete), pure-JSON protoOpaque for..in, and primitive OneOf widening',
+    async fn() {
+      // 1. Delete BEFORE for..in snapshot must keep for..in reads in pure JSON closure
+      //    (never non-enumerable Object.prototype.toString function), even when Object.prototype
+      //    carries pure-JSON enumerable properties.
+      const rPreDel = await analyze([
+        'var a = JSON.parse(location.hash.slice(1) || "{}");',
+        'var b = JSON.parse(location.search.slice(1) || "{}");',
+        'delete a.x;',
+        'Object.prototype.extra = b.y;',
+        'var copy = Object.create(Object.getPrototypeOf(b));',
+        'for (var k in b) {',
+        '  copy[k] = b[k];',
+        '  if (typeof b[k] === "function") document.getElementById("d1").innerHTML = location.hash;',
+        '}',
+        'for (var j in copy) {',
+        '  if (typeof copy[j] === "function") document.getElementById("d2").innerHTML = location.hash;',
+        '}',
+        'document.getElementById("live").innerHTML = copy.msg;',
+      ].join('\n'), { z3: false });
+      assertEqual(rPreDel.partial, false);
+      assertEqual(rPreDel.taintFlows.length, 1, 'pre-delete for..in stays pure JSON; only live sink fires');
+      assertEqual(rPreDel.taintFlows[0].sink.location.line, 13);
+
+      // 2. Adversarial mid-loop delete MUST invalidate the keyFresh snapshot so
+      //    deleted own `toString` falling through to Object.prototype.toString is reachable.
+      const rMidDel = await analyze([
+        'var o = JSON.parse(location.hash.slice(1) || "{}");',
+        'for (var k in o) {',
+        '  delete o[k];',
+        '  if (typeof o[k] === "function") {',
+        '    document.getElementById("hit").innerHTML = location.hash;',
+        '  }',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(rMidDel.partial, false);
+      assert(rMidDel.taintFlows.length >= 1, 'mid-loop delete must invalidate keyFresh and allow Object.prototype.toString');
+
+      // 3. Widening mixed falsy primitive OneOf subsets in a loop must stay primitive (never V.TOP / callable).
+      const rFalsyWiden = await analyze([
+        'var raw = JSON.parse(location.hash.slice(1) || "{}");',
+        'var acc = "";',
+        'for (var i = 0; i < 10; i++) {',
+        '  var x = raw[i];',
+        '  if (!x) {',
+        '    acc = x;',
+        '  } else if (x !== null && !x) {',
+        '    acc = x;',
+        '  }',
+        '}',
+        'if (typeof acc === "function") document.getElementById("dead").innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(rFalsyWiden.partial, false);
+      assertEqual(rFalsyWiden.taintFlows.length, 0, 'widened falsy primitive OneOf must never collapse to callable TOP');
+    },
+  },
+
+  {
+    name: 'ECMA: Function.prototype.call TypeError on non-callable, generic Array.prototype.push on plain object, ArraySpeciesCreate, and expandable opaque receiver',
+    async fn() {
+      const r = await analyze([
+        'var j = JSON.parse(location.hash.slice(1) || "[]");',
+        // 1. Function.prototype.call on a provably non-callable JSON value throws TypeError (§20.2.3.3).
+        'var threwCall = false;',
+        'try {',
+        '  Function.prototype.call.call(j, null);',
+        '  document.getElementById("d1").innerHTML = location.hash;',
+        '} catch (e) {',
+        '  threwCall = true;',
+        '}',
+        // 2. Generic Array.prototype.push on Object.create([]) returns a Number and updates length (§23.1.3.20).
+        'var arrLike = Object.create([]);',
+        'var pushLen = arrLike.push(location.hash);',
+        'if (typeof pushLen !== "number") document.getElementById("d2").innerHTML = location.hash;',
+        // 3. Single expandable untyped jsonDecoded receiver calling .join("/") dispatches to Array.prototype.join without opaque call.
+        'var joined = "";',
+        'try { joined = j.join("/"); } catch (e) {}',
+        'if (typeof joined !== "string") document.getElementById("d3").innerHTML = location.hash;',
+        // 4. Positive control: joined carries taint from j when threwCall succeeded.
+        'if (threwCall) document.getElementById("live").innerHTML = joined;',
+      ].join('\n'), { z3: false, profile: true });
+      assertEqual(r.partial, false);
+      assertEqual(r.stats.opaqueCalls.length, 0, 'zero opaque calls across Function.call TypeError, generic push, and jsonDecoded .join');
+      assertEqual(r.taintFlows.length, 1, 'only the positive-control sink fires');
+      assertEqual(r.taintFlows[0].sink.location.line, 15);
+    },
+  },
 ];
 
 module.exports = { tests };

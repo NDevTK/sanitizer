@@ -824,7 +824,7 @@ function createCollectionBuiltins(deps) {
               const info = collectMapEntries(mCell, loc);
               for (let i = 0; i < info.entries.length; i++) {
                 const e = info.entries[i];
-                const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [e.val, e.key, tv], loc);
+                const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [e.val, e.key, tv], loc, { discardReturn: true });
                 state = r.state;
               }
             }
@@ -1041,7 +1041,7 @@ function createCollectionBuiltins(deps) {
             if (cb && cb.kind !== D.V.BOTTOM) {
               const se = collectSetElements(mCell);
               for (let i = 0; i < se.items.length; i++) {
-                const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [se.items[i], se.items[i], tv], loc);
+                const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [se.items[i], se.items[i], tv], loc, { discardReturn: true });
                 state = r.state;
               }
             }

@@ -578,7 +578,26 @@ async function analyzeInternal(input, options, moduleCache) {
   checkAborted(signal);
 
   const smtTimeoutMs = effectiveOptions.smtTimeoutMs != null ? effectiveOptions.smtTimeoutMs : 5000;
-  const watchers = effectiveOptions.watchers || null;
+  const rawWatchers = effectiveOptions.watchers || null;
+  const topOnCall = typeof effectiveOptions.onCall === 'function' ? effectiveOptions.onCall : null;
+  const topOnFlow = typeof effectiveOptions.onFlow === 'function' ? effectiveOptions.onFlow : null;
+  let watchers = rawWatchers;
+  let runOptions = effectiveOptions;
+  if (topOnCall || topOnFlow) {
+    const wOnCall = rawWatchers && typeof rawWatchers.onCall === 'function' ? rawWatchers.onCall : null;
+    const wOnFinding = rawWatchers && typeof rawWatchers.onFinding === 'function' ? rawWatchers.onFinding : null;
+    const wOnAssumption = rawWatchers && typeof rawWatchers.onAssumption === 'function' ? rawWatchers.onAssumption : null;
+    watchers = {
+      onCall: (wOnCall && topOnCall)
+        ? (...a) => { const r1 = wOnCall(...a); const r2 = topOnCall(...a); return r1 !== undefined ? r1 : r2; }
+        : (wOnCall || topOnCall),
+      onFinding: (wOnFinding && topOnFlow)
+        ? (f) => { wOnFinding(f); topOnFlow(f); }
+        : (wOnFinding || topOnFlow),
+      onAssumption: wOnAssumption,
+    };
+    runOptions = Object.assign({}, effectiveOptions, { watchers });
+  }
   const activeSolver = effectiveOptions.solver || Z3;
   const accept = normalizeAcceptSet(effectiveOptions);
   const smtSkipped = accept.has(REASONS.SMT_SKIPPED);
@@ -700,7 +719,7 @@ async function analyzeInternal(input, options, moduleCache) {
       }
     }
 
-    const ctx = createAnalysisContext(module, effectiveOptions, {
+    const ctx = createAnalysisContext(module, runOptions, {
       assumptions,
       nextSymId: globalNextSymId,
       nextFlowId: globalNextFlowId,

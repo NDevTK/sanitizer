@@ -10,6 +10,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { refineForBranch, refineClosureCellIfRead, refineImplicitProtoKeyReads } = require('../../worklist/refine.js');
 const {
+  applyWrittenPatchMap,
   coalesceSplitsForCaller,
   isValidParamNarrowing,
   paramSplitFp,
@@ -107,7 +108,10 @@ async function buildCallReturn(args) {
           (sb.deletedKeys && sb.deletedKeys.length > 0)) {
         let nextVh = D.overlayWithoutReadLog(vs.heap);
         if (sb.writtenPatch && sb.writtenPatch.size > 0) {
-          nextVh = D.overlayMergeMap(nextVh, sb.writtenPatch);
+          nextVh = applyWrittenPatchMap(
+            nextVh, sb.writtenPatch, sb.freshWriteKeys,
+            vs, ctx, calleeFn && calleeFn.id
+          );
         }
         if (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) {
           nextVh = applyFieldDeltaMapToHeap(nextVh, sb.writtenFieldPatch);
@@ -183,7 +187,10 @@ async function buildCallReturn(args) {
           (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0)) {
         let thH = D.overlayWithoutReadLog(throwSplitState.heap);
         if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
-          thH = D.overlayMergeMap(thH, calleeResult.thrownPatch);
+          thH = applyWrittenPatchMap(
+            thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
+            throwSplitState, ctx, calleeFn && calleeFn.id
+          );
         }
         if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
           thH = applyFieldDeltaMapToHeap(thH, calleeResult.thrownFieldPatch);
@@ -230,7 +237,7 @@ async function buildCallReturn(args) {
       } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values)) {
         retKey = 'O:' + vv.values.map(x => typeof x + ':' + String(x)).sort().join(',');
       } else if (vv.kind === D.V.OBJECT && vv.objId && ev.heap) {
-        const rc = D.overlayGet(ev.heap, vv.objId);
+        const rc = D.overlayGetRaw(ev.heap, vv.objId);
         if (rc && rc.kind === 'Array') {
           const lv = rc.fields && rc.fields.length;
           retKey = 'A:' + (lv && lv.kind === D.V.CONCRETE && lv.value === 0 ? '0' : 'nz');
@@ -398,7 +405,7 @@ async function buildCallReturn(args) {
         const p0 = D.getReg(ev, calleeFn.params[0]);
         const orig0 = effectiveArgs[0];
         const isClosureCellRef = !!(p0 && p0.kind === D.V.OBJECT && p0.objId && ev.heap &&
-          D.overlayGet(ev.heap, p0.objId) && D.overlayGet(ev.heap, p0.objId).kind === 'ClosureCell');
+          D.overlayGetRaw(ev.heap, p0.objId) && D.overlayGetRaw(ev.heap, p0.objId).kind === 'ClosureCell');
         if (p0 && p0.kind !== D.V.BOTTOM && !isClosureCellRef &&
             (p0 === orig0 || isValidParamNarrowing(p0, orig0, ev.heap, ctx.typeDB))) {
           splitParam0 = p0;
@@ -515,7 +522,10 @@ async function buildCallReturn(args) {
           (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0))) {
         let thH = throwSplitState.heap;
         if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
-          thH = D.overlayMergeMap(thH, calleeResult.thrownPatch);
+          thH = applyWrittenPatchMap(
+            thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
+            throwSplitState, ctx, calleeFn && calleeFn.id
+          );
         }
         if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
           thH = applyFieldDeltaMapToHeap(thH, calleeResult.thrownFieldPatch);

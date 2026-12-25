@@ -701,6 +701,118 @@ function createInterproc(deps) {
       profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
     }
     if (isStackCutoff) {
+      // Well-founded rank-1 -> rank-0 partition on recursion cutoff: when a
+      // single-argument non-async/non-generator call hits recursion cutoff
+      // because its Disjunct mixes heap objects (e.g. a recursive Proxy) with
+      // non-heap-object values (e.g. `GlobalObjectCtor`, primitives, opaques),
+      // and no ancestor frame of `calleeFn` on the stack had zero heap objects,
+      // partition `arg0 = objPart ∪ nonObjPart`: handle `objPart` via the
+      // recursion cutoff and evaluate `nonObjPart` cleanly at rank 0 (at most
+      // once per stack) so predicate splits narrow away non-matching variants.
+      const canSplitCutoffArg0 = !!(
+        !calleeFn.isAsync && !calleeFn.isGenerator &&
+        !(callOpts && callOpts._splitRecCutoff) &&
+        effArgsForCall && effArgsForCall.length === 1 &&
+        effArgsForCall[0] && effArgsForCall[0].kind === D.V.DISJUNCT &&
+        Array.isArray(effArgsForCall[0].variants) && effArgsForCall[0].variants.length >= 2 &&
+        state && state.callStack && state.callStack.every(f =>
+          f.funcId !== calleeFn.id || (f.argObjIds && f.argObjIds.size > 0)
+        )
+      );
+      if (canSplitCutoffArg0) {
+        const objVars = [];
+        const nonObjVars = [];
+        for (let vi = 0; vi < effArgsForCall[0].variants.length; vi++) {
+          const v = effArgsForCall[0].variants[vi];
+          if (!v || v.kind === D.V.BOTTOM) continue;
+          if (v.kind === D.V.OBJECT) objVars.push(v);
+          else nonObjVars.push(v);
+        }
+        if (objVars.length > 0 && nonObjVars.length > 0) {
+          const objPart = D.disjunct(objVars, effArgsForCall[0].provenance);
+          const nonObjPart = D.disjunct(nonObjVars, effArgsForCall[0].provenance);
+          const baseSt = D.freezeState(state);
+          const arg0Reg = (instr && Array.isArray(instr.args) && instr.args.length === 1 &&
+            !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+            instr.args[0] != null && D.getReg(baseSt, instr.args[0]) === effArgsForCall[0])
+            ? instr.args[0] : null;
+          const rCut = handleRecursionCutoff({
+            ctx, state: baseSt, calleeFn, calleeVariant, thisValue,
+            effArgsForCall: [objPart], loc,
+            argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
+            collectReachableHeapTaint, markMayThrow,
+          });
+          const preNonObjSt = arg0Reg != null ? D.refineReg(baseSt, arg0Reg, nonObjPart) : baseSt;
+          const subOpts = callOpts ? Object.assign({}, callOpts, { _splitRecCutoff: true }) : { _splitRecCutoff: true };
+          const rNonObj = await invokeUserFunction(
+            ctx, preNonObjSt, instr, calleeVariant, calleeFn, thisValue, [nonObjPart], loc, subOpts
+          );
+          const cutVal = rCut && rCut.value ? rCut.value : D.bottom();
+          const cutSt = rCut && rCut.state ? rCut.state : baseSt;
+          const nonObjVal = rNonObj && rNonObj.value ? rNonObj.value : D.bottom();
+          const nonObjSt = rNonObj && rNonObj.state ? rNonObj.state : baseSt;
+          const joinedVal = (cutVal.kind === D.V.BOTTOM) ? nonObjVal
+            : (nonObjVal.kind === D.V.BOTTOM ? cutVal : D.join(cutVal, nonObjVal, ctx.typeDB));
+          let joinedSt = (cutVal.kind === D.V.BOTTOM) ? nonObjSt
+            : (nonObjVal.kind === D.V.BOTTOM ? cutSt : D.joinStates(cutSt, nonObjSt, ctx.typeDB));
+          if (arg0Reg != null && joinedSt !== baseSt) {
+            const curA0 = D.getReg(joinedSt, arg0Reg);
+            if (curA0 && curA0.kind !== D.V.BOTTOM && curA0 !== effArgsForCall[0]) {
+              joinedSt = D.refineReg(joinedSt, arg0Reg, effArgsForCall[0]);
+            }
+          }
+          if (rNonObj && Array.isArray(rNonObj.splitOutputs) && rNonObj.splitOutputs.length >= 2) {
+            if (cutVal.kind === D.V.BOTTOM) {
+              return { state: joinedSt, value: joinedVal, splitOutputs: rNonObj.splitOutputs };
+            }
+            const isBoolOnly = (v) => {
+              if (!v || v.kind === D.V.BOTTOM) return false;
+              const vs = D.disjunctVariants(v);
+              return vs.length > 0 && vs.every(x =>
+                (x.kind === D.V.CONCRETE && typeof x.value === 'boolean') ||
+                (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(b => typeof b === 'boolean')) ||
+                (x.kind === D.V.OPAQUE && !(x.typeNames && x.typeNames.size > 1) && x.typeName === 'Boolean')
+              );
+            };
+            const cutHeapClean = isEmptyOverlayOver(
+              D.overlayWithoutReadLog(cutSt.heap),
+              D.overlayWithoutReadLog(baseSt.heap)
+            );
+            const cutTruth = D.truthiness(cutVal);
+            let hasDefT = false;
+            let hasDefF = false;
+            for (let si = 0; si < rNonObj.splitOutputs.length; si++) {
+              const sv = rNonObj.splitOutputs[si].value;
+              const st = D.truthiness(sv);
+              if (st === true) hasDefT = true;
+              else if (st === false) hasDefF = true;
+            }
+            if (cutHeapClean && isBoolOnly(cutVal) && !D.isDefiniteThrow(cutSt) &&
+                ((cutTruth === true && hasDefT) || (cutTruth === false && hasDefF) || (cutTruth === null && hasDefT && hasDefF))) {
+              const cutMayThrow = D.mayThrow(cutSt);
+              const cutPending = cutSt.throws && cutSt.throws.pending;
+              const mergedSplits = rNonObj.splitOutputs.map((sp) => {
+                const spTruth = D.truthiness(sp.value);
+                if (cutTruth !== null && spTruth !== cutTruth) return sp;
+                let st = sp.state;
+                if (arg0Reg != null) {
+                  const prevA0 = D.getReg(st, arg0Reg);
+                  st = D.refineReg(st, arg0Reg, prevA0 && prevA0.kind !== D.V.BOTTOM ? D.join(prevA0, objPart, ctx.typeDB) : objPart);
+                }
+                if (cutMayThrow) st = markMayThrow(st);
+                if (cutPending && cutPending.kind !== D.V.BOTTOM) st = D.addPendingThrown(st, cutPending, ctx.typeDB);
+                const nextP0 = sp.param0 ? D.join(sp.param0, objPart, ctx.typeDB) : null;
+                return { state: st, value: sp.value, param0: nextP0 };
+              });
+              return { state: joinedSt, value: joinedVal, splitOutputs: mergedSplits };
+            }
+            const cutArmSt = arg0Reg != null ? D.refineReg(cutSt, arg0Reg, objPart) : cutSt;
+            const combinedSplits = rNonObj.splitOutputs.concat([{ state: cutArmSt, value: cutVal, param0: objPart }]);
+            return { state: joinedSt, value: joinedVal, splitOutputs: combinedSplits };
+          }
+          return { state: joinedSt, value: joinedVal };
+        }
+      }
       return handleRecursionCutoff({
         ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
         argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
@@ -1191,18 +1303,40 @@ function createInterproc(deps) {
       }
       return parts.length > 0 ? parts.join('+') : '';
     };
+    const liveKeyDelFp = (root) => {
+      if (!root) return '';
+      const vs = D.disjunctVariants(root);
+      let has = false;
+      let allFresh = true;
+      for (let i = 0; i < vs.length; i++) {
+        const v = vs[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.keyFresh) {
+          has = true;
+        } else if ((v.ownKeyOf && v.ownKeyOf.size > 0) || (v.forInOf && v.forInOf.size > 0)) {
+          allFresh = false;
+        }
+      }
+      return has ? (allFresh ? 'kf1' : 'kf0') : '';
+    };
+    const combineInputEpochFp = (root) => {
+      const rp = ctx.gens.hasRefinements ? liveRefPropsFp(root) : '';
+      const kd = liveKeyDelFp(root);
+      if (rp && kd) return rp + '|' + kd;
+      return rp || kd;
+    };
     let liveRpTag = '';
     let rpThisPart = '';
     let rpArgParts = null;
     let rpCapParts = null;
-    if (ctx.gens.hasRefinements) {
+    {
       const rpParts = [];
-      const tRp = noThisSafe ? '' : liveRefPropsFp(thisValue);
+      const tRp = noThisSafe ? '' : combineInputEpochFp(thisValue);
       if (tRp) { rpThisPart = 't:' + tRp; rpParts.push(rpThisPart); }
       if (effectiveArgs) {
         for (let ai = 0; ai < effectiveArgs.length; ai++) {
           if (isArgDeadForRec(ai)) continue;
-          const aRp = liveRefPropsFp(effectiveArgs[ai]);
+          const aRp = combineInputEpochFp(effectiveArgs[ai]);
           if (aRp) {
             const tok = 'a' + ai + ':' + aRp;
             rpParts.push(tok);
@@ -1213,7 +1347,7 @@ function createInterproc(deps) {
       }
       if (closureCaptures) {
         for (let ci = 0; ci < closureCaptures.length; ci++) {
-          const cRp = liveRefPropsFp(closureCaptures[ci] && closureCaptures[ci].value);
+          const cRp = combineInputEpochFp(closureCaptures[ci] && closureCaptures[ci].value);
           if (cRp) {
             const tok = 'c' + ci + ':' + cRp;
             rpParts.push(tok);
@@ -1370,8 +1504,9 @@ function createInterproc(deps) {
     let calleeStackAllocObjIds = null;
     let calleeShrunkArrLength = false;
     if (!cacheHit) {
+      const discardReturn = !!(callOpts && callOpts.discardReturn);
       ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
-        activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, dynIdxBypassCache, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle,
+        activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, dynIdxBypassCache, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle,
       }));
     }
     const calleeExitPath = (calleeResult && calleeResult.exitPath) ||
@@ -1767,7 +1902,9 @@ function createInterproc(deps) {
     const effCallee = bound.callee;
     const effThis = bound.thisValue;
     const effArgs = bound.args;
-    const fwdCallOpts = (callOpts && effArgs.length === args.length) ? callOpts : null;
+    const fwdCallOpts = callOpts
+      ? (effArgs.length === args.length ? callOpts : (callOpts.discardReturn ? { discardReturn: true } : null))
+      : null;
     if (effCallee && effCallee._proxyRevokeTarget) {
       const rPid = effCallee._proxyRevokeTarget;
       const rCell = D.overlayGet(state.heap, rPid);

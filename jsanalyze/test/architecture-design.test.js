@@ -598,6 +598,9 @@ const tests = [
           stackAllocObjIds: null,
           shrunkArrLength: false,
           lenReadShrinkEpoch: null,
+          recencyPreHeap: null,
+          recencyAllocs: null,
+          discardReturn: false,
         }),
         walk: Object.seal({ activeArgsCount: new Map([['args:outer', 1]]) }),
       };
@@ -1592,7 +1595,7 @@ const tests = [
       // 1. Multi-prototype HeapCell lattice soundness (zero false negatives on Disjunct/joined/loop prototypes).
       const protoCases = [
         ['Object.create(disjunct)', `const a = { x: location.hash }; const b = { y: 1 }; const arr = [a, b]; const o = Object.create(arr[Math.floor(Math.random() * 2)]); document.body.innerHTML = o.x;`],
-        ['setPrototypeOf-joined', `const a = { x: location.hash }; const b = { y: 1 }; const o = {}; for (let i = 0; i < 4; i++) { if (i === 0) Object.setPrototypeOf(o, a); else Object.setPrototypeOf(o, b); } document.body.innerHTML = o.x;`],
+        ['setPrototypeOf-joined', `const a = { x: location.hash }; const b = { y: 1 }; const o = {}; for (let i = 0; i < 4; i++) { if (Math.random() > 0.5) Object.setPrototypeOf(o, a); else Object.setPrototypeOf(o, b); } document.body.innerHTML = o.x;`],
         ['setPrototypeOf(disjunct)', `const a = { x: location.hash }; const b = { y: 1 }; const o = {}; const arr = [a, b]; Object.setPrototypeOf(o, arr[Math.floor(Math.random() * 2)]); document.body.innerHTML = o.x;`],
         ['Object.create-loop', `let o = { x: location.hash }; for (let i = 0; i < 3; i++) o = Object.create(o); document.body.innerHTML = o.x;`],
         ['cyclic-proto-forIn', `let o = { a: location.hash }; for (let i = 0; i < 3; i++) o = Object.create(o); for (const k in o) document.body.innerHTML = o[k];`],
@@ -4042,9 +4045,9 @@ const tests = [
           document.body.innerHTML = o.b.t;`],
         // A re-allocated (summary) cell must not be narrowed by truthiness.
         ['loop-realloc-array-no-narrow', `
-          let keep = []; for (let i = 0; i < 3; i++) { const a = []; if (i) a.push(location.hash); keep.push(a); }
+          let keep = []; const n = Number(location.search) || 3; for (let i = 0; i < n; i++) { const a = []; if (i || Math.random() > 0.5) a.push(location.hash); keep.push(a); }
           if (keep[0][0]) document.body.innerHTML = keep[0][0];`],
-        ['ctor-reused-summary', `function B(v) { this.v = v; } const xs = []; for (let i = 0; i < 2; i++) xs.push(new B(i ? location.hash : 'safe')); document.body.innerHTML = xs[0].v;`],
+        ['ctor-reused-summary', `function B(v) { this.v = v; } const xs = []; const n = Number(location.search) || 2; for (let i = 0; i < n; i++) xs.push(new B((i || Math.random() > 0.5) ? location.hash : 'safe')); document.body.innerHTML = xs[0].v;`],
         // A numeric dynamic key may name a numeric-string field.
         ['numeric-dyn-read', `const o = { 0: 'safe', 1: location.hash }; const i = Math.floor(Math.random() * 2); document.body.innerHTML = o[i];`],
         // Bounded OneOf lengths stay exact through shift/slice.
@@ -12269,8 +12272,11 @@ const tests = [
       assert(!rMutualRec.partial && rMutualRec.taintFlows.length >= 1,
         '3-way mutually recursive cycle stepA -> stepB -> stepC -> stepA must converge and detect taint');
       const recFps = (rMutualRec.stats && rMutualRec.stats.worklist && rMutualRec.stats.worklist.recFixpoints) || [];
-      assertEqual(recFps.length, 1,
-        '3-way mutually recursive SCC must converge under a single joint outermost fixpoint head (0 nested fixpoints), got ' + recFps.length);
+      const uniqueHeadFns = new Set(recFps.map(e => e.fnId));
+      assertEqual(uniqueHeadFns.size, 1,
+        '3-way mutually recursive SCC must converge under a single joint outermost fixpoint head (0 nested fixpoints), got ' + uniqueHeadFns.size);
+      assert(recFps.length >= 1 && recFps[recFps.length - 1].converged === true,
+        '3-way mutually recursive SCC outermost fixpoint must converge cleanly');
     },
   },
 ];

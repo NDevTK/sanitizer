@@ -398,9 +398,10 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     return [];
   };
   const isPlainFieldProp = namespace !== 'private' && namespace !== 'symbol' && typeof prop === 'string';
-  const ownCell = isPlainFieldProp
-    ? D.overlayGetField(state.heap, rootId, prop)
-    : D.overlayGet(state.heap, rootId);
+  const readCellForNs = (cid) => isPlainFieldProp
+    ? D.overlayGetField(state.heap, cid, prop)
+    : (namespace === 'symbol' ? D.overlayGetStruct(state.heap, cid) : D.overlayGet(state.heap, cid));
+  const ownCell = readCellForNs(rootId);
   if (!ownCell && !isFnRoot) return [];
   if (namespace === 'private') {
     if (!ownCell) return [];
@@ -443,9 +444,7 @@ function accessorClosures(state, obj, kind, prop, namespace) {
     const curId = work.pop();
     if (!curId || seen.has(curId)) continue;
     seen.add(curId);
-    const cell = curId === rootId
-      ? ownCell
-      : (isPlainFieldProp ? D.overlayGetField(state.heap, curId, prop) : D.overlayGet(state.heap, curId));
+    const cell = curId === rootId ? ownCell : readCellForNs(curId);
     const propAbsentOwn = !!(cell && namespace !== 'symbol' && cell.absentOwn && cell.absentOwn.has(prop));
     if (cell && !propAbsentOwn) {
       if (D.cellMapGet(cell, dataMap, prop) !== undefined) {
@@ -736,7 +735,7 @@ function callStackAllowsDeepPeerSlots(callStack) {
   for (let i = callStack.length - 1; i >= 0; i--) {
     const fr = callStack[i];
     if (!fr) continue;
-    if (fr.hasOpaqueArg && fr.isRecursive) return false;
+    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop)) return false;
     if (fr.recFixpoint && (fr.recFixpoint.pass > 1 || fr.recFixpoint.cutoffHit)) return false;
   }
   return true;
@@ -851,6 +850,52 @@ function receiverReachableHasObjId(state, thisVal, targetId) {
   return false;
 }
 
+// Bounded 1-Arg-Kind Type Sensitivity (Smaragdakis et al., POPL 2011):
+// when a non-top-level function allocates an object/array literal (`effTag === 'a'`)
+// on a path where its first parameter is provably all-`Array` or all-plain-`Object`
+// (either by caller type or after an `Array.isArray` branch refinement), tag the
+// cell ID with `#ak:A` or `#ak:O` (strictly finite cardinality <= 2) so polymorphic
+// wrapper factories never merge Array and plain-Object backing state cells.
+function param0KindSuffix(ctx, state) {
+  if (!ctx || !ctx.module || !state || !state.callStack || state.callStack.length === 0) return '';
+  const top = state.callStack[state.callStack.length - 1];
+  if (!top || !top.funcId || top.funcId === 'F1') return '';
+  const fn = getFunctionById(ctx.module, top.funcId);
+  if (!fn || !fn.params || fn.params.length === 0) return '';
+  const p0Val = D.getReg(state, fn.params[0]);
+  if (!p0Val || p0Val.kind === D.V.BOTTOM || p0Val.kind === D.V.TOP) return '';
+  const vars = D.disjunctVariants(p0Val);
+  if (vars.length === 0) return '';
+  let allArr = true;
+  let allObj = true;
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    let isArr = false;
+    let isObj = false;
+    if (v.kind === D.V.OBJECT && v.objId) {
+      const c = state.heap ? D.overlayGetRaw(state.heap, v.objId) : null;
+      if (c) {
+        if (c.kind === 'Array' || (c.kind === 'Proxy' && v.typeName === 'Array')) isArr = true;
+        else if (c.kind === 'Object' || c.kind === 'object' || (c.kind === 'Proxy' && v.typeName === 'Object')) isObj = true;
+      } else if (v.typeName === 'Array') {
+        isArr = true;
+      } else if (v.typeName === 'Object' || v.typeName === 'object') {
+        isObj = true;
+      }
+    } else if (v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1)) {
+      if (v.typeName === 'Array') isArr = true;
+      else if (v.typeName === 'Object' || v.typeName === 'object') isObj = true;
+    }
+    if (!isArr) allArr = false;
+    if (!isObj) allObj = false;
+    if (!allArr && !allObj) return '';
+  }
+  if (allArr) return '#ak:A';
+  if (allObj) return '#ak:O';
+  return '';
+}
+
 function siteObjId(ctx, state, instr, tag) {
   const site = (instr && instr._id != null)
     ? ('i' + instr._id)
@@ -869,6 +914,10 @@ function siteObjId(ctx, state, instr, tag) {
     } else if (state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];
       if (top && typeof top.finiteTableKey === 'string') keySuffix = '#t:' + top.finiteTableKey;
+    }
+    if (effTag === 'a') {
+      const ak = param0KindSuffix(ctx, state);
+      if (ak) keySuffix += ak;
     }
   }
   let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);

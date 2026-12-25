@@ -18,6 +18,7 @@ const {
   overlayWithReadLog,
   overlaySet,
   overlayMergeMap,
+  overlayForEach,
   overlaysDelta,
 } = require('./hamt.js');
 const { V } = require('./product.js');
@@ -210,6 +211,7 @@ function callStackContains(state, frame, outFlags) {
   let seenSameFn = false;
   let seenRecursiveSameFn = false;
   let ancestorHasOpaqueArg = false;
+  let ancestorHadZeroObjIds = false;
   let ancestorHasUnboundedContainer = false;
   let sameRecFp = false;
   let widenedParamsMatch = false;
@@ -231,6 +233,7 @@ function callStackContains(state, frame, outFlags) {
     seenSameFn = true;
     if (f.isRecursive) seenRecursiveSameFn = true;
     if (f.hasOpaqueArg) ancestorHasOpaqueArg = true;
+    if (!f.argObjIds || f.argObjIds.size === 0) ancestorHadZeroObjIds = true;
     if (f.argObjIds && f.argObjIds.size > 0 && f.nonEmptyArgObjSites && f.nonEmptyArgObjSites.size === 0) {
       ancestorHasUnboundedContainer = true;
     }
@@ -316,7 +319,10 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+  const hasObjToNonObjDrop = !!(seenSameFn && !ancestorHadZeroObjIds &&
+    ancestorObjIds && ancestorObjIds.size > 0 &&
+    (!frame.argObjIds || frame.argObjIds.size === 0));
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) return true;
   let hasFreshCapFn = false;
   let freshCapFnId = null;
   if (frame.capFnIds && frame.capFnIds.size > 0) {
@@ -328,7 +334,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) return true;
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (ancestorHasOpaqueArg && (!frame.argObjIds || frame.argObjIds.size === 0)) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
@@ -337,8 +343,60 @@ function callStackContains(state, frame, outFlags) {
     let hasFreshPreExistingObj = false;
     let freshPreObjId = null;
     if (frame.argObjIds && frame.argObjIds.size > 0) {
+      const baseObjSiteOfId = (oid) => {
+        if (typeof oid !== 'string') return null;
+        if (oid.startsWith('builtin:')) return oid;
+        const m = /^O:[^:]+:(i\d+|u\d+)/.exec(oid);
+        return m ? m[1] : null;
+      };
+      const cellRefersToAncestorOrOpaque = (startId, startCell) => {
+        if (!startCell) return false;
+        const seen = new Set([startId]);
+        const work = [startCell];
+        const scanVal = (fv) => {
+          if (!fv || fv.kind === V.BOTTOM) return false;
+          const vs = fv.kind === V.DISJUNCT && Array.isArray(fv.variants) ? fv.variants : [fv];
+          for (let vi = 0; vi < vs.length; vi++) {
+            const vv = vs[vi];
+            if (!vv) continue;
+            if (vv.kind === V.OPAQUE || vv.kind === V.TOP) return true;
+            if (vv.kind === V.OBJECT && vv.objId) {
+              if (ancestorObjIds && ancestorObjIds.has(vv.objId)) return true;
+              if (!seen.has(vv.objId)) {
+                seen.add(vv.objId);
+                const nc = overlayGetRaw(rootHeap, vv.objId);
+                if (nc) work.push(nc);
+              }
+            }
+          }
+          return false;
+        };
+        while (work.length > 0) {
+          const c = work.pop();
+          if (!c) continue;
+          if (cellMeta(c, 'computedWrite') || cellMeta(c, 'any') || cellMeta(c, 'widened')) return true;
+          if (c.kind === 'Proxy') {
+            const pt = cellMeta(c, 'proxyTarget');
+            if (scanVal(pt)) return true;
+          }
+          if (!c.fields) continue;
+          for (const fk in c.fields) {
+            if (scanVal(c.fields[fk])) return true;
+          }
+        }
+        return false;
+      };
       for (const id of frame.argObjIds) {
         if (!ancestorObjIds || !ancestorObjIds.has(id)) {
+          const baseSite = baseObjSiteOfId(id);
+          const sameAncSiteClone = !!(baseSite && ancestorObjSites && ancestorObjSites.has(baseSite));
+          if (sameAncSiteClone && rootHeap) {
+            if (outFlags) outFlags.usedRootHeap = true;
+            const rcCheck = overlayGetRaw(rootHeap, id);
+            if (!rcCheck || cellRefersToAncestorOrOpaque(id, rcCheck)) {
+              continue;
+            }
+          }
           hasFreshObj = true;
           if (!freshObjId) freshObjId = id;
           if (rootHeap && !(frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0)) {
@@ -400,8 +458,25 @@ function callStackContains(state, frame, outFlags) {
       let hasFreshScalar = false;
       let freshScalarVal = null;
       if (frame.argScalars && frame.argScalars.size > 0) {
+        const isStrictProperSubstrOfAnc = (strVal) => {
+          if (!ancestorScalars || ancestorScalars.size === 0) return false;
+          for (const as of ancestorScalars) {
+            if (as.startsWith('string:')) {
+              const aStr = as.slice(7);
+              if (strVal.length < aStr.length && aStr.indexOf(strVal) !== -1) return true;
+            }
+          }
+          return false;
+        };
         for (const s of frame.argScalars) {
-          if (!ancestorScalars || !ancestorScalars.has(s)) { hasFreshScalar = true; freshScalarVal = s; break; }
+          if (ancestorScalars && ancestorScalars.has(s)) continue;
+          if (seenRecursiveSameFn && (ancestorHasOpaqueArg || frame.hasOpaqueArg || ancestorHasUnboundedContainer)) {
+            if (s.startsWith('boolean:')) continue;
+            if (s.startsWith('string:') && !isStrictProperSubstrOfAnc(s.slice(7))) continue;
+          }
+          hasFreshScalar = true;
+          freshScalarVal = s;
+          break;
         }
       }
       let hasFreshArgFn = false;
@@ -412,13 +487,14 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) return true;
       if (outFlags && outFlags.recordReason) {
         outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
           : hasFreshScalar ? ('freshScalar:' + freshScalarVal)
           : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
           : hasFreshArgFn ? ('freshArgFn:' + freshArgFnId)
           : hasScalarToArrayNorm ? 'scalarToArrayNorm'
+          : hasObjToNonObjDrop ? 'objToNonObjDrop'
           : hasFreshThisProgress ? 'freshThisProgress'
           : 'freshCapScalar';
       }
@@ -428,6 +504,7 @@ function callStackContains(state, frame, outFlags) {
       : hasFreshCapScalar ? 'freshCapScalar'
       : hasFreshThisProgress ? 'freshThisProgress'
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
+      : hasObjToNonObjDrop ? 'objToNonObjDrop'
       : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
       : 'distinctConcreteArgs';
   }
@@ -1073,6 +1150,123 @@ function stateEquals(a, b) {
   return stateLeq(a, b) && stateLeq(b, a);
 }
 
+function stripKeyFreshFromValue(v) {
+  if (!v || v.kind === V.BOTTOM) return v;
+  if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
+    let changed = !!v.keyFresh;
+    const vs = v.variants;
+    let mapped = null;
+    for (let i = 0; i < vs.length; i++) {
+      const sv = stripKeyFreshFromValue(vs[i]);
+      if (sv !== vs[i]) {
+        if (!mapped) mapped = vs.slice();
+        mapped[i] = sv;
+        changed = true;
+      }
+    }
+    if (!changed) return v;
+    const copy = Object.assign({}, v);
+    if (mapped) copy.variants = Object.freeze(mapped);
+    delete copy.keyFresh;
+    return Object.freeze(copy);
+  }
+  if (!v.keyFresh) return v;
+  const copy = Object.assign({}, v);
+  delete copy.keyFresh;
+  return Object.freeze(copy);
+}
+
+function stripKeyFreshFromCell(cell) {
+  if (!cell) return cell;
+  let newFields = null;
+  if (cell.fields) {
+    for (const k in cell.fields) {
+      const fv = cell.fields[k];
+      const sv = stripKeyFreshFromValue(fv);
+      if (sv !== fv) {
+        if (!newFields) newFields = Object.assign(Object.create(null), cell.fields);
+        newFields[k] = sv;
+      }
+    }
+  }
+  let newSymFields = null;
+  if (cell.symbolFields) {
+    for (const k in cell.symbolFields) {
+      const fv = cell.symbolFields[k];
+      const sv = stripKeyFreshFromValue(fv);
+      if (sv !== fv) {
+        if (!newSymFields) newSymFields = Object.assign(Object.create(null), cell.symbolFields);
+        newSymFields[k] = sv;
+      }
+    }
+  }
+  let newMeta = null;
+  if (cell.meta) {
+    for (const mk in cell.meta) {
+      const mv = cell.meta[mk];
+      if (mv && typeof mv === 'object' && mv.kind !== undefined) {
+        const sv = stripKeyFreshFromValue(mv);
+        if (sv !== mv) {
+          if (!newMeta) newMeta = Object.assign(Object.create(null), cell.meta);
+          newMeta[mk] = sv;
+        }
+      }
+    }
+  }
+  let newEntries = null;
+  if (cell.entries) {
+    for (const ek in cell.entries) {
+      const ent = cell.entries[ek];
+      if (!ent) continue;
+      const sk = stripKeyFreshFromValue(ent.key);
+      const sv = stripKeyFreshFromValue(ent.val);
+      if (sk !== ent.key || sv !== ent.val) {
+        if (!newEntries) newEntries = Object.assign(Object.create(null), cell.entries);
+        newEntries[ek] = Object.freeze({ key: sk, val: sv });
+      }
+    }
+  }
+  if (!newFields && !newSymFields && !newMeta && !newEntries) return cell;
+  const copy = Object.assign({}, cell);
+  if (newFields) copy.fields = Object.freeze(newFields);
+  if (newSymFields) copy.symbolFields = Object.freeze(newSymFields);
+  if (newMeta) copy.meta = Object.freeze(newMeta);
+  if (newEntries) copy.entries = Object.freeze(newEntries);
+  return Object.freeze(copy);
+}
+
+// Invalidate `keyFresh` on every live enumerated-key snapshot in `state.regs`
+// (and, when `includeHeap` is true, in `state.heap`) after an opaque-JSON
+// property deletion. Pure and zero-alloc when no value carries `keyFresh`.
+function stripKeyFreshFromState(state, includeHeap) {
+  if (!state) return state;
+  let regPatch = null;
+  if (state.regs) {
+    overlayForEach(state.regs, (val, rk) => {
+      const sv = stripKeyFreshFromValue(val);
+      if (sv !== val) {
+        if (!regPatch) regPatch = new Map();
+        regPatch.set(rk, sv);
+      }
+    });
+  }
+  let heapPatch = null;
+  if (includeHeap && state.heap) {
+    overlayForEach(state.heap, (cell, hk) => {
+      const sc = stripKeyFreshFromCell(cell);
+      if (sc !== cell) {
+        if (!heapPatch) heapPatch = new Map();
+        heapPatch.set(hk, sc);
+      }
+    });
+  }
+  if (!regPatch && !heapPatch) return state;
+  const patch = {};
+  if (regPatch) patch.regs = overlayMergeMap(state.regs, regPatch);
+  if (heapPatch) patch.heap = overlayMergeMap(state.heap, heapPatch);
+  return deriveState(state, patch);
+}
+
 // --- Variant merging & live-state subsumption -----------------------------
 
 module.exports = {
@@ -1100,6 +1294,7 @@ module.exports = {
   addDynIdxSameValReg,
   propagateDynIdxSameVal,
   dropOpaqueDynIdx,
+  stripKeyFreshFromState,
   unfreezeState,
   freezeState,
   deriveState,

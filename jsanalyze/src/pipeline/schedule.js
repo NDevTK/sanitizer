@@ -391,15 +391,29 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       if (topEnd) result = Object.assign({}, result, { exitState: topEnd });
     }
     // Entry points: exports and functions published on the global
-    // object join the registered callbacks.
+    // object join the registered callbacks in open-world mode.
+    // Under `closedWorld: true` the analyzed input is the complete
+    // program (no unseen external callers exist), so uncalled exports
+    // and global library methods are not synthetically invoked with
+    // opaque arguments; an explicit environmental assumption records
+    // any skipped entry points.
     if (result.exitState) {
-      const withEntries = await registerEntryPoints(
-        ctx, result.exitState,
-        exportedEntryPoints(module, result.exitState, unitRootFiles)
-          .concat(globalEntryPoints(result.exitState, module))
-      );
-      if (withEntries !== result.exitState) {
-        result = Object.assign({}, result, { exitState: withEntries });
+      const eps = exportedEntryPoints(module, result.exitState, unitRootFiles)
+        .concat(globalEntryPoints(result.exitState, module));
+      if (ctx.closedWorld === true) {
+        if (eps.length > 0) {
+          ctx.assumptions.raise(
+            REASONS.ENVIRONMENTAL,
+            'closed-world analysis assumes ' + eps.length +
+              ' exported/global entry point(s) are not invoked by unseen external callers',
+            { file: filename, line: 0, col: 0, pos: 0 }
+          );
+        }
+      } else {
+        const withEntries = await registerEntryPoints(ctx, result.exitState, eps);
+        if (withEntries !== result.exitState) {
+          result = Object.assign({}, result, { exitState: withEntries });
+        }
       }
     }
 
@@ -685,19 +699,21 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         }
         // A callback may publish further entry points on the global object.
         const nCallbacks = callbacks.length;
-        const withEntries = await registerEntryPoints(ctx, persistedState, globalEntryPoints(persistedState, module));
-        if (withEntries !== persistedState) {
-          const joinedEntries = applyWiden
-            ? D.gatherWidenStates(persistedState, withEntries, typeDB)
-            : D.joinStates(persistedState, withEntries, typeDB);
-          if (!D.stateLeq(joinedEntries, persistedState, typeDB)) {
-            if (!nextAllDirty) {
-              if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
-              else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+        if (ctx.closedWorld !== true) {
+          const withEntries = await registerEntryPoints(ctx, persistedState, globalEntryPoints(persistedState, module));
+          if (withEntries !== persistedState) {
+            const joinedEntries = applyWiden
+              ? D.gatherWidenStates(persistedState, withEntries, typeDB)
+              : D.joinStates(persistedState, withEntries, typeDB);
+            if (!D.stateLeq(joinedEntries, persistedState, typeDB)) {
+              if (!nextAllDirty) {
+                if (joinedEntries.path !== persistedState.path) nextAllDirty = true;
+                else wakeForHeapDelta(nextDirty, persistedState.heap, joinedEntries.heap);
+              }
+              persistedState = joinedEntries;
+              iterChanged = true;
+              if (applyWiden) fixpointWidened = true;
             }
-            persistedState = joinedEntries;
-            iterChanged = true;
-            if (applyWiden) fixpointWidened = true;
           }
         }
         if (callbacks.length !== nCallbacks) iterChanged = true;

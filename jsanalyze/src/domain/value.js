@@ -721,7 +721,7 @@ function disjunct(variants, provenance, db, _memo) {
   }
   if (oneOfCount > 0 || intervalCount > 1 || (intervalCount === 1 && hasNumConcrete) || (hasPatStr && hasPlainStr) || hasPureOpaque) {
     const isPureSubsumable = (v) => !!(
-      v && !v.formula && !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf &&
+      v && !v.formula && !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
       !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
@@ -778,7 +778,7 @@ function disjunct(variants, provenance, db, _memo) {
       return false;
     };
     const isSubsumableByPureOpaque = (v) => !!(
-      v && !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf &&
+      v && !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
       !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
@@ -1567,6 +1567,7 @@ function collapseStrPatternPair(a, b, db) {
 function attachWidenKeyAndVia(val, a, b) {
   const mOwn = SEMANTIC_FACETS.ownKeyOf.merge(a, b);
   const mForIn = SEMANTIC_FACETS.forInOf.merge(a, b);
+  const mKeyFresh = SEMANTIC_FACETS.keyFresh.merge(a, b);
   const mInB = SEMANTIC_FACETS.inBoundsOf.merge(a, b);
   const mInBN = SEMANTIC_FACETS.inBoundsNextOf.merge(a, b);
   const mVia = SEMANTIC_FACETS._via.merge(a, b);
@@ -1581,10 +1582,11 @@ function attachWidenKeyAndVia(val, a, b) {
   const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
   const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
   const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
-  if (!mOwn && !mForIn && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDst) return val;
+  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDst) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
+  if (mKeyFresh) ex.keyFresh = true;
   if (mInB) ex.inBoundsOf = mInB;
   if (mInBN) ex.inBoundsNextOf = mInBN;
   if (mVia) ex._via = mVia;
@@ -2164,6 +2166,67 @@ function widen(a, b, db, _memo, thresholds) {
     return attachMeta(opaque(mergedIds || [], 'Number', mergeProvenance(a, b), mergedLabels), null, mergeSanitizedFor(a, b, db));
   }
 
+  const widenPrimitiveOneOfFallback = (aVals, bVals, mergedSan) => {
+    const isFalsyPrim = (x) =>
+      x === false || x === 0 || x === 0n || x === '' || x === null || x === undefined ||
+      (typeof x === 'number' && Number.isNaN(x));
+    const primTypeTag = (x) => {
+      if (x === null) return 'null';
+      if (x === undefined) return 'undefined';
+      const tx = typeof x;
+      if (tx === 'string') return 'String';
+      if (tx === 'number') return 'Number';
+      if (tx === 'boolean') return 'Boolean';
+      if (tx === 'bigint') return 'BigInt';
+      if (tx === 'symbol') return 'Symbol';
+      return null;
+    };
+    let allFalsy = true;
+    let allPrim = true;
+    const primTags = new Set();
+    const scan = (arr) => {
+      for (let i = 0; i < arr.length; i++) {
+        const x = arr[i];
+        if (!isFalsyPrim(x)) allFalsy = false;
+        const pt = primTypeTag(x);
+        if (!pt) { allPrim = false; break; }
+        primTags.add(pt);
+      }
+    };
+    scan(aVals);
+    if (allPrim) scan(bVals);
+    if (allFalsy && allPrim) {
+      const seenK = new Set();
+      const unionVals = [];
+      for (let i = 0; i < aVals.length; i++) {
+        const k = canonKey(aVals[i]);
+        if (!seenK.has(k)) { seenK.add(k); unionVals.push(aVals[i]); }
+      }
+      for (let i = 0; i < bVals.length; i++) {
+        const k = canonKey(bVals[i]);
+        if (!seenK.has(k)) { seenK.add(k); unionVals.push(bVals[i]); }
+      }
+      return attachWidenKeyAndVia(
+        attachMeta(oneOf(unionVals, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan),
+        a, b
+      );
+    }
+    if (allPrim && primTags.size > 0) {
+      const base = primTags.size === 1
+        ? opaque(mergedIds || [], primTags.values().next().value, mergeProvenance(a, b), mergedLabels)
+        : Object.freeze(Object.assign(
+            {},
+            opaque(mergedIds || [], null, mergeProvenance(a, b), mergedLabels),
+            { typeNames: freezeSet(primTags) }
+          ));
+      return attachWidenKeyAndVia(attachMeta(base, null, mergedSan), a, b);
+    }
+    return attachWidenKeyAndVia(
+      attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan),
+      a, b
+    );
+  };
+
   // Non-numeric OneOf widening
   if (a.kind === V.ONE_OF && (b.kind === V.ONE_OF || b.kind === V.CONCRETE) &&
       a.typeName === b.typeName) {
@@ -2177,7 +2240,7 @@ function widen(a, b, db, _memo, thresholds) {
       if (mergedLabels === (a.labels || EMPTY_LABELS) &&
           sanitizedForEqual(a.sanitizedFor, carriesFacts(a, mergedLabels) ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0)) &&
-          !a.ownKeyOf && !a.forInOf && !a.inBoundsOf && !a.inBoundsNextOf &&
+          !a.ownKeyOf && !a.forInOf && !a.keyFresh && !a.inBoundsOf && !a.inBoundsNextOf &&
           !a._via && !a._protoPath && !a._keySourceSym && !b._via && !b._protoPath && !b._keySourceSym) {
         return a;
       }
@@ -2201,10 +2264,7 @@ function widen(a, b, db, _memo, thresholds) {
         a, b
       );
     }
-    return attachWidenKeyAndVia(
-      attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan),
-      a, b
-    );
+    return widenPrimitiveOneOfFallback(a.values, bVals, mergedSan);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF && a.typeName === b.typeName) {
     const mergedSan = mergeSanitizedFor(a, b, db);
@@ -2239,10 +2299,7 @@ function widen(a, b, db, _memo, thresholds) {
         a, b
       );
     }
-    return attachWidenKeyAndVia(
-      attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergedSan),
-      a, b
-    );
+    return widenPrimitiveOneOfFallback([a.value], b.values, mergedSan);
   }
 
   // Promise resolution/rejection widening via declarative product merge
@@ -2489,6 +2546,7 @@ function join(a, b, db, _memo) {
         sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
         !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
         !a.ownKeyOf && !b.ownKeyOf && !a.forInOf && !b.forInOf &&
+        !a.keyFresh && !b.keyFresh &&
         !a.execMatchPrefix && !b.execMatchPrefix &&
         (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
       return a;
@@ -2855,7 +2913,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
     if (pv.kind === V.OPAQUE && pv.typeName === 'String' &&
         !pv.entityId && !pv.domCell && !pv.globalName && !pv.innerType &&
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
-        !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf &&
+        !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf && !pv.keyFresh &&
         !pv.singletonKeyId && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
         !pv.domHtml && !pv.domEmpty && !pv.domSelfTag) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;

@@ -674,7 +674,7 @@ function receiverMayBeNonOrdinary(state, recv) {
     if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
         v.kind === D.V.STR_PATTERN) continue;
     if (v.kind === D.V.OBJECT && v.objId) {
-      const c = state.heap ? D.overlayGet(state.heap, v.objId) : null;
+      const c = state.heap ? D.overlayGetRaw(state.heap, v.objId) : null;
       if (c && c.kind !== 'Proxy') continue;
     }
     return true;

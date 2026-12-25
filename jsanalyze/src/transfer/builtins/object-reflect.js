@@ -8,7 +8,9 @@ const GEN = require('../../generations.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const { accessorClosures, materializeProtoTargetCell } = require('../primitives.js');
+const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const { noteAccessorClosures } = require('../effects.js');
+const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
 function createObjectReflectProto(deps, descHelpers, protoMeta) {
   const {
     hasOwn, unwrapPromiseValue, collectReachableHeapTaint, extractStringCandidates,
@@ -28,7 +30,11 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
     if (tvBuiltin === 'Proxy' && m === 'revocable') {
       const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
-      const proxyId = siteObjId(ctx, state, instr, 'prxp');
+      const hBaseM = (pHandler && pHandler.kind === D.V.OBJECT && typeof pHandler.objId === 'string')
+        ? /^O:[^:]+:(i\d+|u\d+)/.exec(pHandler.objId)
+        : null;
+      const hSuf = hBaseM ? ('_' + hBaseM[1]) : '';
+      const proxyId = siteObjId(ctx, state, instr, 'prxp' + hSuf);
       const pMeta = Object.create(null);
       pMeta.proxyTarget = pTarget;
       pMeta.proxyHandler = pHandler;
@@ -44,11 +50,12 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
       if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
       if (pTarget.assumptionIds && pTarget.assumptionIds.length > 0) proxyRef = D.withAssumptionIds(proxyRef, pTarget.assumptionIds);
-      const wrapId = siteObjId(ctx, state, instr, 'prxr');
+      const wrapId = siteObjId(ctx, state, instr, 'prxr' + hSuf);
       const wFields = Object.create(null);
       wFields.proxy = proxyRef;
       wFields.revoke = Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), {
         _proxyRevokeTarget: proxyId,
+        entityId: 'prxrev:' + proxyId,
       }));
       state = writeHeapCell(state, wrapId, Object.freeze({
         kind: 'Object', fields: Object.freeze(wFields), typeName: null, origin: loc,
@@ -180,18 +187,12 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               if (typeof tgt.objId === 'string' && tgt.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
               const tc = D.overlayGet(state.heap, tgt.objId);
               if (tc && !tc.frozen) {
-                const prevCw = D.cellMeta(tc, 'computedWrite');
-                const nextCw = prevCw ? D.join(prevCw, val) : val;
-                let updated = D.cellWithMeta(tc, 'computedWrite', nextCw);
-                const keyMetaVal = (keyVal && keyVal.kind !== D.V.BOTTOM) ? keyVal : D.opaque([], 'String', loc);
-                const prevCwKey = D.cellMeta(tc, 'computedWriteKey');
-                const nextCwKey = prevCw
-                  ? (prevCwKey ? D.join(prevCwKey, keyMetaVal) : D.opaque([], 'String', loc))
-                  : keyMetaVal;
-                updated = D.cellWithMeta(updated, 'computedWriteKey', nextCwKey);
+                const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
+                const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
                 if (receiver && !(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
-                  updated = D.cellWithMeta(updated, 'definedOwnProto', D.concrete(true, 'boolean', loc));
+                  metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
                 }
+                const updated = D.cellPatchMaps(tc, { meta: metaPatch });
                 state = replaceHeapCell(state, tgt.objId, updated, true);
               }
             }
@@ -369,8 +370,17 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         for (let ti = 0; ti < tVars.length; ti++) {
           const target = tVars[ti];
           if (target && target.kind === D.V.OPAQUE) {
+            if (!ctx.opaque.metaMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, target, null, 'Reflect.setPrototypeOf');
+            }
             ctx.opaque.metaMutated = true;
+            if (!ctx.opaque.toStringTagMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, target, null, 'Reflect.setPrototypeOf');
+            }
             ctx.opaque.toStringTagMutated = true;
+            if (!ctx.opaque.jsonOrProtoMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, target, null, 'Reflect.setPrototypeOf');
+            }
             ctx.opaque.jsonOrProtoMutated = true;
           }
           const isFnTgt = !!(target && (target.kind === D.V.CLOSURE || target.boundCall) && target.fnCell);
@@ -468,7 +478,9 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         const multiTop = weak || tVars.length > 1;
         for (let ti = 0; ti < tVars.length; ti++) {
           const tgt = tVars[ti];
-          if (tgt && tgt.kind === D.V.OPAQUE) ctx.opaque.metaMutated = true;
+          // ECMA-262 §10.1.4: preventExtensions only changes [[Extensible]], never
+          // [[Prototype]], own values, accessors, or Symbol properties.
+          if (tgt && tgt.kind === D.V.OPAQUE) ctx.opaque.integrityMutated = true;
           if (!tgt || tgt.kind !== D.V.OBJECT || !tgt.objId) { noteOk(null); continue; }
           const isBuiltinOrProto = typeof tgt.objId === 'string' &&
             (tgt.objId.startsWith('builtin:') || tgt.objId.endsWith(':proto'));
@@ -624,7 +636,9 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
             if (!tv || tv.kind === D.V.BOTTOM || tv.kind === D.V.OBJECT) continue;
             if (tv.kind === D.V.TOP || (tv.kind === D.V.OPAQUE && !tv.domCell &&
                 (tv.jsonDecoded || tv.jsonOrProto || !tv.typeName || tv.typeName === 'Object' || tv.typeName === 'Array'))) {
-              ctx.opaque.jsonPropMutated = true;
+              ctx.opaque.jsonPropDeleted = true;
+              ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
+              state = D.stripKeyFreshFromState(state, true);
               if ((tv.kind === D.V.TOP || (!tv.notArray && (!tv.typeName || tv.typeName === 'Object' || tv.typeName === 'Array'))) &&
                   (keyCands.length === 0 || keyCands.some(pn => /^(?:0|[1-9]\d*)$/.test(pn) && Number(pn) < 4294967295))) {
                 ctx.opaque.arraySparseMutated = true;
@@ -968,8 +982,17 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         noteAccessorClosures(ctx, fnVal);
         for (const t of tVars) {
           if (t && t.kind === D.V.OPAQUE) {
+            if (!ctx.opaque.metaMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, t, keyVal, m);
+            }
             ctx.opaque.metaMutated = true;
+            if (!ctx.opaque.toStringTagMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, t, keyVal, m);
+            }
             ctx.opaque.toStringTagMutated = true;
+            if (!ctx.opaque.jsonOrProtoMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, t, keyVal, m);
+            }
             ctx.opaque.jsonOrProtoMutated = true;
           }
           if (!t || t.kind !== D.V.OBJECT || !t.objId) continue;

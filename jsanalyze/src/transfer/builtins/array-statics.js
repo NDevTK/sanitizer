@@ -31,7 +31,7 @@ function createArrayStatics(deps, helpers) {
       for (const v of vars) {
         let res = null;
         if (v.kind === D.V.OBJECT && v.objId) {
-          const c = D.overlayGet(state.heap, v.objId);
+          const c = D.overlayGetStruct(state.heap, v.objId);
           res = !!(c && (c.kind === 'TypedArray' || c.kind === 'DataView'));
         } else if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.CLOSURE ||
             v.kind === D.V.BOUND_METHOD || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN ||
@@ -81,8 +81,10 @@ function createArrayStatics(deps, helpers) {
               sawNonRevoked = true;
               return D.concrete(true, 'boolean', loc);
             }
-            const c = D.overlayGet(state.heap, v.objId);
-            if (c && c.kind === 'Proxy') {
+            const c = D.overlayGetRaw(state.heap, v.objId);
+            if (!c) {
+              D.overlayGetStruct(state.heap, v.objId);
+            } else if (c.kind === 'Proxy') {
               const chain = resolveProxyChain(state, v, null);
               if (chain.revoked) threwRevoked = true;
               if (chain.targets.length === 0) return null;

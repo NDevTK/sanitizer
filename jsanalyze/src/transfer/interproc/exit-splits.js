@@ -181,10 +181,21 @@ function computeFreshExitSplits(args) {
   };
   callerWantsExitSplits = false;
   hasDiscriminatedExitSplits = (() => {
-    if (calleeFn.isAsync || calleeFn.isGenerator || isRecursive) return false;
-    if (ctx.walk.callbackFixpointWidening &&
-        !(isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) &&
-          (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)))) {
+    if (calleeFn.isAsync || calleeFn.isGenerator) return false;
+    const isHeapSemanticallyUnchanged = (exitH, preH) => {
+      if (!exitH || isEmptyOverlayOver(exitH, preH)) return true;
+      const d = D.overlaysDelta(exitH, preH);
+      if (!d || !d.keys || d.keys.size === 0) return true;
+      for (const k of d.keys) {
+        const preC = D.overlayGetRaw(preH, k);
+        const postC = D.overlayGetRaw(exitH, k);
+        if (!preC || !postC || !D.cellsEquivalentForCache(preC, postC)) return false;
+      }
+      return true;
+    };
+    if ((isRecursive || ctx.walk.callbackFixpointWidening) &&
+        !(isHeapSemanticallyUnchanged(rawExitHeap, rawPreCallHeap) &&
+          (!rawThrownHeap || isHeapSemanticallyUnchanged(rawThrownHeap, rawPreCallHeap)))) {
       return false;
     }
     if (!calleeResult || calleeResult.alwaysThrows) return false;
@@ -229,6 +240,9 @@ function computeFreshExitSplits(args) {
       }
     }
     let hasLiveParamSplit = false;
+    const effCtrlRegsForParam = (ctx.frame && ctx.frame.discardReturn && callerFn && callerFn._ctrlRegs)
+      ? callerFn._ctrlRegs
+      : (callerFn && callerFn._ctrlOrRetRegs);
     if (calleeFn.params && calleeFn.params.length > 0) {
       for (let pi = 0; pi < calleeFn.params.length; pi++) {
         if (pi === calleeFn.restParamIndex) continue;
@@ -240,11 +254,13 @@ function computeFreshExitSplits(args) {
           origArg.kind === D.V.TOP || (origArg.kind === D.V.OPAQUE && !origArg.typeName)));
         const fp0 = pv0 ? paramSplitFp(pv0) : null;
         let paramDiffered = false;
+        let paramSanChanged = false;
         let paramSanOrNarrow = false;
         for (let vi = 1; vi < evs.length; vi++) {
           const pvi = evs[vi] && D.getReg(evs[vi], pr);
           if (sanSig(pvi) !== pSig0) {
             hasSanOrTaintSplit = true;
+            paramSanChanged = true;
             paramSanOrNarrow = true;
             paramDiffered = true;
             break;
@@ -260,10 +276,18 @@ function computeFreshExitSplits(args) {
         }
         if (paramDiffered) {
           if (isCallerArgLiveAfterCall(pi)) {
-            hasLiveParamSplit = true;
-            if (paramSanOrNarrow) hasCallerSanOrTaintSplit = true;
-            if (!splitChangedParamIndices) splitChangedParamIndices = [];
-            splitChangedParamIndices.push(pi);
+            let argIsNonCtrlGetPropOnly = false;
+            if (!paramSanChanged && callerFn && callerFn._defs && effCtrlRegsForParam &&
+                instr && Array.isArray(instr.args) && pi < instr.args.length) {
+              const aReg = instr.args[pi];
+              const aDef = aReg != null ? callerFn._defs.get(aReg) : null;
+              if (aDef && aDef.op === OP.GET_PROP && typeof aDef.propName === 'string' &&
+                  !effCtrlRegsForParam.has(aReg) &&
+                  !(callerFn._ctrlProps && callerFn._ctrlProps.has(aDef.propName))) {
+                argIsNonCtrlGetPropOnly = true;
+              }
+            }
+            let localCallabilitySplit = false;
             if (isEmptyOverlayOver(rawExitHeap, rawPreCallHeap)) {
               let sawObjP = false;
               let sawFnP = false;
@@ -272,7 +296,16 @@ function computeFreshExitSplits(args) {
                 if (ct === 'obj') sawObjP = true;
                 else if (ct === 'fn') sawFnP = true;
               }
-              if (sawObjP && sawFnP) hasParamCallabilitySplit = true;
+              if (sawObjP && sawFnP) {
+                hasParamCallabilitySplit = true;
+                localCallabilitySplit = true;
+              }
+            }
+            if (!argIsNonCtrlGetPropOnly || localCallabilitySplit) {
+              hasLiveParamSplit = true;
+              if (paramSanOrNarrow) hasCallerSanOrTaintSplit = true;
+              if (!splitChangedParamIndices) splitChangedParamIndices = [];
+              splitChangedParamIndices.push(pi);
             }
           }
         }
@@ -526,14 +559,17 @@ function computeFreshExitSplits(args) {
         if (dynSig(evs[vi]) !== d0) { hasSanOrTaintSplit = true; hasCallerSanOrTaintSplit = true; hasDynSplit = true; break; }
       }
     }
+    const effCtrlRegs = (ctx.frame && ctx.frame.discardReturn && callerFn && callerFn._ctrlRegs)
+      ? callerFn._ctrlRegs
+      : (callerFn && callerFn._ctrlOrRetRegs);
     const calleeWants = ctx.walk.callbackFixpointWidening
       ? (hasSanOrTaintSplit && hasDiscriminator)
       : ((hasDistinctPath || hasSanOrTaintSplit) && hasDiscriminator);
     if (!calleeWants) return false;
     const callerRelevant = hasLiveParamSplit || hasDynSplit || hasArgObjSplit ||
       (hasCallerSanOrTaintSplit && hasDistinctPath) ||
-      !callerFn || !callerFn._ctrlOrRetRegs ||
-      (instr != null && instr.dest != null && callerFn._ctrlOrRetRegs.has(instr.dest));
+      !callerFn || !effCtrlRegs ||
+      (instr != null && instr.dest != null && effCtrlRegs.has(instr.dest));
     callerWantsExitSplits = callerRelevant && (hasDistinctPath || hasCallerSanOrTaintSplit);
     return true;
   })();

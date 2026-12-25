@@ -725,7 +725,9 @@ function createObjectKeysEntries(deps, descHelpers) {
               }
             }
             const ownKeyExtra = ownKeyOwnersSet
-              ? (isEnumKeyListOp ? { ownKeyOf: ownKeyOwnersSet, forInOf: ownKeyOwnersSet } : { ownKeyOf: ownKeyOwnersSet })
+              ? (isEnumKeyListOp
+                ? { ownKeyOf: ownKeyOwnersSet, forInOf: ownKeyOwnersSet, keyFresh: true }
+                : { ownKeyOf: ownKeyOwnersSet, keyFresh: true })
               : null;
             const items = [];
             let pairIdx = 0;
@@ -1042,7 +1044,9 @@ function createObjectKeysEntries(deps, descHelpers) {
                 const refTok = resolveOwnKeyRefToken(ctx, state, instr.args[0], true);
                 if (refTok) {
                   const refSet = D.freezeSet([refTok]);
-                  const fallbackExtra = (m === 'keys') ? { ownKeyOf: refSet, forInOf: refSet } : { ownKeyOf: refSet };
+                  const fallbackExtra = (m === 'keys')
+                    ? { ownKeyOf: refSet, forInOf: refSet, keyFresh: true }
+                    : { ownKeyOf: refSet, keyFresh: true };
                   elemVal = Object.freeze(Object.assign({}, elemVal, fallbackExtra));
                 }
               }

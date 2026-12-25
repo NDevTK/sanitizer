@@ -8,6 +8,7 @@
 
 const D = require('../../domain.js');
 const {
+  applyWrittenPatchMap,
   getOrCreateSccObs,
   recordRecPassObservation,
   remapCellKeyOwners,
@@ -28,10 +29,16 @@ function replayAndRemapCalleeResult(args) {
     if (se) {
       if (se.bpTouched) ctx.tamper.builtinProtoTouched = true;
       if (se.opaqueMeta) ctx.opaque.metaMutated = true;
+      if (se.opaqueIntegrity) ctx.opaque.integrityMutated = true;
       if (se.opaqueNonEnum) ctx.opaque.nonEnumMutated = true;
       if (se.opaqueToStringTag) ctx.opaque.toStringTagMutated = true;
       if (se.opaqueArrayNonIdx) ctx.opaque.arrayNonIdxMutated = true;
       if (se.opaqueArraySparse) ctx.opaque.arraySparseMutated = true;
+      if (se.opaqueJsonPropDeleted) {
+        ctx.opaque.jsonPropDeleted = true;
+        ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
+        state = D.stripKeyFreshFromState(state, true);
+      }
       if (se.opaqueJsonProp) ctx.opaque.jsonPropMutated = true;
       if (se.opaqueJsonTree) ctx.opaque.jsonTreeMutated = true;
       if (se.opaqueJsonOrProto) ctx.opaque.jsonOrProtoMutated = true;
@@ -114,6 +121,8 @@ function replayAndRemapCalleeResult(args) {
         }
       }
     }
+  } else if (calleeResult && calleeResult.hadOpaqueDelete) {
+    state = D.stripKeyFreshFromState(state, false);
   }
   if (calleeResult && calleeResult.hasCanonKeyOwners) {
     const canonToCaller = new Map();
@@ -441,7 +450,10 @@ function replayAndRemapCalleeResult(args) {
       let patchedHeap = state.heap;
       const writtenKeys = state.dynIdx ? new Set() : null;
       if (calleeResult.writtenPatch && calleeResult.writtenPatch.size > 0) {
-        patchedHeap = D.overlayMergeMap(patchedHeap, calleeResult.writtenPatch);
+        patchedHeap = applyWrittenPatchMap(
+          patchedHeap, calleeResult.writtenPatch, calleeResult.freshWriteKeys,
+          state, ctx, calleeFn && calleeFn.id
+        );
         if (writtenKeys) {
           for (const wk of calleeResult.writtenPatch.keys()) writtenKeys.add(wk);
         }
@@ -525,11 +537,11 @@ function applyThrownHeapWeakening(args) {
     if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
       for (const [k, tc] of calleeResult.thrownPatch) {
         if (!tc) continue;
-        const pc = D.overlayGet(preCallHeap, k);
+        const pc = D.overlayGetRaw(preCallHeap, k);
         if (tc === pc) continue;
-        const sc = D.overlayGet(state.heap, k);
+        const sc = D.overlayGetRaw(state.heap, k);
         if (tc === sc) continue;
-        if (!pc || !sc) {
+        if (!pc || !sc || (calleeResult.freshThrownWriteKeys && calleeResult.freshThrownWriteKeys.has(k))) {
           const merged = sc ? D.joinObject(sc, tc) : tc;
           if (merged !== sc) {
             if (sc) hasThrownHeapWeakening = true;
@@ -579,11 +591,11 @@ function applyThrownHeapWeakening(args) {
     const tDelta = D.overlaysDelta(calleeResult.thrownHeap, preCallHeap);
     let heapUpdates = null;
     for (const k of tDelta.keys) {
-      const tc = D.overlayGet(calleeResult.thrownHeap, k);
+      const tc = D.overlayGetRaw(calleeResult.thrownHeap, k);
       if (!tc) continue;
-      const pc = D.overlayGet(preCallHeap, k);
+      const pc = D.overlayGetRaw(preCallHeap, k);
       if (tc === pc) continue;
-      const sc = D.overlayGet(state.heap, k);
+      const sc = D.overlayGetRaw(state.heap, k);
       if (tc === sc) continue;
       if (!pc || !sc) {
         const merged = sc ? D.joinObject(sc, tc) : tc;

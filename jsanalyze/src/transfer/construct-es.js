@@ -1402,7 +1402,10 @@ function createConstructEs(deps) {
     if (ctorBuiltin === 'Proxy') {
       const pTarget = unwrapPromiseValue(effectiveArgs[0]) || D.concrete(undefined, undefined, loc);
       const pHandler = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(undefined, undefined, loc);
-      const proxyId = siteObjId(ctx, state, instr, 'pxy');
+      const hBaseM = (pHandler && pHandler.kind === D.V.OBJECT && typeof pHandler.objId === 'string')
+        ? /^O:[^:]+:(i\d+|u\d+)/.exec(pHandler.objId)
+        : null;
+      const proxyId = siteObjId(ctx, state, instr, hBaseM ? ('pxy_' + hBaseM[1]) : 'pxy');
       const pMeta = Object.freeze({
         proxyTarget: pTarget,
         proxyHandler: pHandler,

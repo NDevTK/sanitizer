@@ -228,10 +228,13 @@ function summarizeProfileValue(v, maxVariants) {
   if (k === 'boundMethod') return 'BM(' + (v.ownerType || '?') + '.' + (v.methodName || '?') + ')';
   if (k === 'keyList') return 'KL(' + (v.objId || '?') + ')';
   if (k === 'opaque') {
+    const tnStr = (v.typeNames && v.typeNames.size > 1)
+      ? ('TN[' + Array.from(v.typeNames).sort().join(',') + ']')
+      : (v.typeName || '?');
     const flags = (v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '')) +
       (v.objectOrNull ? ':ON' : '') + (v.notArray ? ':NA' : '') +
       (v.labels && v.labels.size > 0 ? ':T' : '');
-    return 'O:' + (v.typeName || '?') + flags;
+    return 'O:' + tnStr + flags;
   }
   if (k === 'disjunct' && Array.isArray(v.variants)) {
     const lim = typeof maxVariants === 'number' && maxVariants > 0 ? maxVariants : 6;
@@ -1087,13 +1090,16 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     leakedRecencyIds: new Set(),
   });
 
-  // Sealed opaque-object & JSON-escape mutation flags (replaces 12 flat ctx._* fields).
+  // Sealed opaque-object & JSON-escape mutation flags (replaces 13 flat ctx._* fields).
   const opaque = Object.seal({
     metaMutated: false,
+    integrityMutated: false,
     nonEnumMutated: false,
     toStringTagMutated: false,
     arrayNonIdxMutated: false,
     arraySparseMutated: false,
+    jsonPropDeleted: false,
+    jsonPropDeletedEpoch: 0,
     jsonPropMutated: false,
     jsonTreeMutated: false,
     jsonOrProtoMutated: false,
@@ -1223,6 +1229,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     lenReadShrinkEpoch: null,
     recencyPreHeap: null,
     recencyAllocs: null,
+    discardReturn: false,
   });
 
   return Object.seal({

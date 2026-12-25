@@ -18,6 +18,7 @@ const { noteArrayLengthShrunk } = require('../primitives.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
+  buildComputedWriteMetaPatch,
   builtinProtoHasUnknown,
   cwKeyCouldMatchProp,
   exactStrKey,
@@ -350,8 +351,14 @@ function createSetProp(deps, hooks) {
           const isNoopToStringTag = propName === 'toStringTag' &&
             (isSelfTagRestore || (val && val.kind === D.V.CONCRETE && val.value === undefined));
           if (mayBeJsonTarget && !isNoopToStringTag) {
+            if (!ctx.opaque.metaMutated && ctx.profiler) {
+              profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, propName, 'symbol-write');
+            }
             ctx.opaque.metaMutated = true;
             if (propName === 'any' || propName === 'toStringTag') {
+              if (!ctx.opaque.toStringTagMutated && ctx.profiler) {
+                profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, variant, propName, 'symbol-write');
+              }
               ctx.opaque.toStringTagMutated = true;
             }
           }
@@ -1823,18 +1830,41 @@ function createSetProp(deps, hooks) {
     const pc = D.overlayGet(h, pid);
     let ok = true;
     if (pc) {
-      if (pc.getters && Object.keys(pc.getters).length > 0) {
+      if ((pc.getters && Object.keys(pc.getters).length > 0) || D.cellMeta(pc, 'hasAccessor')) {
         ok = false;
       } else if (D.cellMeta(pc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(pc, 'any'), allowProtoFn, seen)) {
         ok = false;
       } else if (D.cellMeta(pc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(pc, 'computedWrite'), allowProtoFn, seen)) {
         ok = false;
-      } else if (pc.fields) {
-        for (const fk in pc.fields) {
-          if (enumOnly && pc.nonEnum && pc.nonEnum.has(fk)) continue;
-          if (!valueStaysInJsonClosure(state, pc.fields[fk], allowProtoFn, seen)) {
+      } else {
+        const po = D.cellMeta(pc, 'protoOpaque');
+        if (pc.protoUnknown) {
+          if (!po || po.kind === D.V.BOTTOM || !valueStaysInJsonClosure(state, po, allowProtoFn, seen)) {
             ok = false;
-            break;
+          }
+        } else if (po && po.kind !== D.V.BOTTOM && !valueStaysInJsonClosure(state, po, allowProtoFn, seen)) {
+          ok = false;
+        }
+        if (ok) {
+          const ps = D.cellProtoIds(pc);
+          for (let pi = 0; pi < ps.length; pi++) {
+            const p = ps[pi];
+            if (p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype') continue;
+            if (allowProtoFn && (p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
+                p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype')) continue;
+            if (typeof p !== 'string' || !valueStaysInJsonClosure(state, D.objectRef(p, null, null), allowProtoFn, seen)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok && pc.fields) {
+          for (const fk in pc.fields) {
+            if (enumOnly && pc.nonEnum && pc.nonEnum.has(fk)) continue;
+            if (!valueStaysInJsonClosure(state, pc.fields[fk], allowProtoFn, seen)) {
+              ok = false;
+              break;
+            }
           }
         }
       }
@@ -1958,14 +1988,10 @@ function createSetProp(deps, hooks) {
       const bKey = boundMethodCellKey(variant);
       let cur = state;
       const dcell = D.overlayGet(cur.heap, bKey);
-      const prevCw = dcell ? D.cellMeta(dcell, 'computedWrite') : null;
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const prevCwKey = dcell ? D.cellMeta(dcell, 'computedWriteKey') : null;
-      const nextCwKey = prevCw
-        ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
-        : keyMetaVal;
-      cur = writeHeapMeta(cur, bKey, 'computedWriteKey', nextCwKey);
-      cur = writeHeapMeta(cur, bKey, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
+      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      const baseCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Function', origin: loc });
+      cur = replaceHeapCell(cur, bKey, D.cellPatchMaps(baseCell, { meta: cwMetaPatch }), false);
       cur = recordOpaqueWriteSummary(ctx, cur, 'dom:__untracked_writes__', 'Function', key, val, loc);
       return cur;
     }
@@ -2077,14 +2103,10 @@ function createSetProp(deps, hooks) {
         ? key.singletonKeyId : null;
       const domWritePat = strPatternOfKey(key);
       const dcell = D.overlayGet(cur.heap, writeDomCell);
-      const prevCw = dcell ? D.cellMeta(dcell, 'computedWrite') : null;
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const prevCwKey = dcell ? D.cellMeta(dcell, 'computedWriteKey') : null;
-      const nextCwKey = prevCw
-        ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
-        : keyMetaVal;
-      cur = writeHeapMeta(cur, writeDomCell, 'computedWriteKey', nextCwKey);
-      cur = writeHeapMeta(cur, writeDomCell, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
+      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      const baseDomCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: variant.typeName || 'Object', isDomCell: true, origin: loc });
+      cur = replaceHeapCell(cur, writeDomCell, D.cellPatchMaps(baseDomCell, { meta: cwMetaPatch }), false);
       if (dcell && dcell.meta) {
         for (const mk in dcell.meta) {
           if (!mk.startsWith('sk:')) continue;
@@ -2500,7 +2522,20 @@ function createSetProp(deps, hooks) {
       (key.kind === D.V.OPAQUE && key.typeName === 'Number')));
     let cur = state;
     if (!keyIsNumeric && indexKeyCouldBeSymbol(ctx, cur, key)) {
-      cur = await writePropCore(ctx, cur, obj, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
+      let symTarget = obj;
+      if (!defineOwnOnly && cur && cur.heap) {
+        const nonProxyVars = D.disjunctVariants(obj).filter(v => {
+          if (!v || v.kind !== D.V.OBJECT || !v.objId) return true;
+          const c = D.overlayGet(cur.heap, v.objId);
+          return !(c && c.kind === 'Proxy');
+        });
+        symTarget = nonProxyVars.length === 0
+          ? null
+          : (nonProxyVars.length === 1 ? nonProxyVars[0] : D.disjunct(nonProxyVars, loc));
+      }
+      if (symTarget) {
+        cur = await writePropCore(ctx, cur, symTarget, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
+      }
     }
     const objVariants = D.disjunctVariants(obj).slice();
     const seenProxyIds = new Set();
@@ -2782,18 +2817,15 @@ function createSetProp(deps, hooks) {
                   (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
               }
               if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+              if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
+                  !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) return true;
               return false;
             });
             if (keyMayBeNonIdx) {
               const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
-              const prevCw = D.cellMeta(curArrCell, 'computedWrite');
               const keyMetaVal = getKeyMetaVal();
-              const prevCwKey = D.cellMeta(curArrCell, 'computedWriteKey');
-              const nextCwKey = prevCw
-                ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
-                : keyMetaVal;
-              let cwCell = D.cellWithMeta(curArrCell, 'computedWrite', prevCw ? D.join(prevCw, val) : val);
-              cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
+              const cwMetaPatch = buildComputedWriteMetaPatch(curArrCell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              const cwCell = D.cellPatchMaps(curArrCell, { meta: cwMetaPatch });
               cur = replaceHeapCell(cur, targetId, cwCell, false);
             }
             if (!keyProvenInBounds) {
@@ -2824,6 +2856,8 @@ function createSetProp(deps, hooks) {
                     (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
                 }
                 if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+                if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
+                    !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) return true;
                 return false;
               });
             }
@@ -2831,10 +2865,6 @@ function createSetProp(deps, hooks) {
               const curObjCell = D.overlayGet(cur.heap, targetId) || cell;
               const prevCw = D.cellMeta(curObjCell, 'computedWrite');
               const keyMetaVal = getKeyMetaVal();
-              const prevCwKey = D.cellMeta(curObjCell, 'computedWriteKey');
-              const nextCwKey = prevCw
-                ? (prevCwKey ? D.join(prevCwKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
-                : keyMetaVal;
               const cwWriteVal = preserveExistingFields ? val : effWriteVal;
               const cwCorrSrcValid = !!(corrSrcId && corrSrcId !== targetId && corrSrcCell && corrSrcCell.fields &&
                 corrSrcCell.kind !== 'Proxy' && !corrSrcCell.getters && !D.cellMeta(corrSrcCell, 'hasAccessor'));
@@ -2872,19 +2902,16 @@ function createSetProp(deps, hooks) {
                       });
                 }
               }
-              let cwCell = D.cellWithMeta(curObjCell, 'computedWrite', prevCw ? D.join(prevCw, cwWriteVal) : cwWriteVal);
-              cwCell = D.cellWithMeta(cwCell, 'computedWriteKey', nextCwKey);
-              if (subsetCopyMeta || nextCwCopiedFrom) {
-                const extraCp = {};
-                if (subsetCopyMeta) {
-                  extraCp.copiedFrom = subsetCopyMeta;
-                  extraCp.copiedFromBroken = false;
-                }
-                if (nextCwCopiedFrom) {
-                  extraCp.cwCopiedFrom = nextCwCopiedFrom;
-                }
-                cwCell = D.cellPatchMaps(cwCell, null, extraCp);
+              const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              const extraCp = (subsetCopyMeta || nextCwCopiedFrom) ? {} : null;
+              if (subsetCopyMeta) {
+                extraCp.copiedFrom = subsetCopyMeta;
+                extraCp.copiedFromBroken = false;
               }
+              if (nextCwCopiedFrom) {
+                extraCp.cwCopiedFrom = nextCwCopiedFrom;
+              }
+              const cwCell = D.cellPatchMaps(curObjCell, { meta: cwMetaPatch }, extraCp);
               cur = replaceHeapCell(cur, targetId, cwCell, false);
               const prevOmit = D.cellMeta(cell, 'restOmit');
               if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {

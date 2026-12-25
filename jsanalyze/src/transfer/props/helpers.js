@@ -298,12 +298,25 @@ function strPatternMatches(pat, name) {
   return true;
 }
 
+const SPECIAL_CW_META = Object.freeze({
+  __proto__: 'cwProto',
+  constructor: 'cwCtor',
+  prototype: 'cwPrototype',
+});
+
+function isCanonicalArrayIdxName(propName) {
+  return typeof propName === 'string' &&
+    /^(?:0|[1-9]\d*)$/.test(propName) &&
+    Number(propName) < 4294967295;
+}
+
 function cwKeyCouldMatchProp(cwKey, propName) {
   if (!cwKey) return true;
   if (typeof propName !== 'string') return true;
   const vs = D.disjunctVariants(cwKey);
   if (vs.length === 0) return true;
   const isNumProp = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$|^NaN$|^-?Infinity$/.test(propName);
+  const isArrIdxProp = isCanonicalArrayIdxName(propName);
   for (let i = 0; i < vs.length; i++) {
     const kv = vs[i];
     if (!kv || kv.kind === D.V.BOTTOM) continue;
@@ -330,6 +343,8 @@ function cwKeyCouldMatchProp(cwKey, propName) {
       const pat = strPatternOfKey(kv);
       if (pat && !strPatternMatches(pat, propName)) continue;
       if (kv.sanitizedFor && (kv.sanitizedFor.has('!' + propName) || kv.sanitizedFor.has('!str:' + propName))) continue;
+      if (kv.sanitizedFor && kv.sanitizedFor.has('arr-idx') && !isArrIdxProp) continue;
+      if (kv.sanitizedFor && kv.sanitizedFor.has('num') && !isNumProp && propName !== 'true' && propName !== 'false') continue;
       return true;
     }
     if (kv.kind === D.V.OPAQUE) {
@@ -345,11 +360,50 @@ function cwKeyCouldMatchProp(cwKey, propName) {
         continue;
       }
       if (kv.sanitizedFor && (kv.sanitizedFor.has('!' + propName) || (isDefStr && kv.sanitizedFor.has('!str:' + propName)))) continue;
+      if (isDefStr && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx') && !isArrIdxProp) continue;
+      if (isDefStr && kv.sanitizedFor && kv.sanitizedFor.has('num') && !isNumProp && propName !== 'true' && propName !== 'false') continue;
       return true;
     }
     return true;
   }
   return false;
+}
+
+function cellSpecialCwForProp(cell, propName) {
+  if (!cell || typeof propName !== 'string') return null;
+  const specMeta = Object.prototype.hasOwnProperty.call(SPECIAL_CW_META, propName)
+    ? SPECIAL_CW_META[propName] : null;
+  if (!specMeta) return null;
+  if (!D.cellMeta(cell, 'cwSpecialTracked')) return null;
+  const sv = D.cellMeta(cell, specMeta);
+  return { tracked: true, value: (sv && sv.kind !== D.V.BOTTOM) ? sv : null };
+}
+
+function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB) {
+  const prevCw = cell ? D.cellMeta(cell, 'computedWrite') : null;
+  const effKey = (keyMetaVal && keyMetaVal.kind !== D.V.BOTTOM)
+    ? keyMetaVal
+    : D.opaque([], 'String', loc);
+  const prevCwKey = cell ? D.cellMeta(cell, 'computedWriteKey') : null;
+  const nextCw = prevCw ? D.join(prevCw, writeVal, typeDB) : writeVal;
+  const nextCwKey = prevCw
+    ? (prevCwKey ? D.join(prevCwKey, effKey, typeDB) : D.opaque([], 'String', loc))
+    : effKey;
+  const patch = {
+    computedWrite: nextCw,
+    computedWriteKey: nextCwKey,
+  };
+  const canTrackSpecial = !prevCw || !!D.cellMeta(cell, 'cwSpecialTracked');
+  if (canTrackSpecial) {
+    patch.cwSpecialTracked = D.concrete(true, 'boolean');
+    for (const propName in SPECIAL_CW_META) {
+      if (!cwKeyCouldMatchProp(effKey, propName)) continue;
+      const mk = SPECIAL_CW_META[propName];
+      const prevSpec = cell ? D.cellMeta(cell, mk) : null;
+      patch[mk] = prevSpec ? D.join(prevSpec, writeVal, typeDB) : writeVal;
+    }
+  }
+  return patch;
 }
 
 function strPatternsCouldOverlap(p1, p2) {
@@ -392,6 +446,11 @@ function numericKeyCouldMatchProp(key, propName) {
       if (!Number.isNaN(n) && String(n) === propName) return true;
       continue;
     }
+    if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
+        !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) {
+      if (isCanonicalArrayIdxName(propName)) return true;
+      continue;
+    }
     if (kv.kind === D.V.CONCRETE && typeof kv.value === 'number') {
       if (String(kv.value) === propName) return true;
       continue;
@@ -410,9 +469,11 @@ module.exports = Object.freeze({
   KNOWN_PRIM_PROTO_PROPS,
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
+  buildComputedWriteMetaPatch,
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknown,
   builtinProtoHasUnknownSymbol,
+  cellSpecialCwForProp,
   cwKeyCouldMatchProp,
   exactStrKey,
   numericKeyCouldMatchProp,

@@ -271,7 +271,8 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     SEMANTIC_FACETS.inBoundsNextOf.leq(a, b) &&
     SEMANTIC_FACETS.execMatchPrefix.leq(a, b) &&
     SEMANTIC_FACETS.ownKeyOf.leq(a, b) &&
-    SEMANTIC_FACETS.forInOf.leq(a, b);
+    SEMANTIC_FACETS.forInOf.leq(a, b) &&
+    SEMANTIC_FACETS.keyFresh.leq(a, b);
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     const av = a.value;
     const bv = b.value;
@@ -394,17 +395,30 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom
   );
+  const primOpaqueTypeOfVal = (x) => {
+    if (x === null) return 'null';
+    if (x === undefined) return 'undefined';
+    const tx = typeof x;
+    if (tx === 'string') return 'String';
+    if (tx === 'number') return 'Number';
+    if (tx === 'boolean') return 'Boolean';
+    if (tx === 'bigint') return 'BigInt';
+    if (tx === 'symbol') return 'Symbol';
+    return null;
+  };
   if (a.kind === V.CONCRETE && (a.value === null || a.value === undefined) &&
-      isUntypedSubsumingOpaque(b, a)) {
+      (isUntypedSubsumingOpaque(b, a) ||
+       (isPrimSubsumingOpaque(b, a.value === null ? 'null' : 'undefined', false, a) &&
+        !(a.value === null && b.notNull)))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.ONE_OF && !a.typeName && Array.isArray(a.values) && a.values.length > 0 &&
-      isUntypedSubsumingOpaque(b, a) &&
-      a.values.every(x => {
-        const tx = typeof x;
-        return tx === 'string' || tx === 'number' || tx === 'boolean' || tx === 'bigint' ||
-          x === null || x === undefined;
-      })) {
+      (isUntypedSubsumingOpaque(b, a)
+        ? a.values.every(x => primOpaqueTypeOfVal(x) !== null)
+        : a.values.every(x => {
+            const pt = primOpaqueTypeOfVal(x);
+            return pt !== null && !(x === null && b.notNull) && isPrimSubsumingOpaque(b, pt, false, a);
+          }))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' &&

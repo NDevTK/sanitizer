@@ -513,12 +513,20 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     // mutation occurred (`dropOpaqueDynIdx`). When `!ov.typeName && !ov.objectOrNull`,
     // `ov` may also be a JSON primitive (strict-mode throws; sloppy-mode no-op
     // preserving `prevDynVal`), handled identically to `prim:<Prim>`.
+    const isJsonCoveredType = (v, allowFn) => {
+      if (v.typeNames && v.typeNames.size > 1) {
+        for (const tn of v.typeNames) {
+          if (tn !== 'Object' && tn !== 'Array' && !(allowFn && tn === 'Function')) return false;
+        }
+        return true;
+      }
+      return !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
+        (allowFn && v.typeName === 'Function');
+    };
     if (ov.kind === V.OPAQUE && (ov.jsonDecoded || (!forWrite && ov.jsonOrProto)) && !ov.domCell &&
-        !(ov.typeNames && ov.typeNames.size > 1) &&
-        (!ov.typeName || ov.typeName === 'Object' || ov.typeName === 'Array' ||
-         (!forWrite && ov.jsonOrProto && ov.typeName === 'Function')) &&
+        isJsonCoveredType(ov, !forWrite && !!ov.jsonOrProto) &&
         !(ctx && ctx.opaque.metaMutated)) {
-      const mayBePrimJson = !ov.typeName && !ov.objectOrNull;
+      const mayBePrimJson = !ov.typeName && !(ov.typeNames && ov.typeNames.size > 0) && !ov.objectOrNull;
       let canCoverJson = !forWrite || !mayBePrimJson ||
         (prevDynVal && Array.isArray(prevCoveredObjIds) && prevCoveredObjIds.indexOf(OPAQUE_JSON_COV_ID) !== -1);
       if (canCoverJson && (!forWrite && ov.jsonOrProto)) {
@@ -567,7 +575,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         const covId = ov.jsonDecoded ? OPAQUE_JSON_COV_ID : OPAQUE_JSON_OR_PROTO_COV_ID;
         if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
         if (extraProtoObjIds.indexOf('builtin:Array.prototype') === -1) extraProtoObjIds.push('builtin:Array.prototype');
-        if (!ov.notArray) hasArray = true;
+        if (!ov.notArray && (!(ov.typeNames && ov.typeNames.size > 1) || ov.typeNames.has('Array'))) hasArray = true;
         if (forWrite && mayBePrimJson) preservedPrimWrite = true;
         continue;
       }

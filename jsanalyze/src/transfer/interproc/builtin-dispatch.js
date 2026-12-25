@@ -20,7 +20,7 @@ function createBuiltinDispatch(deps, hooks) {
     dbType, unwrapPromiseValue, iteratedElementTypeForValue, evalObjectHasKey,
     markMayThrow, isArrayCell, allocArrayFromValues, applyBuiltinMethodCall,
     resolveProxyChain, propLookupForVariant, cellHasCustomProtoForMeta,
-    writeHeapCell, materializeJsonValue, emitTaintFlow,
+    writeHeapCell, materializeJsonValue, emitTaintFlow, isNonCallableValue,
   } = deps;
   const { invokeCalleeValue } = hooks;
 
@@ -638,6 +638,30 @@ function createBuiltinDispatch(deps, hooks) {
          effCallee.methodName === 'apply' ||
          effCallee.methodName === 'bind')) {
       let dispatchThis = effThis;
+      let fnCallMayThrow = false;
+      if (effCallee.ownerType === 'Function' &&
+          (effCallee.methodName === 'call' || effCallee.methodName === 'apply' || effCallee.methodName === 'bind')) {
+        // ECMA-262 §20.2.3.1/.2/.3 step 2: If IsCallable(func) is false, throw TypeError.
+        const tvList = D.disjunctVariants(dispatchThis);
+        if (tvList.length > 0) {
+          const callableVars = [];
+          for (let ti = 0; ti < tvList.length; ti++) {
+            const tv = tvList[ti];
+            if (!tv || tv.kind === D.V.BOTTOM) continue;
+            if (isNonCallableValue(state, tv)) {
+              fnCallMayThrow = true;
+              continue;
+            }
+            callableVars.push(tv);
+          }
+          if (callableVars.length === 0) {
+            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (fnCallMayThrow) {
+            dispatchThis = callableVars.length === 1 ? callableVars[0] : D.joinMany(callableVars, ctx.typeDB);
+          }
+        }
+      }
       if (dispatchThis.kind === D.V.OPAQUE && dispatchThis.jsonDecoded &&
           (!dispatchThis.typeName || dispatchThis.typeName === 'Object') &&
           (effCallee.ownerType === 'String' || effCallee.ownerType === 'Array' ||
@@ -668,11 +692,11 @@ function createBuiltinDispatch(deps, hooks) {
         const view = arrayLikeView(ctx, state, detachedInstr, dispatchThis, loc);
         if (view) {
           const vRes = await applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
-          if (vRes) return vRes;
+          if (vRes) return fnCallMayThrow ? Object.assign({}, vRes, { mayThrow: true }) : vRes;
         }
       }
       const bmRes = await applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
-      if (bmRes) return bmRes;
+      if (bmRes) return fnCallMayThrow ? Object.assign({}, bmRes, { mayThrow: true }) : bmRes;
     }
     return null;
   }

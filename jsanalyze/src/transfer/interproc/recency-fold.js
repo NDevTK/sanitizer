@@ -88,7 +88,7 @@ function createRecencyRewriter(foldMap) {
     // Fast path for plain non-reference leaf values without extra facets.
     if (val.kind !== D.V.OBJECT && val.kind !== D.V.CLOSURE && val.kind !== D.V.DISJUNCT &&
         !val.boundCall && !val.refinedProps && !val.resolutionValue && !val.rejectionValue &&
-        !val.ownKeyOf && !val.forInOf && !val.fnCell && !val.domCell) {
+        !val.ownKeyOf && !val.forInOf && !val.fnCell && !val.domCell && !val._proxyRevokeTarget) {
       valMemo.set(val, val);
       return val;
     }
@@ -134,6 +134,13 @@ function createRecencyRewriter(foldMap) {
     }
     if (val.domCell && foldMap.has(val.domCell)) {
       setField('domCell', foldMap.get(val.domCell));
+    }
+    if (val._proxyRevokeTarget && foldMap.has(val._proxyRevokeTarget)) {
+      const nextRev = foldMap.get(val._proxyRevokeTarget);
+      setField('_proxyRevokeTarget', nextRev);
+      if (val.entityId === 'prxrev:' + val._proxyRevokeTarget) {
+        setField('entityId', 'prxrev:' + nextRev);
+      }
     }
     if (val.kind === D.V.CLOSURE && Array.isArray(val.captures) && val.captures.length > 0) {
       let capsChanged = false;

@@ -887,66 +887,71 @@ function computeControlRelevant(fn, defs) {
       }
     }
   }
-  const ctrlOrRetRegs = new Set();
-  const cStack = [];
-  const pushCtrlRoot = (r) => {
-    if (typeof r === 'string' && !ctrlOrRetRegs.has(r)) {
-      ctrlOrRetRegs.add(r);
-      cStack.push(r);
+  const computeSliceFromRoots = (includeReturn) => {
+    const out = new Set();
+    const stk = [];
+    const pushR = (r) => {
+      if (typeof r === 'string' && !out.has(r)) {
+        out.add(r);
+        stk.push(r);
+      }
+    };
+    for (const [, block] of cfg.blocks) {
+      for (let ii = 0; ii < block.instructions.length; ii++) {
+        const instr = block.instructions[ii];
+        if (!instr) continue;
+        if (instr.op === OP.CALL) pushR(instr.callee);
+        else if (instr.op === OP.NEW) pushR(instr.ctor);
+        else if (instr.op === OP.GET_INDEX) pushR(instr.key);
+        else if (instr.op === OP.SET_PROP && typeof instr.propName === 'string' && ctrlProps.has(instr.propName)) {
+          pushR(instr.value);
+        }
+      }
+      const term = block.terminator;
+      if (term) {
+        if (term.op === OP.BRANCH) pushR(term.cond);
+        else if (term.op === OP.THROW || (includeReturn && term.op === OP.RETURN)) pushR(term.value);
+      }
     }
+    while (stk.length > 0) {
+      const r = stk.pop();
+      const d = defs.get(r);
+      if (!d) continue;
+      if (d.op === OP.PHI) {
+        for (const inc of d.incoming || []) {
+          if (inc) pushR(inc.value);
+        }
+      } else if (d.op === OP.UN_OP) {
+        pushR(d.operand);
+      } else if (d.op === OP.BIN_OP) {
+        pushR(d.left);
+        pushR(d.right);
+      } else if (d.op === OP.GET_PROP) {
+        pushR(d.object);
+      } else if (d.op === OP.GET_INDEX) {
+        pushR(d.object);
+        pushR(d.key);
+      } else if (d.op === OP.CAST) {
+        pushR(d.source);
+      } else if (d.op === OP.COPY) {
+        pushR(d.src || d.source);
+      } else if (d.op === OP.CALL) {
+        pushR(d.callee);
+        pushR(d.thisArg);
+        if (d.args) for (let i = 0; i < d.args.length; i++) pushR(d.args[i]);
+      } else if (d.op === OP.NEW) {
+        pushR(d.ctor);
+        if (d.args) for (let i = 0; i < d.args.length; i++) pushR(d.args[i]);
+      } else if (d.op === OP.ALLOC) {
+        if (d.fields) for (const pair of d.fields) if (Array.isArray(pair)) pushR(pair[1]);
+        if (d.entries) for (const e of d.entries) if (e) { pushR(e.valReg); pushR(e.keyReg); pushR(e.reg); }
+        if (d.computed) for (const p of d.computed) if (p) { pushR(p.keyReg); pushR(p.valReg); }
+      }
+    }
+    return out;
   };
-  for (const [, block] of cfg.blocks) {
-    for (let ii = 0; ii < block.instructions.length; ii++) {
-      const instr = block.instructions[ii];
-      if (!instr) continue;
-      if (instr.op === OP.CALL) pushCtrlRoot(instr.callee);
-      else if (instr.op === OP.NEW) pushCtrlRoot(instr.ctor);
-      else if (instr.op === OP.GET_INDEX) pushCtrlRoot(instr.key);
-      else if (instr.op === OP.SET_PROP && typeof instr.propName === 'string' && ctrlProps.has(instr.propName)) {
-        pushCtrlRoot(instr.value);
-      }
-    }
-    const term = block.terminator;
-    if (term) {
-      if (term.op === OP.BRANCH) pushCtrlRoot(term.cond);
-      else if (term.op === OP.RETURN || term.op === OP.THROW) pushCtrlRoot(term.value);
-    }
-  }
-  while (cStack.length > 0) {
-    const r = cStack.pop();
-    const d = defs.get(r);
-    if (!d) continue;
-    if (d.op === OP.PHI) {
-      for (const inc of d.incoming || []) {
-        if (inc) pushCtrlRoot(inc.value);
-      }
-    } else if (d.op === OP.UN_OP) {
-      pushCtrlRoot(d.operand);
-    } else if (d.op === OP.BIN_OP) {
-      pushCtrlRoot(d.left);
-      pushCtrlRoot(d.right);
-    } else if (d.op === OP.GET_PROP) {
-      pushCtrlRoot(d.object);
-    } else if (d.op === OP.GET_INDEX) {
-      pushCtrlRoot(d.object);
-      pushCtrlRoot(d.key);
-    } else if (d.op === OP.CAST) {
-      pushCtrlRoot(d.source);
-    } else if (d.op === OP.COPY) {
-      pushCtrlRoot(d.src || d.source);
-    } else if (d.op === OP.CALL) {
-      pushCtrlRoot(d.callee);
-      pushCtrlRoot(d.thisArg);
-      if (d.args) for (let i = 0; i < d.args.length; i++) pushCtrlRoot(d.args[i]);
-    } else if (d.op === OP.NEW) {
-      pushCtrlRoot(d.ctor);
-      if (d.args) for (let i = 0; i < d.args.length; i++) pushCtrlRoot(d.args[i]);
-    } else if (d.op === OP.ALLOC) {
-      if (d.fields) for (const pair of d.fields) if (Array.isArray(pair)) pushCtrlRoot(pair[1]);
-      if (d.entries) for (const e of d.entries) if (e) { pushCtrlRoot(e.valReg); pushCtrlRoot(e.keyReg); pushCtrlRoot(e.reg); }
-      if (d.computed) for (const p of d.computed) if (p) { pushCtrlRoot(p.keyReg); pushCtrlRoot(p.valReg); }
-    }
-  }
+  const ctrlRegs = computeSliceFromRoots(false);
+  const ctrlOrRetRegs = computeSliceFromRoots(true);
   // Collect receiver registers of `.length` reads whose result feeds control
   // flow (`OP.BRANCH` / `OP.SWITCH`) so Array length-truthiness guards
   // (`if (errs.length === 0) sink(s)`) stay exact without blocking merges on
@@ -982,7 +987,7 @@ function computeControlRelevant(fn, defs) {
       }
     }
   }
-  const res = { ctrlAfterPhis, ctrlProps, ctrlOrRetRegs, ctrlLengthRegs };
+  const res = { ctrlAfterPhis, ctrlProps, ctrlRegs, ctrlOrRetRegs, ctrlLengthRegs };
   fn._controlRelevant = res;
   return res;
 }
