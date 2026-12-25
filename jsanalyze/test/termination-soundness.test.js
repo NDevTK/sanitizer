@@ -1799,6 +1799,31 @@ const tests = [
       assertEqual(tReserve.partial, true, 'tight budget must stop before heavy module.top loop finishes');
       assert(tReserve.taintFlows.length >= 1,
         'Tier 3 75% module.top reserve must pause top-level loop to run already-registered message handler');
+
+      // 3. Five sibling callbacks all invoking a shared heavy synchronous callee
+      //    (~850 steps) whose cost exceeds each callback's Round-0 fair slice
+      //    (~680 steps): without quantum escalation every callback slices inside
+      //    the callee, discards its progress, and livelocks under shrinking fair
+      //    shares (0 flows); with escalation Round 1 finishes heavySyncWork(1),
+      //    populates _summaryCache, and all 5 callbacks complete cleanly.
+      const codeEscalate = [
+        'function heavySyncWork(k) {',
+        '  var a = [' + items60 + '];',
+        '  var b = [' + items60 + '];',
+        '  var acc = k;',
+        '  for (var i = 0; i < a.length; i++) { if (a[i] > 10) acc += a[i]; else acc -= a[i]; }',
+        '  for (var j = 0; j < b.length; j++) { if (b[j] > 10) acc += b[j]; else acc -= b[j]; }',
+        '  return acc;',
+        '}',
+        'window.addEventListener("click", function cb1() { if (heavySyncWork(1) > 0) document.getElementById("a").innerHTML = location.hash; });',
+        'window.addEventListener("mousedown", function cb2() { if (heavySyncWork(1) > 0) document.getElementById("b").innerHTML = location.search; });',
+        'window.addEventListener("mouseup", function cb3() { if (heavySyncWork(1) > 0) document.getElementById("c").innerHTML = location.pathname; });',
+        'window.addEventListener("mousemove", function cb4() { if (heavySyncWork(1) > 0) document.getElementById("d").innerHTML = location.href; });',
+        'window.addEventListener("keydown", function cb5() { if (heavySyncWork(1) > 0) document.getElementById("e").innerHTML = document.URL; });',
+      ].join('\n');
+      const tEsc = await analyze(codeEscalate, { z3: false, closedWorld: true, budget: { worklistSteps: 3500 } });
+      assertEqual(tEsc.partial, false, 'escalating Tier-3 slice quantum must finish all 5 shared-callee callbacks cleanly');
+      assertEqual(tEsc.taintFlows.length, 5, 'all 5 callbacks must complete their synchronous callee and report all 5 flows');
     },
   },
 ];

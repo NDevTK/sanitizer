@@ -69858,6 +69858,7 @@ const { analyseFunction, createWorklistSession, stepWorklistSession } = require(
 // full completion reaches the identical whole-program fixpoint).
 const CB_MIN_SLICE_STEPS = 128;
 const CB_MIN_SLICE_MS = 100;
+const CB_SLICE_MAX_EXP = 6;
 const TOP_CALLBACK_RESERVE_FRACTION = 0.75;
 const { AssumptionTracker, REASONS } = require('../assumptions.js');
 const D = require('../domain.js');
@@ -70345,6 +70346,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         cbWalkState: null,
         startedPersistedHeap: null,
         epSnap: null,
+        sliceCount: 0,
+        baseSliceSteps: 0,
+        baseSliceMs: 0,
       }));
       const enqueueNewCallbacks = (targetQueue) => {
         for (let ni = 0; ni < callbacks.length; ni++) {
@@ -70360,6 +70364,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               cbWalkState: null,
               startedPersistedHeap: null,
               epSnap: null,
+              sliceCount: 0,
+              baseSliceSteps: 0,
+              baseSliceMs: 0,
             });
           }
         }
@@ -70432,22 +70439,35 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
           // Only slice when a budget is active AND at least one sibling callback
           // is still waiting in this pass (zero slicing overhead for lone callbacks).
-          // Proportional fair share `remaining / (remainingPeers + 1)` avoids
-          // premature restarts under generous budgets while guaranteeing every
-          // peer a fair slice when budgets are tight or many callbacks compete.
+          // Round 0 uses a proportional fair share `remaining / (remainingPeers + 1)`
+          // so fast sibling callbacks never starve; subsequent retries of a sliced
+          // callback escalate exponentially (`2^sliceCount * max(fair, base)`) so
+          // a callback paused inside a synchronous callee finishes and populates
+          // `_summaryCache` instead of livelocking under monotonically shrinking
+          // fair shares. Once the escalated quantum reaches the remaining budget,
+          // omit `sliceSpec` so `ctx.budget` is the sole terminator.
           const remainingPeers = (batch.length - bi - 1) + roundQueue.length;
           const useSlice = !!(ctx.budget && !cb.native && remainingPeers > 0);
           let sliceSpec = null;
           if (useSlice) {
+            const mult = 1 << Math.min(item.sliceCount, CB_SLICE_MAX_EXP);
             if (ctx.budget.stepLimit != null) {
               const remSteps = Math.max(1, ctx.budget.stepLimit - (ctx.budget.steps || 0));
               const fairSteps = Math.max(CB_MIN_SLICE_STEPS, Math.floor(remSteps / Math.max(2, remainingPeers + 1)));
-              sliceSpec = { maxSteps: fairSteps };
+              if (item.baseSliceSteps === 0) item.baseSliceSteps = fairSteps;
+              const quantumSteps = Math.min(remSteps, Math.max(fairSteps, item.baseSliceSteps) * mult);
+              if (quantumSteps < remSteps) {
+                sliceSpec = { maxSteps: quantumSteps };
+              }
             } else if (ctx.budget.deadlineMs != null) {
               const now = Date.now();
               const remMs = Math.max(1, ctx.budget.deadlineMs - now);
               const fairMs = Math.max(CB_MIN_SLICE_MS, Math.floor(remMs / Math.max(2, remainingPeers + 1)));
-              sliceSpec = { deadlineMs: now + fairMs };
+              if (item.baseSliceMs === 0) item.baseSliceMs = fairMs;
+              const quantumMs = Math.min(remMs, Math.max(fairMs, item.baseSliceMs) * mult);
+              if (quantumMs < remMs) {
+                sliceSpec = { deadlineMs: now + quantumMs };
+              }
             }
           }
           const walkOpts = sliceSpec
@@ -70455,6 +70475,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             : (item.sessionBox && item.sessionBox.session ? { sessionBox: item.sessionBox, slice: null } : undefined);
           const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
           if (cbResult && cbResult.sliced) {
+            item.sliceCount++;
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
