@@ -1,0 +1,433 @@
+// transfer/construct/spread-args.js — SpreadElement argument expansion,
+// widened-tail WeakMap metadata, and rest-parameter Array allocation.
+//
+// Strictly iterative, zero catch clauses, strictly acyclic dependencies.
+
+'use strict';
+
+const D = require('../../domain.js');
+
+// WeakMap metadata attached to expanded argument arrays produced by
+// `expandSpreadArgs` when an unknown-length iterable was spread. Keeps
+// `effectiveArgs` a plain JS Array while allowing formal-parameter binding,
+// `...rest`, and `arguments` to preserve widened element taint and min length.
+const _spreadTailMeta = new WeakMap();
+
+function withSpreadTail(args, tail, tailStart, minLen) {
+  _spreadTailMeta.set(args, Object.freeze({ tail, tailStart, minLen }));
+  return args;
+}
+
+function getSpreadTail(args) {
+  return (args && _spreadTailMeta.get(args)) || null;
+}
+
+function createSpreadArgs(deps) {
+  const {
+    hasOwn, unwrapPromiseValue, collectReachableHeapTaint, invokeCalleeValue,
+    isArrayCell, isMapCell, isSetCell, isGeneratorCell,
+    collectSetElements, collectMapEntries, collectWebPairEntries, inspectArrayCell,
+    allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow,
+    materializeCustomIterable, isDefinitelyNonIterablePrim,
+  } = deps;
+
+  // expandSpreadArgs — expand SpreadElement positions in a call's
+  // argument list into positional arguments, invoking ECMAScript iteration
+  // (`materializeCustomIterable`) for custom iterables and Proxies, and
+  // attaching WeakMap widened-tail metadata whenever an unknown-length
+  // iterable is spread.
+  async function expandSpreadArgs(ctx, state, instr, argValues, spreadAt, loc, opts) {
+    if (!spreadAt || spreadAt.length === 0) return { state, args: argValues, threw: false };
+    const arrayLike = !!(opts && opts.arrayLike);
+    const out = [];
+    const spreadSet = new Set(spreadAt);
+    let hasWidened = false;
+    let tailStart = 0;
+    let minLen = 0;
+    let widenedTail = null;
+    const addWidened = (val, addMin) => {
+      if (!hasWidened) {
+        hasWidened = true;
+        tailStart = out.length;
+      }
+      minLen += addMin;
+      widenedTail = widenedTail ? D.join(widenedTail, val) : val;
+    };
+
+    const expandSingleVariant = async (v, tagIdx) => {
+      if (!v || v.kind === D.V.BOTTOM) return { kind: 'throw' };
+      if (arrayLike) {
+        // ECMA-262 §7.3.19 CreateListFromArrayLike: non-objects throw TypeError.
+        if (isDefinitelyNonIterablePrim(v, false)) return { kind: 'throw' };
+        if (v.kind === D.V.OBJECT && v.objId) {
+          const cell = D.overlayGet(state.heap, v.objId);
+          if (cell && cell.kind !== 'Proxy' && cell.fields) {
+            const info = inspectArrayCell(cell);
+            if (info.exactLen !== null && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any')) {
+              const items = [];
+              for (let j = 0; j < info.exactLen; j++) {
+                const k = String(j);
+                let el;
+                if (cell.getters && hasOwn(cell.getters, k)) {
+                  const gr = await invokeCalleeValue(ctx, state, instr, cell.getters[k], v, [], loc);
+                  state = gr.state;
+                  el = gr.value;
+                } else {
+                  el = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
+                }
+                if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) {
+                  el = D.join(el, D.concrete(undefined, undefined, loc));
+                }
+                items.push(el);
+              }
+              return { kind: 'exact', items };
+            }
+            let tail = info.joinedElems || D.cellMeta(cell, 'any') || null;
+            if (cell.getters) {
+              for (const gk in cell.getters) {
+                if (!/^\d+$/.test(gk)) continue;
+                const gr = await invokeCalleeValue(ctx, state, instr, cell.getters[gk], v, [], loc);
+                state = gr.state;
+                tail = tail ? D.join(tail, gr.value) : gr.value;
+              }
+            }
+            if (!tail) tail = D.opaque([], null, loc);
+            const loLen = (cell.fields.length && cell.fields.length.kind === D.V.INTERVAL && cell.fields.length.lo > 0)
+              ? Math.floor(cell.fields.length.lo) : 0;
+            return { kind: 'widened', prefix: [], tail, minLen: loLen, mayThrow: false };
+          }
+        }
+        const reached = collectReachableHeapTaint(state, [v]);
+        return {
+          kind: 'widened',
+          prefix: [],
+          tail: D.opaque(reached.chainIds, null, loc, reached.labels),
+          minLen: 0,
+          mayThrow: true,
+        };
+      }
+
+      if (v.kind === D.V.CONCRETE) {
+        if (typeof v.value === 'string') {
+          const items = [];
+          for (const cp of v.value) {
+            let ch = D.concrete(cp, 'string', loc, v.labels);
+            if (v.assumptionIds) ch = D.withAssumptionIds(ch, v.assumptionIds);
+            if (v.sanitizedFor) ch = D.withSanitizedFor(ch, v.sanitizedFor);
+            items.push(ch);
+          }
+          return { kind: 'exact', items };
+        }
+        if (v.value === null || v.value === undefined || typeof v.value !== 'object') {
+          return { kind: 'throw' };
+        }
+      }
+      if (isDefinitelyNonIterablePrim(v, true)) {
+        return { kind: 'throw' };
+      }
+      if ((v.kind === D.V.OPAQUE && v.typeName === 'String') || v.kind === D.V.STR_PATTERN) {
+        return {
+          kind: 'widened',
+          prefix: [],
+          tail: D.opaque(v.assumptionIds || [], 'String', loc, v.labels),
+          minLen: 0,
+          mayThrow: false,
+        };
+      }
+      const web = collectWebPairEntries(ctx, state, v, loc);
+      if (web) {
+        const wc = (v.kind === D.V.OBJECT && v.objId) ? D.overlayGet(state.heap, v.objId) : null;
+        const isExact = !web.hasTainted && !(wc && (
+          (wc.maybeAbsentEntries && wc.maybeAbsentEntries.size > 0) ||
+          D.cellMeta(wc, 'any') || D.cellMeta(wc, 'keys') || D.cellMeta(wc, 'tainted')
+        ));
+        if (isExact) {
+          const items = [];
+          for (let j = 0; j < web.entries.length; j++) {
+            const pair = allocArrayFromValues(
+              ctx, state, instr, 'spwp' + tagIdx + '_' + j, [web.entries[j].key, web.entries[j].val], 2, loc
+            );
+            state = pair.state;
+            items.push(pair.ref);
+          }
+          return { kind: 'exact', items };
+        }
+        let jKey = wc ? (D.cellMeta(wc, 'keys') || null) : null;
+        let jVal = wc ? (D.cellMeta(wc, 'any') || null) : null;
+        for (let j = 0; j < web.entries.length; j++) {
+          jKey = jKey ? D.join(jKey, web.entries[j].key) : web.entries[j].key;
+          jVal = jVal ? D.join(jVal, web.entries[j].val) : web.entries[j].val;
+        }
+        if (web.hasTainted) {
+          const tv = D.opaque(web.chainIds, 'String', loc, web.taintedLabels);
+          jKey = jKey ? D.join(jKey, tv) : tv;
+          jVal = jVal ? D.join(jVal, tv) : tv;
+        }
+        const dynPair = allocArrayFromValues(
+          ctx, state, instr, 'spwpd' + tagIdx,
+          [jKey || D.opaque([], 'String', loc), jVal || D.opaque([], 'String', loc)], 2, loc
+        );
+        state = dynPair.state;
+        return { kind: 'widened', prefix: [], tail: dynPair.ref, minLen: 0, mayThrow: false };
+      }
+      if (v.kind === D.V.OBJECT && v.objId) {
+        const cell = D.overlayGet(state.heap, v.objId);
+        if (cell && (isSetCell(v, cell) || isGeneratorCell(v, cell))) {
+          const se = collectSetElements(cell);
+          if (se.exact) return { kind: 'exact', items: se.items };
+          let tail = D.cellMeta(cell, 'any') || null;
+          for (let j = 0; j < se.items.length; j++) {
+            tail = tail ? D.join(tail, se.items[j]) : se.items[j];
+          }
+          if (!tail) tail = D.opaque([], null, loc);
+          return { kind: 'widened', prefix: [], tail, minLen: 0, mayThrow: false };
+        }
+        if (cell && isMapCell(v, cell)) {
+          const me = collectMapEntries(cell, loc);
+          const isExact = !me.hasDynamic && !(cell.maybeAbsentEntries && cell.maybeAbsentEntries.size > 0);
+          if (isExact) {
+            const items = [];
+            for (let j = 0; j < me.entries.length; j++) {
+              const pair = allocArrayFromValues(
+                ctx, state, instr, 'spmp' + tagIdx + '_' + j, [me.entries[j].key, me.entries[j].val], 2, loc
+              );
+              state = pair.state;
+              items.push(pair.ref);
+            }
+            return { kind: 'exact', items };
+          }
+          let jKey = D.cellMeta(cell, 'keys') || null;
+          let jVal = D.cellMeta(cell, 'any') || null;
+          for (let j = 0; j < me.entries.length; j++) {
+            jKey = jKey ? D.join(jKey, me.entries[j].key) : me.entries[j].key;
+            jVal = jVal ? D.join(jVal, me.entries[j].val) : me.entries[j].val;
+          }
+          const dynPair = allocArrayFromValues(
+            ctx, state, instr, 'spmpd' + tagIdx,
+            [jKey || D.opaque([], null, loc), jVal || D.opaque([], null, loc)], 2, loc
+          );
+          state = dynPair.state;
+          return { kind: 'widened', prefix: [], tail: dynPair.ref, minLen: 0, mayThrow: false };
+        }
+        if (cell && (isArrayCell(v, cell) || cell.kind === 'Arguments' || cell.kind === 'TypedArray') && cell.fields) {
+          const info = inspectArrayCell(cell);
+          if (info.exactLen !== null && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any')) {
+            const items = [];
+            for (let j = 0; j < info.exactLen; j++) {
+              const k = String(j);
+              let el;
+              if (cell.getters && hasOwn(cell.getters, k)) {
+                const gr = await invokeCalleeValue(ctx, state, instr, cell.getters[k], v, [], loc);
+                state = gr.state;
+                el = gr.value;
+              } else {
+                el = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
+              }
+              if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) {
+                el = D.join(el, D.concrete(undefined, undefined, loc));
+              }
+              items.push(el);
+            }
+            return { kind: 'exact', items };
+          }
+          let tail = info.joinedElems || D.cellMeta(cell, 'any') || null;
+          if (cell.getters) {
+            for (const gk in cell.getters) {
+              if (!/^\d+$/.test(gk)) continue;
+              const gr = await invokeCalleeValue(ctx, state, instr, cell.getters[gk], v, [], loc);
+              state = gr.state;
+              tail = tail ? D.join(tail, gr.value) : gr.value;
+            }
+          }
+          if (!tail) tail = D.opaque([], null, loc);
+          const loLen = (cell.fields.length && cell.fields.length.kind === D.V.INTERVAL && cell.fields.length.lo > 0)
+            ? Math.floor(cell.fields.length.lo) : 0;
+          return { kind: 'widened', prefix: [], tail, minLen: loLen, mayThrow: false };
+        }
+        if (cell) {
+          const customIt = await materializeCustomIterable(ctx, state, instr, v, false, loc);
+          if (customIt) {
+            state = customIt.state;
+            if (customIt.exact) return { kind: 'exact', items: customIt.items };
+            let tail = null;
+            for (let j = 0; j < customIt.items.length; j++) {
+              tail = tail ? D.join(tail, customIt.items[j]) : customIt.items[j];
+            }
+            if (!tail) tail = D.opaque([], null, loc);
+            return { kind: 'widened', prefix: [], tail, minLen: 0, mayThrow: false };
+          }
+        }
+      }
+      const reached = collectReachableHeapTaint(state, [v]);
+      return {
+        kind: 'widened',
+        prefix: [],
+        tail: D.opaque(reached.chainIds, null, loc, reached.labels),
+        minLen: 0,
+        mayThrow: true,
+      };
+    };
+
+    for (let i = 0; i < argValues.length; i++) {
+      if (!spreadSet.has(i)) {
+        out.push(argValues[i]);
+        if (!hasWidened) minLen++;
+        else addWidened(argValues[i], 1);
+        continue;
+      }
+      const src = unwrapPromiseValue(argValues[i]);
+      const variants = (src && src.kind === D.V.DISJUNCT && Array.isArray(src.variants))
+        ? src.variants : [src];
+      const okRes = [];
+      let throwsCount = 0;
+      let anyMayThrow = false;
+      for (let vi = 0; vi < variants.length; vi++) {
+        const vv = variants[vi];
+        const res = await expandSingleVariant(vv, i + '_' + vi);
+        if (res.kind === 'throw') {
+          throwsCount++;
+        } else {
+          if (vv && vv._via && vv._via.length > 0) {
+            if (res.kind === 'exact' && Array.isArray(res.items)) {
+              res.items = res.items.map(it => D.attachViaIfFlowCarrier(it, vv._via));
+            } else if (res.kind === 'widened') {
+              if (Array.isArray(res.prefix)) res.prefix = res.prefix.map(it => D.attachViaIfFlowCarrier(it, vv._via));
+              if (res.tail) res.tail = D.attachViaIfFlowCarrier(res.tail, vv._via);
+            }
+          }
+          if (res.mayThrow) anyMayThrow = true;
+          okRes.push(res);
+        }
+      }
+      if (okRes.length === 0) {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return { state, args: out, threw: true };
+      }
+      if (throwsCount > 0 || anyMayThrow) {
+        state = markMayThrow(state);
+      }
+      let allExact = true;
+      let sharedLen = null;
+      for (let k = 0; k < okRes.length; k++) {
+        if (okRes[k].kind !== 'exact') { allExact = false; break; }
+        if (sharedLen === null) sharedLen = okRes[k].items.length;
+        else if (sharedLen !== okRes[k].items.length) { allExact = false; break; }
+      }
+      if (allExact && sharedLen !== null) {
+        for (let j = 0; j < sharedLen; j++) {
+          let joined = null;
+          for (let k = 0; k < okRes.length; k++) {
+            const el = okRes[k].items[j];
+            joined = joined ? D.join(joined, el) : el;
+          }
+          const v = joined || D.concrete(undefined, undefined, loc);
+          out.push(v);
+          if (!hasWidened) minLen++;
+          else addWidened(v, 1);
+        }
+        continue;
+      }
+      // Mixed lengths or widened iterable: preserve any shared exact prefix,
+      // then switch into widened-tail mode.
+      let sharedPrefix = 0;
+      if (!hasWidened) {
+        sharedPrefix = Infinity;
+        for (let k = 0; k < okRes.length; k++) {
+          const pLen = okRes[k].kind === 'exact' ? okRes[k].items.length : okRes[k].prefix.length;
+          if (pLen < sharedPrefix) sharedPrefix = pLen;
+        }
+        if (!Number.isFinite(sharedPrefix)) sharedPrefix = 0;
+        for (let j = 0; j < sharedPrefix; j++) {
+          let joined = null;
+          for (let k = 0; k < okRes.length; k++) {
+            const el = okRes[k].kind === 'exact' ? okRes[k].items[j] : okRes[k].prefix[j];
+            joined = joined ? D.join(joined, el) : el;
+          }
+          out.push(joined || D.concrete(undefined, undefined, loc));
+          minLen++;
+        }
+      }
+      let vMinRest = Infinity;
+      let restJoined = null;
+      for (let k = 0; k < okRes.length; k++) {
+        const r = okRes[k];
+        if (r.kind === 'exact') {
+          const rem = Math.max(0, r.items.length - sharedPrefix);
+          if (rem < vMinRest) vMinRest = rem;
+          for (let j = sharedPrefix; j < r.items.length; j++) {
+            restJoined = restJoined ? D.join(restJoined, r.items[j]) : r.items[j];
+          }
+        } else {
+          const rem = Math.max(0, r.minLen - sharedPrefix);
+          if (rem < vMinRest) vMinRest = rem;
+          for (let j = sharedPrefix; j < r.prefix.length; j++) {
+            restJoined = restJoined ? D.join(restJoined, r.prefix[j]) : r.prefix[j];
+          }
+          if (r.tail) {
+            restJoined = restJoined ? D.join(restJoined, r.tail) : r.tail;
+          }
+        }
+      }
+      if (!Number.isFinite(vMinRest)) vMinRest = 0;
+      const tailVal = restJoined || D.concrete(undefined, undefined, loc);
+      addWidened(tailVal, vMinRest);
+      out.push(tailVal);
+    }
+    if (hasWidened) {
+      withSpreadTail(out, widenedTail, tailStart, minLen);
+    }
+    return { state, args: out, threw: false };
+  }
+
+  // allocRestArray — create an Array-shaped heap cell keyed by call site.
+  // When `spreadTail` is present, emits a widened Array with `length: [minLen, ∞]`
+  // and `meta.any = spreadTail.tail` after any exact leading elements.
+  function allocRestArray(ctx, state, instr, values, loc, spreadTail, restIdx) {
+    const objId = siteObjId(ctx, state, instr, 'r');
+    const fields = Object.create(null);
+    if (spreadTail) {
+      const rIdx = restIdx || 0;
+      const restTailStart = Math.max(0, spreadTail.tailStart - rIdx);
+      const restMinLen = Math.max(0, spreadTail.minLen - rIdx);
+      for (let i = 0; i < restTailStart && i < values.length; i++) {
+        fields[String(i)] = values[i];
+      }
+      fields.length = D.interval(restMinLen, Infinity, loc, undefined, true);
+      const cell = Object.freeze({
+        kind: 'Array',
+        fields: Object.freeze(fields),
+        meta: Object.freeze({
+          widened: D.concrete(true, 'boolean', loc),
+          any: spreadTail.tail,
+        }),
+        typeName: 'Array',
+        origin: loc,
+      });
+      const ref = D.objectRef(objId, 'Array', loc);
+      return { objId, cell, ref };
+    }
+    for (let i = 0; i < values.length; i++) {
+      fields[String(i)] = values[i];
+    }
+    fields.length = D.concrete(values.length, 'number', loc);
+    const cell = Object.freeze({
+      kind: 'Array',
+      fields: Object.freeze(fields),
+      typeName: 'Array',
+      origin: loc,
+    });
+    const ref = D.objectRef(objId, 'Array', loc);
+    return { objId, cell, ref };
+  }
+
+  return {
+    expandSpreadArgs,
+    allocRestArray,
+  };
+}
+
+module.exports = Object.freeze({
+  createSpreadArgs,
+  withSpreadTail,
+  getSpreadTail,
+});
