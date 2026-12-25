@@ -1914,8 +1914,11 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
   return { entries, keys };
 }
 
-function buildUwWriteDelta(preCell, postCell) {
-  if (!postCell || !postCell.fields) return null;
+function buildUwWriteDelta(preCell, postCell, uwWritesMap) {
+  if (!postCell) {
+    return uwWritesMap ? { isUwDelta: true, entries: [], keys: [] } : null;
+  }
+  if (!postCell.fields) return null;
   if (postCell.getters || postCell.setters || postCell.symbols ||
       postCell.symbolGetters || postCell.symbolSetters || postCell.entries ||
       postCell.maybeAbsentFields || postCell.absentOwn ||
@@ -1942,6 +1945,35 @@ function buildUwWriteDelta(preCell, postCell) {
   }
   const entries = [];
   const keys = [];
+  if (uwWritesMap) {
+    // Verify no bucket outside uwWritesMap changed between preCell and postCell
+    // (e.g. a recursion cutoff writing directly to dom:__untracked_writes__).
+    for (const bk in postF) {
+      if (!Object.prototype.hasOwnProperty.call(postF, bk)) continue;
+      const preV = (preF && Object.prototype.hasOwnProperty.call(preF, bk)) ? preF[bk] : undefined;
+      const postV = postF[bk];
+      const mk = 'key:' + bk;
+      const preK = (preM && Object.prototype.hasOwnProperty.call(preM, mk)) ? preM[mk] : undefined;
+      const postK = (postM && Object.prototype.hasOwnProperty.call(postM, mk)) ? postM[mk] : undefined;
+      if ((preV !== postV || preK !== postK) && !uwWritesMap.has(bk)) return null;
+    }
+    for (const [bk, info] of uwWritesMap) {
+      if (!Object.prototype.hasOwnProperty.call(postF, bk)) continue;
+      const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, bk));
+      if (!hadPre) {
+        // Bucket was absent before the call: postF[bk] is 100% pure write from this exit path.
+        const mk = 'key:' + bk;
+        const postK = (postM && Object.prototype.hasOwnProperty.call(postM, mk)) ? postM[mk] : info.keyMeta;
+        entries.push({ key: bk, hasVal: true, val: postF[bk], keyMeta: postK });
+      } else {
+        // Bucket already existed before the call: use pure callee write from uwWritesMap
+        // so neither preCell values mix into the delta nor subsumed writes get dropped.
+        entries.push({ key: bk, hasVal: true, val: info.val, keyMeta: info.keyMeta });
+      }
+      keys.push(bk);
+    }
+    return { isUwDelta: true, entries, keys };
+  }
   for (const bk in postF) {
     if (!Object.prototype.hasOwnProperty.call(postF, bk)) continue;
     const preV = (preF && Object.prototype.hasOwnProperty.call(preF, bk)) ? preF[bk] : undefined;

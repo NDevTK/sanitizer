@@ -190,6 +190,7 @@ module.exports = {
   AUX_META_ALL: hamt.AUX_META_ALL,
   noteAuxMetaRead: hamt.noteAuxMetaRead,
   noteUntrackedWriteQuery: hamt.noteUntrackedWriteQuery,
+  noteUntrackedWriteDelta: hamt.noteUntrackedWriteDelta,
   overlayGet: hamt.overlayGet,
   overlayGetField: hamt.overlayGetField,
   overlayGetStruct: hamt.overlayGetStruct,

@@ -574,7 +574,8 @@ function storeCallSummary(args) {
           }
         }
       }
-      const effHeapClean = (rawExitHeapClean || localAllocOnly) && effThrownClean;
+      const hasUwWrites = !!(calleeReadLog && calleeReadLog._uwWrites && calleeReadLog._uwWrites.size > 0);
+      const effHeapClean = (rawExitHeapClean || localAllocOnly) && effThrownClean && !hasUwWrites;
       const calleeReadHeap = !!(calleeReadLog && (calleeReadLog.size > 0 || calleeReadLog._fullScan));
       const forceFpForPassCache = !!(!ancestorCutoffsClean && passCacheStoreRf && canFpCacheBase);
       const isPureStore = !forceFpForPassCache && !calleeReadHeap && !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
@@ -604,6 +605,8 @@ function storeCallSummary(args) {
           effThrownClean,
           thrownHeapKeys,
           thrownLocalAllocOnly,
+          alwaysThrows: !!calleeResult.alwaysThrows,
+          freshHasThrown: !!freshHasThrown,
           splitSummaries,
           preEp,
           valHasRefinedProps,
@@ -701,6 +704,7 @@ function storeCallSummary(args) {
         if (thrownHeapKeys) {
           for (let ti = 0; ti < thrownHeapKeys.length; ti++) readKeysSet.add(thrownHeapKeys[ti]);
         }
+        if (hasUwWrites) readKeysSet.add('dom:__untracked_writes__');
       }
       const cacheEntry = {
         exitHeap: effHeapClean ? null : rawExitHeap,

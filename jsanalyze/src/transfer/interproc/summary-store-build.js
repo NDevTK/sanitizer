@@ -356,6 +356,8 @@ function buildFpSnapshotsAndPatches(opts) {
     effThrownClean,
     thrownHeapKeys,
     thrownLocalAllocOnly,
+    alwaysThrows,
+    freshHasThrown,
     splitSummaries,
     preEp,
     valHasRefinedProps,
@@ -418,6 +420,9 @@ function buildFpSnapshotsAndPatches(opts) {
       }
     }
   }
+  const rlUwWrites = calleeReadLog && calleeReadLog._uwWrites;
+  const hasUwWrites = !!(rlUwWrites && rlUwWrites.size > 0);
+  if (hasUwWrites) fpKeys.add('dom:__untracked_writes__');
   const snapKeys = [];
   for (const rk of fpKeys) {
     if ((localAllocOnly || thrownLocalAllocOnly) &&
@@ -443,51 +448,68 @@ function buildFpSnapshotsAndPatches(opts) {
     const rc = D.overlayGetRaw(rawPreCallHeap, rk);
     if (rk === 'dom:__untracked_writes__' && rlFull && !rlFull.has(rk) &&
         !(rlFields && rlFields.has(rk)) &&
-        rlUwQueries && rlUwQueries.length > 0 &&
+        ((rlUwQueries && rlUwQueries.length > 0) || hasUwWrites) &&
         !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
       let ok = true;
       let wDelta = null;
       let tDelta = null;
       let sbDeltas = null;
-      if (writtenPatch && writtenPatch.has(rk)) {
-        wDelta = D.buildUwWriteDelta(rc, writtenPatch.get(rk));
-        if (!wDelta) ok = false;
+      const normalTouched = !!(writtenPatch && writtenPatch.has(rk));
+      if (normalTouched || (hasUwWrites && !alwaysThrows)) {
+        if (!hasUwWrites) {
+          ok = false;
+        } else {
+          const exitPost = normalTouched ? writtenPatch.get(rk) : (rawExitHeap ? D.overlayGetRaw(rawExitHeap, rk) : rc);
+          wDelta = D.buildUwWriteDelta(rc, exitPost, rlUwWrites);
+          if (!wDelta) ok = false;
+        }
       }
-      if (ok && thrownPatch && thrownPatch.has(rk)) {
-        tDelta = D.buildUwWriteDelta(rc, thrownPatch.get(rk));
-        if (!tDelta) ok = false;
+      const thrownTouched = !!(thrownPatch && thrownPatch.has(rk));
+      if (ok && (thrownTouched || (hasUwWrites && freshHasThrown && rawThrownHeap))) {
+        if (!hasUwWrites) {
+          ok = false;
+        } else {
+          const thrownPost = thrownTouched ? thrownPatch.get(rk) : D.overlayGetRaw(rawThrownHeap, rk);
+          tDelta = D.buildUwWriteDelta(rc, thrownPost, rlUwWrites);
+          if (!tDelta) ok = false;
+        }
       }
       if (ok && splitSummaries) {
         for (let bi = 0; bi < splitSummaries.length; bi++) {
           const sb = splitSummaries[bi];
           if (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1) { ok = false; break; }
-          if (sb.writtenPatch && sb.writtenPatch.has(rk)) {
-            const sd = D.buildUwWriteDelta(rc, sb.writtenPatch.get(rk));
+          const sbTouched = !!(sb.writtenPatch && sb.writtenPatch.has(rk));
+          if (sbTouched || hasUwWrites) {
+            if (!hasUwWrites) { ok = false; break; }
+            const sbPost = sbTouched ? sb.writtenPatch.get(rk) : rc;
+            const sd = D.buildUwWriteDelta(rc, sbPost, rlUwWrites);
             if (!sd) { ok = false; break; }
             if (!sbDeltas) sbDeltas = [];
-            sbDeltas.push({ sb, delta: sd });
+            sbDeltas.push({ sb, delta: sd, hadPatch: sbTouched });
           }
         }
       }
       if (ok) {
-        if (rc && !readCellHasRefinedProps && ctx.gens.hasRefinements && rc.fields) {
-          for (const fk in rc.fields) {
-            if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
-              readCellHasRefinedProps = true;
-              break;
+        if (rlUwQueries && rlUwQueries.length > 0) {
+          if (rc && !readCellHasRefinedProps && ctx.gens.hasRefinements && rc.fields) {
+            for (const fk in rc.fields) {
+              if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
+                readCellHasRefinedProps = true;
+                break;
+              }
             }
           }
+          uwReadSnap = { cell: rc || null, queries: Object.freeze(rlUwQueries.slice()) };
         }
-        uwReadSnap = { cell: rc || null, queries: Object.freeze(rlUwQueries.slice()) };
         if (wDelta) {
-          writtenPatch.delete(rk);
+          if (writtenPatch) writtenPatch.delete(rk);
           if (wDelta.entries.length > 0) {
             if (!writtenFieldPatch) writtenFieldPatch = new Map();
             writtenFieldPatch.set(rk, wDelta);
           }
         }
         if (tDelta) {
-          thrownPatch.delete(rk);
+          if (thrownPatch) thrownPatch.delete(rk);
           if (tDelta.entries.length > 0) {
             if (!thrownFieldPatch) thrownFieldPatch = new Map();
             thrownFieldPatch.set(rk, tDelta);
@@ -495,8 +517,8 @@ function buildFpSnapshotsAndPatches(opts) {
         }
         if (sbDeltas) {
           for (let si2 = 0; si2 < sbDeltas.length; si2++) {
-            const { sb, delta } = sbDeltas[si2];
-            sb.writtenPatch.delete(rk);
+            const { sb, delta, hadPatch } = sbDeltas[si2];
+            if (hadPatch && sb.writtenPatch) sb.writtenPatch.delete(rk);
             if (delta.entries.length > 0) {
               if (!sb.writtenFieldPatch) sb.writtenFieldPatch = new Map();
               sb.writtenFieldPatch.set(rk, delta);

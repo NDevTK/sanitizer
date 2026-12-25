@@ -1113,6 +1113,26 @@ function lookupCallSummary(args) {
           parentReadLog._uwQueries.push(q);
         }
       };
+      const markParentUwWrites = (delta) => {
+        if (!delta || !delta.isUwDelta || !Array.isArray(delta.entries) || delta.entries.length === 0) return;
+        if (!parentReadLog._uwWrites) parentReadLog._uwWrites = new Map();
+        for (let ui = 0; ui < delta.entries.length; ui++) {
+          const e = delta.entries[ui];
+          if (!e || !e.hasVal) continue;
+          const prev = parentReadLog._uwWrites.get(e.key);
+          if (!prev) {
+            parentReadLog._uwWrites.set(e.key, { val: e.val, keyMeta: e.keyMeta });
+          } else {
+            const nextV = prev.val === e.val ? prev.val : D.join(prev.val, e.val, ctx.typeDB);
+            const nextK = prev.keyMeta === e.keyMeta
+              ? prev.keyMeta
+              : (prev.keyMeta && e.keyMeta ? D.join(prev.keyMeta, e.keyMeta, ctx.typeDB) : (prev.keyMeta || e.keyMeta));
+            if (nextV !== prev.val || nextK !== prev.keyMeta) {
+              parentReadLog._uwWrites.set(e.key, { val: nextV, keyMeta: nextK });
+            }
+          }
+        }
+      };
       const hitStructCanon = isStructHit ? getStructCanon() : null;
       if (isStructHit && hitStructCanon) {
         for (let ci = 0; ci < hitStructCanon.canonOids.length; ci++) {
@@ -1145,6 +1165,14 @@ function lookupCallSummary(args) {
         if (calleeResult.uwReadSnap) markParentUw(calleeResult.uwReadSnap);
       } else if (!calleeResult.isPureHit) {
         parentReadLog._fullScan = true;
+      }
+      if (calleeResult.writtenFieldPatch) markParentUwWrites(calleeResult.writtenFieldPatch.get('dom:__untracked_writes__'));
+      if (calleeResult.thrownFieldPatch) markParentUwWrites(calleeResult.thrownFieldPatch.get('dom:__untracked_writes__'));
+      if (calleeResult.splitSummaries) {
+        for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
+          const sb = calleeResult.splitSummaries[bi];
+          if (sb && sb.writtenFieldPatch) markParentUwWrites(sb.writtenFieldPatch.get('dom:__untracked_writes__'));
+        }
       }
     }
     if (parentSlotReadLog && calleeResult.slotReadSnap && calleeResult.slotReadSnap.length > 0) {

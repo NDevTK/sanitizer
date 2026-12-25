@@ -1466,11 +1466,7 @@ function createSetProp(deps, hooks) {
     let scell;
     if (isUw) {
       if (state.heap && state.heap._readLog !== undefined) {
-        D.noteUntrackedWriteQuery(state.heap, {
-          kind: 'bucket',
-          bucketKey,
-          dedupKey: 'b:' + bucketKey,
-        });
+        D.noteUntrackedWriteDelta(state.heap, bucketKey, val, keyMetaVal, D.join, ctx ? ctx.typeDB : null);
       }
       scell = D.overlayGetRaw(state.heap, summaryCellId);
     } else {

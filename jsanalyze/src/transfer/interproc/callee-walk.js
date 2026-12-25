@@ -850,6 +850,7 @@ async function runCalleeWalkAndFixpoint(args) {
         if (calleeReadLog._auxMeta) calleeReadLog._auxMeta.clear();
         calleeReadLog._uwQueries = null;
         calleeReadLog._uwQueryKeys = null;
+        calleeReadLog._uwWrites = null;
         delete calleeReadLog._fullScan;
       }
       if (calleeSlotReadLog) calleeSlotReadLog.clear();
@@ -1678,8 +1679,40 @@ async function runCalleeWalkAndFixpoint(args) {
                 parentReadLog._fields.set(rk, dstFields);
               }
               for (const fn of srcFields) dstFields.add(fn);
+            } else if (rk === 'dom:__untracked_writes__' &&
+                calleeReadLog._uwQueries && calleeReadLog._uwQueries.length > 0) {
+              if (!parentReadLog._uwQueries) {
+                parentReadLog._uwQueries = [];
+                parentReadLog._uwQueryKeys = new Set();
+              }
+              for (let ui = 0; ui < calleeReadLog._uwQueries.length; ui++) {
+                const q = calleeReadLog._uwQueries[ui];
+                const dk = q && q.dedupKey;
+                if (dk) {
+                  if (parentReadLog._uwQueryKeys.has(dk)) continue;
+                  parentReadLog._uwQueryKeys.add(dk);
+                }
+                parentReadLog._uwQueries.push(q);
+              }
             } else {
               parentReadLog._full.add(rk);
+            }
+          }
+        }
+      }
+      if (calleeReadLog._uwWrites && calleeReadLog._uwWrites.size > 0) {
+        if (!parentReadLog._uwWrites) parentReadLog._uwWrites = new Map();
+        for (const [bk, info] of calleeReadLog._uwWrites) {
+          const prev = parentReadLog._uwWrites.get(bk);
+          if (!prev) {
+            parentReadLog._uwWrites.set(bk, { val: info.val, keyMeta: info.keyMeta });
+          } else {
+            const nextV = prev.val === info.val ? prev.val : D.join(prev.val, info.val, ctx.typeDB);
+            const nextK = prev.keyMeta === info.keyMeta
+              ? prev.keyMeta
+              : (prev.keyMeta && info.keyMeta ? D.join(prev.keyMeta, info.keyMeta, ctx.typeDB) : (prev.keyMeta || info.keyMeta));
+            if (nextV !== prev.val || nextK !== prev.keyMeta) {
+              parentReadLog._uwWrites.set(bk, { val: nextV, keyMeta: nextK });
             }
           }
         }

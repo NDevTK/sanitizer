@@ -1101,6 +1101,53 @@ const tests = [
       assertEqual(D.cellsEquivalentForCache(baseCell, nwCell), false, 'default AUX_META_ALL must distinguish hasNonWritable');
     },
   },
+  {
+    name: 'interproc join-only dom:__untracked_writes__ write deltas: same-bucket cache hits with zero pre-cell taint leak and sound subsumed-write replay',
+    fn: async () => {
+      const t = await analyze(`
+        (function() {
+          var kA = "expA_" + Math.random();
+          var kB = "expB_" + Math.random();
+          function writeSafe(o) {
+            o[kA] = "clean";
+          }
+          function writeTainted(o, v) {
+            o[kB] = v;
+          }
+          var obj = window.navigator;
+          var src = location.hash;
+          if (Math.random() > 0.5) {
+            // Pre-populate BOTH buckets with src before caching summaries:
+            // - writeSafe writes "clean" into already-tainted kA (must NOT leak pre-cell taint into delta!)
+            // - writeTainted writes src into already-tainted kB (subsumed write: must STILL replay!)
+            obj[kA] = src;
+            obj[kB] = src;
+            writeSafe(obj);
+            writeTainted(obj, src);
+            // Second same-bucket call on writeSafe must hit summary cache with 0 heapCellDiff misses.
+            writeSafe(obj);
+          } else {
+            // Clean branch where neither kA nor kB exists yet in dom:__untracked_writes__.
+            writeSafe(obj);
+            document.getElementById("safe").innerHTML = obj[kA];
+            writeTainted(obj, src);
+            document.getElementById("vuln").innerHTML = obj[kB];
+          }
+        })();
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'join-only uwWrites test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'only #vuln (obj[kB]) must be tainted; #safe (obj[kA]) must NOT leak branch-A pre-cell taint, got ' + t.taintFlows.length);
+      const safeSpot = t.stats.hotspots.find(h => h.name === 'writeSafe');
+      assert(safeSpot && safeSpot.summaryHits >= 2 && !(safeSpot.missReasons && safeSpot.missReasons.heapCellDiff),
+        'writeSafe must hit summary cache across same-bucket writes and clean/polluted branches with 0 heapCellDiff, got ' +
+        JSON.stringify(safeSpot && { hits: safeSpot.summaryHits, miss: safeSpot.summaryMisses, mr: safeSpot.missReasons, hcd: safeSpot.sampleHeapCellDiff }));
+      const taintSpot = t.stats.hotspots.find(h => h.name === 'writeTainted');
+      assert(taintSpot && taintSpot.summaryHits >= 1 && !(taintSpot.missReasons && taintSpot.missReasons.heapCellDiff),
+        'writeTainted must hit cached subsumed-write summary in else branch and still replay tainted kB, got ' +
+        JSON.stringify(taintSpot && { hits: taintSpot.summaryHits, miss: taintSpot.summaryMisses, mr: taintSpot.missReasons, hcd: taintSpot.sampleHeapCellDiff }));
+    },
+  },
 ];
 
 module.exports = { tests };
