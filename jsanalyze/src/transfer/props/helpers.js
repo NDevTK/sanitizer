@@ -162,7 +162,7 @@ function protoRefTypeName(state, protoId) {
   if (protoId === 'builtin:Array.prototype') return 'Array';
   if (protoId === 'builtin:Function.prototype') return 'Function';
   if (state && state.heap && typeof protoId === 'string') {
-    const pc = D.overlayGet(state.heap, protoId);
+    const pc = D.overlayGetStruct(state.heap, protoId);
     if (pc) {
       if (pc.typeName && pc.typeName !== 'Object' && pc.typeName !== 'object') return pc.typeName;
       if (pc.kind === 'Array') return 'Array';
@@ -201,7 +201,7 @@ function builtinProtoHasUnknown(state, primType) {
   if (!state || !state.heap) return false;
   const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
   for (let i = 0; i < ids.length; i++) {
-    const c = D.overlayGet(state.heap, ids[i]);
+    const c = D.overlayGetStruct(state.heap, ids[i]);
     if (!c) continue;
     if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
         D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'opaqueSource')) {
@@ -218,7 +218,7 @@ function builtinProtoHasOpaqueMeta(state, primType) {
   if (!state || !state.heap) return false;
   const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
   for (let i = 0; i < ids.length; i++) {
-    const c = D.overlayGet(state.heap, ids[i]);
+    const c = D.overlayGetStruct(state.heap, ids[i]);
     if (!c) continue;
     if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
         D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'hasAccessor') ||
@@ -235,7 +235,7 @@ function builtinProtoHasUnknownSymbol(state, primType) {
   if (!state || !state.heap) return false;
   const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
   for (let i = 0; i < ids.length; i++) {
-    const c = D.overlayGet(state.heap, ids[i]);
+    const c = D.overlayGetStruct(state.heap, ids[i]);
     if (!c) continue;
     if (D.cellMeta(c, 'anySymbol') || D.cellMeta(c, 'opaqueSource') ||
         D.cellMeta(c, 'hasAccessor') ||

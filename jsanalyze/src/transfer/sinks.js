@@ -439,7 +439,7 @@ function createSinks(deps) {
   // sends the caller to its normal opaque-read path.
   function domCellRead(state, cellId, field) {
     if (!cellId) return null;
-    const cell = D.overlayGet(state.heap, cellId);
+    const cell = D.overlayGetField(state.heap, cellId, field);
     if (!cell || !cell.fields) return null;
     const v = cell.fields[field];
     return v || null;

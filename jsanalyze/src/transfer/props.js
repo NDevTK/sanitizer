@@ -573,7 +573,7 @@ function createProps(deps) {
       if (seen.has(id)) continue;
       seen.add(id);
       ids.push(id);
-      const c = state && state.heap ? D.overlayGet(state.heap, id) : null;
+      const c = state && state.heap ? D.overlayGetStruct(state.heap, id) : null;
       if (c && c.kind === 'Proxy') { unknown = true; unbounded = true; continue; }
       if (c && c.protoUnknown) {
         unknown = true;
@@ -611,7 +611,7 @@ function createProps(deps) {
   // Whether `protoId`'s heap cell records a [[Prototype]] other than its spec
   // default, i.e. `dynamicProtoChainIds` must replace a static TypeDB chain.
   function intrinsicProtoReplaced(ctx, state, protoId) {
-    const c = state && state.heap ? D.overlayGet(state.heap, protoId) : null;
+    const c = state && state.heap ? D.overlayGetStruct(state.heap, protoId) : null;
     if (!c) return false;
     if (c.kind === 'Proxy' || c.protoUnknown) return true;
     const ps = D.cellProtos(c);
@@ -644,7 +644,7 @@ function createProps(deps) {
     if (!key || key.kind === D.V.BOTTOM) return false;
     const protoNoCustomToPrim = (pid) => {
       if (!state || !state.heap) return true;
-      const pc = D.overlayGet(state.heap, pid);
+      const pc = D.overlayGetStruct(state.heap, pid);
       if (!pc) return true;
       if (D.cellMeta(pc, 'anySymbol')) return false;
       if (pc.symbols && (hasOwn(pc.symbols, 'toPrimitive') || hasOwn(pc.symbols, 'any'))) return false;
@@ -1144,7 +1144,9 @@ function createProps(deps) {
       (TDB.lookupProp(db, typeName, propName) || TDB.lookupMethod(db, typeName, propName)));
     for (let i = 0; i < chain.length; i++) {
       const protoId = builtinProtoId(chain[i]);
-      const cell = D.overlayGet(state.heap, protoId);
+      const cell = targetMap === 'fields'
+        ? D.overlayGetField(state.heap, protoId, propName)
+        : D.overlayGetStruct(state.heap, protoId);
       const hit = D.cellMapGet(cell, targetMap, propName);
       if (hit !== undefined) {
         return tagProtoPollutionRead(ctx, hit, protoId, propName, loc);
@@ -1182,7 +1184,9 @@ function createProps(deps) {
         const ch = dynamicProtoChainIds(ctx, state, cell.protoUnknown ? [] : D.cellProtos(cell));
         for (let ci = 0; ci < ch.ids.length; ci++) {
           const cid = ch.ids[ci];
-          const cc = D.overlayGet(state.heap, cid);
+          const cc = targetMap === 'fields'
+            ? D.overlayGetField(state.heap, cid, propName)
+            : D.overlayGetStruct(state.heap, cid);
           const cHit = D.cellMapGet(cc, targetMap, propName);
           if (cHit !== undefined) parts.push(tagProtoPollutionRead(ctx, cHit, cid, propName, loc));
           if (cc && cc.getters && targetMap === 'fields' && hasOwn(cc.getters, propName)) parts.push(D.opaque([], null, loc));

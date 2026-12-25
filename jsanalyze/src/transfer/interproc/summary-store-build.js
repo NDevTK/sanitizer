@@ -441,7 +441,7 @@ function buildFpSnapshotsAndPatches(opts) {
     let wDelta = null;
     let tDelta = null;
     let sbDeltas = null;
-    if (rlFull && rlFields && !rlFull.has(rk) && rc && (!rc.isDomCell || rk === 'dom:__attrsDirty') &&
+    if (rlFull && rlFields && !rlFull.has(rk) && rc &&
         (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' || rc.kind === 'Function') &&
         !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
       const rFields = rlFields.get(rk);

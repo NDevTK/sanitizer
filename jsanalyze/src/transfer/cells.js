@@ -1282,12 +1282,12 @@ function createCells(deps) {
   function isDetachedCelCell(state, domCell) {
     if (typeof domCell !== 'string') return false;
     if (domCell.startsWith('cel:')) {
-      const c = state && state.heap ? D.overlayGet(state.heap, domCell) : null;
+      const c = state && state.heap ? D.overlayGetStruct(state.heap, domCell) : null;
       return !(c && c.meta && c.meta.attachedToDoc);
     }
     if (domCell.startsWith('celchild:cel:')) {
       const rootId = domCell.slice('celchild:'.length);
-      const rc = state && state.heap ? D.overlayGet(state.heap, rootId) : null;
+      const rc = state && state.heap ? D.overlayGetStruct(state.heap, rootId) : null;
       return !(rc && rc.meta && rc.meta.attachedToDoc);
     }
     return false;

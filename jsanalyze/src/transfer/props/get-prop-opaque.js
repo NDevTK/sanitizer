@@ -206,7 +206,7 @@ function createGetPropOpaque(deps, hooks) {
       if (instr.propName === '__proto__') {
         const tdG = dbType(db, obj.typeName);
         const gCellKey = (tdG && typeof tdG.builtinName === 'string') ? ('dom:global:' + tdG.builtinName) : null;
-        const gc = gCellKey && state && state.heap ? D.overlayGet(state.heap, gCellKey) : null;
+        const gc = gCellKey && state && state.heap ? D.overlayGetStruct(state.heap, gCellKey) : null;
         if (gc) {
           const gProtos = D.cellProtos(gc);
           const gPo = D.cellMeta(gc, 'protoOpaque');
@@ -590,7 +590,7 @@ function createGetPropOpaque(deps, hooks) {
           let detachedChildCell = null;
           if (obj.domCell) {
             if (isTrackedDomSubtreeCell(obj.domCell)) {
-              const tc = D.overlayGet(state.heap, obj.domCell);
+              const tc = D.overlayGetStruct(state.heap, obj.domCell);
               const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
               if (sub && sub.domHtml) subDh = sub.domHtml;
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
@@ -600,7 +600,7 @@ function createGetPropOpaque(deps, hooks) {
               const rootId = obj.domCell.startsWith('celchild:cel:')
                 ? obj.domCell.slice('celchild:'.length)
                 : obj.domCell;
-              const rtc = D.overlayGet(state.heap, rootId);
+              const rtc = D.overlayGetStruct(state.heap, rootId);
               if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc))) {
                 detachedChildCell = obj.domCell;
               }
@@ -718,7 +718,7 @@ function createGetPropOpaque(deps, hooks) {
         if (obj.typeName === 'Window' &&
             (instr.propName === 'process' || instr.propName === 'Buffer' ||
              instr.propName === 'require' || instr.propName === '__core-js_shared__')) {
-          const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
+          const winCell = state && state.heap ? D.overlayGetStruct(state.heap, 'dom:global:window') : null;
           const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
             D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
           const domIdx = ctx.htmlDomIndex;
@@ -738,7 +738,7 @@ function createGetPropOpaque(deps, hooks) {
         if (obj.typeName === 'NodeGlobal' &&
             (instr.propName === 'window' || instr.propName === 'self' ||
              instr.propName === 'document' || instr.propName === 'define')) {
-          const winCell = state && state.heap ? D.overlayGet(state.heap, 'dom:global:window') : null;
+          const winCell = state && state.heap ? D.overlayGetStruct(state.heap, 'dom:global:window') : null;
           const winUnknown = !!(winCell && (D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'widened') ||
             D.cellMeta(winCell, 'computedWrite') || D.cellMeta(winCell, 'opaqueSource')));
           if (!winUnknown && !builtinProtoHasUnknown(state, 'NodeGlobal')) {
@@ -769,7 +769,7 @@ function createGetPropOpaque(deps, hooks) {
       // Element-only attribute/selector members (`hasAttribute`, `getAttribute`,
       // `matches`, `closest`, etc.), nor query methods absent on their interface.
       if (!builtinProtoHasUnknown(state, obj.typeName)) {
-        const ownCell = obj.domCell && state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+        const ownCell = obj.domCell && state && state.heap ? D.overlayGetStruct(state.heap, obj.domCell) : null;
         const ownCellUnknown = !!(ownCell && (D.cellMeta(ownCell, 'any') || D.cellMeta(ownCell, 'widened') ||
           D.cellMeta(ownCell, 'computedWrite') || D.cellMeta(ownCell, 'opaqueSource')));
         const hasUntrackedDomWrite = () => {
@@ -872,8 +872,8 @@ function createGetPropOpaque(deps, hooks) {
       if (instr.propName === '__proto__' &&
           (KNOWN_PRIM_PROTO_PROPS[obj.typeName] ||
            (obj.typeName === 'Function' && obj.jsonOrProto && !(ctx && ctx.opaque.metaMutated)))) {
-        const op = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
-        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+        const op = state && state.heap ? D.overlayGetField(state.heap, 'builtin:Object.prototype', '__proto__') : null;
+        const ownP = state && state.heap ? D.overlayGetField(state.heap, 'builtin:' + obj.typeName + '.prototype', '__proto__') : null;
         const protoGetterSafe = !(op && (
           D.cellMeta(op, 'definedOwnProto') ||
           D.cellMeta(op, 'opaqueSource') || D.cellMeta(op, 'hasAccessor') ||
@@ -898,7 +898,7 @@ function createGetPropOpaque(deps, hooks) {
       }
       if (instr.propName === 'constructor' &&
           (KNOWN_PRIM_PROTO_PROPS[obj.typeName] || obj.typeName === 'Function')) {
-        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
+        const ownP = state && state.heap ? D.overlayGetStruct(state.heap, 'builtin:' + obj.typeName + '.prototype') : null;
         const ownPOpaque = !!(ownP && (D.cellMeta(ownP, 'any') || D.cellMeta(ownP, 'widened') ||
           D.cellMeta(ownP, 'opaqueSource') || D.cellMeta(ownP, 'hasAccessor') ||
           (ownP.getters && Object.keys(ownP.getters).length > 0) ||
@@ -921,7 +921,7 @@ function createGetPropOpaque(deps, hooks) {
       if (instr.propName === 'constructor' && obj.typeName === 'Array' &&
           (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
           !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arrayNonIdxMutated))) {
-        const ac = state && state.heap ? D.overlayGet(state.heap, 'builtin:Array.prototype') : null;
+        const ac = state && state.heap ? D.overlayGetStruct(state.heap, 'builtin:Array.prototype') : null;
         const arrProtoUnknown = !!(ac && (D.cellMeta(ac, 'any') || D.cellMeta(ac, 'widened') ||
           D.cellMeta(ac, 'opaqueSource') || D.cellMeta(ac, 'hasAccessor') ||
           (ac.getters && Object.keys(ac.getters).length > 0) ||
@@ -961,7 +961,7 @@ function createGetPropOpaque(deps, hooks) {
           ? ('dom:global:' + tdCtor.builtinName) : null;
         const globalCellVal = globalCellKey ? domCellRead(state, globalCellKey, instr.propName) : null;
         if (globalCellVal) return globalCellVal;
-        const gc = globalCellKey && state.heap ? D.overlayGet(state.heap, globalCellKey) : null;
+        const gc = globalCellKey && state.heap ? D.overlayGetStruct(state.heap, globalCellKey) : null;
         const gcHasOpaqueMeta = !!(gc && (D.cellMeta(gc, 'any') || D.cellMeta(gc, 'widened') ||
           D.cellMeta(gc, 'opaqueSource') || D.cellMeta(gc, 'hasAccessor') ||
           (gc.getters && Object.keys(gc.getters).length > 0)));
@@ -976,7 +976,7 @@ function createGetPropOpaque(deps, hooks) {
           }
           if (instr.propName === 'constructor') {
             let baseCtor = fnProtoHit !== undefined ? fnProtoHit : builtinCtorValue(ctx, 'Function', loc);
-            const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+            const fpc = state.heap ? D.overlayGetStruct(state.heap, 'builtin:Function.prototype') : null;
             const fpCw = fpc ? resolveComputedWriteForProp(fpc, D.cellMeta(fpc, 'computedWrite'), 'constructor', loc) : null;
             if (fpCw && fpCw.kind !== D.V.BOTTOM) {
               const tFpCw = tagProtoPollutionRead(ctx, fpCw, 'builtin:Function.prototype', 'constructor', loc);
@@ -1021,7 +1021,7 @@ function createGetPropOpaque(deps, hooks) {
             ? fnProtoHit
             : Object.freeze(Object.assign({}, D.opaque(obj.assumptionIds || [], 'Function', loc, fnL), { jsonOrProto: true }));
         }
-        const fpc = state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+        const fpc = state.heap ? D.overlayGetStruct(state.heap, 'builtin:Function.prototype') : null;
         const fpCw = fpc ? D.cellMeta(fpc, 'computedWrite') : null;
         if (fpCw && fpCw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(fpc, 'computedWriteKey'), instr.propName)) {
           const tFpCw = tagProtoPollutionRead(ctx, fpCw, 'builtin:Function.prototype', instr.propName, loc);

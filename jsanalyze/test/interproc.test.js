@@ -847,6 +847,36 @@ const tests = [
         JSON.stringify(hwSpot && { calls: hwSpot.calls, steps: hwSpot.steps, hits: hwSpot.summaryHits, miss: hwSpot.summaryMisses }));
     },
   },
+  {
+    name: 'interproc field-scoped global/DOM reads: unrelated window and DOM cell writes preserve summary cache hits while relevant writes invalidate soundly',
+    fn: async () => {
+      const t = await analyze(`
+        window.cfg = "safe";
+        var box = document.getElementById("box");
+        box.tag = "ok";
+        function readCfg(el) {
+          var v = window.cfg;
+          var h = el.tag;
+          return v + ":" + h;
+        }
+        var r1 = readCfg(box);
+        window.unrelatedGlobal = "noise";
+        box.unrelatedProp = "noise";
+        var r2 = readCfg(box);
+        window.cfg = location.hash;
+        var r3 = readCfg(box);
+        document.getElementById("safe").innerHTML = r2;
+        document.getElementById("vuln").innerHTML = r3;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'field-scoped global/DOM read test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'only r3 after window.cfg mutation must taint #vuln; r2 must stay clean');
+      const spot = t.stats.hotspots.find(h => h.name === 'readCfg');
+      assert(spot && spot.summaryHits >= 1,
+        'unrelated writes to window and DOM element must NOT bust readCfg summary cache, got ' +
+        JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, mr: spot.missReasons, hcd: spot.sampleHeapCellDiff }));
+    },
+  },
 ];
 
 module.exports = { tests };
