@@ -430,10 +430,13 @@ function buildFpSnapshotsAndPatches(opts) {
     snapKeys.push(rk);
   }
   const fullSnapArr = [];
+  const fullSnapMasks = [];
+  let anyNonAllFullMask = false;
   const fieldSnapArr = [];
   let uwReadSnap = null;
   const rlFull = calleeReadLog && calleeReadLog._full;
   const rlFields = calleeReadLog && calleeReadLog._fields;
+  const rlAux = calleeReadLog && calleeReadLog._auxMeta;
   const rlUwQueries = calleeReadLog && calleeReadLog._uwQueries;
   for (let ki = 0; ki < snapKeys.length; ki++) {
     const rk = snapKeys[ki];
@@ -559,7 +562,6 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      const rlAux = calleeReadLog && calleeReadLog._auxMeta;
       const auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
       fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
@@ -605,12 +607,35 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
+      // Full-cell replay overwrites the entire cell, so any full-written or
+      // deleted cell must pin AUX_META_ALL to avoid clobbering aux metadata
+      // (domSubtreeHtml / hasNonWritable) on replay. Read-only full-read cells
+      // only depend on the auxMeta bits actually read during the walk.
+      let isFullWritten = !!(
+        (writtenPatch && writtenPatch.has(rk)) ||
+        (thrownPatch && thrownPatch.has(rk)) ||
+        (deletedKeys && deletedKeys.indexOf(rk) !== -1)
+      );
+      if (!isFullWritten && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if ((sb.writtenPatch && sb.writtenPatch.has(rk)) ||
+              (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1)) {
+            isFullWritten = true;
+            break;
+          }
+        }
+      }
+      const fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL);
+      if (fullAuxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
       fullSnapArr.push(rk, rc);
+      fullSnapMasks.push(fullAuxMask);
     }
   }
 
   return {
     readSnap: fullSnapArr,
+    readSnapAuxMasks: anyNonAllFullMask ? Uint8Array.from(fullSnapMasks) : null,
     fieldReadSnap: fieldSnapArr.length > 0 ? fieldSnapArr : null,
     uwReadSnap,
     writtenPatch,
@@ -645,6 +670,7 @@ function checkProjectedPathInvariance(opts) {
     effectiveArgs,
     slotReadSnap,
     readSnap,
+    readSnapAuxMasks,
     fieldReadSnap,
     uwReadSnap,
     writtenPatch,
@@ -703,10 +729,19 @@ function checkProjectedPathInvariance(opts) {
             for (let si = 1; si < readSnap.length; si += 2) {
               const rc = readSnap[si];
               if (!rc) continue;
+              const auxMask = readSnapAuxMasks ? readSnapAuxMasks[(si - 1) >> 1] : D.AUX_META_ALL;
+              const skipDh = !(auxMask & D.AUX_META_DOM_SUBTREE);
+              const skipNw = !(auxMask & D.AUX_META_HAS_NON_WRITABLE);
               for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-                const m = rc[D.CELL_VALUE_MAPS[mi]];
+                const mName = D.CELL_VALUE_MAPS[mi];
+                const m = rc[mName];
                 if (!m) continue;
-                for (const fk in m) dropInputValSyms(m[fk]);
+                for (const fk in m) {
+                  if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                    continue;
+                  }
+                  dropInputValSyms(m[fk]);
+                }
               }
               if (foreignSyms.size === 0) break;
             }

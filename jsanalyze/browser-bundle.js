@@ -30344,7 +30344,7 @@ module.exports = {
 
 'use strict';
 
-const { overlayGet, overlayGetRaw } = require('./hamt.js');
+const { overlayGet, overlayGetRaw, noteAuxMetaRead, AUX_META_HAS_NON_WRITABLE } = require('./hamt.js');
 const { V } = require('./product.js');
 const { cellMeta, cellProtos } = require('./heap.js');
 const {
@@ -30602,8 +30602,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   if (!state || !state.heap || !objVal || !keyVal || !objRef || !keyRef) return null;
   const objProtoCell = overlayGet(state.heap, 'builtin:Object.prototype');
   if (cellHasAccessors(objProtoCell)) return null;
-  if (forWrite && !defineOwnOnly && cellHasNonWritable(objProtoCell)) {
-    return null;
+  if (forWrite && !defineOwnOnly) {
+    noteAuxMetaRead(state.heap, 'builtin:Object.prototype', AUX_META_HAS_NON_WRITABLE);
+    if (cellHasNonWritable(objProtoCell)) return null;
   }
   const arrProtoCell = overlayGet(state.heap, 'builtin:Array.prototype');
   if (cellHasAccessors(arrProtoCell)) return null;
@@ -30611,8 +30612,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       cellProtos(arrProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype'))) {
     return null;
   }
-  if (forWrite && !defineOwnOnly && cellHasNonWritable(arrProtoCell)) {
-    return null;
+  if (forWrite && !defineOwnOnly) {
+    noteAuxMetaRead(state.heap, 'builtin:Array.prototype', AUX_META_HAS_NON_WRITABLE);
+    if (cellHasNonWritable(arrProtoCell)) return null;
   }
 
   // 1. Key must be definitely primitive (or, for pure reads `!forWrite`, a
@@ -30938,16 +30940,20 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     );
     if (!isObj && !isArr && !isPureReadBuiltin) { uncoveredCount++; continue; }
     if (cellHasAccessors(cell)) { uncoveredCount++; continue; }
-    if (forWrite && !defineOwnOnly && (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
-        (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
-        (cell.meta && cell.meta.hasNonWritable))) {
-      uncoveredCount++;
-      continue;
+    if (forWrite && !defineOwnOnly) {
+      noteAuxMetaRead(state.heap, ovCellId, AUX_META_HAS_NON_WRITABLE);
+      if (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
+          (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
+          (cell.meta && cell.meta.hasNonWritable)) {
+        uncoveredCount++;
+        continue;
+      }
     }
     let badProto = false;
     const cellExtraProtos = [];
     if (isClosureFnCell) {
       const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
+      if (forWrite && !defineOwnOnly) noteAuxMetaRead(state.heap, 'builtin:Function.prototype', AUX_META_HAS_NON_WRITABLE);
       if (cellHasAccessors(fnProtoCell) ||
           (forWrite && !defineOwnOnly && cellHasNonWritable(fnProtoCell)) ||
           (fnProtoCell && (fnProtoCell.protoUnknown ||
@@ -31023,6 +31029,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       for (let qi = 0; qi < pQueue.length; qi++) {
         const pid = pQueue[qi];
         const pc = overlayGet(state.heap, pid);
+        noteAuxMetaRead(state.heap, pid, AUX_META_HAS_NON_WRITABLE);
         if (!pc || pc.kind === 'Proxy' || !checkWriteProtoUnknown(pc) ||
             cellHasAccessors(pc) || cellHasNonWritable(pc)) {
           badProto = true;
@@ -32838,7 +32845,7 @@ function createReadLog() {
 function noteAuxMetaRead(overlay, key, bits) {
   if (!overlay || overlay._readLog === undefined || !bits) return;
   const rl = overlay._readLog;
-  if (!rl._auxMeta || (rl._full && rl._full.has(key))) return;
+  if (!rl._auxMeta) return;
   const prev = rl._auxMeta.get(key) || 0;
   if ((prev | bits) !== prev) rl._auxMeta.set(key, prev | bits);
 }
@@ -34697,10 +34704,17 @@ function cwCopiedFromEquivForCache(ca, cb) {
   return true;
 }
 
-function cellCacheFingerprint(c) {
+function cellCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
-  const hit = _cellCacheFpMemo.get(c);
-  if (hit !== undefined) return hit;
+  const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const metaSkip = effMask !== AUX_META_ALL && c.meta && (
+    (!(effMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(c.meta, 'domSubtreeHtml')) ||
+    (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
+  );
+  if (!metaSkip) {
+    const hit = _cellCacheFpMemo.get(c);
+    if (hit !== undefined) return hit;
+  }
   const ps = cellProtos(c);
   let protoTag;
   if (ps.length === 0) {
@@ -34730,19 +34744,21 @@ function cellCacheFingerprint(c) {
     setCacheTag(c.nonConfig),
   ];
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
-    const m = c[CELL_VALUE_MAPS[mi]];
+    const mName = CELL_VALUE_MAPS[mi];
+    const m = c[mName];
     if (!m) { parts.push(''); continue; }
-    const mh = valueMapHash(m);
+    const mh = (mName === 'meta' && metaSkip) ? metaMapHashFiltered(m, effMask) : valueMapHash(m);
     parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
-  if (Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
+  if (!metaSkip && Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
   return fp;
 }
 
-function cellsEquivalentForCache(ca, cb) {
+function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
+  const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
@@ -34764,14 +34780,17 @@ function cellsEquivalentForCache(ca, cb) {
   if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
   if (!setsEqualForCache(ca.nonWritable, cb.nonWritable)) return false;
   if (!setsEqualForCache(ca.nonConfig, cb.nonConfig)) return false;
-  if (cellCacheFingerprint(ca) !== cellCacheFingerprint(cb)) return false;
+  if (cellCacheFingerprint(ca, effMask) !== cellCacheFingerprint(cb, effMask)) return false;
+  const skipDh = !(effMask & AUX_META_DOM_SUBTREE);
+  const skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE);
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const ha = valueMapHash(ma);
-    const hb = valueMapHash(mb);
+    const isMeta = mName === 'meta' && effMask !== AUX_META_ALL;
+    const ha = isMeta ? metaMapHashFiltered(ma, effMask) : valueMapHash(ma);
+    const hb = isMeta ? metaMapHashFiltered(mb, effMask) : valueMapHash(mb);
     const caCount = ha ? ha.count : 0;
     const cbCount = hb ? hb.count : 0;
     if (caCount !== cbCount) return false;
@@ -34779,6 +34798,7 @@ function cellsEquivalentForCache(ca, cb) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];
@@ -77906,6 +77926,7 @@ function createCells(deps) {
   }
 
   function clearDomSubtreeMeta(state, cellId) {
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
     const c = D.overlayGet(state.heap, cellId);
     if (!c || !c.meta || !hasOwn(c.meta, 'domSubtreeHtml')) return state;
     return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
@@ -77949,6 +77970,7 @@ function createCells(deps) {
         const pid = parentIds[i];
         if (!isTrackedDomSubtreeCell(pid) || visited.has(pid)) continue;
         visited.add(pid);
+        D.noteAuxMetaRead(state.heap, pid, D.AUX_META_DOM_SUBTREE);
         const pc = D.overlayGet(state.heap, pid);
         const curMeta = pc && pc.meta ? pc.meta.domSubtreeHtml : null;
         if (curMeta && curMeta.domHtml) {
@@ -77983,6 +78005,7 @@ function createCells(deps) {
 
   function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
     const cell = D.overlayGet(state.heap, cellId);
     const prevMeta = cell && cell.meta ? cell.meta.domSubtreeHtml : null;
     const prevDh = prevMeta && prevMeta.domHtml ? prevMeta.domHtml : null;
@@ -78031,6 +78054,7 @@ function createCells(deps) {
       let vDh = null;
       if (v.domCell && !v.domCell.startsWith('celchild:')) {
         if (!isTrackedDomSubtreeCell(v.domCell)) return null;
+        D.noteAuxMetaRead(state.heap, v.domCell, D.AUX_META_DOM_SUBTREE);
         const cc = D.overlayGet(state.heap, v.domCell);
         const subMeta = cc && cc.meta ? cc.meta.domSubtreeHtml : null;
         if (!subMeta || !subMeta.domHtml) return null;
@@ -123242,22 +123266,31 @@ async function runCalleeWalkAndFixpoint(args) {
         const isFull = !calleeReadLog._full || calleeReadLog._full.has(rk);
         if (isFull) {
           parentReadLog._full.add(rk);
-        } else if (!parentReadLog._full.has(rk)) {
-          const srcFields = calleeReadLog._fields && calleeReadLog._fields.get(rk);
-          if (srcFields) {
-            let dstFields = parentReadLog._fields.get(rk);
-            if (!dstFields) {
-              dstFields = new Set();
-              parentReadLog._fields.set(rk, dstFields);
-            }
-            for (const fn of srcFields) dstFields.add(fn);
-            const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : 0;
-            if (srcAux && parentReadLog._auxMeta) {
+          if (parentReadLog._auxMeta) {
+            const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : D.AUX_META_ALL;
+            if (srcAux) {
               const prevAux = parentReadLog._auxMeta.get(rk) || 0;
               if ((prevAux | srcAux) !== prevAux) parentReadLog._auxMeta.set(rk, prevAux | srcAux);
             }
-          } else {
-            parentReadLog._full.add(rk);
+          }
+        } else {
+          const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : 0;
+          if (srcAux && parentReadLog._auxMeta) {
+            const prevAux = parentReadLog._auxMeta.get(rk) || 0;
+            if ((prevAux | srcAux) !== prevAux) parentReadLog._auxMeta.set(rk, prevAux | srcAux);
+          }
+          if (!parentReadLog._full.has(rk)) {
+            const srcFields = calleeReadLog._fields && calleeReadLog._fields.get(rk);
+            if (srcFields) {
+              let dstFields = parentReadLog._fields.get(rk);
+              if (!dstFields) {
+                dstFields = new Set();
+                parentReadLog._fields.set(rk, dstFields);
+              }
+              for (const fn of srcFields) dstFields.add(fn);
+            } else {
+              parentReadLog._full.add(rk);
+            }
           }
         }
       }
@@ -130685,20 +130718,41 @@ function valueFlowMetaSig(root) {
   return parts.length > 0 ? parts.join(';') : '';
 }
 
-function cellsFlowMetaEqual(ca, cb) {
+function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
+  const effMask = auxMetaMask === undefined ? D.AUX_META_ALL : auxMetaMask;
+  const skipDh = !(effMask & D.AUX_META_DOM_SUBTREE);
+  const skipNw = !(effMask & D.AUX_META_HAS_NON_WRITABLE);
   for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
     const mName = D.CELL_VALUE_MAPS[mi];
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    if (!ma || !mb) return false;
+    const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+    if (!ma || !mb) {
+      if (!isMeta) return false;
+      const m = ma || mb;
+      for (const k in m) {
+        if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
+        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        return false;
+      }
+      continue;
+    }
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       if (ma[k] === mb[k]) continue;
       if (valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
+    }
+    if (isMeta) {
+      for (const k in mb) {
+        if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
+        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        return false;
+      }
     }
   }
   return true;
@@ -131930,9 +131984,12 @@ function lookupCallSummary(args) {
         }
         return D.overlayGetRaw(rawPreCallHeap, k);
       };
-      const cellsFieldsFlowMetaEqual = (ca, cb, fieldNames) => {
+      const cellsFieldsFlowMetaEqual = (ca, cb, fieldNames, auxMetaMask) => {
         if (ca === cb) return true;
         if (!ca || !cb) return false;
+        const effMask = auxMetaMask === undefined ? D.AUX_META_ALL : auxMetaMask;
+        const skipDh = !(effMask & D.AUX_META_DOM_SUBTREE);
+        const skipNw = !(effMask & D.AUX_META_HAS_NON_WRITABLE);
         const fa = ca.fields;
         const fb = cb.fields;
         for (let i = 0; i < fieldNames.length; i++) {
@@ -131948,19 +132005,24 @@ function lookupCallSummary(args) {
           const ma = ca[mName];
           const mb = cb[mName];
           if (ma === mb) continue;
+          const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
           if (!ma || !mb) {
             const m = ma || mb;
             for (const k in m) {
-              if (Object.prototype.hasOwnProperty.call(m, k) && valueFlowMetaSig(m[k]) !== '') return false;
+              if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
+              if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+              if (valueFlowMetaSig(m[k]) !== '') return false;
             }
             continue;
           }
           for (const k in ma) {
             if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+            if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
             if (ma[k] !== mb[k] && valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
           }
           for (const k in mb) {
             if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
+            if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
             if (valueFlowMetaSig(mb[k]) !== '') return false;
           }
         }
@@ -131979,11 +132041,13 @@ function lookupCallSummary(args) {
         if (checkProj && !pathProjOk(entry)) { if (trackMiss) missReason = 'pathProjDiff'; return false; }
         const checkFlow = !!entry.exactFlowOnly;
         const snap = entry.readSnap;
+        const snapMasks = entry.readSnapAuxMasks || null;
         const hotIdx = entry._hotIdx || 0;
         if (hotIdx >= startIdx && hotIdx < snap.length) {
           const hc = readCellCached(snap[hotIdx]);
           const hCached = snap[hotIdx + 1];
-          if (hc !== hCached && (!D.cellsEquivalentForCache(hc, hCached) || (checkFlow && !cellsFlowMetaEqual(hc, hCached)))) {
+          const hAuxMask = snapMasks ? snapMasks[hotIdx >> 1] : D.AUX_META_ALL;
+          if (hc !== hCached && (!D.cellsEquivalentForCache(hc, hCached, hAuxMask) || (checkFlow && !cellsFlowMetaEqual(hc, hCached, hAuxMask)))) {
             if (trackMiss) recordHeapMiss(snap[hotIdx], hc, hCached, null);
             return false;
           }
@@ -131992,7 +132056,8 @@ function lookupCallSummary(args) {
           if (si === hotIdx && hotIdx >= startIdx) continue;
           const curCell = readCellCached(snap[si]);
           const cachedCell = snap[si + 1];
-          if (curCell !== cachedCell && (!D.cellsEquivalentForCache(curCell, cachedCell) || (checkFlow && !cellsFlowMetaEqual(curCell, cachedCell)))) {
+          const sAuxMask = snapMasks ? snapMasks[si >> 1] : D.AUX_META_ALL;
+          if (curCell !== cachedCell && (!D.cellsEquivalentForCache(curCell, cachedCell, sAuxMask) || (checkFlow && !cellsFlowMetaEqual(curCell, cachedCell, sAuxMask)))) {
             entry._hotIdx = si;
             if (trackMiss) recordHeapMiss(snap[si], curCell, cachedCell, null);
             return false;
@@ -132005,7 +132070,7 @@ function lookupCallSummary(args) {
             const cachedCell = fSnap[fi + 1];
             const fNames = fSnap[fi + 2];
             const auxMask = fSnap[fi + 3];
-            if (curCell !== cachedCell && (!D.cellsFieldsEquivForCache(curCell, cachedCell, fNames, auxMask) || (checkFlow && !cellsFieldsFlowMetaEqual(curCell, cachedCell, fNames)))) {
+            if (curCell !== cachedCell && (!D.cellsFieldsEquivForCache(curCell, cachedCell, fNames, auxMask) || (checkFlow && !cellsFieldsFlowMetaEqual(curCell, cachedCell, fNames, auxMask)))) {
               if (trackMiss) recordHeapMiss(fSnap[fi], curCell, cachedCell, fNames);
               return false;
             }
@@ -132046,6 +132111,39 @@ function lookupCallSummary(args) {
                     }
                   }
                   missDetail = describeCellDiffForProfile(firstId, curCell, cachedFirst, null);
+                }
+              }
+              continue;
+            }
+            for (let bi = list.length - 1; bi >= 0; bi--) {
+              if (extraOk && !extraOk(list[bi])) {
+                if (trackMiss && !missReason) {
+                  missReason = 'passMetaDiff';
+                  if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+                }
+                continue;
+              }
+              if (matchEntrySnap(list[bi], 0, checkProj)) return list[bi];
+            }
+          }
+        }
+        if (bucket.byFirstAux) {
+          for (const aSlot of bucket.byFirstAux.values()) {
+            const curCell = readCellCached(aSlot.firstId);
+            const list = aSlot.fpMap.get(D.cellCacheFingerprint(curCell, aSlot.auxMetaMask));
+            if (!list) {
+              if (trackMiss && !missReason) {
+                missReason = 'heapCellDiff';
+                if (needHeapDetail && !missDetail) {
+                  const firstBucketList = aSlot.fpMap.values().next().value;
+                  const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
+                  let cachedFirst = undefined;
+                  if (sampleEntry && sampleEntry.readSnap) {
+                    for (let si = 0; si < sampleEntry.readSnap.length; si += 2) {
+                      if (sampleEntry.readSnap[si] === aSlot.firstId) { cachedFirst = sampleEntry.readSnap[si + 1]; break; }
+                    }
+                  }
+                  missDetail = describeCellDiffForProfile(aSlot.firstId, curCell, cachedFirst, null);
                 }
               }
               continue;
@@ -132155,11 +132253,13 @@ function lookupCallSummary(args) {
               }
               if (!cellsOk) { if (trackMiss) missReason = 'structCellDiff'; continue; }
               const os = e.otherReadSnap;
+              const oMasks = e.otherReadSnapAuxMasks || null;
               let otherOk = true;
               for (let si = 0; si < os.length; si += 2) {
                 const curC = readCellCached(os[si]);
                 const cabC = os[si + 1];
-                if (curC !== cabC && !D.cellsEquivalentForCache(curC, cabC)) {
+                const oAuxMask = oMasks ? oMasks[si >> 1] : D.AUX_META_ALL;
+                if (curC !== cabC && !D.cellsEquivalentForCache(curC, cabC, oAuxMask)) {
                   otherOk = false;
                   if (trackMiss) recordHeapMiss(os[si], curC, cabC, null);
                   break;
@@ -132634,12 +132734,21 @@ function lookupCallSummary(args) {
       }
     }
     if (parentReadLog !== undefined) {
-      const markParentFull = (cid) => {
+      const markParentFull = (cid, auxMask) => {
         parentReadLog.add(cid);
         if (parentReadLog._full) parentReadLog._full.add(cid);
+        const effMask = auxMask === undefined ? D.AUX_META_ALL : auxMask;
+        if (effMask && parentReadLog._auxMeta) {
+          const prev = parentReadLog._auxMeta.get(cid) || 0;
+          if ((prev | effMask) !== prev) parentReadLog._auxMeta.set(cid, prev | effMask);
+        }
       };
       const markParentFields = (cid, fieldNames, auxMask) => {
         parentReadLog.add(cid);
+        if (auxMask && parentReadLog._auxMeta) {
+          const prev = parentReadLog._auxMeta.get(cid) || 0;
+          if ((prev | auxMask) !== prev) parentReadLog._auxMeta.set(cid, prev | auxMask);
+        }
         if (!parentReadLog._full || parentReadLog._full.has(cid)) return;
         let fset = parentReadLog._fields.get(cid);
         if (!fset) {
@@ -132647,10 +132756,6 @@ function lookupCallSummary(args) {
           parentReadLog._fields.set(cid, fset);
         }
         for (let fi = 0; fi < fieldNames.length; fi++) fset.add(fieldNames[fi]);
-        if (auxMask && parentReadLog._auxMeta) {
-          const prev = parentReadLog._auxMeta.get(cid) || 0;
-          if ((prev | auxMask) !== prev) parentReadLog._auxMeta.set(cid, prev | auxMask);
-        }
       };
       const markParentUw = (uwSnap) => {
         if (!uwSnap || !Array.isArray(uwSnap.queries) || uwSnap.queries.length === 0) return;
@@ -132673,11 +132778,14 @@ function lookupCallSummary(args) {
       const hitStructCanon = isStructHit ? getStructCanon() : null;
       if (isStructHit && hitStructCanon) {
         for (let ci = 0; ci < hitStructCanon.canonOids.length; ci++) {
-          markParentFull(hitStructCanon.canonOids[ci]);
+          markParentFull(hitStructCanon.canonOids[ci], D.AUX_META_ALL);
         }
         const os = calleeResult.otherReadSnap;
+        const oMasks = calleeResult.otherReadSnapAuxMasks || null;
         if (os) {
-          for (let si = 0; si < os.length; si += 2) markParentFull(os[si]);
+          for (let si = 0; si < os.length; si += 2) {
+            markParentFull(os[si], oMasks ? oMasks[si >> 1] : D.AUX_META_ALL);
+          }
         }
         const ofs = calleeResult.otherFieldReadSnap;
         if (ofs) {
@@ -132686,8 +132794,9 @@ function lookupCallSummary(args) {
         if (calleeResult.uwReadSnap) markParentUw(calleeResult.uwReadSnap);
       } else if (calleeResult.readSnap || calleeResult.fieldReadSnap || calleeResult.uwReadSnap) {
         if (calleeResult.readSnap) {
+          const rMasks = calleeResult.readSnapAuxMasks || null;
           for (let si = 0; si < calleeResult.readSnap.length; si += 2) {
-            markParentFull(calleeResult.readSnap[si]);
+            markParentFull(calleeResult.readSnap[si], rMasks ? rMasks[si >> 1] : D.AUX_META_ALL);
           }
         }
         if (calleeResult.fieldReadSnap) {
@@ -133777,10 +133886,13 @@ function buildFpSnapshotsAndPatches(opts) {
     snapKeys.push(rk);
   }
   const fullSnapArr = [];
+  const fullSnapMasks = [];
+  let anyNonAllFullMask = false;
   const fieldSnapArr = [];
   let uwReadSnap = null;
   const rlFull = calleeReadLog && calleeReadLog._full;
   const rlFields = calleeReadLog && calleeReadLog._fields;
+  const rlAux = calleeReadLog && calleeReadLog._auxMeta;
   const rlUwQueries = calleeReadLog && calleeReadLog._uwQueries;
   for (let ki = 0; ki < snapKeys.length; ki++) {
     const rk = snapKeys[ki];
@@ -133906,7 +134018,6 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      const rlAux = calleeReadLog && calleeReadLog._auxMeta;
       const auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
       fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
@@ -133952,12 +134063,35 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
+      // Full-cell replay overwrites the entire cell, so any full-written or
+      // deleted cell must pin AUX_META_ALL to avoid clobbering aux metadata
+      // (domSubtreeHtml / hasNonWritable) on replay. Read-only full-read cells
+      // only depend on the auxMeta bits actually read during the walk.
+      let isFullWritten = !!(
+        (writtenPatch && writtenPatch.has(rk)) ||
+        (thrownPatch && thrownPatch.has(rk)) ||
+        (deletedKeys && deletedKeys.indexOf(rk) !== -1)
+      );
+      if (!isFullWritten && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if ((sb.writtenPatch && sb.writtenPatch.has(rk)) ||
+              (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1)) {
+            isFullWritten = true;
+            break;
+          }
+        }
+      }
+      const fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL);
+      if (fullAuxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
       fullSnapArr.push(rk, rc);
+      fullSnapMasks.push(fullAuxMask);
     }
   }
 
   return {
     readSnap: fullSnapArr,
+    readSnapAuxMasks: anyNonAllFullMask ? Uint8Array.from(fullSnapMasks) : null,
     fieldReadSnap: fieldSnapArr.length > 0 ? fieldSnapArr : null,
     uwReadSnap,
     writtenPatch,
@@ -133992,6 +134126,7 @@ function checkProjectedPathInvariance(opts) {
     effectiveArgs,
     slotReadSnap,
     readSnap,
+    readSnapAuxMasks,
     fieldReadSnap,
     uwReadSnap,
     writtenPatch,
@@ -134050,10 +134185,19 @@ function checkProjectedPathInvariance(opts) {
             for (let si = 1; si < readSnap.length; si += 2) {
               const rc = readSnap[si];
               if (!rc) continue;
+              const auxMask = readSnapAuxMasks ? readSnapAuxMasks[(si - 1) >> 1] : D.AUX_META_ALL;
+              const skipDh = !(auxMask & D.AUX_META_DOM_SUBTREE);
+              const skipNw = !(auxMask & D.AUX_META_HAS_NON_WRITABLE);
               for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-                const m = rc[D.CELL_VALUE_MAPS[mi]];
+                const mName = D.CELL_VALUE_MAPS[mi];
+                const m = rc[mName];
                 if (!m) continue;
-                for (const fk in m) dropInputValSyms(m[fk]);
+                for (const fk in m) {
+                  if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                    continue;
+                  }
+                  dropInputValSyms(m[fk]);
+                }
               }
               if (foreignSyms.size === 0) break;
             }
@@ -134336,26 +134480,45 @@ function putMapSlot(map, k, entry, appendList) {
 function putFpBucket(map, fpKey, entry, snap) {
   let bucket = map.get(fpKey);
   if (!bucket) {
-    bucket = { byFirst: null, byFirstField: null, empty: null };
+    bucket = { byFirst: null, byFirstAux: null, byFirstField: null, empty: null };
     map.set(fpKey, bucket);
   }
   const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
   if (snap.length >= 2) {
-    if (!bucket.byFirst) bucket.byFirst = new Map();
     const firstId = snap[0];
-    let fpMap = bucket.byFirst.get(firstId);
-    if (!fpMap) {
-      fpMap = new Map();
-      bucket.byFirst.set(firstId, fpMap);
+    const firstAuxMask = (entry && entry.readSnapAuxMasks) ? entry.readSnapAuxMasks[0] : D.AUX_META_ALL;
+    if (firstAuxMask !== D.AUX_META_ALL) {
+      if (!bucket.byFirstAux) bucket.byFirstAux = new Map();
+      const slotKey = firstId + '\0' + firstAuxMask;
+      let aSlot = bucket.byFirstAux.get(slotKey);
+      if (!aSlot) {
+        aSlot = { firstId, auxMetaMask: firstAuxMask, fpMap: new Map() };
+        bucket.byFirstAux.set(slotKey, aSlot);
+      }
+      const firstFp = D.cellCacheFingerprint(snap[1], firstAuxMask);
+      let list = aSlot.fpMap.get(firstFp);
+      if (!list) {
+        list = [];
+        aSlot.fpMap.set(firstFp, list);
+      }
+      if (preferFront) list.unshift(entry);
+      else list.push(entry);
+    } else {
+      if (!bucket.byFirst) bucket.byFirst = new Map();
+      let fpMap = bucket.byFirst.get(firstId);
+      if (!fpMap) {
+        fpMap = new Map();
+        bucket.byFirst.set(firstId, fpMap);
+      }
+      const firstFp = D.cellCacheFingerprint(snap[1]);
+      let list = fpMap.get(firstFp);
+      if (!list) {
+        list = [];
+        fpMap.set(firstFp, list);
+      }
+      if (preferFront) list.unshift(entry);
+      else list.push(entry);
     }
-    const firstFp = D.cellCacheFingerprint(snap[1]);
-    let list = fpMap.get(firstFp);
-    if (!list) {
-      list = [];
-      fpMap.set(firstFp, list);
-    }
-    if (preferFront) list.unshift(entry);
-    else list.push(entry);
   } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 4) {
     if (!bucket.byFirstField) bucket.byFirstField = new Map();
     const firstId = entry.fieldReadSnap[0];
@@ -134463,18 +134626,29 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
   const fullMap = new Map();
   if (entry.readSnap) {
     for (let i = 0; i < entry.readSnap.length; i += 2) {
-      fullMap.set(entry.readSnap[i], entry.readSnap[i + 1]);
+      const auxMask = entry.readSnapAuxMasks ? entry.readSnapAuxMasks[i >> 1] : D.AUX_META_ALL;
+      fullMap.set(entry.readSnap[i], { cell: entry.readSnap[i + 1], auxMask });
     }
   }
   if (headEntry.readSnap) {
     for (let i = 0; i < headEntry.readSnap.length; i += 2) {
       const k = headEntry.readSnap[i];
-      if (!fullMap.has(k)) fullMap.set(k, headEntry.readSnap[i + 1]);
+      const auxMask = headEntry.readSnapAuxMasks ? headEntry.readSnapAuxMasks[i >> 1] : D.AUX_META_ALL;
+      const prev = fullMap.get(k);
+      if (!prev) {
+        fullMap.set(k, { cell: headEntry.readSnap[i + 1], auxMask });
+      } else if ((prev.auxMask | auxMask) !== prev.auxMask) {
+        prev.auxMask |= auxMask;
+      }
     }
   }
   const fieldMap = new Map();
   const addField = (k, cell, fNames, auxMask) => {
-    if (fullMap.has(k)) return;
+    const fullPrev = fullMap.get(k);
+    if (fullPrev) {
+      if (auxMask) fullPrev.auxMask |= auxMask;
+      return;
+    }
     const prev = fieldMap.get(k);
     if (!prev) {
       fieldMap.set(k, { cell, fields: fNames, auxMask });
@@ -134502,7 +134676,13 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
     }
   }
   const nextReadSnap = [];
-  for (const [k, c] of fullMap) nextReadSnap.push(k, c);
+  const nextFullMasks = [];
+  let anyNonAllFullMask = false;
+  for (const [k, info] of fullMap) {
+    nextReadSnap.push(k, info.cell);
+    nextFullMasks.push(info.auxMask);
+    if (info.auxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
+  }
   let nextFieldReadSnap = null;
   if (fieldMap.size > 0) {
     nextFieldReadSnap = [];
@@ -134545,6 +134725,7 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
     entry.requiredMutCount = headEntry.requiredMutCount;
   }
   entry.readSnap = nextReadSnap;
+  entry.readSnapAuxMasks = anyNonAllFullMask ? Uint8Array.from(nextFullMasks) : null;
   entry.fieldReadSnap = nextFieldReadSnap;
   entry.uwReadSnap = nextUwReadSnap;
   if (headEntry.readKeysSet && headEntry.readKeysSet.size > 0) {
@@ -134574,11 +134755,13 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
 function preHeapMatchesHeadReads(preHeap, headEntry) {
   if (!headEntry) return false;
   if (headEntry.readSnap) {
+    const masks = headEntry.readSnapAuxMasks;
     for (let i = 0; i < headEntry.readSnap.length; i += 2) {
       const k = headEntry.readSnap[i];
       const hc = headEntry.readSnap[i + 1];
+      const auxMask = masks ? masks[i >> 1] : D.AUX_META_ALL;
       const mc = preHeap ? D.overlayGetRaw(preHeap, k) : undefined;
-      if (mc !== hc && !D.cellsEquivalentForCache(mc, hc)) return false;
+      if (mc !== hc && !D.cellsEquivalentForCache(mc, hc, auxMask)) return false;
     }
   }
   if (headEntry.fieldReadSnap) {
@@ -134835,6 +135018,7 @@ function storeCallSummary(args) {
       const forceFpForPassCache = !!(!ancestorCutoffsClean && passCacheStoreRf && canFpCacheBase);
       const isPureStore = !forceFpForPassCache && !calleeReadHeap && !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
       let readSnap = null;
+      let readSnapAuxMasks = null;
       let fieldReadSnap = null;
       let uwReadSnap = null;
       let writtenPatch = null;
@@ -134865,6 +135049,7 @@ function storeCallSummary(args) {
           readCellHasRefinedProps,
         });
         readSnap = fpRes.readSnap;
+        readSnapAuxMasks = fpRes.readSnapAuxMasks;
         fieldReadSnap = fpRes.fieldReadSnap;
         uwReadSnap = fpRes.uwReadSnap;
         writtenPatch = fpRes.writtenPatch;
@@ -134913,6 +135098,7 @@ function storeCallSummary(args) {
           effectiveArgs,
           slotReadSnap,
           readSnap,
+          readSnapAuxMasks,
           fieldReadSnap,
           uwReadSnap,
           writtenPatch,
@@ -134966,6 +135152,7 @@ function storeCallSummary(args) {
         freshThrownWriteKeys,
         thrownFieldPatch,
         readSnap,
+        readSnapAuxMasks,
         fieldReadSnap,
         uwReadSnap,
         readKeysSet,
@@ -135138,11 +135325,20 @@ function storeCallSummary(args) {
           const sc = getStructCanon();
           if (sc && (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
             const otherReadSnap = [];
+            let otherMasksArr = null;
+            let anyNonAllOther = false;
             for (let si = 0; si < readSnap.length; si += 2) {
               if (!sc.oidToCanon.has(readSnap[si])) {
                 otherReadSnap.push(readSnap[si], readSnap[si + 1]);
+                const m = readSnapAuxMasks ? readSnapAuxMasks[si >> 1] : D.AUX_META_ALL;
+                if (m !== D.AUX_META_ALL) anyNonAllOther = true;
+                if (anyNonAllOther) {
+                  if (!otherMasksArr) otherMasksArr = new Array((otherReadSnap.length >> 1) - 1).fill(D.AUX_META_ALL);
+                  otherMasksArr.push(m);
+                }
               }
             }
+            const otherReadSnapAuxMasks = otherMasksArr ? Uint8Array.from(otherMasksArr) : null;
             let otherFieldReadSnap = null;
             if (fieldReadSnap && fieldReadSnap.length > 0) {
               for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
@@ -135161,6 +135357,7 @@ function storeCallSummary(args) {
             stList.push(Object.assign({}, cacheEntry, {
               canonCells: sc.canonCells,
               otherReadSnap,
+              otherReadSnapAuxMasks,
               otherFieldReadSnap,
             }));
             calleeFn._hasStructCache = true;
@@ -143318,11 +143515,14 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag) {
         if (diag) diag.reason = vv.objId + '.classChain';
         return false;
       }
-      if (!allowProtoFn && (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
-          (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
-          (vc.meta && vc.meta.hasNonWritable))) {
-        if (diag) diag.reason = vv.objId + '.nonWritableOrFrozen';
-        return false;
+      if (!allowProtoFn) {
+        if (state && state.heap) D.noteAuxMetaRead(state.heap, vv.objId, D.AUX_META_HAS_NON_WRITABLE);
+        if (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
+            (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
+            (vc.meta && vc.meta.hasNonWritable)) {
+          if (diag) diag.reason = vv.objId + '.nonWritableOrFrozen';
+          return false;
+        }
       }
       const po = D.cellMeta(vc, 'protoOpaque');
       if (vc.protoUnknown) {
@@ -143494,6 +143694,7 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
       const cur = D.overlayGet(state.heap, oid);
       if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
       if (!ctx.opaque.metaMutated) {
+        D.noteAuxMetaRead(state.heap, oid, D.AUX_META_HAS_NON_WRITABLE);
         const d = mkDiag();
         if (cellViolatesOpaqueMeta(state, cur, d)) {
           ctx.opaque.metaMutated = true;
@@ -143526,6 +143727,7 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
       const cur = D.overlayGet(state.heap, oid);
       if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
       if (!ctx.opaque.metaMutated) {
+        D.noteAuxMetaRead(state.heap, oid, D.AUX_META_HAS_NON_WRITABLE);
         const d = mkDiag();
         if (cellViolatesOpaqueMeta(state, cur, d)) {
           ctx.opaque.metaMutated = true;

@@ -188,11 +188,14 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag) {
         if (diag) diag.reason = vv.objId + '.classChain';
         return false;
       }
-      if (!allowProtoFn && (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
-          (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
-          (vc.meta && vc.meta.hasNonWritable))) {
-        if (diag) diag.reason = vv.objId + '.nonWritableOrFrozen';
-        return false;
+      if (!allowProtoFn) {
+        if (state && state.heap) D.noteAuxMetaRead(state.heap, vv.objId, D.AUX_META_HAS_NON_WRITABLE);
+        if (vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
+            (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
+            (vc.meta && vc.meta.hasNonWritable)) {
+          if (diag) diag.reason = vv.objId + '.nonWritableOrFrozen';
+          return false;
+        }
       }
       const po = D.cellMeta(vc, 'protoOpaque');
       if (vc.protoUnknown) {
@@ -364,6 +367,7 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
       const cur = D.overlayGet(state.heap, oid);
       if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
       if (!ctx.opaque.metaMutated) {
+        D.noteAuxMetaRead(state.heap, oid, D.AUX_META_HAS_NON_WRITABLE);
         const d = mkDiag();
         if (cellViolatesOpaqueMeta(state, cur, d)) {
           ctx.opaque.metaMutated = true;
@@ -396,6 +400,7 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
       const cur = D.overlayGet(state.heap, oid);
       if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
       if (!ctx.opaque.metaMutated) {
+        D.noteAuxMetaRead(state.heap, oid, D.AUX_META_HAS_NON_WRITABLE);
         const d = mkDiag();
         if (cellViolatesOpaqueMeta(state, cur, d)) {
           ctx.opaque.metaMutated = true;

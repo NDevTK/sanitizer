@@ -709,7 +709,7 @@ function createReadLog() {
 function noteAuxMetaRead(overlay, key, bits) {
   if (!overlay || overlay._readLog === undefined || !bits) return;
   const rl = overlay._readLog;
-  if (!rl._auxMeta || (rl._full && rl._full.has(key))) return;
+  if (!rl._auxMeta) return;
   const prev = rl._auxMeta.get(key) || 0;
   if ((prev | bits) !== prev) rl._auxMeta.set(key, prev | bits);
 }

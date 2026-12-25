@@ -1577,10 +1577,17 @@ function cwCopiedFromEquivForCache(ca, cb) {
   return true;
 }
 
-function cellCacheFingerprint(c) {
+function cellCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
-  const hit = _cellCacheFpMemo.get(c);
-  if (hit !== undefined) return hit;
+  const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const metaSkip = effMask !== AUX_META_ALL && c.meta && (
+    (!(effMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(c.meta, 'domSubtreeHtml')) ||
+    (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
+  );
+  if (!metaSkip) {
+    const hit = _cellCacheFpMemo.get(c);
+    if (hit !== undefined) return hit;
+  }
   const ps = cellProtos(c);
   let protoTag;
   if (ps.length === 0) {
@@ -1610,19 +1617,21 @@ function cellCacheFingerprint(c) {
     setCacheTag(c.nonConfig),
   ];
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
-    const m = c[CELL_VALUE_MAPS[mi]];
+    const mName = CELL_VALUE_MAPS[mi];
+    const m = c[mName];
     if (!m) { parts.push(''); continue; }
-    const mh = valueMapHash(m);
+    const mh = (mName === 'meta' && metaSkip) ? metaMapHashFiltered(m, effMask) : valueMapHash(m);
     parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
-  if (Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
+  if (!metaSkip && Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
   return fp;
 }
 
-function cellsEquivalentForCache(ca, cb) {
+function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
+  const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
@@ -1644,14 +1653,17 @@ function cellsEquivalentForCache(ca, cb) {
   if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
   if (!setsEqualForCache(ca.nonWritable, cb.nonWritable)) return false;
   if (!setsEqualForCache(ca.nonConfig, cb.nonConfig)) return false;
-  if (cellCacheFingerprint(ca) !== cellCacheFingerprint(cb)) return false;
+  if (cellCacheFingerprint(ca, effMask) !== cellCacheFingerprint(cb, effMask)) return false;
+  const skipDh = !(effMask & AUX_META_DOM_SUBTREE);
+  const skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE);
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const ha = valueMapHash(ma);
-    const hb = valueMapHash(mb);
+    const isMeta = mName === 'meta' && effMask !== AUX_META_ALL;
+    const ha = isMeta ? metaMapHashFiltered(ma, effMask) : valueMapHash(ma);
+    const hb = isMeta ? metaMapHashFiltered(mb, effMask) : valueMapHash(mb);
     const caCount = ha ? ha.count : 0;
     const cbCount = hb ? hb.count : 0;
     if (caCount !== cbCount) return false;
@@ -1659,6 +1671,7 @@ function cellsEquivalentForCache(ca, cb) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];

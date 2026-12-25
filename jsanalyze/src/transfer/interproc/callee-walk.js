@@ -1656,22 +1656,31 @@ async function runCalleeWalkAndFixpoint(args) {
         const isFull = !calleeReadLog._full || calleeReadLog._full.has(rk);
         if (isFull) {
           parentReadLog._full.add(rk);
-        } else if (!parentReadLog._full.has(rk)) {
-          const srcFields = calleeReadLog._fields && calleeReadLog._fields.get(rk);
-          if (srcFields) {
-            let dstFields = parentReadLog._fields.get(rk);
-            if (!dstFields) {
-              dstFields = new Set();
-              parentReadLog._fields.set(rk, dstFields);
-            }
-            for (const fn of srcFields) dstFields.add(fn);
-            const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : 0;
-            if (srcAux && parentReadLog._auxMeta) {
+          if (parentReadLog._auxMeta) {
+            const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : D.AUX_META_ALL;
+            if (srcAux) {
               const prevAux = parentReadLog._auxMeta.get(rk) || 0;
               if ((prevAux | srcAux) !== prevAux) parentReadLog._auxMeta.set(rk, prevAux | srcAux);
             }
-          } else {
-            parentReadLog._full.add(rk);
+          }
+        } else {
+          const srcAux = calleeReadLog._auxMeta ? (calleeReadLog._auxMeta.get(rk) || 0) : 0;
+          if (srcAux && parentReadLog._auxMeta) {
+            const prevAux = parentReadLog._auxMeta.get(rk) || 0;
+            if ((prevAux | srcAux) !== prevAux) parentReadLog._auxMeta.set(rk, prevAux | srcAux);
+          }
+          if (!parentReadLog._full.has(rk)) {
+            const srcFields = calleeReadLog._fields && calleeReadLog._fields.get(rk);
+            if (srcFields) {
+              let dstFields = parentReadLog._fields.get(rk);
+              if (!dstFields) {
+                dstFields = new Set();
+                parentReadLog._fields.set(rk, dstFields);
+              }
+              for (const fn of srcFields) dstFields.add(fn);
+            } else {
+              parentReadLog._full.add(rk);
+            }
           }
         }
       }

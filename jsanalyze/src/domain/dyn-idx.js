@@ -5,7 +5,7 @@
 
 'use strict';
 
-const { overlayGet, overlayGetRaw } = require('./hamt.js');
+const { overlayGet, overlayGetRaw, noteAuxMetaRead, AUX_META_HAS_NON_WRITABLE } = require('./hamt.js');
 const { V } = require('./product.js');
 const { cellMeta, cellProtos } = require('./heap.js');
 const {
@@ -263,8 +263,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   if (!state || !state.heap || !objVal || !keyVal || !objRef || !keyRef) return null;
   const objProtoCell = overlayGet(state.heap, 'builtin:Object.prototype');
   if (cellHasAccessors(objProtoCell)) return null;
-  if (forWrite && !defineOwnOnly && cellHasNonWritable(objProtoCell)) {
-    return null;
+  if (forWrite && !defineOwnOnly) {
+    noteAuxMetaRead(state.heap, 'builtin:Object.prototype', AUX_META_HAS_NON_WRITABLE);
+    if (cellHasNonWritable(objProtoCell)) return null;
   }
   const arrProtoCell = overlayGet(state.heap, 'builtin:Array.prototype');
   if (cellHasAccessors(arrProtoCell)) return null;
@@ -272,8 +273,9 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       cellProtos(arrProtoCell).some(p => p !== null && p !== 'builtin:Object.prototype'))) {
     return null;
   }
-  if (forWrite && !defineOwnOnly && cellHasNonWritable(arrProtoCell)) {
-    return null;
+  if (forWrite && !defineOwnOnly) {
+    noteAuxMetaRead(state.heap, 'builtin:Array.prototype', AUX_META_HAS_NON_WRITABLE);
+    if (cellHasNonWritable(arrProtoCell)) return null;
   }
 
   // 1. Key must be definitely primitive (or, for pure reads `!forWrite`, a
@@ -599,16 +601,20 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     );
     if (!isObj && !isArr && !isPureReadBuiltin) { uncoveredCount++; continue; }
     if (cellHasAccessors(cell)) { uncoveredCount++; continue; }
-    if (forWrite && !defineOwnOnly && (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
-        (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
-        (cell.meta && cell.meta.hasNonWritable))) {
-      uncoveredCount++;
-      continue;
+    if (forWrite && !defineOwnOnly) {
+      noteAuxMetaRead(state.heap, ovCellId, AUX_META_HAS_NON_WRITABLE);
+      if (cell.frozen || cell.sealed || cell.nonExtensible || cell.nonWritable ||
+          (cell.nonWritableFields && cell.nonWritableFields.size > 0) ||
+          (cell.meta && cell.meta.hasNonWritable)) {
+        uncoveredCount++;
+        continue;
+      }
     }
     let badProto = false;
     const cellExtraProtos = [];
     if (isClosureFnCell) {
       const fnProtoCell = overlayGet(state.heap, 'builtin:Function.prototype');
+      if (forWrite && !defineOwnOnly) noteAuxMetaRead(state.heap, 'builtin:Function.prototype', AUX_META_HAS_NON_WRITABLE);
       if (cellHasAccessors(fnProtoCell) ||
           (forWrite && !defineOwnOnly && cellHasNonWritable(fnProtoCell)) ||
           (fnProtoCell && (fnProtoCell.protoUnknown ||
@@ -684,6 +690,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       for (let qi = 0; qi < pQueue.length; qi++) {
         const pid = pQueue[qi];
         const pc = overlayGet(state.heap, pid);
+        noteAuxMetaRead(state.heap, pid, AUX_META_HAS_NON_WRITABLE);
         if (!pc || pc.kind === 'Proxy' || !checkWriteProtoUnknown(pc) ||
             cellHasAccessors(pc) || cellHasNonWritable(pc)) {
           badProto = true;

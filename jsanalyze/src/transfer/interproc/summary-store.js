@@ -41,26 +41,45 @@ function putMapSlot(map, k, entry, appendList) {
 function putFpBucket(map, fpKey, entry, snap) {
   let bucket = map.get(fpKey);
   if (!bucket) {
-    bucket = { byFirst: null, byFirstField: null, empty: null };
+    bucket = { byFirst: null, byFirstAux: null, byFirstField: null, empty: null };
     map.set(fpKey, bucket);
   }
   const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
   if (snap.length >= 2) {
-    if (!bucket.byFirst) bucket.byFirst = new Map();
     const firstId = snap[0];
-    let fpMap = bucket.byFirst.get(firstId);
-    if (!fpMap) {
-      fpMap = new Map();
-      bucket.byFirst.set(firstId, fpMap);
+    const firstAuxMask = (entry && entry.readSnapAuxMasks) ? entry.readSnapAuxMasks[0] : D.AUX_META_ALL;
+    if (firstAuxMask !== D.AUX_META_ALL) {
+      if (!bucket.byFirstAux) bucket.byFirstAux = new Map();
+      const slotKey = firstId + '\0' + firstAuxMask;
+      let aSlot = bucket.byFirstAux.get(slotKey);
+      if (!aSlot) {
+        aSlot = { firstId, auxMetaMask: firstAuxMask, fpMap: new Map() };
+        bucket.byFirstAux.set(slotKey, aSlot);
+      }
+      const firstFp = D.cellCacheFingerprint(snap[1], firstAuxMask);
+      let list = aSlot.fpMap.get(firstFp);
+      if (!list) {
+        list = [];
+        aSlot.fpMap.set(firstFp, list);
+      }
+      if (preferFront) list.unshift(entry);
+      else list.push(entry);
+    } else {
+      if (!bucket.byFirst) bucket.byFirst = new Map();
+      let fpMap = bucket.byFirst.get(firstId);
+      if (!fpMap) {
+        fpMap = new Map();
+        bucket.byFirst.set(firstId, fpMap);
+      }
+      const firstFp = D.cellCacheFingerprint(snap[1]);
+      let list = fpMap.get(firstFp);
+      if (!list) {
+        list = [];
+        fpMap.set(firstFp, list);
+      }
+      if (preferFront) list.unshift(entry);
+      else list.push(entry);
     }
-    const firstFp = D.cellCacheFingerprint(snap[1]);
-    let list = fpMap.get(firstFp);
-    if (!list) {
-      list = [];
-      fpMap.set(firstFp, list);
-    }
-    if (preferFront) list.unshift(entry);
-    else list.push(entry);
   } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 4) {
     if (!bucket.byFirstField) bucket.byFirstField = new Map();
     const firstId = entry.fieldReadSnap[0];
@@ -168,18 +187,29 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
   const fullMap = new Map();
   if (entry.readSnap) {
     for (let i = 0; i < entry.readSnap.length; i += 2) {
-      fullMap.set(entry.readSnap[i], entry.readSnap[i + 1]);
+      const auxMask = entry.readSnapAuxMasks ? entry.readSnapAuxMasks[i >> 1] : D.AUX_META_ALL;
+      fullMap.set(entry.readSnap[i], { cell: entry.readSnap[i + 1], auxMask });
     }
   }
   if (headEntry.readSnap) {
     for (let i = 0; i < headEntry.readSnap.length; i += 2) {
       const k = headEntry.readSnap[i];
-      if (!fullMap.has(k)) fullMap.set(k, headEntry.readSnap[i + 1]);
+      const auxMask = headEntry.readSnapAuxMasks ? headEntry.readSnapAuxMasks[i >> 1] : D.AUX_META_ALL;
+      const prev = fullMap.get(k);
+      if (!prev) {
+        fullMap.set(k, { cell: headEntry.readSnap[i + 1], auxMask });
+      } else if ((prev.auxMask | auxMask) !== prev.auxMask) {
+        prev.auxMask |= auxMask;
+      }
     }
   }
   const fieldMap = new Map();
   const addField = (k, cell, fNames, auxMask) => {
-    if (fullMap.has(k)) return;
+    const fullPrev = fullMap.get(k);
+    if (fullPrev) {
+      if (auxMask) fullPrev.auxMask |= auxMask;
+      return;
+    }
     const prev = fieldMap.get(k);
     if (!prev) {
       fieldMap.set(k, { cell, fields: fNames, auxMask });
@@ -207,7 +237,13 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
     }
   }
   const nextReadSnap = [];
-  for (const [k, c] of fullMap) nextReadSnap.push(k, c);
+  const nextFullMasks = [];
+  let anyNonAllFullMask = false;
+  for (const [k, info] of fullMap) {
+    nextReadSnap.push(k, info.cell);
+    nextFullMasks.push(info.auxMask);
+    if (info.auxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
+  }
   let nextFieldReadSnap = null;
   if (fieldMap.size > 0) {
     nextFieldReadSnap = [];
@@ -250,6 +286,7 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
     entry.requiredMutCount = headEntry.requiredMutCount;
   }
   entry.readSnap = nextReadSnap;
+  entry.readSnapAuxMasks = anyNonAllFullMask ? Uint8Array.from(nextFullMasks) : null;
   entry.fieldReadSnap = nextFieldReadSnap;
   entry.uwReadSnap = nextUwReadSnap;
   if (headEntry.readKeysSet && headEntry.readKeysSet.size > 0) {
@@ -279,11 +316,13 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
 function preHeapMatchesHeadReads(preHeap, headEntry) {
   if (!headEntry) return false;
   if (headEntry.readSnap) {
+    const masks = headEntry.readSnapAuxMasks;
     for (let i = 0; i < headEntry.readSnap.length; i += 2) {
       const k = headEntry.readSnap[i];
       const hc = headEntry.readSnap[i + 1];
+      const auxMask = masks ? masks[i >> 1] : D.AUX_META_ALL;
       const mc = preHeap ? D.overlayGetRaw(preHeap, k) : undefined;
-      if (mc !== hc && !D.cellsEquivalentForCache(mc, hc)) return false;
+      if (mc !== hc && !D.cellsEquivalentForCache(mc, hc, auxMask)) return false;
     }
   }
   if (headEntry.fieldReadSnap) {
@@ -540,6 +579,7 @@ function storeCallSummary(args) {
       const forceFpForPassCache = !!(!ancestorCutoffsClean && passCacheStoreRf && canFpCacheBase);
       const isPureStore = !forceFpForPassCache && !calleeReadHeap && !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
       let readSnap = null;
+      let readSnapAuxMasks = null;
       let fieldReadSnap = null;
       let uwReadSnap = null;
       let writtenPatch = null;
@@ -570,6 +610,7 @@ function storeCallSummary(args) {
           readCellHasRefinedProps,
         });
         readSnap = fpRes.readSnap;
+        readSnapAuxMasks = fpRes.readSnapAuxMasks;
         fieldReadSnap = fpRes.fieldReadSnap;
         uwReadSnap = fpRes.uwReadSnap;
         writtenPatch = fpRes.writtenPatch;
@@ -618,6 +659,7 @@ function storeCallSummary(args) {
           effectiveArgs,
           slotReadSnap,
           readSnap,
+          readSnapAuxMasks,
           fieldReadSnap,
           uwReadSnap,
           writtenPatch,
@@ -671,6 +713,7 @@ function storeCallSummary(args) {
         freshThrownWriteKeys,
         thrownFieldPatch,
         readSnap,
+        readSnapAuxMasks,
         fieldReadSnap,
         uwReadSnap,
         readKeysSet,
@@ -843,11 +886,20 @@ function storeCallSummary(args) {
           const sc = getStructCanon();
           if (sc && (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
             const otherReadSnap = [];
+            let otherMasksArr = null;
+            let anyNonAllOther = false;
             for (let si = 0; si < readSnap.length; si += 2) {
               if (!sc.oidToCanon.has(readSnap[si])) {
                 otherReadSnap.push(readSnap[si], readSnap[si + 1]);
+                const m = readSnapAuxMasks ? readSnapAuxMasks[si >> 1] : D.AUX_META_ALL;
+                if (m !== D.AUX_META_ALL) anyNonAllOther = true;
+                if (anyNonAllOther) {
+                  if (!otherMasksArr) otherMasksArr = new Array((otherReadSnap.length >> 1) - 1).fill(D.AUX_META_ALL);
+                  otherMasksArr.push(m);
+                }
               }
             }
+            const otherReadSnapAuxMasks = otherMasksArr ? Uint8Array.from(otherMasksArr) : null;
             let otherFieldReadSnap = null;
             if (fieldReadSnap && fieldReadSnap.length > 0) {
               for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
@@ -866,6 +918,7 @@ function storeCallSummary(args) {
             stList.push(Object.assign({}, cacheEntry, {
               canonCells: sc.canonCells,
               otherReadSnap,
+              otherReadSnapAuxMasks,
               otherFieldReadSnap,
             }));
             calleeFn._hasStructCache = true;

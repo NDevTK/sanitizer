@@ -1020,6 +1020,87 @@ const tests = [
       assertEqual(t.taintFlows.length, 1, 'render(x, true) must reach innerHTML sink soundly');
     },
   },
+  {
+    name: 'interproc full-cell readSnapAuxMasks: ignores unread hasNonWritable and domSubtreeHtml mutations while invalidating soundly when read',
+    fn: async () => {
+      // 1. Full-cell reads that do NOT read domSubtreeHtml or hasNonWritable hit the cache
+      //    across those aux-meta mutations, while a callee that DOES read domSubtreeHtml
+      //    invalidates soundly.
+      const t1 = await analyze(`
+        (function() {
+          var box = document.createElement("div");
+          function readBoxKeys(el) {
+            return Object.keys(el).length;
+          }
+          function hasArticle(el) {
+            return el.getElementsByTagName("article").length > 0;
+          }
+          var k1 = readBoxKeys(box);
+          var h1 = hasArticle(box);
+          if (h1) document.getElementById("dead").innerHTML = location.hash;
+          box.appendChild(document.createElement("article"));
+          var k2 = readBoxKeys(box);
+          var h2 = hasArticle(box);
+          if (h2) document.getElementById("live").innerHTML = location.hash;
+
+          function cb() {}
+          function readFnKeys(fn) {
+            return Object.getOwnPropertyNames(fn).length;
+          }
+          var p1 = readFnKeys(cb);
+          Object.defineProperty(cb, "name", { value: "cb", writable: false });
+          var p2 = readFnKeys(cb);
+        })();
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t1.partial, false, 'readSnapAuxMasks test must converge');
+      assertEqual(t1.taintFlows.length, 1, 'hasArticle(box) must invalidate when domSubtreeHtml changes to include <article>, keeping #dead pruned and #live tainted');
+      const boxSpot = t1.stats.hotspots.find(h => h.name === 'readBoxKeys');
+      assert(boxSpot && boxSpot.summaryHits >= 1,
+        'readBoxKeys(box) must hit summary cache despite appendChild mutating domSubtreeHtml, got ' +
+        JSON.stringify(boxSpot && { hits: boxSpot.summaryHits, miss: boxSpot.summaryMisses, mr: boxSpot.missReasons, hcd: boxSpot.sampleHeapCellDiff }));
+      const fnSpot = t1.stats.hotspots.find(h => h.name === 'readFnKeys');
+      assert(fnSpot && fnSpot.summaryHits >= 1,
+        'readFnKeys(cb) must hit summary cache despite defineProperty mutating meta.hasNonWritable, got ' +
+        JSON.stringify(fnSpot && { hits: fnSpot.summaryHits, miss: fnSpot.summaryMisses, mr: fnSpot.missReasons, hcd: fnSpot.sampleHeapCellDiff }));
+
+      // 2. Soundness: callee reading hasNonWritable via dynIdx prototype check must invalidate when hasNonWritable is set.
+      const t2 = await analyze(`
+        (function() {
+          var proto = {};
+          function writeChild(k) {
+            var child = {};
+            Object.setPrototypeOf(child, proto);
+            child[k] = "clean";
+            return child[k];
+          }
+          var k1 = location.search;
+          if (k1 === "__proto__") return;
+          var v1 = writeChild(k1);
+          if (v1 !== "clean") document.getElementById("dead2").innerHTML = location.hash;
+          // Inherited non-writable property on proto causes sloppy child[k] = "clean" to fail silently,
+          // leaving proto[k] (location.hash) readable!
+          Object.defineProperty(proto, k1, { value: location.hash, writable: false });
+          var v2 = writeChild(k1);
+          document.getElementById("live2").innerHTML = v2;
+        })();
+      `, { typeDB: TDB });
+      assertEqual(t2.partial, false, 'hasNonWritable soundness test must converge');
+      assertEqual(t2.taintFlows.length, 1, 'writeChild must invalidate after prototype defineProperty non-writable and report tainted v2 at #live2');
+
+      // 3. Direct domain contract for cellCacheFingerprint / cellsEquivalentForCache auxMetaMask.
+      const D = require('../src/domain.js');
+      const baseCell = Object.freeze({ kind: 'Object', fields: Object.freeze({ a: D.concrete(1, 'number', null) }) });
+      const nwCell = Object.freeze({
+        kind: 'Object',
+        fields: baseCell.fields,
+        meta: Object.freeze({ hasNonWritable: D.concrete(true, 'boolean', null) }),
+      });
+      assertEqual(D.cellsEquivalentForCache(baseCell, nwCell, 0), true, 'mask=0 must treat unread hasNonWritable as equivalent');
+      assertEqual(D.cellCacheFingerprint(baseCell, 0), D.cellCacheFingerprint(nwCell, 0), 'mask=0 fingerprints must match across hasNonWritable');
+      assertEqual(D.cellsEquivalentForCache(baseCell, nwCell, D.AUX_META_HAS_NON_WRITABLE), false, 'AUX_META_HAS_NON_WRITABLE must distinguish hasNonWritable');
+      assertEqual(D.cellsEquivalentForCache(baseCell, nwCell), false, 'default AUX_META_ALL must distinguish hasNonWritable');
+    },
+  },
 ];
 
 module.exports = { tests };

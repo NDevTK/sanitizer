@@ -1159,6 +1159,7 @@ function createCells(deps) {
   }
 
   function clearDomSubtreeMeta(state, cellId) {
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
     const c = D.overlayGet(state.heap, cellId);
     if (!c || !c.meta || !hasOwn(c.meta, 'domSubtreeHtml')) return state;
     return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
@@ -1202,6 +1203,7 @@ function createCells(deps) {
         const pid = parentIds[i];
         if (!isTrackedDomSubtreeCell(pid) || visited.has(pid)) continue;
         visited.add(pid);
+        D.noteAuxMetaRead(state.heap, pid, D.AUX_META_DOM_SUBTREE);
         const pc = D.overlayGet(state.heap, pid);
         const curMeta = pc && pc.meta ? pc.meta.domSubtreeHtml : null;
         if (curMeta && curMeta.domHtml) {
@@ -1236,6 +1238,7 @@ function createCells(deps) {
 
   function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
     const cell = D.overlayGet(state.heap, cellId);
     const prevMeta = cell && cell.meta ? cell.meta.domSubtreeHtml : null;
     const prevDh = prevMeta && prevMeta.domHtml ? prevMeta.domHtml : null;
@@ -1284,6 +1287,7 @@ function createCells(deps) {
       let vDh = null;
       if (v.domCell && !v.domCell.startsWith('celchild:')) {
         if (!isTrackedDomSubtreeCell(v.domCell)) return null;
+        D.noteAuxMetaRead(state.heap, v.domCell, D.AUX_META_DOM_SUBTREE);
         const cc = D.overlayGet(state.heap, v.domCell);
         const subMeta = cc && cc.meta ? cc.meta.domSubtreeHtml : null;
         if (!subMeta || !subMeta.domHtml) return null;

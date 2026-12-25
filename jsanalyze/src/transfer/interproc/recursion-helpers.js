@@ -740,20 +740,41 @@ function valueFlowMetaSig(root) {
   return parts.length > 0 ? parts.join(';') : '';
 }
 
-function cellsFlowMetaEqual(ca, cb) {
+function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
+  const effMask = auxMetaMask === undefined ? D.AUX_META_ALL : auxMetaMask;
+  const skipDh = !(effMask & D.AUX_META_DOM_SUBTREE);
+  const skipNw = !(effMask & D.AUX_META_HAS_NON_WRITABLE);
   for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
     const mName = D.CELL_VALUE_MAPS[mi];
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    if (!ma || !mb) return false;
+    const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+    if (!ma || !mb) {
+      if (!isMeta) return false;
+      const m = ma || mb;
+      for (const k in m) {
+        if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
+        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        return false;
+      }
+      continue;
+    }
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
+      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       if (ma[k] === mb[k]) continue;
       if (valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
+    }
+    if (isMeta) {
+      for (const k in mb) {
+        if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
+        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        return false;
+      }
     }
   }
   return true;
