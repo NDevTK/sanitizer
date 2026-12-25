@@ -966,6 +966,60 @@ const tests = [
       assert(!dedup.refinedProps, 'disjunct([refined, unrefined]) must drop refinedProps instead of fast-returning refined');
     },
   },
+  {
+    name: 'interproc converged intermediate SCC passCache promotion: promotes mid(x, true) with head transitive read-set closure and invalidates soundly on head-read mutation',
+    fn: async () => {
+      const t = await analyze(`
+        window.cfg = { out: "safe" };
+        (function() {
+          function head(s) {
+            var v = window.cfg.out;
+            if (Math.random() > 0.5) return v;
+            return mid(s, true);
+          }
+          function mid(s, parseOnly) {
+            if (!parseOnly) return "nope";
+            return head(s);
+          }
+          window.runHead = head;
+          window.runMid = mid;
+        })();
+        var a1 = window.runHead("sel");
+        window.unrelatedNoise = 123;
+        // mid("sel", true) was promoted from head's converged passCache -> must hit cache!
+        var a2 = window.runMid("sel", true);
+        // Mutating cfg.out (read ONLY by head, NOT by mid!) must invalidate promoted mid summary!
+        window.cfg.out = location.hash;
+        var a3 = window.runMid("sel", true);
+        document.getElementById("safe").innerHTML = a2;
+        document.getElementById("vuln").innerHTML = a3;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'intermediate SCC promotion test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'only a3 after mutating head-read cfg.out must taint #vuln; a2 must stay clean, got ' + t.taintFlows.length);
+      const midSpot = t.stats.hotspots.find(h => h.name === 'mid');
+      assert(midSpot && midSpot.summaryHits >= 1,
+        'promoted intermediate SCC entry mid("sel", true) must hit _summaryCache after head exits, got ' +
+        JSON.stringify(midSpot && { hits: midSpot.summaryHits, miss: midSpot.summaryMisses, mr: midSpot.missReasons, hk: midSpot.hitKinds }));
+    },
+  },
+  {
+    name: 'interproc boolean-flag recursion soundness: f(x, false) -> f(x, true) executes sink under isRaw=true',
+    fn: async () => {
+      const t = await analyze(`
+        function render(x, isRaw) {
+          if (isRaw) {
+            document.getElementById("vuln").innerHTML = x;
+            return;
+          }
+          render(x, true);
+        }
+        render(location.hash, false);
+      `, { typeDB: TDB });
+      assertEqual(t.partial, false, 'boolean-flag recursion must converge');
+      assertEqual(t.taintFlows.length, 1, 'render(x, true) must reach innerHTML sink soundly');
+    },
+  },
 ];
 
 module.exports = { tests };

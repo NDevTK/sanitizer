@@ -700,9 +700,6 @@ function createInterproc(deps) {
       : null;
     const isStackCutoff = D.callStackContains(state, recursionFrame, csFlags);
     if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
-    if (!isStackCutoff && csFlags && csFlags.nonCutoffReason && ctx && ctx.profiler) {
-      profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
-    }
     if (isStackCutoff) {
       // Well-founded rank-1 -> rank-0 partition on recursion cutoff: when a
       // single-argument non-async/non-generator call hits recursion cutoff
@@ -888,6 +885,9 @@ function createInterproc(deps) {
     let calleeStackAllocObjIds = null;
     let calleeShrunkArrLength = false;
     if (!cacheHit) {
+      if (csFlags && csFlags.nonCutoffReason && ctx && ctx.profiler) {
+        profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
+      }
       const discardReturn = !!(callOpts && callOpts.discardReturn);
       ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
         ...summaryMeta,

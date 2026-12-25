@@ -890,8 +890,12 @@ function buildRecursionFrame(args) {
       sccMemberAddedThisPass: false,
       delegatedTo: null,
       delegatedMemberKey: null,
+      passCutoffSubsumeOk: true,
+      passCutoffMutatedKeys: null,
+      headFrame: null,
     } : null,
   };
+  if (recursionFrame.recFixpoint) recursionFrame.recFixpoint.headFrame = recursionFrame;
   return { activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame };
 }
 

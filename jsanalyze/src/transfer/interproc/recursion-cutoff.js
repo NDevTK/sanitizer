@@ -259,6 +259,55 @@ function handleRecursionCutoff(args) {
   if (rf) {
     rf.cutoffHit = true;
     rf.cutoffCount++;
+    if (rf.pass >= 2 && rf.passCutoffSubsumeOk) {
+      const hf = rf.headFrame;
+      const isDirectHeadCutoff = !!(hf && !enclosingSccHead && rootRecFrame === hf &&
+        cutoffSummary === rf.summary);
+      let subOk = isDirectHeadCutoff;
+      const headHeap = isDirectHeadCutoff && hf.rootHeap ? D.overlayWithoutReadLog(hf.rootHeap) : null;
+      const cutHeap = state && state.heap ? D.overlayWithoutReadLog(state.heap) : null;
+      const valSubsumed = (cutV, headV) => {
+        if (cutV === headV) return true;
+        if (!cutV || cutV.kind === D.V.BOTTOM) return true;
+        if (!headV || headV.kind === D.V.BOTTOM) return false;
+        if (!D.leq(cutV, headV, ctx.typeDB, null, true)) return false;
+        const cVars = D.disjunctVariants(cutV);
+        for (let vi = 0; vi < cVars.length; vi++) {
+          const cv = cVars[vi];
+          if (!cv || cv.kind !== D.V.OBJECT || !cv.objId) continue;
+          const cc = cutHeap ? D.overlayGetRaw(cutHeap, cv.objId) : undefined;
+          const hc = headHeap ? D.overlayGetRaw(headHeap, cv.objId) : undefined;
+          if (cc !== hc && !D.cellsEquivalentForCache(cc, hc)) return false;
+        }
+        return true;
+      };
+      if (subOk && hf.usesThis && !valSubsumed(thisValue, hf.thisVal)) {
+        subOk = false;
+      }
+      if (subOk) {
+        const hArgs = hf.argVals || [];
+        const cArgs = effArgsForCall || [];
+        const maxLen = Math.max(hArgs.length, cArgs.length);
+        for (let ai = 0; ai < maxLen; ai++) {
+          const cv = ai < cArgs.length ? cArgs[ai] : D.concrete(undefined, undefined, loc);
+          const hv = ai < hArgs.length ? hArgs[ai] : D.concrete(undefined, undefined, loc);
+          if (!valSubsumed(cv, hv)) { subOk = false; break; }
+        }
+      }
+      if (!subOk) {
+        rf.passCutoffSubsumeOk = false;
+      } else if (headHeap && cutHeap && headHeap !== cutHeap) {
+        const dk = D.overlaysDelta(headHeap, cutHeap).keys;
+        if (dk && dk.size > 0) {
+          if (!rf.passCutoffMutatedKeys) rf.passCutoffMutatedKeys = new Set();
+          for (const k of dk) {
+            if (D.overlayGetRaw(headHeap, k) !== D.overlayGetRaw(cutHeap, k)) {
+              rf.passCutoffMutatedKeys.add(k);
+            }
+          }
+        }
+      }
+    }
   }
   const cutoffNeedsUnderApprox = !!(rf && !rf.topFallback && (rf.pass === 1 || !cutoffSummary));
   const hasRetSpec = !!(retSpec && retSpec.length > 0);

@@ -136,23 +136,211 @@ function collectLabelsInRecSummary(sum, outSet) {
   collectLabelsInValAndHeap(roots, null, outSet);
 }
 
+function mergeCtxSideEffects(a, b) {
+  if (!b) return a || null;
+  if (!a) return b;
+  const concatArr = (x, y) => {
+    if (!y || y.length === 0) return x || null;
+    if (!x || x.length === 0) return y;
+    return x.concat(y);
+  };
+  return {
+    bpTouched: !!(a.bpTouched || b.bpTouched),
+    opaqueMeta: !!(a.opaqueMeta || b.opaqueMeta),
+    opaqueIntegrity: !!(a.opaqueIntegrity || b.opaqueIntegrity),
+    opaqueNonEnum: !!(a.opaqueNonEnum || b.opaqueNonEnum),
+    opaqueToStringTag: !!(a.opaqueToStringTag || b.opaqueToStringTag),
+    opaqueArrayNonIdx: !!(a.opaqueArrayNonIdx || b.opaqueArrayNonIdx),
+    opaqueArraySparse: !!(a.opaqueArraySparse || b.opaqueArraySparse),
+    opaqueJsonPropDeleted: !!(a.opaqueJsonPropDeleted || b.opaqueJsonPropDeleted),
+    opaqueJsonProp: !!(a.opaqueJsonProp || b.opaqueJsonProp),
+    opaqueJsonTree: !!(a.opaqueJsonTree || b.opaqueJsonTree),
+    opaqueJsonOrProto: !!(a.opaqueJsonOrProto || b.opaqueJsonOrProto),
+    domSubtreeInvalidated: !!(a.domSubtreeInvalidated || b.domSubtreeInvalidated),
+    pwDelta: concatArr(a.pwDelta, b.pwDelta),
+    jsonEscDelta: concatArr(a.jsonEscDelta, b.jsonEscDelta),
+    jsonProtoEscDelta: concatArr(a.jsonProtoEscDelta, b.jsonProtoEscDelta),
+    skDelta: concatArr(a.skDelta, b.skDelta),
+  };
+}
+
+function mergeHeadIntoPromotedEntry(entry, headEntry) {
+  const fullMap = new Map();
+  if (entry.readSnap) {
+    for (let i = 0; i < entry.readSnap.length; i += 2) {
+      fullMap.set(entry.readSnap[i], entry.readSnap[i + 1]);
+    }
+  }
+  if (headEntry.readSnap) {
+    for (let i = 0; i < headEntry.readSnap.length; i += 2) {
+      const k = headEntry.readSnap[i];
+      if (!fullMap.has(k)) fullMap.set(k, headEntry.readSnap[i + 1]);
+    }
+  }
+  const fieldMap = new Map();
+  const addField = (k, cell, fNames, auxMask) => {
+    if (fullMap.has(k)) return;
+    const prev = fieldMap.get(k);
+    if (!prev) {
+      fieldMap.set(k, { cell, fields: fNames, auxMask });
+      return;
+    }
+    const fSet = new Set(prev.fields);
+    let added = false;
+    for (let i = 0; i < fNames.length; i++) {
+      if (!fSet.has(fNames[i])) { fSet.add(fNames[i]); added = true; }
+    }
+    fieldMap.set(k, {
+      cell: prev.cell,
+      fields: added ? Object.freeze(Array.from(fSet).sort()) : prev.fields,
+      auxMask: (prev.auxMask || 0) | (auxMask || 0),
+    });
+  };
+  if (entry.fieldReadSnap) {
+    for (let i = 0; i < entry.fieldReadSnap.length; i += 4) {
+      addField(entry.fieldReadSnap[i], entry.fieldReadSnap[i + 1], entry.fieldReadSnap[i + 2], entry.fieldReadSnap[i + 3]);
+    }
+  }
+  if (headEntry.fieldReadSnap) {
+    for (let i = 0; i < headEntry.fieldReadSnap.length; i += 4) {
+      addField(headEntry.fieldReadSnap[i], headEntry.fieldReadSnap[i + 1], headEntry.fieldReadSnap[i + 2], headEntry.fieldReadSnap[i + 3]);
+    }
+  }
+  const nextReadSnap = [];
+  for (const [k, c] of fullMap) nextReadSnap.push(k, c);
+  let nextFieldReadSnap = null;
+  if (fieldMap.size > 0) {
+    nextFieldReadSnap = [];
+    for (const [k, info] of fieldMap) {
+      nextFieldReadSnap.push(k, info.cell, info.fields, info.auxMask);
+    }
+  }
+  let nextUwReadSnap = entry.uwReadSnap || null;
+  if (fullMap.has('dom:__untracked_writes__')) {
+    nextUwReadSnap = null;
+  } else if (headEntry.uwReadSnap) {
+    if (!nextUwReadSnap) {
+      nextUwReadSnap = headEntry.uwReadSnap;
+    } else {
+      const aC = nextUwReadSnap.cell || null;
+      const bC = headEntry.uwReadSnap.cell || null;
+      if (aC !== bC && !D.cellsEquivalentForCache(aC, bC)) return false;
+      const seen = new Set();
+      const mergedQ = [];
+      const pushQ = (qs) => {
+        for (let i = 0; i < qs.length; i++) {
+          const q = qs[i];
+          const dk = q && q.dedupKey;
+          if (dk) {
+            if (seen.has(dk)) continue;
+            seen.add(dk);
+          }
+          mergedQ.push(q);
+        }
+      };
+      pushQ(nextUwReadSnap.queries);
+      pushQ(headEntry.uwReadSnap.queries);
+      nextUwReadSnap = { cell: aC, queries: Object.freeze(mergedQ) };
+    }
+  }
+  if (headEntry.requiredMutCount != null) {
+    if (entry.requiredMutCount != null && entry.requiredMutCount !== headEntry.requiredMutCount) {
+      return false;
+    }
+    entry.requiredMutCount = headEntry.requiredMutCount;
+  }
+  entry.readSnap = nextReadSnap;
+  entry.fieldReadSnap = nextFieldReadSnap;
+  entry.uwReadSnap = nextUwReadSnap;
+  if (headEntry.readKeysSet && headEntry.readKeysSet.size > 0) {
+    const rks = entry.readKeysSet ? new Set(entry.readKeysSet) : new Set();
+    for (const k of headEntry.readKeysSet) rks.add(k);
+    entry.readKeysSet = rks;
+  }
+  if (headEntry.calledFns && headEntry.calledFns.size > 0) {
+    const cfs = entry.calledFns ? new Set(entry.calledFns) : new Set();
+    for (const fid of headEntry.calledFns) cfs.add(fid);
+    entry.calledFns = cfs;
+  }
+  if (headEntry.rootHeapUsedFns && headEntry.rootHeapUsedFns.size > 0) {
+    const rfs = entry.rootHeapUsedFns ? new Set(entry.rootHeapUsedFns) : new Set();
+    for (const fid of headEntry.rootHeapUsedFns) rfs.add(fid);
+    entry.rootHeapUsedFns = rfs;
+  }
+  if (headEntry.ctxSideEffects) {
+    entry.ctxSideEffects = mergeCtxSideEffects(entry.ctxSideEffects, headEntry.ctxSideEffects);
+  }
+  if (nextReadSnap.length > 0 || nextFieldReadSnap || nextUwReadSnap) {
+    entry.isPureHit = false;
+  }
+  return true;
+}
+
+function preHeapMatchesHeadReads(preHeap, headEntry) {
+  if (!headEntry) return false;
+  if (headEntry.readSnap) {
+    for (let i = 0; i < headEntry.readSnap.length; i += 2) {
+      const k = headEntry.readSnap[i];
+      const hc = headEntry.readSnap[i + 1];
+      const mc = preHeap ? D.overlayGetRaw(preHeap, k) : undefined;
+      if (mc !== hc && !D.cellsEquivalentForCache(mc, hc)) return false;
+    }
+  }
+  if (headEntry.fieldReadSnap) {
+    for (let i = 0; i < headEntry.fieldReadSnap.length; i += 4) {
+      const k = headEntry.fieldReadSnap[i];
+      const hc = headEntry.fieldReadSnap[i + 1];
+      const fNames = headEntry.fieldReadSnap[i + 2];
+      const auxMask = headEntry.fieldReadSnap[i + 3];
+      const mc = preHeap ? D.overlayGetRaw(preHeap, k) : undefined;
+      if (mc !== hc && !D.cellsFieldsEquivForCache(mc, hc, fNames, auxMask)) return false;
+    }
+  }
+  if (headEntry.uwReadSnap) {
+    const hc = headEntry.uwReadSnap.cell || null;
+    const mc = (preHeap ? D.overlayGetRaw(preHeap, 'dom:__untracked_writes__') : undefined) || null;
+    if (mc !== hc && !D.cellsEquivalentForCache(mc, hc)) return false;
+  }
+  return true;
+}
+
 // Promote converged `siteFreeEntry` passCache entries from a cleanly converged
 // recursion fixpoint head `rf` into their callee's persistent `_summaryCache`.
-// Soundness: every promoted entry depended exclusively on `rf` (zero cutoffs on
-// outer ancestors), recorded its output observation into `rf.obs`/`rf.sccObs`
-// during the converged final pass (so `jointConverged` proves its output is
-// subsumed by `rf`'s post-fixpoint summary), and carries zero taint labels
-// absent from its own entry inputs.
-function promoteConvergedPassCache(rf) {
+// Soundness:
+//   - Direct head/SCC entries (`!p.intermediate`) depended exclusively on `rf`,
+//     recorded their output observation into `rf.obs`/`rf.sccObs` during the
+//     converged final pass, and carry zero taint labels absent from entry inputs.
+//   - Intermediate SCC entries (`p.intermediate`) additionally require:
+//       (1) `rf.passCutoffSubsumeOk` (every cutoff hitting `rf` targeted `rf`'s
+//           head frame with inputs subsumed by `rf.headFrame`),
+//       (2) disjoint cutoff heap mutations (no mutated key intersects `rf`'s
+//           final-pass read/write set),
+//       (3) `p.rawPreCallHeap` agrees with `rf`'s head entry heap on all cells
+//           read by `rf`, and
+//       (4) transitive read-set & side-effect closure: `rf`'s converged final-
+//           pass `readSnap`/`fieldReadSnap`/`uwReadSnap`/`ctxSideEffects` are
+//           unioned onto every promoted clone before indexing into `_summaryCache`.
+function promoteConvergedPassCache(rf, headCtx) {
   if (!rf || !Array.isArray(rf.promotableEntries) || rf.promotableEntries.length === 0) return;
   const sumLabels = new Set();
   collectLabelsInRecSummary(rf.summary, sumLabels);
   if (rf.sccSummaries) {
     for (const [, s] of rf.sccSummaries) collectLabelsInRecSummary(s, sumLabels);
   }
+  const canInterm = !!(headCtx && headCtx.canPromoteIntermediate && headCtx.headEntry);
+  const headEntry = canInterm ? headCtx.headEntry : null;
+  const headHasHeapReads = !!(headEntry && (
+    (headEntry.readSnap && headEntry.readSnap.length > 0) ||
+    (headEntry.fieldReadSnap && headEntry.fieldReadSnap.length > 0) ||
+    headEntry.uwReadSnap
+  ));
   for (let i = 0; i < rf.promotableEntries.length; i++) {
     const p = rf.promotableEntries[i];
     if (!p || !p.calleeFn || !p.calleeFn._summaryCache || !Array.isArray(p.writes) || p.writes.length === 0) continue;
+    if (p.intermediate) {
+      if (!canInterm) continue;
+      if (!preHeapMatchesHeadReads(p.rawPreCallHeap, headEntry)) continue;
+    }
     if (sumLabels.size > 0) {
       const entryLabels = new Set();
       collectLabelsInValAndHeap(p.entryRoots, p.rawPreCallHeap, entryLabels);
@@ -163,23 +351,38 @@ function promoteConvergedPassCache(rf) {
       if (labelInflated) continue;
     }
     const clones = new Map();
+    let mergeFailed = false;
     const getPromoted = (orig) => {
       let c = clones.get(orig);
       if (!c) {
         c = Object.assign({}, orig);
         delete c.passMeta;
+        if (p.intermediate) {
+          if (!mergeHeadIntoPromotedEntry(c, headEntry)) {
+            mergeFailed = true;
+            return null;
+          }
+        }
         clones.set(orig, c);
       }
       return c;
     };
-    const targetMap = p.calleeFn._summaryCache;
+    const prepared = [];
     for (let wi = 0; wi < p.writes.length; wi++) {
       const w = p.writes[wi];
+      if (p.intermediate && headHasHeapReads && w.isPureSlot) continue;
       const promoted = getPromoted(w.entry);
+      if (mergeFailed || !promoted) { mergeFailed = true; break; }
+      prepared.push({ w, promoted });
+    }
+    if (mergeFailed || prepared.length === 0) continue;
+    const targetMap = p.calleeFn._summaryCache;
+    for (let wi = 0; wi < prepared.length; wi++) {
+      const { w, promoted } = prepared[wi];
       if (w.kind === 'map') {
         putMapSlot(targetMap, w.key, promoted, w.appendList);
       } else if (w.kind === 'fp') {
-        putFpBucket(targetMap, w.key, promoted, w.snap);
+        putFpBucket(targetMap, w.key, promoted, p.intermediate ? promoted.readSnap : w.snap);
       }
     }
   }
@@ -334,7 +537,8 @@ function storeCallSummary(args) {
       }
       const effHeapClean = (rawExitHeapClean || localAllocOnly) && effThrownClean;
       const calleeReadHeap = !!(calleeReadLog && (calleeReadLog.size > 0 || calleeReadLog._fullScan));
-      const isPureStore = !calleeReadHeap && !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
+      const forceFpForPassCache = !!(!ancestorCutoffsClean && passCacheStoreRf && canFpCacheBase);
+      const isPureStore = !forceFpForPassCache && !calleeReadHeap && !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
       let readSnap = null;
       let fieldReadSnap = null;
       let uwReadSnap = null;
@@ -549,9 +753,15 @@ function storeCallSummary(args) {
           passCacheStoreRf.passCache.set(calleeFn.id, pcMap);
         }
         storeTargetMap = pcMap;
-        const promotableOk = siteFreeCtx;
-        if (promotableOk && !deferredOwnRecFixpoint &&
-            recordedIntoHeadRf === passCacheStoreRf &&
+        const isDirectHeadEntry = recordedIntoHeadRf === passCacheStoreRf;
+        const isIntermediateEntry = !isDirectHeadEntry &&
+          !passCacheStoreRf.topFallback &&
+          passCacheStoreRf.pass >= 2 &&
+          !!passCacheStoreRf.passCutoffSubsumeOk &&
+          !exactNoOpFlowReplay &&
+          !readLogFullScan;
+        if (siteFreeCtx && !deferredOwnRecFixpoint &&
+            (isDirectHeadEntry || isIntermediateEntry) &&
             Array.isArray(passCacheHitList) && passCacheHitList.length > 0 &&
             passCacheHitList.every(h => h && h.rf === passCacheStoreRf)) {
           promotableWrites = [];
@@ -576,13 +786,20 @@ function storeCallSummary(args) {
             writes: promotableWrites,
             entryRoots,
             rawPreCallHeap,
+            intermediate: !isDirectHeadEntry,
           });
         }
       }
       const storeMapSlot = (map, k, entry, appendList) => {
         putMapSlot(map, k, entry, appendList);
         if (promotableWrites && map === storeTargetMap) {
-          promotableWrites.push({ kind: 'map', key: k, entry, appendList: !!appendList });
+          promotableWrites.push({
+            kind: 'map',
+            key: k,
+            entry,
+            appendList: !!appendList,
+            isPureSlot: k.indexOf('|h=') === -1,
+          });
         }
       };
       const storeFpBucket = (map, fpKey, entry, snap) => {
@@ -669,6 +886,33 @@ function storeCallSummary(args) {
         storeMapSlot,
         storeFpBucket,
       });
+      if (args.ownRecFixpoint && !isPassCacheStore) {
+        const rf = args.ownRecFixpoint;
+        let canPromoteIntermediate = !!(
+          rf.passCutoffSubsumeOk &&
+          !rf.topFallback &&
+          !readLogFullScan &&
+          !requiredEntryDynIdx &&
+          !mutatedRefinements &&
+          !exactNoOpFlowReplay &&
+          flowsAfter === flowsBefore &&
+          cbsAfter === cbsBefore &&
+          epochCacheTag(postEp, false) === baseEpochKey &&
+          strictPathInvariant &&
+          !(slotReadSnap && slotReadSnap.length > 0) &&
+          !hasStackAllocChecks &&
+          !hasHoistedRecency &&
+          !hasUnaliasedObjIds &&
+          !(calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) &&
+          !cachedExitDynIdx
+        );
+        if (canPromoteIntermediate && rf.passCutoffMutatedKeys && readKeysSet) {
+          for (const mk of rf.passCutoffMutatedKeys) {
+            if (readKeysSet.has(mk)) { canPromoteIntermediate = false; break; }
+          }
+        }
+        return { headEntry: cacheEntry, canPromoteIntermediate };
+      }
     } else if (ctx.profiler) {
       profilerRecordSummaryStoreSkip(ctx.profiler, calleeFn, skipSplitStoreReason || 'skipSplitStore');
     }
@@ -681,6 +925,7 @@ function storeCallSummary(args) {
       : 'other';
     profilerRecordSummaryStoreSkip(ctx.profiler, calleeFn, reason);
   }
+  return null;
 }
 
 module.exports = Object.freeze({

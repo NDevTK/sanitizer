@@ -524,7 +524,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
         (cacheEntry.fieldReadSnap && cacheEntry.fieldReadSnap.length > 0) ||
         cacheEntry.uwReadSnap
       );
-      let maskedPureOk = !hasHeapReads && effHeapClean && !cacheEntry.exitDynIdx && !extraArgsTag && !returnsObjRef && !cacheEntry.slotReadSnap && !splitHasHeapOrSiteRef &&
+      let maskedPureOk = !cacheEntry.passMeta && !hasHeapReads && effHeapClean && !cacheEntry.exitDynIdx && !extraArgsTag && !returnsObjRef && !cacheEntry.slotReadSnap && !splitHasHeapOrSiteRef &&
         !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
         (noThisSafe || !valueHasHeapHandle(thisValue));
       if (maskedPureOk) {
