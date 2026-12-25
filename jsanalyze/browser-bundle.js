@@ -2216,11 +2216,6 @@ module.exports = Object.freeze({
   // and coarse bounds) and raises an `unsolvable-math` assumption.
   ONEOF_PRODUCT_LIMIT: 1024,
 
-  // Maximum number of reachable mutable heap cells traversed when propagating
-  // an `opaque-call` assumption into objects passed to an unresolved callee.
-  // Exceeding this raises an explicit `heap-escape` assumption naming the bound.
-  OPAQUE_ARG_MUTATION_CELL_LIMIT: 64,
-
   // Default wall-clock safety-net timeout (ms) applied when `options.budget`
   // is omitted (`undefined`). Pass `budget: null` or `budget: false` to run
   // without a budget, or `{ timeoutMs, worklistSteps }` to override. Exceeding
@@ -2241,17 +2236,6 @@ module.exports = Object.freeze({
   // to `Infinity`.
   JSON_DEPTH_MAX: 5,
 
-  // Maximum number of reachable heap cells traversed by prototype-pollution
-  // `_via` provenance propagation in `src/transfer/builtins.js`. Exceeding
-  // this raises an explicit `heap-escape` assumption naming the bound.
-  VIA_HEAP_TRAVERSAL_LIMIT: 32,
-
-  // Maximum unwrapping steps performed by `extractPromiseOutcomes` when
-  // resolving nested promises / thenables in `src/transfer/builtins/core.js`.
-  // Exceeding this folds all remaining queued values conservatively (keeping
-  // every label) and raises an `unimplemented` assumption naming the bound.
-  PROMISE_UNWRAP_STEP_LIMIT: 32,
-
   // Maximum concrete iteration count unrolled exactly by `for-in`, bounded
   // array/string `for`, and shrinking-string loops in `src/worklist.js`.
   // Loops above this bound (e.g. iterating over a 300-property namespace
@@ -2269,11 +2253,6 @@ module.exports = Object.freeze({
   // (`transfer/builtins/core.js`). Exceeding this falls back to symbolic
   // `String` (keeping all labels) and raises an `unsolvable-math` assumption.
   CONCRETE_JSON_DEPTH_LIMIT: 16,
-
-  // Maximum outer fixpoint passes for recursive function summaries in
-  // `transfer/interproc/{callee-walk,recursion-cutoff}.js` before falling
-  // back to the conservative top summary (raising `unimplemented`).
-  RECURSION_FIXPOINT_MAX_PASSES: 6,
 
   // Finite-height lattice bound for tracked mutation-epoch sets in
   // `domain/state.js`. Sets exceeding this bound widen conservatively to
@@ -71046,8 +71025,6 @@ module.exports = { createAlloc };
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const TDB = require('../typedb.js');
-const BOUNDS = require('../bounds.js');
-const { REASONS } = require('../assumptions.js');
 const { createCoreBuiltins } = require('./builtins/core.js');
 const { createArrayHelpers } = require('./builtins/array-helpers.js');
 const { createArrayBinaryBuiltins } = require('./builtins/array-binary.js');
@@ -71178,11 +71155,10 @@ function createBuiltins(deps) {
 
   const applyBuiltinGlobalCall = _core.applyBuiltinGlobalCall;
 
-  function collectReachableLabelsForVia(val, heap, outSet, ctx, loc) {
+  function collectReachableLabelsForVia(val, heap, outSet) {
     if (!val || val.kind === D.V.BOTTOM) return;
     const queue = [];
     const visited = new Set();
-    let truncated = false;
     const enqueueVal = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
       if (v.labels && v.labels.size > 0) {
@@ -71193,10 +71169,6 @@ function createBuiltins(deps) {
       for (let i = 0; i < vars.length; i++) {
         const vv = vars[i];
         if (vv && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId)) {
-          if (visited.size >= BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT) {
-            truncated = true;
-            continue;
-          }
           visited.add(vv.objId);
           queue.push(vv.objId);
         }
@@ -71217,17 +71189,9 @@ function createBuiltins(deps) {
       const os = D.cellMeta(cell, 'opaqueSource');
       if (os) enqueueVal(os);
     }
-    if (truncated) {
-      BOUNDS.bounded(
-        ctx, REASONS.HEAP_ESCAPE, 'VIA_HEAP_TRAVERSAL_LIMIT',
-        'prototype-pollution provenance label traversal exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
-          BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper nested cells were not scanned',
-        loc
-      );
-    }
   }
 
-  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state, loc) {
+  function propagateBuiltinVia(ctx, res, thisValue, effectiveArgs, state) {
     if (!ctx || !ctx.tamper.protoWrites || !res || res.threw || !res.value) return res;
     const directOutLabels = (res.value.labels && res.value.labels.size > 0) ? res.value.labels : null;
     const outHeap = (res.state && res.state.heap) || (state && state.heap) || null;
@@ -71240,13 +71204,12 @@ function createBuiltins(deps) {
       }
       if (!hasObjOut || !outHeap) return res;
       const reachLabels = new Set();
-      collectReachableLabelsForVia(res.value, outHeap, reachLabels, ctx, loc);
+      collectReachableLabelsForVia(res.value, outHeap, reachLabels);
       if (reachLabels.size === 0) return res;
       targetLabels = reachLabels;
     }
     const outVia = [];
     const seen = new Set();
-    let truncated = false;
     const pushSteps = (steps) => {
       if (!steps || steps.length === 0) return;
       for (let i = 0; i < steps.length; i++) {
@@ -71278,11 +71241,6 @@ function createBuiltins(deps) {
             pushSteps(effVia);
           }
           if (heap && vv.kind === D.V.OBJECT && vv.objId && !visited.has(vv.objId)) {
-            if (visited.size >= BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT) {
-              truncated = true;
-              if (effVia) pushSteps(effVia);
-              continue;
-            }
             visited.add(vv.objId);
             queue.push({ objId: vv.objId, via: effVia });
           }
@@ -71308,14 +71266,6 @@ function createBuiltins(deps) {
     collectFromVal(thisValue);
     if (Array.isArray(effectiveArgs)) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) collectFromVal(effectiveArgs[ai]);
-    }
-    if (truncated) {
-      BOUNDS.bounded(
-        ctx, REASONS.HEAP_ESCAPE, 'VIA_HEAP_TRAVERSAL_LIMIT',
-        'prototype-pollution provenance propagation exceeded VIA_HEAP_TRAVERSAL_LIMIT (' +
-          BOUNDS.VIA_HEAP_TRAVERSAL_LIMIT + '); deeper argument cells were not scanned',
-        loc
-      );
     }
     if (outVia.length === 0) return res;
     const nextVal = D.attachViaIfFlowCarrier(res.value, outVia);
@@ -73092,8 +73042,6 @@ module.exports = { createCast };
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
-const BOUNDS = require('../bounds.js');
-const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = BOUNDS;
 const PRIM = require('./primitives.js');
 const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
@@ -74422,15 +74370,9 @@ function createCells(deps) {
 
     const prevHeap = state.heap;
     const mutatedKeys = new Set();
-    let processed = 0;
     let nextState = state;
-    let hitLimit = false;
-    while (queue.length > 0) {
-      if (processed >= OPAQUE_ARG_MUTATION_CELL_LIMIT) {
-        hitLimit = true;
-        break;
-      }
-      const oid = queue.shift();
+    for (let qi = 0; qi < queue.length; qi++) {
+      const oid = queue[qi];
       const ac = D.overlayGet(nextState.heap, oid);
       if (!ac) continue;
       if (ac.isDomCell || ac.kind === 'ClosureCell' || ac.kind === 'Env' ||
@@ -74469,7 +74411,6 @@ function createCells(deps) {
       }
       D.forEachCellValue(ac, enqueueVal);
       if (ac.frozen) continue;
-      processed++;
 
       const nf = Object.assign(Object.create(null), ac.fields || null);
       if (ac.fields) {
@@ -74519,14 +74460,6 @@ function createCells(deps) {
       const isDocOrWin = dv.typeName === 'Document' || dv.typeName === 'Window' ||
         dv.domCell === 'dom:global:document' || dv.domCell === 'dom:global:window';
       nextState = markDomAttrsDirty(nextState, dv, null, isDocOrWin);
-    }
-    if (hitLimit) {
-      BOUNDS.bounded(
-        ctx, REASONS.HEAP_ESCAPE, 'OPAQUE_ARG_MUTATION_CELL_LIMIT',
-        'opaque-call argument mutation traversal hit OPAQUE_ARG_MUTATION_CELL_LIMIT (' +
-          OPAQUE_ARG_MUTATION_CELL_LIMIT + ') — deeper reachable objects were not marked',
-        loc
-      );
     }
     if (mutatedKeys.size > 0) {
       if (ctx) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
@@ -101241,12 +101174,12 @@ function createCoreBuiltins(deps) {
     let canReject = false;
     let definiteReject = false;
     const seen = new Set();
+    const seenBoxes = new Set();
     const adoptedObjIds = new Set();
     const checkedNonThenableObjIds = new Set();
     const queue = [rawVal];
     let qHead = 0;
-    let steps = 0;
-    let truncated = null;
+    let budgetTruncated = null;
     const addFul = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
       canFulfill = true;
@@ -101273,6 +101206,10 @@ function createCoreBuiltins(deps) {
         !!cur.resolutionValue || !!cur.rejectionValue;
       if (isPromise) {
         const box = cur._promiseBox || null;
+        if (box) {
+          if (seenBoxes.has(box) && !cur.resolutionValue && !cur.rejectionValue && !cur.innerType) continue;
+          seenBoxes.add(box);
+        }
         const f = (box && box.value)
           ? (cur.resolutionValue ? D.join(cur.resolutionValue, box.value, ctx.typeDB) : box.value)
           : cur.resolutionValue;
@@ -101310,12 +101247,11 @@ function createCoreBuiltins(deps) {
       if (cur.kind === D.V.OBJECT && cur.objId) {
         if (adoptedObjIds.has(cur.objId)) continue;
         if (!checkedNonThenableObjIds.has(cur.objId)) {
-          if (steps >= BOUNDS.PROMISE_UNWRAP_STEP_LIMIT) {
-            if (!truncated) truncated = [];
-            truncated.push(cur);
+          if (ctx && ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+            if (!budgetTruncated) budgetTruncated = [];
+            budgetTruncated.push(cur);
             continue;
           }
-          steps++;
           const adopted = await promiseResolvedWith(ctx, curState, instr, cur, loc, tag || 'pout');
           if (adopted) {
             adoptedObjIds.add(cur.objId);
@@ -101328,22 +101264,15 @@ function createCoreBuiltins(deps) {
       }
       addFul(cur);
     }
-    if (truncated && truncated.length > 0) {
+    if (budgetTruncated && budgetTruncated.length > 0) {
       const remLabels = new Set();
       const remIds = [];
       const remIdSet = new Set();
       const addId = (id) => {
         if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
       };
-      const a = BOUNDS.bounded(
-        ctx, REASONS.UNIMPLEMENTED, 'PROMISE_UNWRAP_STEP_LIMIT',
-        'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
-          BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
-        loc
-      );
-      if (a) addId(a.id);
       const remSeen = new Set();
-      const remStack = truncated.slice();
+      const remStack = budgetTruncated.slice();
       while (remStack.length > 0) {
         const rv = remStack.pop();
         if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;
@@ -118137,8 +118066,6 @@ module.exports = Object.freeze({
 'use strict';
 
 const D = require('../../domain.js');
-const BOUNDS = require('../../bounds.js');
-const { REASONS } = require('../../assumptions.js');
 const {
   attachParamValId,
   cloneRecPassObs,
@@ -118642,10 +118569,10 @@ async function runCalleeWalkAndFixpoint(args) {
         if (mObs && mObs.unsafeMeta) { p1Unsafe = true; break; }
       }
     }
-    const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
     if (p1Unsafe) {
       if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 1, false, ownRecFixpoint.obs.unsafeMeta ? 'unsafeMeta' : 'noBaseCaseReturn');
-      ownRecFixpoint.pass = maxRecPasses;
+      ownRecFixpoint.topFallback = true;
+      ownRecFixpoint.pass = 2;
     } else {
       ownRecFixpoint.summary = ownRecFixpoint.obs;
       if ((ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) ||
@@ -118662,7 +118589,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       ownRecFixpoint.pass = 2;
     }
-    while (ownRecFixpoint.pass <= maxRecPasses) {
+    while (true) {
       if (checkBudget(ctx.budget, calleeFn, null, false)) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
         break;
@@ -118697,14 +118624,8 @@ async function runCalleeWalkAndFixpoint(args) {
       pathPrunedBefore = ctx.epochs.pathPruned || 0;
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
-      if (ownRecFixpoint.pass >= maxRecPasses) {
-        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, maxRecPasses, false, 'pass6TopFallback');
-        BOUNDS.bounded(
-          ctx, REASONS.UNIMPLEMENTED, 'RECURSION_FIXPOINT_MAX_PASSES',
-          'recursive fixpoint for `' + (calleeFn.name || calleeFn.id) + '` exceeded RECURSION_FIXPOINT_MAX_PASSES (' +
-            maxRecPasses + ') — fell back to conservative top summary',
-          loc
-        );
+      if (ownRecFixpoint.topFallback) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'topFallback');
         break;
       }
       const postAnc = findAncestorInPass1Cutoff();
@@ -118741,31 +118662,36 @@ async function runCalleeWalkAndFixpoint(args) {
         const failR = ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason);
         profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
       }
-      if (ownRecFixpoint.pass < maxRecPasses - 1) {
-        ownRecFixpoint.summary = widenRecSummary(ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB);
-        let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
-        if ((ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) ||
-            (ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0)) {
-          const nextSccSums = new Map();
-          if (ownRecFixpoint.sccSummaries) {
-            for (const [mk, ps] of ownRecFixpoint.sccSummaries) nextSccSums.set(mk, ps);
-          }
-          if (ownRecFixpoint.sccObs) {
-            if (!ownRecFixpoint.sccMembers) ownRecFixpoint.sccMembers = new Set();
-            for (const [mk, mObs] of ownRecFixpoint.sccObs) {
-              ownRecFixpoint.sccMembers.add(mk);
-              const prevS = nextSccSums.get(mk);
-              const widened = prevS ? widenRecSummary(prevS, mObs, ctx.typeDB) : mObs;
-              if (widened && widened.unsafeMeta) anyUnsafe = true;
-              nextSccSums.set(mk, widened);
-            }
-          }
-          ownRecFixpoint.sccSummaries = nextSccSums;
+      ownRecFixpoint.summary = widenRecSummary(
+        ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB, ownRecFixpoint.widenState
+      );
+      let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
+      if ((ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) ||
+          (ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0)) {
+        const nextSccSums = new Map();
+        if (ownRecFixpoint.sccSummaries) {
+          for (const [mk, ps] of ownRecFixpoint.sccSummaries) nextSccSums.set(mk, ps);
         }
-        ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
-      } else {
-        ownRecFixpoint.pass = maxRecPasses;
+        if (ownRecFixpoint.sccObs) {
+          if (!ownRecFixpoint.sccMembers) ownRecFixpoint.sccMembers = new Set();
+          if (!ownRecFixpoint.sccWidenStates) ownRecFixpoint.sccWidenStates = new Map();
+          for (const [mk, mObs] of ownRecFixpoint.sccObs) {
+            ownRecFixpoint.sccMembers.add(mk);
+            const prevS = nextSccSums.get(mk);
+            let mWs = ownRecFixpoint.sccWidenStates.get(mk);
+            if (!mWs) {
+              mWs = { keyGrownOids: new Set(), symKeyGrownParams: new Set() };
+              ownRecFixpoint.sccWidenStates.set(mk, mWs);
+            }
+            const widened = prevS ? widenRecSummary(prevS, mObs, ctx.typeDB, mWs) : mObs;
+            if (widened && widened.unsafeMeta) anyUnsafe = true;
+            nextSccSums.set(mk, widened);
+          }
+        }
+        ownRecFixpoint.sccSummaries = nextSccSums;
       }
+      if (anyUnsafe) ownRecFixpoint.topFallback = true;
+      ownRecFixpoint.pass++;
     }
     }
   }
@@ -118792,6 +118718,7 @@ async function runCalleeWalkAndFixpoint(args) {
           funcId: sn.funcId,
           argFnKey: sn.argFnKey,
           pass: sn.rf.pass,
+          topFallback: !!sn.rf.topFallback,
           summary: sn.rf.summary,
           sccSummaries: sn.rf.sccSummaries || null,
           sccMemberCount: sn.rf.sccMembers ? sn.rf.sccMembers.size : 0,
@@ -118829,6 +118756,7 @@ async function runCalleeWalkAndFixpoint(args) {
             funcId: fr.funcId,
             argFnKey: fr.argFnKey || '',
             pass: fr.recFixpoint.pass,
+            topFallback: !!fr.recFixpoint.topFallback,
             summary: fr.recFixpoint.summary,
             sccSummaries: fr.recFixpoint.sccSummaries || null,
             sccMemberCount: fr.recFixpoint.sccMembers ? fr.recFixpoint.sccMembers.size : 0,
@@ -122295,7 +122223,6 @@ module.exports = {
 
 const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
-const BOUNDS = require('../../bounds.js');
 const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
@@ -122547,8 +122474,7 @@ function handleRecursionCutoff(args) {
     rf.cutoffHit = true;
     rf.cutoffCount++;
   }
-  const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
-  const cutoffNeedsUnderApprox = !!(rf && (rf.pass === 1 || (rf.pass < maxRecPasses && !cutoffSummary)));
+  const cutoffNeedsUnderApprox = !!(rf && !rf.topFallback && (rf.pass === 1 || !cutoffSummary));
   const hasRetSpec = !!(retSpec && retSpec.length > 0);
   let recRet = recTaint;
   if (hasRetSpec) {
@@ -122568,7 +122494,7 @@ function handleRecursionCutoff(args) {
   } else if (cutoffNeedsUnderApprox) {
     rf.cutoffUsedRet = true;
     recRet = D.bottom();
-  } else if (rf && rf.pass >= 2 && rf.pass < maxRecPasses && cutoffSummary) {
+  } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
     if (cutoffSummary.ret && cutoffSummary.ret.kind !== D.V.BOTTOM) {
       const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, recChain, reached.labels);
       state = mat.state;
@@ -122706,7 +122632,7 @@ function handleRecursionCutoff(args) {
       forEachMutableArgOid((pi, oid) => {
         if (applyEmptyAccWrite(oid, null, null, null, null)) { rf.cutoffUsedArgObj = true; return false; }
       });
-    } else if (rf && rf.pass >= 2 && rf.pass < maxRecPasses && cutoffSummary) {
+    } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
       forEachMutableArgOid((pi, oid) => {
         const c = D.overlayGet(state.heap, oid);
         if (!c || c.frozen) return;
@@ -123650,6 +123576,9 @@ function buildRecursionFrame(args) {
     rootHeap: isRecursive ? null : state.heap,
     recFixpoint: (!existingRecRoot && !enclosingSccHead && !calleeFn.isAsync && !calleeFn.isGenerator) ? {
       pass: 1,
+      topFallback: false,
+      widenState: { keyGrownOids: new Set(), symKeyGrownParams: new Set() },
+      sccWidenStates: null,
       cutoffHit: false,
       cutoffCount: 0,
       obsCount: 0,
@@ -123688,6 +123617,7 @@ const D = require('../../domain.js');
 const { effectSummaryOf } = require('../effects.js');
 const { getFunctionById, stackHasObjId, callStackAllowsDeepPeerSlots, stateRegsMentionObjId } = require('../primitives.js');
 const { buildDefs, computeBlockLiveIn } = require('../../worklist/liveness.js');
+const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 
 function stackAllocMask(cs, bid, heap) {
   if (!cs || cs.length === 0) return 0;
@@ -125276,13 +125206,38 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
   }
 }
 
+function normRecCellKind(kind) {
+  return kind === 'object' ? 'Object' : kind;
+}
+
+function recValueMapSubsumes(newMap, oldMap, typeDB) {
+  if (newMap === oldMap || !newMap) return true;
+  if (!oldMap) {
+    for (const k in newMap) {
+      if (newMap[k] && newMap[k].kind !== D.V.BOTTOM) return false;
+    }
+    return true;
+  }
+  for (const k in newMap) {
+    const nv = newMap[k];
+    if (!nv || nv.kind === D.V.BOTTOM) continue;
+    const ov = oldMap[k];
+    if (!ov || !D.leq(nv, ov, typeDB, null, true)) return false;
+  }
+  return true;
+}
+
 function recCellSubsumes(newCell, oldCell, typeDB, diag) {
   if (newCell === oldCell) return true;
   if (!newCell) return true;
   if (!oldCell) { if (diag) diag.reason = 'missingOldCell'; return false; }
-  if (newCell.kind !== oldCell.kind) { if (diag) diag.reason = 'kind:' + newCell.kind + '!==' + oldCell.kind; return false; }
-  if (newCell.getters !== oldCell.getters || newCell.setters !== oldCell.setters) {
-    if (diag) diag.reason = 'metaDiff(g=' + (newCell.getters !== oldCell.getters) + ',s=' + (newCell.setters !== oldCell.setters) + ')';
+  const newKind = normRecCellKind(newCell.kind);
+  const oldKind = normRecCellKind(oldCell.kind);
+  if (newKind !== oldKind) { if (diag) diag.reason = 'kind:' + newCell.kind + '!==' + oldCell.kind; return false; }
+  const gOk = recValueMapSubsumes(newCell.getters, oldCell.getters, typeDB);
+  const sOk = recValueMapSubsumes(newCell.setters, oldCell.setters, typeDB);
+  if (!gOk || !sOk) {
+    if (diag) diag.reason = 'metaDiff(g=' + (!gOk) + ',s=' + (!sOk) + ')';
     return false;
   }
   if (newCell.protoUnknown && !oldCell.protoUnknown) {
@@ -125300,13 +125255,15 @@ function recCellSubsumes(newCell, oldCell, typeDB, diag) {
     }
   }
   const newPo = newCell.meta && newCell.meta.protoOpaque;
+  const oldPo = oldCell.meta && oldCell.meta.protoOpaque;
+  const oldUnboundedProto = !!(oldCell.protoUnknown && !oldPo);
   if (newPo && newPo.kind !== D.V.BOTTOM) {
-    const oldPo = oldCell.meta && oldCell.meta.protoOpaque;
-    if (!oldPo || !D.leq(newPo, oldPo, typeDB, null, true)) {
+    if (!oldUnboundedProto && (!oldPo || !D.leq(newPo, oldPo, typeDB, null, true))) {
       if (diag) diag.reason = 'meta:protoOpaque';
       return false;
     }
   }
+  const oldCwKey = oldCell.meta && oldCell.meta.computedWriteKey;
   if (newCell.fields) {
     for (const k in newCell.fields) {
       const nv = newCell.fields[k];
@@ -125315,12 +125272,13 @@ function recCellSubsumes(newCell, oldCell, typeDB, diag) {
       if (ov) {
         if (!D.leq(nv, ov, typeDB, null, true)) { if (diag) diag.reason = 'field:' + k; return false; }
       } else {
-        const isArrIdx = (oldCell.kind === 'Array' || oldCell.kind === 'TypedArray' || oldCell.kind === 'Arguments') &&
+        const isArrIdx = (oldKind === 'Array' || oldKind === 'TypedArray' || oldKind === 'Arguments') &&
           /^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295;
         const anyVal = oldCell.meta && (isArrIdx || oldCell.meta.widened) ? oldCell.meta.any : null;
         const cw = oldCell.meta && oldCell.meta.computedWrite;
-        const covered = (anyVal && D.leq(nv, anyVal, typeDB, null, true)) ||
-          (cw && D.leq(nv, cw, typeDB, null, true));
+        const cwCoversKey = !!(cw && (!oldCwKey || cwKeyCouldMatchProp(oldCwKey, k)) &&
+          D.leq(nv, cw, typeDB, null, true));
+        const covered = (anyVal && D.leq(nv, anyVal, typeDB, null, true)) || cwCoversKey;
         if (!covered) { if (diag) diag.reason = 'newField:' + k; return false; }
       }
     }
@@ -125332,6 +125290,13 @@ function recCellSubsumes(newCell, oldCell, typeDB, diag) {
       if (!nm || nm.kind === D.V.BOTTOM) continue;
       const om = oldCell.meta ? oldCell.meta[mk] : undefined;
       if (!om || !D.leq(nm, om, typeDB, null, true)) { if (diag) diag.reason = 'meta:' + mk; return false; }
+      if (mk === 'computedWrite' && oldCwKey && oldCwKey.kind !== D.V.BOTTOM) {
+        const newCwKey = newCell.meta.computedWriteKey;
+        if (!newCwKey || newCwKey.kind === D.V.BOTTOM || !D.leq(newCwKey, oldCwKey, typeDB, null, true)) {
+          if (diag) diag.reason = 'meta:computedWriteKey';
+          return false;
+        }
+      }
     }
   }
   return true;
@@ -125378,7 +125343,10 @@ function recSummarySubsumes(obs, prevSummary, typeDB, diag) {
       if (!prevSm) { if (diag) diag.reason = 'argSym:' + pi; return false; }
       for (const [sk, sv] of sm.syms) {
         const psv = prevSm.syms && prevSm.syms.get(sk);
-        if (!psv || !D.leq(sv, psv, typeDB, null, true)) {
+        const coveredByKey = !!(psv && D.leq(sv, psv, typeDB, null, true));
+        const coveredByAny = !!(prevSm.anySymbol && prevSm.anySymbol.kind !== D.V.BOTTOM &&
+          D.leq(sv, prevSm.anySymbol, typeDB, null, true));
+        if (!coveredByKey && !coveredByAny) {
           if (diag) diag.reason = 'argSymKey:' + pi + ':' + sk;
           return false;
         }
@@ -125421,7 +125389,7 @@ function isEmptyPlainRecCell(c) {
   return true;
 }
 
-function widenRecSummary(prev, obs, typeDB) {
+function widenRecSummary(prev, obs, typeDB, widenState) {
   const combineVal = (oldV, newV) => {
     if (!oldV || oldV.kind === D.V.BOTTOM) return newV || null;
     if (!newV || newV.kind === D.V.BOTTOM) return oldV;
@@ -125482,7 +125450,36 @@ function widenRecSummary(prev, obs, typeDB) {
     }
   };
   if (prev.argSymMutated) for (const [pi, sm] of prev.argSymMutated) mergeSm(pi, sm);
-  if (obs.argSymMutated) for (const [pi, sm] of obs.argSymMutated) mergeSm(pi, sm);
+  if (obs.argSymMutated) {
+    for (const [pi, sm] of obs.argSymMutated) {
+      const prevSm = prev.argSymMutated && prev.argSymMutated.get(pi);
+      let addedNewSymKey = false;
+      if (prevSm && sm.syms) {
+        for (const [sk, sv] of sm.syms) {
+          if (!sv || sv.kind === D.V.BOTTOM) continue;
+          if (prevSm.syms && prevSm.syms.has(sk)) continue;
+          if (prevSm.anySymbol && prevSm.anySymbol.kind !== D.V.BOTTOM &&
+              D.leq(sv, prevSm.anySymbol, typeDB, null, true)) continue;
+          addedNewSymKey = true;
+          break;
+        }
+      }
+      mergeSm(pi, sm);
+      if (addedNewSymKey && widenState && widenState.symKeyGrownParams) {
+        if (widenState.symKeyGrownParams.has(pi)) {
+          const dst = argSymMutated.get(pi);
+          if (dst && dst.syms.size > 0) {
+            for (const [, sv] of dst.syms) {
+              dst.anySymbol = combineVal(dst.anySymbol, sv);
+            }
+            dst.syms.clear();
+          }
+        } else {
+          widenState.symKeyGrownParams.add(pi);
+        }
+      }
+    }
+  }
   const seenArgKinds = new Map();
   for (const [pi, sk] of prev.seenArgKinds) seenArgKinds.set(pi, new Set(sk));
   for (const [pi, sk] of obs.seenArgKinds) {
@@ -125490,6 +125487,7 @@ function widenRecSummary(prev, obs, typeDB) {
     if (!dst) { dst = new Set(); seenArgKinds.set(pi, dst); }
     for (const k of sk) dst.add(k);
   }
+  let unsafeMeta = !!(prev.unsafeMeta || obs.unsafeMeta);
   const cells = new Map();
   for (const [oid, c] of prev.cells) cells.set(oid, c);
   for (const [oid, c] of obs.cells) {
@@ -125502,7 +125500,97 @@ function widenRecSummary(prev, obs, typeDB) {
     if (!pc || isEmptyPlainRecCell(pc)) {
       cells.set(oid, c);
     } else if (!recCellSubsumes(c, pc, typeDB)) {
-      cells.set(oid, D.joinObject(pc, c, null, null, { typeDB }, D.widen));
+      const pcKind = normRecCellKind(pc.kind);
+      const cKind = normRecCellKind(c.kind);
+      if (pcKind !== cKind) {
+        unsafeMeta = true;
+        continue;
+      }
+      const isArrLike = pcKind === 'Array' || pcKind === 'TypedArray' || pcKind === 'Arguments';
+      const pcCwKey = pc.meta && pc.meta.computedWriteKey;
+      let addedNewFieldKey = false;
+      if (c.fields) {
+        for (const fk in c.fields) {
+          if (isArrLike && fk === 'length') continue;
+          const nv = c.fields[fk];
+          if (!nv || nv.kind === D.V.BOTTOM) continue;
+          if (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, fk)) continue;
+          const isIdx = isArrLike && /^(?:0|[1-9]\d*)$/.test(fk) && Number(fk) < 4294967295;
+          const anyVal = pc.meta && (isIdx || pc.meta.widened) ? pc.meta.any : null;
+          const cwVal = pc.meta && pc.meta.computedWrite;
+          const coveredByAny = !!(anyVal && D.leq(nv, anyVal, typeDB, null, true));
+          const coveredByCw = !!(cwVal && (!pcCwKey || cwKeyCouldMatchProp(pcCwKey, fk)) &&
+            D.leq(nv, cwVal, typeDB, null, true));
+          if (!coveredByAny && !coveredByCw) {
+            addedNewFieldKey = true;
+            break;
+          }
+        }
+      }
+      let nextCell = D.joinObject(pc, c, null, null, { typeDB }, D.widen);
+      const eitherUnboundedProto = !!(
+        (pc.protoUnknown && !(pc.meta && pc.meta.protoOpaque)) ||
+        (c.protoUnknown && !(c.meta && c.meta.protoOpaque))
+      );
+      if (eitherUnboundedProto && nextCell.meta && Object.prototype.hasOwnProperty.call(nextCell.meta, 'protoOpaque')) {
+        const nm = Object.assign(Object.create(null), nextCell.meta);
+        delete nm.protoOpaque;
+        const copy = Object.assign({}, nextCell);
+        if (Object.keys(nm).length > 0) copy.meta = Object.freeze(nm);
+        else delete copy.meta;
+        nextCell = Object.freeze(copy);
+      }
+      if (addedNewFieldKey && widenState && widenState.keyGrownOids) {
+        if (widenState.keyGrownOids.has(oid)) {
+          let foldedAny = (nextCell.meta && nextCell.meta.any) || null;
+          let foldedCw = (nextCell.meta && nextCell.meta.computedWrite) || null;
+          const nextFields = Object.create(null);
+          if (pc.fields) {
+            for (const fk in pc.fields) {
+              nextFields[fk] = (nextCell.fields && Object.prototype.hasOwnProperty.call(nextCell.fields, fk))
+                ? nextCell.fields[fk]
+                : pc.fields[fk];
+            }
+          }
+          if (nextCell.fields) {
+            for (const fk in nextCell.fields) {
+              if (isArrLike && fk === 'length') continue;
+              const fv = nextCell.fields[fk];
+              if (!fv || fv.kind === D.V.BOTTOM) continue;
+              const isIdx = isArrLike && /^(?:0|[1-9]\d*)$/.test(fk) && Number(fk) < 4294967295;
+              if (isIdx) {
+                foldedAny = combineVal(foldedAny, fv);
+              } else {
+                foldedCw = combineVal(foldedCw, fv);
+              }
+            }
+          }
+          const nextMeta = Object.assign(Object.create(null), nextCell.meta || null);
+          if (isArrLike && foldedAny) {
+            nextMeta.any = foldedAny;
+            nextMeta.widened = D.concrete(true, 'boolean', nextCell.origin || null);
+            nextFields.length = D.interval(0, Infinity, nextCell.origin || null, undefined, true);
+          }
+          if (foldedCw) {
+            nextMeta.computedWrite = foldedCw;
+            delete nextMeta.computedWriteKey;
+            delete nextMeta.cwSpecialTracked;
+            delete nextMeta.cwProto;
+            delete nextMeta.cwCtor;
+            delete nextMeta.cwPrototype;
+          }
+          const copy = Object.assign({}, nextCell, {
+            fields: Object.freeze(nextFields),
+            meta: Object.freeze(nextMeta),
+          });
+          if (foldedCw) delete copy.cwCopiedFrom;
+          if (isArrLike && foldedAny) delete copy.denseBounded;
+          nextCell = Object.freeze(copy);
+        } else {
+          widenState.keyGrownOids.add(oid);
+        }
+      }
+      cells.set(oid, nextCell);
     } else if (fromPeer) {
       cells.set(oid, pc);
     }
@@ -125515,7 +125603,7 @@ function widenRecSummary(prev, obs, typeDB) {
     argSymMutated,
     seenArgKinds,
     cells,
-    unsafeMeta: !!(prev.unsafeMeta || obs.unsafeMeta),
+    unsafeMeta,
     hadNormalReturn: !!(prev.hadNormalReturn || obs.hadNormalReturn),
   };
 }
@@ -127195,7 +127283,8 @@ function lookupCallSummary(args) {
           for (let hi = 0; hi < pm.hitList.length; hi++) {
             const h = pm.hitList[hi];
             const liveRf = findLiveRf(h);
-            if (!liveRf || liveRf.pass !== h.pass || liveRf.summary !== h.summary ||
+            if (!liveRf || liveRf.pass !== h.pass || !!liveRf.topFallback !== !!h.topFallback ||
+                liveRf.summary !== h.summary ||
                 (liveRf.sccSummaries || null) !== (h.sccSummaries || null) ||
                 (liveRf.sccMembers ? liveRf.sccMembers.size : 0) !== (h.sccMemberCount || 0)) {
               if (needPassDetail) lastPassFailDetail = 'hitList:' + h.funcId + '(p' + h.pass + ')';

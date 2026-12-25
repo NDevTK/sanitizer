@@ -13,8 +13,6 @@
 const D = require('../domain.js');
 const SMT = require('../smt.js');
 const { REASONS } = require('../assumptions.js');
-const BOUNDS = require('../bounds.js');
-const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = BOUNDS;
 const PRIM = require('./primitives.js');
 const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
@@ -1343,15 +1341,9 @@ function createCells(deps) {
 
     const prevHeap = state.heap;
     const mutatedKeys = new Set();
-    let processed = 0;
     let nextState = state;
-    let hitLimit = false;
-    while (queue.length > 0) {
-      if (processed >= OPAQUE_ARG_MUTATION_CELL_LIMIT) {
-        hitLimit = true;
-        break;
-      }
-      const oid = queue.shift();
+    for (let qi = 0; qi < queue.length; qi++) {
+      const oid = queue[qi];
       const ac = D.overlayGet(nextState.heap, oid);
       if (!ac) continue;
       if (ac.isDomCell || ac.kind === 'ClosureCell' || ac.kind === 'Env' ||
@@ -1390,7 +1382,6 @@ function createCells(deps) {
       }
       D.forEachCellValue(ac, enqueueVal);
       if (ac.frozen) continue;
-      processed++;
 
       const nf = Object.assign(Object.create(null), ac.fields || null);
       if (ac.fields) {
@@ -1440,14 +1431,6 @@ function createCells(deps) {
       const isDocOrWin = dv.typeName === 'Document' || dv.typeName === 'Window' ||
         dv.domCell === 'dom:global:document' || dv.domCell === 'dom:global:window';
       nextState = markDomAttrsDirty(nextState, dv, null, isDocOrWin);
-    }
-    if (hitLimit) {
-      BOUNDS.bounded(
-        ctx, REASONS.HEAP_ESCAPE, 'OPAQUE_ARG_MUTATION_CELL_LIMIT',
-        'opaque-call argument mutation traversal hit OPAQUE_ARG_MUTATION_CELL_LIMIT (' +
-          OPAQUE_ARG_MUTATION_CELL_LIMIT + ') — deeper reachable objects were not marked',
-        loc
-      );
     }
     if (mutatedKeys.size > 0) {
       if (ctx) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;

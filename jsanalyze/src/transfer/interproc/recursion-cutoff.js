@@ -9,7 +9,6 @@
 
 const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
-const BOUNDS = require('../../bounds.js');
 const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
@@ -261,8 +260,7 @@ function handleRecursionCutoff(args) {
     rf.cutoffHit = true;
     rf.cutoffCount++;
   }
-  const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
-  const cutoffNeedsUnderApprox = !!(rf && (rf.pass === 1 || (rf.pass < maxRecPasses && !cutoffSummary)));
+  const cutoffNeedsUnderApprox = !!(rf && !rf.topFallback && (rf.pass === 1 || !cutoffSummary));
   const hasRetSpec = !!(retSpec && retSpec.length > 0);
   let recRet = recTaint;
   if (hasRetSpec) {
@@ -282,7 +280,7 @@ function handleRecursionCutoff(args) {
   } else if (cutoffNeedsUnderApprox) {
     rf.cutoffUsedRet = true;
     recRet = D.bottom();
-  } else if (rf && rf.pass >= 2 && rf.pass < maxRecPasses && cutoffSummary) {
+  } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
     if (cutoffSummary.ret && cutoffSummary.ret.kind !== D.V.BOTTOM) {
       const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, recChain, reached.labels);
       state = mat.state;
@@ -420,7 +418,7 @@ function handleRecursionCutoff(args) {
       forEachMutableArgOid((pi, oid) => {
         if (applyEmptyAccWrite(oid, null, null, null, null)) { rf.cutoffUsedArgObj = true; return false; }
       });
-    } else if (rf && rf.pass >= 2 && rf.pass < maxRecPasses && cutoffSummary) {
+    } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
       forEachMutableArgOid((pi, oid) => {
         const c = D.overlayGet(state.heap, oid);
         if (!c || c.frozen) return;

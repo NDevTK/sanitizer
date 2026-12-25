@@ -872,6 +872,9 @@ function buildRecursionFrame(args) {
     rootHeap: isRecursive ? null : state.heap,
     recFixpoint: (!existingRecRoot && !enclosingSccHead && !calleeFn.isAsync && !calleeFn.isGenerator) ? {
       pass: 1,
+      topFallback: false,
+      widenState: { keyGrownOids: new Set(), symKeyGrownParams: new Set() },
+      sccWidenStates: null,
       cutoffHit: false,
       cutoffCount: 0,
       obsCount: 0,

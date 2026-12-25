@@ -7,8 +7,6 @@
 'use strict';
 
 const D = require('../../domain.js');
-const BOUNDS = require('../../bounds.js');
-const { REASONS } = require('../../assumptions.js');
 const {
   attachParamValId,
   cloneRecPassObs,
@@ -512,10 +510,10 @@ async function runCalleeWalkAndFixpoint(args) {
         if (mObs && mObs.unsafeMeta) { p1Unsafe = true; break; }
       }
     }
-    const maxRecPasses = BOUNDS.RECURSION_FIXPOINT_MAX_PASSES;
     if (p1Unsafe) {
       if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, 1, false, ownRecFixpoint.obs.unsafeMeta ? 'unsafeMeta' : 'noBaseCaseReturn');
-      ownRecFixpoint.pass = maxRecPasses;
+      ownRecFixpoint.topFallback = true;
+      ownRecFixpoint.pass = 2;
     } else {
       ownRecFixpoint.summary = ownRecFixpoint.obs;
       if ((ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) ||
@@ -532,7 +530,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       ownRecFixpoint.pass = 2;
     }
-    while (ownRecFixpoint.pass <= maxRecPasses) {
+    while (true) {
       if (checkBudget(ctx.budget, calleeFn, null, false)) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
         break;
@@ -567,14 +565,8 @@ async function runCalleeWalkAndFixpoint(args) {
       pathPrunedBefore = ctx.epochs.pathPruned || 0;
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
-      if (ownRecFixpoint.pass >= maxRecPasses) {
-        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, maxRecPasses, false, 'pass6TopFallback');
-        BOUNDS.bounded(
-          ctx, REASONS.UNIMPLEMENTED, 'RECURSION_FIXPOINT_MAX_PASSES',
-          'recursive fixpoint for `' + (calleeFn.name || calleeFn.id) + '` exceeded RECURSION_FIXPOINT_MAX_PASSES (' +
-            maxRecPasses + ') — fell back to conservative top summary',
-          loc
-        );
+      if (ownRecFixpoint.topFallback) {
+        if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'topFallback');
         break;
       }
       const postAnc = findAncestorInPass1Cutoff();
@@ -611,31 +603,36 @@ async function runCalleeWalkAndFixpoint(args) {
         const failR = ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason);
         profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, failR);
       }
-      if (ownRecFixpoint.pass < maxRecPasses - 1) {
-        ownRecFixpoint.summary = widenRecSummary(ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB);
-        let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
-        if ((ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) ||
-            (ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0)) {
-          const nextSccSums = new Map();
-          if (ownRecFixpoint.sccSummaries) {
-            for (const [mk, ps] of ownRecFixpoint.sccSummaries) nextSccSums.set(mk, ps);
-          }
-          if (ownRecFixpoint.sccObs) {
-            if (!ownRecFixpoint.sccMembers) ownRecFixpoint.sccMembers = new Set();
-            for (const [mk, mObs] of ownRecFixpoint.sccObs) {
-              ownRecFixpoint.sccMembers.add(mk);
-              const prevS = nextSccSums.get(mk);
-              const widened = prevS ? widenRecSummary(prevS, mObs, ctx.typeDB) : mObs;
-              if (widened && widened.unsafeMeta) anyUnsafe = true;
-              nextSccSums.set(mk, widened);
-            }
-          }
-          ownRecFixpoint.sccSummaries = nextSccSums;
+      ownRecFixpoint.summary = widenRecSummary(
+        ownRecFixpoint.summary, ownRecFixpoint.obs, ctx.typeDB, ownRecFixpoint.widenState
+      );
+      let anyUnsafe = !!ownRecFixpoint.summary.unsafeMeta;
+      if ((ownRecFixpoint.sccMembers && ownRecFixpoint.sccMembers.size > 0) ||
+          (ownRecFixpoint.sccObs && ownRecFixpoint.sccObs.size > 0)) {
+        const nextSccSums = new Map();
+        if (ownRecFixpoint.sccSummaries) {
+          for (const [mk, ps] of ownRecFixpoint.sccSummaries) nextSccSums.set(mk, ps);
         }
-        ownRecFixpoint.pass = anyUnsafe ? maxRecPasses : (ownRecFixpoint.pass + 1);
-      } else {
-        ownRecFixpoint.pass = maxRecPasses;
+        if (ownRecFixpoint.sccObs) {
+          if (!ownRecFixpoint.sccMembers) ownRecFixpoint.sccMembers = new Set();
+          if (!ownRecFixpoint.sccWidenStates) ownRecFixpoint.sccWidenStates = new Map();
+          for (const [mk, mObs] of ownRecFixpoint.sccObs) {
+            ownRecFixpoint.sccMembers.add(mk);
+            const prevS = nextSccSums.get(mk);
+            let mWs = ownRecFixpoint.sccWidenStates.get(mk);
+            if (!mWs) {
+              mWs = { keyGrownOids: new Set(), symKeyGrownParams: new Set() };
+              ownRecFixpoint.sccWidenStates.set(mk, mWs);
+            }
+            const widened = prevS ? widenRecSummary(prevS, mObs, ctx.typeDB, mWs) : mObs;
+            if (widened && widened.unsafeMeta) anyUnsafe = true;
+            nextSccSums.set(mk, widened);
+          }
+        }
+        ownRecFixpoint.sccSummaries = nextSccSums;
       }
+      if (anyUnsafe) ownRecFixpoint.topFallback = true;
+      ownRecFixpoint.pass++;
     }
     }
   }
@@ -662,6 +659,7 @@ async function runCalleeWalkAndFixpoint(args) {
           funcId: sn.funcId,
           argFnKey: sn.argFnKey,
           pass: sn.rf.pass,
+          topFallback: !!sn.rf.topFallback,
           summary: sn.rf.summary,
           sccSummaries: sn.rf.sccSummaries || null,
           sccMemberCount: sn.rf.sccMembers ? sn.rf.sccMembers.size : 0,
@@ -699,6 +697,7 @@ async function runCalleeWalkAndFixpoint(args) {
             funcId: fr.funcId,
             argFnKey: fr.argFnKey || '',
             pass: fr.recFixpoint.pass,
+            topFallback: !!fr.recFixpoint.topFallback,
             summary: fr.recFixpoint.summary,
             sccSummaries: fr.recFixpoint.sccSummaries || null,
             sccMemberCount: fr.recFixpoint.sccMembers ? fr.recFixpoint.sccMembers.size : 0,

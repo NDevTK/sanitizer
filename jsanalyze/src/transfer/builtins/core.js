@@ -645,12 +645,12 @@ function createCoreBuiltins(deps) {
     let canReject = false;
     let definiteReject = false;
     const seen = new Set();
+    const seenBoxes = new Set();
     const adoptedObjIds = new Set();
     const checkedNonThenableObjIds = new Set();
     const queue = [rawVal];
     let qHead = 0;
-    let steps = 0;
-    let truncated = null;
+    let budgetTruncated = null;
     const addFul = (v) => {
       if (!v || v.kind === D.V.BOTTOM) return;
       canFulfill = true;
@@ -677,6 +677,10 @@ function createCoreBuiltins(deps) {
         !!cur.resolutionValue || !!cur.rejectionValue;
       if (isPromise) {
         const box = cur._promiseBox || null;
+        if (box) {
+          if (seenBoxes.has(box) && !cur.resolutionValue && !cur.rejectionValue && !cur.innerType) continue;
+          seenBoxes.add(box);
+        }
         const f = (box && box.value)
           ? (cur.resolutionValue ? D.join(cur.resolutionValue, box.value, ctx.typeDB) : box.value)
           : cur.resolutionValue;
@@ -714,12 +718,11 @@ function createCoreBuiltins(deps) {
       if (cur.kind === D.V.OBJECT && cur.objId) {
         if (adoptedObjIds.has(cur.objId)) continue;
         if (!checkedNonThenableObjIds.has(cur.objId)) {
-          if (steps >= BOUNDS.PROMISE_UNWRAP_STEP_LIMIT) {
-            if (!truncated) truncated = [];
-            truncated.push(cur);
+          if (ctx && ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+            if (!budgetTruncated) budgetTruncated = [];
+            budgetTruncated.push(cur);
             continue;
           }
-          steps++;
           const adopted = await promiseResolvedWith(ctx, curState, instr, cur, loc, tag || 'pout');
           if (adopted) {
             adoptedObjIds.add(cur.objId);
@@ -732,22 +735,15 @@ function createCoreBuiltins(deps) {
       }
       addFul(cur);
     }
-    if (truncated && truncated.length > 0) {
+    if (budgetTruncated && budgetTruncated.length > 0) {
       const remLabels = new Set();
       const remIds = [];
       const remIdSet = new Set();
       const addId = (id) => {
         if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
       };
-      const a = BOUNDS.bounded(
-        ctx, REASONS.UNIMPLEMENTED, 'PROMISE_UNWRAP_STEP_LIMIT',
-        'promise outcome unwrapping exceeded PROMISE_UNWRAP_STEP_LIMIT (' +
-          BOUNDS.PROMISE_UNWRAP_STEP_LIMIT + '); remaining promise/thenable outcomes folded conservatively',
-        loc
-      );
-      if (a) addId(a.id);
       const remSeen = new Set();
-      const remStack = truncated.slice();
+      const remStack = budgetTruncated.slice();
       while (remStack.length > 0) {
         const rv = remStack.pop();
         if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;

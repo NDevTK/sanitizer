@@ -11,6 +11,7 @@ const D = require('../../domain.js');
 const { effectSummaryOf } = require('../effects.js');
 const { getFunctionById, stackHasObjId, callStackAllowsDeepPeerSlots, stateRegsMentionObjId } = require('../primitives.js');
 const { buildDefs, computeBlockLiveIn } = require('../../worklist/liveness.js');
+const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 
 function stackAllocMask(cs, bid, heap) {
   if (!cs || cs.length === 0) return 0;
@@ -1599,13 +1600,38 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
   }
 }
 
+function normRecCellKind(kind) {
+  return kind === 'object' ? 'Object' : kind;
+}
+
+function recValueMapSubsumes(newMap, oldMap, typeDB) {
+  if (newMap === oldMap || !newMap) return true;
+  if (!oldMap) {
+    for (const k in newMap) {
+      if (newMap[k] && newMap[k].kind !== D.V.BOTTOM) return false;
+    }
+    return true;
+  }
+  for (const k in newMap) {
+    const nv = newMap[k];
+    if (!nv || nv.kind === D.V.BOTTOM) continue;
+    const ov = oldMap[k];
+    if (!ov || !D.leq(nv, ov, typeDB, null, true)) return false;
+  }
+  return true;
+}
+
 function recCellSubsumes(newCell, oldCell, typeDB, diag) {
   if (newCell === oldCell) return true;
   if (!newCell) return true;
   if (!oldCell) { if (diag) diag.reason = 'missingOldCell'; return false; }
-  if (newCell.kind !== oldCell.kind) { if (diag) diag.reason = 'kind:' + newCell.kind + '!==' + oldCell.kind; return false; }
-  if (newCell.getters !== oldCell.getters || newCell.setters !== oldCell.setters) {
-    if (diag) diag.reason = 'metaDiff(g=' + (newCell.getters !== oldCell.getters) + ',s=' + (newCell.setters !== oldCell.setters) + ')';
+  const newKind = normRecCellKind(newCell.kind);
+  const oldKind = normRecCellKind(oldCell.kind);
+  if (newKind !== oldKind) { if (diag) diag.reason = 'kind:' + newCell.kind + '!==' + oldCell.kind; return false; }
+  const gOk = recValueMapSubsumes(newCell.getters, oldCell.getters, typeDB);
+  const sOk = recValueMapSubsumes(newCell.setters, oldCell.setters, typeDB);
+  if (!gOk || !sOk) {
+    if (diag) diag.reason = 'metaDiff(g=' + (!gOk) + ',s=' + (!sOk) + ')';
     return false;
   }
   if (newCell.protoUnknown && !oldCell.protoUnknown) {
@@ -1623,13 +1649,15 @@ function recCellSubsumes(newCell, oldCell, typeDB, diag) {
     }
   }
   const newPo = newCell.meta && newCell.meta.protoOpaque;
+  const oldPo = oldCell.meta && oldCell.meta.protoOpaque;
+  const oldUnboundedProto = !!(oldCell.protoUnknown && !oldPo);
   if (newPo && newPo.kind !== D.V.BOTTOM) {
-    const oldPo = oldCell.meta && oldCell.meta.protoOpaque;
-    if (!oldPo || !D.leq(newPo, oldPo, typeDB, null, true)) {
+    if (!oldUnboundedProto && (!oldPo || !D.leq(newPo, oldPo, typeDB, null, true))) {
       if (diag) diag.reason = 'meta:protoOpaque';
       return false;
     }
   }
+  const oldCwKey = oldCell.meta && oldCell.meta.computedWriteKey;
   if (newCell.fields) {
     for (const k in newCell.fields) {
       const nv = newCell.fields[k];
@@ -1638,12 +1666,13 @@ function recCellSubsumes(newCell, oldCell, typeDB, diag) {
       if (ov) {
         if (!D.leq(nv, ov, typeDB, null, true)) { if (diag) diag.reason = 'field:' + k; return false; }
       } else {
-        const isArrIdx = (oldCell.kind === 'Array' || oldCell.kind === 'TypedArray' || oldCell.kind === 'Arguments') &&
+        const isArrIdx = (oldKind === 'Array' || oldKind === 'TypedArray' || oldKind === 'Arguments') &&
           /^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295;
         const anyVal = oldCell.meta && (isArrIdx || oldCell.meta.widened) ? oldCell.meta.any : null;
         const cw = oldCell.meta && oldCell.meta.computedWrite;
-        const covered = (anyVal && D.leq(nv, anyVal, typeDB, null, true)) ||
-          (cw && D.leq(nv, cw, typeDB, null, true));
+        const cwCoversKey = !!(cw && (!oldCwKey || cwKeyCouldMatchProp(oldCwKey, k)) &&
+          D.leq(nv, cw, typeDB, null, true));
+        const covered = (anyVal && D.leq(nv, anyVal, typeDB, null, true)) || cwCoversKey;
         if (!covered) { if (diag) diag.reason = 'newField:' + k; return false; }
       }
     }
@@ -1655,6 +1684,13 @@ function recCellSubsumes(newCell, oldCell, typeDB, diag) {
       if (!nm || nm.kind === D.V.BOTTOM) continue;
       const om = oldCell.meta ? oldCell.meta[mk] : undefined;
       if (!om || !D.leq(nm, om, typeDB, null, true)) { if (diag) diag.reason = 'meta:' + mk; return false; }
+      if (mk === 'computedWrite' && oldCwKey && oldCwKey.kind !== D.V.BOTTOM) {
+        const newCwKey = newCell.meta.computedWriteKey;
+        if (!newCwKey || newCwKey.kind === D.V.BOTTOM || !D.leq(newCwKey, oldCwKey, typeDB, null, true)) {
+          if (diag) diag.reason = 'meta:computedWriteKey';
+          return false;
+        }
+      }
     }
   }
   return true;
@@ -1701,7 +1737,10 @@ function recSummarySubsumes(obs, prevSummary, typeDB, diag) {
       if (!prevSm) { if (diag) diag.reason = 'argSym:' + pi; return false; }
       for (const [sk, sv] of sm.syms) {
         const psv = prevSm.syms && prevSm.syms.get(sk);
-        if (!psv || !D.leq(sv, psv, typeDB, null, true)) {
+        const coveredByKey = !!(psv && D.leq(sv, psv, typeDB, null, true));
+        const coveredByAny = !!(prevSm.anySymbol && prevSm.anySymbol.kind !== D.V.BOTTOM &&
+          D.leq(sv, prevSm.anySymbol, typeDB, null, true));
+        if (!coveredByKey && !coveredByAny) {
           if (diag) diag.reason = 'argSymKey:' + pi + ':' + sk;
           return false;
         }
@@ -1744,7 +1783,7 @@ function isEmptyPlainRecCell(c) {
   return true;
 }
 
-function widenRecSummary(prev, obs, typeDB) {
+function widenRecSummary(prev, obs, typeDB, widenState) {
   const combineVal = (oldV, newV) => {
     if (!oldV || oldV.kind === D.V.BOTTOM) return newV || null;
     if (!newV || newV.kind === D.V.BOTTOM) return oldV;
@@ -1805,7 +1844,36 @@ function widenRecSummary(prev, obs, typeDB) {
     }
   };
   if (prev.argSymMutated) for (const [pi, sm] of prev.argSymMutated) mergeSm(pi, sm);
-  if (obs.argSymMutated) for (const [pi, sm] of obs.argSymMutated) mergeSm(pi, sm);
+  if (obs.argSymMutated) {
+    for (const [pi, sm] of obs.argSymMutated) {
+      const prevSm = prev.argSymMutated && prev.argSymMutated.get(pi);
+      let addedNewSymKey = false;
+      if (prevSm && sm.syms) {
+        for (const [sk, sv] of sm.syms) {
+          if (!sv || sv.kind === D.V.BOTTOM) continue;
+          if (prevSm.syms && prevSm.syms.has(sk)) continue;
+          if (prevSm.anySymbol && prevSm.anySymbol.kind !== D.V.BOTTOM &&
+              D.leq(sv, prevSm.anySymbol, typeDB, null, true)) continue;
+          addedNewSymKey = true;
+          break;
+        }
+      }
+      mergeSm(pi, sm);
+      if (addedNewSymKey && widenState && widenState.symKeyGrownParams) {
+        if (widenState.symKeyGrownParams.has(pi)) {
+          const dst = argSymMutated.get(pi);
+          if (dst && dst.syms.size > 0) {
+            for (const [, sv] of dst.syms) {
+              dst.anySymbol = combineVal(dst.anySymbol, sv);
+            }
+            dst.syms.clear();
+          }
+        } else {
+          widenState.symKeyGrownParams.add(pi);
+        }
+      }
+    }
+  }
   const seenArgKinds = new Map();
   for (const [pi, sk] of prev.seenArgKinds) seenArgKinds.set(pi, new Set(sk));
   for (const [pi, sk] of obs.seenArgKinds) {
@@ -1813,6 +1881,7 @@ function widenRecSummary(prev, obs, typeDB) {
     if (!dst) { dst = new Set(); seenArgKinds.set(pi, dst); }
     for (const k of sk) dst.add(k);
   }
+  let unsafeMeta = !!(prev.unsafeMeta || obs.unsafeMeta);
   const cells = new Map();
   for (const [oid, c] of prev.cells) cells.set(oid, c);
   for (const [oid, c] of obs.cells) {
@@ -1825,7 +1894,97 @@ function widenRecSummary(prev, obs, typeDB) {
     if (!pc || isEmptyPlainRecCell(pc)) {
       cells.set(oid, c);
     } else if (!recCellSubsumes(c, pc, typeDB)) {
-      cells.set(oid, D.joinObject(pc, c, null, null, { typeDB }, D.widen));
+      const pcKind = normRecCellKind(pc.kind);
+      const cKind = normRecCellKind(c.kind);
+      if (pcKind !== cKind) {
+        unsafeMeta = true;
+        continue;
+      }
+      const isArrLike = pcKind === 'Array' || pcKind === 'TypedArray' || pcKind === 'Arguments';
+      const pcCwKey = pc.meta && pc.meta.computedWriteKey;
+      let addedNewFieldKey = false;
+      if (c.fields) {
+        for (const fk in c.fields) {
+          if (isArrLike && fk === 'length') continue;
+          const nv = c.fields[fk];
+          if (!nv || nv.kind === D.V.BOTTOM) continue;
+          if (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, fk)) continue;
+          const isIdx = isArrLike && /^(?:0|[1-9]\d*)$/.test(fk) && Number(fk) < 4294967295;
+          const anyVal = pc.meta && (isIdx || pc.meta.widened) ? pc.meta.any : null;
+          const cwVal = pc.meta && pc.meta.computedWrite;
+          const coveredByAny = !!(anyVal && D.leq(nv, anyVal, typeDB, null, true));
+          const coveredByCw = !!(cwVal && (!pcCwKey || cwKeyCouldMatchProp(pcCwKey, fk)) &&
+            D.leq(nv, cwVal, typeDB, null, true));
+          if (!coveredByAny && !coveredByCw) {
+            addedNewFieldKey = true;
+            break;
+          }
+        }
+      }
+      let nextCell = D.joinObject(pc, c, null, null, { typeDB }, D.widen);
+      const eitherUnboundedProto = !!(
+        (pc.protoUnknown && !(pc.meta && pc.meta.protoOpaque)) ||
+        (c.protoUnknown && !(c.meta && c.meta.protoOpaque))
+      );
+      if (eitherUnboundedProto && nextCell.meta && Object.prototype.hasOwnProperty.call(nextCell.meta, 'protoOpaque')) {
+        const nm = Object.assign(Object.create(null), nextCell.meta);
+        delete nm.protoOpaque;
+        const copy = Object.assign({}, nextCell);
+        if (Object.keys(nm).length > 0) copy.meta = Object.freeze(nm);
+        else delete copy.meta;
+        nextCell = Object.freeze(copy);
+      }
+      if (addedNewFieldKey && widenState && widenState.keyGrownOids) {
+        if (widenState.keyGrownOids.has(oid)) {
+          let foldedAny = (nextCell.meta && nextCell.meta.any) || null;
+          let foldedCw = (nextCell.meta && nextCell.meta.computedWrite) || null;
+          const nextFields = Object.create(null);
+          if (pc.fields) {
+            for (const fk in pc.fields) {
+              nextFields[fk] = (nextCell.fields && Object.prototype.hasOwnProperty.call(nextCell.fields, fk))
+                ? nextCell.fields[fk]
+                : pc.fields[fk];
+            }
+          }
+          if (nextCell.fields) {
+            for (const fk in nextCell.fields) {
+              if (isArrLike && fk === 'length') continue;
+              const fv = nextCell.fields[fk];
+              if (!fv || fv.kind === D.V.BOTTOM) continue;
+              const isIdx = isArrLike && /^(?:0|[1-9]\d*)$/.test(fk) && Number(fk) < 4294967295;
+              if (isIdx) {
+                foldedAny = combineVal(foldedAny, fv);
+              } else {
+                foldedCw = combineVal(foldedCw, fv);
+              }
+            }
+          }
+          const nextMeta = Object.assign(Object.create(null), nextCell.meta || null);
+          if (isArrLike && foldedAny) {
+            nextMeta.any = foldedAny;
+            nextMeta.widened = D.concrete(true, 'boolean', nextCell.origin || null);
+            nextFields.length = D.interval(0, Infinity, nextCell.origin || null, undefined, true);
+          }
+          if (foldedCw) {
+            nextMeta.computedWrite = foldedCw;
+            delete nextMeta.computedWriteKey;
+            delete nextMeta.cwSpecialTracked;
+            delete nextMeta.cwProto;
+            delete nextMeta.cwCtor;
+            delete nextMeta.cwPrototype;
+          }
+          const copy = Object.assign({}, nextCell, {
+            fields: Object.freeze(nextFields),
+            meta: Object.freeze(nextMeta),
+          });
+          if (foldedCw) delete copy.cwCopiedFrom;
+          if (isArrLike && foldedAny) delete copy.denseBounded;
+          nextCell = Object.freeze(copy);
+        } else {
+          widenState.keyGrownOids.add(oid);
+        }
+      }
+      cells.set(oid, nextCell);
     } else if (fromPeer) {
       cells.set(oid, pc);
     }
@@ -1838,7 +1997,7 @@ function widenRecSummary(prev, obs, typeDB) {
     argSymMutated,
     seenArgKinds,
     cells,
-    unsafeMeta: !!(prev.unsafeMeta || obs.unsafeMeta),
+    unsafeMeta,
     hadNormalReturn: !!(prev.hadNormalReturn || obs.hadNormalReturn),
   };
 }

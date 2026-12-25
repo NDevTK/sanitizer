@@ -367,20 +367,19 @@ const tests = [
     },
   },
   {
-    name: 'termination: PROMISE_UNWRAP_STEP_LIMIT raises assumption and preserves labels past the limit',
+    name: 'termination: wide >32 object/thenable promise disjuncts unwrap completely via visited sets without step cap',
     fn: async () => {
       const elems = [];
-      for (let i = 0; i < 36; i++) elems.push('{ k' + i + ': ' + i + ' }');
-      // Place tainted element past PROMISE_UNWRAP_STEP_LIMIT (32) so dropping queued items would lose the flow.
-      elems.push('location.hash');
+      for (let i = 0; i < 40; i++) elems.push('{ k' + i + ': ' + i + ' }');
+      elems.push('{ then: function(res) { res(location.hash); } }');
       const code = 'var arr = [' + elems.join(',') + ']; var p = arr[window.idx]; ' +
         'Promise.all([p]).then(function(vals) { document.body.innerHTML = vals[0]; });';
       const t = await analyze(code, { z3: false, budget: { timeoutMs: 5000 } });
       assertEqual(t.partial, false, 'wide disjunct promise unwrapping must terminate cleanly');
-      assert(t.assumptions.some(a => a.reason === REASONS.UNIMPLEMENTED && /PROMISE_UNWRAP_STEP_LIMIT/.test(a.details)),
-        'exceeding PROMISE_UNWRAP_STEP_LIMIT must raise UNIMPLEMENTED naming the bound');
+      assert(!t.assumptions.some(a => /PROMISE_UNWRAP_STEP_LIMIT/.test(a.details)),
+        'finite >32 promise/thenable disjuncts must unwrap completely without an arbitrary step cap');
       assert(t.taintFlows.length >= 1,
-        'hitting PROMISE_UNWRAP_STEP_LIMIT must preserve remaining taint labels conservatively');
+        'thenable past index 32 must unwrap and preserve taint flow');
     },
   },
   {
@@ -1595,6 +1594,73 @@ const tests = [
       assertEqual(t.partial, false, 'nested independent recursive parser must converge cleanly');
       assertEqual(t.taintFlows.length, 1, 'dirty output must flow while clean call must not suffer taint inflation');
       assert(t.stats.worklist.summaryHits > 0, 'promoted inner recursion summaries must produce summary cache hits');
+    },
+  },
+  {
+    name: 'uncapped finite-graph _via traversal (>35 cells) and finite-height recursion fixpoint convergence (no pass cap)',
+    fn: async () => {
+      // 1. Prototype-pollution `_via` propagates through >32 nested heap cells without truncation.
+      const viaLines = [
+        'var p = JSON.parse(location.hash.slice(1));',
+        'var k1 = p.k1, k2 = p.k2, v = p.v;',
+        'var t = {}; t[k1][k2] = v;',
+        'var root = {}; var cur = root;',
+      ];
+      for (let i = 0; i < 36; i++) {
+        viaLines.push('cur.n = {}; cur = cur.n;');
+      }
+      viaLines.push('cur.leaf = ({}).polluted;');
+      viaLines.push('document.body.innerHTML = JSON.stringify(root);');
+      const tVia = await analyze(viaLines.join('\n'), { z3: false, budget: { timeoutMs: 10000 } });
+      assertEqual(tVia.partial, false, 'deep >32-cell _via propagation must converge cleanly');
+      assert(tVia.taintFlows.length >= 1, 'deep >32-cell tainted leaf must flow through JSON.stringify');
+      assert(tVia.taintFlows.some(f => Array.isArray(f.via) && f.via.length > 0),
+        'deep >32-cell prototype-pollution flow must retain _via provenance without VIA_HEAP_TRAVERSAL_LIMIT');
+      assert(!tVia.assumptions.some(a => /VIA_HEAP_TRAVERSAL_LIMIT/.test(a.details)),
+        'visited-set _via traversal must not emit VIA_HEAP_TRAVERSAL_LIMIT');
+
+      // 2. Recursive function adding growing dynamic concrete keys on a returned object converges via 2-step key widening.
+      const tGrowKeys = await analyze([
+        'function buildKeys(n, acc) {',
+        '  if (n <= 0) return acc;',
+        '  acc["k" + n] = n === 1 ? location.hash.slice(1) : "ok";',
+        '  return buildKeys(n - 1, acc);',
+        '}',
+        'var res = buildKeys(window.depth, {});',
+        'document.body.innerHTML = res[window.pick];',
+      ].join('\n'), { z3: false, closedWorld: true, budget: { timeoutMs: 8000 } });
+      assertEqual(tGrowKeys.partial, false, 'growing concrete-key recursion must converge cleanly via 2-step key widening');
+      assert(tGrowKeys.taintFlows.length >= 1, 'taint written under widened recursive keys must flow');
+      assert(!tGrowKeys.assumptions.some(a => /RECURSION_FIXPOINT_MAX_PASSES/.test(a.details)),
+        'recursion fixpoint must not depend on RECURSION_FIXPOINT_MAX_PASSES');
+
+      // 3. Recursive function mutating dynamic Symbol keys on an accumulator converges via 2-step symbol widening.
+      const tGrowSym = await analyze([
+        'function addSyms(n, acc) {',
+        '  if (n <= 0) return acc;',
+        '  var s = Symbol("s" + n);',
+        '  acc[s] = location.hash.slice(1);',
+        '  return addSyms(n - 1, acc);',
+        '}',
+        'var symBox = addSyms(window.depth, {});',
+        'document.body.innerHTML = symBox[Symbol("any")];',
+      ].join('\n'), { z3: false, closedWorld: true, budget: { timeoutMs: 8000 } });
+      assertEqual(tGrowSym.partial, false, 'growing symbol-key recursion must converge cleanly via 2-step symbol widening');
+      assert(tGrowSym.taintFlows.length >= 1, 'widened anySymbol taint must flow');
+
+      // 4. Recursive function returning objects with getters and dynamic prototypes converges cleanly.
+      const tGetterProto = await analyze([
+        'function mkNode(n) {',
+        '  if (n <= 0) return { get val() { return "base"; } };',
+        '  var sub = mkNode(n - 1);',
+        '  var o = Object.create(window.flag ? window.unknownProto : sub);',
+        '  Object.defineProperty(o, "val", { get: function() { return location.hash.slice(1); } });',
+        '  return o;',
+        '}',
+        'document.body.innerHTML = mkNode(window.depth).val;',
+      ].join('\n'), { z3: false, closedWorld: true, budget: { timeoutMs: 8000 } });
+      assertEqual(tGetterProto.partial, false, 'recursive getter + unbounded protoUnknown must converge cleanly');
+      assert(tGetterProto.taintFlows.length >= 1, 'getter taint from recursive result must flow');
     },
   },
 ];

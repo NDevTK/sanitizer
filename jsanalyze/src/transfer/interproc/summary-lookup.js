@@ -564,7 +564,8 @@ function lookupCallSummary(args) {
           for (let hi = 0; hi < pm.hitList.length; hi++) {
             const h = pm.hitList[hi];
             const liveRf = findLiveRf(h);
-            if (!liveRf || liveRf.pass !== h.pass || liveRf.summary !== h.summary ||
+            if (!liveRf || liveRf.pass !== h.pass || !!liveRf.topFallback !== !!h.topFallback ||
+                liveRf.summary !== h.summary ||
                 (liveRf.sccSummaries || null) !== (h.sccSummaries || null) ||
                 (liveRf.sccMembers ? liveRf.sccMembers.size : 0) !== (h.sccMemberCount || 0)) {
               if (needPassDetail) lastPassFailDetail = 'hitList:' + h.funcId + '(p' + h.pass + ')';

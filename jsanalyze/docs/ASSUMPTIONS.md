@@ -416,10 +416,10 @@ body the analyzer doesn't know:
 The engine conservatively joins all argument taints onto the return value and
 links the `opaque-call` assumption ID directly onto:
 1. the returned abstract value,
-2. reachable mutable heap cells of object-typed arguments (up to
-   `OPAQUE_ARG_MUTATION_CELL_LIMIT`, raising `heap-escape` if truncated), so
-   subsequent property reads on mutated argument objects carry the
-   `opaque-call` assumption ID instead of appearing exact, and
+2. all reachable mutable heap cells of object-typed arguments (traversed once
+   per heap cell via a finite visited set), so subsequent property reads on
+   mutated argument objects carry the `opaque-call` assumption ID instead of
+   appearing exact, and
 3. callbacks passed to opaque callees (e.g. `lib.on('message', fn)`), so
    parameters flowing from those callbacks carry `opaque-call` in addition to
    any callback-parameter precision assumption.
@@ -583,9 +583,6 @@ temporal ordering) is not yet wired up.
 Concrete current triggers:
 - Unmodeled exotic language/host corners (for example, exotic built-in hooks
   or non-standard host APIs outside the configured TypeDB).
-- Promise/thenable unwrapping exceeding `PROMISE_UNWRAP_STEP_LIMIT` in
-  `src/bounds.js` (remaining queued values are folded conservatively with all
-  taint labels preserved).
 - Fault-isolation recovery at one of the engine's three explicit catch
   boundaries in `src/index.js` (parse/IR build, module-top walk, or
   per-callback fixpoint), which also sets `trace.partial = true` and records a

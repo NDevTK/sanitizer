@@ -897,9 +897,8 @@ const tests = [
         'CONCRETE_JSON_DEPTH_LIMIT,CONCRETE_JSON_NODE_LIMIT,CONCRETE_STRING_FOLD_LIMIT,' +
         'DEFAULT_ANALYSIS_TIMEOUT_MS,JSON_DEPTH_MAX,MAX_BLOCK_VARIANTS,MAX_EPOCH_SET,' +
         'MAX_EXACT_LOOP_ITERATIONS,NATIVE_REGEX_STEP_BUDGET,ONEOF_PRODUCT_LIMIT,' +
-        'OPAQUE_ARG_MUTATION_CELL_LIMIT,PROMISE_UNWRAP_STEP_LIMIT,RECURSION_FIXPOINT_MAX_PASSES,' +
         'REGEX_FINITE_LANGUAGE_LIMIT,REGEX_VM_STEP_BUDGET,SPLIT_SYMBOLIC_PIECES,' +
-        'VIA_HEAP_TRAVERSAL_LIMIT,WITNESS_DECODER_NESTING_LIMIT');
+        'WITNESS_DECODER_NESTING_LIMIT');
       assertEqual(typeof BOUNDS.bounded, 'function', 'src/bounds.js exports the shared bounded() helper');
       assert(Object.isFrozen(BOUNDS), 'bounds are constants');
       const doc = fs.readFileSync(path.join(__dirname, '..', 'docs', 'DESIGN-DECISIONS.md'), 'utf8');
@@ -945,13 +944,19 @@ const tests = [
       assert(wideJson.assumptions.some(a => /CONCRETE_JSON_NODE_LIMIT/.test(a.details)),
         'JSON node fold bound must raise CONCRETE_JSON_NODE_LIMIT assumption');
       assert(query.taintFlows(wideJson).length >= 1);
-      // OPAQUE_ARG_MUTATION_CELL_LIMIT trigger (> 64 distinct reachable heap objects passed to opaque callee)
+      // Opaque-call argument mutation traverses > 64 reachable heap objects completely
+      // via visited-set BFS without truncation (even the 70th nested cell carries opaque-call).
       const chainLines = ['var root = {};'];
       for (let i = 0; i < 70; i++) chainLines.push('root.k' + i + ' = { v: ' + i + ' };');
-      chainLines.push('unknownOpaqueFn(root, location.hash); document.body.innerHTML = location.hash;');
+      chainLines.push('unknownOpaqueFn(root, location.hash); document.body.innerHTML = root.k69.v;');
       const opqDeep = await analyze(chainLines.join('\n'), { z3: false });
-      assert(opqDeep.assumptions.some(a => /OPAQUE_ARG_MUTATION_CELL_LIMIT/.test(a.details)),
-        'opaque-call deep arg mutation must raise OPAQUE_ARG_MUTATION_CELL_LIMIT assumption');
+      const opqIds = new Set(opqDeep.assumptions.filter(a => a.reason === 'opaque-call').map(a => a.id));
+      assert(opqIds.size >= 1, 'opaque-call assumption must be raised');
+      assert(opqDeep.innerHtmlAssignments.length >= 1 &&
+        (opqDeep.innerHtmlAssignments[0].value.assumptionIds || []).some(id => opqIds.has(id)),
+        '70th nested heap cell (root.k69.v) must carry the opaque-call assumption ID without truncation');
+      assert(!opqDeep.assumptions.some(a => a.reason === 'heap-escape'),
+        'complete visited-set traversal must not raise a spurious heap-escape cap assumption');
       // MAX_EXACT_LOOP_ITERATIONS trigger (> 64-element concrete array loop widens visibly)
       const longLoop = await analyze('var a = [' + Array(70).fill('1').join(',') + ']; var acc = 0; for (var i = 0; i < a.length; i++) acc += a[i]; document.body.innerHTML = location.hash + acc;', { z3: false });
       assert(longLoop.assumptions.some(a => /MAX_EXACT_LOOP_ITERATIONS/.test(a.details)),

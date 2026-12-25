@@ -61,11 +61,6 @@ module.exports = Object.freeze({
   // and coarse bounds) and raises an `unsolvable-math` assumption.
   ONEOF_PRODUCT_LIMIT: 1024,
 
-  // Maximum number of reachable mutable heap cells traversed when propagating
-  // an `opaque-call` assumption into objects passed to an unresolved callee.
-  // Exceeding this raises an explicit `heap-escape` assumption naming the bound.
-  OPAQUE_ARG_MUTATION_CELL_LIMIT: 64,
-
   // Default wall-clock safety-net timeout (ms) applied when `options.budget`
   // is omitted (`undefined`). Pass `budget: null` or `budget: false` to run
   // without a budget, or `{ timeoutMs, worklistSteps }` to override. Exceeding
@@ -86,17 +81,6 @@ module.exports = Object.freeze({
   // to `Infinity`.
   JSON_DEPTH_MAX: 5,
 
-  // Maximum number of reachable heap cells traversed by prototype-pollution
-  // `_via` provenance propagation in `src/transfer/builtins.js`. Exceeding
-  // this raises an explicit `heap-escape` assumption naming the bound.
-  VIA_HEAP_TRAVERSAL_LIMIT: 32,
-
-  // Maximum unwrapping steps performed by `extractPromiseOutcomes` when
-  // resolving nested promises / thenables in `src/transfer/builtins/core.js`.
-  // Exceeding this folds all remaining queued values conservatively (keeping
-  // every label) and raises an `unimplemented` assumption naming the bound.
-  PROMISE_UNWRAP_STEP_LIMIT: 32,
-
   // Maximum concrete iteration count unrolled exactly by `for-in`, bounded
   // array/string `for`, and shrinking-string loops in `src/worklist.js`.
   // Loops above this bound (e.g. iterating over a 300-property namespace
@@ -114,11 +98,6 @@ module.exports = Object.freeze({
   // (`transfer/builtins/core.js`). Exceeding this falls back to symbolic
   // `String` (keeping all labels) and raises an `unsolvable-math` assumption.
   CONCRETE_JSON_DEPTH_LIMIT: 16,
-
-  // Maximum outer fixpoint passes for recursive function summaries in
-  // `transfer/interproc/{callee-walk,recursion-cutoff}.js` before falling
-  // back to the conservative top summary (raising `unimplemented`).
-  RECURSION_FIXPOINT_MAX_PASSES: 6,
 
   // Finite-height lattice bound for tracked mutation-epoch sets in
   // `domain/state.js`. Sets exceeding this bound widen conservatively to

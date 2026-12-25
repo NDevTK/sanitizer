@@ -17,18 +17,18 @@ Every approximation is either:
    via `query.assumptions(trace)`.
 
 Every numeric bound genuinely required to keep host time and memory finite
-lives in one canonical module, `src/bounds.js` (13 named constants; see
+lives in one canonical module, `src/bounds.js` (14 named constants; see
 `DESIGN-DECISIONS.md` §D25): `NATIVE_REGEX_STEP_BUDGET`, `REGEX_VM_STEP_BUDGET`,
 `REGEX_FINITE_LANGUAGE_LIMIT`, `CONCRETE_STRING_FOLD_LIMIT`,
 `SPLIT_SYMBOLIC_PIECES`, `WITNESS_DECODER_NESTING_LIMIT`,
-`ONEOF_PRODUCT_LIMIT`, `OPAQUE_ARG_MUTATION_CELL_LIMIT`,
-`DEFAULT_ANALYSIS_TIMEOUT_MS` (30s default safety-net timeout; disable with
-`budget: null` or `budget: false`), `MAX_BLOCK_VARIANTS` (per-block variant
-coalescing preventing $2^N$ path blowup), `JSON_DEPTH_MAX`,
-`VIA_HEAP_TRAVERSAL_LIMIT`, and `PROMISE_UNWRAP_STEP_LIMIT`. Hitting any
-analysis-time bound falls back conservatively and surfaces visibly via an
-`Assumption` naming the constant (or `unknown` solver status for PoC witness
-synthesis, without ever dropping a flow).
+`ONEOF_PRODUCT_LIMIT`, `DEFAULT_ANALYSIS_TIMEOUT_MS` (30s default safety-net
+timeout; disable with `budget: null` or `budget: false`), `MAX_BLOCK_VARIANTS`
+(per-block variant coalescing preventing $2^N$ path blowup),
+`MAX_EXACT_LOOP_ITERATIONS`, `JSON_DEPTH_MAX`, `CONCRETE_JSON_NODE_LIMIT`,
+`CONCRETE_JSON_DEPTH_LIMIT`, and `MAX_EPOCH_SET`. Hitting any analysis-time
+bound falls back conservatively and surfaces visibly via an `Assumption` naming
+the constant (or `unknown` solver status for PoC witness synthesis, without ever
+dropping a flow).
 
 The only exceptions the engine catches are the **three**
 analysis-boundary catches in `src/index.js` — parse/IR build,
@@ -156,10 +156,10 @@ target, it is marked as **escaped** (`ctx.alloc.escapedObjIds`). For calls to
 unresolved/opaque callees, the engine links the call's `opaque-call` assumption
 ID directly onto:
 - the returned abstract value,
-- reachable mutable heap cells of object-typed arguments (up to
-  `OPAQUE_ARG_MUTATION_CELL_LIMIT`, raising `heap-escape` if truncated), so
-  subsequent property reads on mutated argument objects carry the assumption ID
-  rather than projecting as exact constants, and
+- all reachable mutable heap cells of object-typed arguments (traversed once
+  per heap cell via a finite visited set), so subsequent property reads on
+  mutated argument objects carry the assumption ID rather than projecting as
+  exact constants, and
 - callbacks passed to opaque callees (e.g. `lib.on('message', fn)`), so
   callback parameters carry `opaque-call` alongside any precision assumption.
 

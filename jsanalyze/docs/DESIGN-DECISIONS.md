@@ -875,22 +875,17 @@ the same contract — hitting it falls back to the conservative result
 | `SPLIT_SYMBOLIC_PIECES` | leading `split` pieces that get their own SMT symbol | later pieces are tainted elements without a symbol |
 | `WITNESS_DECODER_NESTING_LIMIT` | decoder / virtual-root nesting peeled by the PoC witness solver | witness status `unknown`; never affects which flows are reported |
 | `ONEOF_PRODUCT_LIMIT` | cardinality of a `OneOf × OneOf` cartesian product in binary operators (`transfer/operators.js`) | conservative fallback (preserving labels/types/bounds); `unsolvable-math` assumption naming it |
-| `OPAQUE_ARG_MUTATION_CELL_LIMIT` | reachable mutable heap cells traversed when propagating an `opaque-call` assumption into argument objects (`transfer/cells.js`) | deeper cells left unmarked; `heap-escape` assumption naming it |
 | `DEFAULT_ANALYSIS_TIMEOUT_MS` | default wall-clock safety-net timeout (ms) when `options.budget` is omitted (disable with `budget: null` or `budget: false`) | clean partial degradation (`trace.partial = true`); soundness `budget-exceeded` assumption naming it |
 | `MAX_BLOCK_VARIANTS` | simultaneous non-exact path-partitioned variants retained per CFG block bucket (`worklist.js#insertVariant`) | incoming variant widened soundly into an existing bucket slot; `loop-widening` assumption naming it |
 | `MAX_EXACT_LOOP_ITERATIONS` | maximum exact unrolled iterations for bounded array / `for-in` / `for-of` loops (`worklist.js`) | loop falls back to sound interval/element widening; `loop-widening` assumption naming it |
 | `JSON_DEPTH_MAX` | finite-height lattice cap for the `jsonDepth` reduced-product facet (`domain/product.js`) | deeper intervals widen conservatively to `Infinity` |
-| `VIA_HEAP_TRAVERSAL_LIMIT` | reachable heap cells scanned during prototype-pollution `_via` provenance propagation (`transfer/builtins.js`) | deeper cells left unscanned (preserving ancestor `_via` on truncated nodes); `heap-escape` assumption naming it |
-| `PROMISE_UNWRAP_STEP_LIMIT` | unwrapping iterations over nested promises/thenables in `extractPromiseOutcomes` (`transfer/builtins/core.js`) | remaining queued values folded conservatively with all labels preserved; `unimplemented` assumption naming it |
 | `CONCRETE_JSON_NODE_LIMIT` | heap nodes visited when concretely folding `JSON.stringify` (`transfer/builtins/core.js`) | falls back to symbolic `String` with all labels preserved; `unsolvable-math` assumption naming it |
 | `CONCRETE_JSON_DEPTH_LIMIT` | object/array nesting depth folded by concrete `JSON.stringify` (`transfer/builtins/core.js`) | falls back to symbolic `String` with all labels preserved; `unsolvable-math` assumption naming it |
-| `RECURSION_FIXPOINT_MAX_PASSES` | outer fixpoint passes for recursive function summaries (`transfer/interproc/{callee-walk,recursion-cutoff}.js`) | falls back to conservative top summary; `unimplemented` assumption naming it |
 | `MAX_EPOCH_SET` | finite-height lattice cap for tracked mutation-epoch sets (`domain/state.js`) | sets above bound widen conservatively to `EPOCH_TOP` (`*`) |
 
 Every runtime cap raises its assumption through the shared `BOUNDS.bounded(...)` helper in `src/bounds.js` so hitting any bound always emits a visible assumption naming the constant.
 
-Branch refinement of `&&` / `||` chains has no nesting cap any more: it
-is driven by an explicit stack.
+Finite-graph traversals (`applyOpaqueCallArgEffects` in `transfer/cells.js`, `_via` provenance propagation in `transfer/builtins.js`, and `extractPromiseOutcomes` in `transfer/builtins/core.js`) terminate structurally via explicit visited sets over the finite heap/value graph with no arbitrary cell/step cap. Tarski recursive summary iteration (`transfer/interproc/{callee-walk,recursion-cutoff,recursion-helpers}.js`) terminates structurally via finite-height lattice widening (including 2-step concrete/symbol key widening and structural accessor/prototype subsumption) plus explicit `topFallback` on incompatible metadata, with no arbitrary pass cap. Branch refinement of `&&` / `||` chains has no nesting cap any more: it is driven by an explicit stack.
 
 ### D26. Isolation, pipeline staging, TransferRegistry, and FrameEnv
 
