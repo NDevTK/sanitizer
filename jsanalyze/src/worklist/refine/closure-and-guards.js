@@ -1377,7 +1377,7 @@ function applySpecialStableInequality(state, defs, r1, r2, sameValueZero) {
   if (D.areSameValueRegs(rctx, state, r1, r2)) {
     return D.refineReg(state, r1, D.bottom());
   }
-  const hits = D.findSpecialStableDynKeys(state, r1, r2);
+  const hits = D.findSpecialStableDynKeys(state, r1, r2, rctx);
   if (!hits || hits.length === 0) return state;
   for (let i = 0; i < hits.length; i++) {
     const h = hits[i];
@@ -1472,7 +1472,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         const inc = d.incoming[i];
         if (inc && inc.value != null &&
             (D.areSameValueRegs(rctx, state, reg, inc.value) ||
-             (state.dynIdx && D.findSpecialStableDynKeys(state, reg, inc.value)))) {
+             (state.dynIdx && D.findSpecialStableDynKeys(state, reg, inc.value, rctx)))) {
           srcReg = inc.value;
           matchCount++;
         }
@@ -1905,6 +1905,7 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
   const intrDeps = byKey ? byKey.get(keyReg) : null;
   let deps = intrDeps;
   if (state.dynIdx) {
+    const rctx = (defs && defs._ctx) || null;
     const wantSuf = '\0r:' + keyReg;
     let extra = null;
     for (const dk in state.dynIdx) {
@@ -1916,6 +1917,9 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
         if (intrDeps && intrDeps.indexOf(r) !== -1) return;
         if (!extra) extra = [];
         if (extra.indexOf(r) === -1) extra.push(r);
+        if (rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(dk)) {
+          rctx.walk.entryDynIdxHit = true;
+        }
       };
       if (!e.partial && e.aliasReg != null) pushDep(e.aliasReg);
       if (e.sameValRegs) {

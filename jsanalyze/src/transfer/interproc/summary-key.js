@@ -391,8 +391,54 @@ function createSummaryKeyBuilder(deps, hooks) {
       entryDynKeys = new Set();
       entryDynEntryByKey = new Map();
       const checks = [];
-      const seenCheck = new Set();
       let allCellBacked = true;
+      const extractPartCellChecks = (part) => {
+        if (!part) return null;
+        if (part.startsWith('c:')) return [{ cid: part.slice(2), prop: null }];
+        if (part.startsWith('own:c:')) return [{ cid: part.slice(6), prop: null }];
+        if (part.startsWith('cell:')) return [{ cid: part.slice(5), prop: null }];
+        if (part.startsWith('p:')) {
+          const lc = part.lastIndexOf(':');
+          if (lc > 2) return [{ cid: part.slice(2, lc), prop: part.slice(lc + 1) }];
+          return null;
+        }
+        if (part.startsWith('own:p:')) {
+          const lc = part.lastIndexOf(':');
+          if (lc > 6) return [{ cid: part.slice(6, lc), prop: part.slice(lc + 1) }];
+          return null;
+        }
+        if (calleeThisDynKey && thisObjIdForDyn) {
+          const rpPre = 'rp:' + calleeThisDynKey + ':';
+          if (part.startsWith(rpPre)) {
+            return [{ cid: thisObjIdForDyn, prop: part.slice(rpPre.length) }];
+          }
+          const ownRpPre = 'own:' + rpPre;
+          if (part.startsWith(ownRpPre)) {
+            return [{ cid: thisObjIdForDyn, prop: part.slice(ownRpPre.length) }];
+          }
+        }
+        let regName = null;
+        if (part.startsWith('r:')) regName = part.slice(2);
+        else if (part.startsWith('own:r:')) regName = part.slice(6);
+        if (regName) {
+          const rv = D.getReg(calleeInit, regName);
+          if (rv && rv.kind !== D.V.BOTTOM) {
+            const vs = D.disjunctVariants(rv);
+            const cids = [];
+            let allObj = true;
+            for (let vi = 0; vi < vs.length; vi++) {
+              const vv = vs[vi];
+              if (!vv || vv.kind === D.V.BOTTOM) continue;
+              if (vv.kind !== D.V.OBJECT || !vv.objId) { allObj = false; break; }
+              if (cids.indexOf(vv.objId) === -1) cids.push(vv.objId);
+            }
+            if (allObj && cids.length > 0) {
+              return cids.map(cid => ({ cid, prop: null }));
+            }
+          }
+        }
+        return null;
+      };
       for (let di = 0; di < entryReboundDynIdx.length; di++) {
         const item = entryReboundDynIdx[di];
         calleeInit = D.setDynIdx(calleeInit, item.key, item.entry);
@@ -400,25 +446,16 @@ function createSummaryKeyBuilder(deps, hooks) {
         entryDynEntryByKey.set(item.key, item.entry);
         const sep = item.key.indexOf('\0');
         const ro = sep !== -1 ? item.key.slice(0, sep) : '';
-        let cid = null;
-        let prop = null;
-        if (ro.startsWith('c:')) {
-          cid = ro.slice(2);
-        } else if (ro.startsWith('own:c:')) {
-          cid = ro.slice(6);
-        } else if (ro.startsWith('p:')) {
-          const lc = ro.lastIndexOf(':');
-          if (lc > 2) { cid = ro.slice(2, lc); prop = ro.slice(lc + 1); }
-        } else if (ro.startsWith('own:p:')) {
-          const lc = ro.lastIndexOf(':');
-          if (lc > 6) { cid = ro.slice(6, lc); prop = ro.slice(lc + 1); }
-        }
-        if (cid) {
-          const ck = cid + '\0' + (prop === null ? '*' : prop);
-          if (!seenCheck.has(ck)) {
-            seenCheck.add(ck);
-            checks.push({ cid, prop });
-          }
+        const rk = sep !== -1 ? item.key.slice(sep + 1) : '';
+        // `specialOnly` / `sameValRegs` entries can match register-only
+        // `areSameValueRegs` / `findSpecialStableDynKeys` scans without reading
+        // any heap cell, so only direct lookup entries can be cell-guarded.
+        const hasSameValScan = !!(item.entry && (item.entry.specialOnly ||
+          (item.entry.sameValRegs && item.entry.sameValRegs.length > 0)));
+        const roChecks = hasSameValScan ? null : extractPartCellChecks(ro);
+        const rkChecks = hasSameValScan ? null : extractPartCellChecks(rk);
+        if ((roChecks && roChecks.length > 0) || (rkChecks && rkChecks.length > 0)) {
+          checks.push({ roChecks, rkChecks });
         } else {
           allCellBacked = false;
           if (!dynIdxBypassDetail && ctx && ctx.profiler) {

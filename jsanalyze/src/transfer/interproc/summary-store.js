@@ -194,7 +194,7 @@ function storeCallSummary(args) {
     calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog,
     calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
     calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
-    closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache,
+    closureCaptures, ctx, deferredOwnRecFixpoint,
     effectiveArgs, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
     fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot,
     freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
@@ -207,7 +207,7 @@ function storeCallSummary(args) {
     valHasRefinedProps,
   } = args;
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
-  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
+  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !calleeHitEntryDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
     const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
     const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
@@ -635,7 +635,7 @@ function storeCallSummary(args) {
   } else if (ctx.profiler) {
     const reason = !cacheAllowed ? 'ineligible'
       : (!ancestorCutoffsClean && !passCacheStoreRf) ? 'multiAncestorCutoff'
-      : (dynIdxBypassCache || calleeHitEntryDynIdx) ? 'dynIdxBypass'
+      : calleeHitEntryDynIdx ? 'dynIdxBypass'
       : !(calleeResult && calleeResult.exitState) ? 'noExitState'
       : flowsAfter !== flowsBefore ? 'flowsEmitted'
       : 'other';

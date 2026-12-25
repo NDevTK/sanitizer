@@ -494,6 +494,89 @@ const tests = [
       assertEqual(t2.taintFlows.length, 1, 'r2 must still detect taint via holder.ref alias');
     },
   },
+  {
+    name: 'interproc dynIdxBypass: cell-backed key/receiver guards allow summary reuse and !calleeHitEntryDynIdx allows store without unsoundness',
+    fn: async () => {
+      // 1. Caller establishes a `state.dynIdx` entry with an opaque receiver
+      //    (`r:<param>`) and cell-backed property key (`p:<cache>:expando`),
+      //    then calls a helper that never touches `cache.expando`: must store
+      //    and reuse summaries instead of triggering `dynIdxBypass`.
+      const t1 = await analyze(`
+        var cache = { expando: "jQueryExpando1" };
+        function helper(el, tag) {
+          return tag + ":ok";
+        }
+        function run(el) {
+          var slot = el[cache.expando];
+          if (slot) {
+            var a = helper(el, "x");
+            var b = helper(el, "x");
+            return a + b;
+          }
+          return "";
+        }
+        var node = document.getElementById("out");
+        var out = run(node);
+        document.getElementById("out").innerHTML = out;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t1.partial, false, 'dynIdx helper calls converge cleanly');
+      assertEqual(t1.taintFlows.length, 0, 'clean helper output must not taint innerHTML');
+      const hSpot = t1.stats.hotspots.find(h => h.name === 'helper');
+      assert(hSpot && hSpot.summaryHits >= 1,
+        'helper must hit summary cache when key cell cache.expando is untouched');
+      assert(!hSpot.missReasons.dynIdxBypass && !hSpot.storeSkips.dynIdxBypass,
+        'helper must have zero dynIdxBypass misses/skips, got miss=' +
+        JSON.stringify(hSpot.missReasons) + ' skip=' + JSON.stringify(hSpot.storeSkips));
+
+      // 2. Soundness: when a callee DOES read `el[k]` (hitting the caller's
+      //    narrowed `state.dynIdx` entry), neither call order may contaminate
+      //    the other: guarded calls skip storing (`storeSkips.dynIdxBypass >= 1`)
+      //    and must not falsely replay an unguarded summary (`missReasons.dynIdxBypass >= 1`).
+      const t2 = await analyze(`
+        function readSlot(el, k) {
+          return el[k];
+        }
+        var node = {};
+        node[window.k1] = 42;
+        node[window.k2] = location.hash;
+        var k = window.k;
+        var rawRes = readSlot(node, k);
+        var safeRes = "";
+        if (typeof node[k] === "number") {
+          safeRes = readSlot(node, k);
+        }
+        document.getElementById("safe").innerHTML = safeRes;
+        document.getElementById("raw").innerHTML = rawRes;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t2.partial, false, 'raw-then-guarded soundness check converges cleanly');
+      assertEqual(t2.taintFlows.length, 1, 'rawRes must detect taint while guarded safeRes stays clean');
+      const rSpot2 = t2.stats.hotspots.find(h => h.name === 'readSlot');
+      assert(rSpot2 && rSpot2.missReasons.dynIdxBypass >= 1 && rSpot2.storeSkips.dynIdxBypass >= 1,
+        'readSlot must reject unsafe replay and skip storing when hitting entryDynIdxKeys');
+
+      const t3 = await analyze(`
+        function readSlot(el, k) {
+          return el[k];
+        }
+        var node = {};
+        node[window.k1] = 42;
+        node[window.k2] = location.hash;
+        var k = window.k;
+        var safeRes = "";
+        if (typeof node[k] === "number") {
+          safeRes = readSlot(node, k);
+        }
+        var rawRes = readSlot(node, k);
+        document.getElementById("safe").innerHTML = safeRes;
+        document.getElementById("raw").innerHTML = rawRes;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t3.partial, false, 'guarded-then-raw soundness check converges cleanly');
+      assertEqual(t3.taintFlows.length, 1, 'guarded call must not pollute cache for later unguarded rawRes');
+      const rSpot3 = t3.stats.hotspots.find(h => h.name === 'readSlot');
+      assert(rSpot3 && rSpot3.storeSkips.dynIdxBypass >= 1,
+        'guarded readSlot call must skip storing entry-dependent summary');
+    },
+  },
 ];
 
 module.exports = { tests };

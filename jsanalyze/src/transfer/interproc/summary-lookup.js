@@ -120,20 +120,11 @@ function lookupCallSummary(args) {
       return true;
     };
     let lastDynFailDetail = null;
-    const dynIdxSafeHit = (e) => {
-      if (!entryDynCellChecks) return true;
-      if (!e || e.readLogFullScan) {
-        if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
-        return false;
-      }
-      if (e.isPureHit) return true;
+    const partUntouched = (e, checks) => {
+      if (!checks || checks.length === 0) return false;
       const rks = e.readKeysSet;
-      if (!rks) {
-        if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
-        return false;
-      }
-      for (let ci = 0; ci < entryDynCellChecks.length; ci++) {
-        const chk = entryDynCellChecks[ci];
+      for (let ci = 0; ci < checks.length; ci++) {
+        const chk = checks[ci];
         if (!rks.has(chk.cid)) continue;
         if (chk.prop !== null && e.fieldReadSnap && e.fieldReadSnap.length > 0) {
           let inFull = false;
@@ -155,7 +146,28 @@ function lookupCallSummary(args) {
             if (foundInField && !propTouched) continue;
           }
         }
-        if (needDynDetail) lastDynFailDetail = 'cell:' + chk.cid + (chk.prop != null ? '.' + chk.prop : '');
+        return false;
+      }
+      return true;
+    };
+    const dynIdxSafeHit = (e) => {
+      if (!entryDynCellChecks) return true;
+      if (!e || e.readLogFullScan) {
+        if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
+        return false;
+      }
+      if (e.isPureHit) return true;
+      if (!e.readKeysSet) {
+        if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
+        return false;
+      }
+      for (let gi = 0; gi < entryDynCellChecks.length; gi++) {
+        const g = entryDynCellChecks[gi];
+        if (partUntouched(e, g.roChecks) || partUntouched(e, g.rkChecks)) continue;
+        if (needDynDetail) {
+          const sample = (g.roChecks && g.roChecks[0]) || (g.rkChecks && g.rkChecks[0]);
+          lastDynFailDetail = sample ? ('cell:' + sample.cid + (sample.prop != null ? '.' + sample.prop : '')) : 'cell';
+        }
         return false;
       }
       return true;

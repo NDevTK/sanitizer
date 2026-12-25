@@ -1714,13 +1714,18 @@ function areSameValueRegs(ctx, state, r1, r2) {
       const has1 = e.aliasReg === r1 || (e.sameValRegs && e.sameValRegs.indexOf(r1) !== -1);
       if (!has1) continue;
       const has2 = e.aliasReg === r2 || (e.sameValRegs && e.sameValRegs.indexOf(r2) !== -1);
-      if (has2) return true;
+      if (has2) {
+        if (ctx && ctx.walk && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(k)) {
+          ctx.walk.entryDynIdxHit = true;
+        }
+        return true;
+      }
     }
   }
   return false;
 }
 
-function findSpecialStableDynKeys(state, r1, r2) {
+function findSpecialStableDynKeys(state, r1, r2, ctx) {
   if (!state || !state.dynIdx || r1 == null || r2 == null) return null;
   const di = state.dynIdx;
   let hits = null;
@@ -1741,6 +1746,9 @@ function findSpecialStableDynKeys(state, r1, r2) {
     if (!kPart.startsWith('r:')) continue;
     const keyReg = kPart.slice(2);
     if (!keyReg) continue;
+    if (ctx && ctx.walk && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+      ctx.walk.entryDynIdxHit = true;
+    }
     if (!hits) hits = [];
     hits.push({ keyReg, protoStable, ctorStable, stableProps });
   }

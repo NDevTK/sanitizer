@@ -36347,13 +36347,18 @@ function areSameValueRegs(ctx, state, r1, r2) {
       const has1 = e.aliasReg === r1 || (e.sameValRegs && e.sameValRegs.indexOf(r1) !== -1);
       if (!has1) continue;
       const has2 = e.aliasReg === r2 || (e.sameValRegs && e.sameValRegs.indexOf(r2) !== -1);
-      if (has2) return true;
+      if (has2) {
+        if (ctx && ctx.walk && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(k)) {
+          ctx.walk.entryDynIdxHit = true;
+        }
+        return true;
+      }
     }
   }
   return false;
 }
 
-function findSpecialStableDynKeys(state, r1, r2) {
+function findSpecialStableDynKeys(state, r1, r2, ctx) {
   if (!state || !state.dynIdx || r1 == null || r2 == null) return null;
   const di = state.dynIdx;
   let hits = null;
@@ -36374,6 +36379,9 @@ function findSpecialStableDynKeys(state, r1, r2) {
     if (!kPart.startsWith('r:')) continue;
     const keyReg = kPart.slice(2);
     if (!keyReg) continue;
+    if (ctx && ctx.walk && ctx.walk.entryDynIdxKeys && ctx.walk.entryDynIdxKeys.has(dk)) {
+      ctx.walk.entryDynIdxHit = true;
+    }
     if (!hits) hits = [];
     hits.push({ keyReg, protoStable, ctorStable, stableProps });
   }
@@ -120586,7 +120594,7 @@ const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
 async function runCalleeWalkAndFixpoint(args) {
-  let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, dynIdxBypassCache, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
+  let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
   const mergedLiveSlots = buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
   const calleeSlotReadLog = (cacheAllowed || parentSlotReadLog) ? new Set() : null;
   // An arrow function has no `this` of its own: one that reads
@@ -122030,7 +122038,7 @@ async function runCalleeWalkAndFixpoint(args) {
   );
   const allocFreeWalk = (ctx.epochs.siteAlloc || 0) === siteAllocBefore;
   storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (calleeResult) {
     const calleeDidOpaqueDelete = !!((ctx.opaque.jsonPropDeletedEpoch || 0) > (sideEffBefore.opaqueJsonPropDeletedEpoch || 0));
@@ -129779,8 +129787,54 @@ function createSummaryKeyBuilder(deps, hooks) {
       entryDynKeys = new Set();
       entryDynEntryByKey = new Map();
       const checks = [];
-      const seenCheck = new Set();
       let allCellBacked = true;
+      const extractPartCellChecks = (part) => {
+        if (!part) return null;
+        if (part.startsWith('c:')) return [{ cid: part.slice(2), prop: null }];
+        if (part.startsWith('own:c:')) return [{ cid: part.slice(6), prop: null }];
+        if (part.startsWith('cell:')) return [{ cid: part.slice(5), prop: null }];
+        if (part.startsWith('p:')) {
+          const lc = part.lastIndexOf(':');
+          if (lc > 2) return [{ cid: part.slice(2, lc), prop: part.slice(lc + 1) }];
+          return null;
+        }
+        if (part.startsWith('own:p:')) {
+          const lc = part.lastIndexOf(':');
+          if (lc > 6) return [{ cid: part.slice(6, lc), prop: part.slice(lc + 1) }];
+          return null;
+        }
+        if (calleeThisDynKey && thisObjIdForDyn) {
+          const rpPre = 'rp:' + calleeThisDynKey + ':';
+          if (part.startsWith(rpPre)) {
+            return [{ cid: thisObjIdForDyn, prop: part.slice(rpPre.length) }];
+          }
+          const ownRpPre = 'own:' + rpPre;
+          if (part.startsWith(ownRpPre)) {
+            return [{ cid: thisObjIdForDyn, prop: part.slice(ownRpPre.length) }];
+          }
+        }
+        let regName = null;
+        if (part.startsWith('r:')) regName = part.slice(2);
+        else if (part.startsWith('own:r:')) regName = part.slice(6);
+        if (regName) {
+          const rv = D.getReg(calleeInit, regName);
+          if (rv && rv.kind !== D.V.BOTTOM) {
+            const vs = D.disjunctVariants(rv);
+            const cids = [];
+            let allObj = true;
+            for (let vi = 0; vi < vs.length; vi++) {
+              const vv = vs[vi];
+              if (!vv || vv.kind === D.V.BOTTOM) continue;
+              if (vv.kind !== D.V.OBJECT || !vv.objId) { allObj = false; break; }
+              if (cids.indexOf(vv.objId) === -1) cids.push(vv.objId);
+            }
+            if (allObj && cids.length > 0) {
+              return cids.map(cid => ({ cid, prop: null }));
+            }
+          }
+        }
+        return null;
+      };
       for (let di = 0; di < entryReboundDynIdx.length; di++) {
         const item = entryReboundDynIdx[di];
         calleeInit = D.setDynIdx(calleeInit, item.key, item.entry);
@@ -129788,25 +129842,16 @@ function createSummaryKeyBuilder(deps, hooks) {
         entryDynEntryByKey.set(item.key, item.entry);
         const sep = item.key.indexOf('\0');
         const ro = sep !== -1 ? item.key.slice(0, sep) : '';
-        let cid = null;
-        let prop = null;
-        if (ro.startsWith('c:')) {
-          cid = ro.slice(2);
-        } else if (ro.startsWith('own:c:')) {
-          cid = ro.slice(6);
-        } else if (ro.startsWith('p:')) {
-          const lc = ro.lastIndexOf(':');
-          if (lc > 2) { cid = ro.slice(2, lc); prop = ro.slice(lc + 1); }
-        } else if (ro.startsWith('own:p:')) {
-          const lc = ro.lastIndexOf(':');
-          if (lc > 6) { cid = ro.slice(6, lc); prop = ro.slice(lc + 1); }
-        }
-        if (cid) {
-          const ck = cid + '\0' + (prop === null ? '*' : prop);
-          if (!seenCheck.has(ck)) {
-            seenCheck.add(ck);
-            checks.push({ cid, prop });
-          }
+        const rk = sep !== -1 ? item.key.slice(sep + 1) : '';
+        // `specialOnly` / `sameValRegs` entries can match register-only
+        // `areSameValueRegs` / `findSpecialStableDynKeys` scans without reading
+        // any heap cell, so only direct lookup entries can be cell-guarded.
+        const hasSameValScan = !!(item.entry && (item.entry.specialOnly ||
+          (item.entry.sameValRegs && item.entry.sameValRegs.length > 0)));
+        const roChecks = hasSameValScan ? null : extractPartCellChecks(ro);
+        const rkChecks = hasSameValScan ? null : extractPartCellChecks(rk);
+        if ((roChecks && roChecks.length > 0) || (rkChecks && rkChecks.length > 0)) {
+          checks.push({ roChecks, rkChecks });
         } else {
           allCellBacked = false;
           if (!dynIdxBypassDetail && ctx && ctx.profiler) {
@@ -130243,20 +130288,11 @@ function lookupCallSummary(args) {
       return true;
     };
     let lastDynFailDetail = null;
-    const dynIdxSafeHit = (e) => {
-      if (!entryDynCellChecks) return true;
-      if (!e || e.readLogFullScan) {
-        if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
-        return false;
-      }
-      if (e.isPureHit) return true;
+    const partUntouched = (e, checks) => {
+      if (!checks || checks.length === 0) return false;
       const rks = e.readKeysSet;
-      if (!rks) {
-        if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
-        return false;
-      }
-      for (let ci = 0; ci < entryDynCellChecks.length; ci++) {
-        const chk = entryDynCellChecks[ci];
+      for (let ci = 0; ci < checks.length; ci++) {
+        const chk = checks[ci];
         if (!rks.has(chk.cid)) continue;
         if (chk.prop !== null && e.fieldReadSnap && e.fieldReadSnap.length > 0) {
           let inFull = false;
@@ -130278,7 +130314,28 @@ function lookupCallSummary(args) {
             if (foundInField && !propTouched) continue;
           }
         }
-        if (needDynDetail) lastDynFailDetail = 'cell:' + chk.cid + (chk.prop != null ? '.' + chk.prop : '');
+        return false;
+      }
+      return true;
+    };
+    const dynIdxSafeHit = (e) => {
+      if (!entryDynCellChecks) return true;
+      if (!e || e.readLogFullScan) {
+        if (needDynDetail) lastDynFailDetail = 'readLogFullScan';
+        return false;
+      }
+      if (e.isPureHit) return true;
+      if (!e.readKeysSet) {
+        if (needDynDetail) lastDynFailDetail = 'noReadKeysSet';
+        return false;
+      }
+      for (let gi = 0; gi < entryDynCellChecks.length; gi++) {
+        const g = entryDynCellChecks[gi];
+        if (partUntouched(e, g.roChecks) || partUntouched(e, g.rkChecks)) continue;
+        if (needDynDetail) {
+          const sample = (g.roChecks && g.roChecks[0]) || (g.rkChecks && g.rkChecks[0]);
+          lastDynFailDetail = sample ? ('cell:' + sample.cid + (sample.prop != null ? '.' + sample.prop : '')) : 'cell';
+        }
         return false;
       }
       return true;
@@ -132715,7 +132772,7 @@ function storeCallSummary(args) {
     calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog,
     calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
     calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
-    closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache,
+    closureCaptures, ctx, deferredOwnRecFixpoint,
     effectiveArgs, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
     fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot,
     freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
@@ -132728,7 +132785,7 @@ function storeCallSummary(args) {
     valHasRefinedProps,
   } = args;
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
-  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
+  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !calleeHitEntryDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
     const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
     const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
@@ -133156,7 +133213,7 @@ function storeCallSummary(args) {
   } else if (ctx.profiler) {
     const reason = !cacheAllowed ? 'ineligible'
       : (!ancestorCutoffsClean && !passCacheStoreRf) ? 'multiAncestorCutoff'
-      : (dynIdxBypassCache || calleeHitEntryDynIdx) ? 'dynIdxBypass'
+      : calleeHitEntryDynIdx ? 'dynIdxBypass'
       : !(calleeResult && calleeResult.exitState) ? 'noExitState'
       : flowsAfter !== flowsBefore ? 'flowsEmitted'
       : 'other';
@@ -154540,7 +154597,7 @@ function applySpecialStableInequality(state, defs, r1, r2, sameValueZero) {
   if (D.areSameValueRegs(rctx, state, r1, r2)) {
     return D.refineReg(state, r1, D.bottom());
   }
-  const hits = D.findSpecialStableDynKeys(state, r1, r2);
+  const hits = D.findSpecialStableDynKeys(state, r1, r2, rctx);
   if (!hits || hits.length === 0) return state;
   for (let i = 0; i < hits.length; i++) {
     const h = hits[i];
@@ -154635,7 +154692,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         const inc = d.incoming[i];
         if (inc && inc.value != null &&
             (D.areSameValueRegs(rctx, state, reg, inc.value) ||
-             (state.dynIdx && D.findSpecialStableDynKeys(state, reg, inc.value)))) {
+             (state.dynIdx && D.findSpecialStableDynKeys(state, reg, inc.value, rctx)))) {
           srcReg = inc.value;
           matchCount++;
         }
@@ -155068,6 +155125,7 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
   const intrDeps = byKey ? byKey.get(keyReg) : null;
   let deps = intrDeps;
   if (state.dynIdx) {
+    const rctx = (defs && defs._ctx) || null;
     const wantSuf = '\0r:' + keyReg;
     let extra = null;
     for (const dk in state.dynIdx) {
@@ -155079,6 +155137,9 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
         if (intrDeps && intrDeps.indexOf(r) !== -1) return;
         if (!extra) extra = [];
         if (extra.indexOf(r) === -1) extra.push(r);
+        if (rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(dk)) {
+          rctx.walk.entryDynIdxHit = true;
+        }
       };
       if (!e.partial && e.aliasReg != null) pushDep(e.aliasReg);
       if (e.sameValRegs) {
