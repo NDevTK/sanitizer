@@ -14,10 +14,11 @@
 //     vacuous passes), and dead-branch TNs verify the dead sink was NOT reached.
 //   - Empirical V8 differential ground-truth oracle (`vm.Context` sandboxes)
 //     proving vulnerable vs patched runtime behavior on pure-JS prototype-
-//     pollution snippets and (under `--corpus` or `--oracle`) on all 7 real
-//     minified pure-JS CVE A/B library pairs.
+//     pollution snippets and (under `--corpus` or `--oracle`) on all real
+//     minified pure-JS CVE A/B library pairs (plus Three.js).
 //   - Explicit `sound-warning` classification for sound traces into internal
 //     HTML parsers (e.g. DOMPurify / Bootstrap sanitizeHtml `parseFromString`)
+//     or denylist-guarded `Function()` sinks (e.g. Lodash 4.17.21 `_.template`)
 //     so sound findings are never misclassified as false positives.
 //   - Per-value opaque-call assumption linkage (Review §2.1): ensures sink
 //     values affected by unknown calls (return values, mutated object args,
@@ -1495,6 +1496,74 @@ const CORPUS_CASES = [
       return hit ? null : 'app script did not invoke _.defaultsDeep (vacuous)';
     },
   },
+  // 1b. Lodash 4.17.15 vs 4.17.21 — CVE-2020-8203 (_.zipObjectDeep prototype pollution)
+  {
+    id: 'cve-lodash-4.17.15-zipObjectDeep-vuln',
+    bundle: 'cve-ab/lodash-4.17.15.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var p = location.hash.slice(1); _.zipObjectDeep([p], [location.search.slice(1)]); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via _.zipObjectDeep prototype pollution on index.html';
+    },
+  },
+  {
+    id: 'cve-lodash-4.17.21-zipObjectDeep-patch',
+    bundle: 'cve-ab/lodash-4.17.21.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var p = location.hash.slice(1); _.zipObjectDeep([p], [location.search.slice(1)]); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'zipObjectDeep');
+      return hit ? null : 'app script did not invoke _.zipObjectDeep (vacuous)';
+    },
+  },
+  // 1c. Lodash 4.17.15 vs 4.17.21 — CVE-2021-23337 (_.template variable code injection)
+  // Note: 4.17.21 guards `variable` with a denylist regex (`/[()=,{}\[\]\/\s]/`) rather
+  // than a strict identifier allowlist and still interpolates it into `Function(...)`,
+  // so flagging 4.17.21 is a sound warning (not a false positive).
+  {
+    id: 'cve-lodash-4.17.15-template-vuln',
+    bundle: 'cve-ab/lodash-4.17.15.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: '_.template("hello", { variable: location.hash.slice(1) });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'lodash-4.17.15.min.js'
+      );
+      return hit ? null : 'expected code sink flow inside lodash-4.17.15.min.js';
+    },
+  },
+  {
+    id: 'cve-lodash-4.17.21-template-sound-warning',
+    classification: 'sound-warning',
+    bundle: 'cve-ab/lodash-4.17.21.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: '_.template("hello", { variable: location.hash.slice(1) });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'lodash-4.17.21.min.js'
+      );
+      return hit ? null : 'expected sound-warning code sink flow inside lodash-4.17.21.min.js';
+    },
+  },
   // 2. Underscore 1.12.0 vs 1.12.1 — CVE-2021-23358 (_.template variable code injection)
   {
     id: 'cve-underscore-1.12.0-template-vuln',
@@ -1953,6 +2022,42 @@ function runBundleInFreshVm(cacheDir, relFile, harnessCode, cjsFactoryMode) {
   return vm.runInContext(harnessCode, ctx, { filename: 'oracle.js', timeout: 3000 });
 }
 
+const JQUERY_VM_DOM_SHIM = `
+  var mkEl = function(tag) {
+    return {
+      nodeType: 1, nodeName: (tag || 'DIV').toUpperCase(), style: {}, childNodes: [],
+      get firstChild() { return this.childNodes[0] || null; },
+      get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; },
+      ownerDocument: null, parentNode: null, value: '', checked: false, selected: false,
+      set innerHTML(s) { var c = mkEl('INPUT'); c.checked = true; this.childNodes = [c]; },
+      get innerHTML() { return ''; },
+      setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+      getAttributeNode() { return null; },
+      getElementsByTagName() { return []; }, querySelectorAll() { return []; },
+      matches() { return false; },
+      appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
+      removeChild(c) { return c; },
+      cloneNode() { var cl = mkEl(tag); cl.childNodes = this.childNodes.map(c => c.cloneNode()); return cl; },
+      addEventListener() {}, removeEventListener() {},
+      compareDocumentPosition() { return 0; },
+    };
+  };
+  var doc = {
+    nodeType: 9, nodeName: '#document', readyState: 'complete',
+    documentElement: mkEl('HTML'), head: mkEl('HEAD'), body: mkEl('BODY'),
+    createElement(t) { var e = mkEl(t); e.ownerDocument = doc; return e; },
+    createDocumentFragment() { var e = mkEl('#document-fragment'); e.nodeType = 11; e.ownerDocument = doc; return e; },
+    createComment() { var e = mkEl('#comment'); e.nodeType = 8; e.ownerDocument = doc; return e; },
+    createTextNode() { var e = mkEl('#text'); e.nodeType = 3; e.ownerDocument = doc; return e; },
+    getElementsByTagName() { return []; }, getElementById() { return null; }, addEventListener() {},
+  };
+  doc.implementation = { createHTMLDocument() { return doc; } };
+  doc.documentElement.ownerDocument = doc;
+  var win = { document: doc, location: { href: 'https://example.com/' }, navigator: { userAgent: '' }, setTimeout() {}, clearTimeout() {} };
+  win.window = win;
+  var $ = module.exports(win);
+`;
+
 const CORPUS_ORACLE_PAIRS = [
   {
     id: 'oracle-cve-lodash-defaultsDeep',
@@ -1966,6 +2071,40 @@ const CORPUS_ORACLE_PAIRS = [
       const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
       if (v.polluted !== '<img src=x>') return 'lodash 4.17.11 did not trigger CVE-2019-10744 in V8';
       if (p.polluted !== null) return 'lodash 4.17.15 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-lodash-zipObjectDeep',
+    bundles: ['cve-ab/lodash-4.17.15.min.js', 'cve-ab/lodash-4.17.21.min.js'],
+    run(cacheDir) {
+      const probe = `
+        _.zipObjectDeep(['__proto__.polluted'], ['<img src=x>']);
+        ({ polluted: ({}).polluted || null });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
+      if (v.polluted !== '<img src=x>') return 'lodash 4.17.15 did not trigger CVE-2020-8203 in V8';
+      if (p.polluted !== null) return 'lodash 4.17.21 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-lodash-template',
+    bundles: ['cve-ab/lodash-4.17.15.min.js', 'cve-ab/lodash-4.17.21.min.js'],
+    run(cacheDir) {
+      const probe = `
+        var __pwned = false, threw = false;
+        try {
+          var fn = _.template("hello", { variable: "x){__pwned=true};function y(z" });
+          fn();
+        } catch (e) { threw = true; }
+        ({ pwned: __pwned, threw });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, false);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, false);
+      if (!v.pwned || v.threw) return 'lodash 4.17.15 did not trigger CVE-2021-23337 in V8';
+      if (p.pwned || !p.threw) return 'lodash 4.17.21 did not block CVE-2021-23337 in V8';
       return null;
     },
   },
@@ -1992,40 +2131,7 @@ const CORPUS_ORACLE_PAIRS = [
     id: 'oracle-cve-jquery-extend',
     bundles: ['cve-ab/jquery-3.3.1.min.js', 'cve-ab/jquery-3.4.1.min.js'],
     run(cacheDir) {
-      const probe = `
-        var mkEl = function(tag) {
-          return {
-            nodeType: 1, nodeName: (tag || 'DIV').toUpperCase(), style: {}, childNodes: [],
-            get firstChild() { return this.childNodes[0] || null; },
-            get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; },
-            ownerDocument: null, parentNode: null, value: '', checked: false, selected: false,
-            set innerHTML(s) { var c = mkEl('INPUT'); c.checked = true; this.childNodes = [c]; },
-            get innerHTML() { return ''; },
-            setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
-            getAttributeNode() { return null; },
-            getElementsByTagName() { return []; }, querySelectorAll() { return []; },
-            matches() { return false; },
-            appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; },
-            removeChild(c) { return c; },
-            cloneNode() { var cl = mkEl(tag); cl.childNodes = this.childNodes.map(c => c.cloneNode()); return cl; },
-            addEventListener() {}, removeEventListener() {},
-            compareDocumentPosition() { return 0; },
-          };
-        };
-        var doc = {
-          nodeType: 9, nodeName: '#document', readyState: 'complete',
-          documentElement: mkEl('HTML'), head: mkEl('HEAD'), body: mkEl('BODY'),
-          createElement(t) { var e = mkEl(t); e.ownerDocument = doc; return e; },
-          createDocumentFragment() { var e = mkEl('#document-fragment'); e.nodeType = 11; e.ownerDocument = doc; return e; },
-          createComment() { var e = mkEl('#comment'); e.nodeType = 8; e.ownerDocument = doc; return e; },
-          createTextNode() { var e = mkEl('#text'); e.nodeType = 3; e.ownerDocument = doc; return e; },
-          getElementsByTagName() { return []; }, getElementById() { return null; }, addEventListener() {},
-        };
-        doc.implementation = { createHTMLDocument() { return doc; } };
-        doc.documentElement.ownerDocument = doc;
-        var win = { document: doc, location: { href: 'https://example.com/' }, navigator: { userAgent: '' }, setTimeout() {}, clearTimeout() {} };
-        win.window = win;
-        var $ = module.exports(win);
+      const probe = JQUERY_VM_DOM_SHIM + `
         $.extend(true, {}, JSON.parse('{"__proto__":{"polluted":"<img src=x>"}}'));
         ({ polluted: ({}).polluted || null });
       `;
@@ -2033,6 +2139,20 @@ const CORPUS_ORACLE_PAIRS = [
       const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, true);
       if (v.polluted !== '<img src=x>') return 'jquery 3.3.1 did not trigger CVE-2019-11358 in V8';
       if (p.polluted !== null) return 'jquery 3.4.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-jquery-htmlPrefilter',
+    bundles: ['cve-ab/jquery-3.4.1.min.js', 'cve-ab/jquery-3.5.0.min.js'],
+    run(cacheDir) {
+      const probe = JQUERY_VM_DOM_SHIM + `
+        ({ out: $.htmlPrefilter('<style><style /><img src=x>') });
+      `;
+      const v = runBundleInFreshVm(cacheDir, this.bundles[0], probe, true);
+      const p = runBundleInFreshVm(cacheDir, this.bundles[1], probe, true);
+      if (v.out !== '<style><style ></style><img src=x>') return 'jquery 3.4.1 did not expand self-closing <style /> (CVE-2020-11022) in V8';
+      if (p.out !== '<style><style /><img src=x>') return 'jquery 3.5.0 unexpectedly rewrote self-closing <style /> in V8';
       return null;
     },
   },
@@ -2318,11 +2438,20 @@ async function main() {
       for (const b of bundleList) {
         const base = path.basename(b);
         scriptNames.push(base);
-        files[base] = fs.readFileSync(path.join(cacheDir, b), 'utf8');
+        const mountPath = (c.mode === 'node-cjs' && c.pkgName && bundleList.length === 1)
+          ? ('node_modules/' + c.pkgName + '/index.js')
+          : base;
+        files[mountPath] = fs.readFileSync(path.join(cacheDir, b), 'utf8');
       }
-      files['index.html'] = buildCorpusHtml(c.bodyHtml, scriptNames, c.appJs, c.preScript);
+      let analyzeOpts;
+      if (c.mode === 'node-cjs') {
+        files['app.js'] = c.appJs;
+        analyzeOpts = Object.assign({ platform: 'node' }, c.options || {}, { budget: c.budget });
+      } else {
+        files['index.html'] = buildCorpusHtml(c.bodyHtml, scriptNames, c.appJs, c.preScript);
+        analyzeOpts = Object.assign({}, c.options || {}, { budget: c.budget });
+      }
       const t0 = Date.now();
-      const analyzeOpts = Object.assign({}, c.options || {}, { budget: c.budget });
       const trace = await api.analyze(files, analyzeOpts);
       const ms = Date.now() - t0;
       const rss = process.memoryUsage().rss;
