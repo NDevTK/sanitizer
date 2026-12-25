@@ -310,6 +310,70 @@ const tests = [
       assert(trace.taintFlows.length >= 1, 'mid-slice callback re-registration (cb._dirty) must re-walk reader with tainted capture');
     },
   },
+  {
+    name: 'listener coalescing: same-site loop widens cleanly while preserving 2-event OneOf, MessageEvent isolation, and distinct-site precision',
+    fn: async () => {
+      // 1. A loop registering 12 UI events at one syntactic addEventListener site
+      //    coalesces into one callback entry (1 ui-interaction param assumption)
+      //    and still detects flows inside the shared dispatcher.
+      const loopTrace = await analyze([
+        'var events = ["click", "dblclick", "mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "mouseenter", "mouseleave", "contextmenu", "auxclick", "pointerdown"];',
+        'function dispatch(name, e) {',
+        '  if (e.type === "mouseup") document.body.innerHTML = location.hash;',
+        '}',
+        'for (var i = 0; i < events.length; i++) {',
+        '  var ev = events[i];',
+        '  window.addEventListener(ev, dispatch.bind(null, ev));',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(loopTrace.partial, false, 'coalesced 12-event loop converges cleanly');
+      assert(loopTrace.taintFlows.some(f => f.sink && f.sink.prop === 'innerHTML'),
+        'coalesced loop handler still detects flow reachable via widened e.type');
+      const uiCount = loopTrace.assumptions.filter(a => a.reason === 'ui-interaction').length;
+      assert(uiCount <= 2, 'coalesced same-site listeners avoid O(N) duplicate callback registrations (got ' + uiCount + ')');
+
+      // 2. Two distinct custom event names at the same site preserve exact OneOf e.type.
+      const twoEvTrace = await analyze([
+        'var evs = ["app:open", "app:close"];',
+        'function onCustom(e) {',
+        '  if (e.type === "app:impossible") document.body.innerHTML = location.hash;',
+        '}',
+        'for (var i = 0; i < evs.length; i++) {',
+        '  window.addEventListener(evs[i], onCustom);',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(twoEvTrace.taintFlows.length, 0,
+        '2-event same-site coalescing preserves exact OneOf e.type so impossible branch stays dead');
+
+      // 3. MessageEvent stays strictly isolated from plain Event/MouseEvent at the same site.
+      const isoTrace = await analyze([
+        'var evs = ["click", "message"];',
+        'function onAny(e) {',
+        '  if (e.type === "message") document.body.innerHTML = e.data;',
+        '  if (e.type === "click") document.getElementById("clean").innerHTML = e.type;',
+        '}',
+        'for (var i = 0; i < evs.length; i++) {',
+        '  window.addEventListener(evs[i], onAny);',
+        '}',
+      ].join('\n'), { z3: false });
+      assert(isoTrace.taintFlows.some(f => f.source && f.source.some(s => s.label === 'postMessage')),
+        'MessageEvent registered at the same site as click keeps its postMessage taint');
+      assert(!isoTrace.taintFlows.some(f => f.sink && f.sink.location && f.source.every(s => s.label !== 'postMessage')),
+        'click handler does not falsely inherit taint');
+
+      // 4. Separate syntactic addEventListener sites remain distinct with exact concrete e.type.
+      const distinctSites = await analyze([
+        'function h(e) {',
+        '  if (e.type === "click") document.body.innerHTML = "safe";',
+        '  if (e.type === "keydown") document.body.innerHTML = location.hash;',
+        '}',
+        'window.addEventListener("click", h);',
+        'window.addEventListener("mouseup", h);',
+      ].join('\n'), { z3: false });
+      assertEqual(distinctSites.taintFlows.length, 0,
+        'distinct syntactic addEventListener sites keep concrete e.type without coalescing across sites');
+    },
+  },
 ];
 
 // Write a field into a fresh heap cell, mirroring what

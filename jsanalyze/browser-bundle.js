@@ -118220,17 +118220,28 @@ function createCallbackHelpers(deps, hooks) {
     const taintSig2 = (sigLbls.size > 0 ? 'L[' + Array.from(sigLbls).sort().join(',') + ']' : '') +
       (sigForms.size > 0 ? 'F[' + Array.from(sigForms).sort().join('|') + ']' : '');
     const tgKey = (eventTarget && eventTarget.domCell) ? ('|tg=' + eventTarget.domCell) : '';
+    const curEvVal = evKey ? D.concrete(evKey, 'string', loc) : null;
+    // Coalesce distinct event names registered at the exact same syntactic call
+    // site (e.g. a loop registering 60+ delegated UI listeners onto one
+    // dispatcher) when they share the same callee, event interface type
+    // (`firstParamType`), target, bound arity, and taint signature. Taint-
+    // carrying event interfaces (`MessageEvent`, `DragEvent`, `ClipboardEvent`,
+    // `HashChangeEvent`, `StorageEvent`, `PopStateEvent`) remain strictly
+    // isolated from plain `Event` listeners via `|t=`, and tainted vs clean
+    // registrations stay separate via `|ts=`.
     const baseSiteKey = calleeKey + '@' +
       (loc && loc.file ? loc.file : '') + ':' +
       (loc && loc.pos != null ? loc.pos : 0) +
-      '|e=' + evKey + '|t=' + (firstParamType || '') + tgKey +
+      (evKey ? '|ev' : '') + '|t=' + (firstParamType || '') + tgKey +
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
     const prev = evs.registeredCallbackBySite.get(siteKey) ||
       (ctx.walk.callbackFixpointWidening ? evs.registeredCallbackByBaseSite.get(baseSiteKey) : null);
     if (prev) {
-      const comb = ctx.walk.callbackFixpointWidening ? D.widen : D.join;
+      const evCoalescing = !!(curEvVal && prev.eventTypeVal && !D.leq(curEvVal, prev.eventTypeVal, ctx.typeDB));
+      if (evCoalescing) prev._eventCoalesced = true;
+      const comb = (ctx.walk.callbackFixpointWidening || evCoalescing || prev._eventCoalesced) ? D.widen : D.join;
       let changed = false;
       const mergeVal = (oldV, newV) => {
         if (!newV) return oldV;
@@ -118240,6 +118251,7 @@ function createCallbackHelpers(deps, hooks) {
         if (merged !== oldV && !D.leq(merged, oldV, ctx.typeDB)) changed = true;
         return merged;
       };
+      if (curEvVal) prev.eventTypeVal = mergeVal(prev.eventTypeVal, curEvVal);
       if (cbThis) prev.thisValue = mergeVal(prev.thisValue, cbThis);
       if (eventTarget) prev.eventTarget = mergeVal(prev.eventTarget, eventTarget);
       if (boundArgs && prev.boundArgs) {
@@ -118299,13 +118311,14 @@ function createCallbackHelpers(deps, hooks) {
       firstParamValue: firstParamValue || null,
       extraArgs: extraArgs || null,
       handlerContext,
+      eventTypeVal: curEvVal,
       registrationLoc: loc,
       registrationPath: ctx.frame.path || null,
       opaqueFallback: !!opaqueFallback,
       opaqueCallAssumptionId: (callOpts && callOpts.opaqueCallAssumptionId != null) ? callOpts.opaqueCallAssumptionId : null,
       native: nativeCallee,
       thisValue: cbThis,
-      boundArgs,
+      boundArgs: boundArgs ? boundArgs.slice() : null,
       eventTarget,
       promiseBox,
       promiseReject,
@@ -118329,12 +118342,15 @@ function createCallbackHelpers(deps, hooks) {
   function refineEventParam(ctx, evVal, cb) {
     if (!evVal || evVal.kind !== D.V.OPAQUE) return evVal;
     const tgt = cb.eventTarget;
-    const evName = cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
-      cb.handlerContext.event.length > 0 ? cb.handlerContext.event : null;
-    if (!tgt && !evName) return evVal;
+    const evTypeVal = cb.eventTypeVal ||
+      (cb.handlerContext && typeof cb.handlerContext.event === 'string' &&
+        cb.handlerContext.event.length > 0
+        ? D.concrete(cb.handlerContext.event, 'string', cb.registrationLoc)
+        : null);
+    if (!tgt && !evTypeVal) return evVal;
     const props = Object.assign(Object.create(null), evVal.refinedProps || null);
-    if (evName && !hasOwn(props, 'type')) {
-      props.type = D.concrete(evName, 'string', cb.registrationLoc);
+    if (evTypeVal && !hasOwn(props, 'type')) {
+      props.type = evTypeVal;
     }
     if (tgt) {
       if (!hasOwn(props, 'currentTarget')) props.currentTarget = tgt;
@@ -118457,7 +118473,7 @@ function createCallbackHelpers(deps, hooks) {
         continue;
       }
       let pv = D.opaque(aId != null ? [aId] : [], typeName, cb.registrationLoc);
-      if (pi === 0 && cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+      if (pi === 0 && (cb.eventTypeVal || (cb.handlerContext && cb.handlerContext.event))) pv = refineEventParam(ctx, pv, cb);
       init = D.setReg(init, paramReg, pv);
     }
     if (cb.registrationPath) init = D.withPath(init, cb.registrationPath);
@@ -118490,7 +118506,7 @@ function createCallbackHelpers(deps, hooks) {
       const p0 = callbackFirstArg(cb);
       if (p0) return p0;
       let pv = D.opaque([], cb.firstParamType || null, cb.registrationLoc);
-      if (cb.handlerContext && cb.handlerContext.event) pv = refineEventParam(ctx, pv, cb);
+      if (cb.eventTypeVal || (cb.handlerContext && cb.handlerContext.event)) pv = refineEventParam(ctx, pv, cb);
       return pv;
     };
     if (cb.extraArgs && cb.extraArgs.length > 0) {
