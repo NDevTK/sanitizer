@@ -522,10 +522,25 @@ function createBuiltins(deps) {
         }
         const tdbRes = resolveCallReturnViaDB(ctx, state, instr, tv, effectiveArgs, loc, callee, false);
         if (tdbRes) {
+          if (tdbRes.definiteThrow) {
+            anyHandled = true;
+            anyThrew = true;
+            throwingThis.push(tv);
+            joinThrowState(state);
+            const de = tdbRes.thrownValue || D.opaque([], 'DOMException', loc);
+            thrownAcc = thrownAcc ? D.join(thrownAcc, de, ctx.typeDB) : de;
+            continue;
+          }
           allThrew = false;
           survivingThis.push(tv);
           const s2 = applyCallWrites(ctx, state, tv, effectiveArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
           joinVariantState(s2);
+          if (tdbRes.mayThrow) {
+            anyMayThrow = true;
+            if (tdbRes.thrownValue) {
+              thrownAcc = thrownAcc ? D.join(thrownAcc, tdbRes.thrownValue, ctx.typeDB) : tdbRes.thrownValue;
+            }
+          }
           outVal = outVal ? D.join(outVal, tdbRes.value, ctx.typeDB) : tdbRes.value;
         } else {
           let tvCallee = hasCachedTvCallee ? cachedTvCallee : propLookupForVariant(ctx, state, tv, {

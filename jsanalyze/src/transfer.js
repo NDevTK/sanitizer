@@ -1087,15 +1087,37 @@ async function applyCall(ctx, state, instr) {
   let tdbResult = null;
   let tdbDesc = null;
   let tdbCallName = null;
+  let tdbMayThrow = false;
+  let tdbThrownAcc = null;
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     const perVariantResults = [];
     const perVariantEntries = [];
+    let allDefiniteThrow = thisValue.variants.length > 0;
     for (const thisVariant of thisValue.variants) {
       const r = resolveCallReturnViaDB(ctx, state, instr, thisVariant, effectiveArgs, loc, callee, false);
       if (r) {
+        if (r.definiteThrow) {
+          tdbMayThrow = true;
+          const errVal = r.thrownValue || D.opaque([], 'DOMException', loc);
+          tdbThrownAcc = tdbThrownAcc ? D.join(tdbThrownAcc, errVal, ctx.typeDB) : errVal;
+          continue;
+        }
+        allDefiniteThrow = false;
+        if (r.mayThrow) {
+          tdbMayThrow = true;
+          if (r.thrownValue) {
+            tdbThrownAcc = tdbThrownAcc ? D.join(tdbThrownAcc, r.thrownValue, ctx.typeDB) : r.thrownValue;
+          }
+        }
         perVariantResults.push(r.value);
         perVariantEntries.push(r);
+      } else {
+        allDefiniteThrow = false;
       }
+    }
+    if (allDefiniteThrow && tdbThrownAcc) {
+      state = markDefiniteThrow(ctx, state, tdbThrownAcc, loc);
+      return D.setReg(state, instr.dest, D.bottom());
     }
     if (perVariantResults.length > 0) {
       tdbResult = perVariantResults.length === 1
@@ -1113,14 +1135,25 @@ async function applyCall(ctx, state, instr) {
   } else {
     const r = resolveCallReturnViaDB(ctx, state, instr, thisValue, effectiveArgs, loc, callee, false);
     if (r) {
+      if (r.definiteThrow) {
+        state = markDefiniteThrow(ctx, state, r.thrownValue || D.opaque([], 'DOMException', loc), loc);
+        return D.setReg(state, instr.dest, D.bottom());
+      }
       tdbResult = r.value;
       tdbDesc = r.desc;
       tdbCallName = r.callName;
+      if (r.mayThrow) {
+        tdbMayThrow = true;
+        if (r.thrownValue) tdbThrownAcc = r.thrownValue;
+      }
     }
   }
   if (tdbResult) {
     if (tdbDesc) {
       state = applyCallWrites(ctx, state, thisValue, effectiveArgs, tdbDesc, loc, tdbCallName, tdbResult);
+    }
+    if (tdbMayThrow && tdbThrownAcc) {
+      state = D.addPendingThrown(state, tdbThrownAcc);
     }
     state = markMayThrow(state);
     return D.setReg(state, instr.dest, tdbResult);
@@ -1435,7 +1468,7 @@ const {
   'mergeLabelSets', 'unwrapPromiseValue', 'collectReachableHeapTaint',
   'iteratedElementTypeForValue', 'siteObjId', 'resolveDomIndexTagSet',
   'intersectTagSets', 'resolveSelectorElementTypes',
-  'extractRequiredTopLevelSelectorPredicates', 'allocSourceSym',
+  'extractRequiredTopLevelSelectorPredicates', 'isValidCssSelectorList', 'allocSourceSym',
   'recordSourceDelivery', 'domCellKey',
   'domStateField', 'domCellRead', 'readTypeToSort', 'sourceLabelToReason',
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',

@@ -8,6 +8,53 @@ const D = require('../domain.js');
 const RX = require('../regex.js');
 const TF = require('../taint-facts.js');
 
+// W3C Selectors Level 4, HTML Living Standard, and CSS Pseudo-Elements Level 4
+// standard pseudo-classes and pseudo-elements (lowercase). Vendor-prefixed
+// names (`-*`) are also accepted so browser feature probes remain sound.
+const STANDARD_PSEUDO_CLASSES = D.freezeSet([
+  // Linguistic / location
+  'any-link', 'link', 'visited', 'local-link', 'target', 'target-within',
+  'scope', 'current', 'past', 'future',
+  // User action
+  'hover', 'active', 'focus', 'focus-visible', 'focus-within',
+  // Tree-structural
+  'root', 'empty', 'first-child', 'last-child', 'only-child',
+  'first-of-type', 'last-of-type', 'only-of-type',
+  // Input / form / HTML Living Standard / Shadow DOM / Display
+  'enabled', 'disabled', 'read-only', 'read-write', 'placeholder-shown',
+  'autofill', 'default', 'checked', 'indeterminate', 'blank',
+  'valid', 'invalid', 'in-range', 'out-of-range', 'required', 'optional',
+  'user-valid', 'user-invalid', 'open', 'closed', 'popover-open', 'modal',
+  'fullscreen', 'picture-in-picture', 'defined', 'has-slotted', 'host',
+  'heading', 'target-current', 'interest-source', 'interest-target',
+  'active-view-transition',
+  // Resource / media state
+  'playing', 'paused', 'seeking', 'buffering', 'stalled', 'muted', 'volume-locked',
+  // Legacy CSS2 single-colon pseudo-elements (Selectors Level 4 §14)
+  'before', 'after', 'first-line', 'first-letter',
+]);
+
+const STANDARD_FUNC_PSEUDO_CLASSES = D.freezeSet([
+  'is', 'where', 'not', 'has', 'lang', 'dir',
+  'nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type',
+  'nth-col', 'nth-last-col', 'host', 'host-context', 'state',
+  'heading', 'active-view-transition-type',
+]);
+
+const STANDARD_PSEUDO_ELEMENTS = D.freezeSet([
+  'before', 'after', 'first-line', 'first-letter',
+  'selection', 'target-text', 'spelling-error', 'grammar-error',
+  'marker', 'placeholder', 'backdrop', 'file-selector-button',
+  'cue', 'cue-region', 'details-content', 'checkmark', 'picker-icon',
+  'scroll-marker', 'scroll-marker-group', 'column', 'view-transition',
+]);
+
+const STANDARD_FUNC_PSEUDO_ELEMENTS = D.freezeSet([
+  'part', 'slotted', 'highlight', 'cue', 'cue-region', 'picker',
+  'scroll-button', 'view-transition-group', 'view-transition-image-pair',
+  'view-transition-old', 'view-transition-new',
+]);
+
 function createSelectors(deps) {
   const { dbType, unwrapPromiseValue } = deps;
 
@@ -650,6 +697,436 @@ function createSelectors(deps) {
     return result;
   }
 
+  // WHATWG DOM §1.3 / W3C CSS Syntax Level 3 / Selectors Level 4 §3
+  // ("parse a selector"): returns `true` iff `selector` is syntactically
+  // valid as a `<selector-list>` so DOM selector APIs (`querySelector`,
+  // `querySelectorAll`, `closest`, `matches`, `webkitMatchesSelector`,
+  // `msMatchesSelector`) can accurately raise `DOMException("SyntaxError")`
+  // on invalid selectors (including legacy selector-engine feature probes).
+  // Strictly iterative and catch-free. Conservative on standard & vendor-
+  // prefixed extensions (never rejects valid selectors).
+  function isValidCssSelectorList(selector) {
+    if (typeof selector !== 'string') return false;
+
+    const isCssWs = (ch) =>
+      ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+    const isIdentStartCode = (code) =>
+      (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code >= 128;
+    const isIdentCode = (code) =>
+      isIdentStartCode(code) || (code >= 48 && code <= 57) || code === 45;
+    const isHexCode = (code) =>
+      (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+
+    const skipWsAndComments = (s, pos) => {
+      let sawWs = false;
+      while (pos < s.length) {
+        if (isCssWs(s[pos])) {
+          sawWs = true;
+          pos++;
+          continue;
+        }
+        if (s[pos] === '/' && s[pos + 1] === '*') {
+          const end = s.indexOf('*/', pos + 2);
+          pos = end === -1 ? s.length : end + 2;
+          continue;
+        }
+        break;
+      }
+      return { pos, sawWs };
+    };
+
+    const consumeEscape = (s, pos) => {
+      if (pos + 1 >= s.length) return -1;
+      const next = s[pos + 1];
+      if (next === '\n' || next === '\r' || next === '\f') return -1;
+      if (isHexCode(s.charCodeAt(pos + 1))) {
+        let j = pos + 1;
+        while (j < s.length && j < pos + 7 && isHexCode(s.charCodeAt(j))) j++;
+        if (j < s.length && isCssWs(s[j])) {
+          if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+          else j++;
+        }
+        return j;
+      }
+      return pos + 2;
+    };
+
+    // CSS Syntax Level 3 §4.3.10 ("would start an ident sequence").
+    const canStartIdent = (s, pos) => {
+      if (pos >= s.length) return false;
+      const ch = s[pos];
+      if (ch === '\\') return consumeEscape(s, pos) !== -1;
+      if (ch === '-') {
+        if (pos + 1 >= s.length) return false;
+        const n = s[pos + 1];
+        if (n === '-') return true;
+        if (n === '\\') return consumeEscape(s, pos + 1) !== -1;
+        return isIdentStartCode(s.charCodeAt(pos + 1));
+      }
+      return isIdentStartCode(s.charCodeAt(pos));
+    };
+
+    const consumeIdent = (s, pos) => {
+      if (!canStartIdent(s, pos)) return -1;
+      let j = pos;
+      if (s[j] === '-') j++;
+      while (j < s.length) {
+        if (s[j] === '\\') {
+          const nextJ = consumeEscape(s, j);
+          if (nextJ === -1) return -1;
+          j = nextJ;
+          continue;
+        }
+        if (isIdentCode(s.charCodeAt(j))) { j++; continue; }
+        break;
+      }
+      return j > pos ? j : -1;
+    };
+
+    const consumeString = (s, pos) => {
+      const q = s[pos];
+      if (q !== '"' && q !== '\'') return -1;
+      let j = pos + 1;
+      while (j < s.length) {
+        const ch = s[j];
+        if (ch === q) return j + 1;
+        if (ch === '\n' || ch === '\r' || ch === '\f') return -1;
+        if (ch === '\\') {
+          if (j + 1 >= s.length) return -1;
+          const n = s[j + 1];
+          if (n === '\r' && s[j + 2] === '\n') { j += 3; continue; }
+          if (n === '\n' || n === '\r' || n === '\f') { j += 2; continue; }
+          const nextJ = consumeEscape(s, j);
+          if (nextJ === -1) return -1;
+          j = nextJ;
+          continue;
+        }
+        j++;
+      }
+      return -1;
+    };
+
+    // Strip CSS comments outside string literals (for An+B microsyntax checks).
+    const stripComments = (s) => {
+      let out = '';
+      let j = 0;
+      while (j < s.length) {
+        const ch = s[j];
+        if (ch === '"' || ch === '\'') {
+          const end = consumeString(s, j);
+          if (end === -1) return null;
+          out += s.slice(j, end);
+          j = end;
+          continue;
+        }
+        if (ch === '\\') {
+          const end = consumeEscape(s, j);
+          if (end === -1) return null;
+          out += s.slice(j, end);
+          j = end;
+          continue;
+        }
+        if (ch === '/' && s[j + 1] === '*') {
+          const end = s.indexOf('*/', j + 2);
+          j = end === -1 ? s.length : end + 2;
+          continue;
+        }
+        out += ch;
+        j++;
+      }
+      return out;
+    };
+
+    // Match a balanced `(...)` starting at `s[openPos] === '('`, respecting
+    // quotes, escapes, comments, and nested brackets/parens.
+    const findMatchingParen = (s, openPos) => {
+      let depth = 1;
+      let j = openPos + 1;
+      while (j < s.length && depth > 0) {
+        const ch = s[j];
+        if (ch === '"' || ch === '\'') {
+          const end = consumeString(s, j);
+          if (end === -1) return -1;
+          j = end;
+          continue;
+        }
+        if (ch === '\\') {
+          const end = consumeEscape(s, j);
+          if (end === -1) return -1;
+          j = end;
+          continue;
+        }
+        if (ch === '/' && s[j + 1] === '*') {
+          const end = s.indexOf('*/', j + 2);
+          j = end === -1 ? s.length : end + 2;
+          continue;
+        }
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) return j;
+        }
+        j++;
+      }
+      return -1;
+    };
+
+    const isValidAnPlusB = (raw) => {
+      const t = raw.trim().toLowerCase();
+      if (!t) return false;
+      if (t === 'odd' || t === 'even') return true;
+      if (/^[+-]?[0-9]+$/.test(t)) return true;
+      return /^[+-]?[0-9]*n(?:\s*[+-]\s*[0-9]+)?$/.test(t);
+    };
+
+    const work = [{ src: selector, allowRelative: false }];
+    while (work.length > 0) {
+      const item = work.pop();
+      const s = item.src;
+      const allowRelative = item.allowRelative;
+      let pos = skipWsAndComments(s, 0).pos;
+      if (pos >= s.length) return false;
+
+      // Loop over comma-separated complex selectors in `s`.
+      while (true) {
+        pos = skipWsAndComments(s, pos).pos;
+        if (pos >= s.length || s[pos] === ',') return false;
+
+        // Relative selector lists (`:has(> .a, + .b)`) may start with `>`, `+`, or `~`.
+        if (allowRelative && (s[pos] === '>' || s[pos] === '+' || s[pos] === '~')) {
+          pos = skipWsAndComments(s, pos + 1).pos;
+          if (pos >= s.length || s[pos] === ',') return false;
+        }
+
+        // Loop over compound selectors in this complex selector.
+        while (true) {
+          let simpleCount = 0;
+
+          // Optional `<type-selector>` (only valid at the start of a compound selector).
+          if (!(s[pos] === '|' && s[pos + 1] === '|')) {
+            if (s[pos] === '*') {
+              if (s[pos + 1] === '|') {
+                pos += 2;
+                if (s[pos] === '*') {
+                  pos++;
+                } else {
+                  const idEnd = consumeIdent(s, pos);
+                  if (idEnd === -1) return false;
+                  pos = idEnd;
+                }
+              } else {
+                pos++;
+              }
+              simpleCount++;
+            } else if (s[pos] === '|') {
+              pos++;
+              if (s[pos] === '*') {
+                pos++;
+              } else {
+                const idEnd = consumeIdent(s, pos);
+                if (idEnd === -1) return false;
+                pos = idEnd;
+              }
+              simpleCount++;
+            } else if (canStartIdent(s, pos)) {
+              const idEnd = consumeIdent(s, pos);
+              if (idEnd === -1) return false;
+              pos = idEnd;
+              if (s[pos] === '|' && s[pos + 1] !== '|') {
+                pos++;
+                if (s[pos] === '*') {
+                  pos++;
+                } else {
+                  const tagEnd = consumeIdent(s, pos);
+                  if (tagEnd === -1) return false;
+                  pos = tagEnd;
+                }
+              }
+              simpleCount++;
+            }
+          }
+
+          // Zero or more `<subclass-selector>`, `&`, or `<pseudo-element-selector>`.
+          while (pos < s.length) {
+            const ch = s[pos];
+            if (ch === '&') {
+              pos++;
+              simpleCount++;
+              continue;
+            }
+            if (ch === '#' || ch === '.') {
+              const idEnd = consumeIdent(s, pos + 1);
+              if (idEnd === -1) return false;
+              pos = idEnd;
+              simpleCount++;
+              continue;
+            }
+            if (ch === '[') {
+              pos = skipWsAndComments(s, pos + 1).pos;
+              if (pos >= s.length) return false;
+              // Optional namespace prefix + required attribute name.
+              if (s[pos] === '*') {
+                if (s[pos + 1] !== '|') return false;
+                const aEnd = consumeIdent(s, pos + 2);
+                if (aEnd === -1) return false;
+                pos = aEnd;
+              } else if (s[pos] === '|') {
+                if (s[pos + 1] === '=') return false;
+                const aEnd = consumeIdent(s, pos + 1);
+                if (aEnd === -1) return false;
+                pos = aEnd;
+              } else {
+                const aEnd = consumeIdent(s, pos);
+                if (aEnd === -1) return false;
+                pos = aEnd;
+                if (s[pos] === '|' && s[pos + 1] !== '=') {
+                  const aEnd2 = consumeIdent(s, pos + 1);
+                  if (aEnd2 === -1) return false;
+                  pos = aEnd2;
+                }
+              }
+              pos = skipWsAndComments(s, pos).pos;
+              if (pos >= s.length) return false;
+              if (s[pos] === ']') {
+                pos++;
+                simpleCount++;
+                continue;
+              }
+              // Selectors Level 4 §6.3 attribute matchers: `=`, `~=`, `|=`, `^=`, `$=`, `*=`.
+              const mc = s[pos];
+              if (mc === '=') {
+                pos++;
+              } else if ((mc === '~' || mc === '|' || mc === '^' || mc === '$' || mc === '*') &&
+                  s[pos + 1] === '=') {
+                pos += 2;
+              } else {
+                return false;
+              }
+              pos = skipWsAndComments(s, pos).pos;
+              if (pos >= s.length) return false;
+              if (s[pos] === '"' || s[pos] === '\'') {
+                const strEnd = consumeString(s, pos);
+                if (strEnd === -1) return false;
+                pos = strEnd;
+              } else {
+                const valEnd = consumeIdent(s, pos);
+                if (valEnd === -1) return false;
+                pos = valEnd;
+              }
+              pos = skipWsAndComments(s, pos).pos;
+              // Optional case-sensitivity flag (`i`, `I`, `s`, `S`).
+              if (pos < s.length && (s[pos] === 'i' || s[pos] === 'I' || s[pos] === 's' || s[pos] === 'S')) {
+                const afterFlag = pos + 1;
+                if (afterFlag < s.length && (isCssWs(s[afterFlag]) || s[afterFlag] === ']' ||
+                    (s[afterFlag] === '/' && s[afterFlag + 1] === '*'))) {
+                  pos = skipWsAndComments(s, afterFlag).pos;
+                }
+              }
+              if (pos >= s.length || s[pos] !== ']') return false;
+              pos++;
+              simpleCount++;
+              continue;
+            }
+            if (ch === ':') {
+              let isDouble = false;
+              pos++;
+              if (s[pos] === ':') {
+                isDouble = true;
+                pos++;
+                if (s[pos] === ':') return false;
+              }
+              const nameStart = pos;
+              const nameEnd = consumeIdent(s, pos);
+              if (nameEnd === -1) return false;
+              const unescName = unescapeCssIdent(s.slice(nameStart, nameEnd));
+              if (!unescName) return false;
+              const name = unescName.toLowerCase();
+              pos = nameEnd;
+              const isVendor = name.startsWith('-');
+              if (s[pos] === '(') {
+                const closeParen = findMatchingParen(s, pos);
+                if (closeParen === -1) return false;
+                const argRaw = s.slice(pos + 1, closeParen);
+                pos = closeParen + 1;
+                if (isDouble) {
+                  if (!isVendor && !STANDARD_FUNC_PSEUDO_ELEMENTS.has(name)) return false;
+                  if (name === 'slotted') {
+                    work.push({ src: argRaw, allowRelative: false });
+                  } else if (!isVendor && skipWsAndComments(argRaw, 0).pos >= argRaw.length) {
+                    return false;
+                  }
+                } else {
+                  if (!isVendor && !STANDARD_FUNC_PSEUDO_CLASSES.has(name)) return false;
+                  if (name === 'is' || name === 'where') {
+                    // Selectors Level 4 §4.2/§4.3 forgiving selector lists:
+                    // unknown/invalid inner selectors are dropped without throwing.
+                  } else if (name === 'not' || name === 'host' || name === 'host-context') {
+                    work.push({ src: argRaw, allowRelative: false });
+                  } else if (name === 'has') {
+                    work.push({ src: argRaw, allowRelative: true });
+                  } else if (name === 'nth-child' || name === 'nth-last-child' ||
+                      name === 'nth-of-type' || name === 'nth-last-of-type' ||
+                      name === 'nth-col' || name === 'nth-last-col') {
+                    const stripped = stripComments(argRaw);
+                    if (stripped === null) return false;
+                    const allowOf = name === 'nth-child' || name === 'nth-last-child';
+                    const ofMatch = allowOf
+                      ? /^([\s\S]*?)\s+of(?=[\s.#[:*&|]|$)([\s\S]*)$/i.exec(stripped)
+                      : null;
+                    if (ofMatch) {
+                      if (!isValidAnPlusB(ofMatch[1])) return false;
+                      work.push({ src: ofMatch[2], allowRelative: false });
+                    } else if (!isValidAnPlusB(stripped)) {
+                      return false;
+                    }
+                  } else if (!isVendor && skipWsAndComments(argRaw, 0).pos >= argRaw.length) {
+                    return false;
+                  }
+                }
+              } else {
+                if (isDouble) {
+                  if (!isVendor && !STANDARD_PSEUDO_ELEMENTS.has(name)) return false;
+                } else {
+                  if (!isVendor && !STANDARD_PSEUDO_CLASSES.has(name)) return false;
+                }
+              }
+              simpleCount++;
+              continue;
+            }
+            break;
+          }
+
+          if (simpleCount === 0) return false;
+
+          const wsRes = skipWsAndComments(s, pos);
+          pos = wsRes.pos;
+          if (pos >= s.length) break;
+          if (s[pos] === ',') break;
+          if (s[pos] === '>' || s[pos] === '+' || s[pos] === '~') {
+            pos = skipWsAndComments(s, pos + 1).pos;
+            if (pos >= s.length || s[pos] === ',') return false;
+            continue;
+          }
+          if (s[pos] === '|' && s[pos + 1] === '|') {
+            pos = skipWsAndComments(s, pos + 2).pos;
+            if (pos >= s.length || s[pos] === ',') return false;
+            continue;
+          }
+          if (wsRes.sawWs) continue;
+          return false;
+        }
+
+        if (pos >= s.length) break;
+        if (s[pos] === ',') {
+          pos++;
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
   return {
     parseSimpleCaptureRegex,
     classifyBlobMime,
@@ -660,6 +1137,7 @@ function createSelectors(deps) {
     intersectTagSets,
     resolveSelectorElementTypes,
     extractRequiredTopLevelSelectorPredicates,
+    isValidCssSelectorList,
   };
 }
 

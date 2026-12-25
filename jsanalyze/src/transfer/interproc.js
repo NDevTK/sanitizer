@@ -1439,13 +1439,23 @@ function createInterproc(deps) {
     }
     const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
     if (tdbRes) {
+      if (tdbRes.definiteThrow) {
+        const nextState = markDefiniteThrow(
+          ctx, state, tdbRes.thrownValue || D.opaque([], 'DOMException', loc), loc
+        );
+        return { state: nextState, value: D.bottom() };
+      }
       // A TypeDB-described method reached indirectly
       // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
       // invokes / registers its callback arguments just as a direct call does.
       if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
         await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
       }
-      const nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
+      let nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
+      if (tdbRes.mayThrow) {
+        if (tdbRes.thrownValue) nextState = D.addPendingThrown(nextState, tdbRes.thrownValue);
+        nextState = markMayThrow(nextState);
+      }
       return { state: nextState, value: tdbRes.value };
     }
     if (isDefinitelyNotCallable(ctx, state, syntheticInstr, effCallee, effThis)) {

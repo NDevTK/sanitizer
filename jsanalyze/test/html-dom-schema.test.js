@@ -599,6 +599,121 @@ const tests = [
       }
     },
   },
+  {
+    name: 'WHATWG DOM §1.3 / Selectors Level 4 §3: invalid CSS selectors throw DOMException(SyntaxError) while valid CSS4, escaped, vendor, and forgiving :is()/:where() selectors succeed',
+    async fn() {
+      // 1. Direct invalid-selector calls definitely throw DOMException("SyntaxError"),
+      //    so code after the call inside `try` is unreachable and `catch` is taken.
+      for (const badSel of [
+        '*,:x',
+        "[s!='']:x",
+        '',
+        '   ',
+        'div >',
+        '> div',
+        'div > > p',
+        ':selected',
+        ':eq(0)',
+        ':not(:x)',
+        ':not()',
+        ':has(:x)',
+        '#123',
+        '[a=123]',
+        '[a=]',
+        'div]',
+        'a,,b',
+        'div/*c*/p',
+        'li:nth-child()',
+        'li:nth-child(2n+1 of :x)',
+      ]) {
+        const code = [
+          'var raw = location.hash.slice(1);',
+          'var el = document.createElement("div");',
+          'var threw = false;',
+          'try {',
+          '  el.querySelectorAll(' + JSON.stringify(badSel) + ');',
+          '  eval(raw);',
+          '} catch (e) {',
+          '  threw = true;',
+          '}',
+          'if (!threw) eval(raw);',
+        ].join('\n');
+        const t = await analyze(code, { z3: false });
+        assertEqual(t.taintFlows.length, 0,
+          'invalid selector ' + JSON.stringify(badSel) + ' must definitely throw DOMException(SyntaxError)');
+      }
+
+      // 2. Indirect `c.call(el, "[s!='']:x")` feature-detection pattern (Sizzle/jQuery)
+      //    and `closest`/`matches`/`webkitMatchesSelector`/`msMatchesSelector`.
+      const tIndirect = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var el = document.createElement("div");',
+        'var m = el.matches || el.webkitMatchesSelector || el.msMatchesSelector;',
+        'var supportsMatches = false;',
+        'try {',
+        '  m.call(el, "[s!=\'\']:x");',
+        '  eval(raw);',
+        '} catch (e) {',
+        '  supportsMatches = true;',
+        '}',
+        'if (!supportsMatches) eval(raw);',
+        'if (!el.webkitMatchesSelector("*")) eval(raw);',
+        'if (!el.msMatchesSelector("*")) eval(raw);',
+        'try { el.closest("*,:x"); eval(raw); } catch (e) {}',
+      ].join('\n'), { z3: false });
+      assertEqual(tIndirect.taintFlows.length, 0,
+        'indirect matches.call("[s!=\'\']:x") and closest("*,:x") must definitely throw and webkit/msMatchesSelector("*") must fold to true');
+
+      // 3. Valid CSS Selectors Level 4, escaped idents, namespaces, forgiving
+      //    `:is()` / `:where()`, `:has(> .a)`, comments, and vendor pseudos MUST
+      //    NOT falsely throw (code after them stays reachable).
+      for (const goodSel of [
+        '[data-toggle^="button"]',
+        '[data-dismiss="alert"]',
+        'div > .foo + #bar ~ span[data-x="a" i]:not(.baz, [disabled])',
+        ':has(> .a, + .b)',
+        ':is(:x, .valid)',
+        ':where(:nonexistent)',
+        'ng\\:app',
+        '#\\31 23',
+        'a::before',
+        'a:before',
+        'input::-webkit-input-placeholder',
+        'a:-webkit-any(.b)',
+        'div /* comment */ > p',
+        'li:nth-child(2n + 1 of .item)',
+        'li:nth-last-child(odd)',
+        '*|div[|data-x="1"i]',
+        'a || b',
+        '&:hover',
+      ]) {
+        const code = [
+          'var raw = location.hash.slice(1);',
+          'var el = document.createElement("div");',
+          'el.querySelectorAll(' + JSON.stringify(goodSel) + ');',
+          'eval(raw);',
+        ].join('\n');
+        const t = await analyze(code, { z3: false });
+        assertEqual(t.taintFlows.length, 1,
+          'valid selector ' + JSON.stringify(goodSel) + ' must NOT throw');
+      }
+
+      // 4. Mixed OneOf (one valid, one invalid) keeps BOTH normal and catch paths reachable.
+      const tMixed = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var el = document.createElement("div");',
+        'var s = window.flag ? "div" : "*,:x";',
+        'try {',
+        '  el.querySelectorAll(s);',
+        '  document.body.innerHTML = raw;',
+        '} catch (e) {',
+        '  eval(raw);',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(tMixed.taintFlows.length, 2,
+        'mixed valid/invalid OneOf selector must keep both normal continuation and catch reachable');
+    },
+  },
 ];
 
 module.exports = { tests };

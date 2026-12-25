@@ -53,6 +53,7 @@ function createTypedbCalls(deps) {
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
     extractRequiredTopLevelSelectorPredicates,
+    isValidCssSelectorList,
     isDetachedCelCell,
     markDomDocDirty,
     isStaticDocQueryEmpty,
@@ -652,21 +653,52 @@ function createTypedbCalls(deps) {
     let multiReturnTypes = null;
     let inferredInnerTypes = null;
     let staticDocQueryEmpty = false;
-    if ((callName === 'querySelector' || callName === 'querySelectorAll') && argValues.length >= 1) {
+    let selMayThrow = false;
+    const isSelectorApiCall =
+      callName === 'querySelector' || callName === 'querySelectorAll' ||
+      callName === 'closest' || callName === 'matches' ||
+      callName === 'webkitMatchesSelector' || callName === 'msMatchesSelector';
+    if (isSelectorApiCall && argValues.length >= 1) {
       const selStrings = collectConcreteSelectorStrings(argValues[0]);
       if (selStrings) {
-        const parsedList = [];
-        let allParsed = true;
+        const validSelStrings = [];
         for (let si = 0; si < selStrings.length; si++) {
-          const parsed = extractRequiredTopLevelSelectorPredicates(selStrings[si]);
-          if (!parsed) { allParsed = false; break; }
-          parsedList.push(parsed);
-        }
-        if (allParsed && isStaticDocQueryEmpty(ctx, state, thisValue, parsedList)) {
-          if (callName === 'querySelector') {
-            return { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
+          if (isValidCssSelectorList(selStrings[si])) {
+            validSelStrings.push(selStrings[si]);
+          } else {
+            selMayThrow = true;
           }
-          staticDocQueryEmpty = true;
+        }
+        // WHATWG DOM §1.3 / Selectors Level 4 §3 ("parse a selector"):
+        // an invalid CSS selector throws `DOMException("SyntaxError")`.
+        if (validSelStrings.length === 0) {
+          return {
+            definiteThrow: true,
+            thrownValue: D.opaque([], 'DOMException', loc),
+            desc,
+            chainIds: [],
+            callName,
+          };
+        }
+        if (callName === 'querySelector' || callName === 'querySelectorAll') {
+          const parsedList = [];
+          let allParsed = true;
+          for (let si = 0; si < validSelStrings.length; si++) {
+            const parsed = extractRequiredTopLevelSelectorPredicates(validSelStrings[si]);
+            if (!parsed) { allParsed = false; break; }
+            parsedList.push(parsed);
+          }
+          if (allParsed && isStaticDocQueryEmpty(ctx, state, thisValue, parsedList)) {
+            if (callName === 'querySelector') {
+              const out = { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
+              if (selMayThrow) {
+                out.mayThrow = true;
+                out.thrownValue = D.opaque([], 'DOMException', loc);
+              }
+              return out;
+            }
+            staticDocQueryEmpty = true;
+          }
         }
       }
     }
@@ -991,7 +1023,8 @@ function createTypedbCalls(deps) {
 
     // WHATWG DOM §4.9 / Selectors Level 4 §5.1: the universal selector `*`
     // matches every Element (connected or disconnected).
-    if (callName === 'matches' && returnType === 'Boolean' &&
+    if ((callName === 'matches' || callName === 'webkitMatchesSelector' ||
+         callName === 'msMatchesSelector') && returnType === 'Boolean' &&
         typeof argStrings[0] === 'string' && argStrings[0].trim() === '*' &&
         thisValue && thisValue.kind === D.V.OPAQUE && thisValue.typeName) {
       let curT = thisValue.typeName;
@@ -1192,7 +1225,12 @@ function createTypedbCalls(deps) {
       result = D.disjunct([result, D.concrete(null, 'null', loc)], loc, db);
     }
 
-    return { value: result, desc: desc, chainIds: chainIds, callName };
+    const out = { value: result, desc: desc, chainIds: chainIds, callName };
+    if (selMayThrow) {
+      out.mayThrow = true;
+      out.thrownValue = D.opaque([], 'DOMException', loc);
+    }
+    return out;
   }
 
   function applyCallWrites(ctx, state, thisValue, argValues, desc, loc, callName, resultVal) {
