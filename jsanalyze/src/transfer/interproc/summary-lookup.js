@@ -17,8 +17,8 @@ const {
   recFrameSig,
   valueFlowMetaSig,
   cellsFlowMetaEqual,
-  mergeRecPassObs,
 } = require('./recursion-helpers.js');
+const { mergeRecPassObs } = require('./rec-obs-widen.js');
 
 const {
   renameValFormulas,

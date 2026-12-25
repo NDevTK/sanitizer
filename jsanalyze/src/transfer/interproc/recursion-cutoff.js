@@ -13,12 +13,12 @@ const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const {
-  canParamBeMutatedAtCall,
   delegateSccMember,
   findMutualRecHeadForCutoff,
-  materializeRecSummaryVal,
   resolveEffectiveHeadRf,
 } = require('./recursion-helpers.js');
+const { materializeRecSummaryVal } = require('./rec-obs-widen.js');
+const { canParamBeMutatedAtCall } = require('./param-analysis.js');
 
 function handleRecursionCutoff(args) {
   let {

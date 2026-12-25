@@ -17,11 +17,13 @@ const { checkBudget, profilerRecordRecNonCutoff, profilerRecordOpaqueCall } = re
 const {
   computeStaticUsedParams,
   isFiniteTableDispatchKey,
+} = require('./interproc/param-analysis.js');
+const {
   collectValIdsFromVal,
   collectValIdsFromCell,
   remapValIdInVal,
   remapValIdInHeapKeys,
-} = require('./interproc/recursion-helpers.js');
+} = require('./interproc/param-remap.js');
 const { createPromiseHelpers } = require('./interproc/promises.js');
 const { createBuiltinDispatch } = require('./interproc/builtin-dispatch.js');
 const { createCallbackHelpers } = require('./interproc/callbacks.js');

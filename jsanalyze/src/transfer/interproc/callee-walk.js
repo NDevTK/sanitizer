@@ -8,25 +8,29 @@
 
 const D = require('../../domain.js');
 const {
-  attachParamValId,
-  cloneRecPassObs,
-  createRecPassObs,
   delegateSccMember,
   getOrCreateSccObs,
+  resolveEffectiveHeadRf,
+  rollbackCtxForRecPass,
+  snapshotAncestorRecCutoffs,
+  snapshotCtxForRecPass,
+} = require('./recursion-helpers.js');
+const {
+  cloneRecPassObs,
+  createRecPassObs,
   mergeRecPassObs,
   recSummarySubsumes,
   recordRecPassObservation,
+  widenRecSummary,
+} = require('./rec-obs-widen.js');
+const {
+  attachParamValId,
   remapHeapDeltaKeyOwners,
   remapValIdInHeapKeys,
   remapValIdInVal,
   remapValKeyOwners,
-  resolveEffectiveHeadRf,
-  rollbackCtxForRecPass,
   shouldMintParamValId,
-  snapshotAncestorRecCutoffs,
-  snapshotCtxForRecPass,
-  widenRecSummary,
-} = require('./recursion-helpers.js');
+} = require('./param-remap.js');
 const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/context.js');
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');

@@ -10,7 +10,10 @@ const D = require('../../domain.js');
 const {
   applyWrittenPatchMap,
   getOrCreateSccObs,
-  recordRecPassObservation,
+  resolveEffectiveHeadRf,
+} = require('./recursion-helpers.js');
+const { recordRecPassObservation } = require('./rec-obs-widen.js');
+const {
   remapCellKeyOwners,
   remapFieldDeltaKeyOwners,
   remapHeapDeltaKeyOwners,
@@ -19,8 +22,7 @@ const {
   remapValIdInHeapKeys,
   remapValIdInVal,
   remapValKeyOwners,
-  resolveEffectiveHeadRf,
-} = require('./recursion-helpers.js');
+} = require('./param-remap.js');
 
 function replayAndRemapCalleeResult(args) {
   let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;

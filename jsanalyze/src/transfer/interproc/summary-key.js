@@ -16,8 +16,8 @@ const { getFunctionById } = require('../primitives.js');
 const {
   valueHasLiveEpochRefinedProps,
   valueFlowMetaSig,
-  valHasKeyOwnerTokens,
 } = require('./recursion-helpers.js');
+const { valHasKeyOwnerTokens } = require('./param-remap.js');
 const {
   rebindDynIdx,
   projectPathKeyForSyms,

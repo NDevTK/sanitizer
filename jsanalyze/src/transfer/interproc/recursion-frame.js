@@ -7,11 +7,11 @@
 
 const D = require('../../domain.js');
 const {
-  createRecPassObs,
   findEnclosingSccHead,
   findOutermostRecFixpointFrame,
-  getRootFrameReachable,
 } = require('./recursion-helpers.js');
+const { createRecPassObs } = require('./rec-obs-widen.js');
+const { getRootFrameReachable } = require('./param-analysis.js');
 const { effectSummaryOf } = require('../effects.js');
 const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 
