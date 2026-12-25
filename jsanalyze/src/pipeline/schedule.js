@@ -359,8 +359,20 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   }
 }
 
+const EMPTY_DOM_ATTRS_DIRTY_CELL = Object.freeze({
+  kind: 'object',
+  fields: Object.freeze(Object.create(null)),
+  typeName: null,
+  origin: null,
+  isDomCell: true,
+});
+
 async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded) {
-  const initialState = D.createState();
+  const baseState = D.createState();
+  const initialState = D.withHeap(
+    baseState,
+    D.overlaySet(baseState.heap, 'dom:__attrsDirty', EMPTY_DOM_ATTRS_DIRTY_CELL)
+  );
   const typeDB = ctx.typeDB;
   let result;
 

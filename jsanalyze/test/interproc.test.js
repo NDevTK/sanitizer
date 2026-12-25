@@ -773,6 +773,36 @@ const tests = [
         JSON.stringify(mSpot && { hits: mSpot.summaryHits, miss: mSpot.summaryMisses, mr: mSpot.missReasons }));
     },
   },
+  {
+    name: 'interproc field-scoped dom:__attrsDirty: unrelated attr writes preserve summary cache hits while relevant attr writes invalidate soundly',
+    fn: async () => {
+      const html = [
+        '<!doctype html><html><body>',
+        '<div id="box" data-role="panel"></div>',
+        '<div id="other"></div>',
+        '<script>',
+        'function checkWidget(payload) {',
+        '  var el = document.querySelector("[data-widget]");',
+        '  if (el) document.getElementById("other").innerHTML = payload;',
+        '  return document.getElementById("box").getAttribute("data-role");',
+        '}',
+        'var r1 = checkWidget("safe1");',
+        'document.getElementById("other").setAttribute("title", "hello");',
+        'var r2 = checkWidget("safe1");',
+        'document.getElementById("other").setAttribute("data-widget", "1");',
+        'var r3 = checkWidget(location.hash);',
+        '</script></body></html>',
+      ].join('\n');
+      const t = await analyze({ 'index.html': html }, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'field-scoped dom:__attrsDirty test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'relevant data-widget mutation must invalidate cached empty query and detect innerHTML taint flow');
+      const spot = t.stats.hotspots.find(h => h.name === 'checkWidget');
+      assert(spot && spot.summaryHits >= 1,
+        'unrelated title attr write on #other must NOT bust checkWidget summary cache, got ' +
+        JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, mr: spot.missReasons }));
+    },
+  },
 ];
 
 module.exports = { tests };

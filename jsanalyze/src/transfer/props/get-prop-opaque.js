@@ -818,8 +818,12 @@ function createGetPropOpaque(deps, hooks) {
           const hasUnloadedExt = !!(ctx.externalScripts &&
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
-            const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
-            const docDirty = !!(dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['doc:*']));
+            const dirtyStar = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
+            let docDirty = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
+            if (!docDirty && state && state.heap) {
+              const dirtyDoc = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'doc:*');
+              docDirty = !!(dirtyDoc && dirtyDoc.fields && dirtyDoc.fields['doc:*']);
+            }
             let clobbered = docDirty;
             if (!clobbered && domIdx.byName) {
               const nameTags = domIdx.byName.get(instr.propName);

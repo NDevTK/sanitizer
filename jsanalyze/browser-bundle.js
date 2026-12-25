@@ -70549,8 +70549,20 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
   }
 }
 
+const EMPTY_DOM_ATTRS_DIRTY_CELL = Object.freeze({
+  kind: 'object',
+  fields: Object.freeze(Object.create(null)),
+  typeName: null,
+  origin: null,
+  isDomCell: true,
+});
+
 async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, walkCallbackGuarded) {
-  const initialState = D.createState();
+  const baseState = D.createState();
+  const initialState = D.withHeap(
+    baseState,
+    D.overlaySet(baseState.heap, 'dom:__attrsDirty', EMPTY_DOM_ATTRS_DIRTY_CELL)
+  );
   const typeDB = ctx.typeDB;
   let result;
 
@@ -75770,10 +75782,15 @@ function createCells(deps) {
     return false;
   }
 
+  function isDomAttrDirtyKey(heap, key) {
+    if (!heap) return false;
+    const c = D.overlayGetField(heap, DOM_ATTRS_DIRTY_CELL, key);
+    return !!(c && c.fields && c.fields[key]);
+  }
+
   function markDomDocDirty(state) {
     if (!state || !state.heap) return state;
-    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    if (existing && existing.fields && existing.fields['doc:*']) return state;
+    if (isDomAttrDirtyKey(state.heap, 'doc:*')) return state;
     return writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
   }
 
@@ -75809,8 +75826,8 @@ function createCells(deps) {
     }
     const attrs = domIdx.attrsById.get(id);
     if (!attrs) return null;
-    const dirty = state && state.heap ? D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL) : null;
-    if (dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['id:' + id])) {
+    if (state && state.heap &&
+        (isDomAttrDirtyKey(state.heap, '*') || isDomAttrDirtyKey(state.heap, 'id:' + id))) {
       return null;
     }
     return attrs;
@@ -75845,13 +75862,11 @@ function createCells(deps) {
       }
     }
     if (!sawNonNull) return false;
-    // Read via `D.overlayGet` (NOT `overlayGetRaw`) so summary-cache and
-    // callback `readLog` footprints automatically record this dependency.
-    const dirty = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    const df = dirty && dirty.fields;
-    if (df && (df['doc:*'] || df['*'])) return false;
-    const classDirty = !!(df && df['docAttr:class']);
-    const idDirty = !!(df && df['docAttr:id']);
+    // Read via `D.overlayGetField` (NOT `overlayGetRaw`) so summary-cache and
+    // callback `readLog` footprints record ONLY the checked dirty-flag fields.
+    if (isDomAttrDirtyKey(state.heap, 'doc:*') || isDomAttrDirtyKey(state.heap, '*')) return false;
+    let classDirty = null;
+    let idDirty = null;
     for (let qi = 0; qi < requiredBranchesList.length; qi++) {
       const branches = requiredBranchesList[qi];
       if (!Array.isArray(branches) || branches.length === 0) return false;
@@ -75860,24 +75875,30 @@ function createCells(deps) {
         let branchImpossible = false;
         for (let ai = 0; ai < br.attrs.length; ai++) {
           const an = br.attrs[ai];
-          if (!domIdx.allAttrNames.has(an) && !(df && df['docAttr:' + an])) {
+          if (!domIdx.allAttrNames.has(an) && !isDomAttrDirtyKey(state.heap, 'docAttr:' + an)) {
             branchImpossible = true;
             break;
           }
         }
-        if (!branchImpossible && !classDirty && domIdx.allClassNamesLower) {
-          for (let ci = 0; ci < br.classes.length; ci++) {
-            if (!domIdx.allClassNamesLower.has(br.classes[ci])) {
-              branchImpossible = true;
-              break;
+        if (!branchImpossible && br.classes.length > 0 && domIdx.allClassNamesLower) {
+          if (classDirty === null) classDirty = isDomAttrDirtyKey(state.heap, 'docAttr:class');
+          if (!classDirty) {
+            for (let ci = 0; ci < br.classes.length; ci++) {
+              if (!domIdx.allClassNamesLower.has(br.classes[ci])) {
+                branchImpossible = true;
+                break;
+              }
             }
           }
         }
-        if (!branchImpossible && !idDirty && domIdx.allIdsLower) {
-          for (let ii = 0; ii < br.ids.length; ii++) {
-            if (!domIdx.allIdsLower.has(br.ids[ii])) {
-              branchImpossible = true;
-              break;
+        if (!branchImpossible && br.ids.length > 0 && domIdx.allIdsLower) {
+          if (idDirty === null) idDirty = isDomAttrDirtyKey(state.heap, 'docAttr:id');
+          if (!idDirty) {
+            for (let ii = 0; ii < br.ids.length; ii++) {
+              if (!domIdx.allIdsLower.has(br.ids[ii])) {
+                branchImpossible = true;
+                break;
+              }
             }
           }
         }
@@ -75889,15 +75910,13 @@ function createCells(deps) {
 
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
-    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    if (existing && existing.fields && existing.fields['*'] && existing.fields['doc:*']) return state;
+    if (isDomAttrDirtyKey(state.heap, '*') && isDomAttrDirtyKey(state.heap, 'doc:*')) return state;
     const markAll = () => {
       let cur = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
       return writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
     };
     const markDocKey = (st, key) => {
-      const ex = D.overlayGet(st.heap, DOM_ATTRS_DIRTY_CELL);
-      if (ex && ex.fields && (ex.fields['doc:*'] || ex.fields[key])) return st;
+      if (isDomAttrDirtyKey(st.heap, 'doc:*') || isDomAttrDirtyKey(st.heap, key)) return st;
       return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
     };
     if (forceAll) return markAll();
@@ -132890,7 +132909,7 @@ function buildFpSnapshotsAndPatches(opts) {
     let wDelta = null;
     let tDelta = null;
     let sbDeltas = null;
-    if (rlFull && rlFields && !rlFull.has(rk) && rc && !rc.isDomCell &&
+    if (rlFull && rlFields && !rlFull.has(rk) && rc && (!rc.isDomCell || rk === 'dom:__attrsDirty') &&
         (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' || rc.kind === 'Function') &&
         !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
       const rFields = rlFields.get(rk);
@@ -135479,7 +135498,7 @@ function createGetIndexOpaque(deps, hooks) {
       if (obj.typeName === 'DOMStringMap' || obj.typeName === 'CSSStyleDeclaration' ||
           obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap') return false;
       if (builtinProtoHasUnknown(state, obj.typeName) || builtinProtoHasUnknown(state, 'Object')) return false;
-      const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
+      const dirty = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
       if (dirty && dirty.fields && dirty.fields['*']) return false;
       // Reject patterns that could match event handlers, ARIA, or vendor-prefixed properties.
       const pfx = readPat.prefix || '';
@@ -138785,8 +138804,12 @@ function createGetPropOpaque(deps, hooks) {
           const hasUnloadedExt = !!(ctx.externalScripts &&
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
-            const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
-            const docDirty = !!(dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['doc:*']));
+            const dirtyStar = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
+            let docDirty = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
+            if (!docDirty && state && state.heap) {
+              const dirtyDoc = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'doc:*');
+              docDirty = !!(dirtyDoc && dirtyDoc.fields && dirtyDoc.fields['doc:*']);
+            }
             let clobbered = docDirty;
             if (!clobbered && domIdx.byName) {
               const nameTags = domIdx.byName.get(instr.propName);

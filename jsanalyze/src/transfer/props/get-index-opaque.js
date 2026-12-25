@@ -1058,7 +1058,7 @@ function createGetIndexOpaque(deps, hooks) {
       if (obj.typeName === 'DOMStringMap' || obj.typeName === 'CSSStyleDeclaration' ||
           obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap') return false;
       if (builtinProtoHasUnknown(state, obj.typeName) || builtinProtoHasUnknown(state, 'Object')) return false;
-      const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
+      const dirty = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
       if (dirty && dirty.fields && dirty.fields['*']) return false;
       // Reject patterns that could match event handlers, ARIA, or vendor-prefixed properties.
       const pfx = readPat.prefix || '';

@@ -1293,10 +1293,15 @@ function createCells(deps) {
     return false;
   }
 
+  function isDomAttrDirtyKey(heap, key) {
+    if (!heap) return false;
+    const c = D.overlayGetField(heap, DOM_ATTRS_DIRTY_CELL, key);
+    return !!(c && c.fields && c.fields[key]);
+  }
+
   function markDomDocDirty(state) {
     if (!state || !state.heap) return state;
-    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    if (existing && existing.fields && existing.fields['doc:*']) return state;
+    if (isDomAttrDirtyKey(state.heap, 'doc:*')) return state;
     return writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
   }
 
@@ -1332,8 +1337,8 @@ function createCells(deps) {
     }
     const attrs = domIdx.attrsById.get(id);
     if (!attrs) return null;
-    const dirty = state && state.heap ? D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL) : null;
-    if (dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['id:' + id])) {
+    if (state && state.heap &&
+        (isDomAttrDirtyKey(state.heap, '*') || isDomAttrDirtyKey(state.heap, 'id:' + id))) {
       return null;
     }
     return attrs;
@@ -1368,13 +1373,11 @@ function createCells(deps) {
       }
     }
     if (!sawNonNull) return false;
-    // Read via `D.overlayGet` (NOT `overlayGetRaw`) so summary-cache and
-    // callback `readLog` footprints automatically record this dependency.
-    const dirty = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    const df = dirty && dirty.fields;
-    if (df && (df['doc:*'] || df['*'])) return false;
-    const classDirty = !!(df && df['docAttr:class']);
-    const idDirty = !!(df && df['docAttr:id']);
+    // Read via `D.overlayGetField` (NOT `overlayGetRaw`) so summary-cache and
+    // callback `readLog` footprints record ONLY the checked dirty-flag fields.
+    if (isDomAttrDirtyKey(state.heap, 'doc:*') || isDomAttrDirtyKey(state.heap, '*')) return false;
+    let classDirty = null;
+    let idDirty = null;
     for (let qi = 0; qi < requiredBranchesList.length; qi++) {
       const branches = requiredBranchesList[qi];
       if (!Array.isArray(branches) || branches.length === 0) return false;
@@ -1383,24 +1386,30 @@ function createCells(deps) {
         let branchImpossible = false;
         for (let ai = 0; ai < br.attrs.length; ai++) {
           const an = br.attrs[ai];
-          if (!domIdx.allAttrNames.has(an) && !(df && df['docAttr:' + an])) {
+          if (!domIdx.allAttrNames.has(an) && !isDomAttrDirtyKey(state.heap, 'docAttr:' + an)) {
             branchImpossible = true;
             break;
           }
         }
-        if (!branchImpossible && !classDirty && domIdx.allClassNamesLower) {
-          for (let ci = 0; ci < br.classes.length; ci++) {
-            if (!domIdx.allClassNamesLower.has(br.classes[ci])) {
-              branchImpossible = true;
-              break;
+        if (!branchImpossible && br.classes.length > 0 && domIdx.allClassNamesLower) {
+          if (classDirty === null) classDirty = isDomAttrDirtyKey(state.heap, 'docAttr:class');
+          if (!classDirty) {
+            for (let ci = 0; ci < br.classes.length; ci++) {
+              if (!domIdx.allClassNamesLower.has(br.classes[ci])) {
+                branchImpossible = true;
+                break;
+              }
             }
           }
         }
-        if (!branchImpossible && !idDirty && domIdx.allIdsLower) {
-          for (let ii = 0; ii < br.ids.length; ii++) {
-            if (!domIdx.allIdsLower.has(br.ids[ii])) {
-              branchImpossible = true;
-              break;
+        if (!branchImpossible && br.ids.length > 0 && domIdx.allIdsLower) {
+          if (idDirty === null) idDirty = isDomAttrDirtyKey(state.heap, 'docAttr:id');
+          if (!idDirty) {
+            for (let ii = 0; ii < br.ids.length; ii++) {
+              if (!domIdx.allIdsLower.has(br.ids[ii])) {
+                branchImpossible = true;
+                break;
+              }
             }
           }
         }
@@ -1412,15 +1421,13 @@ function createCells(deps) {
 
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
-    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
-    if (existing && existing.fields && existing.fields['*'] && existing.fields['doc:*']) return state;
+    if (isDomAttrDirtyKey(state.heap, '*') && isDomAttrDirtyKey(state.heap, 'doc:*')) return state;
     const markAll = () => {
       let cur = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
       return writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
     };
     const markDocKey = (st, key) => {
-      const ex = D.overlayGet(st.heap, DOM_ATTRS_DIRTY_CELL);
-      if (ex && ex.fields && (ex.fields['doc:*'] || ex.fields[key])) return st;
+      if (isDomAttrDirtyKey(st.heap, 'doc:*') || isDomAttrDirtyKey(st.heap, key)) return st;
       return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
     };
     if (forceAll) return markAll();
