@@ -193,7 +193,7 @@ function storeCallSummary(args) {
     calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn,
     calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog,
     calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
-    calleeSlotReadLog, calleeStackAllocObjIds, callerPath, cbsAfter, cbsBefore,
+    calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
     closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache,
     effectiveArgs, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
     fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot,
@@ -459,6 +459,7 @@ function storeCallSummary(args) {
         heapClean: effHeapClean,
         hasCanonKeyOwners: !!(calleeResult && calleeResult.hasCanonKeyOwners),
         deadGcObjIds: calleeDeadGcObjIds,
+        unaliasedObjIds: calleeUnaliasedObjIds,
         stackAllocChecks: (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0)
           ? (() => {
               const checks = [];
@@ -565,7 +566,8 @@ function storeCallSummary(args) {
       }
       const hasStackAllocChecks = !!(cacheEntry.stackAllocChecks && cacheEntry.stackAllocChecks.length > 0);
       const hasHoistedRecency = !!(cacheEntry.hoistedRecency && cacheEntry.hoistedRecency.length > 0);
-      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency);
+      const hasUnaliasedObjIds = !!(cacheEntry.unaliasedObjIds && cacheEntry.unaliasedObjIds.length > 0);
+      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds);
       if (isPureStore && anyPathAllowed && pureAnyPathKey) {
         storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
       } else {
@@ -582,7 +584,7 @@ function storeCallSummary(args) {
         if (!isPassCacheStore && siteFreeEntry && effThrownClean && !splitSummaries && !freshEnvSnapshot &&
             !thrownHasCallScopedRef) {
           const sc = getStructCanon();
-          if (sc) {
+          if (sc && (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
             const otherReadSnap = [];
             for (let si = 0; si < readSnap.length; si += 2) {
               if (!sc.oidToCanon.has(readSnap[si])) {

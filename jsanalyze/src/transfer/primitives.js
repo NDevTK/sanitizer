@@ -1325,6 +1325,40 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
   return true;
 }
 
+// Pure read-log-free check: returns the key of a heap cell (`!== objId`) in
+// `rawHeap` that mentions `objId`, or `null` if none exists. Uses the
+// `lastLiveHolder` hint and `birthHeap` HAMT delta so summary-replay
+// `unaliasedObjIds` guards run in O(delta) without scanning unchanged cells.
+function findHeapCellMentioningObjId(ctx, rawHeap, objId) {
+  if (!rawHeap || !objId) return null;
+  const hint = ctx && ctx.alloc && ctx.alloc.lastLiveHolder ? ctx.alloc.lastLiveHolder.get(objId) : null;
+  if (hint && hint !== objId) {
+    const hc = D.overlayGetRaw(rawHeap, hint);
+    if (hc && cellMentionsObjId(hc, objId)) return hint;
+  }
+  const birth = ctx && ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
+  if (birth) {
+    const delta = D.overlaysDelta(birth, rawHeap);
+    for (const k of delta.keys) {
+      if (k === objId) continue;
+      const c = D.overlayGetRaw(rawHeap, k);
+      if (c && cellMentionsObjId(c, objId)) {
+        if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
+        return k;
+      }
+    }
+    return null;
+  }
+  for (const [k, c] of D.overlayEntries(rawHeap)) {
+    if (k === objId) continue;
+    if (cellMentionsObjId(c, objId)) {
+      if (ctx && ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
+      return k;
+    }
+  }
+  return null;
+}
+
 function markEscapedArgsValue(ctx, val, onlyInactive) {
   if (!val || !ctx) return;
   markEscapedObjIds(ctx, val);
@@ -1439,6 +1473,7 @@ module.exports = {
   valueMentionsObjId,
   cellMentionsObjId,
   isObjIdDeadGarbage,
+  findHeapCellMentioningObjId,
   markEscapedArgsValue,
   noteObjectAllocation,
   noteArrayLengthShrunk(ctx) {

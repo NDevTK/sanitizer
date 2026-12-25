@@ -1242,6 +1242,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     restEntry: null,
     sameValRegPairs: null,
     deadGcObjIds: null,
+    unaliasedObjIds: null,
     stackAllocObjIds: null,
     shrunkArrLength: false,
     lenReadShrinkEpoch: null,

@@ -451,7 +451,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
               !D.cellMeta(ac, 'hasDeletedProp') && !D.cellMeta(ac, 'hasHoles') &&
               ((ac.denseBounded && ac.maybeAbsentFields && ac.maybeAbsentFields.size > 0) ||
                 (D.cellMeta(ac, 'any') && !D.leq(ac.fields.length, refined))) &&
-              (!escaped || !isObjIdAliasedInState(state, arrV.objId, arrReg))) {
+              (!escaped || !isObjIdAliasedInState(state, arrV.objId, arrReg, ctx))) {
             state = applyDenseArrayLenLowerBound(state, arrV, ac, newLo, refined);
           }
         }

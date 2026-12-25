@@ -8,7 +8,7 @@
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
 const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
-const { markEscapedArgsValue } = require('../primitives.js');
+const { markEscapedArgsValue, findHeapCellMentioningObjId } = require('../primitives.js');
 const { effectSummaryOf, snapshotEpochs, epochCacheTag } = require('../effects.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss } = require('../../pipeline/context.js');
 const { getSpreadTail } = require('./spread-args.js');
@@ -225,6 +225,16 @@ function createCtorChain(deps, helpers) {
             if (trackCtorMiss) ctorMissReason = 'slotDiff';
             return false;
           }
+          if (ce.unaliasedObjIds && ce.unaliasedObjIds.length > 0) {
+            for (let ui = 0; ui < ce.unaliasedObjIds.length; ui++) {
+              const uoid = ce.unaliasedObjIds[ui];
+              if (D.overlayGetRaw(rawPreCtorHeap, uoid) !== undefined &&
+                  findHeapCellMentioningObjId(ctx, rawPreCtorHeap, uoid) !== null) {
+                if (trackCtorMiss) ctorMissReason = 'unaliasedDiff';
+                return false;
+              }
+            }
+          }
           return true;
         };
         const matchBucket = (bKey) => {
@@ -255,6 +265,21 @@ function createCtorChain(deps, helpers) {
                 if (trackCtorMiss) ctorMissReason = 'slotDiff';
                 continue;
               }
+              if (ce.unaliasedObjIds && ce.unaliasedObjIds.length > 0) {
+                let uOk = true;
+                for (let ui = 0; ui < ce.unaliasedObjIds.length; ui++) {
+                  const uoid = ce.unaliasedObjIds[ui];
+                  if (D.overlayGetRaw(rawPreCtorHeap, uoid) !== undefined &&
+                      findHeapCellMentioningObjId(ctx, rawPreCtorHeap, uoid) !== null) {
+                    uOk = false;
+                    break;
+                  }
+                }
+                if (!uOk) {
+                  if (trackCtorMiss) ctorMissReason = 'unaliasedDiff';
+                  continue;
+                }
+              }
               return ce;
             }
           }
@@ -284,6 +309,12 @@ function createCtorChain(deps, helpers) {
         if (parentSlotReadLog && ctorCacheHit.slotReadSnap) {
           for (let si = 0; si < ctorCacheHit.slotReadSnap.length; si += 2) {
             parentSlotReadLog.add(ctorCacheHit.slotReadSnap[si]);
+          }
+        }
+        if (ctorCacheHit.unaliasedObjIds && ctorCacheHit.unaliasedObjIds.length > 0) {
+          if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
+          for (let ui = 0; ui < ctorCacheHit.unaliasedObjIds.length; ui++) {
+            ctx.frame.unaliasedObjIds.add(ctorCacheHit.unaliasedObjIds[ui]);
           }
         }
         ctx.assumptions.raise(
@@ -389,16 +420,26 @@ function createCtorChain(deps, helpers) {
         effectiveArgs: effectiveArgs,
         argsIds: null,
         sameValRegPairs: null,
+        unaliasedObjIds: null,
       });
       const flowsBefore = ctx.epochs.flowEmit || 0;
       const cbsBefore = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const pathObsBefore = ctx.epochs.pathObs || 0;
       let calleeResult;
+      let ctorUnaliasedObjIds = null;
       try {
         const analyse = getAnalyseFunction(ctx);
         calleeResult = await analyse(ctx.module, fn, calleeInit, ctx);
       } finally {
+        const usedUnaliased = ctx.frame.unaliasedObjIds;
+        ctorUnaliasedObjIds = (usedUnaliased && usedUnaliased.size > 0) ? Array.from(usedUnaliased) : null;
         popFrameEnv(ctx, savedFrame);
+        if (ctorUnaliasedObjIds && ctorUnaliasedObjIds.length > 0) {
+          if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
+          for (let ui = 0; ui < ctorUnaliasedObjIds.length; ui++) {
+            ctx.frame.unaliasedObjIds.add(ctorUnaliasedObjIds[ui]);
+          }
+        }
       }
       if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
         ctx.step.instrSliced = true;
@@ -530,6 +571,7 @@ function createCtorChain(deps, helpers) {
             thrownPatch,
             readSnap,
             slotReadSnap,
+            unaliasedObjIds: ctorUnaliasedObjIds,
             requiredMutCount: readCellHasRefProps ? preEp.mutCount : null,
             mutatedRefinements: postEp.mutCount !== preEp.mutCount,
             _hotIdx: 0,

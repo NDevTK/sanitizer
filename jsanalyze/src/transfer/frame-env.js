@@ -37,6 +37,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   'restEntry',
   'sameValRegPairs',
   'deadGcObjIds',
+  'unaliasedObjIds',
   'stackAllocObjIds',
   'shrunkArrLength',
   'lenReadShrinkEpoch',
@@ -66,6 +67,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {object | null | undefined} restEntry
  * @property {Set<string> | null | undefined} sameValRegPairs
  * @property {Set<string> | null | undefined} deadGcObjIds
+ * @property {Set<string> | null | undefined} unaliasedObjIds
  * @property {Set<string> | null | undefined} stackAllocObjIds
  * @property {boolean} shrunkArrLength
  * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
@@ -111,6 +113,7 @@ function pushFrameEnv(ctx, patch) {
     restEntry: frame.restEntry,
     sameValRegPairs: frame.sameValRegPairs,
     deadGcObjIds: frame.deadGcObjIds,
+    unaliasedObjIds: frame.unaliasedObjIds,
     stackAllocObjIds: frame.stackAllocObjIds,
     shrunkArrLength: !!frame.shrunkArrLength,
     lenReadShrinkEpoch: frame.lenReadShrinkEpoch,

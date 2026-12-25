@@ -626,7 +626,7 @@ function valMentionsObjId(root, objId, sharedSeen) {
   return false;
 }
 
-function isObjIdAliasedInState(state, objId, excludeReg) {
+function isObjIdAliasedInState(state, objId, excludeReg, ctx) {
   if (!state || !objId) return true;
   const seen = new Set();
   if (state.regs) {
@@ -637,48 +637,90 @@ function isObjIdAliasedInState(state, objId, excludeReg) {
   }
   if (state.heap) {
     const rawHeap = D.overlayWithoutReadLog(state.heap);
-    for (const [hk, hc] of D.overlayEntries(rawHeap)) {
-      if (!hc || hk === objId) continue;
-      let hit = false;
+    const cellMentions = (hc) => {
+      if (!hc) return false;
+      if (hc.proto === objId) return true;
+      if (hc.copiedFrom && hc.copiedFrom.srcId === objId) return true;
+      if (hc.cwCopiedFrom && hc.cwCopiedFrom.srcId === objId) return true;
       if (hc.fields) {
         for (const fk in hc.fields) {
-          if (valMentionsObjId(hc.fields[fk], objId, seen)) { hit = true; break; }
+          if (valMentionsObjId(hc.fields[fk], objId, seen)) return true;
         }
       }
-      if (!hit && hc.meta) {
+      if (hc.meta) {
         for (const mk in hc.meta) {
-          if (valMentionsObjId(hc.meta[mk], objId, seen)) { hit = true; break; }
+          if (valMentionsObjId(hc.meta[mk], objId, seen)) return true;
         }
       }
-      if (!hit && hc.entries) {
+      if (hc.entries) {
         for (const ek in hc.entries) {
-          if (valMentionsObjId(hc.entries[ek], objId, seen)) { hit = true; break; }
+          if (valMentionsObjId(hc.entries[ek], objId, seen)) return true;
         }
       }
-      if (!hit && hc.getters) {
+      if (hc.getters) {
         for (const gk in hc.getters) {
-          if (valMentionsObjId(hc.getters[gk], objId, seen)) { hit = true; break; }
+          if (valMentionsObjId(hc.getters[gk], objId, seen)) return true;
         }
       }
-      if (!hit && hc.setters) {
+      if (hc.setters) {
         for (const sk in hc.setters) {
-          if (valMentionsObjId(hc.setters[sk], objId, seen)) { hit = true; break; }
+          if (valMentionsObjId(hc.setters[sk], objId, seen)) return true;
         }
       }
-      if (!hit && hc.symbols) {
+      if (hc.symbols) {
         for (const sy in hc.symbols) {
-          if (valMentionsObjId(hc.symbols[sy], objId, seen)) { hit = true; break; }
+          if (valMentionsObjId(hc.symbols[sy], objId, seen)) return true;
         }
       }
-      if (hit) {
-        // Sound witness: logging only `hk` guarantees any summary cache hit
-        // still observes this exact aliasing cell without poisoning `_fullScan`.
-        D.overlayGet(state.heap, hk);
+      return false;
+    };
+    const hint = ctx && ctx.alloc && ctx.alloc.lastLiveHolder ? ctx.alloc.lastLiveHolder.get(objId) : null;
+    if (hint && hint !== objId) {
+      const hc = D.overlayGetRaw(rawHeap, hint);
+      if (cellMentions(hc)) {
+        D.overlayGet(state.heap, hint);
         return true;
       }
     }
-    // Proving absence of aliases across the entire heap depends on every cell.
-    if (state.heap._readLog !== undefined) state.heap._readLog._fullScan = true;
+    const birth = ctx && ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
+    const recPre = ctx && ctx.frame ? ctx.frame.recencyPreHeap : null;
+    const deltaBase = birth || ((recPre && D.overlayGetRaw(recPre, objId) === undefined) ? recPre : null);
+    if (deltaBase) {
+      const delta = D.overlaysDelta(deltaBase, rawHeap);
+      for (const hk of delta.keys) {
+        if (hk === objId) continue;
+        const hc = D.overlayGetRaw(rawHeap, hk);
+        if (cellMentions(hc)) {
+          if (ctx && ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, hk);
+          // Sound witness: logging only `hk` guarantees any summary cache hit
+          // still observes this exact aliasing cell without poisoning `_fullScan`.
+          D.overlayGet(state.heap, hk);
+          return true;
+        }
+      }
+    } else {
+      for (const [hk, hc] of D.overlayEntries(rawHeap)) {
+        if (!hc || hk === objId) continue;
+        if (cellMentions(hc)) {
+          if (ctx && ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, hk);
+          // Sound witness: logging only `hk` guarantees any summary cache hit
+          // still observes this exact aliasing cell without poisoning `_fullScan`.
+          D.overlayGet(state.heap, hk);
+          return true;
+        }
+      }
+    }
+    // Proving absence of aliases across the heap is tracked explicitly via
+    // `ctx.frame.unaliasedObjIds` on call summaries and re-checked on replay
+    // (like `deadGcObjIds`), avoiding `_readLog._fullScan` poisoning.
+    if (state.heap._readLog !== undefined) {
+      if (ctx && ctx.frame) {
+        if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
+        ctx.frame.unaliasedObjIds.add(objId);
+      } else {
+        state.heap._readLog._fullScan = true;
+      }
+    }
   }
   return false;
 }
@@ -1043,7 +1085,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       const curLenRange = extractStrictNumRange(ac.fields.length);
       if (!curLenRange || curLenRange.lo >= effLo || effLo > curLenRange.hi) return state;
       if (decPhi && !isArrayRegReadOnlyInBlocks(blocks, arrReg)) return state;
-      if (escaped && isObjIdAliasedInState(state, singleObj.objId, arrReg)) return state;
+      if (escaped && isObjIdAliasedInState(state, singleObj.objId, arrReg, ctx)) return state;
       let nextLen = (effLo === curLenRange.hi && Number.isFinite(curLenRange.hi))
         ? D.concrete(effLo, 'number', ac.fields.length.provenance, ac.fields.length.labels)
         : D.interval(effLo, curLenRange.hi, ac.fields.length.provenance, ac.fields.length.labels, curLenRange.isInt);

@@ -433,6 +433,67 @@ const tests = [
         'cleanAndDetach must hit summary cache instead of suffering _readLog._fullScan poisoning');
     },
   },
+  {
+    name: 'interproc unaliasedObjIds: array length-guard alias checks avoid _fullScan poisoning and stay sound when aliases appear',
+    fn: async () => {
+      // 1. A callee that allocates an escaped local array and checks `arr.length > 0`
+      //    (triggering `isObjIdAliasedInState`) must NOT poison `_readLog._fullScan`,
+      //    so repeated calls with unrelated heap mutations reuse FP summaries.
+      const t1 = await analyze(`
+        function buildNodes(flag) {
+          var g = [];
+          if (flag) g.push("safe");
+          var n = g.length;
+          if (n > 0) {
+            return g[0];
+          }
+          return "empty";
+        }
+        var u = { x: 1 };
+        var a = buildNodes(window.cond);
+        u.x = 2;
+        var b = buildNodes(window.cond);
+        u.x = 3;
+        var c = buildNodes(window.cond);
+        document.getElementById("out").innerHTML = a + b + c;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t1.partial, false, 'buildNodes calls converge cleanly');
+      assertEqual(t1.taintFlows.length, 0, 'clean array items must not taint innerHTML');
+      const buildSpot = t1.stats.hotspots.find(h => h.name === 'buildNodes');
+      assert(buildSpot && buildSpot.summaryHits >= 1,
+        'buildNodes must hit FP summary cache instead of suffering _fullScan from isObjIdAliasedInState');
+      assert(!buildSpot.missReasons.heapTagDiff,
+        'buildNodes must have zero heapTagDiff misses, got: ' + JSON.stringify(buildSpot.missReasons));
+
+      // 2. Soundness: when a callee relies on a passed-in array having no heap
+      //    alias on call 1, and call 2 passes the same array AFTER storing an
+      //    alias in an external object that gets mutated, replay must re-walk
+      //    and catch the tainted element.
+      const t2 = await analyze(`
+        var holder = {};
+        function mutateHolder(v) {
+          if (holder.ref) holder.ref.push(v);
+        }
+        function checkFirst(arr, v) {
+          var len = arr.length;
+          if (len > 0) {
+            mutateHolder(v);
+            return arr[arr.length - 1];
+          }
+          return "none";
+        }
+        var xs = [];
+        if (window.flag) xs.push("safe");
+        var r1 = checkFirst(xs, "clean");
+        holder.ref = xs;
+        var r2 = checkFirst(xs, location.hash);
+        document.getElementById("r1").innerHTML = r1;
+        document.getElementById("r2").innerHTML = r2;
+      `, { typeDB: TDB });
+      assertEqual(t2.partial, false, 'aliased array check converges cleanly');
+      assertEqual(t2.taintFlows.length, 1, 'r2 must still detect taint via holder.ref alias');
+    },
+  },
 ];
 
 module.exports = { tests };

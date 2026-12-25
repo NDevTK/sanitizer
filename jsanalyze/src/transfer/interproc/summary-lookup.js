@@ -9,7 +9,7 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { REASONS } = require('../../assumptions.js');
-const { noteArrayLengthShrunk, siteContextSuffix } = require('../primitives.js');
+const { noteArrayLengthShrunk, siteContextSuffix, findHeapCellMentioningObjId } = require('../primitives.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerNeedsMissDetail, describeCellDiffForProfile } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -62,6 +62,19 @@ function lookupCallSummary(args) {
             if (trackMiss) {
               lastGuardReason = 'deadGcDiff';
               if (needGuardDetail) lastGuardDetail = 'deadGc:' + e.deadGcObjIds[di];
+            }
+            return false;
+          }
+        }
+      }
+      if (e.unaliasedObjIds && e.unaliasedObjIds.length > 0) {
+        for (let ui = 0; ui < e.unaliasedObjIds.length; ui++) {
+          const uoid = e.unaliasedObjIds[ui];
+          if (D.overlayGetRaw(rawPreCallHeap, uoid) !== undefined &&
+              findHeapCellMentioningObjId(ctx, rawPreCallHeap, uoid) !== null) {
+            if (trackMiss) {
+              lastGuardReason = 'unaliasedDiff';
+              if (needGuardDetail) lastGuardDetail = 'unaliased:' + uoid;
             }
             return false;
           }
@@ -964,6 +977,12 @@ function lookupCallSummary(args) {
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       for (let di = 0; di < calleeResult.deadGcObjIds.length; di++) {
         ctx.frame.deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
+      }
+    }
+    if (calleeResult.unaliasedObjIds && calleeResult.unaliasedObjIds.length > 0) {
+      if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
+      for (let ui = 0; ui < calleeResult.unaliasedObjIds.length; ui++) {
+        ctx.frame.unaliasedObjIds.add(calleeResult.unaliasedObjIds[ui]);
       }
     }
     if (calleeResult.stackAllocChecks && calleeResult.stackAllocChecks.length > 0) {

@@ -1402,6 +1402,7 @@ function createCallbackHelpers(deps, hooks) {
         effectiveArgs: effArgs,
         argsIds: null,
         sameValRegPairs: null,
+        unaliasedObjIds: new Set(),
       };
       if (sessionBox) {
         sessionBox.init = init;
@@ -1409,6 +1410,7 @@ function createCallbackHelpers(deps, hooks) {
       }
     }
     const savedCbFrame = pushFrameEnv(ctx, cbFramePatch);
+    let cbSliced = false;
     try {
       const analyse = getAnalyseFunction(ctx);
       const analyseOpts = (sessionBox || slice)
@@ -1416,6 +1418,7 @@ function createCallbackHelpers(deps, hooks) {
         : undefined;
       const result = await analyse(ctx.module, cb.fn, init, ctx, analyseOpts);
       if (result && result.sliced) {
+        cbSliced = true;
         return result;
       }
       // A promise reaction's outcome settles the promise that `then` /
@@ -1437,6 +1440,17 @@ function createCallbackHelpers(deps, hooks) {
       }
       return result;
     } finally {
+      const cbUnaliased = ctx.frame.unaliasedObjIds;
+      if (!cbSliced && cbUnaliased && cbUnaliased.size > 0 &&
+          persistedState && persistedState.heap && persistedState.heap._readLog !== undefined) {
+        const preRaw = D.overlayWithoutReadLog(persistedState.heap);
+        for (const uoid of cbUnaliased) {
+          if (D.overlayGetRaw(preRaw, uoid) !== undefined) {
+            persistedState.heap._readLog._fullScan = true;
+            break;
+          }
+        }
+      }
       popFrameEnv(ctx, savedCbFrame);
     }
   }
