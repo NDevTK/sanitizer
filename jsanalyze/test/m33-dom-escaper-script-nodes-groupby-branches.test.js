@@ -36,12 +36,12 @@ const tests = [
       assertEqual(r2.flows[1].sink.exploit, 'css-injection');
 
       // 3. Safe div.appendChild(document.createTextNode(h)) -> 0 flows
-      const rSafe = await analyze(`
+      const rSafe = await analyze({ 'safe-textnode.js': `
         const d = document.createElement('div');
         d.appendChild(document.createTextNode(location.hash.slice(1)));
         d.append(location.hash.slice(1));
         document.body.appendChild(d);
-      `, { filename: 'safe-textnode.js' });
+      ` });
       assertEqual(rSafe.taintFlows.length, 0, 'div.appendChild(createTextNode) and div.append yield 0 flows');
     },
   },
@@ -77,11 +77,11 @@ const tests = [
         'rendered DOM-escaped attribute PoC must execute alert(1): ' + rendered);
 
       // 3. Concrete folding on static textContent -> innerHTML
-      const rConc = await analyze(`
+      const rConc = await analyze({ 'conc-dom-esc.js': `
         const d = document.createElement('div');
         d.textContent = 'a<b>&c';
         if (d.innerHTML !== 'a&lt;b&gt;&amp;c') document.body.innerHTML = location.hash;
-      `, { filename: 'conc-dom-esc.js' });
+      ` });
       assertEqual(rConc.taintFlows.length, 0, 'concrete textContent -> innerHTML folds and prunes dead branch');
     },
   },
@@ -89,7 +89,7 @@ const tests = [
     name: 'M33: Repeated Opaque/Object property refinements, concrete String.prototype folding, DOMParser SVG/XML, Object.groupBy, Map.groupBy & Proxy.revocable',
     async fn() {
       // 1. Repeated `d.prop` reads after allowlist / regex / startsWith guard -> 0 flows
-      const rRef = await analyze(`
+      const rRef = await analyze({ 'prop-ref-conc-str.js': `
         const d = JSON.parse(location.hash.slice(1));
         if (['home', 'about'].includes(d.tab)) document.body.innerHTML = d.tab;
         if (/^[a-z0-9_]+$/.test(d.slug)) document.body.innerHTML = d.slug;
@@ -97,7 +97,7 @@ const tests = [
         if ('  AbC  '.trim().toLowerCase() !== 'abc' || 'hello'.slice(1, 4) !== 'ell' || !'foo bar'.includes('bar')) {
           document.body.innerHTML = location.hash;
         }
-      `, { filename: 'prop-ref-conc-str.js' });
+      ` });
       assertEqual(rRef.taintFlows.length, 0, 'repeated refined property reads and concrete String methods yield 0 flows');
 
       // 2. DOMParser.parseFromString with image/svg+xml synthesizes valid XML SVG payload
@@ -181,7 +181,7 @@ const tests = [
           assert(re.test(converted), label + ' missing ' + re + ' in:\n' + converted);
         }
         parse(converted);
-        const post = await analyze(converted, { filename: 'app.js' });
+        const post = await analyze({ 'app.js': converted });
         assertEqual(post.taintFlows.length, 0, label + ' converted output must have 0 taint flows');
       }
     },

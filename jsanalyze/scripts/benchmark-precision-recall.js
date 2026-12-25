@@ -944,9 +944,13 @@ const CONSUMER_CASES = [
 // 4. Optional cached real-world corpus scale checks (--corpus)
 // ---------------------------------------------------------------------------
 
-function buildCorpusHtml(bodyHtml, libFile, appJs) {
+function buildCorpusHtml(bodyHtml, libFiles, appJs, preScript) {
+  const scripts = (Array.isArray(libFiles) ? libFiles : [libFiles])
+    .map(f => '<script src="' + f + '"></script>')
+    .join('');
   return '<!doctype html><html><body>' + bodyHtml +
-    '<script src="' + libFile + '"></script>' +
+    (preScript ? '<script>' + preScript + '</script>' : '') +
+    scripts +
     '<script>' + appJs + '</script>' +
     '</body></html>';
 }
@@ -1173,6 +1177,389 @@ const CORPUS_CASES = [
       return hit ? null : 'expected innerHTML html flow inside vue.prod.min.js';
     },
   },
+  // --- Real Minified CVE A/B Pairs (jsanalyze/.corpus/cve-ab/) ---
+  // 1. Lodash 4.17.11 vs 4.17.15 — CVE-2019-10744 (_.defaultsDeep prototype pollution)
+  {
+    id: 'cve-lodash-4.17.11-defaultsDeep-vuln',
+    bundle: 'cve-ab/lodash-4.17.11.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var p = JSON.parse(location.hash.slice(1)); _.defaultsDeep({}, p); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 45000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via _.defaultsDeep prototype pollution on index.html';
+    },
+  },
+  {
+    id: 'cve-lodash-4.17.15-defaultsDeep-patch',
+    bundle: 'cve-ab/lodash-4.17.15.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var p = JSON.parse(location.hash.slice(1)); _.defaultsDeep({}, p); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'defaultsDeep');
+      return hit ? null : 'app script did not invoke _.defaultsDeep (vacuous)';
+    },
+  },
+  // 2. Underscore 1.12.0 vs 1.12.1 — CVE-2021-23358 (_.template variable code injection)
+  {
+    id: 'cve-underscore-1.12.0-template-vuln',
+    bundle: 'cve-ab/underscore-1.12.0.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: '_.template("hello", { variable: location.hash.slice(1) });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'underscore-1.12.0.min.js'
+      );
+      return hit ? null : 'expected code sink flow inside underscore-1.12.0.min.js';
+    },
+  },
+  {
+    id: 'cve-underscore-1.12.1-template-patch',
+    bundle: 'cve-ab/underscore-1.12.1.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: '_.template("hello", { variable: location.hash.slice(1) });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'template');
+      return hit ? null : 'app script did not invoke _.template (vacuous)';
+    },
+  },
+  // 3. jQuery 3.3.1 vs 3.4.1 — CVE-2019-11358 ($.extend(true, ...) prototype pollution)
+  {
+    id: 'cve-jquery-3.3.1-extend-vuln',
+    bundle: 'cve-ab/jquery-3.3.1.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var p = JSON.parse(location.hash.slice(1)); $.extend(true, {}, p); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 35000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via $.extend prototype pollution on index.html';
+    },
+  },
+  {
+    id: 'cve-jquery-3.4.1-extend-patch',
+    bundle: 'cve-ab/jquery-3.4.1.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var p = JSON.parse(location.hash.slice(1)); $.extend(true, {}, p); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'extend');
+      return hit ? null : 'app script did not invoke $.extend (vacuous)';
+    },
+  },
+  // 4. qs 6.10.1 vs 6.10.3 — CVE-2022-24999 + safe/tainted query parsing
+  {
+    id: 'cve-qs-6.10.1-proto-override-vuln',
+    bundle: 'cve-ab/qs-6.10.1.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var r = Qs.parse("a[__proto__][x]=" + location.hash.slice(1), { allowPrototypes: true }); if (r.a && r.a.x) document.getElementById("out").innerHTML = r.a.x;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via Qs.parse on index.html';
+    },
+  },
+  {
+    id: 'cve-qs-6.10.3-safe-tn',
+    bundle: 'cve-ab/qs-6.10.3.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var r = Qs.parse("msg=safe"); document.getElementById("out").innerHTML = r.msg;',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hit ? null : 'innerHTML sink on index.html not reached (vacuous)';
+    },
+  },
+  {
+    id: 'cve-qs-6.10.3-tainted-tp',
+    bundle: 'cve-ab/qs-6.10.3.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var r = Qs.parse(location.search.slice(1)); document.getElementById("out").innerHTML = r.msg;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow from Qs.parse(location.search)';
+    },
+  },
+  // 5. Immer 9.0.5 vs 9.0.6 — CVE-2021-3757 (applyPatches array-wrapped __proto__ bypass)
+  {
+    id: 'cve-immer-9.0.5-applyPatches-vuln',
+    bundle: 'cve-ab/immer-9.0.5.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'immer.enablePatches(); immer.applyPatches({}, [{ op: "replace", path: [["__proto__"], "polluted"], value: location.hash.slice(1) }]); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via immer 9.0.5 applyPatches prototype pollution';
+    },
+  },
+  {
+    id: 'cve-immer-9.0.6-applyPatches-patch',
+    bundle: 'cve-ab/immer-9.0.6.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'immer.enablePatches(); immer.applyPatches({}, [{ op: "replace", path: [["__proto__"], "polluted"], value: location.hash.slice(1) }]); var o = {}; if (o.polluted) document.getElementById("out").innerHTML = o.polluted;',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'applyPatches');
+      return hit ? null : 'app script did not invoke immer.applyPatches (vacuous)';
+    },
+  },
+  // 6. Handlebars 4.5.2 vs 4.7.7 — CVE-2019-19919 prototype property access + {{{}}} vs {{}}
+  {
+    id: 'cve-handlebars-4.5.2-proto-access-vuln',
+    bundle: 'cve-ab/handlebars-4.5.2.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'function User(){} User.prototype.secret = location.hash.slice(1); var t = Handlebars.compile("{{{secret}}}"); document.getElementById("out").innerHTML = t(new User());',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via Handlebars 4.5.2 prototype access';
+    },
+  },
+  {
+    id: 'cve-handlebars-4.7.7-proto-access-patch',
+    bundle: 'cve-ab/handlebars-4.7.7.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'function User(){} User.prototype.secret = location.hash.slice(1); var t = Handlebars.compile("{{{secret}}}"); document.getElementById("out").innerHTML = t(new User());',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hit ? null : 'innerHTML sink on index.html not reached (vacuous)';
+    },
+  },
+  {
+    id: 'cve-handlebars-4.7.7-triple-stache-tp',
+    bundle: 'cve-ab/handlebars-4.7.7.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var t = Handlebars.compile("{{{name}}}"); document.getElementById("out").innerHTML = t({ name: location.hash.slice(1) });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow from unescaped triple-stache {{{name}}}';
+    },
+  },
+  {
+    id: 'cve-handlebars-4.7.7-double-stache-tn',
+    bundle: 'cve-ab/handlebars-4.7.7.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var t = Handlebars.compile("{{name}}"); document.getElementById("out").innerHTML = t({ name: location.hash.slice(1) });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hit ? null : 'innerHTML sink on index.html not reached (vacuous)';
+    },
+  },
+  // 7. Marked 0.3.19 vs 4.3.0 — Renderer.prototype.image sanitize URL check
+  {
+    id: 'cve-marked-0.3.19-renderer-image-vuln',
+    bundle: 'cve-ab/marked-0.3.19.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var r = new marked.Renderer({ sanitize: true }); document.getElementById("out").innerHTML = r.image(location.hash.slice(1), "", "alt");',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow from marked 0.3.19 Renderer.prototype.image';
+    },
+  },
+  {
+    id: 'cve-marked-4.3.0-renderer-image-patch',
+    bundle: 'cve-ab/marked-4.3.0.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var r = new marked.Renderer(); document.getElementById("out").innerHTML = r.image(location.hash.slice(1), "", "alt");',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hit ? null : 'innerHTML sink on index.html not reached (vacuous)';
+    },
+  },
+  // 8. DOMPurify 2.0.7 & 3.1.6 — clean TN + tainted soundness (no sanitizer shortcut)
+  {
+    id: 'cve-dompurify-2.0.7-clean-tn',
+    bundle: 'cve-ab/dompurify-2.0.7.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = DOMPurify.sanitize("<b>safe</b>");',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hit ? null : 'innerHTML sink on index.html not reached (vacuous)';
+    },
+  },
+  {
+    id: 'cve-dompurify-3.1.6-clean-tn',
+    bundle: 'cve-ab/dompurify-3.1.6.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = DOMPurify.sanitize("<b>safe</b>");',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.innerHtmlAssignments.some(a => a.location && a.location.file === 'index.html');
+      return hit ? null : 'innerHTML sink on index.html not reached (vacuous)';
+    },
+  },
+  {
+    id: 'cve-dompurify-3.1.6-tainted-sound',
+    bundle: 'cve-ab/dompurify-3.1.6.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'document.getElementById("out").innerHTML = DOMPurify.sanitize(location.hash.slice(1));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hitParse = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'parseFromString.arg0' && f.sink.location && f.sink.location.file === 'dompurify-3.1.6.min.js'
+      );
+      return hitParse ? null : 'expected DOMPurify 3.1.6 to trace tainted input through DOMParser.parseFromString';
+    },
+  },
+  // 9. Bootstrap 4.3.0 vs 4.5.3 + jQuery 3.5.0 — CVE-2019-8331 Tooltip XSS
+  //    (allowPartial: true while Bootstrap's 11 global $(document).on('click.bs.*') plugins
+  //     await 3-tier global BFS fair callback scheduling).
+  {
+    id: 'cve-bootstrap-4.3.0-tooltip-html-vuln',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.min.js'],
+    bodyHtml: '<button id="tip">t</button>',
+    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
+    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: true, title: location.hash.slice(1) }); t.setContent();',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hitInner = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'jquery-3.5.0.min.js'
+      );
+      if (!hitInner) return 'expected innerHTML XSS flow inside jquery-3.5.0.min.js';
+      const hadSanitize = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'parseFromString.arg0' &&
+        f.sink.location && f.sink.location.file === 'bootstrap-4.3.0.min.js'
+      );
+      return hadSanitize ? 'unexpected parseFromString sanitizer in vulnerable bootstrap-4.3.0' : null;
+    },
+  },
+  {
+    id: 'cve-bootstrap-4.3.0-tooltip-text-tn',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.min.js'],
+    bodyHtml: '<button id="tip">t</button>',
+    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
+    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: false, title: location.hash.slice(1) }); t.setContent();',
+    expectedMaxFlows: 0,
+    allowPartial: true,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'setContent');
+      return hit ? null : 'app script did not invoke t.setContent() (vacuous)';
+    },
+  },
+  {
+    id: 'cve-bootstrap-4.5.3-tooltip-sanitize-check',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.min.js'],
+    bodyHtml: '<button id="tip">t</button>',
+    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
+    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: true, title: location.hash.slice(1) }); t.setContent();',
+    expectedMinFlows: 1,
+    allowPartial: true,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hitSan = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'parseFromString.arg0' &&
+        f.sink.location && f.sink.location.file === 'bootstrap-4.5.3.min.js'
+      );
+      return hitSan ? null : 'expected bootstrap-4.5.3 sanitizeHtml DOMParser.parseFromString invocation';
+    },
+  },
+  {
+    id: 'cve-bootstrap-4.5.3-tooltip-text-tn',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.min.js'],
+    bodyHtml: '<button id="tip">t</button>',
+    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
+    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: false, title: location.hash.slice(1) }); t.setContent();',
+    expectedMaxFlows: 0,
+    allowPartial: true,
+    options: { closedWorld: true, z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'setContent');
+      return hit ? null : 'app script did not invoke t.setContent() (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1270,19 +1657,30 @@ async function main() {
   if (wantCorpus) {
     const cacheDir = path.join(__dirname, '..', '.corpus');
     for (const c of CORPUS_CASES) {
-      const p = path.join(cacheDir, c.bundle);
-      if (!fs.existsSync(p)) {
+      const bundleList = Array.isArray(c.bundles) ? c.bundles : [c.bundle];
+      let missing = false;
+      for (const b of bundleList) {
+        if (!fs.existsSync(path.join(cacheDir, b))) {
+          missing = true;
+          break;
+        }
+      }
+      if (missing) {
         corpusResults.push({ id: c.id, skipped: true, reason: 'bundle not cached' });
         if (!wantJson) console.log('SKIP ' + c.id + ' (not cached in jsanalyze/.corpus/)');
         continue;
       }
-      const libSrc = fs.readFileSync(p, 'utf8');
-      const files = {
-        'index.html': buildCorpusHtml(c.bodyHtml, c.bundle, c.appJs),
-        [c.bundle]: libSrc,
-      };
+      const scriptNames = [];
+      const files = Object.create(null);
+      for (const b of bundleList) {
+        const base = path.basename(b);
+        scriptNames.push(base);
+        files[base] = fs.readFileSync(path.join(cacheDir, b), 'utf8');
+      }
+      files['index.html'] = buildCorpusHtml(c.bodyHtml, scriptNames, c.appJs, c.preScript);
       const t0 = Date.now();
-      const trace = await api.analyze(files, { budget: c.budget });
+      const analyzeOpts = Object.assign({}, c.options || {}, { budget: c.budget });
+      const trace = await api.analyze(files, analyzeOpts);
       const ms = Date.now() - t0;
       const rss = process.memoryUsage().rss;
       if (rss > peakRssBytes) peakRssBytes = rss;

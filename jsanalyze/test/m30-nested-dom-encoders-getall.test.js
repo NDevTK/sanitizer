@@ -50,7 +50,7 @@ const tests = [
           assert(re.test(converted), label + ' missing expected pattern ' + re + ' in:\n' + converted);
         }
         parse(converted);
-        const post = await analyze(converted, { filename: 'app.js' });
+        const post = await analyze({ 'app.js': converted });
         assertEqual(post.taintFlows.length, 0, label + ' converted output must have 0 taint flows');
       }
     },
@@ -118,14 +118,14 @@ const tests = [
       assertEqual(r6.flows[0].poc.exploitUrl, 'https://example.com/#javascript:alert(1)', 'exploitUrl populated');
 
       // 7. Safe encodeURIComponent in <a href="/q=..."> and concrete folding -> 0 flows
-      const r7 = await analyze(`
+      const r7 = await analyze({ 'safe-enc.js': `
         const h = location.hash.slice(1);
         document.body.innerHTML = '<a href="/q=' + encodeURIComponent(h) + '">Go</a>';
         location.href = encodeURIComponent(h);
         if (encodeURIComponent("a b") !== "a%20b" || encodeURI("https://a.test/x y") !== "https://a.test/x%20y") {
           document.body.innerHTML = h;
         }
-      `, { filename: 'safe-enc.js' });
+      ` });
       assertEqual(r7.taintFlows.length, 0, 'safe encodeURIComponent uses and concrete folding must yield 0 flows');
     },
   },
@@ -143,7 +143,7 @@ const tests = [
       assert(r1.flows[0].poc.exploitUrl && r1.flows[0].poc.exploitUrl.includes('?q='),
         'exploitUrl targets ?q=: ' + r1.flows[0].poc.exploitUrl);
 
-      const rConcrete = await analyze(`
+      const rConcrete = await analyze({ 'concrete-sp.js': `
         const p = new URLSearchParams('a=1&b=2');
         if (p.toString() !== 'a=1&b=2' || !p.has('a') || p.has('z') || p.getAll('z').length !== 0) {
           document.body.innerHTML = location.hash;
@@ -151,7 +151,7 @@ const tests = [
         if ('7'.padStart(3, '0') !== '007' || 'x'.padEnd(3, '.') !== 'x..' || 'ab'.repeat(3) !== 'ababab') {
           document.body.innerHTML = location.hash;
         }
-      `, { filename: 'concrete-sp.js' });
+      ` });
       assertEqual(rConcrete.taintFlows.length, 0, 'concrete URLSearchParams and String pad/repeat must prune dead branch');
     },
   },

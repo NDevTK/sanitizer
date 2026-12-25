@@ -63,7 +63,7 @@ const tests = [
       assertEqual(r3.flows[0].poc.bindings.postMessage.code, 'alert(1)');
 
       // 4. Counter ++ & safe overwrite prune dead branches / clear taint
-      const r4 = await analyze(`
+      const r4 = await analyze({ 'safe-box.js': `
         let n = 0;
         function inc() { n++; }
         inc();
@@ -74,7 +74,7 @@ const tests = [
         function clear() { h = 'safe'; }
         clear();
         document.body.innerHTML = h;
-      `, { filename: 'safe-box.js' });
+      ` });
       assertEqual(r4.taintFlows.length, 0, 'exact boxed counter and safe overwrite yield 0 flows');
 
       // 5. ES module live binding mutation across files
@@ -116,10 +116,10 @@ const tests = [
         'JSON.parse.map.join synthesizes valid JSON array PoC: ' + r2.flows[0].poc.bindings.url);
 
       // 3. JSON.parse(h).map(x => Number(x.id)).join(',') -> sanitized (0 flows!)
-      const r3 = await analyze(`
+      const r3 = await analyze({ 'map-safe.js': `
         const items = JSON.parse(location.hash.slice(1));
         document.body.innerHTML = items.map(x => Number(x.id)).join(',');
-      `, { filename: 'map-safe.js' });
+      ` });
       assertEqual(r3.taintFlows.length, 0, 'JSON.parse.map returning Number() yields 0 flows');
 
       // 4. Synchronous URLSearchParams.forEach mutating outer let
@@ -144,13 +144,13 @@ const tests = [
     name: 'M31: Blob/File/URL.createObjectURL MIME soundness, blob: prefix axioms, Blob.text/slice, and CSP blob: derivation',
     async fn() {
       // 1. text/plain Blob -> a.href (safe download: 0 flows) vs script.src (executes JS: 1 flow!)
-      const rSafeDl = await analyze(`
+      const rSafeDl = await analyze({ 'blob-safe.js': `
         const h = location.hash.slice(1);
         document.createElement('a').href = URL.createObjectURL(new Blob([h], { type: 'text/plain' }));
         document.createElement('iframe').src = URL.createObjectURL(new Blob([h], { type: 'application/json' }));
         document.createElement('script').src = URL.createObjectURL(new Blob([h], { type: 'image/png' }));
         document.createElement('script').src = URL.createObjectURL(new Blob([h], { type: 'text/csv' }));
-      `, { filename: 'blob-safe.js' });
+      ` });
       assertEqual(rSafeDl.taintFlows.length, 0, 'inert Blob downloads and Fetch-blocked script MIMEs yield 0 flows');
 
       const rPlainScript = await taintReport.analyze(`
@@ -312,7 +312,7 @@ const tests = [
           assert(re.test(converted), label + ' missing ' + re + ' in:\n' + converted);
         }
         parse(converted);
-        const post = await analyze(converted, { filename: 'app.js' });
+        const post = await analyze({ 'app.js': converted });
         assertEqual(post.taintFlows.length, 0, label + ' converted output must have 0 taint flows');
       }
 

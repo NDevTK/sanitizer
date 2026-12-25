@@ -64,7 +64,7 @@ const tests = [
   {
     name: 'M29: Numeric sanitizers (Number.parseInt/parseFloat, Math.*, BigInt) and 32-bit bitwise coercions sanitize safely while preserving concrete folding',
     async fn() {
-      const rSafe = await analyze(`
+      const rSafe = await analyze({ 'num.js': `
         const h = location.hash.slice(1);
         document.body.innerHTML = Number.parseInt(h, 10);
         document.body.innerHTML = Number.parseFloat(h);
@@ -79,15 +79,15 @@ const tests = [
         document.body.innerHTML = h ^ 1;
         document.body.innerHTML = h << 1;
         document.body.innerHTML = h >> 1;
-      `, { filename: 'num.js' });
+      ` });
       assertEqual(rSafe.taintFlows.length, 0, 'numeric sanitizers and 32-bit bitwise ops must produce 0 flows');
 
       // Concrete Math.* / Number.* folding preserves dead-branch pruning
-      const rFold = await analyze(`
+      const rFold = await analyze({ 'fold.js': `
         if (Math.floor(3.9) !== 3 || Number.parseInt("42", 10) !== 42) {
           document.body.innerHTML = location.hash;
         }
-      `, { filename: 'fold.js' });
+      ` });
       assertEqual(rFold.taintFlows.length, 0, 'concrete Math.floor / Number.parseInt folding must prune impossible branch');
     },
   },
@@ -95,23 +95,23 @@ const tests = [
     name: 'M29: postMessage same-origin guards suppress FPs while buggy origin checks synthesize valid https:// attacker origins',
     async fn() {
       // 1. Direct same-origin equality
-      const r1 = await analyze(`
+      const r1 = await analyze({ 'pm1.js': `
         window.addEventListener('message', (ev) => {
           if (ev.origin === location.origin) {
             document.body.innerHTML = ev.data;
           }
         });
-      `, { filename: 'pm1.js' });
+      ` });
       assertEqual(r1.taintFlows.length, 0, 'ev.origin === location.origin must suppress postMessage taint');
 
       // 2. Early return with pre-read ev.data and window.origin / self.origin / JSON.parse(ev.data)
-      const r2 = await analyze(`
+      const r2 = await analyze({ 'pm2.js': `
         window.addEventListener('message', (ev) => {
           const d = JSON.parse(ev.data);
           if (ev.origin !== window.origin) return;
           document.body.innerHTML = d.html;
         });
-      `, { filename: 'pm2.js' });
+      ` });
       assertEqual(r2.taintFlows.length, 0, 'pre-read JSON.parse(ev.data) + if (ev.origin !== window.origin) return must suppress taint');
 
       // 3. Buggy endsWith / includes / startsWith origin checks MUST still report and synthesize real https:// origin
@@ -173,7 +173,7 @@ const tests = [
         assert(!/\b(insertAdjacentHTML|setHTMLUnsafe|createContextualFragment|document\.write)\b/.test(converted),
           label + ' should eliminate unsafe HTML sink');
         parse(converted);
-        const post = await analyze(converted, { filename: 'app.js' });
+        const post = await analyze({ 'app.js': converted });
         assertEqual(post.taintFlows.length, 0, label + ' converted output must have 0 taint flows');
       }
     },
@@ -223,12 +223,12 @@ const tests = [
         'unanchored location.search PoC must start with ?q=: ' + r4.flows[0].poc.bindings.url);
 
       // 5. Safe numeric/word capture groups produce 0 flows
-      const r5 = await analyze(`
+      const r5 = await analyze({ 'safe-re.js': `
         const m1 = /id=(\\d+)/.exec(location.hash.slice(1));
         if (m1) { document.body.innerHTML = m1[1]; eval(m1[1]); }
         const m2 = /user=([a-z0-9_]+)/.exec(location.hash.slice(1));
         if (m2) { document.body.innerHTML = m2[1]; location.href = m2[1]; }
-      `, { filename: 'safe-re.js' });
+      ` });
       assertEqual(r5.taintFlows.length, 0, 'safe digit/word capture groups must produce 0 flows');
 
       // 6. Composed RegExp.exec + JSON.parse

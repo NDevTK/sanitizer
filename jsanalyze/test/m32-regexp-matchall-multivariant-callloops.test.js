@@ -60,13 +60,13 @@ const tests = [
     name: 'M32: Dynamic new RegExp(pattern, flags) / RegExp(...) supports anchored sanitizers, protocol guards, capture-group PoCs, and escapers',
     async fn() {
       // 1. Anchored safe allowlist via `new RegExp` & bare `RegExp` -> 0 flows
-      const rSafe = await analyze(`
+      const rSafe = await analyze({ 'dyn-re-safe.js': `
         const h = location.hash.slice(1);
         if (new RegExp('^[a-z0-9_-]+$', 'i').test(h)) document.body.innerHTML = h;
         if (RegExp('^\\\\d+$').test(h)) eval(h);
         const esc = h.replace(new RegExp('[<>"\\x27]', 'g'), '');
         document.body.innerHTML = '<div>' + esc + '</div>';
-      `, { filename: 'dyn-re-safe.js' });
+      ` });
       assertEqual(rSafe.taintFlows.length, 0, 'dynamic new RegExp anchored guards and char-class escaper yield 0 flows');
 
       // 2. Anchored protocol guard via `new RegExp('^https?://', 'i')` proves javascript: infeasible
@@ -107,7 +107,7 @@ const tests = [
         'matchAll capture PoC starts with #v=: ' + r1.flows[0].poc.bindings.url);
 
       // 2. Named capture group + safe digit class + concrete folding
-      const rSafe = await analyze(`
+      const rSafe = await analyze({ 'matchall-safe.js': `
         for (const m of location.hash.slice(1).matchAll(/id=(\\d+)/g)) {
           document.body.innerHTML = m[1];
         }
@@ -115,14 +115,14 @@ const tests = [
         if (pairs.length !== 2 || pairs[1][1] !== 'b' || pairs[1][2] !== '2') {
           document.body.innerHTML = location.hash;
         }
-      `, { filename: 'matchall-safe.js' });
+      ` });
       assertEqual(rSafe.taintFlows.length, 0, 'matchAll safe \\d+ class and concrete folding yield 0 flows');
     },
   },
   {
     name: 'M32: Relative-path new URL("/items/" + x, safeBase) is scheme-safe while arbitrary/protocol-relative inputs stay flagged',
     async fn() {
-      const rSafe = await analyze(`
+      const rSafe = await analyze({ 'rel-url-safe.js': `
         const h = location.hash.slice(1);
         const u1 = new URL('/items/' + h, location.origin);
         location.href = u1.href;
@@ -130,7 +130,7 @@ const tests = [
         document.createElement('a').href = u2.href;
         const u3 = new URL('https://example.com/p/' + h);
         window.open(u3.href);
-      `, { filename: 'rel-url-safe.js' });
+      ` });
       assertEqual(rSafe.taintFlows.length, 0, 'safe relative-path and https-prefix new URL() yield 0 flows');
 
       // Direct untrusted input or bare leading `/` (can become `//evil`) stays flagged!
@@ -193,7 +193,7 @@ const tests = [
           assert(re.test(converted), label + ' missing ' + re + ' in:\n' + converted);
         }
         parse(converted);
-        const post = await analyze(converted, { filename: 'app.js' });
+        const post = await analyze({ 'app.js': converted });
         assertEqual(post.taintFlows.length, 0, label + ' converted output must have 0 taint flows');
       }
     },
