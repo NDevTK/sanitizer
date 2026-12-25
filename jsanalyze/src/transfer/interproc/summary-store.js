@@ -187,7 +187,8 @@ function promoteConvergedPassCache(rf) {
 
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean,
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk,
+    ancestorCutoffsClean,
     baseCacheKey, baseEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx,
     calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn,
     calleeHitEntryDynIdx, calleeHoistedRecency, calleeInit, calleeReadLog,
@@ -198,7 +199,7 @@ function storeCallSummary(args) {
     fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot,
     freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
     freshThrownPath, getDeltaKeys, getFlowInputKey, getStructCanon,
-    hasDiscriminatedExitSplits, instr, mergedLiveSlots, passCacheHasCutoff,
+    hasDiscriminatedExitSplits, heapTag, instr, mergedLiveSlots, passCacheHasCutoff,
     passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore,
     pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey,
     pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, recordedIntoHeadRf,
@@ -303,9 +304,6 @@ function storeCallSummary(args) {
       }
       const effHeapClean = (rawExitHeapClean || localAllocOnly) && effThrownClean;
       const isPureStore = !exactNoOpFlowReplay && !cachedExitDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
-      const storeKey = isPureStore
-        ? pureCacheKey
-        : ((!exactNoOpFlowReplay && !cachedExitDynIdx && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef) ? baseCacheKey : siteCacheKey);
       let readSnap = null;
       let fieldReadSnap = null;
       let writtenPatch = null;
@@ -398,6 +396,16 @@ function storeCallSummary(args) {
       }
       const anyPathAllowed = !exactNoOpFlowReplay && (strictPathInvariant || projPathInvariant);
       const siteFreeEntry = !exactNoOpFlowReplay && !cachedExitDynIdx && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef;
+      const allocFreeMutator = !!(
+        allocFreeWalk && !exactNoOpFlowReplay && !cachedExitDynIdx &&
+        !freshEnvSnapshot && !splitHasHeapOrSiteRef &&
+        (!freshWriteKeys || freshWriteKeys.size === 0) &&
+        (!freshThrownWriteKeys || freshThrownWriteKeys.size === 0)
+      );
+      const siteFreeCtx = siteFreeEntry || allocFreeMutator;
+      const storeKey = isPureStore
+        ? pureCacheKey
+        : (siteFreeCtx ? baseCacheKey : siteCacheKey);
       const ctxSideEffects = collectCtxSideEffects(ctx, sideEffBefore);
       const readLogFullScan = !!(calleeReadLog && calleeReadLog._fullScan);
       let readKeysSet = null;
@@ -480,15 +488,16 @@ function storeCallSummary(args) {
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
       } else if (isPassCacheStore) {
+        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+          state.callStack[state.callStack.length - 1] &&
+          state.callStack[state.callStack.length - 1].inLoop);
         cacheEntry.passMeta = {
           hitList: passCacheHitList,
           ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
           calledFns: cacheEntry.calledFns,
-          siteCtxSuffix: siteFreeEntry ? null : siteContextSuffix(state, true),
-          forInKey: activeForInKey,
-          topInLoop: !!(state.callStack && state.callStack.length > 0 &&
-            state.callStack[state.callStack.length - 1] &&
-            state.callStack[state.callStack.length - 1].inLoop),
+          siteCtxSuffix: siteFreeCtx ? null : siteContextSuffix(state, true),
+          forInKey: siteFreeCtx ? undefined : activeForInKey,
+          topInLoop: allocFreeWalk ? null : curTopInLoop,
           ancPass1Cutoff: deferredOwnRecFixpoint,
         };
       }
@@ -501,9 +510,7 @@ function storeCallSummary(args) {
           passCacheStoreRf.passCache.set(calleeFn.id, pcMap);
         }
         storeTargetMap = pcMap;
-        const promotableOk = siteFreeEntry ||
-          ((!freshWriteKeys || freshWriteKeys.length === 0) &&
-           !returnsObjRef && !splitHasHeapOrSiteRef && !exactNoOpFlowReplay && !cachedExitDynIdx);
+        const promotableOk = siteFreeCtx;
         if (promotableOk && !deferredOwnRecFixpoint &&
             recordedIntoHeadRf === passCacheStoreRf &&
             Array.isArray(passCacheHitList) && passCacheHitList.length > 0 &&
@@ -546,7 +553,15 @@ function storeCallSummary(args) {
         }
       };
       if (ctx.profiler) {
-        profilerRecordSummaryStore(ctx.profiler, calleeFn, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id });
+        profilerRecordSummaryStore(ctx.profiler, calleeFn, {
+          argsFp: cacheArgsFp,
+          epochKey,
+          pathKey,
+          siteId: instr._id,
+          forInKey: activeForInKey || null,
+          heapTag,
+          inPassCache: isPassCacheStore,
+        });
       }
       const hasStackAllocChecks = !!(cacheEntry.stackAllocChecks && cacheEntry.stackAllocChecks.length > 0);
       const hasHoistedRecency = !!(cacheEntry.hoistedRecency && cacheEntry.hoistedRecency.length > 0);
@@ -557,15 +572,14 @@ function storeCallSummary(args) {
         storeMapSlot(storeTargetMap, storeKey, cacheEntry, needListSlot);
       }
       if (canFpCache && readSnap) {
-        const siteFree = siteFreeEntry;
         const fpStoreKey = anyPathAllowed
-          ? (siteFree ? fpAnyPBaseKey : fpAnyPSiteKey)
-          : (siteFree ? fpBaseKey : fpSiteKey);
+          ? (siteFreeCtx ? fpAnyPBaseKey : fpAnyPSiteKey)
+          : (siteFreeCtx ? fpBaseKey : fpSiteKey);
         storeFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
         // Store structural object-arg summary for read-only calls taking freshly
         // allocated plain Object/Array literals so subsequent calls at different
         // literal sites share the cached summary.
-        if (!isPassCacheStore && siteFree && effThrownClean && !splitSummaries && !freshEnvSnapshot &&
+        if (!isPassCacheStore && siteFreeEntry && effThrownClean && !splitSummaries && !freshEnvSnapshot &&
             !thrownHasCallScopedRef) {
           const sc = getStructCanon();
           if (sc) {
@@ -607,7 +621,7 @@ function storeCallSummary(args) {
         returnsObjRef,
         splitHasHeapOrSiteRef,
         anyPathAllowed,
-        siteFreeEntry,
+        siteFreeEntry: siteFreeCtx,
         needListSlot,
         storeTargetMap,
         storeMapSlot,

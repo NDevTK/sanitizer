@@ -679,8 +679,17 @@ function profilerRecordSummaryMiss(profiler, fn, reason, curKeyParts, detail) {
       if (!st.sampleMissDiff) {
         st.sampleMissDiff = Object.freeze({ field: 'site', prev: clip(prev.siteId), cur: clip(curKeyParts.siteId) });
       }
+    } else if (curKeyParts.forInKey !== prev.forInKey) {
+      effReason = 'forInKeyDiff';
+      if (!st.sampleMissDiff) {
+        st.sampleMissDiff = Object.freeze({ field: 'forInKey', prev: clip(prev.forInKey), cur: clip(curKeyParts.forInKey) });
+      }
+    } else if (prev.inPassCache) {
+      effReason = 'passCacheCleared';
+    } else if (curKeyParts.heapTag !== prev.heapTag) {
+      effReason = 'heapTagDiff';
     } else {
-      effReason = 'passMetaDiff';
+      effReason = 'keyMissOther';
     }
   }
   if (detail) {
@@ -1145,6 +1154,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     dispatchedEvent: 0,
     channelMsg: 0,
     generatorMeta: 0,
+    siteAlloc: 0,
   });
 
   // Sealed per-run auxiliary metadata & DOM type caches (replaces 6 flat ctx._* fields).

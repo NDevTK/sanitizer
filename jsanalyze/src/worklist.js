@@ -2356,7 +2356,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             }
           }
           if (perIterPairs) {
-            activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB);
+            activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB, ctx);
           }
           activeStates[ai].state = D.freezeState(activeStates[ai].state);
         }

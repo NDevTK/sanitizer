@@ -1276,7 +1276,7 @@ function createAlloc(deps) {
           const declFnId = colonIdx > 0 ? c.slotKey.slice(0, colonIdx) : null;
           if (declFnId) {
             if (declFnId === ctx.step.currentFnId) {
-              envCellId = currentEnvCellId(state, declFnId);
+              envCellId = currentEnvCellId(state, declFnId, ctx);
             } else if (ctx.frame.envCells && ctx.frame.envCells[declFnId]) {
               envCellId = ctx.frame.envCells[declFnId];
             }

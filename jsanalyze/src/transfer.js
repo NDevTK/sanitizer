@@ -1663,9 +1663,9 @@ const {
   expectedCycles: [['alloc', 'builtins', 'construct', 'construct-es', 'construct-web', 'eval-ops', 'interproc', 'props']],
 });
 
-function flushPerIterationSlots(state, fnId, pairs, typeDB) {
+function flushPerIterationSlots(state, fnId, pairs, typeDB, ctx) {
   if (!state || !pairs || pairs.length === 0) return state;
-  const envId = currentEnvCellId(state, fnId);
+  const envId = currentEnvCellId(state, fnId, ctx);
   const existing = D.overlayGet(state.heap, envId);
   let fields = null;
   for (let i = 0; i < pairs.length; i++) {

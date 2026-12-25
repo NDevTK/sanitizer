@@ -572,7 +572,7 @@ function createCallbackHelpers(deps, hooks) {
       // frames on `ctx.frame.liveSlots` (otherwise recursive inner activations with
       // transitively-captured bindings would read the outer activation's stale
       // frame from `ctx.frame.liveSlots`).
-      const curEnvId = inDeclFn ? currentEnvCellId(state, declFnId) : null;
+      const curEnvId = inDeclFn ? currentEnvCellId(state, declFnId, ctx) : null;
       const envMatchesCurrent = !inDeclFn || !c.envCellId || c.envCellId === curEnvId;
       if (envMatchesCurrent) {
         if (instr && instr.liveBindings && instr.liveBindings[c.slotKey] != null) {

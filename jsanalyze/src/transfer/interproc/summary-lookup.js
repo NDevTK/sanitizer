@@ -28,7 +28,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, enclosingSccHead, entryDynCellChecks, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, dynIdxBypassCache, dynIdxBypassDetail, enclosingSccHead, entryDynCellChecks, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -147,6 +147,25 @@ function lookupCallSummary(args) {
       }
       return true;
     };
+    const recordGuardMiss = () => {
+      missReason = lastGuardReason;
+      if (needGuardDetail && !missDetail && lastGuardDetail) missDetail = lastGuardDetail;
+    };
+    const recordDynMiss = () => {
+      missReason = 'dynIdxBypass';
+      if (needDynDetail && !missDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
+    };
+    const checkSlotGuards = (e, checkExactFlow, checkProj) => {
+      if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); return false; }
+      if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); return false; }
+      if (checkExactFlow && !exactFlowOk(e)) { if (trackMiss) missReason = 'flowMetaDiff'; return false; }
+      if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; return false; }
+      if (!matchSlotReadSnap(e.slotReadSnap, !!(checkExactFlow && e.exactFlowOnly))) {
+        if (trackMiss) missReason = 'slotDiff';
+        return false;
+      }
+      return true;
+    };
     const matchMapSlot = (slot, pred) => {
       if (!slot) return null;
       if (Array.isArray(slot)) {
@@ -159,14 +178,14 @@ function lookupCallSummary(args) {
     };
     if (pureCacheKey) {
       const hit = matchMapSlot(calleeFn._summaryCache.get(pureCacheKey),
-        (e) => mutCountOk(e) && dynIdxSafeHit(e) && matchSlotReadSnap(e.slotReadSnap));
+        (e) => checkSlotGuards(e, false, false));
       if (hit) {
         calleeResult = hit;
         cacheHit = true;
         hitKind = 'pure';
       } else if (pureAnyPathKey) {
         const apHit = matchMapSlot(calleeFn._summaryCache.get(pureAnyPathKey),
-          (e) => mutCountOk(e) && dynIdxSafeHit(e) && pathProjOk(e) && matchSlotReadSnap(e.slotReadSnap));
+          (e) => checkSlotGuards(e, false, true));
         if (apHit) {
           calleeResult = apHit;
           cacheHit = true;
@@ -176,14 +195,14 @@ function lookupCallSummary(args) {
     }
     if (!cacheHit) {
       const bHit = matchMapSlot(calleeFn._summaryCache.get(baseCacheKey),
-        (e) => mutCountOk(e) && dynIdxSafeHit(e) && matchSlotReadSnap(e.slotReadSnap));
+        (e) => checkSlotGuards(e, false, false));
       if (bHit) {
         calleeResult = bHit;
         cacheHit = true;
         hitKind = 'exactBase';
       } else {
         const sHit = matchMapSlot(calleeFn._summaryCache.get(siteCacheKey),
-          (e) => mutCountOk(e) && dynIdxSafeHit(e) && exactFlowOk(e) && matchSlotReadSnap(e.slotReadSnap, !!e.exactFlowOnly));
+          (e) => checkSlotGuards(e, true, false));
         if (sHit) {
           calleeResult = sHit;
           cacheHit = true;
@@ -242,14 +261,6 @@ function lookupCallSummary(args) {
           }
         }
         return true;
-      };
-      const recordGuardMiss = () => {
-        missReason = lastGuardReason;
-        if (needGuardDetail && !missDetail && lastGuardDetail) missDetail = lastGuardDetail;
-      };
-      const recordDynMiss = () => {
-        missReason = 'dynIdxBypass';
-        if (needDynDetail && !missDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
       };
       const recordHeapMiss = (cid, curCell, cachedCell, fieldNames) => {
         missReason = 'heapCellDiff';
@@ -467,14 +478,23 @@ function lookupCallSummary(args) {
         }
       }
       const pickPureSlot = (map, pKey, pAnyKey, extraOk) => {
+        const tryOne = (e, checkProj) => {
+          if (extraOk && !extraOk(e)) {
+            if (trackMiss && !missReason) {
+              missReason = 'passMetaDiff';
+              if (needPassDetail && !missDetail && lastPassFailDetail) missDetail = lastPassFailDetail;
+            }
+            return false;
+          }
+          return checkSlotGuards(e, false, checkProj);
+        };
         if (pKey) {
           const pv = map.get(pKey);
           if (Array.isArray(pv)) {
             for (let bi = pv.length - 1; bi >= 0; bi--) {
-              const e = pv[bi];
-              if ((!extraOk || extraOk(e)) && mutCountOk(e) && dynIdxSafeHit(e) && matchSlotReadSnap(e.slotReadSnap)) return e;
+              if (tryOne(pv[bi], false)) return pv[bi];
             }
-          } else if (pv && (!extraOk || extraOk(pv)) && mutCountOk(pv) && dynIdxSafeHit(pv) && matchSlotReadSnap(pv.slotReadSnap)) {
+          } else if (pv && tryOne(pv, false)) {
             return pv;
           }
         }
@@ -482,10 +502,9 @@ function lookupCallSummary(args) {
           const pav = map.get(pAnyKey);
           if (Array.isArray(pav)) {
             for (let bi = pav.length - 1; bi >= 0; bi--) {
-              const e = pav[bi];
-              if ((!extraOk || extraOk(e)) && mutCountOk(e) && dynIdxSafeHit(e) && pathProjOk(e) && matchSlotReadSnap(e.slotReadSnap)) return e;
+              if (tryOne(pav[bi], true)) return pav[bi];
             }
-          } else if (pav && (!extraOk || extraOk(pav)) && mutCountOk(pav) && dynIdxSafeHit(pav) && pathProjOk(pav) && matchSlotReadSnap(pav.slotReadSnap)) {
+          } else if (pav && tryOne(pav, true)) {
             return pav;
           }
         }
@@ -576,7 +595,7 @@ function lookupCallSummary(args) {
         const passMetaOk = (entry) => {
           const pm = entry && entry.passMeta;
           if (!pm) { if (needPassDetail) lastPassFailDetail = 'noPassMeta'; return false; }
-          if (pm.topInLoop !== curTopInLoop) {
+          if (pm.topInLoop !== null && pm.topInLoop !== curTopInLoop) {
             if (needPassDetail) lastPassFailDetail = 'topInLoop:' + pm.topInLoop + '->' + curTopInLoop;
             return false;
           }
@@ -615,7 +634,7 @@ function lookupCallSummary(args) {
               return false;
             }
           }
-          if (pm.forInKey !== activeForInKey) {
+          if (pm.forInKey !== undefined && pm.forInKey !== activeForInKey) {
             if (needPassDetail) lastPassFailDetail = 'forInKey:' + String(pm.forInKey) + '->' + String(activeForInKey);
             return false;
           }
@@ -661,7 +680,7 @@ function lookupCallSummary(args) {
                 }
                 continue;
               }
-              if (mutCountOk(e) && dynIdxSafeHit(e) && exactFlowOk(e) && (!checkProj || pathProjOk(e)) && matchSlotReadSnap(e.slotReadSnap, !!e.exactFlowOnly)) return e;
+              if (checkSlotGuards(e, true, checkProj)) return e;
             }
             return null;
           }
@@ -672,7 +691,7 @@ function lookupCallSummary(args) {
             }
             return null;
           }
-          return (mutCountOk(val) && dynIdxSafeHit(val) && exactFlowOk(val) && (!checkProj || pathProjOk(val)) && matchSlotReadSnap(val.slotReadSnap, !!val.exactFlowOnly)) ? val : null;
+          return checkSlotGuards(val, true, checkProj) ? val : null;
         };
         for (let ci = state.callStack.length - 1; ci >= 0 && !cacheHit; ci--) {
           const rf = state.callStack[ci] && state.callStack[ci].recFixpoint;
@@ -766,7 +785,7 @@ function lookupCallSummary(args) {
   }
   if (ctx && ctx.profiler) {
     if (cacheHit) profilerRecordSummaryHit(ctx.profiler, calleeFn, hitKind);
-    else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id }, missDetail);
+    else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id, forInKey: activeForInKey || null, heapTag }, missDetail);
   }
   if (cacheHit) {
     if (calleeResult && calleeResult.obsReplayList && calleeResult.obsReplayList.length > 0 &&

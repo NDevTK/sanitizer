@@ -691,7 +691,8 @@ function siteContextSuffix(state, includeRoot) {
   return cs;
 }
 
-function currentEnvCellId(state, fnId) {
+function currentEnvCellId(state, fnId, ctx) {
+  if (ctx && ctx.epochs) ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
   let keySuffix = '';
   if (state && state.callStack && state.callStack.length > 0) {
     const top = state.callStack[state.callStack.length - 1];
@@ -901,6 +902,7 @@ function param0KindSuffix(ctx, state) {
 }
 
 function siteObjId(ctx, state, instr, tag) {
+  if (ctx && ctx.epochs) ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
   const site = (instr && instr._id != null)
     ? ('i' + instr._id)
     : ('u' + (++ctx.nextObjId));
@@ -989,6 +991,7 @@ function siteObjId(ctx, state, instr, tag) {
 }
 
 function nextObjId(ctx) {
+  if (ctx && ctx.epochs) ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
   ctx.nextObjId = (ctx.nextObjId || 0) + 1;
   return 'O' + ctx.nextObjId;
 }

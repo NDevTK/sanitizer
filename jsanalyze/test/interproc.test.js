@@ -314,6 +314,65 @@ const tests = [
       assertEqual(t.taintFlows.length, 1, 'only dirty dynamic-index round-trip flows to innerHTML');
     },
   },
+  {
+    name: 'interproc allocFreeMutator: allocation-free mutators reuse summaries across call sites while allocating mutators stay isolated',
+    fn: async () => {
+      // 1. Allocation-free mutator returning `this`/mutated object reuses its
+      //    summary across distinct call sites and never misattributes non-recursive
+      //    cache misses to passMetaDiff.
+      const t1 = await analyze(`
+        function tagObj(o, val) {
+          o.tag = val;
+          return o;
+        }
+        var shared = { tag: "init" };
+        var other = { x: 1 };
+        var r1 = tagObj(shared, "safe");
+        var v1 = r1.tag;
+        other.x = 2;
+        var r2 = tagObj(shared, "safe");
+        var v2 = r2.tag;
+        other.x = 3;
+        var r3 = tagObj(shared, "safe");
+        var v3 = r3.tag;
+        var r4 = tagObj(shared, location.hash);
+        var v4 = r4.tag;
+        document.getElementById("a").innerHTML = v1;
+        document.getElementById("b").innerHTML = v2;
+        document.getElementById("c").innerHTML = v3;
+        document.getElementById("d").innerHTML = v4;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t1.partial, false, 'allocation-free mutator calls converge cleanly');
+      assertEqual(t1.taintFlows.length, 1, 'only v4 carries location.hash to innerHTML');
+      assert(t1.assumptions.some(a => a.reason === 'summary-reused' && /`tagObj`/.test(a.details || '')),
+        'allocation-free mutator tagObj must reuse its summary across distinct call sites');
+      const tagSpot = t1.stats && Array.isArray(t1.stats.hotspots) &&
+        t1.stats.hotspots.find(h => h.name === 'tagObj');
+      assert(tagSpot && tagSpot.summaryHits >= 1,
+        'profiler must record summaryHits >= 1 for cross-site allocation-free mutator');
+      assert(!tagSpot.missReasons.passMetaDiff && !tagSpot.missReasons.siteDiff,
+        'non-recursive allocation-free mutator must have zero passMetaDiff or siteDiff misses');
+
+      // 2. Allocating mutator called from distinct sites must NOT share the
+      //    same freshly allocated child cell across sites (soundness check).
+      const t2 = await analyze(`
+        function setBox(o, v) {
+          o.box = { val: v };
+          return o;
+        }
+        var a = {};
+        var b = {};
+        setBox(a, "safe");
+        setBox(b, "safe");
+        a.box.val = location.hash;
+        document.getElementById("clean").innerHTML = b.box.val;
+        document.getElementById("dirty").innerHTML = a.box.val;
+      `, { typeDB: TDB });
+      assertEqual(t2.partial, false, 'allocating mutator calls converge cleanly');
+      assertEqual(t2.taintFlows.length, 1,
+        'allocating mutator at distinct call sites must keep a.box and b.box disjoint');
+    },
+  },
 ];
 
 module.exports = { tests };

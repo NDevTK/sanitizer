@@ -699,6 +699,7 @@ function createSummaryKeyBuilder(deps, hooks) {
         getCallerCapturedKeys,
         getFlowInputKey,
         getStructCanon,
+        heapTag,
         matchSlotReadSnap,
         noThisSafe,
         paramToCallerDyn,
