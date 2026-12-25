@@ -98767,780 +98767,19 @@ module.exports = { createCollectionBuiltins };
 
   };
 
-  __modules["src/transfer/builtins/core.js"] = function (module, exports, require, __id) {
-// transfer/builtins/core.js — Function, Promise, JSON, Math, Number & global builtins
-// Strictly iterative, catch-free builtin transfer handlers.
+  __modules["src/transfer/builtins/core-clone.js"] = function (module, exports, require, __id) {
+// transfer/builtins/core-clone.js — Structured-clone deep copy handler
+// Strictly iterative, catch-free structuredClone implementation.
 
 'use strict';
 
-const { resolveRelativeModulePath } = require('../../ir.js');
-const { parseJsonSafe } = require('../../json-safe.js');
 const D = require('../../domain.js');
-const SMT = require('../../smt.js');
-const TDB = require('../../typedb.js');
-const TF = require('../../taint-facts.js');
-const RX = require('../../regex.js');
-const BOUNDS = require('../../bounds.js');
-const { REASONS } = require('../../assumptions.js');
-const { checkBudget } = require('../../pipeline/context.js');
 
-function createCoreBuiltins(deps) {
+function createCoreClone(deps, hooks) {
   const {
-    ERROR_CTORS, PROMISE_METHODS,
-    hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, extractValueFormula, formulaForValue,
-    isStringLikeValue, buildConcreteRegExpValue, allocStatefulRegExpCell,
-    propLookupForVariant, writeHeapCell,
-    invokeCalleeValue, expandSpreadArgs, getSpreadTail, withSpreadTail, siteObjId,
-    coerceObjectToPrimitive,
-    decodeBase64Strict, encodeBase64Latin1, decodeUriSafe,
-    promiseBoxFor, promiseResolverValues, withPromiseBox,
-    derivedPromiseBox, linkPromisePassThrough, enumerableOwnEntries, promiseResolvedWith,
-    isArrayCell, isMapCell, isSetCell, isGeneratorCell,
-    collectSetElements, collectMapEntries, inspectArrayCell, allocArrayFromValues, isCallableValue,
-    materializeCustomIterable, resolveProxyChain, markMayThrow, applyConstructValue,
-    tryCompileDynamicFunction,
+    hasOwn, writeHeapCell, invokeCalleeValue, siteObjId, markMayThrow,
   } = deps;
-
-  function isSymbolVal(v) {
-    return !!(v && ((v.kind === D.V.CONCRETE && typeof v.value === 'symbol') ||
-      (v.kind === D.V.OPAQUE && v.typeName === 'Symbol')));
-  }
-
-  function concretePrimOrRegexToString(v) {
-    if (!v || v.kind !== D.V.CONCRETE) return null;
-    if (typeof v.value === 'symbol') return null;
-    if (v.value && typeof v.value === 'object') {
-      const src = RX.regexSourceOf(v.value);
-      if (src) return '/' + (src.pattern || '(?:)') + '/' + (src.flags || '');
-      return null;
-    }
-    return String(v.value);
-  }
-
-  async function coerceToStringArg(ctx, state, instr, rawArg, loc) {
-    let arg = rawArg;
-    if (!arg || arg.kind === D.V.BOTTOM) return { state, value: arg, threw: false };
-    if (isSymbolVal(arg)) {
-      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-    }
-    if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
-      const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'string', loc);
-      state = cr.state;
-      if (cr.threw || D.isDefiniteThrow(state)) {
-        return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
-      }
-      if (cr.value && isSymbolVal(cr.value)) {
-        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-      }
-      if (cr.value && cr.value.kind !== D.V.BOTTOM) arg = cr.value;
-    }
-    if (arg.kind === D.V.CONCRETE && typeof arg.value !== 'string') {
-      const s = concretePrimOrRegexToString(arg);
-      if (s !== null) {
-        let out = D.withFormula(D.concrete(s, 'string', loc, arg.labels), SMT.mkConst(s));
-        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
-        arg = out;
-      }
-    }
-    return { state, value: arg, threw: false };
-  }
-
-  // Preserve taint labels and assumptionIds on numeric/boolean conversions
-  // while attaching `TF.NUM_ATOM`, so numbers stay inert in HTML/code/CSS/
-  // navigation sinks EXCEPT URL host/origin position (decimal IPv4 host)
-  // and `tagopen` (`<NaN`, `<true`).
-  function wrapNumResult(val, srcArgs) {
-    let labels = val && val.labels && val.labels.size > 0 ? val.labels : D.EMPTY_LABELS;
-    const ids = val && val.assumptionIds ? val.assumptionIds.slice() : [];
-    for (let i = 0; i < srcArgs.length; i++) {
-      const a = unwrapPromiseValue(srcArgs[i]);
-      if (!a) continue;
-      if (a.labels && a.labels.size > 0) labels = mergeLabelSets(labels, a.labels);
-      if (a.assumptionIds) for (const id of a.assumptionIds) ids.push(id);
-    }
-    if (labels.size === 0) return val;
-    let out = D.withLabels(val, labels);
-    if (ids.length > 0) out = D.withAssumptionIds(out, ids);
-    return D.withSanitizedFor(out, TF.NUM_ATOM);
-  }
-
-  // --- User code run by JSON ---------------------------------------------------
-  //
-  // `JSON.parse(text, reviver)` calls `reviver(key, value)` for every
-  // value it produced and uses what it returns; `JSON.stringify(value,
-  // replacer)` calls `value.toJSON(key)` and `replacer(key, value)` and
-  // serialises what they return. All three are user functions: their
-  // bodies are walked (sinks fire, captured variables are written, a
-  // `throw` propagates to the caller) and their results are part of
-  // the output.
-
-  function callableOrNull(ctx, v) {
-    const u = unwrapPromiseValue(v);
-    return (u && u.kind !== D.V.BOTTOM && (u.kind === D.V.CLOSURE || u.boundCall || isCallableValue(ctx, u))) ? u : null;
-  }
-
-  // Runs the reviver over the parsed value to a state/value fixpoint so
-  // multi-property stateful revivers (running 1+ times across nested keys)
-  // converge soundly.
-  async function applyJsonReviver(ctx, state, instr, reviver, parsed, textArg, loc) {
-    const reached = collectReachableHeapTaint(state, textArg ? [textArg] : []);
-    const key = D.opaque(reached.chainIds, 'String', loc, reached.labels);
-    const revObjId = siteObjId(ctx, state, instr, 'jrev_o');
-    const revArrId = siteObjId(ctx, state, instr, 'jrev_a');
-    const revObjRef = D.objectRef(revObjId, 'Object', loc);
-    const revArrRef = D.objectRef(revArrId, 'Array', loc);
-    const mkJsonPrim = (tn) => {
-      let v = D.opaque(reached.chainIds, tn, loc, reached.labels);
-      if (parsed && parsed.jsonDecoded) v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
-      return v;
-    };
-    const jsonNull = D.concrete(null, 'null', loc, reached.labels);
-    const seedElems = D.disjunct([
-      mkJsonPrim('String'),
-      mkJsonPrim('Number'),
-      mkJsonPrim('Boolean'),
-      jsonNull,
-      revObjRef,
-      revArrRef,
-    ], loc);
-    const initObjMeta = Object.create(null);
-    initObjMeta.computedWrite = seedElems;
-    initObjMeta.computedWriteKey = key;
-    initObjMeta.definedOwnProto = D.concrete(true, 'boolean', loc);
-    const initObjCell = Object.freeze({
-      kind: 'Object',
-      fields: Object.freeze(Object.create(null)),
-      meta: Object.freeze(initObjMeta),
-      isSummary: true,
-      origin: loc,
-    });
-    const initArrFields = Object.create(null);
-    initArrFields.length = D.interval(0, Infinity, loc, undefined, true);
-    const initArrMeta = Object.create(null);
-    initArrMeta.any = seedElems;
-    initArrMeta.widened = D.concrete(true, 'boolean', loc);
-    const initArrCell = Object.freeze({
-      kind: 'Array',
-      fields: Object.freeze(initArrFields),
-      meta: Object.freeze(initArrMeta),
-      isSummary: true,
-      origin: loc,
-    });
-    let curState = writeHeapCell(state, revObjId, initObjCell);
-    curState = writeHeapCell(curState, revArrId, initArrCell);
-    const holder = D.disjunct([revObjRef, revArrRef], loc);
-    // ECMA-262 §25.5.1.1: InternalizeJSONProperty runs bottom-up on every
-    // property/element and finally on the root `""`, replacing each property
-    // with the reviver's return value.
-    const r0 = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
-    curState = r0.state;
-    let rvAcc = r0.value || D.concrete(undefined, undefined, loc);
-    const syncRevivedContainers = (st, elemVal) => {
-      const nextElem = elemVal && elemVal.kind !== D.V.BOTTOM ? elemVal : D.concrete(undefined, undefined, loc);
-      const oc = D.overlayGet(st.heap, revObjId) || initObjCell;
-      const ac = D.overlayGet(st.heap, revArrId) || initArrCell;
-      let s = writeHeapCell(st, revObjId, D.cellPatchMaps(oc, {
-        meta: { computedWrite: nextElem, computedWriteKey: key },
-      }));
-      s = writeHeapCell(s, revArrId, D.cellPatchMaps(ac, {
-        meta: { any: nextElem, widened: D.concrete(true, 'boolean', loc) },
-      }));
-      return s;
-    };
-    curState = syncRevivedContainers(curState, rvAcc);
-    let iter = 0;
-    while (true) {
-      if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
-      const r = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
-      const nextRv = iter === 0
-        ? D.join(rvAcc, r.value, ctx.typeDB)
-        : D.widen(rvAcc, r.value, ctx.typeDB);
-      let nextState = iter === 0
-        ? D.joinStates(curState, r.state, ctx.typeDB)
-        : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
-      nextState = syncRevivedContainers(nextState, nextRv);
-      const rvConv = D.leq(nextRv, rvAcc, ctx.typeDB);
-      const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
-      rvAcc = nextRv;
-      curState = nextState;
-      if (rvConv && stConv) break;
-      iter++;
-    }
-    return { state: curState, value: rvAcc };
-  }
-
-  // Extract an exact ECMA-262 §25.5.2 `PropertyList` (Set<string>) when
-  // `JSON.stringify`'s `replacer` argument is an exact Array (or Proxy-wrapped
-  // Array) of concrete primitives. Returns `null` whenever the array length or
-  // any element is symbolic/unknown so callers fall back soundly.
-  async function extractJsonReplacerWhitelist(ctx, state, instr, replacerArg, loc) {
-    if (!replacerArg || replacerArg.kind !== D.V.OBJECT || !replacerArg.objId) {
-      return { state, whitelist: null };
-    }
-    const cell = D.overlayGet(state.heap, replacerArg.objId);
-    if (!cell) return { state, whitelist: null };
-    const collectFromConcreteItems = (items) => {
-      const wl = new Set();
-      for (let i = 0; i < items.length; i++) {
-        const ev = unwrapPromiseValue(items[i]);
-        if (!ev || ev.kind !== D.V.CONCRETE) return null;
-        if (typeof ev.value === 'string') wl.add(ev.value);
-        else if (typeof ev.value === 'number') wl.add(String(ev.value));
-      }
-      return wl;
-    };
-    if (isArrayCell(replacerArg, cell)) {
-      if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'opaqueSource')) {
-        return { state, whitelist: null };
-      }
-      const info = inspectArrayCell(cell);
-      if (info.exactLen === null || info.numKeys.length !== info.exactLen) {
-        return { state, whitelist: null };
-      }
-      const items = [];
-      for (let i = 0; i < info.exactLen; i++) items.push(info.fields[String(i)]);
-      return { state, whitelist: collectFromConcreteItems(items) };
-    }
-    if (cell.kind === 'Proxy') {
-      const ch = resolveProxyChain(state, replacerArg, null);
-      if (ch.revoked || ch.targets.length !== 1) return { state, whitelist: null };
-      const pt = ch.targets[0];
-      if (!pt || pt.kind !== D.V.OBJECT || !pt.objId) return { state, whitelist: null };
-      const ptc = D.overlayGet(state.heap, pt.objId);
-      if (!ptc || !isArrayCell(pt, ptc) || D.cellMeta(ptc, 'any') || D.cellMeta(ptc, 'opaqueSource')) {
-        return { state, whitelist: null };
-      }
-      const getChain = resolveProxyChain(state, replacerArg, 'get');
-      const readKey = async (k) => {
-        let acc = null;
-        for (let gi = 0; gi < getChain.traps.length; gi++) {
-          const tr = getChain.traps[gi];
-          const r = await invokeCalleeValue(
-            ctx, state, instr, tr.trap, tr.handler,
-            [tr.target, D.concrete(k, 'string', loc), replacerArg], loc
-          );
-          state = r.state;
-          if (r.value && r.value.kind !== D.V.BOTTOM) {
-            acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
-          }
-        }
-        for (let ti = 0; ti < getChain.targets.length; ti++) {
-          const v = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: k }, loc);
-          if (v && v.kind !== D.V.BOTTOM) {
-            acc = acc ? D.join(acc, v, ctx.typeDB) : v;
-          }
-        }
-        return acc || D.concrete(undefined, undefined, loc);
-      };
-      const lenV = await readKey('length');
-      if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
-          !Number.isInteger(lenV.value) || lenV.value < 0 || lenV.value > 256) {
-        return { state, whitelist: null };
-      }
-      const items = [];
-      for (let i = 0; i < lenV.value; i++) {
-        items.push(await readKey(String(i)));
-      }
-      return { state, whitelist: collectFromConcreteItems(items) };
-    }
-    return { state, whitelist: null };
-  }
-
-  // Strictly iterative reachability taint collector for `JSON.stringify` that
-  // respects an optional ECMA-262 `PropertyList` (`propWhitelist`) on non-Array
-  // objects (while leaving Array elements unfiltered per §25.5.2.1).
-  function collectJsonReachableTaint(state, values, propWhitelist) {
-    let labels = D.EMPTY_LABELS;
-    const chainSet = new Set();
-    const chainIds = [];
-    const visitedCells = new Set();
-    const work = [];
-    for (const v of values) {
-      if (v) work.push(v);
-    }
-    while (work.length > 0) {
-      const cur = work.pop();
-      if (!cur || cur.kind === D.V.BOTTOM) continue;
-      if (cur.kind === D.V.DISJUNCT) {
-        for (const variant of cur.variants) work.push(variant);
-        continue;
-      }
-      if (cur.labels && cur.labels.size > 0) {
-        labels = mergeLabelSets(labels, cur.labels);
-      }
-      if (cur.assumptionIds) {
-        for (const id of cur.assumptionIds) {
-          if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
-        }
-      }
-      if (cur.resolutionValue) work.push(cur.resolutionValue);
-      if (cur.kind === D.V.OBJECT && cur.objId && !visitedCells.has(cur.objId)) {
-        visitedCells.add(cur.objId);
-        const cell = D.overlayGet(state.heap, cur.objId);
-        if (!cell) continue;
-        if (cell.kind === 'Array' || cell.kind === 'Arguments' ||
-            cell.kind === 'TypedArray' || cell.kind === 'Blob') {
-          D.forEachCellValue(cell, (fv, mapName, k) => {
-            if (mapName === 'fields' && k === 'length' && cell.kind === 'Array') return;
-            if (fv) work.push(fv);
-          });
-          continue;
-        }
-        if (cell.kind === 'Proxy') {
-          const getChain = resolveProxyChain(state, cur, 'get');
-          if (getChain.traps.length > 0) {
-            D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
-          } else {
-            for (let ti = 0; ti < getChain.targets.length; ti++) {
-              if (getChain.targets[ti]) work.push(getChain.targets[ti]);
-            }
-          }
-          continue;
-        }
-        if (propWhitelist) {
-          for (const k of propWhitelist) {
-            if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
-            if (cell.getters && hasOwn(cell.getters, k) && cell.getters[k]) work.push(cell.getters[k]);
-          }
-          if (typeof cell.proto === 'string' && !visitedCells.has(cell.proto)) {
-            work.push(D.objectRef(cell.proto, null, null));
-          }
-          if (Array.isArray(cell.protos)) {
-            for (let pi = 0; pi < cell.protos.length; pi++) {
-              const pid = cell.protos[pi];
-              if (typeof pid === 'string' && !visitedCells.has(pid)) {
-                work.push(D.objectRef(pid, null, null));
-              }
-            }
-          }
-          if (propWhitelist.size > 0) {
-            const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
-            if (dyn) work.push(dyn);
-          }
-        } else if (cell.kind === 'Object' || cell.kind === 'object') {
-          if (cell.fields) {
-            for (const k in cell.fields) {
-              if (cell.nonEnum && cell.nonEnum.has(k)) continue;
-              if (cell.fields[k]) work.push(cell.fields[k]);
-            }
-          }
-          if (cell.getters) {
-            for (const k in cell.getters) {
-              if (cell.nonEnum && cell.nonEnum.has(k)) continue;
-              if (cell.getters[k]) work.push(cell.getters[k]);
-            }
-          }
-          if (cell.meta) {
-            for (const k in cell.meta) {
-              if (cell.meta[k]) work.push(cell.meta[k]);
-            }
-          }
-        } else {
-          D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
-        }
-      } else if (cur.kind === D.V.OPAQUE && cur.domCell && !visitedCells.has(cur.domCell)) {
-        visitedCells.add(cur.domCell);
-        const cell = D.overlayGet(state.heap, cur.domCell);
-        if (cell) {
-          if (propWhitelist) {
-            for (const k of propWhitelist) {
-              if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
-            }
-          } else {
-            D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
-          }
-        }
-      }
-    }
-    return { labels, chainIds };
-  }
-
-  // Strictly iterative arbitrary-depth walk for `JSON.stringify` hooks (`toJSON`,
-  // `replacer`, getters, Proxy traps) plus cycle & `BigInt` TypeError detection.
-  async function applyJsonStringifyHooks(ctx, state, instr, value, replacer, loc, propWhitelist) {
-    let ran = false;
-    let labels = D.EMPTY_LABELS;
-    const chainIds = [];
-    let definiteThrow = false;
-    let mayThrow = false;
-    let topResult = null;
-    const absorb = (st, v) => {
-      const got = collectJsonReachableTaint(st, v ? [v] : [], propWhitelist);
-      labels = mergeLabelSets(labels, got.labels);
-      for (const id of got.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
-    };
-    const active = new Set();
-    const expanded = new Set();
-    let nodesVisited = 0;
-
-    const runValueHooks = async (holder, keyVal, v) => {
-      let cur = v;
-      const vars = D.disjunctVariants(cur);
-      if (vars.length > 0 && vars.some(x => x && x.kind === D.V.OBJECT && x.objId)) {
-        let joined = null;
-        let anyToJson = false;
-        for (let vi = 0; vi < vars.length; vi++) {
-          const xv = vars[vi];
-          if (xv && xv.kind === D.V.OBJECT && xv.objId) {
-            const toJson = callableOrNull(ctx, propLookupForVariant(ctx, state, xv, { propName: 'toJSON' }, loc));
-            if (toJson) {
-              ran = true;
-              anyToJson = true;
-              const r = await invokeCalleeValue(ctx, state, instr, toJson, xv, [keyVal], loc);
-              state = r.state;
-              const rv = r.value || D.concrete(undefined, undefined, loc);
-              joined = joined ? D.join(joined, rv, ctx.typeDB) : rv;
-              continue;
-            }
-          }
-          joined = joined ? D.join(joined, xv, ctx.typeDB) : xv;
-        }
-        if (anyToJson && joined) cur = joined;
-      }
-      if (replacer) {
-        ran = true;
-        const r = await invokeCalleeValue(ctx, state, instr, replacer, holder, [keyVal, cur], loc);
-        state = r.state;
-        cur = r.value || D.concrete(undefined, undefined, loc);
-      }
-      return cur;
-    };
-
-    const stack = [{
-      kind: 'visit',
-      holder: D.opaque([], 'Object', loc),
-      keyVal: D.concrete('', 'string', loc),
-      val: value,
-      isRoot: true,
-      conditional: false,
-    }];
-
-    while (stack.length > 0) {
-      if (D.isDefiniteThrow(state)) break;
-      const fr = stack.pop();
-      if (fr.kind === 'leave') {
-        active.delete(fr.objId);
-        continue;
-      }
-      if (++nodesVisited > 256) {
-        absorb(state, fr.val);
-        continue;
-      }
-      const cur = await runValueHooks(fr.holder, fr.keyVal, fr.val);
-      if (D.isDefiniteThrow(state)) break;
-      if (fr.isRoot) topResult = cur;
-      const curVars = D.disjunctVariants(cur);
-      const isMulti = fr.conditional || curVars.length > 1;
-      for (let vi = curVars.length - 1; vi >= 0; vi--) {
-        const tv = curVars[vi];
-        if (!tv || tv.kind === D.V.BOTTOM) continue;
-        if ((tv.kind === D.V.CONCRETE && typeof tv.value === 'bigint') ||
-            (tv.kind === D.V.OPAQUE && tv.typeName === 'BigInt')) {
-          if (isMulti) mayThrow = true;
-          else definiteThrow = true;
-          continue;
-        }
-        if (tv.kind !== D.V.OBJECT || !tv.objId) {
-          absorb(state, tv);
-          continue;
-        }
-        if (active.has(tv.objId)) {
-          if (isMulti) mayThrow = true;
-          else definiteThrow = true;
-          continue;
-        }
-        const cell = D.overlayGet(state.heap, tv.objId);
-        if (!cell) {
-          absorb(state, tv);
-          continue;
-        }
-        if (expanded.has(tv.objId)) {
-          absorb(state, tv);
-          continue;
-        }
-        expanded.add(tv.objId);
-        active.add(tv.objId);
-        stack.push({ kind: 'leave', objId: tv.objId });
-
-        let isArr = isArrayCell(tv, cell);
-        if (!isArr && cell.kind === 'Proxy') {
-          const ch = resolveProxyChain(state, tv, null);
-          for (let ci = 0; ci < ch.targets.length; ci++) {
-            const pt = ch.targets[ci];
-            if (pt && pt.kind === D.V.OBJECT && pt.objId) {
-              const ptc = D.overlayGet(state.heap, pt.objId);
-              if (isArrayCell(pt, ptc)) { isArr = true; break; }
-            }
-          }
-        }
-        const children = [];
-        if (propWhitelist && !isArr) {
-          if (cell.kind === 'Proxy') {
-            ran = true;
-            const getChain = resolveProxyChain(state, tv, 'get');
-            for (const k of propWhitelist) {
-              let acc = null;
-              for (let gi = 0; gi < getChain.traps.length; gi++) {
-                const tr = getChain.traps[gi];
-                const r = await invokeCalleeValue(
-                  ctx, state, instr, tr.trap, tr.handler,
-                  [tr.target, D.concrete(k, 'string', loc), tv], loc
-                );
-                state = r.state;
-                if (r.value && r.value.kind !== D.V.BOTTOM) {
-                  acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
-                }
-              }
-              for (let ti = 0; ti < getChain.targets.length; ti++) {
-                const pv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: k }, loc);
-                if (pv && pv.kind !== D.V.BOTTOM) {
-                  acc = acc ? D.join(acc, pv, ctx.typeDB) : pv;
-                }
-              }
-              children.push({ key: k, val: acc || D.concrete(undefined, undefined, loc), cond: isMulti });
-            }
-          } else {
-            for (const k of propWhitelist) {
-              if (cell.getters && hasOwn(cell.getters, k)) {
-                ran = true;
-                const gFn = callableOrNull(ctx, cell.getters[k]);
-                let gVal = D.concrete(undefined, undefined, loc);
-                if (gFn) {
-                  const r = await invokeCalleeValue(ctx, state, instr, gFn, tv, [], loc);
-                  state = r.state;
-                  if (r.value && r.value.kind !== D.V.BOTTOM) gVal = r.value;
-                }
-                children.push({ key: k, val: gVal, cond: isMulti });
-              } else {
-                const pv = propLookupForVariant(ctx, state, tv, { propName: k }, loc);
-                if (pv && pv.kind !== D.V.BOTTOM &&
-                    !(pv.kind === D.V.CONCRETE && pv.value === undefined &&
-                      !(cell.fields && hasOwn(cell.fields, k)))) {
-                  const isAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k));
-                  children.push({ key: k, val: pv, cond: isMulti || isAbsent });
-                }
-              }
-            }
-            if (propWhitelist.size > 0) {
-              const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
-              if (dyn) absorb(state, dyn);
-            }
-          }
-        } else {
-          if (cell.kind === 'Proxy' || (cell.getters && Object.keys(cell.getters).length > 0)) {
-            ran = true;
-          }
-          const own = await enumerableOwnEntries(ctx, state, tv, cell, loc);
-          state = own.state;
-          for (const ent of own.entries) {
-            const isAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(ent.key));
-            children.push({ key: ent.key, val: ent.value, cond: isMulti || isAbsent });
-          }
-          if (Array.isArray(own.opaqueSources)) {
-            for (const os of own.opaqueSources) absorb(state, os.value);
-          }
-          const dyn = own.computedWrite || D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
-          if (dyn) absorb(state, dyn);
-        }
-        for (let ci = children.length - 1; ci >= 0; ci--) {
-          stack.push({
-            kind: 'visit',
-            holder: tv,
-            keyVal: D.concrete(children[ci].key, 'string', loc),
-            val: children[ci].val,
-            isRoot: false,
-            conditional: children[ci].cond,
-          });
-        }
-      }
-    }
-    return { state, ran, labels, chainIds, definiteThrow, mayThrow, topResult };
-  }
-
-  // Queue a reaction on a promise box, once per (call site, callback).
-  function addBoxWaiter(list, cb, loc, instr) {
-    const key = (instr && instr._id != null ? instr._id : '?') + '|' + D.valueFingerprint(cb);
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].key === key) { list[i].cb = cb; return; }
-    }
-    list.push({ key, cb, loc, instr });
-  }
-
-  // The promise that `then` / `catch` on a boxed promise returns:
-  // `known` (what the synchronous evaluation already produced, if
-  // anything) plus a box of its own that later reactions settle.
-  // `passFulfil` / `passReject`: the parent's outcome of that kind
-  // has no handler here and becomes this promise's outcome.
-  function derivedPromise(ctx, parentBox, instr, known, loc, passFulfil, passReject) {
-    const dbox = derivedPromiseBox(ctx, parentBox, instr);
-    const adopt = (slot, val) => {
-      if (!val) return;
-      const prev = dbox[slot];
-      const next = prev ? D.join(prev, val) : val;
-      if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
-        dbox[slot] = next;
-        ctx.epochs.promise = (ctx.epochs.promise || 0) + 1;
-      }
-    };
-    if (passFulfil) {
-      linkPromisePassThrough(ctx, parentBox, dbox, 'fulfil');
-      adopt('value', parentBox.value);
-    }
-    if (passReject) {
-      linkPromisePassThrough(ctx, parentBox, dbox, 'reject');
-      adopt('rejected', parentBox.rejected);
-    }
-    return withPromiseBox(known, dbox, loc);
-  }
-
-  // A value `then` / `catch` / `finally` can call: a user
-  // function, a bound function, a native method, or a promise
-  // resolver (`p.then(resolve)`).
-  function isReactionCallable(v) {
-    return !!(v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall ||
-      v._promiseResolveToken || v._promiseRejectToken));
-  }
-
-  // Extract fulfillment and rejection outcomes from a Promise, thenable, disjunct,
-  // or ordinary value (strictly iterative). `explicitRej` distinguishes an actual
-  // known rejection (`Promise.reject`, rejected `_promiseBox`, throwing thenable)
-  // from an opaque Promise that might reject at runtime.
-  async function extractPromiseOutcomes(ctx, state, instr, rawVal, loc, tag) {
-    let curState = state;
-    let fulVal = null;
-    let rejVal = null;
-    let explicitRejVal = null;
-    let canFulfill = false;
-    let canReject = false;
-    let definiteReject = false;
-    const seen = new Set();
-    const seenBoxes = new Set();
-    const adoptedObjIds = new Set();
-    const checkedNonThenableObjIds = new Set();
-    const queue = [rawVal];
-    let qHead = 0;
-    let budgetTruncated = null;
-    const addFul = (v) => {
-      if (!v || v.kind === D.V.BOTTOM) return;
-      canFulfill = true;
-      fulVal = fulVal ? D.join(fulVal, v, ctx.typeDB) : v;
-    };
-    const addRej = (v, isExplicit) => {
-      if (!v || v.kind === D.V.BOTTOM) return;
-      canReject = true;
-      rejVal = rejVal ? D.join(rejVal, v, ctx.typeDB) : v;
-      if (isExplicit) {
-        explicitRejVal = explicitRejVal ? D.join(explicitRejVal, v, ctx.typeDB) : v;
-      }
-    };
-    while (qHead < queue.length) {
-      const cur = queue[qHead++];
-      if (!cur || cur.kind === D.V.BOTTOM) continue;
-      if (seen.has(cur)) continue;
-      seen.add(cur);
-      if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
-        for (let i = 0; i < cur.variants.length; i++) queue.push(cur.variants[i]);
-        continue;
-      }
-      const isPromise = cur.typeName === 'Promise' || !!cur._promiseBox ||
-        !!cur.resolutionValue || !!cur.rejectionValue;
-      if (isPromise) {
-        const box = cur._promiseBox || null;
-        if (box) {
-          if (seenBoxes.has(box) && !cur.resolutionValue && !cur.rejectionValue && !cur.innerType) continue;
-          seenBoxes.add(box);
-        }
-        const f = (box && box.value)
-          ? (cur.resolutionValue ? D.join(cur.resolutionValue, box.value, ctx.typeDB) : box.value)
-          : cur.resolutionValue;
-        const r = (box && box.rejected)
-          ? (cur.rejectionValue ? D.join(cur.rejectionValue, box.rejected, ctx.typeDB) : box.rejected)
-          : cur.rejectionValue;
-        if (f) {
-          addFul(f);
-          if (r) addRej(r, true);
-        } else if (r) {
-          addRej(r, true);
-        } else if (cur.innerType) {
-          const validType = ctx.typeDB && dbType(ctx.typeDB, cur.innerType) ? cur.innerType : null;
-          let fv = D.opaque(cur.assumptionIds || [], validType, loc, cur.labels);
-          if (cur.formula) fv = D.withFormula(fv, cur.formula);
-          if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
-            fv = D.withSanitizedFor(fv, cur.sanitizedFor);
-          }
-          if (cur.jsonDecoded) {
-            fv = Object.freeze(Object.assign({}, fv, { jsonDecoded: true }));
-          }
-          addFul(fv);
-          addRej(D.opaque([], null, loc), false);
-        } else {
-          let fv = D.opaque(cur.assumptionIds || [], null, loc, cur.labels);
-          if (cur.formula) fv = D.withFormula(fv, cur.formula);
-          if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
-            fv = D.withSanitizedFor(fv, cur.sanitizedFor);
-          }
-          addFul(fv);
-          addRej(D.opaque([], null, loc), false);
-        }
-        continue;
-      }
-      if (cur.kind === D.V.OBJECT && cur.objId) {
-        if (adoptedObjIds.has(cur.objId)) continue;
-        if (!checkedNonThenableObjIds.has(cur.objId)) {
-          if (ctx && ctx.budget && checkBudget(ctx.budget, null, null, false)) {
-            if (!budgetTruncated) budgetTruncated = [];
-            budgetTruncated.push(cur);
-            continue;
-          }
-          const adopted = await promiseResolvedWith(ctx, curState, instr, cur, loc, tag || 'pout');
-          if (adopted) {
-            adoptedObjIds.add(cur.objId);
-            curState = adopted.state;
-            if (adopted.value) queue.push(adopted.value);
-            continue;
-          }
-          checkedNonThenableObjIds.add(cur.objId);
-        }
-      }
-      addFul(cur);
-    }
-    if (budgetTruncated && budgetTruncated.length > 0) {
-      const remLabels = new Set();
-      const remIds = [];
-      const remIdSet = new Set();
-      const addId = (id) => {
-        if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
-      };
-      const remSeen = new Set();
-      const remStack = budgetTruncated.slice();
-      while (remStack.length > 0) {
-        const rv = remStack.pop();
-        if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;
-        remSeen.add(rv);
-        if (rv.labels && rv.labels.size > 0) {
-          for (const l of rv.labels) remLabels.add(l);
-        }
-        if (Array.isArray(rv.assumptionIds)) {
-          for (let ai = 0; ai < rv.assumptionIds.length; ai++) addId(rv.assumptionIds[ai]);
-        }
-        if (rv.kind === D.V.DISJUNCT && Array.isArray(rv.variants)) {
-          for (let vi = 0; vi < rv.variants.length; vi++) remStack.push(rv.variants[vi]);
-        }
-        if (rv.resolutionValue) remStack.push(rv.resolutionValue);
-        if (rv.rejectionValue) remStack.push(rv.rejectionValue);
-        if (rv._promiseBox) {
-          if (rv._promiseBox.value) remStack.push(rv._promiseBox.value);
-          if (rv._promiseBox.rejected) remStack.push(rv._promiseBox.rejected);
-        }
-      }
-      const fallback = D.opaque(remIds, null, loc, remLabels.size > 0 ? remLabels : null);
-      addFul(fallback);
-      addRej(fallback, false);
-    }
-    definiteReject = canReject && !canFulfill;
-    return { state: curState, fulVal, rejVal, explicitRejVal, canFulfill, canReject, definiteReject };
-  }
+  const { isSymbolVal, callableOrNull } = hooks;
 
   const NON_CLONEABLE_CELL_KINDS = new Set([
     'Proxy', 'WeakMap', 'WeakSet', 'Promise', 'Generator', 'AsyncGenerator',
@@ -99817,189 +99056,37 @@ function createCoreBuiltins(deps) {
     return { state: curState, value: finalValue, mayThrow: anyMayThrow };
   }
 
-  // Strictly iterative concrete JSON serializer for acyclic plain Object / Array
-  // heap cells containing only concrete primitives. Returns `null` if any field is
-  // non-concrete, opaque, dynamic, cyclic, or exceeds bounds.
-  function serializeConcreteHeapJson(state, rootVal, propWhitelist, ctx, loc) {
-    if (!state || !state.heap || !rootVal) return null;
-    const active = new Set();
-    const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
-    const out = [];
-    let nodes = 0;
-  
-    while (stack.length > 0) {
-      const item = stack.pop();
-      if (item.kind === 'emit') {
-        out.push(item.text);
-        continue;
-      }
-      if (item.kind === 'leave') {
-        active.delete(item.objId);
-        out.push(item.text);
-        continue;
-      }
-      if (++nodes > BOUNDS.CONCRETE_JSON_NODE_LIMIT) {
-        BOUNDS.bounded(
-          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_NODE_LIMIT',
-          'JSON.stringify concrete fold exceeded CONCRETE_JSON_NODE_LIMIT (' +
-            BOUNDS.CONCRETE_JSON_NODE_LIMIT + ') — result treated as symbolic String (taint preserved)',
-          loc
-        );
-        return null;
-      }
-      if (item.depth > BOUNDS.CONCRETE_JSON_DEPTH_LIMIT) {
-        BOUNDS.bounded(
-          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_DEPTH_LIMIT',
-          'JSON.stringify concrete fold exceeded CONCRETE_JSON_DEPTH_LIMIT (' +
-            BOUNDS.CONCRETE_JSON_DEPTH_LIMIT + ') — result treated as symbolic String (taint preserved)',
-          loc
-        );
-        return null;
-      }
-      const v = unwrapPromiseValue(item.val);
-      if (!v) return null;
-      if (v.kind === D.V.CONCRETE) {
-        if (v.value === undefined) {
-          out.push('null');
-          continue;
-        }
-        if (typeof v.value === 'string' || typeof v.value === 'number' ||
-            typeof v.value === 'boolean' || v.value === null) {
-          out.push(JSON.stringify(v.value));
-          continue;
-        }
-        return null;
-      }
-      if (v.kind !== D.V.OBJECT || !v.objId) return null;
-      if (active.has(v.objId)) return null;
-      const cell = D.overlayGet(state.heap, v.objId);
-      if (!cell || !cell.fields) return null;
-      if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') ||
-          D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'widened') ||
-          D.cellMeta(cell, 'urlParamsBacked')) {
-        return null;
-      }
-      if (isArrayCell(v, cell)) {
-        const info = inspectArrayCell(cell);
-        if (info.exactLen === null || info.numKeys.length !== info.exactLen) return null;
-        active.add(v.objId);
-        out.push('[');
-        stack.push({ kind: 'leave', objId: v.objId, text: ']' });
-        for (let i = info.exactLen - 1; i >= 0; i--) {
-          const ev = info.fields[String(i)];
-          stack.push({ kind: 'val', val: ev || D.concrete(null, 'null', null), depth: item.depth + 1 });
-          if (i > 0) stack.push({ kind: 'emit', text: ',' });
-        }
-        continue;
-      }
-      if (cell.kind !== 'Object' && cell.kind !== 'object') return null;
-      const keys = [];
-      if (cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0) return null;
-      if (propWhitelist) {
-        for (const k of propWhitelist) {
-          if (cell.getters && hasOwn(cell.getters, k)) return null;
-          if (!hasOwn(cell.fields, k)) {
-            if (cell.proto || (Array.isArray(cell.protos) && cell.protos.length > 0)) return null;
-            continue;
-          }
-          const fv = unwrapPromiseValue(cell.fields[k]);
-          if (!fv) return null;
-          if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
-          keys.push({ k, fv });
-        }
-      } else {
-        if (cell.getters) {
-          for (const _ in cell.getters) return null;
-        }
-        if (cell.setters) {
-          for (const _ in cell.setters) return null;
-        }
-        for (const k in cell.fields) {
-          if (cell.nonEnum && cell.nonEnum.has(k)) continue;
-          const fv = unwrapPromiseValue(cell.fields[k]);
-          if (!fv) return null;
-          if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
-          keys.push({ k, fv });
-        }
-      }
-      active.add(v.objId);
-      out.push('{');
-      stack.push({ kind: 'leave', objId: v.objId, text: '}' });
-      for (let i = keys.length - 1; i >= 0; i--) {
-        stack.push({ kind: 'val', val: keys[i].fv, depth: item.depth + 1 });
-        stack.push({ kind: 'emit', text: JSON.stringify(keys[i].k) + ':' });
-        if (i > 0) stack.push({ kind: 'emit', text: ',' });
-      }
-    }
-    return out.join('');
-  }
+  return { deepCloneValue };
+}
 
-  // Strictly iterative materialization of a parsed concrete JSON value into
-  // abstract Values and heap cells, preserving taint labels & assumptionIds.
-  function materializeJsonValue(ctx, state, instr, root, labels, assumptionIds, loc) {
-    let seq = 0;
-    const attachMeta = (v) => {
-      let out = v;
-      if (labels && labels.size > 0) out = D.withLabels(out, labels);
-      if (assumptionIds && assumptionIds.length > 0) out = D.withAssumptionIds(out, assumptionIds);
-      return out;
-    };
-    const toLeaf = (val) => {
-      if (val === null) return attachMeta(D.concrete(null, 'null', loc));
-      if (typeof val === 'string') return attachMeta(D.withFormula(D.concrete(val, 'string', loc), SMT.mkConst(val)));
-      if (typeof val === 'number') return attachMeta(D.withFormula(D.concrete(val, 'number', loc), SMT.mkConst(val)));
-      if (typeof val === 'boolean') return attachMeta(D.withFormula(D.concrete(val, 'boolean', loc), SMT.mkConst(val)));
-      return attachMeta(D.concrete(undefined, undefined, loc));
-    };
-    if (root === null || typeof root !== 'object') {
-      return { state, value: toLeaf(root) };
-    }
-    const allocShell = (jsVal) => {
-      const id = siteObjId(ctx, state, instr, 'jp_' + (seq++));
-      const isArr = Array.isArray(jsVal);
-      const ref = attachMeta(D.objectRef(id, isArr ? 'Array' : 'Object', loc));
-      return { id, isArr, ref };
-    };
-    const rootShell = allocShell(root);
-    const work = [{ jsVal: root, id: rootShell.id, isArr: rootShell.isArr }];
-    while (work.length > 0) {
-      const item = work.pop();
-      const fields = Object.create(null);
-      if (item.isArr) {
-        fields.length = D.concrete(item.jsVal.length, 'number', loc);
-        for (let i = 0; i < item.jsVal.length; i++) {
-          const el = item.jsVal[i];
-          if (el !== null && typeof el === 'object') {
-            const sh = allocShell(el);
-            fields[String(i)] = sh.ref;
-            work.push({ jsVal: el, id: sh.id, isArr: sh.isArr });
-          } else {
-            fields[String(i)] = toLeaf(el);
-          }
-        }
-        state = writeHeapCell(state, item.id, Object.freeze({
-          kind: 'Array', fields: Object.freeze(fields), typeName: 'Array', origin: loc,
-        }));
-      } else {
-        for (const k in item.jsVal) {
-          const el = item.jsVal[k];
-          if (el !== null && typeof el === 'object') {
-            const sh = allocShell(el);
-            fields[k] = sh.ref;
-            work.push({ jsVal: el, id: sh.id, isArr: sh.isArr });
-          } else {
-            fields[k] = toLeaf(el);
-          }
-        }
-        state = writeHeapCell(state, item.id, Object.freeze({
-          kind: 'Object', fields: Object.freeze(fields), typeName: 'Object', origin: loc,
-        }));
-      }
-    }
-    return { state, value: rootShell.ref };
-  }
+module.exports = { createCoreClone };
 
-async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
+  };
+
+  __modules["src/transfer/builtins/core-globals.js"] = function (module, exports, require, __id) {
+// transfer/builtins/core-globals.js — Global builtin call handlers (eval, Function, URI/base64, parseInt/Float, fetch, etc.)
+// Strictly iterative, catch-free global builtin transfer handlers.
+
+'use strict';
+
+const { resolveRelativeModulePath } = require('../../ir.js');
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const TDB = require('../../typedb.js');
+
+function createCoreGlobals(deps, hooks) {
+  const {
+    hasOwn, unwrapPromiseValue, wrapPromiseValue, collectReachableHeapTaint,
+    extractValueFormula, formulaForValue, buildConcreteRegExpValue,
+    allocStatefulRegExpCell, writeHeapCell, getSpreadTail, siteObjId,
+    coerceObjectToPrimitive, decodeBase64Strict, encodeBase64Latin1,
+    decodeUriSafe, applyConstructValue, tryCompileDynamicFunction,
+  } = deps;
+  const {
+    concretePrimOrRegexToString, coerceToStringArg, wrapNumResult, deepCloneValue,
+  } = hooks;
+
+  async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
     if (callee && callee.kind === D.V.CLOSURE) return null;
     const isWinThis = !thisValue ||
       (thisValue.kind === D.V.CONCRETE && thisValue.value === undefined) ||
@@ -100620,6 +99707,1173 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     return null;
   }
 
+  return { applyBuiltinGlobalCall };
+}
+
+module.exports = { createCoreGlobals };
+
+  };
+
+  __modules["src/transfer/builtins/core-json.js"] = function (module, exports, require, __id) {
+// transfer/builtins/core-json.js — JSON.parse, JSON.stringify, reviver/replacer & concrete JSON folding
+// Strictly iterative, catch-free JSON builtin transfer handlers.
+
+'use strict';
+
+const { parseJsonSafe } = require('../../json-safe.js');
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
+const { checkBudget } = require('../../pipeline/context.js');
+
+function createCoreJson(deps, hooks) {
+  const {
+    hasOwn, mergeLabelSets, unwrapPromiseValue, collectReachableHeapTaint,
+    formulaForValue, isStringLikeValue, propLookupForVariant, writeHeapCell,
+    invokeCalleeValue, siteObjId, enumerableOwnEntries, isArrayCell,
+    inspectArrayCell, resolveProxyChain, markMayThrow,
+  } = deps;
+  const { isSymbolVal, coerceToStringArg, callableOrNull } = hooks;
+
+  // Runs the reviver over the parsed value to a state/value fixpoint so
+  // multi-property stateful revivers (running 1+ times across nested keys)
+  // converge soundly.
+  async function applyJsonReviver(ctx, state, instr, reviver, parsed, textArg, loc) {
+    const reached = collectReachableHeapTaint(state, textArg ? [textArg] : []);
+    const key = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+    const revObjId = siteObjId(ctx, state, instr, 'jrev_o');
+    const revArrId = siteObjId(ctx, state, instr, 'jrev_a');
+    const revObjRef = D.objectRef(revObjId, 'Object', loc);
+    const revArrRef = D.objectRef(revArrId, 'Array', loc);
+    const mkJsonPrim = (tn) => {
+      let v = D.opaque(reached.chainIds, tn, loc, reached.labels);
+      if (parsed && parsed.jsonDecoded) v = Object.freeze(Object.assign({}, v, { jsonDecoded: true }));
+      return v;
+    };
+    const jsonNull = D.concrete(null, 'null', loc, reached.labels);
+    const seedElems = D.disjunct([
+      mkJsonPrim('String'),
+      mkJsonPrim('Number'),
+      mkJsonPrim('Boolean'),
+      jsonNull,
+      revObjRef,
+      revArrRef,
+    ], loc);
+    const initObjMeta = Object.create(null);
+    initObjMeta.computedWrite = seedElems;
+    initObjMeta.computedWriteKey = key;
+    initObjMeta.definedOwnProto = D.concrete(true, 'boolean', loc);
+    const initObjCell = Object.freeze({
+      kind: 'Object',
+      fields: Object.freeze(Object.create(null)),
+      meta: Object.freeze(initObjMeta),
+      isSummary: true,
+      origin: loc,
+    });
+    const initArrFields = Object.create(null);
+    initArrFields.length = D.interval(0, Infinity, loc, undefined, true);
+    const initArrMeta = Object.create(null);
+    initArrMeta.any = seedElems;
+    initArrMeta.widened = D.concrete(true, 'boolean', loc);
+    const initArrCell = Object.freeze({
+      kind: 'Array',
+      fields: Object.freeze(initArrFields),
+      meta: Object.freeze(initArrMeta),
+      isSummary: true,
+      origin: loc,
+    });
+    let curState = writeHeapCell(state, revObjId, initObjCell);
+    curState = writeHeapCell(curState, revArrId, initArrCell);
+    const holder = D.disjunct([revObjRef, revArrRef], loc);
+    // ECMA-262 §25.5.1.1: InternalizeJSONProperty runs bottom-up on every
+    // property/element and finally on the root `""`, replacing each property
+    // with the reviver's return value.
+    const r0 = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
+    curState = r0.state;
+    let rvAcc = r0.value || D.concrete(undefined, undefined, loc);
+    const syncRevivedContainers = (st, elemVal) => {
+      const nextElem = elemVal && elemVal.kind !== D.V.BOTTOM ? elemVal : D.concrete(undefined, undefined, loc);
+      const oc = D.overlayGet(st.heap, revObjId) || initObjCell;
+      const ac = D.overlayGet(st.heap, revArrId) || initArrCell;
+      let s = writeHeapCell(st, revObjId, D.cellPatchMaps(oc, {
+        meta: { computedWrite: nextElem, computedWriteKey: key },
+      }));
+      s = writeHeapCell(s, revArrId, D.cellPatchMaps(ac, {
+        meta: { any: nextElem, widened: D.concrete(true, 'boolean', loc) },
+      }));
+      return s;
+    };
+    curState = syncRevivedContainers(curState, rvAcc);
+    let iter = 0;
+    while (true) {
+      if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+      const r = await invokeCalleeValue(ctx, curState, instr, reviver, holder, [key, seedElems], loc);
+      const nextRv = iter === 0
+        ? D.join(rvAcc, r.value, ctx.typeDB)
+        : D.widen(rvAcc, r.value, ctx.typeDB);
+      let nextState = iter === 0
+        ? D.joinStates(curState, r.state, ctx.typeDB)
+        : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+      nextState = syncRevivedContainers(nextState, nextRv);
+      const rvConv = D.leq(nextRv, rvAcc, ctx.typeDB);
+      const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+      rvAcc = nextRv;
+      curState = nextState;
+      if (rvConv && stConv) break;
+      iter++;
+    }
+    return { state: curState, value: rvAcc };
+  }
+
+  // Extract an exact ECMA-262 §25.5.2 `PropertyList` (Set<string>) when
+  // `JSON.stringify`'s `replacer` argument is an exact Array (or Proxy-wrapped
+  // Array) of concrete primitives. Returns `null` whenever the array length or
+  // any element is symbolic/unknown so callers fall back soundly.
+  async function extractJsonReplacerWhitelist(ctx, state, instr, replacerArg, loc) {
+    if (!replacerArg || replacerArg.kind !== D.V.OBJECT || !replacerArg.objId) {
+      return { state, whitelist: null };
+    }
+    const cell = D.overlayGet(state.heap, replacerArg.objId);
+    if (!cell) return { state, whitelist: null };
+    const collectFromConcreteItems = (items) => {
+      const wl = new Set();
+      for (let i = 0; i < items.length; i++) {
+        const ev = unwrapPromiseValue(items[i]);
+        if (!ev || ev.kind !== D.V.CONCRETE) return null;
+        if (typeof ev.value === 'string') wl.add(ev.value);
+        else if (typeof ev.value === 'number') wl.add(String(ev.value));
+      }
+      return wl;
+    };
+    if (isArrayCell(replacerArg, cell)) {
+      if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'opaqueSource')) {
+        return { state, whitelist: null };
+      }
+      const info = inspectArrayCell(cell);
+      if (info.exactLen === null || info.numKeys.length !== info.exactLen) {
+        return { state, whitelist: null };
+      }
+      const items = [];
+      for (let i = 0; i < info.exactLen; i++) items.push(info.fields[String(i)]);
+      return { state, whitelist: collectFromConcreteItems(items) };
+    }
+    if (cell.kind === 'Proxy') {
+      const ch = resolveProxyChain(state, replacerArg, null);
+      if (ch.revoked || ch.targets.length !== 1) return { state, whitelist: null };
+      const pt = ch.targets[0];
+      if (!pt || pt.kind !== D.V.OBJECT || !pt.objId) return { state, whitelist: null };
+      const ptc = D.overlayGet(state.heap, pt.objId);
+      if (!ptc || !isArrayCell(pt, ptc) || D.cellMeta(ptc, 'any') || D.cellMeta(ptc, 'opaqueSource')) {
+        return { state, whitelist: null };
+      }
+      const getChain = resolveProxyChain(state, replacerArg, 'get');
+      const readKey = async (k) => {
+        let acc = null;
+        for (let gi = 0; gi < getChain.traps.length; gi++) {
+          const tr = getChain.traps[gi];
+          const r = await invokeCalleeValue(
+            ctx, state, instr, tr.trap, tr.handler,
+            [tr.target, D.concrete(k, 'string', loc), replacerArg], loc
+          );
+          state = r.state;
+          if (r.value && r.value.kind !== D.V.BOTTOM) {
+            acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
+          }
+        }
+        for (let ti = 0; ti < getChain.targets.length; ti++) {
+          const v = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: k }, loc);
+          if (v && v.kind !== D.V.BOTTOM) {
+            acc = acc ? D.join(acc, v, ctx.typeDB) : v;
+          }
+        }
+        return acc || D.concrete(undefined, undefined, loc);
+      };
+      const lenV = await readKey('length');
+      if (!lenV || lenV.kind !== D.V.CONCRETE || typeof lenV.value !== 'number' ||
+          !Number.isInteger(lenV.value) || lenV.value < 0 || lenV.value > 256) {
+        return { state, whitelist: null };
+      }
+      const items = [];
+      for (let i = 0; i < lenV.value; i++) {
+        items.push(await readKey(String(i)));
+      }
+      return { state, whitelist: collectFromConcreteItems(items) };
+    }
+    return { state, whitelist: null };
+  }
+
+  // Strictly iterative reachability taint collector for `JSON.stringify` that
+  // respects an optional ECMA-262 `PropertyList` (`propWhitelist`) on non-Array
+  // objects (while leaving Array elements unfiltered per §25.5.2.1).
+  function collectJsonReachableTaint(state, values, propWhitelist) {
+    let labels = D.EMPTY_LABELS;
+    const chainSet = new Set();
+    const chainIds = [];
+    const visitedCells = new Set();
+    const work = [];
+    for (const v of values) {
+      if (v) work.push(v);
+    }
+    while (work.length > 0) {
+      const cur = work.pop();
+      if (!cur || cur.kind === D.V.BOTTOM) continue;
+      if (cur.kind === D.V.DISJUNCT) {
+        for (const variant of cur.variants) work.push(variant);
+        continue;
+      }
+      if (cur.labels && cur.labels.size > 0) {
+        labels = mergeLabelSets(labels, cur.labels);
+      }
+      if (cur.assumptionIds) {
+        for (const id of cur.assumptionIds) {
+          if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+        }
+      }
+      if (cur.resolutionValue) work.push(cur.resolutionValue);
+      if (cur.kind === D.V.OBJECT && cur.objId && !visitedCells.has(cur.objId)) {
+        visitedCells.add(cur.objId);
+        const cell = D.overlayGet(state.heap, cur.objId);
+        if (!cell) continue;
+        if (cell.kind === 'Array' || cell.kind === 'Arguments' ||
+            cell.kind === 'TypedArray' || cell.kind === 'Blob') {
+          D.forEachCellValue(cell, (fv, mapName, k) => {
+            if (mapName === 'fields' && k === 'length' && cell.kind === 'Array') return;
+            if (fv) work.push(fv);
+          });
+          continue;
+        }
+        if (cell.kind === 'Proxy') {
+          const getChain = resolveProxyChain(state, cur, 'get');
+          if (getChain.traps.length > 0) {
+            D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
+          } else {
+            for (let ti = 0; ti < getChain.targets.length; ti++) {
+              if (getChain.targets[ti]) work.push(getChain.targets[ti]);
+            }
+          }
+          continue;
+        }
+        if (propWhitelist) {
+          for (const k of propWhitelist) {
+            if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
+            if (cell.getters && hasOwn(cell.getters, k) && cell.getters[k]) work.push(cell.getters[k]);
+          }
+          if (typeof cell.proto === 'string' && !visitedCells.has(cell.proto)) {
+            work.push(D.objectRef(cell.proto, null, null));
+          }
+          if (Array.isArray(cell.protos)) {
+            for (let pi = 0; pi < cell.protos.length; pi++) {
+              const pid = cell.protos[pi];
+              if (typeof pid === 'string' && !visitedCells.has(pid)) {
+                work.push(D.objectRef(pid, null, null));
+              }
+            }
+          }
+          if (propWhitelist.size > 0) {
+            const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
+            if (dyn) work.push(dyn);
+          }
+        } else if (cell.kind === 'Object' || cell.kind === 'object') {
+          if (cell.fields) {
+            for (const k in cell.fields) {
+              if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+              if (cell.fields[k]) work.push(cell.fields[k]);
+            }
+          }
+          if (cell.getters) {
+            for (const k in cell.getters) {
+              if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+              if (cell.getters[k]) work.push(cell.getters[k]);
+            }
+          }
+          if (cell.meta) {
+            for (const k in cell.meta) {
+              if (cell.meta[k]) work.push(cell.meta[k]);
+            }
+          }
+        } else {
+          D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
+        }
+      } else if (cur.kind === D.V.OPAQUE && cur.domCell && !visitedCells.has(cur.domCell)) {
+        visitedCells.add(cur.domCell);
+        const cell = D.overlayGet(state.heap, cur.domCell);
+        if (cell) {
+          if (propWhitelist) {
+            for (const k of propWhitelist) {
+              if (cell.fields && hasOwn(cell.fields, k) && cell.fields[k]) work.push(cell.fields[k]);
+            }
+          } else {
+            D.forEachCellValue(cell, (fv) => { if (fv) work.push(fv); });
+          }
+        }
+      }
+    }
+    return { labels, chainIds };
+  }
+
+  // Strictly iterative arbitrary-depth walk for `JSON.stringify` hooks (`toJSON`,
+  // `replacer`, getters, Proxy traps) plus cycle & `BigInt` TypeError detection.
+  async function applyJsonStringifyHooks(ctx, state, instr, value, replacer, loc, propWhitelist) {
+    let ran = false;
+    let labels = D.EMPTY_LABELS;
+    const chainIds = [];
+    let definiteThrow = false;
+    let mayThrow = false;
+    let topResult = null;
+    const absorb = (st, v) => {
+      const got = collectJsonReachableTaint(st, v ? [v] : [], propWhitelist);
+      labels = mergeLabelSets(labels, got.labels);
+      for (const id of got.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+    };
+    const active = new Set();
+    const expanded = new Set();
+    let nodesVisited = 0;
+
+    const runValueHooks = async (holder, keyVal, v) => {
+      let cur = v;
+      const vars = D.disjunctVariants(cur);
+      if (vars.length > 0 && vars.some(x => x && x.kind === D.V.OBJECT && x.objId)) {
+        let joined = null;
+        let anyToJson = false;
+        for (let vi = 0; vi < vars.length; vi++) {
+          const xv = vars[vi];
+          if (xv && xv.kind === D.V.OBJECT && xv.objId) {
+            const toJson = callableOrNull(ctx, propLookupForVariant(ctx, state, xv, { propName: 'toJSON' }, loc));
+            if (toJson) {
+              ran = true;
+              anyToJson = true;
+              const r = await invokeCalleeValue(ctx, state, instr, toJson, xv, [keyVal], loc);
+              state = r.state;
+              const rv = r.value || D.concrete(undefined, undefined, loc);
+              joined = joined ? D.join(joined, rv, ctx.typeDB) : rv;
+              continue;
+            }
+          }
+          joined = joined ? D.join(joined, xv, ctx.typeDB) : xv;
+        }
+        if (anyToJson && joined) cur = joined;
+      }
+      if (replacer) {
+        ran = true;
+        const r = await invokeCalleeValue(ctx, state, instr, replacer, holder, [keyVal, cur], loc);
+        state = r.state;
+        cur = r.value || D.concrete(undefined, undefined, loc);
+      }
+      return cur;
+    };
+
+    const stack = [{
+      kind: 'visit',
+      holder: D.opaque([], 'Object', loc),
+      keyVal: D.concrete('', 'string', loc),
+      val: value,
+      isRoot: true,
+      conditional: false,
+    }];
+
+    while (stack.length > 0) {
+      if (D.isDefiniteThrow(state)) break;
+      const fr = stack.pop();
+      if (fr.kind === 'leave') {
+        active.delete(fr.objId);
+        continue;
+      }
+      if (++nodesVisited > 256) {
+        absorb(state, fr.val);
+        continue;
+      }
+      const cur = await runValueHooks(fr.holder, fr.keyVal, fr.val);
+      if (D.isDefiniteThrow(state)) break;
+      if (fr.isRoot) topResult = cur;
+      const curVars = D.disjunctVariants(cur);
+      const isMulti = fr.conditional || curVars.length > 1;
+      for (let vi = curVars.length - 1; vi >= 0; vi--) {
+        const tv = curVars[vi];
+        if (!tv || tv.kind === D.V.BOTTOM) continue;
+        if ((tv.kind === D.V.CONCRETE && typeof tv.value === 'bigint') ||
+            (tv.kind === D.V.OPAQUE && tv.typeName === 'BigInt')) {
+          if (isMulti) mayThrow = true;
+          else definiteThrow = true;
+          continue;
+        }
+        if (tv.kind !== D.V.OBJECT || !tv.objId) {
+          absorb(state, tv);
+          continue;
+        }
+        if (active.has(tv.objId)) {
+          if (isMulti) mayThrow = true;
+          else definiteThrow = true;
+          continue;
+        }
+        const cell = D.overlayGet(state.heap, tv.objId);
+        if (!cell) {
+          absorb(state, tv);
+          continue;
+        }
+        if (expanded.has(tv.objId)) {
+          absorb(state, tv);
+          continue;
+        }
+        expanded.add(tv.objId);
+        active.add(tv.objId);
+        stack.push({ kind: 'leave', objId: tv.objId });
+
+        let isArr = isArrayCell(tv, cell);
+        if (!isArr && cell.kind === 'Proxy') {
+          const ch = resolveProxyChain(state, tv, null);
+          for (let ci = 0; ci < ch.targets.length; ci++) {
+            const pt = ch.targets[ci];
+            if (pt && pt.kind === D.V.OBJECT && pt.objId) {
+              const ptc = D.overlayGet(state.heap, pt.objId);
+              if (isArrayCell(pt, ptc)) { isArr = true; break; }
+            }
+          }
+        }
+        const children = [];
+        if (propWhitelist && !isArr) {
+          if (cell.kind === 'Proxy') {
+            ran = true;
+            const getChain = resolveProxyChain(state, tv, 'get');
+            for (const k of propWhitelist) {
+              let acc = null;
+              for (let gi = 0; gi < getChain.traps.length; gi++) {
+                const tr = getChain.traps[gi];
+                const r = await invokeCalleeValue(
+                  ctx, state, instr, tr.trap, tr.handler,
+                  [tr.target, D.concrete(k, 'string', loc), tv], loc
+                );
+                state = r.state;
+                if (r.value && r.value.kind !== D.V.BOTTOM) {
+                  acc = acc ? D.join(acc, r.value, ctx.typeDB) : r.value;
+                }
+              }
+              for (let ti = 0; ti < getChain.targets.length; ti++) {
+                const pv = propLookupForVariant(ctx, state, getChain.targets[ti], { propName: k }, loc);
+                if (pv && pv.kind !== D.V.BOTTOM) {
+                  acc = acc ? D.join(acc, pv, ctx.typeDB) : pv;
+                }
+              }
+              children.push({ key: k, val: acc || D.concrete(undefined, undefined, loc), cond: isMulti });
+            }
+          } else {
+            for (const k of propWhitelist) {
+              if (cell.getters && hasOwn(cell.getters, k)) {
+                ran = true;
+                const gFn = callableOrNull(ctx, cell.getters[k]);
+                let gVal = D.concrete(undefined, undefined, loc);
+                if (gFn) {
+                  const r = await invokeCalleeValue(ctx, state, instr, gFn, tv, [], loc);
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) gVal = r.value;
+                }
+                children.push({ key: k, val: gVal, cond: isMulti });
+              } else {
+                const pv = propLookupForVariant(ctx, state, tv, { propName: k }, loc);
+                if (pv && pv.kind !== D.V.BOTTOM &&
+                    !(pv.kind === D.V.CONCRETE && pv.value === undefined &&
+                      !(cell.fields && hasOwn(cell.fields, k)))) {
+                  const isAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k));
+                  children.push({ key: k, val: pv, cond: isMulti || isAbsent });
+                }
+              }
+            }
+            if (propWhitelist.size > 0) {
+              const dyn = D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
+              if (dyn) absorb(state, dyn);
+            }
+          }
+        } else {
+          if (cell.kind === 'Proxy' || (cell.getters && Object.keys(cell.getters).length > 0)) {
+            ran = true;
+          }
+          const own = await enumerableOwnEntries(ctx, state, tv, cell, loc);
+          state = own.state;
+          for (const ent of own.entries) {
+            const isAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(ent.key));
+            children.push({ key: ent.key, val: ent.value, cond: isMulti || isAbsent });
+          }
+          if (Array.isArray(own.opaqueSources)) {
+            for (const os of own.opaqueSources) absorb(state, os.value);
+          }
+          const dyn = own.computedWrite || D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') || D.cellMeta(cell, 'computedWrite') || null;
+          if (dyn) absorb(state, dyn);
+        }
+        for (let ci = children.length - 1; ci >= 0; ci--) {
+          stack.push({
+            kind: 'visit',
+            holder: tv,
+            keyVal: D.concrete(children[ci].key, 'string', loc),
+            val: children[ci].val,
+            isRoot: false,
+            conditional: children[ci].cond,
+          });
+        }
+      }
+    }
+    return { state, ran, labels, chainIds, definiteThrow, mayThrow, topResult };
+  }
+
+  // Strictly iterative concrete JSON serializer for acyclic plain Object / Array
+  // heap cells containing only concrete primitives. Returns `null` if any field is
+  // non-concrete, opaque, dynamic, cyclic, or exceeds bounds.
+  function serializeConcreteHeapJson(state, rootVal, propWhitelist, ctx, loc) {
+    if (!state || !state.heap || !rootVal) return null;
+    const active = new Set();
+    const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
+    const out = [];
+    let nodes = 0;
+  
+    while (stack.length > 0) {
+      const item = stack.pop();
+      if (item.kind === 'emit') {
+        out.push(item.text);
+        continue;
+      }
+      if (item.kind === 'leave') {
+        active.delete(item.objId);
+        out.push(item.text);
+        continue;
+      }
+      if (++nodes > BOUNDS.CONCRETE_JSON_NODE_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_NODE_LIMIT',
+          'JSON.stringify concrete fold exceeded CONCRETE_JSON_NODE_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_NODE_LIMIT + ') — result treated as symbolic String (taint preserved)',
+          loc
+        );
+        return null;
+      }
+      if (item.depth > BOUNDS.CONCRETE_JSON_DEPTH_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_DEPTH_LIMIT',
+          'JSON.stringify concrete fold exceeded CONCRETE_JSON_DEPTH_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_DEPTH_LIMIT + ') — result treated as symbolic String (taint preserved)',
+          loc
+        );
+        return null;
+      }
+      const v = unwrapPromiseValue(item.val);
+      if (!v) return null;
+      if (v.kind === D.V.CONCRETE) {
+        if (v.value === undefined) {
+          out.push('null');
+          continue;
+        }
+        if (typeof v.value === 'string' || typeof v.value === 'number' ||
+            typeof v.value === 'boolean' || v.value === null) {
+          out.push(JSON.stringify(v.value));
+          continue;
+        }
+        return null;
+      }
+      if (v.kind !== D.V.OBJECT || !v.objId) return null;
+      if (active.has(v.objId)) return null;
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (!cell || !cell.fields) return null;
+      if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') ||
+          D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'widened') ||
+          D.cellMeta(cell, 'urlParamsBacked')) {
+        return null;
+      }
+      if (isArrayCell(v, cell)) {
+        const info = inspectArrayCell(cell);
+        if (info.exactLen === null || info.numKeys.length !== info.exactLen) return null;
+        active.add(v.objId);
+        out.push('[');
+        stack.push({ kind: 'leave', objId: v.objId, text: ']' });
+        for (let i = info.exactLen - 1; i >= 0; i--) {
+          const ev = info.fields[String(i)];
+          stack.push({ kind: 'val', val: ev || D.concrete(null, 'null', null), depth: item.depth + 1 });
+          if (i > 0) stack.push({ kind: 'emit', text: ',' });
+        }
+        continue;
+      }
+      if (cell.kind !== 'Object' && cell.kind !== 'object') return null;
+      const keys = [];
+      if (cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0) return null;
+      if (propWhitelist) {
+        for (const k of propWhitelist) {
+          if (cell.getters && hasOwn(cell.getters, k)) return null;
+          if (!hasOwn(cell.fields, k)) {
+            if (cell.proto || (Array.isArray(cell.protos) && cell.protos.length > 0)) return null;
+            continue;
+          }
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (!fv) return null;
+          if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          keys.push({ k, fv });
+        }
+      } else {
+        if (cell.getters) {
+          for (const _ in cell.getters) return null;
+        }
+        if (cell.setters) {
+          for (const _ in cell.setters) return null;
+        }
+        for (const k in cell.fields) {
+          if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (!fv) return null;
+          if (fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          keys.push({ k, fv });
+        }
+      }
+      active.add(v.objId);
+      out.push('{');
+      stack.push({ kind: 'leave', objId: v.objId, text: '}' });
+      for (let i = keys.length - 1; i >= 0; i--) {
+        stack.push({ kind: 'val', val: keys[i].fv, depth: item.depth + 1 });
+        stack.push({ kind: 'emit', text: JSON.stringify(keys[i].k) + ':' });
+        if (i > 0) stack.push({ kind: 'emit', text: ',' });
+      }
+    }
+    return out.join('');
+  }
+
+  // Strictly iterative materialization of a parsed concrete JSON value into
+  // abstract Values and heap cells, preserving taint labels & assumptionIds.
+  function materializeJsonValue(ctx, state, instr, root, labels, assumptionIds, loc) {
+    let seq = 0;
+    const attachMeta = (v) => {
+      let out = v;
+      if (labels && labels.size > 0) out = D.withLabels(out, labels);
+      if (assumptionIds && assumptionIds.length > 0) out = D.withAssumptionIds(out, assumptionIds);
+      return out;
+    };
+    const toLeaf = (val) => {
+      if (val === null) return attachMeta(D.concrete(null, 'null', loc));
+      if (typeof val === 'string') return attachMeta(D.withFormula(D.concrete(val, 'string', loc), SMT.mkConst(val)));
+      if (typeof val === 'number') return attachMeta(D.withFormula(D.concrete(val, 'number', loc), SMT.mkConst(val)));
+      if (typeof val === 'boolean') return attachMeta(D.withFormula(D.concrete(val, 'boolean', loc), SMT.mkConst(val)));
+      return attachMeta(D.concrete(undefined, undefined, loc));
+    };
+    if (root === null || typeof root !== 'object') {
+      return { state, value: toLeaf(root) };
+    }
+    const allocShell = (jsVal) => {
+      const id = siteObjId(ctx, state, instr, 'jp_' + (seq++));
+      const isArr = Array.isArray(jsVal);
+      const ref = attachMeta(D.objectRef(id, isArr ? 'Array' : 'Object', loc));
+      return { id, isArr, ref };
+    };
+    const rootShell = allocShell(root);
+    const work = [{ jsVal: root, id: rootShell.id, isArr: rootShell.isArr }];
+    while (work.length > 0) {
+      const item = work.pop();
+      const fields = Object.create(null);
+      if (item.isArr) {
+        fields.length = D.concrete(item.jsVal.length, 'number', loc);
+        for (let i = 0; i < item.jsVal.length; i++) {
+          const el = item.jsVal[i];
+          if (el !== null && typeof el === 'object') {
+            const sh = allocShell(el);
+            fields[String(i)] = sh.ref;
+            work.push({ jsVal: el, id: sh.id, isArr: sh.isArr });
+          } else {
+            fields[String(i)] = toLeaf(el);
+          }
+        }
+        state = writeHeapCell(state, item.id, Object.freeze({
+          kind: 'Array', fields: Object.freeze(fields), typeName: 'Array', origin: loc,
+        }));
+      } else {
+        for (const k in item.jsVal) {
+          const el = item.jsVal[k];
+          if (el !== null && typeof el === 'object') {
+            const sh = allocShell(el);
+            fields[k] = sh.ref;
+            work.push({ jsVal: el, id: sh.id, isArr: sh.isArr });
+          } else {
+            fields[k] = toLeaf(el);
+          }
+        }
+        state = writeHeapCell(state, item.id, Object.freeze({
+          kind: 'Object', fields: Object.freeze(fields), typeName: 'Object', origin: loc,
+        }));
+      }
+    }
+    return { state, value: rootShell.ref };
+  }
+
+  async function handleJsonStatic(ctx, state, instr, m, effectiveArgs, loc) {
+    if (m === 'stringify') {
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      const replacerArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const spaceArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
+      const replacerFn = callableOrNull(ctx, replacerArg);
+      const hasCustomReplacer = !!(replacerArg && !(replacerArg.kind === D.V.CONCRETE &&
+        (replacerArg.value === null || replacerArg.value === undefined)));
+      const hasSpace = !!(spaceArg && !(spaceArg.kind === D.V.CONCRETE &&
+        (spaceArg.value === null || spaceArg.value === undefined)));
+      let propWhitelist = null;
+      if (!replacerFn && hasCustomReplacer) {
+        const wlRes = await extractJsonReplacerWhitelist(ctx, state, instr, replacerArg, loc);
+        state = wlRes.state;
+        propWhitelist = wlRes.whitelist;
+      }
+      const isDefUndefJson = (v) => !v || (v.kind === D.V.CONCRETE && v.value === undefined) ||
+        v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || !!v.boundCall || isSymbolVal(v);
+      let anyMayThrow = false;
+      // `toJSON` methods and a replacer function are user code: run
+      // them; the text is built from what they return.
+      if (arg && arg.kind !== D.V.BOTTOM) {
+        const hooks = await applyJsonStringifyHooks(ctx, state, instr, arg, replacerFn, loc, propWhitelist);
+        state = hooks.state;
+        if (D.isDefiniteThrow(state)) {
+          return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'Error', loc) };
+        }
+        if (hooks.definiteThrow) {
+          return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (hooks.mayThrow) {
+          anyMayThrow = true;
+          state = markMayThrow(state);
+        }
+        if (hooks.ran) {
+          const tr = hooks.topResult;
+          if (tr && D.disjunctVariants(tr).every(isDefUndefJson)) {
+            return { state, value: D.concrete(undefined, undefined, loc), mayThrow: anyMayThrow };
+          }
+          let out = D.opaque(hooks.chainIds, 'String', loc, hooks.labels);
+          const mayBeUndef = !tr || D.disjunctVariants(tr).some(v =>
+            isDefUndefJson(v) || (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown'))
+          );
+          if (mayBeUndef) {
+            out = D.disjunct([out, D.concrete(undefined, undefined, loc)], loc);
+          }
+          return { state, value: out, mayThrow: anyMayThrow };
+        }
+      }
+      const reached = collectJsonReachableTaint(state, arg ? [arg] : [], propWhitelist);
+      const allowConcreteFold = !hasSpace && (!hasCustomReplacer || propWhitelist !== null);
+      if (!hasCustomReplacer || propWhitelist !== null) {
+        if (!arg || D.disjunctVariants(arg).every(isDefUndefJson)) {
+          return { state, value: D.concrete(undefined, undefined, loc), mayThrow: anyMayThrow };
+        }
+        if (arg.kind === D.V.CONCRETE && typeof arg.value === 'bigint') {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+      }
+      if (allowConcreteFold && arg && arg.kind === D.V.CONCRETE &&
+          (typeof arg.value === 'string' || typeof arg.value === 'number' ||
+           typeof arg.value === 'boolean' || arg.value === null)) {
+        let out = D.concrete(JSON.stringify(arg.value), 'string', loc, reached.labels);
+        if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
+        return { state, value: out, mayThrow: anyMayThrow };
+      }
+      // Concrete folding for acyclic plain Object / Array graphs with concrete
+      // primitive values (so `fetch(url, { body: JSON.stringify({ user: "alice" }) })`
+      // exposes its exact JSON body to fetch-trace / Copy cURL and constant checks fold).
+      if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
+        const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist, ctx, loc);
+        if (concreteJson !== null) {
+          let out = D.concrete(concreteJson, 'string', loc, reached.labels);
+          if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
+          return { state, value: out, mayThrow: anyMayThrow };
+        }
+      }
+      // Exact SMT modeling for `JSON.stringify(str)` when the operand is a known
+      // string and no custom replacer is given: JSON wraps the string in `"..."`
+      // and escapes `\`, `"`, `\n`, `\r` via `(js.jsonStringifyInner X)`.
+      // Represented as `(str.++ "\"" (js.jsonStringifyInner X) "\"")` so the
+      // JS/HTML context oracles see the surrounding quotes and the two-step
+      // decoder solver uses a lightweight exact regex automaton (zero nested
+      // `str.replace_all` overhead in Z3).
+      let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      if ((!hasCustomReplacer || propWhitelist !== null) && arg && isStringLikeValue(arg)) {
+        const argF = formulaForValue(ctx, arg, loc);
+        if (argF && argF.stringResult) {
+          const innerF = SMT.mkApp('js.jsonStringifyInner', [argF], { stringResult: true });
+          const quoted = SMT.mkConcat(SMT.mkConst('"'), SMT.mkConcat(innerF, SMT.mkConst('"')));
+          if (quoted && !quoted.incompatible) out = D.withFormula(out, quoted);
+        }
+      }
+      if (arg && arg.kind === D.V.DISJUNCT && D.disjunctVariants(arg).some(isDefUndefJson)) {
+        out = D.disjunct([out, D.concrete(undefined, undefined, loc)], loc);
+      }
+      return { state, value: out, mayThrow: anyMayThrow };
+    }
+    if (m === 'parse') {
+      const arg = unwrapPromiseValue(effectiveArgs[0]);
+      const reviver = effectiveArgs.length >= 2 ? callableOrNull(ctx, effectiveArgs[1]) : null;
+      if (reviver) {
+        // Parse as usual, then let the reviver see (and replace) the values.
+        const plain = await handleJsonStatic(ctx, state, instr, m, [effectiveArgs[0]], loc);
+        if (!plain || plain.threw) return plain;
+        const revived = await applyJsonReviver(ctx, plain.state, instr, reviver, plain.value, arg, loc);
+        return { state: revived.state, value: revived.value, mayThrow: !!plain.mayThrow };
+      }
+      const parseSingleJsonVariant = async (curState, rawV, variantIdx) => {
+        let v = rawV;
+        if (v && isSymbolVal(v)) {
+          return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (v && v.kind === D.V.OBJECT) {
+          const cr = await coerceToStringArg(ctx, curState, instr, v, loc);
+          curState = cr.state;
+          if (cr.threw) return { state: curState, threw: true, thrownValue: cr.thrownValue };
+          if (cr.value && cr.value.kind !== D.V.BOTTOM) v = cr.value;
+        }
+        const reached = collectReachableHeapTaint(curState, rawV === v ? (v ? [v] : []) : [rawV, v]);
+        if (!v || (v.kind === D.V.CONCRETE && v.value === undefined)) {
+          return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+        }
+        if (v.kind === D.V.CONCRETE) {
+          if (v.value === null) {
+            let nv = D.concrete(null, 'null', loc, v.labels);
+            if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+            return { state: curState, value: nv, mayThrow: false };
+          }
+          if (typeof v.value === 'boolean') {
+            let pv = D.withFormula(D.concrete(v.value, 'boolean', loc, v.labels), SMT.mkConst(v.value));
+            if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+            return { state: curState, value: pv, mayThrow: false };
+          }
+          if (typeof v.value === 'number') {
+            if (!Number.isFinite(v.value)) {
+              return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+            }
+            const numVal = Object.is(v.value, -0) ? 0 : v.value;
+            let pv = D.withFormula(D.concrete(numVal, 'number', loc, v.labels), SMT.mkConst(numVal));
+            if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+            return { state: curState, value: pv, mayThrow: false };
+          }
+          if (typeof v.value === 'string') {
+            const parsed = parseJsonSafe(v.value);
+            if (!parsed.ok) {
+              return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+            }
+            const built = materializeJsonValue(ctx, curState, instr, parsed.value, v.labels, v.assumptionIds, loc, 0);
+            return { state: built.state, value: built.value, mayThrow: false };
+          }
+        }
+        if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+          let accVal = null;
+          let anyThrew = false;
+          for (let oi = 0; oi < v.values.length; oi++) {
+            const ov = v.values[oi];
+            if (ov === null) {
+              let nv = D.concrete(null, 'null', loc, v.labels);
+              if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
+              accVal = accVal ? D.join(accVal, nv, ctx.typeDB) : nv;
+            } else if (typeof ov === 'boolean') {
+              let pv = D.concrete(ov, 'boolean', loc, v.labels);
+              if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+              accVal = accVal ? D.join(accVal, pv, ctx.typeDB) : pv;
+            } else if (typeof ov === 'number' && Number.isFinite(ov)) {
+              const numVal = Object.is(ov, -0) ? 0 : ov;
+              let pv = D.concrete(numVal, 'number', loc, v.labels);
+              if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
+              accVal = accVal ? D.join(accVal, pv, ctx.typeDB) : pv;
+            } else if (typeof ov === 'string') {
+              const parsed = parseJsonSafe(ov);
+              if (!parsed.ok) {
+                anyThrew = true;
+              } else {
+                const built = materializeJsonValue(ctx, curState, instr, parsed.value, v.labels, v.assumptionIds, loc, 0);
+                curState = built.state;
+                accVal = accVal ? D.join(accVal, built.value, ctx.typeDB) : built.value;
+              }
+            } else {
+              anyThrew = true;
+            }
+          }
+          if (!accVal) {
+            return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
+          }
+          return { state: curState, value: accVal, mayThrow: anyThrew };
+        }
+        // JSON.parse unpacks strings, so do NOT carry sanitizedFor.
+        // When parsing a bare symbolic attacker string (e.g. `JSON.parse(ev.data)`),
+        // attach its parent formula + `jsonDecoded: true` so downstream field
+        // accesses (`d.type === "run"`, `eval(d.code)`) allocate JSON-encoded
+        // child symbols and Z3 synthesizes a real JSON string payload!
+        // When parsing a derived formula (e.g. `JSON.parse(location.hash.slice(1))`
+        // or `JSON.parse(atob(location.hash.slice(1)))`), allocate a virtual
+        // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
+        // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
+        const rootJd = D.mkJsonDepth(0, 0);
+        let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
+        if (v && v.formula && v.labels && v.labels.size > 0) {
+          const argSymMeta = v.formula.symName
+            ? ctx.symbols.table[v.formula.symName]
+            : null;
+          const isVirtualChild = !!(argSymMeta && argSymMeta.parent &&
+            ctx.symbols.table[argSymMeta.parent] &&
+            (ctx.symbols.table[argSymMeta.parent].splitRoot ||
+             ctx.symbols.table[argSymMeta.parent].jsonRoot ||
+             ctx.symbols.table[argSymMeta.parent].regexRoot));
+          if (v.formula.symName && !isVirtualChild) {
+            out = Object.freeze(Object.assign({}, D.withFormula(out, v.formula), { jsonDecoded: true, jsonDepth: rootJd }));
+          } else if (v.formula.expr) {
+            const jsonRootName = '__json_' + instr._id + (variantIdx > 0 ? '_' + variantIdx : '');
+            const firstLabel = Array.from(v.labels)[0] || 'url';
+            ctx.symbols.table[jsonRootName] = {
+              name: jsonRootName,
+              label: firstLabel,
+              delivery: null,
+              jsonRoot: true,
+              jsonSourceExpr: v.formula.expr,
+              jsonSourceSorts: v.formula.sorts || Object.create(null),
+              fnId: ctx.currentFn ? ctx.currentFn.id : null,
+            };
+            const rootSym = SMT.mkSym(jsonRootName, 'String');
+            out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true, jsonDepth: rootJd }));
+          }
+        }
+        return { state: curState, value: out, mayThrow: true };
+      };
+      if (arg && arg.kind === D.V.DISJUNCT && Array.isArray(arg.variants) && arg.variants.length > 0) {
+        let curState = state;
+        const outVariants = [];
+        let anyMayThrow = false;
+        let anyThrew = false;
+        let lastThrown = null;
+        let vi = 0;
+        for (const v of arg.variants) {
+          if (!v || v.kind === D.V.BOTTOM) continue;
+          const res = await parseSingleJsonVariant(curState, v, vi++);
+          curState = res.state;
+          if (res.threw) {
+            anyThrew = true;
+            lastThrown = res.thrownValue;
+            continue;
+          }
+          if (res.mayThrow) anyMayThrow = true;
+          if (res.value && res.value.kind !== D.V.BOTTOM) outVariants.push(res.value);
+        }
+        if (outVariants.length === 0 && anyThrew) {
+          return { state: curState, threw: true, thrownValue: lastThrown || D.opaque([], 'SyntaxError', loc) };
+        }
+        if (anyThrew && lastThrown) {
+          curState = D.addPendingThrown(curState, lastThrown);
+        }
+        const combined = outVariants.length === 1 ? outVariants[0]
+          : (outVariants.length > 1 ? D.disjunct(outVariants, ctx.typeDB) : D.opaque([], 'Object', loc));
+        return { state: curState, value: combined, mayThrow: anyMayThrow || anyThrew };
+      }
+      return await parseSingleJsonVariant(state, arg, 0);
+    }
+    return null;
+  }
+
+  return {
+    serializeConcreteHeapJson,
+    materializeJsonValue,
+    handleJsonStatic,
+  };
+}
+
+module.exports = { createCoreJson };
+
+  };
+
+  __modules["src/transfer/builtins/core-promise.js"] = function (module, exports, require, __id) {
+// transfer/builtins/core-promise.js — Function.prototype.{call,apply,bind} & Promise instance/static builtins
+// Strictly iterative, catch-free Function/Promise builtin transfer handlers.
+
+'use strict';
+
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const { checkBudget } = require('../../pipeline/context.js');
+
+function createCorePromise(deps, hooks) {
+  const {
+    PROMISE_METHODS, hasOwn, dbType, wrapPromiseValue, collectReachableHeapTaint,
+    writeHeapCell, invokeCalleeValue, expandSpreadArgs, getSpreadTail, withSpreadTail,
+    siteObjId, promiseBoxFor, promiseResolverValues, withPromiseBox, derivedPromiseBox,
+    linkPromisePassThrough, promiseResolvedWith, isArrayCell, isMapCell, isSetCell,
+    isGeneratorCell, collectSetElements, collectMapEntries, inspectArrayCell,
+    allocArrayFromValues, isCallableValue, materializeCustomIterable, resolveProxyChain,
+  } = deps;
+  const { isSymbolVal } = hooks;
+
+  // Queue a reaction on a promise box, once per (call site, callback).
+  function addBoxWaiter(list, cb, loc, instr) {
+    const key = (instr && instr._id != null ? instr._id : '?') + '|' + D.valueFingerprint(cb);
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].key === key) { list[i].cb = cb; return; }
+    }
+    list.push({ key, cb, loc, instr });
+  }
+
+  // The promise that `then` / `catch` on a boxed promise returns:
+  // `known` (what the synchronous evaluation already produced, if
+  // anything) plus a box of its own that later reactions settle.
+  // `passFulfil` / `passReject`: the parent's outcome of that kind
+  // has no handler here and becomes this promise's outcome.
+  function derivedPromise(ctx, parentBox, instr, known, loc, passFulfil, passReject) {
+    const dbox = derivedPromiseBox(ctx, parentBox, instr);
+    const adopt = (slot, val) => {
+      if (!val) return;
+      const prev = dbox[slot];
+      const next = prev ? D.join(prev, val) : val;
+      if (!prev || D.valueFingerprint(next) !== D.valueFingerprint(prev)) {
+        dbox[slot] = next;
+        ctx.epochs.promise = (ctx.epochs.promise || 0) + 1;
+      }
+    };
+    if (passFulfil) {
+      linkPromisePassThrough(ctx, parentBox, dbox, 'fulfil');
+      adopt('value', parentBox.value);
+    }
+    if (passReject) {
+      linkPromisePassThrough(ctx, parentBox, dbox, 'reject');
+      adopt('rejected', parentBox.rejected);
+    }
+    return withPromiseBox(known, dbox, loc);
+  }
+
+  // A value `then` / `catch` / `finally` can call: a user
+  // function, a bound function, a native method, or a promise
+  // resolver (`p.then(resolve)`).
+  function isReactionCallable(v) {
+    return !!(v && (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall ||
+      v._promiseResolveToken || v._promiseRejectToken));
+  }
+
+  // Extract fulfillment and rejection outcomes from a Promise, thenable, disjunct,
+  // or ordinary value (strictly iterative). `explicitRej` distinguishes an actual
+  // known rejection (`Promise.reject`, rejected `_promiseBox`, throwing thenable)
+  // from an opaque Promise that might reject at runtime.
+  async function extractPromiseOutcomes(ctx, state, instr, rawVal, loc, tag) {
+    let curState = state;
+    let fulVal = null;
+    let rejVal = null;
+    let explicitRejVal = null;
+    let canFulfill = false;
+    let canReject = false;
+    let definiteReject = false;
+    const seen = new Set();
+    const seenBoxes = new Set();
+    const adoptedObjIds = new Set();
+    const checkedNonThenableObjIds = new Set();
+    const queue = [rawVal];
+    let qHead = 0;
+    let budgetTruncated = null;
+    const addFul = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return;
+      canFulfill = true;
+      fulVal = fulVal ? D.join(fulVal, v, ctx.typeDB) : v;
+    };
+    const addRej = (v, isExplicit) => {
+      if (!v || v.kind === D.V.BOTTOM) return;
+      canReject = true;
+      rejVal = rejVal ? D.join(rejVal, v, ctx.typeDB) : v;
+      if (isExplicit) {
+        explicitRejVal = explicitRejVal ? D.join(explicitRejVal, v, ctx.typeDB) : v;
+      }
+    };
+    while (qHead < queue.length) {
+      const cur = queue[qHead++];
+      if (!cur || cur.kind === D.V.BOTTOM) continue;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) queue.push(cur.variants[i]);
+        continue;
+      }
+      const isPromise = cur.typeName === 'Promise' || !!cur._promiseBox ||
+        !!cur.resolutionValue || !!cur.rejectionValue;
+      if (isPromise) {
+        const box = cur._promiseBox || null;
+        if (box) {
+          if (seenBoxes.has(box) && !cur.resolutionValue && !cur.rejectionValue && !cur.innerType) continue;
+          seenBoxes.add(box);
+        }
+        const f = (box && box.value)
+          ? (cur.resolutionValue ? D.join(cur.resolutionValue, box.value, ctx.typeDB) : box.value)
+          : cur.resolutionValue;
+        const r = (box && box.rejected)
+          ? (cur.rejectionValue ? D.join(cur.rejectionValue, box.rejected, ctx.typeDB) : box.rejected)
+          : cur.rejectionValue;
+        if (f) {
+          addFul(f);
+          if (r) addRej(r, true);
+        } else if (r) {
+          addRej(r, true);
+        } else if (cur.innerType) {
+          const validType = ctx.typeDB && dbType(ctx.typeDB, cur.innerType) ? cur.innerType : null;
+          let fv = D.opaque(cur.assumptionIds || [], validType, loc, cur.labels);
+          if (cur.formula) fv = D.withFormula(fv, cur.formula);
+          if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
+            fv = D.withSanitizedFor(fv, cur.sanitizedFor);
+          }
+          if (cur.jsonDecoded) {
+            fv = Object.freeze(Object.assign({}, fv, { jsonDecoded: true }));
+          }
+          addFul(fv);
+          addRej(D.opaque([], null, loc), false);
+        } else {
+          let fv = D.opaque(cur.assumptionIds || [], null, loc, cur.labels);
+          if (cur.formula) fv = D.withFormula(fv, cur.formula);
+          if (cur.sanitizedFor && cur.labels && cur.labels.size > 0) {
+            fv = D.withSanitizedFor(fv, cur.sanitizedFor);
+          }
+          addFul(fv);
+          addRej(D.opaque([], null, loc), false);
+        }
+        continue;
+      }
+      if (cur.kind === D.V.OBJECT && cur.objId) {
+        if (adoptedObjIds.has(cur.objId)) continue;
+        if (!checkedNonThenableObjIds.has(cur.objId)) {
+          if (ctx && ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+            if (!budgetTruncated) budgetTruncated = [];
+            budgetTruncated.push(cur);
+            continue;
+          }
+          const adopted = await promiseResolvedWith(ctx, curState, instr, cur, loc, tag || 'pout');
+          if (adopted) {
+            adoptedObjIds.add(cur.objId);
+            curState = adopted.state;
+            if (adopted.value) queue.push(adopted.value);
+            continue;
+          }
+          checkedNonThenableObjIds.add(cur.objId);
+        }
+      }
+      addFul(cur);
+    }
+    if (budgetTruncated && budgetTruncated.length > 0) {
+      const remLabels = new Set();
+      const remIds = [];
+      const remIdSet = new Set();
+      const addId = (id) => {
+        if (id != null && !remIdSet.has(id)) { remIdSet.add(id); remIds.push(id); }
+      };
+      const remSeen = new Set();
+      const remStack = budgetTruncated.slice();
+      while (remStack.length > 0) {
+        const rv = remStack.pop();
+        if (!rv || rv.kind === D.V.BOTTOM || remSeen.has(rv)) continue;
+        remSeen.add(rv);
+        if (rv.labels && rv.labels.size > 0) {
+          for (const l of rv.labels) remLabels.add(l);
+        }
+        if (Array.isArray(rv.assumptionIds)) {
+          for (let ai = 0; ai < rv.assumptionIds.length; ai++) addId(rv.assumptionIds[ai]);
+        }
+        if (rv.kind === D.V.DISJUNCT && Array.isArray(rv.variants)) {
+          for (let vi = 0; vi < rv.variants.length; vi++) remStack.push(rv.variants[vi]);
+        }
+        if (rv.resolutionValue) remStack.push(rv.resolutionValue);
+        if (rv.rejectionValue) remStack.push(rv.rejectionValue);
+        if (rv._promiseBox) {
+          if (rv._promiseBox.value) remStack.push(rv._promiseBox.value);
+          if (rv._promiseBox.rejected) remStack.push(rv._promiseBox.rejected);
+        }
+      }
+      const fallback = D.opaque(remIds, null, loc, remLabels.size > 0 ? remLabels : null);
+      addFul(fallback);
+      addRej(fallback, false);
+    }
+    definiteReject = canReject && !canFulfill;
+    return { state: curState, fulVal, rejVal, explicitRejVal, canFulfill, canReject, definiteReject };
+  }
+
   async function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 1. Function.prototype.call / apply / bind ---
     let tvCallable = isCallableValue(ctx, tv) ||
@@ -100874,6 +101128,469 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     return null;
   }
 
+  async function handlePromiseStatic(ctx, state, instr, m, effectiveArgs, loc) {
+    if (m === 'resolve') {
+      const adopted = await promiseResolvedWith(ctx, state, instr, effectiveArgs[0], loc, 'prthn');
+      if (adopted) return adopted;
+      return { state, value: wrapPromiseValue(effectiveArgs[0], loc) };
+    }
+    if (m === 'reject') {
+      return {
+        state,
+        value: wrapPromiseValue(null, loc, effectiveArgs[0] || D.concrete(undefined, undefined, loc)),
+      };
+    }
+    if (m === 'try') {
+      const fnArg = effectiveArgs[0];
+      const fnArgs = effectiveArgs.slice(1);
+      const fnVars = fnArg ? D.disjunctVariants(fnArg) : [];
+      let anyCallable = false;
+      let anyNonCallable = false;
+      for (let fi = 0; fi < fnVars.length; fi++) {
+        const fv = fnVars[fi];
+        if (!fv || fv.kind === D.V.BOTTOM) continue;
+        const isProxy = fv.kind === D.V.OBJECT && fv.objId && (() => {
+          const c = D.overlayGet(state.heap, fv.objId);
+          return !!(c && c.kind === 'Proxy');
+        })();
+        const isUnknownOpaque = fv.kind === D.V.OPAQUE &&
+          (!fv.typeName || fv.typeName === 'Object' || fv.typeName === 'any' ||
+           fv.typeName === 'unknown' || fv.typeName === 'Function');
+        if (isCallableValue(ctx, fv) || isProxy || isUnknownOpaque) {
+          anyCallable = true;
+        } else {
+          anyNonCallable = true;
+        }
+      }
+      if (!fnArg || fnArg.kind === D.V.BOTTOM || !anyCallable) {
+        return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
+      }
+      const prevThrows = D.getThrows(state);
+      const prevFlag = ctx.step.instrThrew;
+      const callState = D.clearThrows(state);
+      ctx.step.instrThrew = false;
+      const res = await invokeCalleeValue(
+        ctx, callState, instr, fnArg, D.concrete(undefined, undefined, loc), fnArgs, loc
+      );
+      const thrown = D.pendingThrown(res.state);
+      const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
+      ctx.step.instrThrew = prevFlag;
+      let nextState = D.withThrows(res.state, prevThrows);
+      let combRej = thrown || null;
+      if (anyNonCallable) {
+        const te = D.opaque([], 'TypeError', loc);
+        combRej = combRej ? D.join(combRej, te, ctx.typeDB) : te;
+      }
+      const retVal = res.value;
+      const hasRet = !defThrew && !!(retVal && retVal.kind !== D.V.BOTTOM);
+      if (!hasRet) {
+        return { state: nextState, value: wrapPromiseValue(null, loc, combRej || D.opaque([], 'Error', loc)) };
+      }
+      if (!combRej && retVal.typeName === 'Promise') {
+        return { state: nextState, value: retVal };
+      }
+      const out = await extractPromiseOutcomes(ctx, nextState, instr, retVal, loc, 'ptry');
+      nextState = out.state;
+      const finalFul = out.canFulfill ? out.fulVal : null;
+      let finalRej = combRej;
+      if (out.canReject && out.rejVal) {
+        finalRej = finalRej ? D.join(finalRej, out.rejVal, ctx.typeDB) : out.rejVal;
+      }
+      return {
+        state: nextState,
+        value: wrapPromiseValue(finalFul, loc, finalRej),
+      };
+    }
+    if (m === 'withResolvers') {
+      const resId = siteObjId(ctx, state, instr, 'pwr');
+      const box = promiseBoxFor(ctx, resId);
+      const { resolveFn, rejectFn } = promiseResolverValues(box, loc);
+      const promVal = withPromiseBox(D.opaque([], 'Promise', loc), box, loc);
+      const resCell = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze({
+          promise: promVal,
+          resolve: resolveFn,
+          reject: rejectFn,
+        }),
+        typeName: null,
+        origin: loc,
+      });
+      state = writeHeapCell(state, resId, resCell);
+      return { state, value: D.objectRef(resId, null, loc) };
+    }
+    if (m === 'all' || m === 'allSettled' || m === 'race' || m === 'any') {
+      const rawIter = effectiveArgs.length > 0 ? effectiveArgs[0] : D.concrete(undefined, undefined, loc);
+      const isDefNonIterable = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return true;
+        if (v.kind === D.V.CONCRETE) return typeof v.value !== 'string';
+        if (v.kind === D.V.INTERVAL || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
+        if (isSymbolVal(v)) return true;
+        if (v.typeName === 'Promise' || v._promiseBox || v.resolutionValue || v.rejectionValue) return true;
+        return false;
+      };
+      if (D.disjunctVariants(rawIter).every(isDefNonIterable)) {
+        return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
+      }
+      const iter = rawIter;
+      let iterElems = null;
+      let iterExact = false;
+      let iterMayReject = false;
+      let iterRejErr = null;
+      if (iter && iter.kind === D.V.CONCRETE && typeof iter.value === 'string') {
+        iterExact = true;
+        iterElems = [];
+        const chars = Array.from(iter.value);
+        for (let ci = 0; ci < chars.length; ci++) {
+          let cv = D.withFormula(D.concrete(chars[ci], 'string', loc, iter.labels), SMT.mkConst(chars[ci]));
+          if (iter.assumptionIds && iter.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, iter.assumptionIds);
+          iterElems.push(cv);
+        }
+      } else if (iter && iter.kind === D.V.OBJECT && iter.objId) {
+        const c = D.overlayGet(state.heap, iter.objId);
+        if (c && (isArrayCell(iter, c) || c.kind === 'Arguments')) {
+          const info = inspectArrayCell(c);
+          iterExact = info.exactLen !== null;
+          iterElems = [];
+          if (iterExact) {
+            for (let i = 0; i < info.exactLen; i++) {
+              iterElems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
+            }
+          } else if (info.joinedElems) {
+            iterElems.push(info.joinedElems);
+          }
+        } else if (c && (isSetCell(iter, c) || isGeneratorCell(iter, c))) {
+          const se = collectSetElements(c);
+          iterExact = se.exact;
+          iterElems = se.items.slice();
+        } else if (c && isMapCell(iter, c)) {
+          const me = collectMapEntries(c);
+          iterExact = me.exact;
+          iterElems = [];
+          for (let i = 0; i < me.entries.length; i++) {
+            const pair = allocArrayFromValues(ctx, state, instr, 'pm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
+            state = pair.state;
+            iterElems.push(pair.ref);
+          }
+          if (me.anyVal) {
+            const anyPair = allocArrayFromValues(ctx, state, instr, 'pma', [D.opaque([], null, loc), me.anyVal], 2, loc);
+            state = anyPair.state;
+            iterElems.push(anyPair.ref);
+          }
+        } else if (c) {
+          const prevThrows = D.getThrows(state);
+          const prevFlag = ctx.step.instrThrew;
+          const callSt = D.clearThrows(state);
+          ctx.step.instrThrew = false;
+          const customIt = await materializeCustomIterable(ctx, callSt, instr, iter, false, loc);
+          const itThrown = customIt ? D.pendingThrown(customIt.state) : null;
+          const itDefThrew = ctx.step.instrThrew || !!(customIt && D.isDefiniteThrow(customIt.state));
+          ctx.step.instrThrew = prevFlag;
+          if (customIt) {
+            state = D.withThrows(customIt.state, prevThrows);
+            if (itDefThrew) {
+              return { state, value: wrapPromiseValue(null, loc, itThrown || D.opaque([], 'TypeError', loc)) };
+            }
+            if (itThrown) {
+              iterMayReject = true;
+              iterRejErr = itThrown;
+            }
+            iterExact = customIt.exact;
+            iterElems = customIt.items.slice();
+          } else if (c.kind !== 'Proxy' && !D.cellMeta(c, 'opaqueSource') && !D.cellMeta(c, 'any')) {
+            return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
+          }
+        }
+      }
+      if (iterElems !== null) {
+        const outcomes = [];
+        for (let i = 0; i < iterElems.length; i++) {
+          const o = await extractPromiseOutcomes(ctx, state, instr, iterElems[i], loc, 'pc' + i);
+          state = o.state;
+          outcomes.push(o);
+        }
+        if (m === 'race') {
+          if (outcomes.length === 0 && iterExact) {
+            return { state, value: iterMayReject ? wrapPromiseValue(null, loc, iterRejErr) : D.opaque([], 'Promise', loc) };
+          }
+          let joinedFul = null;
+          let joinedRej = iterRejErr;
+          for (let i = 0; i < outcomes.length; i++) {
+            if (outcomes[i].canFulfill && outcomes[i].fulVal) {
+              joinedFul = joinedFul ? D.join(joinedFul, outcomes[i].fulVal, ctx.typeDB) : outcomes[i].fulVal;
+            }
+            if (outcomes[i].canReject && outcomes[i].rejVal) {
+              joinedRej = joinedRej ? D.join(joinedRej, outcomes[i].rejVal, ctx.typeDB) : outcomes[i].rejVal;
+            }
+          }
+          if (!joinedFul && !joinedRej) {
+            return { state, value: D.opaque([], 'Promise', loc) };
+          }
+          return { state, value: wrapPromiseValue(joinedFul, loc, joinedRej) };
+        }
+        if (m === 'any') {
+          const buildAggError = (rejElems, exactErrs) => {
+            const errArr = allocArrayFromValues(ctx, state, instr, 'pae', rejElems, exactErrs ? rejElems.length : null, loc);
+            state = errArr.state;
+            const reachedRej = collectReachableHeapTaint(state, rejElems);
+            const eid = siteObjId(ctx, state, instr, 'pagg');
+            const ecell = Object.freeze({
+              kind: 'Error',
+              typeName: 'AggregateError',
+              fields: Object.freeze({
+                name: D.concrete('AggregateError', 'string', loc),
+                message: D.concrete('All promises were rejected', 'string', loc),
+                errors: errArr.ref,
+              }),
+              origin: loc,
+            });
+            state = writeHeapCell(state, eid, ecell);
+            let eref = D.objectRef(eid, 'AggregateError', loc);
+            if (reachedRej.labels.size > 0) eref = D.withLabels(eref, reachedRej.labels);
+            if (reachedRej.chainIds.length > 0) eref = D.withAssumptionIds(eref, reachedRej.chainIds);
+            return eref;
+          };
+          if (outcomes.length === 0 && iterExact) {
+            const agg = buildAggError([], true);
+            const rej = iterRejErr ? D.join(iterRejErr, agg, ctx.typeDB) : agg;
+            return { state, value: wrapPromiseValue(null, loc, rej) };
+          }
+          let joinedFul = null;
+          const rejElems = [];
+          let allCanReject = !iterExact || outcomes.length === 0;
+          if (iterExact && outcomes.length > 0) {
+            allCanReject = outcomes.every(o => o.canReject);
+          }
+          for (let i = 0; i < outcomes.length; i++) {
+            if (outcomes[i].canFulfill && outcomes[i].fulVal) {
+              joinedFul = joinedFul ? D.join(joinedFul, outcomes[i].fulVal, ctx.typeDB) : outcomes[i].fulVal;
+            }
+            if (outcomes[i].canReject && outcomes[i].rejVal) {
+              rejElems.push(outcomes[i].rejVal);
+            }
+          }
+          let aggRej = iterRejErr;
+          if (allCanReject || !joinedFul) {
+            const agg = buildAggError(rejElems, iterExact && rejElems.length === outcomes.length);
+            aggRej = aggRej ? D.join(aggRej, agg, ctx.typeDB) : agg;
+          }
+          return { state, value: wrapPromiseValue(joinedFul, loc, aggRej) };
+        }
+        if (m === 'all') {
+          let anyDefReject = false;
+          let joinedRej = iterRejErr;
+          const outElems = [];
+          for (let i = 0; i < outcomes.length; i++) {
+            const o = outcomes[i];
+            if (o.definiteReject && iterExact) anyDefReject = true;
+            if (o.canReject && o.rejVal) {
+              joinedRej = joinedRej ? D.join(joinedRej, o.rejVal, ctx.typeDB) : o.rejVal;
+            }
+            if (o.canFulfill && o.fulVal) {
+              outElems.push(o.fulVal);
+            } else {
+              outElems.push(D.concrete(undefined, undefined, loc));
+            }
+          }
+          if (anyDefReject) {
+            return { state, value: wrapPromiseValue(null, loc, joinedRej || D.opaque([], null, loc)) };
+          }
+          const arr = allocArrayFromValues(ctx, state, instr, 'pa', outElems, iterExact ? outElems.length : null, loc);
+          state = arr.state;
+          const taintInputs = joinedRej ? outElems.concat([joinedRej]) : outElems;
+          const reached = collectReachableHeapTaint(state, taintInputs);
+          let p = D.opaque(reached.chainIds, 'Promise', loc, reached.labels);
+          const patch = { resolutionValue: arr.ref };
+          if (joinedRej) patch.rejectionValue = joinedRej;
+          p = Object.freeze(Object.assign({}, p, patch));
+          return { state, value: p };
+        }
+        // Promise.allSettled
+        const allocSettledObj = (tag, statusStr, fieldName, fieldVal) => {
+          const sf = Object.create(null);
+          sf.status = D.concrete(statusStr, 'string', loc);
+          sf[fieldName] = fieldVal;
+          const sid = siteObjId(ctx, state, instr, tag);
+          const scell = Object.freeze({
+            kind: 'Object',
+            fields: Object.freeze(sf),
+            typeName: null,
+            origin: loc,
+          });
+          state = writeHeapCell(state, sid, scell);
+          return D.objectRef(sid, null, loc);
+        };
+        const outElems = [];
+        for (let i = 0; i < outcomes.length; i++) {
+          const o = outcomes[i];
+          if (o.canFulfill && !o.canReject) {
+            outElems.push(allocSettledObj('ps' + i, 'fulfilled', 'value', o.fulVal));
+          } else if (!o.canFulfill && o.canReject) {
+            outElems.push(allocSettledObj('ps' + i, 'rejected', 'reason', o.rejVal));
+          } else if (o.canFulfill && o.canReject) {
+            const fRef = allocSettledObj('psf' + i, 'fulfilled', 'value', o.fulVal);
+            const rRef = allocSettledObj('psr' + i, 'rejected', 'reason', o.rejVal);
+            outElems.push(D.disjunct([fRef, rRef], loc));
+          } else {
+            outElems.push(allocSettledObj('ps' + i, 'fulfilled', 'value', D.concrete(undefined, undefined, loc)));
+          }
+        }
+        const arr = allocArrayFromValues(ctx, state, instr, 'pa', outElems, iterExact ? outElems.length : null, loc);
+        state = arr.state;
+        const reached = collectReachableHeapTaint(state, iterRejErr ? outElems.concat([iterRejErr]) : outElems);
+        let p = D.opaque(reached.chainIds, 'Promise', loc, reached.labels);
+        const patch = { resolutionValue: arr.ref };
+        if (iterRejErr) patch.rejectionValue = iterRejErr;
+        p = Object.freeze(Object.assign({}, p, patch));
+        return { state, value: p };
+      }
+      const reached = collectReachableHeapTaint(state, iter ? [iter] : []);
+      return { state, value: D.opaque(reached.chainIds, 'Promise', loc, reached.labels) };
+    }
+    return null;
+  }
+
+  return {
+    handleFunctionAndPromise,
+    handlePromiseStatic,
+  };
+}
+
+module.exports = { createCorePromise };
+
+  };
+
+  __modules["src/transfer/builtins/core.js"] = function (module, exports, require, __id) {
+// transfer/builtins/core.js — Core builtin coordinator (Math, Number, Date, BigInt, Symbol, Error, primitives) + leaf factories
+// Strictly iterative, catch-free builtin transfer handlers.
+
+'use strict';
+
+const D = require('../../domain.js');
+const SMT = require('../../smt.js');
+const TDB = require('../../typedb.js');
+const TF = require('../../taint-facts.js');
+const RX = require('../../regex.js');
+const { createCoreClone } = require('./core-clone.js');
+const { createCoreJson } = require('./core-json.js');
+const { createCorePromise } = require('./core-promise.js');
+const { createCoreGlobals } = require('./core-globals.js');
+
+function createCoreBuiltins(deps) {
+  const {
+    ERROR_CTORS,
+    mergeLabelSets, unwrapPromiseValue,
+    collectReachableHeapTaint,
+    coerceObjectToPrimitive, isCallableValue,
+  } = deps;
+
+  function isSymbolVal(v) {
+    return !!(v && ((v.kind === D.V.CONCRETE && typeof v.value === 'symbol') ||
+      (v.kind === D.V.OPAQUE && v.typeName === 'Symbol')));
+  }
+
+  function concretePrimOrRegexToString(v) {
+    if (!v || v.kind !== D.V.CONCRETE) return null;
+    if (typeof v.value === 'symbol') return null;
+    if (v.value && typeof v.value === 'object') {
+      const src = RX.regexSourceOf(v.value);
+      if (src) return '/' + (src.pattern || '(?:)') + '/' + (src.flags || '');
+      return null;
+    }
+    return String(v.value);
+  }
+
+  async function coerceToStringArg(ctx, state, instr, rawArg, loc) {
+    let arg = rawArg;
+    if (!arg || arg.kind === D.V.BOTTOM) return { state, value: arg, threw: false };
+    if (isSymbolVal(arg)) {
+      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+    }
+    if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
+      const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'string', loc);
+      state = cr.state;
+      if (cr.threw || D.isDefiniteThrow(state)) {
+        return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+      }
+      if (cr.value && isSymbolVal(cr.value)) {
+        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      if (cr.value && cr.value.kind !== D.V.BOTTOM) arg = cr.value;
+    }
+    if (arg.kind === D.V.CONCRETE && typeof arg.value !== 'string') {
+      const s = concretePrimOrRegexToString(arg);
+      if (s !== null) {
+        let out = D.withFormula(D.concrete(s, 'string', loc, arg.labels), SMT.mkConst(s));
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+        arg = out;
+      }
+    }
+    return { state, value: arg, threw: false };
+  }
+
+  // Preserve taint labels and assumptionIds on numeric/boolean conversions
+  // while attaching `TF.NUM_ATOM`, so numbers stay inert in HTML/code/CSS/
+  // navigation sinks EXCEPT URL host/origin position (decimal IPv4 host)
+  // and `tagopen` (`<NaN`, `<true`).
+  function wrapNumResult(val, srcArgs) {
+    let labels = val && val.labels && val.labels.size > 0 ? val.labels : D.EMPTY_LABELS;
+    const ids = val && val.assumptionIds ? val.assumptionIds.slice() : [];
+    for (let i = 0; i < srcArgs.length; i++) {
+      const a = unwrapPromiseValue(srcArgs[i]);
+      if (!a) continue;
+      if (a.labels && a.labels.size > 0) labels = mergeLabelSets(labels, a.labels);
+      if (a.assumptionIds) for (const id of a.assumptionIds) ids.push(id);
+    }
+    if (labels.size === 0) return val;
+    let out = D.withLabels(val, labels);
+    if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+    return D.withSanitizedFor(out, TF.NUM_ATOM);
+  }
+
+  // --- User code run by JSON ---------------------------------------------------
+  //
+  // `JSON.parse(text, reviver)` calls `reviver(key, value)` for every
+  // value it produced and uses what it returns; `JSON.stringify(value,
+  // replacer)` calls `value.toJSON(key)` and `replacer(key, value)` and
+  // serialises what they return. All three are user functions: their
+  // bodies are walked (sinks fire, captured variables are written, a
+  // `throw` propagates to the caller) and their results are part of
+  // the output.
+
+  function callableOrNull(ctx, v) {
+    const u = unwrapPromiseValue(v);
+    return (u && u.kind !== D.V.BOTTOM && (u.kind === D.V.CLOSURE || u.boundCall || isCallableValue(ctx, u))) ? u : null;
+  }
+
+  const { deepCloneValue } = createCoreClone(deps, {
+    isSymbolVal,
+    callableOrNull,
+  });
+
+  const {
+    serializeConcreteHeapJson,
+    materializeJsonValue,
+    handleJsonStatic,
+  } = createCoreJson(deps, {
+    isSymbolVal,
+    coerceToStringArg,
+    callableOrNull,
+  });
+
+  const {
+    handleFunctionAndPromise,
+    handlePromiseStatic,
+  } = createCorePromise(deps, {
+    isSymbolVal,
+  });
+
+  const { applyBuiltinGlobalCall } = createCoreGlobals(deps, {
+    concretePrimOrRegexToString,
+    coerceToStringArg,
+    wrapNumResult,
+    deepCloneValue,
+  });
+
   async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     // --- 4z. ES2025 Error.isError(arg) (checks internal [[ErrorData]] without unwrapping Proxy) ---
@@ -100911,264 +101628,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     }
     // --- 5. JSON static methods ---
     if (tvBuiltin === 'JSON') {
-      if (m === 'stringify') {
-        const arg = unwrapPromiseValue(effectiveArgs[0]);
-        const replacerArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
-        const spaceArg = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : null;
-        const replacerFn = callableOrNull(ctx, replacerArg);
-        const hasCustomReplacer = !!(replacerArg && !(replacerArg.kind === D.V.CONCRETE &&
-          (replacerArg.value === null || replacerArg.value === undefined)));
-        const hasSpace = !!(spaceArg && !(spaceArg.kind === D.V.CONCRETE &&
-          (spaceArg.value === null || spaceArg.value === undefined)));
-        let propWhitelist = null;
-        if (!replacerFn && hasCustomReplacer) {
-          const wlRes = await extractJsonReplacerWhitelist(ctx, state, instr, replacerArg, loc);
-          state = wlRes.state;
-          propWhitelist = wlRes.whitelist;
-        }
-        const isDefUndefJson = (v) => !v || (v.kind === D.V.CONCRETE && v.value === undefined) ||
-          v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || !!v.boundCall || isSymbolVal(v);
-        let anyMayThrow = false;
-        // `toJSON` methods and a replacer function are user code: run
-        // them; the text is built from what they return.
-        if (arg && arg.kind !== D.V.BOTTOM) {
-          const hooks = await applyJsonStringifyHooks(ctx, state, instr, arg, replacerFn, loc, propWhitelist);
-          state = hooks.state;
-          if (D.isDefiniteThrow(state)) {
-            return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'Error', loc) };
-          }
-          if (hooks.definiteThrow) {
-            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-          if (hooks.mayThrow) {
-            anyMayThrow = true;
-            state = markMayThrow(state);
-          }
-          if (hooks.ran) {
-            const tr = hooks.topResult;
-            if (tr && D.disjunctVariants(tr).every(isDefUndefJson)) {
-              return { state, value: D.concrete(undefined, undefined, loc), mayThrow: anyMayThrow };
-            }
-            let out = D.opaque(hooks.chainIds, 'String', loc, hooks.labels);
-            const mayBeUndef = !tr || D.disjunctVariants(tr).some(v =>
-              isDefUndefJson(v) || (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Object' || v.typeName === 'any' || v.typeName === 'unknown'))
-            );
-            if (mayBeUndef) {
-              out = D.disjunct([out, D.concrete(undefined, undefined, loc)], loc);
-            }
-            return { state, value: out, mayThrow: anyMayThrow };
-          }
-        }
-        const reached = collectJsonReachableTaint(state, arg ? [arg] : [], propWhitelist);
-        const allowConcreteFold = !hasSpace && (!hasCustomReplacer || propWhitelist !== null);
-        if (!hasCustomReplacer || propWhitelist !== null) {
-          if (!arg || D.disjunctVariants(arg).every(isDefUndefJson)) {
-            return { state, value: D.concrete(undefined, undefined, loc), mayThrow: anyMayThrow };
-          }
-          if (arg.kind === D.V.CONCRETE && typeof arg.value === 'bigint') {
-            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-        }
-        if (allowConcreteFold && arg && arg.kind === D.V.CONCRETE &&
-            (typeof arg.value === 'string' || typeof arg.value === 'number' ||
-             typeof arg.value === 'boolean' || arg.value === null)) {
-          let out = D.concrete(JSON.stringify(arg.value), 'string', loc, reached.labels);
-          if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
-          return { state, value: out, mayThrow: anyMayThrow };
-        }
-        // Concrete folding for acyclic plain Object / Array graphs with concrete
-        // primitive values (so `fetch(url, { body: JSON.stringify({ user: "alice" }) })`
-        // exposes its exact JSON body to fetch-trace / Copy cURL and constant checks fold).
-        if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
-          const concreteJson = serializeConcreteHeapJson(state, arg, propWhitelist, ctx, loc);
-          if (concreteJson !== null) {
-            let out = D.concrete(concreteJson, 'string', loc, reached.labels);
-            if (reached.chainIds.length > 0) out = D.withAssumptionIds(out, reached.chainIds);
-            return { state, value: out, mayThrow: anyMayThrow };
-          }
-        }
-        // Exact SMT modeling for `JSON.stringify(str)` when the operand is a known
-        // string and no custom replacer is given: JSON wraps the string in `"..."`
-        // and escapes `\`, `"`, `\n`, `\r` via `(js.jsonStringifyInner X)`.
-        // Represented as `(str.++ "\"" (js.jsonStringifyInner X) "\"")` so the
-        // JS/HTML context oracles see the surrounding quotes and the two-step
-        // decoder solver uses a lightweight exact regex automaton (zero nested
-        // `str.replace_all` overhead in Z3).
-        let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
-        if ((!hasCustomReplacer || propWhitelist !== null) && arg && isStringLikeValue(arg)) {
-          const argF = formulaForValue(ctx, arg, loc);
-          if (argF && argF.stringResult) {
-            const innerF = SMT.mkApp('js.jsonStringifyInner', [argF], { stringResult: true });
-            const quoted = SMT.mkConcat(SMT.mkConst('"'), SMT.mkConcat(innerF, SMT.mkConst('"')));
-            if (quoted && !quoted.incompatible) out = D.withFormula(out, quoted);
-          }
-        }
-        if (arg && arg.kind === D.V.DISJUNCT && D.disjunctVariants(arg).some(isDefUndefJson)) {
-          out = D.disjunct([out, D.concrete(undefined, undefined, loc)], loc);
-        }
-        return { state, value: out, mayThrow: anyMayThrow };
-      }
-      if (m === 'parse') {
-        const arg = unwrapPromiseValue(effectiveArgs[0]);
-        const reviver = effectiveArgs.length >= 2 ? callableOrNull(ctx, effectiveArgs[1]) : null;
-        if (reviver) {
-          // Parse as usual, then let the reviver see (and replace) the values.
-          const plain = await handleStatics(ctx, state, instr, tv, [effectiveArgs[0]], loc, weak, m);
-          if (!plain || plain.threw) return plain;
-          const revived = await applyJsonReviver(ctx, plain.state, instr, reviver, plain.value, arg, loc);
-          return { state: revived.state, value: revived.value, mayThrow: !!plain.mayThrow };
-        }
-        const parseSingleJsonVariant = async (curState, rawV, variantIdx) => {
-          let v = rawV;
-          if (v && isSymbolVal(v)) {
-            return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-          if (v && v.kind === D.V.OBJECT) {
-            const cr = await coerceToStringArg(ctx, curState, instr, v, loc);
-            curState = cr.state;
-            if (cr.threw) return { state: curState, threw: true, thrownValue: cr.thrownValue };
-            if (cr.value && cr.value.kind !== D.V.BOTTOM) v = cr.value;
-          }
-          const reached = collectReachableHeapTaint(curState, rawV === v ? (v ? [v] : []) : [rawV, v]);
-          if (!v || (v.kind === D.V.CONCRETE && v.value === undefined)) {
-            return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
-          }
-          if (v.kind === D.V.CONCRETE) {
-            if (v.value === null) {
-              let nv = D.concrete(null, 'null', loc, v.labels);
-              if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
-              return { state: curState, value: nv, mayThrow: false };
-            }
-            if (typeof v.value === 'boolean') {
-              let pv = D.withFormula(D.concrete(v.value, 'boolean', loc, v.labels), SMT.mkConst(v.value));
-              if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
-              return { state: curState, value: pv, mayThrow: false };
-            }
-            if (typeof v.value === 'number') {
-              if (!Number.isFinite(v.value)) {
-                return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
-              }
-              const numVal = Object.is(v.value, -0) ? 0 : v.value;
-              let pv = D.withFormula(D.concrete(numVal, 'number', loc, v.labels), SMT.mkConst(numVal));
-              if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
-              return { state: curState, value: pv, mayThrow: false };
-            }
-            if (typeof v.value === 'string') {
-              const parsed = parseJsonSafe(v.value);
-              if (!parsed.ok) {
-                return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
-              }
-              const built = materializeJsonValue(ctx, curState, instr, parsed.value, v.labels, v.assumptionIds, loc, 0);
-              return { state: built.state, value: built.value, mayThrow: false };
-            }
-          }
-          if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
-            let accVal = null;
-            let anyThrew = false;
-            for (let oi = 0; oi < v.values.length; oi++) {
-              const ov = v.values[oi];
-              if (ov === null) {
-                let nv = D.concrete(null, 'null', loc, v.labels);
-                if (v.assumptionIds && v.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, v.assumptionIds);
-                accVal = accVal ? D.join(accVal, nv, ctx.typeDB) : nv;
-              } else if (typeof ov === 'boolean') {
-                let pv = D.concrete(ov, 'boolean', loc, v.labels);
-                if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
-                accVal = accVal ? D.join(accVal, pv, ctx.typeDB) : pv;
-              } else if (typeof ov === 'number' && Number.isFinite(ov)) {
-                const numVal = Object.is(ov, -0) ? 0 : ov;
-                let pv = D.concrete(numVal, 'number', loc, v.labels);
-                if (v.assumptionIds && v.assumptionIds.length > 0) pv = D.withAssumptionIds(pv, v.assumptionIds);
-                accVal = accVal ? D.join(accVal, pv, ctx.typeDB) : pv;
-              } else if (typeof ov === 'string') {
-                const parsed = parseJsonSafe(ov);
-                if (!parsed.ok) {
-                  anyThrew = true;
-                } else {
-                  const built = materializeJsonValue(ctx, curState, instr, parsed.value, v.labels, v.assumptionIds, loc, 0);
-                  curState = built.state;
-                  accVal = accVal ? D.join(accVal, built.value, ctx.typeDB) : built.value;
-                }
-              } else {
-                anyThrew = true;
-              }
-            }
-            if (!accVal) {
-              return { state: curState, threw: true, thrownValue: D.opaque([], 'SyntaxError', loc) };
-            }
-            return { state: curState, value: accVal, mayThrow: anyThrew };
-          }
-          // JSON.parse unpacks strings, so do NOT carry sanitizedFor.
-          // When parsing a bare symbolic attacker string (e.g. `JSON.parse(ev.data)`),
-          // attach its parent formula + `jsonDecoded: true` so downstream field
-          // accesses (`d.type === "run"`, `eval(d.code)`) allocate JSON-encoded
-          // child symbols and Z3 synthesizes a real JSON string payload!
-          // When parsing a derived formula (e.g. `JSON.parse(location.hash.slice(1))`
-          // or `JSON.parse(atob(location.hash.slice(1)))`), allocate a virtual
-          // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
-          // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
-          const rootJd = D.mkJsonDepth(0, 0);
-          let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
-          if (v && v.formula && v.labels && v.labels.size > 0) {
-            const argSymMeta = v.formula.symName
-              ? ctx.symbols.table[v.formula.symName]
-              : null;
-            const isVirtualChild = !!(argSymMeta && argSymMeta.parent &&
-              ctx.symbols.table[argSymMeta.parent] &&
-              (ctx.symbols.table[argSymMeta.parent].splitRoot ||
-               ctx.symbols.table[argSymMeta.parent].jsonRoot ||
-               ctx.symbols.table[argSymMeta.parent].regexRoot));
-            if (v.formula.symName && !isVirtualChild) {
-              out = Object.freeze(Object.assign({}, D.withFormula(out, v.formula), { jsonDecoded: true, jsonDepth: rootJd }));
-            } else if (v.formula.expr) {
-              const jsonRootName = '__json_' + instr._id + (variantIdx > 0 ? '_' + variantIdx : '');
-              const firstLabel = Array.from(v.labels)[0] || 'url';
-              ctx.symbols.table[jsonRootName] = {
-                name: jsonRootName,
-                label: firstLabel,
-                delivery: null,
-                jsonRoot: true,
-                jsonSourceExpr: v.formula.expr,
-                jsonSourceSorts: v.formula.sorts || Object.create(null),
-                fnId: ctx.currentFn ? ctx.currentFn.id : null,
-              };
-              const rootSym = SMT.mkSym(jsonRootName, 'String');
-              out = Object.freeze(Object.assign({}, D.withFormula(out, rootSym), { jsonDecoded: true, jsonDepth: rootJd }));
-            }
-          }
-          return { state: curState, value: out, mayThrow: true };
-        };
-        if (arg && arg.kind === D.V.DISJUNCT && Array.isArray(arg.variants) && arg.variants.length > 0) {
-          let curState = state;
-          const outVariants = [];
-          let anyMayThrow = false;
-          let anyThrew = false;
-          let lastThrown = null;
-          let vi = 0;
-          for (const v of arg.variants) {
-            if (!v || v.kind === D.V.BOTTOM) continue;
-            const res = await parseSingleJsonVariant(curState, v, vi++);
-            curState = res.state;
-            if (res.threw) {
-              anyThrew = true;
-              lastThrown = res.thrownValue;
-              continue;
-            }
-            if (res.mayThrow) anyMayThrow = true;
-            if (res.value && res.value.kind !== D.V.BOTTOM) outVariants.push(res.value);
-          }
-          if (outVariants.length === 0 && anyThrew) {
-            return { state: curState, threw: true, thrownValue: lastThrown || D.opaque([], 'SyntaxError', loc) };
-          }
-          if (anyThrew && lastThrown) {
-            curState = D.addPendingThrown(curState, lastThrown);
-          }
-          const combined = outVariants.length === 1 ? outVariants[0]
-            : (outVariants.length > 1 ? D.disjunct(outVariants, ctx.typeDB) : D.opaque([], 'Object', loc));
-          return { state: curState, value: combined, mayThrow: anyMayThrow || anyThrew };
-        }
-        return await parseSingleJsonVariant(state, arg, 0);
-      }
+      return handleJsonStatic(ctx, state, instr, m, effectiveArgs, loc);
     }
 
     // --- 5b. Math.*, Number.*, and RegExp.escape static methods ---
@@ -101366,324 +101826,7 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
 
     // --- 7. Promise static methods ---
     if (tvBuiltin === 'Promise') {
-      if (m === 'resolve') {
-        const adopted = await promiseResolvedWith(ctx, state, instr, effectiveArgs[0], loc, 'prthn');
-        if (adopted) return adopted;
-        return { state, value: wrapPromiseValue(effectiveArgs[0], loc) };
-      }
-      if (m === 'reject') {
-        return {
-          state,
-          value: wrapPromiseValue(null, loc, effectiveArgs[0] || D.concrete(undefined, undefined, loc)),
-        };
-      }
-      if (m === 'try') {
-        const fnArg = effectiveArgs[0];
-        const fnArgs = effectiveArgs.slice(1);
-        const fnVars = fnArg ? D.disjunctVariants(fnArg) : [];
-        let anyCallable = false;
-        let anyNonCallable = false;
-        for (let fi = 0; fi < fnVars.length; fi++) {
-          const fv = fnVars[fi];
-          if (!fv || fv.kind === D.V.BOTTOM) continue;
-          const isProxy = fv.kind === D.V.OBJECT && fv.objId && (() => {
-            const c = D.overlayGet(state.heap, fv.objId);
-            return !!(c && c.kind === 'Proxy');
-          })();
-          const isUnknownOpaque = fv.kind === D.V.OPAQUE &&
-            (!fv.typeName || fv.typeName === 'Object' || fv.typeName === 'any' ||
-             fv.typeName === 'unknown' || fv.typeName === 'Function');
-          if (isCallableValue(ctx, fv) || isProxy || isUnknownOpaque) {
-            anyCallable = true;
-          } else {
-            anyNonCallable = true;
-          }
-        }
-        if (!fnArg || fnArg.kind === D.V.BOTTOM || !anyCallable) {
-          return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
-        }
-        const prevThrows = D.getThrows(state);
-        const prevFlag = ctx.step.instrThrew;
-        const callState = D.clearThrows(state);
-        ctx.step.instrThrew = false;
-        const res = await invokeCalleeValue(
-          ctx, callState, instr, fnArg, D.concrete(undefined, undefined, loc), fnArgs, loc
-        );
-        const thrown = D.pendingThrown(res.state);
-        const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
-        ctx.step.instrThrew = prevFlag;
-        let nextState = D.withThrows(res.state, prevThrows);
-        let combRej = thrown || null;
-        if (anyNonCallable) {
-          const te = D.opaque([], 'TypeError', loc);
-          combRej = combRej ? D.join(combRej, te, ctx.typeDB) : te;
-        }
-        const retVal = res.value;
-        const hasRet = !defThrew && !!(retVal && retVal.kind !== D.V.BOTTOM);
-        if (!hasRet) {
-          return { state: nextState, value: wrapPromiseValue(null, loc, combRej || D.opaque([], 'Error', loc)) };
-        }
-        if (!combRej && retVal.typeName === 'Promise') {
-          return { state: nextState, value: retVal };
-        }
-        const out = await extractPromiseOutcomes(ctx, nextState, instr, retVal, loc, 'ptry');
-        nextState = out.state;
-        const finalFul = out.canFulfill ? out.fulVal : null;
-        let finalRej = combRej;
-        if (out.canReject && out.rejVal) {
-          finalRej = finalRej ? D.join(finalRej, out.rejVal, ctx.typeDB) : out.rejVal;
-        }
-        return {
-          state: nextState,
-          value: wrapPromiseValue(finalFul, loc, finalRej),
-        };
-      }
-      if (m === 'withResolvers') {
-        const resId = siteObjId(ctx, state, instr, 'pwr');
-        const box = promiseBoxFor(ctx, resId);
-        const { resolveFn, rejectFn } = promiseResolverValues(box, loc);
-        const promVal = withPromiseBox(D.opaque([], 'Promise', loc), box, loc);
-        const resCell = Object.freeze({
-          kind: 'Object',
-          fields: Object.freeze({
-            promise: promVal,
-            resolve: resolveFn,
-            reject: rejectFn,
-          }),
-          typeName: null,
-          origin: loc,
-        });
-        state = writeHeapCell(state, resId, resCell);
-        return { state, value: D.objectRef(resId, null, loc) };
-      }
-      if (m === 'all' || m === 'allSettled' || m === 'race' || m === 'any') {
-        const rawIter = effectiveArgs.length > 0 ? effectiveArgs[0] : D.concrete(undefined, undefined, loc);
-        const isDefNonIterable = (v) => {
-          if (!v || v.kind === D.V.BOTTOM) return true;
-          if (v.kind === D.V.CONCRETE) return typeof v.value !== 'string';
-          if (v.kind === D.V.INTERVAL || v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
-          if (isSymbolVal(v)) return true;
-          if (v.typeName === 'Promise' || v._promiseBox || v.resolutionValue || v.rejectionValue) return true;
-          return false;
-        };
-        if (D.disjunctVariants(rawIter).every(isDefNonIterable)) {
-          return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
-        }
-        const iter = rawIter;
-        let iterElems = null;
-        let iterExact = false;
-        let iterMayReject = false;
-        let iterRejErr = null;
-        if (iter && iter.kind === D.V.CONCRETE && typeof iter.value === 'string') {
-          iterExact = true;
-          iterElems = [];
-          const chars = Array.from(iter.value);
-          for (let ci = 0; ci < chars.length; ci++) {
-            let cv = D.withFormula(D.concrete(chars[ci], 'string', loc, iter.labels), SMT.mkConst(chars[ci]));
-            if (iter.assumptionIds && iter.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, iter.assumptionIds);
-            iterElems.push(cv);
-          }
-        } else if (iter && iter.kind === D.V.OBJECT && iter.objId) {
-          const c = D.overlayGet(state.heap, iter.objId);
-          if (c && (isArrayCell(iter, c) || c.kind === 'Arguments')) {
-            const info = inspectArrayCell(c);
-            iterExact = info.exactLen !== null;
-            iterElems = [];
-            if (iterExact) {
-              for (let i = 0; i < info.exactLen; i++) {
-                iterElems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : D.concrete(undefined, undefined, loc));
-              }
-            } else if (info.joinedElems) {
-              iterElems.push(info.joinedElems);
-            }
-          } else if (c && (isSetCell(iter, c) || isGeneratorCell(iter, c))) {
-            const se = collectSetElements(c);
-            iterExact = se.exact;
-            iterElems = se.items.slice();
-          } else if (c && isMapCell(iter, c)) {
-            const me = collectMapEntries(c);
-            iterExact = me.exact;
-            iterElems = [];
-            for (let i = 0; i < me.entries.length; i++) {
-              const pair = allocArrayFromValues(ctx, state, instr, 'pm' + i, [me.entries[i].key, me.entries[i].val], 2, loc);
-              state = pair.state;
-              iterElems.push(pair.ref);
-            }
-            if (me.anyVal) {
-              const anyPair = allocArrayFromValues(ctx, state, instr, 'pma', [D.opaque([], null, loc), me.anyVal], 2, loc);
-              state = anyPair.state;
-              iterElems.push(anyPair.ref);
-            }
-          } else if (c) {
-            const prevThrows = D.getThrows(state);
-            const prevFlag = ctx.step.instrThrew;
-            const callSt = D.clearThrows(state);
-            ctx.step.instrThrew = false;
-            const customIt = await materializeCustomIterable(ctx, callSt, instr, iter, false, loc);
-            const itThrown = customIt ? D.pendingThrown(customIt.state) : null;
-            const itDefThrew = ctx.step.instrThrew || !!(customIt && D.isDefiniteThrow(customIt.state));
-            ctx.step.instrThrew = prevFlag;
-            if (customIt) {
-              state = D.withThrows(customIt.state, prevThrows);
-              if (itDefThrew) {
-                return { state, value: wrapPromiseValue(null, loc, itThrown || D.opaque([], 'TypeError', loc)) };
-              }
-              if (itThrown) {
-                iterMayReject = true;
-                iterRejErr = itThrown;
-              }
-              iterExact = customIt.exact;
-              iterElems = customIt.items.slice();
-            } else if (c.kind !== 'Proxy' && !D.cellMeta(c, 'opaqueSource') && !D.cellMeta(c, 'any')) {
-              return { state, value: wrapPromiseValue(null, loc, D.opaque([], 'TypeError', loc)) };
-            }
-          }
-        }
-        if (iterElems !== null) {
-          const outcomes = [];
-          for (let i = 0; i < iterElems.length; i++) {
-            const o = await extractPromiseOutcomes(ctx, state, instr, iterElems[i], loc, 'pc' + i);
-            state = o.state;
-            outcomes.push(o);
-          }
-          if (m === 'race') {
-            if (outcomes.length === 0 && iterExact) {
-              return { state, value: iterMayReject ? wrapPromiseValue(null, loc, iterRejErr) : D.opaque([], 'Promise', loc) };
-            }
-            let joinedFul = null;
-            let joinedRej = iterRejErr;
-            for (let i = 0; i < outcomes.length; i++) {
-              if (outcomes[i].canFulfill && outcomes[i].fulVal) {
-                joinedFul = joinedFul ? D.join(joinedFul, outcomes[i].fulVal, ctx.typeDB) : outcomes[i].fulVal;
-              }
-              if (outcomes[i].canReject && outcomes[i].rejVal) {
-                joinedRej = joinedRej ? D.join(joinedRej, outcomes[i].rejVal, ctx.typeDB) : outcomes[i].rejVal;
-              }
-            }
-            if (!joinedFul && !joinedRej) {
-              return { state, value: D.opaque([], 'Promise', loc) };
-            }
-            return { state, value: wrapPromiseValue(joinedFul, loc, joinedRej) };
-          }
-          if (m === 'any') {
-            const buildAggError = (rejElems, exactErrs) => {
-              const errArr = allocArrayFromValues(ctx, state, instr, 'pae', rejElems, exactErrs ? rejElems.length : null, loc);
-              state = errArr.state;
-              const reachedRej = collectReachableHeapTaint(state, rejElems);
-              const eid = siteObjId(ctx, state, instr, 'pagg');
-              const ecell = Object.freeze({
-                kind: 'Error',
-                typeName: 'AggregateError',
-                fields: Object.freeze({
-                  name: D.concrete('AggregateError', 'string', loc),
-                  message: D.concrete('All promises were rejected', 'string', loc),
-                  errors: errArr.ref,
-                }),
-                origin: loc,
-              });
-              state = writeHeapCell(state, eid, ecell);
-              let eref = D.objectRef(eid, 'AggregateError', loc);
-              if (reachedRej.labels.size > 0) eref = D.withLabels(eref, reachedRej.labels);
-              if (reachedRej.chainIds.length > 0) eref = D.withAssumptionIds(eref, reachedRej.chainIds);
-              return eref;
-            };
-            if (outcomes.length === 0 && iterExact) {
-              const agg = buildAggError([], true);
-              const rej = iterRejErr ? D.join(iterRejErr, agg, ctx.typeDB) : agg;
-              return { state, value: wrapPromiseValue(null, loc, rej) };
-            }
-            let joinedFul = null;
-            const rejElems = [];
-            let allCanReject = !iterExact || outcomes.length === 0;
-            if (iterExact && outcomes.length > 0) {
-              allCanReject = outcomes.every(o => o.canReject);
-            }
-            for (let i = 0; i < outcomes.length; i++) {
-              if (outcomes[i].canFulfill && outcomes[i].fulVal) {
-                joinedFul = joinedFul ? D.join(joinedFul, outcomes[i].fulVal, ctx.typeDB) : outcomes[i].fulVal;
-              }
-              if (outcomes[i].canReject && outcomes[i].rejVal) {
-                rejElems.push(outcomes[i].rejVal);
-              }
-            }
-            let aggRej = iterRejErr;
-            if (allCanReject || !joinedFul) {
-              const agg = buildAggError(rejElems, iterExact && rejElems.length === outcomes.length);
-              aggRej = aggRej ? D.join(aggRej, agg, ctx.typeDB) : agg;
-            }
-            return { state, value: wrapPromiseValue(joinedFul, loc, aggRej) };
-          }
-          if (m === 'all') {
-            let anyDefReject = false;
-            let joinedRej = iterRejErr;
-            const outElems = [];
-            for (let i = 0; i < outcomes.length; i++) {
-              const o = outcomes[i];
-              if (o.definiteReject && iterExact) anyDefReject = true;
-              if (o.canReject && o.rejVal) {
-                joinedRej = joinedRej ? D.join(joinedRej, o.rejVal, ctx.typeDB) : o.rejVal;
-              }
-              if (o.canFulfill && o.fulVal) {
-                outElems.push(o.fulVal);
-              } else {
-                outElems.push(D.concrete(undefined, undefined, loc));
-              }
-            }
-            if (anyDefReject) {
-              return { state, value: wrapPromiseValue(null, loc, joinedRej || D.opaque([], null, loc)) };
-            }
-            const arr = allocArrayFromValues(ctx, state, instr, 'pa', outElems, iterExact ? outElems.length : null, loc);
-            state = arr.state;
-            const taintInputs = joinedRej ? outElems.concat([joinedRej]) : outElems;
-            const reached = collectReachableHeapTaint(state, taintInputs);
-            let p = D.opaque(reached.chainIds, 'Promise', loc, reached.labels);
-            const patch = { resolutionValue: arr.ref };
-            if (joinedRej) patch.rejectionValue = joinedRej;
-            p = Object.freeze(Object.assign({}, p, patch));
-            return { state, value: p };
-          }
-          // Promise.allSettled
-          const allocSettledObj = (tag, statusStr, fieldName, fieldVal) => {
-            const sf = Object.create(null);
-            sf.status = D.concrete(statusStr, 'string', loc);
-            sf[fieldName] = fieldVal;
-            const sid = siteObjId(ctx, state, instr, tag);
-            const scell = Object.freeze({
-              kind: 'Object',
-              fields: Object.freeze(sf),
-              typeName: null,
-              origin: loc,
-            });
-            state = writeHeapCell(state, sid, scell);
-            return D.objectRef(sid, null, loc);
-          };
-          const outElems = [];
-          for (let i = 0; i < outcomes.length; i++) {
-            const o = outcomes[i];
-            if (o.canFulfill && !o.canReject) {
-              outElems.push(allocSettledObj('ps' + i, 'fulfilled', 'value', o.fulVal));
-            } else if (!o.canFulfill && o.canReject) {
-              outElems.push(allocSettledObj('ps' + i, 'rejected', 'reason', o.rejVal));
-            } else if (o.canFulfill && o.canReject) {
-              const fRef = allocSettledObj('psf' + i, 'fulfilled', 'value', o.fulVal);
-              const rRef = allocSettledObj('psr' + i, 'rejected', 'reason', o.rejVal);
-              outElems.push(D.disjunct([fRef, rRef], loc));
-            } else {
-              outElems.push(allocSettledObj('ps' + i, 'fulfilled', 'value', D.concrete(undefined, undefined, loc)));
-            }
-          }
-          const arr = allocArrayFromValues(ctx, state, instr, 'pa', outElems, iterExact ? outElems.length : null, loc);
-          state = arr.state;
-          const reached = collectReachableHeapTaint(state, iterRejErr ? outElems.concat([iterRejErr]) : outElems);
-          let p = D.opaque(reached.chainIds, 'Promise', loc, reached.labels);
-          const patch = { resolutionValue: arr.ref };
-          if (iterRejErr) patch.rejectionValue = iterRejErr;
-          p = Object.freeze(Object.assign({}, p, patch));
-          return { state, value: p };
-        }
-        const reached = collectReachableHeapTaint(state, iter ? [iter] : []);
-        return { state, value: D.opaque(reached.chainIds, 'Promise', loc, reached.labels) };
-      }
+      return handlePromiseStatic(ctx, state, instr, m, effectiveArgs, loc);
     }
     return null;
   }
