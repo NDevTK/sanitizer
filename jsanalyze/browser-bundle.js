@@ -3159,8 +3159,105 @@ const BROWSER_PATCH = {
         key:        { source: 'storage', returnType: 'String', nullable: true, delivery: 'sessionStorage' },
       },
     },
+    UIEvent: {
+      extends: 'Event',
+      props: {
+        view:   { readType: 'Window', nullable: true },
+        detail: { readType: 'Number' },
+        which:  { readType: 'Number' },
+      },
+    },
+    MouseEvent: {
+      extends: 'UIEvent',
+      props: {
+        screenX:       { readType: 'Number' },
+        screenY:       { readType: 'Number' },
+        clientX:       { readType: 'Number' },
+        clientY:       { readType: 'Number' },
+        pageX:         { readType: 'Number' },
+        pageY:         { readType: 'Number' },
+        offsetX:       { readType: 'Number' },
+        offsetY:       { readType: 'Number' },
+        movementX:     { readType: 'Number' },
+        movementY:     { readType: 'Number' },
+        button:        { readType: 'Number' },
+        buttons:       { readType: 'Number' },
+        ctrlKey:       { readType: 'Boolean' },
+        shiftKey:      { readType: 'Boolean' },
+        altKey:        { readType: 'Boolean' },
+        metaKey:       { readType: 'Boolean' },
+        relatedTarget: { readType: 'EventTarget', nullable: true },
+      },
+      methods: {
+        getModifierState: { args: [{}], returnType: 'Boolean' },
+      },
+    },
+    PointerEvent: {
+      extends: 'MouseEvent',
+      props: {
+        pointerId:   { readType: 'Number' },
+        width:       { readType: 'Number' },
+        height:      { readType: 'Number' },
+        pressure:    { readType: 'Number' },
+        tiltX:       { readType: 'Number' },
+        tiltY:       { readType: 'Number' },
+        pointerType: { readType: 'String' },
+        isPrimary:   { readType: 'Boolean' },
+      },
+    },
+    WheelEvent: {
+      extends: 'MouseEvent',
+      props: {
+        deltaX:    { readType: 'Number' },
+        deltaY:    { readType: 'Number' },
+        deltaZ:    { readType: 'Number' },
+        deltaMode: { readType: 'Number' },
+      },
+    },
+    KeyboardEvent: {
+      extends: 'UIEvent',
+      props: {
+        key:         { readType: 'String' },
+        code:        { readType: 'String' },
+        location:    { readType: 'Number' },
+        keyCode:     { readType: 'Number' },
+        charCode:    { readType: 'Number' },
+        ctrlKey:     { readType: 'Boolean' },
+        shiftKey:    { readType: 'Boolean' },
+        altKey:      { readType: 'Boolean' },
+        metaKey:     { readType: 'Boolean' },
+        repeat:      { readType: 'Boolean' },
+        isComposing: { readType: 'Boolean' },
+      },
+      methods: {
+        getModifierState: { args: [{}], returnType: 'Boolean' },
+      },
+    },
+    InputEvent: {
+      extends: 'UIEvent',
+      props: {
+        data:        { readType: 'String', nullable: true },
+        inputType:   { readType: 'String' },
+        isComposing: { readType: 'Boolean' },
+      },
+    },
+    FocusEvent: {
+      extends: 'UIEvent',
+      props: {
+        relatedTarget: { readType: 'EventTarget', nullable: true },
+      },
+    },
+    TouchEvent: {
+      extends: 'UIEvent',
+      props: {
+        ctrlKey:  { readType: 'Boolean' },
+        shiftKey: { readType: 'Boolean' },
+        altKey:   { readType: 'Boolean' },
+        metaKey:  { readType: 'Boolean' },
+      },
+    },
     Document: {
-      extends: 'EventTarget',
+      extends: 'Node',
       props: {
         URL:         { source: 'url',      readType: 'String', delivery: 'location-href'     },
         documentURI: { source: 'url',      readType: 'String', delivery: 'location-href'     },
@@ -3172,6 +3269,8 @@ const BROWSER_PATCH = {
         readyState:  { readType: 'String' },
         characterSet:{ readType: 'String' },
         contentType: { readType: 'String' },
+        compatMode:  { readType: 'String' },
+        documentMode:{ readType: 'Number', nullable: true },
         dir:         { readType: 'String' },
         visibilityState: { readType: 'String' },
         hidden:      { readType: 'Boolean' },
@@ -3180,6 +3279,9 @@ const BROWSER_PATCH = {
         documentElement: { readType: 'HTMLElement', domIdentity: 'singleton' },
         head:        { readType: 'HTMLElement', domIdentity: 'singleton' },
         activeElement: { readType: 'HTMLElement' },
+        scrollingElement:  { readType: 'Element', nullable: true },
+        fullscreenElement: { readType: 'Element', nullable: true },
+        pointerLockElement:{ readType: 'Element', nullable: true },
         currentScript: { readType: 'HTMLScriptElement' },
         styleSheets:   { readType: 'StyleSheetList' },
         adoptedStyleSheets: { readType: 'StyleSheetList' },
@@ -3206,6 +3308,11 @@ const BROWSER_PATCH = {
         createComment:     { args: [{}], returnType: 'Comment', preservesLabelsFromArg: 0 },
         createDocumentFragment: { returnType: 'DocumentFragment' },
         createRange:       { returnType: 'Range' },
+        createEvent:       { args: [{}], returnType: 'Event' },
+        getSelection:      { returnType: 'Selection', nullable: true },
+        hasFocus:          { returnType: 'Boolean' },
+        elementFromPoint:  { args: [{}, {}], returnType: 'Element', nullable: true },
+        elementsFromPoint: { args: [{}, {}], returnType: 'Array' },
         createNodeIterator: { args: [{}, {}, {}], returnType: 'NodeIterator' },
         createTreeWalker:   { args: [{}, {}, {}], returnType: 'TreeWalker' },
         importNode:        { args: [{}, {}], returnType: 'Node' },
@@ -3320,7 +3427,7 @@ const BROWSER_PATCH = {
         getNamedItem:      { args: [{}], returnType: 'Attr', nullable: true },
         getNamedItemNS:    { args: [{}, {}], returnType: 'Attr', nullable: true },
         setNamedItem:      { args: [{}], returnType: 'Attr', nullable: true },
-        setNamedItemNS:    { args: [{}], returnType: 'Attr', nullable: true },
+        setNamedItemNS:    { args: [{}, {}], returnType: 'Attr', nullable: true },
         removeNamedItem:   { args: [{}], returnType: 'Attr' },
         removeNamedItemNS: { args: [{}, {}], returnType: 'Attr' },
       },
@@ -3332,14 +3439,95 @@ const BROWSER_PATCH = {
         parseHTMLUnsafe: { args: [{ sink: 'html', exploit: 'html-innerHTML' }], returnType: 'Document' },
       },
     },
+    Selection: {
+      extends: 'Object',
+      props: {
+        anchorNode:  { readType: 'Node', nullable: true },
+        anchorOffset:{ readType: 'Number' },
+        focusNode:   { readType: 'Node', nullable: true },
+        focusOffset: { readType: 'Number' },
+        isCollapsed: { readType: 'Boolean' },
+        rangeCount:  { readType: 'Number' },
+        type:        { readType: 'String' },
+      },
+      methods: {
+        getRangeAt:        { args: [{}], returnType: 'Range' },
+        addRange:          { args: [{}] },
+        removeRange:       { args: [{}] },
+        removeAllRanges:   {},
+        empty:             {},
+        collapse:          { args: [{}, {}] },
+        collapseToStart:   {},
+        collapseToEnd:     {},
+        extend:            { args: [{}, {}] },
+        setBaseAndExtent:  { args: [{}, {}, {}, {}] },
+        selectAllChildren: { args: [{}] },
+        containsNode:      { args: [{}, {}], returnType: 'Boolean' },
+        toString:          { returnType: 'String' },
+      },
+    },
     Range: {
+      extends: 'Object',
+      props: {
+        startContainer:          { readType: 'Node' },
+        startOffset:             { readType: 'Number' },
+        endContainer:            { readType: 'Node' },
+        endOffset:               { readType: 'Number' },
+        collapsed:               { readType: 'Boolean' },
+        commonAncestorContainer: { readType: 'Node' },
+      },
       methods: {
         createContextualFragment: {
           args: [{ sink: 'html', exploit: 'html-innerHTML' }],
           returnType: 'DocumentFragment',
           effect: { kind: 'html-write', method: 'createContextualFragment', htmlArg: 0, inlineHtml: false },
         },
+        setStart:              { args: [{}, {}] },
+        setEnd:                { args: [{}, {}] },
+        setStartBefore:        { args: [{}] },
+        setStartAfter:         { args: [{}] },
+        setEndBefore:          { args: [{}] },
+        setEndAfter:           { args: [{}] },
+        collapse:              { args: [{}] },
+        selectNode:            { args: [{}] },
+        selectNodeContents:    { args: [{}] },
+        compareBoundaryPoints: { args: [{}, {}], returnType: 'Number' },
+        deleteContents:        {},
+        extractContents:       { returnType: 'DocumentFragment' },
+        cloneContents:         { returnType: 'DocumentFragment' },
+        insertNode:            { args: [{}] },
+        surroundContents:      { args: [{}] },
+        cloneRange:            { returnType: 'Range' },
+        detach:                {},
+        getBoundingClientRect: { returnType: 'Object' },
+        getClientRects:        { returnType: 'Array' },
+        toString:              { returnType: 'String' },
       },
+    },
+    Performance: {
+      extends: 'EventTarget',
+      props: {
+        timeOrigin: { readType: 'Number' },
+      },
+      methods: {
+        now:           { returnType: 'Number' },
+        mark:          { args: [{}, {}] },
+        measure:       { args: [{}, {}, {}] },
+        clearMarks:    { args: [{}] },
+        clearMeasures: { args: [{}] },
+      },
+    },
+    MutationObserver: {
+      extends: 'Object',
+      methods: {
+        observe:     { args: [{}, {}] },
+        disconnect:  {},
+        takeRecords: { returnType: 'Array' },
+      },
+    },
+    GlobalMutationObserverCtor: {
+      builtinName: 'MutationObserver',
+      construct: { returnType: 'MutationObserver', callbackArgs: [0] },
     },
     DOMParser: {
       methods: {
@@ -3358,11 +3546,16 @@ const BROWSER_PATCH = {
     },
     Navigator: {
       props: {
-        userAgent:     { readType: 'String' },
-        language:      { readType: 'String' },
-        platform:      { readType: 'String' },
-        serviceWorker: { readType: 'ServiceWorkerContainer' },
-        clipboard:     { readType: 'Clipboard' },
+        userAgent:      { readType: 'String' },
+        language:       { readType: 'String' },
+        languages:      { readType: 'Array' },
+        platform:       { readType: 'String' },
+        vendor:         { readType: 'String' },
+        onLine:         { readType: 'Boolean' },
+        cookieEnabled:  { readType: 'Boolean' },
+        maxTouchPoints: { readType: 'Number' },
+        serviceWorker:  { readType: 'ServiceWorkerContainer' },
+        clipboard:      { readType: 'Clipboard' },
       },
       methods: {
         sendBeacon: {
@@ -3381,6 +3574,10 @@ const BROWSER_PATCH = {
         },
       },
     },
+    GlobalGetComputedStyle: { call: { args: [{}, {}], returnType: 'CSSStyleDeclaration' } },
+    GlobalGetSelection:     { call: { returnType: 'Selection', nullable: true } },
+    GlobalMatchMedia:       { call: { args: [{}], returnType: 'Object' } },
+    GlobalReportError:      { call: { args: [{}] } },
     Window: {
       extends: 'EventTarget',
       props: Object.assign({}, ES_GLOBAL_PROPS, {
@@ -3391,10 +3588,21 @@ const BROWSER_PATCH = {
         navigator:      { readType: 'Navigator' },
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
+        performance:    { readType: 'Performance' },
         trustedTypes:   { readType: 'TrustedTypePolicyFactory' },
         localStorage:   { readType: 'Storage' },
         sessionStorage: { readType: 'SessionStorage' },
         cookieStore:    { readType: 'CookieStore' },
+        innerWidth:     { readType: 'Number' },
+        innerHeight:    { readType: 'Number' },
+        outerWidth:     { readType: 'Number' },
+        outerHeight:    { readType: 'Number' },
+        scrollX:        { readType: 'Number' },
+        scrollY:        { readType: 'Number' },
+        pageXOffset:    { readType: 'Number' },
+        pageYOffset:    { readType: 'Number' },
+        devicePixelRatio: { readType: 'Number' },
+        closed:         { readType: 'Boolean' },
         top:            { readType: 'Window' },
         parent:         { readType: 'Window' },
         opener:         { readType: 'Window' },
@@ -3424,17 +3632,26 @@ const BROWSER_PATCH = {
         Image:          { readType: 'GlobalImageCtor' },
         Audio:          { readType: 'GlobalAudioCtor' },
         AudioContext:   { readType: 'GlobalAudioContextCtor' },
-        Window:         { readType: 'GlobalWindowCtor' },
-        Document:       { readType: 'GlobalDocumentCtor' },
-        DocumentFragment:  { readType: 'GlobalDocumentFragmentCtor' },
-        Node:           { readType: 'GlobalNodeCtor' },
-        Element:        { readType: 'GlobalElementCtor' },
-        HTMLElement:    { readType: 'GlobalHTMLElementCtor' },
-        HTMLIFrameElement: { readType: 'GlobalHTMLIFrameElementCtor' },
-        HTMLCanvasElement: { readType: 'GlobalHTMLCanvasElementCtor' },
-        HTMLScriptElement: { readType: 'GlobalHTMLScriptElementCtor' },
-        HTMLAnchorElement: { readType: 'GlobalHTMLAnchorElementCtor' },
-        HTMLImageElement:  { readType: 'GlobalHTMLImageElementCtor' },
+        MutationObserver:    { readType: 'GlobalMutationObserverCtor' },
+        Window:              { readType: 'GlobalWindowCtor' },
+        Document:            { readType: 'GlobalDocumentCtor' },
+        DocumentFragment:    { readType: 'GlobalDocumentFragmentCtor' },
+        ShadowRoot:          { readType: 'GlobalShadowRootCtor' },
+        Node:                { readType: 'GlobalNodeCtor' },
+        CharacterData:       { readType: 'GlobalCharacterDataCtor' },
+        Text:                { readType: 'GlobalTextCtor' },
+        Comment:             { readType: 'GlobalCommentCtor' },
+        Element:             { readType: 'GlobalElementCtor' },
+        HTMLElement:         { readType: 'GlobalHTMLElementCtor' },
+        HTMLIFrameElement:   { readType: 'GlobalHTMLIFrameElementCtor' },
+        HTMLCanvasElement:   { readType: 'GlobalHTMLCanvasElementCtor' },
+        HTMLScriptElement:   { readType: 'GlobalHTMLScriptElementCtor' },
+        HTMLAnchorElement:   { readType: 'GlobalHTMLAnchorElementCtor' },
+        HTMLImageElement:    { readType: 'GlobalHTMLImageElementCtor' },
+        HTMLInputElement:    { readType: 'GlobalHTMLInputElementCtor' },
+        HTMLTextAreaElement: { readType: 'GlobalHTMLTextAreaElementCtor' },
+        HTMLSelectElement:   { readType: 'GlobalHTMLSelectElementCtor' },
+        HTMLOptionElement:   { readType: 'GlobalHTMLOptionElementCtor' },
         Function:       { readType: 'GlobalFunctionCtor' },
         btoa:           { readType: 'GlobalBtoa' },
         atob:           { readType: 'GlobalAtob' },
@@ -3480,7 +3697,18 @@ const BROWSER_PATCH = {
         clearInterval: {},
         queueMicrotask: { args: [{}], callbackArgs: [0] },
         requestAnimationFrame: { args: [{}], callbackArgs: [0] },
+        cancelAnimationFrame:  {},
         requestIdleCallback:   { args: [{}], callbackArgs: [0] },
+        cancelIdleCallback:    {},
+        getSelection:          { returnType: 'Selection', nullable: true },
+        getComputedStyle:      { args: [{}, {}], returnType: 'CSSStyleDeclaration' },
+        matchMedia:            { args: [{}], returnType: 'Object' },
+        reportError:           { args: [{}] },
+        focus:                 {},
+        blur:                  {},
+        scroll:                {},
+        scrollTo:              {},
+        scrollBy:              {},
       },
     },
 
@@ -3496,6 +3724,8 @@ const BROWSER_PATCH = {
         nodeName:        { readType: 'String' },
         nodeType:        { readType: 'Number' },
         nodeValue:       { readType: 'String', nullable: true },
+        isConnected:     { readType: 'Boolean' },
+        baseURI:         { readType: 'String' },
         ownerDocument:   { readType: 'Document' },
         parentElement:   { readType: 'HTMLElement', nullable: true },
         parentNode:      { readType: 'Node', nullable: true },
@@ -3516,8 +3746,39 @@ const BROWSER_PATCH = {
         isSameNode:   { args: [{}], returnType: 'Boolean' },
         isEqualNode:  { args: [{}], returnType: 'Boolean' },
         compareDocumentPosition: { args: [{}], returnType: 'Number' },
+        getRootNode:  { args: [{}], returnType: 'Node' },
         normalize:    {},
       },
+    },
+    CharacterData: {
+      extends: 'Node',
+      props: {
+        data:   { readType: 'String' },
+        length: { readType: 'Number' },
+      },
+      methods: {
+        substringData: { args: [{}, {}], returnType: 'String' },
+        appendData:    { args: [{}] },
+        insertData:    { args: [{}, {}] },
+        deleteData:    { args: [{}, {}] },
+        replaceData:   { args: [{}, {}, {}] },
+        remove:        {},
+        before:        {},
+        after:         {},
+        replaceWith:   {},
+      },
+    },
+    Text: {
+      extends: 'CharacterData',
+      props: {
+        wholeText: { readType: 'String' },
+      },
+      methods: {
+        splitText: { args: [{}], returnType: 'Text' },
+      },
+    },
+    Comment: {
+      extends: 'CharacterData',
     },
     DocumentFragment: {
       extends: 'Node',
@@ -3531,6 +3792,9 @@ const BROWSER_PATCH = {
         getElementById:   { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         querySelector:    { returnType: 'HTMLElement', nullable: true, domIdentity: 'arg:0' },
         querySelectorAll: { returnType: 'NodeList' },
+        append:           {},
+        prepend:          {},
+        replaceChildren:  {},
       },
     },
     ShadowRoot: {
@@ -3551,12 +3815,53 @@ const BROWSER_PATCH = {
         querySelectorAll: { returnType: 'NodeList' },
       },
     },
-    CSSStyleDeclaration: {
+    DOMTokenList: {
+      iteratesType: 'String',
       props: {
-        cssText: { sink: 'css', severity: 'medium', exploit: 'css-injection' },
+        length: { readType: 'Number' },
+        value:  { readType: 'String' },
       },
       methods: {
-        setProperty: { args: [{}, { sink: 'css', severity: 'low', exploit: 'css-injection' }] },
+        item:     { args: [{}], returnType: 'String', nullable: true },
+        contains: { args: [{}], returnType: 'Boolean' },
+        add:      {},
+        remove:   {},
+        toggle:   { args: [{}, {}], returnType: 'Boolean' },
+        replace:  { args: [{}, {}], returnType: 'Boolean' },
+        supports: { args: [{}], returnType: 'Boolean' },
+        forEach:  { args: [{}], callbackArgs: [0] },
+        toString: { returnType: 'String' },
+      },
+    },
+    CSSStyleDeclaration: {
+      props: {
+        cssText:            { sink: 'css', severity: 'medium', exploit: 'css-injection' },
+        length:             { readType: 'Number' },
+        cssFloat:           { readType: 'String' },
+        display:            { readType: 'String' },
+        visibility:         { readType: 'String' },
+        position:           { readType: 'String' },
+        color:              { readType: 'String' },
+        opacity:            { readType: 'String' },
+        width:              { readType: 'String' },
+        height:             { readType: 'String' },
+        top:                { readType: 'String' },
+        left:               { readType: 'String' },
+        right:              { readType: 'String' },
+        bottom:             { readType: 'String' },
+        transform:          { readType: 'String' },
+        transition:         { readType: 'String' },
+        transitionDuration: { readType: 'String' },
+        transitionDelay:    { readType: 'String' },
+        animationDuration:  { readType: 'String' },
+        animationDelay:     { readType: 'String' },
+      },
+      methods: {
+        setProperty:         { args: [{}, { sink: 'css', severity: 'low', exploit: 'css-injection' }] },
+        getPropertyValue:    { args: [{}], returnType: 'String' },
+        getPropertyPriority: { args: [{}], returnType: 'String' },
+        removeProperty:      { args: [{}], returnType: 'String' },
+        item:                { args: [{}], returnType: 'String' },
       },
     },
     Element: {
@@ -3575,12 +3880,25 @@ const BROWSER_PATCH = {
         // same map on every evaluation.
         dataset:    { readType: 'DOMStringMap', domIdentity: 'derived' },
         attributes: { readType: 'NamedNodeMap' },
+        id:         { readType: 'String' },
+        className:  { readType: 'String' },
+        classList:  { readType: 'DOMTokenList' },
+        children:   { readType: 'HTMLCollection' },
+        childElementCount: { readType: 'Number' },
         namespaceURI: { readType: 'String', nullable: true },
         prefix:     { readType: 'String', nullable: true },
         tagName:    { readType: 'String' },
         localName:  { readType: 'String' },
         shadowRoot: { readType: 'ShadowRoot' },
         style:      { readType: 'CSSStyleDeclaration' },
+        scrollLeft:   { readType: 'Number' },
+        scrollTop:    { readType: 'Number' },
+        scrollWidth:  { readType: 'Number' },
+        scrollHeight: { readType: 'Number' },
+        clientLeft:   { readType: 'Number' },
+        clientTop:    { readType: 'Number' },
+        clientWidth:  { readType: 'Number' },
+        clientHeight: { readType: 'Number' },
         firstElementChild:      { readType: 'HTMLElement', nullable: true },
         lastElementChild:       { readType: 'HTMLElement', nullable: true },
         nextElementSibling:     { readType: 'HTMLElement', nullable: true },
@@ -3591,6 +3909,8 @@ const BROWSER_PATCH = {
           args: [{}, { sink: 'html', exploit: 'html-innerHTML' }],
           effect: { kind: 'html-write', method: 'insertAdjacentHTML', positionArg: 0, htmlArg: 1, inlineHtml: true },
         },
+        insertAdjacentElement: { args: [{}, {}], returnType: 'Element', nullable: true },
+        insertAdjacentText:    { args: [{}, {}] },
         setHTMLUnsafe: {
           args: [{ sink: 'html', exploit: 'html-innerHTML' }],
           effect: { kind: 'html-write', method: 'setHTMLUnsafe', htmlArg: 0, inlineHtml: true },
@@ -3637,6 +3957,8 @@ const BROWSER_PATCH = {
         getElementsByClassName: { returnType: 'HTMLCollection' },
         closest:           { returnType: 'HTMLElement', nullable: true },
         matches:           { args: [{}], returnType: 'Boolean' },
+        webkitMatchesSelector: { args: [{}], returnType: 'Boolean' },
+        msMatchesSelector:     { args: [{}], returnType: 'Boolean' },
         hasAttribute:      { args: [{}], returnType: 'Boolean' },
         hasAttributeNS:    { args: [{}, {}], returnType: 'Boolean' },
         hasAttributes:     { returnType: 'Boolean' },
@@ -3647,8 +3969,19 @@ const BROWSER_PATCH = {
         setAttributeNodeNS:  { args: [{}], returnType: 'Attr', nullable: true },
         removeAttributeNode: { args: [{}], returnType: 'Attr' },
         toggleAttribute:     { args: [{}, {}], returnType: 'Boolean' },
+        append:            {},
+        prepend:           {},
+        before:            {},
+        after:             {},
+        replaceWith:       {},
+        replaceChildren:   {},
         remove:            {},
-        getBoundingClientRect: {},
+        getBoundingClientRect: { returnType: 'Object' },
+        getClientRects:        { returnType: 'Array' },
+        scrollIntoView:        {},
+        scroll:                {},
+        scrollTo:              {},
+        scrollBy:              {},
       },
     },
     // Element.dataset's map. It declares no properties: every
@@ -3656,7 +3989,36 @@ const BROWSER_PATCH = {
     // DOM cell (a value analyzed code wrote) or fall back to the
     // opaque `dom-state` read.
     DOMStringMap: { selfSource: null },
-    HTMLElement: { extends: 'Element' },
+    HTMLElement: {
+      extends: 'Element',
+      props: {
+        title:             { readType: 'String' },
+        lang:              { readType: 'String' },
+        dir:               { readType: 'String' },
+        accessKey:         { readType: 'String' },
+        contentEditable:   { readType: 'String' },
+        isContentEditable: { readType: 'Boolean' },
+        inputMode:         { readType: 'String' },
+        enterKeyHint:      { readType: 'String' },
+        innerText:         { readType: 'String' },
+        hidden:            { readType: 'Boolean' },
+        draggable:         { readType: 'Boolean' },
+        spellcheck:        { readType: 'Boolean' },
+        autofocus:         { readType: 'Boolean' },
+        inert:             { readType: 'Boolean' },
+        tabIndex:          { readType: 'Number' },
+        offsetParent:      { readType: 'Element', nullable: true },
+        offsetTop:         { readType: 'Number' },
+        offsetLeft:        { readType: 'Number' },
+        offsetWidth:       { readType: 'Number' },
+        offsetHeight:      { readType: 'Number' },
+      },
+      methods: {
+        focus: {},
+        blur:  {},
+        click: {},
+      },
+    },
     HTMLIFrameElement: {
       extends: 'HTMLElement',
       props: {
@@ -3752,18 +4114,134 @@ const BROWSER_PATCH = {
     },
     HTMLFormElement: {
       extends: 'HTMLElement',
-      props: { action: { sink: 'url', exploit: 'url-javascript-scheme' } },
+      props: {
+        action:   { sink: 'url', exploit: 'url-javascript-scheme' },
+        elements: { readType: 'HTMLCollection' },
+        length:   { readType: 'Number' },
+        name:     { readType: 'String' },
+        method:   { readType: 'String' },
+      },
+      methods: {
+        submit:        {},
+        reset:         {},
+        checkValidity: { returnType: 'Boolean' },
+        reportValidity:{ returnType: 'Boolean' },
+      },
     },
     HTMLInputElement: {
       extends: 'HTMLElement',
       props: {
-        formAction: { sink: 'url', severity: 'medium', exploit: 'url-javascript-scheme' },
-        files:      { readType: 'FileList' },
+        formAction:         { sink: 'url', severity: 'medium', exploit: 'url-javascript-scheme' },
+        files:              { readType: 'FileList' },
+        form:               { readType: 'HTMLFormElement', nullable: true },
+        type:               { readType: 'String' },
+        name:               { readType: 'String' },
+        value:              { readType: 'String' },
+        defaultValue:       { readType: 'String' },
+        placeholder:        { readType: 'String' },
+        accept:             { readType: 'String' },
+        autocomplete:       { readType: 'String' },
+        selectionDirection: { readType: 'String', nullable: true },
+        checked:            { readType: 'Boolean' },
+        defaultChecked:     { readType: 'Boolean' },
+        disabled:           { readType: 'Boolean' },
+        readOnly:           { readType: 'Boolean' },
+        required:           { readType: 'Boolean' },
+        multiple:           { readType: 'Boolean' },
+        indeterminate:      { readType: 'Boolean' },
+        selectionStart:     { readType: 'Number', nullable: true },
+        selectionEnd:       { readType: 'Number', nullable: true },
+        maxLength:          { readType: 'Number' },
+        minLength:          { readType: 'Number' },
+        size:               { readType: 'Number' },
+      },
+      methods: {
+        select:            {},
+        setSelectionRange: { args: [{}, {}, {}] },
+        setRangeText:      { args: [{}, {}, {}, {}] },
+        checkValidity:     { returnType: 'Boolean' },
+        reportValidity:    { returnType: 'Boolean' },
+        setCustomValidity: { args: [{}] },
+      },
+    },
+    HTMLTextAreaElement: {
+      extends: 'HTMLElement',
+      props: {
+        form:               { readType: 'HTMLFormElement', nullable: true },
+        type:               { readType: 'String' },
+        name:               { readType: 'String' },
+        value:              { readType: 'String' },
+        defaultValue:       { readType: 'String' },
+        placeholder:        { readType: 'String' },
+        selectionDirection: { readType: 'String', nullable: true },
+        disabled:           { readType: 'Boolean' },
+        readOnly:           { readType: 'Boolean' },
+        required:           { readType: 'Boolean' },
+        selectionStart:     { readType: 'Number' },
+        selectionEnd:       { readType: 'Number' },
+        rows:               { readType: 'Number' },
+        cols:               { readType: 'Number' },
+        maxLength:          { readType: 'Number' },
+        minLength:          { readType: 'Number' },
+      },
+      methods: {
+        select:            {},
+        setSelectionRange: { args: [{}, {}, {}] },
+        setRangeText:      { args: [{}, {}, {}, {}] },
+        checkValidity:     { returnType: 'Boolean' },
+        reportValidity:    { returnType: 'Boolean' },
+        setCustomValidity: { args: [{}] },
+      },
+    },
+    HTMLSelectElement: {
+      extends: 'HTMLElement',
+      props: {
+        form:          { readType: 'HTMLFormElement', nullable: true },
+        type:          { readType: 'String' },
+        name:          { readType: 'String' },
+        value:         { readType: 'String' },
+        disabled:      { readType: 'Boolean' },
+        multiple:      { readType: 'Boolean' },
+        required:      { readType: 'Boolean' },
+        selectedIndex: { readType: 'Number' },
+        length:        { readType: 'Number' },
+        size:          { readType: 'Number' },
+        options:       { readType: 'HTMLCollection', innerType: 'HTMLOptionElement' },
+        selectedOptions: { readType: 'HTMLCollection', innerType: 'HTMLOptionElement' },
+      },
+      methods: {
+        add:               { args: [{}, {}] },
+        remove:            { args: [{}] },
+        item:              { args: [{}], returnType: 'HTMLOptionElement', nullable: true },
+        namedItem:         { args: [{}], returnType: 'HTMLOptionElement', nullable: true },
+        checkValidity:     { returnType: 'Boolean' },
+        reportValidity:    { returnType: 'Boolean' },
+        setCustomValidity: { args: [{}] },
+      },
+    },
+    HTMLOptionElement: {
+      extends: 'HTMLElement',
+      props: {
+        form:            { readType: 'HTMLFormElement', nullable: true },
+        value:           { readType: 'String' },
+        text:            { readType: 'String' },
+        label:           { readType: 'String' },
+        disabled:        { readType: 'Boolean' },
+        selected:        { readType: 'Boolean' },
+        defaultSelected: { readType: 'Boolean' },
+        index:           { readType: 'Number' },
       },
     },
     HTMLButtonElement: {
       extends: 'HTMLElement',
-      props: { formAction: { sink: 'url', severity: 'medium', exploit: 'url-javascript-scheme' } },
+      props: {
+        formAction: { sink: 'url', severity: 'medium', exploit: 'url-javascript-scheme' },
+        form:       { readType: 'HTMLFormElement', nullable: true },
+        type:       { readType: 'String' },
+        name:       { readType: 'String' },
+        value:      { readType: 'String' },
+        disabled:   { readType: 'Boolean' },
+      },
     },
     HTMLStyleElement: {
       extends: 'HTMLElement',
@@ -4296,16 +4774,24 @@ const BROWSER_PATCH = {
         effect: { kind: 'resource-load', resourceType: 'media', urlArg: 0 },
       },
     },
-    GlobalWindowCtor:            { builtinName: 'Window',            prototypeName: 'Window' },
-    GlobalDocumentFragmentCtor:  { builtinName: 'DocumentFragment',  prototypeName: 'DocumentFragment',  construct: { returnType: 'DocumentFragment' } },
-    GlobalNodeCtor:              { builtinName: 'Node',              prototypeName: 'Node' },
-    GlobalElementCtor:           { builtinName: 'Element',           prototypeName: 'Element' },
-    GlobalHTMLElementCtor:       { builtinName: 'HTMLElement',       prototypeName: 'HTMLElement' },
-    GlobalHTMLIFrameElementCtor: { builtinName: 'HTMLIFrameElement', prototypeName: 'HTMLIFrameElement' },
-    GlobalHTMLCanvasElementCtor: { builtinName: 'HTMLCanvasElement', prototypeName: 'HTMLCanvasElement' },
-    GlobalHTMLScriptElementCtor: { builtinName: 'HTMLScriptElement', prototypeName: 'HTMLScriptElement' },
-    GlobalHTMLAnchorElementCtor: { builtinName: 'HTMLAnchorElement', prototypeName: 'HTMLAnchorElement' },
-    GlobalHTMLImageElementCtor:  { builtinName: 'HTMLImageElement',  prototypeName: 'HTMLImageElement' },
+    GlobalWindowCtor:              { builtinName: 'Window',              prototypeName: 'Window' },
+    GlobalDocumentFragmentCtor:    { builtinName: 'DocumentFragment',    prototypeName: 'DocumentFragment', construct: { returnType: 'DocumentFragment' } },
+    GlobalShadowRootCtor:          { builtinName: 'ShadowRoot',          prototypeName: 'ShadowRoot' },
+    GlobalNodeCtor:                { builtinName: 'Node',                prototypeName: 'Node' },
+    GlobalCharacterDataCtor:       { builtinName: 'CharacterData',       prototypeName: 'CharacterData' },
+    GlobalTextCtor:                { builtinName: 'Text',                prototypeName: 'Text',             construct: { returnType: 'Text' } },
+    GlobalCommentCtor:             { builtinName: 'Comment',             prototypeName: 'Comment',          construct: { returnType: 'Comment' } },
+    GlobalElementCtor:             { builtinName: 'Element',             prototypeName: 'Element' },
+    GlobalHTMLElementCtor:         { builtinName: 'HTMLElement',         prototypeName: 'HTMLElement' },
+    GlobalHTMLIFrameElementCtor:   { builtinName: 'HTMLIFrameElement',   prototypeName: 'HTMLIFrameElement' },
+    GlobalHTMLCanvasElementCtor:   { builtinName: 'HTMLCanvasElement',   prototypeName: 'HTMLCanvasElement' },
+    GlobalHTMLScriptElementCtor:   { builtinName: 'HTMLScriptElement',   prototypeName: 'HTMLScriptElement' },
+    GlobalHTMLAnchorElementCtor:   { builtinName: 'HTMLAnchorElement',   prototypeName: 'HTMLAnchorElement' },
+    GlobalHTMLImageElementCtor:    { builtinName: 'HTMLImageElement',    prototypeName: 'HTMLImageElement' },
+    GlobalHTMLInputElementCtor:    { builtinName: 'HTMLInputElement',    prototypeName: 'HTMLInputElement' },
+    GlobalHTMLTextAreaElementCtor: { builtinName: 'HTMLTextAreaElement', prototypeName: 'HTMLTextAreaElement' },
+    GlobalHTMLSelectElementCtor:   { builtinName: 'HTMLSelectElement',   prototypeName: 'HTMLSelectElement' },
+    GlobalHTMLOptionElementCtor:   { builtinName: 'HTMLOptionElement',   prototypeName: 'HTMLOptionElement' },
     FontFace: {
       extends: 'Object',
       props: {
@@ -4401,6 +4887,7 @@ const BROWSER_PATCH = {
     navigator:      'Navigator',
     history:        'History',
     navigation:     'Navigation',
+    performance:    'Performance',
     trustedTypes:   'TrustedTypePolicyFactory',
     localStorage:   'Storage',
     sessionStorage: 'SessionStorage',
@@ -4411,71 +4898,87 @@ const BROWSER_PATCH = {
     frames:         'Window',
     globalThis:     'Window',
 
-    setTimeout:    'GlobalSetTimeout',
-    setInterval:   'GlobalSetInterval',
-    importScripts: 'GlobalImportScripts',
-    import:        'GlobalImport',
-    fetch:         'GlobalFetch',
-    Request:       'GlobalRequestCtor',
-    Response:      'GlobalResponseCtor',
-    Image:         'GlobalImageCtor',
-    Audio:         'GlobalAudioCtor',
-    FontFace:      'GlobalFontFaceCtor',
-    Blob:          'GlobalBlobCtor',
-    File:          'GlobalFileCtor',
-    Document:          'GlobalDocumentCtor',
-    Window:            'GlobalWindowCtor',
-    DocumentFragment:  'GlobalDocumentFragmentCtor',
-    Node:              'GlobalNodeCtor',
-    Element:           'GlobalElementCtor',
-    HTMLElement:       'GlobalHTMLElementCtor',
-    HTMLIFrameElement: 'GlobalHTMLIFrameElementCtor',
-    HTMLCanvasElement: 'GlobalHTMLCanvasElementCtor',
-    HTMLScriptElement: 'GlobalHTMLScriptElementCtor',
-    HTMLAnchorElement: 'GlobalHTMLAnchorElementCtor',
-    HTMLImageElement:  'GlobalHTMLImageElementCtor',
-    XMLHttpRequest:    'GlobalXMLHttpRequestCtor',
-    FileReader:        'GlobalFileReaderCtor',
-    WebSocket:         'GlobalWebSocketCtor',
-    EventSource:       'GlobalEventSourceCtor',
-    WebTransport:      'GlobalWebTransportCtor',
-    DOMParser:         'GlobalDOMParserCtor',
-    CSSStyleSheet:     'GlobalCSSStyleSheetCtor',
-    CSS:               'GlobalCSS',
-    AudioContext:      'GlobalAudioContextCtor',
-    URL:               'GlobalURLCtor',
-    URLSearchParams:   'GlobalURLSearchParamsCtor',
-    URLPattern:        'GlobalURLPatternCtor',
-    cookieStore:       'CookieStore',
-    FormData:          'GlobalFormDataCtor',
-    Headers:           'GlobalHeadersCtor',
-    BroadcastChannel:  'GlobalBroadcastChannelCtor',
-    MessageChannel:    'GlobalMessageChannelCtor',
-    Worker:            'GlobalWorkerCtor',
-    SharedWorker:      'GlobalSharedWorkerCtor',
-    caches:            'CacheStorage',
+    setTimeout:       'GlobalSetTimeout',
+    setInterval:      'GlobalSetInterval',
+    importScripts:    'GlobalImportScripts',
+    import:           'GlobalImport',
+    fetch:            'GlobalFetch',
+    getComputedStyle: 'GlobalGetComputedStyle',
+    getSelection:     'GlobalGetSelection',
+    matchMedia:       'GlobalMatchMedia',
+    reportError:      'GlobalReportError',
+    MutationObserver: 'GlobalMutationObserverCtor',
+    Request:          'GlobalRequestCtor',
+    Response:         'GlobalResponseCtor',
+    Image:            'GlobalImageCtor',
+    Audio:            'GlobalAudioCtor',
+    FontFace:         'GlobalFontFaceCtor',
+    Blob:             'GlobalBlobCtor',
+    File:             'GlobalFileCtor',
+    Document:            'GlobalDocumentCtor',
+    Window:              'GlobalWindowCtor',
+    DocumentFragment:    'GlobalDocumentFragmentCtor',
+    ShadowRoot:          'GlobalShadowRootCtor',
+    Node:                'GlobalNodeCtor',
+    CharacterData:       'GlobalCharacterDataCtor',
+    Text:                'GlobalTextCtor',
+    Comment:             'GlobalCommentCtor',
+    Element:             'GlobalElementCtor',
+    HTMLElement:         'GlobalHTMLElementCtor',
+    HTMLIFrameElement:   'GlobalHTMLIFrameElementCtor',
+    HTMLCanvasElement:   'GlobalHTMLCanvasElementCtor',
+    HTMLScriptElement:   'GlobalHTMLScriptElementCtor',
+    HTMLAnchorElement:   'GlobalHTMLAnchorElementCtor',
+    HTMLImageElement:    'GlobalHTMLImageElementCtor',
+    HTMLInputElement:    'GlobalHTMLInputElementCtor',
+    HTMLTextAreaElement: 'GlobalHTMLTextAreaElementCtor',
+    HTMLSelectElement:   'GlobalHTMLSelectElementCtor',
+    HTMLOptionElement:   'GlobalHTMLOptionElementCtor',
+    XMLHttpRequest:      'GlobalXMLHttpRequestCtor',
+    FileReader:          'GlobalFileReaderCtor',
+    WebSocket:           'GlobalWebSocketCtor',
+    EventSource:         'GlobalEventSourceCtor',
+    WebTransport:        'GlobalWebTransportCtor',
+    DOMParser:           'GlobalDOMParserCtor',
+    CSSStyleSheet:       'GlobalCSSStyleSheetCtor',
+    CSS:                 'GlobalCSS',
+    AudioContext:        'GlobalAudioContextCtor',
+    URL:                 'GlobalURLCtor',
+    URLSearchParams:     'GlobalURLSearchParamsCtor',
+    URLPattern:          'GlobalURLPatternCtor',
+    cookieStore:         'CookieStore',
+    FormData:            'GlobalFormDataCtor',
+    Headers:             'GlobalHeadersCtor',
+    BroadcastChannel:    'GlobalBroadcastChannelCtor',
+    MessageChannel:      'GlobalMessageChannelCtor',
+    Worker:              'GlobalWorkerCtor',
+    SharedWorker:        'GlobalSharedWorkerCtor',
+    caches:              'CacheStorage',
   },
 
   // createElement(tag) and similar → specific HTMLxElement type.
   tagMap: {
-    iframe: 'HTMLIFrameElement',
-    script: 'HTMLScriptElement',
-    embed:  'HTMLEmbedElement',
-    object: 'HTMLObjectElement',
-    frame:  'HTMLFrameElement',
-    a:      'HTMLAnchorElement',
-    area:   'HTMLAreaElement',
-    base:   'HTMLBaseElement',
-    link:   'HTMLLinkElement',
-    meta:   'HTMLMetaElement',
-    form:   'HTMLFormElement',
-    input:  'HTMLInputElement',
-    button: 'HTMLButtonElement',
-    style:  'HTMLStyleElement',
-    img:    'HTMLImageElement',
-    video:  'HTMLVideoElement',
-    audio:  'HTMLAudioElement',
-    source: 'HTMLSourceElement',
+    iframe:   'HTMLIFrameElement',
+    script:   'HTMLScriptElement',
+    embed:    'HTMLEmbedElement',
+    object:   'HTMLObjectElement',
+    frame:    'HTMLFrameElement',
+    a:        'HTMLAnchorElement',
+    area:     'HTMLAreaElement',
+    base:     'HTMLBaseElement',
+    link:     'HTMLLinkElement',
+    meta:     'HTMLMetaElement',
+    form:     'HTMLFormElement',
+    input:    'HTMLInputElement',
+    textarea: 'HTMLTextAreaElement',
+    select:   'HTMLSelectElement',
+    option:   'HTMLOptionElement',
+    button:   'HTMLButtonElement',
+    style:    'HTMLStyleElement',
+    img:      'HTMLImageElement',
+    video:    'HTMLVideoElement',
+    audio:    'HTMLAudioElement',
+    source:   'HTMLSourceElement',
     track:    'HTMLTrackElement',
     template: 'HTMLTemplateElement',
     canvas:   'HTMLCanvasElement',
@@ -5904,9 +6407,37 @@ const SHARED_WEB_TYPEDB = {
       construct: { returnType: 'EventTarget' },
     },
     Event: {
-      extends: 'EventTarget',
+      extends: 'Object',
       props: {
-        type: { readType: 'String' },
+        type:             { readType: 'String' },
+        target:           { readType: 'EventTarget' },
+        currentTarget:    { readType: 'EventTarget' },
+        srcElement:       { readType: 'EventTarget' },
+        eventPhase:       { readType: 'Number' },
+        bubbles:          { readType: 'Boolean' },
+        cancelable:       { readType: 'Boolean' },
+        defaultPrevented: { readType: 'Boolean' },
+        composed:         { readType: 'Boolean' },
+        isTrusted:        { readType: 'Boolean' },
+        timeStamp:        { readType: 'Number' },
+        cancelBubble:     { readType: 'Boolean' },
+        returnValue:      { readType: 'Boolean' },
+      },
+      methods: {
+        preventDefault:           {},
+        stopPropagation:          {},
+        stopImmediatePropagation: {},
+        composedPath:             { returnType: 'Array' },
+        initEvent:                {},
+      },
+    },
+    CustomEvent: {
+      extends: 'Event',
+      props: {
+        detail: {},
+      },
+      methods: {
+        initCustomEvent: {},
       },
     },
     GlobalEventCtor:       { builtinName: 'Event',       construct: { returnType: 'Event' } },
@@ -134143,6 +134674,29 @@ const {
 } = require('./json-closure.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
 
+// WHATWG DOM §4.9: members defined exclusively on `Element` / `HTMLElement`
+// and absent from non-Element `Node` interfaces (`Document`, `DocumentFragment`,
+// `ShadowRoot`, `CharacterData`, `Text`, `Comment`).
+const ELEMENT_ONLY_DOM_MEMBERS = new Set([
+  'hasAttribute', 'hasAttributeNS', 'hasAttributes',
+  'getAttribute', 'getAttributeNS', 'getAttributeNames',
+  'getAttributeNode', 'getAttributeNodeNS',
+  'setAttribute', 'setAttributeNS', 'setAttributeNode', 'setAttributeNodeNS',
+  'removeAttribute', 'removeAttributeNS', 'removeAttributeNode', 'toggleAttribute',
+  'attributes', 'matches', 'webkitMatchesSelector', 'msMatchesSelector', 'closest',
+  'insertAdjacentHTML', 'insertAdjacentElement', 'insertAdjacentText',
+  'attachShadow', 'getBoundingClientRect', 'getClientRects',
+  'tagName', 'localName', 'namespaceURI', 'prefix',
+  'classList', 'className', 'id', 'outerHTML', 'shadowRoot', 'style', 'dataset',
+]);
+
+// HTML Living Standard §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named
+// property getter): exposed `<embed>`, `<form>`, `<iframe>`, `<img>`, `<object>`
+// elements with `name` — and `<object>` / named `<img>` elements with `id` —
+// define named properties directly on `document`.
+const DOC_NAMED_BY_NAME_TAGS = new Set(['embed', 'form', 'iframe', 'img', 'object']);
+const DOC_NAMED_BY_ID_TAGS = new Set(['object', 'img']);
+
 function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
@@ -134499,6 +135053,16 @@ function createGetPropOpaque(deps, hooks) {
             { domHtml: obj.domHtml }));
         }
       }
+      // WHATWG DOM §4.5: a Document is always the root of its node tree and
+      // therefore has null parentNode / parentElement / ownerDocument /
+      // previousSibling / nextSibling / nodeValue. Evaluated BEFORE
+      // `TDB.lookupProp` because Document inherits from Node.
+      if ((obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) &&
+          (instr.propName === 'parentNode' || instr.propName === 'parentElement' ||
+           instr.propName === 'ownerDocument' || instr.propName === 'previousSibling' ||
+           instr.propName === 'nextSibling' || instr.propName === 'nodeValue')) {
+        return D.concrete(null, 'null', loc);
+      }
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
         // A sub-object of a tracked element (`el.dataset`) is
@@ -134818,32 +135382,84 @@ function createGetPropOpaque(deps, hooks) {
           return ev;
         }
       }
-      // Standard WHATWG DOM Living Standard invariants on Document:
-      // a Document is always the root of its node tree (never has a parent
-      // node/element or ownerDocument).
-      if (obj.typeName === 'Document' &&
-          (instr.propName === 'parentNode' || instr.propName === 'parentElement' || instr.propName === 'ownerDocument')) {
-        return D.concrete(null, 'null', loc);
-      }
-      // WHATWG DOM Living Standard (§4.4/§4.9/§4.11):
-      // - `DocumentFragment` / `ShadowRoot` do not define `getElementsByTagName*`
-      //   or `getElementsByClassName`.
-      // - `Text` / `Comment` (`CharacterData`) define no DOM query methods.
-      // - An abstract `Node` (`firstChild`, `lastChild`) is either an `Element`
-      //   (inheriting `Element.prototype`'s query methods) or a non-Element node
-      //   where those properties are `undefined`.
+      // WHATWG DOM Living Standard (§4.4 / §4.5 / §4.9 / §4.11) + HTML §3.1.3:
+      // Non-Element `Node` interfaces (`Document`, `DocumentFragment`,
+      // `ShadowRoot`, `CharacterData`, `Text`, `Comment`) do not define
+      // Element-only attribute/selector members (`hasAttribute`, `getAttribute`,
+      // `matches`, `closest`, etc.), nor query methods absent on their interface.
       if (!builtinProtoHasUnknown(state, obj.typeName)) {
-        if ((obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') &&
-            (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
-             instr.propName === 'getElementsByClassName')) {
-          return D.concrete(undefined, undefined, loc);
+        const ownCell = obj.domCell && state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+        const ownCellUnknown = !!(ownCell && (D.cellMeta(ownCell, 'any') || D.cellMeta(ownCell, 'widened') ||
+          D.cellMeta(ownCell, 'computedWrite') || D.cellMeta(ownCell, 'opaqueSource')));
+        const hasUntrackedDomWrite = () => {
+          const uwSelf = readOpaqueWriteSummary(
+            ctx, state, 'dom:__untracked_writes__', obj.typeName,
+            D.concrete(instr.propName, 'string', loc), null
+          );
+          if (uwSelf && uwSelf.kind !== D.V.BOTTOM) return true;
+          if (obj.typeName !== 'Node' && D.typeChainIncludes(db, obj.typeName, 'Node')) {
+            const uwNode = readOpaqueWriteSummary(
+              ctx, state, 'dom:__untracked_writes__', 'Node',
+              D.concrete(instr.propName, 'string', loc), null
+            );
+            if (uwNode && uwNode.kind !== D.V.BOTTOM) return true;
+          }
+          return false;
+        };
+        const isCharData = obj.typeName === 'CharacterData' || obj.typeName === 'Text' ||
+          obj.typeName === 'Comment' || obj.domSelfTag === '#text' || obj.domSelfTag === '#comment';
+        const isDocFrag = obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot';
+        const isNonElMember = ELEMENT_ONLY_DOM_MEMBERS.has(instr.propName);
+        if (!ownCellUnknown && isDocFrag &&
+            (isNonElMember ||
+             instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+             instr.propName === 'getElementsByClassName' ||
+             (obj.typeName === 'DocumentFragment' && (instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')))) {
+          if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
         }
-        if ((obj.typeName === 'Text' || obj.typeName === 'Comment' ||
-             obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') &&
-            (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+        if (!ownCellUnknown && isCharData &&
+            (isNonElMember ||
+             instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
              instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
-             instr.propName === 'querySelector')) {
-          return D.concrete(undefined, undefined, loc);
+             instr.propName === 'querySelector' || instr.propName === 'getElementById' ||
+             instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')) {
+          if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
+        }
+        // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):
+        // fold Element-only members on `Document` to `undefined` ONLY when the
+        // closed-world static HTML document contains no `<embed>`/`<form>`/`<iframe>`/
+        // `<img>`/`<object>` with `name === prop`, no `<object>`/`<img>` with
+        // `id === prop`, and no dynamic DOM mutation has dirtied the document.
+        if (!ownCellUnknown && obj.typeName === 'Document' &&
+            (isNonElMember || instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe') &&
+            ctx && ctx.closedWorld !== false) {
+          const domIdx = ctx.htmlDomIndex;
+          const hasUnloadedExt = !!(ctx.externalScripts &&
+            ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
+            const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
+            const docDirty = !!(dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['doc:*']));
+            let clobbered = docDirty;
+            if (!clobbered && domIdx.byName) {
+              const nameTags = domIdx.byName.get(instr.propName);
+              if (nameTags) {
+                for (const t of nameTags) {
+                  if (DOC_NAMED_BY_NAME_TAGS.has(t)) { clobbered = true; break; }
+                }
+              }
+            }
+            if (!clobbered && domIdx.byId) {
+              const idTags = domIdx.byId.get(instr.propName);
+              if (idTags) {
+                for (const t of idTags) {
+                  if (DOC_NAMED_BY_ID_TAGS.has(t)) { clobbered = true; break; }
+                }
+              }
+            }
+            if (!clobbered && !hasUntrackedDomWrite()) {
+              return D.concrete(undefined, undefined, loc);
+            }
+          }
         }
         // HTML Living Standard §7.2: `.window` and `.document` are defined on
         // `Window`, not on DOM collection/node interfaces (unless added as an

@@ -483,6 +483,90 @@ const tests = [
       assertEqual(tEdge.taintFlows.length, 3, ':not([attr]), tag comma-branch, and DOMParser celdoc must never fold to null');
     },
   },
+  {
+    name: 'WHATWG DOM WebIDL completeness (Document extends Node, Event, Selection, Range, HTMLElement, CSSOM) and HTML §3.1.3 non-Element member folding',
+    async fn() {
+      const baseHtml = '<!doctype html><html><body><input id="in"><div id="out"></div><script src="app.js"></script></body></html>';
+
+      // 1. Standard WHATWG DOM / UI Events / CSSOM WebIDL calls produce zero opaque-call assumptions,
+      //    and Document inherits Node while preserving null parentNode/parentElement/ownerDocument.
+      const tWebIdl = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'var el = document.getElementById("out");',
+          'var inp = document.getElementById("in");',
+          'var contains = document.contains(el);',
+          'var sel = window.getSelection();',
+          'if (sel && sel.rangeCount > 0) { var r = sel.getRangeAt(0); r.setStart(el, 0); sel.removeAllRanges(); sel.addRange(r); }',
+          'var cs = window.getComputedStyle(el);',
+          'var dur = cs.getPropertyValue("transition-duration");',
+          'var cls = el.classList.contains("active");',
+          'var h = el.offsetHeight + window.innerHeight + performance.now();',
+          'inp.setSelectionRange(0, 1);',
+          'el.addEventListener("click", function(e) {',
+          '  e.preventDefault();',
+          '  e.stopPropagation();',
+          '  if (e.defaultPrevented && e.type === "click") { el.focus(); }',
+          '});',
+          'if (document.parentNode !== null || document.parentElement !== null || document.ownerDocument !== null) {',
+          '  eval(location.hash.slice(1));',
+          '}',
+          'if (document.nodeType !== 9) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      const opq = tWebIdl.assumptions.filter(a => a.reason === 'opaque-call');
+      assertEqual(opq.length, 0,
+        'standard Document/Event/Selection/Range/CSSOM/HTMLElement/DOMTokenList WebIDL calls must produce zero opaque-call assumptions, got: ' +
+        JSON.stringify(opq.map(a => a.details)));
+      assertEqual(tWebIdl.taintFlows.length, 0,
+        'Document root-node null invariants (parentNode/parentElement/ownerDocument) and nodeType === 9 must stay exact');
+
+      // 2. WHATWG DOM §4.9: Element-only members on Document, DocumentFragment, Text, Comment fold to undefined.
+      const tNonEl = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'var raw = location.hash.slice(1);',
+          'if (document.hasAttribute) eval(raw);',
+          'if (document.getAttribute) eval(raw);',
+          'if (document.matches) eval(raw);',
+          'if (document.closest) eval(raw);',
+          'if (document.createDocumentFragment().hasAttribute) eval(raw);',
+          'if (document.createTextNode("x").getAttribute) eval(raw);',
+          'if (document.createComment("c").matches) eval(raw);',
+        ].join('\n'),
+      }, { z3: false });
+      assertEqual(tNonEl.taintFlows.length, 0,
+        'Element-only methods on clean Document / DocumentFragment / Text / Comment must fold to undefined');
+
+      // 3. HTML §3.1.3 DOM clobbering soundness: `<form name="hasAttribute">` and `<object id="getAttribute">`
+      //    define named properties directly on `document` and MUST NOT fold to undefined.
+      const tClobberName = await analyze({
+        'index.html': '<!doctype html><html><body><form name="hasAttribute"></form><script src="app.js"></script></body></html>',
+        'app.js': 'if (document.hasAttribute) eval(location.hash.slice(1));',
+      }, { z3: false });
+      assertEqual(tClobberName.taintFlows.length, 1,
+        'HTML §3.1.3 <form name="hasAttribute"> must prevent folding document.hasAttribute to undefined');
+
+      const tClobberId = await analyze({
+        'index.html': '<!doctype html><html><body><object id="getAttribute"></object><script src="app.js"></script></body></html>',
+        'app.js': 'if (document.getAttribute) eval(location.hash.slice(1));',
+      }, { z3: false });
+      assertEqual(tClobberId.taintFlows.length, 1,
+        'HTML §3.1.3 <object id="getAttribute"> must prevent folding document.getAttribute to undefined');
+
+      // 4. Dynamic DOM mutation (`document.body.innerHTML = ...`) can inject `<form name="hasAttribute">`
+      //    and MUST invalidate Document Element-only folding.
+      const tDynDom = await analyze({
+        'index.html': baseHtml,
+        'app.js': [
+          'document.body.innerHTML = location.hash.slice(1);',
+          'if (document.hasAttribute) eval(location.hash.slice(1));',
+        ].join('\n'),
+      }, { z3: false });
+      assert(tDynDom.taintFlows.some(f => f.sink && f.sink.kind === 'code'),
+        'dynamic innerHTML write must invalidate Document Element-only member folding');
+    },
+  },
 ];
 
 module.exports = { tests };

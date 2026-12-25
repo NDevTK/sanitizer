@@ -35,6 +35,29 @@ const {
 } = require('./json-closure.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
 
+// WHATWG DOM §4.9: members defined exclusively on `Element` / `HTMLElement`
+// and absent from non-Element `Node` interfaces (`Document`, `DocumentFragment`,
+// `ShadowRoot`, `CharacterData`, `Text`, `Comment`).
+const ELEMENT_ONLY_DOM_MEMBERS = new Set([
+  'hasAttribute', 'hasAttributeNS', 'hasAttributes',
+  'getAttribute', 'getAttributeNS', 'getAttributeNames',
+  'getAttributeNode', 'getAttributeNodeNS',
+  'setAttribute', 'setAttributeNS', 'setAttributeNode', 'setAttributeNodeNS',
+  'removeAttribute', 'removeAttributeNS', 'removeAttributeNode', 'toggleAttribute',
+  'attributes', 'matches', 'webkitMatchesSelector', 'msMatchesSelector', 'closest',
+  'insertAdjacentHTML', 'insertAdjacentElement', 'insertAdjacentText',
+  'attachShadow', 'getBoundingClientRect', 'getClientRects',
+  'tagName', 'localName', 'namespaceURI', 'prefix',
+  'classList', 'className', 'id', 'outerHTML', 'shadowRoot', 'style', 'dataset',
+]);
+
+// HTML Living Standard §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named
+// property getter): exposed `<embed>`, `<form>`, `<iframe>`, `<img>`, `<object>`
+// elements with `name` — and `<object>` / named `<img>` elements with `id` —
+// define named properties directly on `document`.
+const DOC_NAMED_BY_NAME_TAGS = new Set(['embed', 'form', 'iframe', 'img', 'object']);
+const DOC_NAMED_BY_ID_TAGS = new Set(['object', 'img']);
+
 function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
@@ -391,6 +414,16 @@ function createGetPropOpaque(deps, hooks) {
             { domHtml: obj.domHtml }));
         }
       }
+      // WHATWG DOM §4.5: a Document is always the root of its node tree and
+      // therefore has null parentNode / parentElement / ownerDocument /
+      // previousSibling / nextSibling / nodeValue. Evaluated BEFORE
+      // `TDB.lookupProp` because Document inherits from Node.
+      if ((obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) &&
+          (instr.propName === 'parentNode' || instr.propName === 'parentElement' ||
+           instr.propName === 'ownerDocument' || instr.propName === 'previousSibling' ||
+           instr.propName === 'nextSibling' || instr.propName === 'nodeValue')) {
+        return D.concrete(null, 'null', loc);
+      }
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
         // A sub-object of a tracked element (`el.dataset`) is
@@ -710,32 +743,84 @@ function createGetPropOpaque(deps, hooks) {
           return ev;
         }
       }
-      // Standard WHATWG DOM Living Standard invariants on Document:
-      // a Document is always the root of its node tree (never has a parent
-      // node/element or ownerDocument).
-      if (obj.typeName === 'Document' &&
-          (instr.propName === 'parentNode' || instr.propName === 'parentElement' || instr.propName === 'ownerDocument')) {
-        return D.concrete(null, 'null', loc);
-      }
-      // WHATWG DOM Living Standard (§4.4/§4.9/§4.11):
-      // - `DocumentFragment` / `ShadowRoot` do not define `getElementsByTagName*`
-      //   or `getElementsByClassName`.
-      // - `Text` / `Comment` (`CharacterData`) define no DOM query methods.
-      // - An abstract `Node` (`firstChild`, `lastChild`) is either an `Element`
-      //   (inheriting `Element.prototype`'s query methods) or a non-Element node
-      //   where those properties are `undefined`.
+      // WHATWG DOM Living Standard (§4.4 / §4.5 / §4.9 / §4.11) + HTML §3.1.3:
+      // Non-Element `Node` interfaces (`Document`, `DocumentFragment`,
+      // `ShadowRoot`, `CharacterData`, `Text`, `Comment`) do not define
+      // Element-only attribute/selector members (`hasAttribute`, `getAttribute`,
+      // `matches`, `closest`, etc.), nor query methods absent on their interface.
       if (!builtinProtoHasUnknown(state, obj.typeName)) {
-        if ((obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot') &&
-            (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
-             instr.propName === 'getElementsByClassName')) {
-          return D.concrete(undefined, undefined, loc);
+        const ownCell = obj.domCell && state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+        const ownCellUnknown = !!(ownCell && (D.cellMeta(ownCell, 'any') || D.cellMeta(ownCell, 'widened') ||
+          D.cellMeta(ownCell, 'computedWrite') || D.cellMeta(ownCell, 'opaqueSource')));
+        const hasUntrackedDomWrite = () => {
+          const uwSelf = readOpaqueWriteSummary(
+            ctx, state, 'dom:__untracked_writes__', obj.typeName,
+            D.concrete(instr.propName, 'string', loc), null
+          );
+          if (uwSelf && uwSelf.kind !== D.V.BOTTOM) return true;
+          if (obj.typeName !== 'Node' && D.typeChainIncludes(db, obj.typeName, 'Node')) {
+            const uwNode = readOpaqueWriteSummary(
+              ctx, state, 'dom:__untracked_writes__', 'Node',
+              D.concrete(instr.propName, 'string', loc), null
+            );
+            if (uwNode && uwNode.kind !== D.V.BOTTOM) return true;
+          }
+          return false;
+        };
+        const isCharData = obj.typeName === 'CharacterData' || obj.typeName === 'Text' ||
+          obj.typeName === 'Comment' || obj.domSelfTag === '#text' || obj.domSelfTag === '#comment';
+        const isDocFrag = obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot';
+        const isNonElMember = ELEMENT_ONLY_DOM_MEMBERS.has(instr.propName);
+        if (!ownCellUnknown && isDocFrag &&
+            (isNonElMember ||
+             instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+             instr.propName === 'getElementsByClassName' ||
+             (obj.typeName === 'DocumentFragment' && (instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')))) {
+          if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
         }
-        if ((obj.typeName === 'Text' || obj.typeName === 'Comment' ||
-             obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') &&
-            (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
+        if (!ownCellUnknown && isCharData &&
+            (isNonElMember ||
+             instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
              instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
-             instr.propName === 'querySelector')) {
-          return D.concrete(undefined, undefined, loc);
+             instr.propName === 'querySelector' || instr.propName === 'getElementById' ||
+             instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')) {
+          if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
+        }
+        // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):
+        // fold Element-only members on `Document` to `undefined` ONLY when the
+        // closed-world static HTML document contains no `<embed>`/`<form>`/`<iframe>`/
+        // `<img>`/`<object>` with `name === prop`, no `<object>`/`<img>` with
+        // `id === prop`, and no dynamic DOM mutation has dirtied the document.
+        if (!ownCellUnknown && obj.typeName === 'Document' &&
+            (isNonElMember || instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe') &&
+            ctx && ctx.closedWorld !== false) {
+          const domIdx = ctx.htmlDomIndex;
+          const hasUnloadedExt = !!(ctx.externalScripts &&
+            ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
+            const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
+            const docDirty = !!(dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['doc:*']));
+            let clobbered = docDirty;
+            if (!clobbered && domIdx.byName) {
+              const nameTags = domIdx.byName.get(instr.propName);
+              if (nameTags) {
+                for (const t of nameTags) {
+                  if (DOC_NAMED_BY_NAME_TAGS.has(t)) { clobbered = true; break; }
+                }
+              }
+            }
+            if (!clobbered && domIdx.byId) {
+              const idTags = domIdx.byId.get(instr.propName);
+              if (idTags) {
+                for (const t of idTags) {
+                  if (DOC_NAMED_BY_ID_TAGS.has(t)) { clobbered = true; break; }
+                }
+              }
+            }
+            if (!clobbered && !hasUntrackedDomWrite()) {
+              return D.concrete(undefined, undefined, loc);
+            }
+          }
         }
         // HTML Living Standard §7.2: `.window` and `.document` are defined on
         // `Window`, not on DOM collection/node interfaces (unless added as an
