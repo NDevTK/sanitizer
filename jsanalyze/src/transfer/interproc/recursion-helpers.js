@@ -867,7 +867,7 @@ function paramCallabilityTag(v, db) {
 // applying a weak-update join for write-only fresh allocations (`freshWriteKeys`)
 // whenever the cell already exists in `heap` and is still reachable from
 // escaped objects, caller registers, or the call stack.
-function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, calleeFnId) {
+function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, calleeFnId, deadGcObjIds) {
   if (!patchMap || patchMap.size === 0) return heap;
   if (!freshWriteKeys || freshWriteKeys.size === 0) return D.overlayMergeMap(heap, patchMap);
   const inRec = !!(calleeFnId && state && Array.isArray(state.callStack) &&
@@ -877,10 +877,11 @@ function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, callee
     if (freshWriteKeys.has(k)) {
       const cur = D.overlayGetRaw(h, k);
       if (cur) {
-        const isDeadUnescaped = !inRec &&
+        const provenDead = !inRec && !!(deadGcObjIds && deadGcObjIds.indexOf(k) !== -1);
+        const isDeadUnescaped = provenDead || (!inRec &&
           !(ctx && ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(k)) &&
           !(state && stateRegsMentionObjId(state, k)) &&
-          !(state && stackHasObjId(state.callStack, k, D.overlayWithoutReadLog(h)));
+          !(state && stackHasObjId(state.callStack, k, D.overlayWithoutReadLog(h))));
         if (!isDeadUnescaped) {
           const rhs = (nv && !nv.isSummary)
             ? Object.freeze(Object.assign({}, nv, { isSummary: true }))

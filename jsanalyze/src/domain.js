@@ -191,6 +191,7 @@ module.exports = {
   noteAuxMetaRead: hamt.noteAuxMetaRead,
   noteUntrackedWriteQuery: hamt.noteUntrackedWriteQuery,
   noteUntrackedWriteDelta: hamt.noteUntrackedWriteDelta,
+  noteFreshAllocBeforeRead: hamt.noteFreshAllocBeforeRead,
   overlayGet: hamt.overlayGet,
   overlayGetField: hamt.overlayGetField,
   overlayGetStruct: hamt.overlayGetStruct,

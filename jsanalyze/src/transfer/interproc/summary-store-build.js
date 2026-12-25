@@ -304,8 +304,10 @@ function buildExitSplitSummaries(args, opts) {
               } else {
                 bWrittenPatch.set(dk, dv);
                 if (D.overlayGetRaw(rawPreCallHeap, dk) === undefined &&
-                    !(calleeReadLog && calleeReadLog.has(dk)) &&
-                    !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:')) {
+                    (!(calleeReadLog && calleeReadLog.has(dk)) ||
+                     (calleeReadLog && calleeReadLog._freshAllocs && calleeReadLog._freshAllocs.has(dk))) &&
+                    !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:') &&
+                    dk.indexOf('#r') === -1 && dk.indexOf('#init') === -1) {
                   if (!bFreshWriteKeys) bFreshWriteKeys = new Set();
                   bFreshWriteKeys.add(dk);
                 } else {
@@ -350,6 +352,7 @@ function buildFpSnapshotsAndPatches(opts) {
     rawExitHeap,
     rawThrownHeap,
     calleeReadLog,
+    calleeDeadGcObjIds,
     splitExtraFpKeys,
     writtenHeapKeys,
     localAllocOnly,
@@ -372,11 +375,23 @@ function buildFpSnapshotsAndPatches(opts) {
   let thrownPatch = null;
   let freshThrownWriteKeys = null;
   let thrownFieldPatch = null;
+  let freshDeadGcKeys = null;
 
+  const rlFreshAllocs = calleeReadLog && calleeReadLog._freshAllocs;
+  const calleeDeadGcSet = (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0)
+    ? new Set(calleeDeadGcObjIds)
+    : null;
   const fpKeys = new Set(calleeReadLog);
   if (splitExtraFpKeys) {
     for (const sk of splitExtraFpKeys) fpKeys.add(sk);
   }
+  const isFreshDeadSafe = (k) =>
+    !!(rlFreshAllocs && rlFreshAllocs.has(k)) &&
+    (D.overlayGetRaw(rawPreCallHeap, k) === undefined ||
+      !!(calleeDeadGcSet && calleeDeadGcSet.has(k))) &&
+    !(splitExtraFpKeys && splitExtraFpKeys.has(k)) &&
+    !k.startsWith('builtin:') && !k.startsWith('dom:') && !k.startsWith('env:') &&
+    k.indexOf('#r') === -1 && k.indexOf('#init') === -1;
   const isFreshWriteOnly = (k) =>
     D.overlayGetRaw(rawPreCallHeap, k) === undefined &&
     !(calleeReadLog && calleeReadLog.has(k)) &&
@@ -396,6 +411,11 @@ function buildFpSnapshotsAndPatches(opts) {
         if (isFreshWriteOnly(wk)) {
           if (!freshWriteKeys) freshWriteKeys = new Set();
           freshWriteKeys.add(wk);
+        } else if (isFreshDeadSafe(wk)) {
+          if (!freshWriteKeys) freshWriteKeys = new Set();
+          freshWriteKeys.add(wk);
+          if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+          freshDeadGcKeys.add(wk);
         } else {
           fpKeys.add(wk);
         }
@@ -412,6 +432,11 @@ function buildFpSnapshotsAndPatches(opts) {
         if (isFreshWriteOnly(tk)) {
           if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
           freshThrownWriteKeys.add(tk);
+        } else if (isFreshDeadSafe(tk)) {
+          if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
+          freshThrownWriteKeys.add(tk);
+          if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+          freshDeadGcKeys.add(tk);
         } else {
           fpKeys.add(tk);
         }
@@ -425,6 +450,11 @@ function buildFpSnapshotsAndPatches(opts) {
   if (hasUwWrites) fpKeys.add('dom:__untracked_writes__');
   const snapKeys = [];
   for (const rk of fpKeys) {
+    if (isFreshDeadSafe(rk) && !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+      if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+      freshDeadGcKeys.add(rk);
+      continue;
+    }
     if ((localAllocOnly || thrownLocalAllocOnly) &&
         D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
         !rk.startsWith('builtin:') && !rk.startsWith('dom:') && !rk.startsWith('env:') &&
@@ -667,6 +697,7 @@ function buildFpSnapshotsAndPatches(opts) {
     thrownPatch,
     freshThrownWriteKeys,
     thrownFieldPatch,
+    freshDeadGcKeys,
     readCellHasRefinedProps,
   };
 }

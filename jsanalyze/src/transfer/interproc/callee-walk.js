@@ -851,6 +851,7 @@ async function runCalleeWalkAndFixpoint(args) {
         calleeReadLog._uwQueries = null;
         calleeReadLog._uwQueryKeys = null;
         calleeReadLog._uwWrites = null;
+        calleeReadLog._freshAllocs = null;
         delete calleeReadLog._fullScan;
       }
       if (calleeSlotReadLog) calleeSlotReadLog.clear();
@@ -1651,6 +1652,14 @@ async function runCalleeWalkAndFixpoint(args) {
     if (calleeReadLog._fullScan) {
       parentReadLog._fullScan = true;
     } else {
+      if (calleeReadLog._freshAllocs && calleeReadLog._freshAllocs.size > 0) {
+        for (const fk of calleeReadLog._freshAllocs) {
+          if (!parentReadLog.has(fk)) {
+            if (!parentReadLog._freshAllocs) parentReadLog._freshAllocs = new Set();
+            parentReadLog._freshAllocs.add(fk);
+          }
+        }
+      }
       for (const rk of calleeReadLog) {
         parentReadLog.add(rk);
         if (!parentReadLog._full) continue;

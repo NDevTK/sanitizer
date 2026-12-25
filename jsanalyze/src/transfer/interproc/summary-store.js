@@ -307,6 +307,11 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
   if (headEntry.ctxSideEffects) {
     entry.ctxSideEffects = mergeCtxSideEffects(entry.ctxSideEffects, headEntry.ctxSideEffects);
   }
+  if (headEntry.deadGcObjIds && headEntry.deadGcObjIds.length > 0) {
+    const dSet = entry.deadGcObjIds ? new Set(entry.deadGcObjIds) : new Set();
+    for (let i = 0; i < headEntry.deadGcObjIds.length; i++) dSet.add(headEntry.deadGcObjIds[i]);
+    entry.deadGcObjIds = Array.from(dSet);
+  }
   if (nextReadSnap.length > 0 || nextFieldReadSnap || nextUwReadSnap) {
     entry.isPureHit = false;
   }
@@ -315,6 +320,11 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
 
 function preHeapMatchesHeadReads(preHeap, headEntry) {
   if (!headEntry) return false;
+  if (headEntry.deadGcObjIds && headEntry.deadGcObjIds.length > 0 && preHeap) {
+    for (let i = 0; i < headEntry.deadGcObjIds.length; i++) {
+      if (D.overlayGetRaw(preHeap, headEntry.deadGcObjIds[i]) !== undefined) return false;
+    }
+  }
   if (headEntry.readSnap) {
     const masks = headEntry.readSnapAuxMasks;
     for (let i = 0; i < headEntry.readSnap.length; i += 2) {
@@ -590,6 +600,7 @@ function storeCallSummary(args) {
       let thrownPatch = null;
       let freshThrownWriteKeys = null;
       let thrownFieldPatch = null;
+      let freshDeadGcKeys = null;
       const mutatedRefinements = postEp.mutCount !== preEp.mutCount;
       const canFpCache = !isPureStore && canFpCacheBase;
       if (canFpCache) {
@@ -599,6 +610,7 @@ function storeCallSummary(args) {
           rawExitHeap,
           rawThrownHeap,
           calleeReadLog,
+          calleeDeadGcObjIds,
           splitExtraFpKeys,
           writtenHeapKeys,
           localAllocOnly,
@@ -623,7 +635,14 @@ function storeCallSummary(args) {
         thrownPatch = fpRes.thrownPatch;
         freshThrownWriteKeys = fpRes.freshThrownWriteKeys;
         thrownFieldPatch = fpRes.thrownFieldPatch;
+        freshDeadGcKeys = fpRes.freshDeadGcKeys;
         readCellHasRefinedProps = fpRes.readCellHasRefinedProps;
+      }
+      let entryDeadGcObjIds = calleeDeadGcObjIds;
+      if (freshDeadGcKeys && freshDeadGcKeys.size > 0) {
+        const dSet = calleeDeadGcObjIds ? new Set(calleeDeadGcObjIds) : new Set();
+        for (const dk of freshDeadGcKeys) dSet.add(dk);
+        entryDeadGcObjIds = Array.from(dSet);
       }
       let thrownPathClean = true;
       let thrownPathDelta = null;
@@ -747,7 +766,7 @@ function storeCallSummary(args) {
         mayThrow: !!calleeResult.mayThrow,
         heapClean: effHeapClean,
         hasCanonKeyOwners: !!(calleeResult && calleeResult.hasCanonKeyOwners),
-        deadGcObjIds: calleeDeadGcObjIds,
+        deadGcObjIds: entryDeadGcObjIds,
         unaliasedObjIds: calleeUnaliasedObjIds,
         stackAllocChecks: (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0)
           ? (() => {

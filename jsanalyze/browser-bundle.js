@@ -5898,6 +5898,7 @@ module.exports = {
   noteAuxMetaRead: hamt.noteAuxMetaRead,
   noteUntrackedWriteQuery: hamt.noteUntrackedWriteQuery,
   noteUntrackedWriteDelta: hamt.noteUntrackedWriteDelta,
+  noteFreshAllocBeforeRead: hamt.noteFreshAllocBeforeRead,
   overlayGet: hamt.overlayGet,
   overlayGetField: hamt.overlayGetField,
   overlayGetStruct: hamt.overlayGetStruct,
@@ -32841,6 +32842,7 @@ function createReadLog() {
   rl._uwQueries = null;
   rl._uwQueryKeys = null;
   rl._uwWrites = null;
+  rl._freshAllocs = null;
   return rl;
 }
 
@@ -32885,6 +32887,14 @@ function noteUntrackedWriteDelta(overlay, bucketKey, val, keyMeta, joinFn, typeD
       rl._uwWrites.set(bucketKey, { val: nextV, keyMeta: nextK });
     }
   }
+}
+
+function noteFreshAllocBeforeRead(overlay, key) {
+  if (!overlay || overlay._readLog === undefined || !key) return;
+  const rl = overlay._readLog;
+  if (rl.has(key)) return;
+  if (!rl._freshAllocs) rl._freshAllocs = new Set();
+  rl._freshAllocs.add(key);
 }
 
 function overlayMarkFullRead(overlay, key) {
@@ -33122,6 +33132,7 @@ module.exports = {
   noteAuxMetaRead,
   noteUntrackedWriteQuery,
   noteUntrackedWriteDelta,
+  noteFreshAllocBeforeRead,
   overlayGet,
   overlayGetField,
   overlayGetStruct,
@@ -74598,7 +74609,6 @@ function createAlloc(deps) {
     const cell = Object.freeze(cellObj);
     noteObjectAllocation(ctx, state, objId);
     const existingCell = D.overlayGetRaw(state.heap, objId);
-    if (existingCell) D.overlayGet(state.heap, objId);
     let inRecReentry = false;
     if (existingCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
@@ -74665,6 +74675,12 @@ function createAlloc(deps) {
           }
         }
       }
+    }
+    if (!canStrongOverwrite && existingCell) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrongOverwrite && targetObjId === objId &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     const finalCell = canStrongOverwrite
       ? cell
@@ -77164,7 +77180,8 @@ function createCells(deps) {
       cellObj.denseBounded = true;
     }
     const cell = Object.freeze(cellObj);
-    const existing = D.overlayGet(state.heap, objId);
+    PRIM.noteObjectAllocation(ctx, state, objId);
+    const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
@@ -77184,10 +77201,13 @@ function createCells(deps) {
       tag.startsWith('as_') || tag === 'ac' || tag === 'am' || tag === 'af' ||
       tag === 'tr' || tag === 'aw' || tag === 'ts' || tag === 'tsp' || tag === 'sp'));
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
-        (isDeadGcTag || objId.indexOf('@t:') !== -1) &&
+        (isDeadGcTag || objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
         isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrong = true;
-      if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
+      if (ctx.frame) {
+        if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+        ctx.frame.deadGcObjIds.add(objId);
+      }
     }
     let targetObjId = objId;
     if (!canStrong && existing && !inRecReentry &&
@@ -77215,6 +77235,12 @@ function createCells(deps) {
         }
       }
     }
+    if (!canStrong && existing) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrong && targetObjId === objId &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
+    }
     const nextState = canStrong
       ? replaceHeapCell(state, targetObjId, cell, false)
       : writeHeapCell(state, targetObjId, cell);
@@ -77229,7 +77255,8 @@ function createCells(deps) {
   function allocStatefulRegExpCell(ctx, state, instr, tag, reSpec, labels, loc) {
     const objId = siteObjId(ctx, state, instr, tag);
     const cell = makeStatefulRegExpCell(reSpec, labels, loc);
-    const existing = D.overlayGet(state.heap, objId);
+    PRIM.noteObjectAllocation(ctx, state, objId);
+    const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
@@ -77248,7 +77275,16 @@ function createCells(deps) {
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
         isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrong = true;
-      if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
+      if (ctx.frame) {
+        if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+        ctx.frame.deadGcObjIds.add(objId);
+      }
+    }
+    if (!canStrong && existing) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrong &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     const nextState = canStrong
       ? replaceHeapCell(state, objId, cell, false)
@@ -81445,7 +81481,7 @@ function createConstruct(deps) {
     }
     const objId = siteObjId(ctx, state, instr, 'n');
     let thisRef = D.objectRef(objId, typeName, loc);
-    const existingCtorCell = D.overlayGet(state.heap, objId);
+    const existingCtorCell = D.overlayGetRaw(state.heap, objId);
     const preInitRawHeap = D.overlayWithoutReadLog(state.heap);
     let inRecCtor = false;
     if (existingCtorCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
@@ -81474,7 +81510,8 @@ function createConstruct(deps) {
        !ctx.alloc.escapedObjIds.has(objId) &&
        !stateRegsMentionObjId(state, objId, excludeReg));
     if (!canStrongOverwrite && existingCtorCell && !inRecCtor && !ctorInputsMentionObj &&
-        objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+        (objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
+        isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrongOverwrite = true;
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       ctx.frame.deadGcObjIds.add(objId);
@@ -81494,6 +81531,12 @@ function createConstruct(deps) {
     const existedBefore = !!(existingCtorCell && !canStrongOverwrite && !useFreshInit);
     if (useFreshInit) {
       thisRef = D.objectRef(workObjId, typeName, loc);
+    }
+    if (existingCtorCell && !canStrongOverwrite) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrongOverwrite && !D.isDomCellKey(objId) &&
+        !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     noteObjectAllocation(ctx, state, objId);
     let newState;
@@ -119627,7 +119670,7 @@ async function buildCallReturn(args) {
         if (sb.writtenPatch && sb.writtenPatch.size > 0) {
           nextVh = applyWrittenPatchMap(
             nextVh, sb.writtenPatch, sb.freshWriteKeys,
-            vs, ctx, calleeFn && calleeFn.id
+            vs, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
           );
         }
         if (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) {
@@ -119722,7 +119765,7 @@ async function buildCallReturn(args) {
         if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
           thH = applyWrittenPatchMap(
             thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
-            throwSplitState, ctx, calleeFn && calleeFn.id
+            throwSplitState, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
           );
         }
         if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
@@ -120057,7 +120100,7 @@ async function buildCallReturn(args) {
         if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
           thH = applyWrittenPatchMap(
             thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
-            throwSplitState, ctx, calleeFn && calleeFn.id
+            throwSplitState, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
           );
         }
         if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
@@ -122514,6 +122557,7 @@ async function runCalleeWalkAndFixpoint(args) {
         calleeReadLog._uwQueries = null;
         calleeReadLog._uwQueryKeys = null;
         calleeReadLog._uwWrites = null;
+        calleeReadLog._freshAllocs = null;
         delete calleeReadLog._fullScan;
       }
       if (calleeSlotReadLog) calleeSlotReadLog.clear();
@@ -123314,6 +123358,14 @@ async function runCalleeWalkAndFixpoint(args) {
     if (calleeReadLog._fullScan) {
       parentReadLog._fullScan = true;
     } else {
+      if (calleeReadLog._freshAllocs && calleeReadLog._freshAllocs.size > 0) {
+        for (const fk of calleeReadLog._freshAllocs) {
+          if (!parentReadLog.has(fk)) {
+            if (!parentReadLog._freshAllocs) parentReadLog._freshAllocs = new Set();
+            parentReadLog._freshAllocs.add(fk);
+          }
+        }
+      }
       for (const rk of calleeReadLog) {
         parentReadLog.add(rk);
         if (!parentReadLog._full) continue;
@@ -126463,7 +126515,7 @@ function replayAndRemapCalleeResult(args) {
       if (calleeResult.writtenPatch && calleeResult.writtenPatch.size > 0) {
         patchedHeap = applyWrittenPatchMap(
           patchedHeap, calleeResult.writtenPatch, calleeResult.freshWriteKeys,
-          state, ctx, calleeFn && calleeFn.id
+          state, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
         );
         if (writtenKeys) {
           for (const wk of calleeResult.writtenPatch.keys()) writtenKeys.add(wk);
@@ -130931,7 +130983,7 @@ function paramCallabilityTag(v, db) {
 // applying a weak-update join for write-only fresh allocations (`freshWriteKeys`)
 // whenever the cell already exists in `heap` and is still reachable from
 // escaped objects, caller registers, or the call stack.
-function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, calleeFnId) {
+function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, calleeFnId, deadGcObjIds) {
   if (!patchMap || patchMap.size === 0) return heap;
   if (!freshWriteKeys || freshWriteKeys.size === 0) return D.overlayMergeMap(heap, patchMap);
   const inRec = !!(calleeFnId && state && Array.isArray(state.callStack) &&
@@ -130941,10 +130993,11 @@ function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, callee
     if (freshWriteKeys.has(k)) {
       const cur = D.overlayGetRaw(h, k);
       if (cur) {
-        const isDeadUnescaped = !inRec &&
+        const provenDead = !inRec && !!(deadGcObjIds && deadGcObjIds.indexOf(k) !== -1);
+        const isDeadUnescaped = provenDead || (!inRec &&
           !(ctx && ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(k)) &&
           !(state && stateRegsMentionObjId(state, k)) &&
-          !(state && stackHasObjId(state.callStack, k, D.overlayWithoutReadLog(h)));
+          !(state && stackHasObjId(state.callStack, k, D.overlayWithoutReadLog(h))));
         if (!isDeadUnescaped) {
           const rhs = (nv && !nv.isSummary)
             ? Object.freeze(Object.assign({}, nv, { isSummary: true }))
@@ -131807,10 +131860,12 @@ function lookupCallSummary(args) {
       }
       if (e.deadGcObjIds && e.deadGcObjIds.length > 0) {
         for (let di = 0; di < e.deadGcObjIds.length; di++) {
-          if (!isObjIdDeadGarbage(ctx, state, e.deadGcObjIds[di], null)) {
+          const doid = e.deadGcObjIds[di];
+          if (D.overlayGetRaw(rawPreCallHeap, doid) !== undefined &&
+              !isObjIdDeadGarbage(ctx, state, doid, null)) {
             if (trackMiss) {
               lastGuardReason = 'deadGcDiff';
-              if (needGuardDetail) lastGuardDetail = 'deadGc:' + e.deadGcObjIds[di];
+              if (needGuardDetail) lastGuardDetail = 'deadGc:' + doid;
             }
             return false;
           }
@@ -132935,7 +132990,13 @@ function lookupCallSummary(args) {
     if (calleeResult.deadGcObjIds && calleeResult.deadGcObjIds.length > 0) {
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       for (let di = 0; di < calleeResult.deadGcObjIds.length; di++) {
-        ctx.frame.deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
+        const doid = calleeResult.deadGcObjIds[di];
+        ctx.frame.deadGcObjIds.add(doid);
+        if (parentReadLog !== undefined && !parentReadLog.has(doid) &&
+            calleeResult.freshWriteKeys && calleeResult.freshWriteKeys.has(doid)) {
+          if (!parentReadLog._freshAllocs) parentReadLog._freshAllocs = new Set();
+          parentReadLog._freshAllocs.add(doid);
+        }
       }
     }
     if (calleeResult.unaliasedObjIds && calleeResult.unaliasedObjIds.length > 0) {
@@ -133874,8 +133935,10 @@ function buildExitSplitSummaries(args, opts) {
               } else {
                 bWrittenPatch.set(dk, dv);
                 if (D.overlayGetRaw(rawPreCallHeap, dk) === undefined &&
-                    !(calleeReadLog && calleeReadLog.has(dk)) &&
-                    !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:')) {
+                    (!(calleeReadLog && calleeReadLog.has(dk)) ||
+                     (calleeReadLog && calleeReadLog._freshAllocs && calleeReadLog._freshAllocs.has(dk))) &&
+                    !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:') &&
+                    dk.indexOf('#r') === -1 && dk.indexOf('#init') === -1) {
                   if (!bFreshWriteKeys) bFreshWriteKeys = new Set();
                   bFreshWriteKeys.add(dk);
                 } else {
@@ -133920,6 +133983,7 @@ function buildFpSnapshotsAndPatches(opts) {
     rawExitHeap,
     rawThrownHeap,
     calleeReadLog,
+    calleeDeadGcObjIds,
     splitExtraFpKeys,
     writtenHeapKeys,
     localAllocOnly,
@@ -133942,11 +134006,23 @@ function buildFpSnapshotsAndPatches(opts) {
   let thrownPatch = null;
   let freshThrownWriteKeys = null;
   let thrownFieldPatch = null;
+  let freshDeadGcKeys = null;
 
+  const rlFreshAllocs = calleeReadLog && calleeReadLog._freshAllocs;
+  const calleeDeadGcSet = (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0)
+    ? new Set(calleeDeadGcObjIds)
+    : null;
   const fpKeys = new Set(calleeReadLog);
   if (splitExtraFpKeys) {
     for (const sk of splitExtraFpKeys) fpKeys.add(sk);
   }
+  const isFreshDeadSafe = (k) =>
+    !!(rlFreshAllocs && rlFreshAllocs.has(k)) &&
+    (D.overlayGetRaw(rawPreCallHeap, k) === undefined ||
+      !!(calleeDeadGcSet && calleeDeadGcSet.has(k))) &&
+    !(splitExtraFpKeys && splitExtraFpKeys.has(k)) &&
+    !k.startsWith('builtin:') && !k.startsWith('dom:') && !k.startsWith('env:') &&
+    k.indexOf('#r') === -1 && k.indexOf('#init') === -1;
   const isFreshWriteOnly = (k) =>
     D.overlayGetRaw(rawPreCallHeap, k) === undefined &&
     !(calleeReadLog && calleeReadLog.has(k)) &&
@@ -133966,6 +134042,11 @@ function buildFpSnapshotsAndPatches(opts) {
         if (isFreshWriteOnly(wk)) {
           if (!freshWriteKeys) freshWriteKeys = new Set();
           freshWriteKeys.add(wk);
+        } else if (isFreshDeadSafe(wk)) {
+          if (!freshWriteKeys) freshWriteKeys = new Set();
+          freshWriteKeys.add(wk);
+          if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+          freshDeadGcKeys.add(wk);
         } else {
           fpKeys.add(wk);
         }
@@ -133982,6 +134063,11 @@ function buildFpSnapshotsAndPatches(opts) {
         if (isFreshWriteOnly(tk)) {
           if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
           freshThrownWriteKeys.add(tk);
+        } else if (isFreshDeadSafe(tk)) {
+          if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
+          freshThrownWriteKeys.add(tk);
+          if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+          freshDeadGcKeys.add(tk);
         } else {
           fpKeys.add(tk);
         }
@@ -133995,6 +134081,11 @@ function buildFpSnapshotsAndPatches(opts) {
   if (hasUwWrites) fpKeys.add('dom:__untracked_writes__');
   const snapKeys = [];
   for (const rk of fpKeys) {
+    if (isFreshDeadSafe(rk) && !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+      if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+      freshDeadGcKeys.add(rk);
+      continue;
+    }
     if ((localAllocOnly || thrownLocalAllocOnly) &&
         D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
         !rk.startsWith('builtin:') && !rk.startsWith('dom:') && !rk.startsWith('env:') &&
@@ -134237,6 +134328,7 @@ function buildFpSnapshotsAndPatches(opts) {
     thrownPatch,
     freshThrownWriteKeys,
     thrownFieldPatch,
+    freshDeadGcKeys,
     readCellHasRefinedProps,
   };
 }
@@ -134882,6 +134974,11 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
   if (headEntry.ctxSideEffects) {
     entry.ctxSideEffects = mergeCtxSideEffects(entry.ctxSideEffects, headEntry.ctxSideEffects);
   }
+  if (headEntry.deadGcObjIds && headEntry.deadGcObjIds.length > 0) {
+    const dSet = entry.deadGcObjIds ? new Set(entry.deadGcObjIds) : new Set();
+    for (let i = 0; i < headEntry.deadGcObjIds.length; i++) dSet.add(headEntry.deadGcObjIds[i]);
+    entry.deadGcObjIds = Array.from(dSet);
+  }
   if (nextReadSnap.length > 0 || nextFieldReadSnap || nextUwReadSnap) {
     entry.isPureHit = false;
   }
@@ -134890,6 +134987,11 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
 
 function preHeapMatchesHeadReads(preHeap, headEntry) {
   if (!headEntry) return false;
+  if (headEntry.deadGcObjIds && headEntry.deadGcObjIds.length > 0 && preHeap) {
+    for (let i = 0; i < headEntry.deadGcObjIds.length; i++) {
+      if (D.overlayGetRaw(preHeap, headEntry.deadGcObjIds[i]) !== undefined) return false;
+    }
+  }
   if (headEntry.readSnap) {
     const masks = headEntry.readSnapAuxMasks;
     for (let i = 0; i < headEntry.readSnap.length; i += 2) {
@@ -135165,6 +135267,7 @@ function storeCallSummary(args) {
       let thrownPatch = null;
       let freshThrownWriteKeys = null;
       let thrownFieldPatch = null;
+      let freshDeadGcKeys = null;
       const mutatedRefinements = postEp.mutCount !== preEp.mutCount;
       const canFpCache = !isPureStore && canFpCacheBase;
       if (canFpCache) {
@@ -135174,6 +135277,7 @@ function storeCallSummary(args) {
           rawExitHeap,
           rawThrownHeap,
           calleeReadLog,
+          calleeDeadGcObjIds,
           splitExtraFpKeys,
           writtenHeapKeys,
           localAllocOnly,
@@ -135198,7 +135302,14 @@ function storeCallSummary(args) {
         thrownPatch = fpRes.thrownPatch;
         freshThrownWriteKeys = fpRes.freshThrownWriteKeys;
         thrownFieldPatch = fpRes.thrownFieldPatch;
+        freshDeadGcKeys = fpRes.freshDeadGcKeys;
         readCellHasRefinedProps = fpRes.readCellHasRefinedProps;
+      }
+      let entryDeadGcObjIds = calleeDeadGcObjIds;
+      if (freshDeadGcKeys && freshDeadGcKeys.size > 0) {
+        const dSet = calleeDeadGcObjIds ? new Set(calleeDeadGcObjIds) : new Set();
+        for (const dk of freshDeadGcKeys) dSet.add(dk);
+        entryDeadGcObjIds = Array.from(dSet);
       }
       let thrownPathClean = true;
       let thrownPathDelta = null;
@@ -135322,7 +135433,7 @@ function storeCallSummary(args) {
         mayThrow: !!calleeResult.mayThrow,
         heapClean: effHeapClean,
         hasCanonKeyOwners: !!(calleeResult && calleeResult.hasCanonKeyOwners),
-        deadGcObjIds: calleeDeadGcObjIds,
+        deadGcObjIds: entryDeadGcObjIds,
         unaliasedObjIds: calleeUnaliasedObjIds,
         stackAllocChecks: (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0)
           ? (() => {

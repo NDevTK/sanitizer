@@ -1143,7 +1143,6 @@ function createAlloc(deps) {
     const cell = Object.freeze(cellObj);
     noteObjectAllocation(ctx, state, objId);
     const existingCell = D.overlayGetRaw(state.heap, objId);
-    if (existingCell) D.overlayGet(state.heap, objId);
     let inRecReentry = false;
     if (existingCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
@@ -1210,6 +1209,12 @@ function createAlloc(deps) {
           }
         }
       }
+    }
+    if (!canStrongOverwrite && existingCell) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrongOverwrite && targetObjId === objId &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     const finalCell = canStrongOverwrite
       ? cell

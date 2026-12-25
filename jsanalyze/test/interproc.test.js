@@ -1148,6 +1148,48 @@ const tests = [
         JSON.stringify(taintSpot && { hits: taintSpot.summaryHits, miss: taintSpot.summaryMisses, mr: taintSpot.missReasons, hcd: taintSpot.sampleHeapCellDiff }));
     },
   },
+  {
+    name: 'interproc fresh-before-read allocations via deadGcObjIds: cache hits across dead temporaries on mutating callees and sound rejection when escaped/live',
+    fn: async () => {
+      const t = await analyze(`
+        (function() {
+          window.savedBox = null;
+          window.otherRef = null;
+          function makeAndSave(v) {
+            var tmp = { val: v };
+            if (Math.random() > 0.5) tmp.extra = 1;
+            var k = Math.random() > 0.5 ? "val" : "val";
+            var rv = tmp[k];
+            window.savedBox = tmp;
+            return rv;
+          }
+          function run(n) {
+            var v = (n === 2) ? location.hash : "safe";
+            if (n === 1) {
+              // Drop reference to Call 0's tmp -> still present in heap as dead garbage!
+              window.savedBox = null;
+            }
+            if (n === 3) {
+              // Keep Call 2's tainted tmp LIVE in window.otherRef!
+              window.otherRef = window.savedBox;
+              window.savedBox = null;
+            }
+            var r = makeAndSave(v);
+            if (n === 1) document.getElementById("safe").innerHTML = r;
+            if (n === 3) document.getElementById("vuln").innerHTML = window.otherRef.val;
+          }
+          [0, 1, 2, 3].forEach(run);
+        })();
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'fresh-alloc deadGcObjIds test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'n=1 #safe must stay clean while n=3 must reject deadGc cache hit and preserve tainted window.otherRef.val at #vuln, got ' + t.taintFlows.length);
+      const mSpot = t.stats.hotspots.find(h => h.name === 'makeAndSave');
+      assert(mSpot && mSpot.summaryHits >= 1 && mSpot.missReasons && mSpot.missReasons.deadGcDiff >= 1 && !mSpot.missReasons.heapCellDiff,
+        'makeAndSave must hit cache on dead tmp (n=1) with 0 heapCellDiff and reject via deadGcDiff on live tmp (n=3), got ' +
+        JSON.stringify(mSpot && { hits: mSpot.summaryHits, miss: mSpot.summaryMisses, mr: mSpot.missReasons, hk: mSpot.hitKinds, hcd: mSpot.sampleHeapCellDiff }));
+    },
+  },
 ];
 
 module.exports = { tests };

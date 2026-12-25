@@ -377,7 +377,7 @@ function createConstruct(deps) {
     }
     const objId = siteObjId(ctx, state, instr, 'n');
     let thisRef = D.objectRef(objId, typeName, loc);
-    const existingCtorCell = D.overlayGet(state.heap, objId);
+    const existingCtorCell = D.overlayGetRaw(state.heap, objId);
     const preInitRawHeap = D.overlayWithoutReadLog(state.heap);
     let inRecCtor = false;
     if (existingCtorCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
@@ -406,7 +406,8 @@ function createConstruct(deps) {
        !ctx.alloc.escapedObjIds.has(objId) &&
        !stateRegsMentionObjId(state, objId, excludeReg));
     if (!canStrongOverwrite && existingCtorCell && !inRecCtor && !ctorInputsMentionObj &&
-        objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+        (objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
+        isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrongOverwrite = true;
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       ctx.frame.deadGcObjIds.add(objId);
@@ -426,6 +427,12 @@ function createConstruct(deps) {
     const existedBefore = !!(existingCtorCell && !canStrongOverwrite && !useFreshInit);
     if (useFreshInit) {
       thisRef = D.objectRef(workObjId, typeName, loc);
+    }
+    if (existingCtorCell && !canStrongOverwrite) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrongOverwrite && !D.isDomCellKey(objId) &&
+        !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     noteObjectAllocation(ctx, state, objId);
     let newState;

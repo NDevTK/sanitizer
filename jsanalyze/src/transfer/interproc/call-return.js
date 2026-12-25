@@ -110,7 +110,7 @@ async function buildCallReturn(args) {
         if (sb.writtenPatch && sb.writtenPatch.size > 0) {
           nextVh = applyWrittenPatchMap(
             nextVh, sb.writtenPatch, sb.freshWriteKeys,
-            vs, ctx, calleeFn && calleeFn.id
+            vs, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
           );
         }
         if (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) {
@@ -205,7 +205,7 @@ async function buildCallReturn(args) {
         if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
           thH = applyWrittenPatchMap(
             thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
-            throwSplitState, ctx, calleeFn && calleeFn.id
+            throwSplitState, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
           );
         }
         if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
@@ -540,7 +540,7 @@ async function buildCallReturn(args) {
         if (calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) {
           thH = applyWrittenPatchMap(
             thH, calleeResult.thrownPatch, calleeResult.freshThrownWriteKeys,
-            throwSplitState, ctx, calleeFn && calleeFn.id
+            throwSplitState, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
           );
         }
         if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {

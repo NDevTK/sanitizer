@@ -704,6 +704,7 @@ function createReadLog() {
   rl._uwQueries = null;
   rl._uwQueryKeys = null;
   rl._uwWrites = null;
+  rl._freshAllocs = null;
   return rl;
 }
 
@@ -748,6 +749,14 @@ function noteUntrackedWriteDelta(overlay, bucketKey, val, keyMeta, joinFn, typeD
       rl._uwWrites.set(bucketKey, { val: nextV, keyMeta: nextK });
     }
   }
+}
+
+function noteFreshAllocBeforeRead(overlay, key) {
+  if (!overlay || overlay._readLog === undefined || !key) return;
+  const rl = overlay._readLog;
+  if (rl.has(key)) return;
+  if (!rl._freshAllocs) rl._freshAllocs = new Set();
+  rl._freshAllocs.add(key);
 }
 
 function overlayMarkFullRead(overlay, key) {
@@ -985,6 +994,7 @@ module.exports = {
   noteAuxMetaRead,
   noteUntrackedWriteQuery,
   noteUntrackedWriteDelta,
+  noteFreshAllocBeforeRead,
   overlayGet,
   overlayGetField,
   overlayGetStruct,

@@ -59,10 +59,12 @@ function lookupCallSummary(args) {
       }
       if (e.deadGcObjIds && e.deadGcObjIds.length > 0) {
         for (let di = 0; di < e.deadGcObjIds.length; di++) {
-          if (!isObjIdDeadGarbage(ctx, state, e.deadGcObjIds[di], null)) {
+          const doid = e.deadGcObjIds[di];
+          if (D.overlayGetRaw(rawPreCallHeap, doid) !== undefined &&
+              !isObjIdDeadGarbage(ctx, state, doid, null)) {
             if (trackMiss) {
               lastGuardReason = 'deadGcDiff';
-              if (needGuardDetail) lastGuardDetail = 'deadGc:' + e.deadGcObjIds[di];
+              if (needGuardDetail) lastGuardDetail = 'deadGc:' + doid;
             }
             return false;
           }
@@ -1187,7 +1189,13 @@ function lookupCallSummary(args) {
     if (calleeResult.deadGcObjIds && calleeResult.deadGcObjIds.length > 0) {
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       for (let di = 0; di < calleeResult.deadGcObjIds.length; di++) {
-        ctx.frame.deadGcObjIds.add(calleeResult.deadGcObjIds[di]);
+        const doid = calleeResult.deadGcObjIds[di];
+        ctx.frame.deadGcObjIds.add(doid);
+        if (parentReadLog !== undefined && !parentReadLog.has(doid) &&
+            calleeResult.freshWriteKeys && calleeResult.freshWriteKeys.has(doid)) {
+          if (!parentReadLog._freshAllocs) parentReadLog._freshAllocs = new Set();
+          parentReadLog._freshAllocs.add(doid);
+        }
       }
     }
     if (calleeResult.unaliasedObjIds && calleeResult.unaliasedObjIds.length > 0) {

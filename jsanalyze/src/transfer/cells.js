@@ -344,7 +344,8 @@ function createCells(deps) {
       cellObj.denseBounded = true;
     }
     const cell = Object.freeze(cellObj);
-    const existing = D.overlayGet(state.heap, objId);
+    PRIM.noteObjectAllocation(ctx, state, objId);
+    const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
@@ -364,10 +365,13 @@ function createCells(deps) {
       tag.startsWith('as_') || tag === 'ac' || tag === 'am' || tag === 'af' ||
       tag === 'tr' || tag === 'aw' || tag === 'ts' || tag === 'tsp' || tag === 'sp'));
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
-        (isDeadGcTag || objId.indexOf('@t:') !== -1) &&
+        (isDeadGcTag || objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
         isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrong = true;
-      if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
+      if (ctx.frame) {
+        if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+        ctx.frame.deadGcObjIds.add(objId);
+      }
     }
     let targetObjId = objId;
     if (!canStrong && existing && !inRecReentry &&
@@ -395,6 +399,12 @@ function createCells(deps) {
         }
       }
     }
+    if (!canStrong && existing) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrong && targetObjId === objId &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
+    }
     const nextState = canStrong
       ? replaceHeapCell(state, targetObjId, cell, false)
       : writeHeapCell(state, targetObjId, cell);
@@ -409,7 +419,8 @@ function createCells(deps) {
   function allocStatefulRegExpCell(ctx, state, instr, tag, reSpec, labels, loc) {
     const objId = siteObjId(ctx, state, instr, tag);
     const cell = makeStatefulRegExpCell(reSpec, labels, loc);
-    const existing = D.overlayGet(state.heap, objId);
+    PRIM.noteObjectAllocation(ctx, state, objId);
+    const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
@@ -428,7 +439,16 @@ function createCells(deps) {
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
         isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrong = true;
-      if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
+      if (ctx.frame) {
+        if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+        ctx.frame.deadGcObjIds.add(objId);
+      }
+    }
+    if (!canStrong && existing) {
+      D.overlayGet(state.heap, objId);
+    } else if (canStrong &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
+      D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     const nextState = canStrong
       ? replaceHeapCell(state, objId, cell, false)

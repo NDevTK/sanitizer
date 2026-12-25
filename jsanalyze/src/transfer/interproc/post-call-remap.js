@@ -512,7 +512,7 @@ function replayAndRemapCalleeResult(args) {
       if (calleeResult.writtenPatch && calleeResult.writtenPatch.size > 0) {
         patchedHeap = applyWrittenPatchMap(
           patchedHeap, calleeResult.writtenPatch, calleeResult.freshWriteKeys,
-          state, ctx, calleeFn && calleeFn.id
+          state, ctx, calleeFn && calleeFn.id, calleeResult.deadGcObjIds
         );
         if (writtenKeys) {
           for (const wk of calleeResult.writtenPatch.keys()) writtenKeys.add(wk);
