@@ -9,6 +9,7 @@
 const { OP } = require('../ir.js');
 const D = require('../domain.js');
 const GEN = require('../generations.js');
+const RX = require('../regex.js');
 const SMT = require('../smt.js');
 const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
@@ -586,14 +587,31 @@ function createEvalOps(deps) {
         obj0.objId.endsWith('.prototype') &&
         kv0 && kv0.kind === D.V.CONCRETE && typeof kv0.value === 'string') {
       const pc = D.overlayGet(state.heap, obj0.objId);
+      const protoType = obj0.objId.slice('builtin:'.length, -'.prototype'.length);
+      const ks0 = kv0.value;
       if (!(pc && D.cellMeta(pc, 'hasDeletedProp'))) {
-        const protoType = obj0.objId.slice('builtin:'.length, -'.prototype'.length);
         const tDesc = db.types[protoType];
-        const ks0 = kv0.value;
         if (ks0 === 'constructor' ||
-            (protoType === 'Object' && ks0 === '__proto__') ||
+            (protoType === 'Object' && OBJECT_PROTO_KEYS.indexOf(ks0) !== -1) ||
             (tDesc && tDesc.methods && Object.prototype.hasOwnProperty.call(tDesc.methods, ks0))) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+      }
+      // ECMA-262 §20.1.3: `Object.prototype` has `[[Prototype]] === null` and a
+      // closed standard own-property set (`OBJECT_PROTO_KEYS`). When unpolluted
+      // for `ks0`, both `hasOwnProperty` and `in` are provably `false`.
+      if (protoType === 'Object' && OBJECT_PROTO_KEYS.indexOf(ks0) === -1) {
+        const hasPcField = !!(pc && (
+          (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, ks0)) ||
+          (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, ks0)) ||
+          (pc.setters && Object.prototype.hasOwnProperty.call(pc.setters, ks0)) ||
+          D.cellMeta(pc, 'any') ||
+          D.cellMeta(pc, 'widened') ||
+          D.cellMeta(pc, 'opaqueSource') ||
+          (D.cellMeta(pc, 'computedWrite') && cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), ks0))
+        ));
+        if (!hasPcField) {
+          return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
         }
       }
     }
@@ -2016,6 +2034,16 @@ function createEvalOps(deps) {
         }
         if ((effCell.kind === 'URL' || effVal.typeName === 'URL') && effCell.fields && effCell.fields.href) {
           return wrapObjVia(state, effCell.fields.href);
+        }
+        if (effCell.kind === 'RegExp') {
+          const reMeta = D.cellMeta(effCell, 'regexVal');
+          if (reMeta && reMeta.kind === D.V.CONCRETE && reMeta.value && typeof reMeta.value === 'object') {
+            const src = RX.regexSourceOf(reMeta.value);
+            if (src) {
+              const s = '/' + (src.pattern || '(?:)') + '/' + (src.flags || '');
+              return wrapObjVia(state, D.withFormula(D.concrete(s, 'string', loc, reMeta.labels), SMT.mkConst(s)), reMeta._via);
+            }
+          }
         }
         if (effVal.typeName && ERROR_CTORS.has(effVal.typeName) && effCell.fields) {
           const nm = effCell.fields.name && effCell.fields.name.kind === D.V.CONCRETE

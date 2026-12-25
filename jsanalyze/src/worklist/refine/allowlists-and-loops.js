@@ -1118,16 +1118,23 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProve
 // The parsed regex (src/regex.js) denoted by a concrete regex Value, or
 // null when the value is not a regex or the pattern is outside what the
 // front end understands (then NO fact may be drawn from it).
-function parsedRegexOf(reVal) {
-  if (!reVal || reVal.kind !== D.V.CONCRETE || !reVal.value || typeof reVal.value !== 'object') return null;
-  const parsed = RX.parseValue(reVal.value);
+function parsedRegexOf(reVal, state) {
+  let eff = reVal;
+  if (eff && eff.kind === D.V.OBJECT && eff.objId && state && state.heap) {
+    const cell = D.overlayGet(state.heap, eff.objId);
+    if (cell && cell.kind === 'RegExp') {
+      eff = D.cellMeta(cell, 'regexVal');
+    }
+  }
+  if (!eff || eff.kind !== D.V.CONCRETE || !eff.value || typeof eff.value !== 'object') return null;
+  const parsed = RX.parseValue(eff.value);
   return parsed && parsed.ok ? parsed : null;
 }
 
 // True iff a successful match of `reVal` proves the WHOLE subject is
 // exactly `http:` or `https:` (any ASCII case).
-function isSafeUrlProtocolRegex(reVal) {
-  const parsed = parsedRegexOf(reVal);
+function isSafeUrlProtocolRegex(reVal, state) {
+  const parsed = parsedRegexOf(reVal, state);
   if (!parsed) return false;
   const g = RX.guardSummary(parsed);
   if (!g.wholeString) return false;
@@ -1662,8 +1669,8 @@ function refineByConcreteAllowlist(state, defs, targetReg, allowedVals, opts) {
 // from start-anchored patterns, and `^` (non-multiline) can only match
 // at index 0, so a successful match implies the scan covered the whole
 // string even when `lastIndex` was not 0.
-function sanitizesForAnchoredRegex(reVal) {
-  const parsed = parsedRegexOf(reVal);
+function sanitizesForAnchoredRegex(reVal, state) {
+  const parsed = parsedRegexOf(reVal, state);
   if (!parsed) return null;
   const facts = TF.factsFromRegexGuard(parsed);
   return facts ? Array.from(facts) : null;

@@ -57,7 +57,7 @@ function createStringReplaceBuiltins(deps, helpers) {
       if (hasHeapRePat) {
         state = updateRegExpCellLastIndex(ctx, state, patArg, m, weak, loc);
       }
-      const patReValue = regexValueOf(patArg);
+      const patReValue = regexValueOf(patArg, state);
       const patParsed = patReValue ? RX.parseValue(patReValue) : null;
       const reInfo = patParsed && patParsed.source
         ? { pattern: patParsed.source.pattern, flags: patParsed.source.flags }
@@ -66,7 +66,7 @@ function createStringReplaceBuiltins(deps, helpers) {
         if (reInfo && reInfo.flags.indexOf('g') === -1) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
-        if (heapReEntries) {
+        if (!reInfo && heapReEntries) {
           const allNonGlobal = heapReEntries.every(e =>
             e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
             e.cell.fields.global.value === false

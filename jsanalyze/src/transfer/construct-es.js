@@ -105,7 +105,7 @@ function isDefinitelyNonIterablePrim(v, allowString) {
 function createConstructEs(deps) {
   const {
     ERROR_CTORS, hasOwn, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
-    collectReachableHeapTaint, invokeCalleeValue, buildConcreteRegExpValue, isArrayCell, isMapCell,
+    collectReachableHeapTaint, invokeCalleeValue, buildConcreteRegExpValue, allocStatefulRegExpCell, isArrayCell, isMapCell,
     isSetCell, isGeneratorCell, mapKeyForValue, weakKeyForValue, collectSetElements,
     collectMapEntries, collectWebPairEntries, dedupPushSetItem, computeSetSize, computeMapSize,
     inspectArrayCell, allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow,
@@ -1076,8 +1076,15 @@ function createConstructEs(deps) {
     // concrete RegExp lattice value so `.test()`, `.exec()`, `.match()`, `.matchAll()`,
     // `.replace()`, and anchored validation/protocol guards work identically to literals.
     if (ctorBuiltin === 'RegExp') {
-      const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
-      if (reVal) return { state, value: reVal };
+      const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc, state);
+      if (reVal) {
+        const flags = (reVal.value && typeof reVal.value.flags === 'string') ? reVal.value.flags : '';
+        if (flags.indexOf('g') !== -1 || flags.indexOf('y') !== -1) {
+          const allocated = allocStatefulRegExpCell(ctx, state, instr, 'nre', reVal.value, reVal.labels, loc);
+          return { state: allocated.state, value: allocated.ref };
+        }
+        return { state, value: reVal };
+      }
       const patArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete('(?:)', 'string', loc);
       const flgArg = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete('', 'string', loc);
       const isSymVal = (v) => !!(v && ((v.kind === D.V.CONCRETE && typeof v.value === 'symbol') ||

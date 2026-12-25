@@ -816,13 +816,12 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
         return { state: res.state, value: res.ref };
       }
-      const sepReValue = regexValueOf(sepArg);
+      const sepReValue = regexValueOf(sepArg, state);
       const sepRe = (sepReValue && tv.kind === D.V.CONCRETE && typeof tv.value === 'string')
         ? nativeRegexFor(ctx, sepReValue, tv.value, loc)
         : null;
       if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' &&
-          sepArg && sepArg.kind === D.V.CONCRETE &&
-          (typeof sepArg.value === 'string' || sepRe) &&
+          ((sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string') || sepRe) &&
           (!limArg || (limArg.kind === D.V.CONCRETE && (limArg.value === undefined || typeof limArg.value === 'number')))) {
         const lim = (limArg && typeof limArg.value === 'number') ? (limArg.value >>> 0) : undefined;
         const realSep = sepRe || sepArg.value;

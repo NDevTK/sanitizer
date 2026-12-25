@@ -16,6 +16,7 @@ const { createScopedRegistry } = require('./registry.js');
 const D = require('./domain.js');
 const { REASONS } = require('./assumptions.js');
 const TDB = require('./typedb.js');
+const RX = require('./regex.js');
 const SMT = require('./smt.js');
 const { profilerRecordOpaqueCall } = require('./pipeline/context.js');
 const {
@@ -240,6 +241,13 @@ async function applyYield(ctx, state, instr) {
 
 function applyConst(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
+  if (instr.value && typeof instr.value === 'object') {
+    const reSrc = RX.regexSourceOf(instr.value);
+    if (reSrc && (reSrc.flags.indexOf('g') !== -1 || reSrc.flags.indexOf('y') !== -1)) {
+      const allocated = allocStatefulRegExpCell(ctx, state, instr, 're', instr.value, D.EMPTY_LABELS, loc);
+      return D.setReg(allocated.state, instr.dest, allocated.ref);
+    }
+  }
   // Concrete literals get an SMT formula immediately so any
   // downstream expression involving this register has a complete
   // symbolic representation. Booleans / numbers / strings all
@@ -1370,6 +1378,7 @@ const {
   isArrayCell,
   inspectArrayCell,
   allocArrayFromValues,
+  allocStatefulRegExpCell,
   isMapCell,
   isSetCell,
   isGeneratorCell,
@@ -1577,7 +1586,7 @@ const {
 } = _reg.register('builtins', createBuiltins(_reg.scopedView('builtins', [
   'DEFAULT_ITERATOR_METHOD', 'ERROR_CTORS',
   'PROMISE_METHODS',
-  'allocArrayFromValues', 'allocChildSym', 'allocSourceSym', 'applyCallWrites',
+  'allocArrayFromValues', 'allocChildSym', 'allocSourceSym', 'allocStatefulRegExpCell', 'applyCallWrites',
   'applyConstructValue', 'buildConcreteRegExpValue', 'builtinInstanceTypeOfCtor', 'builtinProtoId', 'classifyBlobMime', 'tryCompileDynamicFunction',
   'coerceObjectToPrimitive', 'coerceTypedArrayWriteVal', 'collectMapEntries', 'collectReachableHeapTaint',
   'collectSetElements', 'collectWebPairEntries', 'dbType',
@@ -1605,7 +1614,7 @@ const {
 } = _reg.register('construct-es', createConstructEs(_reg.scopedView('construct-es', [
   'ERROR_CTORS', 'hasOwn', 'mergeLabelSets', 'unwrapPromiseValue',
   'wrapPromiseValue', 'collectReachableHeapTaint', 'invokeCalleeValue',
-  'buildConcreteRegExpValue', 'isArrayCell', 'isMapCell', 'isSetCell',
+  'buildConcreteRegExpValue', 'allocStatefulRegExpCell', 'isArrayCell', 'isMapCell', 'isSetCell',
   'isGeneratorCell', 'mapKeyForValue', 'weakKeyForValue', 'collectSetElements',
   'collectMapEntries', 'collectWebPairEntries', 'dedupPushSetItem',
   'computeSetSize', 'computeMapSize', 'inspectArrayCell', 'allocArrayFromValues',

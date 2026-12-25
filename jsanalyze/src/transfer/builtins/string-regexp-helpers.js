@@ -289,13 +289,34 @@ function createStringRegexpHelpers(deps) {
     );
   }
 
-  // The concrete regex value object behind an abstract Value, or null.
-  function regexValueOf(v) {
-    if (!v || v.kind !== D.V.CONCRETE || !v.value || typeof v.value !== 'object') return null;
-    return RX.regexSourceOf(v.value) ? v.value : null;
+  // Resolve a concrete RegExp target from either a stateless `D.V.CONCRETE`
+  // RegExp value or a single-target `kind: 'RegExp'` heap cell carrying
+  // `meta.regexVal`. Returns `{ value, objId, cell }` or null.
+  function resolveRegexTarget(state, v) {
+    if (!v) return null;
+    if (v.kind === D.V.CONCRETE && v.value && typeof v.value === 'object') {
+      return RX.regexSourceOf(v.value) ? { value: v.value, objId: null, cell: null } : null;
+    }
+    if (v.kind === D.V.OBJECT && v.objId && state && state.heap) {
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (cell && cell.kind === 'RegExp') {
+        const rm = D.cellMeta(cell, 'regexVal');
+        if (rm && rm.kind === D.V.CONCRETE && rm.value && typeof rm.value === 'object' &&
+            RX.regexSourceOf(rm.value)) {
+          return { value: rm.value, objId: v.objId, cell };
+        }
+      }
+    }
+    return null;
   }
 
-  // Heap-allocated `kind: 'RegExp'` cell helper (for `new RegExp(dyn, flags)`):
+  // The concrete regex value object behind an abstract Value, or null.
+  function regexValueOf(v, state) {
+    const tgt = resolveRegexTarget(state, v);
+    return tgt ? tgt.value : null;
+  }
+
+  // Heap-allocated `kind: 'RegExp'` cell helper (for stateful `/g`/`/y` and `new RegExp(dyn, flags)`):
   // per ECMA-262, `.test()` / `.exec()` advance or reset `lastIndex` when global
   // or sticky, while `String.prototype.match/replace/replaceAll` reset `lastIndex`
   // to 0 for global regexes and advance/reset it for non-global sticky regexes.
@@ -331,6 +352,15 @@ function createStringRegexpHelpers(deps) {
       if (flgVal && flgVal.kind === D.V.CONCRETE && typeof flgVal.value === 'string') {
         isGlobal = flgVal.value.indexOf('g') !== -1;
         isSticky = flgVal.value.indexOf('y') !== -1;
+      } else {
+        const rm = D.cellMeta(cell, 'regexVal');
+        if (rm && rm.kind === D.V.CONCRETE && rm.value && typeof rm.value === 'object') {
+          const src = RX.regexSourceOf(rm.value);
+          if (src) {
+            isGlobal = src.flags.indexOf('g') !== -1;
+            isSticky = src.flags.indexOf('y') !== -1;
+          }
+        }
       }
       const prev = (cell.fields && cell.fields.lastIndex) || D.concrete(0, 'number', loc);
       let next = null;
@@ -599,6 +629,7 @@ function createStringRegexpHelpers(deps) {
     coerceStringArgForNoOp,
     nativeRegexFor,
     withinFoldLimit,
+    resolveRegexTarget,
     regexValueOf,
     collectRegExpHeapCells,
     updateRegExpCellLastIndex,

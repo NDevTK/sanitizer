@@ -282,7 +282,7 @@ function createSelectors(deps) {
     return true;
   }
 
-  function buildConcreteRegExpValue(patArg, flagsArg, loc) {
+  function buildConcreteRegExpValue(patArg, flagsArg, loc, state) {
     const p = unwrapPromiseValue(patArg);
     const f = flagsArg !== undefined ? unwrapPromiseValue(flagsArg) : null;
     let patStr = null;
@@ -298,6 +298,18 @@ function createSelectors(deps) {
       } else if (typeof p.value.pattern === 'string') {
         patStr = p.value.pattern;
         flagStr = typeof p.value.flags === 'string' ? p.value.flags : '';
+      }
+    } else if (p.kind === D.V.OBJECT && p.objId && state && state.heap) {
+      const pc = D.overlayGet(state.heap, p.objId);
+      if (pc && pc.kind === 'RegExp') {
+        const rv = D.cellMeta(pc, 'regexVal');
+        if (rv && rv.kind === D.V.CONCRETE && rv.value && typeof rv.value === 'object') {
+          const src = RX.regexSourceOf(rv.value);
+          if (src) {
+            patStr = src.pattern;
+            flagStr = src.flags;
+          }
+        }
       }
     }
     if (patStr === null) return null;

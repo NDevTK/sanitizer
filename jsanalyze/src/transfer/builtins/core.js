@@ -19,7 +19,7 @@ function createCoreBuiltins(deps) {
     ERROR_CTORS, PROMISE_METHODS,
     hasOwn, dbType, mergeLabelSets, unwrapPromiseValue, wrapPromiseValue,
     collectReachableHeapTaint, extractValueFormula, formulaForValue,
-    isStringLikeValue, buildConcreteRegExpValue,
+    isStringLikeValue, buildConcreteRegExpValue, allocStatefulRegExpCell,
     propLookupForVariant, writeHeapCell,
     invokeCalleeValue, expandSpreadArgs, getSpreadTail, withSpreadTail, siteObjId,
     coerceObjectToPrimitive,
@@ -1794,8 +1794,27 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     }
   
     if (effectiveName === 'RegExp' && isDirectOrWin) {
-      const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc);
-      if (reVal) return { state, value: reVal };
+      const p0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const f1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+      const f1Undef = !f1 || (f1.kind === D.V.CONCRETE && f1.value === undefined);
+      // ECMA-262 §22.2.3.1: RegExp(re) with no flags argument returns `re` unchanged
+      // when `re` is already a RegExp instance with untampered `.constructor`.
+      if (f1Undef && p0 && p0.kind === D.V.OBJECT && p0.objId) {
+        const pc = D.overlayGet(state.heap, p0.objId);
+        if (pc && pc.kind === 'RegExp' && !(pc.fields && hasOwn(pc.fields, 'constructor')) &&
+            !(pc.getters && hasOwn(pc.getters, 'constructor'))) {
+          return { state, value: p0 };
+        }
+      }
+      const reVal = buildConcreteRegExpValue(effectiveArgs[0], effectiveArgs[1], loc, state);
+      if (reVal) {
+        const flags = (reVal.value && typeof reVal.value.flags === 'string') ? reVal.value.flags : '';
+        if (flags.indexOf('g') !== -1 || flags.indexOf('y') !== -1) {
+          const allocated = allocStatefulRegExpCell(ctx, state, instr, 'nre', reVal.value, reVal.labels, loc);
+          return { state: allocated.state, value: allocated.ref };
+        }
+        return { state, value: reVal };
+      }
       return null;
     }
 
@@ -2943,6 +2962,18 @@ async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effe
     // return the internal `[[PrimitiveValue]]` per ECMA-262 §22.1.3.28 / §22.1.3.34.
     if (tv.kind === D.V.OBJECT && tv.objId && state && state.heap) {
       const bc = D.overlayGet(state.heap, tv.objId);
+      if (bc && bc.kind === 'RegExp' && m === 'toString') {
+        const rm = D.cellMeta(bc, 'regexVal');
+        if (rm && rm.kind === D.V.CONCRETE && rm.value && typeof rm.value === 'object') {
+          const src = RX.regexSourceOf(rm.value);
+          if (src) {
+            const s = '/' + (src.pattern || '(?:)') + '/' + (src.flags || '');
+            let out = D.withFormula(D.concrete(s, 'string', loc, rm.labels), SMT.mkConst(s));
+            if (rm.assumptionIds && rm.assumptionIds.length > 0) out = D.withAssumptionIds(out, rm.assumptionIds);
+            return { state, value: out };
+          }
+        }
+      }
       const bp = D.cellMeta(bc, 'primitiveValue');
       if (bp && bp.kind !== D.V.BOTTOM) {
         if (m === 'valueOf' || (m === 'toString' && tv.typeName === 'String')) {

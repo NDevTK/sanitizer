@@ -86,6 +86,20 @@ function createCells(deps) {
     domCellRead,
   } = deps;
 
+  function makeStatefulRegExpCell(reSpec, labels, loc) {
+    const fields = Object.create(null);
+    fields.lastIndex = D.concrete(0, 'number', loc);
+    const meta = Object.create(null);
+    meta.regexVal = D.concrete(reSpec, 'RegExp', loc, labels || D.EMPTY_LABELS);
+    return Object.freeze({
+      kind: 'RegExp',
+      fields: Object.freeze(fields),
+      meta: Object.freeze(meta),
+      typeName: 'RegExp',
+      origin: loc,
+    });
+  }
+
   // --- Heap cell mutation primitives --------------------------------------
 
   function writeHeapCell(state, objId, cell, preserveNonSummary) {
@@ -347,6 +361,43 @@ function createCells(deps) {
       ? replaceHeapCell(state, targetObjId, cell, false)
       : writeHeapCell(state, targetObjId, cell);
     return { state: nextState, ref: D.objectRef(targetObjId, 'Array', loc) };
+  }
+
+  // Allocate a stateful `kind: 'RegExp'` heap cell for a `/g` or `/y` RegExp
+  // literal or `new RegExp` / `RegExp()` call (ECMA-262 §13.2.8.4, §22.2.3.1).
+  // Tracks `lastIndex` in `fields.lastIndex` with exact `meta.regexVal`; falls
+  // back to summary joining if an earlier live instance from the same site
+  // escaped or remains reachable.
+  function allocStatefulRegExpCell(ctx, state, instr, tag, reSpec, labels, loc) {
+    const objId = siteObjId(ctx, state, instr, tag);
+    const cell = makeStatefulRegExpCell(reSpec, labels, loc);
+    const existing = D.overlayGet(state.heap, objId);
+    let inRecReentry = false;
+    if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
+      let seenCur = 0;
+      for (let ci = 0; ci < state.callStack.length; ci++) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+          seenCur++;
+          if (seenCur > 1) { inRecReentry = true; break; }
+        }
+      }
+    }
+    const excludeReg = (!inRecReentry && instr && instr.dest) ? instr.dest : null;
+    let canStrong = !existing ||
+      (!inRecReentry &&
+       !ctx.alloc.escapedObjIds.has(objId) &&
+       !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId, excludeReg)));
+    if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
+        isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+      canStrong = true;
+      if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
+    }
+    const nextState = canStrong
+      ? replaceHeapCell(state, objId, cell, false)
+      : writeHeapCell(state, objId, cell);
+    let ref = D.objectRef(objId, 'RegExp', loc);
+    if (labels && labels.size > 0) ref = D.withLabels(ref, labels);
+    return { state: nextState, ref };
   }
 
   function isMapCell(tv, cell) {
@@ -1637,6 +1688,7 @@ function createCells(deps) {
     isStaticDocQueryEmpty,
     markDomAttrsDirty,
     coerceTypedArrayWriteVal,
+    allocStatefulRegExpCell,
   };
 }
 

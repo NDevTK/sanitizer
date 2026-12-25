@@ -1143,6 +1143,25 @@ function createGetProp(deps, hooks) {
             }
           }
         }
+        // ECMA-262 §22.2.6: RegExp.prototype accessor getters (`source`, `flags`,
+        // `global`, `ignoreCase`, `multiline`, `dotAll`, `unicode`, `unicodeSets`,
+        // `sticky`, `hasIndices`) read internal slots of stateful RegExp cells
+        // before falling back to generic opaque TypeDB `RegExp` properties.
+        if (!propAbsentOwn && cell && cell.kind === 'RegExp') {
+          const reMeta = D.cellMeta(cell, 'regexVal');
+          if (reMeta && reMeta.kind === D.V.CONCRETE && reMeta.value && typeof reMeta.value === 'object') {
+            const rpCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:RegExp.prototype') : null;
+            const rpTampered = !!(rpCell && (
+              (rpCell.fields && hasOwn(rpCell.fields, instr.propName)) ||
+              (rpCell.getters && hasOwn(rpCell.getters, instr.propName)) ||
+              D.cellMeta(rpCell, 'computedWrite')
+            ));
+            if (!rpTampered) {
+              const reProp = concreteRegExpProp(reMeta, instr.propName, loc);
+              if (reProp) return reProp;
+            }
+          }
+        }
         // If the heap object carries a known non-plain TypeDB type
         // (e.g. a host instance subclass), consult the TypeDB before
         // falling back to `undefined`.

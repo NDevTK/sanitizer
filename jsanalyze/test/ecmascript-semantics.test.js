@@ -713,6 +713,59 @@ const tests = [
         'both unencoded split("&") and encodeURI split("&") must remain multi-piece reachable');
     },
   },
+
+  {
+    name: 'ECMA §13.2.8.4 / §22.2.5.2.2 stateful RegExp lastIndex stepping and §20.1.3 Object.prototype closed-key check',
+    async fn() {
+      // 1. Exact global/sticky exec(), test(), match(), matchAll(), accessors, toString(), and Object.prototype hasOwnProperty.
+      const rExact = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var child = /(\\[[^[\\]]*])/g;',
+        'if (!child.global || child.sticky || child.flags !== "g" || String(child) !== "/(\\\\[[^[\\\\]]*])/g") eval(raw);',
+        'var sameRe = RegExp(child); sameRe.lastIndex = 4; if (child.lastIndex !== 4) eval(raw); sameRe.lastIndex = 0;',
+        'var key = "a[__proto__][cmd]";',
+        'var keys = ["a"];',
+        'var seg, i = 0;',
+        'while ((seg = child.exec(key)) !== null && i < 5) {',
+        '  i += 1;',
+        '  keys.push(seg[1]);',
+        '}',
+        'if (keys.length !== 3 || keys[1] !== "[__proto__]" || keys[2] !== "[cmd]" || child.lastIndex !== 0) eval(raw);',
+        // Manual lastIndex + sticky /y matching.
+        'var sy = /[a-z]+/y;',
+        'sy.lastIndex = 2;',
+        'var m1 = sy.exec("12abc34");',
+        'if (!m1 || m1[0] !== "abc" || sy.lastIndex !== 5) eval(raw);',
+        'if (sy.test("12abc34") !== false || sy.lastIndex !== 0) eval(raw);',
+        // match(/g) resets lastIndex to 0; matchAll(/g) starts at lastIndex without mutating it.
+        'var rg = /a/g;',
+        'rg.lastIndex = 2;',
+        'var ma = Array.from("ababa".matchAll(rg));',
+        'if (ma.length !== 2 || rg.lastIndex !== 2) eval(raw);',
+        'if ("ababa".match(rg).length !== 3 || rg.lastIndex !== 0) eval(raw);',
+        // Closed Object.prototype own-key check when unpolluted.
+        'var has = Object.prototype.hasOwnProperty;',
+        'if (!has.call(Object.prototype, "__proto__") || !has.call(Object.prototype, "toString")) eval(raw);',
+        'if (has.call(Object.prototype, "cmd")) eval(raw);',
+      ].join('\n'), { z3: false });
+      assertEqual(rExact.partial, false);
+      assertEqual(rExact.taintFlows.length, 0,
+        'stateful RegExp lastIndex stepping and unpolluted Object.prototype hasOwnProperty must fold cleanly with 0 FPs');
+
+      // 2. Soundness: mutated Object.prototype property and dynamic lastIndex must stay reachable.
+      const rSound = await analyze([
+        'var raw = location.hash.slice(1);',
+        'Object.prototype.cmd = 1;',
+        'if (Object.prototype.hasOwnProperty.call(Object.prototype, "cmd")) eval(raw);',
+        'var r = /a/g;',
+        'r.lastIndex = location.search ? 0 : 2;',
+        'if (r.test("aba")) document.getElementById("s").innerHTML = raw;',
+      ].join('\n'), { z3: false });
+      assertEqual(rSound.partial, false);
+      assertEqual(rSound.taintFlows.length, 2,
+        'polluted Object.prototype key and branching lastIndex must remain reachable');
+    },
+  },
 ];
 
 module.exports = { tests };

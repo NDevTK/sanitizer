@@ -31,9 +31,10 @@ function createStringMatchBuiltins(deps, helpers) {
   } = deps;
   const {
     concreteToString,
+    isNumericCoercionThrow,
     optionalCaptureGroupIndices,
     nativeRegexFor,
-    regexValueOf,
+    resolveRegexTarget,
     collectRegExpHeapCells,
     updateRegExpCellLastIndex,
     regexTestPredicate,
@@ -41,20 +42,86 @@ function createStringMatchBuiltins(deps, helpers) {
     attachMatchMetadata,
   } = helpers;
 
+  function readConcreteLastIndex(cell, loc) {
+    if (!cell || cell.isSummary || D.cellMeta(cell, 'widened') ||
+        D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'opaqueSource')) {
+      return { exact: false, threw: false, idx: 0, prevVal: null };
+    }
+    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, 'lastIndex')) {
+      return { exact: false, threw: false, idx: 0, prevVal: null };
+    }
+    const liVal = (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, 'lastIndex'))
+      ? unwrapPromiseValue(cell.fields.lastIndex)
+      : D.concrete(0, 'number', loc);
+    if (isNumericCoercionThrow(liVal)) {
+      return { exact: false, threw: true, idx: 0, prevVal: liVal };
+    }
+    if (liVal && liVal.kind === D.V.CONCRETE &&
+        (typeof liVal.value === 'number' || typeof liVal.value === 'string' ||
+         typeof liVal.value === 'boolean' || liVal.value === null || liVal.value === undefined)) {
+      const num = Number(liVal.value);
+      const idx = (Number.isNaN(num) || num <= 0)
+        ? 0
+        : (num >= 9007199254740991 ? 9007199254740991 : Math.trunc(num));
+      return { exact: true, threw: false, idx, prevVal: liVal };
+    }
+    return { exact: false, threw: false, idx: 0, prevVal: liVal };
+  }
+
+  function writeLastIndex(ctx, state, objId, prevVal, nextNum, weak, loc) {
+    const nextVal = D.concrete(nextNum, 'number', loc);
+    const finalVal = (weak && prevVal) ? D.join(prevVal, nextVal, ctx.typeDB) : nextVal;
+    return writeHeapField(state, objId, 'lastIndex', finalVal);
+  }
+
   async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 9c. RegExp.prototype.test(str): concrete eval + sound SMT string-theory predicates ---
-    if (m === 'test' && regexValueOf(tv)) {
-      const parsed = RX.parseValue(tv.value);
+    const testReTarget = m === 'test' ? resolveRegexTarget(state, tv) : null;
+    if (m === 'test' && testReTarget) {
+      const reValObj = testReTarget.value;
+      const parsed = RX.parseValue(reValObj);
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
-      if (parsed && parsed.ok && RX.isStateful(parsed.flags)) {
+      const isStateful = !!(parsed && parsed.ok && RX.isStateful(parsed.flags));
+      const isStatefulCell = !!(testReTarget.objId && testReTarget.cell && isStateful);
+      if (!testReTarget.objId && isStateful) {
         if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
-        ctx.tamper.mutatedLastIndexRegexes.add(tv.value);
+        ctx.tamper.mutatedLastIndexRegexes.add(reValObj);
       }
       // The program replaced `test` (on this regex or on the prototype;
       // recorded by the worklist): the builtin's meaning does not apply.
       if ((ctx.tamper.methodNames && ctx.tamper.methodNames.has('test')) ||
-          (ctx.tamper.receivers && ctx.tamper.receivers.has(tv.value))) {
+          (ctx.tamper.receivers && ctx.tamper.receivers.has(reValObj))) {
+        if (isStatefulCell) state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc);
         return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
+      }
+      // Exact stateful `/g` or `/y` stepping when `lastIndex` and subject are both concrete.
+      if (isStatefulCell && strArg && parsed && parsed.ok) {
+        const liInfo = readConcreteLastIndex(testReTarget.cell, loc);
+        if (liInfo.threw) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (liInfo.exact && strArg.kind === D.V.CONCRETE &&
+            (typeof strArg.value === 'string' || strArg.value === null || strArg.value === undefined ||
+             typeof strArg.value === 'number' || typeof strArg.value === 'boolean' || typeof strArg.value === 'bigint')) {
+          const s = typeof strArg.value === 'string' ? strArg.value : String(strArg.value);
+          if (liInfo.idx > s.length) {
+            state = writeLastIndex(ctx, state, testReTarget.objId, liInfo.prevVal, 0, weak, loc);
+            let bv = D.concrete(false, 'boolean', loc, strArg.labels);
+            if (strArg.assumptionIds && strArg.assumptionIds.length > 0) bv = D.withAssumptionIds(bv, strArg.assumptionIds);
+            return { state, value: bv };
+          }
+          const reObj = nativeRegexFor(ctx, reValObj, s, loc);
+          if (reObj) {
+            reObj.lastIndex = liInfo.idx;
+            const res = reObj.test(s);
+            const nextLi = reObj.lastIndex;
+            reObj.lastIndex = 0;
+            state = writeLastIndex(ctx, state, testReTarget.objId, liInfo.prevVal, nextLi, weak, loc);
+            let bv = D.concrete(res, 'boolean', loc, strArg.labels);
+            if (strArg.assumptionIds && strArg.assumptionIds.length > 0) bv = D.withAssumptionIds(bv, strArg.assumptionIds);
+            return { state, value: bv };
+          }
+        }
       }
       // Stateless regex over Concrete, OneOf, Opaque(strPattern), or Disjunct of them (ReDoS-gated).
       // Per ECMA-262 §22.2.7.2.1 (RegExpBuiltinExec), a global non-sticky (/g, !y) regex whose
@@ -102,7 +169,7 @@ function createStringMatchBuiltins(deps, helpers) {
               if (isGlobalOnly && hasUnicodeFlag && /[\uD800-\uDFFF]/.test(cStr)) {
                 allDecided = false; break;
               }
-              const reObj = nativeRegexFor(ctx, tv.value, cStr, loc);
+              const reObj = nativeRegexFor(ctx, reValObj, cStr, loc);
               if (!reObj) { allDecided = false; break; }
               const res = reObj.test(cStr);
               reObj.lastIndex = 0;
@@ -118,7 +185,7 @@ function createStringMatchBuiltins(deps, helpers) {
                 if (isGlobalOnly && hasUnicodeFlag && /[\uD800-\uDFFF]/.test(sv)) {
                   allDecided = false; break;
                 }
-                const reObj = nativeRegexFor(ctx, tv.value, sv, loc);
+                const reObj = nativeRegexFor(ctx, reValObj, sv, loc);
                 if (!reObj) { allDecided = false; break; }
                 const res = reObj.test(sv);
                 reObj.lastIndex = 0;
@@ -142,7 +209,7 @@ function createStringMatchBuiltins(deps, helpers) {
                   if (v.assumptionIds && v.assumptionIds.length > 0) fv = D.withAssumptionIds(fv, v.assumptionIds);
                   outBools.push(fv);
                 } else if (RX.isSuffixInsensitive(parsed.ast)) {
-                  const reObj = nativeRegexFor(ctx, tv.value, v.strPattern.prefix, loc);
+                  const reObj = nativeRegexFor(ctx, reValObj, v.strPattern.prefix, loc);
                   if (reObj) {
                     const res = reObj.test(v.strPattern.prefix);
                     reObj.lastIndex = 0;
@@ -168,6 +235,10 @@ function createStringMatchBuiltins(deps, helpers) {
             }
           }
           if (allDecided && outBools.length > 0) {
+            if (isStatefulCell) {
+              const prevLi = testReTarget.cell.fields && testReTarget.cell.fields.lastIndex;
+              state = writeLastIndex(ctx, state, testReTarget.objId, prevLi, 0, weak, loc);
+            }
             let joined = D.joinMany(outBools, ctx.typeDB);
             if (strArg.assumptionIds && strArg.assumptionIds.length > 0) {
               joined = D.withAssumptionIds(joined, strArg.assumptionIds);
@@ -175,6 +246,9 @@ function createStringMatchBuiltins(deps, helpers) {
             return { state, value: joined };
           }
         }
+      }
+      if (isStatefulCell) {
+        state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc);
       }
       const strF = strArg ? formulaForValue(ctx, strArg, loc) : null;
       if (parsed && parsed.ok && strF && strF.stringResult) {
@@ -301,10 +375,10 @@ function createStringMatchBuiltins(deps, helpers) {
     //     (c) Symbolic capture-group virtual decoder (`__re_<id>`) with sound
     //         character-class sanitization and named `.groups` support. ---
     const regexInfoOf = (v) => {
-      const rv = regexValueOf(v);
-      if (!rv) return null;
-      const src = RX.regexSourceOf(rv);
-      return { pattern: src.pattern, flags: src.flags, value: rv };
+      const tgt = resolveRegexTarget(state, v);
+      if (!tgt) return null;
+      const src = RX.regexSourceOf(tgt.value);
+      return { pattern: src.pattern, flags: src.flags, value: tgt.value, objId: tgt.objId, cell: tgt.cell };
     };
 
     const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
@@ -390,7 +464,7 @@ function createStringMatchBuiltins(deps, helpers) {
       (tv.kind === D.V.ONE_OF && tv.typeName === 'string' && Array.isArray(tv.values) && tv.values.length > 0);
     if ((m === 'match' || m === 'matchAll') && isMatchStringRecv) {
       const matchReArg = unwrapPromiseValue(effectiveArgs[0]);
-      const heapMatchRes = matchReArg ? collectRegExpHeapCells(state, matchReArg) : null;
+      const heapMatchRes = matchReArg && !regexInfoOf(matchReArg) ? collectRegExpHeapCells(state, matchReArg) : null;
       if (heapMatchRes) {
         if (m === 'matchAll') {
           const allNonGlobal = heapMatchRes.every(e =>
@@ -427,20 +501,22 @@ function createStringMatchBuiltins(deps, helpers) {
     if (((m === 'match' || m === 'matchAll') && isMatchStringRecv) ||
         (m === 'exec' && tvReInfo !== null)) {
       const strVal = (m === 'match' || m === 'matchAll') ? tv : unwrapPromiseValue(effectiveArgs[0]);
-      const reInfo = (m === 'match' || m === 'matchAll') ? regexInfoOf(unwrapPromiseValue(effectiveArgs[0])) : tvReInfo;
+      const reTargetVal = (m === 'match' || m === 'matchAll') ? unwrapPromiseValue(effectiveArgs[0]) : tv;
+      const reInfo = (m === 'match' || m === 'matchAll') ? regexInfoOf(reTargetVal) : tvReInfo;
       const rePattern = reInfo ? reInfo.pattern : null;
       const reFlags = reInfo ? reInfo.flags : '';
       const isMatchAll = m === 'matchAll';
       if (isMatchAll && reInfo && reFlags.indexOf('g') === -1) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
-      if (m === 'exec' && tvReInfo !== null && (reFlags.indexOf('g') !== -1 || reFlags.indexOf('y') !== -1)) {
+      if (m === 'exec' && tvReInfo !== null && !tvReInfo.objId &&
+          (reFlags.indexOf('g') !== -1 || reFlags.indexOf('y') !== -1)) {
         if (!ctx.tamper.mutatedLastIndexRegexes) ctx.tamper.mutatedLastIndexRegexes = new Set();
-        ctx.tamper.mutatedLastIndexRegexes.add(tv.value);
+        ctx.tamper.mutatedLastIndexRegexes.add(tvReInfo.value);
       }
       const reTampered = !!(reInfo && ctx.tamper.receivers && ctx.tamper.receivers.has(reInfo.value));
       const reLastIndexMutated = reTampered ||
-        !!(reInfo && ctx.tamper.mutatedLastIndexRegexes && ctx.tamper.mutatedLastIndexRegexes.has(reInfo.value));
+        !!(reInfo && !reInfo.objId && ctx.tamper.mutatedLastIndexRegexes && ctx.tamper.mutatedLastIndexRegexes.has(reInfo.value));
       // Host RegExp for concrete folding (ReDoS-gated); null when the
       // subject is not concrete or the pattern may not be run natively.
       const reNative = (reInfo && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string')
@@ -450,6 +526,9 @@ function createStringMatchBuiltins(deps, helpers) {
       // `nativeRegexFor`; the assumption is already raised): the match
       // result is unknown — an array, an iterator, or null.
       if (reInfo && !reNative && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string') {
+        if (!isMatchAll && reInfo.objId) {
+          state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc);
+        }
         return { state, value: D.opaque(strVal.assumptionIds || [], null, loc, strVal.labels) };
       }
       // (a) Cookie-name extraction (kept first for exact cookie delivery).
@@ -481,6 +560,9 @@ function createStringMatchBuiltins(deps, helpers) {
             }
           }
           if (targetGroupIdx >= 1) {
+            if (reInfo && reInfo.objId) {
+              state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc);
+            }
             const namedAfter = rePattern.slice(openParenPos).match(/^\(\?<([A-Za-z_$][A-Za-z0-9_$]*)>/);
             const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
             const capSym = allocSourceSym(
@@ -513,9 +595,48 @@ function createStringMatchBuiltins(deps, helpers) {
           }
         }
       }
-      // (b) Concrete folding when string & RegExp are both concrete (skip stateful/tampered).
+      // Helper: materialize a concrete RegExp match result array + metadata.
+      const materializeConcreteMatch = (resMatch) => {
+        if (resMatch === null) {
+          let nv = D.concrete(null, 'null', loc, strVal.labels);
+          if (strVal.assumptionIds && strVal.assumptionIds.length > 0) {
+            nv = D.withAssumptionIds(nv, strVal.assumptionIds);
+          }
+          return { state, value: nv };
+        }
+        const elems = [];
+        for (let i = 0; i < resMatch.length; i++) {
+          let ev = resMatch[i] === undefined
+            ? D.concrete(undefined, 'undefined', loc)
+            : D.concrete(resMatch[i], 'string', loc, strVal.labels);
+          if (strVal.assumptionIds && strVal.assumptionIds.length > 0 && resMatch[i] !== undefined) {
+            ev = D.withAssumptionIds(ev, strVal.assumptionIds);
+          }
+          if (strVal.sanitizedFor && resMatch[i] !== undefined) {
+            ev = D.withSanitizedFor(ev, TF.propagate('substring', strVal.sanitizedFor));
+          }
+          elems.push(ev);
+        }
+        const arr = allocArrayFromValues(ctx, state, instr, 'rm', elems, elems.length, loc);
+        state = attachMatchMetadata(ctx, arr.state, instr, 'rm', arr.ref, resMatch, strVal, loc);
+        return { state, value: arr.ref };
+      };
+      // (b) Concrete folding when string & RegExp are both concrete.
       if (isMatchAll && reNative && reNative.global) {
-        if (reLastIndexMutated) {
+        let matchAllStartIdx = 0;
+        let matchAllWidened = reLastIndexMutated;
+        if (!matchAllWidened && reInfo && reInfo.objId && reInfo.cell) {
+          const liInfo = readConcreteLastIndex(reInfo.cell, loc);
+          if (liInfo.threw) {
+            return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          }
+          if (!liInfo.exact) {
+            matchAllWidened = true;
+          } else {
+            matchAllStartIdx = liInfo.idx;
+          }
+        }
+        if (matchAllWidened) {
           const strLabels = strVal.labels || D.EMPTY_LABELS;
           const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
           let fullVal = D.opaque(chainIds, 'String', loc, strLabels);
@@ -526,6 +647,9 @@ function createStringMatchBuiltins(deps, helpers) {
           state = writeHeapField(state, arr.ref.objId, 'input', strVal);
           return allocRegExpIterator(ctx, state, instr, 'rmallw', [arr.ref], false, loc);
         }
+        // ECMA-262 §22.2.5.8: matchAll clones the RegExp starting at current
+        // `lastIndex` and does not mutate the original RegExp's `lastIndex`.
+        reNative.lastIndex = matchAllStartIdx;
         const matches = Array.from(strVal.value.matchAll(reNative));
         reNative.lastIndex = 0;
         const matchRefs = [];
@@ -553,27 +677,35 @@ function createStringMatchBuiltins(deps, helpers) {
       if (!isMatchAll && reNative && !reTampered &&
           !(m === 'exec' && (reNative.global || reNative.sticky)) &&
           !(m === 'match' && !reNative.global && reNative.sticky)) {
+        if (m === 'match' && reInfo && reInfo.objId && reNative.global) {
+          const prevLi = reInfo.cell && reInfo.cell.fields && reInfo.cell.fields.lastIndex;
+          state = writeLastIndex(ctx, state, reInfo.objId, prevLi, 0, weak, loc);
+        }
         const resMatch = m === 'match' ? strVal.value.match(reNative) : reNative.exec(strVal.value);
         reNative.lastIndex = 0;
-        if (resMatch === null) {
-          return { state, value: D.concrete(null, 'null', loc, strVal.labels) };
+        return materializeConcreteMatch(resMatch);
+      }
+      // Exact stateful `/g` or `/y` stepping on concrete strings for `exec` and
+      // non-global sticky `match` (ECMA-262 §22.2.5.2.2).
+      if (!isMatchAll && reNative && !reTampered && reInfo && reInfo.objId && reInfo.cell &&
+          ((m === 'exec' && (reNative.global || reNative.sticky)) ||
+           (m === 'match' && !reNative.global && reNative.sticky))) {
+        const liInfo = readConcreteLastIndex(reInfo.cell, loc);
+        if (liInfo.threw) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
-        const elems = [];
-        for (let i = 0; i < resMatch.length; i++) {
-          let ev = resMatch[i] === undefined
-            ? D.concrete(undefined, 'undefined', loc)
-            : D.concrete(resMatch[i], 'string', loc, strVal.labels);
-          if (strVal.assumptionIds && strVal.assumptionIds.length > 0 && resMatch[i] !== undefined) {
-            ev = D.withAssumptionIds(ev, strVal.assumptionIds);
+        if (liInfo.exact) {
+          if (liInfo.idx > strVal.value.length) {
+            state = writeLastIndex(ctx, state, reInfo.objId, liInfo.prevVal, 0, weak, loc);
+            return materializeConcreteMatch(null);
           }
-          if (strVal.sanitizedFor && resMatch[i] !== undefined) {
-            ev = D.withSanitizedFor(ev, TF.propagate('substring', strVal.sanitizedFor));
-          }
-          elems.push(ev);
+          reNative.lastIndex = liInfo.idx;
+          const resMatch = m === 'match' ? strVal.value.match(reNative) : reNative.exec(strVal.value);
+          const nextLi = reNative.lastIndex;
+          reNative.lastIndex = 0;
+          state = writeLastIndex(ctx, state, reInfo.objId, liInfo.prevVal, nextLi, weak, loc);
+          return materializeConcreteMatch(resMatch);
         }
-        const arr = allocArrayFromValues(ctx, state, instr, 'rm', elems, elems.length, loc);
-        state = attachMatchMetadata(ctx, arr.state, instr, 'rm', arr.ref, resMatch, strVal, loc);
-        return { state, value: arr.ref };
       }
       if (!isMatchAll && m === 'exec' && reNative && !reTampered &&
           reNative.global && !reNative.sticky &&
@@ -582,12 +714,19 @@ function createStringMatchBuiltins(deps, helpers) {
         const probeMatch = reNative.exec(strVal.value);
         reNative.lastIndex = 0;
         if (probeMatch === null) {
+          if (reInfo && reInfo.objId) {
+            const prevLi = reInfo.cell && reInfo.cell.fields && reInfo.cell.fields.lastIndex;
+            state = writeLastIndex(ctx, state, reInfo.objId, prevLi, 0, weak, loc);
+          }
           let nv = D.concrete(null, 'null', loc, strVal.labels);
           if (strVal.assumptionIds && strVal.assumptionIds.length > 0) {
             nv = D.withAssumptionIds(nv, strVal.assumptionIds);
           }
           return { state, value: nv };
         }
+      }
+      if (!isMatchAll && reInfo && reInfo.objId) {
+        state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc);
       }
       // (b1) Finite `OneOf` string folding (ReDoS-gated; skip stateful/tampered).
       if (!isMatchAll && reInfo && !reTampered &&

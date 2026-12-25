@@ -184,14 +184,14 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       reVal = D.getReg(state, def.args[0]);
       targetReg = def.thisArg;
     }
-    if (reVal && targetReg != null && parsedRegexOf(reVal)) {
+    if (reVal && targetReg != null && parsedRegexOf(reVal, state)) {
       const tDef = defs.get(targetReg);
       if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
-          isSafeUrlProtocolRegex(reVal)) {
+          isSafeUrlProtocolRegex(reVal, state)) {
         const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, false);
         if (uState !== state) return uState;
       }
-      const guardFacts = sanitizesForAnchoredRegex(reVal);
+      const guardFacts = sanitizesForAnchoredRegex(reVal, state);
       if (guardFacts && guardFacts.length > 0) {
         const next = addGuardFacts(state, defs, targetReg, guardFacts);
         if (next !== state) return next;
@@ -1272,7 +1272,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         }
       }
     } else if (def.methodName === 'test' || def.methodName === 'exec') {
-      const parsed = parsedRegexOf(D.getReg(state, def.thisArg));
+      const parsed = parsedRegexOf(D.getReg(state, def.thisArg), state);
       if (parsed) {
         const negFacts = TF.factsFromNegatedRegexTest(parsed);
         if (negFacts && negFacts.size > 0) {

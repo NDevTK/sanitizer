@@ -2171,6 +2171,21 @@ const CORPUS_CASES = [
     },
   },
   {
+    id: 'cve-node-qs-6.10.3-proto-override-patch',
+    mode: 'node-cjs',
+    pkgName: 'qs',
+    bundle: 'cve-ab/qs-6.10.3.js',
+    appJs: 'const qs = require("qs"); const cp = require("node:child_process"); const r = qs.parse("a[__proto__][cmd]=" + encodeURIComponent(process.argv[2]), { allowPrototypes: true }); if (r.a && r.a.cmd) cp.execSync(r.a.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'parse');
+      return hit ? null : 'app.js did not invoke qs.parse (vacuous)';
+    },
+  },
+  {
     id: 'cve-node-qs-6.10.3-param-inject-vuln',
     mode: 'node-cjs',
     pkgName: 'qs',
