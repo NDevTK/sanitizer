@@ -1181,6 +1181,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     inTopLevelWalk: false,
     callbackFixpointWidening: false,
     paramIdSet: new Set(),
+    stepSeq: 0,
+    activeSlice: null,
   });
 
   // Sealed transient per-instruction / re-entrancy / cancellation step slots
@@ -1191,6 +1193,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     currentCallInstr: null,
     curInstrId: null,
     instrThrew: false,
+    instrSliced: false,
     callSplitStates: null,
     stateAssumptionIds: null,
     inCustomIter: false,

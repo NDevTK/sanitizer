@@ -1244,30 +1244,67 @@ function getFnCfgAnalysis(fn, cfg) {
     }
   }
   const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
-  // Bourdoncle Weak Topological Ordering (WTO) priority keys per block:
-  // Each block's key is `[order(H_0), ..., order(H_{k-1}), order(b)]` where
-  // `H_0 .. H_{k-1}` are its enclosing loop headers in ascending RPO order.
-  // Back-edge re-enqueues to a loop header use `0x3fffffff` as the trailing
-  // element so every body block of the loop finishes its current pass before
-  // the header re-pops once, while every loop still stabilizes completely
-  // before any post-loop continuation block runs.
+  // Forward-DAG topological depth (`topoLevel`) ignoring back-edges.
+  // Computed in ascending RPO order so every forward edge `p -> b` satisfies
+  // `topoLevel(p) < topoLevel(b)`: sibling branches advance breadth-first in
+  // lockstep while merge blocks still wait for all forward predecessors.
+  const topoLevel = new Map();
+  const orderedBlocks = [];
+  for (const [bid] of cfg.blocks) {
+    if (blockOrder.has(bid)) orderedBlocks.push(bid);
+  }
+  orderedBlocks.sort((a, b) => (blockOrder.get(a) || 0) - (blockOrder.get(b) || 0));
+  for (let i = 0; i < orderedBlocks.length; i++) {
+    const bid = orderedBlocks[i];
+    if (bid === cfg.entry) {
+      topoLevel.set(bid, 0);
+      continue;
+    }
+    const blk = cfg.blocks.get(bid);
+    const bp = backPreds.get(bid);
+    let maxPredLevel = -1;
+    if (blk && blk.preds) {
+      for (let pi = 0; pi < blk.preds.length; pi++) {
+        const pred = blk.preds[pi];
+        if (bp && bp.has(pred)) continue;
+        const pl = topoLevel.get(pred);
+        if (pl !== undefined && pl > maxPredLevel) maxPredLevel = pl;
+      }
+    }
+    topoLevel.set(bid, maxPredLevel + 1);
+  }
+  // Topo-BFS + Bourdoncle Weak Topological Ordering (WTO) priority keys per block:
+  // Every coordinate is a `(topoLevel, rpoOrder)` pair so non-loop sibling
+  // branches advance strictly breadth-first while each loop's body blocks share
+  // their enclosing header's `(topoLevel(H), ord(H))` prefix, keeping loop
+  // stabilization ahead of post-loop continuations (`topoLevel(E) > topoLevel(H)`).
+  // Back-edge re-enqueues use `(WTO_BACK_SENTINEL, WTO_BACK_SENTINEL)` so every
+  // body block finishes its current pass before the header re-pops once.
   const wtoFwdKey = new Map();
   const wtoBackKey = new Map();
   const WTO_BACK_SENTINEL = 0x3fffffff;
+  const cmpHeaderCoord = (a, b) => {
+    const ta = topoLevel.get(a) || 0;
+    const tb = topoLevel.get(b) || 0;
+    if (ta !== tb) return ta - tb;
+    return (blockOrder.get(a) || 0) - (blockOrder.get(b) || 0);
+  };
   for (const [bid] of cfg.blocks) {
+    const lvl = topoLevel.get(bid) || 0;
     const ord = blockOrder.get(bid) || 0;
     const hdrs = enclosingLoopHeaders.get(bid);
     if (!hdrs || hdrs.length === 0) {
-      wtoFwdKey.set(bid, [ord]);
-      wtoBackKey.set(bid, [ord]);
+      wtoFwdKey.set(bid, [lvl, ord]);
+      wtoBackKey.set(bid, [lvl, ord]);
     } else {
-      const hOrds = [];
+      if (hdrs.length > 1) hdrs.sort(cmpHeaderCoord);
+      const hCoords = [];
       for (let hi = 0; hi < hdrs.length; hi++) {
-        hOrds.push(blockOrder.get(hdrs[hi]) || 0);
+        hCoords.push(topoLevel.get(hdrs[hi]) || 0);
+        hCoords.push(blockOrder.get(hdrs[hi]) || 0);
       }
-      if (hOrds.length > 1) hOrds.sort((a, b) => a - b);
-      wtoFwdKey.set(bid, hOrds.concat([ord]));
-      wtoBackKey.set(bid, hOrds.concat([WTO_BACK_SENTINEL]));
+      wtoFwdKey.set(bid, hCoords.concat([lvl, ord]));
+      wtoBackKey.set(bid, hCoords.concat([WTO_BACK_SENTINEL, WTO_BACK_SENTINEL]));
     }
   }
   cached = {
@@ -1279,6 +1316,7 @@ function getFnCfgAnalysis(fn, cfg) {
     ctrlLengthRegs,
     noMergeRegs,
     blockOrder,
+    topoLevel,
     wtoFwdKey,
     wtoBackKey,
     backPreds,

@@ -1026,6 +1026,10 @@ function createConstruct(deps) {
       } finally {
         popFrameEnv(ctx, savedFrame);
       }
+      if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
+        ctx.step.instrSliced = true;
+        return { state, value: D.bottom(), sliced: true };
+      }
       if (ctorReadLog && parentReadLog !== undefined) {
         if (ctorReadLog._fullScan) {
           parentReadLog._fullScan = true;
@@ -1068,6 +1072,7 @@ function createConstruct(deps) {
       const cbsAfter = ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0;
       const postEp = snapshotEpochs(ctx);
       if (ctorCacheAllowed && calleeResult && calleeResult.exitState &&
+          !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) &&
           flowsAfter === flowsBefore && cbsAfter === cbsBefore &&
           ctorReadLog && !ctorReadLog._fullScan &&
           epochCacheTag(postEp, inputsHaveRefProps) === epochKey) {

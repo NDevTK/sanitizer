@@ -426,9 +426,9 @@ async function runUnitWalk(filename, trace, assumptions, walkFn, onDone) {
 // Boundary 3: per-callback isolation inside the whole-program fixpoint loop
 // so one bad callback does not abort the fixpoint over remaining handlers.
 function makeCallbackBoundary(filename, trace, assumptions) {
-  return async function walkCallbackGuarded(ctx, cb, persistedState, walkFn) {
+  return async function walkCallbackGuarded(ctx, cb, persistedState, walkFn, walkOpts) {
     try {
-      return await walkFn(ctx, cb, persistedState);
+      return await walkFn(ctx, cb, persistedState, walkOpts);
     } catch (cbErr) {
       if (cbErr && cbErr.name === 'AbortError') throw cbErr;
       trace.partial = true;

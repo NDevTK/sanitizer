@@ -771,6 +771,7 @@ function createSinks(deps) {
   function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
+    if (ctx.step && ctx.step.instrSliced) return;
     if (!value || !value.labels || value.labels.size === 0) return;
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;

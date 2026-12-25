@@ -1321,9 +1321,10 @@ function createCallbackHelpers(deps, hooks) {
 
   // walkRegisteredCallback — walks one registered callback against
   // a supplied persisted state, returning the callback's exit
-  // state (or null when recursion-guarded). Used by the fixpoint
-  // driver to iterate callbacks with the growing persisted heap.
-  async function walkRegisteredCallback(ctx, cb, persistedState) {
+  // state (or null when recursion-guarded). Supports optional
+  // `walkOpts = { sessionBox, slice }` for Tier 3 round-robin
+  // cooperative slicing across multiple registered callbacks.
+  async function walkRegisteredCallback(ctx, cb, persistedState, walkOpts) {
     if (cb.native) {
       // A native callable registered as a callback (a promise resolver
       // handed to a timer or used as an event handler): "calling" it
@@ -1349,36 +1350,56 @@ function createCallbackHelpers(deps, hooks) {
       }
     }
     if (!cb.fn || !cb.fn.cfg) return null;
-    let init = buildCallbackInitState(ctx, cb, persistedState);
-    const cbThis = cb.fn.isArrow ? null : (cb.thisValue || null);
-    const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], cbThis);
-    const frame = { funcId: cb.fn.id, argsFp: fp, callSiteId: 'cb:' + cb.fn.id };
-    if (D.callStackContains(init, frame)) return null;
-    init = D.pushCallStack(init, frame);
+    const sessionBox = walkOpts && walkOpts.sessionBox ? walkOpts.sessionBox : null;
+    const slice = walkOpts && walkOpts.slice ? walkOpts.slice : null;
+    let init;
+    let cbFramePatch;
+    if (sessionBox && sessionBox.session) {
+      init = sessionBox.init;
+      cbFramePatch = sessionBox.framePatch;
+    } else {
+      init = buildCallbackInitState(ctx, cb, persistedState);
+      const cbThis = cb.fn.isArrow ? null : (cb.thisValue || null);
+      const fp = buildArgsFingerprint(cb.fn, init, cb.fn.captures || [], cbThis);
+      const frame = { funcId: cb.fn.id, argsFp: fp, callSiteId: 'cb:' + cb.fn.id };
+      if (D.callStackContains(init, frame)) return null;
+      init = D.pushCallStack(init, frame);
 
-    // `arguments` inside the callback: the values bound to its
-    // parameters, then any further runtime-supplied arguments.
-    const runtimeArgs = callbackRuntimeArgs(ctx, cb);
-    const cbParams = cb.fn.params || [];
-    const restAt = cb.fn.restParamIndex != null ? cb.fn.restParamIndex : -1;
-    const effArgs = [];
-    for (let ai = 0; ai < Math.max(runtimeArgs.length, restAt >= 0 ? 0 : cbParams.length); ai++) {
-      const pv = (ai < cbParams.length && ai !== restAt && (restAt < 0 || ai < restAt))
-        ? D.getReg(init, cbParams[ai])
-        : null;
-      effArgs.push((pv && pv.kind !== D.V.BOTTOM) ? pv : (runtimeArgs[ai] || D.concrete(undefined, undefined, cb.registrationLoc)));
+      // `arguments` inside the callback: the values bound to its
+      // parameters, then any further runtime-supplied arguments.
+      const runtimeArgs = callbackRuntimeArgs(ctx, cb);
+      const cbParams = cb.fn.params || [];
+      const restAt = cb.fn.restParamIndex != null ? cb.fn.restParamIndex : -1;
+      const effArgs = [];
+      for (let ai = 0; ai < Math.max(runtimeArgs.length, restAt >= 0 ? 0 : cbParams.length); ai++) {
+        const pv = (ai < cbParams.length && ai !== restAt && (restAt < 0 || ai < restAt))
+          ? D.getReg(init, cbParams[ai])
+          : null;
+        effArgs.push((pv && pv.kind !== D.V.BOTTOM) ? pv : (runtimeArgs[ai] || D.concrete(undefined, undefined, cb.registrationLoc)));
+      }
+      cbFramePatch = {
+        activeForInKey: null,
+        thisValue: cbThis,
+        handlerContext: cb.handlerContext || null,
+        effectiveArgs: effArgs,
+        argsIds: null,
+        sameValRegPairs: null,
+      };
+      if (sessionBox) {
+        sessionBox.init = init;
+        sessionBox.framePatch = cbFramePatch;
+      }
     }
-    const savedCbFrame = pushFrameEnv(ctx, {
-      activeForInKey: null,
-      thisValue: cbThis,
-      handlerContext: cb.handlerContext || null,
-      effectiveArgs: effArgs,
-      argsIds: null,
-      sameValRegPairs: null,
-    });
+    const savedCbFrame = pushFrameEnv(ctx, cbFramePatch);
     try {
       const analyse = getAnalyseFunction(ctx);
-      const result = await analyse(ctx.module, cb.fn, init, ctx);
+      const analyseOpts = (sessionBox || slice)
+        ? { sessionBox, slice, isCallbackJob: true }
+        : undefined;
+      const result = await analyse(ctx.module, cb.fn, init, ctx, analyseOpts);
+      if (result && result.sliced) {
+        return result;
+      }
       // A promise reaction's outcome settles the promise that `then` /
       // `catch` returned: its return value fulfils it, an uncaught
       // throw rejects it. (An async reaction's own Promise is adopted.)

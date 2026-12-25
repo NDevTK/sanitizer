@@ -1508,6 +1508,10 @@ function createInterproc(deps) {
       ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
         activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, dynIdxBypassCache, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle,
       }));
+      if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
+        ctx.step.instrSliced = true;
+        return { state, value: D.bottom(), sliced: true };
+      }
     }
     const calleeExitPath = (calleeResult && calleeResult.exitPath) ||
       (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
@@ -1880,6 +1884,11 @@ function createInterproc(deps) {
         const variantThis = pairedThisList ? pairedThisList[vi] : thisVal;
         ctx.step.instrThrew = false;
         const r = await invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
+        if (ctx.step.instrSliced || (r && r.sliced)) {
+          ctx.step.instrSliced = true;
+          ctx.step.instrThrew = savedInstrThrew;
+          return { state, value: D.bottom(), sliced: true };
+        }
         const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
         if (vDefThrew) anyThrew = true;
         else allThrew = false;
@@ -1937,6 +1946,11 @@ function createInterproc(deps) {
             ctx, argArr.state, instr, tr.trap, tr.handler,
             [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
           );
+          if (ctx.step.instrSliced || (r && r.sliced)) {
+            ctx.step.instrSliced = true;
+            ctx.step.instrThrew = savedInstrThrew;
+            return { state, value: D.bottom(), sliced: true };
+          }
           const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
           if (vDefThrew) anyThrew = true;
           else allThrew = false;
@@ -1948,6 +1962,11 @@ function createInterproc(deps) {
         for (const tgt of chain.targets) {
           ctx.step.instrThrew = false;
           const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
+          if (ctx.step.instrSliced || (r && r.sliced)) {
+            ctx.step.instrSliced = true;
+            ctx.step.instrThrew = savedInstrThrew;
+            return { state, value: D.bottom(), sliced: true };
+          }
           const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
           if (vDefThrew) anyThrew = true;
           else allThrew = false;

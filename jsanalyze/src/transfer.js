@@ -857,6 +857,11 @@ async function applyCall(ctx, state, instr) {
                 : D.joinMany(bk.receivers, ctx.typeDB);
               ctx.step.instrThrew = false;
               const br = await invokeCalleeValue(ctx, baseState, instr, bk.callee, bThis, effectiveArgs, loc);
+              if (ctx.step.instrSliced || (br && br.sliced)) {
+                ctx.step.instrSliced = true;
+                ctx.step.instrThrew = savedInstrThrew;
+                return state;
+              }
               const bDefThrew = !!(br.threw || ctx.step.instrThrew || D.isDefiniteThrow(br.state));
               if (bDefThrew) {
                 anyThrew = true;
@@ -895,6 +900,10 @@ async function applyCall(ctx, state, instr) {
       }
     }
     const r = correlatedRes || await invokeCalleeValue(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    if (ctx.step.instrSliced || (r && r.sliced)) {
+      ctx.step.instrSliced = true;
+      return state;
+    }
     let disjIdArgReg = null;
     if (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
         Array.isArray(instr.args) && instr.dest != null &&
@@ -950,6 +959,7 @@ async function applyCall(ctx, state, instr) {
   // when this applyCall returns.
   if (callee && callee.kind === D.V.BOUND_METHOD) {
     const bmRes = await dispatchBuiltinBoundMethod(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    if (ctx.step.instrSliced) return state;
     if (bmRes) {
       if (bmRes.threw) {
         const nextSt = markDefiniteThrow(
@@ -986,6 +996,10 @@ async function applyCall(ctx, state, instr) {
   }
   if (calleeFn && calleeFn.cfg) {
     const r = await invokeUserFunction(ctx, state, instr, callee, calleeFn, thisValue, effectiveArgs, loc);
+    if (ctx.step.instrSliced || (r && r.sliced)) {
+      ctx.step.instrSliced = true;
+      return state;
+    }
     const idPi = (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
       Array.isArray(instr.args) && instr.dest != null) ? fnReturnsParamIndex(calleeFn) : -1;
     const idArgReg = (idPi >= 0 && idPi < instr.args.length && instr.args[idPi] != null &&

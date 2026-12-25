@@ -205,6 +205,56 @@ function summarizeInstrExtras(instr) {
 // changes what is analysed or the result.
 const ABORT_YIELD_INTERVAL_MS = 25;
 
+// Tier 1/2 worklist scheduling granularity constants (pure ordering/slicing:
+// never approximate or drop states; full completion reaches the identical fixpoint).
+const WTO_QUANTUM_PASSES = 3;
+const WTO_QUANTUM_STEPS = 64;
+const INITIAL_CALL_SLICE_STEPS = 128;
+const INITIAL_CALL_SLICE_MS = 250;
+
+function isSliceHit(slice) {
+  let cur = slice;
+  while (cur) {
+    if (cur.hit) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function tickSlice(slice, ctx) {
+  let cur = slice;
+  let anyHit = false;
+  const stepSeq = ctx && ctx.walk ? ctx.walk.stepSeq : 0;
+  while (cur) {
+    if (cur.hit) {
+      anyHit = true;
+      cur = cur.parent;
+      continue;
+    }
+    if (cur.onlyWhenCallbacks && (!ctx || !ctx.events || !ctx.events.registeredCallbacks || ctx.events.registeredCallbacks.length === 0)) {
+      cur = cur.parent;
+      continue;
+    }
+    if (cur.remaining != null) {
+      cur.remaining--;
+      if (cur.remaining <= 0) {
+        cur.hit = true;
+        anyHit = true;
+      }
+    }
+    if (!cur.hit && cur.totalStepLimit != null && ctx && ctx.budget && ctx.budget.steps >= cur.totalStepLimit) {
+      cur.hit = true;
+      anyHit = true;
+    }
+    if (!cur.hit && cur.deadlineMs != null && (stepSeq & 15) === 0 && Date.now() >= cur.deadlineMs) {
+      cur.hit = true;
+      anyHit = true;
+    }
+    cur = cur.parent;
+  }
+  return anyHit;
+}
+
 /**
  * True when `ctx` carries an AbortSignal and the last yield to the
  * event loop is at least `ABORT_YIELD_INTERVAL_MS` old.
@@ -232,6 +282,18 @@ async function yieldForAbort(ctx) {
 
 async function analyseFunction(module, fn, initialState, ctx, opts) {
   if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
+  if (ctx && ctx.walk && ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) {
+    return {
+      exitState: initialState,
+      exitVariants: [],
+      thrownStates: [],
+      blockVariants: new Map(),
+      takenEdges: new Set(),
+      returnValue: D.bottom(),
+      partial: false,
+      sliced: true,
+    };
+  }
   if (ctx && ctx.budget && checkBudget(ctx.budget, fn, null, false)) {
     return {
       exitState: initialState,
@@ -239,59 +301,22 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
       thrownStates: [],
       blockVariants: new Map(),
       reachedBlocks: new Set(),
+      takenEdges: new Set(),
       returnValue: D.opaque([], null, (fn && fn.loc) || null),
+      partial: true,
+      sliced: false,
     };
   }
-  const cfg = fn.cfg;
-  // Track the currently-walking function so transfer.js can
-  // key 'call' scope on the containing handler. Save/restore
-  // around the whole walk so recursive / interprocedural calls
-  // restore the outer function's id on return.
-  const _savedFnId = ctx.step.currentFnId;
-  const _savedIdxDedup = ctx.step.idxProtoDedup;
-  ctx.step.currentFnId = fn.id;
-  ctx.step.idxProtoDedup = null;
-  // A walk that starts while no other function is being walked is a JOB:
-  // the module top level, or one invocation of a registered callback.
-  // Callback jobs see the values earlier invocations stored as distinct
-  // "previous" instances of per-invocation symbols (src/generations.js).
-  const depth = ctx.walk.walkDepth || 0;
-  const isCallbackJob = depth === 0 && !!module && fn !== module.top;
-  ctx.walk.walkDepth = depth + 1;
-  if (!ctx.walk.fnStack) ctx.walk.fnStack = [];
-  if (!ctx.walk.fnActStack) ctx.walk.fnActStack = [];
-  const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
-  ctx.walk.fnStack.push(fn);
-  ctx.walk.fnActStack.push(actId);
-  const prof = (ctx && ctx.profiler) || null;
-  if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
-  const savedJobKey = ctx.gens.jobKey;
-  const savedInvalidated = ctx.gens.jobInvalidated;
-  if (depth === 0) GEN.beginJob(ctx, isCallbackJob ? 'cb:' + fn.id : null);
-  let walkRes = null;
-  try {
-    if (!isCallbackJob) {
-      walkRes = await _analyseFunctionBody(module, fn, cfg, initialState, ctx);
-      if (walkRes && typeof walkRes === 'object') walkRes._actId = actId;
-      return walkRes;
+  let sess;
+  if (opts && opts.sessionBox) {
+    if (!opts.sessionBox.session) {
+      opts.sessionBox.session = createWorklistSession(module, fn, initialState, ctx, opts);
     }
-    const entryState = GEN.enterJob(ctx, initialState);
-    const result = await _analyseFunctionBody(module, fn, cfg, entryState, ctx);
-    walkRes = GEN.leaveJobResult(ctx, entryState, result);
-    if (walkRes && typeof walkRes === 'object') walkRes._actId = actId;
-    return walkRes;
-  } finally {
-    if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
-    ctx.walk.fnStack.pop();
-    ctx.walk.fnActStack.pop();
-    if (depth === 0) {
-      ctx.gens.jobKey = savedJobKey;
-      ctx.gens.jobInvalidated = savedInvalidated;
-    }
-    ctx.walk.walkDepth = depth;
-    ctx.step.currentFnId = _savedFnId;
-    ctx.step.idxProtoDedup = _savedIdxDedup;
+    sess = opts.sessionBox.session;
+  } else {
+    sess = createWorklistSession(module, fn, initialState, ctx, opts);
   }
+  return await stepWorklistSession(sess, opts && opts.slice ? opts.slice : null);
 }
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
@@ -471,8 +496,20 @@ async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, 
   }
 }
 
-async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
+function createWorklistSession(module, fn, initialState, ctx, opts) {
+  const cfg = fn.cfg;
   const typeDB = ctx && ctx.typeDB;
+  const depthAtCreate = ctx.walk.walkDepth || 0;
+  const isCallbackJob = !!(opts && opts.isCallbackJob) || (depthAtCreate === 0 && !!module && fn !== module.top);
+  const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
+  const jobKey = isCallbackJob ? ('cb:' + fn.id) : null;
+  let sessJobStarted = false;
+  let sessJobInvalidated = null;
+  let sessEnqueued = false;
+  let entryState = initialState;
+  let latestState = initialState;
+  let done = false;
+  let finalResult = null;
 
   // Per-block in-state: each block holds a list of variants
   // merged from its predecessors. Equivalent shapes collapse;
@@ -539,6 +576,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     ctrlLengthRegs,
     noMergeRegs,
     blockOrder,
+    topoLevel,
     backPreds,
     exactArrLoops,
     loopNoMergeRegs,
@@ -624,10 +662,16 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   // Binary min-heap priority queue of (blockId, variantIdx) pairs keyed by
-  // Bourdoncle WTO `blockOrder` with deterministic FIFO tie-breaking (`seq`)
-  // within the same block — O(log N) enqueue and dequeue even on large CFGs.
+  // `(wave, wtoKey, seq)` — Tier 1 Topo-BFS + bounded-quantum WTO wave
+  // demotion keeps sibling branches advancing fairly without letting post-loop
+  // continuations run prematurely ahead of their enclosing loop.
   const pending = [];
-  const queuedKeys = new Set();    // dedup: "blockId:variantIdx"
+  const queuedItems = new Map();       // "blockId:variantIdx" -> heap item
+  const loopQuantum = new Map();       // hdrBid -> { wave, passes, steps }
+  const loopPendingCount = new Map();  // hdrBid -> count of items in `pending` inside hdrBid
+  const suspendedBlocks = new Map();   // "blockId:variantIdx" -> { ii, ai, activeStates, nextActive }
+  const blockSliceSteps = new Map();   // "blockId:variantIdx" -> current soft-slice step limit
+  const blockSliceMs = new Map();      // "blockId:variantIdx" -> current soft-slice wall-clock ms limit
   let enqueueSeq = 0;
 
   function makeKey(blockId, variantIdx) {
@@ -635,6 +679,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   }
 
   function heapLess(a, b) {
+    if (a.wave !== b.wave) return a.wave < b.wave;
     const ka = a.key;
     const kb = b.key;
     const len = ka.length < kb.length ? ka.length : kb.length;
@@ -645,14 +690,15 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     return a.seq < b.seq;
   }
 
-  function enqueueVariant(blockId, variantIdx, isBackEdge) {
-    const key = makeKey(blockId, variantIdx);
-    if (queuedKeys.has(key)) return;
-    queuedKeys.add(key);
-    const wtoKey = isBackEdge
-      ? (wtoBackKey.get(blockId) || [blockOrder.get(blockId) || 0])
-      : (wtoFwdKey.get(blockId) || [blockOrder.get(blockId) || 0]);
-    const item = { blockId, variantIdx, key: wtoKey, seq: ++enqueueSeq };
+  function pushHeapItem(item) {
+    queuedItems.set(item.keyStr, item);
+    const hdrs = enclosingLoopHeaders.get(item.blockId);
+    if (hdrs) {
+      for (let hi = 0; hi < hdrs.length; hi++) {
+        const h = hdrs[hi];
+        loopPendingCount.set(h, (loopPendingCount.get(h) || 0) + 1);
+      }
+    }
     let i = pending.length;
     pending.push(item);
     while (i > 0) {
@@ -682,7 +728,105 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
       pending[i] = last;
     }
+    queuedItems.delete(top.keyStr);
+    const hdrs = enclosingLoopHeaders.get(top.blockId);
+    if (hdrs) {
+      for (let hi = 0; hi < hdrs.length; hi++) {
+        const h = hdrs[hi];
+        const nextC = (loopPendingCount.get(h) || 0) - 1;
+        if (nextC > 0) loopPendingCount.set(h, nextC);
+        else loopPendingCount.delete(h);
+      }
+    }
     return top;
+  }
+
+  function repushItem(blockId, variantIdx, wave, wtoKey, waitLoopHdr) {
+    const keyStr = makeKey(blockId, variantIdx);
+    const existing = queuedItems.get(keyStr);
+    if (existing) {
+      if (waitLoopHdr === null && existing.waitLoopHdr !== null) {
+        existing.waitLoopHdr = null;
+      }
+      return;
+    }
+    pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: ++enqueueSeq, waitLoopHdr });
+  }
+
+  function hasPendingSibling(maxWave, maxTopoLevel, excludeLoopHdr, excludeBlockId) {
+    for (let pi = 0; pi < pending.length; pi++) {
+      const p = pending[pi];
+      if (p.waitLoopHdr != null || p.wave > maxWave) continue;
+      if (excludeBlockId != null && p.blockId === excludeBlockId) continue;
+      if ((topoLevel.get(p.blockId) || 0) > maxTopoLevel) continue;
+      if (excludeLoopHdr != null) {
+        const ph = enclosingLoopHeaders.get(p.blockId);
+        if (ph && ph.indexOf(excludeLoopHdr) !== -1) continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function enqueueVariant(blockId, variantIdx, isBackEdge, fromBlock) {
+    const keyStr = makeKey(blockId, variantIdx);
+    // Outermost enclosing loop exited by `fromBlock -> blockId`, if any.
+    let waitLoopHdr = null;
+    const toHdrs = enclosingLoopHeaders.get(blockId);
+    if (fromBlock != null) {
+      const fromHdrs = enclosingLoopHeaders.get(fromBlock);
+      if (fromHdrs && fromHdrs.length > 0) {
+        for (let hi = 0; hi < fromHdrs.length; hi++) {
+          const h = fromHdrs[hi];
+          if (!toHdrs || toHdrs.indexOf(h) === -1) {
+            waitLoopHdr = h;
+            break;
+          }
+        }
+      }
+    }
+    const existing = queuedItems.get(keyStr);
+    if (existing) {
+      if (waitLoopHdr === null && existing.waitLoopHdr !== null) {
+        existing.waitLoopHdr = null;
+      }
+      return;
+    }
+    let wave = 0;
+    if (isBackEdge) {
+      let q = loopQuantum.get(blockId);
+      if (!q) { q = { wave: 0, passes: 0, steps: 0 }; loopQuantum.set(blockId, q); }
+      q.passes++;
+      if ((q.passes >= WTO_QUANTUM_PASSES || q.steps >= WTO_QUANTUM_STEPS) &&
+          hasPendingSibling(q.wave, topoLevel.get(blockId) || 0, blockId)) {
+        q.wave++;
+        q.passes = 0;
+        q.steps = 0;
+      }
+    }
+    if (toHdrs) {
+      for (let hi = 0; hi < toHdrs.length; hi++) {
+        const h = toHdrs[hi];
+        const q = loopQuantum.get(h);
+        if (q) {
+          if (!isBackEdge && q.steps >= WTO_QUANTUM_STEPS &&
+              hasPendingSibling(q.wave, topoLevel.get(h) || 0, h)) {
+            q.wave++;
+            q.passes = 0;
+            q.steps = 0;
+          }
+          if (q.wave > wave) wave = q.wave;
+        }
+      }
+    }
+    if (waitLoopHdr != null) {
+      const lq = loopQuantum.get(waitLoopHdr);
+      if (lq && lq.wave > wave) wave = lq.wave;
+    }
+    const wtoKey = isBackEdge
+      ? (wtoBackKey.get(blockId) || [0, blockOrder.get(blockId) || 0])
+      : (wtoFwdKey.get(blockId) || [0, blockOrder.get(blockId) || 0]);
+    pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: ++enqueueSeq, waitLoopHdr });
   }
 
   // Add a state to a block's variant list, re-enqueue if it's
@@ -1271,7 +1415,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       exactShrinkSpec,
       outerShrinkCand,
       ownLoopPhiRegs,
-      entryHeap: initialState.heap,
+      entryHeap: entryState.heap,
       ctrlLengthRegs,
       diagOut: mergeDiag,
       inLoopBlock,
@@ -1328,6 +1472,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
     }
 
     if (added) {
+      suspendedBlocks.delete(makeKey(blockId, variantIdx));
       if (stepTag) {
         let sList = variantConcreteStep.get(blockId);
         if (!sList) { sList = []; variantConcreteStep.set(blockId, sList); }
@@ -1336,7 +1481,7 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
         const sList = variantConcreteStep.get(blockId);
         if (sList && variantIdx < sList.length) sList[variantIdx] = null;
       }
-      enqueueVariant(blockId, variantIdx, isBackEdge);
+      enqueueVariant(blockId, variantIdx, isBackEdge, fromBlock);
     }
   }
 
@@ -1349,177 +1494,315 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
   // keep what a job did before it threw.
   const thrownStates = [];
 
-  // Entry block is reachable under whatever `path` the caller
-  // passed in — null for the top-level (outermost) function, a
-  // non-trivial formula for a callee walked from
-  // transfer.applyCall (the caller seeds the callee's initial
-  // `path` with its own current path so any flow fired inside
-  // the callee inherits the full interprocedural path
-  // condition). We preserve `initialState.path` instead of
-  // forcing it to null.
-  enqueue(cfg.entry, initialState, null);
+  // Entry block is enqueued on the first `step()` right after `GEN.beginJob`
+  // so callback jobs run `GEN.enterJob` under the newly-started job context
+  // and preserve `entryState.path` (interprocedural caller path condition).
 
-  const prof = (ctx && ctx.profiler) || null;
-  const budget = (ctx && ctx.budget) || null;
-
-  // No built-in iteration cap (see D14). The value lattice has finite height
-  // and the per-block variant set is bounded structurally; only an opt-in
-  // caller `options.budget` can stop the worklist early (raising BUDGET_EXCEEDED).
-  while (pending.length > 0) {
-    if (ctx && ctx.signal) {
-      checkAborted(ctx.signal);
-      if (abortYieldDue(ctx)) await yieldForAbort(ctx);
-    }
-    const { blockId, variantIdx } = dequeueVariant();
-    queuedKeys.delete(makeKey(blockId, variantIdx));
-    if (budget && checkBudget(budget, fn, blockId, true)) break;
-    if (prof) profilerRecordStep(prof, fn, blockId);
-
-    const block = cfg.blocks.get(blockId);
-    if (!block) continue;
-    const variants = blockVariants.get(blockId);
-    if (!variants || variantIdx >= variants.length) continue;
-    const inState = variants[variantIdx];
-    if (!inState) continue;
-    currentInFromBlock = inState._fromBlock || null;
-    const stepList = variantConcreteStep.get(blockId);
-    currentConcreteStep = (stepList && variantIdx < stepList.length) ? (stepList[variantIdx] || null) : null;
-
-    // Phis were resolved eagerly at enqueue time (bakePhis).
-    // For variants arriving via the initial-state entry where
-    // fromBlock is null, there are no phis to resolve (the
-    // function entry block has no predecessors in the CFG
-    // sense, so its IR never contains phi instructions).
-    let state = inState;
-
-    // Expose the variant's path to the transfer functions so
-    // sink emission attaches the correct per-variant pathFormula.
-    // `ctx.frame.path` is a read-only side channel; transfer
-    // functions must not mutate it.
-    const currentPath = state.path;
-    const prevPath = ctx.frame.path;
-    const prevBlockId = ctx.frame.blockId;
-    const prevFromBlock = ctx.frame.fromBlock;
-    const prevInLoopBlock = ctx.step.inLoopBlock;
-    const prevStateIds = ctx.step.stateAssumptionIds;
-    const prevForInKey = ctx.frame.activeForInKey;
-    let activeForInKey = null;
-    const forInInfo = exactForInLoopOfBlock.get(blockId);
-    if (forInInfo) {
-      const kv = forInInfo.keysReg ? D.getReg(state, forInInfo.keysReg) : null;
-      const iv = D.getReg(state, forInInfo.idxReg);
-      if (kv && kv.kind === D.V.KEY_LIST && !kv.isArrayKeys &&
-          iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
-          Number.isInteger(iv.value) && iv.value >= 0 && iv.value < kv.keys.length &&
-          typeof kv.keys[iv.value] === 'string') {
-        activeForInKey = kv.keys[iv.value];
+  function finalize(budgetHit) {
+    if (finalResult && !budgetHit) return finalResult;
+    // Compact variant lists and record reached blocks in O(|blocks|).
+    if (!ctx.walk.reachedBlocks) ctx.walk.reachedBlocks = new Set();
+    const outBlockVariants = new Map();
+    for (const [blockId, list] of blockVariants) {
+      const liveList = list.filter(Boolean);
+      outBlockVariants.set(blockId, liveList);
+      if (liveList.length > 0) {
+        ctx.walk.reachedBlocks.add(fn.id + ':' + blockId);
       }
     }
-    if (activeForInKey === null) {
-      const arrLoopInfo = exactArrLoopOfBlock.get(blockId);
-      if (arrLoopInfo) {
-        const av = arrLoopInfo.arrReg ? D.getReg(state, arrLoopInfo.arrReg) : null;
-        const iv = D.getReg(state, arrLoopInfo.idxReg);
-        if (av && av.kind === D.V.CONCRETE && typeof av.value === 'string' &&
-            iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
-            Number.isInteger(iv.value) && iv.value >= 0 && iv.value < av.value.length) {
-          activeForInKey = av.value + ':' + iv.value;
-        } else if (av && av.kind === D.V.OBJECT && av.objId &&
-            iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
-            Number.isInteger(iv.value) && iv.value >= 0) {
-          const ac = D.overlayGet(state.heap, av.objId);
-          const el = ac && ac.fields ? ac.fields[String(iv.value)] : null;
-          if (el && el.kind === D.V.CONCRETE && typeof el.value === 'string') {
-            let dup = false;
-            for (let pj = 0; pj < iv.value; pj++) {
-              const pel = ac.fields[String(pj)];
-              if (pel && pel.kind === D.V.CONCRETE && pel.value === el.value) { dup = true; break; }
-            }
-            activeForInKey = dup ? (el.value + ':' + iv.value) : el.value;
-          } else if (el && el.kind !== D.V.OPAQUE && el.kind !== D.V.TOP &&
-              !D.cellMeta(ac, 'any') && !D.cellMeta(ac, 'widened') &&
-              iv.value < BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
-            activeForInKey = 'ai:' + iv.value;
-          }
-        }
-      }
+    const {
+      exitState,
+      exitVariants,
+      exitVariantReturns,
+      returnValue,
+      thrownValue,
+      thrownHeap,
+      thrownPath,
+      alwaysThrows,
+      mayThrow,
+    } = collectFunctionExitSummary(
+      module, fn, cfg, entryState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
+    );
+    let rawRes = {
+      exitState,
+      exitVariants,
+      exitVariantReturns,
+      blockVariants: outBlockVariants,
+      takenEdges,
+      returnValue,
+      thrownValue,
+      thrownHeap,
+      thrownPath,
+      thrownStates,
+      alwaysThrows,
+      mayThrow,
+      partial: !!budgetHit,
+      sliced: false,
+      done: !budgetHit,
+    };
+    if (isCallbackJob) {
+      rawRes = GEN.leaveJobResult(ctx, entryState, rawRes);
     }
-    if (activeForInKey === null) {
-      const shrinkHdr = shrinkLoopOfBlock.get(blockId);
-      const sls = shrinkHdr != null ? shrinkLoopStates.get(shrinkHdr) : null;
-      if (sls) {
-        let picked = null;
-        let pickedLen = null;
-        if (sls.locked && !sls.locked.dead) {
-          const cl = readShrinkMeasure(state, sls.locked);
-          if (cl !== null && cl >= 0 && cl <= sls.locked.initLen) {
-            picked = sls.locked;
-            pickedLen = cl;
-          }
-        } else if (!sls.locked) {
-          for (let ci = 0; ci < sls.cands.length; ci++) {
-            const c = sls.cands[ci];
-            if (c.dead) continue;
-            const cl = readShrinkMeasure(state, c);
-            if (cl !== null && cl >= 0 && cl < c.initLen) {
-              picked = c;
-              pickedLen = cl;
-              break;
-            }
-          }
-        }
-        if (picked && pickedLen !== null) {
-          activeForInKey = 'sl:' + shrinkHdr + ':' + pickedLen;
-        }
-      }
+    rawRes._actId = actId;
+    if (!budgetHit) {
+      done = true;
+      finalResult = rawRes;
     }
-    if (activeForInKey === null && currentConcreteStep) {
-      activeForInKey = 'cs:' + currentConcreteStep;
-    }
-    ctx.frame.path = currentPath;
-    ctx.frame.blockId = blockId;
-    ctx.frame.fromBlock = currentInFromBlock;
-    ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
-    ctx.step.stateAssumptionIds = state.assumptionIds || [];
-    ctx.frame.activeForInKey = activeForInKey;
+    return rawRes;
+  }
 
-    const curBlkList = blockVariants.get(blockId);
-    let curBlkLive = 0;
-    if (curBlkList) {
-      for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
+  async function step(sliceOpts) {
+    if (done && finalResult) return finalResult;
+    const _savedFnId = ctx.step.currentFnId;
+    const _savedIdxDedup = ctx.step.idxProtoDedup;
+    const _savedInstrSliced = ctx.step.instrSliced;
+    const _savedActiveSlice = ctx.walk.activeSlice;
+    ctx.step.currentFnId = fn.id;
+    ctx.step.idxProtoDedup = null;
+    ctx.step.instrSliced = false;
+    const depth = ctx.walk.walkDepth || 0;
+    ctx.walk.walkDepth = depth + 1;
+    if (!ctx.walk.fnStack) ctx.walk.fnStack = [];
+    if (!ctx.walk.fnActStack) ctx.walk.fnActStack = [];
+    ctx.walk.fnStack.push(fn);
+    ctx.walk.fnActStack.push(actId);
+    const prof = (ctx && ctx.profiler) || null;
+    const budget = (ctx && ctx.budget) || null;
+    if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
+    const savedJobKey = ctx.gens.jobKey;
+    const savedInvalidated = ctx.gens.jobInvalidated;
+    if (depth === 0) {
+      if (!sessJobStarted) {
+        GEN.beginJob(ctx, jobKey);
+        sessJobInvalidated = ctx.gens.jobInvalidated;
+        sessJobStarted = true;
+      } else if (ctx.gens.jobKey !== jobKey || ctx.gens.jobInvalidated !== sessJobInvalidated) {
+        for (const sfn of ctx.gens.jobSensitiveFns) {
+          if (sfn._summaryCache && sfn._summaryCache.size > 0) sfn._summaryCache.clear();
+        }
+        ctx.gens.jobKey = jobKey;
+        ctx.gens.jobInvalidated = sessJobInvalidated;
+      }
     }
-    const maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
-    let activeStates = [{ state, instrThrew: false, threwRoutedToCheck: false }];
-    const prevCallSplitStates = ctx.step.callSplitStates;
-    ctx.step.callSplitStates = null;
+    if (!sessEnqueued) {
+      entryState = isCallbackJob ? GEN.enterJob(ctx, initialState) : initialState;
+      latestState = entryState;
+      enqueue(cfg.entry, entryState, null);
+      sessEnqueued = true;
+    }
+    const ownSlice = sliceOpts
+      ? {
+          remaining: sliceOpts.maxSteps != null ? sliceOpts.maxSteps : null,
+          hit: false,
+          deadlineMs: sliceOpts.deadlineMs != null ? sliceOpts.deadlineMs : null,
+          totalStepLimit: sliceOpts.totalStepLimit != null ? sliceOpts.totalStepLimit : null,
+          onlyWhenCallbacks: !!sliceOpts.onlyWhenCallbacks,
+          parent: _savedActiveSlice,
+        }
+      : _savedActiveSlice;
+    ctx.walk.activeSlice = ownSlice;
+    let budgetHit = false;
+    let sliceHit = false;
+    let walkRes = null;
     try {
-      activeStates[0].state = D.unfreezeState(activeStates[0].state);
-      const instrs = block.instructions;
-      const lastInstr = instrs.length > 0 ? instrs[instrs.length - 1] : null;
-      const hasTrailingThrowCheck = !!(lastInstr && lastInstr.op === OP.OPAQUE &&
-        (lastInstr.isTryThrowCheck || lastInstr.isFinallyThrowCheck) &&
-        block.terminator && block.terminator.op === OP.BRANCH);
-      for (let ii = 0; ii < instrs.length; ii++) {
-        const instr = instrs[ii];
-        if (instr.op === OP.PHI) continue;
-        let nextActive = null;
-        for (let ai = 0; ai < activeStates.length; ai++) {
-          const entry = activeStates[ai];
-          if (entry.instrThrew) {
-            if (nextActive) nextActive.push(entry);
+      // No built-in iteration cap (see D14). The value lattice has finite height
+      // and the per-block variant set is bounded structurally; only an opt-in
+      // caller `options.budget` (or fair-scheduling soft slice) pauses the worklist.
+      while (pending.length > 0) {
+        if (ctx && ctx.signal) {
+          checkAborted(ctx.signal);
+          if (abortYieldDue(ctx)) await yieldForAbort(ctx);
+        }
+        if (ownSlice && isSliceHit(ownSlice)) {
+          sliceHit = true;
+          break;
+        }
+        const item = dequeueVariant();
+        const { blockId, variantIdx, wave: curWave, key: curItemKey, waitLoopHdr: curWaitLoopHdr } = item;
+        // Tier 1 wait-on-exited-loop guard: if this block exited a loop that
+        // yielded to a higher wave and still has pending work inside it, defer
+        // this post-loop exit behind the loop's new wave so loop-exit invariants
+        // never run prematurely ahead of their enclosing loop.
+        if (curWaitLoopHdr != null && (loopPendingCount.get(curWaitLoopHdr) || 0) > 0) {
+          const lq = loopQuantum.get(curWaitLoopHdr);
+          const hw = lq ? lq.wave : 0;
+          if (curWave < hw) {
+            repushItem(blockId, variantIdx, hw, curItemKey, curWaitLoopHdr);
             continue;
           }
-          let curState = entry.state;
-          const wasDefiniteThrow = D.isDefiniteThrow(curState);
-          ctx.frame.path = curState.path;
-          ctx.step.stateAssumptionIds = curState.assumptionIds || [];
-          if (isTopFn) ctx.walk.liveTopState = curState;
-          ctx.step.instrThrew = false;
-          ctx.step.callSplitStates = null;
-          ctx.step.curInstrId = instr._id;
-          const mutSeqBefore = ctx.epochs.mutSeq || 0;
-          const mutCountBefore = ctx.epochs.mutCount || 0;
-          let dropRefinements = false;
+        }
+        if (budget && checkBudget(budget, fn, blockId, true)) {
+          budgetHit = true;
+          break;
+        }
+        ctx.walk.stepSeq = (ctx.walk.stepSeq || 0) + 1;
+        if (ownSlice) tickSlice(ownSlice, ctx);
+        if (prof) profilerRecordStep(prof, fn, blockId);
+        const blkHdrs = enclosingLoopHeaders.get(blockId);
+        if (blkHdrs) {
+          for (let hi = 0; hi < blkHdrs.length; hi++) {
+            const h = blkHdrs[hi];
+            let q = loopQuantum.get(h);
+            if (!q) { q = { wave: 0, passes: 0, steps: 0 }; loopQuantum.set(h, q); }
+            q.steps++;
+          }
+        }
+
+        const block = cfg.blocks.get(blockId);
+        if (!block) continue;
+        const variants = blockVariants.get(blockId);
+        if (!variants || variantIdx >= variants.length) continue;
+        const inState = variants[variantIdx];
+        if (!inState) continue;
+        latestState = inState;
+        currentInFromBlock = inState._fromBlock || null;
+        const stepList = variantConcreteStep.get(blockId);
+        currentConcreteStep = (stepList && variantIdx < stepList.length) ? (stepList[variantIdx] || null) : null;
+
+        // Phis were resolved eagerly at enqueue time (bakePhis).
+        // For variants arriving via the initial-state entry where
+        // fromBlock is null, there are no phis to resolve (the
+        // function entry block has no predecessors in the CFG
+        // sense, so its IR never contains phi instructions).
+        let state = inState;
+
+        // Expose the variant's path to the transfer functions so
+        // sink emission attaches the correct per-variant pathFormula.
+        // `ctx.frame.path` is a read-only side channel; transfer
+        // functions must not mutate it.
+        const currentPath = state.path;
+        const prevPath = ctx.frame.path;
+        const prevBlockId = ctx.frame.blockId;
+        const prevFromBlock = ctx.frame.fromBlock;
+        const prevInLoopBlock = ctx.step.inLoopBlock;
+        const prevStateIds = ctx.step.stateAssumptionIds;
+        const prevForInKey = ctx.frame.activeForInKey;
+        let activeForInKey = null;
+        const forInInfo = exactForInLoopOfBlock.get(blockId);
+        if (forInInfo) {
+          const kv = forInInfo.keysReg ? D.getReg(state, forInInfo.keysReg) : null;
+          const iv = D.getReg(state, forInInfo.idxReg);
+          if (kv && kv.kind === D.V.KEY_LIST && !kv.isArrayKeys &&
+              iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+              Number.isInteger(iv.value) && iv.value >= 0 && iv.value < kv.keys.length &&
+              typeof kv.keys[iv.value] === 'string') {
+            activeForInKey = kv.keys[iv.value];
+          }
+        }
+        if (activeForInKey === null) {
+          const arrLoopInfo = exactArrLoopOfBlock.get(blockId);
+          if (arrLoopInfo) {
+            const av = arrLoopInfo.arrReg ? D.getReg(state, arrLoopInfo.arrReg) : null;
+            const iv = D.getReg(state, arrLoopInfo.idxReg);
+            if (av && av.kind === D.V.CONCRETE && typeof av.value === 'string' &&
+                iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+                Number.isInteger(iv.value) && iv.value >= 0 && iv.value < av.value.length) {
+              activeForInKey = av.value + ':' + iv.value;
+            } else if (av && av.kind === D.V.OBJECT && av.objId &&
+                iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+                Number.isInteger(iv.value) && iv.value >= 0) {
+              const ac = D.overlayGet(state.heap, av.objId);
+              const el = ac && ac.fields ? ac.fields[String(iv.value)] : null;
+              if (el && el.kind === D.V.CONCRETE && typeof el.value === 'string') {
+                let dup = false;
+                for (let pj = 0; pj < iv.value; pj++) {
+                  const pel = ac.fields[String(pj)];
+                  if (pel && pel.kind === D.V.CONCRETE && pel.value === el.value) { dup = true; break; }
+                }
+                activeForInKey = dup ? (el.value + ':' + iv.value) : el.value;
+              } else if (el && el.kind !== D.V.OPAQUE && el.kind !== D.V.TOP &&
+                  !D.cellMeta(ac, 'any') && !D.cellMeta(ac, 'widened') &&
+                  iv.value < BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
+                activeForInKey = 'ai:' + iv.value;
+              }
+            }
+          }
+        }
+        if (activeForInKey === null) {
+          const shrinkHdr = shrinkLoopOfBlock.get(blockId);
+          const sls = shrinkHdr != null ? shrinkLoopStates.get(shrinkHdr) : null;
+          if (sls) {
+            let picked = null;
+            let pickedLen = null;
+            if (sls.locked && !sls.locked.dead) {
+              const cl = readShrinkMeasure(state, sls.locked);
+              if (cl !== null && cl >= 0 && cl <= sls.locked.initLen) {
+                picked = sls.locked;
+                pickedLen = cl;
+              }
+            } else if (!sls.locked) {
+              for (let ci = 0; ci < sls.cands.length; ci++) {
+                const c = sls.cands[ci];
+                if (c.dead) continue;
+                const cl = readShrinkMeasure(state, c);
+                if (cl !== null && cl >= 0 && cl < c.initLen) {
+                  picked = c;
+                  pickedLen = cl;
+                  break;
+                }
+              }
+            }
+            if (picked && pickedLen !== null) {
+              activeForInKey = 'sl:' + shrinkHdr + ':' + pickedLen;
+            }
+          }
+        }
+        if (activeForInKey === null && currentConcreteStep) {
+          activeForInKey = 'cs:' + currentConcreteStep;
+        }
+        ctx.frame.path = currentPath;
+        ctx.frame.blockId = blockId;
+        ctx.frame.fromBlock = currentInFromBlock;
+        ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
+        ctx.step.stateAssumptionIds = state.assumptionIds || [];
+        ctx.frame.activeForInKey = activeForInKey;
+
+        const bKey = makeKey(blockId, variantIdx);
+        const curBlkList = blockVariants.get(blockId);
+        let curBlkLive = 0;
+        if (curBlkList) {
+          for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
+        }
+        const maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
+        const resumed = suspendedBlocks.get(bKey) || null;
+        if (resumed) suspendedBlocks.delete(bKey);
+        let activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
+        const resumeIi = resumed ? resumed.ii : 0;
+        const resumeAi = resumed ? resumed.ai : 0;
+        const resumeNextActive = resumed ? resumed.nextActive : null;
+        const prevCallSplitStates = ctx.step.callSplitStates;
+        ctx.step.callSplitStates = null;
+        let blockSuspended = false;
+        try {
+          if (!resumed) activeStates[0].state = D.unfreezeState(activeStates[0].state);
+          const instrs = block.instructions;
+          const lastInstr = instrs.length > 0 ? instrs[instrs.length - 1] : null;
+          const hasTrailingThrowCheck = !!(lastInstr && lastInstr.op === OP.OPAQUE &&
+            (lastInstr.isTryThrowCheck || lastInstr.isFinallyThrowCheck) &&
+            block.terminator && block.terminator.op === OP.BRANCH);
+          for (let ii = resumeIi; ii < instrs.length; ii++) {
+            const instr = instrs[ii];
+            if (instr.op === OP.PHI) continue;
+            let nextActive = (ii === resumeIi && resumeNextActive) ? resumeNextActive : null;
+            const startAi = (ii === resumeIi) ? resumeAi : 0;
+            for (let ai = startAi; ai < activeStates.length; ai++) {
+              const entry = activeStates[ai];
+              if (entry.instrThrew) {
+                if (nextActive) nextActive.push(entry);
+                continue;
+              }
+              let curState = entry.state._frozen ? D.unfreezeState(entry.state) : entry.state;
+              const wasDefiniteThrow = D.isDefiniteThrow(curState);
+              ctx.frame.path = curState.path;
+              ctx.step.stateAssumptionIds = curState.assumptionIds || [];
+              if (isTopFn) ctx.walk.liveTopState = curState;
+              ctx.step.instrThrew = false;
+              ctx.step.instrSliced = false;
+              ctx.step.callSplitStates = null;
+              ctx.step.curInstrId = instr._id;
+              const mutSeqBefore = ctx.epochs.mutSeq || 0;
+              const mutCountBefore = ctx.epochs.mutCount || 0;
+              let dropRefinements = false;
           if (instr.op === OP.CALL || instr.op === OP.NEW) {
             const calleeVal = D.getReg(curState, instr.op === OP.CALL ? instr.callee : instr.ctor);
             const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
@@ -1642,7 +1925,6 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
           }
           const userInvokeBefore = ctx.epochs.userInvoke || 0;
-          const prevHeap = curState.heap;
           let probeHits = null;
           let probePreInputs = null;
           if (ctx.probes) {
@@ -1654,8 +1936,202 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             }
           }
           ctx.step.preservedOpaqueDynKey = null;
-          let stepRes = applyInstruction(ctx, curState, instr);
-          curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
+          const op = instr.op;
+          const isPrimitiveVal = (v) => {
+            if (!v || v.kind === D.V.BOTTOM || v.kind === D.V.CONCRETE ||
+                v.kind === D.V.INTERVAL || v.kind === D.V.REGEX || v.kind === D.V.SYMBOL) {
+              return true;
+            }
+            if (v.kind === D.V.ONE_OF) return true;
+            if (v.kind === D.V.OPAQUE && v.typeName &&
+                (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) {
+              return true;
+            }
+            if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+              for (let di = 0; di < v.variants.length; di++) {
+                if (!isPrimitiveVal(v.variants[di])) return false;
+              }
+              return true;
+            }
+            return false;
+          };
+          const propOpMayInvoke = (recvVal, isWrite) => {
+            if (!recvVal || recvVal.kind === D.V.BOTTOM) return false;
+            const bpTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
+            const rvs = D.disjunctVariants(recvVal);
+            for (let ri = 0; ri < rvs.length; ri++) {
+              const rv = rvs[ri];
+              if (!rv || rv.kind === D.V.BOTTOM) continue;
+              if (rv.kind === D.V.TOP) return true;
+              if (rv.kind === D.V.OBJECT) {
+                if (bpTouched) return true;
+                let curId = rv.objId;
+                const seen = new Set();
+                while (curId && !seen.has(curId)) {
+                  seen.add(curId);
+                  const c = D.overlayGet(curState.heap, curId);
+                  if (!c) return true;
+                  if (D.cellMeta(c, 'proxyTarget') || D.cellMeta(c, 'hasAccessor') ||
+                      D.cellMeta(c, 'protoOpaque') || c.protoUnknown) {
+                    return true;
+                  }
+                  if (isWrite ? (c.setters || c.symbolSetters) : (c.getters || c.symbolGetters)) {
+                    return true;
+                  }
+                  const p = c.proto;
+                  if (!p || p.kind === D.V.CONCRETE || p.kind === D.V.BOTTOM) break;
+                  if (p.kind === D.V.OBJECT && p.objId) {
+                    curId = p.objId;
+                  } else {
+                    return true;
+                  }
+                }
+                continue;
+              }
+              if (bpTouched) return true;
+            }
+            return false;
+          };
+          let canInvoke = false;
+          if (op === OP.CALL) {
+            canInvoke = !isPureZeroTrapCall;
+          } else if (op === OP.NEW || op === OP.EVAL || op === OP.AWAIT ||
+              op === OP.FOR_OF_INIT || op === OP.FOR_OF_NEXT || op === OP.SPREAD) {
+            canInvoke = true;
+          } else if (op === OP.GET_PROP || op === OP.GET_INDEX) {
+            canInvoke = propOpMayInvoke(D.getReg(curState, instr.object), false);
+          } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
+              op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+            canInvoke = propOpMayInvoke(D.getReg(curState, instr.object), true);
+          } else if (op === OP.BIN_OP) {
+            const binOp = instr.operator;
+            if (binOp !== '===' && binOp !== '!==' && binOp !== '&&' && binOp !== '||' && binOp !== '??') {
+              canInvoke = !isPrimitiveVal(D.getReg(curState, instr.left)) ||
+                !isPrimitiveVal(D.getReg(curState, instr.right));
+            }
+          } else if (op === OP.UN_OP) {
+            const unOp = instr.operator;
+            if (unOp !== 'typeof' && unOp !== '!' && unOp !== 'void') {
+              canInvoke = !isPrimitiveVal(D.getReg(curState, instr.operand));
+            }
+          } else if (op === OP.IN || op === OP.INSTANCEOF) {
+            canInvoke = true;
+          }
+          const outerSliceNow = ctx.walk.activeSlice;
+          let outerSliceActive = false;
+          if (outerSliceNow) {
+            const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
+            for (let sc = outerSliceNow; sc; sc = sc.parent) {
+              if (!sc.onlyWhenCallbacks || hasCbs) { outerSliceActive = true; break; }
+            }
+          }
+          const inNestedChildSlice = !!(outerSliceNow && outerSliceNow.isChildSlice);
+          const hasTrueSibling = !inNestedChildSlice && pending.length > 0 &&
+            hasPendingSibling(curWave, topoLevel.get(blockId) || 0, null, blockId);
+          const shouldArmChild = canInvoke && ctx.walk.inRecPass1 === 0 &&
+            hasTrueSibling && (outerSliceActive || budget !== null);
+          const needPreSnap = canInvoke && (outerSliceActive || shouldArmChild);
+          let savedPreInstrState = null;
+          let childSlice = null;
+          if (needPreSnap) {
+            savedPreInstrState = D.freezeState(curState);
+            curState = D.unfreezeState(savedPreInstrState);
+          }
+          const prevHeap = curState.heap;
+          const heapDiffersFromPrev = (h) => {
+            if (!h || h === prevHeap) return false;
+            if (prevHeap && prevHeap._mutable && prevHeap.own.size === 0 && h === prevHeap.parent) return false;
+            return true;
+          };
+          if (shouldArmChild) {
+            let childRemaining = null;
+            let childDeadlineMs = null;
+            let childInitLimit = null;
+            if (outerSliceNow && outerSliceNow.remaining != null) {
+              const initSteps = Math.max(INITIAL_CALL_SLICE_STEPS, Math.floor(outerSliceNow.remaining * 0.25));
+              const baseSteps = blockSliceSteps.get(bKey) || initSteps;
+              childRemaining = Math.min(baseSteps, Math.max(32, outerSliceNow.remaining >> 1));
+              childInitLimit = childRemaining;
+            } else if (budget && budget.stepLimit != null) {
+              const remSteps = Math.max(1, budget.stepLimit - (budget.steps || 0));
+              const initSteps = Math.max(INITIAL_CALL_SLICE_STEPS, Math.floor(remSteps * 0.2));
+              const baseSteps = blockSliceSteps.get(bKey) || initSteps;
+              childRemaining = Math.min(baseSteps, Math.max(32, Math.floor(remSteps * 0.35)));
+              childInitLimit = childRemaining;
+            } else if (budget && budget.deadlineMs != null) {
+              const now = Date.now();
+              const remMs = Math.max(1, budget.deadlineMs - now);
+              const initMs = Math.max(INITIAL_CALL_SLICE_MS, Math.floor(remMs * 0.25));
+              const baseMs = blockSliceMs.get(bKey) || initMs;
+              const sliceMs = Math.min(baseMs, Math.max(INITIAL_CALL_SLICE_MS, Math.floor(remMs * 0.35)));
+              childDeadlineMs = now + sliceMs;
+              childInitLimit = sliceMs;
+            }
+            if (childRemaining != null || childDeadlineMs != null) {
+              childSlice = {
+                remaining: childRemaining,
+                hit: false,
+                deadlineMs: childDeadlineMs,
+                initLimit: childInitLimit,
+                totalStepLimit: null,
+                onlyWhenCallbacks: false,
+                isChildSlice: true,
+                parent: outerSliceNow,
+              };
+              ctx.walk.activeSlice = childSlice;
+            }
+          }
+          let stepRes;
+          try {
+            stepRes = applyInstruction(ctx, curState, instr);
+            curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
+          } finally {
+            if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+          }
+          if (ctx.step.instrSliced) {
+            ctx.step.instrSliced = false;
+            ctx.step.instrThrew = false;
+            ctx.step.callSplitStates = null;
+            ctx.step.preservedOpaqueDynKey = null;
+            entry.state = savedPreInstrState || D.freezeState(entry.state);
+            for (let fi = 0; fi < activeStates.length; fi++) {
+              if (activeStates[fi] && activeStates[fi].state) {
+                activeStates[fi].state = D.freezeState(activeStates[fi].state);
+              }
+            }
+            if (nextActive) {
+              for (let fi = 0; fi < nextActive.length; fi++) {
+                if (nextActive[fi] && nextActive[fi].state) {
+                  nextActive[fi].state = D.freezeState(nextActive[fi].state);
+                }
+              }
+            }
+            const outerHit = isSliceHit(outerSliceNow);
+            const bumpedWave = !!(childSlice && childSlice.hit && !outerHit);
+            if (bumpedWave) {
+              if (childSlice.remaining != null) {
+                const prevLim = blockSliceSteps.get(bKey) || childSlice.initLimit || INITIAL_CALL_SLICE_STEPS;
+                blockSliceSteps.set(bKey, Math.min(1 << 24, prevLim * 4));
+              }
+              if (childSlice.deadlineMs != null) {
+                const prevMs = blockSliceMs.get(bKey) || childSlice.initLimit || INITIAL_CALL_SLICE_MS;
+                blockSliceMs.set(bKey, Math.min(1 << 24, prevMs * 4));
+              }
+            }
+            const nextWave = bumpedWave ? (curWave + 1) : curWave;
+            if (bumpedWave && blkHdrs) {
+              for (let hi = 0; hi < blkHdrs.length; hi++) {
+                const h = blkHdrs[hi];
+                let q = loopQuantum.get(h);
+                if (!q) { q = { wave: 0, passes: 0, steps: 0 }; loopQuantum.set(h, q); }
+                if (nextWave > q.wave) q.wave = nextWave;
+              }
+            }
+            suspendedBlocks.set(bKey, { ii, ai, activeStates, nextActive });
+            repushItem(blockId, variantIdx, nextWave, curItemKey, curWaitLoopHdr);
+            blockSuspended = true;
+            break;
+          }
           const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
             ? ctx.step.preservedOpaqueDynKey
             : null;
@@ -1711,14 +2187,14 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             });
           }
           if (!dropRefinements && ctx.gens.refinedObj &&
-              ((curState && curState.heap !== prevHeap) ||
-               (splits && splits.some(s => s && s.heap !== prevHeap)))) {
+              ((curState && heapDiffersFromPrev(curState.heap)) ||
+               (splits && splits.some(s => s && heapDiffersFromPrev(s.heap))))) {
             dropRefinements = true;
           }
           if (dropRefinements && (ctx.epochs.mutCount || 0) === mutCountBefore) ctx.epochs.mutCount = mutCountBefore + 1;
           const postMutated = (ctx.epochs.mutSeq || 0) !== mutSeqBefore || (ctx.epochs.mutCount || 0) !== mutCountBefore;
           const finalizeStep = (st) => {
-            if (universalGuardLoopOfBlock.has(blockId) && st && st.heap !== prevHeap) {
+            if (universalGuardLoopOfBlock.has(blockId) && st && heapDiffersFromPrev(st.heap)) {
               const hdrs = universalGuardLoopOfBlock.get(blockId);
               for (let hi = 0; hi < hdrs.length; hi++) {
                 const h = hdrs[hi];
@@ -1861,26 +2337,29 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
             if (nextActive) nextActive.push(entry);
           }
         }
+        if (blockSuspended) break;
         if (nextActive) activeStates = nextActive;
       }
-      const matchHooks = charScannerMatchBlocks.size > 0 ? charScannerMatchBlocks.get(blockId) : null;
-      const perIterPairs = blockPerIterSlots ? blockPerIterSlots.get(blockId) : null;
-      for (let ai = 0; ai < activeStates.length; ai++) {
-        if (matchHooks) {
-          for (let mi = 0; mi < matchHooks.length; mi++) {
-            const mh = matchHooks[mi];
-            const rv = D.getReg(activeStates[ai].state, mh.reReg);
-            if (rv && rv.kind !== D.V.BOTTOM) {
-              let list = charScannerRegexes.get(mh.hdrBid);
-              if (!list) { list = []; charScannerRegexes.set(mh.hdrBid, list); }
-              list.push(rv);
+      if (!blockSuspended) {
+        const matchHooks = charScannerMatchBlocks.size > 0 ? charScannerMatchBlocks.get(blockId) : null;
+        const perIterPairs = blockPerIterSlots ? blockPerIterSlots.get(blockId) : null;
+        for (let ai = 0; ai < activeStates.length; ai++) {
+          if (matchHooks) {
+            for (let mi = 0; mi < matchHooks.length; mi++) {
+              const mh = matchHooks[mi];
+              const rv = D.getReg(activeStates[ai].state, mh.reReg);
+              if (rv && rv.kind !== D.V.BOTTOM) {
+                let list = charScannerRegexes.get(mh.hdrBid);
+                if (!list) { list = []; charScannerRegexes.set(mh.hdrBid, list); }
+                list.push(rv);
+              }
             }
           }
+          if (perIterPairs) {
+            activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB);
+          }
+          activeStates[ai].state = D.freezeState(activeStates[ai].state);
         }
-        if (perIterPairs) {
-          activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB);
-        }
-        activeStates[ai].state = D.freezeState(activeStates[ai].state);
       }
     } finally {
       ctx.frame.path = prevPath;
@@ -1893,6 +2372,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       ctx.step.callSplitStates = prevCallSplitStates;
     }
 
+    if (blockSuspended) continue;
+
     const liveOut = [];
     for (let ai = 0; ai < activeStates.length; ai++) {
       const entry = activeStates[ai];
@@ -1904,6 +2385,8 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
       }
     }
     if (liveOut.length === 0) continue;
+    latestState = liveOut[liveOut.length - 1];
+    if (isTopFn) ctx.walk.liveTopState = latestState;
 
     // Stash the per-variant out-state(s) and entry predecessor tag for exit collection.
     let outList = variantOutStates.get(blockId);
@@ -1955,48 +2438,56 @@ async function _analyseFunctionBody(module, fn, cfg, initialState, ctx) {
           throw new Error('worklist: unknown terminator ' + term.op);
       }
     }
-  }
+      }
 
-  // Compact variant lists and record reached blocks in O(|blocks|).
-  if (!ctx.walk.reachedBlocks) ctx.walk.reachedBlocks = new Set();
-  for (const [blockId, list] of blockVariants) {
-    const liveList = list.filter(Boolean);
-    blockVariants.set(blockId, liveList);
-    if (liveList.length > 0) {
-      ctx.walk.reachedBlocks.add(fn.id + ':' + blockId);
+      if (sliceHit && !budgetHit && pending.length > 0) {
+        walkRes = {
+          exitState: entryState,
+          exitVariants: [],
+          thrownStates: [],
+          blockVariants,
+          takenEdges,
+          returnValue: D.bottom(),
+          partial: false,
+          sliced: true,
+          done: false,
+          liveState: latestState,
+          _actId: actId,
+        };
+        return walkRes;
+      }
+      walkRes = finalize(budgetHit);
+      return walkRes;
+    } finally {
+      if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
+      ctx.walk.fnStack.pop();
+      ctx.walk.fnActStack.pop();
+      if (depth === 0) {
+        ctx.gens.jobKey = savedJobKey;
+        ctx.gens.jobInvalidated = savedInvalidated;
+      }
+      ctx.walk.walkDepth = depth;
+      ctx.step.currentFnId = _savedFnId;
+      ctx.step.idxProtoDedup = _savedIdxDedup;
+      ctx.step.instrSliced = _savedInstrSliced;
+      ctx.walk.activeSlice = _savedActiveSlice;
     }
   }
 
-  const {
-    exitState,
-    exitVariants,
-    exitVariantReturns,
-    returnValue,
-    thrownValue,
-    thrownHeap,
-    thrownPath,
-    alwaysThrows,
-    mayThrow,
-  } = collectFunctionExitSummary(
-    module, fn, cfg, initialState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
-  );
-
   return {
-    exitState,
-    exitVariants,
-    exitVariantReturns,
-    blockVariants,
-    takenEdges,
-    returnValue,
-    thrownValue,
-    thrownHeap,
-    thrownPath,
-    thrownStates,
-    alwaysThrows,
-    mayThrow,
+    step,
+    finalize,
+    isDone: () => done,
+    getLatestState: () => latestState,
   };
+}
+
+async function stepWorklistSession(session, sliceOpts) {
+  return await session.step(sliceOpts);
 }
 
 module.exports = {
   analyseFunction,
+  createWorklistSession,
+  stepWorklistSession,
 };

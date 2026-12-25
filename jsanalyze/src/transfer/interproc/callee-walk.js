@@ -342,6 +342,9 @@ async function runCalleeWalkAndFixpoint(args) {
         }
         if (patched) res = patched;
       }
+      if (res && res.sliced) {
+        return res;
+      }
       if (ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.size > 0 && res) {
         const noActiveRec = !ownRecFixpoint ||
           (!ownRecFixpoint.cutoffHit && !ownRecFixpoint.delegatedTo && ownRecFixpoint.pass === 1);
@@ -455,6 +458,10 @@ async function runCalleeWalkAndFixpoint(args) {
     : null;
   const nestedHeadCutoffBefore = nestedHeadRf ? (nestedHeadRf.cutoffCount || 0) : 0;
   calleeResult = await runCalleeWalk(!!ownRecFixpoint);
+  if (calleeResult && calleeResult.sliced) {
+    ctx.step.instrSliced = true;
+    return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+  }
   let deferredOwnRecFixpoint = false;
   let recordedIntoHeadRf = null;
   let ownRecConverged = false;
@@ -565,6 +572,10 @@ async function runCalleeWalkAndFixpoint(args) {
       pathPrunedBefore = ctx.epochs.pathPruned || 0;
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       calleeResult = await runCalleeWalk(false);
+      if (calleeResult && calleeResult.sliced) {
+        ctx.step.instrSliced = true;
+        return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+      }
       if (ownRecFixpoint.topFallback) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'topFallback');
         break;
@@ -713,7 +724,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const passCacheHasCutoff = !!(deferredOwnRecFixpoint ||
     (passCacheHitList && passCacheHitList.some(h => h.cutoffInc)));
   if (ownRecFixpoint && ownRecConverged && ancestorCutoffsClean && !deferredOwnRecFixpoint &&
-      !(ctx.budget && ctx.budget.exceeded) &&
+      !(ctx.budget && ctx.budget.exceeded) && !(calleeResult && (calleeResult.partial || calleeResult.sliced)) &&
       ownRecFixpoint.promotableEntries && ownRecFixpoint.promotableEntries.length > 0) {
     promoteConvergedPassCache(ownRecFixpoint);
   }

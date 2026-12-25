@@ -1663,6 +1663,144 @@ const tests = [
       assert(tGetterProto.taintFlows.length >= 1, 'getter taint from recursive result must flow');
     },
   },
+  {
+    name: 'scheduler Tier 1: Topo-BFS + bounded-quantum WTO wave demotion prevents heavy loop branch from starving sibling branch',
+    fn: async () => {
+      const items50 = Array.from({ length: 50 }, (_, i) => i).join(',');
+      const codeVuln = [
+        'var arr = [' + items50 + '];',
+        'var acc = 0;',
+        'if (window.cond) {',
+        '  for (var i = 0; i < arr.length; i++) {',
+        '    acc += arr[i];',
+        '  }',
+        '} else {',
+        '  document.body.innerHTML = location.hash.slice(1);',
+        '}',
+      ].join('\n');
+      const tTight = await analyze(codeVuln, { z3: false, closedWorld: true, budget: { worklistSteps: 90 } });
+      assertEqual(tTight.partial, true, 'tight step budget must stop before 50-iter exact loop completes');
+      assert(tTight.taintFlows.length >= 1,
+        'Tier 1 wave demotion must run else sibling branch before heavy loop exhausts budget');
+
+      // Zero-FP check: heavy loop with a safe sibling and safe loop-validated array exit must emit 0 flows.
+      const codeSafe = [
+        'var arr = [' + items50 + '];',
+        'var acc = 0;',
+        'if (window.cond) {',
+        '  for (var i = 0; i < arr.length; i++) {',
+        '    acc += arr[i];',
+        '  }',
+        '} else {',
+        '  document.body.textContent = location.hash.slice(1);',
+        '}',
+      ].join('\n');
+      const tSafe = await analyze(codeSafe, { z3: false, closedWorld: true, budget: { worklistSteps: 90 } });
+      assertEqual(tSafe.taintFlows.length, 0, 'Tier 1 wave demotion must never produce false positives on safe sibling');
+    },
+  },
+  {
+    name: 'scheduler Tier 2: interprocedural soft-slicing prevents heavy callee starvation with zero FPs and no partial cache pollution',
+    fn: async () => {
+      const items50 = Array.from({ length: 50 }, (_, i) => i).join(',');
+      // 1. Heavy callee in branch 1 yields at 128 steps so branch 2 sink runs under tight budget.
+      const codeSibling = [
+        'function heavy() {',
+        '  var arr = [' + items50 + '];',
+        '  var sum = 0;',
+        '  for (var i = 0; i < arr.length; i++) { sum += arr[i]; }',
+        '  return sum;',
+        '}',
+        'if (window.cond) {',
+        '  heavy();',
+        '} else {',
+        '  document.body.innerHTML = location.hash.slice(1);',
+        '}',
+      ].join('\n');
+      const tSib = await analyze(codeSibling, { z3: false, closedWorld: true, budget: { worklistSteps: 220 } });
+      assert(tSib.taintFlows.length >= 1,
+        'Tier 2 interprocedural soft-slice must yield heavy() so sibling branch sink is reached');
+
+      // 2. Zero-FP suspension: if heavySanitize() slices before returning "safe", the caller block
+      //    MUST suspend at the call instruction and NEVER run the following sink with stale tainted `out`.
+      const codeZeroFp = [
+        'function heavySanitize(x) {',
+        '  var arr = [' + items50 + '];',
+        '  var sum = 0;',
+        '  for (var i = 0; i < arr.length; i++) { sum += arr[i]; }',
+        '  return "safe-" + sum;',
+        '}',
+        'var out = location.hash.slice(1);',
+        'if (window.cond) {',
+        '  out = heavySanitize(out);',
+        '  document.body.innerHTML = out;',
+        '} else {',
+        '  document.body.textContent = "sibling";',
+        '}',
+      ].join('\n');
+      const tZeroFp = await analyze(codeZeroFp, { z3: false, closedWorld: true, budget: { worklistSteps: 190 } });
+      assertEqual(tZeroFp.taintFlows.length, 0,
+        'suspended block must never continue past a sliced call with stale tainted state');
+      const tFullSan = await analyze(codeZeroFp, { z3: false, closedWorld: true, budget: { timeoutMs: 8000 } });
+      assertEqual(tFullSan.partial, false, 'resumed block must converge completely when budget suffices');
+      assertEqual(tFullSan.taintFlows.length, 0, 'resumed heavySanitize call must return safe value with 0 flows');
+
+      // 3. No partial/sliced summary cache pollution: a sliced call must never store a bogus summary
+      //    that suppresses a subsequent call's taint flow.
+      const codeNoCache = [
+        'function heavyFlow(flag) {',
+        '  var arr = [' + items50 + '];',
+        '  var sum = 0;',
+        '  for (var i = 0; i < arr.length; i++) { sum += arr[i]; }',
+        '  return flag ? location.hash.slice(1) : "ok";',
+        '}',
+        'if (window.c1) { heavyFlow(true); } else { document.body.textContent = "other"; }',
+        'document.body.innerHTML = heavyFlow(true);',
+      ].join('\n');
+      const tNoCache = await analyze(codeNoCache, { z3: false, closedWorld: true, budget: { timeoutMs: 8000 } });
+      assertEqual(tNoCache.partial, false, 'resumed heavyFlow must finish cleanly');
+      assert(tNoCache.taintFlows.length >= 1,
+        'sliced first call must not cache a partial summary that drops taint on subsequent calls');
+    },
+  },
+  {
+    name: 'scheduler Tier 3: fair round-robin callbacks and 75% module.top reserve prevent callback starvation',
+    fn: async () => {
+      const items60 = Array.from({ length: 60 }, (_, i) => i).join(',');
+      // 1. Heavy callback #1 registered first (~1690 steps) must not starve vulnerable callback #2 under 450-step budget.
+      const codeCbFair = [
+        'window.addEventListener("click", function heavyHandler() {',
+        '  var a = [' + items60 + '];',
+        '  var b = [' + items60 + '];',
+        '  var s = 0;',
+        '  for (var i = 0; i < a.length; i++) { if (a[i] > 10) s += a[i]; else s -= a[i]; }',
+        '  for (var j = 0; j < b.length; j++) { if (b[j] > 10) s += b[j]; else s -= b[j]; }',
+        '  document.body.textContent = String(s);',
+        '});',
+        'window.addEventListener("message", function vulnHandler(e) {',
+        '  document.body.innerHTML = e.data;',
+        '});',
+      ].join('\n');
+      const tCbFair = await analyze(codeCbFair, { z3: false, closedWorld: true, budget: { worklistSteps: 450 } });
+      assertEqual(tCbFair.partial, true, 'tight budget must stop before heavyHandler finishes');
+      assert(tCbFair.taintFlows.length >= 1,
+        'Tier 3 round-robin must slice heavyHandler and run vulnHandler before budget expires');
+
+      // 2. Heavy module.top loop (~425 steps) after addEventListener must pause at 75% reserve so registered callback runs.
+      const codeTopReserve = [
+        'window.addEventListener("message", function (e) {',
+        '  document.body.innerHTML = e.data;',
+        '});',
+        'var a = [' + items60 + '];',
+        'var total = 0;',
+        'for (var i = 0; i < a.length; i++) { if (a[i] > 10) total += a[i]; else total -= a[i]; }',
+      ].join('\n');
+      const tReserve = await analyze(codeTopReserve, { z3: false, closedWorld: true, budget: { worklistSteps: 160 } });
+      assertEqual(tReserve.partial, true, 'tight budget must stop before heavy module.top loop finishes');
+      assert(tReserve.taintFlows.length >= 1,
+        'Tier 3 75% module.top reserve must pause top-level loop to run already-registered message handler');
+    },
+  },
 ];
 
 module.exports = { tests };
