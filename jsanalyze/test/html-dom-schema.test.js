@@ -567,6 +567,38 @@ const tests = [
         'dynamic innerHTML write must invalidate Document Element-only member folding');
     },
   },
+  {
+    name: 'WHATWG HTML §2.5.3: direct current-document URL on HTMLBaseElement.href is inert while modified, cross-origin, and script.src flows still report',
+    async fn() {
+      // Safe: assigning unmodified current document URL directly to <base href>
+      // (including inert createHTMLDocument() base synchronization).
+      for (const safeCode of [
+        'var d = document.implementation.createHTMLDocument(""); var b = d.createElement("base"); b.href = document.location.href; d.head.appendChild(b);',
+        'var b = document.createElement("base"); b.href = location.href;',
+        'var b = document.createElement("base"); b.setAttribute("href", document.baseURI);',
+        'var b = document.createElement("base"); b.href = document.URL;',
+        'var b = document.createElement("base"); b.href = location.origin;',
+      ]) {
+        const t = await analyze(safeCode, { z3: false });
+        assertEqual(t.taintFlows.length, 0, 'direct current-document URL on <base href> must be inert: ' + safeCode);
+      }
+
+      // Unsafe: attacker-controlled URL, modified location.href, scheme-only
+      // new URL(attacker), disjunct with attacker branch, or <script src>.
+      for (const unsafeCode of [
+        'document.createElement("base").href = location.hash.slice(1);',
+        'document.createElement("base").href = location.href + location.hash;',
+        'document.createElement("base").href = location.href.slice(1);',
+        'var u = new URL(location.hash.slice(1), location.href); if (u.protocol === "https:") document.createElement("base").href = u.href;',
+        'document.createElement("base").href = window.flag ? location.href : location.hash.slice(1);',
+        'document.createElement("script").src = location.href;',
+        'document.body.innerHTML = location.href;',
+      ]) {
+        const t = await analyze(unsafeCode, { z3: false });
+        assert(t.taintFlows.length >= 1, 'must still flag non-inert base/script/html flow: ' + unsafeCode);
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

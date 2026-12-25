@@ -92198,6 +92198,34 @@ function createSinks(deps) {
     };
   }
 
+  // WHATWG HTML §2.5.3 / RFC 3986 §5.2: a document's fallback base URL is
+  // already its own URL (`location.href`, `document.URL`, `document.documentURI`,
+  // `document.baseURI`, `location.origin`). Assigning an unmodified direct read
+  // of the current document's own URL to `<base href>` (`HTMLBaseElement`) sets
+  // the base URL to the identical origin/scheme/path without fetching or
+  // executing a script response (unlike `<script src>`).
+  function isDirectCurrentDocUrl(ctx, value) {
+    if (!ctx || !ctx.symbols || !ctx.symbols.table || !value) return false;
+    const vars = D.disjunctVariants(value);
+    let sawTainted = false;
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v || !v.labels || v.labels.size === 0) continue;
+      sawTainted = true;
+      if (!v.sanitizedFor || !v.sanitizedFor.has(TF.U_PREFIX + 'W')) return false;
+      const symName = v.formula && v.formula.symName;
+      if (!symName) return false;
+      const meta = ctx.symbols.table[symName];
+      if (!meta || meta.delivery !== 'location-href') return false;
+      const isSelfDocUrl =
+        (meta.typeName === 'Location' && (meta.prop === 'href' || meta.prop === 'origin')) ||
+        (meta.typeName === 'Document' && (meta.prop === 'URL' || meta.prop === 'documentURI' || meta.prop === 'baseURI')) ||
+        (meta.typeName === 'Window' && meta.prop === 'origin');
+      if (!isSelfDocUrl) return false;
+    }
+    return sawTainted;
+  }
+
   function emitTaintFlow(ctx, sinkInfo, sinkLoc, value, targetType) {
     if (!ctx.taintFlows) return;
     if (ctx.taintEnabled === false) return;
@@ -92211,6 +92239,12 @@ function createSinks(deps) {
     // PROVE it inert for this sink class (see src/taint-facts.js): the
     // facts were derived for the exact context the tainted text sits in.
     if (sinkInfo && TF.isInertAtSink(ctx.typeDB, sinkInfo, targetType, value)) return;
+    if (sinkInfo && sinkInfo.type === 'url' &&
+        (sinkInfo.prop === 'href' || sinkInfo.prop === 'setAttribute(href)') &&
+        targetType === 'HTMLBaseElement' &&
+        isDirectCurrentDocUrl(ctx, value)) {
+      return;
+    }
   
     // Dedup/merge key: one flow per (sinkLoc, sinkType, sinkProp,
     // targetType, labels). If the same sink is reached again under
