@@ -398,6 +398,19 @@ type Trace = {
     edges: CallGraphEdge[];
   };
 
+  // Function index keyed by IR function id (`F0`, `F1`, ...) so consumers
+  // can resolve `sink.fnId`, `flow.callStack[i].fnId`, `probes`, and
+  // `stats.hotspots` without re-parsing source. Inline HTML filenames are
+  // remapped to their originating HTML document.
+  functions: {
+    [fnId: string]: {
+      id: string;
+      name: string | null;
+      file: string;
+      location: Location | null;
+    };
+  };
+
   // Reachability map (FrozenMap): for every block in the program,
   // the analyser's verdict. Returned Trace is deeply frozen (including
   // nested arrays, Location/Flow/Call records, Formula AST/sorts, and
@@ -446,10 +459,30 @@ type Trace = {
   // recovery points).
   warnings: Warning[];
 
-  // True iff the analyser hit a hard error or caller budget that cut
-  // a walk short. A partial trace still contains everything the
+  // True iff the analyser hit a hard error, rejected assumption, or budget
+  // that cut a walk short. A partial trace still contains everything the
   // analyser learned before the cut.
   partial: boolean;
+
+  // Structured breakdown of why `partial === true` (`null` when `partial === false`).
+  partialInfo: null | {
+    reasons: Array<'budget-exceeded' | 'rejected-assumptions' | 'engine-warning'>;
+    budget: null | {
+      kind: 'timeout' | 'worklist-steps';
+      limit: number;
+      observed: number;
+      isDefault: boolean;
+      fnId: string | null;
+      fnName: string | null;
+      blockId: string | null;
+      loc: Location | null;
+    };
+    phase: 'top-level' | 'callbacks' | 'uncalled-functions' | null;
+    activeFnId: string | null;
+    callbacks: null | { total: number; completed: number; remaining: number };
+    rejectedCount: number;
+    warningCount: number;
+  };
 
   // Populated when `options.profile === true`; `null` otherwise.
   // Deeply frozen and preserved by `query.serializeTrace(trace)`.
@@ -505,6 +538,24 @@ type Trace = {
       target: string | null;
       key: string | null;
       detail: string | null;
+    }>;
+    computedWriteEvents: Array<{
+      kind: 'computedWrite' | 'untrackedWrite';
+      cellId: string;
+      step: number;
+      fnId: string | null;
+      fnName: string | null;
+      file: string;
+      line: number;
+      col: number;
+      pos: number;
+      key: string;
+      val: string;
+      tainted: boolean;
+      wildcardKey: boolean;
+      maxDisjunctWidth: number;
+      callStack: Array<{ fnId: string | null; name: string | null; blockId: string | null }>;
+      count: number;
     }>;
     opaqueCalls: Array<{
       file: string;
@@ -819,11 +870,30 @@ type TaintFlow = {
   id: number;
   source: { label: string; location: Location }[];
   sink:   { kind: string; prop: string; location: Location;
-            targetType?: string; elementTag?: string };
+            targetType?: string; elementTag?: string; fnId?: string | null };
   severity: 'info' | 'low' | 'medium' | 'high' | 'critical';
   pathFormula:  Formula | null;   // SMT reachability formula
   valueFormula: Formula | null;   // SMT formula for the value at the sink
   assumptionIds: number[];
+  valueAssumptionIds: number[];        // assumptions attached directly to the sink value
+  reachabilityAssumptionIds: number[]; // assumptions on the path/block reaching the sink
+  callStack: Array<{ fnId: string | null; name: string | null; location: Location | null }>;
+  phase: 'sync' | 'event' | 'promise' | 'callback' | 'entry-point';
+  trigger: null | {
+    kind: 'event' | 'promise-fulfill' | 'promise-reject' | 'promise-finally' | 'callback' | 'opaque-callback' | 'entry-point';
+    name: string | null;
+    event: string | null;
+    calleeName: string | null;
+    registrationSite: Location | null;
+  };
+  sinkValue: {
+    kind: string | null;
+    typeName: string | null;
+    typeNames: string[];
+    variantCount: number;
+    sanitizedFor: string[];
+    labels: string[];
+  };
   via: ViaStep[];                 // indirect-channel hops ([] for direct flows)
 
   // Present on enriched flow copies returned by consumers/taint-report.js
@@ -844,6 +914,7 @@ type TaintFlowsFilter = {
   severity?: 'info' | 'low' | 'medium' | 'high' | 'critical';
   source?: string;
   sinkKind?: string;
+  phase?: 'sync' | 'event' | 'promise' | 'callback' | 'entry-point';
 };
 ```
 

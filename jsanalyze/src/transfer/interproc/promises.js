@@ -9,6 +9,7 @@
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
 const { checkBudget } = require('../../pipeline/context.js');
+const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 
 function createPromiseHelpers(deps, hooks) {
   const {
@@ -269,11 +270,26 @@ function createPromiseHelpers(deps, hooks) {
             const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
             if (b.fired.has(fireKey)) continue;
             b.fired.add(fireKey);
-            const r = await invokeCalleeValue(
-              ctx, state, w.instr || instr, w.cb,
-              D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
-            );
-            state = r.state;
+            const wLoc = w.loc || loc;
+            const savedW = pushFrameEnv(ctx, {
+              callbackTrigger: Object.freeze({
+                phase: 'promise',
+                kind: item.isReject ? 'promise-reject' : 'promise-fulfill',
+                name: null,
+                event: null,
+                calleeName: item.isReject ? 'Promise.catch' : 'Promise.then',
+                registrationSite: wLoc || null,
+              }),
+            });
+            try {
+              const r = await invokeCalleeValue(
+                ctx, state, w.instr || instr, w.cb,
+                D.concrete(undefined, undefined, wLoc), [b[slot]], wLoc
+              );
+              state = r.state;
+            } finally {
+              popFrameEnv(ctx, savedW);
+            }
           }
         } finally {
           b._activeSettling--;

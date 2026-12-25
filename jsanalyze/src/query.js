@@ -70,6 +70,7 @@ function matchFlowFilter(f, filter) {
     }
   }
   if (filter.sinkKind && (!f.sink || f.sink.kind !== filter.sinkKind)) return false;
+  if (filter.phase && f.phase !== filter.phase) return false;
   return true;
 }
 

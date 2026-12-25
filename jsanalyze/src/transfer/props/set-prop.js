@@ -12,7 +12,7 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const { noteAccessorClosures } = require('../effects.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 const { noteArrayLengthShrunk } = require('../primitives.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
@@ -1416,6 +1416,9 @@ function createSetProp(deps, hooks) {
       ? (prevKey ? D.join(prevKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
       : keyMetaVal;
     cur = writeHeapMeta(cur, summaryCellId, 'key:' + bucketKey, nextKey);
+    if (ctx && ctx.profiler && summaryCellId === 'dom:__untracked_writes__') {
+      profilerRecordComputedWrite(ctx.profiler, 'untrackedWrite', bucketKey, nextKey, nextUv, loc);
+    }
     return cur;
   }
 

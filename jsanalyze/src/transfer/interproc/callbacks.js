@@ -437,6 +437,7 @@ function createCallbackHelpers(deps, hooks) {
             thisValue: target.hasBoundThis ? target.thisValue : platformThis,
             boundArgs: target.boundArgs,
             eventTarget: isListenerApi ? (tv || null) : null,
+            calleeName: resolved.prop || instr.methodName || instr.calleeName || null,
           };
           // A reaction on a boxed promise reads its argument from the box
           // every time it is walked, and its result settles the promise
@@ -1154,6 +1155,7 @@ function createCallbackHelpers(deps, hooks) {
       derivedBox,
       entryPoint: (callOpts && callOpts.entryPoint) || null,
       onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
+      calleeName: (callOpts && callOpts.calleeName) || null,
     };
     evs.registeredCallbackBySite.set(siteKey, entry);
     if (!evs.registeredCallbackByBaseSite.has(baseSiteKey)) {
@@ -1352,6 +1354,53 @@ function createCallbackHelpers(deps, hooks) {
     return out;
   }
 
+  function buildCallbackTrigger(cb) {
+    if (!cb) return null;
+    const regSite = (cb.handlerContext && cb.handlerContext.registrationSite) || cb.registrationLoc || null;
+    const calleeName = (cb.handlerContext && cb.handlerContext.calleeName) || cb.calleeName || null;
+    if (cb.entryPoint) {
+      return Object.freeze({
+        phase: 'entry-point',
+        kind: 'entry-point',
+        name: typeof cb.entryPoint === 'string' ? cb.entryPoint : null,
+        event: null,
+        calleeName,
+        registrationSite: regSite,
+      });
+    }
+    if (cb.promiseBox || calleeName === 'Promise.then' || calleeName === 'Promise.catch' || calleeName === 'Promise.finally') {
+      const pKind = calleeName === 'Promise.finally'
+        ? 'promise-finally'
+        : ((cb.promiseReject || calleeName === 'Promise.catch') ? 'promise-reject' : 'promise-fulfill');
+      return Object.freeze({
+        phase: 'promise',
+        kind: pKind,
+        name: null,
+        event: null,
+        calleeName: calleeName || (cb.promiseReject ? 'Promise.catch' : 'Promise.then'),
+        registrationSite: regSite,
+      });
+    }
+    if (cb.handlerContext && cb.handlerContext.event) {
+      return Object.freeze({
+        phase: 'event',
+        kind: 'event',
+        name: null,
+        event: cb.handlerContext.event,
+        calleeName,
+        registrationSite: regSite,
+      });
+    }
+    return Object.freeze({
+      phase: 'callback',
+      kind: cb.opaqueFallback ? 'opaque-callback' : 'callback',
+      name: null,
+      event: null,
+      calleeName,
+      registrationSite: regSite,
+    });
+  }
+
   // walkRegisteredCallback — walks one registered callback against
   // a supplied persisted state, returning the callback's exit
   // state (or null when recursion-guarded). Supports optional
@@ -1368,6 +1417,7 @@ function createCallbackHelpers(deps, hooks) {
         activeForInKey: null,
         path: cb.registrationPath || null,
         handlerContext: cb.handlerContext || null,
+        callbackTrigger: buildCallbackTrigger(cb),
         sameValRegPairs: null,
       });
       try {
@@ -1414,6 +1464,7 @@ function createCallbackHelpers(deps, hooks) {
         activeForInKey: null,
         thisValue: cbThis,
         handlerContext: cb.handlerContext || null,
+        callbackTrigger: buildCallbackTrigger(cb),
         effectiveArgs: effArgs,
         argsIds: null,
         sameValRegPairs: null,

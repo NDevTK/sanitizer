@@ -178,6 +178,7 @@ function createProfiler() {
     opaqueCallMeta: new Map(),
     opaqueOrigins: new Map(),
     precisionEvents: new Map(),
+    computedWriteEvents: new Map(),
     missReasons: new Map(),
     storeSkips: new Map(),
     recFixpoints: [],
@@ -317,6 +318,54 @@ function profilerRecordPrecisionEvent(profiler, flag, loc, targetVal, keyVal, de
     detail: detail == null ? null : (typeof detail === 'string' ? detail : summarizeProfileValue(detail, 12)),
     callStack: snapshotProfilerStack(profiler, 10),
   }));
+}
+
+function profilerRecordComputedWrite(profiler, kind, cellId, keyVal, val, loc) {
+  if (!profiler || !cellId) return;
+  const tainted = !!(val && val.labels && val.labels.size > 0);
+  const disjunctWidth = (val && val.kind === 'disjunct' && Array.isArray(val.variants))
+    ? val.variants.length
+    : (val ? 1 : 0);
+  const wildcardKey = !keyVal ||
+    (keyVal.kind === 'opaque' && !keyVal.strPattern && !keyVal.singletonKeyId && !keyVal.keyDerive);
+  if (kind !== 'untrackedWrite' && !tainted && disjunctWidth < 4 && !wildcardKey) return;
+  const file = (loc && loc.file) || '<unknown>';
+  const line = (loc && loc.line) || 0;
+  const col = (loc && loc.col) || 0;
+  const pos = (loc && loc.pos) || 0;
+  const mapKey = kind + '|' + cellId + '|' + file + ':' + pos;
+  const existing = profiler.computedWriteEvents.get(mapKey);
+  if (existing) {
+    existing.count++;
+    if (tainted) existing.tainted = true;
+    if (disjunctWidth > existing.maxDisjunctWidth) {
+      existing.maxDisjunctWidth = disjunctWidth;
+      existing.val = summarizeProfileValue(val, 8);
+    }
+    if (wildcardKey) existing.wildcardKey = true;
+    return;
+  }
+  const topFrame = profiler.timeStack.length > 0
+    ? profiler.timeStack[profiler.timeStack.length - 1]
+    : null;
+  profiler.computedWriteEvents.set(mapKey, {
+    kind,
+    cellId,
+    step: profiler.totalSteps,
+    fnId: topFrame && topFrame.st ? topFrame.st.fnId : null,
+    fnName: topFrame && topFrame.st ? topFrame.st.name : null,
+    file,
+    line,
+    col,
+    pos,
+    key: summarizeProfileValue(keyVal, 8),
+    val: summarizeProfileValue(val, 8),
+    tainted,
+    wildcardKey,
+    maxDisjunctWidth: disjunctWidth,
+    callStack: snapshotProfilerStack(profiler, 10),
+    count: 1,
+  });
 }
 
 function normalizeOpName(op) {
@@ -802,7 +851,8 @@ function profilerRecordBlock(profiler, fn, blockId, liveVariantCount, isWidening
   }
 }
 
-function finalizeProfilerStats(profiler, budget, trace) {
+function finalizeProfilerStats(profiler, budget, trace, inlineOrigin) {
+  const mapFile = (f) => (inlineOrigin && f && inlineOrigin[f]) ? inlineOrigin[f] : f;
   const freezeCountMap = (m) => {
     const o = Object.create(null);
     for (const [k, v] of m.entries()) o[k] = v;
@@ -925,6 +975,16 @@ function finalizeProfilerStats(profiler, budget, trace) {
     .sort((a, b) => (a.step - b.step) || (a.pos - b.pos))
     .map(o => Object.freeze(o));
   const precisionEvents = Object.freeze(Array.from(profiler.precisionEvents.values()));
+  const computedWriteEvents = Object.freeze(
+    Array.from(profiler.computedWriteEvents.values())
+      .sort((a, b) =>
+        (Number(b.tainted) - Number(a.tainted)) ||
+        (b.maxDisjunctWidth - a.maxDisjunctWidth) ||
+        (b.count - a.count) ||
+        (a.step - b.step)
+      )
+      .map(e => Object.freeze(Object.assign({}, e, { file: mapFile(e.file) })))
+  );
 
   return Object.freeze({
     durationMs: Date.now() - profiler.startedAt,
@@ -960,6 +1020,7 @@ function finalizeProfilerStats(profiler, budget, trace) {
     budgetExceeded: (budget && budget.exceeded) || null,
     assumptionsByReason: Object.freeze(assumptionsByReason),
     precisionEvents,
+    computedWriteEvents,
     opaqueOrigins: Object.freeze(opaqueOrigins),
     opaqueCalls: Object.freeze(opaqueCalls),
     callEdges: Object.freeze(callEdges),
@@ -1199,6 +1260,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     activeSlice: null,
     resumeCallIn: null,
     resumeCallOut: null,
+    callbackProgress: null,
   });
 
   // Sealed transient per-instruction / re-entrancy / cancellation step slots
@@ -1241,6 +1303,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     argsIds: null,
     generatorYields: null,
     handlerContext: null,
+    callbackTrigger: null,
     restEntry: null,
     sameValRegPairs: null,
     deadGcObjIds: null,
@@ -1330,6 +1393,7 @@ module.exports = {
   profilerRecordOpaqueCall,
   profilerRecordOpaqueOrigin,
   profilerRecordPrecisionEvent,
+  profilerRecordComputedWrite,
   createProbeCollector,
   matchProbes,
   recordProbeObservation,

@@ -592,6 +592,7 @@ const tests = [
           argsIds: ['args:outer'],
           generatorYields: null,
           handlerContext: 'H0',
+          callbackTrigger: null,
           restEntry: null,
           sameValRegPairs: null,
           deadGcObjIds: null,

@@ -10,7 +10,7 @@ const RX = require('../../regex.js');
 const { accessorClosures, getFunctionById, intrinsicDefaultParentId, noteArrayLengthShrunk } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const { noteAccessorClosures } = require('../effects.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 function createObjectDescriptors(deps) {
   const {
     hasOwn, unwrapPromiseValue, collectReachableHeapTaint, writePropCore,
@@ -1075,6 +1075,9 @@ function createObjectDescriptors(deps) {
         }
         const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
         const metaPatch = buildComputedWriteMetaPatch(tc, tgtDefVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+        if (ctx && ctx.profiler) {
+          profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
+        }
         if (!(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
           metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
         }

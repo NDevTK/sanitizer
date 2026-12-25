@@ -6,6 +6,7 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { checkBudget } = require('../../pipeline/context.js');
+const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 
 function createCorePromise(deps, hooks) {
   const {
@@ -17,6 +18,24 @@ function createCorePromise(deps, hooks) {
     allocArrayFromValues, isCallableValue, materializeCustomIterable, resolveProxyChain,
   } = deps;
   const { isSymbolVal } = hooks;
+
+  async function invokePromiseReaction(ctx, state, instr, cb, args, loc, kind, calleeName) {
+    const saved = pushFrameEnv(ctx, {
+      callbackTrigger: Object.freeze({
+        phase: 'promise',
+        kind,
+        name: null,
+        event: null,
+        calleeName,
+        registrationSite: loc || null,
+      }),
+    });
+    try {
+      return await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), args, loc);
+    } finally {
+      popFrameEnv(ctx, saved);
+    }
+  }
 
   // Queue a reaction on a promise box, once per (call site, callback).
   function addBoxWaiter(list, cb, loc, instr) {
@@ -298,8 +317,8 @@ function createCorePromise(deps, hooks) {
             const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
             ctx.step.instrThrew = false;
-            const res = await invokeCalleeValue(
-              ctx, callSt, instr, onFinally, D.concrete(undefined, undefined, loc), [], loc
+            const res = await invokePromiseReaction(
+              ctx, callSt, instr, onFinally, [], loc, 'promise-finally', 'Promise.finally'
             );
             const thrown = D.pendingThrown(res.state);
             const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
@@ -355,9 +374,8 @@ function createCorePromise(deps, hooks) {
             const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
             ctx.step.instrThrew = false;
-            const res = await invokeCalleeValue(
-              ctx, callSt, instr, onFulfilled, D.concrete(undefined, undefined, loc),
-              [resolvedParam], loc
+            const res = await invokePromiseReaction(
+              ctx, callSt, instr, onFulfilled, [resolvedParam], loc, 'promise-fulfill', 'Promise.then'
             );
             const thrown = D.pendingThrown(res.state);
             const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
@@ -388,9 +406,8 @@ function createCorePromise(deps, hooks) {
             const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
             ctx.step.instrThrew = false;
-            const rjRes = await invokeCalleeValue(
-              ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
-              [rejectedParam], loc
+            const rjRes = await invokePromiseReaction(
+              ctx, callSt, instr, onRejected, [rejectedParam], loc, 'promise-reject', 'Promise.then'
             );
             const thrown = D.pendingThrown(rjRes.state);
             const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(rjRes.state);
@@ -428,9 +445,8 @@ function createCorePromise(deps, hooks) {
           const prevFlag = ctx.step.instrThrew;
           const callSt = D.clearThrows(state);
           ctx.step.instrThrew = false;
-          const res = await invokeCalleeValue(
-            ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
-            [rejectedParam], loc
+          const res = await invokePromiseReaction(
+            ctx, callSt, instr, onRejected, [rejectedParam], loc, 'promise-reject', 'Promise.catch'
           );
           const thrown = D.pendingThrown(res.state);
           const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);

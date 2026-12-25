@@ -9644,6 +9644,7 @@ function createInitialTrace(files, activeSolver) {
     mayBe: Object.create(null),
     bindings: Object.create(null),
     callGraph: { nodes: [], edges: [] },
+    functions: Object.create(null),
     reachability: new Map(),
     assumptions: [],
     // Assumptions the consumer explicitly rejected via
@@ -9652,6 +9653,7 @@ function createInitialTrace(files, activeSolver) {
     rejectedAssumptions: [],
     warnings: [],
     partial: false,
+    partialInfo: null,
     stats: null,
     probes: null,
     sourceSchema: Object.create(null),
@@ -10005,6 +10007,7 @@ async function analyzeInternal(input, options, moduleCache) {
 
   let globalNextFlowId = 1;
   let globalNextSymId = 0;
+  let lastScheduleProgress = null;
 
   // Stage 2 + per-unit projection: build IR, run worklist + callback fixpoint,
   // and project each unit's observations into the public Trace.
@@ -10089,6 +10092,34 @@ async function analyzeInternal(input, options, moduleCache) {
 
     globalNextFlowId = ctx.nextFlowId;
     if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
+    if (result.scheduleProgress) {
+      const sp = result.scheduleProgress;
+      if (!lastScheduleProgress) {
+        lastScheduleProgress = {
+          phase: sp.phase,
+          activeFnId: sp.activeFnId,
+          callbacks: sp.callbacks
+            ? { total: sp.callbacks.total, completed: sp.callbacks.completed, remaining: sp.callbacks.remaining }
+            : null,
+        };
+      } else {
+        lastScheduleProgress.phase = sp.phase;
+        lastScheduleProgress.activeFnId = sp.activeFnId;
+        if (sp.callbacks) {
+          if (!lastScheduleProgress.callbacks) {
+            lastScheduleProgress.callbacks = {
+              total: sp.callbacks.total,
+              completed: sp.callbacks.completed,
+              remaining: sp.callbacks.remaining,
+            };
+          } else {
+            lastScheduleProgress.callbacks.total += sp.callbacks.total;
+            lastScheduleProgress.callbacks.completed += sp.callbacks.completed;
+            lastScheduleProgress.callbacks.remaining += sp.callbacks.remaining;
+          }
+        }
+      }
+    }
 
     mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
     if (budgetState && budgetState.exceeded) break;
@@ -10123,7 +10154,8 @@ async function analyzeInternal(input, options, moduleCache) {
     signal,
     budgetState,
     profiler,
-    probeCollector
+    probeCollector,
+    lastScheduleProgress
   );
 }
 
@@ -17404,6 +17436,7 @@ function matchFlowFilter(f, filter) {
     }
   }
   if (filter.sinkKind && (!f.sink || f.sink.kind !== filter.sinkKind)) return false;
+  if (filter.phase && f.phase !== filter.phase) return false;
   return true;
 }
 
@@ -61509,6 +61542,7 @@ function createProfiler() {
     opaqueCallMeta: new Map(),
     opaqueOrigins: new Map(),
     precisionEvents: new Map(),
+    computedWriteEvents: new Map(),
     missReasons: new Map(),
     storeSkips: new Map(),
     recFixpoints: [],
@@ -61648,6 +61682,54 @@ function profilerRecordPrecisionEvent(profiler, flag, loc, targetVal, keyVal, de
     detail: detail == null ? null : (typeof detail === 'string' ? detail : summarizeProfileValue(detail, 12)),
     callStack: snapshotProfilerStack(profiler, 10),
   }));
+}
+
+function profilerRecordComputedWrite(profiler, kind, cellId, keyVal, val, loc) {
+  if (!profiler || !cellId) return;
+  const tainted = !!(val && val.labels && val.labels.size > 0);
+  const disjunctWidth = (val && val.kind === 'disjunct' && Array.isArray(val.variants))
+    ? val.variants.length
+    : (val ? 1 : 0);
+  const wildcardKey = !keyVal ||
+    (keyVal.kind === 'opaque' && !keyVal.strPattern && !keyVal.singletonKeyId && !keyVal.keyDerive);
+  if (kind !== 'untrackedWrite' && !tainted && disjunctWidth < 4 && !wildcardKey) return;
+  const file = (loc && loc.file) || '<unknown>';
+  const line = (loc && loc.line) || 0;
+  const col = (loc && loc.col) || 0;
+  const pos = (loc && loc.pos) || 0;
+  const mapKey = kind + '|' + cellId + '|' + file + ':' + pos;
+  const existing = profiler.computedWriteEvents.get(mapKey);
+  if (existing) {
+    existing.count++;
+    if (tainted) existing.tainted = true;
+    if (disjunctWidth > existing.maxDisjunctWidth) {
+      existing.maxDisjunctWidth = disjunctWidth;
+      existing.val = summarizeProfileValue(val, 8);
+    }
+    if (wildcardKey) existing.wildcardKey = true;
+    return;
+  }
+  const topFrame = profiler.timeStack.length > 0
+    ? profiler.timeStack[profiler.timeStack.length - 1]
+    : null;
+  profiler.computedWriteEvents.set(mapKey, {
+    kind,
+    cellId,
+    step: profiler.totalSteps,
+    fnId: topFrame && topFrame.st ? topFrame.st.fnId : null,
+    fnName: topFrame && topFrame.st ? topFrame.st.name : null,
+    file,
+    line,
+    col,
+    pos,
+    key: summarizeProfileValue(keyVal, 8),
+    val: summarizeProfileValue(val, 8),
+    tainted,
+    wildcardKey,
+    maxDisjunctWidth: disjunctWidth,
+    callStack: snapshotProfilerStack(profiler, 10),
+    count: 1,
+  });
 }
 
 function normalizeOpName(op) {
@@ -62133,7 +62215,8 @@ function profilerRecordBlock(profiler, fn, blockId, liveVariantCount, isWidening
   }
 }
 
-function finalizeProfilerStats(profiler, budget, trace) {
+function finalizeProfilerStats(profiler, budget, trace, inlineOrigin) {
+  const mapFile = (f) => (inlineOrigin && f && inlineOrigin[f]) ? inlineOrigin[f] : f;
   const freezeCountMap = (m) => {
     const o = Object.create(null);
     for (const [k, v] of m.entries()) o[k] = v;
@@ -62256,6 +62339,16 @@ function finalizeProfilerStats(profiler, budget, trace) {
     .sort((a, b) => (a.step - b.step) || (a.pos - b.pos))
     .map(o => Object.freeze(o));
   const precisionEvents = Object.freeze(Array.from(profiler.precisionEvents.values()));
+  const computedWriteEvents = Object.freeze(
+    Array.from(profiler.computedWriteEvents.values())
+      .sort((a, b) =>
+        (Number(b.tainted) - Number(a.tainted)) ||
+        (b.maxDisjunctWidth - a.maxDisjunctWidth) ||
+        (b.count - a.count) ||
+        (a.step - b.step)
+      )
+      .map(e => Object.freeze(Object.assign({}, e, { file: mapFile(e.file) })))
+  );
 
   return Object.freeze({
     durationMs: Date.now() - profiler.startedAt,
@@ -62291,6 +62384,7 @@ function finalizeProfilerStats(profiler, budget, trace) {
     budgetExceeded: (budget && budget.exceeded) || null,
     assumptionsByReason: Object.freeze(assumptionsByReason),
     precisionEvents,
+    computedWriteEvents,
     opaqueOrigins: Object.freeze(opaqueOrigins),
     opaqueCalls: Object.freeze(opaqueCalls),
     callEdges: Object.freeze(callEdges),
@@ -62530,6 +62624,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     activeSlice: null,
     resumeCallIn: null,
     resumeCallOut: null,
+    callbackProgress: null,
   });
 
   // Sealed transient per-instruction / re-entrancy / cancellation step slots
@@ -62572,6 +62667,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     argsIds: null,
     generatorYields: null,
     handlerContext: null,
+    callbackTrigger: null,
     restEntry: null,
     sameValRegPairs: null,
     deadGcObjIds: null,
@@ -62661,6 +62757,7 @@ module.exports = {
   profilerRecordOpaqueCall,
   profilerRecordOpaqueOrigin,
   profilerRecordPrecisionEvent,
+  profilerRecordComputedWrite,
   createProbeCollector,
   matchProbes,
   recordProbeObservation,
@@ -62821,6 +62918,24 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
       trace.mayBe[varName] = trace.mayBe[varName]
         ? D.join(trace.mayBe[varName], projected, db)
         : projected;
+    }
+  }
+
+  // Function index (`fnId -> { id, name, file, location }`) so consumers
+  // can resolve `sink.fnId`, `flow.callStack`, `probes`, and `stats.hotspots`
+  // without re-parsing source.
+  for (const fn of module.functions) {
+    if (!fn || !fn.id) continue;
+    if (!trace.functions[fn.id]) {
+      const rawLoc = fn.location || fn.loc || null;
+      const loc = rawLoc ? remapLocation(rawLoc, inlineOrigin) : null;
+      const file = (loc && loc.file) || (inlineOrigin[filename] || filename);
+      trace.functions[fn.id] = Object.freeze({
+        id: fn.id,
+        name: fn.name || null,
+        file,
+        location: loc ? Object.freeze(loc) : null,
+      });
     }
   }
 
@@ -63166,7 +63281,7 @@ function collectDynamicHtmlWriteResources(trace) {
   }
 }
 
-async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler, probeCollector) {
+async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler, probeCollector, scheduleProgress) {
   const activeSignal = signal || (options && options.signal) || null;
   const finalizeStart = profiler ? Date.now() : 0;
   checkAborted(activeSignal);
@@ -63227,13 +63342,53 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
     trace.partial = true;
   }
 
+  if (trace.partial) {
+    const reasons = [];
+    if (budgetState && budgetState.exceeded) reasons.push('budget-exceeded');
+    if (trace.rejectedAssumptions.length > 0) reasons.push('rejected-assumptions');
+    if (trace.warnings.length > 0) reasons.push('engine-warning');
+    let budgetInfo = null;
+    if (budgetState && budgetState.exceeded) {
+      const ex = budgetState.exceeded;
+      const remappedLoc = ex.loc ? remapLocation(ex.loc, inlineOrigin) : null;
+      budgetInfo = Object.freeze({
+        kind: ex.kind,
+        limit: ex.limit,
+        observed: ex.observed,
+        isDefault: !!budgetState.isDefault,
+        fnId: ex.fnId || null,
+        fnName: ex.fnName || null,
+        blockId: ex.blockId != null ? ex.blockId : null,
+        loc: remappedLoc ? Object.freeze(remappedLoc) : null,
+      });
+    }
+    const cbInfo = (scheduleProgress && scheduleProgress.callbacks)
+      ? Object.freeze({
+          total: scheduleProgress.callbacks.total,
+          completed: scheduleProgress.callbacks.completed,
+          remaining: scheduleProgress.callbacks.remaining,
+        })
+      : null;
+    trace.partialInfo = Object.freeze({
+      reasons: Object.freeze(reasons),
+      budget: budgetInfo,
+      phase: (scheduleProgress && scheduleProgress.phase) || (budgetInfo ? 'top-level' : null),
+      activeFnId: (budgetInfo && budgetInfo.fnId) || (scheduleProgress && scheduleProgress.activeFnId) || null,
+      callbacks: cbInfo,
+      rejectedCount: trace.rejectedAssumptions.length,
+      warningCount: trace.warnings.length,
+    });
+  } else {
+    trace.partialInfo = null;
+  }
+
   if (probeCollector) {
     trace.probes = finalizeProbes(probeCollector, remapLocation, inlineOrigin);
   }
 
   if (profiler) {
     profiler.stages.finalizeMs = Date.now() - finalizeStart;
-    trace.stats = finalizeProfilerStats(profiler, budgetState, trace);
+    trace.stats = finalizeProfilerStats(profiler, budgetState, trace, inlineOrigin);
   }
 
   // A library does not write to the console. Warnings are data
@@ -63345,6 +63500,20 @@ function remapFlowLocations(flow, inlineOrigin) {
       if (wl === step.writeLoc && rl === step.readLoc) return step;
       return Object.freeze(Object.assign({}, step, { writeLoc: wl, readLoc: rl }));
     });
+  }
+  if (Array.isArray(flow.callStack) && flow.callStack.length > 0) {
+    flow.callStack = flow.callStack.map((frame) => {
+      if (!frame || !frame.location) return frame;
+      const loc = remapLocation(frame.location, inlineOrigin);
+      if (loc === frame.location) return frame;
+      return Object.assign({}, frame, { location: loc });
+    });
+  }
+  if (flow.trigger && flow.trigger.registrationSite) {
+    const regLoc = remapLocation(flow.trigger.registrationSite, inlineOrigin);
+    if (regLoc !== flow.trigger.registrationSite) {
+      flow.trigger = Object.assign({}, flow.trigger, { registrationSite: regLoc });
+    }
   }
 }
 
@@ -65537,6 +65706,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
     let iter = 0;
     let fixpointWidened = false;
+    const updateCbProgress = (remainingCount) => {
+      const total = callbacks.length;
+      const completed = walkedOnce.size;
+      const remaining = remainingCount != null ? remainingCount : Math.max(0, total - completed);
+      ctx.walk.callbackProgress = { phase: 'callbacks', total, completed, remaining };
+    };
+    updateCbProgress(callbacks.length);
     while (true) {
       checkAborted(ctx.signal);
       if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -65610,6 +65786,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const item = batch[bi];
           const cb = item.cb;
           checkAborted(ctx.signal);
+          const pendingNow = Math.max(
+            (batch.length - bi) + roundQueue.length,
+            Math.max(0, callbacks.length - walkedOnce.size)
+          );
+          updateCbProgress(pendingNow);
           if (ctx.budget && checkBudget(ctx.budget, cb && cb.fn, null, false)) {
             budgetBroken = true;
             break;
@@ -65888,6 +66069,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       if (!iterChanged) break;
     }
     ctx.walk.callbackFixpointWidening = false;
+    if (!(ctx.budget && ctx.budget.exceeded)) {
+      updateCbProgress(0);
+    }
     if (fixpointWidened) {
       ctx.assumptions.raise(
         REASONS.LOOP_WIDENING,
@@ -65927,6 +66111,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         }
       : null;
     const topSession = createWorklistSession(module, module.top, initialState, ctx);
+    ctx.walk.callbackProgress = {
+      phase: 'top-level',
+      total: (ctx.events.registeredCallbacks || []).length,
+      completed: ctx.walk.callbackProgress ? ctx.walk.callbackProgress.completed : 0,
+      remaining: (ctx.events.registeredCallbacks || []).length,
+    };
     ctx.walk.inTopLevelWalk = true;
     try {
       checkAborted(ctx.signal);
@@ -65945,6 +66135,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         });
         break;
       }
+      ctx.walk.callbackProgress = Object.assign({}, ctx.walk.callbackProgress || { total: 0, completed: 0, remaining: 0 }, {
+        phase: 'top-level',
+      });
       ctx.walk.inTopLevelWalk = true;
       try {
         checkAborted(ctx.signal);
@@ -65998,7 +66191,30 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   // discrimination without emitting reachable taint flows or assumptions).
   if (options.includeUncalledFunctions && module.functions && result && result.exitState &&
       !(ctx.budget && ctx.budget.exceeded)) {
+    ctx.walk.callbackProgress = Object.assign({}, ctx.walk.callbackProgress || { total: 0, completed: 0, remaining: 0 }, {
+      phase: 'uncalled-functions',
+    });
     await runUncalledFunctionsPass(module, ctx, result.exitState, filename);
+  }
+
+  const cp = ctx.walk.callbackProgress;
+  const activeFn = (ctx.walk.fnStack && ctx.walk.fnStack.length > 0)
+    ? ctx.walk.fnStack[ctx.walk.fnStack.length - 1]
+    : null;
+  const regTotal = (ctx.events.registeredCallbacks || []).length;
+  const scheduleProgress = cp ? Object.freeze({
+    phase: cp.phase,
+    activeFnId: (activeFn && activeFn.id) || null,
+    callbacks: Object.freeze({
+      total: Math.max(cp.total || 0, regTotal),
+      completed: cp.completed || 0,
+      remaining: cp.phase === 'top-level'
+        ? Math.max(cp.remaining || 0, Math.max(0, regTotal - (cp.completed || 0)))
+        : (cp.remaining || 0),
+    }),
+  }) : null;
+  if (result && typeof result === 'object') {
+    result = Object.assign({}, result, { scheduleProgress });
   }
 
   return result;
@@ -81869,6 +82085,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   'argsIds',
   'generatorYields',
   'handlerContext',
+  'callbackTrigger',
   'restEntry',
   'sameValRegPairs',
   'deadGcObjIds',
@@ -81899,6 +82116,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Array<string> | null | undefined} argsIds
  * @property {object | null | undefined} generatorYields
  * @property {object | null | undefined} handlerContext
+ * @property {object | null | undefined} callbackTrigger
  * @property {object | null | undefined} restEntry
  * @property {Set<string> | null | undefined} sameValRegPairs
  * @property {Set<string> | null | undefined} deadGcObjIds
@@ -81945,6 +82163,7 @@ function pushFrameEnv(ctx, patch) {
     argsIds: frame.argsIds,
     generatorYields: frame.generatorYields,
     handlerContext: frame.handlerContext,
+    callbackTrigger: frame.callbackTrigger,
     restEntry: frame.restEntry,
     sameValRegPairs: frame.sameValRegPairs,
     deadGcObjIds: frame.deadGcObjIds,
@@ -90617,22 +90836,168 @@ function createSinks(deps) {
         });
       }
     }
-    const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
-    const blockIds = (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length)
-      ? ctx.step.stateAssumptionIds
-      : [];
-    const assumptionIds = valueIds.slice();
-    if (blockIds.length > 0) {
+    const valueAssumptionIds = [];
+    if (value.assumptionIds && value.assumptionIds.length > 0) {
+      const seenV = new Set();
+      for (let i = 0; i < value.assumptionIds.length; i++) {
+        const id = value.assumptionIds[i];
+        if (!seenV.has(id)) { seenV.add(id); valueAssumptionIds.push(id); }
+      }
+    }
+    const reachabilityAssumptionIds = [];
+    if (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) {
+      const seenB = new Set();
+      for (let i = 0; i < ctx.step.stateAssumptionIds.length; i++) {
+        const id = ctx.step.stateAssumptionIds[i];
+        if (!seenB.has(id)) { seenB.add(id); reachabilityAssumptionIds.push(id); }
+      }
+    }
+    const assumptionIds = valueAssumptionIds.slice();
+    if (reachabilityAssumptionIds.length > 0) {
       const seen = new Set(assumptionIds);
-      for (const id of blockIds) {
+      for (const id of reachabilityAssumptionIds) {
         if (!seen.has(id)) { seen.add(id); assumptionIds.push(id); }
       }
     }
     return {
       source,
       assumptionIds,
+      valueAssumptionIds,
+      reachabilityAssumptionIds,
       pathFormula: ctx.frame.path || null,
       deliveriesByLabel,
+    };
+  }
+
+  function buildFlowCallStack(ctx) {
+    const stack = ctx && ctx.walk && Array.isArray(ctx.walk.fnStack) ? ctx.walk.fnStack : null;
+    if (!stack || stack.length === 0) return [];
+    const out = new Array(stack.length);
+    for (let i = 0; i < stack.length; i++) {
+      const fn = stack[i];
+      const rawLoc = fn && (fn.location || fn.loc) ? (fn.location || fn.loc) : null;
+      let locCopy = null;
+      if (rawLoc) {
+        locCopy = {
+          file: rawLoc.file || null,
+          line: rawLoc.line || 0,
+          col: rawLoc.col || 0,
+          pos: rawLoc.pos || 0,
+        };
+        if (rawLoc.endPos != null) locCopy.endPos = rawLoc.endPos;
+      }
+      out[i] = {
+        fnId: (fn && fn.id) || null,
+        name: (fn && fn.name) || null,
+        location: locCopy,
+      };
+    }
+    return out;
+  }
+
+  function summarizeSinkValue(val) {
+    if (!val || typeof val !== 'object') {
+      return {
+        kind: null,
+        typeName: null,
+        typeNames: [],
+        variantCount: 0,
+        sanitizedFor: [],
+        labels: [],
+      };
+    }
+    const vars = D.disjunctVariants(val);
+    const tnSet = new Set();
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v) continue;
+      const tns = D.allTypeNames(v);
+      if (tns && tns.length > 0) {
+        for (let j = 0; j < tns.length; j++) {
+          if (tns[j]) tnSet.add(tns[j]);
+        }
+      } else if (v.typeName) {
+        tnSet.add(v.typeName);
+      }
+    }
+    const typeNames = Array.from(tnSet).sort();
+    const san = [];
+    if (val.sanitizedFor && val.sanitizedFor.size > 0) {
+      for (const f of val.sanitizedFor) {
+        if (typeof f === 'string') san.push(f);
+      }
+      san.sort();
+    }
+    const lbls = [];
+    if (val.labels && val.labels.size > 0) {
+      for (const l of val.labels) {
+        if (typeof l === 'string') lbls.push(l);
+      }
+      lbls.sort();
+    }
+    return {
+      kind: val.kind || null,
+      typeName: val.typeName || (typeNames.length === 1 ? typeNames[0] : null),
+      typeNames,
+      variantCount: vars.length,
+      sanitizedFor: san,
+      labels: lbls,
+    };
+  }
+
+  function mergeSinkValueSummary(prev, next) {
+    if (!prev) return next;
+    if (!next) return prev;
+    const tnSet = new Set(prev.typeNames || []);
+    for (const t of (next.typeNames || [])) tnSet.add(t);
+    const typeNames = Array.from(tnSet).sort();
+    const nextSanSet = new Set(next.sanitizedFor || []);
+    const sanitizedFor = (prev.sanitizedFor || []).filter(s => nextSanSet.has(s));
+    const lblSet = new Set(prev.labels || []);
+    for (const l of (next.labels || [])) lblSet.add(l);
+    const labels = Array.from(lblSet).sort();
+    const kind = prev.kind === next.kind ? prev.kind : D.V.DISJUNCT;
+    const typeName = typeNames.length === 1 ? typeNames[0] : null;
+    const variantCount = Math.max(prev.variantCount || 0, next.variantCount || 0);
+    const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+    if (prev.kind === kind && prev.typeName === typeName && prev.variantCount === variantCount &&
+        sameArr(prev.typeNames || [], typeNames) &&
+        sameArr(prev.sanitizedFor || [], sanitizedFor) &&
+        sameArr(prev.labels || [], labels)) {
+      return prev;
+    }
+    return {
+      kind,
+      typeName,
+      typeNames,
+      variantCount,
+      sanitizedFor,
+      labels,
+    };
+  }
+
+  function formatFlowTrigger(ctx) {
+    const trig = ctx && ctx.frame && ctx.frame.callbackTrigger ? ctx.frame.callbackTrigger : null;
+    if (!trig) return { phase: 'sync', trigger: null };
+    let regSite = null;
+    if (trig.registrationSite) {
+      regSite = {
+        file: trig.registrationSite.file || null,
+        line: trig.registrationSite.line || 0,
+        col: trig.registrationSite.col || 0,
+        pos: trig.registrationSite.pos || 0,
+      };
+      if (trig.registrationSite.endPos != null) regSite.endPos = trig.registrationSite.endPos;
+    }
+    return {
+      phase: trig.phase || 'callback',
+      trigger: {
+        kind: trig.kind || 'callback',
+        name: trig.name || null,
+        event: trig.event || null,
+        calleeName: trig.calleeName || null,
+        registrationSite: regSite,
+      },
     };
   }
 
@@ -90722,7 +91087,14 @@ function createSinks(deps) {
     }
     const attributed = attributeTaintSources(ctx, sinkLoc, value, valueFormula);
     if (!attributed) return;
-    const { source: sources, assumptionIds: flowIds, deliveriesByLabel } = attributed;
+    const {
+      source: sources,
+      assumptionIds: flowIds,
+      valueAssumptionIds,
+      reachabilityAssumptionIds,
+      deliveriesByLabel,
+    } = attributed;
+    const sinkValueSummary = summarizeSinkValue(value);
     const cleanFlowVia = (raw) => {
       if (!Array.isArray(raw) || raw.length === 0) return [];
       const concreteTargets = new Set();
@@ -90784,13 +91156,23 @@ function createSinks(deps) {
           unconstrained.add(existingFlow);
         }
       }
-      const prevIdsLen = existingFlow.assumptionIds ? existingFlow.assumptionIds.length : 0;
-      const idSet = new Set(existingFlow.assumptionIds || []);
-      if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
-      if (ctx.step.stateAssumptionIds) for (const id of ctx.step.stateAssumptionIds) idSet.add(id);
-      if (idSet.size !== prevIdsLen) {
+      const mergeIdList = (prevList, nextList) => {
+        const prevLen = prevList ? prevList.length : 0;
+        const idSet = new Set(prevList || []);
+        if (nextList) for (const id of nextList) idSet.add(id);
+        if (idSet.size !== prevLen) {
+          flowChanged = true;
+          return Array.from(idSet);
+        }
+        return prevList || [];
+      };
+      existingFlow.valueAssumptionIds = mergeIdList(existingFlow.valueAssumptionIds, valueAssumptionIds);
+      existingFlow.reachabilityAssumptionIds = mergeIdList(existingFlow.reachabilityAssumptionIds, reachabilityAssumptionIds);
+      existingFlow.assumptionIds = mergeIdList(existingFlow.assumptionIds, flowIds);
+      const mergedSinkVal = mergeSinkValueSummary(existingFlow.sinkValue, sinkValueSummary);
+      if (mergedSinkVal !== existingFlow.sinkValue) {
+        existingFlow.sinkValue = mergedSinkVal;
         flowChanged = true;
-        existingFlow.assumptionIds = Array.from(idSet);
       }
       // Merge any newly discovered specific deliveries for existing labels.
       if (existingFlow.source) {
@@ -90837,6 +91219,7 @@ function createSinks(deps) {
     }
 
     const tagName = resolveTagFromType(ctx, targetType);
+    const { phase, trigger } = formatFlowTrigger(ctx);
     const flow = {
       id: ctx.nextFlowId++,
       source: sources,
@@ -90853,6 +91236,12 @@ function createSinks(deps) {
       pathFormula: ctx.frame.path || null,  // SMT formula for the block's reachability
       valueFormula: valueFormula || null,    // SMT formula for the value at the sink
       assumptionIds: flowIds,
+      valueAssumptionIds,
+      reachabilityAssumptionIds,
+      callStack: buildFlowCallStack(ctx),
+      phase,
+      trigger,
+      sinkValue: sinkValueSummary,
       via: cleanFlowVia(valVia),
     };
     if (!valueFormula) unconstrained.add(flow);
@@ -101845,6 +102234,7 @@ module.exports = { createCoreJson };
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { checkBudget } = require('../../pipeline/context.js');
+const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 
 function createCorePromise(deps, hooks) {
   const {
@@ -101856,6 +102246,24 @@ function createCorePromise(deps, hooks) {
     allocArrayFromValues, isCallableValue, materializeCustomIterable, resolveProxyChain,
   } = deps;
   const { isSymbolVal } = hooks;
+
+  async function invokePromiseReaction(ctx, state, instr, cb, args, loc, kind, calleeName) {
+    const saved = pushFrameEnv(ctx, {
+      callbackTrigger: Object.freeze({
+        phase: 'promise',
+        kind,
+        name: null,
+        event: null,
+        calleeName,
+        registrationSite: loc || null,
+      }),
+    });
+    try {
+      return await invokeCalleeValue(ctx, state, instr, cb, D.concrete(undefined, undefined, loc), args, loc);
+    } finally {
+      popFrameEnv(ctx, saved);
+    }
+  }
 
   // Queue a reaction on a promise box, once per (call site, callback).
   function addBoxWaiter(list, cb, loc, instr) {
@@ -102137,8 +102545,8 @@ function createCorePromise(deps, hooks) {
             const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
             ctx.step.instrThrew = false;
-            const res = await invokeCalleeValue(
-              ctx, callSt, instr, onFinally, D.concrete(undefined, undefined, loc), [], loc
+            const res = await invokePromiseReaction(
+              ctx, callSt, instr, onFinally, [], loc, 'promise-finally', 'Promise.finally'
             );
             const thrown = D.pendingThrown(res.state);
             const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
@@ -102194,9 +102602,8 @@ function createCorePromise(deps, hooks) {
             const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
             ctx.step.instrThrew = false;
-            const res = await invokeCalleeValue(
-              ctx, callSt, instr, onFulfilled, D.concrete(undefined, undefined, loc),
-              [resolvedParam], loc
+            const res = await invokePromiseReaction(
+              ctx, callSt, instr, onFulfilled, [resolvedParam], loc, 'promise-fulfill', 'Promise.then'
             );
             const thrown = D.pendingThrown(res.state);
             const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
@@ -102227,9 +102634,8 @@ function createCorePromise(deps, hooks) {
             const prevFlag = ctx.step.instrThrew;
             const callSt = D.clearThrows(state);
             ctx.step.instrThrew = false;
-            const rjRes = await invokeCalleeValue(
-              ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
-              [rejectedParam], loc
+            const rjRes = await invokePromiseReaction(
+              ctx, callSt, instr, onRejected, [rejectedParam], loc, 'promise-reject', 'Promise.then'
             );
             const thrown = D.pendingThrown(rjRes.state);
             const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(rjRes.state);
@@ -102267,9 +102673,8 @@ function createCorePromise(deps, hooks) {
           const prevFlag = ctx.step.instrThrew;
           const callSt = D.clearThrows(state);
           ctx.step.instrThrew = false;
-          const res = await invokeCalleeValue(
-            ctx, callSt, instr, onRejected, D.concrete(undefined, undefined, loc),
-            [rejectedParam], loc
+          const res = await invokePromiseReaction(
+            ctx, callSt, instr, onRejected, [rejectedParam], loc, 'promise-reject', 'Promise.catch'
           );
           const thrown = D.pendingThrown(res.state);
           const defThrew = ctx.step.instrThrew || D.isDefiniteThrow(res.state);
@@ -103146,7 +103551,7 @@ const RX = require('../../regex.js');
 const { accessorClosures, getFunctionById, intrinsicDefaultParentId, noteArrayLengthShrunk } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const { noteAccessorClosures } = require('../effects.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 function createObjectDescriptors(deps) {
   const {
     hasOwn, unwrapPromiseValue, collectReachableHeapTaint, writePropCore,
@@ -104211,6 +104616,9 @@ function createObjectDescriptors(deps) {
         }
         const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
         const metaPatch = buildComputedWriteMetaPatch(tc, tgtDefVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+        if (ctx && ctx.profiler) {
+          profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
+        }
         if (!(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
           metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
         }
@@ -108145,7 +108553,7 @@ const TDB = require('../../typedb.js');
 const { accessorClosures, materializeProtoTargetCell } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const { noteAccessorClosures } = require('../effects.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 function createObjectReflectProto(deps, descHelpers, protoMeta) {
   const {
     hasOwn, unwrapPromiseValue, collectReachableHeapTaint, extractStringCandidates,
@@ -108324,6 +108732,9 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               if (tc && !tc.frozen) {
                 const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
                 const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+                if (ctx && ctx.profiler) {
+                  profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
+                }
                 if (receiver && !(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
                   metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
                 }
@@ -120853,6 +121264,7 @@ function createCallbackHelpers(deps, hooks) {
             thisValue: target.hasBoundThis ? target.thisValue : platformThis,
             boundArgs: target.boundArgs,
             eventTarget: isListenerApi ? (tv || null) : null,
+            calleeName: resolved.prop || instr.methodName || instr.calleeName || null,
           };
           // A reaction on a boxed promise reads its argument from the box
           // every time it is walked, and its result settles the promise
@@ -121570,6 +121982,7 @@ function createCallbackHelpers(deps, hooks) {
       derivedBox,
       entryPoint: (callOpts && callOpts.entryPoint) || null,
       onlyIfUncalled: !!(callOpts && callOpts.onlyIfUncalled),
+      calleeName: (callOpts && callOpts.calleeName) || null,
     };
     evs.registeredCallbackBySite.set(siteKey, entry);
     if (!evs.registeredCallbackByBaseSite.has(baseSiteKey)) {
@@ -121768,6 +122181,53 @@ function createCallbackHelpers(deps, hooks) {
     return out;
   }
 
+  function buildCallbackTrigger(cb) {
+    if (!cb) return null;
+    const regSite = (cb.handlerContext && cb.handlerContext.registrationSite) || cb.registrationLoc || null;
+    const calleeName = (cb.handlerContext && cb.handlerContext.calleeName) || cb.calleeName || null;
+    if (cb.entryPoint) {
+      return Object.freeze({
+        phase: 'entry-point',
+        kind: 'entry-point',
+        name: typeof cb.entryPoint === 'string' ? cb.entryPoint : null,
+        event: null,
+        calleeName,
+        registrationSite: regSite,
+      });
+    }
+    if (cb.promiseBox || calleeName === 'Promise.then' || calleeName === 'Promise.catch' || calleeName === 'Promise.finally') {
+      const pKind = calleeName === 'Promise.finally'
+        ? 'promise-finally'
+        : ((cb.promiseReject || calleeName === 'Promise.catch') ? 'promise-reject' : 'promise-fulfill');
+      return Object.freeze({
+        phase: 'promise',
+        kind: pKind,
+        name: null,
+        event: null,
+        calleeName: calleeName || (cb.promiseReject ? 'Promise.catch' : 'Promise.then'),
+        registrationSite: regSite,
+      });
+    }
+    if (cb.handlerContext && cb.handlerContext.event) {
+      return Object.freeze({
+        phase: 'event',
+        kind: 'event',
+        name: null,
+        event: cb.handlerContext.event,
+        calleeName,
+        registrationSite: regSite,
+      });
+    }
+    return Object.freeze({
+      phase: 'callback',
+      kind: cb.opaqueFallback ? 'opaque-callback' : 'callback',
+      name: null,
+      event: null,
+      calleeName,
+      registrationSite: regSite,
+    });
+  }
+
   // walkRegisteredCallback — walks one registered callback against
   // a supplied persisted state, returning the callback's exit
   // state (or null when recursion-guarded). Supports optional
@@ -121784,6 +122244,7 @@ function createCallbackHelpers(deps, hooks) {
         activeForInKey: null,
         path: cb.registrationPath || null,
         handlerContext: cb.handlerContext || null,
+        callbackTrigger: buildCallbackTrigger(cb),
         sameValRegPairs: null,
       });
       try {
@@ -121830,6 +122291,7 @@ function createCallbackHelpers(deps, hooks) {
         activeForInKey: null,
         thisValue: cbThis,
         handlerContext: cb.handlerContext || null,
+        callbackTrigger: buildCallbackTrigger(cb),
         effectiveArgs: effArgs,
         argsIds: null,
         sameValRegPairs: null,
@@ -126873,6 +127335,7 @@ module.exports = {
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
 const { checkBudget } = require('../../pipeline/context.js');
+const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 
 function createPromiseHelpers(deps, hooks) {
   const {
@@ -127133,11 +127596,26 @@ function createPromiseHelpers(deps, hooks) {
             const fireKey = (item.isReject ? 'R:' : 'F:') + wi + ':' + vfp;
             if (b.fired.has(fireKey)) continue;
             b.fired.add(fireKey);
-            const r = await invokeCalleeValue(
-              ctx, state, w.instr || instr, w.cb,
-              D.concrete(undefined, undefined, w.loc || loc), [b[slot]], w.loc || loc
-            );
-            state = r.state;
+            const wLoc = w.loc || loc;
+            const savedW = pushFrameEnv(ctx, {
+              callbackTrigger: Object.freeze({
+                phase: 'promise',
+                kind: item.isReject ? 'promise-reject' : 'promise-fulfill',
+                name: null,
+                event: null,
+                calleeName: item.isReject ? 'Promise.catch' : 'Promise.then',
+                registrationSite: wLoc || null,
+              }),
+            });
+            try {
+              const r = await invokeCalleeValue(
+                ctx, state, w.instr || instr, w.cb,
+                D.concrete(undefined, undefined, wLoc), [b[slot]], wLoc
+              );
+              state = r.state;
+            } finally {
+              popFrameEnv(ctx, savedW);
+            }
           }
         } finally {
           b._activeSettling--;
@@ -143774,7 +144252,7 @@ module.exports = Object.freeze({
 const D = require('../../domain.js');
 const { OP } = require('../../ir.js');
 const { REASONS } = require('../../assumptions.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
@@ -143827,6 +144305,9 @@ function createSetIndex(deps, hooks) {
       const dcell = D.overlayGet(cur.heap, bKey);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
       const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      if (ctx && ctx.profiler) {
+        profilerRecordComputedWrite(ctx.profiler, 'computedWrite', bKey, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+      }
       const baseCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Function', origin: loc });
       cur = replaceHeapCell(cur, bKey, D.cellPatchMaps(baseCell, { meta: cwMetaPatch }), false);
       cur = recordOpaqueWriteSummary(ctx, cur, 'dom:__untracked_writes__', 'Function', key, val, loc);
@@ -143942,6 +144423,9 @@ function createSetIndex(deps, hooks) {
       const dcell = D.overlayGet(cur.heap, writeDomCell);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
       const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      if (ctx && ctx.profiler) {
+        profilerRecordComputedWrite(ctx.profiler, 'computedWrite', writeDomCell, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+      }
       const baseDomCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: variant.typeName || 'Object', isDomCell: true, origin: loc });
       cur = replaceHeapCell(cur, writeDomCell, D.cellPatchMaps(baseDomCell, { meta: cwMetaPatch }), false);
       if (dcell && dcell.meta) {
@@ -144682,6 +145166,9 @@ function createSetIndex(deps, hooks) {
               const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
               const keyMetaVal = getKeyMetaVal();
               const cwMetaPatch = buildComputedWriteMetaPatch(curArrCell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              if (ctx && ctx.profiler) {
+                profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+              }
               const cwCell = D.cellPatchMaps(curArrCell, { meta: cwMetaPatch });
               cur = replaceHeapCell(cur, targetId, cwCell, false);
             }
@@ -144760,6 +145247,9 @@ function createSetIndex(deps, hooks) {
                 }
               }
               const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              if (ctx && ctx.profiler) {
+                profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+              }
               const extraCp = (subsetCopyMeta || nextCwCopiedFrom) ? {} : null;
               if (subsetCopyMeta) {
                 extraCp.copiedFrom = subsetCopyMeta;
@@ -144845,7 +145335,7 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const { noteAccessorClosures } = require('../effects.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 const { noteArrayLengthShrunk } = require('../primitives.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
@@ -146249,6 +146739,9 @@ function createSetProp(deps, hooks) {
       ? (prevKey ? D.join(prevKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
       : keyMetaVal;
     cur = writeHeapMeta(cur, summaryCellId, 'key:' + bucketKey, nextKey);
+    if (ctx && ctx.profiler && summaryCellId === 'dom:__untracked_writes__') {
+      profilerRecordComputedWrite(ctx.profiler, 'untrackedWrite', bucketKey, nextKey, nextUv, loc);
+    }
     return cur;
   }
 

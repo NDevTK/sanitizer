@@ -34,6 +34,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   'argsIds',
   'generatorYields',
   'handlerContext',
+  'callbackTrigger',
   'restEntry',
   'sameValRegPairs',
   'deadGcObjIds',
@@ -64,6 +65,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Array<string> | null | undefined} argsIds
  * @property {object | null | undefined} generatorYields
  * @property {object | null | undefined} handlerContext
+ * @property {object | null | undefined} callbackTrigger
  * @property {object | null | undefined} restEntry
  * @property {Set<string> | null | undefined} sameValRegPairs
  * @property {Set<string> | null | undefined} deadGcObjIds
@@ -110,6 +112,7 @@ function pushFrameEnv(ctx, patch) {
     argsIds: frame.argsIds,
     generatorYields: frame.generatorYields,
     handlerContext: frame.handlerContext,
+    callbackTrigger: frame.callbackTrigger,
     restEntry: frame.restEntry,
     sameValRegPairs: frame.sameValRegPairs,
     deadGcObjIds: frame.deadGcObjIds,

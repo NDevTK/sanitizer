@@ -10,7 +10,7 @@ const TDB = require('../../typedb.js');
 const { accessorClosures, materializeProtoTargetCell } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const { noteAccessorClosures } = require('../effects.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 function createObjectReflectProto(deps, descHelpers, protoMeta) {
   const {
     hasOwn, unwrapPromiseValue, collectReachableHeapTaint, extractStringCandidates,
@@ -189,6 +189,9 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               if (tc && !tc.frozen) {
                 const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
                 const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+                if (ctx && ctx.profiler) {
+                  profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
+                }
                 if (receiver && !(keyVal && keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'))) {
                   metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
                 }

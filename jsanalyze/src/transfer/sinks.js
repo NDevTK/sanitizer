@@ -749,22 +749,168 @@ function createSinks(deps) {
         });
       }
     }
-    const valueIds = value.assumptionIds ? value.assumptionIds.slice() : [];
-    const blockIds = (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length)
-      ? ctx.step.stateAssumptionIds
-      : [];
-    const assumptionIds = valueIds.slice();
-    if (blockIds.length > 0) {
+    const valueAssumptionIds = [];
+    if (value.assumptionIds && value.assumptionIds.length > 0) {
+      const seenV = new Set();
+      for (let i = 0; i < value.assumptionIds.length; i++) {
+        const id = value.assumptionIds[i];
+        if (!seenV.has(id)) { seenV.add(id); valueAssumptionIds.push(id); }
+      }
+    }
+    const reachabilityAssumptionIds = [];
+    if (ctx.step.stateAssumptionIds && ctx.step.stateAssumptionIds.length > 0) {
+      const seenB = new Set();
+      for (let i = 0; i < ctx.step.stateAssumptionIds.length; i++) {
+        const id = ctx.step.stateAssumptionIds[i];
+        if (!seenB.has(id)) { seenB.add(id); reachabilityAssumptionIds.push(id); }
+      }
+    }
+    const assumptionIds = valueAssumptionIds.slice();
+    if (reachabilityAssumptionIds.length > 0) {
       const seen = new Set(assumptionIds);
-      for (const id of blockIds) {
+      for (const id of reachabilityAssumptionIds) {
         if (!seen.has(id)) { seen.add(id); assumptionIds.push(id); }
       }
     }
     return {
       source,
       assumptionIds,
+      valueAssumptionIds,
+      reachabilityAssumptionIds,
       pathFormula: ctx.frame.path || null,
       deliveriesByLabel,
+    };
+  }
+
+  function buildFlowCallStack(ctx) {
+    const stack = ctx && ctx.walk && Array.isArray(ctx.walk.fnStack) ? ctx.walk.fnStack : null;
+    if (!stack || stack.length === 0) return [];
+    const out = new Array(stack.length);
+    for (let i = 0; i < stack.length; i++) {
+      const fn = stack[i];
+      const rawLoc = fn && (fn.location || fn.loc) ? (fn.location || fn.loc) : null;
+      let locCopy = null;
+      if (rawLoc) {
+        locCopy = {
+          file: rawLoc.file || null,
+          line: rawLoc.line || 0,
+          col: rawLoc.col || 0,
+          pos: rawLoc.pos || 0,
+        };
+        if (rawLoc.endPos != null) locCopy.endPos = rawLoc.endPos;
+      }
+      out[i] = {
+        fnId: (fn && fn.id) || null,
+        name: (fn && fn.name) || null,
+        location: locCopy,
+      };
+    }
+    return out;
+  }
+
+  function summarizeSinkValue(val) {
+    if (!val || typeof val !== 'object') {
+      return {
+        kind: null,
+        typeName: null,
+        typeNames: [],
+        variantCount: 0,
+        sanitizedFor: [],
+        labels: [],
+      };
+    }
+    const vars = D.disjunctVariants(val);
+    const tnSet = new Set();
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v) continue;
+      const tns = D.allTypeNames(v);
+      if (tns && tns.length > 0) {
+        for (let j = 0; j < tns.length; j++) {
+          if (tns[j]) tnSet.add(tns[j]);
+        }
+      } else if (v.typeName) {
+        tnSet.add(v.typeName);
+      }
+    }
+    const typeNames = Array.from(tnSet).sort();
+    const san = [];
+    if (val.sanitizedFor && val.sanitizedFor.size > 0) {
+      for (const f of val.sanitizedFor) {
+        if (typeof f === 'string') san.push(f);
+      }
+      san.sort();
+    }
+    const lbls = [];
+    if (val.labels && val.labels.size > 0) {
+      for (const l of val.labels) {
+        if (typeof l === 'string') lbls.push(l);
+      }
+      lbls.sort();
+    }
+    return {
+      kind: val.kind || null,
+      typeName: val.typeName || (typeNames.length === 1 ? typeNames[0] : null),
+      typeNames,
+      variantCount: vars.length,
+      sanitizedFor: san,
+      labels: lbls,
+    };
+  }
+
+  function mergeSinkValueSummary(prev, next) {
+    if (!prev) return next;
+    if (!next) return prev;
+    const tnSet = new Set(prev.typeNames || []);
+    for (const t of (next.typeNames || [])) tnSet.add(t);
+    const typeNames = Array.from(tnSet).sort();
+    const nextSanSet = new Set(next.sanitizedFor || []);
+    const sanitizedFor = (prev.sanitizedFor || []).filter(s => nextSanSet.has(s));
+    const lblSet = new Set(prev.labels || []);
+    for (const l of (next.labels || [])) lblSet.add(l);
+    const labels = Array.from(lblSet).sort();
+    const kind = prev.kind === next.kind ? prev.kind : D.V.DISJUNCT;
+    const typeName = typeNames.length === 1 ? typeNames[0] : null;
+    const variantCount = Math.max(prev.variantCount || 0, next.variantCount || 0);
+    const sameArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+    if (prev.kind === kind && prev.typeName === typeName && prev.variantCount === variantCount &&
+        sameArr(prev.typeNames || [], typeNames) &&
+        sameArr(prev.sanitizedFor || [], sanitizedFor) &&
+        sameArr(prev.labels || [], labels)) {
+      return prev;
+    }
+    return {
+      kind,
+      typeName,
+      typeNames,
+      variantCount,
+      sanitizedFor,
+      labels,
+    };
+  }
+
+  function formatFlowTrigger(ctx) {
+    const trig = ctx && ctx.frame && ctx.frame.callbackTrigger ? ctx.frame.callbackTrigger : null;
+    if (!trig) return { phase: 'sync', trigger: null };
+    let regSite = null;
+    if (trig.registrationSite) {
+      regSite = {
+        file: trig.registrationSite.file || null,
+        line: trig.registrationSite.line || 0,
+        col: trig.registrationSite.col || 0,
+        pos: trig.registrationSite.pos || 0,
+      };
+      if (trig.registrationSite.endPos != null) regSite.endPos = trig.registrationSite.endPos;
+    }
+    return {
+      phase: trig.phase || 'callback',
+      trigger: {
+        kind: trig.kind || 'callback',
+        name: trig.name || null,
+        event: trig.event || null,
+        calleeName: trig.calleeName || null,
+        registrationSite: regSite,
+      },
     };
   }
 
@@ -854,7 +1000,14 @@ function createSinks(deps) {
     }
     const attributed = attributeTaintSources(ctx, sinkLoc, value, valueFormula);
     if (!attributed) return;
-    const { source: sources, assumptionIds: flowIds, deliveriesByLabel } = attributed;
+    const {
+      source: sources,
+      assumptionIds: flowIds,
+      valueAssumptionIds,
+      reachabilityAssumptionIds,
+      deliveriesByLabel,
+    } = attributed;
+    const sinkValueSummary = summarizeSinkValue(value);
     const cleanFlowVia = (raw) => {
       if (!Array.isArray(raw) || raw.length === 0) return [];
       const concreteTargets = new Set();
@@ -916,13 +1069,23 @@ function createSinks(deps) {
           unconstrained.add(existingFlow);
         }
       }
-      const prevIdsLen = existingFlow.assumptionIds ? existingFlow.assumptionIds.length : 0;
-      const idSet = new Set(existingFlow.assumptionIds || []);
-      if (value.assumptionIds) for (const id of value.assumptionIds) idSet.add(id);
-      if (ctx.step.stateAssumptionIds) for (const id of ctx.step.stateAssumptionIds) idSet.add(id);
-      if (idSet.size !== prevIdsLen) {
+      const mergeIdList = (prevList, nextList) => {
+        const prevLen = prevList ? prevList.length : 0;
+        const idSet = new Set(prevList || []);
+        if (nextList) for (const id of nextList) idSet.add(id);
+        if (idSet.size !== prevLen) {
+          flowChanged = true;
+          return Array.from(idSet);
+        }
+        return prevList || [];
+      };
+      existingFlow.valueAssumptionIds = mergeIdList(existingFlow.valueAssumptionIds, valueAssumptionIds);
+      existingFlow.reachabilityAssumptionIds = mergeIdList(existingFlow.reachabilityAssumptionIds, reachabilityAssumptionIds);
+      existingFlow.assumptionIds = mergeIdList(existingFlow.assumptionIds, flowIds);
+      const mergedSinkVal = mergeSinkValueSummary(existingFlow.sinkValue, sinkValueSummary);
+      if (mergedSinkVal !== existingFlow.sinkValue) {
+        existingFlow.sinkValue = mergedSinkVal;
         flowChanged = true;
-        existingFlow.assumptionIds = Array.from(idSet);
       }
       // Merge any newly discovered specific deliveries for existing labels.
       if (existingFlow.source) {
@@ -969,6 +1132,7 @@ function createSinks(deps) {
     }
 
     const tagName = resolveTagFromType(ctx, targetType);
+    const { phase, trigger } = formatFlowTrigger(ctx);
     const flow = {
       id: ctx.nextFlowId++,
       source: sources,
@@ -985,6 +1149,12 @@ function createSinks(deps) {
       pathFormula: ctx.frame.path || null,  // SMT formula for the block's reachability
       valueFormula: valueFormula || null,    // SMT formula for the value at the sink
       assumptionIds: flowIds,
+      valueAssumptionIds,
+      reachabilityAssumptionIds,
+      callStack: buildFlowCallStack(ctx),
+      phase,
+      trigger,
+      sinkValue: sinkValueSummary,
       via: cleanFlowVia(valVia),
     };
     if (!valueFormula) unconstrained.add(flow);

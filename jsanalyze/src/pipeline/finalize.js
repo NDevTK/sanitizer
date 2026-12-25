@@ -150,6 +150,24 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     }
   }
 
+  // Function index (`fnId -> { id, name, file, location }`) so consumers
+  // can resolve `sink.fnId`, `flow.callStack`, `probes`, and `stats.hotspots`
+  // without re-parsing source.
+  for (const fn of module.functions) {
+    if (!fn || !fn.id) continue;
+    if (!trace.functions[fn.id]) {
+      const rawLoc = fn.location || fn.loc || null;
+      const loc = rawLoc ? remapLocation(rawLoc, inlineOrigin) : null;
+      const file = (loc && loc.file) || (inlineOrigin[filename] || filename);
+      trace.functions[fn.id] = Object.freeze({
+        id: fn.id,
+        name: fn.name || null,
+        file,
+        location: loc ? Object.freeze(loc) : null,
+      });
+    }
+  }
+
   // Reachability: record reachability across ALL functions in the
   // module (top-level, nested functions, and callbacks), remapping
   // inline-script filenames back to their originating HTML file.
@@ -492,7 +510,7 @@ function collectDynamicHtmlWriteResources(trace) {
   }
 }
 
-async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler, probeCollector) {
+async function finalizeTrace(trace, options, activeSolver, assumptions, accept, smtSkipped, smtTimeoutMs, watchers, inlineOrigin, signal, budgetState, profiler, probeCollector, scheduleProgress) {
   const activeSignal = signal || (options && options.signal) || null;
   const finalizeStart = profiler ? Date.now() : 0;
   checkAborted(activeSignal);
@@ -553,13 +571,53 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
     trace.partial = true;
   }
 
+  if (trace.partial) {
+    const reasons = [];
+    if (budgetState && budgetState.exceeded) reasons.push('budget-exceeded');
+    if (trace.rejectedAssumptions.length > 0) reasons.push('rejected-assumptions');
+    if (trace.warnings.length > 0) reasons.push('engine-warning');
+    let budgetInfo = null;
+    if (budgetState && budgetState.exceeded) {
+      const ex = budgetState.exceeded;
+      const remappedLoc = ex.loc ? remapLocation(ex.loc, inlineOrigin) : null;
+      budgetInfo = Object.freeze({
+        kind: ex.kind,
+        limit: ex.limit,
+        observed: ex.observed,
+        isDefault: !!budgetState.isDefault,
+        fnId: ex.fnId || null,
+        fnName: ex.fnName || null,
+        blockId: ex.blockId != null ? ex.blockId : null,
+        loc: remappedLoc ? Object.freeze(remappedLoc) : null,
+      });
+    }
+    const cbInfo = (scheduleProgress && scheduleProgress.callbacks)
+      ? Object.freeze({
+          total: scheduleProgress.callbacks.total,
+          completed: scheduleProgress.callbacks.completed,
+          remaining: scheduleProgress.callbacks.remaining,
+        })
+      : null;
+    trace.partialInfo = Object.freeze({
+      reasons: Object.freeze(reasons),
+      budget: budgetInfo,
+      phase: (scheduleProgress && scheduleProgress.phase) || (budgetInfo ? 'top-level' : null),
+      activeFnId: (budgetInfo && budgetInfo.fnId) || (scheduleProgress && scheduleProgress.activeFnId) || null,
+      callbacks: cbInfo,
+      rejectedCount: trace.rejectedAssumptions.length,
+      warningCount: trace.warnings.length,
+    });
+  } else {
+    trace.partialInfo = null;
+  }
+
   if (probeCollector) {
     trace.probes = finalizeProbes(probeCollector, remapLocation, inlineOrigin);
   }
 
   if (profiler) {
     profiler.stages.finalizeMs = Date.now() - finalizeStart;
-    trace.stats = finalizeProfilerStats(profiler, budgetState, trace);
+    trace.stats = finalizeProfilerStats(profiler, budgetState, trace, inlineOrigin);
   }
 
   // A library does not write to the console. Warnings are data

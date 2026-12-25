@@ -89,6 +89,20 @@ function remapFlowLocations(flow, inlineOrigin) {
       return Object.freeze(Object.assign({}, step, { writeLoc: wl, readLoc: rl }));
     });
   }
+  if (Array.isArray(flow.callStack) && flow.callStack.length > 0) {
+    flow.callStack = flow.callStack.map((frame) => {
+      if (!frame || !frame.location) return frame;
+      const loc = remapLocation(frame.location, inlineOrigin);
+      if (loc === frame.location) return frame;
+      return Object.assign({}, frame, { location: loc });
+    });
+  }
+  if (flow.trigger && flow.trigger.registrationSite) {
+    const regLoc = remapLocation(flow.trigger.registrationSite, inlineOrigin);
+    if (regLoc !== flow.trigger.registrationSite) {
+      flow.trigger = Object.assign({}, flow.trigger, { registrationSite: regLoc });
+    }
+  }
 }
 
 // remapLocationField — helper for mutating an object's

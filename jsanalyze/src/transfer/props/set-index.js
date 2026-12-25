@@ -9,7 +9,7 @@
 const D = require('../../domain.js');
 const { OP } = require('../../ir.js');
 const { REASONS } = require('../../assumptions.js');
-const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
+const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
@@ -62,6 +62,9 @@ function createSetIndex(deps, hooks) {
       const dcell = D.overlayGet(cur.heap, bKey);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
       const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      if (ctx && ctx.profiler) {
+        profilerRecordComputedWrite(ctx.profiler, 'computedWrite', bKey, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+      }
       const baseCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Function', origin: loc });
       cur = replaceHeapCell(cur, bKey, D.cellPatchMaps(baseCell, { meta: cwMetaPatch }), false);
       cur = recordOpaqueWriteSummary(ctx, cur, 'dom:__untracked_writes__', 'Function', key, val, loc);
@@ -177,6 +180,9 @@ function createSetIndex(deps, hooks) {
       const dcell = D.overlayGet(cur.heap, writeDomCell);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
       const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      if (ctx && ctx.profiler) {
+        profilerRecordComputedWrite(ctx.profiler, 'computedWrite', writeDomCell, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+      }
       const baseDomCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: variant.typeName || 'Object', isDomCell: true, origin: loc });
       cur = replaceHeapCell(cur, writeDomCell, D.cellPatchMaps(baseDomCell, { meta: cwMetaPatch }), false);
       if (dcell && dcell.meta) {
@@ -917,6 +923,9 @@ function createSetIndex(deps, hooks) {
               const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
               const keyMetaVal = getKeyMetaVal();
               const cwMetaPatch = buildComputedWriteMetaPatch(curArrCell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              if (ctx && ctx.profiler) {
+                profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+              }
               const cwCell = D.cellPatchMaps(curArrCell, { meta: cwMetaPatch });
               cur = replaceHeapCell(cur, targetId, cwCell, false);
             }
@@ -995,6 +1004,9 @@ function createSetIndex(deps, hooks) {
                 }
               }
               const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              if (ctx && ctx.profiler) {
+                profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+              }
               const extraCp = (subsetCopyMeta || nextCwCopiedFrom) ? {} : null;
               if (subsetCopyMeta) {
                 extraCp.copiedFrom = subsetCopyMeta;

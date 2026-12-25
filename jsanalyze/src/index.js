@@ -304,6 +304,7 @@ function createInitialTrace(files, activeSolver) {
     mayBe: Object.create(null),
     bindings: Object.create(null),
     callGraph: { nodes: [], edges: [] },
+    functions: Object.create(null),
     reachability: new Map(),
     assumptions: [],
     // Assumptions the consumer explicitly rejected via
@@ -312,6 +313,7 @@ function createInitialTrace(files, activeSolver) {
     rejectedAssumptions: [],
     warnings: [],
     partial: false,
+    partialInfo: null,
     stats: null,
     probes: null,
     sourceSchema: Object.create(null),
@@ -665,6 +667,7 @@ async function analyzeInternal(input, options, moduleCache) {
 
   let globalNextFlowId = 1;
   let globalNextSymId = 0;
+  let lastScheduleProgress = null;
 
   // Stage 2 + per-unit projection: build IR, run worklist + callback fixpoint,
   // and project each unit's observations into the public Trace.
@@ -749,6 +752,34 @@ async function analyzeInternal(input, options, moduleCache) {
 
     globalNextFlowId = ctx.nextFlowId;
     if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
+    if (result.scheduleProgress) {
+      const sp = result.scheduleProgress;
+      if (!lastScheduleProgress) {
+        lastScheduleProgress = {
+          phase: sp.phase,
+          activeFnId: sp.activeFnId,
+          callbacks: sp.callbacks
+            ? { total: sp.callbacks.total, completed: sp.callbacks.completed, remaining: sp.callbacks.remaining }
+            : null,
+        };
+      } else {
+        lastScheduleProgress.phase = sp.phase;
+        lastScheduleProgress.activeFnId = sp.activeFnId;
+        if (sp.callbacks) {
+          if (!lastScheduleProgress.callbacks) {
+            lastScheduleProgress.callbacks = {
+              total: sp.callbacks.total,
+              completed: sp.callbacks.completed,
+              remaining: sp.callbacks.remaining,
+            };
+          } else {
+            lastScheduleProgress.callbacks.total += sp.callbacks.total;
+            lastScheduleProgress.callbacks.completed += sp.callbacks.completed;
+            lastScheduleProgress.callbacks.remaining += sp.callbacks.remaining;
+          }
+        }
+      }
+    }
 
     mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
     if (budgetState && budgetState.exceeded) break;
@@ -783,7 +814,8 @@ async function analyzeInternal(input, options, moduleCache) {
     signal,
     budgetState,
     profiler,
-    probeCollector
+    probeCollector,
+    lastScheduleProgress
   );
 }
 

@@ -481,6 +481,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
 
     let iter = 0;
     let fixpointWidened = false;
+    const updateCbProgress = (remainingCount) => {
+      const total = callbacks.length;
+      const completed = walkedOnce.size;
+      const remaining = remainingCount != null ? remainingCount : Math.max(0, total - completed);
+      ctx.walk.callbackProgress = { phase: 'callbacks', total, completed, remaining };
+    };
+    updateCbProgress(callbacks.length);
     while (true) {
       checkAborted(ctx.signal);
       if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
@@ -554,6 +561,11 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const item = batch[bi];
           const cb = item.cb;
           checkAborted(ctx.signal);
+          const pendingNow = Math.max(
+            (batch.length - bi) + roundQueue.length,
+            Math.max(0, callbacks.length - walkedOnce.size)
+          );
+          updateCbProgress(pendingNow);
           if (ctx.budget && checkBudget(ctx.budget, cb && cb.fn, null, false)) {
             budgetBroken = true;
             break;
@@ -832,6 +844,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       if (!iterChanged) break;
     }
     ctx.walk.callbackFixpointWidening = false;
+    if (!(ctx.budget && ctx.budget.exceeded)) {
+      updateCbProgress(0);
+    }
     if (fixpointWidened) {
       ctx.assumptions.raise(
         REASONS.LOOP_WIDENING,
@@ -871,6 +886,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         }
       : null;
     const topSession = createWorklistSession(module, module.top, initialState, ctx);
+    ctx.walk.callbackProgress = {
+      phase: 'top-level',
+      total: (ctx.events.registeredCallbacks || []).length,
+      completed: ctx.walk.callbackProgress ? ctx.walk.callbackProgress.completed : 0,
+      remaining: (ctx.events.registeredCallbacks || []).length,
+    };
     ctx.walk.inTopLevelWalk = true;
     try {
       checkAborted(ctx.signal);
@@ -889,6 +910,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         });
         break;
       }
+      ctx.walk.callbackProgress = Object.assign({}, ctx.walk.callbackProgress || { total: 0, completed: 0, remaining: 0 }, {
+        phase: 'top-level',
+      });
       ctx.walk.inTopLevelWalk = true;
       try {
         checkAborted(ctx.signal);
@@ -942,7 +966,30 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
   // discrimination without emitting reachable taint flows or assumptions).
   if (options.includeUncalledFunctions && module.functions && result && result.exitState &&
       !(ctx.budget && ctx.budget.exceeded)) {
+    ctx.walk.callbackProgress = Object.assign({}, ctx.walk.callbackProgress || { total: 0, completed: 0, remaining: 0 }, {
+      phase: 'uncalled-functions',
+    });
     await runUncalledFunctionsPass(module, ctx, result.exitState, filename);
+  }
+
+  const cp = ctx.walk.callbackProgress;
+  const activeFn = (ctx.walk.fnStack && ctx.walk.fnStack.length > 0)
+    ? ctx.walk.fnStack[ctx.walk.fnStack.length - 1]
+    : null;
+  const regTotal = (ctx.events.registeredCallbacks || []).length;
+  const scheduleProgress = cp ? Object.freeze({
+    phase: cp.phase,
+    activeFnId: (activeFn && activeFn.id) || null,
+    callbacks: Object.freeze({
+      total: Math.max(cp.total || 0, regTotal),
+      completed: cp.completed || 0,
+      remaining: cp.phase === 'top-level'
+        ? Math.max(cp.remaining || 0, Math.max(0, regTotal - (cp.completed || 0)))
+        : (cp.remaining || 0),
+    }),
+  }) : null;
+  if (result && typeof result === 'object') {
+    result = Object.assign({}, result, { scheduleProgress });
   }
 
   return result;
