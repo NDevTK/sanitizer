@@ -415,6 +415,22 @@ function replayAndRemapCalleeResult(args) {
       const nvTSH = remapVidHeap(calleeResult.thrownState.heap, null);
       if (nvTSH !== calleeResult.thrownState.heap) { vPatch.thrownState = D.withHeap(calleeResult.thrownState, nvTSH); vChanged = true; }
     }
+    const remapVidEnvSnap = (es) => {
+      if (!es) return es;
+      let nextEs = null;
+      for (const sk in es) {
+        const nv = remapValIdInVal(es[sk], canonBackMap, null);
+        if (nv !== es[sk]) {
+          if (!nextEs) nextEs = Object.assign(Object.create(null), es);
+          nextEs[sk] = nv;
+        }
+      }
+      return nextEs || es;
+    };
+    if (calleeResult.envSnapshot) {
+      const nvESnap = remapVidEnvSnap(calleeResult.envSnapshot);
+      if (nvESnap !== calleeResult.envSnapshot) { vPatch.envSnapshot = nvESnap; vChanged = true; }
+    }
     if (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.length > 0) {
       let nvSplits = null;
       for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
@@ -425,6 +441,7 @@ function replayAndRemapCalleeResult(args) {
         const nsfp = remapVidFieldPatchMap(sb.writtenFieldPatch);
         const nsh = sb.heap ? remapVidHeap(sb.heap, null) : sb.heap;
         const np0 = sb.param0 ? remapValIdInVal(sb.param0, canonBackMap, null) : sb.param0;
+        const nes = sb.envSnapshot ? remapVidEnvSnap(sb.envSnapshot) : sb.envSnapshot;
         let npn = sb.paramNarrowings;
         if (Array.isArray(sb.paramNarrowings) && sb.paramNarrowings.length > 0) {
           let nextPN = null;
@@ -439,7 +456,7 @@ function replayAndRemapCalleeResult(args) {
           if (nextPN) npn = nextPN;
         }
         if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
-            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings) {
+            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings || nes !== sb.envSnapshot) {
           if (!nvSplits) nvSplits = calleeResult.splitSummaries.slice();
           nvSplits[bi] = Object.assign({}, sb, {
             value: nv,
@@ -448,6 +465,7 @@ function replayAndRemapCalleeResult(args) {
             heap: nsh,
             param0: np0,
             paramNarrowings: npn,
+            envSnapshot: nes,
           });
         }
       }

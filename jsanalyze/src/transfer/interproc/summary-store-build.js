@@ -90,7 +90,7 @@ function buildExitSplitSummaries(args, opts) {
 
   const evs = calleeResult.exitVariants;
   const ervs = calleeResult.exitVariantReturns;
-  const pureSplitEligible = heapClean && !returnsObjRef && !freshStrengthenedPath && effThrownClean;
+  const pureSplitEligible = heapClean && !returnsObjRef && !freshStrengthenedPath && effThrownClean && !freshEnvSnapshot;
   const siteSplitEligible = !pureSplitEligible && canFpCacheBase;
   const throwBlocksSplit = (freshHasThrown || calleeResult.mayThrow) && (
     calleeResult.alwaysThrows ||
@@ -98,15 +98,15 @@ function buildExitSplitSummaries(args, opts) {
   );
   if ((!pureSplitEligible && !siteSplitEligible) ||
       throwBlocksSplit ||
-      cbsAfter !== cbsBefore || freshEnvSnapshot ||
+      cbsAfter !== cbsBefore ||
       !Array.isArray(evs) || !Array.isArray(ervs) || evs.length !== ervs.length || evs.length < 2) {
     skipSplitStore = true;
     skipSplitStoreReason = (!pureSplitEligible && !siteSplitEligible) ? 'split:notFpEligible'
       : throwBlocksSplit ? 'split:throwDirty'
       : cbsAfter !== cbsBefore ? 'split:callbacks'
-      : freshEnvSnapshot ? 'split:envSnapshot'
       : 'split:noVariants';
   } else {
+    if (freshEnvSnapshot) splitHasHeapOrSiteRef = true;
     if (!effThrownClean && (freshHasThrown || calleeResult.mayThrow)) {
       splitHasHeapOrSiteRef = true;
     }
@@ -128,6 +128,18 @@ function buildExitSplitSummaries(args, opts) {
       if (hasCallScopedRef(vv)) {
         if (!siteSplitEligible) { allEvOk = false; break; }
         splitHasHeapOrSiteRef = true;
+      }
+      let vEnvSnap = null;
+      if (freshEnvSnapshot && calleeFn._finalSlotRegs) {
+        for (const sk in freshEnvSnapshot) {
+          const reg = calleeFn._finalSlotRegs[sk];
+          if (reg == null) continue;
+          const sv = D.getReg(ev, reg);
+          if (sv && sv.kind !== D.V.BOTTOM) {
+            if (!vEnvSnap) vEnvSnap = Object.create(null);
+            vEnvSnap[sk] = sv;
+          }
+        }
       }
       let pNarrow = null;
       let pKey = '';
@@ -230,6 +242,17 @@ function buildExitSplitSummaries(args, opts) {
             ctx.typeDB
           ).heap;
         }
+        if (vEnvSnap) {
+          if (!prev.envSnapshot) {
+            prev.envSnapshot = Object.assign(Object.create(null), vEnvSnap);
+          } else {
+            for (const sk in vEnvSnap) {
+              prev.envSnapshot[sk] = prev.envSnapshot[sk]
+                ? D.join(prev.envSnapshot[sk], vEnvSnap[sk], ctx.typeDB)
+                : vEnvSnap[sk];
+            }
+          }
+        }
         if (prev.param0 && splitParam0 && prev.param0 !== splitParam0) {
           prev.param0 = D.join(prev.param0, splitParam0, ctx.typeDB);
         } else if (!splitParam0) {
@@ -245,7 +268,7 @@ function buildExitSplitSummaries(args, opts) {
         }
       } else {
         bMap.set(bk, buckets.length);
-        buckets.push({ value: vv, path: ev.path || null, param0: splitParam0, pNarrow, heap: evHasHeap ? rawVh : null });
+        buckets.push({ value: vv, path: ev.path || null, param0: splitParam0, pNarrow, heap: evHasHeap ? rawVh : null, envSnapshot: vEnvSnap });
       }
     }
     if (!allEvOk || buckets.length < 2) {
@@ -302,6 +325,7 @@ function buildExitSplitSummaries(args, opts) {
           writtenPatch: bWrittenPatch,
           freshWriteKeys: bFreshWriteKeys,
           deletedKeys: bDeletedKeys,
+          envSnapshot: b.envSnapshot || null,
         };
       }
     }
@@ -704,6 +728,12 @@ function checkProjectedPathInvariance(opts) {
                   fieldPatchLeaks(sb.writtenFieldPatch) ||
                   (sb.pathDelta && hasForeignSym(sb.pathDelta.sorts))) {
                 leaksForeign = true; break;
+              }
+              if (sb.envSnapshot) {
+                for (const sk in sb.envSnapshot) {
+                  if (valLeaks(sb.envSnapshot[sk])) { leaksForeign = true; break; }
+                }
+                if (leaksForeign) break;
               }
             }
           }

@@ -732,6 +732,47 @@ const tests = [
         (deepSpot && deepSpot.steps) + ' miss=' + JSON.stringify(deepSpot && deepSpot.missReasons));
     },
   },
+  {
+    name: 'interproc exit-split summaries: per-bucket envSnapshot enables caching instead of split:envSnapshot skips while preserving branch closure precision',
+    fn: async () => {
+      // Mirrors ReactDOM's `vc` pattern: a helper with discriminated exit
+      // variants that creates an escaping closure capturing local bindings
+      // (`freshEnvSnapshot`) on one branch and returns a fast-path value on
+      // the other. Repeated calls must hit the cached split summary with
+      // zero `split:envSnapshot` store skips and preserve exact branch taint.
+      const t = await analyze(`
+        function makeOrSkip(flag, payload) {
+          var captured = "safe";
+          if (flag) {
+            captured = payload;
+            return { ok: true, read: function() { return captured; } };
+          }
+          return { ok: false, read: null };
+        }
+        var res1 = null;
+        var res2 = null;
+        for (var i = 0; i < 2; i++) {
+          var r = makeOrSkip(window.cond, location.hash);
+          if (r.ok) {
+            res1 = r.read();
+          } else {
+            res2 = "clean";
+          }
+        }
+        document.getElementById("a").innerHTML = res1;
+        document.getElementById("b").innerHTML = res2;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'exit-split envSnapshot test converges cleanly');
+      assertEqual(t.taintFlows.length, 1, 'only the escaping closure branch must taint sink #a');
+      const mSpot = t.stats.hotspots.find(h => h.name === 'makeOrSkip');
+      assert(mSpot && !mSpot.storeSkips['split:envSnapshot'],
+        'makeOrSkip must not skip storing with split:envSnapshot, got skips=' +
+        JSON.stringify(mSpot && mSpot.storeSkips));
+      assert(mSpot && mSpot.summaryHits >= 1,
+        'makeOrSkip must reuse cached exit-split summary with per-bucket envSnapshot, got ' +
+        JSON.stringify(mSpot && { hits: mSpot.summaryHits, miss: mSpot.summaryMisses, mr: mSpot.missReasons }));
+    },
+  },
 ];
 
 module.exports = { tests };

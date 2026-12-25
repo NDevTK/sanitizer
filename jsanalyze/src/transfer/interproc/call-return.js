@@ -124,6 +124,22 @@ async function buildCallReturn(args) {
         if (parentReadLog !== undefined) nextVh = D.overlayWithReadLog(nextVh, parentReadLog);
         vs = D.withHeap(vs, nextVh);
       }
+      if (sb.envSnapshot) {
+        const existingEnv = D.overlayGet(vs.heap, calleeEnvCellId);
+        const envFields = existingEnv && existingEnv.fields
+          ? Object.assign(Object.create(null), existingEnv.fields)
+          : Object.create(null);
+        for (const sk in sb.envSnapshot) {
+          const sv = sb.envSnapshot[sk];
+          envFields[sk] = envFields[sk] ? D.join(envFields[sk], sv) : sv;
+        }
+        vs = writeHeapCell(vs, calleeEnvCellId, Object.freeze({
+          kind: 'Env',
+          fields: Object.freeze(envFields),
+          typeName: null,
+          origin: loc,
+        }));
+      }
       if (bPath !== vs.path) vs = D.withPath(vs, bPath);
       if (canBindArgs && sb.paramNarrowings && sb.paramNarrowings.length > 0) {
         for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
