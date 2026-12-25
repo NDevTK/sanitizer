@@ -629,6 +629,77 @@
 
     window._monacoIn = editor;
 
+    monaco.editor.defineTheme('san-dark', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [],
+      colors: {
+        'editor.background': '#0d1117',
+        'editorGutter.background': '#0d1117',
+        'editor.lineHighlightBackground': '#161d29',
+        'editor.selectionBackground': '#264f78aa',
+        'editorLineNumber.foreground': '#4f5d73',
+        'editorLineNumber.activeForeground': '#9ba6b8',
+        'editorIndentGuide.background': '#1e2736',
+        'editorIndentGuide.activeBackground': '#30405a',
+        'diffEditor.insertedTextBackground': '#22c55e1f',
+        'diffEditor.removedTextBackground': '#ef44441f',
+        'scrollbarSlider.background': '#4b587040',
+        'scrollbarSlider.hoverBackground': '#4b587070',
+        'scrollbarSlider.activeBackground': '#60729490',
+      },
+    });
+    monaco.editor.setTheme('san-dark');
+
+    var uiShell = (typeof window !== 'undefined' && window.__sanUiShell) || null;
+
+    function layoutEditors() {
+      if (diffMode && diffEditor) {
+        diffEditor.layout();
+      } else if (editor) {
+        editor.layout();
+      }
+    }
+
+    function applyCompactEditorOptions(isCompact) {
+      editor.updateOptions({
+        fontSize: isCompact ? 12.5 : 13,
+        lineNumbersMinChars: isCompact ? 3 : 5,
+        folding: !isCompact,
+        glyphMargin: false,
+        lineDecorationsWidth: isCompact ? 6 : 10,
+      });
+      if (diffEditor) {
+        diffEditor.updateOptions({
+          renderSideBySide: !isCompact,
+          fontSize: isCompact ? 12.5 : 13,
+        });
+      }
+    }
+
+    if (uiShell) {
+      uiShell.registerLayoutHandler(layoutEditors);
+      uiShell.registerCompactHandler(applyCompactEditorOptions);
+    }
+
+    function jumpToLocation(file, line, col) {
+      if (file && hasOwn(folderFiles, file)) {
+        selectFile(file, 'input');
+      }
+      if (uiShell) uiShell.showCodeView();
+      layoutEditors();
+      if (line) {
+        editor.revealLineInCenter(line);
+        if (typeof col === 'number') {
+          editor.setPosition({ lineNumber: line, column: Math.max(1, col + 1) });
+        }
+        window.requestAnimationFrame(function () {
+          layoutEditors();
+          editor.revealLineInCenter(line);
+        });
+      }
+    }
+
     function hasOwn(obj, key) {
       return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
     }
@@ -767,6 +838,13 @@
       return '·';
     }
 
+    function iconClassFor(name) {
+      if (/\.html?$/i.test(name)) return 'icon icon-html';
+      if (/\.m?js$/i.test(name))  return 'icon icon-js';
+      if (/\.css$/i.test(name))   return 'icon icon-css';
+      return 'icon';
+    }
+
     // --- Folder reader --------------------------------------------------
     async function readFolder(dirHandle, prefix) {
       var files = Object.create(null);
@@ -849,7 +927,7 @@
         el.className = 'file-item' +
           (activeFile && activeFile.path === path && activeFile.source === 'input' ? ' active' : '');
         var icon = document.createElement('span');
-        icon.className = 'icon';
+        icon.className = iconClassFor(path);
         icon.textContent = iconFor(path);
         el.appendChild(icon);
         var name = document.createElement('span');
@@ -872,6 +950,7 @@
         if (allPaths.length > 1) {
           var delBtn = document.createElement('button');
           delBtn.className = 'del-file';
+          delBtn.type = 'button';
           delBtn.title = 'Remove ' + path;
           delBtn.setAttribute('aria-label', 'Remove ' + path);
           delBtn.textContent = '\u00d7';
@@ -890,7 +969,10 @@
           el.appendChild(delBtn);
         }
 
-        el.addEventListener('click', function () { selectFile(path, 'input'); });
+        el.addEventListener('click', function () {
+          selectFile(path, 'input');
+          if (uiShell) uiShell.showCodeView();
+        });
         container.appendChild(el);
       });
     }
@@ -917,7 +999,7 @@
         el.className = 'file-item' +
           (activeFile && activeFile.path === path && activeFile.source === 'output' ? ' active' : '');
         var icon = document.createElement('span');
-        icon.className = 'icon';
+        icon.className = iconClassFor(path);
         icon.textContent = iconFor(path);
         el.appendChild(icon);
         var name = document.createElement('span');
@@ -931,7 +1013,10 @@
         // (extracted from a host HTML's inline <script>).
         badge.textContent = folderFiles[path] != null ? 'converted' : 'generated';
         el.appendChild(badge);
-        el.addEventListener('click', function () { selectFile(path, 'output'); });
+        el.addEventListener('click', function () {
+          selectFile(path, 'output');
+          if (uiShell) uiShell.showCodeView();
+        });
         container.appendChild(el);
       });
     }
@@ -958,15 +1043,21 @@
       }
       var container = document.getElementById('diffEditor');
       if (!container) return;
+      var compact = !!(uiShell && uiShell.isCompactEditor());
       if (!diffEditor) {
         diffEditor = monaco.editor.createDiffEditor(container, {
-          theme: 'vs-dark',
+          theme: 'san-dark',
           readOnly: true,
           automaticLayout: true,
-          renderSideBySide: true,
+          renderSideBySide: !compact,
           minimap: { enabled: false },
-          fontSize: 13,
+          fontSize: compact ? 12.5 : 13,
           scrollBeyondLastLine: false,
+        });
+      } else {
+        diffEditor.updateOptions({
+          renderSideBySide: !compact,
+          fontSize: compact ? 12.5 : 13,
         });
       }
       disposeDiffModels();
@@ -975,6 +1066,7 @@
       var modModel = monaco.editor.createModel(outputFiles[activeFile.path], lang);
       diffModels = { original: origModel, modified: modModel };
       diffEditor.setModel(diffModels);
+      if (uiShell) uiShell.scheduleLayout(false);
     }
 
     function diffButtonLabel() {
@@ -1183,10 +1275,10 @@
               editor.setValue(nextOut);
               settingEditorValue = false;
             }
-            if (diffMode) renderDiff();
+            if (diffMode) renderDiffEditor();
           }
         } else if (diffMode && activeFile) {
-          renderDiff();
+          renderDiffEditor();
         }
       } finally {
         convertAllRunning = false;
@@ -1202,7 +1294,9 @@
       activeTab = tab;
       var tabs = document.querySelectorAll('.dock-tab');
       for (var i = 0; i < tabs.length; i++) {
-        tabs[i].classList.toggle('active', tabs[i].dataset.tab === tab);
+        var isActive = tabs[i].dataset.tab === tab;
+        tabs[i].classList.toggle('active', isActive);
+        tabs[i].setAttribute('aria-selected', isActive ? 'true' : 'false');
       }
       var panels = document.querySelectorAll('.dock-panel');
       for (var j = 0; j < panels.length; j++) {
@@ -1268,13 +1362,11 @@
     function buildPartialBanner() {
       if (!analysisPartial) return null;
       var box = document.createElement('div');
-      box.className = 'row';
-      box.style.cssText = 'border-left: 3px solid #e67e22; background: #2a2018;';
+      box.className = 'row partial-banner';
       var head = document.createElement('div');
       head.className = 'row-head';
       var sev = document.createElement('span');
-      sev.className = 'severity high';
-      sev.style.background = '#e67e22';
+      sev.className = 'severity warning-badge';
       sev.textContent = 'INCOMPLETE';
       head.appendChild(sev);
       head.appendChild(document.createTextNode(
@@ -1495,7 +1587,6 @@
       container.replaceChildren();
       var hint = document.createElement('div');
       hint.className = 'empty-hint';
-      hint.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
       hint.textContent = text;
       container.appendChild(hint);
     }
@@ -1541,10 +1632,7 @@
           }
           row.addEventListener('click', function () {
             if (rf.file && hasOwn(folderFiles, rf.file)) {
-              selectFile(rf.file, 'input');
-              if (rf.location && rf.location.line) {
-                editor.revealLineInCenter(rf.location.line);
-              }
+              jumpToLocation(rf.file, rf.location && rf.location.line);
             }
           });
           box.appendChild(row);
@@ -1592,7 +1680,6 @@
         if (!banner) {
           var hint = document.createElement('div');
           hint.className = 'empty-hint';
-          hint.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
           hint.textContent = 'No security issues found';
           container.appendChild(hint);
         }
@@ -1755,7 +1842,6 @@
       if (!f.length) {
         var noMatch = document.createElement('div');
         noMatch.className = 'empty-hint';
-        noMatch.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
         noMatch.textContent = 'No findings match the current filter';
         container.appendChild(noMatch);
         return;
@@ -1835,8 +1921,7 @@
               link.addEventListener('click', function (ev) {
                 ev.stopPropagation();
                 if (hasOwn(folderFiles, vloc.file)) {
-                  selectFile(vloc.file, 'input');
-                  if (vloc.line) editor.revealLineInCenter(vloc.line);
+                  jumpToLocation(vloc.file, vloc.line);
                 }
               });
               viaRow.appendChild(link);
@@ -1940,10 +2025,7 @@
             stepRow.addEventListener('click', function (ev) {
               ev.stopPropagation();
               if (st.location && st.location.file && hasOwn(folderFiles, st.location.file)) {
-                selectFile(st.location.file, 'input');
-                if (st.location.line) {
-                  editor.revealLineInCenter(st.location.line);
-                }
+                jumpToLocation(st.location.file, st.location.line);
               }
             });
             traceBox.appendChild(stepRow);
@@ -2023,10 +2105,7 @@
         (function (fi) {
           el.addEventListener('click', function () {
             if (fi.file && hasOwn(folderFiles, fi.file)) {
-              selectFile(fi.file, 'input');
-              if (fi.location && fi.location.line) {
-                editor.revealLineInCenter(fi.location.line);
-              }
+              jumpToLocation(fi.file, fi.location && fi.location.line);
             }
           });
         })(finding);
@@ -2268,7 +2347,6 @@
       if (!fetchResults || !fetchResults.length) {
         var emptyHint = document.createElement('div');
         emptyHint.className = 'empty-hint';
-        emptyHint.style.cssText = 'padding: 0.8rem 0.9rem; color: #555; font-style: italic;';
         emptyHint.textContent = 'No network calls discovered';
         container.appendChild(emptyHint);
         return;
@@ -2356,8 +2434,7 @@
           (function (lc) {
             el.addEventListener('click', function () {
               if (hasOwn(folderFiles, lc.file)) {
-                selectFile(lc.file, 'input');
-                if (lc.line) editor.revealLineInCenter(lc.line);
+                jumpToLocation(lc.file, lc.line);
               }
             });
           })(loc);
@@ -2432,8 +2509,7 @@
         (function (item) {
           el.addEventListener('click', function () {
             if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
-              selectFile(item.location.file, 'input');
-              if (item.location.line) editor.revealLineInCenter(item.location.line);
+              jumpToLocation(item.location.file, item.location.line);
             }
           });
         })(f);
@@ -2471,8 +2547,6 @@
 
       var bar = document.createElement('div');
       bar.className = 'panel-toolbar';
-      bar.style.flexWrap = 'wrap';
-      bar.style.gap = '0.45rem';
 
       var sumLabel = document.createElement('span');
       sumLabel.className = 'row-sub';
@@ -2486,8 +2560,12 @@
         (sound.provablyComplete ? '' : ' (soundness assumptions present)');
       bar.appendChild(sumLabel);
 
+      var surfSpacer = document.createElement('span');
+      surfSpacer.className = 'spacer';
+      bar.appendChild(surfSpacer);
+
       var viewBtn = document.createElement('button');
-      viewBtn.className = 'btn-mini';
+      viewBtn.className = 'btn-mini' + (surfaceShowCode ? ' active' : '');
       viewBtn.type = 'button';
       viewBtn.textContent = surfaceShowCode ? 'Show List' : 'View Slice Code';
       viewBtn.addEventListener('click', function () {
@@ -2497,7 +2575,7 @@
       bar.appendChild(viewBtn);
 
       var ctrlBtn = document.createElement('button');
-      ctrlBtn.className = 'btn-mini';
+      ctrlBtn.className = 'btn-mini' + (surfaceIncludeControl ? ' active' : '');
       ctrlBtn.type = 'button';
       ctrlBtn.textContent = surfaceIncludeControl ? 'Control-Flow: On' : 'Control-Flow: Off';
       ctrlBtn.addEventListener('click', function () {
@@ -2512,21 +2590,14 @@
       copyBtn.textContent = 'Copy Slice';
       copyBtn.addEventListener('click', function () {
         var text = buildFilteredSurfaceCode(slice, filteredStmts);
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(function () {
-            copyBtn.textContent = 'Copied!';
-            setTimeout(function () { copyBtn.textContent = 'Copy Slice'; }, 1200);
-          });
-        }
+        copyTextToClipboard(text, copyBtn, 'Copy Slice');
       });
       bar.appendChild(copyBtn);
       container.appendChild(bar);
 
       if (allSources.length > 0) {
         var filterBar = document.createElement('div');
-        filterBar.className = 'panel-toolbar';
-        filterBar.style.flexWrap = 'wrap';
-        filterBar.style.gap = '0.35rem';
+        filterBar.className = 'panel-toolbar panel-subbar';
         var chips = ['all'].concat(allSources);
         for (var ci = 0; ci < chips.length; ci++) {
           (function (srcName) {
@@ -2546,8 +2617,7 @@
 
       if (surfaceShowCode) {
         var slicePre = document.createElement('pre');
-        slicePre.className = 'fetch-meta';
-        slicePre.style.cssText = 'white-space: pre; overflow: auto; margin: 0.5rem 0.75rem; padding: 0.65rem; background: #16181d; border: 1px solid #2b2f3a; border-radius: 4px; max-height: 280px;';
+        slicePre.className = 'fetch-meta surface-code';
         slicePre.textContent = buildFilteredSurfaceCode(slice, filteredStmts) || '// No matching attacker-affected statements';
         container.appendChild(slicePre);
         return;
@@ -2555,9 +2625,7 @@
 
       if (filteredFns.length > 0) {
         var fnHdr = document.createElement('div');
-        fnHdr.className = 'row-sub';
-        fnHdr.style.padding = '0.35rem 0.75rem 0.1rem';
-        fnHdr.style.fontWeight = '600';
+        fnHdr.className = 'surface-section-head';
         fnHdr.textContent = 'Affected Functions (' + filteredFns.length + ')';
         container.appendChild(fnHdr);
         for (var fi = 0; fi < filteredFns.length; fi++) {
@@ -2595,8 +2663,7 @@
           (function (item) {
             fnRow.addEventListener('click', function () {
               if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
-                selectFile(item.location.file, 'input');
-                if (item.location.line) editor.revealLineInCenter(item.location.line);
+                jumpToLocation(item.location.file, item.location.line);
               }
             });
           })(fnItem);
@@ -2605,9 +2672,7 @@
       }
 
       var stHdr = document.createElement('div');
-      stHdr.className = 'row-sub';
-      stHdr.style.padding = '0.35rem 0.75rem 0.1rem';
-      stHdr.style.fontWeight = '600';
+      stHdr.className = 'surface-section-head';
       stHdr.textContent = 'Affected Statements (' + filteredStmts.length + ')';
       container.appendChild(stHdr);
 
@@ -2648,8 +2713,7 @@
         (function (item) {
           stRow.addEventListener('click', function () {
             if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
-              selectFile(item.location.file, 'input');
-              if (item.location.line) editor.revealLineInCenter(item.location.line);
+              jumpToLocation(item.location.file, item.location.line);
             }
           });
         })(st);
@@ -2723,8 +2787,7 @@
         (function (ai) {
           el.addEventListener('click', function () {
             if (ai.location && ai.location.file && hasOwn(folderFiles, ai.location.file)) {
-              selectFile(ai.location.file, 'input');
-              if (ai.location.line) editor.revealLineInCenter(ai.location.line);
+              jumpToLocation(ai.location.file, ai.location.line);
             }
           });
         })(a);
@@ -2758,9 +2821,10 @@
     }
 
     function overviewColorForSeverity(severity) {
-      if (severity === 'critical' || severity === 'high') return '#ff5a5f';
-      if (severity === 'medium') return '#f5a623';
-      return '#317efb';
+      if (severity === 'critical') return '#fb7185';
+      if (severity === 'high') return '#ef4444';
+      if (severity === 'medium') return '#f59e0b';
+      return '#3b82f6';
     }
 
     function updateEditorDecorations() {
@@ -2975,10 +3039,16 @@
           selectFile(target.file, 'input');
         }
       }
+      if (uiShell) uiShell.showCodeView();
+      layoutEditors();
       if (target.location && target.location.line) {
         editor.revealLineInCenter(target.location.line);
         editor.setPosition({ lineNumber: target.location.line, column: Math.max(1, (target.location.col || 0) + 1) });
         editor.focus();
+        window.requestAnimationFrame(function () {
+          layoutEditors();
+          editor.revealLineInCenter(target.location.line);
+        });
       }
       updateNextFindingBtn();
     }
@@ -3232,6 +3302,7 @@
       hideNewFileRow();
       renderFileList();
       selectFile(raw, 'input');
+      if (uiShell) uiShell.showCodeView();
       convertAll();
     }
     if (addFileBtn && newFileRow && newFileNameInput) {
@@ -3257,6 +3328,7 @@
           ev.key && ev.key.toLowerCase() === 'k') {
         if (fileFilterInput) {
           ev.preventDefault();
+          if (uiShell) uiShell.ensureSidebarVisible();
           fileFilterInput.focus();
           fileFilterInput.select();
         }
