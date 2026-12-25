@@ -910,9 +910,13 @@ const tests = [
       const SRC = path.join(__dirname, '..', 'src');
       const files = ['worklist.js', 'worklist/variants.js', 'worklist/cfg-analysis.js',
         'worklist/exit-summary.js', 'worklist/loop-exit-narrow.js',
-        'regex.js', 'taint-facts.js', 'generations.js', 'smt.js', 'z3.js', 'typedb.js',
+        'regex.js', 'regex/charset.js', 'regex/parser.js', 'regex/automata.js',
+        'regex/prefix-smt.js', 'regex/vm.js',
+        'taint-facts.js', 'generations.js', 'smt.js', 'z3.js', 'typedb.js',
         'transfer/operators.js', 'transfer/selectors.js', 'transfer/sinks.js',
-        'transfer/builtins/core.js', 'transfer/builtins/string-regexp-helpers.js',
+        'transfer/builtins/core.js', 'transfer/builtins/core-clone.js',
+        'transfer/builtins/core-json.js', 'transfer/builtins/core-promise.js',
+        'transfer/builtins/core-globals.js', 'transfer/builtins/string-regexp-helpers.js',
         'transfer/builtins/string-replace.js', 'transfer/builtins/string-match.js',
         'transfer/builtins/string-regexp.js'];
       for (const rel of files) {

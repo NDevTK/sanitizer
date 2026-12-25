@@ -88662,9 +88662,9 @@ function createSelectors(deps) {
     // Match a balanced `(...)` starting at `s[openPos] === '('`, respecting
     // quotes, escapes, comments, and nested brackets/parens.
     const findMatchingParen = (s, openPos) => {
-      let depth = 1;
+      let parenNest = 1;
       let j = openPos + 1;
-      while (j < s.length && depth > 0) {
+      while (j < s.length && parenNest > 0) {
         const ch = s[j];
         if (ch === '"' || ch === '\'') {
           const end = consumeString(s, j);
@@ -88683,10 +88683,10 @@ function createSelectors(deps) {
           j = end === -1 ? s.length : end + 2;
           continue;
         }
-        if (ch === '(') depth++;
+        if (ch === '(') parenNest++;
         else if (ch === ')') {
-          depth--;
-          if (depth === 0) return j;
+          parenNest--;
+          if (parenNest === 0) return j;
         }
         j++;
       }
