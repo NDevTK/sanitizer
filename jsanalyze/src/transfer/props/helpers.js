@@ -8,45 +8,7 @@
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
 
-// Complete ECMA-262 + Annex B property name sets for primitive wrapper prototypes
-// (plus Object.prototype). Any property outside these sets on a primitive
-// receiver (e.g. `"#btn".nodeType`, `(1).nodeType`) is guaranteed `undefined`
-// unless user code installed a computed/unknown property on the built-in proto.
-const KNOWN_PRIM_PROTO_PROPS = Object.freeze({
-  String: new Set([
-    ...D.OBJECT_PROTO_KEYS,
-    'length', 'anchor', 'at', 'big', 'blink', 'bold', 'charAt', 'charCodeAt',
-    'codePointAt', 'concat', 'endsWith', 'fixed', 'fontcolor', 'fontsize',
-    'includes', 'indexOf', 'isWellFormed', 'italics', 'lastIndexOf', 'link',
-    'localeCompare', 'match', 'matchAll', 'normalize', 'padEnd', 'padStart',
-    'repeat', 'replace', 'replaceAll', 'search', 'slice', 'small', 'split',
-    'startsWith', 'strike', 'sub', 'substr', 'substring', 'sup',
-    'toLocaleLowerCase', 'toLocaleUpperCase', 'toLowerCase', 'toString',
-    'toUpperCase', 'toWellFormed', 'trim', 'trimEnd', 'trimLeft', 'trimRight',
-    'trimStart', 'valueOf',
-  ]),
-  Number: new Set([
-    ...D.OBJECT_PROTO_KEYS,
-    'toExponential', 'toFixed', 'toLocaleString', 'toPrecision', 'toString', 'valueOf',
-  ]),
-  Boolean: new Set([
-    ...D.OBJECT_PROTO_KEYS,
-    'toString', 'valueOf',
-  ]),
-  BigInt: new Set([
-    ...D.OBJECT_PROTO_KEYS,
-    'toLocaleString', 'toString', 'valueOf',
-  ]),
-  Symbol: new Set([
-    ...D.OBJECT_PROTO_KEYS,
-    'description', 'toString', 'valueOf',
-  ]),
-  Error: new Set([
-    ...D.OBJECT_PROTO_KEYS,
-    'name', 'message', 'stack', 'cause', 'errors',
-    'fileName', 'lineNumber', 'columnNumber', 'description', 'number',
-  ]),
-});
+const KNOWN_PRIM_PROTO_PROPS = D.KNOWN_PRIM_PROTO_PROPS;
 const KNOWN_ERROR_PROTO_SET = KNOWN_PRIM_PROTO_PROPS.Error;
 const CLOSED_ERROR_OPAQUE_TYPES = new Set([
   'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
@@ -63,10 +25,7 @@ const KNOWN_JSON_PROTO_PROPS = new Set([
   '__proto__',
 ]);
 
-const FN_PROTO_KEYS = [
-  ...D.OBJECT_PROTO_KEYS,
-  'name', 'length', 'prototype', 'call', 'apply', 'bind', 'arguments', 'caller',
-];
+const FN_PROTO_KEYS = D.FN_PROTO_KEYS;
 
 const TYPED_ARRAY_CTOR_KEYS = new Set([
   ...FN_PROTO_KEYS, 'BYTES_PER_ELEMENT', 'from', 'of',
@@ -499,19 +458,85 @@ function keyDisjointFromPattern(key, readPat, cwPat) {
   return false;
 }
 
+function keyDeriveDisjoint(ctx, a, b) {
+  if (!ctx || !ctx.alloc || !a || !b) return false;
+  const da = a.keyDerive || (a.singletonKeyId
+    ? { baseId: a.singletonKeyId, extraMin: 0, exactLen: true, pre: '', suf: '' }
+    : null);
+  const db = b.keyDerive || (b.singletonKeyId
+    ? { baseId: b.singletonKeyId, extraMin: 0, exactLen: true, pre: '', suf: '' }
+    : null);
+  if (!da || !db || da.baseId !== db.baseId) return false;
+  if (ctx.alloc.multiSingletonKeyIds && ctx.alloc.multiSingletonKeyIds.has(da.baseId)) return false;
+  // Runtime string length invariant for single-allocation base string X:
+  //   |a| >= |X| + da.extraMin (exact iff da.exactLen)
+  //   |b| >= |X| + db.extraMin (exact iff db.exactLen)
+  if (da.exactLen && db.exactLen && da.extraMin !== db.extraMin) return true;
+  if (da.exactLen && db.extraMin > da.extraMin) return true;
+  if (db.exactLen && da.extraMin > db.extraMin) return true;
+  if (da.pre !== null && db.pre !== null && da.pre.length === db.pre.length && da.pre !== db.pre) return true;
+  if (da.suf !== null && db.suf !== null && da.suf.length === db.suf.length && da.suf !== db.suf) return true;
+  return false;
+}
+
+function opaqueWriteKeysDisjoint(ctx, key, readPat, cwKey) {
+  if (!cwKey) return false;
+  const exactReadName = (key && key.kind === D.V.CONCRETE &&
+      key.value !== null && (typeof key.value === 'object' || typeof key.value === 'function'))
+    ? null
+    : exactStrKey(key);
+  if (exactReadName !== null) {
+    return !cwKeyCouldMatchProp(cwKey, exactReadName);
+  }
+  const cwVars = D.disjunctVariants(cwKey);
+  if (cwVars.length === 0) return false;
+  const readVars = key ? D.disjunctVariants(key) : null;
+  for (let i = 0; i < cwVars.length; i++) {
+    const kv = cwVars[i];
+    if (!kv || kv.kind === D.V.BOTTOM) continue;
+    const exactWriteName = (kv.kind === D.V.CONCRETE &&
+        kv.value !== null && (typeof kv.value === 'object' || typeof kv.value === 'function'))
+      ? null
+      : exactStrKey(kv);
+    if (exactWriteName !== null) {
+      if (readPat && !strPatternMatches(readPat, exactWriteName)) continue;
+      if (cwKeyCouldMatchProp(key, exactWriteName)) return false;
+      continue;
+    }
+    if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+      for (let vi = 0; vi < kv.values.length; vi++) {
+        const x = kv.values[vi];
+        if (x !== null && (typeof x === 'object' || typeof x === 'function')) return false;
+        const xs = String(x);
+        if (readPat && !strPatternMatches(readPat, xs)) continue;
+        if (cwKeyCouldMatchProp(key, xs)) return false;
+      }
+      continue;
+    }
+    if (readVars && readVars.length > 0 &&
+        readVars.every(rk => !rk || rk.kind === D.V.BOTTOM || keyDeriveDisjoint(ctx, rk, kv))) {
+      continue;
+    }
+    const cwPat = strPatternOfKey(kv);
+    if (!keyDisjointFromPattern(key, readPat, cwPat)) return false;
+  }
+  return true;
+}
+
 function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat) {
   if (!state.heap) return null;
   const scell = D.overlayGet(state.heap, summaryCellId);
   if (!scell || !scell.fields) return null;
   let acc = null;
-  for (const ut in scell.fields) {
+  for (const bk in scell.fields) {
+    const sep = bk.indexOf('\0');
+    const ut = sep >= 0 ? bk.slice(0, sep) : bk;
     if (ut === '*' || !objTypeName || ut === objTypeName ||
         D.typeChainIncludes(ctx.typeDB, objTypeName, ut) ||
         D.typeChainIncludes(ctx.typeDB, ut, objTypeName)) {
-      const cwKey = D.cellMeta(scell, 'key:' + ut);
-      const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
-      if (keyDisjointFromPattern(key, readPat, cwPat)) continue;
-      const uv = scell.fields[ut];
+      const cwKey = D.cellMeta(scell, 'key:' + bk);
+      if (opaqueWriteKeysDisjoint(ctx, key, readPat, cwKey)) continue;
+      const uv = scell.fields[bk];
       if (uv && uv.kind !== D.V.BOTTOM) {
         acc = acc ? D.join(acc, uv, ctx.typeDB) : uv;
       }
@@ -539,6 +564,7 @@ module.exports = Object.freeze({
   globalVarAliasGap,
   keyDisjointFromPattern,
   numericKeyCouldMatchProp,
+  opaqueWriteKeysDisjoint,
   protoRefTypeName,
   readOpaqueWriteSummary,
   strPatternMatches,

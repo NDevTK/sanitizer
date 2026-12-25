@@ -81,6 +81,11 @@ function replayAndRemapCalleeResult(args) {
         }
         if (anyAdded && ctx.tamper.protoReadCache) ctx.tamper.protoReadCache.clear();
       }
+      if (se.skDelta && se.skDelta.length > 0) {
+        for (let si = 0; si < se.skDelta.length; si++) {
+          ctx.alloc.multiSingletonKeyIds.add(se.skDelta[si]);
+        }
+      }
     }
     if (calleeResult.writtenHeapKeys) {
       for (let wi = 0; wi < calleeResult.writtenHeapKeys.length; wi++) {

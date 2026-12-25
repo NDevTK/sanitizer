@@ -926,10 +926,12 @@ function createHasKey(deps) {
       if (!state || !state.heap) return false;
       const scell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
       if (!scell || !scell.fields) return false;
-      for (const ut in scell.fields) {
+      for (const bk in scell.fields) {
+        const sep = bk.indexOf('\0');
+        const ut = sep >= 0 ? bk.slice(0, sep) : bk;
         if (ut === '*' || !objTypeName || ut === objTypeName ||
             (db && (D.typeChainIncludes(db, objTypeName, ut) || D.typeChainIncludes(db, ut, objTypeName)))) {
-          const cwKey = D.cellMeta(scell, 'key:' + ut);
+          const cwKey = D.cellMeta(scell, 'key:' + bk);
           if (cwKeyCouldMatchPat(cwKey, keyPat)) return true;
         }
       }

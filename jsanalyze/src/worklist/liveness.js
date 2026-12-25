@@ -245,6 +245,9 @@ function computeBlockLiveIn(fn, defs) {
           }
           markHoistedLive();
           break;
+        case OP.GET_THIS:
+          if (!instr.isNewTarget) ops.push('__this__');
+          break;
         case OP.CAST:
           ops.push(instr.source, instr.catchFallbackReg);
           break;

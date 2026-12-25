@@ -25,6 +25,51 @@ const OBJECT_PROTO_KEYS = Object.freeze([
   '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
 ]);
 
+// Complete ECMA-262 + Annex B property name sets for primitive wrapper prototypes
+// (plus Object.prototype) and Function.prototype. Any property outside these sets
+// on a primitive receiver is guaranteed `undefined` unless user code tampered
+// with the built-in prototype.
+const KNOWN_PRIM_PROTO_PROPS = Object.freeze({
+  String: freezeSet([
+    ...OBJECT_PROTO_KEYS,
+    'length', 'anchor', 'at', 'big', 'blink', 'bold', 'charAt', 'charCodeAt',
+    'codePointAt', 'concat', 'endsWith', 'fixed', 'fontcolor', 'fontsize',
+    'includes', 'indexOf', 'isWellFormed', 'italics', 'lastIndexOf', 'link',
+    'localeCompare', 'match', 'matchAll', 'normalize', 'padEnd', 'padStart',
+    'repeat', 'replace', 'replaceAll', 'search', 'slice', 'small', 'split',
+    'startsWith', 'strike', 'sub', 'substr', 'substring', 'sup',
+    'toLocaleLowerCase', 'toLocaleUpperCase', 'toLowerCase', 'toString',
+    'toUpperCase', 'toWellFormed', 'trim', 'trimEnd', 'trimLeft', 'trimRight',
+    'trimStart', 'valueOf',
+  ]),
+  Number: freezeSet([
+    ...OBJECT_PROTO_KEYS,
+    'toExponential', 'toFixed', 'toLocaleString', 'toPrecision', 'toString', 'valueOf',
+  ]),
+  Boolean: freezeSet([
+    ...OBJECT_PROTO_KEYS,
+    'toString', 'valueOf',
+  ]),
+  BigInt: freezeSet([
+    ...OBJECT_PROTO_KEYS,
+    'toLocaleString', 'toString', 'valueOf',
+  ]),
+  Symbol: freezeSet([
+    ...OBJECT_PROTO_KEYS,
+    'description', 'toString', 'valueOf',
+  ]),
+  Error: freezeSet([
+    ...OBJECT_PROTO_KEYS,
+    'name', 'message', 'stack', 'cause', 'errors',
+    'fileName', 'lineNumber', 'columnNumber', 'description', 'number',
+  ]),
+});
+
+const FN_PROTO_KEYS = Object.freeze([
+  ...OBJECT_PROTO_KEYS,
+  'name', 'length', 'prototype', 'call', 'apply', 'bind', 'arguments', 'caller',
+]);
+
 // All Value-bearing map compartments on a HeapCell.
 // `fields` holds ONLY real own string-keyed page JavaScript properties.
 // Every analyzer-internal metadata slot, accessor, symbol property, private
@@ -1957,6 +2002,8 @@ function applyThrownFieldDeltaPatch(curCell, delta, typeDB) {
 
 module.exports = {
   OBJECT_PROTO_KEYS,
+  KNOWN_PRIM_PROTO_PROPS,
+  FN_PROTO_KEYS,
   CELL_VALUE_MAPS,
   cellMapGet,
   cellMeta,

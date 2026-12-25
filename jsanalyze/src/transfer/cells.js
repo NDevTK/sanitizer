@@ -1301,8 +1301,14 @@ function createCells(deps) {
 
   function markDomDocDirty(state) {
     if (!state || !state.heap) return state;
-    if (isDomAttrDirtyKey(state.heap, 'doc:*')) return state;
-    return writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+    let cur = state;
+    if (!isDomAttrDirtyKey(cur.heap, 'doc:*')) {
+      cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+    }
+    if (!isDomAttrDirtyKey(cur.heap, 'named:*')) {
+      cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+    }
+    return cur;
   }
 
   function camelToKebabAttr(prop) {
@@ -1421,16 +1427,62 @@ function createCells(deps) {
 
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
-    if (isDomAttrDirtyKey(state.heap, '*') && isDomAttrDirtyKey(state.heap, 'doc:*')) return state;
-    const markAll = () => {
-      let cur = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
-      return writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+    if (isDomAttrDirtyKey(state.heap, '*') && isDomAttrDirtyKey(state.heap, 'doc:*') &&
+        isDomAttrDirtyKey(state.heap, 'named:*')) {
+      return state;
+    }
+    const markNamedDirty = (st, v, docKey, propLower) => {
+      if (isDomAttrDirtyKey(st.heap, 'named:*')) return st;
+      const isNamedAttr = docKey === 'docAttr:id' || docKey === 'docAttr:name' ||
+        propLower === 'id' || propLower === 'name';
+      if (isNamedAttr) {
+        if (writtenVal && writtenVal.kind !== D.V.BOTTOM) {
+          const coerced = D.coercePropertyKeyForMeta(writtenVal, null, ctx ? ctx.typeDB : null);
+          const vars = D.disjunctVariants(coerced);
+          const allBounded = vars.length > 0 && vars.every(kv =>
+            kv && (kv.kind === D.V.CONCRETE || kv.kind === D.V.ONE_OF || kv.kind === D.V.STR_PATTERN ||
+              (kv.kind === D.V.OPAQUE && kv.strPattern && (kv.strPattern.prefix || kv.strPattern.suffix)))
+          );
+          if (allBounded) {
+            const cell = D.overlayGetStruct(st.heap, DOM_ATTRS_DIRTY_CELL);
+            const prevK = cell ? D.cellMeta(cell, 'namedKey') : null;
+            const nextK = prevK ? D.join(prevK, coerced, ctx ? ctx.typeDB : null) : coerced;
+            return writeHeapMeta(st, DOM_ATTRS_DIRTY_CELL, 'namedKey', nextK);
+          }
+        }
+        return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+      }
+      if (docKey === 'doc:*') {
+        const detachedNonForm = !!(v && v.domCell &&
+          (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) &&
+          isDetachedCelCell(st, v.domCell) &&
+          v.typeName && v.typeName !== 'HTMLFormElement' &&
+          v.typeName !== 'Element' && v.typeName !== 'HTMLElement' &&
+          v.typeName !== 'Node' && v.typeName !== 'Document');
+        if (!detachedNonForm) {
+          return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+        }
+      }
+      return st;
+    };
+    const markAll = (st, includeNamed) => {
+      let cur = st;
+      if (!isDomAttrDirtyKey(cur.heap, '*')) {
+        cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+      }
+      if (!isDomAttrDirtyKey(cur.heap, 'doc:*')) {
+        cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
+      }
+      if (includeNamed && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
+        cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+      }
+      return cur;
     };
     const markDocKey = (st, key) => {
       if (isDomAttrDirtyKey(st.heap, 'doc:*') || isDomAttrDirtyKey(st.heap, key)) return st;
       return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
     };
-    if (forceAll) return markAll();
+    if (forceAll) return markAll(state, true);
     if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
     const propLower = typeof attrOrPropName === 'string' ? attrOrPropName.toLowerCase() : null;
     const isHtmlOrId = propLower === 'id' || propLower === 'innerhtml' ||
@@ -1443,6 +1495,7 @@ function createCells(deps) {
         continue;
       }
       const docKey = docAttrKeyForWrite(v, attrOrPropName);
+      state = markNamedDirty(state, v, docKey, propLower);
       if (v.domCell) {
         if (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) {
           if (!isDetachedCelCell(state, v.domCell)) {
@@ -1459,30 +1512,37 @@ function createCells(deps) {
               }
               continue;
             }
-            return markAll();
+            return markAll(state, false);
           }
           continue;
         }
         const m = /^dom:getElementById\(([^()]+)\)(?:\.(?:dataset|style|classList|attributes))?$/.exec(v.domCell);
         if (m) {
-          if (propLower === 'id' || propLower === 'outerhtml') return markAll();
+          if (propLower === 'id' || propLower === 'outerhtml') return markAll(state, false);
           state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + m[1], D.concrete(true, 'boolean'));
           state = markDocKey(state, docKey);
           continue;
         }
         if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
-          if (isHtmlOrId) return markAll();
+          if (isHtmlOrId) return markAll(state, false);
           state = markDocKey(state, docKey);
           continue;
         }
         if (v.domCell === 'dom:global:document' || v.domCell === 'dom:global:window') {
-          if (isHtmlOrId) return markAll();
+          if (isHtmlOrId) return markAll(state, false);
           state = markDocKey(state, docKey);
           continue;
         }
-        return markAll();
+        if (!isDomAttrDirtyKey(state.heap, '*')) {
+          state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+        }
+        state = markDocKey(state, docKey);
+        continue;
       }
-      return markAll();
+      if (!isDomAttrDirtyKey(state.heap, '*')) {
+        state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+      }
+      state = markDocKey(state, docKey);
     }
     return state;
   }

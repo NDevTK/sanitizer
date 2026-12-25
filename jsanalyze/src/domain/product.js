@@ -1416,6 +1416,66 @@ const SEMANTIC_FACETS = Object.freeze({
   prototypeTag:   makeIdentityFacet('prototypeTag', 'opaque', true),
   symbolName:     makeIdentityFacet('symbolName', 'opaque', true),
   singletonKeyId: makeIdentityFacet('singletonKeyId', 'opaque', true),
+  keyDerive: Object.freeze({
+    name: 'keyDerive',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b, mode) {
+      if (!(a && a.keyDerive) && !(b && b.keyDerive)) return null;
+      const eff = (v) => {
+        if (!v || v.kind !== V.OPAQUE) return null;
+        if (v.keyDerive) return v.keyDerive;
+        if (v.singletonKeyId) {
+          return { baseId: v.singletonKeyId, extraMin: 0, exactLen: true, pre: '', suf: '' };
+        }
+        return null;
+      };
+      const da = eff(a);
+      const db = eff(b);
+      if (!da || !db || da.baseId !== db.baseId) return null;
+      if (da.extraMin === db.extraMin && da.exactLen === db.exactLen &&
+          da.pre === db.pre && da.suf === db.suf) {
+        return (a && a.keyDerive === da) ? da : (b && b.keyDerive === db ? db : Object.freeze({
+          baseId: da.baseId,
+          extraMin: da.extraMin,
+          exactLen: da.exactLen,
+          pre: da.pre,
+          suf: da.suf,
+        }));
+      }
+      const extraMin = Math.min(da.extraMin, db.extraMin);
+      const exactLen = mode !== 'widen' && !!(da.exactLen && db.exactLen && da.extraMin === db.extraMin);
+      const pre = da.pre !== null && da.pre === db.pre ? da.pre : null;
+      const suf = da.suf !== null && da.suf === db.suf ? da.suf : null;
+      return Object.freeze({ baseId: da.baseId, extraMin, exactLen, pre, suf });
+    },
+    leq(a, b) {
+      const db = b && b.keyDerive;
+      if (!db) return true;
+      if (!a || a.kind !== V.OPAQUE) return false;
+      const da = a.keyDerive || (a.singletonKeyId
+        ? { baseId: a.singletonKeyId, extraMin: 0, exactLen: true, pre: '', suf: '' }
+        : null);
+      if (!da || da.baseId !== db.baseId) return false;
+      if (da.extraMin < db.extraMin) return false;
+      if (db.exactLen && (!da.exactLen || da.extraMin !== db.extraMin)) return false;
+      if (db.pre !== null && da.pre !== db.pre) return false;
+      if (db.suf !== null && da.suf !== db.suf) return false;
+      return true;
+    },
+    attach(out, val) {
+      if (val) {
+        if (out.keyDerive === val) return false;
+        out.keyDerive = Object.isFrozen(val) ? val : Object.freeze(Object.assign({}, val));
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'keyDerive')) {
+        delete out.keyDerive;
+        return true;
+      }
+      return false;
+    },
+  }),
   freshRandom:    makeMustFlagFacet('freshRandom'),
   freshExpando:   makeMustFlagFacet('freshExpando'),
 
@@ -2797,6 +2857,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.inBoundsNextOf && !SEMANTIC_FACETS.inBoundsNextOf.leq(a, b)) return false;
     if (b.freshRandom && !SEMANTIC_FACETS.freshRandom.leq(a, b)) return false;
     if (b.freshExpando && !SEMANTIC_FACETS.freshExpando.leq(a, b)) return false;
+    if (b.keyDerive) return false;
     if (b.staticDataUrl && !SEMANTIC_FACETS.staticDataUrl.leq(a, b)) return false;
     if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
     if (b.jsonDepth && !SEMANTIC_FACETS.jsonDepth.leq(a, b)) return false;

@@ -464,6 +464,10 @@ function applyGetThis(ctx, state, instr) {
   // the top level resolves to the module-level this binding,
   // which in script mode is the global — we model that as an
   // opaque with a soundness assumption.
+  const refinedThis = D.getReg(state, '__this__');
+  if (refinedThis && refinedThis.kind !== D.V.BOTTOM) {
+    return D.setReg(state, instr.dest, refinedThis);
+  }
   if (ctx.frame.thisValue) {
     return D.setReg(state, instr.dest, ctx.frame.thisValue);
   }

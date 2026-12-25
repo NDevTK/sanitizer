@@ -80,6 +80,12 @@ function resolvePropReadDef(state, defs, blocks, reg) {
   return null;
 }
 
+function cellComputedWriteCouldMatch(cell, propName) {
+  if (!D.cellMeta(cell, 'computedWrite')) return false;
+  const cwKey = D.cellMeta(cell, 'computedWriteKey');
+  return !(cwKey && D.keyValueExcludesProp(cwKey, propName));
+}
+
 function readExactVariantProp(state, cell, propName) {
   const isNumericProp = /^\d+$/.test(propName);
   const checkStdProtoClean = (protoId) => {
@@ -87,7 +93,7 @@ function readExactVariantProp(state, cell, propName) {
     if (!pc) return true;
     return !((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, propName)) ||
       (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, propName)) ||
-      D.cellMeta(pc, 'any') || D.cellMeta(pc, 'computedWrite') ||
+      D.cellMeta(pc, 'any') || cellComputedWriteCouldMatch(pc, propName) ||
       D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource'));
   };
   let c = cell;
@@ -98,7 +104,7 @@ function readExactVariantProp(state, cell, propName) {
     seen.add(c);
     if (!c.fields || c.kind === 'Proxy') return null;
     if (c.getters && Object.prototype.hasOwnProperty.call(c.getters, propName)) return null;
-    if (D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'widened')) {
+    if (D.cellMeta(c, 'opaqueSource') || cellComputedWriteCouldMatch(c, propName) || D.cellMeta(c, 'widened')) {
       return null;
     }
     const isIndexContainer = c.kind === 'Array' || c.kind === 'TypedArray';
@@ -151,7 +157,7 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
     if (!pc) return true;
     return !((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, propName)) ||
       (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, propName)) ||
-      D.cellMeta(pc, 'any') || D.cellMeta(pc, 'computedWrite') ||
+      D.cellMeta(pc, 'any') || cellComputedWriteCouldMatch(pc, propName) ||
       D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
       pc.protoUnknown || pc.protos);
   };
@@ -162,7 +168,7 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
     const dc = D.overlayGetField(state.heap, vv.domCell, propName);
     if (dc && ((dc.fields && Object.prototype.hasOwnProperty.call(dc.fields, propName)) ||
         (dc.getters && Object.prototype.hasOwnProperty.call(dc.getters, propName)) ||
-        D.cellMeta(dc, 'any') || D.cellMeta(dc, 'computedWrite') ||
+        D.cellMeta(dc, 'any') || cellComputedWriteCouldMatch(dc, propName) ||
         D.cellMeta(dc, 'widened') || D.cellMeta(dc, 'opaqueSource'))) {
       return null;
     }
@@ -170,13 +176,15 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
   const hasUntrackedDomWrite = () => {
     const scell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
     if (!scell || !scell.fields) return false;
-    for (const ut in scell.fields) {
+    for (const bk in scell.fields) {
+      const sep = bk.indexOf('\0');
+      const ut = sep >= 0 ? bk.slice(0, sep) : bk;
       if (ut === '*' || ut === vv.typeName ||
           D.typeChainIncludes(db, vv.typeName, ut) ||
           D.typeChainIncludes(db, ut, vv.typeName)) {
-        const cwKey = D.cellMeta(scell, 'key:' + ut);
+        const cwKey = D.cellMeta(scell, 'key:' + bk);
         if (cwKey && D.keyValueExcludesProp(cwKey, propName)) continue;
-        const uv = scell.fields[ut];
+        const uv = scell.fields[bk];
         if (uv && uv.kind !== D.V.BOTTOM) return true;
       }
     }
@@ -213,28 +221,189 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
   return null;
 }
 
+const FN_PROTO_KEY_SET = D.freezeSet(D.FN_PROTO_KEYS);
+const PRIM_TYPE_NAMES = Object.freeze(['String', 'Number', 'Boolean', 'BigInt', 'Symbol']);
+
+function primTypeNameOfJsVal(val) {
+  const t = typeof val;
+  if (t === 'string') return 'String';
+  if (t === 'number') return 'Number';
+  if (t === 'boolean') return 'Boolean';
+  if (t === 'bigint') return 'BigInt';
+  if (t === 'symbol') return 'Symbol';
+  return null;
+}
+
 function narrowDisjunctByProp(state, defs, blocks, varReg, keepFieldFn) {
   if (!state.heap) return state;
   const propDef = resolvePropReadDef(state, defs, blocks, varReg);
-  if (!propDef) return state;
-  const recvVal = D.getReg(state, propDef.object);
-  if (!recvVal || recvVal.kind !== D.V.DISJUNCT || !Array.isArray(recvVal.variants)) return state;
+  if (!propDef || propDef.superProp || propDef.propKind === 'symbol') return state;
+  const objDef = defs.get(propDef.object);
+  const isGetThisObj = !!(objDef && objDef.op === OP.GET_THIS && !objDef.isNewTarget);
+  const recvVal = (isGetThisObj && D.getReg(state, '__this__')) || D.getReg(state, propDef.object);
+  if (!recvVal || recvVal.kind === D.V.BOTTOM) return state;
+  const propName = propDef.propName;
   const db = defs && defs._ctx ? defs._ctx.typeDB : null;
+  const UNDEF_VAL = D.concrete(undefined, undefined, null);
+  let undefKeepsCache = null;
+  const undefFails = () => {
+    if (undefKeepsCache === null) undefKeepsCache = !!keepFieldFn(UNDEF_VAL);
+    return !undefKeepsCache;
+  };
+  const isCanonicalIdx = /^(?:0|[1-9]\d*)$/.test(propName) && Number(propName) < 4294967295;
+  const protoCleanCache = Object.create(null);
+  const protoClean = (protoId) => {
+    if (Object.prototype.hasOwnProperty.call(protoCleanCache, protoId)) return protoCleanCache[protoId];
+    const pc = D.overlayGetField(state.heap, protoId, propName);
+    const clean = !pc || !((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, propName)) ||
+      (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, propName)) ||
+      D.cellMeta(pc, 'any') || cellComputedWriteCouldMatch(pc, propName) ||
+      D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+      pc.protoUnknown || pc.protos);
+    protoCleanCache[protoId] = clean;
+    return clean;
+  };
+  const primPropIsUndef = (primType) => {
+    const known = D.KNOWN_PRIM_PROTO_PROPS[primType];
+    if (!known || known.has(propName)) return false;
+    if (primType === 'String' && isCanonicalIdx) return false;
+    return protoClean('builtin:Object.prototype') && protoClean('builtin:' + primType + '.prototype');
+  };
+  let allPrimsUndefCache = null;
+  const allPrimsPropIsUndef = () => {
+    if (allPrimsUndefCache !== null) return allPrimsUndefCache;
+    let ok = true;
+    for (let pi = 0; pi < PRIM_TYPE_NAMES.length; pi++) {
+      if (!primPropIsUndef(PRIM_TYPE_NAMES[pi])) { ok = false; break; }
+    }
+    allPrimsUndefCache = ok;
+    return ok;
+  };
+  const readExactFnCellProp = (cellId) => {
+    if (FN_PROTO_KEY_SET.has(propName)) return null;
+    if (!protoClean('builtin:Object.prototype') || !protoClean('builtin:Function.prototype')) return null;
+    if (!cellId) return UNDEF_VAL;
+    const cell = D.overlayGetField(state.heap, cellId, propName);
+    if (!cell) return UNDEF_VAL;
+    if (cell.kind === 'Proxy') return null;
+    if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName)) return null;
+    if (D.cellMeta(cell, 'any') || cellComputedWriteCouldMatch(cell, propName) ||
+        D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'opaqueSource')) {
+      return null;
+    }
+    if (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, propName)) {
+      const fv = cell.fields[propName];
+      const isMa = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(propName));
+      if (!isMa) return fv;
+      if (cell.protoUnknown || cell.protos || cell.builtinBase ||
+          (cell.proto && cell.proto !== 'builtin:Function.prototype' && cell.proto !== 'builtin:Object.prototype')) {
+        return null;
+      }
+      return D.join(fv, UNDEF_VAL);
+    }
+    if (cell.protoUnknown || cell.protos || cell.builtinBase ||
+        (cell.proto && cell.proto !== 'builtin:Function.prototype' && cell.proto !== 'builtin:Object.prototype')) {
+      return null;
+    }
+    return UNDEF_VAL;
+  };
+
+  const variants = recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants)
+    ? recvVal.variants
+    : [recvVal];
   const kept = [];
-  for (let vi = 0; vi < recvVal.variants.length; vi++) {
-    const vv = recvVal.variants[vi];
-    if (vv && vv.kind === D.V.OBJECT && vv.objId) {
-      const cell = D.overlayGetField(state.heap, vv.objId, propDef.propName);
-      const fv = cell ? readExactVariantProp(state, cell, propDef.propName) : null;
-      if (fv && !keepFieldFn(fv)) continue;
-    } else if (vv && vv.kind === D.V.OPAQUE && db) {
-      const fv = readExactOpaqueDomProp(state, db, vv, propDef.propName);
-      if (fv && !keepFieldFn(fv)) continue;
+  let changed = false;
+  for (let vi = 0; vi < variants.length; vi++) {
+    const vv = variants[vi];
+    if (!vv || vv.kind === D.V.BOTTOM) { changed = true; continue; }
+    if (vv.kind === D.V.OBJECT && vv.objId) {
+      const cell = D.overlayGetField(state.heap, vv.objId, propName);
+      const fv = cell ? readExactVariantProp(state, cell, propName) : null;
+      if (fv && !keepFieldFn(fv)) { changed = true; continue; }
+    } else if (vv.kind === D.V.CONCRETE) {
+      if (vv.value === null || vv.value === undefined) {
+        if (undefFails()) { changed = true; continue; }
+      } else {
+        const pt = primTypeNameOfJsVal(vv.value);
+        if (pt && primPropIsUndef(pt) && undefFails()) { changed = true; continue; }
+      }
+    } else if (vv.kind === D.V.INTERVAL) {
+      if (primPropIsUndef('Number') && undefFails()) { changed = true; continue; }
+    } else if (vv.kind === D.V.STR_PATTERN) {
+      if (primPropIsUndef('String') && undefFails()) { changed = true; continue; }
+    } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+      if (undefFails()) {
+        const keptVals = [];
+        for (let oi = 0; oi < vv.values.length; oi++) {
+          const x = vv.values[oi];
+          if (x === null || x === undefined) continue;
+          const pt = primTypeNameOfJsVal(x);
+          if (pt && primPropIsUndef(pt)) continue;
+          keptVals.push(x);
+        }
+        if (keptVals.length === 0) { changed = true; continue; }
+        if (keptVals.length < vv.values.length) {
+          changed = true;
+          const nv = keptVals.length === 1
+            ? D.preserveValueMeta(vv, D.concrete(keptVals[0], vv.typeName, vv.provenance, vv.labels))
+            : D.preserveValueMeta(vv, D.oneOf(keptVals, vv.typeName, vv.provenance, vv.labels));
+          kept.push(nv);
+          continue;
+        }
+      }
+    } else if (vv.kind === D.V.CLOSURE) {
+      const fv = readExactFnCellProp(vv.fnCell);
+      if (fv && !keepFieldFn(fv)) { changed = true; continue; }
+    } else if (vv.kind === D.V.BOUND_METHOD) {
+      const bKey = 'dom:bound:' + (vv.ownerType || '') + ':' + (vv.namespaceName || '') + ':' + (vv.methodName || '');
+      const fv = readExactFnCellProp(bKey);
+      if (fv && !keepFieldFn(fv)) { changed = true; continue; }
+    } else if (vv.kind === D.V.OPAQUE) {
+      if (vv.typeNames && vv.typeNames.size > 0) {
+        if (undefFails()) {
+          const keptTns = [];
+          for (const tn of vv.typeNames) {
+            if (PRIM_TYPE_NAMES.indexOf(tn) !== -1 && primPropIsUndef(tn)) continue;
+            keptTns.push(tn);
+          }
+          if (keptTns.length === 0) { changed = true; continue; }
+          if (keptTns.length < vv.typeNames.size) {
+            changed = true;
+            const copy = Object.assign({}, vv, { typeName: keptTns[0] });
+            if (keptTns.length === 1) {
+              delete copy.typeNames;
+              kept.push(Object.freeze(copy));
+            } else {
+              kept.push(D.withTypeNames(Object.freeze(copy), keptTns));
+            }
+            continue;
+          }
+        }
+      } else if (vv.typeName && PRIM_TYPE_NAMES.indexOf(vv.typeName) !== -1) {
+        if (primPropIsUndef(vv.typeName) && undefFails()) { changed = true; continue; }
+      } else if (!vv.typeName) {
+        // ECMA-262 §13.3.2 / §10.1.8: when `undefined` fails the predicate and
+        // every primitive wrapper prototype (+ Object.prototype) lacks `propName`,
+        // no primitive (including null/undefined) can satisfy `obj[propName] OP lit`.
+        if (undefFails() && allPrimsPropIsUndef()) {
+          const copy = Object.assign({}, vv, { typeName: 'Object' });
+          if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+          if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+          kept.push(D.withTypeNames(Object.freeze(copy), ['Object', 'Function']));
+          changed = true;
+          continue;
+        }
+      } else if (db) {
+        const fv = readExactOpaqueDomProp(state, db, vv, propName);
+        if (fv && !keepFieldFn(fv)) { changed = true; continue; }
+      }
     }
     kept.push(vv);
   }
-  if (kept.length > 0 && kept.length < recvVal.variants.length) {
-    const narrowedRecv = D.disjunct(kept, recvVal.provenance);
+  if (changed) {
+    const narrowedRecv = kept.length === 0
+      ? D.bottom()
+      : (kept.length === 1 ? kept[0] : D.disjunct(kept, recvVal.provenance));
     state = D.refineReg(state, propDef.object, narrowedRecv);
     state = refineClosureCellIfRead(state, defs, propDef.object, narrowedRecv);
   }

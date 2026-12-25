@@ -22,6 +22,7 @@ const {
   exactStrKey,
   keyDisjointFromPattern,
   numericKeyCouldMatchProp,
+  opaqueWriteKeysDisjoint,
   protoRefTypeName,
   strPatternMatches,
   strPatternOfKey,
@@ -2075,8 +2076,7 @@ function createGetIndex(deps, hooks) {
         const fCw = D.cellMeta(fnCell, 'computedWrite');
         if (fCw && fCw.kind !== D.V.BOTTOM) {
           const fCwKey = D.cellMeta(fnCell, 'computedWriteKey');
-          const fCwPat = fCwKey ? strPatternOfKey(fCwKey) : null;
-          if (!keyDisjointFromPattern(key, readPatFn, fCwPat)) outFn.push(fCw);
+          if (!opaqueWriteKeysDisjoint(ctx, key, readPatFn, fCwKey)) outFn.push(fCw);
         }
         const fAny = D.cellMeta(fnCell, 'any');
         if (fAny && fAny.kind !== D.V.BOTTOM) outFn.push(fAny);

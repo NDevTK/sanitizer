@@ -16,6 +16,7 @@ const {
   cwKeyCouldMatchProp,
   keyDisjointFromPattern,
   numericKeyCouldMatchProp,
+  opaqueWriteKeysDisjoint,
   protoRefTypeName,
   readOpaqueWriteSummary,
   strPatternMatches,
@@ -1058,8 +1059,11 @@ function createGetIndexOpaque(deps, hooks) {
       if (obj.typeName === 'DOMStringMap' || obj.typeName === 'CSSStyleDeclaration' ||
           obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap') return false;
       if (builtinProtoHasUnknown(state, obj.typeName) || builtinProtoHasUnknown(state, 'Object')) return false;
-      const dirty = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
-      if (dirty && dirty.fields && dirty.fields['*']) return false;
+      const dirtyNamed = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*') : null;
+      if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) return false;
+      const dirtyStruct = state && state.heap ? D.overlayGetStruct(state.heap, 'dom:__attrsDirty') : null;
+      const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
+      if (namedKey && !opaqueWriteKeysDisjoint(ctx, key, readPat, namedKey)) return false;
       // Reject patterns that could match event handlers, ARIA, or vendor-prefixed properties.
       const pfx = readPat.prefix || '';
       const wildPrefixes = ['on', 'aria', 'webkit', 'moz', 'ms', 'o'];
@@ -1133,8 +1137,7 @@ function createGetIndexOpaque(deps, hooks) {
       let matchedWrite = untrackedVal;
       if (metaComputed && metaComputed.kind !== D.V.BOTTOM) {
         const cwKey = D.cellMeta(dcell, 'computedWriteKey');
-        const cwPat = cwKey ? strPatternOfKey(cwKey) : null;
-        if (!keyDisjointFromPattern(key, readPat, cwPat)) {
+        if (!opaqueWriteKeysDisjoint(ctx, key, readPat, cwKey)) {
           matchedWrite = matchedWrite ? D.join(matchedWrite, metaComputed, ctx.typeDB) : metaComputed;
         }
       }

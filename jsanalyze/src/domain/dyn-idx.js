@@ -972,6 +972,8 @@ function keyValueExcludesProp(kv, propName, guardFact) {
   if (vars.length === 0) return false;
   const effFact = guardFact || ('!' + propName);
   const strExcl = '!str:' + propName;
+  const isNumProp = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$|^NaN$|^-?Infinity$/.test(propName);
+  const isBoolProp = propName === 'true' || propName === 'false';
   for (let i = 0; i < vars.length; i++) {
     const v = vars[i];
     if (!v || v.kind === V.BOTTOM) continue;
@@ -988,31 +990,40 @@ function keyValueExcludesProp(kv, propName, guardFact) {
       }
       continue;
     }
-    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.INTERVAL) {
+      if (!isNumProp) continue;
+      return false;
+    }
     const isDefStr = v.kind === V.STR_PATTERN ||
       (v.kind === V.OPAQUE && (v.typeName === 'String' || v.typeName === 'string') &&
        !(v.typeNames && v.typeNames.size > 1));
-    if (v.sanitizedFor && (v.sanitizedFor.has(effFact) || (isDefStr && v.sanitizedFor.has(strExcl)) || v.sanitizedFor.has('num'))) {
+    if (v.sanitizedFor && (v.sanitizedFor.has(effFact) || (isDefStr && v.sanitizedFor.has(strExcl)) ||
+        (!isNumProp && !isBoolProp && v.sanitizedFor.has('num')))) {
       continue;
     }
     if (v.kind === V.STR_PATTERN || (v.kind === V.OPAQUE && v.strPattern)) {
       const sp = v.kind === V.STR_PATTERN ? v : v.strPattern;
+      const pre = typeof sp.prefix === 'string' ? sp.prefix : '';
+      const suf = typeof sp.suffix === 'string' ? sp.suffix : '';
       if (typeof sp.exactLength === 'number' && sp.exactLength !== propName.length) continue;
-      if (typeof sp.prefix === 'string' && sp.prefix.length > 0 &&
-          !propName.startsWith(sp.prefix) && !sp.prefix.startsWith(propName)) {
-        continue;
-      }
-      if (typeof sp.suffix === 'string' && sp.suffix.length > 0 &&
-          !propName.endsWith(sp.suffix) && !sp.suffix.endsWith(propName)) {
-        continue;
-      }
+      if (typeof sp.minLength === 'number' && propName.length < sp.minLength) continue;
+      if (typeof sp.maxLength === 'number' && propName.length > sp.maxLength) continue;
+      if (propName.length < pre.length + suf.length) continue;
+      if (pre.length > 0 && !propName.startsWith(pre)) continue;
+      if (suf.length > 0 && !propName.endsWith(suf)) continue;
       return false;
     }
     if (v.kind === V.OPAQUE) {
+      const isExcludedPrimType = (tn) => {
+        if (tn === 'Symbol') return true;
+        if (tn === 'Number' || tn === 'BigInt') return !isNumProp;
+        if (tn === 'Boolean') return !isBoolProp;
+        return false;
+      };
       if (v.typeNames && v.typeNames.size > 0) {
         let allSafePrim = true;
         for (const tn of v.typeNames) {
-          if (tn !== 'Number' && tn !== 'Boolean' && tn !== 'Symbol' && tn !== 'BigInt') {
+          if (!isExcludedPrimType(tn)) {
             allSafePrim = false;
             break;
           }
@@ -1020,8 +1031,7 @@ function keyValueExcludesProp(kv, propName, guardFact) {
         if (allSafePrim) continue;
         return false;
       }
-      if (v.typeName === 'Number' || v.typeName === 'Boolean' ||
-          v.typeName === 'Symbol' || v.typeName === 'BigInt') {
+      if (isExcludedPrimType(v.typeName)) {
         continue;
       }
     }

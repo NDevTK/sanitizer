@@ -1315,8 +1315,108 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     ));
     const isFresh = !(val.labels && val.labels.size > 0) &&
       !!((a && (a.freshRandom || a.freshExpando)) || (b && (b.freshRandom || b.freshExpando)));
+    const kdOf = (v) => {
+      if (!v || v.kind !== D.V.OPAQUE) return null;
+      if (v.keyDerive) return v.keyDerive;
+      if (v.singletonKeyId) {
+        return { baseId: v.singletonKeyId, extraMin: 0, exactLen: true, pre: '', suf: '' };
+      }
+      return null;
+    };
+    const minStrLenOf = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return 0;
+      const vars = D.disjunctVariants(v);
+      if (vars.length === 0) return 0;
+      let minL = Infinity;
+      for (let vi = 0; vi < vars.length; vi++) {
+        const vv = vars[vi];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        let l = 0;
+        if (vv.kind === D.V.CONCRETE) {
+          if (vv.value === null || (typeof vv.value !== 'object' && typeof vv.value !== 'function' && typeof vv.value !== 'symbol')) {
+            l = String(vv.value).length;
+          }
+        } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          let ol = Infinity;
+          for (let oi = 0; oi < vv.values.length; oi++) {
+            const ov = vv.values[oi];
+            if (ov === null || (typeof ov !== 'object' && typeof ov !== 'function' && typeof ov !== 'symbol')) {
+              const sLen = String(ov).length;
+              if (sLen < ol) ol = sLen;
+            } else {
+              ol = 0;
+              break;
+            }
+          }
+          l = Number.isFinite(ol) ? ol : 0;
+        } else if (vv.kind === D.V.INTERVAL) {
+          l = 1;
+        } else if (vv.kind === D.V.STR_PATTERN) {
+          l = (vv.prefix ? vv.prefix.length : 0) + (vv.suffix ? vv.suffix.length : 0);
+        } else if (vv.kind === D.V.OPAQUE) {
+          if (vv.typeName === 'Number' || vv.typeName === 'Boolean' || vv.typeName === 'BigInt') {
+            l = 1;
+          } else if (vv.strPattern && typeof vv.strPattern === 'object') {
+            const sp = vv.strPattern;
+            const pLen = (sp.prefix ? sp.prefix.length : 0) + (sp.suffix ? sp.suffix.length : 0);
+            l = typeof sp.minLength === 'number' ? Math.max(pLen, sp.minLength) : pLen;
+          }
+        }
+        if (l < minL) minL = l;
+        if (minL === 0) return 0;
+      }
+      return Number.isFinite(minL) ? minL : 0;
+    };
+    let nextKeyDerive = null;
+    if (!(val.labels && val.labels.size > 0)) {
+      const da = kdOf(a);
+      const db = kdOf(b);
+      if (da && !db) {
+        if (bConc !== null) {
+          nextKeyDerive = Object.freeze({
+            baseId: da.baseId,
+            extraMin: da.extraMin + bConc.length,
+            exactLen: da.exactLen,
+            pre: da.pre,
+            suf: da.suf !== null ? (da.suf + bConc) : null,
+          });
+        } else {
+          const bMin = minStrLenOf(b);
+          if (bMin > 0 || da.extraMin > 0) {
+            nextKeyDerive = Object.freeze({
+              baseId: da.baseId,
+              extraMin: da.extraMin + bMin,
+              exactLen: false,
+              pre: da.pre,
+              suf: null,
+            });
+          }
+        }
+      } else if (db && !da) {
+        if (aConc !== null) {
+          nextKeyDerive = Object.freeze({
+            baseId: db.baseId,
+            extraMin: db.extraMin + aConc.length,
+            exactLen: db.exactLen,
+            pre: db.pre !== null ? (aConc + db.pre) : null,
+            suf: db.suf,
+          });
+        } else {
+          const aMin = minStrLenOf(a);
+          if (aMin > 0 || db.extraMin > 0) {
+            nextKeyDerive = Object.freeze({
+              baseId: db.baseId,
+              extraMin: db.extraMin + aMin,
+              exactLen: false,
+              pre: null,
+              suf: db.suf,
+            });
+          }
+        }
+      }
+    }
     let outVal = val;
-    if (pre || suf || isFresh) {
+    if (pre || suf || isFresh || nextKeyDerive) {
       const patch = {};
       if (pre || suf) {
         patch.strPattern = exactWrap
@@ -1324,6 +1424,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
           : Object.freeze({ prefix: pre, suffix: suf });
       }
       if (isFresh) patch.freshExpando = true;
+      if (nextKeyDerive) patch.keyDerive = nextKeyDerive;
       outVal = Object.freeze(Object.assign({}, val, patch));
     }
     // ECMA-262 §13.15.3 + §7.1.17: `prim + ""` / `"" + prim` on a non-object

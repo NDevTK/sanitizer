@@ -762,7 +762,7 @@ function disjunct(variants, provenance, db, _memo) {
     const isPureSubsumablePrim = (v) => !!(
       v &&
       !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
-      !v.singletonKeyId &&
+      !v.singletonKeyId && !v.keyDerive &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
@@ -775,7 +775,7 @@ function disjunct(variants, provenance, db, _memo) {
       v.notArray === true && !v.formula &&
       !v.entityId && !v.domCell && !v.globalName && !v.boundCall && !v.innerType && !v.strPattern &&
       !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
-      !v.singletonKeyId &&
+      !v.singletonKeyId && !v.keyDerive &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
@@ -839,7 +839,7 @@ function disjunct(variants, provenance, db, _memo) {
     };
     const isSubsumableByPureOpaque = (v) => !!(
       v && !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
-      !v.singletonKeyId &&
+      !v.singletonKeyId && !v.keyDerive &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
@@ -1563,7 +1563,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !(v.typeNames && v.typeNames.size > 1) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
     !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domSelfTag);
 }
 
@@ -1572,7 +1572,7 @@ function isStringPatternOpaque(v) {
     !(v.typeNames && v.typeNames.size > 1) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
     !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domSelfTag);
 }
 
@@ -3010,7 +3010,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.entityId && !pv.domCell && !pv.globalName && !pv.innerType &&
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf && !pv.keyFresh &&
-        !pv.singletonKeyId && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
+        !pv.singletonKeyId && !pv.keyDerive && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
         !pv.domHtml && !pv.domEmpty && !pv.domSelfTag) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {

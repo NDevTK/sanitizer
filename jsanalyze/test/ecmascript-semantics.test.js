@@ -869,6 +869,158 @@ const tests = [
         'for-let per-iteration binding must preserve list[0] as safe and list[1] as tainted');
     },
   },
+  {
+    name: 'ECMA-262: path-sensitive this narrowing across &&/|| property guards stays sound under expando and prototype mutations',
+    fn: async () => {
+      // 1. Multiple `this` references after `1 !== this.nodeType && 11 !== this.nodeType && 9 !== this.nodeType`
+      // must prune non-DOM primitives, closures, and bound methods even after disjoint expando writes.
+      const r1 = await analyze(`
+        var exp = "pfx" + String(Math.random()).replace(/\\D/g, "") + "1";
+        function setText(v) {
+          if (1 !== this.nodeType && 11 !== this.nodeType && 9 !== this.nodeType) return;
+          this.innerHTML = v;
+        }
+        function helper() {}
+        helper[exp] = { tag: 1 };
+        var bm = String.prototype.slice;
+        var targets = [helper, bm, "str", 42];
+        var t = targets[window.cond ? 0 : (window.cond2 ? 1 : (window.cond3 ? 2 : 3))];
+        setText.call(t, location.hash);
+      `, { z3: false });
+      assertEqual(r1.partial, false);
+      assertEqual(r1.taintFlows.length, 0,
+        'this.nodeType guard must prune closures (even with disjoint expando), bound methods, and primitives');
+
+      // 2. Soundness: if a closure actually has `.nodeType = 1`, it MUST NOT be pruned.
+      const r2 = await analyze(`
+        function sinkFn(v) {
+          if (1 !== this.nodeType) return;
+          document.getElementById("out").innerHTML = v;
+        }
+        function fnObj() {}
+        fnObj.nodeType = 1;
+        sinkFn.call(fnObj, location.hash);
+      `, { z3: false });
+      assertEqual(r2.partial, false);
+      assertEqual(r2.taintFlows.length, 1,
+        'closure with explicit nodeType = 1 must pass 1 === this.nodeType guard');
+
+      // 3. Soundness: if String.prototype.nodeType = 1 is installed, primitive string MUST NOT be pruned.
+      const r3 = await analyze(`
+        String.prototype.nodeType = 1;
+        function sinkStr(v) {
+          if (1 !== this.nodeType) return;
+          document.getElementById("out").innerHTML = v;
+        }
+        sinkStr.call("abc", location.hash);
+      `, { z3: false });
+      assertEqual(r3.partial, false);
+      assertEqual(r3.taintFlows.length, 1,
+        'primitive string must pass nodeType === 1 guard when String.prototype.nodeType = 1');
+
+      // 4. Untyped opaque narrowed by `n.nodeType < 11` refutes `typeof n === "string"`.
+      const r4 = await analyze(`
+        function check(n, payload) {
+          if (n.nodeType < 11) {
+            if (typeof n === "string") {
+              document.getElementById("out").innerHTML = payload;
+            }
+          }
+        }
+        check(window.unknownNode, location.hash);
+      `, { z3: false });
+      assertEqual(r4.partial, false);
+      assertEqual(r4.taintFlows.length, 0,
+        'n.nodeType < 11 narrows untyped opaque away from primitive string');
+    },
+  },
+  {
+    name: 'ECMA-262: algebraic keyDerive proves single-allocation key disjoint from key + suffix while staying sound across loops',
+    fn: async () => {
+      // 1. Single-allocation base key `base` vs derived `k1 = base + 1` on the SAME opaque host object:
+      // writing tainted data under `k1` must NOT leak into a read of `base` (|base + "1"| > |base|).
+      const r1 = await analyze(`
+        var base = "app" + ("1" + Math.random()).replace(/\\D/g, "");
+        var k1 = base + 1;
+        window.addEventListener("click", function(ev) {
+          ev[k1] = location.hash;
+          var x = ev[base];
+          if (x) document.getElementById("out").innerHTML = x;
+        });
+      `, { z3: false, closedWorld: true });
+      assertEqual(r1.partial, false);
+      assertEqual(r1.taintFlows.length, 0,
+        'single-allocation key `base` is provably disjoint from `base + 1` on the same opaque object');
+
+      // 2. Bucketed untracked writes: writing an unconstrained key on another path must NOT merge
+      // with `k1` and leak `k1`'s tainted value into a read of `base`.
+      const r2 = await analyze(`
+        var base = "app" + ("1" + Math.random()).replace(/\\D/g, "");
+        var k1 = base + 1;
+        window.addEventListener("click", function(ev) {
+          var o = window.unknownHost;
+          o[window.dynKey] = "clean";
+          o[k1] = location.hash;
+          var x = ev[base];
+          if (x) document.getElementById("out").innerHTML = x;
+        });
+      `, { z3: false, closedWorld: true });
+      assertEqual(r2.partial, false);
+      assertEqual(r2.taintFlows.length, 0,
+        'untracked write buckets must isolate `base + 1` from an unrelated unconstrained key write');
+
+      // 3. Soundness: if the same key expression is minted multiple times, `base` from call 2
+      // is not proven disjoint from `base1 + "1"` (variable random lengths).
+      const r3 = await analyze(`
+        function mint() {
+          return "app" + ("1" + Math.random()).replace(/\\D/g, "");
+        }
+        var a = mint();
+        var b = mint();
+        window.addEventListener("click", function(ev) {
+          ev[a + 1] = location.hash;
+          var x = ev[b];
+          if (x) document.getElementById("out").innerHTML = x;
+        });
+      `, { z3: false, closedWorld: true });
+      assertEqual(r3.partial, false);
+      assertEqual(r3.taintFlows.length, 1,
+        'multi-allocation random key expression must conservatively allow overlap across distinct mints');
+    },
+  },
+  {
+    name: 'WHATWG DOM: non-id/name attribute writes preserve WebIDL-disjoint expando reads while matching id writes remain sound',
+    fn: async () => {
+      // 1. Setting className or a disjoint id prefix does not clobber a `sizzle*` expando on a Node.
+      const htmlSafe = `<!doctype html><html><body><div id="tip"></div><script>
+        var exp = "sizzle" + (1 * new Date());
+        var d = document.getElementById("tip");
+        d.className = "active";
+        d.setAttribute("id", "tooltip" + Math.random());
+        var n = d.parentNode;
+        var cache = n[exp];
+        if (cache) document.getElementById("tip").innerHTML = location.hash;
+      </script></body></html>`;
+      const r1 = await analyze({ 'index.html': htmlSafe }, { z3: false, closedWorld: true });
+      assertEqual(r1.partial, false);
+      assertEqual(r1.taintFlows.length, 0,
+        'disjoint id/class writes must not cause WebIDL-disjoint Node expando read to return truthy opaque');
+
+      // 2. Soundness: writing an id matching the expando prefix (or unknown id) MUST invalidate.
+      const htmlClobber = `<!doctype html><html><body><div id="tip"></div><script>
+        var exp = "sizzle" + (1 * new Date());
+        var d = document.getElementById("tip");
+        d.setAttribute("id", window.dynamicId);
+        var n = d.parentNode;
+        var cache = n[exp];
+        if (cache) document.getElementById("tip").innerHTML = location.hash;
+      </script></body></html>`;
+      const r2 = await analyze({ 'index.html': htmlClobber }, { z3: false, closedWorld: true });
+      assertEqual(r2.partial, false);
+      assertEqual(r2.taintFlows.length, 1,
+        'unconstrained dynamic id write must invalidate WebIDL-disjoint named-property assumption');
+    },
+  },
 ];
 
 module.exports = { tests };

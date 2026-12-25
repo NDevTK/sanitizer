@@ -151,6 +151,8 @@ module.exports = {
   applyCellFieldDeltaPatch: heapMod.applyCellFieldDeltaPatch,
   applyThrownFieldDeltaPatch: heapMod.applyThrownFieldDeltaPatch,
   OBJECT_PROTO_KEYS: heapMod.OBJECT_PROTO_KEYS,
+  KNOWN_PRIM_PROTO_PROPS: heapMod.KNOWN_PRIM_PROTO_PROPS,
+  FN_PROTO_KEYS: heapMod.FN_PROTO_KEYS,
   CELL_VALUE_MAPS: heapMod.CELL_VALUE_MAPS,
   cellMapGet: heapMod.cellMapGet,
   cellMeta: heapMod.cellMeta,

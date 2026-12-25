@@ -373,7 +373,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
         !b.entityId && !b.domCell && !b.globalName &&
         !b.jsonDecoded && !b.jsonDepth && !b.notArray &&
-        !b.freshRandom && !b.freshExpando && !b.staticDataUrl &&
+        !b.freshRandom && !b.freshExpando && !b.keyDerive && !b.staticDataUrl &&
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }
@@ -384,7 +384,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     !v.typeName && (!v.typeNames || v.typeNames.size === 0) &&
     !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom &&
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
     !v.objectOrNull && !v.notNull && !v.notArray
   );
   const isPrimSubsumingOpaque = (v, primType, allowStrPattern, sub) => !!(
@@ -393,7 +393,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     (allowStrPattern || !v.strPattern) &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.valId && !v.freshExpando && !v.freshRandom
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom
   );
   const primOpaqueTypeOfVal = (x) => {
     if (x === null) return 'null';

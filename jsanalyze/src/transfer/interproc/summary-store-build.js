@@ -819,9 +819,20 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       }
     }
   }
+  let skDelta = null;
+  if (ctx.alloc.seenSingletonKeyIds && ctx.alloc.seenSingletonKeyIds.size > (sideEffBefore.skSize || 0)) {
+    const prevSz = sideEffBefore.skSize || 0;
+    let idx = 0;
+    for (const skId of ctx.alloc.seenSingletonKeyIds) {
+      if (idx++ >= prevSz) {
+        if (!skDelta) skDelta = [];
+        skDelta.push(skId);
+      }
+    }
+  }
   const dsiFlipped = (ctx.epochs.domSubtreeInvalidated || 0) > (sideEffBefore.domSubtreeInvalidatedEpoch || 0);
   if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped || dsiFlipped ||
-      pwDelta || jsonEscDelta || jsonProtoEscDelta) {
+      pwDelta || jsonEscDelta || jsonProtoEscDelta || skDelta) {
     return {
       bpTouched: bpFlipped,
       opaqueMeta: omFlipped,
@@ -838,6 +849,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       pwDelta,
       jsonEscDelta,
       jsonProtoEscDelta,
+      skDelta,
     };
   }
   return null;

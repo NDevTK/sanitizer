@@ -1379,18 +1379,43 @@ function createSetProp(deps, hooks) {
     return await writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
   }
 
+  function untrackedWriteBucket(ctx, writeTypeKey, keyMetaVal) {
+    if (!keyMetaVal || keyMetaVal.kind === D.V.BOTTOM) return writeTypeKey;
+    if (keyMetaVal.kind === D.V.CONCRETE &&
+        (keyMetaVal.value === null || (typeof keyMetaVal.value !== 'object' && typeof keyMetaVal.value !== 'function'))) {
+      return writeTypeKey + '\0e:' + String(keyMetaVal.value);
+    }
+    if (keyMetaVal.kind === D.V.OPAQUE) {
+      if (keyMetaVal.singletonKeyId &&
+          !(ctx && ctx.alloc && ctx.alloc.multiSingletonKeyIds && ctx.alloc.multiSingletonKeyIds.has(keyMetaVal.singletonKeyId))) {
+        return writeTypeKey + '\0s:' + keyMetaVal.singletonKeyId;
+      }
+      const sp = strPatternOfKey(keyMetaVal);
+      if (sp && (sp.prefix || sp.suffix)) {
+        return writeTypeKey + '\0p:' + (sp.prefix || '') + '\x01' + (sp.suffix || '');
+      }
+    }
+    if (keyMetaVal.kind === D.V.STR_PATTERN && (keyMetaVal.prefix || keyMetaVal.suffix)) {
+      return writeTypeKey + '\0p:' + (keyMetaVal.prefix || '') + '\x01' + (keyMetaVal.suffix || '');
+    }
+    return writeTypeKey;
+  }
+
   function recordOpaqueWriteSummary(ctx, state, summaryCellId, writeTypeKey, key, val, loc) {
+    const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
+    const bucketKey = summaryCellId === 'dom:__untracked_writes__'
+      ? untrackedWriteBucket(ctx, writeTypeKey, keyMetaVal)
+      : writeTypeKey;
     const scell = D.overlayGet(state.heap, summaryCellId);
-    const prevUv = scell && scell.fields ? scell.fields[writeTypeKey] : null;
+    const prevUv = scell && scell.fields ? scell.fields[bucketKey] : null;
     const nextUv = prevUv ? D.join(prevUv, val, ctx.typeDB) : val;
     markEscapedObjIds(ctx, val);
-    let cur = writeHeapField(state, summaryCellId, writeTypeKey, nextUv);
-    const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-    const prevKey = scell ? D.cellMeta(scell, 'key:' + writeTypeKey) : null;
+    let cur = writeHeapField(state, summaryCellId, bucketKey, nextUv);
+    const prevKey = scell ? D.cellMeta(scell, 'key:' + bucketKey) : null;
     const nextKey = prevUv
       ? (prevKey ? D.join(prevKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
       : keyMetaVal;
-    cur = writeHeapMeta(cur, summaryCellId, 'key:' + writeTypeKey, nextKey);
+    cur = writeHeapMeta(cur, summaryCellId, 'key:' + bucketKey, nextKey);
     return cur;
   }
 

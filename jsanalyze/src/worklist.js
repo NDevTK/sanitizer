@@ -1586,6 +1586,16 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     if (!sessEnqueued) {
       entryState = isCallbackJob ? GEN.enterJob(ctx, initialState) : initialState;
+      const entryLive = liveAfterPhis.get(cfg.entry);
+      if (entryLive && entryLive.has('__this__')) {
+        let initThis = (ctx && ctx.frame && ctx.frame.thisValue) ? ctx.frame.thisValue : null;
+        if (!initThis) {
+          const types = ctx && ctx.typeDB && ctx.typeDB.types;
+          const globalType = (types && types.NodeGlobal && !types.Window) ? 'NodeGlobal' : 'Window';
+          initThis = D.withDomCell(D.opaque([], globalType, (fn && fn.location) || null), 'dom:global:window');
+        }
+        entryState = D.setReg(entryState, '__this__', initThis);
+      }
       latestState = entryState;
       enqueue(cfg.entry, entryState, null);
       sessEnqueued = true;

@@ -155,12 +155,13 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
   const untrackedFnOverrides = (k, fact) => {
     const uc = D.overlayGet(state.heap, 'dom:__untracked_writes__');
     if (!uc || !uc.fields) return false;
-    const keys = ['Function', '*'];
-    for (let ui = 0; ui < keys.length; ui++) {
-      const wt = keys[ui];
-      if (!Object.prototype.hasOwnProperty.call(uc.fields, wt)) continue;
-      if (valPassesCheck(uc.fields[wt])) continue;
-      const uKey = D.cellMeta(uc, 'key:' + wt);
+    for (const bk in uc.fields) {
+      if (!Object.prototype.hasOwnProperty.call(uc.fields, bk)) continue;
+      const sep = bk.indexOf('\0');
+      const wt = sep >= 0 ? bk.slice(0, sep) : bk;
+      if (wt !== 'Function' && wt !== '*') continue;
+      if (valPassesCheck(uc.fields[bk])) continue;
+      const uKey = D.cellMeta(uc, 'key:' + bk);
       if (!D.keyValueExcludesProp(uKey, k, fact)) return true;
     }
     return false;
@@ -1438,6 +1439,38 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
   const d = defs.get(reg);
   if (!d) return state;
   if (refinedVal && refinedVal.kind === D.V.BOTTOM) return state;
+  if (d.op === OP.GET_THIS && !d.isNewTarget) {
+    // ECMA-262 §13.2.2: `this` is immutable within a function activation, so
+    // any branch refinement on a `GetThis` register holds for every later `this`
+    // reference on this path.
+    const curThis = D.getReg(state, '__this__');
+    if (curThis && curThis.kind !== D.V.BOTTOM) {
+      const rctx = defs._ctx || null;
+      const db = rctx && rctx.typeDB;
+      if (refinedVal !== curThis && !D.leq(curThis, refinedVal, db)) {
+        let isNarrowing = D.leq(refinedVal, curThis, db);
+        if (!isNarrowing) {
+          const rVars = D.disjunctVariants(refinedVal);
+          isNarrowing = rVars.length > 0 && rVars.every((vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return true;
+            if (D.leq(vv, curThis, db)) return true;
+            if (vv.kind === D.V.OPAQUE && !vv.domCell &&
+                (vv.typeName === 'Object' || vv.typeName === 'Function') &&
+                (!vv.typeNames || [...vv.typeNames].every(tn => tn === 'Object' || tn === 'Function'))) {
+              const untyped = Object.assign({}, vv, { typeName: null });
+              delete untyped.typeNames;
+              return D.leq(untyped, curThis, db);
+            }
+            return false;
+          });
+        }
+        if (isNarrowing) {
+          return D.refineReg(state, '__this__', refinedVal);
+        }
+      }
+    }
+    return state;
+  }
   if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
     const rctx = defs._ctx || null;
     let srcReg = null;
