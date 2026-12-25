@@ -404,6 +404,57 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     if (vidA !== null && vidA === definiteNonNaNValId(b)) {
       return attach(D.concrete(op === '===' || op === '==', 'boolean', loc));
     }
+    // HTML Living Standard §7.2 / WHATWG DOM §4.5: the realm's `window` and
+    // `document` objects are immutable singletons; two references carrying the
+    // same realm singleton `domCell` denote the identical JS object, and a
+    // realm singleton never equals the other singleton, a detached `celdoc:`
+    // document, or an Element/Node.
+    const realmSingletonDomCell = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vs = D.disjunctVariants(v);
+      if (vs.length === 0) return null;
+      let id = null;
+      for (let i = 0; i < vs.length; i++) {
+        const u = vs[i];
+        if (!u || u.kind !== D.V.OPAQUE ||
+            (u.domCell !== 'dom:global:document' && u.domCell !== 'dom:global:window')) {
+          return null;
+        }
+        if (id === null) id = u.domCell;
+        else if (id !== u.domCell) return null;
+      }
+      return id;
+    };
+    const domSingA = realmSingletonDomCell(a);
+    const domSingB = realmSingletonDomCell(b);
+    if (domSingA !== null && domSingB !== null) {
+      const same = domSingA === domSingB;
+      return attach(D.concrete((op === '===' || op === '==') ? same : !same, 'boolean', loc));
+    }
+    if ((domSingA !== null || domSingB !== null) && db) {
+      const singId = domSingA || domSingB;
+      const other = domSingA ? b : a;
+      const oVars = D.disjunctVariants(other);
+      const disjointFromSingleton = oVars.length > 0 && oVars.every((u) => {
+        if (!u || u.kind === D.V.BOTTOM) return true;
+        if (u.kind !== D.V.OPAQUE) return false;
+        if (typeof u.domCell === 'string' &&
+            (u.domCell.startsWith('celdoc:') || u.domCell.startsWith('cel:') || u.domCell.startsWith('celchild:'))) {
+          return true;
+        }
+        if (!u.typeName) return false;
+        if (singId === 'dom:global:document') {
+          return u.typeName === 'Window' || u.typeName === 'Element' ||
+            D.typeChainIncludes(db, u.typeName, 'Element');
+        }
+        return u.typeName === 'Document' || u.typeName === 'Element' ||
+          D.typeChainIncludes(db, u.typeName, 'Document') ||
+          D.typeChainIncludes(db, u.typeName, 'Element');
+      });
+      if (disjointFromSingleton) {
+        return attach(D.concrete(op === '!==' || op === '!=', 'boolean', loc));
+      }
+    }
   }
   // ECMA-262 §25.5.1 (JSON.parse without reviver) + §7.2.15 / §7.2.14 step 1:
   // Every Object/Array produced by JSON.parse forms a strictly acyclic tree.
@@ -673,6 +724,25 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         const isEqOp = (op === '===' || op === '==');
         return attach(D.concrete(!isEqOp, 'boolean', loc));
       }
+    }
+  }
+
+  // ECMA-262 §19.1: an intrinsic built-in constructor (`Object`, `Array`,
+  // `Function`, ...) is never equal to a user-defined function closure.
+  if (op === '===' || op === '!==' || op === '==' || op === '!=') {
+    const isIntrinsicCtor = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      const vs = D.disjunctVariants(v);
+      return vs.length > 0 && vs.every(u => u && u.kind === D.V.OPAQUE &&
+        typeof u.typeName === 'string' && u.typeName.startsWith('Global') && u.typeName.endsWith('Ctor'));
+    };
+    const isUserClosure = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      const vs = D.disjunctVariants(v);
+      return vs.length > 0 && vs.every(u => u && u.kind === D.V.CLOSURE);
+    };
+    if ((isIntrinsicCtor(a) && isUserClosure(b)) || (isUserClosure(a) && isIntrinsicCtor(b))) {
+      return attach(D.concrete(op === '!==' || op === '!=', 'boolean', loc));
     }
   }
 

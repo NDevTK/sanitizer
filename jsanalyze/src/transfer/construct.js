@@ -442,6 +442,20 @@ function createConstruct(deps) {
     if (protoOwner) {
       const protoSet = new Set();
       let sawProtoOwner = false;
+      const seedImplicitCtor = (protoId, ctorVal) => {
+        const existing = D.overlayGet(newState.heap, protoId);
+        const prevCtor = existing ? D.cellMeta(existing, 'implicitCtor') : null;
+        if (prevCtor === ctorVal) return;
+        const nextCtor = prevCtor ? D.join(prevCtor, ctorVal, ctx.typeDB) : ctorVal;
+        if (prevCtor && D.leq(nextCtor, prevCtor, ctx.typeDB, null, true)) return;
+        const baseCell = existing || Object.freeze({
+          kind: 'object',
+          fields: Object.freeze(Object.create(null)),
+          typeName: 'Object',
+          origin: loc,
+        });
+        newState = replaceHeapCell(newState, protoId, D.cellWithMeta(baseCell, 'implicitCtor', nextCtor), false);
+      };
       for (const pov of D.disjunctVariants(protoOwner)) {
         if (pov && pov.kind === D.V.CLOSURE && pov.fnCell) {
           sawProtoOwner = true;
@@ -452,10 +466,19 @@ function createConstruct(deps) {
             for (const pv of D.disjunctVariants(customProto)) {
               if (pv && pv.kind === D.V.OBJECT && pv.objId) { protoSet.add(pv.objId); added = true; }
               else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) { protoSet.add(null); added = true; }
-              else { protoSet.add(pov.fnCell + ':proto'); added = true; }
+              else {
+                const pid = pov.fnCell + ':proto';
+                protoSet.add(pid);
+                seedImplicitCtor(pid, pov);
+                added = true;
+              }
             }
           }
-          if (!added) protoSet.add(pov.fnCell + ':proto');
+          if (!added) {
+            const pid = pov.fnCell + ':proto';
+            protoSet.add(pid);
+            seedImplicitCtor(pid, pov);
+          }
         } else if (pov && pov.kind === D.V.OBJECT && pov.objId) {
           const pc = D.overlayGet(newState.heap, pov.objId);
           const customProto = pc && pc.fields && pc.fields.prototype;

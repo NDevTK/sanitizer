@@ -579,19 +579,41 @@ function recordDomIndexTag(map, key, tag) {
 function indexHtmlDomTokens(toks, htmlDomIndex) {
   for (let ti = 0; ti < toks.length; ti++) {
     const tok = toks[ti];
-    if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName || !tok.attrs || tok.attrs.length === 0) continue;
+    if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName) continue;
     const tagLower = tok.tagName.toLowerCase();
+    if (tagLower === 'frameset' && !tok.ignored && !tok.inert) {
+      htmlDomIndex.hasFrameset = true;
+    }
+    if (!tok.attrs || tok.attrs.length === 0) continue;
+    let rawStaticId = null;
     for (const attr of tok.attrs) {
       if (!attr || !attr.name || !attr.value) continue;
       const an = attr.name.toLowerCase();
       if (an === 'id') {
         recordDomIndexTag(htmlDomIndex.byId, attr.value.trim(), tagLower);
+        if (rawStaticId === null && attr.value.length > 0) rawStaticId = attr.value;
       } else if (an === 'name') {
         recordDomIndexTag(htmlDomIndex.byName, attr.value.trim(), tagLower);
       } else if (an === 'class') {
         for (const cls of attr.value.trim().split(/\s+/)) {
           if (cls) recordDomIndexTag(htmlDomIndex.byClass, cls, tagLower);
         }
+      }
+    }
+    if (rawStaticId !== null && htmlDomIndex.attrsById && !tok.ignored && !tok.inert) {
+      if (htmlDomIndex.attrsById.has(rawStaticId)) {
+        htmlDomIndex.attrsById.set(rawStaticId, null);
+      } else {
+        const list = [];
+        const seenAttr = new Set();
+        for (const attr of tok.attrs) {
+          if (!attr || !attr.name) continue;
+          const an = attr.name.toLowerCase();
+          if (seenAttr.has(an)) continue;
+          seenAttr.add(an);
+          list.push(Object.freeze({ name: an, value: attr.value != null ? String(attr.value) : '' }));
+        }
+        htmlDomIndex.attrsById.set(rawStaticId, Object.freeze(list));
       }
     }
   }
@@ -1495,9 +1517,11 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
 
   const htmlDomIndex = {
     byId: new Map(),
+    attrsById: new Map(),
     byClass: new Map(),
     byName: new Map(),
     isHtmlDocument: false,
+    hasFrameset: false,
     hasUnloadedExternalScripts: false,
     loadedScriptFiles: new Set(),
   };

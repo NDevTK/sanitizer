@@ -66,18 +66,45 @@ function createStringMatchBuiltins(deps, helpers) {
         const hasUnicodeFlag = !!(parsed.flags.u || parsed.flags.v);
         const variants = D.disjunctVariants(strArg);
         if (variants.length > 0) {
+          const fpCell = state && state.heap ? D.overlayGet(state.heap, 'builtin:Function.prototype') : null;
+          const fnToStringTampered = !!(
+            (ctx.tamper.methodNames && ctx.tamper.methodNames.has('toString')) ||
+            (fpCell && ((fpCell.fields && fpCell.fields.toString) || D.cellMeta(fpCell, 'computedWrite')))
+          );
+          const toConcreteTestStr = (v) => {
+            if (v.kind === D.V.CONCRETE) {
+              if (typeof v.value === 'string') return v.value;
+              if (v.value === null || v.value === undefined ||
+                  typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+                return String(v.value);
+              }
+              return null;
+            }
+            if (!fnToStringTampered) {
+              if (v.kind === D.V.BOUND_METHOD && typeof v.methodName === 'string' && v.methodName.length > 0) {
+                return 'function ' + v.methodName + '() { [native code] }';
+              }
+              if (v.kind === D.V.OPAQUE && !v.typeNames && v.typeName) {
+                const td = ctx.typeDB && ctx.typeDB.types && ctx.typeDB.types[v.typeName];
+                const bn = td && (td.call || td.construct) ? TDB.builtinNameOf(ctx.typeDB, v) : null;
+                if (bn) return 'function ' + bn + '() { [native code] }';
+              }
+            }
+            return null;
+          };
           const outBools = [];
           let allDecided = true;
           for (let vi = 0; vi < variants.length; vi++) {
             const v = variants[vi];
             if (!v || v.kind === D.V.BOTTOM) continue;
-            if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-              if (isGlobalOnly && hasUnicodeFlag && /[\uD800-\uDFFF]/.test(v.value)) {
+            const cStr = toConcreteTestStr(v);
+            if (cStr !== null) {
+              if (isGlobalOnly && hasUnicodeFlag && /[\uD800-\uDFFF]/.test(cStr)) {
                 allDecided = false; break;
               }
-              const reObj = nativeRegexFor(ctx, tv.value, v.value, loc);
+              const reObj = nativeRegexFor(ctx, tv.value, cStr, loc);
               if (!reObj) { allDecided = false; break; }
-              const res = reObj.test(v.value);
+              const res = reObj.test(cStr);
               reObj.lastIndex = 0;
               if (isGlobalOnly && res) { allDecided = false; break; }
               let bv = D.concrete(res, 'boolean', loc, v.labels);

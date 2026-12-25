@@ -14,7 +14,7 @@ const {
 
 function createDeleteProp(deps, hooks) {
   const {
-    coerceObjectToPrimitive, domCellDeleteDatasetKey, hasOwn, instrLoc, invokeCalleeValue, markDefiniteThrow, markMayThrow, receiverNullishThrowKind, replaceHeapCell, resolveProxyChain
+    coerceObjectToPrimitive, domCellDeleteDatasetKey, hasOwn, instrLoc, invokeCalleeValue, markDefiniteThrow, markDomAttrsDirty, markMayThrow, receiverNullishThrowKind, replaceHeapCell, resolveProxyChain
   } = deps;
   const { toProxyTrapKey } = hooks;
 
@@ -226,6 +226,7 @@ function createDeleteProp(deps, hooks) {
       } else if (v && v.kind === D.V.OPAQUE && v.domCell && instr.propKind !== 'symbol') {
         if (v.typeName === 'DOMStringMap') {
           nextState = domCellDeleteDatasetKey(nextState, v.domCell, instr.propName, weak, loc, ctx.typeDB);
+          nextState = markDomAttrsDirty(nextState, v, instr.propName, false);
           accRes = accRes ? D.join(accRes, D.concrete(true, 'boolean', loc), ctx.typeDB) : D.concrete(true, 'boolean', loc);
         } else {
           nextState = domCellDeleteSingletonKeys(ctx, nextState, v.domCell, { prefix: instr.propName, suffix: instr.propName });
@@ -349,6 +350,9 @@ function createDeleteProp(deps, hooks) {
           }
         } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
           nextState = domCellDeleteSingletonKeys(ctx, nextState, v.domCell, strPatternOfKey(key));
+          if (v.typeName === 'DOMStringMap') {
+            nextState = markDomAttrsDirty(nextState, v, null, false);
+          }
         } else if (ctx && !isSymKey && v &&
             (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
@@ -383,6 +387,7 @@ function createDeleteProp(deps, hooks) {
           for (const pn of propNames) {
             nextState = domCellDeleteDatasetKey(nextState, v.domCell, pn, weak, loc, ctx.typeDB);
           }
+          nextState = markDomAttrsDirty(nextState, v, null, false);
           accRes = accRes ? D.join(accRes, D.concrete(true, 'boolean', loc), ctx.typeDB) : D.concrete(true, 'boolean', loc);
         } else {
           for (const pn of propNames) {

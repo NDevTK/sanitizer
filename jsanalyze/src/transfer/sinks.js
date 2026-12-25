@@ -413,7 +413,9 @@ function createSinks(deps) {
       if (Number.isNaN(idx)) return null;
       const key = argStrings && argStrings[idx];
       if (typeof key !== 'string') return null;
-      const prefix = receiverCell ? (receiverCell + '.') : DOM_CELL_PREFIX;
+      const prefix = (receiverCell && receiverCell !== 'dom:global:document')
+        ? (receiverCell + '.')
+        : DOM_CELL_PREFIX;
       return prefix + memberName + '(' + key + ')';
     }
     return null;
@@ -982,17 +984,25 @@ function createSinks(deps) {
       val = unwrapPromiseValue(val);
     }
     if (!val || !val.labels || val.labels.size === 0) return;
+    const nodeMayBeElement = obj.domSelfTag !== '#text' &&
+      obj.domSelfTag !== '#comment' &&
+      obj.domSelfTag !== '#document-fragment';
     let emitted = null;
     for (const tn of typeNames) {
-      const sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, tn, propName);
+      let sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, tn, propName);
+      let sinkTypeName = tn;
+      if (!sinkInfo && tn === 'Node' && nodeMayBeElement) {
+        sinkInfo = TDB.classifySinkByTypeViaDB(ctx.typeDB, 'Element', propName);
+        if (sinkInfo) sinkTypeName = 'Element';
+      }
       if (!sinkInfo) continue;
-      if (obj.typeNames && obj.typeNames.size > 1) {
+      if ((obj.typeNames && obj.typeNames.size > 1) || sinkTypeName !== tn) {
         const dedupKey = sinkInfo.type + '|' + sinkInfo.severity + '|' + (sinkInfo.prop || '') + '|' + (sinkInfo.exploit || '');
         if (!emitted) emitted = new Set();
         if (emitted.has(dedupKey)) continue;
         emitted.add(dedupKey);
       }
-      emitTaintFlow(ctx, sinkInfo, loc, val, tn);
+      emitTaintFlow(ctx, sinkInfo, loc, val, sinkTypeName);
     }
   }
 
@@ -1013,10 +1023,16 @@ function createSinks(deps) {
 
   function maybeEmitDynamicDomWriteSink(ctx, target, val, loc, propLabel) {
     if (!ctx.typeDB || !target) return false;
-    const typeNames = (target.typeNames && target.typeNames.size > 0)
-      ? D.allTypeNames(target)
+    const baseTypeNames = (target.typeNames && target.typeNames.size > 0)
+      ? Array.from(D.allTypeNames(target))
       : (target.typeName ? [target.typeName] : null);
-    if (!typeNames) return false;
+    if (!baseTypeNames) return false;
+    const nodeMayBeElement = target.domSelfTag !== '#text' &&
+      target.domSelfTag !== '#comment' &&
+      target.domSelfTag !== '#document-fragment';
+    const typeNames = (nodeMayBeElement && baseTypeNames.includes('Node') && !baseTypeNames.includes('Element'))
+      ? baseTypeNames.concat(['Element'])
+      : baseTypeNames;
     if (val && (val._promiseBox || val.resolutionValue)) {
       val = unwrapPromiseValue(val);
     }
@@ -1252,13 +1268,11 @@ function createSinks(deps) {
         return { desc, prop: instr.methodName, targetType: thisValue.typeName };
       }
       if (thisValue.typeName === 'Node' &&
-          thisValue.domSelfTag !== '#text' && thisValue.domSelfTag !== '#comment' &&
-          (instr.methodName === 'getElementsByTagName' || instr.methodName === 'getElementsByTagNameNS' ||
-           instr.methodName === 'getElementsByClassName' || instr.methodName === 'querySelectorAll' ||
-           instr.methodName === 'querySelector')) {
-        const elDesc = TDB.lookupMethod(db, 'Element', instr.methodName);
-        if (elDesc) {
-          return { desc: elDesc, prop: instr.methodName, targetType: 'Element' };
+          thisValue.domSelfTag !== '#text' && thisValue.domSelfTag !== '#comment') {
+        const subType = thisValue.domSelfTag === '#document-fragment' ? 'DocumentFragment' : 'Element';
+        const subDesc = TDB.lookupMethod(db, subType, instr.methodName);
+        if (subDesc) {
+          return { desc: subDesc, prop: instr.methodName, targetType: subType };
         }
       }
     }

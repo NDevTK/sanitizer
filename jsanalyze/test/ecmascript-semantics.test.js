@@ -606,6 +606,71 @@ const tests = [
       assertEqual(r.taintFlows[0].sink.location.line, 15);
     },
   },
+
+  {
+    name: 'ECMA §10.2.5 F.prototype.constructor, §22.2.5.14 RegExp.test ToString, CLOSURE GET_INDEX guard, and MRAB #r recency rollover',
+    async fn() {
+      // 1. ES5 constructor function: new Foo().constructor === Foo, respecting override & delete.
+      const rCtor = await analyze([
+        'var raw = location.hash.slice(1);',
+        'function Widget() { this.v = 1; }',
+        'Widget.Default = { html: false };',
+        'Widget.prototype.isHtml = function() { return this.constructor.Default.html; };',
+        'var w = new Widget();',
+        'if (w.constructor !== Widget) eval(raw);',
+        'if (w.isHtml()) eval(raw);',
+        // Explicit override on prototype must be honored.
+        'function Alt() {}',
+        'function Sub() {}',
+        'Sub.prototype.constructor = Alt;',
+        'if (new Sub().constructor !== Alt) eval(raw);',
+        // Deleted own constructor falls back to Object.prototype.constructor (Object).
+        'function DelCtor() {}',
+        'delete DelCtor.prototype.constructor;',
+        'if (new DelCtor().constructor === DelCtor) eval(raw);',
+      ].join('\n'), { z3: false });
+      assertEqual(rCtor.partial, false);
+      assertEqual(rCtor.taintFlows.length, 0,
+        'ECMA-262 §10.2.5 implicit F.prototype.constructor, override, and delete must hold with 0 FPs');
+
+      // Soundness: deleted constructor falls back to Object (so `=== Object` stays reachable).
+      const rDelHit = await analyze([
+        'function DelCtor() {}',
+        'delete DelCtor.prototype.constructor;',
+        'if (new DelCtor().constructor === Object) eval(location.hash.slice(1));',
+      ].join('\n'), { z3: false });
+      assertEqual(rDelHit.taintFlows.length, 1,
+        'deleted F.prototype.constructor must inherit Object.prototype.constructor');
+
+      // 2. ECMA-262 §22.2.5.14 RegExp.prototype.test ToString coercion on primitives & native functions.
+      const rRx = await analyze([
+        'var raw = location.hash.slice(1);',
+        'if (!/^null$/.test(null)) eval(raw);',
+        'if (!/^undefined$/.test(undefined)) eval(raw);',
+        'if (!/^42$/.test(42)) eval(raw);',
+        'if (!/native code/.test(Object.prototype.toString)) eval(raw);',
+      ].join('\n'), { z3: false });
+      assertEqual(rRx.taintFlows.length, 0,
+        'RegExp.prototype.test must apply ToString to concrete primitives and untampered built-ins');
+
+      // 3. CLOSURE GET_INDEX with disjoint key does not spuriously yield Function.prototype methods,
+      //    and sequential factory calls roll over MRAB #r allocations cleanly.
+      const rRec = await analyze([
+        'var raw = location.hash.slice(1);',
+        'function make(v) { return { val: v }; }',
+        'var a = make("safe");',
+        'var b = make(raw);',
+        'document.getElementById("safe").innerHTML = a.val;',
+        'document.getElementById("sink").innerHTML = b.val;',
+        'function fn() {}',
+        'var dk = "customProp_" + Date.now();',
+        'if (typeof fn[dk] === "function") eval(raw);',
+      ].join('\n'), { z3: false });
+      assertEqual(rRec.taintFlows.length, 1,
+        'MRAB #r rollover must keep sequential factory instances distinct and CLOSURE GET_INDEX must reject disjoint Function.prototype keys');
+      assertEqual(rRec.taintFlows[0].sink.location.line, 6);
+    },
+  },
 ];
 
 module.exports = { tests };

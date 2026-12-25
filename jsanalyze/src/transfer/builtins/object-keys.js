@@ -1204,6 +1204,10 @@ function createObjectKeysEntries(deps, descHelpers) {
                   meta.definedOwnProto = D.concrete(true, 'boolean', loc);
                 } else {
                   objLabels = mergeLabelSets(objLabels, web.taintedLabels);
+                  if (!meta) meta = Object.create(null);
+                  const ov = D.opaque(web.chainIds, web.kind === 'Headers' ? 'String' : null, loc, web.taintedLabels);
+                  meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, ov) : ov;
+                  meta.definedOwnProto = D.concrete(true, 'boolean', loc);
                 }
               }
               continue;

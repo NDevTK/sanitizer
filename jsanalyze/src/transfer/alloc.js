@@ -9,6 +9,7 @@ const D = require("../domain.js");
 const SMT = require("../smt.js");
 const { getFunctionById, noteObjectAllocation } = require("./primitives.js");
 const { noteAccessorClosures } = require("./effects.js");
+const { tryRolloverRecencyId } = require("./interproc/recency-fold.js");
 
 function createAlloc(deps) {
   const {
@@ -1190,13 +1191,23 @@ function createAlloc(deps) {
         objId.indexOf('#r') === -1 && objId.indexOf('#init') === -1) {
       const recentId = objId + '#r';
       const rawCurHeap = D.overlayWithoutReadLog(state.heap);
-      if (!(ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId)) &&
-          !D.overlayGetRaw(ctx.frame.recencyPreHeap, recentId) &&
-          !D.overlayGetRaw(rawCurHeap, recentId)) {
-        targetObjId = recentId;
-        canStrongOverwrite = true;
-        if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
-        ctx.frame.recencyAllocs.set(recentId, objId);
+      if (!(ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId))) {
+        if (!D.overlayGetRaw(ctx.frame.recencyPreHeap, recentId) &&
+            !D.overlayGetRaw(rawCurHeap, recentId)) {
+          targetObjId = recentId;
+          canStrongOverwrite = true;
+          if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+          ctx.frame.recencyAllocs.set(recentId, objId);
+        } else if (D.overlayGetRaw(rawCurHeap, recentId)) {
+          const rolled = tryRolloverRecencyId(ctx, state, recentId, objId, excludeReg, instr);
+          if (rolled) {
+            state = rolled;
+            targetObjId = recentId;
+            canStrongOverwrite = true;
+            if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+            ctx.frame.recencyAllocs.set(recentId, objId);
+          }
+        }
       }
     }
     const finalCell = canStrongOverwrite

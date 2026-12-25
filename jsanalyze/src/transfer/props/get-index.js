@@ -29,7 +29,7 @@ const {
 
 function createGetIndex(deps, hooks) {
   const {
-    accessorClosures, allocArrayFromValues, coerceObjectToPrimitive, collectMapEntries, collectSetElements, dbType, extractStringCandidates, getFunctionById, hasOwn, instrLoc, invokeAccessor, invokeCalleeValue, iteratedElementType, markDefiniteThrow, markMayThrow, mergeLabelSets, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, unwrapPromiseValue
+    accessorClosures, allocArrayFromValues, coerceObjectToPrimitive, collectMapEntries, collectSetElements, dbType, extractStringCandidates, getFunctionById, hasOwn, instrLoc, invokeAccessor, invokeCalleeValue, iteratedElementType, markDefiniteThrow, markMayThrow, mergeLabelSets, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, staticDomAttrsForId, unwrapPromiseValue
   } = deps;
   const {
     PROMISE_METHODS, applyGetProp, attachViaIfFlowCarrier, builtinCtorValue, builtinProtoId, closureDefaultProtoId, ctorGlobalProtoStart, dynamicProtoChainIds, flushDirectIndexOut, highestNumericKey, inBoundsSetMatchesToken, indexKeyCouldBeSymbol, isDefinitelyNumberVal, isKeyInBoundsForDenseArray, keyDisjointFromPattern, lookupFnCellCustomProto, nextJsonDepthForRead, primitiveWrapperType, propLookupForVariant, protoCellStaysInJsonClosure, protoOpaqueReadValue, pushProtoChainIndexMatches, readOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, resolveSummaryArrRegToken, tagProtoPollutionRead, toProxyTrapKey, valueStaysInJsonClosure
@@ -2053,13 +2053,17 @@ function createGetIndex(deps, hooks) {
         ? obj._keySourceSym : null;
       const attachForInKeySan = (v) => {
         const carryDomHtml = (elemType && obj.domHtml) ? obj.domHtml : null;
-        if (!forInKeySan && !forInKeyOwners && !forInKeyFresh && !forInKeySourceSym && !carryDomHtml) return v;
+        const carryDetachedCell = (elemType && typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:'))
+          ? obj.domCell : null;
+        if (!forInKeySan && !forInKeyOwners && !forInKeyFresh && !forInKeySourceSym &&
+            !carryDomHtml && !carryDetachedCell) return v;
         const ex = {};
         if (forInKeySan) ex.sanitizedFor = forInKeySan;
         if (forInKeyOwners) ex.forInOf = forInKeyOwners;
         if (forInKeyFresh) ex.keyFresh = true;
         if (forInKeySourceSym) ex._keySourceSym = forInKeySourceSym;
         if (carryDomHtml) ex.domHtml = carryDomHtml;
+        if (carryDetachedCell) ex.domCell = carryDetachedCell;
         return Object.freeze(Object.assign({}, v, ex));
       };
       // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
@@ -2121,6 +2125,22 @@ function createGetIndex(deps, hooks) {
         if (obj.domEmpty && /^\d+$/.test(keyStr)) {
           return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
         }
+        if (obj.typeName === 'NamedNodeMap' && obj.domCell && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
+          const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
+          if (am) {
+            const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+            if (staticAttrs) {
+              const idx = Number(keyStr);
+              if (idx < staticAttrs.length) {
+                return D.setReg(state, instr.dest, D.withDomCell(
+                  D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+                  obj.domCell + '[' + idx + ']'
+                ));
+              }
+              return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+            }
+          }
+        }
         if (elemType && /^\d+$/.test(keyStr)) {
           return D.setReg(state, instr.dest,
             attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels)));
@@ -2161,19 +2181,36 @@ function createGetIndex(deps, hooks) {
           ? resolveSummaryArrRegToken(ctx, instr.object)
           : null;
         const oneOfInBounds = !!(sTokOneOf && key.inBoundsOf && inBoundsSetMatchesToken(ctx, key.inBoundsOf, sTokOneOf));
+        const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell)
+          ? (() => {
+              const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
+              return am ? staticDomAttrsForId(ctx, state, am[1]) : null;
+            })()
+          : null;
         const collected = [];
         for (const kv of key.values) {
           const keyStr = String(kv);
           const isOwnOneOf = oneOfOwnKey ||
             (oneOfForIn && forInKeyProvesOwnOnJson(keyStr)) ||
             !!(oneOfInBounds && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < 4294967295);
-          const v = (obj.domEmpty && /^\d+$/.test(keyStr))
-            ? D.concrete(undefined, undefined, loc)
-            : (elemType && /^\d+$/.test(keyStr))
-              ? attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels))
-              : propLookupForVariant(ctx, state, obj, {
-                  object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey: isOwnOneOf,
-                }, loc);
+          let v;
+          if (obj.domEmpty && /^\d+$/.test(keyStr)) {
+            v = D.concrete(undefined, undefined, loc);
+          } else if (staticAttrsOneOf && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
+            const idx = Number(keyStr);
+            v = idx < staticAttrsOneOf.length
+              ? D.withDomCell(
+                  D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+                  obj.domCell + '[' + idx + ']'
+                )
+              : D.concrete(undefined, undefined, loc);
+          } else if (elemType && /^\d+$/.test(keyStr)) {
+            v = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+          } else {
+            v = propLookupForVariant(ctx, state, obj, {
+              object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey: isOwnOneOf,
+            }, loc);
+          }
           if (v && v.kind !== D.V.BOTTOM) collected.push(v);
         }
         if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
@@ -2989,9 +3026,83 @@ function createGetIndex(deps, hooks) {
           if (ranGetter) state = gAccState;
         }
       }
-      const isFreshKey = !!(key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0));
       const readPat = strPatternOfKey(key);
-      const untrackedVal = !elemType
+      const isWebIdlDisjointDomKey = (() => {
+        if (!readPat || (!readPat.prefix && !readPat.suffix)) return false;
+        if (elemType || (obj.labels && obj.labels.size > 0)) return false;
+        if (!ctx || ctx.closedWorld === false) return false;
+        const domIdx = ctx.htmlDomIndex;
+        if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return false;
+        const db = ctx.typeDB;
+        if (!db || !obj.typeName) return false;
+        const isDomNodeOrDoc = obj.typeName === 'Node' || obj.typeName === 'Element' ||
+          obj.typeName === 'HTMLElement' || obj.typeName === 'Document' ||
+          D.typeChainIncludes(db, obj.typeName, 'Node') ||
+          D.typeChainIncludes(db, obj.typeName, 'Document');
+        if (!isDomNodeOrDoc) return false;
+        if (obj.typeName === 'DOMStringMap' || obj.typeName === 'CSSStyleDeclaration' ||
+            obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap') return false;
+        if (builtinProtoHasUnknown(state, obj.typeName) || builtinProtoHasUnknown(state, 'Object')) return false;
+        const dirty = state && state.heap ? D.overlayGet(state.heap, 'dom:__attrsDirty') : null;
+        if (dirty && dirty.fields && dirty.fields['*']) return false;
+        // Reject patterns that could match event handlers, ARIA, or vendor-prefixed properties.
+        const pfx = readPat.prefix || '';
+        const wildPrefixes = ['on', 'aria', 'webkit', 'moz', 'ms', 'o'];
+        for (let wi = 0; wi < wildPrefixes.length; wi++) {
+          const wp = wildPrefixes[wi];
+          if (pfx.length === 0 || wp.startsWith(pfx) || pfx.startsWith(wp)) return false;
+        }
+        // Cache the union of all WebIDL property/method names declared on Node/Document subtypes.
+        let nodeNames = ctx.caches && ctx.caches.nodeWebIdlNames;
+        if (!nodeNames && db.types) {
+          nodeNames = new Set();
+          for (const tn in db.types) {
+            if (tn === 'Node' || tn === 'Document' ||
+                D.typeChainIncludes(db, tn, 'Node') || D.typeChainIncludes(db, tn, 'Document')) {
+              const td = db.types[tn];
+              if (td && td.props) for (const p in td.props) nodeNames.add(p);
+              if (td && td.methods) for (const m in td.methods) nodeNames.add(m);
+            }
+          }
+          for (const op of D.OBJECT_PROTO_KEYS) nodeNames.add(op);
+          if (ctx.caches) ctx.caches.nodeWebIdlNames = nodeNames;
+        }
+        if (nodeNames) {
+          for (const wn of nodeNames) {
+            if (strPatternMatches(readPat, wn)) return false;
+          }
+        }
+        if (domIdx.byId) {
+          for (const sid of domIdx.byId.keys()) {
+            if (strPatternMatches(readPat, sid)) return false;
+          }
+        }
+        if (domIdx.byName) {
+          for (const sname of domIdx.byName.keys()) {
+            if (strPatternMatches(readPat, sname)) return false;
+          }
+        }
+        return true;
+      })();
+      const isFreshKey = !!((key && key.freshExpando && !elemType && !(obj.labels && obj.labels.size > 0)) || isWebIdlDisjointDomKey);
+      const isUnattachedDetachedDom = (() => {
+        if (!obj.domCell || typeof obj.domCell !== 'string') return false;
+        if (obj.domCell.startsWith('cel:')) {
+          const tc = state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+          return !(tc && tc.meta && (tc.meta.attachedToDoc || tc.meta.hasForeignChild));
+        }
+        if (obj.domCell.startsWith('celchild:')) {
+          const selfC = state && state.heap ? D.overlayGet(state.heap, obj.domCell) : null;
+          if (selfC && selfC.meta && selfC.meta.attachedToDoc) return false;
+          if (obj.domCell.startsWith('celchild:cel:')) {
+            const rootC = state && state.heap ? D.overlayGet(state.heap, obj.domCell.slice('celchild:'.length)) : null;
+            if (rootC && rootC.meta && (rootC.meta.attachedToDoc || rootC.meta.hasForeignChild)) return false;
+          }
+          return true;
+        }
+        return false;
+      })();
+      const untrackedVal = (!elemType && !isUnattachedDetachedDom)
         ? readOpaqueWriteSummary(ctx, state, 'dom:__untracked_writes__', obj.typeName, key, readPat)
         : null;
       if (obj.domCell && !elemType) {
@@ -3119,9 +3230,24 @@ function createGetIndex(deps, hooks) {
       } else {
         const defFnP = closureDefaultProtoId(ctx, obj);
         pushProtoChainIndexMatches(ctx, state, [defFnP], key, readPatFn, outFn, loc);
-        outFn.push(defFnP === 'builtin:Function.prototype'
-          ? Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { jsonOrProto: true }))
-          : D.opaque([], 'Function', loc));
+        let canMatchBuiltinFnProp = keyCouldBeSymFn;
+        if (!canMatchBuiltinFnProp && !isDefinitelyNumberVal(key)) {
+          for (let fi = 0; fi < FN_PROTO_KEYS.length; fi++) {
+            const fp = FN_PROTO_KEYS[fi];
+            if (fp === '__proto__' || fp === 'name' || fp === 'length' || fp === 'prototype') continue;
+            if (fp === 'constructor' && !keyCouldBeSpecial(key, 'constructor', '!constructor')) continue;
+            if ((!readPatFn || strPatternMatches(readPatFn, fp)) &&
+                numericKeyCouldMatchProp(key, fp) && cwKeyCouldMatchProp(key, fp)) {
+              canMatchBuiltinFnProp = true;
+              break;
+            }
+          }
+        }
+        if (canMatchBuiltinFnProp) {
+          outFn.push(defFnP === 'builtin:Function.prototype'
+            ? Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { jsonOrProto: true }))
+            : D.opaque([], 'Function', loc));
+        }
         if (keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
           const fnProtoTag = [keyMatchesSpecialOnlyCoerced(key, '__proto__', '!__proto__', obj) ? '__proto__:coerced' : '__proto__'];
           outFn.push(D.withProtoPath(D.objectRef(defFnP, defFnP === 'builtin:Function.prototype' ? 'Function' : 'Object', loc), fnProtoTag));

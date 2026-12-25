@@ -248,6 +248,144 @@ const tests = [
         'explicit write to nl.window must invalidate unwritten-.window assumption and catch flow');
     },
   },
+
+  {
+    name: 'WHATWG DOM/HTML5: Document realm singleton identity, ownerDocument, frameset guard, Element.matches("*"), and static HTML attributes + dirty invalidation',
+    async fn() {
+      // 1. Document realm singletons, ownerDocument, document.document === undefined,
+      //    Element.matches("*"), and static HTML NamedNodeMap/Attr reads.
+      const files = {
+        'index.html': '<!doctype html><html><body><button id="tip" data-mode="safe">Go</button><script src="app.js"></script></body></html>',
+        'app.js': [
+          'var raw = location.hash.slice(1);',
+          'var el = document.getElementById("tip");',
+          'if (document.ownerDocument !== null) eval(raw);',
+          'if (document.document !== undefined) eval(raw);',
+          'if (el.ownerDocument !== document) eval(raw);',
+          'if (document.body.ownerDocument !== document) eval(raw);',
+          'if (document.documentElement.nodeName !== "HTML") eval(raw);',
+          'if (document.body.nodeName !== "BODY") eval(raw);',
+          'if (document.implementation.createHTMLDocument("d") === document) eval(raw);',
+          'if (!el.matches("*")) eval(raw);',
+          'if (el.attributes.length !== 2) eval(raw);',
+          'if (el.attributes[0].name !== "id" || el.attributes[0].value !== "tip") eval(raw);',
+          'if (el.attributes[1].name !== "data-mode" || el.attributes[1].value !== "safe") eval(raw);',
+          'if (el.attributes[1].specified !== true) eval(raw);',
+        ].join('\n'),
+      };
+      const tPrec = await analyze(files, { closedWorld: true, z3: false });
+      assertEqual(tPrec.taintFlows.length, 0,
+        'all WHATWG DOM/HTML5 singleton and static attribute invariants must hold with 0 flows, got ' + tPrec.taintFlows.length);
+
+      // 2. <frameset> disables assuming document.body.nodeName === "BODY".
+      const tFrameset = await analyze({
+        'index.html': '<!doctype html><html><frameset></frameset><script src="app.js"></script></html>',
+        'app.js': 'if (document.body.nodeName === "FRAMESET") eval(location.hash.slice(1));',
+      }, { closedWorld: true, z3: false });
+      assertEqual(tFrameset.taintFlows.length, 1,
+        'frameset HTML document must not assume document.body is BODY');
+
+      // 3. Soundness: mutating attributes (setAttribute, dataset, delete dataset, opaque call) invalidates static NamedNodeMap.
+      const dirtyCases = [
+        ['setAttribute', 'el.setAttribute("data-x", "1");'],
+        ['dataset write', 'el.dataset.x = "1";'],
+        ['delete dataset', 'delete el.dataset.mode;'],
+        ['opaque call', 'unknownMutator(el);'],
+      ];
+      for (const [label, mut] of dirtyCases) {
+        const td = await analyze({
+          'index.html': '<!doctype html><html><body><button id="tip" data-mode="safe">Go</button><script src="app.js"></script></body></html>',
+          'app.js': [
+            'var el = document.getElementById("tip");',
+            mut,
+            'if (el.attributes.length !== 2) eval(location.hash.slice(1));',
+          ].join('\n'),
+        }, { closedWorld: true, z3: false });
+        assertEqual(td.taintFlows.length, 1,
+          label + ' must invalidate static el.attributes and keep branch reachable');
+      }
+    },
+  },
+
+  {
+    name: 'WHATWG DOM §4.4 & §4.2.10: abstract Node->Element XSS sink polymorphism and DOM collection nodeType narrowing',
+    async fn() {
+      // 1. Abstract Node (el.firstChild) can be an Element at runtime -> innerHTML, setAttribute, insertAdjacentHTML sinks must fire.
+      const tSinks = await analyze([
+        'var el = document.getElementById("x");',
+        'var h = location.hash.slice(1);',
+        'el.firstChild.innerHTML = h;',
+        'el.firstChild.setAttribute("onclick", h);',
+        'el.firstChild.insertAdjacentHTML("beforeend", h);',
+      ].join('\n'), { closedWorld: true, z3: false });
+      const props = tSinks.taintFlows.map(f => f.sink.prop).sort();
+      assertEqual(props.length, 3, 'all 3 abstract Node->Element sinks must fire: ' + JSON.stringify(props));
+      assert(props.includes('innerHTML') && props.includes('setAttribute(onclick)') && props.includes('insertAdjacentHTML.arg1'),
+        'expected innerHTML, setAttribute(onclick), insertAdjacentHTML.arg1; got ' + JSON.stringify(props));
+
+      // 2. Non-Node DOM collections have nodeType === undefined and narrow cleanly on `1 === x.nodeType`,
+      //    while explicit expando writes to nl.nodeType stay sound.
+      const tNarrow = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var nl = document.querySelectorAll("div");',
+        'if (nl.nodeType !== undefined) eval(raw);',
+        'var x = raw ? nl : document.createElement("div");',
+        'if (x.nodeType === 1 && typeof x.getElementsByTagName === "undefined") eval(raw);',
+      ].join('\n'), { closedWorld: true, z3: false });
+      assertEqual(tNarrow.taintFlows.length, 0,
+        'unwritten NodeList.nodeType is undefined and narrows out on x.nodeType === 1');
+
+      const tExpando = await analyze([
+        'var nl = document.querySelectorAll("div");',
+        'nl.nodeType = 1;',
+        'if (nl.nodeType === 1) eval(location.hash.slice(1));',
+      ].join('\n'), { closedWorld: true, z3: false });
+      assertEqual(tExpando.taintFlows.length, 1,
+        'explicit expando write to nl.nodeType must invalidate unwritten-nodeType assumption');
+    },
+  },
+
+  {
+    name: 'Closed-world WebIDL-disjoint DOM expando keys and detached celchild isolation with attachedToDoc invalidation',
+    async fn() {
+      // 1. Disjoint prefixed expando key on a DOM node in closed-world HTML starts undefined
+      //    and does not return opaque unknown; detached celchild nodes do not inherit unrelated
+      //    live-document expando writes, but appending to document.body invalidates detachment.
+      const tIsolated = await analyze({
+        'index.html': '<!doctype html><html><body><div id="live"></div><script src="app.js"></script></body></html>',
+        'app.js': [
+          'var raw = location.hash.slice(1);',
+          'var k = "jQueryExpando" + Date.now();',
+          'var live = document.getElementById("live");',
+          'if (live[k] !== undefined) eval(raw);',
+          'var d = document.createElement("div");',
+          'd.innerHTML = "<span>ok</span>";',
+          'var child = d.firstChild;',
+          'live[k] = { secret: raw };',
+          'if (child[k]) eval(raw);',
+        ].join('\n'),
+      }, { closedWorld: true, z3: false });
+      assertEqual(tIsolated.taintFlows.length, 0,
+        'WebIDL-disjoint expando key starts undefined and detached celchild does not observe live-document expandos');
+
+      // 2. Soundness: once detached subtree is attached to document.body, child may share untracked DOM writes.
+      const tAttached = await analyze({
+        'index.html': '<!doctype html><html><body><div id="live"></div><script src="app.js"></script></body></html>',
+        'app.js': [
+          'var raw = location.hash.slice(1);',
+          'var k = "jQueryExpando" + Date.now();',
+          'var d = document.createElement("div");',
+          'd.innerHTML = "<span>ok</span>";',
+          'var child = d.firstChild;',
+          'document.body.appendChild(d);',
+          'document.querySelector("span")[k] = raw;',
+          'if (child[k]) eval(child[k]);',
+        ].join('\n'),
+      }, { closedWorld: true, z3: false });
+      assert(tAttached.taintFlows.length >= 1,
+        'attaching detached subtree to document.body must invalidate celchild isolation');
+    },
+  },
 ];
 
 module.exports = { tests };

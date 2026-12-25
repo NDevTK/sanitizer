@@ -1148,6 +1148,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const caches = Object.seal({
     domType: new Map(),
     domNodeType: new Map(),
+    nodeWebIdlNames: null,
     dynamicFn: null,
     filterMeta: null,
     joinedSplitMeta: null,

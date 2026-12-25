@@ -348,6 +348,9 @@ function applyGetGlobal(ctx, state, instr) {
         (instr.name === 'window' || instr.name === 'self' || instr.name === 'globalThis')) {
       return D.setReg(state, instr.dest, D.withDomCell(rootVal, 'dom:global:window'));
     }
+    if (typeName === 'Document' && instr.name === 'document') {
+      return D.setReg(state, instr.dest, D.withDomCell(rootVal, 'dom:global:document'));
+    }
     return D.setReg(state, instr.dest, rootVal);
   }
   // Check user-assigned global properties stored on the live global
@@ -1379,11 +1382,11 @@ const {
   'recordSourceDelivery', 'domCellKey',
   'domStateField', 'domCellRead', 'readTypeToSort', 'sourceLabelToReason',
   'extractValueFormula', 'attributeTaintSources', 'resolveCallDescriptor',
-  'isClosedShapeCell', 'writeHeapField', 'domPoolWrite',
+  'isClosedShapeCell', 'writeHeapField', 'writeHeapMeta', 'domPoolWrite',
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
   'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
-  'invalidateAllCelDomSubtreeHtml',
+  'invalidateAllCelDomSubtreeHtml', 'markDomAttrsDirty',
 ])));
 
 const {
@@ -1429,6 +1432,7 @@ const {
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'invalidateAllCelDomSubtreeHtml',
+  'staticDomAttrsForId', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
   'coerceTypedArrayWriteVal',

@@ -161,10 +161,15 @@ const tests = [
       // stay in the flow list because the engine never
       // consults Z3. This exercises the single-axis accept
       // system end-to-end.
-      const t = await analyze(
+      const code =
         'var h = location.hash;' +
         'var s = location.search;' +
-        'if (h === s) { if (h === "x") { if (s === "y") { document.body.innerHTML = h; } } }',
+        'if (h + s === "xy") { if (s + h === "yz") { document.body.innerHTML = h; } }';
+      const tWithZ3 = await analyze(code, { typeDB: TDB });
+      assertEqual(tWithZ3.taintFlows.length, 0,
+        'with Z3 enabled (Layer 5 on), string-concat contradiction is refuted');
+      const t = await analyze(
+        code,
         {
           typeDB: TDB,
           accept: [

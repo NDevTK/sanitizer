@@ -34,7 +34,7 @@ const {
 
 function createGetProp(deps, hooks) {
   const {
-    CLASS_PROTO_SUFFIX, DEFAULT_ITERATOR_METHOD, accessorClosures, allocChildSym, allocSourceSym, classBodyMember, classProtoParentId, classPrototypeCells, dbRoot, dbType, domCellKey, domCellRead, domStateFallbackRead, formulaForValue, getFunctionById, hasOwn, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isClosedShapeCell, isTrackedDomSubtreeCell, iteratedElementTypeForValue, markDefiniteThrow, markMayThrow, parentScopeFromSym, readTypeToSort, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, unwrapPromiseValue
+    CLASS_PROTO_SUFFIX, DEFAULT_ITERATOR_METHOD, accessorClosures, allocChildSym, allocSourceSym, classBodyMember, classProtoParentId, classPrototypeCells, dbRoot, dbType, domCellKey, domCellRead, domStateFallbackRead, formulaForValue, getFunctionById, hasOwn, instrLoc, intrinsicDefaultParentId, invokeAccessor, invokeCalleeValue, isClosedShapeCell, isTrackedDomSubtreeCell, iteratedElementTypeForValue, markDefiniteThrow, markMayThrow, parentScopeFromSym, readTypeToSort, receiverNullishThrowKind, recordSourceDelivery, resolveProxyChain, sourceLabelToReason, staticDomAttrsForId, unwrapPromiseValue
   } = deps;
   const {
     attachViaIfFlowCarrier, builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId, concreteRegExpProp, dynamicProtoChainIds, functionMemberFallback, globalVarAliasGap, lookupUserBuiltinProto, nextJsonDepthForRead, primitiveTypeOfValue, protoCellStaysInJsonClosure, protoOpaqueReadValue, readOpaqueWriteSummary, resolveDynRef, resolveDynRefWithDefs, tagProtoPollutionRead, unknownBuiltinMember
@@ -1224,6 +1224,18 @@ function createGetProp(deps, hooks) {
           } else if (selfBuiltinProto) {
             const selfCtor = builtinCtorValue(ctx, selfBuiltinProto[1], loc);
             if (selfCtor) absentOwnFallback = D.withProtoPath(selfCtor, ['constructor']);
+          } else if (typeof obj.objId === 'string' && obj.objId.endsWith(':proto')) {
+            const ctorDeleted = !!(cell && ((cell.deleted && cell.deleted.has('constructor')) || D.cellMeta(cell, 'hasDeletedProp')));
+            if (!ctorDeleted) {
+              const imp = cell ? D.cellMeta(cell, 'implicitCtor') : null;
+              if (imp && imp.kind !== D.V.BOTTOM) {
+                absentOwnFallback = imp;
+              } else if (obj.objId.startsWith('O:cls:')) {
+                const clsId = obj.objId.slice(0, -6);
+                const clsCell = state.heap ? D.overlayGet(state.heap, clsId) : null;
+                absentOwnFallback = D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
+              }
+            }
           }
           if (!absentOwnFallback) {
             // Walk the explicit prototype chain per ECMA-262 §10.1.8 + §10.2.5:
@@ -1275,7 +1287,34 @@ function createGetProp(deps, hooks) {
                     else hasUserCtorProto = true;
                     continue;
                   }
-                  if (pid.endsWith(':proto')) { hasUserCtorProto = true; break; }
+                  if (pid.endsWith(':proto')) {
+                    const pcProto = state.heap ? D.overlayGet(state.heap, pid) : null;
+                    if (pcProto && pcProto.fields && hasOwn(pcProto.fields, 'constructor') &&
+                        !(pcProto.maybeAbsentFields && pcProto.maybeAbsentFields.has('constructor'))) {
+                      continue;
+                    }
+                    const ctorDeleted = !!(pcProto && ((pcProto.deleted && pcProto.deleted.has('constructor')) || D.cellMeta(pcProto, 'hasDeletedProp')));
+                    if (!ctorDeleted) {
+                      const imp = pcProto ? D.cellMeta(pcProto, 'implicitCtor') : null;
+                      if (imp && imp.kind !== D.V.BOTTOM) {
+                        opaqueProtoCtors.push(imp);
+                        if (D.cellMeta(pcProto, 'opaqueSource') || D.cellMeta(pcProto, 'any')) {
+                          hasUserCtorProto = true; break;
+                        }
+                        continue;
+                      }
+                      if (pid.startsWith('O:cls:')) {
+                        const clsId = pid.slice(0, -6);
+                        const clsCell = state.heap ? D.overlayGet(state.heap, clsId) : null;
+                        opaqueProtoCtors.push(
+                          D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc)
+                        );
+                        continue;
+                      }
+                      hasUserCtorProto = true; break;
+                    }
+                    if (!pcProto) { reachedBuiltinTypes.add('Object'); continue; }
+                  }
                   const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
                   if (!pc) {
                     hasUserCtorProto = true; break;
@@ -1882,6 +1921,44 @@ function createGetProp(deps, hooks) {
           if (instr.propName === 'length') return D.concrete(0, 'number', loc);
           if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
         }
+        // WHATWG DOM §4.9: static HTML attributes for unique-id elements whose
+        // attributes have not been dynamically mutated in `state.heap`.
+        if (obj.domCell && obj.typeName === 'NamedNodeMap') {
+          const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
+          if (am) {
+            const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+            if (staticAttrs) {
+              if (instr.propName === 'length') return D.concrete(staticAttrs.length, 'number', loc);
+              if (/^(?:0|[1-9]\d*)$/.test(instr.propName)) {
+                const idx = Number(instr.propName);
+                if (idx < staticAttrs.length) {
+                  return D.withDomCell(
+                    D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+                    obj.domCell + '[' + idx + ']'
+                  );
+                }
+                return D.concrete(undefined, undefined, loc);
+              }
+            }
+          }
+        } else if (obj.domCell && obj.typeName === 'Attr') {
+          const am = /^dom:getElementById\(([^()]+)\)\.attributes\[(\d+)\]$/.exec(obj.domCell);
+          if (am) {
+            const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+            const idx = Number(am[2]);
+            if (staticAttrs && idx < staticAttrs.length) {
+              if (instr.propName === 'name' || instr.propName === 'localName') {
+                return D.concrete(staticAttrs[idx].name, 'string', loc);
+              }
+              if (instr.propName === 'value') {
+                return D.concrete(staticAttrs[idx].value, 'string', loc);
+              }
+              if (instr.propName === 'specified') {
+                return D.concrete(true, 'boolean', loc);
+              }
+            }
+          }
+        }
         // Standard DOM Node/Element metadata derivable directly from the TypeDB
         // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
         // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).
@@ -1950,7 +2027,8 @@ function createGetProp(deps, hooks) {
           // A sub-object of a tracked element (`el.dataset`) is
           // itself tracked, keyed by the receiver's cell plus the
           // property name.
-          const derivedCell = desc.domIdentity
+          const isDocSingleton = desc.domIdentity === 'singleton' && obj.typeName === 'Document';
+          const derivedCell = (desc.domIdentity && (!isDocSingleton || obj.domCell === 'dom:global:document'))
             ? domCellKey(desc.domIdentity, obj.typeName, instr.propName,
                 null, obj.domCell)
             : null;
@@ -1959,6 +2037,27 @@ function createGetProp(deps, hooks) {
               D.opaque(obj.assumptionIds || [], desc.readType || null, loc,
                 obj.labels),
               derivedCell);
+            if (isDocSingleton && obj.domCell === 'dom:global:document' &&
+                ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument) {
+              // WHATWG HTML §3.1.1 / §3.2.1: in an HTML document,
+              // documentElement is <html>, head is <head>, and body is
+              // <body> unless the document uses <frameset>.
+              let singletonTag = null;
+              if (instr.propName === 'documentElement') singletonTag = 'html';
+              else if (instr.propName === 'head') singletonTag = 'head';
+              else if (instr.propName === 'body' && !ctx.htmlDomIndex.hasFrameset) singletonTag = 'body';
+              if (singletonTag) {
+                dv = Object.freeze(Object.assign({}, dv, { domSelfTag: singletonTag }));
+              }
+            }
+            if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
+            return dv;
+          }
+          if (isDocSingleton && typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:')) {
+            let dv = D.withDomCell(
+              D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels),
+              'celchild:detached'
+            );
             if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
             return dv;
           }
@@ -2086,11 +2185,23 @@ function createGetProp(deps, hooks) {
               instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
               instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') {
             let subDh = null;
+            let detachedChildCell = null;
             if (obj.domCell) {
               if (isTrackedDomSubtreeCell(obj.domCell)) {
                 const tc = D.overlayGet(state.heap, obj.domCell);
                 const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
                 if (sub && sub.domHtml) subDh = sub.domHtml;
+                if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
+                  detachedChildCell = 'celchild:' + obj.domCell;
+                }
+              } else if (obj.domCell.startsWith('celchild:')) {
+                const rootId = obj.domCell.startsWith('celchild:cel:')
+                  ? obj.domCell.slice('celchild:'.length)
+                  : obj.domCell;
+                const rtc = D.overlayGet(state.heap, rootId);
+                if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc))) {
+                  detachedChildCell = obj.domCell;
+                }
               }
             } else if (obj.domHtml) {
               subDh = obj.domHtml;
@@ -2100,9 +2211,39 @@ function createGetProp(deps, hooks) {
             if (subDh) {
               v = Object.freeze(Object.assign({}, v, { domHtml: subDh }));
             }
+            if (detachedChildCell) {
+              v = D.withDomCell(v, detachedChildCell);
+            }
+          }
+          if (instr.propName === 'attributes' && resultType === 'NamedNodeMap' && obj.domCell &&
+              /^dom:getElementById\([^()]+\)$/.test(obj.domCell)) {
+            return D.withDomCell(v, obj.domCell + '.attributes');
+          }
+          if ((instr.propName === 'style' && resultType === 'CSSStyleDeclaration') ||
+              (instr.propName === 'classList' && resultType === 'DOMTokenList')) {
+            if (obj.domCell) {
+              return D.withDomCell(v, obj.domCell + '.' + instr.propName);
+            }
           }
           if (obj.domCell === 'dom:global:document' && instr.propName === 'defaultView') {
             return D.withDomCell(D.opaque(chainIds, 'Window', loc, resultLabels), 'dom:global:window');
+          }
+          if (obj.domCell === 'dom:global:window' && instr.propName === 'document' && resultType === 'Document') {
+            return D.withDomCell(v, 'dom:global:document');
+          }
+          if (instr.propName === 'ownerDocument' && resultType === 'Document') {
+            if (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) {
+              return D.concrete(null, 'null', loc);
+            }
+            if (obj.domCell &&
+                (obj.domCell === 'dom:Document.body' || obj.domCell === 'dom:Document.head' ||
+                 obj.domCell === 'dom:Document.documentElement' ||
+                 obj.domCell.startsWith('dom:getElementById(') ||
+                 obj.domCell.startsWith('dom:querySelector(') ||
+                 (obj.domCell.startsWith('cel:') && !obj.domCell.startsWith('cel:ext:')) ||
+                 (obj.domCell.startsWith('celchild:cel:') && !obj.domCell.startsWith('celchild:cel:ext:')))) {
+              return D.withDomCell(v, 'dom:global:document');
+            }
           }
           if (desc.nullable === true) {
             v = D.disjunct([v, D.concrete(null, 'null', loc)], loc);
@@ -2119,6 +2260,33 @@ function createGetProp(deps, hooks) {
           const nsName = (td && typeof td.builtinName === 'string') ? td.builtinName : null;
           return D.boundMethod(obj.typeName, instr.propName, loc, obj.labels, obj.assumptionIds, nsName);
         }
+        // WHATWG DOM §4.4: `Node` is an abstract interface whose concrete
+        // instances include `Element` (unless `domSelfTag` proves `#text`,
+        // `#comment`, or `#document-fragment`). Looking up an `Element`
+        // method on an untyped `Node` yields `Element.prototype[m]` when the
+        // node is an `Element` or `undefined` on non-Element `Node` subtypes.
+        if (obj.typeName === 'Node' &&
+            obj.domSelfTag !== '#text' && obj.domSelfTag !== '#comment' &&
+            obj.domSelfTag !== '#document-fragment' &&
+            !builtinProtoHasOpaqueMeta(state, 'Node') &&
+            !builtinProtoHasOpaqueMeta(state, 'Element') &&
+            !builtinProtoHasOpaqueMeta(state, 'Object')) {
+          const elMdesc = TDB.lookupMethod(db, 'Element', instr.propName);
+          if (elMdesc) {
+            const parts = [
+              D.boundMethod('Element', instr.propName, loc, obj.labels, obj.assumptionIds, null),
+              D.concrete(undefined, undefined, loc),
+            ];
+            const elUserDef = lookupUserBuiltinProto(ctx, state, 'Element', instr.propName, undefined, loc);
+            if (elUserDef !== undefined) parts.push(elUserDef);
+            const nodeUw = readOpaqueWriteSummary(
+              ctx, state, 'dom:__untracked_writes__', 'Node',
+              D.concrete(instr.propName, 'string', loc), null
+            );
+            if (nodeUw && nodeUw.kind !== D.V.BOTTOM) parts.push(nodeUw);
+            return D.disjunct(parts, loc, db);
+          }
+        }
         // ECMA-262 §9.3.1 / HTML Window: every global root binding (e.g.
         // TypeError, BigInt, Float64Array, URL, parseInt) is an own property
         // of the global object (`window` / `globalThis` / `self`).
@@ -2127,6 +2295,9 @@ function createGetProp(deps, hooks) {
           if (rootType && dbType(db, rootType)) {
             if (rootType === 'Window') {
               return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Window', loc, obj.labels), 'dom:global:window');
+            }
+            if (rootType === 'Document' && instr.propName === 'document' && obj.domCell === 'dom:global:window') {
+              return D.withDomCell(D.opaque(obj.assumptionIds || [], 'Document', loc, obj.labels), 'dom:global:document');
             }
             return D.opaque(obj.assumptionIds || [], rootType, loc, obj.labels);
           }
@@ -2197,27 +2368,23 @@ function createGetProp(deps, hooks) {
                instr.propName === 'querySelector')) {
             return D.concrete(undefined, undefined, loc);
           }
-          if (obj.typeName === 'Node' &&
-              (instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
-               instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
-               instr.propName === 'querySelector')) {
-            return D.disjunct([
-              D.boundMethod('Element', instr.propName, loc, obj.labels, obj.assumptionIds),
-              D.concrete(undefined, undefined, loc),
-            ], loc);
-          }
-          // HTML Living Standard §7.2: `.window` is defined on `Window`, not on
-          // DOM collection/node interfaces (unless added as an expando or on the
-          // prototype chain, checked via `domCellRead`, `lookupUserBuiltinProto`,
-          // and `readOpaqueWriteSummary`).
-          if (instr.propName === 'window' &&
-              (obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection' ||
-               obj.typeName === 'FileList' || obj.typeName === 'StyleSheetList' ||
-               obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap' ||
-               D.typeChainIncludes(db, obj.typeName, 'Node'))) {
+          // HTML Living Standard §7.2: `.window` and `.document` are defined on
+          // `Window`, not on DOM collection/node interfaces (unless added as an
+          // expando or on the prototype chain, checked via `domCellRead`,
+          // `lookupUserBuiltinProto`, and `readOpaqueWriteSummary`).
+          // WHATWG DOM §4.2.10: `.nodeType` is defined on `Node` (and `Document`),
+          // not on DOM collection interfaces (`NodeList`, `HTMLCollection`, etc.).
+          const isDomCollection = obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection' ||
+            obj.typeName === 'FileList' || obj.typeName === 'StyleSheetList' ||
+            obj.typeName === 'DOMTokenList' || obj.typeName === 'NamedNodeMap';
+          if (((instr.propName === 'window' || instr.propName === 'document') &&
+               (isDomCollection || obj.typeName === 'Document' ||
+                D.typeChainIncludes(db, obj.typeName, 'Document') ||
+                D.typeChainIncludes(db, obj.typeName, 'Node'))) ||
+              (instr.propName === 'nodeType' && isDomCollection)) {
             const winWrite = readOpaqueWriteSummary(
               ctx, state, 'dom:__untracked_writes__', obj.typeName,
-              D.concrete('window', 'string', loc), null
+              D.concrete(instr.propName, 'string', loc), null
             );
             if (!winWrite || winWrite.kind === D.V.BOTTOM) {
               return D.concrete(undefined, undefined, loc);

@@ -143,18 +143,92 @@ function readExactVariantProp(state, cell, propName) {
   return null;
 }
 
+function readExactOpaqueDomProp(state, db, vv, propName) {
+  if (!db || !vv || vv.kind !== D.V.OPAQUE || !vv.typeName) return null;
+  if (propName !== 'nodeType' && propName !== 'window' && propName !== 'document') return null;
+  const protoClean = (protoId) => {
+    const pc = D.overlayGetField(state.heap, protoId, propName);
+    if (!pc) return true;
+    return !((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, propName)) ||
+      (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, propName)) ||
+      D.cellMeta(pc, 'any') || D.cellMeta(pc, 'computedWrite') ||
+      D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+      pc.protoUnknown || pc.protos);
+  };
+  if (!protoClean('builtin:Object.prototype') || !protoClean('builtin:' + vv.typeName + '.prototype')) {
+    return null;
+  }
+  if (vv.domCell) {
+    const dc = D.overlayGetField(state.heap, vv.domCell, propName);
+    if (dc && ((dc.fields && Object.prototype.hasOwnProperty.call(dc.fields, propName)) ||
+        (dc.getters && Object.prototype.hasOwnProperty.call(dc.getters, propName)) ||
+        D.cellMeta(dc, 'any') || D.cellMeta(dc, 'computedWrite') ||
+        D.cellMeta(dc, 'widened') || D.cellMeta(dc, 'opaqueSource'))) {
+      return null;
+    }
+  }
+  const hasUntrackedDomWrite = () => {
+    const scell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
+    if (!scell || !scell.fields) return false;
+    for (const ut in scell.fields) {
+      if (ut === '*' || ut === vv.typeName ||
+          D.typeChainIncludes(db, vv.typeName, ut) ||
+          D.typeChainIncludes(db, ut, vv.typeName)) {
+        const cwKey = D.cellMeta(scell, 'key:' + ut);
+        if (cwKey && D.keyValueExcludesProp(cwKey, propName)) continue;
+        const uv = scell.fields[ut];
+        if (uv && uv.kind !== D.V.BOTTOM) return true;
+      }
+    }
+    return false;
+  };
+  const isDomCollection = vv.typeName === 'NodeList' || vv.typeName === 'HTMLCollection' ||
+    vv.typeName === 'FileList' || vv.typeName === 'StyleSheetList' ||
+    vv.typeName === 'DOMTokenList' || vv.typeName === 'NamedNodeMap';
+  if (propName === 'nodeType') {
+    if (vv.typeName === 'Document' || D.typeChainIncludes(db, vv.typeName, 'Document')) {
+      return D.concrete(9, 'number', null);
+    }
+    if (vv.typeName === 'Element' || D.typeChainIncludes(db, vv.typeName, 'Element')) {
+      return D.concrete(1, 'number', null);
+    }
+    if (vv.typeName === 'DocumentFragment' || D.typeChainIncludes(db, vv.typeName, 'DocumentFragment')) {
+      return D.concrete(11, 'number', null);
+    }
+    if (vv.typeName === 'Attr') return D.concrete(2, 'number', null);
+    if (vv.domSelfTag === '#text') return D.concrete(3, 'number', null);
+    if (vv.domSelfTag === '#comment') return D.concrete(8, 'number', null);
+    if (isDomCollection && !hasUntrackedDomWrite()) {
+      return D.concrete(undefined, undefined, null);
+    }
+    return null;
+  }
+  if ((propName === 'window' || propName === 'document') &&
+      (isDomCollection || vv.typeName === 'Document' ||
+       D.typeChainIncludes(db, vv.typeName, 'Document') ||
+       D.typeChainIncludes(db, vv.typeName, 'Node')) &&
+      !hasUntrackedDomWrite()) {
+    return D.concrete(undefined, undefined, null);
+  }
+  return null;
+}
+
 function narrowDisjunctByProp(state, defs, blocks, varReg, keepFieldFn) {
   if (!state.heap) return state;
   const propDef = resolvePropReadDef(state, defs, blocks, varReg);
   if (!propDef) return state;
   const recvVal = D.getReg(state, propDef.object);
   if (!recvVal || recvVal.kind !== D.V.DISJUNCT || !Array.isArray(recvVal.variants)) return state;
+  const db = defs && defs._ctx ? defs._ctx.typeDB : null;
   const kept = [];
   for (let vi = 0; vi < recvVal.variants.length; vi++) {
     const vv = recvVal.variants[vi];
     if (vv && vv.kind === D.V.OBJECT && vv.objId) {
       const cell = D.overlayGetField(state.heap, vv.objId, propDef.propName);
       const fv = cell ? readExactVariantProp(state, cell, propDef.propName) : null;
+      if (fv && !keepFieldFn(fv)) continue;
+    } else if (vv && vv.kind === D.V.OPAQUE && db) {
+      const fv = readExactOpaqueDomProp(state, db, vv, propDef.propName);
       if (fv && !keepFieldFn(fv)) continue;
     }
     kept.push(vv);

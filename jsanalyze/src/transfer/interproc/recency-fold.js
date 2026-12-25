@@ -29,7 +29,7 @@
 'use strict';
 
 const D = require('../../domain.js');
-const { valueMentionsObjId, noteObjectAllocation } = require('../primitives.js');
+const { valueMentionsObjId, noteObjectAllocation, stateRegsMentionObjId, stackHasObjId, getFunctionById } = require('../primitives.js');
 
 function rewriteSetDropRecents(s, foldMap) {
   if (!s || typeof s.has !== 'function') return s;
@@ -506,14 +506,31 @@ function foldRegisteredCallbacks(ctx, foldMap, rewriter) {
   }
 }
 
-function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap) {
+function isDirectlyReturnedObjId(val, rid) {
+  if (!val || typeof val !== 'object') return false;
+  if (val.kind === D.V.OBJECT) return val.objId === rid;
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    for (let i = 0; i < val.variants.length; i++) {
+      const v = val.variants[i];
+      if (v && v.kind === D.V.OBJECT && v.objId === rid) return true;
+    }
+  }
+  return false;
+}
+
+function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap, hoistOpts) {
   if (!res || !recencyAllocs || recencyAllocs.size === 0) return res;
   const leaked = collectLeakedRecencyIds(ctx, res, recencyAllocs, snap);
   const foldMap = new Map();
+  const canHoistMap = !!(hoistOpts && hoistOpts.callerRecencyPreHeap && hoistOpts.hoistedOut && res.returnValue);
   for (const [rid, baseId] of recencyAllocs) {
     if (leaked.has(rid)) {
       if (ctx.alloc && ctx.alloc.leakedRecencyIds) ctx.alloc.leakedRecencyIds.add(rid);
       if (res.exitState) noteObjectAllocation(ctx, res.exitState, rid);
+    } else if (canHoistMap &&
+        isDirectlyReturnedObjId(res.returnValue, rid) &&
+        !D.overlayGetRaw(hoistOpts.callerRecencyPreHeap, rid)) {
+      hoistOpts.hoistedOut.set(rid, baseId);
     } else {
       foldMap.set(rid, baseId);
     }
@@ -646,6 +663,180 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap)
   return patched || res;
 }
 
+// Balakrishnan & Reps (2006) MRAB rollover: when an allocation site executes
+// again inside the same activation (or a helper called in a caller's loop) and
+// `recentId` (`baseId + '#r'`) already holds the previous iteration's singleton
+// cell, fold the old `recentId` into `baseId` (`isSummary: true`) and rewrite
+// all modified heap/dynIdx/callback references from `recentId -> baseId`,
+// provided no live local/caller register, call-stack frame, pending throw/job,
+// or unrewritten side-channel directly holds `recentId`. Returns the rolled
+// `State` on success, or `null` if rollover is unsafe.
+function buildLiveRegFilter(fn, blockId, stopInstr) {
+  if (!fn || fn.hasDirectEval || !fn._liveAfterPhis || !blockId) return null;
+  const bLive = fn._liveAfterPhis.get(blockId);
+  const blk = fn.cfg && fn.cfg.blocks && fn.cfg.blocks.get(blockId);
+  if (!bLive || !blk || !Array.isArray(blk.instructions)) return null;
+  const live = new Set(bLive);
+  if (fn._finalSlotRegs) {
+    for (const sk in fn._finalSlotRegs) {
+      const sr = fn._finalSlotRegs[sk];
+      if (sr != null) live.add(sr);
+    }
+  }
+  for (let ii = 0; ii < blk.instructions.length; ii++) {
+    const bi = blk.instructions[ii];
+    if (bi === stopInstr) break;
+    if (bi && bi.dest) live.add(bi.dest);
+  }
+  if (stopInstr && stopInstr.dest) live.delete(stopInstr.dest);
+  return live;
+}
+
+function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
+  if (!ctx || !state || !state.heap) return null;
+  if (ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId)) {
+    return null;
+  }
+  let ownerPreHeap = null;
+  if (ctx.frame && ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.has(recentId)) {
+    ownerPreHeap = ctx.frame.recencyPreHeap;
+  } else if (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) {
+    const cs = ctx.walk.callerRegsStack;
+    for (let fi = cs.length - 1; fi >= 0; fi--) {
+      const sf = cs[fi] && cs[fi].savedFrame;
+      if (sf && sf.recencyAllocs && sf.recencyAllocs.has(recentId)) {
+        ownerPreHeap = sf.recencyPreHeap;
+        break;
+      }
+    }
+  }
+  if (!ownerPreHeap || D.overlayGetRaw(ownerPreHeap, recentId)) return null;
+  const curFn = (ctx.module && ctx.step && ctx.step.currentFnId)
+    ? getFunctionById(ctx.module, ctx.step.currentFnId)
+    : null;
+  const curLive = buildLiveRegFilter(curFn, ctx.frame ? ctx.frame.blockId : null, instr || null);
+  if (stateRegsMentionObjId(state, recentId, excludeReg, curLive)) return null;
+  if (state.callStack && stackHasObjId(state.callStack, recentId, null)) return null;
+  if (state.throws) {
+    if (state.throws.pending && valueMentionsObjId(state.throws.pending, recentId)) return null;
+    if (state.throws.value && valueMentionsObjId(state.throws.value, recentId)) return null;
+  }
+  if (Array.isArray(state.pendingJobs) && state.pendingJobs.length > 0) {
+    for (let ji = 0; ji < state.pendingJobs.length; ji++) {
+      const job = state.pendingJobs[ji];
+      if (!job) continue;
+      if (job.fn && valueMentionsObjId(job.fn, recentId)) return null;
+      if (job.thisVal && valueMentionsObjId(job.thisVal, recentId)) return null;
+      if (Array.isArray(job.args)) {
+        for (let ai = 0; ai < job.args.length; ai++) {
+          if (valueMentionsObjId(job.args[ai], recentId)) return null;
+        }
+      }
+    }
+  }
+  if (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) {
+    const cs = ctx.walk.callerRegsStack;
+    for (let fi = 0; fi < cs.length; fi++) {
+      const fr = cs[fi];
+      if (!fr) continue;
+      if (fr.thisVal && valueMentionsObjId(fr.thisVal, recentId)) return null;
+      if (Array.isArray(fr.args)) {
+        for (let ai = 0; ai < fr.args.length; ai++) {
+          if (valueMentionsObjId(fr.args[ai], recentId)) return null;
+        }
+      }
+      if (fr.regs) {
+        const frLive = buildLiveRegFilter(fr.callerFn, fr.callerBlockId, fr.callInstr);
+        const frExcl = fr.callInstr && fr.callInstr.dest ? fr.callInstr.dest : null;
+        if (frLive) {
+          for (const reg of frLive) {
+            if (frExcl && reg === frExcl) continue;
+            const rv = D.overlayGetRaw(fr.regs, reg);
+            if (rv && valueMentionsObjId(rv, recentId)) return null;
+          }
+        } else {
+          for (const [reg, rv] of D.overlayEntries(fr.regs)) {
+            if (frExcl && reg === frExcl) continue;
+            if (valueMentionsObjId(rv, recentId)) return null;
+          }
+        }
+      }
+    }
+  }
+  if (ctx.events) {
+    const promBoxes = ctx.events.promiseResolveBoxes;
+    if (promBoxes && promBoxes.size > 0) {
+      for (const box of promBoxes.values()) {
+        if (!box) continue;
+        if (box.objId === recentId) return null;
+        if (box.value && valueMentionsObjId(box.value, recentId)) return null;
+        if (box.rejected && valueMentionsObjId(box.rejected, recentId)) return null;
+      }
+    }
+    const dispEv = ctx.events.dispatchedEvents;
+    if (dispEv && dispEv.size > 0) {
+      for (const evVal of dispEv.values()) {
+        if (valueMentionsObjId(evVal, recentId)) return null;
+      }
+    }
+    const chanMsgs = ctx.events.channelMessages;
+    if (chanMsgs && chanMsgs.size > 0) {
+      for (const msgList of chanMsgs.values()) {
+        if (!Array.isArray(msgList)) continue;
+        for (let mi = 0; mi < msgList.length; mi++) {
+          if (valueMentionsObjId(msgList[mi], recentId)) return null;
+        }
+      }
+    }
+  }
+  if (ctx.frame && Array.isArray(ctx.frame.generatorYields)) {
+    for (let yi = 0; yi < ctx.frame.generatorYields.length; yi++) {
+      if (valueMentionsObjId(ctx.frame.generatorYields[yi], recentId)) return null;
+    }
+  }
+  if (ctx.tamper && ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
+    for (const arr of ctx.tamper.protoWrites.values()) {
+      if (!Array.isArray(arr)) continue;
+      for (let pi = 0; pi < arr.length; pi++) {
+        const pw = arr[pi];
+        if (!pw) continue;
+        if (pw.value && valueMentionsObjId(pw.value, recentId)) return null;
+        if (pw.target && valueMentionsObjId(pw.target, recentId)) return null;
+      }
+    }
+  }
+
+  const foldMap = new Map([[recentId, baseId]]);
+  const rewriter = createRecencyRewriter(foldMap);
+  let nextState = state;
+  const nH = foldHeapWithMap(nextState.heap, ownerPreHeap, foldMap, rewriter, ctx.typeDB);
+  if (nH !== nextState.heap) nextState = D.withHeap(nextState, nH);
+  if (nextState.dynIdx) {
+    const ndi = foldDynIdxWithMap(nextState.dynIdx, foldMap, rewriter);
+    if (ndi !== nextState.dynIdx) nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: ndi }));
+  }
+  foldRegisteredCallbacks(ctx, foldMap, rewriter);
+  if (ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(recentId)) {
+    ctx.alloc.escapedObjIds.add(baseId);
+    ctx.alloc.escapedObjIds.delete(recentId);
+  }
+  if (ctx.opaque && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(recentId)) {
+    ctx.opaque.jsonEscapedObjIds.add(baseId);
+    ctx.opaque.jsonEscapedObjIds.delete(recentId);
+    if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.delete(recentId);
+  }
+  if (ctx.opaque && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(recentId)) {
+    ctx.opaque.jsonOrProtoEscapedObjIds.add(baseId);
+    ctx.opaque.jsonOrProtoEscapedObjIds.delete(recentId);
+    if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.delete(recentId);
+  }
+  if (ctx.frame && ctx.frame.deadGcObjIds && ctx.frame.deadGcObjIds.has(recentId)) {
+    ctx.frame.deadGcObjIds.delete(recentId);
+  }
+  return nextState;
+}
+
 module.exports = {
   foldRecencyAllocs,
+  tryRolloverRecencyId,
 };

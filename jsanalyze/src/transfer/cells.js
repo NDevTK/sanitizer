@@ -16,6 +16,8 @@ const { REASONS } = require('../assumptions.js');
 const BOUNDS = require('../bounds.js');
 const { OPAQUE_ARG_MUTATION_CELL_LIMIT } = BOUNDS;
 const PRIM = require('./primitives.js');
+const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
+const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
 
 const DOM_POOL_CELL = 'dom:pool';
 const DOM_TEXT_WRITE_PROPS = new Set([
@@ -317,10 +319,36 @@ function createCells(deps) {
       canStrong = true;
       if (ctx.frame && ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds.add(objId);
     }
+    let targetObjId = objId;
+    if (!canStrong && existing && !inRecReentry &&
+        ctx && ctx.frame && ctx.frame.recencyPreHeap &&
+        !D.isDomCellKey(objId) &&
+        objId.indexOf('#r') === -1 && objId.indexOf('#init') === -1) {
+      const recentId = objId + '#r';
+      const rawCurHeap = D.overlayWithoutReadLog(state.heap);
+      if (!(ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(recentId))) {
+        if (!D.overlayGetRaw(ctx.frame.recencyPreHeap, recentId) &&
+            !D.overlayGetRaw(rawCurHeap, recentId)) {
+          targetObjId = recentId;
+          canStrong = true;
+          if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+          ctx.frame.recencyAllocs.set(recentId, objId);
+        } else if (D.overlayGetRaw(rawCurHeap, recentId)) {
+          const rolled = tryRolloverRecencyId(ctx, state, recentId, objId, excludeReg, instr);
+          if (rolled) {
+            state = rolled;
+            targetObjId = recentId;
+            canStrong = true;
+            if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+            ctx.frame.recencyAllocs.set(recentId, objId);
+          }
+        }
+      }
+    }
     const nextState = canStrong
-      ? replaceHeapCell(state, objId, cell, false)
-      : writeHeapCell(state, objId, cell);
-    return { state: nextState, ref: D.objectRef(objId, 'Array', loc) };
+      ? replaceHeapCell(state, targetObjId, cell, false)
+      : writeHeapCell(state, targetObjId, cell);
+    return { state: nextState, ref: D.objectRef(targetObjId, 'Array', loc) };
   }
 
   function isMapCell(tv, cell) {
@@ -845,7 +873,7 @@ function createCells(deps) {
   // `querySelector("#id")` on the document denotes the element
   // `getElementById("id")` does.
   function canonicalDomCell(cell, methodName, argStrings, receiverCell) {
-    if (!cell || receiverCell || methodName !== 'querySelector') return cell;
+    if (!cell || (receiverCell && receiverCell !== 'dom:global:document') || methodName !== 'querySelector') return cell;
     const sel = argStrings && argStrings[0];
     const m = typeof sel === 'string' ? /^\s*#([A-Za-z_][\w-]*)\s*$/.exec(sel) : null;
     if (!m) return cell;
@@ -1035,7 +1063,8 @@ function createCells(deps) {
   // value carrying `assumptionId`, so subsequent reads are never projected as
   // exact concrete values without the `opaque-call` assumption in their chain.
   function isTrackedDomSubtreeCell(cellId) {
-    return typeof cellId === 'string' && cellId.startsWith('cel:') && !cellId.startsWith('cel:raw:');
+    return typeof cellId === 'string' && cellId.startsWith('cel:') &&
+      !cellId.startsWith('cel:raw:') && !cellId.startsWith('cel:ext:raw:');
   }
 
   function makeDomSubtreeMetaVal(dh, loc) {
@@ -1162,7 +1191,7 @@ function createCells(deps) {
       if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
       if (v.kind !== D.V.OPAQUE) return null;
       let vDh = null;
-      if (v.domCell) {
+      if (v.domCell && !v.domCell.startsWith('celchild:')) {
         if (!isTrackedDomSubtreeCell(v.domCell)) return null;
         const cc = D.overlayGet(state.heap, v.domCell);
         const subMeta = cc && cc.meta ? cc.meta.domSubtreeHtml : null;
@@ -1195,6 +1224,78 @@ function createCells(deps) {
     return acc;
   }
 
+  const DOM_ATTRS_DIRTY_CELL = 'dom:__attrsDirty';
+
+  function staticDomAttrsForId(ctx, state, id) {
+    if (!id || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.attrsById) {
+      return null;
+    }
+    const attrs = domIdx.attrsById.get(id);
+    if (!attrs) return null;
+    const dirty = state && state.heap ? D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL) : null;
+    if (dirty && dirty.fields && (dirty.fields['*'] || dirty.fields['id:' + id])) {
+      return null;
+    }
+    return attrs;
+  }
+
+  function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
+    if (!state || !state.heap) return state;
+    const existing = D.overlayGet(state.heap, DOM_ATTRS_DIRTY_CELL);
+    if (existing && existing.fields && existing.fields['*']) return state;
+    const markAll = () => writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
+    if (forceAll) return markAll();
+    if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
+    const propLower = typeof attrOrPropName === 'string' ? attrOrPropName.toLowerCase() : null;
+    const isHtmlOrId = propLower === 'id' || propLower === 'innerhtml' ||
+      propLower === 'outerhtml' || propLower === 'insertadjacenthtml';
+    const vars = D.disjunctVariants(targetVal);
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v || v.kind === D.V.BOTTOM ||
+          (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
+        continue;
+      }
+      if (v.domCell) {
+        if (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) {
+          if (propLower === 'id') {
+            const pat = writtenVal ? strPatternOfKey(writtenVal) : null;
+            const attrsMap = ctx && ctx.htmlDomIndex && ctx.htmlDomIndex.attrsById;
+            if (pat && attrsMap) {
+              for (const sid of attrsMap.keys()) {
+                if (strPatternMatches(pat, sid)) {
+                  state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + sid, D.concrete(true, 'boolean'));
+                }
+              }
+              continue;
+            }
+            return markAll();
+          }
+          continue;
+        }
+        const m = /^dom:getElementById\(([^()]+)\)(?:\.(?:dataset|style|classList|attributes))?$/.exec(v.domCell);
+        if (m) {
+          if (propLower === 'id' || propLower === 'outerhtml') return markAll();
+          state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + m[1], D.concrete(true, 'boolean'));
+          continue;
+        }
+        if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
+          if (isHtmlOrId) return markAll();
+          continue;
+        }
+        if (v.domCell === 'dom:global:document' || v.domCell === 'dom:global:window') {
+          if (isHtmlOrId) return markAll();
+          continue;
+        }
+        return markAll();
+      }
+      return markAll();
+    }
+    return state;
+  }
+
   function applyOpaqueCallArgEffects(ctx, state, roots, assumptionId, loc) {
     if (!state || !state.heap || assumptionId == null || !Array.isArray(roots) || roots.length === 0) {
       return state;
@@ -1203,12 +1304,27 @@ function createCells(deps) {
     const seenIds = new Set();
     const queue = [];
     const celInvalidate = [];
+    const domAttrDirty = [];
     const enqueueVal = (val) => {
       if (!val || val.kind === D.V.BOTTOM) return;
       for (const v of D.disjunctVariants(val)) {
         if (!v) continue;
-        if (v.kind === D.V.OPAQUE && v.domCell && isTrackedDomSubtreeCell(v.domCell)) {
+        if (v.kind === D.V.OPAQUE && v.domCell && (isTrackedDomSubtreeCell(v.domCell) || v.domCell.startsWith('celchild:'))) {
           celInvalidate.push(v.domCell);
+          if (v.domCell.startsWith('celchild:cel:')) {
+            celInvalidate.push(v.domCell.slice('celchild:'.length));
+          }
+          continue;
+        }
+        if (v.kind === D.V.OPAQUE && (
+            (v.domCell && !v.domCell.startsWith('cel:') && !v.domCell.startsWith('celchild:')) ||
+            (!v.domCell && v.typeName && (
+              v.typeName === 'Document' || v.typeName === 'Window' ||
+              v.typeName === 'DOMStringMap' || v.typeName === 'DOMTokenList' ||
+              v.typeName === 'NamedNodeMap' || v.typeName === 'CSSStyleDeclaration' ||
+              D.typeChainIncludes(ctx.typeDB, v.typeName, 'Node')
+            )))) {
+          domAttrDirty.push(v);
           continue;
         }
         if (v.kind !== D.V.OBJECT || !v.objId) continue;
@@ -1223,7 +1339,7 @@ function createCells(deps) {
       }
     };
     for (let i = 0; i < roots.length; i++) enqueueVal(roots[i]);
-    if (queue.length === 0 && celInvalidate.length === 0) return state;
+    if (queue.length === 0 && celInvalidate.length === 0 && domAttrDirty.length === 0) return state;
 
     const prevHeap = state.heap;
     const mutatedKeys = new Set();
@@ -1317,6 +1433,13 @@ function createCells(deps) {
     }
     for (let ci = 0; ci < celInvalidate.length; ci++) {
       nextState = domSubtreeMutateCell(nextState, celInvalidate[ci], null, 'clear', true, loc);
+      nextState = writeHeapMeta(nextState, celInvalidate[ci], 'attachedToDoc', D.concrete(true, 'boolean', loc));
+    }
+    for (let di = 0; di < domAttrDirty.length; di++) {
+      const dv = domAttrDirty[di];
+      const isDocOrWin = dv.typeName === 'Document' || dv.typeName === 'Window' ||
+        dv.domCell === 'dom:global:document' || dv.domCell === 'dom:global:window';
+      nextState = markDomAttrsDirty(nextState, dv, null, isDocOrWin);
     }
     if (hitLimit) {
       BOUNDS.bounded(
@@ -1388,6 +1511,8 @@ function createCells(deps) {
     domSubtreeLinkChild,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
+    staticDomAttrsForId,
+    markDomAttrsDirty,
     coerceTypedArrayWriteVal,
   };
 }

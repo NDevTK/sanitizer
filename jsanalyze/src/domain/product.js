@@ -2586,11 +2586,19 @@ function mergeProtoPath(pa, pb) {
 const TRUTHY_OPAQUE_TYPES = new Set([
   'Function', 'Symbol', 'Promise', 'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet',
   'RegExp', 'Date', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError',
-  'Window', 'Document', 'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
+  'Window', 'Document', 'HTMLDocument', 'XMLDocument', 'DocumentFragment', 'ShadowRoot',
+  'Node', 'Element', 'HTMLElement', 'SVGElement', 'MathMLElement', 'Text', 'Comment', 'CharacterData', 'Attr',
+  'Location', 'Navigator', 'History', 'Console', 'Performance', 'Crypto', 'Storage',
   'XMLHttpRequest', 'WebSocket', 'EventSource', 'URL', 'URLSearchParams', 'Headers', 'Request', 'Response',
   'FormData', 'Blob', 'File', 'DOMStringMap', 'CSSStyleDeclaration', 'DOMTokenList',
   'HTMLCollection', 'NodeList', 'FileList', 'DOMImplementation', 'StyleSheetList',
+  'DOMParser', 'Range', 'Selection', 'TreeWalker', 'NodeIterator',
+  'MutationObserver', 'ResizeObserver', 'IntersectionObserver',
+  'AbortController', 'AbortSignal', 'Worker', 'MessagePort', 'BroadcastChannel',
   'Event', 'EventTarget',
+  'Buffer', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView',
+  'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+  'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
 ]);
 
 function isTruthyOpaqueType(typeName) {
@@ -2598,6 +2606,7 @@ function isTruthyOpaqueType(typeName) {
   if (TRUTHY_OPAQUE_TYPES.has(typeName)) return true;
   if (typeName.startsWith('Global')) return true;
   if (typeName.endsWith('Event') && typeName.length > 5) return true;
+  if ((typeName.startsWith('HTML') || typeName.startsWith('SVG')) && typeName.endsWith('Element')) return true;
   return false;
 }
 
@@ -2607,7 +2616,7 @@ function isTruthyOpaqueValue(v) {
     return true;
   }
   if (v.kind === V.OPAQUE) {
-    return !!(v.boundCall || isTruthyOpaqueType(v.typeName) ||
+    return !!(v.boundCall || (!v.objectOrNull && isTruthyOpaqueType(v.typeName)) ||
       (v.strPattern && (v.strPattern.prefix || v.strPattern.suffix)));
   }
   return false;
