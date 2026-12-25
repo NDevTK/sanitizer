@@ -803,6 +803,50 @@ const tests = [
         JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, mr: spot.missReasons }));
     },
   },
+  {
+    name: 'interproc resumable slicing: sibling callback registrations do not abort nested resumes and same-fn.id peers defer until summary cache warms',
+    fn: async () => {
+      // Mirrors Angular's `F57:Ee` + multi-listener pattern:
+      // 1) `heavyWork` registers a callback early in Slice 1, then gets sliced.
+      // 2) Distinct sibling `fastSibling` ALSO registers a callback (`registeredCallbacks.length` grows).
+      // 3) On resume, `heavyWork` must resume in place (NOT cold-restart from block 0).
+      // 4) Duplicate `heavyHandler` registrations (same `cb.fn.id`) defer until the first completes.
+      const t = await analyze(`
+        function innerSink(v) {
+          document.getElementById("out").innerHTML = v;
+        }
+        function heavyWork(seed) {
+          window.addEventListener("custom1", function() { return 1; });
+          var acc = seed;
+          for (var i = 0; i < 40; i++) {
+            acc = acc + "";
+          }
+          return acc;
+        }
+        function heavyHandler() {
+          var v = heavyWork(location.hash);
+          innerSink(v);
+        }
+        function fastSibling() {
+          window.addEventListener("custom2", function() { return 2; });
+        }
+        window.addEventListener("click", heavyHandler);
+        window.addEventListener("keydown", heavyHandler);
+        window.addEventListener("keyup", heavyHandler);
+        window.addEventListener("focus", fastSibling);
+      `, {
+        typeDB: TDB,
+        budget: { worklistSteps: 1400 },
+        profile: true,
+      });
+      assertEqual(t.partial, false, 'interleaved callback registration + same-fn.id peers must converge within step budget');
+      assertEqual(t.taintFlows.length, 1, 'resumed heavyHandler must preserve innerHTML taint flow');
+      const hwSpot = t.stats.hotspots.find(h => h.name === 'heavyWork');
+      assert(hwSpot && hwSpot.calls <= 3 && hwSpot.steps <= 450,
+        'heavyWork must resume in place across sibling callback registrations instead of restarting cold, got ' +
+        JSON.stringify(hwSpot && { calls: hwSpot.calls, steps: hwSpot.steps, hits: hwSpot.summaryHits, miss: hwSpot.summaryMisses }));
+    },
+  },
 ];
 
 module.exports = { tests };

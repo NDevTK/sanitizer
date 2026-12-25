@@ -546,6 +546,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       };
 
       let budgetBroken = false;
+      const pausedFnIds = new Set();
       while (roundQueue.length > 0) {
         const batch = roundQueue;
         roundQueue = [];
@@ -557,7 +558,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             budgetBroken = true;
             break;
           }
+          const cbFnId = (cb && cb.fn && !cb.native) ? cb.fn.id : null;
           if (!item.started) {
+            if (cbFnId && pausedFnIds.has(cbFnId)) {
+              roundQueue.push(item);
+              continue;
+            }
             if (cb.opaqueFallback && cb.fn &&
                 (!cb.fn.params || cb.fn.params.length === 0) &&
                 ctx.walk.syncInvokedZeroArgFns && ctx.walk.syncInvokedZeroArgFns.has(cb.fn.id)) {
@@ -610,8 +616,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             walkedOnce.add(cb);
           }
 
-          // Only slice when a budget is active AND at least one sibling callback
-          // is still waiting in this pass (zero slicing overhead for lone callbacks).
+          // Only slice when a budget is active AND at least one distinct competing
+          // sibling callback is waiting in this pass (exclude unstarted peers
+          // sharing `cbFnId`, which wait for this callback to populate `_summaryCache`).
           // Round 0 uses a proportional fair share `remaining / (remainingPeers + 1)`
           // so fast sibling callbacks never starve; subsequent retries of a sliced
           // callback escalate exponentially (`2^sliceCount * max(fair, base)`) so
@@ -619,7 +626,23 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           // `_summaryCache` instead of livelocking under monotonically shrinking
           // fair shares. Once the escalated quantum reaches the remaining budget,
           // omit `sliceSpec` so `ctx.budget` is the sole terminator.
-          const remainingPeers = (batch.length - bi - 1) + roundQueue.length;
+          let remainingPeers = 0;
+          if (ctx.budget && !cb.native) {
+            for (let pi = bi + 1; pi < batch.length; pi++) {
+              const peer = batch[pi];
+              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+                continue;
+              }
+              remainingPeers++;
+            }
+            for (let pi = 0; pi < roundQueue.length; pi++) {
+              const peer = roundQueue[pi];
+              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+                continue;
+              }
+              remainingPeers++;
+            }
+          }
           const useSlice = !!(ctx.budget && !cb.native && remainingPeers > 0);
           let sliceSpec = null;
           if (useSlice) {
@@ -649,10 +672,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
           if (cbResult && cbResult.sliced) {
             item.sliceCount++;
+            if (cbFnId) pausedFnIds.add(cbFnId);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
           }
+          if (cbFnId && item.sliceCount > 0) pausedFnIds.delete(cbFnId);
           if (!cbResult) {
             registerWatchers(cb, null);
             enqueueNewCallbacks(batch);

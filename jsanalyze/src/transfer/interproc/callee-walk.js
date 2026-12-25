@@ -72,27 +72,28 @@ async function runCalleeWalkAndFixpoint(args) {
     const curJE = ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0;
     const curJPE = ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0;
     const curPw = protoWriteTotal();
-    const hadPriorSideOutputs = !!(
-      incomingResume.accumFlows > 0 || incomingResume.accumTaintEscapes > 0 ||
-      incomingResume.accumInnerHtml > 0 || incomingResume.accumCbs > 0
-    );
-    const sideOutputsClean = !hadPriorSideOutputs || (
+    const sideOutputsUnchanged =
       incomingResume.pausedFlowEmit === (ctx.epochs.flowEmit || 0) &&
-      incomingResume.pausedCbsLen === (ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0)
-    );
+      incomingResume.pausedCbsLen === (ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0) &&
+      incomingResume.pausedCallsLen === (ctx.calls ? ctx.calls.length : 0) &&
+      incomingResume.pausedDomMutLen === (ctx.domMutations ? ctx.domMutations.length : 0) &&
+      incomingResume.pausedTaintEscapesLen === (ctx.taintEscapes ? ctx.taintEscapes.length : 0) &&
+      incomingResume.pausedInnerHtmlLen === (ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0);
     // Validate against `pausedEpochTag` (post-Slice-1) rather than pre-Slice-1
     // `baseEpochKey`: the paused callee itself may have advanced a monotonic
     // epoch (e.g. `jobInvalidated`, `arraySparseMutated`) during Slice 1.
-    // Do not require `pausedMutCount === curMut`: sibling callbacks bumping
-    // `mutCount` only expire `refinedProps` WeakMaps (monotonically sound) and
-    // never mutate the paused session's frozen HAMT heap.
-    if (sideOutputsClean &&
-        incomingResume.pausedEpochTag === curEpTag &&
+    // Do not require `pausedMutCount === curMut` or unchanged sibling side
+    // outputs: sibling callbacks bumping `mutCount` or appending callbacks/flows
+    // never invalidate the paused session's frozen HAMT heap; if a recursive
+    // Pass-2 rollback is later needed, `canRollbackSideOutputs` prevents
+    // truncating sibling-interleaved append-only output lists.
+    if (incomingResume.pausedEpochTag === curEpTag &&
         incomingResume.pausedRecRollback === curRb &&
         incomingResume.pausedJsonEscSize === curJE &&
         incomingResume.pausedJsonProtoEscSize === curJPE &&
         incomingResume.pausedPwTotal === curPw) {
       activeResume = incomingResume;
+      activeResume._resumedSideOutputsUnchanged = sideOutputsUnchanged;
       if (activeResume.ownRecFixpoint) ownRecFixpoint = activeResume.ownRecFixpoint;
       rawPreCallHeap = activeResume.startRawPreCallHeap;
       restEntryCell = activeResume.startRestEntryCell;
@@ -113,6 +114,9 @@ async function runCalleeWalkAndFixpoint(args) {
       buildAlphaCanonFor = activeResume.startBuildAlphaCanonFor;
     }
   }
+  const canRollbackSideOutputs = activeResume
+    ? (activeResume.canRollbackSideOutputs !== false && activeResume._resumedSideOutputsUnchanged !== false)
+    : true;
   const mergedLiveSlots = activeResume ? activeResume.mergedLiveSlots : buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
   const calleeSlotReadLog = activeResume
     ? activeResume.calleeSlotReadLog
@@ -158,7 +162,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const ancestorRecFrame = existingRecRoot;
   let ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
   const recPassSnap = ownRecFixpoint
-    ? ((activeResume && (activeResume.accumFlows > 0 || activeResume.accumTaintEscapes > 0 || activeResume.accumInnerHtml > 0 || activeResume.accumCbs > 0))
+    ? ((activeResume && activeResume.recPassSnap)
         ? activeResume.recPassSnap
         : snapshotCtxForRecPass(ctx))
     : null;
@@ -443,6 +447,11 @@ async function runCalleeWalkAndFixpoint(args) {
             pausedRecRollback: ctx.epochs.recRollback || 0,
             pausedFlowEmit: ctx.epochs.flowEmit || 0,
             pausedCbsLen: ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0,
+            pausedCallsLen: ctx.calls ? ctx.calls.length : 0,
+            pausedDomMutLen: ctx.domMutations ? ctx.domMutations.length : 0,
+            pausedTaintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
+            pausedInnerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
+            canRollbackSideOutputs,
             pausedJsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
             pausedJsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
             pausedPwTotal: protoWriteTotal(),
@@ -823,7 +832,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       const loopAnc = findAncestorInPass1Cutoff();
       if (loopAnc) { deferToPass1Anc(loopAnc); break; }
-      rollbackCtxForRecPass(ctx, recPassSnap);
+      rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs);
       ownRecFixpoint.obs = createRecPassObs();
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;

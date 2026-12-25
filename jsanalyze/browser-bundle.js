@@ -65197,6 +65197,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       };
 
       let budgetBroken = false;
+      const pausedFnIds = new Set();
       while (roundQueue.length > 0) {
         const batch = roundQueue;
         roundQueue = [];
@@ -65208,7 +65209,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             budgetBroken = true;
             break;
           }
+          const cbFnId = (cb && cb.fn && !cb.native) ? cb.fn.id : null;
           if (!item.started) {
+            if (cbFnId && pausedFnIds.has(cbFnId)) {
+              roundQueue.push(item);
+              continue;
+            }
             if (cb.opaqueFallback && cb.fn &&
                 (!cb.fn.params || cb.fn.params.length === 0) &&
                 ctx.walk.syncInvokedZeroArgFns && ctx.walk.syncInvokedZeroArgFns.has(cb.fn.id)) {
@@ -65261,8 +65267,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
             walkedOnce.add(cb);
           }
 
-          // Only slice when a budget is active AND at least one sibling callback
-          // is still waiting in this pass (zero slicing overhead for lone callbacks).
+          // Only slice when a budget is active AND at least one distinct competing
+          // sibling callback is waiting in this pass (exclude unstarted peers
+          // sharing `cbFnId`, which wait for this callback to populate `_summaryCache`).
           // Round 0 uses a proportional fair share `remaining / (remainingPeers + 1)`
           // so fast sibling callbacks never starve; subsequent retries of a sliced
           // callback escalate exponentially (`2^sliceCount * max(fair, base)`) so
@@ -65270,7 +65277,23 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           // `_summaryCache` instead of livelocking under monotonically shrinking
           // fair shares. Once the escalated quantum reaches the remaining budget,
           // omit `sliceSpec` so `ctx.budget` is the sole terminator.
-          const remainingPeers = (batch.length - bi - 1) + roundQueue.length;
+          let remainingPeers = 0;
+          if (ctx.budget && !cb.native) {
+            for (let pi = bi + 1; pi < batch.length; pi++) {
+              const peer = batch[pi];
+              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+                continue;
+              }
+              remainingPeers++;
+            }
+            for (let pi = 0; pi < roundQueue.length; pi++) {
+              const peer = roundQueue[pi];
+              if (cbFnId && !peer.started && peer.cb && peer.cb.fn && !peer.cb.native && peer.cb.fn.id === cbFnId) {
+                continue;
+              }
+              remainingPeers++;
+            }
+          }
           const useSlice = !!(ctx.budget && !cb.native && remainingPeers > 0);
           let sliceSpec = null;
           if (useSlice) {
@@ -65300,10 +65323,12 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
           const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
           if (cbResult && cbResult.sliced) {
             item.sliceCount++;
+            if (cbFnId) pausedFnIds.add(cbFnId);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
             continue;
           }
+          if (cbFnId && item.sliceCount > 0) pausedFnIds.delete(cbFnId);
           if (!cbResult) {
             registerWatchers(cb, null);
             enqueueNewCallbacks(batch);
@@ -121223,27 +121248,28 @@ async function runCalleeWalkAndFixpoint(args) {
     const curJE = ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0;
     const curJPE = ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0;
     const curPw = protoWriteTotal();
-    const hadPriorSideOutputs = !!(
-      incomingResume.accumFlows > 0 || incomingResume.accumTaintEscapes > 0 ||
-      incomingResume.accumInnerHtml > 0 || incomingResume.accumCbs > 0
-    );
-    const sideOutputsClean = !hadPriorSideOutputs || (
+    const sideOutputsUnchanged =
       incomingResume.pausedFlowEmit === (ctx.epochs.flowEmit || 0) &&
-      incomingResume.pausedCbsLen === (ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0)
-    );
+      incomingResume.pausedCbsLen === (ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0) &&
+      incomingResume.pausedCallsLen === (ctx.calls ? ctx.calls.length : 0) &&
+      incomingResume.pausedDomMutLen === (ctx.domMutations ? ctx.domMutations.length : 0) &&
+      incomingResume.pausedTaintEscapesLen === (ctx.taintEscapes ? ctx.taintEscapes.length : 0) &&
+      incomingResume.pausedInnerHtmlLen === (ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0);
     // Validate against `pausedEpochTag` (post-Slice-1) rather than pre-Slice-1
     // `baseEpochKey`: the paused callee itself may have advanced a monotonic
     // epoch (e.g. `jobInvalidated`, `arraySparseMutated`) during Slice 1.
-    // Do not require `pausedMutCount === curMut`: sibling callbacks bumping
-    // `mutCount` only expire `refinedProps` WeakMaps (monotonically sound) and
-    // never mutate the paused session's frozen HAMT heap.
-    if (sideOutputsClean &&
-        incomingResume.pausedEpochTag === curEpTag &&
+    // Do not require `pausedMutCount === curMut` or unchanged sibling side
+    // outputs: sibling callbacks bumping `mutCount` or appending callbacks/flows
+    // never invalidate the paused session's frozen HAMT heap; if a recursive
+    // Pass-2 rollback is later needed, `canRollbackSideOutputs` prevents
+    // truncating sibling-interleaved append-only output lists.
+    if (incomingResume.pausedEpochTag === curEpTag &&
         incomingResume.pausedRecRollback === curRb &&
         incomingResume.pausedJsonEscSize === curJE &&
         incomingResume.pausedJsonProtoEscSize === curJPE &&
         incomingResume.pausedPwTotal === curPw) {
       activeResume = incomingResume;
+      activeResume._resumedSideOutputsUnchanged = sideOutputsUnchanged;
       if (activeResume.ownRecFixpoint) ownRecFixpoint = activeResume.ownRecFixpoint;
       rawPreCallHeap = activeResume.startRawPreCallHeap;
       restEntryCell = activeResume.startRestEntryCell;
@@ -121264,6 +121290,9 @@ async function runCalleeWalkAndFixpoint(args) {
       buildAlphaCanonFor = activeResume.startBuildAlphaCanonFor;
     }
   }
+  const canRollbackSideOutputs = activeResume
+    ? (activeResume.canRollbackSideOutputs !== false && activeResume._resumedSideOutputsUnchanged !== false)
+    : true;
   const mergedLiveSlots = activeResume ? activeResume.mergedLiveSlots : buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
   const calleeSlotReadLog = activeResume
     ? activeResume.calleeSlotReadLog
@@ -121309,7 +121338,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const ancestorRecFrame = existingRecRoot;
   let ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
   const recPassSnap = ownRecFixpoint
-    ? ((activeResume && (activeResume.accumFlows > 0 || activeResume.accumTaintEscapes > 0 || activeResume.accumInnerHtml > 0 || activeResume.accumCbs > 0))
+    ? ((activeResume && activeResume.recPassSnap)
         ? activeResume.recPassSnap
         : snapshotCtxForRecPass(ctx))
     : null;
@@ -121594,6 +121623,11 @@ async function runCalleeWalkAndFixpoint(args) {
             pausedRecRollback: ctx.epochs.recRollback || 0,
             pausedFlowEmit: ctx.epochs.flowEmit || 0,
             pausedCbsLen: ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0,
+            pausedCallsLen: ctx.calls ? ctx.calls.length : 0,
+            pausedDomMutLen: ctx.domMutations ? ctx.domMutations.length : 0,
+            pausedTaintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
+            pausedInnerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
+            canRollbackSideOutputs,
             pausedJsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
             pausedJsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
             pausedPwTotal: protoWriteTotal(),
@@ -121974,7 +122008,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       const loopAnc = findAncestorInPass1Cutoff();
       if (loopAnc) { deferToPass1Anc(loopAnc); break; }
-      rollbackCtxForRecPass(ctx, recPassSnap);
+      rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs);
       ownRecFixpoint.obs = createRecPassObs();
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;
@@ -129970,25 +130004,27 @@ function snapshotCtxForRecPass(ctx) {
   };
 }
 
-function rollbackCtxForRecPass(ctx, snap) {
+function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   if (!snap) return;
-  if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
-  truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
-  ctx.epochs.flowEmit = snap.flowEmitCount;
-  ctx.epochs.flowChanged = snap.flowChangedCount;
   ctx.epochs.recRollback = (ctx.epochs.recRollback || 0) + 1;
-  if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
-  truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
-  if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
-  if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
-  if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
-  truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
-  if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
-  truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
-  if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
-  truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
-  truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
-  truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+  if (!preserveSideOutputs) {
+    if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
+    truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
+    ctx.epochs.flowEmit = snap.flowEmitCount;
+    ctx.epochs.flowChanged = snap.flowChangedCount;
+    if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
+    truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
+    if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
+    if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
+    if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
+    truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
+    if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
+    truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
+    if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
+    truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
+    truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
+    truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+  }
   if (ctx.tamper.protoWrites) {
     if (!snap.protoLens) {
       ctx.tamper.protoWrites.clear();
@@ -130023,11 +130059,13 @@ function rollbackCtxForRecPass(ctx, snap) {
   if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.clear();
   truncateCollectionToSize(ctx.opaque.jsonOrProtoEscapedObjIds, snap.jsonOrProtoEscapedSize);
   if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.clear();
-  if (ctx.profiler && ctx.profiler.opaqueCallMeta) {
-    truncateCollectionToSize(ctx.profiler.opaqueCallMeta, snap.opaqueCallMetaSize);
-  }
-  if (ctx.profiler && ctx.profiler.precisionEvents) {
-    truncateCollectionToSize(ctx.profiler.precisionEvents, snap.precisionEventSize);
+  if (!preserveSideOutputs) {
+    if (ctx.profiler && ctx.profiler.opaqueCallMeta) {
+      truncateCollectionToSize(ctx.profiler.opaqueCallMeta, snap.opaqueCallMetaSize);
+    }
+    if (ctx.profiler && ctx.profiler.precisionEvents) {
+      truncateCollectionToSize(ctx.profiler.precisionEvents, snap.precisionEventSize);
+    }
   }
 }
 

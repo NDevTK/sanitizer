@@ -557,25 +557,27 @@ function snapshotCtxForRecPass(ctx) {
   };
 }
 
-function rollbackCtxForRecPass(ctx, snap) {
+function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   if (!snap) return;
-  if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
-  truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
-  ctx.epochs.flowEmit = snap.flowEmitCount;
-  ctx.epochs.flowChanged = snap.flowChangedCount;
   ctx.epochs.recRollback = (ctx.epochs.recRollback || 0) + 1;
-  if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
-  truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
-  if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
-  if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
-  if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
-  truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
-  if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
-  truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
-  if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
-  truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
-  truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
-  truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+  if (!preserveSideOutputs) {
+    if (ctx.taintFlows && ctx.taintFlows.length > snap.taintFlowsLen) ctx.taintFlows.length = snap.taintFlowsLen;
+    truncateCollectionToSize(ctx.dedup.emittedFlowsByKey, snap.emittedFlowSize);
+    ctx.epochs.flowEmit = snap.flowEmitCount;
+    ctx.epochs.flowChanged = snap.flowChangedCount;
+    if (ctx.taintEscapes && ctx.taintEscapes.length > snap.taintEscapesLen) ctx.taintEscapes.length = snap.taintEscapesLen;
+    truncateCollectionToSize(ctx.dedup.taintEscapesByKey, snap.taintEscapeSize);
+    if (ctx.innerHtmlAssignments && ctx.innerHtmlAssignments.length > snap.innerHtmlLen) ctx.innerHtmlAssignments.length = snap.innerHtmlLen;
+    if (ctx.walkedHtmlSites && ctx.walkedHtmlSites.length > snap.walkedHtmlLen) ctx.walkedHtmlSites.length = snap.walkedHtmlLen;
+    if (ctx.calls && ctx.calls.length > snap.callsLen) ctx.calls.length = snap.callsLen;
+    truncateCollectionToSize(ctx.dedup.callsByKey, snap.callKeysSize);
+    if (ctx.domMutations && ctx.domMutations.length > snap.domMutLen) ctx.domMutations.length = snap.domMutLen;
+    truncateCollectionToSize(ctx.dedup.domMutationsByKey, snap.domMutKeysSize);
+    if (ctx.events.registeredCallbacks.length > snap.regCbsLen) ctx.events.registeredCallbacks.length = snap.regCbsLen;
+    truncateCollectionToSize(ctx.events.registeredCallbackKeys, snap.regCbKeysSize);
+    truncateCollectionToSize(ctx.events.registeredCallbackBySite, snap.regCbBySiteSize);
+    truncateCollectionToSize(ctx.events.registeredCallbackByBaseSite, snap.regCbByBaseSiteSize);
+  }
   if (ctx.tamper.protoWrites) {
     if (!snap.protoLens) {
       ctx.tamper.protoWrites.clear();
@@ -610,11 +612,13 @@ function rollbackCtxForRecPass(ctx, snap) {
   if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.clear();
   truncateCollectionToSize(ctx.opaque.jsonOrProtoEscapedObjIds, snap.jsonOrProtoEscapedSize);
   if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.clear();
-  if (ctx.profiler && ctx.profiler.opaqueCallMeta) {
-    truncateCollectionToSize(ctx.profiler.opaqueCallMeta, snap.opaqueCallMetaSize);
-  }
-  if (ctx.profiler && ctx.profiler.precisionEvents) {
-    truncateCollectionToSize(ctx.profiler.precisionEvents, snap.precisionEventSize);
+  if (!preserveSideOutputs) {
+    if (ctx.profiler && ctx.profiler.opaqueCallMeta) {
+      truncateCollectionToSize(ctx.profiler.opaqueCallMeta, snap.opaqueCallMetaSize);
+    }
+    if (ctx.profiler && ctx.profiler.precisionEvents) {
+      truncateCollectionToSize(ctx.profiler.precisionEvents, snap.precisionEventSize);
+    }
   }
 }
 
