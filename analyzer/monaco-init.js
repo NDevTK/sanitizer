@@ -683,6 +683,9 @@
     }
 
     function jumpToLocation(file, line, col) {
+      if (surfaceViewActive && surfaceEditorMode === 'slice') {
+        surfaceEditorMode = 'highlight';
+      }
       if (file && hasOwn(folderFiles, file)) {
         selectFile(file, 'input');
       }
@@ -736,6 +739,8 @@
     }
 
     // --- State -----------------------------------------------------------
+    var sanFormat = (typeof window !== 'undefined' && window.SanFormat) || null;
+    var sanGit = (typeof window !== 'undefined' && window.SanGit) || null;
     var folderFiles = Object.assign(Object.create(null), { 'example.html': defaultInput });
     var outputFiles = Object.create(null);
     var dirHandle = null;
@@ -747,8 +752,16 @@
     var deadCodeResults = null;
     var attackerSliceResults = null;
     var activeSurfaceSourceFilter = 'all';
+    var activeSurfaceFileFilter = 'all';
     var surfaceShowCode = false;
-    var surfaceIncludeControl = true;
+    var surfaceIncludeControl = false;
+    var surfaceSortBy = 'relevance';
+    var surfaceHideMinified = false;
+    var surfaceFilterQuery = '';
+    var surfaceViewActive = false;
+    var surfaceEditorMode = 'slice';
+    var surfaceDecorations = [];
+    var sidebarSurfaceOnly = false;
     var rejectedAssumptions = [];
     var allAssumptions = [];
     // Set when the engine could not complete the walk (parse
@@ -905,13 +918,51 @@
       container.appendChild(hint);
     }
 
+    var sanSurface = (typeof window !== 'undefined' && window.__sanSurface) || null;
+
+    function surfaceStateObj() {
+      return {
+        sourceFilter: activeSurfaceSourceFilter,
+        fileFilter: activeSurfaceFileFilter,
+        showCode: surfaceShowCode,
+        includeControl: surfaceIncludeControl,
+        sortBy: surfaceSortBy,
+        hideMinified: surfaceHideMinified,
+        query: surfaceFilterQuery,
+      };
+    }
+
+    function getHiddenControlCount(fileFilter) {
+      return sanSurface ? sanSurface.hiddenControlCount(attackerSliceResults, surfaceStateObj(), fileFilter) : 0;
+    }
+
+    function getSurfaceFileStats() {
+      return sanSurface ? sanSurface.fileStats(attackerSliceResults, surfaceStateObj()) : Object.create(null);
+    }
+
     function renderInputList() {
       var container = document.getElementById('fileList');
       var countEl = document.getElementById('fileCount');
+      var surfCountEl = document.getElementById('sidebarSurfaceCount');
       var allPaths = Object.keys(folderFiles).sort();
-      var paths = fileFilterQuery.trim() ? allPaths.filter(matchesFileFilter) : allPaths;
+      var surfStats = getSurfaceFileStats();
+      var surfFileTotal = 0;
+      for (var sp = 0; sp < allPaths.length; sp++) {
+        if (surfStats[allPaths[sp]]) surfFileTotal++;
+      }
+      if (surfCountEl) surfCountEl.textContent = String(surfFileTotal);
+
+      var paths = fileFilterQuery.trim() ? allPaths.filter(matchesFileFilter) : allPaths.slice();
+      if (sidebarSurfaceOnly) {
+        paths = paths.filter(function (p) { return !!surfStats[p]; });
+        paths.sort(function (a, b) {
+          var sa = surfStats[a];
+          var sb = surfStats[b];
+          return (sb.sinkCount - sa.sinkCount) || (sb.stmtCount - sa.stmtCount) || (a < b ? -1 : a > b ? 1 : 0);
+        });
+      }
       countEl.textContent = allPaths.length
-        ? (fileFilterQuery.trim() ? paths.length + '/' + allPaths.length : String(allPaths.length))
+        ? ((fileFilterQuery.trim() || sidebarSurfaceOnly) ? paths.length + '/' + allPaths.length : String(allPaths.length))
         : '';
       container.textContent = '';
       if (!allPaths.length) {
@@ -919,7 +970,7 @@
         return;
       }
       if (!paths.length) {
-        appendEmptyHint(container, 'No matching files');
+        appendEmptyHint(container, sidebarSurfaceOnly ? 'No files in Attack Surface under current filters' : 'No matching files');
         return;
       }
       paths.forEach(function (path) {
@@ -935,12 +986,30 @@
         name.textContent = path;
         el.appendChild(name);
 
+        var surf = surfStats[path];
+        var n = findingsForFile(path);
         var badge = document.createElement('span');
         badge.className = 'badge';
-        var n = findingsForFile(path);
-        if (n > 0) {
+        if (sidebarSurfaceOnly && surf) {
+          badge.classList.add(surf.sinkCount > 0 ? 'surface-sinks' : 'surface-stmts');
+          badge.textContent = surf.sinkCount > 0
+            ? (surf.sinkCount + ' sink' + (surf.sinkCount === 1 ? '' : 's'))
+            : (surf.stmtCount + ' stmt' + (surf.stmtCount === 1 ? '' : 's'));
+          badge.title = 'Attack Surface: ' + surf.stmtCount + ' affected statement(s), ' + surf.sinkCount + ' sink(s)' +
+            (n > 0 ? (' · ' + n + ' issue' + (n === 1 ? '' : 's')) : '');
+        } else if (n > 0) {
           badge.classList.add('findings');
           badge.textContent = n + ' issue' + (n === 1 ? '' : 's');
+          if (surf) {
+            badge.title = n + ' issue' + (n === 1 ? '' : 's') + ' · Attack Surface: ' +
+              surf.stmtCount + ' affected statement(s), ' + surf.sinkCount + ' sink(s)';
+          }
+        } else if (surf) {
+          badge.classList.add(surf.sinkCount > 0 ? 'surface-sinks' : 'surface-stmts');
+          badge.textContent = surf.sinkCount > 0
+            ? (surf.sinkCount + ' sink' + (surf.sinkCount === 1 ? '' : 's'))
+            : (surf.stmtCount + ' stmt' + (surf.stmtCount === 1 ? '' : 's'));
+          badge.title = 'Attack Surface: ' + surf.stmtCount + ' affected statement(s), ' + surf.sinkCount + ' sink(s)';
         } else if (/\.(html?|m?js)$/i.test(path)) {
           badge.classList.add('clean');
           badge.textContent = 'clean';
@@ -1086,8 +1155,231 @@
       return changed > 0 ? ('Diff (+' + changed + ')') : 'Diff';
     }
 
+    function updateBeautifyButtons() {
+      var fileBtn = document.getElementById('beautifyFileBtn');
+      var allBtn = document.getElementById('beautifyAllBtn');
+      if (fileBtn) {
+        var canFormatActive = !!(sanFormat && activeFile && activeFile.source === 'input' &&
+          !diffMode && !(surfaceViewActive && surfaceEditorMode === 'slice') &&
+          hasOwn(folderFiles, activeFile.path) && /\.(html?|m?js|css)$/i.test(activeFile.path));
+        if (canFormatActive) {
+          var isMin = sanFormat.isMinified(folderFiles[activeFile.path]);
+          fileBtn.style.display = '';
+          fileBtn.textContent = isMin ? 'Beautify (min)' : 'Beautify';
+          fileBtn.classList.toggle('is-minified', isMin);
+        } else {
+          fileBtn.style.display = 'none';
+        }
+      }
+      if (allBtn) {
+        var minCount = 0;
+        if (sanFormat && folderFiles) {
+          var fKeys = Object.keys(folderFiles);
+          for (var i = 0; i < fKeys.length; i++) {
+            if (/\.(html?|m?js|css)$/i.test(fKeys[i]) && sanFormat.isMinified(folderFiles[fKeys[i]])) {
+              minCount++;
+            }
+          }
+        }
+        allBtn.style.display = minCount > 0 ? '' : 'none';
+        if (minCount > 0) allBtn.textContent = 'Beautify Minified (' + minCount + ')';
+      }
+    }
+
+    function clearSurfaceDecorations() {
+      if (surfaceDecorations.length) {
+        surfaceDecorations = editor.deltaDecorations(surfaceDecorations, []);
+      }
+    }
+
+    function buildFileSurfaceSliceText(filePath) {
+      return sanSurface
+        ? sanSurface.buildFileSliceText(attackerSliceResults, surfaceStateObj(), folderFiles, filePath)
+        : '';
+    }
+
+    function applySurfaceDecorations() {
+      if (!surfaceViewActive || surfaceEditorMode !== 'highlight' || !activeFile || activeFile.source !== 'input') {
+        clearSurfaceDecorations();
+        return;
+      }
+      var stats = getSurfaceFileStats();
+      var rec = stats[activeFile.path];
+      if (!rec || !rec.stmts.length) {
+        clearSurfaceDecorations();
+        return;
+      }
+      var model = editor.getModel();
+      var maxLine = model ? model.getLineCount() : 0;
+      var decs = [];
+      for (var i = 0; i < rec.stmts.length; i++) {
+        var st = rec.stmts[i];
+        var l0 = (st.location && st.location.line) || 0;
+        if (l0 <= 0) continue;
+        var l1 = (st.location && st.location.endLine && st.location.endLine >= l0) ? st.location.endLine : l0;
+        if (maxLine > 0) {
+          l0 = Math.min(l0, maxLine);
+          l1 = Math.min(l1, maxLine);
+        }
+        var kind = st.hasSink ? 'sink' : (st.dependence === 'control' ? 'control' : 'data');
+        var useInlineSpan = !!(model && l0 === l1 && model.getLineLength(l0) > 200 &&
+          typeof st.location.pos === 'number' && typeof st.location.endPos === 'number' &&
+          st.location.endPos > st.location.pos);
+        if (useInlineSpan) {
+          var p0 = model.getPositionAt(st.location.pos);
+          var p1 = model.getPositionAt(st.location.endPos);
+          decs.push({
+            range: new monaco.Range(p0.lineNumber, p0.column, p1.lineNumber, p1.column),
+            options: {
+              isWholeLine: false,
+              inlineClassName: 'surface-inline-' + kind,
+            },
+          });
+        } else {
+          decs.push({
+            range: new monaco.Range(l0, 1, l1, 1),
+            options: {
+              isWholeLine: true,
+              className: 'surface-decoration-' + kind,
+            },
+          });
+        }
+      }
+      surfaceDecorations = editor.deltaDecorations(surfaceDecorations, decs);
+    }
+
+    function syncSurfaceEditorView() {
+      var surfBtn = document.getElementById('toggleSurfaceView');
+      var bar = document.getElementById('surfaceViewBar');
+      var sumEl = document.getElementById('surfaceViewSummary');
+      var sliceBtn = document.getElementById('surfaceModeSlice');
+      var hiBtn = document.getElementById('surfaceModeHighlight');
+      var ctrlBtn = document.getElementById('surfaceBarCtrlToggle');
+      var hasSurface = !!(attackerSliceResults && Array.isArray(attackerSliceResults.files) && attackerSliceResults.files.length > 0);
+
+      if (!hasSurface && surfaceViewActive) {
+        surfaceViewActive = false;
+      }
+      if (surfBtn) {
+        surfBtn.style.display = hasSurface ? '' : 'none';
+        surfBtn.classList.toggle('active', surfaceViewActive);
+        surfBtn.textContent = surfaceViewActive ? 'Exit Surface' : 'Surface Slice';
+      }
+      if (bar) {
+        bar.style.display = (surfaceViewActive && !diffMode) ? '' : 'none';
+      }
+      if (!surfaceViewActive || diffMode || !activeFile || activeFile.source !== 'input') {
+        clearSurfaceDecorations();
+        updateBeautifyButtons();
+        return;
+      }
+
+      var stats = getSurfaceFileStats();
+      var rec = stats[activeFile.path];
+      var hiddenCtrl = getHiddenControlCount(activeFile.path);
+      if (sumEl) {
+        if (rec) {
+          var meta = rec.meta;
+          var linePart = '';
+          if (meta && meta.totalLines > 0) {
+            var pct = Math.round((meta.affectedLines / meta.totalLines) * 100);
+            linePart = ' · ' + meta.affectedLines + '/' + meta.totalLines + ' lines (' + pct + '%)';
+          }
+          var srcs = Object.keys(rec.sources).sort();
+          sumEl.textContent = activeFile.path + linePart +
+            ' · ' + rec.sinkCount + ' sink' + (rec.sinkCount === 1 ? '' : 's') +
+            ' · ' + rec.stmtCount + ' stmt' + (rec.stmtCount === 1 ? '' : 's') +
+            (srcs.length ? ' · sources: ' + srcs.join(', ') : '');
+        } else {
+          sumEl.textContent = activeFile.path + ' · 0 affected statements under current filters';
+        }
+      }
+      if (sliceBtn) sliceBtn.classList.toggle('active', surfaceEditorMode === 'slice');
+      if (hiBtn) hiBtn.classList.toggle('active', surfaceEditorMode === 'highlight');
+      if (ctrlBtn) {
+        ctrlBtn.classList.toggle('active', surfaceIncludeControl);
+        ctrlBtn.textContent = surfaceIncludeControl
+          ? 'Control-Flow: On'
+          : ('Control-Flow: Off' + (hiddenCtrl > 0 ? ' (+' + hiddenCtrl + ')' : ''));
+      }
+
+      var filePath = activeFile.path;
+      if (surfaceEditorMode === 'slice') {
+        var sliceCode = buildFileSurfaceSliceText(filePath);
+        settingEditorValue = true;
+        try {
+          if (editor.getValue() !== sliceCode) editor.setValue(sliceCode);
+        } finally {
+          settingEditorValue = false;
+        }
+        monaco.editor.setModelLanguage(editor.getModel(), /\.html?$/i.test(filePath) ? 'javascript' : langFor(filePath));
+        editor.updateOptions({ readOnly: true });
+        document.getElementById('editorFilename').textContent = '[surface] ' + filePath;
+        clearSurfaceDecorations();
+        editorDecorations = editor.deltaDecorations(editorDecorations, []);
+        if (editor.getModel()) monaco.editor.setModelMarkers(editor.getModel(), 'jsanalyze', []);
+      } else {
+        var origText = hasOwn(folderFiles, filePath) ? folderFiles[filePath] : '';
+        settingEditorValue = true;
+        try {
+          if (editor.getValue() !== origText) editor.setValue(origText);
+        } finally {
+          settingEditorValue = false;
+        }
+        monaco.editor.setModelLanguage(editor.getModel(), langFor(filePath));
+        editor.updateOptions({ readOnly: false });
+        document.getElementById('editorFilename').textContent = '[surface highlight] ' + filePath;
+        updateEditorDecorations();
+        applySurfaceDecorations();
+      }
+      updateBeautifyButtons();
+      if (uiShell) uiShell.scheduleLayout(false);
+    }
+
+    function setSurfaceView(on, mode) {
+      var hasSurface = !!(attackerSliceResults && Array.isArray(attackerSliceResults.files) && attackerSliceResults.files.length > 0);
+      var want = !!on && hasSurface;
+      if (mode === 'slice' || mode === 'highlight') surfaceEditorMode = mode;
+      if (want) {
+        if (diffMode) setDiffMode(false);
+        if (!activeFile || activeFile.source !== 'input' || !hasOwn(folderFiles, activeFile.path)) {
+          var firstAffected = attackerSliceResults.files[0].file;
+          if (hasOwn(folderFiles, firstAffected)) {
+            activeFile = { path: firstAffected, source: 'input' };
+          }
+        }
+        surfaceViewActive = true;
+        syncSurfaceEditorView();
+      } else {
+        surfaceViewActive = false;
+        clearSurfaceDecorations();
+        if (activeFile) {
+          var map = activeFile.source === 'output' ? outputFiles : folderFiles;
+          var content = map[activeFile.path];
+          if (content != null) {
+            settingEditorValue = true;
+            try {
+              if (editor.getValue() !== content) editor.setValue(content);
+            } finally {
+              settingEditorValue = false;
+            }
+            monaco.editor.setModelLanguage(editor.getModel(), langFor(activeFile.path));
+            editor.updateOptions({ readOnly: activeFile.source === 'output' });
+            document.getElementById('editorFilename').textContent =
+              (activeFile.source === 'output' ? '[output] ' : '') + activeFile.path;
+          }
+        }
+        syncSurfaceEditorView();
+        updateEditorDecorations();
+      }
+    }
+
     function setDiffMode(on) {
       var want = !!on && canDiffActive();
+      if (want && surfaceViewActive) {
+        surfaceViewActive = false;
+        clearSurfaceDecorations();
+      }
       diffMode = want;
       var edEl = document.getElementById('editor');
       var diffEl = document.getElementById('diffEditor');
@@ -1110,6 +1402,7 @@
         }
         editor.layout();
       }
+      syncSurfaceEditorView();
     }
 
     function updateConvertedToggle() {
@@ -1152,7 +1445,19 @@
       var content = map[path];
       if (content == null) return;
       if (diffMode) setDiffMode(false);
+      if (source === 'output' && surfaceViewActive) {
+        surfaceViewActive = false;
+        clearSurfaceDecorations();
+      }
       activeFile = { path: path, source: source };
+      document.getElementById('downloadCurrent').disabled = source !== 'output';
+      if (surfaceViewActive && source === 'input') {
+        updateConvertedToggle();
+        renderFileList();
+        syncSurfaceEditorView();
+        if (activeFileOnly && taintResults) renderTaint();
+        return;
+      }
       settingEditorValue = true;
       try {
         editor.setValue(content);
@@ -1163,10 +1468,10 @@
       editor.updateOptions({ readOnly: source === 'output' });
       document.getElementById('editorFilename').textContent =
         (source === 'output' ? '[output] ' : '') + path;
-      document.getElementById('downloadCurrent').disabled = source !== 'output';
       updateConvertedToggle();
       renderFileList();
       updateEditorDecorations();
+      updateBeautifyButtons();
       if (activeFileOnly && taintResults) renderTaint();
     }
 
@@ -1257,7 +1562,14 @@
         updateTabCounts();
         updateEditorDecorations();
         updateConvertedToggle();
-        document.getElementById('downloadAll').disabled = !Object.keys(outputFiles).length;
+        syncSurfaceEditorView();
+        updateBeautifyButtons();
+        var hasOutputs = Object.keys(outputFiles).length > 0;
+        document.getElementById('downloadAll').disabled = !hasOutputs;
+        var patchBtn = document.getElementById('downloadPatch');
+        if (patchBtn) {
+          patchBtn.disabled = !(hasOutputs && sanGit && sanGit.buildUnifiedPatch(folderFiles, outputFiles).length > 0);
+        }
 
         // Refresh or fall back the active output file after re-analysis.
         if (activeFile && activeFile.source === 'output') {
@@ -2522,231 +2834,46 @@
       var container = document.getElementById('panelSurface');
       if (!container) return;
       var slice = attackerSliceResults;
-      if (!slice || !Array.isArray(slice.statements) || !slice.statements.length) {
+      if (!slice || !Array.isArray(slice.statements) || !slice.statements.length || !sanSurface) {
         setEmptyPanelMessage(container, 'No code affected by attacker-controlled sources detected');
         return;
       }
-      container.replaceChildren();
-      var summary = slice.summary || {};
-      var sound = slice.soundness || {};
-      var allSources = Array.isArray(slice.sources) ? slice.sources : [];
-      if (activeSurfaceSourceFilter !== 'all' && allSources.indexOf(activeSurfaceSourceFilter) === -1) {
-        activeSurfaceSourceFilter = 'all';
-      }
-
-      var matchesFilters = function (item) {
-        if (!item) return false;
-        if (!surfaceIncludeControl && item.dependence === 'control') return false;
-        if (activeSurfaceSourceFilter !== 'all') {
-          if (!Array.isArray(item.sources) || item.sources.indexOf(activeSurfaceSourceFilter) === -1) return false;
-        }
-        return true;
-      };
-      var filteredFns = (slice.functions || []).filter(matchesFilters);
-      var filteredStmts = (slice.statements || []).filter(matchesFilters);
-
-      var bar = document.createElement('div');
-      bar.className = 'panel-toolbar';
-
-      var sumLabel = document.createElement('span');
-      sumLabel.className = 'row-sub';
-      sumLabel.style.marginTop = '0';
-      var pct = summary.totalLines > 0
-        ? Math.round((summary.affectedLines / summary.totalLines) * 100)
-        : 0;
-      sumLabel.textContent = (summary.affectedLines || 0) + '/' + (summary.totalLines || 0) +
-        ' lines (' + pct + '% of app) · ' +
-        filteredFns.length + ' fn(s) · ' + filteredStmts.length + ' stmt(s)' +
-        (sound.provablyComplete ? '' : ' (soundness assumptions present)');
-      bar.appendChild(sumLabel);
-
-      var surfSpacer = document.createElement('span');
-      surfSpacer.className = 'spacer';
-      bar.appendChild(surfSpacer);
-
-      var viewBtn = document.createElement('button');
-      viewBtn.className = 'btn-mini' + (surfaceShowCode ? ' active' : '');
-      viewBtn.type = 'button';
-      viewBtn.textContent = surfaceShowCode ? 'Show List' : 'View Slice Code';
-      viewBtn.addEventListener('click', function () {
-        surfaceShowCode = !surfaceShowCode;
-        renderAttackSurface();
-      });
-      bar.appendChild(viewBtn);
-
-      var ctrlBtn = document.createElement('button');
-      ctrlBtn.className = 'btn-mini' + (surfaceIncludeControl ? ' active' : '');
-      ctrlBtn.type = 'button';
-      ctrlBtn.textContent = surfaceIncludeControl ? 'Control-Flow: On' : 'Control-Flow: Off';
-      ctrlBtn.addEventListener('click', function () {
-        surfaceIncludeControl = !surfaceIncludeControl;
-        renderAttackSurface();
-      });
-      bar.appendChild(ctrlBtn);
-
-      var copyBtn = document.createElement('button');
-      copyBtn.className = 'btn-mini';
-      copyBtn.type = 'button';
-      copyBtn.textContent = 'Copy Slice';
-      copyBtn.addEventListener('click', function () {
-        var text = buildFilteredSurfaceCode(slice, filteredStmts);
-        copyTextToClipboard(text, copyBtn, 'Copy Slice');
-      });
-      bar.appendChild(copyBtn);
-      container.appendChild(bar);
-
-      if (allSources.length > 0) {
-        var filterBar = document.createElement('div');
-        filterBar.className = 'panel-toolbar panel-subbar';
-        var chips = ['all'].concat(allSources);
-        for (var ci = 0; ci < chips.length; ci++) {
-          (function (srcName) {
-            var chip = document.createElement('button');
-            chip.type = 'button';
-            chip.className = 'btn-mini' + (activeSurfaceSourceFilter === srcName ? ' active' : '');
-            chip.textContent = srcName === 'all' ? 'All Sources' : srcName;
-            chip.addEventListener('click', function () {
-              activeSurfaceSourceFilter = srcName;
-              renderAttackSurface();
-            });
-            filterBar.appendChild(chip);
-          })(chips[ci]);
-        }
-        container.appendChild(filterBar);
-      }
-
-      if (surfaceShowCode) {
-        var slicePre = document.createElement('pre');
-        slicePre.className = 'fetch-meta surface-code';
-        slicePre.textContent = buildFilteredSurfaceCode(slice, filteredStmts) || '// No matching attacker-affected statements';
-        container.appendChild(slicePre);
-        return;
-      }
-
-      if (filteredFns.length > 0) {
-        var fnHdr = document.createElement('div');
-        fnHdr.className = 'surface-section-head';
-        fnHdr.textContent = 'Affected Functions (' + filteredFns.length + ')';
-        container.appendChild(fnHdr);
-        for (var fi = 0; fi < filteredFns.length; fi++) {
-          var fnItem = filteredFns[fi];
-          var fnRow = document.createElement('div');
-          fnRow.className = 'row';
-          var fnHead = document.createElement('div');
-          fnHead.className = 'row-head';
-          var depTag = document.createElement('span');
-          depTag.className = 'severity ' + (fnItem.sinkFlowIds && fnItem.sinkFlowIds.length ? 'high' : (fnItem.dependence === 'control' ? 'low' : 'medium'));
-          depTag.textContent = fnItem.dependence;
-          fnHead.appendChild(depTag);
-          var fnNameEl = document.createElement('span');
-          fnNameEl.className = 'rejected-reason';
-          fnNameEl.textContent = fnItem.name ? ('fn ' + fnItem.name + '()') : '<anonymous fn>';
-          fnHead.appendChild(fnNameEl);
-          var srcTag = document.createElement('span');
-          srcTag.className = 'row-sub';
-          srcTag.style.marginTop = '0';
-          srcTag.textContent = '[' + (fnItem.sources || []).join(', ') + '] · ' + fnItem.statementCount + ' stmt(s)';
-          fnHead.appendChild(srcTag);
-          if (fnItem.location && fnItem.location.file) {
-            var fnLoc = document.createElement('span');
-            fnLoc.className = 'row-loc';
-            fnLoc.textContent = fnItem.location.file + (fnItem.location.line ? ':' + fnItem.location.line : '');
-            fnHead.appendChild(fnLoc);
+      var st = surfaceStateObj();
+      sanSurface.renderPanel(container, slice, st, {
+        onStateChange: function () {
+          activeSurfaceSourceFilter = st.sourceFilter;
+          activeSurfaceFileFilter = st.fileFilter;
+          surfaceShowCode = st.showCode;
+          surfaceIncludeControl = st.includeControl;
+          surfaceSortBy = st.sortBy;
+          surfaceHideMinified = st.hideMinified;
+          surfaceFilterQuery = st.query;
+          renderAttackSurface();
+          renderInputList();
+          syncSurfaceEditorView();
+        },
+        onCopy: copyTextToClipboard,
+        onJump: function (file, line) {
+          if (file && hasOwn(folderFiles, file)) {
+            jumpToLocation(file, line);
           }
-          fnRow.appendChild(fnHead);
-          if (fnItem.snippet) {
-            var fnSnip = document.createElement('div');
-            fnSnip.className = 'fetch-meta';
-            fnSnip.textContent = fnItem.snippet;
-            fnRow.appendChild(fnSnip);
-          }
-          (function (item) {
-            fnRow.addEventListener('click', function () {
-              if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
-                jumpToLocation(item.location.file, item.location.line);
-              }
-            });
-          })(fnItem);
-          container.appendChild(fnRow);
-        }
-      }
-
-      var stHdr = document.createElement('div');
-      stHdr.className = 'surface-section-head';
-      stHdr.textContent = 'Affected Statements (' + filteredStmts.length + ')';
-      container.appendChild(stHdr);
-
-      for (var si = 0; si < filteredStmts.length; si++) {
-        var st = filteredStmts[si];
-        var stRow = document.createElement('div');
-        stRow.className = 'row';
-        var stHead = document.createElement('div');
-        stHead.className = 'row-head';
-        var stDep = document.createElement('span');
-        stDep.className = 'severity ' + (st.hasSink ? 'critical' : (st.hasEscape ? 'high' : (st.dependence === 'control' ? 'low' : 'medium')));
-        stDep.textContent = st.hasSink ? 'sink' : (st.hasEscape ? 'escape' : st.dependence);
-        stHead.appendChild(stDep);
-        var stSrc = document.createElement('span');
-        stSrc.className = 'rejected-reason';
-        stSrc.textContent = (st.sources || []).join(', ');
-        stHead.appendChild(stSrc);
-        if (st.functionName) {
-          var inFn = document.createElement('span');
-          inFn.className = 'row-sub';
-          inFn.style.marginTop = '0';
-          inFn.textContent = 'in ' + st.functionName + '()';
-          stHead.appendChild(inFn);
-        }
-        if (st.location && st.location.file) {
-          var stLoc = document.createElement('span');
-          stLoc.className = 'row-loc';
-          stLoc.textContent = st.location.file + (st.location.line ? ':' + st.location.line : '');
-          stHead.appendChild(stLoc);
-        }
-        stRow.appendChild(stHead);
-        if (st.snippet) {
-          var stSnip = document.createElement('div');
-          stSnip.className = 'fetch-meta';
-          stSnip.textContent = st.snippet;
-          stRow.appendChild(stSnip);
-        }
-        (function (item) {
-          stRow.addEventListener('click', function () {
-            if (item.location && item.location.file && hasOwn(folderFiles, item.location.file)) {
-              jumpToLocation(item.location.file, item.location.line);
+        },
+        onOpenEditorView: function (preferredFile) {
+          var target = preferredFile && hasOwn(folderFiles, preferredFile) ? preferredFile : null;
+          if (!target) {
+            var stats = getSurfaceFileStats();
+            if (activeFile && activeFile.source === 'input' && stats[activeFile.path]) {
+              target = activeFile.path;
+            } else if (slice.files && slice.files.length && hasOwn(folderFiles, slice.files[0].file)) {
+              target = slice.files[0].file;
             }
-          });
-        })(st);
-        container.appendChild(stRow);
-      }
-    }
-
-    function buildFilteredSurfaceCode(slice, filteredStmts) {
-      if (activeSurfaceSourceFilter === 'all' && surfaceIncludeControl && typeof slice.code === 'string') {
-        return slice.code;
-      }
-      var byFile = Object.create(null);
-      for (var i = 0; i < filteredStmts.length; i++) {
-        var st = filteredStmts[i];
-        var f = st.file || '<unknown>';
-        if (!byFile[f]) byFile[f] = [];
-        byFile[f].push(st);
-      }
-      var files = Object.keys(byFile).sort();
-      var sections = [];
-      for (var fi = 0; fi < files.length; fi++) {
-        var fname = files[fi];
-        var items = byFile[fname];
-        var chunks = [];
-        for (var ji = 0; ji < items.length; ji++) {
-          var it = items[ji];
-          var l0 = it.location ? it.location.line : 0;
-          var l1 = it.location && it.location.endLine ? it.location.endLine : l0;
-          chunks.push('// line ' + (l0 === l1 ? l0 : (l0 + '-' + l1)) + ' [' + it.dependence + ': ' + (it.sources || []).join(', ') + ']\n' + (it.code || it.snippet || ''));
-        }
-        sections.push('// === ' + fname + ' ===\n' + chunks.join('\n\n'));
-      }
-      return sections.join('\n\n');
+          }
+          if (target) activeFile = { path: target, source: 'input' };
+          setSurfaceView(true, 'slice');
+          renderFileList();
+          if (uiShell) uiShell.showCodeView();
+        },
+      });
     }
 
     // --- Rejected assumptions panel -------------------------------------
@@ -3027,6 +3154,10 @@
       var findings = (taintResults && taintResults.findings) ? taintResults.findings : [];
       if (!findings.length) return;
       if (diffMode) setDiffMode(false);
+      if (surfaceViewActive && surfaceEditorMode === 'slice') {
+        surfaceEditorMode = 'highlight';
+        syncSurfaceEditorView();
+      }
       var delta = step < 0 ? -1 : 1;
       if (nextFindingCursor < 0 || nextFindingCursor >= findings.length) {
         nextFindingCursor = delta < 0 ? findings.length - 1 : 0;
@@ -3075,6 +3206,122 @@
         } else if (activeFile.source === 'output' && folderFiles[activeFile.path] != null) {
           selectFile(activeFile.path, 'input');
         }
+      });
+    }
+
+    // --- Surface View & Beautify controls -------------------------------
+    var toggleSurfaceBtn = document.getElementById('toggleSurfaceView');
+    if (toggleSurfaceBtn) {
+      toggleSurfaceBtn.addEventListener('click', function () {
+        if (surfaceViewActive) {
+          setSurfaceView(false);
+          return;
+        }
+        var stats = getSurfaceFileStats();
+        if (!activeFile || activeFile.source !== 'input' || !stats[activeFile.path]) {
+          var statKeys = Object.keys(stats).filter(function (k) { return hasOwn(folderFiles, k); });
+          statKeys.sort(function (a, b) {
+            return (stats[b].sinkCount - stats[a].sinkCount) || (stats[b].stmtCount - stats[a].stmtCount);
+          });
+          var pick = statKeys[0] ||
+            (attackerSliceResults && attackerSliceResults.files && attackerSliceResults.files[0] &&
+              hasOwn(folderFiles, attackerSliceResults.files[0].file) ? attackerSliceResults.files[0].file : null);
+          if (pick) activeFile = { path: pick, source: 'input' };
+        }
+        setSurfaceView(true);
+        renderFileList();
+      });
+    }
+    var surfaceModeSliceBtn = document.getElementById('surfaceModeSlice');
+    var surfaceModeHighlightBtn = document.getElementById('surfaceModeHighlight');
+    var surfaceBarCtrlBtn = document.getElementById('surfaceBarCtrlToggle');
+    var surfaceViewCloseBtn = document.getElementById('surfaceViewClose');
+    if (surfaceModeSliceBtn) {
+      surfaceModeSliceBtn.addEventListener('click', function () {
+        surfaceEditorMode = 'slice';
+        syncSurfaceEditorView();
+      });
+    }
+    if (surfaceModeHighlightBtn) {
+      surfaceModeHighlightBtn.addEventListener('click', function () {
+        surfaceEditorMode = 'highlight';
+        syncSurfaceEditorView();
+      });
+    }
+    if (surfaceBarCtrlBtn) {
+      surfaceBarCtrlBtn.addEventListener('click', function () {
+        surfaceIncludeControl = !surfaceIncludeControl;
+        renderAttackSurface();
+        renderInputList();
+        syncSurfaceEditorView();
+      });
+    }
+    if (surfaceViewCloseBtn) {
+      surfaceViewCloseBtn.addEventListener('click', function () {
+        setSurfaceView(false);
+      });
+    }
+
+    function clearStaleDecorationsBeforeReanalyze() {
+      clearSurfaceDecorations();
+      editorDecorations = editor.deltaDecorations(editorDecorations, []);
+      var m = editor.getModel();
+      if (m) monaco.editor.setModelMarkers(m, 'jsanalyze', []);
+    }
+
+    var beautifyFileBtn = document.getElementById('beautifyFileBtn');
+    if (beautifyFileBtn) {
+      beautifyFileBtn.addEventListener('click', function () {
+        if (!sanFormat || !activeFile || activeFile.source !== 'input' || !hasOwn(folderFiles, activeFile.path)) {
+          return;
+        }
+        var cur = folderFiles[activeFile.path];
+        var formatted = sanFormat.formatCode(activeFile.path, cur);
+        if (formatted === cur) return;
+        folderFiles[activeFile.path] = formatted;
+        if (!surfaceViewActive || surfaceEditorMode === 'highlight') {
+          settingEditorValue = true;
+          try {
+            editor.setValue(formatted);
+          } finally {
+            settingEditorValue = false;
+          }
+        }
+        clearStaleDecorationsBeforeReanalyze();
+        updateBeautifyButtons();
+        convertAll();
+      });
+    }
+
+    var beautifyAllBtn = document.getElementById('beautifyAllBtn');
+    if (beautifyAllBtn) {
+      beautifyAllBtn.addEventListener('click', function () {
+        if (!sanFormat || !folderFiles) return;
+        var keys = Object.keys(folderFiles);
+        var changed = 0;
+        for (var i = 0; i < keys.length; i++) {
+          var k = keys[i];
+          if (!/\.(html?|m?js|css)$/i.test(k)) continue;
+          if (!sanFormat.isMinified(folderFiles[k])) continue;
+          var formatted = sanFormat.formatCode(k, folderFiles[k]);
+          if (formatted !== folderFiles[k]) {
+            folderFiles[k] = formatted;
+            changed++;
+          }
+        }
+        if (!changed) return;
+        if (activeFile && activeFile.source === 'input' && hasOwn(folderFiles, activeFile.path) &&
+            (!surfaceViewActive || surfaceEditorMode === 'highlight')) {
+          settingEditorValue = true;
+          try {
+            editor.setValue(folderFiles[activeFile.path]);
+          } finally {
+            settingEditorValue = false;
+          }
+        }
+        clearStaleDecorationsBeforeReanalyze();
+        updateBeautifyButtons();
+        convertAll();
       });
     }
 
@@ -3265,13 +3512,33 @@
       });
     }
 
-    // --- Sidebar file filter -------------------------------------------
+    // --- Sidebar file filter & Attack Surface segment ------------------
     var fileFilterInput = document.getElementById('fileFilter');
     if (fileFilterInput) {
       fileFilterInput.addEventListener('input', function () {
         fileFilterQuery = fileFilterInput.value || '';
         renderFileList();
       });
+    }
+    var sidebarFilterAllBtn = document.getElementById('sidebarFilterAll');
+    var sidebarFilterSurfaceBtn = document.getElementById('sidebarFilterSurface');
+    function setSidebarSurfaceFilter(only) {
+      sidebarSurfaceOnly = !!only;
+      if (sidebarFilterAllBtn) {
+        sidebarFilterAllBtn.classList.toggle('active', !sidebarSurfaceOnly);
+        sidebarFilterAllBtn.setAttribute('aria-selected', !sidebarSurfaceOnly ? 'true' : 'false');
+      }
+      if (sidebarFilterSurfaceBtn) {
+        sidebarFilterSurfaceBtn.classList.toggle('active', sidebarSurfaceOnly);
+        sidebarFilterSurfaceBtn.setAttribute('aria-selected', sidebarSurfaceOnly ? 'true' : 'false');
+      }
+      renderInputList();
+    }
+    if (sidebarFilterAllBtn) {
+      sidebarFilterAllBtn.addEventListener('click', function () { setSidebarSurfaceFilter(false); });
+    }
+    if (sidebarFilterSurfaceBtn) {
+      sidebarFilterSurfaceBtn.addEventListener('click', function () { setSidebarSurfaceFilter(true); });
     }
 
     // --- Inline New File prototyping -----------------------------------
@@ -3322,6 +3589,15 @@
       }
     }
 
+    // --- GitHub repository import modal --------------------------------
+    var ghModalCtrl = sanGit ? sanGit.wireGitHubModal({
+      onLoaded: async function (files, label) {
+        dirHandle = null;
+        if (uiShell) uiShell.showCodeView();
+        await loadProjectFiles(files, label);
+      },
+    }) : null;
+
     // --- Keyboard shortcuts --------------------------------------------
     document.addEventListener('keydown', function (ev) {
       if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey &&
@@ -3344,8 +3620,11 @@
           jumpToNextFinding(ev.shiftKey ? -1 : 1);
         }
       } else if (ev.key === 'Escape') {
+        var ghModal = document.getElementById('githubModal');
         var modal = document.getElementById('acceptModal');
-        if (modal && modal.style.display !== 'none') {
+        if (ghModal && ghModal.style.display !== 'none') {
+          if (ghModalCtrl) ghModalCtrl.close();
+        } else if (modal && modal.style.display !== 'none') {
           closeCustomModal();
         } else if (newFileRow && newFileRow.classList.contains('visible')) {
           hideNewFileRow();
@@ -3356,6 +3635,14 @@
     // --- Shared project loader -----------------------------------------
     async function loadProjectFiles(filesMap, label) {
       if (diffMode) setDiffMode(false);
+      surfaceViewActive = false;
+      surfaceEditorMode = 'slice';
+      activeSurfaceSourceFilter = 'all';
+      activeSurfaceFileFilter = 'all';
+      surfaceShowCode = false;
+      surfaceFilterQuery = '';
+      surfaceHideMinified = false;
+      clearSurfaceDecorations();
       folderFiles = toNullProtoMap(filesMap);
       outputFiles = Object.create(null);
       activeSeverityFilter = 'all';
@@ -3366,6 +3653,7 @@
       nextFindingCursor = -1;
       fileFilterQuery = '';
       if (fileFilterInput) fileFilterInput.value = '';
+      setSidebarSurfaceFilter(false);
       currentFolderLabel = label || '';
       document.getElementById('folderName').textContent = currentFolderLabel;
       renderFileList();
@@ -3387,20 +3675,41 @@
         document.getElementById('downloadCurrent').disabled = true;
         updateConvertedToggle();
       }
+      syncSurfaceEditorView();
+      updateBeautifyButtons();
       await convertAll();
     }
 
     async function loadFileList(fileList, label) {
       var loaded = Object.create(null);
+      var zipLabel = null;
       for (var i = 0; i < fileList.length; i++) {
         var file = fileList[i];
         var relPath = file.webkitRelativePath || file.name;
+        if (/\.zip$/i.test(file.name) && sanGit) {
+          try {
+            setStatusPill('Extracting ' + file.name + '…', 'running');
+            var zBuf = await file.arrayBuffer();
+            var zRes = await sanGit.extractZipBuffer(zBuf);
+            var zKeys = Object.keys(zRes.files);
+            for (var zi = 0; zi < zKeys.length; zi++) {
+              loaded[zKeys[zi]] = zRes.files[zKeys[zi]];
+            }
+            if (!zipLabel) zipLabel = file.name;
+          } catch (zErr) {
+            setStatusPill('ZIP error: ' + (zErr && zErr.message ? zErr.message : 'invalid archive'), 'warn');
+          }
+          continue;
+        }
         if (!/\.(html?|m?js|css)$/i.test(relPath)) continue;
         loaded[relPath] = await file.text();
       }
       if (!Object.keys(loaded).length) return;
       dirHandle = null;
-      await loadProjectFiles(loaded, label || (Object.keys(loaded).length + ' file(s)'));
+      var effectiveLabel = (zipLabel && (!label || label === 'Dropped files'))
+        ? zipLabel
+        : (label || (Object.keys(loaded).length + ' file(s)'));
+      await loadProjectFiles(loaded, effectiveLabel);
     }
 
     // --- Open Folder (+ multi-file fallback for Firefox/Safari) --------
@@ -3512,6 +3821,19 @@
       }
     });
 
+    var downloadPatchBtn = document.getElementById('downloadPatch');
+    if (downloadPatchBtn) {
+      downloadPatchBtn.addEventListener('click', function () {
+        if (!sanGit || !Object.keys(outputFiles).length) return;
+        var patch = sanGit.buildUnifiedPatch(folderFiles, outputFiles);
+        if (!patch) return;
+        var slug = (currentFolderLabel || 'sanitizer-fixes')
+          .replace(/[^a-zA-Z0-9._-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'sanitizer-fixes';
+        downloadFile(slug + '.patch', patch, 'text/x-diff');
+      });
+    }
+
     function downloadFile(name, content, mimeType) {
       var blob = new Blob([content], { type: mimeType || 'text/plain' });
       var url = URL.createObjectURL(blob);
@@ -3530,12 +3852,14 @@
     // --- Auto-reconvert on edit -----------------------------------------
     var reconvertTimer = null;
     editor.onDidChangeModelContent(function () {
-      if (settingEditorValue || !activeFile || activeFile.source !== 'input') {
+      if (settingEditorValue || !activeFile || activeFile.source !== 'input' ||
+          (surfaceViewActive && surfaceEditorMode === 'slice')) {
         return;
       }
       if (folderFiles[activeFile.path] !== undefined) {
         folderFiles[activeFile.path] = editor.getValue();
       }
+      updateBeautifyButtons();
       clearTimeout(reconvertTimer);
       reconvertTimer = setTimeout(convertAll, 500);
     });

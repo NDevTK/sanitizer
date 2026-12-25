@@ -137,6 +137,7 @@ function createTokenizer(source, filename, options) {
   const htmlComments = !(options && options.module);
   const compileRegExp = !(options && options.compileRegExp === false);
   const validateRegExp = !!(options && options.validateRegExp === true);
+  const commentsOut = (options && Array.isArray(options.comments)) ? options.comments : null;
 
   let pos = 0;
   let curLine = 1;
@@ -235,8 +236,13 @@ function createTokenizer(source, filename, options) {
     lineBreakBefore = false;
     // Hashbang at byte 0 (`#!...`).
     if (pos === 0 && len >= 2 && src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {
+      const cStart = pos;
+      const cStartLoc = commentsOut ? curLoc() : null;
       pos = 2;
       skipLineComment();
+      if (commentsOut) {
+        commentsOut.push({ kind: 'hashbang', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: false });
+      }
     }
     while (pos < len) {
       const cc = src.charCodeAt(pos);
@@ -252,12 +258,20 @@ function createTokenizer(source, filename, options) {
       if (cc === 47) { // '/'
         const nx = pos + 1 < len ? src.charCodeAt(pos + 1) : -1;
         if (nx === 47) { // '//'
+          const cStart = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 2;
           skipLineComment();
+          if (commentsOut) {
+            commentsOut.push({ kind: 'line', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
         if (nx === 42) { // '/*'
           const startPos = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 2;
           let closed = false;
           while (pos < len) {
@@ -275,6 +289,9 @@ function createTokenizer(source, filename, options) {
             }
           }
           if (!closed) bad('Unterminated comment', startPos);
+          else if (commentsOut) {
+            commentsOut.push({ kind: 'block', start: startPos, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
         break;
@@ -285,8 +302,14 @@ function createTokenizer(source, filename, options) {
             src.charCodeAt(pos + 1) === 33 &&
             src.charCodeAt(pos + 2) === 45 &&
             src.charCodeAt(pos + 3) === 45) {
+          const cStart = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 4;
           skipLineComment();
+          if (commentsOut) {
+            commentsOut.push({ kind: 'html', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
         // Annex B HTML close comment `-->`: only where nothing but
@@ -294,8 +317,14 @@ function createTokenizer(source, filename, options) {
         if (cc === 45 && (lineBreakBefore || atInputStart) && pos + 2 < len &&
             src.charCodeAt(pos + 1) === 45 &&
             src.charCodeAt(pos + 2) === 62) {
+          const cStart = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 3;
           skipLineComment();
+          if (commentsOut) {
+            commentsOut.push({ kind: 'html', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
       }
@@ -627,6 +656,11 @@ function createTokenizer(source, filename, options) {
     lineStart = afterTok.end - afterTok.loc.end.column;
     lineBreakBefore = false;
     const startPos = pos;
+    if (commentsOut) {
+      while (commentsOut.length > 0 && commentsOut[commentsOut.length - 1].start >= startPos) {
+        commentsOut.pop();
+      }
+    }
     const startLoc = curLoc();
     let cooked = '';
     let invalid = null;
@@ -686,6 +720,11 @@ function createTokenizer(source, filename, options) {
     lineStart = tok.start - tok.loc.start.column;
     lineBreakBefore = tok.nl;
     const startPos = pos;
+    if (commentsOut) {
+      while (commentsOut.length > 0 && commentsOut[commentsOut.length - 1].start >= startPos) {
+        commentsOut.pop();
+      }
+    }
     const startLoc = curLoc();
     pos++; // opening '/'
     const patStart = pos;

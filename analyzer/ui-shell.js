@@ -164,6 +164,27 @@
       if (mobileMq.matches) setControlsOpen(false);
     });
   }
+  var openGitHubEl = document.getElementById('openGitHub');
+  if (openGitHubEl) {
+    openGitHubEl.addEventListener('click', function () {
+      if (mobileMq.matches) setControlsOpen(false);
+    });
+  }
+  var beautifyAllEl = document.getElementById('beautifyAllBtn');
+  if (beautifyAllEl) {
+    beautifyAllEl.addEventListener('click', function () {
+      if (mobileMq.matches) {
+        setControlsOpen(false);
+        setMobileView('code');
+      }
+    });
+  }
+  var downloadPatchEl = document.getElementById('downloadPatch');
+  if (downloadPatchEl) {
+    downloadPatchEl.addEventListener('click', function () {
+      if (mobileMq.matches) setControlsOpen(false);
+    });
+  }
   var applyContextEl = document.getElementById('applyContextUrl');
   var contextUrlEl = document.getElementById('contextUrl');
   if (applyContextEl) {
@@ -200,7 +221,9 @@
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Escape' && isControlsOpen()) {
       var acceptModal = document.getElementById('acceptModal');
-      if (acceptModal && acceptModal.style.display !== 'none') return;
+      var ghModal = document.getElementById('githubModal');
+      if ((acceptModal && acceptModal.style.display !== 'none') ||
+          (ghModal && ghModal.style.display !== 'none')) return;
       ev.preventDefault();
       setControlsOpen(false);
       if (controlsToggle) controlsToggle.focus();
@@ -424,5 +447,528 @@
         fn(compactMq.matches);
       }
     },
+  };
+
+  // --- Attack Surface Multi-File Helpers & Panel Renderer --------------
+  function hasOwnKey(obj, k) {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, k);
+  }
+
+  function fileMetaMap(slice) {
+    var map = Object.create(null);
+    if (slice && Array.isArray(slice.files)) {
+      for (var i = 0; i < slice.files.length; i++) {
+        map[slice.files[i].file] = slice.files[i];
+      }
+    }
+    return map;
+  }
+
+  function hiddenControlCount(slice, state, fileFilter) {
+    if (!slice || !Array.isArray(slice.statements)) return 0;
+    var meta = fileMetaMap(slice);
+    var ff = fileFilter != null ? fileFilter : (state.fileFilter || 'all');
+    var n = 0;
+    for (var i = 0; i < slice.statements.length; i++) {
+      var st = slice.statements[i];
+      if (!st || st.dependence !== 'control') continue;
+      if (ff && ff !== 'all' && st.file !== ff) continue;
+      if (state.hideMinified && meta[st.file] && meta[st.file].isMinified) continue;
+      if (state.sourceFilter !== 'all' &&
+          (!Array.isArray(st.sources) || st.sources.indexOf(state.sourceFilter) === -1)) continue;
+      n++;
+    }
+    return n;
+  }
+
+  function fileStats(slice, state) {
+    var out = Object.create(null);
+    if (!slice || !Array.isArray(slice.statements)) return out;
+    var meta = fileMetaMap(slice);
+    for (var i = 0; i < slice.statements.length; i++) {
+      var st = slice.statements[i];
+      if (!st || !st.file) continue;
+      if (!state.includeControl && st.dependence === 'control') continue;
+      if (state.hideMinified && meta[st.file] && meta[st.file].isMinified) continue;
+      if (state.sourceFilter !== 'all' &&
+          (!Array.isArray(st.sources) || st.sources.indexOf(state.sourceFilter) === -1)) continue;
+      var rec = out[st.file];
+      if (!rec) {
+        rec = out[st.file] = {
+          file: st.file,
+          meta: meta[st.file] || null,
+          stmtCount: 0,
+          sinkIds: Object.create(null),
+          sinkCount: 0,
+          sources: Object.create(null),
+          stmts: [],
+        };
+      }
+      rec.stmtCount++;
+      rec.stmts.push(st);
+      if (Array.isArray(st.sinkFlowIds)) {
+        for (var si = 0; si < st.sinkFlowIds.length; si++) {
+          var sid = st.sinkFlowIds[si];
+          if (!rec.sinkIds[sid]) { rec.sinkIds[sid] = 1; rec.sinkCount++; }
+        }
+      }
+      if (Array.isArray(st.sources)) {
+        for (var k = 0; k < st.sources.length; k++) rec.sources[st.sources[k]] = 1;
+      }
+    }
+    return out;
+  }
+
+  function relevanceRank(item) {
+    if (!item) return 9;
+    if (item.hasSink || (Array.isArray(item.sinkFlowIds) && item.sinkFlowIds.length > 0)) return 0;
+    if (item.hasEscape || (Array.isArray(item.escapeIds) && item.escapeIds.length > 0)) return 1;
+    if (item.dependence === 'both') return 2;
+    if (item.dependence === 'data') return 3;
+    return 4;
+  }
+
+  function compareByLocation(a, b) {
+    var af = (a && (a.file || (a.location && a.location.file))) || '';
+    var bf = (b && (b.file || (b.location && b.location.file))) || '';
+    if (af !== bf) return af < bf ? -1 : 1;
+    var al = (a && a.location && a.location.line) || 0;
+    var bl = (b && b.location && b.location.line) || 0;
+    return al - bl;
+  }
+
+  function sortSurfaceItems(list, sortBy) {
+    var copy = list.slice();
+    if (sortBy === 'file') {
+      copy.sort(compareByLocation);
+    } else {
+      copy.sort(function (a, b) {
+        var r = relevanceRank(a) - relevanceRank(b);
+        return r !== 0 ? r : compareByLocation(a, b);
+      });
+    }
+    return copy;
+  }
+
+  function buildFileSliceText(slice, state, folderFiles, filePath) {
+    var stats = fileStats(slice, state);
+    var rec = stats[filePath];
+    if (!rec || !rec.stmts.length) {
+      return '// No attacker-affected code in ' + filePath + ' under current filters.\n' +
+        '// Pick a file from the Attack Surface sidebar filter or toggle Control-Flow: On.\n';
+    }
+    var meta = rec.meta;
+    var srcText = hasOwnKey(folderFiles, filePath) ? String(folderFiles[filePath]) : '';
+    var srcLines = srcText ? srcText.split(/\r?\n/) : [];
+    var stmts = rec.stmts.slice().sort(compareByLocation);
+    var blocks = [];
+    if (meta && meta.isMinified && Array.isArray(meta.ranges) && meta.ranges.length &&
+        state.includeControl && state.sourceFilter === 'all') {
+      blocks.push(meta.code || '');
+    } else {
+      var spans = [];
+      for (var i = 0; i < stmts.length; i++) {
+        var st = stmts[i];
+        var l0 = (st.location && st.location.line) || 0;
+        var l1 = (st.location && st.location.endLine && st.location.endLine >= l0) ? st.location.endLine : l0;
+        if ((meta && meta.isMinified) || !srcLines.length) {
+          blocks.push('// line ' + l0 + ' [' + (st.hasSink ? 'sink' : st.dependence) + ': ' +
+            (st.sources || []).join(', ') + ']\n' + (st.code || st.snippet || ''));
+          continue;
+        }
+        if (l0 > 0) {
+          var last = spans.length ? spans[spans.length - 1] : null;
+          if (last && l0 <= last.end + 1) {
+            if (l1 > last.end) last.end = l1;
+          } else {
+            spans.push({ start: l0, end: l1 });
+          }
+        }
+      }
+      for (var si = 0; si < spans.length; si++) {
+        var sp = spans[si];
+        var chunk = srcLines.slice(Math.max(0, sp.start - 1), Math.min(srcLines.length, sp.end)).join('\n');
+        var label = sp.start === sp.end ? ('line ' + sp.start) : ('lines ' + sp.start + '-' + sp.end);
+        blocks.push('// ' + label + '\n' + chunk);
+      }
+    }
+    var srcs = Object.keys(rec.sources).sort().join(', ');
+    var hdr = '// === Attack Surface: ' + filePath + ' (' + rec.stmtCount + ' stmt(s), ' +
+      rec.sinkCount + ' sink(s)' + (srcs ? ' | sources: ' + srcs : '') + ') ===\n\n';
+    return hdr + blocks.join('\n\n') + '\n';
+  }
+
+  function buildFilteredSliceText(slice, state, filteredStmts) {
+    if (state.sourceFilter === 'all' && state.fileFilter === 'all' &&
+        state.includeControl && !state.hideMinified && !state.query.trim() &&
+        typeof slice.code === 'string') {
+      return slice.code;
+    }
+    var byFile = Object.create(null);
+    for (var i = 0; i < filteredStmts.length; i++) {
+      var st = filteredStmts[i];
+      var f = st.file || '<unknown>';
+      if (!byFile[f]) byFile[f] = [];
+      byFile[f].push(st);
+    }
+    var files = Object.keys(byFile).sort();
+    var sections = [];
+    for (var fi = 0; fi < files.length; fi++) {
+      var fname = files[fi];
+      var items = byFile[fname].slice().sort(compareByLocation);
+      var chunks = [];
+      for (var ji = 0; ji < items.length; ji++) {
+        var it = items[ji];
+        var l0 = it.location ? it.location.line : 0;
+        var l1 = it.location && it.location.endLine ? it.location.endLine : l0;
+        chunks.push('// line ' + (l0 === l1 ? l0 : (l0 + '-' + l1)) +
+          ' [' + (it.hasSink ? 'sink' : it.dependence) + ': ' + (it.sources || []).join(', ') + ']\n' +
+          (it.code || it.snippet || ''));
+      }
+      sections.push('// === ' + fname + ' ===\n' + chunks.join('\n\n'));
+    }
+    return sections.join('\n\n');
+  }
+
+  function renderPanel(container, slice, state, cb) {
+    var prevActive = document.activeElement;
+    var restoreSearch = !!(prevActive && prevActive.dataset && prevActive.dataset.surfaceSearch === '1');
+    var prevStart = restoreSearch ? prevActive.selectionStart : null;
+    var prevEnd = restoreSearch ? prevActive.selectionEnd : null;
+
+    container.replaceChildren();
+    var sound = slice.soundness || {};
+    var metaMap = fileMetaMap(slice);
+    var allFiles = Array.isArray(slice.files) ? slice.files : [];
+    var allSources = Array.isArray(slice.sources) ? slice.sources : [];
+    var minifiedCount = 0;
+    for (var mi = 0; mi < allFiles.length; mi++) {
+      if (allFiles[mi].isMinified) minifiedCount++;
+    }
+    if (minifiedCount === 0) state.hideMinified = false;
+    if (state.sourceFilter !== 'all' && allSources.indexOf(state.sourceFilter) === -1) state.sourceFilter = 'all';
+    if (state.fileFilter !== 'all' && !metaMap[state.fileFilter]) state.fileFilter = 'all';
+
+    var q = (state.query || '').trim().toLowerCase();
+    function matches(item) {
+      if (!item) return false;
+      if (!state.includeControl && item.dependence === 'control') return false;
+      if (state.fileFilter !== 'all' && item.file !== state.fileFilter) return false;
+      if (state.hideMinified && metaMap[item.file] && metaMap[item.file].isMinified) return false;
+      if (state.sourceFilter !== 'all' &&
+          (!Array.isArray(item.sources) || item.sources.indexOf(state.sourceFilter) === -1)) return false;
+      if (q) {
+        var hay = [
+          item.file || '',
+          item.name || '',
+          item.functionName || '',
+          item.dependence || '',
+          item.hasSink ? 'sink' : '',
+          item.hasEscape ? 'escape' : '',
+          (item.sources || []).join(' '),
+          item.snippet || '',
+        ].join(' ').toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    }
+
+    var filteredFns = sortSurfaceItems((slice.functions || []).filter(matches), state.sortBy);
+    var filteredStmts = sortSurfaceItems((slice.statements || []).filter(matches), state.sortBy);
+
+    var shownFiles = Object.create(null);
+    var shownSinks = Object.create(null);
+    var shownFileCount = 0;
+    var shownSinkCount = 0;
+    for (var si = 0; si < filteredStmts.length; si++) {
+      var st0 = filteredStmts[si];
+      if (st0.file && !shownFiles[st0.file]) { shownFiles[st0.file] = 1; shownFileCount++; }
+      if (Array.isArray(st0.sinkFlowIds)) {
+        for (var k = 0; k < st0.sinkFlowIds.length; k++) {
+          if (!shownSinks[st0.sinkFlowIds[k]]) { shownSinks[st0.sinkFlowIds[k]] = 1; shownSinkCount++; }
+        }
+      }
+    }
+
+    var hiddenCtrl = hiddenControlCount(slice, state, state.fileFilter);
+
+    // Primary sticky toolbar
+    var bar = document.createElement('div');
+    bar.className = 'panel-toolbar';
+
+    var sumLabel = document.createElement('span');
+    sumLabel.className = 'row-sub';
+    sumLabel.style.marginTop = '0';
+    sumLabel.textContent = shownFileCount + '/' + allFiles.length + ' file(s) · ' +
+      filteredFns.length + ' fn(s) · ' + filteredStmts.length + ' stmt(s) · ' +
+      shownSinkCount + ' sink(s)' +
+      (sound.provablyComplete ? '' : ' (soundness assumptions present)');
+    bar.appendChild(sumLabel);
+
+    var sp = document.createElement('span');
+    sp.className = 'spacer';
+    bar.appendChild(sp);
+
+    var openEdBtn = document.createElement('button');
+    openEdBtn.className = 'btn-mini primary-mini';
+    openEdBtn.type = 'button';
+    openEdBtn.textContent = 'Open in Editor View';
+    openEdBtn.title = 'Inspect the active file\'s Attack Surface slice full-screen in Monaco';
+    openEdBtn.addEventListener('click', function () {
+      cb.onOpenEditorView(state.fileFilter !== 'all' ? state.fileFilter : null);
+    });
+    bar.appendChild(openEdBtn);
+
+    var ctrlBtn = document.createElement('button');
+    ctrlBtn.className = 'btn-mini' + (state.includeControl ? ' active' : '');
+    ctrlBtn.type = 'button';
+    ctrlBtn.textContent = state.includeControl
+      ? 'Control-Flow: On'
+      : ('Control-Flow: Off' + (hiddenCtrl > 0 ? ' (+' + hiddenCtrl + ')' : ''));
+    ctrlBtn.addEventListener('click', function () {
+      state.includeControl = !state.includeControl;
+      cb.onStateChange();
+    });
+    bar.appendChild(ctrlBtn);
+
+    var sortBtn = document.createElement('button');
+    sortBtn.className = 'btn-mini';
+    sortBtn.type = 'button';
+    sortBtn.textContent = state.sortBy === 'relevance' ? 'Sort: Relevance' : 'Sort: File';
+    sortBtn.title = 'Toggle between Relevance (sinks first) and File/Line order';
+    sortBtn.addEventListener('click', function () {
+      state.sortBy = state.sortBy === 'relevance' ? 'file' : 'relevance';
+      cb.onStateChange();
+    });
+    bar.appendChild(sortBtn);
+
+    if (minifiedCount > 0) {
+      var minBtn = document.createElement('button');
+      minBtn.className = 'btn-mini' + (state.hideMinified ? ' active' : '');
+      minBtn.type = 'button';
+      minBtn.textContent = 'Hide Minified (' + minifiedCount + ')';
+      minBtn.addEventListener('click', function () {
+        state.hideMinified = !state.hideMinified;
+        cb.onStateChange();
+      });
+      bar.appendChild(minBtn);
+    }
+
+    var viewBtn = document.createElement('button');
+    viewBtn.className = 'btn-mini' + (state.showCode ? ' active' : '');
+    viewBtn.type = 'button';
+    viewBtn.textContent = state.showCode ? 'Show List' : 'View Slice Code';
+    viewBtn.addEventListener('click', function () {
+      state.showCode = !state.showCode;
+      cb.onStateChange();
+    });
+    bar.appendChild(viewBtn);
+
+    var copyBtn = document.createElement('button');
+    copyBtn.className = 'btn-mini';
+    copyBtn.type = 'button';
+    copyBtn.textContent = 'Copy Slice';
+    copyBtn.addEventListener('click', function () {
+      cb.onCopy(buildFilteredSliceText(slice, state, filteredStmts), copyBtn, 'Copy Slice');
+    });
+    bar.appendChild(copyBtn);
+
+    var searchIn = document.createElement('input');
+    searchIn.type = 'search';
+    searchIn.className = 'finding-search';
+    searchIn.dataset.surfaceSearch = '1';
+    searchIn.placeholder = 'Filter surface…';
+    searchIn.setAttribute('aria-label', 'Filter attack surface');
+    searchIn.value = state.query || '';
+    searchIn.addEventListener('input', function () {
+      state.query = searchIn.value || '';
+      cb.onStateChange();
+    });
+    bar.appendChild(searchIn);
+    container.appendChild(bar);
+
+    if (restoreSearch) {
+      searchIn.focus();
+      if (prevStart != null && prevEnd != null) {
+        searchIn.setSelectionRange(prevStart, prevEnd);
+      }
+    }
+
+    // Secondary filter bar: Files (multi-file) + Sources
+    if (allFiles.length > 1 || allSources.length > 0) {
+      var filterBar = document.createElement('div');
+      filterBar.className = 'panel-toolbar panel-subbar';
+
+      if (allFiles.length > 1) {
+        var allFileChip = document.createElement('button');
+        allFileChip.type = 'button';
+        allFileChip.className = 'btn-mini' + (state.fileFilter === 'all' ? ' active' : '');
+        allFileChip.textContent = 'All Files (' + allFiles.length + ')';
+        allFileChip.addEventListener('click', function () {
+          state.fileFilter = 'all';
+          cb.onStateChange();
+        });
+        filterBar.appendChild(allFileChip);
+
+        for (var fi = 0; fi < allFiles.length; fi++) {
+          (function (fEnt) {
+            if (state.hideMinified && fEnt.isMinified) return;
+            var chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'btn-mini' + (state.fileFilter === fEnt.file ? ' active' : '');
+            var shortName = fEnt.file.length > 26 ? ('…' + fEnt.file.slice(-24)) : fEnt.file;
+            chip.textContent = shortName + (fEnt.isMinified ? ' [min]' : '') +
+              (fEnt.sinkCount > 0 ? ' (' + fEnt.sinkCount + ')' : '');
+            chip.title = fEnt.file + ' — ' + fEnt.statementCount + ' stmt(s), ' + fEnt.sinkCount + ' sink(s)';
+            chip.addEventListener('click', function () {
+              state.fileFilter = fEnt.file;
+              cb.onStateChange();
+            });
+            filterBar.appendChild(chip);
+          })(allFiles[fi]);
+        }
+      }
+
+      if (allSources.length > 0) {
+        var srcList = ['all'].concat(allSources);
+        for (var ci = 0; ci < srcList.length; ci++) {
+          (function (srcName) {
+            var sChip = document.createElement('button');
+            sChip.type = 'button';
+            sChip.className = 'filter-pill' + (state.sourceFilter === srcName ? ' active' : '');
+            sChip.textContent = srcName === 'all' ? 'All Sources' : srcName;
+            sChip.addEventListener('click', function () {
+              state.sourceFilter = srcName;
+              cb.onStateChange();
+            });
+            filterBar.appendChild(sChip);
+          })(srcList[ci]);
+        }
+      }
+
+      container.appendChild(filterBar);
+    }
+
+    if (state.showCode) {
+      var slicePre = document.createElement('pre');
+      slicePre.className = 'fetch-meta surface-code';
+      slicePre.textContent = buildFilteredSliceText(slice, state, filteredStmts) || '// No matching attacker-affected statements';
+      container.appendChild(slicePre);
+      return;
+    }
+
+    if (!filteredFns.length && !filteredStmts.length) {
+      var none = document.createElement('div');
+      none.className = 'empty-hint';
+      none.textContent = (!state.includeControl && hiddenCtrl > 0)
+        ? ('No direct data-flow statements match — ' + hiddenCtrl + ' control-flow statement(s) hidden (toggle Control-Flow: On).')
+        : 'No attack surface items match the current filters';
+      container.appendChild(none);
+      return;
+    }
+
+    if (filteredFns.length > 0) {
+      var fnHdr = document.createElement('div');
+      fnHdr.className = 'surface-section-head';
+      fnHdr.textContent = 'Affected Functions (' + filteredFns.length + ')';
+      container.appendChild(fnHdr);
+      for (var fni = 0; fni < filteredFns.length; fni++) {
+        (function (fnItem) {
+          var fnRow = document.createElement('div');
+          fnRow.className = 'row';
+          var fnHead = document.createElement('div');
+          fnHead.className = 'row-head';
+          var depTag = document.createElement('span');
+          depTag.className = 'severity ' + (fnItem.sinkFlowIds && fnItem.sinkFlowIds.length ? 'high' : (fnItem.dependence === 'control' ? 'low' : 'medium'));
+          depTag.textContent = (fnItem.sinkFlowIds && fnItem.sinkFlowIds.length) ? 'sink' : fnItem.dependence;
+          fnHead.appendChild(depTag);
+          var fnNameEl = document.createElement('span');
+          fnNameEl.className = 'rejected-reason';
+          fnNameEl.textContent = fnItem.name ? ('fn ' + fnItem.name + '()') : '<anonymous fn>';
+          fnHead.appendChild(fnNameEl);
+          var srcTag = document.createElement('span');
+          srcTag.className = 'row-sub';
+          srcTag.style.marginTop = '0';
+          srcTag.textContent = '[' + (fnItem.sources || []).join(', ') + '] · ' + fnItem.statementCount + ' stmt(s)';
+          fnHead.appendChild(srcTag);
+          if (fnItem.location && fnItem.location.file) {
+            var fnLoc = document.createElement('span');
+            fnLoc.className = 'row-loc';
+            fnLoc.textContent = fnItem.location.file + (fnItem.location.line ? ':' + fnItem.location.line : '');
+            fnHead.appendChild(fnLoc);
+          }
+          fnRow.appendChild(fnHead);
+          if (fnItem.snippet) {
+            var fnSnip = document.createElement('div');
+            fnSnip.className = 'fetch-meta';
+            fnSnip.textContent = fnItem.snippet;
+            fnRow.appendChild(fnSnip);
+          }
+          fnRow.addEventListener('click', function () {
+            if (fnItem.location && fnItem.location.file) {
+              cb.onJump(fnItem.location.file, fnItem.location.line);
+            }
+          });
+          container.appendChild(fnRow);
+        })(filteredFns[fni]);
+      }
+    }
+
+    var stHdr = document.createElement('div');
+    stHdr.className = 'surface-section-head';
+    stHdr.textContent = 'Affected Statements (' + filteredStmts.length + ')';
+    container.appendChild(stHdr);
+
+    for (var sti = 0; sti < filteredStmts.length; sti++) {
+      (function (st) {
+        var stRow = document.createElement('div');
+        stRow.className = 'row';
+        var stHead = document.createElement('div');
+        stHead.className = 'row-head';
+        var stDep = document.createElement('span');
+        stDep.className = 'severity ' + (st.hasSink ? 'critical' : (st.hasEscape ? 'high' : (st.dependence === 'control' ? 'low' : 'medium')));
+        stDep.textContent = st.hasSink ? 'sink' : (st.hasEscape ? 'escape' : st.dependence);
+        stHead.appendChild(stDep);
+        var stSrc = document.createElement('span');
+        stSrc.className = 'rejected-reason';
+        stSrc.textContent = (st.sources || []).join(', ');
+        stHead.appendChild(stSrc);
+        if (st.functionName) {
+          var inFn = document.createElement('span');
+          inFn.className = 'row-sub';
+          inFn.style.marginTop = '0';
+          inFn.textContent = 'in ' + st.functionName + '()';
+          stHead.appendChild(inFn);
+        }
+        if (st.location && st.location.file) {
+          var stLoc = document.createElement('span');
+          stLoc.className = 'row-loc';
+          stLoc.textContent = st.location.file + (st.location.line ? ':' + st.location.line : '');
+          stHead.appendChild(stLoc);
+        }
+        stRow.appendChild(stHead);
+        if (st.snippet) {
+          var stSnip = document.createElement('div');
+          stSnip.className = 'fetch-meta';
+          stSnip.textContent = st.snippet;
+          stRow.appendChild(stSnip);
+        }
+        stRow.addEventListener('click', function () {
+          if (st.location && st.location.file) {
+            cb.onJump(st.location.file, st.location.line);
+          }
+        });
+        container.appendChild(stRow);
+      })(filteredStmts[sti]);
+    }
+  }
+
+  window.__sanSurface = {
+    fileMetaMap: fileMetaMap,
+    hiddenControlCount: hiddenControlCount,
+    fileStats: fileStats,
+    buildFileSliceText: buildFileSliceText,
+    buildFilteredSliceText: buildFilteredSliceText,
+    renderPanel: renderPanel,
   };
 })();

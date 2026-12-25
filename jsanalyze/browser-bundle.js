@@ -10117,7 +10117,7 @@ module.exports = Object.freeze({
 'use strict';
 
 const { buildModule, buildProjectModule } = require('./ir.js');
-const { parseModule } = require('./parse.js');
+const { parseModule, tokenize: tokenizeJs } = require('./parse.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT, defaultAcceptCopy } = require('./assumptions.js');
 const { freezeSet } = require('./immutable.js');
 const SMT = require('./smt.js');
@@ -11054,7 +11054,7 @@ const publicHtml = Object.freeze({
   NAMED_ENTITIES: HTML_ENTITIES.NAMED_ENTITIES,
 });
 const publicExternal = Object.freeze(Object.assign({}, EXTERNAL));
-const publicAst = Object.freeze(Object.assign({ parse: parseModule }, AST));
+const publicAst = Object.freeze(Object.assign({ parse: parseModule, tokenize: tokenizeJs }, AST));
 
 module.exports = Object.freeze({
   analyze,
@@ -13269,6 +13269,7 @@ function createTokenizer(source, filename, options) {
   const htmlComments = !(options && options.module);
   const compileRegExp = !(options && options.compileRegExp === false);
   const validateRegExp = !!(options && options.validateRegExp === true);
+  const commentsOut = (options && Array.isArray(options.comments)) ? options.comments : null;
 
   let pos = 0;
   let curLine = 1;
@@ -13367,8 +13368,13 @@ function createTokenizer(source, filename, options) {
     lineBreakBefore = false;
     // Hashbang at byte 0 (`#!...`).
     if (pos === 0 && len >= 2 && src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {
+      const cStart = pos;
+      const cStartLoc = commentsOut ? curLoc() : null;
       pos = 2;
       skipLineComment();
+      if (commentsOut) {
+        commentsOut.push({ kind: 'hashbang', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: false });
+      }
     }
     while (pos < len) {
       const cc = src.charCodeAt(pos);
@@ -13384,12 +13390,20 @@ function createTokenizer(source, filename, options) {
       if (cc === 47) { // '/'
         const nx = pos + 1 < len ? src.charCodeAt(pos + 1) : -1;
         if (nx === 47) { // '//'
+          const cStart = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 2;
           skipLineComment();
+          if (commentsOut) {
+            commentsOut.push({ kind: 'line', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
         if (nx === 42) { // '/*'
           const startPos = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 2;
           let closed = false;
           while (pos < len) {
@@ -13407,6 +13421,9 @@ function createTokenizer(source, filename, options) {
             }
           }
           if (!closed) bad('Unterminated comment', startPos);
+          else if (commentsOut) {
+            commentsOut.push({ kind: 'block', start: startPos, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
         break;
@@ -13417,8 +13434,14 @@ function createTokenizer(source, filename, options) {
             src.charCodeAt(pos + 1) === 33 &&
             src.charCodeAt(pos + 2) === 45 &&
             src.charCodeAt(pos + 3) === 45) {
+          const cStart = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 4;
           skipLineComment();
+          if (commentsOut) {
+            commentsOut.push({ kind: 'html', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
         // Annex B HTML close comment `-->`: only where nothing but
@@ -13426,8 +13449,14 @@ function createTokenizer(source, filename, options) {
         if (cc === 45 && (lineBreakBefore || atInputStart) && pos + 2 < len &&
             src.charCodeAt(pos + 1) === 45 &&
             src.charCodeAt(pos + 2) === 62) {
+          const cStart = pos;
+          const cStartLoc = commentsOut ? curLoc() : null;
+          const cNl = lineBreakBefore;
           pos += 3;
           skipLineComment();
+          if (commentsOut) {
+            commentsOut.push({ kind: 'html', start: cStart, end: pos, loc: { start: cStartLoc, end: curLoc() }, nl: cNl });
+          }
           continue;
         }
       }
@@ -13759,6 +13788,11 @@ function createTokenizer(source, filename, options) {
     lineStart = afterTok.end - afterTok.loc.end.column;
     lineBreakBefore = false;
     const startPos = pos;
+    if (commentsOut) {
+      while (commentsOut.length > 0 && commentsOut[commentsOut.length - 1].start >= startPos) {
+        commentsOut.pop();
+      }
+    }
     const startLoc = curLoc();
     let cooked = '';
     let invalid = null;
@@ -13818,6 +13852,11 @@ function createTokenizer(source, filename, options) {
     lineStart = tok.start - tok.loc.start.column;
     lineBreakBefore = tok.nl;
     const startPos = pos;
+    if (commentsOut) {
+      while (commentsOut.length > 0 && commentsOut[commentsOut.length - 1].start >= startPos) {
+        commentsOut.pop();
+      }
+    }
     const startLoc = curLoc();
     pos++; // opening '/'
     const patStart = pos;
@@ -15120,10 +15159,12 @@ function parse(source, filename, options) {
   const sourceType = opts.sourceType || 'script';
   const isModule = sourceType === 'module';
   const src = String(source == null ? '' : source);
+  const commentsOut = opts.comments ? [] : null;
   const tz = createTokenizer(src, filename, {
     module: isModule,
     compileRegExp: opts.compileRegExp !== false,
     validateRegExp: opts.validateRegExp === true,
+    comments: commentsOut,
   });
   // When set, every token is appended as the grammar consumes it.
   const sink = opts.tokens ? [] : null;
@@ -18039,7 +18080,7 @@ function parse(source, filename, options) {
     fail('Duplicate `__proto__` fields are not allowed in object literals', first);
   }
 
-  if (error !== null) return { program: null, error, tokens: sink };
+  if (error !== null) return { program: null, error, tokens: sink, comments: commentsOut };
   if (sink !== null) sink.push(cur);
   const program = {
     type: 'Program',
@@ -18050,7 +18091,7 @@ function parse(source, filename, options) {
     end: src.length,
   };
   program._jsanalyzeFilename = filename;
-  return { program, error: null, tokens: sink };
+  return { program, error: null, tokens: sink, comments: commentsOut };
 }
 
 // --- Parse entry points -----------------------------------------------
@@ -18096,6 +18137,33 @@ function createTokenStream(source, filename, options) {
   };
 }
 
+// tokenize: grammar-driven ECMAScript tokens and comments (RegExp literals
+// vs division and template spans resolved by the real parser). Retries with
+// `sourceType: 'module'` when the caller did not specify `sourceType` and
+// script-mode parsing fails (e.g. top-level `await`). Never throws.
+function tokenize(source, filename, options) {
+  const opts = options || {};
+  let result = parse(source, filename, Object.assign({}, opts, {
+    tokens: true,
+    comments: true,
+    compileRegExp: false,
+  }));
+  if (result.error !== null && !opts.sourceType) {
+    const modResult = parse(source, filename, Object.assign({}, opts, {
+      sourceType: 'module',
+      tokens: true,
+      comments: true,
+      compileRegExp: false,
+    }));
+    if (modResult.error === null) result = modResult;
+  }
+  return {
+    tokens: result.tokens || [],
+    comments: result.comments || [],
+    error: result.error,
+  };
+}
+
 // --- Location helper (public) -----------------------------------------
 
 function locFromNode(node, filename) {
@@ -18119,6 +18187,7 @@ module.exports = {
   parseAuto,
   locFromNode,
   createTokenStream,
+  tokenize,
 };
 
   };

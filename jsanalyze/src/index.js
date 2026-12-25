@@ -20,7 +20,7 @@
 'use strict';
 
 const { buildModule, buildProjectModule } = require('./ir.js');
-const { parseModule } = require('./parse.js');
+const { parseModule, tokenize: tokenizeJs } = require('./parse.js');
 const { AssumptionTracker, REASONS, SEVERITIES, DEFAULT_ACCEPT, defaultAcceptCopy } = require('./assumptions.js');
 const { freezeSet } = require('./immutable.js');
 const SMT = require('./smt.js');
@@ -957,7 +957,7 @@ const publicHtml = Object.freeze({
   NAMED_ENTITIES: HTML_ENTITIES.NAMED_ENTITIES,
 });
 const publicExternal = Object.freeze(Object.assign({}, EXTERNAL));
-const publicAst = Object.freeze(Object.assign({ parse: parseModule }, AST));
+const publicAst = Object.freeze(Object.assign({ parse: parseModule, tokenize: tokenizeJs }, AST));
 
 module.exports = Object.freeze({
   analyze,

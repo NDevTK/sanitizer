@@ -63,9 +63,10 @@
   </div>
   <div class="toolbar-group toolbar-group-demos">
     <div class="drawer-section-label mobile-only">Curated Demos &amp; Project</div>
-    <button id="openFolder" type="button" title="Open a local project folder (or select files on browsers without folder picker)">Open Folder</button>
-    <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css" style="display:none;" />
-    <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 318 demos…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
+    <button id="openFolder" type="button" title="Open a local project folder, files, or .zip archive">Open Folder</button>
+    <button id="openGitHub" class="secondary" type="button" title="Import a public or private GitHub repository or subfolder">Import GitHub</button>
+    <input id="fileInput" type="file" multiple accept=".html,.htm,.js,.mjs,.css,.zip" style="display:none;" />
+    <input id="presetSearch" class="mode-select preset-search" type="search" placeholder="Search 318 demos (CVE, lib)…" aria-label="Filter curated demo presets" title="Filter curated demos by library name, CVE, or pattern" />
     <select id="demoPreset" class="mode-select" aria-label="Select curated demo preset" title="Load a curated security analysis example">
     <option value="default" selected>Demo: Full Page</option>
     <option value="json-postmessage">Demo: JSON.parse + postMessage</option>
@@ -391,6 +392,7 @@
     </optgroup>
     </select>
     <button id="resetDemo" class="secondary" type="button" title="Restore the selected interactive demo">Reset Demo</button>
+    <button id="beautifyAllBtn" class="secondary" type="button" style="display:none;" title="Format all minified JS/HTML/CSS files in this project">Beautify Minified</button>
     <span id="folderName" class="status"></span>
   </div>
 
@@ -424,6 +426,7 @@
     <div class="drawer-section-label mobile-only">Export &amp; Code</div>
     <button id="downloadCurrent" class="secondary" type="button" disabled>Download File</button>
     <button id="downloadAll" class="success" type="button" disabled>Download All</button>
+    <button id="downloadPatch" class="secondary" type="button" disabled title="Download a git apply compatible unified .patch of all safe DOM conversions">Export .patch</button>
     <button id="copy" class="secondary" type="button">Copy</button>
   </div>
 
@@ -453,12 +456,63 @@
   </div>
 </div>
 
+<!-- Modal: GitHub repository importer -->
+<div id="githubModal" class="modal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="githubModalTitle">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <span id="githubModalTitle">Import from GitHub</span>
+      <button id="githubModalClose" class="modal-close" type="button" aria-label="Close GitHub import modal">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-field">
+        <label class="modal-label" for="githubRepoInput">Repository URL or <code>owner/repo</code></label>
+        <input id="githubRepoInput" class="modal-input" type="text" placeholder="owner/repo or https://github.com/owner/repo/tree/main/src" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="github-examples">
+        <span class="github-examples-label">Examples:</span>
+        <button class="filter-pill github-example-btn" type="button" data-gh-repo="https://github.com/tastejs/todomvc/tree/master/examples/javascript-es5/dist">TodoMVC ES5</button>
+        <button class="filter-pill github-example-btn" type="button" data-gh-repo="hakimel/reveal.js">reveal.js</button>
+      </div>
+      <div class="modal-field-grid">
+        <div class="modal-field">
+          <label class="modal-label" for="githubBranchInput">Branch / Ref (optional)</label>
+          <input id="githubBranchInput" class="modal-input" type="text" placeholder="default branch" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="githubSubpathInput">Subpath (optional)</label>
+          <input id="githubSubpathInput" class="modal-input" type="text" placeholder="e.g. src or examples/app" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+      <div class="modal-field">
+        <label class="modal-label" for="githubTokenInput">Personal Access Token (optional)</label>
+        <input id="githubTokenInput" class="modal-input" type="password" placeholder="Leave blank for public repos (never saved)" autocomplete="off" />
+        <p class="modal-field-note">Public repos require no token. Fetches via GitHub API + raw.githubusercontent.com (CORS); you can also drop or upload any local <code>.zip</code> archive.</p>
+      </div>
+      <label class="modal-checkbox">
+        <input id="githubAutoBeautify" type="checkbox" checked />
+        <span>Auto-beautify minified JS/HTML</span>
+      </label>
+      <div id="githubModalStatus" class="github-modal-status" role="status" aria-live="polite"></div>
+    </div>
+    <div class="modal-foot modal-foot-actions">
+      <button id="githubUploadZipBtn" class="secondary" type="button" title="Select a local .zip archive or source files from disk">Upload .zip</button>
+      <span class="spacer"></span>
+      <button id="githubModalCancel" class="secondary" type="button">Cancel</button>
+      <button id="githubModalLoad" class="primary" type="button">Load Repo</button>
+    </div>
+  </div>
+</div>
+
 <div class="main">
 
   <!-- Left: input files + output files -->
   <aside class="sidebar" aria-label="Project files">
     <div class="sidebar-search">
       <input id="fileFilter" type="search" placeholder="Filter files… (Ctrl+K)" aria-label="Filter files" />
+    </div>
+    <div class="sidebar-filter-bar" role="tablist" aria-label="Filter file list">
+      <button id="sidebarFilterAll" class="sidebar-seg active" type="button" role="tab" aria-selected="true">All Files</button>
+      <button id="sidebarFilterSurface" class="sidebar-seg" type="button" role="tab" aria-selected="false">Attack Surface <span id="sidebarSurfaceCount" class="seg-count">0</span></button>
     </div>
     <div class="sidebar-section">
       <div class="section-header">
@@ -495,8 +549,21 @@
         <span id="editorFilename" class="filename">Open a folder or paste code directly</span>
         <div class="editor-bar-actions">
           <button id="nextFindingBtn" class="editor-toggle" type="button" style="display:none;" title="Jump to next security finding (F8 / Shift+F8)">Next Finding</button>
+          <button id="beautifyFileBtn" class="editor-toggle" type="button" style="display:none;" title="Format this JS, HTML, or CSS file in place">Beautify</button>
+          <button id="toggleSurfaceView" class="editor-toggle" type="button" style="display:none;" title="Inspect this file's attacker-affected Attack Surface slice in the main editor">Surface Slice</button>
           <button id="toggleDiffView" class="editor-toggle" type="button" style="display:none;" title="Compare original input and safe converted output side-by-side">Diff</button>
           <button id="toggleConvertedView" class="editor-toggle" type="button" style="display:none;"></button>
+        </div>
+      </div>
+      <div id="surfaceViewBar" class="surface-view-bar" style="display:none;">
+        <span id="surfaceViewSummary" class="surface-view-summary"></span>
+        <div class="surface-view-controls">
+          <div class="surface-mode-seg" role="group" aria-label="Attack Surface display mode">
+            <button id="surfaceModeSlice" class="surface-seg active" type="button">Slice Only</button>
+            <button id="surfaceModeHighlight" class="surface-seg" type="button">Highlight in File</button>
+          </div>
+          <button id="surfaceBarCtrlToggle" class="editor-toggle" type="button">Control-Flow: Off</button>
+          <button id="surfaceViewClose" class="icon-btn surface-view-close" type="button" title="Exit Surface View" aria-label="Exit Surface View">&times;</button>
         </div>
       </div>
       <div class="editor-stage">
@@ -603,6 +670,8 @@
 <script src="presets/external.js"></script>
 <script src="presets/insecure.js"></script>
 <script src="presets/index.js"></script>
+<script src="format.js"></script>
+<script src="git-loader.js"></script>
 <script src="ui-shell.js"></script>
 <script src="monaco-init.js"></script>
 </body>

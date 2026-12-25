@@ -1676,7 +1676,167 @@ body.resizing-dock .dock-resizer::after {
 }
 
 /* ==========================================================================
-   Monaco Editor Taint Line Decorations
+   Sidebar Surface Filter, Editor Surface View Bar & Beautify Indicator
+   ========================================================================== */
+
+.sidebar-filter-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.sidebar-seg {
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sidebar-seg:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.sidebar-seg.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.sidebar-seg .seg-count {
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.sidebar-seg.active .seg-count {
+  background: rgba(59, 130, 246, 0.25);
+  color: var(--accent-text);
+}
+
+.sidebar .file-item .badge.surface-sinks {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.sidebar .file-item .badge.surface-stmts {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.editor-toggle.is-minified {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.editor-toggle.is-minified:hover {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: var(--warn);
+}
+
+.surface-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  background: var(--bg-surface-2);
+  border-bottom: 1px solid var(--accent-border);
+  flex-shrink: 0;
+}
+
+.surface-view-summary {
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  color: var(--accent-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.surface-view-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.surface-mode-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  gap: 2px;
+}
+
+.surface-seg {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.71rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.surface-seg:hover {
+  color: var(--text-primary);
+}
+
+.surface-seg.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.surface-view-close {
+  width: 26px;
+  height: 26px;
+  font-size: 1.15rem;
+}
+
+.btn-mini.primary-mini {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.btn-mini.primary-mini:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #ffffff;
+}
+
+/* ==========================================================================
+   Monaco Editor Taint & Attack Surface Line Decorations
    ========================================================================== */
 
 .taint-decoration-critical {
@@ -1692,8 +1852,30 @@ body.resizing-dock .dock-resizer::after {
   background: rgba(59, 130, 246, 0.10) !important;
 }
 
+.surface-decoration-data {
+  background: rgba(59, 130, 246, 0.14) !important;
+}
+.surface-decoration-control {
+  background: rgba(245, 158, 11, 0.10) !important;
+}
+.surface-decoration-sink {
+  background: rgba(239, 68, 68, 0.17) !important;
+}
+.surface-inline-data {
+  background: rgba(59, 130, 246, 0.24);
+  border-bottom: 1px solid rgba(96, 165, 250, 0.7);
+}
+.surface-inline-control {
+  background: rgba(245, 158, 11, 0.18);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.65);
+}
+.surface-inline-sink {
+  background: rgba(239, 68, 68, 0.28);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.85);
+}
+
 /* ==========================================================================
-   Assumption Chooser Modal
+   Modals (Assumption Chooser & GitHub Repository Importer)
    ========================================================================== */
 
 .modal {
@@ -1775,6 +1957,12 @@ body.resizing-dock .dock-resizer::after {
   background: var(--bg-surface-2);
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-foot .spacer {
+  flex: 1;
 }
 
 .modal-foot button.success {
@@ -1792,6 +1980,161 @@ body.resizing-dock .dock-resizer::after {
 .modal-foot button.success:hover {
   background: var(--safe-hover);
   color: #ffffff;
+}
+
+.modal-foot button.primary {
+  height: 34px;
+  padding: 0 18px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.modal-foot button.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.modal-foot button.primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.modal-foot button.secondary {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 500;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.modal-foot button.secondary:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.modal-field {
+  margin-bottom: 12px;
+}
+
+.modal-field-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.modal-label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.modal-label code,
+.modal-field-note code {
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.modal-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+
+.modal-input:focus {
+  border-color: var(--accent);
+}
+
+.modal-input::placeholder {
+  color: var(--text-muted);
+}
+
+.modal-field-note {
+  margin: 5px 0 0 0;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.modal-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 0.8rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.modal-checkbox input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+.github-examples {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -4px 0 12px 0;
+}
+
+.github-examples-label {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+.github-modal-status {
+  margin-top: 10px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  min-height: 1.1em;
+}
+
+.github-modal-status:empty {
+  display: none;
+}
+
+.github-modal-status.error {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+}
+
+.github-modal-status.loading {
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+}
+
+.github-modal-status.ok {
+  color: var(--safe-text);
 }
 
 .accept-group {
@@ -1837,7 +2180,7 @@ body.resizing-dock .dock-resizer::after {
 /* Drag-and-drop overlay */
 
 body.drag-over::after {
-  content: 'Drop .html / .js / .css files to analyze';
+  content: 'Drop .html / .js / .css / .zip files to analyze';
   position: fixed;
   inset: 12px;
   border: 2px dashed var(--accent);
@@ -2032,13 +2375,21 @@ body.drag-over::after {
     order: 4;
   }
 
-  .toolbar-group-demos #resetDemo {
+  .toolbar-group-demos #openGitHub {
     order: 5;
+  }
+
+  .toolbar-group-demos #resetDemo {
+    order: 6;
+  }
+
+  .toolbar-group-demos #beautifyAllBtn {
+    order: 7;
   }
 
   .toolbar-group-demos #folderName {
     grid-column: 1 / -1;
-    order: 6;
+    order: 8;
     max-width: 100%;
   }
 
@@ -2107,10 +2458,6 @@ body.drag-over::after {
     grid-column: 1 / -1;
   }
 
-  .toolbar-group-export #copy {
-    grid-column: 1 / -1;
-  }
-
   .drawer-footer {
     display: block;
     padding: 12px 16px;
@@ -2158,7 +2505,7 @@ body.drag-over::after {
     border-right: 0;
   }
 
-  .sidebar-search + .sidebar-section {
+  .sidebar-filter-bar + .sidebar-section {
     flex: 0 1 auto;
     max-height: 55%;
   }
@@ -2176,6 +2523,16 @@ body.drag-over::after {
     height: 40px;
     font-size: 16px;
     padding: 0 12px;
+  }
+
+  .sidebar-filter-bar {
+    padding: 8px 12px;
+    gap: 6px;
+  }
+
+  .sidebar-seg {
+    height: 36px;
+    font-size: 0.8rem;
   }
 
   .sidebar .section-header {
@@ -2210,7 +2567,7 @@ body.drag-over::after {
     font-size: 1.15rem;
   }
 
-  /* Editor Bar on Mobile */
+  /* Editor Bar & Surface View Bar on Mobile */
   .editor-bar {
     flex-wrap: wrap;
     padding: 6px 10px;
@@ -2231,6 +2588,27 @@ body.drag-over::after {
     min-height: 32px;
     padding: 0 10px;
     font-size: 0.74rem;
+  }
+
+  .surface-view-bar {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  .surface-view-summary {
+    flex-basis: 100%;
+    white-space: normal;
+  }
+
+  .surface-seg {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 0.74rem;
+  }
+
+  .surface-view-close {
+    width: 32px;
+    height: 32px;
   }
 
   /* Inspector Results view on Mobile */
@@ -2385,7 +2763,7 @@ body.drag-over::after {
     margin-left: 0;
   }
 
-  /* Full-width bottom sheet for Assumption Modal */
+  /* Full-width bottom sheet for Modals */
   .modal {
     align-items: flex-end;
     padding: 0;
@@ -2393,7 +2771,7 @@ body.drag-over::after {
 
   .modal-dialog {
     width: 100%;
-    max-height: 85dvh;
+    max-height: 88dvh;
     border-radius: 16px 16px 0 0;
     border-bottom: 0;
     border-left: 0;
@@ -2409,6 +2787,26 @@ body.drag-over::after {
     height: 44px;
   }
 
+  .modal-field-grid {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .modal-input {
+    height: 44px;
+    font-size: 16px;
+    padding: 0 12px;
+  }
+
+  .modal-checkbox {
+    min-height: 40px;
+  }
+
+  .modal-checkbox input {
+    width: 18px;
+    height: 18px;
+  }
+
   .accept-reason {
     min-height: 44px;
     padding: 8px 10px;
@@ -2422,12 +2820,21 @@ body.drag-over::after {
 
   .modal-foot {
     padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    flex-wrap: wrap;
   }
 
-  .modal-foot button.success {
-    width: 100%;
+  .modal-foot .spacer {
+    display: none;
+  }
+
+  .modal-foot button.success,
+  .modal-foot button.primary,
+  .modal-foot button.secondary {
+    flex: 1;
     min-height: 44px;
-    font-size: 0.9rem;
+    padding: 0 10px;
+    font-size: 0.85rem;
+    white-space: nowrap;
   }
 }
 

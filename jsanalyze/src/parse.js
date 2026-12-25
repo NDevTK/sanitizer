@@ -306,10 +306,12 @@ function parse(source, filename, options) {
   const sourceType = opts.sourceType || 'script';
   const isModule = sourceType === 'module';
   const src = String(source == null ? '' : source);
+  const commentsOut = opts.comments ? [] : null;
   const tz = createTokenizer(src, filename, {
     module: isModule,
     compileRegExp: opts.compileRegExp !== false,
     validateRegExp: opts.validateRegExp === true,
+    comments: commentsOut,
   });
   // When set, every token is appended as the grammar consumes it.
   const sink = opts.tokens ? [] : null;
@@ -3225,7 +3227,7 @@ function parse(source, filename, options) {
     fail('Duplicate `__proto__` fields are not allowed in object literals', first);
   }
 
-  if (error !== null) return { program: null, error, tokens: sink };
+  if (error !== null) return { program: null, error, tokens: sink, comments: commentsOut };
   if (sink !== null) sink.push(cur);
   const program = {
     type: 'Program',
@@ -3236,7 +3238,7 @@ function parse(source, filename, options) {
     end: src.length,
   };
   program._jsanalyzeFilename = filename;
-  return { program, error: null, tokens: sink };
+  return { program, error: null, tokens: sink, comments: commentsOut };
 }
 
 // --- Parse entry points -----------------------------------------------
@@ -3282,6 +3284,33 @@ function createTokenStream(source, filename, options) {
   };
 }
 
+// tokenize: grammar-driven ECMAScript tokens and comments (RegExp literals
+// vs division and template spans resolved by the real parser). Retries with
+// `sourceType: 'module'` when the caller did not specify `sourceType` and
+// script-mode parsing fails (e.g. top-level `await`). Never throws.
+function tokenize(source, filename, options) {
+  const opts = options || {};
+  let result = parse(source, filename, Object.assign({}, opts, {
+    tokens: true,
+    comments: true,
+    compileRegExp: false,
+  }));
+  if (result.error !== null && !opts.sourceType) {
+    const modResult = parse(source, filename, Object.assign({}, opts, {
+      sourceType: 'module',
+      tokens: true,
+      comments: true,
+      compileRegExp: false,
+    }));
+    if (modResult.error === null) result = modResult;
+  }
+  return {
+    tokens: result.tokens || [],
+    comments: result.comments || [],
+    error: result.error,
+  };
+}
+
 // --- Location helper (public) -----------------------------------------
 
 function locFromNode(node, filename) {
@@ -3305,4 +3334,5 @@ module.exports = {
   parseAuto,
   locFromNode,
   createTokenStream,
+  tokenize,
 };
