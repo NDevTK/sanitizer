@@ -17,6 +17,7 @@ const {
   unionLabels,
   labelsLeq,
   cmpIds,
+  normalizeAssumptionIds,
   unionAssumptionIds,
   unionAssumptionIdArrays,
   freezeProvenance,
@@ -29,15 +30,37 @@ const {
   freezeSanitizedFor,
   mergeSanitizedFor,
   sanitizedForEqual,
+  sanitizedForLeq,
   typeChainIncludes,
   isUntypedOpaque,
   isPrimitiveOnlyOpaque,
+  formulaHasSym,
   SEMANTIC_FACETS,
   mergeVia,
   mergeProtoPath,
   mergeProductFacets,
   attachProductFacets,
 } = require('./product.js');
+
+const PLAIN_JS_OPAQUE_TYPES = new Set(['String', 'Number', 'Boolean', 'Object', 'Array', 'Function']);
+
+function isPlainJsTypeNames(typeNames) {
+  if (!typeNames || typeNames.size === 0) return true;
+  for (const t of typeNames) {
+    if (!PLAIN_JS_OPAQUE_TYPES.has(t)) return false;
+  }
+  return true;
+}
+
+function sameProtoAndKeySym(a, b) {
+  if ((a._keySourceSym || null) !== (b._keySourceSym || null)) return false;
+  const pa = a._protoPath;
+  const pb = b._protoPath;
+  if (pa === pb) return true;
+  if (!pa || !pb || pa.length !== pb.length) return false;
+  for (let i = 0; i < pa.length; i++) if (pa[i] !== pb[i]) return false;
+  return true;
+}
 const {
   BOTTOM_VALUE,
   EMPTY_CAPS,
@@ -151,9 +174,7 @@ function withAssumptionIds(value, ids) {
   const mergedIds = unionAssumptionIdArrays(value.assumptionIds, ids);
   const env = Object.assign({}, value);
   env.variants = Object.freeze(out);
-  env.assumptionIds = mergedIds
-    ? (Object.isFrozen(mergedIds) ? mergedIds : Object.freeze(mergedIds.slice()))
-    : EMPTY_IDS;
+  env.assumptionIds = mergedIds || EMPTY_IDS;
   return Object.freeze(env);
 }
 
@@ -521,7 +542,7 @@ function mergeDuplicateVariant(a, b, db, _memo) {
       if (mp === b.provenance && mIds === bIds && mVia === bVia && mPp === bPp) return storeDup(b);
       const base = Object.assign({}, a);
       base.provenance = mp;
-      if (mIds) base.assumptionIds = Object.isFrozen(mIds) ? mIds : Object.freeze(mIds.slice());
+      if (mIds) base.assumptionIds = normalizeAssumptionIds(mIds);
       if (mVia) base._via = mVia;
       if (mPp) base._protoPath = mPp;
       return storeDup(Object.freeze(base));
@@ -720,11 +741,43 @@ function disjunct(variants, provenance, db, _memo) {
     }
   }
   if (oneOfCount > 0 || intervalCount > 1 || (intervalCount === 1 && hasNumConcrete) || (hasPatStr && hasPlainStr) || hasPureOpaque) {
-    const isPureSubsumable = (v) => !!(
-      v && !v.formula && !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
-      !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
+    const effectiveFormula = (v) => {
+      if (!v || !v.formula) return null;
+      if (v.kind === V.CONCRETE && !formulaHasSym(v.formula)) return null;
+      return v.formula;
+    };
+    const sameFormula = (a, b) => {
+      const fa = effectiveFormula(a);
+      const fb = effectiveFormula(b);
+      if (fa === fb) return true;
+      if (!fa || !fb) return false;
+      return fa.expr === fb.expr;
+    };
+    const formulaSubsumes = (sup, sub) => {
+      const fs = effectiveFormula(sup);
+      if (!fs) return true;
+      const fv = effectiveFormula(sub);
+      return !!(fv && fv.expr === fs.expr);
+    };
+    const isPureSubsumablePrim = (v) => !!(
+      v &&
+      !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
+      !v.singletonKeyId &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
+      !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
+      !v.domHtml && !v.domEmpty && !v.domSelfTag &&
+      !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
+    );
+    const isPureSubsumableOpaque = (v) => !!(v && !v.formula && isPureSubsumablePrim(v));
+    const isPureNotArrayUntypedOpaque = (v) => !!(
+      v && v.kind === V.OPAQUE && !v.typeName && (!v.typeNames || v.typeNames.size === 0) &&
+      v.notArray === true && !v.formula &&
+      !v.entityId && !v.domCell && !v.globalName && !v.boundCall && !v.innerType && !v.strPattern &&
+      !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
+      !v.singletonKeyId &&
+      !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
+      !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
       !v.domHtml && !v.domEmpty && !v.domSelfTag &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
@@ -733,6 +786,7 @@ function disjunct(variants, provenance, db, _memo) {
       const la = a.labels || EMPTY_LABELS;
       const lb = b.labels || EMPTY_LABELS;
       if (la !== lb && (la.size !== lb.size || !labelsLeq(la, lb))) return false;
+      if (!sameProtoAndKeySym(a, b)) return false;
       return sanitizedForEqual(a.sanitizedFor, b.sanitizedFor);
     };
     const sameMeta = (a, b) => {
@@ -756,16 +810,22 @@ function disjunct(variants, provenance, db, _memo) {
     const applyPureMeta = (base, template, prov, ids, via) => {
       let out = base;
       const hasVia = !!(via && via.length > 0);
+      const hasPp = !!(template._protoPath && template._protoPath.length > 0);
+      const hasKss = !!template._keySourceSym;
+      const effFormula = effectiveFormula(template);
       const needPatch = !!(template.jsonDecoded || template.jsonOrProto ||
         (template.sanitizedFor && template.sanitizedFor.size > 0) ||
-        (ids && ids.length > 0) || hasVia);
+        (ids && ids.length > 0) || hasVia || hasPp || hasKss || effFormula);
       if (!needPatch) return out;
       const patch = {};
       if (template.jsonDecoded) patch.jsonDecoded = true;
       if (template.jsonOrProto) patch.jsonOrProto = true;
       if (template.sanitizedFor && template.sanitizedFor.size > 0) patch.sanitizedFor = template.sanitizedFor;
-      if (ids && ids.length > 0) patch.assumptionIds = Object.isFrozen(ids) ? ids : Object.freeze(ids.slice());
+      if (ids && ids.length > 0) patch.assumptionIds = normalizeAssumptionIds(ids);
       if (hasVia) patch._via = via;
+      if (hasPp) patch._protoPath = template._protoPath;
+      if (hasKss) patch._keySourceSym = template._keySourceSym;
+      if (effFormula) patch.formula = effFormula;
       return Object.freeze(Object.assign({}, out, patch));
     };
     const elemCoveredBy = (u, x) => {
@@ -779,7 +839,7 @@ function disjunct(variants, provenance, db, _memo) {
     };
     const isSubsumableByPureOpaque = (v) => !!(
       v && !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
-      !v._protoPath && !v._keySourceSym && !v.singletonKeyId &&
+      !v.singletonKeyId &&
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
@@ -787,24 +847,27 @@ function disjunct(variants, provenance, db, _memo) {
     const dropped = new Array(unique.length).fill(false);
     const purePrimIdx = [];
     const pureOpaqueIdx = hasPureOpaque ? [] : null;
+    const notArrayUntypedIdx = hasPureOpaque ? [] : null;
     const constrainedOpaqueIdx = hasPureOpaque ? [] : null;
     const plainStrIdx = (hasPatStr && hasPlainStr) ? [] : null;
     const patStrIdx = (hasPatStr && hasPlainStr) ? [] : null;
     for (let i = 0; i < unique.length; i++) {
       const u = unique[i];
       const uk = u.kind;
-      if ((uk === V.CONCRETE || uk === V.ONE_OF || uk === V.INTERVAL) && isPureSubsumable(u)) {
+      if ((uk === V.CONCRETE || uk === V.ONE_OF || uk === V.INTERVAL) && isPureSubsumablePrim(u)) {
         purePrimIdx.push(i);
       } else if (uk === V.OPAQUE && !u.entityId && !u.domCell && !u.globalName &&
                  !u.boundCall && !u.innerType) {
-        if (isPureSubsumable(u)) {
+        if (isPureSubsumableOpaque(u)) {
           if (plainStrIdx && u.typeName === 'String') {
             if (u.strPattern) patStrIdx.push(i);
             else plainStrIdx.push(i);
           }
-          if (pureOpaqueIdx && !u.strPattern && !u.typeNames) {
+          if (pureOpaqueIdx && !u.strPattern && isPlainJsTypeNames(u.typeNames)) {
             pureOpaqueIdx.push(i);
           }
+        } else if (notArrayUntypedIdx && isPureNotArrayUntypedOpaque(u)) {
+          notArrayUntypedIdx.push(i);
         } else if (constrainedOpaqueIdx && !u.typeNames && isSubsumableByPureOpaque(u) &&
                    (u.typeName === 'String' || u.typeName === 'Number' ||
                     u.typeName === 'Boolean' || u.typeName === 'BigInt')) {
@@ -813,6 +876,32 @@ function disjunct(variants, provenance, db, _memo) {
       }
     }
     let anyChanged = false;
+    // Exact Boolean complementarity: `Opaque(null, notArray: true) ∪ Opaque('Array')`
+    // with identical metadata equals unconstrained `Opaque(null)`.
+    if (notArrayUntypedIdx && notArrayUntypedIdx.length > 0 && pureOpaqueIdx && pureOpaqueIdx.length > 0) {
+      for (let ni = 0; ni < notArrayUntypedIdx.length; ni++) {
+        const i = notArrayUntypedIdx[ni];
+        if (dropped[i]) continue;
+        const u = unique[i];
+        for (let oi = 0; oi < pureOpaqueIdx.length; oi++) {
+          const j = pureOpaqueIdx[oi];
+          if (dropped[j]) continue;
+          const v = unique[j];
+          if (v.typeName !== 'Array' || (v.typeNames && v.typeNames.size > 0)) continue;
+          if (sameMeta(u, v)) {
+            const copy = Object.assign({}, absorbMeta(u, v));
+            delete copy.notArray;
+            const merged = Object.freeze(copy);
+            unique[i] = merged;
+            uniqueKeys[i] = variantKey(merged);
+            dropped[j] = true;
+            pureOpaqueIdx.push(i);
+            anyChanged = true;
+            break;
+          }
+        }
+      }
+    }
     if (plainStrIdx && plainStrIdx.length > 0 && patStrIdx.length > 0) {
       for (let pi = 0; pi < patStrIdx.length; pi++) {
         const i = patStrIdx[pi];
@@ -839,6 +928,7 @@ function disjunct(variants, provenance, db, _memo) {
           const j = pureOpaqueIdx[oi];
           if (dropped[j]) continue;
           const u = unique[j];
+          if (u.typeNames && u.typeNames.size > 0) continue;
           if (u.typeName && u.typeName !== v.typeName) continue;
           if (sameLabelsAndSan(u, v) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
@@ -856,12 +946,14 @@ function disjunct(variants, provenance, db, _memo) {
     //     pure primitives of the matching JS type (when jsonDecoded/jsonOrProto
     //     closure holds).
     //   - Untyped `Opaque(null)` subsumes same-labels/sanitizedFor pure
-    //     `Opaque(String|Number|Boolean|Object|Array|Function)` and pure
+    //     `Opaque(String|Number|Boolean|Object|Array|Function)` (including plain-JS
+    //     covariant `typeNames` sets with zero DOM/WebIDL subtypes) and pure
     //     primitives (when jsonDecoded/jsonOrProto closure holds).
     if (pureOpaqueIdx && pureOpaqueIdx.length > 0) {
-      const PLAIN_JS_OPAQUE_TYPES = new Set(['String', 'Number', 'Boolean', 'Object', 'Array', 'Function']);
       const opaqueSubsumesPrim = (u, v) => {
+        if (u.typeNames && u.typeNames.size > 0) return false;
         if (!sameLabelsAndSan(u, v)) return false;
+        if (!sanitizedForLeq(v, u, db)) return false;
         if (!SEMANTIC_FACETS.jsonDecoded.leq(v, u) || !SEMANTIC_FACETS.jsonOrProto.leq(v, u)) return false;
         const tn = u.typeName;
         if (v.kind === V.CONCRETE) {
@@ -910,12 +1002,15 @@ function disjunct(variants, provenance, db, _memo) {
         const i = pureOpaqueIdx[oi];
         if (dropped[i]) continue;
         const v = unique[i];
-        if (!v.typeName || !PLAIN_JS_OPAQUE_TYPES.has(v.typeName)) continue;
+        const isPlainTyped = v.typeName
+          ? PLAIN_JS_OPAQUE_TYPES.has(v.typeName)
+          : !!(v.typeNames && v.typeNames.size > 0);
+        if (!isPlainTyped) continue;
         for (let oj = 0; oj < pureOpaqueIdx.length; oj++) {
           const j = pureOpaqueIdx[oj];
           if (j === i || dropped[j]) continue;
           const u = unique[j];
-          if (u.typeName) continue;
+          if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
           if (sameLabelsAndSan(u, v) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
               SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
@@ -939,9 +1034,9 @@ function disjunct(variants, provenance, db, _memo) {
           const j = purePrimIdx[pj];
           if (j === i || dropped[j]) continue;
           const u = unique[j];
-          if (u.kind !== V.INTERVAL || !sameMeta(u, v)) continue;
+          if (u.kind !== V.INTERVAL || !sameMeta(u, v) || !formulaSubsumes(u, v)) continue;
           if (u.lo <= v.lo && v.hi <= u.hi && (!u.isInt || v.isInt)) {
-            if (u.lo === v.lo && u.hi === v.hi && u.isInt === v.isInt && j > i) continue;
+            if (u.lo === v.lo && u.hi === v.hi && u.isInt === v.isInt && sameFormula(u, v) && j > i) continue;
             holder = j;
             break;
           }
@@ -969,7 +1064,7 @@ function disjunct(variants, provenance, db, _memo) {
               const j = purePrimIdx[pj];
               if (j === i || dropped[j]) continue;
               const u = unique[j];
-              if (u.kind !== V.INTERVAL || !sameMeta(u, v)) continue;
+              if (u.kind !== V.INTERVAL || !sameMeta(u, v) || !formulaSubsumes(u, v)) continue;
               if (u.lo <= x && x <= u.hi && (!u.isInt || Number.isInteger(x))) {
                 hj = j;
                 break;
@@ -1033,7 +1128,7 @@ function disjunct(variants, provenance, db, _memo) {
           if (dropped[j]) continue;
           const other = unique[j];
           if (pureMergeKind(other) !== mk) continue;
-          if (!sameMeta(base, other)) continue;
+          if (!sameMeta(base, other) || !sameFormula(base, other)) continue;
           if (!peers) peers = [i];
           peers.push(j);
           if (other.kind === V.ONE_OF) hasOneOfPeer = true;
@@ -1078,8 +1173,9 @@ function disjunct(variants, provenance, db, _memo) {
           const j = purePrimIdx[pj];
           if (j === i || dropped[j]) continue;
           const u = unique[j];
-          if (!sameMeta(u, v)) continue;
-          if (u.kind === V.CONCRETE && j < i && Object.is(u.value, v.value)) {
+          if (!sameMeta(u, v) || !formulaSubsumes(u, v)) continue;
+          if (u.kind === V.CONCRETE && Object.is(u.value, v.value)) {
+            if (sameFormula(u, v) && j > i) continue;
             holder = j;
             break;
           }
@@ -1105,9 +1201,9 @@ function disjunct(variants, provenance, db, _memo) {
           const j = purePrimIdx[pj];
           if (j === i || dropped[j]) continue;
           const u = unique[j];
-          if (u.kind !== V.ONE_OF || !Array.isArray(u.values) || !sameMeta(u, v)) continue;
+          if (u.kind !== V.ONE_OF || !Array.isArray(u.values) || !sameMeta(u, v) || !formulaSubsumes(u, v)) continue;
           if (u.values.length < v.values.length) continue;
-          if (u.values.length === v.values.length && j > i) continue;
+          if (u.values.length === v.values.length && sameFormula(u, v) && j > i) continue;
           let allIn = true;
           for (let k = 0; k < v.values.length; k++) {
             if (!_oneOfHasValue(u, v.values[k])) { allIn = false; break; }
@@ -1131,7 +1227,7 @@ function disjunct(variants, provenance, db, _memo) {
               const j = purePrimIdx[pj];
               if (j === i || dropped[j]) continue;
               const u = unique[j];
-              if (!sameMeta(u, v)) continue;
+              if (!sameMeta(u, v) || !formulaSubsumes(u, v)) continue;
               if (elemCoveredBy(u, x)) { hj = j; break; }
             }
             if (hj === -1) { allCovered = false; break; }
@@ -1364,7 +1460,7 @@ function disjunct(variants, provenance, db, _memo) {
   const labelsOut = unionLabelsSet ? freezeSet(unionLabelsSet) : (singleLabels || EMPTY_LABELS);
   const idsOut = unionIds
     ? Object.freeze(Array.from(unionIds).sort(cmpIds))
-    : (singleIds ? (Object.isFrozen(singleIds) ? singleIds : Object.freeze(singleIds.slice())) : EMPTY_IDS);
+    : (singleIds ? normalizeAssumptionIds(singleIds) : EMPTY_IDS);
 
   const provOut = provenance
     ? freezeProvenance(provenance)

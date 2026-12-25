@@ -14,6 +14,8 @@ const {
   EMPTY_IDS,
   freezeLabels,
   cmpIds,
+  normalizeAssumptionIds,
+  unionAssumptionIdArrays,
   freezeProvenance,
   withTypeNames: productWithTypeNames,
   isTruthyOpaqueValue,
@@ -56,59 +58,17 @@ function cloneWithLabels(value, labels) {
 // labels clears any prior `sanitizedFor` marker because newly added taint
 
 function withAssumptionIdsSingle(v, ids) {
-  if (!v || v.kind === V.BOTTOM) return v;
+  if (!v || v.kind === V.BOTTOM || !ids || ids.length === 0) return v;
   const existing = v.assumptionIds;
   if (!existing || existing.length === 0) {
     const base = Object.assign({}, v);
-    base.assumptionIds = Object.isFrozen(ids) ? ids : Object.freeze(ids.slice());
+    base.assumptionIds = normalizeAssumptionIds(ids);
     return Object.freeze(base);
   }
-  if (existing === ids) return v;
-  const el = existing.length;
-  const il = ids.length;
-  if (il === 1) {
-    const id0 = ids[0];
-    for (let i = 0; i < el; i++) {
-      if (existing[i] === id0) return v;
-    }
-    const merged = existing.slice();
-    merged.push(id0);
-    const base = Object.assign({}, v);
-    base.assumptionIds = Object.freeze(merged);
-    return Object.freeze(base);
-  }
-  if (el <= 8 && il <= 8) {
-    let extra = null;
-    for (let i = 0; i < il; i++) {
-      const id = ids[i];
-      let found = false;
-      for (let j = 0; j < el; j++) {
-        if (existing[j] === id) { found = true; break; }
-      }
-      if (!found && (!extra || extra.indexOf(id) < 0)) {
-        if (!extra) extra = [];
-        extra.push(id);
-      }
-    }
-    if (!extra) return v;
-    const merged = existing.concat(extra);
-    const base = Object.assign({}, v);
-    base.assumptionIds = Object.freeze(merged);
-    return Object.freeze(base);
-  }
-  const seen = new Set(existing);
-  let merged = null;
-  for (let i = 0; i < il; i++) {
-    const id = ids[i];
-    if (!seen.has(id)) {
-      seen.add(id);
-      if (!merged) merged = existing.slice();
-      merged.push(id);
-    }
-  }
-  if (!merged) return v;
+  const merged = unionAssumptionIdArrays(existing, ids);
+  if (merged === existing) return v;
   const base = Object.assign({}, v);
-  base.assumptionIds = Object.freeze(merged);
+  base.assumptionIds = merged;
   return Object.freeze(base);
 }
 
@@ -180,7 +140,7 @@ function top(provenance, labels, assumptionIds) {
     kind: V.TOP,
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
-    assumptionIds: assumptionIds ? Object.freeze(assumptionIds.slice()) : EMPTY_IDS,
+    assumptionIds: normalizeAssumptionIds(assumptionIds),
   });
 }
 
@@ -302,7 +262,7 @@ function boundMethod(ownerType, methodName, provenance, labels, assumptionIds, n
     typeName: 'Function',
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),
-    assumptionIds: Object.freeze(assumptionIds ? assumptionIds.slice() : []),
+    assumptionIds: normalizeAssumptionIds(assumptionIds),
   };
   if (namespaceName) rec.namespaceName = namespaceName;
   return Object.freeze(rec);
@@ -323,7 +283,7 @@ function keyList(keys, isArrayKeys, provenance) {
 function opaque(assumptionIds, typeName, provenance, labels) {
   return Object.freeze({
     kind: V.OPAQUE,
-    assumptionIds: Object.freeze(assumptionIds.slice()),
+    assumptionIds: normalizeAssumptionIds(assumptionIds),
     typeName: canonicalTypeName(typeName) || null,
     provenance: freezeProvenance(provenance),
     labels: freezeLabels(labels),

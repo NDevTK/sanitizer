@@ -111,22 +111,36 @@ function cmpIds(a, b) {
 
 function isSortedIds(arr) {
   for (let i = 1; i < arr.length; i++) {
-    if (cmpIds(arr[i - 1], arr[i]) > 0) return false;
+    if (cmpIds(arr[i - 1], arr[i]) >= 0) return false;
   }
   return true;
+}
+
+function normalizeAssumptionIds(ids) {
+  if (!ids || ids.length === 0) return EMPTY_IDS;
+  if (ids.length === 1) return Object.isFrozen(ids) ? ids : Object.freeze([ids[0]]);
+  if (isSortedIds(ids)) return Object.isFrozen(ids) ? ids : Object.freeze(ids.slice());
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    if (!seen.has(id)) { seen.add(id); out.push(id); }
+  }
+  out.sort(cmpIds);
+  return Object.freeze(out);
 }
 
 const IDS_UNION_CACHE = new WeakMap();
 
 function unionAssumptionIdArrays(ia, ib) {
-  if (!ia || ia.length === 0) return ib || null;
-  if (!ib || ib.length === 0) return ia || null;
-  if (ia === ib) return ia;
+  if (!ia || ia.length === 0) return (!ib || ib.length === 0) ? null : normalizeAssumptionIds(ib);
+  if (!ib || ib.length === 0) return normalizeAssumptionIds(ia);
+  if (ia === ib) return normalizeAssumptionIds(ia);
   const al = ia.length;
   const bl = ib.length;
   if (al === 1 && bl === 1) {
-    if (ia[0] === ib[0]) return ia;
-    return Object.freeze(cmpIds(ia[0], ib[0]) <= 0 ? [ia[0], ib[0]] : [ib[0], ia[0]]);
+    if (ia[0] === ib[0]) return Object.isFrozen(ia) ? ia : Object.freeze([ia[0]]);
+    return Object.freeze(cmpIds(ia[0], ib[0]) < 0 ? [ia[0], ib[0]] : [ib[0], ia[0]]);
   }
   const cacheable = Object.isFrozen(ia) && Object.isFrozen(ib);
   if (cacheable) {
@@ -138,52 +152,80 @@ function unionAssumptionIdArrays(ia, ib) {
   }
   let res;
   if (isSortedIds(ia) && isSortedIds(ib)) {
-    // Fast subset checks without allocation.
-    let i = 0;
-    let j = 0;
-    let aHasExtra = false;
-    let bHasExtra = false;
-    while (i < al && j < bl) {
-      const c = cmpIds(ia[i], ib[j]);
-      if (c === 0) { i++; j++; }
-      else if (c < 0) { aHasExtra = true; i++; }
-      else { bHasExtra = true; j++; }
-    }
-    if (i < al) aHasExtra = true;
-    if (j < bl) bHasExtra = true;
-    if (!bHasExtra) res = ia;
-    else if (!aHasExtra) res = ib;
-    else {
-      const out = [];
-      i = 0;
-      j = 0;
+    if (bl === 1) {
+      const id0 = ib[0];
+      let pos = al;
+      let found = false;
+      for (let i = 0; i < al; i++) {
+        const c = cmpIds(ia[i], id0);
+        if (c === 0) { found = true; break; }
+        if (c > 0) { pos = i; break; }
+      }
+      if (found) {
+        res = Object.isFrozen(ia) ? ia : Object.freeze(ia.slice());
+      } else {
+        const out = new Array(al + 1);
+        for (let i = 0; i < pos; i++) out[i] = ia[i];
+        out[pos] = id0;
+        for (let i = pos; i < al; i++) out[i + 1] = ia[i];
+        res = Object.freeze(out);
+      }
+    } else if (al === 1) {
+      const id0 = ia[0];
+      let pos = bl;
+      let found = false;
+      for (let j = 0; j < bl; j++) {
+        const c = cmpIds(ib[j], id0);
+        if (c === 0) { found = true; break; }
+        if (c > 0) { pos = j; break; }
+      }
+      if (found) {
+        res = Object.isFrozen(ib) ? ib : Object.freeze(ib.slice());
+      } else {
+        const out = new Array(bl + 1);
+        for (let j = 0; j < pos; j++) out[j] = ib[j];
+        out[pos] = id0;
+        for (let j = pos; j < bl; j++) out[j + 1] = ib[j];
+        res = Object.freeze(out);
+      }
+    } else {
+      // Fast subset checks without allocation.
+      let i = 0;
+      let j = 0;
+      let aHasExtra = false;
+      let bHasExtra = false;
       while (i < al && j < bl) {
         const c = cmpIds(ia[i], ib[j]);
-        if (c === 0) {
-          if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
-          i++;
-          j++;
-        } else if (c < 0) {
-          if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
-          i++;
-        } else {
-          if (out.length === 0 || out[out.length - 1] !== ib[j]) out.push(ib[j]);
-          j++;
+        if (c === 0) { i++; j++; }
+        else if (c < 0) { aHasExtra = true; i++; }
+        else { bHasExtra = true; j++; }
+      }
+      if (i < al) aHasExtra = true;
+      if (j < bl) bHasExtra = true;
+      if (!bHasExtra) res = Object.isFrozen(ia) ? ia : Object.freeze(ia.slice());
+      else if (!aHasExtra) res = Object.isFrozen(ib) ? ib : Object.freeze(ib.slice());
+      else {
+        const out = [];
+        i = 0;
+        j = 0;
+        while (i < al && j < bl) {
+          const c = cmpIds(ia[i], ib[j]);
+          if (c === 0) { out.push(ia[i]); i++; j++; }
+          else if (c < 0) { out.push(ia[i]); i++; }
+          else { out.push(ib[j]); j++; }
         }
+        while (i < al) { out.push(ia[i]); i++; }
+        while (j < bl) { out.push(ib[j]); j++; }
+        res = Object.freeze(out);
       }
-      while (i < al) {
-        if (out.length === 0 || out[out.length - 1] !== ia[i]) out.push(ia[i]);
-        i++;
-      }
-      while (j < bl) {
-        if (out.length === 0 || out[out.length - 1] !== ib[j]) out.push(ib[j]);
-        j++;
-      }
-      res = Object.freeze(out);
     }
   } else {
-    const seen = new Set(ia);
-    const out = ia.slice();
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < al; i++) {
+      const id = ia[i];
+      if (!seen.has(id)) { seen.add(id); out.push(id); }
+    }
     for (let i = 0; i < bl; i++) {
       const id = ib[i];
       if (!seen.has(id)) { seen.add(id); out.push(id); }
@@ -1274,9 +1316,10 @@ const SEMANTIC_FACETS = Object.freeze({
         }
         return false;
       }
+      const norm = normalizeAssumptionIds(val);
       const existing = out.assumptionIds;
-      if (existing && arraysShallowEqual(existing, val)) return false;
-      out.assumptionIds = Object.isFrozen(val) ? val : Object.freeze(val.slice());
+      if (existing && arraysShallowEqual(existing, norm)) return false;
+      out.assumptionIds = norm;
       return true;
     },
   }),
@@ -2634,10 +2677,17 @@ const OPT_FACET_BY_NAME = Object.freeze((() => {
   return m;
 })());
 const UNIVERSAL_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f => f.scope === 'all'));
-const OPAQUE_LEQ_FACETS = Object.freeze(FACET_LIST.filter(f =>
-  f.scope === 'opaque' || f.scope === 'opaque-or-object' || f.scope === 'id-bearing'
-));
-const OPAQUE_LEQ_FACETS_NO_ASM = Object.freeze(OPAQUE_LEQ_FACETS.filter(f => f.name !== 'assumptionIds'));
+const OPAQUE_OPT_LEQ_BY_NAME = Object.freeze((() => {
+  const m = Object.create(null);
+  for (let i = 0; i < FACET_LIST.length; i++) {
+    const f = FACET_LIST[i];
+    if ((f.scope === 'opaque' || f.scope === 'opaque-or-object' || f.scope === 'id-bearing') &&
+        f.name !== 'typeNames' && f.name !== 'assumptionIds') {
+      m[f.name] = f;
+    }
+  }
+  return m;
+})());
 
 // --- Uniform Reduced Product combinators ----------------------------------
 
@@ -2698,15 +2748,22 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
   }
   if (b.kind === V.TOP) return true;
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    const facets = ignoreAssumptions ? OPAQUE_LEQ_FACETS_NO_ASM : OPAQUE_LEQ_FACETS;
-    for (let i = 0; i < facets.length; i++) {
-      const f = facets[i];
-      const name = f.name;
-      if (name !== 'typeNames' && name !== 'assumptionIds' &&
-          a[name] == null && b[name] == null) {
-        continue;
-      }
-      if (!f.leq(a, b, db, leqValFn)) return false;
+    if ((a.typeName !== b.typeName || a.typeNames || b.typeNames) && !typeNamesLeq(a, b, db)) {
+      return false;
+    }
+    if (!ignoreAssumptions && a.assumptionIds !== b.assumptionIds &&
+        !idsSubsetSorted(a.assumptionIds, b.assumptionIds)) {
+      return false;
+    }
+    for (const k in b) {
+      if (b[k] == null) continue;
+      const f = OPAQUE_OPT_LEQ_BY_NAME[k];
+      if (f && !f.leq(a, b, db, leqValFn)) return false;
+    }
+    for (const k in a) {
+      if (a[k] == null || b[k] != null) continue;
+      const f = OPAQUE_OPT_LEQ_BY_NAME[k];
+      if (f && !f.leq(a, b, db, leqValFn)) return false;
     }
     return true;
   }
@@ -2837,6 +2894,7 @@ module.exports = {
   labelsEqual,
   // Assumption IDs
   cmpIds,
+  normalizeAssumptionIds,
   unionAssumptionIds,
   unionAssumptionIdArrays,
   // Provenance

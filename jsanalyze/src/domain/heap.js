@@ -600,9 +600,9 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
           }
         }
       }
-      if (hasA && merged !== ma[k] && valueEquivalentForMerge(merged, ma[k]) && sameAssumptionIds(merged, ma[k])) {
+      if (hasA && merged !== ma[k] && sameAssumptionIds(merged, ma[k]) && valueEquivalentForMerge(merged, ma[k])) {
         merged = ma[k];
-      } else if (!sameAsA && hasB && merged !== mb[k] && valueEquivalentForMerge(merged, mb[k]) && sameAssumptionIds(merged, mb[k])) {
+      } else if (!sameAsA && hasB && merged !== mb[k] && sameAssumptionIds(merged, mb[k]) && valueEquivalentForMerge(merged, mb[k])) {
         merged = mb[k];
       }
       lastA = fa;
@@ -731,6 +731,19 @@ function cellProtosEqual(ca, cb) {
   return true;
 }
 
+const _NO_DB_OBJ_CACHE = Object.freeze({});
+const _joinObjCacheByDb = new WeakMap();
+const _widenObjCacheByDb = new WeakMap();
+const _cellLeqCacheByDb = new WeakMap();
+const _cellLeqCacheNoAsmByDb = new WeakMap();
+
+function _objCacheMap(rootMap, db) {
+  const key = (db && typeof db === 'object') ? db : _NO_DB_OBJ_CACHE;
+  let byA = rootMap.get(key);
+  if (!byA) { byA = new WeakMap(); rootMap.set(key, byA); }
+  return byA;
+}
+
 // Merge two heap cells pointwise using `combine` (`join` or `widen`) across
 // all Value-map compartments so heap counters and internal slots widen cleanly.
 function joinObject(a, b, pathA, pathB, opts, combine) {
@@ -738,6 +751,29 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   const comb = combine || join;
   const isWidening = comb === widen;
   const db = (opts && opts.typeDB) || null;
+  const cacheable = Object.isFrozen(a) && Object.isFrozen(b) &&
+    (isWidening || comb === join) &&
+    !(opts && opts.preferSymbolic) &&
+    (isWidening || !(pathA && pathB && pathA !== pathB && pathA.expr !== pathB.expr));
+  let objByA = null;
+  if (cacheable) {
+    objByA = _objCacheMap(isWidening ? _widenObjCacheByDb : _joinObjCacheByDb, db);
+    const byB = objByA.get(a);
+    if (byB) {
+      const hit = byB.get(b);
+      if (hit !== undefined) return hit;
+    }
+  }
+  const res = joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db);
+  if (cacheable) {
+    let byB = objByA.get(a);
+    if (!byB) { byB = new WeakMap(); objByA.set(a, byB); }
+    byB.set(b, res);
+  }
+  return res;
+}
+
+function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
   let fields = joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true);
   const kind = a.kind || b.kind;
   const isArrKind = kind === 'Array' || a.kind === 'Array' || b.kind === 'Array';
@@ -1119,6 +1155,26 @@ function objectCellLeq(ca, cb, db, ignoreAssumptions) {
   if (ca === cb) return true;
   if (!ca) return true;
   if (!cb) return false;
+  const cacheable = Object.isFrozen(ca) && Object.isFrozen(cb);
+  let byA = null;
+  if (cacheable) {
+    byA = _objCacheMap(ignoreAssumptions ? _cellLeqCacheNoAsmByDb : _cellLeqCacheByDb, db);
+    const byB = byA.get(ca);
+    if (byB) {
+      const hit = byB.get(cb);
+      if (hit !== undefined) return hit;
+    }
+  }
+  const ok = objectCellLeqCore(ca, cb, db, ignoreAssumptions);
+  if (cacheable) {
+    let byB = byA.get(ca);
+    if (!byB) { byB = new WeakMap(); byA.set(ca, byB); }
+    byB.set(cb, ok);
+  }
+  return ok;
+}
+
+function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
   if (ca.isSummary && !cb.isSummary) return false;
   if (ca.copiedFromBroken && !cb.copiedFromBroken) return false;
   if (cb.copiedFrom &&

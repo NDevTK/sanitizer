@@ -19,9 +19,8 @@ const {
   overlaySet,
   overlayMergeMap,
   overlayForEach,
-  overlaysDelta,
 } = require('./hamt.js');
-const { V } = require('./product.js');
+const { V, unionAssumptionIdArrays } = require('./product.js');
 const { cellMeta, joinObject, objectCellLeq } = require('./heap.js');
 const SMT = require('../smt.js');
 const { bottom } = require('./value-core.js');
@@ -1038,16 +1037,21 @@ function joinStatesCore(a, b, combine, opts) {
         }
       }
     } else {
-      const regsDelta = overlaysDelta(a.regs, b.regs);
-      for (const name of regsDelta.keys) {
-        const va = overlayGet(a.regs, name) || bottom();
-        const vb = overlayGet(b.regs, name) || bottom();
-        const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
-        const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
-        if (joined !== va) {
-          if (!newRegsOwn) newRegsOwn = new Map();
-          newRegsOwn.set(name, joined);
-        }
+      const ta = overlayToTrie(a.regs);
+      const tb = overlayToTrie(b.regs);
+      if (ta !== tb) {
+        trieForEachDiff(ta, tb, (name, rawA, rawB) => {
+          const va = rawA || bottom();
+          const vb = rawB || bottom();
+          if (va === vb) return true;
+          const ts = thresholdsByReg ? thresholdsByReg.get(name) : null;
+          const joined = isWidening ? widen(va, vb, db, null, ts) : combine(va, vb, db);
+          if (joined !== va) {
+            if (!newRegsOwn) newRegsOwn = new Map();
+            newRegsOwn.set(name, joined);
+          }
+          return true;
+        });
       }
     }
     if (newRegsOwn) newRegs = overlayMergeMap(newRegs, newRegsOwn);
@@ -1055,19 +1059,21 @@ function joinStatesCore(a, b, combine, opts) {
 
   let newHeap = overlayFreeze(a.heap);
   if (a.heap !== b.heap) {
-    const heapDelta = overlaysDelta(a.heap, b.heap);
+    const ha = overlayToTrie(a.heap);
+    const hb = overlayToTrie(b.heap);
     let newHeapOwn = null;
-    for (const id of heapDelta.keys) {
-      const oa = overlayGetRaw(a.heap, id);
-      const ob = overlayGetRaw(b.heap, id);
-      let joined;
-      if (!oa) joined = ob;
-      else if (!ob) joined = oa;
-      else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
-      if (joined !== oa) {
-        if (!newHeapOwn) newHeapOwn = new Map();
-        newHeapOwn.set(id, joined);
-      }
+    if (ha !== hb) {
+      trieForEachDiff(ha, hb, (id, oa, ob) => {
+        let joined;
+        if (!oa) joined = ob;
+        else if (!ob) joined = oa;
+        else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
+        if (joined !== oa) {
+          if (!newHeapOwn) newHeapOwn = new Map();
+          newHeapOwn.set(id, joined);
+        }
+        return true;
+      });
     }
     if (newHeapOwn) newHeap = overlayMergeMap(newHeap, newHeapOwn);
     if (newHeap._readLog === undefined && b.heap && b.heap._readLog !== undefined) {
@@ -1075,12 +1081,7 @@ function joinStatesCore(a, b, combine, opts) {
     }
   }
 
-  const seen = new Set(a.assumptionIds);
-  const ids = a.assumptionIds.slice();
-  for (let i = 0; i < b.assumptionIds.length; i++) {
-    const id = b.assumptionIds[i];
-    if (!seen.has(id)) { seen.add(id); ids.push(id); }
-  }
+  const ids = unionAssumptionIdArrays(a.assumptionIds, b.assumptionIds) || EMPTY_ASSUMPTION_IDS;
   const effSeen = new Set(a.effects);
   const effMerged = a.effects.slice();
   for (let i = 0; i < b.effects.length; i++) {
@@ -1099,7 +1100,7 @@ function joinStatesCore(a, b, combine, opts) {
     heap: newHeap,
     path: joinedPath,
     effects: Object.freeze(effMerged),
-    assumptionIds: Object.freeze(ids),
+    assumptionIds: ids,
     callStack: a.callStack,
     throws: joinedThrows,
     mutationEpoch: joinedEpoch,
@@ -1130,18 +1131,32 @@ function stateLeq(a, b, db) {
   if (!epochLeq(a.mutationEpoch, b.mutationEpoch)) return false;
   if (!dynIdxLeq(a.dynIdx, b.dynIdx, db)) return false;
   if (a.regs === b.regs && a.heap === b.heap) return true;
-  const regsDelta = overlaysDelta(a.regs, b.regs);
-  for (const k of regsDelta.keys) {
-    const va = overlayGet(a.regs, k) || bottom();
-    const vb = overlayGet(b.regs, k) || bottom();
-    if (!leq(va, vb, db)) return false;
+  if (a.regs !== b.regs) {
+    const ta = overlayToTrie(a.regs);
+    const tb = overlayToTrie(b.regs);
+    if (ta !== tb) {
+      let ok = true;
+      trieForEachDiff(ta, tb, (_k, rawA, rawB) => {
+        const va = rawA || bottom();
+        const vb = rawB || bottom();
+        if (!leq(va, vb, db)) { ok = false; return false; }
+        return true;
+      });
+      if (!ok) return false;
+    }
   }
-  const heapDelta = overlaysDelta(a.heap, b.heap);
-  for (const k of heapDelta.keys) {
-    const ca = overlayGetRaw(a.heap, k);
-    if (!ca) continue;
-    const cb = overlayGetRaw(b.heap, k);
-    if (!cb || !objectCellLeq(ca, cb, db)) return false;
+  if (a.heap !== b.heap) {
+    const ha = overlayToTrie(a.heap);
+    const hb = overlayToTrie(b.heap);
+    if (ha !== hb) {
+      let ok = true;
+      trieForEachDiff(ha, hb, (_k, ca, cb) => {
+        if (!ca) return true;
+        if (!cb || !objectCellLeq(ca, cb, db)) { ok = false; return false; }
+        return true;
+      });
+      if (!ok) return false;
+    }
   }
   return true;
 }

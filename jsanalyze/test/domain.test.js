@@ -192,6 +192,102 @@ const tests = [
       assertEqual(D.getReg(j, '%r2').value, 2);
     },
   },
+  {
+    name: 'assumptionIds: constructors, withAssumptionIds, and joinStates stay strictly sorted and duplicate-free',
+    fn: () => {
+      const o = D.opaque([7, 2, 7, 1, 2], 'String');
+      assertEqual(o.assumptionIds.join(','), '1,2,7');
+      const o2 = D.withAssumptionIds(o, [5, 2, 7, 3]);
+      assertEqual(o2.assumptionIds.join(','), '1,2,3,5,7');
+      const o3 = D.withAssumptionIds(o2, [3, 7]);
+      assert(o3 === o2, 'adding already-present assumptionIds must return identical value');
+      const t = D.top(null, null, [9, 4, 9]);
+      assertEqual(t.assumptionIds.join(','), '4,9');
+      const bm = D.boundMethod('Array', 'push', null, null, [8, 3, 8]);
+      assertEqual(bm.assumptionIds.join(','), '3,8');
+      const sA = D.deriveState(D.createState(), { assumptionIds: Object.freeze([5, 1, 5]) });
+      const sB = D.deriveState(D.createState(), { assumptionIds: Object.freeze([3, 1, 2]) });
+      const sJ = D.joinStates(sA, sB);
+      assertEqual(sJ.assumptionIds.join(','), '1,2,3,5');
+    },
+  },
+  {
+    name: 'disjunct: constant-formula Concrete and formula-bearing OneOf subsets collapse exactly',
+    fn: () => {
+      const constF = Object.freeze({ expr: '""', sorts: Object.freeze({}) });
+      const symF = Object.freeze({ expr: '|src_1|', sorts: Object.freeze({ src_1: 'String' }) });
+      const cEmpty = D.withFormula(D.concrete('', 'string'), constF);
+      const falsyFull = D.oneOf([false, null, -0, 0, NaN, ''], null);
+      const falsySub1 = D.withFormula(D.oneOf([false, -0, 0, ''], null), symF);
+      const falsySub2 = D.withFormula(D.oneOf([false, null, -0, 0, ''], null), symF);
+      const merged = D.disjunct([cEmpty, falsyFull, falsySub1, falsySub2]);
+      assertEqual(merged.kind, 'oneOf', 'formula-free superset OneOf must subsume constant-formula Concrete and formula-bearing OneOf subsets');
+      assertEqual(merged.values.length, 6);
+      assert(!merged.formula, 'superset without formula remains formula-free');
+      // Two subsets sharing the exact same symbolic formula merge into one OneOf preserving the formula.
+      const onlySym = D.disjunct([falsySub1, falsySub2]);
+      assertEqual(onlySym.kind, 'oneOf');
+      assertEqual(onlySym.values.length, 5);
+      assertEqual(onlySym.formula && onlySym.formula.expr, '|src_1|');
+    },
+  },
+  {
+    name: 'disjunct: matching _protoPath/_keySourceSym collapse while mismatched metadata and DOM typeNames stay distinct',
+    fn: () => {
+      const lbl = new Set(['url']);
+      const pp = Object.freeze(['__proto__']);
+      const mkTagged = (v, kss) => Object.freeze(Object.assign({}, v, { _protoPath: pp, _keySourceSym: kss }));
+      const oNull = mkTagged(D.opaque([1], null, null, lbl), 'symA');
+      const oObj = mkTagged(Object.freeze(Object.assign({}, D.opaque([2], 'Object', null, lbl), { jsonOrProto: true })), 'symA');
+      const oArr = mkTagged(D.opaque([3], 'Array', null, lbl), 'symA');
+      const oNotArr = mkTagged(Object.freeze(Object.assign({}, D.opaque([4], null, null, lbl), { notArray: true })), 'symA');
+      // Exact complementarity: Opaque(null, notArray:true) ∪ Opaque('Array') === Opaque(null)
+      const comp = D.disjunct([oNotArr, oArr]);
+      assertEqual(comp.kind, 'opaque');
+      assertEqual(comp.typeName, null);
+      assert(!comp.notArray, 'complementary notArray ∪ Array must drop notArray');
+      assertEqual(comp.assumptionIds.join(','), '3,4');
+      assertEqual(comp._keySourceSym, 'symA');
+      assertEqual(comp._protoPath && comp._protoPath[0], '__proto__');
+      // Matching _protoPath/_keySourceSym plain-JS Opaque subsumed by untyped Opaque(null)
+      const sub = D.disjunct([oNull, oObj]);
+      assertEqual(sub.kind, 'opaque');
+      assertEqual(sub.typeName, null);
+      assertEqual(sub.assumptionIds.join(','), '1,2');
+      // Mismatched _keySourceSym must NOT be conflated
+      const oObjDiff = mkTagged(D.opaque([5], 'Object', null, lbl), 'symB');
+      const diff = D.disjunct([oNull, oObjDiff]);
+      assertEqual(diff.kind, 'disjunct');
+      assertEqual(diff.variants.length, 2);
+      // DOM subtype in covariant typeNames must NEVER be dropped by Opaque(null)
+      const oDom = D.withTypeNames(D.opaque([6], 'Object', null, lbl), new Set(['Object', 'HTMLScriptElement']));
+      const keepDom = D.disjunct([D.opaque([1], null, null, lbl), oDom]);
+      assertEqual(keepDom.kind, 'disjunct', 'DOM subtype in typeNames must survive untyped Opaque(null)');
+      assertEqual(keepDom.variants.length, 2);
+      // Plain-JS covariant typeNames (no DOM subtypes) CAN be subsumed by Opaque(null)
+      const oPlainMulti = D.withTypeNames(D.opaque([7], 'Object', null, lbl), new Set(['Object', 'Array']));
+      const foldPlain = D.disjunct([D.opaque([1], null, null, lbl), oPlainMulti]);
+      assertEqual(foldPlain.kind, 'opaque');
+      assertEqual(foldPlain.typeName, null);
+      assertEqual(foldPlain.assumptionIds.join(','), '1,7');
+    },
+  },
+  {
+    name: 'disjunct: untainted Opaque(String) preserves Concrete strings with non-simple HTML/URL positional summaries',
+    fn: () => {
+      const unkStr = D.opaque([], 'String');
+      const jsScheme = D.disjunct([D.concrete('javascript:', 'string'), unkStr]);
+      assertEqual(jsScheme.kind, 'disjunct', 'javascript: literal must not be absorbed into untainted Opaque(String)');
+      assertEqual(jsScheme.variants.length, 2);
+      const htmlTag = D.disjunct([D.concrete('<a href="', 'string'), unkStr]);
+      assertEqual(htmlTag.kind, 'disjunct', 'HTML markup literal must not be absorbed into untainted Opaque(String)');
+      assertEqual(htmlTag.variants.length, 2);
+      // Simple untainted literal ('hello') IS safely subsumed by untainted Opaque(String).
+      const plain = D.disjunct([D.concrete('hello', 'string'), unkStr]);
+      assertEqual(plain.kind, 'opaque');
+      assertEqual(plain.typeName, 'String');
+    },
+  },
 ];
 
 module.exports = { tests };
