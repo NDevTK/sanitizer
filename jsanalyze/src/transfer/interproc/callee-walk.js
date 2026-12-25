@@ -57,18 +57,17 @@ async function runCalleeWalkAndFixpoint(args) {
     for (const arr of ctx.tamper.protoWrites.values()) total += arr ? arr.length : 0;
     return total;
   };
-  const preHeapTrie = rawPreCallHeap ? D.overlayFreeze(rawPreCallHeap)._trie : undefined;
+  const rawCallerHeap = state && state.heap ? D.overlayWithoutReadLog(state.heap) : null;
+  const callerPreHeapTrie = rawCallerHeap ? D.overlayFreeze(rawCallerHeap)._trie : undefined;
   let activeResume = null;
   if (canResumeNested && incomingResume && incomingResume.sessionBox && incomingResume.sessionBox.session &&
       incomingResume.fnId === calleeFn.id &&
       incomingResume.instrId === (instr && instr._id) &&
-      preHeapTrie !== undefined && incomingResume.preHeapTrie === preHeapTrie &&
-      incomingResume.baseEpochKey === baseEpochKey &&
+      callerPreHeapTrie !== undefined && incomingResume.callerPreHeapTrie === callerPreHeapTrie &&
       incomingResume.pathKey === pathKey &&
       incomingResume.cacheArgsFp === cacheArgsFp &&
       rfIdle(incomingResume.ownRecFixpoint)) {
     const curEpTag = epochCacheTag(snapshotEpochs(ctx), false);
-    const curMut = ctx.epochs.mutCount || 0;
     const curRb = ctx.epochs.recRollback || 0;
     const curJE = ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0;
     const curJPE = ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0;
@@ -81,15 +80,37 @@ async function runCalleeWalkAndFixpoint(args) {
       incomingResume.pausedFlowEmit === (ctx.epochs.flowEmit || 0) &&
       incomingResume.pausedCbsLen === (ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0)
     );
+    // Validate against `pausedEpochTag` (post-Slice-1) rather than pre-Slice-1
+    // `baseEpochKey`: the paused callee itself may have advanced a monotonic
+    // epoch (e.g. `jobInvalidated`, `arraySparseMutated`) during Slice 1.
+    // Do not require `pausedMutCount === curMut`: sibling callbacks bumping
+    // `mutCount` only expire `refinedProps` WeakMaps (monotonically sound) and
+    // never mutate the paused session's frozen HAMT heap.
     if (sideOutputsClean &&
         incomingResume.pausedEpochTag === curEpTag &&
-        incomingResume.pausedMutCount === curMut &&
         incomingResume.pausedRecRollback === curRb &&
         incomingResume.pausedJsonEscSize === curJE &&
         incomingResume.pausedJsonProtoEscSize === curJPE &&
         incomingResume.pausedPwTotal === curPw) {
       activeResume = incomingResume;
       if (activeResume.ownRecFixpoint) ownRecFixpoint = activeResume.ownRecFixpoint;
+      rawPreCallHeap = activeResume.startRawPreCallHeap;
+      restEntryCell = activeResume.startRestEntryCell;
+      preEp = activeResume.startPreEp;
+      baseEpochKey = activeResume.startBaseEpochKey;
+      epochKey = activeResume.startEpochKey;
+      buildMaskedEpochKey = activeResume.startBuildMaskedEpochKey;
+      baseCacheKey = activeResume.startBaseCacheKey;
+      siteCacheKey = activeResume.startSiteCacheKey;
+      fpBaseKey = activeResume.startFpBaseKey;
+      fpSiteKey = activeResume.startFpSiteKey;
+      fpAnyPBaseKey = activeResume.startFpAnyPBaseKey;
+      fpAnyPSiteKey = activeResume.startFpAnyPSiteKey;
+      pureCacheKey = activeResume.startPureCacheKey;
+      pureAnyPathKey = activeResume.startPureAnyPathKey;
+      getStructCanon = activeResume.startGetStructCanon;
+      getAlphaCanon = activeResume.startGetAlphaCanon;
+      buildAlphaCanonFor = activeResume.startBuildAlphaCanonFor;
     }
   }
   const mergedLiveSlots = activeResume ? activeResume.mergedLiveSlots : buildMergedLiveSlots(ctx, state, instr, slotFilterKeys);
@@ -176,9 +197,9 @@ async function runCalleeWalkAndFixpoint(args) {
   let pathPrunedBefore = ctx.epochs.pathPruned || 0;
   let sinkObsBefore = ctx.epochs.sinkObs || 0;
   let siteAllocBefore = ctx.epochs.siteAlloc || 0;
-  const dispatchedEventBefore = ctx.epochs.dispatchedEvent || 0;
-  const channelMsgBefore = ctx.epochs.channelMsg || 0;
-  const generatorMetaBefore = ctx.epochs.generatorMeta || 0;
+  const dispatchedEventBefore = activeResume ? activeResume.startDispatchedEvent : (ctx.epochs.dispatchedEvent || 0);
+  const channelMsgBefore = activeResume ? activeResume.startChannelMsg : (ctx.epochs.channelMsg || 0);
+  const generatorMetaBefore = activeResume ? activeResume.startGeneratorMeta : (ctx.epochs.generatorMeta || 0);
   let calleeFreshArgsIds = null;
   let calleeHitEntryDynIdx = false;
   let calleeUnaliasedObjIds = null;
@@ -360,8 +381,27 @@ async function runCalleeWalkAndFixpoint(args) {
             fnId: calleeFn.id,
             instrId: instr && instr._id,
             userInvokeStart,
-            preHeapTrie,
-            baseEpochKey,
+            callerPreHeapTrie,
+            startRawPreCallHeap: rawPreCallHeap,
+            startRestEntryCell: restEntryCell,
+            startPreEp: preEp,
+            startBaseEpochKey: baseEpochKey,
+            startEpochKey: epochKey,
+            startBuildMaskedEpochKey: buildMaskedEpochKey,
+            startBaseCacheKey: baseCacheKey,
+            startSiteCacheKey: siteCacheKey,
+            startFpBaseKey: fpBaseKey,
+            startFpSiteKey: fpSiteKey,
+            startFpAnyPBaseKey: fpAnyPBaseKey,
+            startFpAnyPSiteKey: fpAnyPSiteKey,
+            startPureCacheKey: pureCacheKey,
+            startPureAnyPathKey: pureAnyPathKey,
+            startGetStructCanon: getStructCanon,
+            startGetAlphaCanon: getAlphaCanon,
+            startBuildAlphaCanonFor: buildAlphaCanonFor,
+            startDispatchedEvent: dispatchedEventBefore,
+            startChannelMsg: channelMsgBefore,
+            startGeneratorMeta: generatorMetaBefore,
             pathKey,
             cacheArgsFp,
             ownRecFixpoint,
@@ -393,7 +433,6 @@ async function runCalleeWalkAndFixpoint(args) {
             accumSinkObs: (activeResume ? activeResume.accumSinkObs : 0) + ((ctx.epochs.sinkObs || 0) - sliceSinkObsStart),
             accumSiteAlloc: (activeResume ? activeResume.accumSiteAlloc : 0) + ((ctx.epochs.siteAlloc || 0) - sliceSiteAllocStart),
             pausedEpochTag: epochCacheTag(snapshotEpochs(ctx), false),
-            pausedMutCount: ctx.epochs.mutCount || 0,
             pausedRecRollback: ctx.epochs.recRollback || 0,
             pausedFlowEmit: ctx.epochs.flowEmit || 0,
             pausedCbsLen: ctx.events.registeredCallbacks ? ctx.events.registeredCallbacks.length : 0,

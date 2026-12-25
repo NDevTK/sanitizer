@@ -741,7 +741,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     return top;
   }
 
-  function repushItem(blockId, variantIdx, wave, wtoKey, waitLoopHdr) {
+  function repushItem(blockId, variantIdx, wave, wtoKey, waitLoopHdr, keepSeq) {
     const keyStr = makeKey(blockId, variantIdx);
     const existing = queuedItems.get(keyStr);
     if (existing) {
@@ -750,7 +750,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       }
       return;
     }
-    pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: ++enqueueSeq, waitLoopHdr });
+    pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: keepSeq != null ? keepSeq : ++enqueueSeq, waitLoopHdr });
   }
 
   function hasPendingSibling(maxWave, maxTopoLevel, excludeLoopHdr, excludeBlockId) {
@@ -1618,7 +1618,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           break;
         }
         const item = dequeueVariant();
-        const { blockId, variantIdx, wave: curWave, key: curItemKey, waitLoopHdr: curWaitLoopHdr } = item;
+        const { blockId, variantIdx, wave: curWave, key: curItemKey, seq: curSeq, waitLoopHdr: curWaitLoopHdr } = item;
         // Tier 1 wait-on-exited-loop guard: if this block exited a loop that
         // yielded to a higher wave and still has pending work inside it, defer
         // this post-loop exit behind the loop's new wave so loop-exit invariants
@@ -2143,13 +2143,13 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               emittedResume.instrId === instr._id &&
               emittedResume.userInvokeStart === userInvokeBefore + 1 &&
               preSnapTrie !== undefined &&
-              emittedResume.preHeapTrie === preSnapTrie
+              emittedResume.callerPreHeapTrie === preSnapTrie
             );
             suspendedBlocks.set(bKey, {
               ii, ai, activeStates, nextActive,
               nestedResume: canAttachResume ? emittedResume : null,
             });
-            repushItem(blockId, variantIdx, nextWave, curItemKey, curWaitLoopHdr);
+            repushItem(blockId, variantIdx, nextWave, curItemKey, curWaitLoopHdr, bumpedWave ? null : curSeq);
             blockSuspended = true;
             break;
           }

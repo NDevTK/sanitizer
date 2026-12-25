@@ -625,6 +625,58 @@ const tests = [
         'outer must populate and reuse summary cache after resuming');
     },
   },
+  {
+    name: 'interproc resumable slicing: survives own Slice-1 epoch advances, sibling mutCount bumps, param vid canonicalization, and sibling block variants',
+    fn: async () => {
+      // Combine all three real-world framework conditions that previously broke
+      // nested WorklistSession resumption:
+      //  1. `deepWork` itself advances `jobInvalidated` (`document.cookie`) during Slice 1
+      //     (previously rejected by `incomingResume.baseEpochKey === baseEpochKey`),
+      //  2. sibling callbacks write object properties between slices, bumping `ctx.epochs.mutCount`
+      //     (previously rejected by `incomingResume.pausedMutCount === curMut`),
+      //  3. `outer` passes an opaque object arg that mints a param `vid` (so `calleeInit.heap`
+      //     diverges from `state.heap` via `remapValIdInHeapKeys`) AND splits a sibling block
+      //     variant before calling `mid` (testing `callerPreHeapTrie` + preserved `curSeq`).
+      const branchChain = [];
+      for (let i = 0; i < 40; i++) {
+        branchChain.push('if (k === ' + i + ') acc = acc + "p' + i + '";');
+      }
+      const sibCbs = [];
+      for (let i = 0; i < 12; i++) {
+        sibCbs.push('document.addEventListener("click", function() { var o = { a: 1 }; o[window.sk] = ' + i + '; return o; });');
+      }
+      const code = [
+        'function deepWork(k, payload, box) {',
+        '  document.cookie = "k=1";',
+        '  var acc = payload + box.tag;',
+        '  ' + branchChain.join('\n  '),
+        '  return acc;',
+        '}',
+        'function mid(k, payload, box) { return deepWork(k, payload, box); }',
+        'function outer(k, payload, box) {',
+        '  var prefix = window.flag ? "a" : "b";',
+        '  return prefix + mid(k, payload, box);',
+        '}',
+        'document.addEventListener("click", function() {',
+        '  var b = { tag: window.tag || "" };',
+        '  var r1 = outer(window.k, location.hash, b);',
+        '  document.getElementById("out").innerHTML = r1;',
+        '});',
+        sibCbs.join('\n'),
+      ].join('\n');
+      const t = await analyze(code, {
+        typeDB: TDB,
+        budget: { worklistSteps: 1200 },
+        profile: true,
+      });
+      assertEqual(t.partial, false, 'resumable nested slicing under epoch+mutCount+vid+variants must converge');
+      assertEqual(t.taintFlows.length, 1, 'resumed nested call must preserve exact innerHTML taint flow');
+      const deepSpot = t.stats.hotspots.find(h => h.name === 'deepWork');
+      assert(deepSpot && deepSpot.steps <= 1120,
+        'deepWork must resume in place across slices instead of cold restarting, got steps=' +
+        (deepSpot && deepSpot.steps) + ' miss=' + JSON.stringify(deepSpot && deepSpot.missReasons));
+    },
+  },
 ];
 
 module.exports = { tests };
