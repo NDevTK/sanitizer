@@ -1,9 +1,9 @@
 // node-typedb.js — declarative TypeDB for the opt-in Node.js platform
 // (`analyze(input, { platform: 'node' })`).
 //
-// Pure data, following the exact same descriptor vocabulary as
-// `src/default-typedb.js` so the engine applies the same generic TypeDB
-// lookup and taint/callback rules with zero Node-specific hardcoding.
+// Composes on top of the shared ECMAScript core & cross-platform Web globals
+// (`src/es-typedb.js`) via `extendTypeDB()` so Node and browser share a single
+// source of truth for ECMAScript semantics with zero duplication or drift.
 //
 // Built-in Node modules (`fs`, `node:fs`, `child_process`, `node:child_process`,
 // `http`, `vm`, `path`, `url`, `os`, `crypto`, `events`, `querystring`, `util`,
@@ -13,23 +13,19 @@
 
 'use strict';
 
-const NODE_TYPE_DB = {
+const { extendTypeDB } = require('./typedb.js');
+const { ES_CORE_TYPEDB, SHARED_WEB_TYPEDB, ES_GLOBAL_PROPS } = require('./es-typedb.js');
+
+const NODE_FUNCTION_CTOR_DESC = {
+  args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }],
+  restSink: { sink: 'code', severity: 'critical', exploit: 'js-expression' },
+  effect: { kind: 'code-eval', form: 'function-ctor' },
+  returnType: 'Function',
+};
+
+const NODE_PATCH = {
   types: {
-    // --- Base event & stream primitives ---
-    EventTarget: {
-      eventTypes: { '*': 'Event' },
-      methods: {
-        addEventListener:    { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
-        removeEventListener: { args: [{}, {}] },
-        dispatchEvent:       { args: [{}] },
-      },
-    },
-    Event: {
-      extends: 'EventTarget',
-      props: {
-        type: { readType: 'String' },
-      },
-    },
+    // --- Node EventEmitter & stream primitives ---
     NodeEventEmitter: {
       extends: 'EventTarget',
       methods: {
@@ -71,67 +67,10 @@ const NODE_TYPE_DB = {
       },
     },
 
-    // --- Core JS / Web-standard runtime types available in Node.js ---
-    String: {
-      props: { length: { readType: 'Number' } },
-      methods: {
-        slice:            { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'slice', facts: 'substring' },
-        substring:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substring', facts: 'substring' },
-        substr:           { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr', facts: 'substring' },
-        trim:             { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim', facts: 'trim' },
-        trimStart:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'trim' },
-        trimLeft:         { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'trim' },
-        trimEnd:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'trim' },
-        trimRight:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'trim' },
-        toLowerCase:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase', facts: 'case' },
-        toUpperCase:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase', facts: 'case' },
-        replace:          { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        replaceAll:       { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        concat:           { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        split:            { returnType: 'Array',  preservesLabelsFromReceiver: true, smtOp: 'unmodelled:split', facts: 'substring' },
-        match:            { returnType: 'Array',  preservesLabelsFromReceiver: true, nullable: true },
-        charAt:           { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt', facts: 'substring' },
-        at:               { returnType: 'String', preservesLabelsFromReceiver: true, nullable: true, smtOp: 'at', facts: 'substring' },
-        normalize:        { returnType: 'String', preservesLabelsFromReceiver: true },
-        padStart:         { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        padEnd:           { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        repeat:           { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat', facts: 'repeat' },
-        indexOf:          { returnType: 'Number' },
-        lastIndexOf:      { returnType: 'Number' },
-        includes:         { returnType: 'Boolean' },
-        startsWith:       { returnType: 'Boolean' },
-        endsWith:         { returnType: 'Boolean' },
-        search:           { returnType: 'Number' },
-        toString:         { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
-        valueOf:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
-      },
-    },
-    Array: {
-      props: { length: { readType: 'Number' } },
-      methods: {
-        join:    { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        slice:   { returnType: 'Array',  preservesLabelsFromReceiver: true },
-        concat:  { returnType: 'Array',  preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        map:     { returnType: 'Array',  callbackArgs: [0] },
-        filter:  { returnType: 'Array',  callbackArgs: [0] },
-        forEach: { callbackArgs: [0] },
-        flatMap: { returnType: 'Array',  callbackArgs: [0] },
-        reduce:  { callbackArgs: [0] },
-        find:    { callbackArgs: [0] },
-        some:    { returnType: 'Boolean', callbackArgs: [0] },
-        every:   { returnType: 'Boolean', callbackArgs: [0] },
-        includes:{ returnType: 'Boolean' },
-        indexOf: { returnType: 'Number' },
-        toString:{ returnType: 'String', preservesLabelsFromReceiver: true },
-      },
-    },
-    Promise: {
-      methods: {
-        then:    { returnType: 'Promise', callbackArgs: [0, 1], callbackResolvesReceiver: true, callbackRejectArg: 1 },
-        catch:   { returnType: 'Promise', callbackArgs: [0], callbackRejectArg: 0 },
-        finally: { returnType: 'Promise', callbackArgs: [0] },
-      },
-    },
+    // --- Platform-specific Web API semantics on Node ---
+    // Unlike browser `URL` (whose properties default to `source: 'url'`),
+    // Node `new URL('https://const.example')` is not inherently attacker-controlled
+    // and instead propagates labels from its constructor argument / receiver.
     URL: {
       props: {
         href:         { readType: 'String', preservesLabelsFromReceiver: true },
@@ -153,6 +92,9 @@ const NODE_TYPE_DB = {
       },
     },
     URLSearchParams: {
+      props: {
+        size: { readType: 'Number' },
+      },
       methods: {
         get:      { returnType: 'String', nullable: true, preservesLabelsFromReceiver: true },
         getAll:   { returnType: 'Array',  preservesLabelsFromReceiver: true },
@@ -160,6 +102,7 @@ const NODE_TYPE_DB = {
         set:      {},
         append:   {},
         delete:   {},
+        sort:     {},
         toString: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
         forEach:  { callbackArgs: [0] },
       },
@@ -190,28 +133,6 @@ const NODE_TYPE_DB = {
         clone:       { returnType: 'Response' },
       },
     },
-    Request: {
-      props: {
-        url:     { readType: 'String' },
-        method:  { readType: 'String' },
-        headers: { readType: 'Headers' },
-      },
-    },
-    TextEncoder: {
-      methods: {
-        encode: { returnType: 'Uint8Array', preservesLabelsFromArg: 0 },
-      },
-    },
-    TextDecoder: {
-      methods: {
-        decode: { returnType: 'String', preservesLabelsFromArg: 0 },
-      },
-    },
-    Console: {
-      methods: {
-        log: {}, info: {}, warn: {}, error: {}, debug: {}, trace: {}, dir: {}, table: {}, time: {}, timeEnd: {}, assert: {},
-      },
-    },
     Crypto: {
       methods: {
         randomUUID:      { returnType: 'String' },
@@ -221,6 +142,7 @@ const NODE_TYPE_DB = {
 
     // --- Node.js Buffer & Process globals ---
     NodeBuffer: {
+      extends: 'Uint8Array',
       props: {
         length:     { readType: 'Number' },
         byteLength: { readType: 'Number' },
@@ -239,6 +161,7 @@ const NODE_TYPE_DB = {
       },
     },
     GlobalBufferCtor: {
+      builtinName: 'Buffer',
       construct: { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
       methods: {
         from:        { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
@@ -279,26 +202,24 @@ const NODE_TYPE_DB = {
       },
     },
     NodeGlobal: {
-      props: {
+      props: Object.assign({}, ES_GLOBAL_PROPS, {
+        Function:        { readType: 'GlobalFunctionCtor' },
         process:         { readType: 'NodeProcess' },
         Buffer:          { readType: 'GlobalBufferCtor' },
-        console:         { readType: 'Console' },
         global:          { readType: 'NodeGlobal' },
         globalThis:      { readType: 'NodeGlobal' },
         crypto:          { readType: 'Crypto' },
         URL:             { readType: 'GlobalURLCtor' },
         URLSearchParams: { readType: 'GlobalURLSearchParamsCtor' },
-        TextEncoder:     { readType: 'GlobalTextEncoderCtor' },
-        TextDecoder:     { readType: 'GlobalTextDecoderCtor' },
         fetch:           { readType: 'GlobalFetch' },
         Response:        { readType: 'GlobalResponseCtor' },
         Request:         { readType: 'GlobalRequestCtor' },
         Headers:         { readType: 'GlobalHeadersCtor' },
-      },
+      }),
       methods: {
-        eval:               { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
-        setTimeout:         { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
-        setInterval:        { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+        eval:               { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }], effect: { kind: 'code-eval', form: 'eval', codeArg: 0 } },
+        setTimeout:         { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2, effect: { kind: 'code-eval', form: 'timer', timerName: 'setTimeout', codeArg: 0 } },
+        setInterval:        { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2, effect: { kind: 'code-eval', form: 'timer', timerName: 'setInterval', codeArg: 0 } },
         setImmediate:       { args: [{}], callbackArgs: [0], callbackExtraArgsFrom: 1 },
         clearTimeout:       {},
         clearInterval:      {},
@@ -320,25 +241,37 @@ const NODE_TYPE_DB = {
       },
     },
 
-    // --- Global callables / constructors ---
+    // --- Node-severity overrides & Node-specific global callables ---
     GlobalEval: {
-      call: { args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }] },
+      call: {
+        args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }],
+        effect: { kind: 'code-eval', form: 'eval', codeArg: 0 },
+      },
     },
     GlobalFunctionCtor: {
-      call:      { restSink: { sink: 'code', severity: 'critical', exploit: 'js-expression' }, returnType: 'Function' },
-      construct: { restSink: { sink: 'code', severity: 'critical', exploit: 'js-expression' }, returnType: 'Function' },
+      construct: NODE_FUNCTION_CTOR_DESC,
+      call:      NODE_FUNCTION_CTOR_DESC,
+    },
+    GlobalAsyncFunctionCtor: {
+      construct: NODE_FUNCTION_CTOR_DESC,
+      call:      NODE_FUNCTION_CTOR_DESC,
+    },
+    GlobalGeneratorFunctionCtor: {
+      construct: NODE_FUNCTION_CTOR_DESC,
+      call:      NODE_FUNCTION_CTOR_DESC,
+    },
+    GlobalAsyncGeneratorFunctionCtor: {
+      construct: NODE_FUNCTION_CTOR_DESC,
+      call:      NODE_FUNCTION_CTOR_DESC,
     },
     GlobalSetTimeout: {
-      call: { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+      call: { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2, effect: { kind: 'code-eval', form: 'timer', timerName: 'setTimeout', codeArg: 0 } },
     },
     GlobalSetInterval: {
-      call: { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2 },
+      call: { args: [{ sink: 'code', severity: 'critical', onlyIfNotFunction: true, exploit: 'js-expression' }, {}], callbackArgs: [0], callbackExtraArgsFrom: 2, effect: { kind: 'code-eval', form: 'timer', timerName: 'setInterval', codeArg: 0 } },
     },
     GlobalSetImmediate: {
       call: { args: [{}], callbackArgs: [0], callbackExtraArgsFrom: 1 },
-    },
-    GlobalQueueMicrotask: {
-      call: { args: [{}], callbackArgs: [0] },
     },
     GlobalFetch: {
       call: {
@@ -355,6 +288,7 @@ const NODE_TYPE_DB = {
       },
     },
     GlobalURLCtor: {
+      builtinName: 'URL',
       construct: { returnType: 'URL', preservesLabelsFromArg: 0 },
       methods: {
         canParse: { returnType: 'Boolean' },
@@ -364,65 +298,15 @@ const NODE_TYPE_DB = {
     GlobalURLSearchParamsCtor: {
       construct: { returnType: 'URLSearchParams', preservesLabelsFromArg: 0 },
     },
-    GlobalTextEncoderCtor: {
-      construct: { returnType: 'TextEncoder' },
-    },
-    GlobalTextDecoderCtor: {
-      construct: { returnType: 'TextDecoder' },
-    },
     GlobalRequestCtor: {
       construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Request', effect: { kind: 'network-request', urlArg: 0 } },
     },
     GlobalResponseCtor: {
+      builtinName: 'Response',
       construct: { returnType: 'Response' },
     },
     GlobalHeadersCtor: {
       construct: { returnType: 'Headers' },
-    },
-    GlobalAbortControllerCtor: {
-      construct: { returnType: 'Object' },
-    },
-    GlobalAbortSignalCtor: {
-      methods: {
-        abort:   { returnType: 'Object' },
-        timeout: { returnType: 'Object' },
-      },
-    },
-    GlobalAtob: {
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-    },
-    GlobalBtoa: {
-      call: { returnType: 'String', sanitizer: true, sanitizes: ['@base64'] },
-    },
-    GlobalDecodeURIComponent: {
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-    },
-    GlobalDecodeURI: {
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-    },
-    GlobalEncodeURIComponent: {
-      call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] },
-    },
-    GlobalEncodeURI: {
-      call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] },
-    },
-    GlobalEscape: {
-      call: { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] },
-    },
-    GlobalParseInt: {
-      call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-    },
-    GlobalParseFloat: {
-      call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-    },
-    GlobalIsNaN: {
-      call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
-    },
-    GlobalIsFinite: {
-      call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
-    },
-    GlobalStructuredClone: {
-      call: { preservesLabelsFromArg: 0 },
     },
     GlobalNoop: {
       call: {},
@@ -672,10 +556,10 @@ const NODE_TYPE_DB = {
     },
     NodeUtil: {
       methods: {
-        format:     { returnType: 'String', preservesLabelsFromArgs: true },
-        inspect:    { returnType: 'String', preservesLabelsFromArg: 0 },
-        promisify:  { returnType: 'Function' },
-        deprecate:  { returnType: 'Function' },
+        format:    { returnType: 'String', preservesLabelsFromArgs: true },
+        inspect:   { returnType: 'String', preservesLabelsFromArg: 0 },
+        promisify: { returnType: 'Function' },
+        deprecate: { returnType: 'Function' },
       },
     },
     NodeStream: {
@@ -698,42 +582,22 @@ const NODE_TYPE_DB = {
   roots: {
     process:         'NodeProcess',
     Buffer:          'GlobalBufferCtor',
-    console:         'Console',
     global:          'NodeGlobal',
     globalThis:      'NodeGlobal',
-    eval:            'GlobalEval',
-    Function:        'GlobalFunctionCtor',
     setTimeout:      'GlobalSetTimeout',
     setInterval:     'GlobalSetInterval',
     setImmediate:    'GlobalSetImmediate',
     clearTimeout:    'GlobalNoop',
     clearInterval:   'GlobalNoop',
     clearImmediate:  'GlobalNoop',
-    queueMicrotask:  'GlobalQueueMicrotask',
     fetch:           'GlobalFetch',
     import:          'GlobalImport',
     URL:             'GlobalURLCtor',
     URLSearchParams: 'GlobalURLSearchParamsCtor',
-    TextEncoder:     'GlobalTextEncoderCtor',
-    TextDecoder:     'GlobalTextDecoderCtor',
     Request:         'GlobalRequestCtor',
     Response:        'GlobalResponseCtor',
     Headers:         'GlobalHeadersCtor',
-    AbortController: 'GlobalAbortControllerCtor',
-    AbortSignal:     'GlobalAbortSignalCtor',
     crypto:          'Crypto',
-    atob:            'GlobalAtob',
-    btoa:            'GlobalBtoa',
-    encodeURIComponent: 'GlobalEncodeURIComponent',
-    decodeURIComponent: 'GlobalDecodeURIComponent',
-    encodeURI:       'GlobalEncodeURI',
-    decodeURI:       'GlobalDecodeURI',
-    escape:          'GlobalEscape',
-    parseInt:        'GlobalParseInt',
-    parseFloat:      'GlobalParseFloat',
-    isNaN:           'GlobalIsNaN',
-    isFinite:        'GlobalIsFinite',
-    structuredClone: 'GlobalStructuredClone',
   },
 
   // Built-in Node.js module specifier → TypeDB type name mapping.
@@ -816,7 +680,6 @@ const NODE_TYPE_DB = {
   },
 };
 
-require('./typedb-es-builtins.js').install(NODE_TYPE_DB);
-require('./typedb.js').deepFreezeTypeDB(NODE_TYPE_DB);
+const NODE_TYPE_DB = extendTypeDB(extendTypeDB(ES_CORE_TYPEDB, SHARED_WEB_TYPEDB), NODE_PATCH);
 
 module.exports = NODE_TYPE_DB;

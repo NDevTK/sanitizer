@@ -895,11 +895,16 @@ function builtinNameOf(db, val) {
 // isolated, immutable TypeDBs without mutating `DEFAULT_TYPEDB` in place.
 // Strictly iterative (explicit work stacks); zero recursion.
 
+const LITERAL_OBJECT_PROTO = Object.getPrototypeOf({});
+
 function isPlainMergeObject(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   if (v instanceof RegExp || v instanceof Set || v instanceof Map) return false;
   const proto = Object.getPrototypeOf(v);
-  return proto === Object.prototype || proto === null;
+  if (proto === null || proto === Object.prototype || proto === LITERAL_OBJECT_PROTO) return true;
+  return Object.getPrototypeOf(proto) === null &&
+    typeof proto.hasOwnProperty === 'function' &&
+    Object.prototype.toString.call(v) === '[object Object]';
 }
 
 function deepFreezeTypeDB(db) {
@@ -1097,7 +1102,6 @@ module.exports = {
   resolveExprTypeViaDB,
   resolveInnerTypeViaDB,
   typeLUB,
-  deepFreezeTypeDB,
   extendTypeDB,
   createTypeDB,
 };

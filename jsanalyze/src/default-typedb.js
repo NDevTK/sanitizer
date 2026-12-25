@@ -61,29 +61,12 @@
 
 'use strict';
 
-const DEFAULT_TYPE_DB = {
+const { extendTypeDB } = require('./typedb.js');
+const { ES_CORE_TYPEDB, SHARED_WEB_TYPEDB, ES_GLOBAL_PROPS } = require('./es-typedb.js');
+
+const BROWSER_PATCH = {
   types: {
-    // --- Base types ---
-    EventTarget: {
-      eventTypes: { '*': 'Event' },
-      methods: {
-        // addEventListener(event, handler, options?) — the
-        // handler (arg 1) is a callback. `callbackArgs: [1]`
-        // tells the engine to walk its body interprocedurally
-        // at the addEventListener site so any unsafe sinks
-        // inside the handler show up on the trace even if the
-        // event itself never fires.
-        addEventListener: { args: [{}, {}], callbackArgs: [1], callbackEventNameArg: 0 },
-        removeEventListener: { args: [{}, {}] },
-        dispatchEvent: { args: [{}] },
-      },
-    },
-    Event: {
-      extends: 'EventTarget',
-      props: {
-        // Generic Event has no taint-relevant props; subtypes override.
-      },
-    },
+    // --- Browser event subtypes (EventTarget & Event live in es-typedb.js) ---
     // Event types whose source reads carry per-invocation
     // values get `sourceScope: 'call'`. Two `event.data` reads
     // in two different `message` handlers MUST receive distinct
@@ -355,7 +338,7 @@ const DEFAULT_TYPE_DB = {
           effect: { kind: 'dom-element-create', tagArg: 0 },
         },
         createElementNS: {
-          returnType: { fromArg: 1, map: {}, default: 'HTMLElement' },
+          returnType: { fromArg: 1, map: { use: 'SVGUseElement' }, default: 'HTMLElement' },
           effect: { kind: 'dom-element-create', tagArg: 1 },
         },
         createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
@@ -539,13 +522,12 @@ const DEFAULT_TYPE_DB = {
     },
     Window: {
       extends: 'EventTarget',
-      props: {
+      props: Object.assign({}, ES_GLOBAL_PROPS, {
         location:       { readType: 'Location', sink: 'navigation', exploit: 'url-javascript-scheme' },
         origin:         { source: 'url', readType: 'String', delivery: 'location-href' },
         name:           { source: 'window.name', readType: 'String', delivery: 'window-name' },
         document:       { readType: 'Document' },
         navigator:      { readType: 'Navigator' },
-        console:        { readType: 'Console' },
         history:        { readType: 'History' },
         navigation:     { readType: 'Navigation' },
         trustedTypes:   { readType: 'TrustedTypePolicyFactory' },
@@ -568,17 +550,6 @@ const DEFAULT_TYPE_DB = {
         URLPattern:     { readType: 'GlobalURLPatternCtor' },
         Blob:           { readType: 'GlobalBlobCtor' },
         File:           { readType: 'GlobalFileCtor' },
-        ReadableStream: { readType: 'GlobalReadableStreamCtor' },
-        WritableStream: { readType: 'GlobalWritableStreamCtor' },
-        TransformStream:{ readType: 'GlobalTransformStreamCtor' },
-        TextEncoder:    { readType: 'GlobalTextEncoderCtor' },
-        TextDecoder:    { readType: 'GlobalTextDecoderCtor' },
-        TextEncoderStream:   { readType: 'GlobalTextEncoderStreamCtor' },
-        TextDecoderStream:   { readType: 'GlobalTextDecoderStreamCtor' },
-        CompressionStream:   { readType: 'GlobalCompressionStreamCtor' },
-        DecompressionStream: { readType: 'GlobalDecompressionStreamCtor' },
-        AbortController:{ readType: 'GlobalAbortControllerCtor' },
-        AbortSignal:    { readType: 'GlobalAbortSignalCtor' },
         WebSocket:      { readType: 'GlobalWebSocketCtor' },
         EventSource:    { readType: 'GlobalEventSourceCtor' },
         WebTransport:   { readType: 'GlobalWebTransportCtor' },
@@ -588,12 +559,10 @@ const DEFAULT_TYPE_DB = {
         DOMParser:      { readType: 'GlobalDOMParserCtor' },
         CSSStyleSheet:  { readType: 'GlobalCSSStyleSheetCtor' },
         CSS:            { readType: 'GlobalCSS' },
-        WebAssembly:    { readType: 'GlobalWebAssembly' },
         FontFace:       { readType: 'GlobalFontFaceCtor' },
         Image:          { readType: 'GlobalImageCtor' },
         Audio:          { readType: 'GlobalAudioCtor' },
         AudioContext:   { readType: 'GlobalAudioContextCtor' },
-        EventTarget:    { readType: 'GlobalEventTargetCtor' },
         Window:         { readType: 'GlobalWindowCtor' },
         Document:       { readType: 'GlobalDocumentCtor' },
         DocumentFragment:  { readType: 'GlobalDocumentFragmentCtor' },
@@ -605,36 +574,14 @@ const DEFAULT_TYPE_DB = {
         HTMLScriptElement: { readType: 'GlobalHTMLScriptElementCtor' },
         HTMLAnchorElement: { readType: 'GlobalHTMLAnchorElementCtor' },
         HTMLImageElement:  { readType: 'GlobalHTMLImageElementCtor' },
-        Uint8Array:     { readType: 'GlobalUint8ArrayCtor' },
-        ArrayBuffer:    { readType: 'GlobalArrayBufferCtor' },
-        DataView:       { readType: 'GlobalDataViewCtor' },
-        Symbol:         { readType: 'GlobalSymbolCtor' },
-        Promise:        { readType: 'GlobalPromiseCtor' },
-        Object:         { readType: 'GlobalObjectCtor' },
-        Array:          { readType: 'GlobalArrayCtor' },
         Function:       { readType: 'GlobalFunctionCtor' },
-        String:         { readType: 'GlobalStringCtor' },
-        Number:         { readType: 'GlobalNumber' },
-        Boolean:        { readType: 'GlobalBoolean' },
-        Math:           { readType: 'GlobalMath' },
-        JSON:           { readType: 'GlobalJSON' },
-        Intl:           { readType: 'GlobalIntl' },
-        RegExp:         { readType: 'GlobalRegExpCtor' },
-        Date:           { readType: 'GlobalDateCtor' },
-        Error:          { readType: 'GlobalErrorCtor' },
-        Map:            { readType: 'GlobalMapCtor' },
-        Set:            { readType: 'GlobalSetCtor' },
-        WeakMap:        { readType: 'GlobalWeakMapCtor' },
-        WeakSet:        { readType: 'GlobalWeakSetCtor' },
-        Proxy:          { readType: 'GlobalProxyCtor' },
-        Reflect:        { readType: 'GlobalReflect' },
         btoa:           { readType: 'GlobalBtoa' },
         atob:           { readType: 'GlobalAtob' },
         encodeURIComponent: { readType: 'GlobalEncodeURIComponent' },
         decodeURIComponent: { readType: 'GlobalDecodeURIComponent' },
         encodeURI:      { readType: 'GlobalEncodeURI' },
         decodeURI:      { readType: 'GlobalDecodeURI' },
-      },
+      }),
       methods: {
         eval: {
           args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
@@ -1041,144 +988,6 @@ const DEFAULT_TYPE_DB = {
     // `.then(cb)` dispatches the callback with a typed first
     // arg whose typeName is the innerType. `.catch/finally`
     // don't expose the resolved value's type the same way.
-    Promise: {
-      methods: {
-        // `.then(onFulfilled, onRejected)` — BOTH arguments are
-        // callbacks the runtime invokes, so the engine has to
-        // walk them or every `fetch(u).then(r => …)` body goes
-        // unanalysed. `callbackResolvesReceiver` additionally
-        // says the first parameter receives the promise's
-        // resolution value, which is how taint reaches the
-        // handler at all.
-        then:    {
-          returnType: 'Promise',
-          args: [{ usesReceiverInnerType: true }, {}],
-          callbackArgs: [0, 1],
-          callbackResolvesReceiver: true,
-          callbackRejectArg: 1,
-        },
-        catch:   { returnType: 'Promise', args: [{}], callbackArgs: [0], callbackRejectArg: 0 },
-        finally: { returnType: 'Promise', args: [{}], callbackArgs: [0] },
-      },
-    },
-    // Standard ECMAScript built-in prototype & object types.
-    Object: {
-      methods: {
-        toString:             { returnType: 'String' },
-        toLocaleString:       { returnType: 'String' },
-        valueOf:              { returnType: 'Object' },
-        hasOwnProperty:       { args: [{}], returnType: 'Boolean' },
-        isPrototypeOf:        { args: [{}], returnType: 'Boolean' },
-        propertyIsEnumerable: { args: [{}], returnType: 'Boolean' },
-        __defineGetter__:     { args: [{}, {}], returnType: 'Undefined' },
-        __defineSetter__:     { args: [{}, {}], returnType: 'Undefined' },
-        __lookupGetter__:     { args: [{}], returnType: 'Function' },
-        __lookupSetter__:     { args: [{}], returnType: 'Function' },
-      },
-    },
-    Function: {
-      extends: 'Object',
-      methods: {
-        call:     {},
-        apply:    {},
-        bind:     { returnType: 'Function' },
-        toString: { returnType: 'String' },
-      },
-    },
-    Array: {
-      extends: 'Object',
-      props: { length: { readType: 'Number' } },
-      methods: {
-        slice:       { returnType: 'Array', preservesLabelsFromReceiver: true },
-        push:        { returnType: 'Number', mutatesThis: true },
-        pop:         { mutatesThis: true, preservesLabelsFromReceiver: true },
-        shift:       { mutatesThis: true, preservesLabelsFromReceiver: true },
-        unshift:     { returnType: 'Number', mutatesThis: true },
-        concat:      { returnType: 'Array', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        indexOf:     { returnType: 'Number' },
-        lastIndexOf: { returnType: 'Number' },
-        splice:      { returnType: 'Array', mutatesThis: true, preservesLabelsFromReceiver: true },
-        join:        { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        map:         { returnType: 'Array' },
-        filter:      { returnType: 'Array' },
-        forEach:     {},
-        reduce:      {},
-        reduceRight: {},
-        flat:        { returnType: 'Array', preservesLabelsFromReceiver: true },
-        flatMap:     { returnType: 'Array' },
-        includes:    { returnType: 'Boolean' },
-        some:        { returnType: 'Boolean' },
-        every:       { returnType: 'Boolean' },
-        find:        {},
-        findIndex:   { returnType: 'Number' },
-        findLast:    {},
-        findLastIndex: { returnType: 'Number' },
-        reverse:     { returnType: 'Array', mutatesThis: true, preservesLabelsFromReceiver: true },
-        sort:        { returnType: 'Array', mutatesThis: true, preservesLabelsFromReceiver: true },
-        toReversed:  { returnType: 'Array', preservesLabelsFromReceiver: true },
-        toSorted:    { returnType: 'Array', preservesLabelsFromReceiver: true },
-        toSpliced:   { returnType: 'Array', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        with:        { returnType: 'Array', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        at:          { preservesLabelsFromReceiver: true },
-        fill:        { returnType: 'Array', mutatesThis: true, preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true },
-        copyWithin:  { returnType: 'Array', mutatesThis: true, preservesLabelsFromReceiver: true },
-        entries:     {},
-        keys:        {},
-        values:      {},
-      },
-    },
-    RegExp: {
-      extends: 'Object',
-      props: {
-        source:      { readType: 'String' },
-        flags:       { readType: 'String' },
-        global:      { readType: 'Boolean' },
-        ignoreCase:  { readType: 'Boolean' },
-        multiline:   { readType: 'Boolean' },
-        dotAll:      { readType: 'Boolean' },
-        unicode:     { readType: 'Boolean' },
-        unicodeSets: { readType: 'Boolean' },
-        sticky:      { readType: 'Boolean' },
-        hasIndices:  { readType: 'Boolean' },
-        lastIndex:   { readType: 'Number' },
-      },
-      methods: {
-        test:     { args: [{}], returnType: 'Boolean' },
-        exec:     { args: [{}], preservesLabelsFromArg: 0, facts: 'substring' },
-        toString: { returnType: 'String' },
-      },
-    },
-    Date:    { extends: 'Object' },
-    Error:   { extends: 'Object', props: { message: { readType: 'String' }, name: { readType: 'String' }, stack: { readType: 'String' } } },
-    Map:     { extends: 'Object', props: { size: { readType: 'Number' } } },
-    Set:     { extends: 'Object', props: { size: { readType: 'Number' } } },
-    WeakMap: { extends: 'Object' },
-    WeakSet: { extends: 'Object' },
-    WeakRef: { extends: 'Object' },
-    ArrayBuffer: { extends: 'Object' },
-    DataView:    { extends: 'Object' },
-    Boolean: {
-      methods: {
-        toString: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
-        valueOf:  { returnType: 'Boolean', preservesLabelsFromReceiver: true, facts: 'identity' },
-      },
-    },
-    Number: {
-      methods: {
-        toString:      { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
-        toFixed:       { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
-        toExponential: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
-        toPrecision:   { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
-        valueOf:       { returnType: 'Number', preservesLabelsFromReceiver: true, facts: 'identity' },
-      },
-    },
-    Symbol:  {},
-    BigInt: {
-      methods: {
-        toString: { returnType: 'String', preservesLabelsFromReceiver: true, facts: 'identity' },
-        valueOf:  { returnType: 'BigInt', preservesLabelsFromReceiver: true, facts: 'identity' },
-      },
-    },
     XMLHttpRequest: {
       extends: 'EventTarget',
       props: {
@@ -1227,6 +1036,7 @@ const DEFAULT_TYPE_DB = {
     },
     EventSource: {
       extends: 'EventTarget',
+      eventTypes: { '*': 'MessageEvent', open: 'Event', error: 'Event' },
       methods: {
         close: {},
       },
@@ -1247,128 +1057,7 @@ const DEFAULT_TYPE_DB = {
       },
     },
 
-    // --- String (for label-preserving string methods) ---
-    //
-    // `smtOp` names a string-theory operation understood by
-    // `applySmtCallOp` in src/transfer.js. When the receiver has
-    // a formula and the arg formulas are available, the call's
-    // return value is given a derived SMT formula so downstream
-    // path-condition composition and PoC synthesis can solve for
-    // a concrete attacker input. Descriptors WITHOUT `smtOp` fall
-    // back to the opaque-with-labels behaviour and, if a taint
-    // flow reaches a sink without a valueFormula, raise an
-    // `unsolvable-math` assumption naming the unmodelled op.
-    // `facts` declares which sanitizer / guard facts of the receiver
-    // still hold for the result (src/taint-facts.js `propagate`):
-    //   'identity'  same string (`toString`, `repeat(1)`)
-    //   'case'      ASCII case mapping (drops non-ASCII-decided URL states)
-    //   'trim'      strips Unicode whitespace (drops non-ASCII-decided URL states)
-    //   'repeat'    0 or >= 2 copies (drops positional HTML/URL states)
-    //   'substring' any contiguous part of the receiver
-    // A method without `facts` DROPS them — `replace`, `concat`, the
-    // `pad*` methods get precise handling in the string builtins;
-    // `normalize` can compose `<` out of compatibility characters.
-    String: {
-      methods: {
-        slice:       { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'slice', facts: 'substring' },
-        substring:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substring', facts: 'substring' },
-        substr:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'substr', facts: 'substring' },
-        toLowerCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToLowerCase', facts: 'case' },
-        toUpperCase: { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsToUpperCase', facts: 'case' },
-        trim:        { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrim', facts: 'trim' },
-        trimStart:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'trim' },
-        trimLeft:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimStart', facts: 'trim' },
-        trimEnd:     { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'trim' },
-        trimRight:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'jsTrimEnd', facts: 'trim' },
-        charAt:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'charAt', facts: 'substring' },
-        at:          { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'at', facts: 'substring' },
-        concat:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'concat'      },
-        repeat:      { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:repeat', facts: 'repeat' },
-        replace:     { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replace'     },
-        replaceAll:  { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'replaceAll'  },
-        padStart:    { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padStart' },
-        padEnd:      { returnType: 'String', preservesLabelsFromReceiver: true, preservesLabelsFromArgs: true, smtOp: 'unmodelled:padEnd'   },
-        normalize:   { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'unmodelled:normalize' },
-        split:       { preservesLabelsFromReceiver: true, smtOp: 'unmodelled:split', facts: 'substring' },
-        indexOf:     { returnType: 'Number', smtOp: 'indexOf'   },
-        lastIndexOf: { returnType: 'Number', smtOp: 'lastIndexOf' },
-        includes:    { returnType: 'Boolean', smtOp: 'includes'   },
-        startsWith:  { returnType: 'Boolean', smtOp: 'startsWith' },
-        endsWith:    { returnType: 'Boolean', smtOp: 'endsWith'   },
-        toString:    { returnType: 'String', preservesLabelsFromReceiver: true, smtOp: 'identity', facts: 'identity' },
-      },
-      props: {
-        length: { smtOp: 'length' },
-      },
-    },
-
-    // --- Global callables ---
-    GlobalEval: {
-      call: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        effect: { kind: 'code-eval', form: 'eval', codeArg: 0 },
-      },
-    },
-    GlobalFunctionCtor: {
-      builtinName: 'Function',
-      construct: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-      call: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-    },
-    GlobalAsyncFunctionCtor: {
-      builtinName: 'AsyncFunction',
-      construct: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-      call: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-    },
-    GlobalGeneratorFunctionCtor: {
-      builtinName: 'GeneratorFunction',
-      construct: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-      call: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-    },
-    GlobalAsyncGeneratorFunctionCtor: {
-      builtinName: 'AsyncGeneratorFunction',
-      construct: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-      call: {
-        args: [{ sink: 'code', severity: 'high', exploit: 'js-expression' }],
-        restSink: { sink: 'code', severity: 'high', exploit: 'js-expression' },
-        effect: { kind: 'code-eval', form: 'function-ctor' },
-        returnType: 'Function',
-      },
-    },
+    // --- Browser-specific global callables (ES callables live in es-typedb.js) ---
     GlobalSetTimeout: {
       // Arg 0 is either a code-string (sink: 'code') or a
       // callback function. callbackArgs: [0] tells the engine
@@ -1503,6 +1192,7 @@ const DEFAULT_TYPE_DB = {
         set:      {},
         append:   {},
         delete:   {},
+        sort:     {},
         forEach:  { args: [{}], callbackArgs: [0] },
         toString: { source: 'url', returnType: 'String', delivery: 'location-search' },
       },
@@ -1631,297 +1321,6 @@ const DEFAULT_TYPE_DB = {
         keys:   { returnType: 'Promise', innerType: 'Array' },
       },
     },
-    // Decoders propagate labels from argument 0 without falsely
-    // tainting pure string literals like `atob("aGVsbG8=")`.
-    GlobalDecodeURIComponent: {
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-    },
-    GlobalDecodeURI: {
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-    },
-    GlobalAtob: {
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-    },
-    // Context-scoped sanitizers: `sanitizer: true` marks known
-    // sanitizers, and `sanitizes` lists the FACTS their output carries.
-    // An entry starting with '@' names a fact bundle of
-    // src/taint-facts.js — the encoder's exact output alphabet (or
-    // `@number` for numeric/boolean casts, which are inert everywhere
-    // EXCEPT URL host/origin position where decimal IPv4 addresses can
-    // select an attacker origin, or immediately after `<` in tagopen).
-    GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] } },
-    GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] } },
-    GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] } },
-    GlobalBtoa:               { call: { returnType: 'String', sanitizer: true, sanitizes: ['@base64'] } },
-    GlobalParseInt:           { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
-    GlobalParseFloat:         { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
-    GlobalIsNaN:              { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
-    GlobalIsFinite:           { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
-    GlobalBigInt: {
-      builtinName: 'BigInt',
-      call: { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] },
-      methods: {
-        asUintN: { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] },
-        asIntN:  { returnType: 'BigInt', sanitizer: true, sanitizes: ['@number'] },
-      },
-    },
-    GlobalNumber: {
-      builtinName: 'Number',
-      call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-      construct: { returnType: 'Number' },
-      methods: {
-        parseInt:      { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        parseFloat:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        isFinite:      { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
-        isInteger:     { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
-        isNaN:         { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
-        isSafeInteger: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
-      },
-    },
-    GlobalBoolean:            { builtinName: 'Boolean', call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] }, construct: { returnType: 'Boolean' } },
-    GlobalMath: {
-      builtinName: 'Math',
-      methods: {
-        abs:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        acos:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        acosh:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        asin:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        asinh:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        atan:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        atan2:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        atanh:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        cbrt:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        ceil:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        clz32:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        cos:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        cosh:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        exp:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        expm1:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        floor:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        fround: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        hypot:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        imul:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        log:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        log1p:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        log2:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        log10:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        max:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        min:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        pow:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        random: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        round:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        sign:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        sin:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        sinh:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        sqrt:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        tan:    { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        tanh:   { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-        trunc:  { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
-      },
-    },
-    GlobalObjectCtor: {
-      builtinName: 'Object',
-      call: { returnType: 'Object' },
-      construct: { returnType: 'Object' },
-      methods: {
-        getPrototypeOf:           { returnType: 'Object' },
-        setPrototypeOf:           { returnType: 'Object', mutatesArgs: [0] },
-        keys:                     { returnType: 'Array' },
-        values:                   { returnType: 'Array' },
-        entries:                  { returnType: 'Array' },
-        assign:                   { returnType: 'Object', mutatesArgs: [0] },
-        create:                   { returnType: 'Object' },
-        defineProperty:           { returnType: 'Object', mutatesArgs: [0] },
-        defineProperties:         { returnType: 'Object', mutatesArgs: [0] },
-        freeze:                   { returnType: 'Object' },
-        seal:                     { returnType: 'Object' },
-        isFrozen:                 { returnType: 'Boolean' },
-        isSealed:                 { returnType: 'Boolean' },
-        is:                       { returnType: 'Boolean' },
-        fromEntries:              { returnType: 'Object' },
-        hasOwn:                   { returnType: 'Boolean' },
-        getOwnPropertyNames:       { returnType: 'Array' },
-        getOwnPropertySymbols:     { returnType: 'Array' },
-        getOwnPropertyDescriptor:  { returnType: 'Object' },
-        getOwnPropertyDescriptors: { returnType: 'Object' },
-        isExtensible:              { returnType: 'Boolean' },
-        preventExtensions:         { returnType: 'Object' },
-        groupBy:                   { returnType: 'Object' },
-      },
-    },
-    GlobalArrayCtor: {
-      builtinName: 'Array',
-      call: { returnType: 'Array' },
-      construct: { returnType: 'Array' },
-      methods: {
-        isArray:   { returnType: 'Boolean' },
-        from:      { returnType: 'Array' },
-        fromAsync: { returnType: 'Promise' },
-        of:        { returnType: 'Array' },
-      },
-    },
-    GlobalStringCtor: {
-      builtinName: 'String',
-      call: { returnType: 'String', preservesLabelsFromArg: 0 },
-      construct: { returnType: 'String', preservesLabelsFromArg: 0 },
-      methods: {
-        fromCharCode:  { returnType: 'String' },
-        fromCodePoint: { returnType: 'String' },
-        raw:           { returnType: 'String' },
-      },
-    },
-    GlobalJSON: {
-      builtinName: 'JSON',
-      methods: {
-        parse:     { preservesLabelsFromArg: 0 },
-        stringify: { returnType: 'String', preservesLabelsFromArg: 0 },
-      },
-    },
-    GlobalPromiseCtor: {
-      builtinName: 'Promise',
-      construct: { returnType: 'Promise' },
-      methods: {
-        resolve:       { returnType: 'Promise' },
-        reject:        { returnType: 'Promise' },
-        all:           { returnType: 'Promise' },
-        allSettled:    { returnType: 'Promise' },
-        race:          { returnType: 'Promise' },
-        any:           { returnType: 'Promise' },
-        withResolvers: { returnType: 'Object' },
-        try:           { returnType: 'Promise' },
-      },
-    },
-    GlobalRegExpCtor: {
-      builtinName: 'RegExp',
-      call: { returnType: 'RegExp' },
-      construct: { returnType: 'RegExp' },
-      methods: {
-        escape: { returnType: 'String', preservesLabelsFromArg: 0 },
-      },
-    },
-    GlobalDateCtor: {
-      builtinName: 'Date',
-      call: { returnType: 'String' },
-      construct: { returnType: 'Date' },
-      methods: {
-        now:   { returnType: 'Number' },
-        parse: { returnType: 'Number' },
-        UTC:   { returnType: 'Number' },
-      },
-    },
-    GlobalErrorCtor:          { builtinName: 'Error',          call: { returnType: 'Error' }, construct: { returnType: 'Error' }, methods: { captureStackTrace: { args: [{}, {}] }, isError: { returnType: 'Boolean' } } },
-    GlobalTypeErrorCtor:      { builtinName: 'TypeError',      call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalRangeErrorCtor:     { builtinName: 'RangeError',     call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalSyntaxErrorCtor:    { builtinName: 'SyntaxError',    call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalReferenceErrorCtor: { builtinName: 'ReferenceError', call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalURIErrorCtor:       { builtinName: 'URIError',       call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalEvalErrorCtor:      { builtinName: 'EvalError',      call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalAggregateErrorCtor: { builtinName: 'AggregateError', call: { returnType: 'Error' }, construct: { returnType: 'Error' } },
-    GlobalMapCtor: {
-      builtinName: 'Map',
-      construct: { returnType: 'Map' },
-      methods: { groupBy: { returnType: 'Map' } },
-    },
-    GlobalSetCtor:            { builtinName: 'Set',     construct: { returnType: 'Set' } },
-    GlobalWeakMapCtor:        { builtinName: 'WeakMap', construct: { returnType: 'WeakMap' } },
-    GlobalWeakSetCtor:        { builtinName: 'WeakSet', construct: { returnType: 'WeakSet' } },
-    GlobalWeakRefCtor:        { builtinName: 'WeakRef', construct: { returnType: 'WeakRef' } },
-    GlobalProxyCtor: {
-      builtinName: 'Proxy',
-      noPrototype: true,
-      construct: { returnType: 'Object' },
-      methods: { revocable: { returnType: 'Object' } },
-    },
-    GlobalReflect: {
-      builtinName: 'Reflect',
-      methods: {
-        get:            {},
-        set:            { returnType: 'Boolean', mutatesArgs: [0] },
-        has:            { returnType: 'Boolean' },
-        deleteProperty: { returnType: 'Boolean' },
-        apply:          {},
-        construct:      { returnType: 'Object' },
-        ownKeys:        { returnType: 'Array' },
-        getPrototypeOf: { returnType: 'Object' },
-        setPrototypeOf: { returnType: 'Boolean', mutatesArgs: [0] },
-        defineProperty: { returnType: 'Boolean', mutatesArgs: [0] },
-        getOwnPropertyDescriptor: { returnType: 'Object' },
-        isExtensible:   { returnType: 'Boolean' },
-        preventExtensions: { returnType: 'Boolean' },
-      },
-    },
-    GlobalSymbolCtor: {
-      builtinName: 'Symbol',
-      call: { returnType: 'Symbol' },
-      props: {
-        iterator:           { readType: 'Symbol' },
-        asyncIterator:      { readType: 'Symbol' },
-        toStringTag:        { readType: 'Symbol' },
-        toPrimitive:        { readType: 'Symbol' },
-        hasInstance:        { readType: 'Symbol' },
-        species:            { readType: 'Symbol' },
-        isConcatSpreadable: { readType: 'Symbol' },
-        match:              { readType: 'Symbol' },
-        matchAll:           { readType: 'Symbol' },
-        replace:            { readType: 'Symbol' },
-        search:             { readType: 'Symbol' },
-        split:              { readType: 'Symbol' },
-        unscopables:        { readType: 'Symbol' },
-        dispose:            { readType: 'Symbol' },
-        asyncDispose:       { readType: 'Symbol' },
-      },
-      methods: { for: { returnType: 'Symbol' }, keyFor: { returnType: 'String' } },
-    },
-    Iterator: {
-      extends: 'Object',
-      methods: {
-        next:    { returnType: 'Object' },
-        return:  { returnType: 'Object' },
-        throw:   { returnType: 'Object' },
-        map:     { returnType: 'Iterator' },
-        filter:  { returnType: 'Iterator' },
-        take:    { returnType: 'Iterator' },
-        drop:    { returnType: 'Iterator' },
-        flatMap: { returnType: 'Iterator' },
-        reduce:  {},
-        toArray: { returnType: 'Array' },
-        forEach: {},
-        some:    { returnType: 'Boolean' },
-        every:   { returnType: 'Boolean' },
-        find:    {},
-      },
-    },
-    GlobalIteratorCtor: {
-      builtinName: 'Iterator',
-      prototypeName: 'Iterator',
-      methods: {
-        from: { returnType: 'Iterator' },
-      },
-    },
-    GlobalAtomics: {
-      builtinName: 'Atomics',
-      methods: {
-        add:             { returnType: 'Number' },
-        and:             { returnType: 'Number' },
-        compareExchange: { returnType: 'Number' },
-        exchange:        { returnType: 'Number' },
-        isLockFree:      { returnType: 'Boolean' },
-        load:            { returnType: 'Number' },
-        notify:          { returnType: 'Number' },
-        or:              { returnType: 'Number' },
-        pause:           {},
-        store:           { returnType: 'Number' },
-        sub:             { returnType: 'Number' },
-        wait:            { returnType: 'String' },
-        waitAsync:       { returnType: 'Object' },
-        xor:             { returnType: 'Number' },
-      },
-    },
-    GlobalFinalizationRegistryCtor: {
-      builtinName: 'FinalizationRegistry',
-      construct: { returnType: 'FinalizationRegistry' },
-    },
-    GlobalQueueMicrotask:     { call: { args: [{}], callbackArgs: [0] } },
     GlobalResponseCtor: {
       builtinName: 'Response',
       construct: { returnType: 'Response' },
@@ -1963,49 +1362,6 @@ const DEFAULT_TYPE_DB = {
       builtinName: 'AudioContext',
       construct: { returnType: 'AudioContext' },
     },
-    ReadableStreamReadResult: {
-      extends: 'Object',
-      props: {
-        value: { readType: 'Uint8Array' },
-        done:  { readType: 'Boolean' },
-      },
-    },
-    ReadableStreamDefaultReader: {
-      extends: 'Object',
-      props: {
-        closed: { readType: 'Promise' },
-      },
-      methods: {
-        read:        { returnType: 'Promise', innerType: 'ReadableStreamReadResult', preservesLabelsFromReceiver: true },
-        cancel:      { returnType: 'Promise' },
-        releaseLock: {},
-      },
-    },
-    ReadableStream: {
-      extends: 'Object',
-      iteratesType: 'Uint8Array',
-      props: { locked: { readType: 'Boolean' } },
-      methods: {
-        getReader:   { returnType: 'ReadableStreamDefaultReader', preservesLabelsFromReceiver: true },
-        cancel:      { returnType: 'Promise' },
-        pipeThrough: { returnType: 'ReadableStream', preservesLabelsFromReceiver: true },
-        pipeTo:      { returnType: 'Promise' },
-        tee:         { returnType: 'Array', preservesLabelsFromReceiver: true },
-      },
-    },
-    WritableStream:           { extends: 'Object', props: { locked: { readType: 'Boolean' } }, methods: { getWriter: { returnType: 'Object' }, abort: { returnType: 'Promise' }, close: { returnType: 'Promise' } } },
-    TransformStream:          { extends: 'Object', props: { readable: { readType: 'ReadableStream' }, writable: { readType: 'WritableStream' } } },
-    GlobalReadableStreamCtor: { builtinName: 'ReadableStream',  construct: { returnType: 'ReadableStream' } },
-    GlobalWritableStreamCtor: { builtinName: 'WritableStream',  construct: { returnType: 'WritableStream' } },
-    GlobalTransformStreamCtor:{ builtinName: 'TransformStream', construct: { returnType: 'TransformStream' } },
-    GlobalTextEncoderStreamCtor:   { builtinName: 'TextEncoderStream',   construct: { returnType: 'TransformStream' } },
-    GlobalTextDecoderStreamCtor:   { builtinName: 'TextDecoderStream',   construct: { returnType: 'TransformStream' } },
-    GlobalCompressionStreamCtor:   { builtinName: 'CompressionStream',   construct: { returnType: 'TransformStream' } },
-    GlobalDecompressionStreamCtor: { builtinName: 'DecompressionStream', construct: { returnType: 'TransformStream' } },
-    AbortSignal:              { extends: 'EventTarget', props: { aborted: { readType: 'Boolean' }, reason: {} }, methods: { throwIfAborted: {} } },
-    AbortController:          { extends: 'Object', props: { signal: { readType: 'AbortSignal' } }, methods: { abort: {} } },
-    GlobalAbortControllerCtor:{ builtinName: 'AbortController', construct: { returnType: 'AbortController' } },
-    GlobalAbortSignalCtor:    { builtinName: 'AbortSignal',     methods: { abort: { returnType: 'AbortSignal' }, timeout: { returnType: 'AbortSignal' }, any: { returnType: 'AbortSignal' } } },
     CookieListItem: {
       extends: 'Object',
       props: {
@@ -2070,165 +1426,6 @@ const DEFAULT_TYPE_DB = {
       builtinName: 'URLPattern',
       construct: { returnType: 'URLPattern' },
     },
-    IntlListFormat: {
-      extends: 'Object',
-      methods: {
-        format:          { returnType: 'String', preservesLabelsFromArg: 0 },
-        formatToParts:   { returnType: 'Array', preservesLabelsFromArg: 0 },
-        resolvedOptions: { returnType: 'Object' },
-      },
-    },
-    GlobalIntlListFormatCtor: {
-      builtinName: 'ListFormat',
-      construct: { returnType: 'IntlListFormat' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlDateTimeFormat: {
-      extends: 'Object',
-      methods: {
-        format:             { returnType: 'String', preservesLabelsFromArg: 0 },
-        formatToParts:      { returnType: 'Array', preservesLabelsFromArg: 0 },
-        formatRange:        { returnType: 'String', preservesLabelsFromArgs: true },
-        formatRangeToParts: { returnType: 'Array', preservesLabelsFromArgs: true },
-        resolvedOptions:    { returnType: 'Object' },
-      },
-    },
-    GlobalIntlDateTimeFormatCtor: {
-      builtinName: 'DateTimeFormat',
-      call: { returnType: 'IntlDateTimeFormat' },
-      construct: { returnType: 'IntlDateTimeFormat' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlNumberFormat: {
-      extends: 'Object',
-      methods: {
-        format:             { returnType: 'String', preservesLabelsFromArg: 0 },
-        formatToParts:      { returnType: 'Array', preservesLabelsFromArg: 0 },
-        formatRange:        { returnType: 'String', preservesLabelsFromArgs: true },
-        formatRangeToParts: { returnType: 'Array', preservesLabelsFromArgs: true },
-        resolvedOptions:    { returnType: 'Object' },
-      },
-    },
-    GlobalIntlNumberFormatCtor: {
-      builtinName: 'NumberFormat',
-      call: { returnType: 'IntlNumberFormat' },
-      construct: { returnType: 'IntlNumberFormat' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlCollator: {
-      extends: 'Object',
-      methods: {
-        compare:         { returnType: 'Number' },
-        resolvedOptions: { returnType: 'Object' },
-      },
-    },
-    GlobalIntlCollatorCtor: {
-      builtinName: 'Collator',
-      call: { returnType: 'IntlCollator' },
-      construct: { returnType: 'IntlCollator' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlPluralRules: {
-      extends: 'Object',
-      methods: {
-        select:          { returnType: 'String' },
-        selectRange:     { returnType: 'String' },
-        resolvedOptions: { returnType: 'Object' },
-      },
-    },
-    GlobalIntlPluralRulesCtor: {
-      builtinName: 'PluralRules',
-      construct: { returnType: 'IntlPluralRules' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlRelativeTimeFormat: {
-      extends: 'Object',
-      methods: {
-        format:          { returnType: 'String', preservesLabelsFromArgs: true },
-        formatToParts:   { returnType: 'Array', preservesLabelsFromArgs: true },
-        resolvedOptions: { returnType: 'Object' },
-      },
-    },
-    GlobalIntlRelativeTimeFormatCtor: {
-      builtinName: 'RelativeTimeFormat',
-      construct: { returnType: 'IntlRelativeTimeFormat' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlDisplayNames: {
-      extends: 'Object',
-      methods: {
-        of:              { returnType: 'String', nullable: true, preservesLabelsFromArg: 0 },
-        resolvedOptions: { returnType: 'Object' },
-      },
-    },
-    GlobalIntlDisplayNamesCtor: {
-      builtinName: 'DisplayNames',
-      construct: { returnType: 'IntlDisplayNames' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    IntlSegmentData: {
-      extends: 'Object',
-      props: {
-        segment:    { readType: 'String' },
-        index:      { readType: 'Number' },
-        input:      { readType: 'String' },
-        isWordLike: { readType: 'Boolean' },
-      },
-    },
-    IntlSegments: {
-      extends: 'Object',
-      innerType: 'IntlSegmentData',
-      methods: {
-        containing: { returnType: 'IntlSegmentData', nullable: true },
-      },
-    },
-    IntlSegmenter: {
-      extends: 'Object',
-      methods: {
-        segment:         { returnType: 'IntlSegments', preservesLabelsFromArg: 0 },
-        resolvedOptions: { returnType: 'Object' },
-      },
-    },
-    GlobalIntlSegmenterCtor: {
-      builtinName: 'Segmenter',
-      construct: { returnType: 'IntlSegmenter' },
-      methods: { supportedLocalesOf: { returnType: 'Array' } },
-    },
-    GlobalIntl: {
-      builtinName: 'Intl',
-      props: {
-        ListFormat:         { readType: 'GlobalIntlListFormatCtor' },
-        DateTimeFormat:     { readType: 'GlobalIntlDateTimeFormatCtor' },
-        NumberFormat:       { readType: 'GlobalIntlNumberFormatCtor' },
-        Collator:           { readType: 'GlobalIntlCollatorCtor' },
-        PluralRules:        { readType: 'GlobalIntlPluralRulesCtor' },
-        RelativeTimeFormat: { readType: 'GlobalIntlRelativeTimeFormatCtor' },
-        DisplayNames:       { readType: 'GlobalIntlDisplayNamesCtor' },
-        Segmenter:          { readType: 'GlobalIntlSegmenterCtor' },
-      },
-      methods: {
-        getCanonicalLocales: { returnType: 'Array' },
-        supportedValuesOf:   { returnType: 'Array' },
-      },
-    },
-    GlobalEventCtor:          { builtinName: 'Event',       construct: { returnType: 'Event' } },
-    GlobalCustomEventCtor:    { builtinName: 'CustomEvent', construct: { returnType: 'CustomEvent' } },
-    GlobalArrayBufferCtor:    { builtinName: 'ArrayBuffer', construct: { returnType: 'ArrayBuffer' }, methods: { isView: { returnType: 'Boolean' } } },
-    GlobalSharedArrayBufferCtor: { builtinName: 'SharedArrayBuffer', construct: { returnType: 'ArrayBuffer' } },
-    GlobalDataViewCtor:       { builtinName: 'DataView',    construct: { returnType: 'DataView' } },
-    GlobalTypedArrayCtor:     { builtinName: 'TypedArray',  prototypeName: 'TypedArray', methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalUint8ArrayCtor:     { builtinName: 'Uint8Array',  construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalInt8ArrayCtor:      { builtinName: 'Int8Array',   construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalUint8ClampedArrayCtor: { builtinName: 'Uint8ClampedArray', construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalInt16ArrayCtor:     { builtinName: 'Int16Array',  construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalUint16ArrayCtor:    { builtinName: 'Uint16Array', construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalInt32ArrayCtor:     { builtinName: 'Int32Array',  construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalUint32ArrayCtor:    { builtinName: 'Uint32Array', construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalFloat16ArrayCtor:   { builtinName: 'Float16Array', construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalFloat32ArrayCtor:   { builtinName: 'Float32Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalFloat64ArrayCtor:   { builtinName: 'Float64Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalBigInt64ArrayCtor:  { builtinName: 'BigInt64Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
-    GlobalBigUint64ArrayCtor: { builtinName: 'BigUint64Array',construct: { returnType: 'Uint8Array' }, methods: { from: { returnType: 'Uint8Array' }, of: { returnType: 'Uint8Array' } } },
     GlobalImageCtor: {
       construct: { returnType: 'HTMLImageElement' },
     },
@@ -2238,7 +1435,6 @@ const DEFAULT_TYPE_DB = {
         effect: { kind: 'resource-load', resourceType: 'media', urlArg: 0 },
       },
     },
-    GlobalEventTargetCtor:       { builtinName: 'EventTarget',       prototypeName: 'EventTarget',       construct: { returnType: 'EventTarget' } },
     GlobalWindowCtor:            { builtinName: 'Window',            prototypeName: 'Window' },
     GlobalDocumentFragmentCtor:  { builtinName: 'DocumentFragment',  prototypeName: 'DocumentFragment',  construct: { returnType: 'DocumentFragment' } },
     GlobalNodeCtor:              { builtinName: 'Node',              prototypeName: 'Node' },
@@ -2266,32 +1462,6 @@ const DEFAULT_TYPE_DB = {
         effect: { kind: 'resource-load', resourceType: 'font', cssUrlArg: 1 },
       },
     },
-    Request: {
-      extends: 'Object',
-      props: {
-        url:         { readType: 'String' },
-        method:      { readType: 'String' },
-        headers:     { readType: 'Headers' },
-        body:        { readType: 'ReadableStream' },
-        bodyUsed:    { readType: 'Boolean' },
-        signal:      { readType: 'AbortSignal' },
-        mode:        { readType: 'String' },
-        credentials: { readType: 'String' },
-        cache:       { readType: 'String' },
-        redirect:    { readType: 'String' },
-        referrer:    { readType: 'String' },
-        integrity:   { readType: 'String' },
-      },
-      methods: {
-        clone:       { returnType: 'Request' },
-        text:        { returnType: 'Promise', innerType: 'String' },
-        json:        { returnType: 'Promise', innerType: 'Object' },
-        blob:        { returnType: 'Promise', innerType: 'Blob' },
-        arrayBuffer: { returnType: 'Promise', innerType: 'ArrayBuffer' },
-        formData:    { returnType: 'Promise', innerType: 'FormData' },
-        bytes:       { returnType: 'Promise', innerType: 'Uint8Array' },
-      },
-    },
     GlobalRequestCtor: {
       construct: {
         returnType: 'Request',
@@ -2316,91 +1486,6 @@ const DEFAULT_TYPE_DB = {
     GlobalMessageChannelCtor: {
       construct: { returnType: 'MessageChannel' },
     },
-    TextEncoder: {
-      props: {
-        encoding: { readType: 'String' },
-      },
-      methods: {
-        encode:     { returnType: 'Uint8Array', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
-        encodeInto: { returnType: 'Object' },
-      },
-    },
-    TextDecoder: {
-      props: {
-        encoding:  { readType: 'String' },
-        fatal:     { readType: 'Boolean' },
-        ignoreBOM: { readType: 'Boolean' },
-      },
-      methods: {
-        decode: { returnType: 'String', preservesLabelsFromArg: 0, smtOp: 'identityArg0' },
-      },
-    },
-    GlobalTextEncoderCtor: { construct: { returnType: 'TextEncoder' } },
-    GlobalTextDecoderCtor: { construct: { returnType: 'TextDecoder' } },
-    Console: {
-      methods: {
-        log: {}, warn: {}, error: {}, info: {}, debug: {}, trace: {},
-        dir: {}, table: {}, group: {}, groupCollapsed: {}, groupEnd: {},
-        time: {}, timeEnd: {}, assert: {}, clear: {}, count: {},
-      },
-    },
-    AsyncFunction: { extends: 'Function' },
-    GeneratorFunction: { extends: 'Function' },
-    AsyncGeneratorFunction: { extends: 'Function' },
-    AsyncIterator: { extends: 'Object' },
-    Generator: {
-      extends: 'Iterator',
-      methods: {
-        next:   { returnType: 'Object' },
-        return: { returnType: 'Object' },
-        throw:  { returnType: 'Object' },
-      },
-    },
-    AsyncGenerator: {
-      extends: 'AsyncIterator',
-      methods: {
-        next:   { returnType: 'Promise' },
-        return: { returnType: 'Promise' },
-        throw:  { returnType: 'Promise' },
-      },
-    },
-    TypeError:      { extends: 'Error' },
-    RangeError:     { extends: 'Error' },
-    SyntaxError:    { extends: 'Error' },
-    ReferenceError: { extends: 'Error' },
-    URIError:       { extends: 'Error' },
-    EvalError:      { extends: 'Error' },
-    AggregateError: { extends: 'Error', props: { errors: { readType: 'Array' } } },
-    SharedArrayBuffer: {
-      extends: 'Object',
-      props: { byteLength: { readType: 'Number' } },
-      methods: { slice: { returnType: 'SharedArrayBuffer' } },
-    },
-    FinalizationRegistry: {
-      extends: 'Object',
-      methods: { register: {}, unregister: { returnType: 'Boolean' } },
-    },
-    TypedArray: {
-      extends: 'Object',
-      props: {
-        buffer:     { readType: 'ArrayBuffer' },
-        byteLength: { readType: 'Number' },
-        byteOffset: { readType: 'Number' },
-        length:     { readType: 'Number' },
-      },
-    },
-    Uint8Array:        { extends: 'TypedArray' },
-    Int8Array:         { extends: 'TypedArray' },
-    Uint8ClampedArray: { extends: 'TypedArray' },
-    Int16Array:        { extends: 'TypedArray' },
-    Uint16Array:       { extends: 'TypedArray' },
-    Int32Array:        { extends: 'TypedArray' },
-    Uint32Array:       { extends: 'TypedArray' },
-    Float16Array:      { extends: 'TypedArray' },
-    Float32Array:      { extends: 'TypedArray' },
-    Float64Array:      { extends: 'TypedArray' },
-    BigInt64Array:     { extends: 'TypedArray' },
-    BigUint64Array:    { extends: 'TypedArray' },
     TrustedTypePolicyFactory: {
       props: {
         emptyHTML:     { readType: 'TrustedHTML' },
@@ -2445,24 +1530,9 @@ const DEFAULT_TYPE_DB = {
         href: { readType: 'String' },
       },
     },
-    GlobalWebAssemblyModuleCtor: {
-      construct: { returnType: 'Object', effect: { kind: 'wasm-compile' } },
-    },
-    GlobalWebAssembly: {
-      props: {
-        Module: { readType: 'GlobalWebAssemblyModuleCtor' },
-      },
-      methods: {
-        compile:              { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
-        compileStreaming:     { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
-        instantiate:          { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
-        instantiateStreaming: { returnType: 'Promise', effect: { kind: 'wasm-compile' } },
-      },
-    },
   },
 
-  // Root name → type. Applied when the name is not shadowed by an
-  // in-scope user declaration.
+  // Browser-specific root bindings (ES & shared-Web roots live in es-typedb.js).
   roots: {
     location:       'Location',
     window:         'Window',
@@ -2480,29 +1550,19 @@ const DEFAULT_TYPE_DB = {
     frames:         'Window',
     globalThis:     'Window',
 
-    // Global callables modeled as singletons
-    eval:        'GlobalEval',
-    Function:    'GlobalFunctionCtor',
-    setTimeout:  'GlobalSetTimeout',
-    setInterval: 'GlobalSetInterval',
+    setTimeout:    'GlobalSetTimeout',
+    setInterval:   'GlobalSetInterval',
     importScripts: 'GlobalImportScripts',
     import:        'GlobalImport',
-    fetch:          'GlobalFetch',
-    queueMicrotask: 'GlobalQueueMicrotask',
-    Request:        'GlobalRequestCtor',
-    Response:       'GlobalResponseCtor',
-    ReadableStream: 'GlobalReadableStreamCtor',
-    WritableStream: 'GlobalWritableStreamCtor',
-    TransformStream:'GlobalTransformStreamCtor',
-    AbortController:'GlobalAbortControllerCtor',
-    AbortSignal:    'GlobalAbortSignalCtor',
-    Image:          'GlobalImageCtor',
-    Audio:          'GlobalAudioCtor',
-    FontFace:       'GlobalFontFaceCtor',
-    Blob:           'GlobalBlobCtor',
-    File:           'GlobalFileCtor',
+    fetch:         'GlobalFetch',
+    Request:       'GlobalRequestCtor',
+    Response:      'GlobalResponseCtor',
+    Image:         'GlobalImageCtor',
+    Audio:         'GlobalAudioCtor',
+    FontFace:      'GlobalFontFaceCtor',
+    Blob:          'GlobalBlobCtor',
+    File:          'GlobalFileCtor',
     Document:          'GlobalDocumentCtor',
-    EventTarget:       'GlobalEventTargetCtor',
     Window:            'GlobalWindowCtor',
     DocumentFragment:  'GlobalDocumentFragmentCtor',
     Node:              'GlobalNodeCtor',
@@ -2513,93 +1573,26 @@ const DEFAULT_TYPE_DB = {
     HTMLScriptElement: 'GlobalHTMLScriptElementCtor',
     HTMLAnchorElement: 'GlobalHTMLAnchorElementCtor',
     HTMLImageElement:  'GlobalHTMLImageElementCtor',
-    XMLHttpRequest: 'GlobalXMLHttpRequestCtor',
-    FileReader:     'GlobalFileReaderCtor',
-    WebSocket:      'GlobalWebSocketCtor',
-    EventSource:    'GlobalEventSourceCtor',
-    WebTransport:   'GlobalWebTransportCtor',
-    DOMParser:      'GlobalDOMParserCtor',
-    CSSStyleSheet:  'GlobalCSSStyleSheetCtor',
-    CSS:            'GlobalCSS',
-    WebAssembly:    'GlobalWebAssembly',
-    AudioContext:   'GlobalAudioContextCtor',
-    URL:              'GlobalURLCtor',
-    URLSearchParams:  'GlobalURLSearchParamsCtor',
-    URLPattern:       'GlobalURLPatternCtor',
-    cookieStore:      'CookieStore',
-    FormData:         'GlobalFormDataCtor',
-    Headers:          'GlobalHeadersCtor',
-    BroadcastChannel: 'GlobalBroadcastChannelCtor',
-    MessageChannel:   'GlobalMessageChannelCtor',
+    XMLHttpRequest:    'GlobalXMLHttpRequestCtor',
+    FileReader:        'GlobalFileReaderCtor',
+    WebSocket:         'GlobalWebSocketCtor',
+    EventSource:       'GlobalEventSourceCtor',
+    WebTransport:      'GlobalWebTransportCtor',
+    DOMParser:         'GlobalDOMParserCtor',
+    CSSStyleSheet:     'GlobalCSSStyleSheetCtor',
+    CSS:               'GlobalCSS',
+    AudioContext:      'GlobalAudioContextCtor',
+    URL:               'GlobalURLCtor',
+    URLSearchParams:   'GlobalURLSearchParamsCtor',
+    URLPattern:        'GlobalURLPatternCtor',
+    cookieStore:       'CookieStore',
+    FormData:          'GlobalFormDataCtor',
+    Headers:           'GlobalHeadersCtor',
+    BroadcastChannel:  'GlobalBroadcastChannelCtor',
+    MessageChannel:    'GlobalMessageChannelCtor',
     Worker:            'GlobalWorkerCtor',
     SharedWorker:      'GlobalSharedWorkerCtor',
-    TextEncoder:       'GlobalTextEncoderCtor',
-    TextDecoder:       'GlobalTextDecoderCtor',
-    TextEncoderStream:   'GlobalTextEncoderStreamCtor',
-    TextDecoderStream:   'GlobalTextDecoderStreamCtor',
-    CompressionStream:   'GlobalCompressionStreamCtor',
-    DecompressionStream: 'GlobalDecompressionStreamCtor',
-    caches:         'CacheStorage',
-    decodeURIComponent: 'GlobalDecodeURIComponent',
-    decodeURI:          'GlobalDecodeURI',
-    atob:               'GlobalAtob',
-    encodeURIComponent: 'GlobalEncodeURIComponent',
-    encodeURI:          'GlobalEncodeURI',
-    escape:             'GlobalEscape',
-    btoa:               'GlobalBtoa',
-    parseInt:           'GlobalParseInt',
-    parseFloat:         'GlobalParseFloat',
-    isNaN:              'GlobalIsNaN',
-    isFinite:           'GlobalIsFinite',
-    BigInt:             'GlobalBigInt',
-    Number:             'GlobalNumber',
-    Boolean:            'GlobalBoolean',
-    Math:               'GlobalMath',
-    Object:             'GlobalObjectCtor',
-    Array:              'GlobalArrayCtor',
-    String:             'GlobalStringCtor',
-    JSON:               'GlobalJSON',
-    Intl:               'GlobalIntl',
-    Promise:            'GlobalPromiseCtor',
-    RegExp:             'GlobalRegExpCtor',
-    Date:               'GlobalDateCtor',
-    Error:              'GlobalErrorCtor',
-    TypeError:          'GlobalTypeErrorCtor',
-    RangeError:         'GlobalRangeErrorCtor',
-    SyntaxError:        'GlobalSyntaxErrorCtor',
-    ReferenceError:     'GlobalReferenceErrorCtor',
-    URIError:           'GlobalURIErrorCtor',
-    EvalError:          'GlobalEvalErrorCtor',
-    AggregateError:     'GlobalAggregateErrorCtor',
-    Map:                'GlobalMapCtor',
-    Set:                'GlobalSetCtor',
-    WeakMap:            'GlobalWeakMapCtor',
-    WeakSet:            'GlobalWeakSetCtor',
-    WeakRef:            'GlobalWeakRefCtor',
-    FinalizationRegistry: 'GlobalFinalizationRegistryCtor',
-    Proxy:              'GlobalProxyCtor',
-    Reflect:            'GlobalReflect',
-    Atomics:            'GlobalAtomics',
-    Iterator:           'GlobalIteratorCtor',
-    Symbol:             'GlobalSymbolCtor',
-    Event:              'GlobalEventCtor',
-    CustomEvent:        'GlobalCustomEventCtor',
-    ArrayBuffer:        'GlobalArrayBufferCtor',
-    SharedArrayBuffer:  'GlobalSharedArrayBufferCtor',
-    DataView:           'GlobalDataViewCtor',
-    Uint8Array:         'GlobalUint8ArrayCtor',
-    Int8Array:          'GlobalInt8ArrayCtor',
-    Uint8ClampedArray:  'GlobalUint8ClampedArrayCtor',
-    Int16Array:         'GlobalInt16ArrayCtor',
-    Uint16Array:        'GlobalUint16ArrayCtor',
-    Int32Array:         'GlobalInt32ArrayCtor',
-    Uint32Array:        'GlobalUint32ArrayCtor',
-    Float16Array:       'GlobalFloat16ArrayCtor',
-    Float32Array:       'GlobalFloat32ArrayCtor',
-    Float64Array:       'GlobalFloat64ArrayCtor',
-    BigInt64Array:      'GlobalBigInt64ArrayCtor',
-    BigUint64Array:     'GlobalBigUint64ArrayCtor',
-    console:            'Console',
+    caches:            'CacheStorage',
   },
 
   // createElement(tag) and similar → specific HTMLxElement type.
@@ -2853,31 +1846,10 @@ const DEFAULT_TYPE_DB = {
   },
 };
 
-// Wire createElement / createElementNS dynamic return-type maps
-// from tagMap so they stay in sync. Kept here (not inline in the
-// Document descriptor above) so tagMap remains the single source of
-// truth.
-(function () {
-  var map = DEFAULT_TYPE_DB.types.Document.methods.createElement.returnType.map;
-  var nsMap = DEFAULT_TYPE_DB.types.Document.methods.createElementNS.returnType.map;
-  for (var tag in DEFAULT_TYPE_DB.tagMap) {
-    map[tag] = DEFAULT_TYPE_DB.tagMap[tag];
-    nsMap[tag] = DEFAULT_TYPE_DB.tagMap[tag];
-  }
-  nsMap.use = 'SVGUseElement';
-  // Wire Element.setAttribute's sinkIfArgEquals.values to
-  // db.attrSinks so attribute classification has exactly one
-  // source of truth — the values object — shared by both the
-  // call-site sinkIfArgEquals evaluator AND the direct
-  // setAttribute(attr, v) sink checker.
-  DEFAULT_TYPE_DB.types.Element.methods.setAttribute.args[0].sinkIfArgEquals.values = DEFAULT_TYPE_DB.attrSinks;
-  DEFAULT_TYPE_DB.types.Element.methods.setAttributeNS.args[1].sinkIfArgEquals.values = DEFAULT_TYPE_DB.attrSinks;
-})();
-
-// Complete the default TypeDB with the ECMAScript built-in member catalogue
-// (additive and idempotent; hand-written entries win), then deep-freeze it so
-// no caller can silently corrupt shared engine state across `analyze()` runs.
-require('./typedb-es-builtins.js').install(DEFAULT_TYPE_DB);
-require('./typedb.js').deepFreezeTypeDB(DEFAULT_TYPE_DB);
+// Compose the deep-frozen browser TypeDB from shared ES Core + shared Web
+// globals + browser DOM/Web APIs. `extendTypeDB` automatically syncs
+// `Document.createElement*` from `tagMap` and `Element.setAttribute*` from
+// `attrSinks`, then deep-freezes the result.
+const DEFAULT_TYPE_DB = extendTypeDB(extendTypeDB(ES_CORE_TYPEDB, SHARED_WEB_TYPEDB), BROWSER_PATCH);
 
 module.exports = DEFAULT_TYPE_DB;

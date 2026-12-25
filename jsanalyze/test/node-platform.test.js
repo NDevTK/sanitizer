@@ -637,6 +637,75 @@ const tests = [
       `, 1, 'command allowlist containing shell metacharacter must remain flagged');
     },
   },
+  {
+    name: 'node platform: shares ECMAScript Core TypeDB (Function.call/apply/bind, ES globals, Array.map precision) without leaking browser DOM types',
+    async fn() {
+      const ndb = api.nodeTypeDB;
+      assertEqual(Object.isFrozen(ndb), true, 'nodeTypeDB must be deep-frozen');
+      for (const root of [
+        'Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol',
+        'Math', 'JSON', 'Intl', 'Promise', 'RegExp', 'Date', 'Error', 'TypeError',
+        'Map', 'Set', 'WeakMap', 'WeakSet', 'Proxy', 'Reflect', 'Uint8Array',
+        'ArrayBuffer', 'DataView', 'WebAssembly',
+      ]) {
+        assert(ndb.roots[root], `nodeTypeDB must expose ES root ${root}`);
+      }
+      for (const m of ['call', 'apply', 'bind']) {
+        assert(ndb.types.Function && ndb.types.Function.methods && ndb.types.Function.methods[m],
+          `nodeTypeDB.types.Function must expose ${m}`);
+      }
+      assertEqual(ndb.types.Array.methods.map.callbackArgs, undefined,
+        'nodeTypeDB Array.map must not shadow element-precise array-iter simulation with generic callbackArgs');
+      for (const browserOnly of ['window', 'document', 'location', 'HTMLElement', 'XMLHttpRequest', 'EventSource']) {
+        assertEqual(ndb.roots[browserOnly], undefined, `nodeTypeDB must not leak browser root ${browserOnly}`);
+      }
+      assertEqual(ndb.types.EventSource, undefined, 'nodeTypeDB must not leak browser-only EventSource type');
+
+      // UMD-wrapped CJS package using `(function(){ ... }).call(this)` plus Array.prototype.map
+      // element-level precision: tainted element flows to execSync while clean sibling does not.
+      const tr = await api.analyze({
+        'app.js': `
+          const umd = require('umd-helper');
+          const cp = require('node:child_process');
+          const out = umd.transform([process.argv[2], 'safe-literal']);
+          cp.execSync(out[0]);
+        `,
+        'node_modules/umd-helper/index.js': `
+          ;(function() {
+            function transform(arr) {
+              return arr.map(function(x) { return 'cmd ' + String(x); });
+            }
+            if (typeof module === 'object' && module.exports) {
+              module.exports = { transform: transform };
+            }
+          }).call(this);
+        `,
+      }, { platform: 'node', z3: false });
+      assertEqual(tr.partial, false, 'UMD CJS require with .call(this) must converge');
+      assertEqual(tr.taintFlows.length, 1, 'tainted element through UMD .call(this) + Array.map must reach execSync');
+
+      const safeTr = await api.analyze({
+        'app.js': `
+          const umd = require('umd-helper');
+          const cp = require('node:child_process');
+          const out = umd.transform([process.argv[2], 'safe-literal']);
+          cp.execSync(out[1]);
+        `,
+        'node_modules/umd-helper/index.js': `
+          ;(function() {
+            function transform(arr) {
+              return arr.map(function(x) { return 'cmd ' + String(x); });
+            }
+            if (typeof module === 'object' && module.exports) {
+              module.exports = { transform: transform };
+            }
+          }).call(this);
+        `,
+      }, { platform: 'node', z3: false });
+      assertEqual(safeTr.taintFlows.length, 0,
+        'untainted sibling element through UMD .call(this) + Array.map must stay untainted in Node mode');
+    },
+  },
 ];
 
 module.exports = { tests };

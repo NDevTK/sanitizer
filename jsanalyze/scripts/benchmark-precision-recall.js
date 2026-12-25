@@ -1920,6 +1920,73 @@ const CORPUS_CASES = [
       return hit ? null : 'app script did not invoke t.setContent() (vacuous)';
     },
   },
+  // --- Real Minified Node.js CommonJS (`node_modules`) CVE A/B Pairs ---
+  // 10. Node CJS Underscore 1.12.0 vs 1.12.1 — CVE-2021-23358 (_.template RCE via process.argv)
+  {
+    id: 'cve-node-underscore-1.12.0-template-vuln',
+    mode: 'node-cjs',
+    pkgName: 'underscore',
+    bundle: 'cve-ab/underscore-1.12.0.min.js',
+    appJs: 'const _ = require("underscore"); _.template("hello", { variable: process.argv[2] });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'node_modules/underscore/index.js'
+      );
+      return hit ? null : 'expected code sink flow inside node_modules/underscore/index.js';
+    },
+  },
+  {
+    id: 'cve-node-underscore-1.12.1-template-patch',
+    mode: 'node-cjs',
+    pkgName: 'underscore',
+    bundle: 'cve-ab/underscore-1.12.1.min.js',
+    appJs: 'const _ = require("underscore"); _.template("hello", { variable: process.argv[2] });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'template');
+      return hit ? null : 'app.js did not invoke _.template (vacuous)';
+    },
+  },
+  // 11. Node CJS Immer 9.0.5 vs 9.0.6 — CVE-2021-3757 (applyPatches PP -> child_process.execSync)
+  {
+    id: 'cve-node-immer-9.0.5-applyPatches-vuln',
+    mode: 'node-cjs',
+    pkgName: 'immer',
+    bundle: 'cve-ab/immer-9.0.5.min.js',
+    appJs: 'const immer = require("immer"); const cp = require("node:child_process"); immer.enablePatches(); immer.applyPatches({}, [{ op: "replace", path: [["__proto__"], "cmd"], value: process.argv[2] }]); const o = {}; if (o.cmd) cp.execSync(o.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow on app.js via immer 9.0.5 prototype pollution';
+    },
+  },
+  {
+    id: 'cve-node-immer-9.0.6-applyPatches-patch',
+    mode: 'node-cjs',
+    pkgName: 'immer',
+    bundle: 'cve-ab/immer-9.0.6.min.js',
+    appJs: 'const immer = require("immer"); const cp = require("node:child_process"); immer.enablePatches(); immer.applyPatches({}, [{ op: "replace", path: [["__proto__"], "cmd"], value: process.argv[2] }]); const o = {}; if (o.cmd) cp.execSync(o.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'applyPatches');
+      return hit ? null : 'app.js did not invoke immer.applyPatches (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2435,6 +2502,9 @@ async function main() {
       }
       const scriptNames = [];
       const files = Object.create(null);
+      if (c.mode === 'node-cjs') {
+        files['app.js'] = c.appJs;
+      }
       for (const b of bundleList) {
         const base = path.basename(b);
         scriptNames.push(base);
@@ -2445,7 +2515,6 @@ async function main() {
       }
       let analyzeOpts;
       if (c.mode === 'node-cjs') {
-        files['app.js'] = c.appJs;
         analyzeOpts = Object.assign({ platform: 'node' }, c.options || {}, { budget: c.budget });
       } else {
         files['index.html'] = buildCorpusHtml(c.bodyHtml, scriptNames, c.appJs, c.preScript);
