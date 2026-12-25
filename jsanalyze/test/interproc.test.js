@@ -577,6 +577,54 @@ const tests = [
         'guarded readSlot call must skip storing entry-dependent summary');
     },
   },
+  {
+    name: 'interproc resumable slicing: nested synchronous callees paused under callback slicing resume in place instead of restarting from block 0',
+    fn: async () => {
+      // Build a multi-step nested callee (`outer -> mid -> deepWork`) inside
+      // callback 1 alongside many fast sibling callbacks under a tight
+      // `worklistSteps` budget so Tier-3 callback slicing pauses mid-`deepWork`.
+      // With resumable nested WorklistSessions, `deepWork` finishes cleanly
+      // without burning repeated cold restarts, populates its summary cache,
+      // and preserves exact taint flow detection.
+      const branchChain = [];
+      for (let i = 0; i < 40; i++) {
+        branchChain.push('if (k === ' + i + ') acc = acc + "p' + i + '";');
+      }
+      const sibCbs = [];
+      for (let i = 0; i < 12; i++) {
+        sibCbs.push('document.addEventListener("click", function() { var z = ' + i + '; return z; });');
+      }
+      const code = [
+        'function deepWork(k, payload) {',
+        '  var acc = payload;',
+        '  ' + branchChain.join('\n  '),
+        '  return acc;',
+        '}',
+        'function mid(k, payload) { return deepWork(k, payload); }',
+        'function outer(k, payload) { return mid(k, payload); }',
+        'document.addEventListener("click", function() {',
+        '  var r1 = outer(window.k, location.hash);',
+        '  var r2 = outer(window.k, location.hash);',
+        '  document.getElementById("out").innerHTML = r1 + r2;',
+        '});',
+        sibCbs.join('\n'),
+      ].join('\n');
+      const t = await analyze(code, {
+        typeDB: TDB,
+        budget: { worklistSteps: 600 },
+        profile: true,
+      });
+      assertEqual(t.partial, false, 'resumable nested slicing must converge within tight step budget');
+      assertEqual(t.taintFlows.length, 1, 'resumed nested call must preserve exact innerHTML taint flow');
+      const deepSpot = t.stats.hotspots.find(h => h.name === 'deepWork');
+      assert(deepSpot && deepSpot.steps <= 560,
+        'deepWork must resume in place instead of restarting cold across slices, got steps=' +
+        (deepSpot && deepSpot.steps) + ' miss=' + JSON.stringify(deepSpot && deepSpot.missReasons));
+      const outerSpot = t.stats.hotspots.find(h => h.name === 'outer');
+      assert(outerSpot && outerSpot.summaryHits >= 1,
+        'outer must populate and reuse summary cache after resuming');
+    },
+  },
 ];
 
 module.exports = { tests };

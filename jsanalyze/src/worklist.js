@@ -1770,6 +1770,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         const resumeIi = resumed ? resumed.ii : 0;
         const resumeAi = resumed ? resumed.ai : 0;
         const resumeNextActive = resumed ? resumed.nextActive : null;
+        const resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
         const prevCallSplitStates = ctx.step.callSplitStates;
         ctx.step.callSplitStates = null;
         let blockSuspended = false;
@@ -2081,11 +2082,19 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               ctx.walk.activeSlice = childSlice;
             }
           }
+          const savedResumeIn = ctx.walk.resumeCallIn;
+          const savedResumeOut = ctx.walk.resumeCallOut;
+          ctx.walk.resumeCallIn = (ii === resumeIi && ai === resumeAi && resumeNestedCall) ? resumeNestedCall : null;
+          ctx.walk.resumeCallOut = null;
+          let emittedResume = null;
           let stepRes;
           try {
             stepRes = applyInstruction(ctx, curState, instr);
             curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
           } finally {
+            emittedResume = ctx.walk.resumeCallOut;
+            ctx.walk.resumeCallIn = savedResumeIn;
+            ctx.walk.resumeCallOut = savedResumeOut;
             if (childSlice) ctx.walk.activeSlice = outerSliceNow;
           }
           if (ctx.step.instrSliced) {
@@ -2127,7 +2136,19 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 if (nextWave > q.wave) q.wave = nextWave;
               }
             }
-            suspendedBlocks.set(bKey, { ii, ai, activeStates, nextActive });
+            const rawPreSnapHeap = savedPreInstrState ? D.overlayWithoutReadLog(savedPreInstrState.heap) : null;
+            const preSnapTrie = rawPreSnapHeap ? D.overlayFreeze(rawPreSnapHeap)._trie : undefined;
+            const canAttachResume = !!(
+              emittedResume &&
+              emittedResume.instrId === instr._id &&
+              emittedResume.userInvokeStart === userInvokeBefore + 1 &&
+              preSnapTrie !== undefined &&
+              emittedResume.preHeapTrie === preSnapTrie
+            );
+            suspendedBlocks.set(bKey, {
+              ii, ai, activeStates, nextActive,
+              nestedResume: canAttachResume ? emittedResume : null,
+            });
             repushItem(blockId, variantIdx, nextWave, curItemKey, curWaitLoopHdr);
             blockSuspended = true;
             break;

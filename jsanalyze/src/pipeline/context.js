@@ -1197,6 +1197,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     paramIdSet: new Set(),
     stepSeq: 0,
     activeSlice: null,
+    resumeCallIn: null,
+    resumeCallOut: null,
   });
 
   // Sealed transient per-instruction / re-entrancy / cancellation step slots
