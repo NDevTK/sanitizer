@@ -53,7 +53,10 @@ function createArrayMethods(deps, helpers) {
             acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
           }
           if (acc && oldLo === 0) nf['0'] = acc;
-          retLen = D.interval(oldLo + k, oldHi + k, loc, undefined, true);
+          const newLo = (oldHi === Infinity && D.cellMeta(cell, 'widened'))
+            ? (oldLo >= 1 ? oldLo : (k > 0 ? 1 : 0))
+            : (oldLo + k);
+          retLen = D.interval(newLo, oldHi + k, loc, undefined, true);
           if (!nextMeta) nextMeta = Object.create(null);
           if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
           nextMeta.widened = D.concrete(true, 'boolean', loc);

@@ -427,6 +427,33 @@ function buildRecursionFrame(args) {
     if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
     return false;
   };
+  const isSameFnAncestorThisField = (objId) => {
+    if (!objId || !state || !state.heap || !state.callStack || state.callStack.length === 0) return false;
+    if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
+    for (let si = state.callStack.length - 1; si >= 0; si--) {
+      const sf = state.callStack[si];
+      if (!sf || sf.funcId !== calleeFn.id || !sf.thisVal) continue;
+      const tvs = D.disjunctVariants(sf.thisVal);
+      for (let ti = 0; ti < tvs.length; ti++) {
+        const tv = tvs[ti];
+        if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
+        const tc = D.overlayGetRaw(state.heap, tv.objId);
+        if (!tc || !tc.fields) continue;
+        for (const fk in tc.fields) {
+          const fv = tc.fields[fk];
+          if (!fv || fv.kind === D.V.BOTTOM) continue;
+          if (fv.kind === D.V.OBJECT && fv.objId === objId) return true;
+          if (fv.kind === D.V.DISJUNCT && Array.isArray(fv.variants)) {
+            for (let vi = 0; vi < fv.variants.length; vi++) {
+              const vv = fv.variants[vi];
+              if (vv && vv.kind === D.V.OBJECT && vv.objId === objId) return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  };
   const collectArgIdentity = (v, slotIdx) => {
     if (!v) return;
     collectFnIdsFromValue(v, argFnIds, false);
@@ -436,6 +463,7 @@ function buildRecursionFrame(args) {
       if (bs) {
         argObjSites.add(bs);
         if (!isSynthesizedProtoInDisj(v.objId, false, false) &&
+            !isSameFnAncestorThisField(v.objId) &&
             !isEmptyOrWidenedContainer(v.objId) && !isIntrinsicSiteAtFixpoint(v.objId)) nonEmptyArgObjSites.add(bs);
       }
     } else if (isKnownSymbolVal(v)) {
@@ -464,6 +492,7 @@ function buildRecursionFrame(args) {
           if (bs) {
             argObjSites.add(bs);
             if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq) &&
+                !isSameFnAncestorThisField(vv.objId) &&
                 !isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) {
               nonEmptyArgObjSites.add(bs);
             }
@@ -851,6 +880,7 @@ function buildRecursionFrame(args) {
       summary: null,
       obs: createRecPassObs(),
       passCache: new Map(),
+      promotableEntries: null,
       sccMembers: null,
       sccSummaries: null,
       sccObs: null,

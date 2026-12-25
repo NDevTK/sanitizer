@@ -18,6 +18,7 @@ const {
   V,
   labelsEqual,
   sanitizedForEqual,
+  sanitizedForEqualModuloAutoNonSpecial,
   sanitizedForLeq,
   formulaHasSym,
   allTypeNames,
@@ -633,21 +634,77 @@ function tryMergeVariantStates(existing, incoming, opts) {
     a.formula.expr === b.formula.expr &&
     !!a.formula.witnessOnly === !!b.formula.witnessOnly
   );
+  const isFalsyPrimOneOf = (v) => !!(
+    v && v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+    truthiness(v) === false &&
+    (!v.sanitizedFor || v.sanitizedFor.size === 0) &&
+    !hasFormulaRec(v)
+  );
+  const isUnconstrainedUntypedOpaque = (v) => !!(
+    v && v.kind === V.OPAQUE && !v.typeName && !(v.typeNames && v.typeNames.size > 0) &&
+    !v.objectOrNull && !v.jsonDecoded && !v.jsonOrProto &&
+    !v.domCell && !v.boundCall && !v._promiseBox && !v.strPattern &&
+    (!v.sanitizedFor || v.sanitizedFor.size === 0) &&
+    truthiness(v) === null &&
+    !hasPathConstrainedFormula(v, existing.path, incoming.path)
+  );
+  const isUntypedOpaqueAndFalsyOneOfPair = (a, b) => !!(
+    ((isUnconstrainedUntypedOpaque(a) && isFalsyPrimOneOf(b) &&
+      (labelsEqual(a, b) || (!b.labels || b.labels.size === 0))) ||
+     (isUnconstrainedUntypedOpaque(b) && isFalsyPrimOneOf(a) &&
+      (labelsEqual(a, b) || (!a.labels || a.labels.size === 0))))
+  );
+  const isNonDiscriminatingCtrlPair = (va, vb) => {
+    if (!samePath) return false;
+    if (hasCallabilityConflict(va, vb, typeDB)) return false;
+    if (hasSpecialProtoKeyConflict(va, vb)) return false;
+    if (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+        hasPathConstrainedFormula(vb, existing.path, incoming.path)) return false;
+    if (isUntypedOpaqueAndFalsyOneOfPair(va, vb)) {
+      return true;
+    }
+    if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    if (va && vb && va.kind === V.OPAQUE && vb.kind === V.OPAQUE &&
+        !va.domCell && !vb.domCell && !va.boundCall && !vb.boundCall &&
+        !va._promiseBox && !vb._promiseBox && !va.strPattern && !vb.strPattern &&
+        !!va.jsonDecoded === !!vb.jsonDecoded && !!va.jsonOrProto === !!vb.jsonOrProto &&
+        truthiness(va) === null && truthiness(vb) === null) {
+      return true;
+    }
+    if (va && vb && (leq(va, vb) || leq(vb, va))) {
+      const big = leq(va, vb) ? vb : va;
+      if (big.kind === V.OPAQUE && !big.domCell && !big.boundCall && !big._promiseBox &&
+          !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
+          truthiness(big) === null) {
+        return true;
+      }
+    }
+    return false;
+  };
   const canJoinRegInMultiMerge = (regKey, va, vb) => {
+    if (ctrlRegs && ctrlRegs.has(regKey)) {
+      return isNonDiscriminatingCtrlPair(va, vb);
+    }
     if (canJoinNonRelational(va, vb)) return true;
-    if (!samePath || (ctrlRegs && ctrlRegs.has(regKey))) return false;
+    if (!samePath && !isCompPaths()) return false;
     if (hasClosureRec(va) && hasClosureRec(vb)) return false;
     if (hasCallabilityConflict(va, vb, typeDB)) return false;
     if (hasSpecialProtoKeyConflict(va, vb)) return false;
-    if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    if (isUntypedOpaqueAndFalsyOneOfPair(va, vb)) {
+      return samePath;
+    }
+    if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
       if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
           va.kind === V.ONE_OF || vb.kind === V.ONE_OF) return false;
-      if (!sameTopFormula(va, vb) &&
-          (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
-           hasPathConstrainedFormula(vb, existing.path, incoming.path))) return false;
-      const joinedF = join(va, vb);
-      if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+      const unconstrained = samePath &&
+        !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
+        !hasPathConstrainedFormula(vb, existing.path, incoming.path);
+      if (!unconstrained) {
+        if (!sameTopFormula(va, vb)) return false;
+        const joinedF = join(va, vb);
+        if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+      }
     }
     if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
       return homogeneousPlainObjMergeable(regKey, va, vb);
@@ -679,12 +736,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
           } else {
             if (totalDiffs === 2 && diffReg) {
               if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
-                  !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+                  !ctrlRegs ||
                   !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
                 return rejectBool('multiRegDiff', diffReg.key + ',' + k, diffReg.va, diffReg.vb);
               }
             }
-            if (!ctrlRegs || ctrlRegs.has(k) || !canJoinRegInMultiMerge(k, va, vb)) {
+            if (!ctrlRegs || !canJoinRegInMultiMerge(k, va, vb)) {
               return rejectBool('multiRegDiff', k, va, vb);
             }
             if (!canMultiMerge()) return rejectBool('multiRegPath', k, va, vb);
@@ -739,7 +796,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (totalDiffs === 2 && diffReg) {
       if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
-          !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+          !ctrlRegs ||
           !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
         return false;
       }
@@ -769,7 +826,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
   }
   if (!epochEquals(existing.mutationEpoch, incoming.mutationEpoch)) {
-    if (!recordMetaDiff(false, null, null)) return reject('mutationEpoch', diffReg ? diffReg.key : null);
+    if (!samePath && !isCompPaths()) return reject('mutationEpoch', diffReg ? diffReg.key : null);
   }
 
   const sameExactFormula = (va, vb) => {
@@ -811,10 +868,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
         diffReg.va.kind !== V.ONE_OF && diffReg.vb.kind !== V.ONE_OF &&
         !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
-      if (!regUnconstrained && !sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
-      const joinedF = join(diffReg.va, diffReg.vb);
-      if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
-        return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+      if (!regUnconstrained) {
+        if (!sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+        const joinedF = join(diffReg.va, diffReg.vb);
+        if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
+          return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+        }
       }
     }
     const allowSingleReadObj = !!(samePath && singleUseReadRegs && singleUseReadRegs.has(diffReg.key));
@@ -840,7 +899,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (totalDiffs === 2) {
       if (diffReg) {
         if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
-            !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+            !ctrlRegs ||
             !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
           return false;
         }
@@ -1390,7 +1449,15 @@ function tryMergeVariantStates(existing, incoming, opts) {
                   if (!hasB || !samePath || totalDiffs >= 1) return failOrDead();
                   noCtrlDiff = false;
                 }
-                if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+                if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+                  if (!samePath ||
+                      (!sameTopFormula(va, vb) &&
+                        (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                         hasPathConstrainedFormula(vb, existing.path, incoming.path)))) {
+                    return failOrDead();
+                  }
+                  if (!sameTopFormula(va, vb)) noConcreteDiff = false;
+                }
                 if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                   if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
@@ -1410,7 +1477,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
               const vb = fb[f] || bottom();
               if (ctrlProps && ctrlProps.has(f)) return failOrDead();
               if (!valueEquivalentForMerge(bottom(), vb)) {
-                if (hasFormulaRec(vb)) return failOrDead();
+                if (hasFormulaRec(vb)) {
+                  if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+                    return failOrDead();
+                  }
+                  noConcreteDiff = false;
+                }
                 if (!labelsEqual(bottom(), vb)) labelsOk = false;
                 if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
                 anyDiff = true;
@@ -1433,6 +1505,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         let plainAllNonCtrlNonConcrete = isPlainDataObj;
         let plainAnyDiff = false;
         let plainLabelsOk = true;
+        let plainHasUnconstrainedFormula = false;
         for (const f in fa) {
           seenF.add(f);
           if (!Object.prototype.hasOwnProperty.call(fb, f)) {
@@ -1445,7 +1518,16 @@ function tryMergeVariantStates(existing, incoming, opts) {
             const vb = fb[f] || bottom();
             if (va !== vb && !valueEquivalentForMerge(va, vb)) {
               plainAnyDiff = true;
-              if ((ctrlProps && ctrlProps.has(f)) || hasFormulaRec(va) || hasFormulaRec(vb) ||
+              const formulaBad = (hasFormulaRec(va) || hasFormulaRec(vb)) && (
+                !samePath ||
+                (!sameTopFormula(va, vb) &&
+                  (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                   hasPathConstrainedFormula(vb, existing.path, incoming.path)))
+              );
+              if (!formulaBad && (hasFormulaRec(va) || hasFormulaRec(vb)) && !sameTopFormula(va, vb)) {
+                plainHasUnconstrainedFormula = true;
+              }
+              if ((ctrlProps && ctrlProps.has(f)) || formulaBad ||
                   (hasClosureRec(va) && hasClosureRec(vb)) ||
                   (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
                     !(samePath && (leq(va, vb) || leq(vb, va))) &&
@@ -1464,7 +1546,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
           }
         }
         if (!plainMissingKey && plainAnyDiff && plainAllNonCtrlNonConcrete && plainLabelsOk) {
-          if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: true, noCtrlDiff: true, allowCompPath: true, allowAnyPath: true })) {
+          const allowAny = !plainHasUnconstrainedFormula;
+          if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: true, noCtrlDiff: true, allowCompPath: allowAny, allowAnyPath: allowAny })) {
             return failOrDead();
           }
           return true;
@@ -1482,7 +1565,15 @@ function tryMergeVariantStates(existing, incoming, opts) {
             if (hasB && va === vb) continue;
             if (!hasB || !valueEquivalentForMerge(va, vb)) {
               if (ctrlProps && ctrlProps.has(f)) return failOrDead();
-              if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+              if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+                if (!samePath ||
+                    (!sameTopFormula(va, vb) &&
+                      (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                       hasPathConstrainedFormula(vb, existing.path, incoming.path)))) {
+                  return failOrDead();
+                }
+                if (!sameTopFormula(va, vb)) noConcreteDiff = false;
+              }
               if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
               if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                 if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
@@ -1502,7 +1593,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
             const vb = fb[f] || bottom();
             if (ctrlProps && ctrlProps.has(f)) return failOrDead();
             if (!valueEquivalentForMerge(bottom(), vb)) {
-              if (hasFormulaRec(vb)) return failOrDead();
+              if (hasFormulaRec(vb)) {
+                if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+                  return failOrDead();
+                }
+                noConcreteDiff = false;
+              }
               if (!labelsEqual(bottom(), vb)) labelsOk = false;
               if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
               anyDiff = true;
@@ -1564,7 +1660,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
           }
         }
       }
-      if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb)) return reject('fieldObjectRef', fKey);
+      if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb) &&
+          !(samePath && (leq(diffField.va, diffField.vb) || leq(diffField.vb, diffField.va))) &&
+          !(diffField.isPlainDataObj && !(ctrlProps && ctrlProps.has(diffField.field)) &&
+            plainDataObjectRefsMergeable(diffField.va, diffField.vb, existing.heap, incoming.heap, ctrlProps, typeDB))) {
+        return reject('fieldObjectRef', fKey);
+      }
       if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return reject('fieldClosure', fKey);
     }
   }

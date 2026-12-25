@@ -39966,6 +39966,36 @@ function sanitizedForEqual(sa, sb) {
   return true;
 }
 
+const AUTO_NONSPECIAL_SET = new Set([
+  '~nonspecial', '!__proto__', '!constructor', '!prototype',
+]);
+
+// True iff `sa` and `sb` agree on every sink sanitizer and every explicit
+// key-exclusion fact, differing only on auto-derived `~nonspecial` facts
+// (where the side carrying those tokens carries `'~nonspecial'`).
+function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
+  if (sanitizedForEqual(sa, sb)) return true;
+  const aHas = !!(sa && sa.size > 0);
+  const bHas = !!(sb && sb.size > 0);
+  const aAuto = aHas && sa.has('~nonspecial');
+  const bAuto = bHas && sb.has('~nonspecial');
+  if (aHas) {
+    for (const x of sa) {
+      if (bHas && sb.has(x)) continue;
+      if (aAuto && AUTO_NONSPECIAL_SET.has(x)) continue;
+      return false;
+    }
+  }
+  if (bHas) {
+    for (const x of sb) {
+      if (aHas && sa.has(x)) continue;
+      if (bAuto && AUTO_NONSPECIAL_SET.has(x)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 function sanitizedForLeq(a, b, db) {
   if (!leqPositional(a, b, db)) return false;
   const sb = b && b.sanitizedFor;
@@ -42288,6 +42318,7 @@ module.exports = {
   freezeSanitizedFor,
   mergeSanitizedFor,
   sanitizedForEqual,
+  sanitizedForEqualModuloAutoNonSpecial,
   sanitizedForLeq,
   // Covariant nominal type sets & TypeDB type helpers
   typeChainIncludes,
@@ -42339,6 +42370,7 @@ const {
   V,
   labelsEqual,
   sanitizedForEqual,
+  sanitizedForEqualModuloAutoNonSpecial,
   sanitizedForLeq,
   formulaHasSym,
   allTypeNames,
@@ -42954,21 +42986,77 @@ function tryMergeVariantStates(existing, incoming, opts) {
     a.formula.expr === b.formula.expr &&
     !!a.formula.witnessOnly === !!b.formula.witnessOnly
   );
+  const isFalsyPrimOneOf = (v) => !!(
+    v && v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+    truthiness(v) === false &&
+    (!v.sanitizedFor || v.sanitizedFor.size === 0) &&
+    !hasFormulaRec(v)
+  );
+  const isUnconstrainedUntypedOpaque = (v) => !!(
+    v && v.kind === V.OPAQUE && !v.typeName && !(v.typeNames && v.typeNames.size > 0) &&
+    !v.objectOrNull && !v.jsonDecoded && !v.jsonOrProto &&
+    !v.domCell && !v.boundCall && !v._promiseBox && !v.strPattern &&
+    (!v.sanitizedFor || v.sanitizedFor.size === 0) &&
+    truthiness(v) === null &&
+    !hasPathConstrainedFormula(v, existing.path, incoming.path)
+  );
+  const isUntypedOpaqueAndFalsyOneOfPair = (a, b) => !!(
+    ((isUnconstrainedUntypedOpaque(a) && isFalsyPrimOneOf(b) &&
+      (labelsEqual(a, b) || (!b.labels || b.labels.size === 0))) ||
+     (isUnconstrainedUntypedOpaque(b) && isFalsyPrimOneOf(a) &&
+      (labelsEqual(a, b) || (!a.labels || a.labels.size === 0))))
+  );
+  const isNonDiscriminatingCtrlPair = (va, vb) => {
+    if (!samePath) return false;
+    if (hasCallabilityConflict(va, vb, typeDB)) return false;
+    if (hasSpecialProtoKeyConflict(va, vb)) return false;
+    if (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+        hasPathConstrainedFormula(vb, existing.path, incoming.path)) return false;
+    if (isUntypedOpaqueAndFalsyOneOfPair(va, vb)) {
+      return true;
+    }
+    if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    if (va && vb && va.kind === V.OPAQUE && vb.kind === V.OPAQUE &&
+        !va.domCell && !vb.domCell && !va.boundCall && !vb.boundCall &&
+        !va._promiseBox && !vb._promiseBox && !va.strPattern && !vb.strPattern &&
+        !!va.jsonDecoded === !!vb.jsonDecoded && !!va.jsonOrProto === !!vb.jsonOrProto &&
+        truthiness(va) === null && truthiness(vb) === null) {
+      return true;
+    }
+    if (va && vb && (leq(va, vb) || leq(vb, va))) {
+      const big = leq(va, vb) ? vb : va;
+      if (big.kind === V.OPAQUE && !big.domCell && !big.boundCall && !big._promiseBox &&
+          !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
+          truthiness(big) === null) {
+        return true;
+      }
+    }
+    return false;
+  };
   const canJoinRegInMultiMerge = (regKey, va, vb) => {
+    if (ctrlRegs && ctrlRegs.has(regKey)) {
+      return isNonDiscriminatingCtrlPair(va, vb);
+    }
     if (canJoinNonRelational(va, vb)) return true;
-    if (!samePath || (ctrlRegs && ctrlRegs.has(regKey))) return false;
+    if (!samePath && !isCompPaths()) return false;
     if (hasClosureRec(va) && hasClosureRec(vb)) return false;
     if (hasCallabilityConflict(va, vb, typeDB)) return false;
     if (hasSpecialProtoKeyConflict(va, vb)) return false;
-    if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+    if (isUntypedOpaqueAndFalsyOneOfPair(va, vb)) {
+      return samePath;
+    }
+    if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
       if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
           va.kind === V.ONE_OF || vb.kind === V.ONE_OF) return false;
-      if (!sameTopFormula(va, vb) &&
-          (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
-           hasPathConstrainedFormula(vb, existing.path, incoming.path))) return false;
-      const joinedF = join(va, vb);
-      if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+      const unconstrained = samePath &&
+        !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
+        !hasPathConstrainedFormula(vb, existing.path, incoming.path);
+      if (!unconstrained) {
+        if (!sameTopFormula(va, vb)) return false;
+        const joinedF = join(va, vb);
+        if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+      }
     }
     if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
       return homogeneousPlainObjMergeable(regKey, va, vb);
@@ -43000,12 +43088,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
           } else {
             if (totalDiffs === 2 && diffReg) {
               if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
-                  !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+                  !ctrlRegs ||
                   !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
                 return rejectBool('multiRegDiff', diffReg.key + ',' + k, diffReg.va, diffReg.vb);
               }
             }
-            if (!ctrlRegs || ctrlRegs.has(k) || !canJoinRegInMultiMerge(k, va, vb)) {
+            if (!ctrlRegs || !canJoinRegInMultiMerge(k, va, vb)) {
               return rejectBool('multiRegDiff', k, va, vb);
             }
             if (!canMultiMerge()) return rejectBool('multiRegPath', k, va, vb);
@@ -43060,7 +43148,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (totalDiffs === 2 && diffReg) {
       if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
-          !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+          !ctrlRegs ||
           !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
         return false;
       }
@@ -43090,7 +43178,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
   }
   if (!epochEquals(existing.mutationEpoch, incoming.mutationEpoch)) {
-    if (!recordMetaDiff(false, null, null)) return reject('mutationEpoch', diffReg ? diffReg.key : null);
+    if (!samePath && !isCompPaths()) return reject('mutationEpoch', diffReg ? diffReg.key : null);
   }
 
   const sameExactFormula = (va, vb) => {
@@ -43132,10 +43220,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
         diffReg.va.kind !== V.ONE_OF && diffReg.vb.kind !== V.ONE_OF &&
         !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
-      if (!regUnconstrained && !sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
-      const joinedF = join(diffReg.va, diffReg.vb);
-      if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
-        return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+      if (!regUnconstrained) {
+        if (!sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+        const joinedF = join(diffReg.va, diffReg.vb);
+        if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
+          return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+        }
       }
     }
     const allowSingleReadObj = !!(samePath && singleUseReadRegs && singleUseReadRegs.has(diffReg.key));
@@ -43161,7 +43251,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (totalDiffs === 2) {
       if (diffReg) {
         if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
-            !ctrlRegs || ctrlRegs.has(diffReg.key) ||
+            !ctrlRegs ||
             !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
           return false;
         }
@@ -43711,7 +43801,15 @@ function tryMergeVariantStates(existing, incoming, opts) {
                   if (!hasB || !samePath || totalDiffs >= 1) return failOrDead();
                   noCtrlDiff = false;
                 }
-                if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+                if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+                  if (!samePath ||
+                      (!sameTopFormula(va, vb) &&
+                        (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                         hasPathConstrainedFormula(vb, existing.path, incoming.path)))) {
+                    return failOrDead();
+                  }
+                  if (!sameTopFormula(va, vb)) noConcreteDiff = false;
+                }
                 if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
                 if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                   if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
@@ -43731,7 +43829,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
               const vb = fb[f] || bottom();
               if (ctrlProps && ctrlProps.has(f)) return failOrDead();
               if (!valueEquivalentForMerge(bottom(), vb)) {
-                if (hasFormulaRec(vb)) return failOrDead();
+                if (hasFormulaRec(vb)) {
+                  if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+                    return failOrDead();
+                  }
+                  noConcreteDiff = false;
+                }
                 if (!labelsEqual(bottom(), vb)) labelsOk = false;
                 if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
                 anyDiff = true;
@@ -43754,6 +43857,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         let plainAllNonCtrlNonConcrete = isPlainDataObj;
         let plainAnyDiff = false;
         let plainLabelsOk = true;
+        let plainHasUnconstrainedFormula = false;
         for (const f in fa) {
           seenF.add(f);
           if (!Object.prototype.hasOwnProperty.call(fb, f)) {
@@ -43766,7 +43870,16 @@ function tryMergeVariantStates(existing, incoming, opts) {
             const vb = fb[f] || bottom();
             if (va !== vb && !valueEquivalentForMerge(va, vb)) {
               plainAnyDiff = true;
-              if ((ctrlProps && ctrlProps.has(f)) || hasFormulaRec(va) || hasFormulaRec(vb) ||
+              const formulaBad = (hasFormulaRec(va) || hasFormulaRec(vb)) && (
+                !samePath ||
+                (!sameTopFormula(va, vb) &&
+                  (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                   hasPathConstrainedFormula(vb, existing.path, incoming.path)))
+              );
+              if (!formulaBad && (hasFormulaRec(va) || hasFormulaRec(vb)) && !sameTopFormula(va, vb)) {
+                plainHasUnconstrainedFormula = true;
+              }
+              if ((ctrlProps && ctrlProps.has(f)) || formulaBad ||
                   (hasClosureRec(va) && hasClosureRec(vb)) ||
                   (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
                     !(samePath && (leq(va, vb) || leq(vb, va))) &&
@@ -43785,7 +43898,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
           }
         }
         if (!plainMissingKey && plainAnyDiff && plainAllNonCtrlNonConcrete && plainLabelsOk) {
-          if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: true, noCtrlDiff: true, allowCompPath: true, allowAnyPath: true })) {
+          const allowAny = !plainHasUnconstrainedFormula;
+          if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: true, noCtrlDiff: true, allowCompPath: allowAny, allowAnyPath: allowAny })) {
             return failOrDead();
           }
           return true;
@@ -43803,7 +43917,15 @@ function tryMergeVariantStates(existing, incoming, opts) {
             if (hasB && va === vb) continue;
             if (!hasB || !valueEquivalentForMerge(va, vb)) {
               if (ctrlProps && ctrlProps.has(f)) return failOrDead();
-              if (hasFormulaRec(va) || hasFormulaRec(vb)) return failOrDead();
+              if (hasFormulaRec(va) || hasFormulaRec(vb)) {
+                if (!samePath ||
+                    (!sameTopFormula(va, vb) &&
+                      (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
+                       hasPathConstrainedFormula(vb, existing.path, incoming.path)))) {
+                  return failOrDead();
+                }
+                if (!sameTopFormula(va, vb)) noConcreteDiff = false;
+              }
               if (hasClosureRec(va) && hasClosureRec(vb)) return failOrDead();
               if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
                 if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
@@ -43823,7 +43945,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
             const vb = fb[f] || bottom();
             if (ctrlProps && ctrlProps.has(f)) return failOrDead();
             if (!valueEquivalentForMerge(bottom(), vb)) {
-              if (hasFormulaRec(vb)) return failOrDead();
+              if (hasFormulaRec(vb)) {
+                if (!samePath || hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+                  return failOrDead();
+                }
+                noConcreteDiff = false;
+              }
               if (!labelsEqual(bottom(), vb)) labelsOk = false;
               if (hasConcretePrimDiff(vb)) noConcreteDiff = false;
               anyDiff = true;
@@ -43885,7 +44012,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
           }
         }
       }
-      if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb)) return reject('fieldObjectRef', fKey);
+      if (hasObjectRefRec(diffField.va) && hasObjectRefRec(diffField.vb) &&
+          !(samePath && (leq(diffField.va, diffField.vb) || leq(diffField.vb, diffField.va))) &&
+          !(diffField.isPlainDataObj && !(ctrlProps && ctrlProps.has(diffField.field)) &&
+            plainDataObjectRefsMergeable(diffField.va, diffField.vb, existing.heap, incoming.heap, ctrlProps, typeDB))) {
+        return reject('fieldObjectRef', fKey);
+      }
       if (hasClosureRec(diffField.va) && hasClosureRec(diffField.vb)) return reject('fieldClosure', fKey);
     }
   }
@@ -87613,6 +87745,13 @@ function receiverReachableHasObjId(state, thisVal, targetId) {
     const cid = queue[head++];
     const cell = D.overlayGet(state.heap, cid);
     if (cell) {
+      if (D.cellMeta(cell, 'widened')) {
+        if (head === depthLimit) {
+          depth++;
+          depthLimit = queue.length;
+        }
+        continue;
+      }
       if (cell.fields) {
         for (const fk in cell.fields) {
           if (pushVal(cell.fields[fk])) return true;
@@ -96536,7 +96675,10 @@ function createArrayMethods(deps, helpers) {
             acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
           }
           if (acc && oldLo === 0) nf['0'] = acc;
-          retLen = D.interval(oldLo + k, oldHi + k, loc, undefined, true);
+          const newLo = (oldHi === Infinity && D.cellMeta(cell, 'widened'))
+            ? (oldLo >= 1 ? oldLo : (k > 0 ? 1 : 0))
+            : (oldLo + k);
+          retLen = D.interval(newLo, oldHi + k, loc, undefined, true);
           if (!nextMeta) nextMeta = Object.create(null);
           if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
           nextMeta.widened = D.concrete(true, 'boolean', loc);
@@ -117541,7 +117683,7 @@ const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/conte
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { projectPathKeyForSyms, rebindDynIdx } = require('./alpha-canon.js');
-const { storeCallSummary } = require('./summary-store.js');
+const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
 async function runCalleeWalkAndFixpoint(args) {
@@ -117891,7 +118033,18 @@ async function runCalleeWalkAndFixpoint(args) {
       if (fr && fr.recFixpoint && !fr.recFixpoint.delegatedTo &&
           fr.recFixpoint.pass === 1 && fr.recFixpoint.cutoffHit &&
           (fr.recFixpoint.cutoffUsedRet || fr.recFixpoint.cutoffUsedArgObj)) {
-        return fr;
+        let touched = calleeCalledFns.has(fr.funcId);
+        if (!touched && ancCutoffSnap) {
+          for (let ai = 0; ai < ancCutoffSnap.length; ai++) {
+            const sn = ancCutoffSnap[ai];
+            if (sn.rf === fr.recFixpoint &&
+                (sn.rf.cutoffCount !== sn.count || (sn.rf.obsCount || 0) !== sn.obsCount)) {
+              touched = true;
+              break;
+            }
+          }
+        }
+        if (touched) return fr;
       }
     }
     return null;
@@ -117914,8 +118067,14 @@ async function runCalleeWalkAndFixpoint(args) {
       }
     }
   };
+  const nestedHeadRf = (!ownRecFixpoint && existingRecRoot && existingRecRoot.recFixpoint)
+    ? resolveEffectiveHeadRf(existingRecRoot.recFixpoint)
+    : null;
+  const nestedHeadCutoffBefore = nestedHeadRf ? (nestedHeadRf.cutoffCount || 0) : 0;
   calleeResult = await runCalleeWalk(!!ownRecFixpoint);
   let deferredOwnRecFixpoint = false;
+  let recordedIntoHeadRf = null;
+  let ownRecConverged = false;
   if (ownRecFixpoint && ownRecFixpoint.delegatedTo) {
     const targetHead = resolveEffectiveHeadRf(ownRecFixpoint);
     if (targetHead && calleeResult) {
@@ -117931,7 +118090,20 @@ async function runCalleeWalkAndFixpoint(args) {
       );
       if (ownRecFixpoint.obs) mergeRecPassObs(mObs, ownRecFixpoint.obs, ctx.typeDB);
       targetHead.obsCount = (targetHead.obsCount || 0) + 1;
+      recordedIntoHeadRf = targetHead;
     }
+  } else if (nestedHeadRf && !nestedHeadRf.delegatedTo && nestedHeadRf.obs && calleeResult &&
+      (nestedHeadRf.cutoffCount || 0) !== nestedHeadCutoffBefore) {
+    const nestedExitHeap = calleeResult.exitState
+      ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
+      : null;
+    recordRecPassObservation(
+      nestedHeadRf.obs, rawPreCallHeap, nestedExitHeap,
+      thisValue, effectiveArgs, calleeResult.returnValue,
+      !!calleeResult.alwaysThrows, ctx.typeDB
+    );
+    nestedHeadRf.obsCount = (nestedHeadRf.obsCount || 0) + 1;
+    recordedIntoHeadRf = nestedHeadRf;
   } else if (ownRecFixpoint && ownRecFixpoint.cutoffHit &&
       (ownRecFixpoint.cutoffUsedRet || ownRecFixpoint.cutoffUsedArgObj)) {
     const pass1Anc = findAncestorInPass1Cutoff();
@@ -117988,6 +118160,7 @@ async function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
       ownRecFixpoint.passCache = new Map();
+      ownRecFixpoint.promotableEntries = null;
       ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
       if (calleeReadLog) {
         calleeReadLog.clear();
@@ -118046,6 +118219,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       if (jointConverged) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, true, 'ok');
+        ownRecConverged = true;
         break;
       }
       if (ctx.profiler) {
@@ -118154,6 +118328,11 @@ async function runCalleeWalkAndFixpoint(args) {
   }
   const passCacheHasCutoff = !!(deferredOwnRecFixpoint ||
     (passCacheHitList && passCacheHitList.some(h => h.cutoffInc)));
+  if (ownRecFixpoint && ownRecConverged && ancestorCutoffsClean && !deferredOwnRecFixpoint &&
+      !(ctx.budget && ctx.budget.exceeded) &&
+      ownRecFixpoint.promotableEntries && ownRecFixpoint.promotableEntries.length > 0) {
+    promoteConvergedPassCache(ownRecFixpoint);
+  }
   if (parentCalledFns && calleeCalledFns.size > 0) {
     for (const fid of calleeCalledFns) parentCalledFns.add(fid);
   }
@@ -118827,7 +119006,7 @@ async function runCalleeWalkAndFixpoint(args) {
     innerHtmlAfter === innerHtmlBefore
   );
   storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (calleeResult) {
     const calleeDidOpaqueDelete = !!((ctx.opaque.jsonPropDeletedEpoch || 0) > (sideEffBefore.opaqueJsonPropDeletedEpoch || 0));
@@ -122320,6 +122499,33 @@ function buildRecursionFrame(args) {
     if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
     return false;
   };
+  const isSameFnAncestorThisField = (objId) => {
+    if (!objId || !state || !state.heap || !state.callStack || state.callStack.length === 0) return false;
+    if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
+    for (let si = state.callStack.length - 1; si >= 0; si--) {
+      const sf = state.callStack[si];
+      if (!sf || sf.funcId !== calleeFn.id || !sf.thisVal) continue;
+      const tvs = D.disjunctVariants(sf.thisVal);
+      for (let ti = 0; ti < tvs.length; ti++) {
+        const tv = tvs[ti];
+        if (!tv || tv.kind !== D.V.OBJECT || !tv.objId) continue;
+        const tc = D.overlayGetRaw(state.heap, tv.objId);
+        if (!tc || !tc.fields) continue;
+        for (const fk in tc.fields) {
+          const fv = tc.fields[fk];
+          if (!fv || fv.kind === D.V.BOTTOM) continue;
+          if (fv.kind === D.V.OBJECT && fv.objId === objId) return true;
+          if (fv.kind === D.V.DISJUNCT && Array.isArray(fv.variants)) {
+            for (let vi = 0; vi < fv.variants.length; vi++) {
+              const vv = fv.variants[vi];
+              if (vv && vv.kind === D.V.OBJECT && vv.objId === objId) return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  };
   const collectArgIdentity = (v, slotIdx) => {
     if (!v) return;
     collectFnIdsFromValue(v, argFnIds, false);
@@ -122329,6 +122535,7 @@ function buildRecursionFrame(args) {
       if (bs) {
         argObjSites.add(bs);
         if (!isSynthesizedProtoInDisj(v.objId, false, false) &&
+            !isSameFnAncestorThisField(v.objId) &&
             !isEmptyOrWidenedContainer(v.objId) && !isIntrinsicSiteAtFixpoint(v.objId)) nonEmptyArgObjSites.add(bs);
       }
     } else if (isKnownSymbolVal(v)) {
@@ -122357,6 +122564,7 @@ function buildRecursionFrame(args) {
           if (bs) {
             argObjSites.add(bs);
             if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq) &&
+                !isSameFnAncestorThisField(vv.objId) &&
                 !isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) {
               nonEmptyArgObjSites.add(bs);
             }
@@ -122744,6 +122952,7 @@ function buildRecursionFrame(args) {
       summary: null,
       obs: createRecPassObs(),
       passCache: new Map(),
+      promotableEntries: null,
       sccMembers: null,
       sccSummaries: null,
       sccObs: null,
@@ -126682,9 +126891,160 @@ const {
   renameFieldPatchFormulas,
 } = require('./alpha-canon.js');
 
+function putMapSlot(map, k, entry, appendList) {
+  if (!appendList) { map.set(k, entry); return; }
+  const prev = map.get(k);
+  if (Array.isArray(prev)) prev.push(entry);
+  else if (prev) map.set(k, [prev, entry]);
+  else map.set(k, [entry]);
+}
+
+function putFpBucket(map, fpKey, entry, snap) {
+  let bucket = map.get(fpKey);
+  if (!bucket) {
+    bucket = { byFirst: null, byFirstField: null, empty: null };
+    map.set(fpKey, bucket);
+  }
+  if (snap.length >= 2) {
+    if (!bucket.byFirst) bucket.byFirst = new Map();
+    const firstId = snap[0];
+    let fpMap = bucket.byFirst.get(firstId);
+    if (!fpMap) {
+      fpMap = new Map();
+      bucket.byFirst.set(firstId, fpMap);
+    }
+    const firstFp = D.cellCacheFingerprint(snap[1]);
+    let list = fpMap.get(firstFp);
+    if (!list) {
+      list = [];
+      fpMap.set(firstFp, list);
+    }
+    list.push(entry);
+  } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 3) {
+    if (!bucket.byFirstField) bucket.byFirstField = new Map();
+    const firstId = entry.fieldReadSnap[0];
+    const firstCell = entry.fieldReadSnap[1];
+    const firstFields = entry.fieldReadSnap[2];
+    const slotKey = firstId + '\0' + firstFields.join('\x1f');
+    let fSlot = bucket.byFirstField.get(slotKey);
+    if (!fSlot) {
+      fSlot = { firstId, fieldNames: firstFields, fpMap: new Map() };
+      bucket.byFirstField.set(slotKey, fSlot);
+    }
+    const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields);
+    let list = fSlot.fpMap.get(firstFp);
+    if (!list) {
+      list = [];
+      fSlot.fpMap.set(firstFp, list);
+    }
+    list.push(entry);
+  } else {
+    if (!bucket.empty) bucket.empty = [];
+    bucket.empty.push(entry);
+  }
+}
+
+function collectLabelsInValAndHeap(roots, heap, outSet) {
+  const seenVals = new Set();
+  const seenCells = new Set();
+  const stack = [];
+  const pushV = (v) => {
+    if (v && typeof v === 'object' && v.kind !== D.V.BOTTOM && !seenVals.has(v)) {
+      seenVals.add(v);
+      stack.push(v);
+    }
+  };
+  for (let i = 0; i < roots.length; i++) pushV(roots[i]);
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (v.labels && v.labels.size > 0) {
+      for (const l of v.labels) outSet.add(l);
+    }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) pushV(v.variants[i]);
+    } else if (v.kind === D.V.OBJECT && v.objId && heap && !seenCells.has(v.objId)) {
+      seenCells.add(v.objId);
+      const c = D.overlayGetRaw(heap, v.objId);
+      if (c) D.forEachCellValue(c, pushV);
+    } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+      for (let i = 0; i < v.captures.length; i++) {
+        const cap = v.captures[i];
+        if (cap && cap.value) pushV(cap.value);
+      }
+    }
+    if (v.resolutionValue) pushV(v.resolutionValue);
+    if (v.rejectionValue) pushV(v.rejectionValue);
+  }
+}
+
+function collectLabelsInRecSummary(sum, outSet) {
+  if (!sum) return;
+  const roots = [];
+  if (sum.ret) roots.push(sum.ret);
+  if (sum.argWrites) {
+    for (const [, v] of sum.argWrites) if (v) roots.push(v);
+  }
+  if (sum.cells) {
+    for (const [, c] of sum.cells) {
+      if (c) D.forEachCellValue(c, (v) => { if (v) roots.push(v); });
+    }
+  }
+  collectLabelsInValAndHeap(roots, null, outSet);
+}
+
+// Promote converged `siteFreeEntry` passCache entries from a cleanly converged
+// recursion fixpoint head `rf` into their callee's persistent `_summaryCache`.
+// Soundness: every promoted entry depended exclusively on `rf` (zero cutoffs on
+// outer ancestors), recorded its output observation into `rf.obs`/`rf.sccObs`
+// during the converged final pass (so `jointConverged` proves its output is
+// subsumed by `rf`'s post-fixpoint summary), and carries zero taint labels
+// absent from its own entry inputs.
+function promoteConvergedPassCache(rf) {
+  if (!rf || !Array.isArray(rf.promotableEntries) || rf.promotableEntries.length === 0) return;
+  const sumLabels = new Set();
+  collectLabelsInRecSummary(rf.summary, sumLabels);
+  if (rf.sccSummaries) {
+    for (const [, s] of rf.sccSummaries) collectLabelsInRecSummary(s, sumLabels);
+  }
+  for (let i = 0; i < rf.promotableEntries.length; i++) {
+    const p = rf.promotableEntries[i];
+    if (!p || !p.calleeFn || !p.calleeFn._summaryCache || !Array.isArray(p.writes) || p.writes.length === 0) continue;
+    if (sumLabels.size > 0) {
+      const entryLabels = new Set();
+      collectLabelsInValAndHeap(p.entryRoots, p.rawPreCallHeap, entryLabels);
+      let labelInflated = false;
+      for (const l of sumLabels) {
+        if (!entryLabels.has(l)) { labelInflated = true; break; }
+      }
+      if (labelInflated) continue;
+    }
+    const clones = new Map();
+    const getPromoted = (orig) => {
+      let c = clones.get(orig);
+      if (!c) {
+        c = Object.assign({}, orig);
+        delete c.passMeta;
+        clones.set(orig, c);
+      }
+      return c;
+    };
+    const targetMap = p.calleeFn._summaryCache;
+    for (let wi = 0; wi < p.writes.length; wi++) {
+      const w = p.writes[wi];
+      const promoted = getPromoted(w.entry);
+      if (w.kind === 'map') {
+        putMapSlot(targetMap, w.key, promoted, w.appendList);
+      } else if (w.kind === 'fp') {
+        putFpBucket(targetMap, w.key, promoted, w.snap);
+      }
+    }
+  }
+  rf.promotableEntries = null;
+}
+
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const rawExitHeapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ||
@@ -127552,6 +127912,7 @@ function storeCallSummary(args) {
       };
     }
     let storeTargetMap = calleeFn._summaryCache;
+    let promotableWrites = null;
     if (isPassCacheStore) {
       let pcMap = passCacheStoreRf.passCache.get(calleeFn.id);
       if (!pcMap) {
@@ -127559,73 +127920,65 @@ function storeCallSummary(args) {
         passCacheStoreRf.passCache.set(calleeFn.id, pcMap);
       }
       storeTargetMap = pcMap;
+      const promotableOk = siteFreeEntry ||
+        ((!freshWriteKeys || freshWriteKeys.length === 0) &&
+         !returnsObjRef && !splitHasHeapOrSiteRef && !exactNoOpFlowReplay && !cachedExitDynIdx);
+      if (promotableOk && !deferredOwnRecFixpoint &&
+          recordedIntoHeadRf === passCacheStoreRf &&
+          Array.isArray(passCacheHitList) && passCacheHitList.length > 0 &&
+          passCacheHitList.every(h => h && h.rf === passCacheStoreRf)) {
+        promotableWrites = [];
+        const entryRoots = [];
+        if (thisValue) entryRoots.push(thisValue);
+        if (Array.isArray(effectiveArgs)) {
+          for (let ai = 0; ai < effectiveArgs.length; ai++) {
+            if (effectiveArgs[ai]) entryRoots.push(effectiveArgs[ai]);
+          }
+        }
+        if (Array.isArray(closureCaptures)) {
+          for (let ci = 0; ci < closureCaptures.length; ci++) {
+            const c = closureCaptures[ci];
+            if (!c) continue;
+            const cv = c.innerReg != null ? D.getReg(calleeInit, c.innerReg) : c.value;
+            if (cv) entryRoots.push(cv);
+          }
+        }
+        if (!passCacheStoreRf.promotableEntries) passCacheStoreRf.promotableEntries = [];
+        passCacheStoreRf.promotableEntries.push({
+          calleeFn,
+          writes: promotableWrites,
+          entryRoots,
+          rawPreCallHeap,
+        });
+      }
     }
-    const putMapSlot = (map, k, entry, appendList) => {
-      if (!appendList) { map.set(k, entry); return; }
-      const prev = map.get(k);
-      if (Array.isArray(prev)) prev.push(entry);
-      else if (prev) map.set(k, [prev, entry]);
-      else map.set(k, [entry]);
+    const storeMapSlot = (map, k, entry, appendList) => {
+      putMapSlot(map, k, entry, appendList);
+      if (promotableWrites && map === storeTargetMap) {
+        promotableWrites.push({ kind: 'map', key: k, entry, appendList: !!appendList });
+      }
+    };
+    const storeFpBucket = (map, fpKey, entry, snap) => {
+      putFpBucket(map, fpKey, entry, snap);
+      if (promotableWrites && map === storeTargetMap) {
+        promotableWrites.push({ kind: 'fp', key: fpKey, entry, snap });
+      }
     };
     if (ctx.profiler) {
       profilerRecordSummaryStore(ctx.profiler, calleeFn, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id });
     }
     const hasStackAllocChecks = !!(cacheEntry.stackAllocChecks && cacheEntry.stackAllocChecks.length > 0);
     if (isPureStore && anyPathAllowed && pureAnyPathKey) {
-      putMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
+      storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
     } else {
-      putMapSlot(storeTargetMap, storeKey, cacheEntry, !!(isPassCacheStore || hasStackAllocChecks));
+      storeMapSlot(storeTargetMap, storeKey, cacheEntry, !!(isPassCacheStore || hasStackAllocChecks));
     }
-    const putFpBucket = (map, fpKey, entry, snap) => {
-      let bucket = map.get(fpKey);
-      if (!bucket) {
-        bucket = { byFirst: null, byFirstField: null, empty: null };
-        map.set(fpKey, bucket);
-      }
-      if (snap.length >= 2) {
-        if (!bucket.byFirst) bucket.byFirst = new Map();
-        const firstId = snap[0];
-        let fpMap = bucket.byFirst.get(firstId);
-        if (!fpMap) {
-          fpMap = new Map();
-          bucket.byFirst.set(firstId, fpMap);
-        }
-        const firstFp = D.cellCacheFingerprint(snap[1]);
-        let list = fpMap.get(firstFp);
-        if (!list) {
-          list = [];
-          fpMap.set(firstFp, list);
-        }
-        list.push(entry);
-      } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 3) {
-        if (!bucket.byFirstField) bucket.byFirstField = new Map();
-        const firstId = entry.fieldReadSnap[0];
-        const firstCell = entry.fieldReadSnap[1];
-        const firstFields = entry.fieldReadSnap[2];
-        const slotKey = firstId + '\0' + firstFields.join('\x1f');
-        let fSlot = bucket.byFirstField.get(slotKey);
-        if (!fSlot) {
-          fSlot = { firstId, fieldNames: firstFields, fpMap: new Map() };
-          bucket.byFirstField.set(slotKey, fSlot);
-        }
-        const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields);
-        let list = fSlot.fpMap.get(firstFp);
-        if (!list) {
-          list = [];
-          fSlot.fpMap.set(firstFp, list);
-        }
-        list.push(entry);
-      } else {
-        if (!bucket.empty) bucket.empty = [];
-        bucket.empty.push(entry);
-      }
-    };
     if (canFpCache && readSnap) {
       const siteFree = siteFreeEntry;
       const fpStoreKey = anyPathAllowed
         ? (siteFree ? fpAnyPBaseKey : fpAnyPSiteKey)
         : (siteFree ? fpBaseKey : fpSiteKey);
-      putFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
+      storeFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
       // Store structural object-arg summary for read-only calls taking freshly
       // allocated plain Object/Array literals so subsequent calls at different
       // literal sites share the cached summary.
@@ -127987,13 +128340,13 @@ function storeCallSummary(args) {
         : cacheEntry;
       if (allowPure && ac.pureKey) {
         const apk = (anyPathAllowed && ac.pureAnyPKey) ? ac.pureAnyPKey : ac.pureKey;
-        putMapSlot(storeTargetMap, apk, alphaEntry, !!(alphaTestedSyms || isPassCacheStore));
+        storeMapSlot(storeTargetMap, apk, alphaEntry, !!(alphaTestedSyms || isPassCacheStore));
       }
       if (allowFp && readSnap) {
         const afpKey = anyPathAllowed
           ? (siteFreeEntry ? ac.fpAnyPBaseKey : ac.fpAnyPSiteKey)
           : (siteFreeEntry ? ac.fpBaseKey : ac.fpSiteKey);
-        putFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
+        storeFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
       }
       calleeFn._hasAlphaCache = true;
     };
@@ -128113,7 +128466,7 @@ function storeCallSummary(args) {
             const mpKey = anyPathAllowed
               ? ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp)
               : ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp);
-            putMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
+            storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
           } else if (canFpCache && readSnap) {
             const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
             const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
@@ -128121,7 +128474,7 @@ function storeCallSummary(args) {
             const mFpKey = anyPathAllowed
               ? (siteFreeEntry ? mFpAnyP : (mFpAnyP + siteSfx))
               : (siteFreeEntry ? mFpBase : (mFpBase + siteSfx));
-            putFpBucket(storeTargetMap, mFpKey, cacheEntry, readSnap);
+            storeFpBucket(storeTargetMap, mFpKey, cacheEntry, readSnap);
           }
           tryStoreAlpha(
             buildAlphaCanonFor(maskStr, maskedPureOk, mEp),
@@ -128148,6 +128501,7 @@ function storeCallSummary(args) {
 
 module.exports = Object.freeze({
   storeCallSummary,
+  promoteConvergedPassCache,
 });
 
   };

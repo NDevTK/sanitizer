@@ -26,9 +26,160 @@ const {
   renameFieldPatchFormulas,
 } = require('./alpha-canon.js');
 
+function putMapSlot(map, k, entry, appendList) {
+  if (!appendList) { map.set(k, entry); return; }
+  const prev = map.get(k);
+  if (Array.isArray(prev)) prev.push(entry);
+  else if (prev) map.set(k, [prev, entry]);
+  else map.set(k, [entry]);
+}
+
+function putFpBucket(map, fpKey, entry, snap) {
+  let bucket = map.get(fpKey);
+  if (!bucket) {
+    bucket = { byFirst: null, byFirstField: null, empty: null };
+    map.set(fpKey, bucket);
+  }
+  if (snap.length >= 2) {
+    if (!bucket.byFirst) bucket.byFirst = new Map();
+    const firstId = snap[0];
+    let fpMap = bucket.byFirst.get(firstId);
+    if (!fpMap) {
+      fpMap = new Map();
+      bucket.byFirst.set(firstId, fpMap);
+    }
+    const firstFp = D.cellCacheFingerprint(snap[1]);
+    let list = fpMap.get(firstFp);
+    if (!list) {
+      list = [];
+      fpMap.set(firstFp, list);
+    }
+    list.push(entry);
+  } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 3) {
+    if (!bucket.byFirstField) bucket.byFirstField = new Map();
+    const firstId = entry.fieldReadSnap[0];
+    const firstCell = entry.fieldReadSnap[1];
+    const firstFields = entry.fieldReadSnap[2];
+    const slotKey = firstId + '\0' + firstFields.join('\x1f');
+    let fSlot = bucket.byFirstField.get(slotKey);
+    if (!fSlot) {
+      fSlot = { firstId, fieldNames: firstFields, fpMap: new Map() };
+      bucket.byFirstField.set(slotKey, fSlot);
+    }
+    const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields);
+    let list = fSlot.fpMap.get(firstFp);
+    if (!list) {
+      list = [];
+      fSlot.fpMap.set(firstFp, list);
+    }
+    list.push(entry);
+  } else {
+    if (!bucket.empty) bucket.empty = [];
+    bucket.empty.push(entry);
+  }
+}
+
+function collectLabelsInValAndHeap(roots, heap, outSet) {
+  const seenVals = new Set();
+  const seenCells = new Set();
+  const stack = [];
+  const pushV = (v) => {
+    if (v && typeof v === 'object' && v.kind !== D.V.BOTTOM && !seenVals.has(v)) {
+      seenVals.add(v);
+      stack.push(v);
+    }
+  };
+  for (let i = 0; i < roots.length; i++) pushV(roots[i]);
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (v.labels && v.labels.size > 0) {
+      for (const l of v.labels) outSet.add(l);
+    }
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let i = 0; i < v.variants.length; i++) pushV(v.variants[i]);
+    } else if (v.kind === D.V.OBJECT && v.objId && heap && !seenCells.has(v.objId)) {
+      seenCells.add(v.objId);
+      const c = D.overlayGetRaw(heap, v.objId);
+      if (c) D.forEachCellValue(c, pushV);
+    } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+      for (let i = 0; i < v.captures.length; i++) {
+        const cap = v.captures[i];
+        if (cap && cap.value) pushV(cap.value);
+      }
+    }
+    if (v.resolutionValue) pushV(v.resolutionValue);
+    if (v.rejectionValue) pushV(v.rejectionValue);
+  }
+}
+
+function collectLabelsInRecSummary(sum, outSet) {
+  if (!sum) return;
+  const roots = [];
+  if (sum.ret) roots.push(sum.ret);
+  if (sum.argWrites) {
+    for (const [, v] of sum.argWrites) if (v) roots.push(v);
+  }
+  if (sum.cells) {
+    for (const [, c] of sum.cells) {
+      if (c) D.forEachCellValue(c, (v) => { if (v) roots.push(v); });
+    }
+  }
+  collectLabelsInValAndHeap(roots, null, outSet);
+}
+
+// Promote converged `siteFreeEntry` passCache entries from a cleanly converged
+// recursion fixpoint head `rf` into their callee's persistent `_summaryCache`.
+// Soundness: every promoted entry depended exclusively on `rf` (zero cutoffs on
+// outer ancestors), recorded its output observation into `rf.obs`/`rf.sccObs`
+// during the converged final pass (so `jointConverged` proves its output is
+// subsumed by `rf`'s post-fixpoint summary), and carries zero taint labels
+// absent from its own entry inputs.
+function promoteConvergedPassCache(rf) {
+  if (!rf || !Array.isArray(rf.promotableEntries) || rf.promotableEntries.length === 0) return;
+  const sumLabels = new Set();
+  collectLabelsInRecSummary(rf.summary, sumLabels);
+  if (rf.sccSummaries) {
+    for (const [, s] of rf.sccSummaries) collectLabelsInRecSummary(s, sumLabels);
+  }
+  for (let i = 0; i < rf.promotableEntries.length; i++) {
+    const p = rf.promotableEntries[i];
+    if (!p || !p.calleeFn || !p.calleeFn._summaryCache || !Array.isArray(p.writes) || p.writes.length === 0) continue;
+    if (sumLabels.size > 0) {
+      const entryLabels = new Set();
+      collectLabelsInValAndHeap(p.entryRoots, p.rawPreCallHeap, entryLabels);
+      let labelInflated = false;
+      for (const l of sumLabels) {
+        if (!entryLabels.has(l)) { labelInflated = true; break; }
+      }
+      if (labelInflated) continue;
+    }
+    const clones = new Map();
+    const getPromoted = (orig) => {
+      let c = clones.get(orig);
+      if (!c) {
+        c = Object.assign({}, orig);
+        delete c.passMeta;
+        clones.set(orig, c);
+      }
+      return c;
+    };
+    const targetMap = p.calleeFn._summaryCache;
+    for (let wi = 0; wi < p.writes.length; wi++) {
+      const w = p.writes[wi];
+      const promoted = getPromoted(w.entry);
+      if (w.kind === 'map') {
+        putMapSlot(targetMap, w.key, promoted, w.appendList);
+      } else if (w.kind === 'fp') {
+        putFpBucket(targetMap, w.key, promoted, w.snap);
+      }
+    }
+  }
+  rf.promotableEntries = null;
+}
+
 function storeCallSummary(args) {
   const {
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   } = args;
   if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !dynIdxBypassCache && !calleeHitEntryDynIdx && !exitDynBlocksCache && calleeResult && calleeResult.exitState && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const rawExitHeapClean = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ||
@@ -896,6 +1047,7 @@ function storeCallSummary(args) {
       };
     }
     let storeTargetMap = calleeFn._summaryCache;
+    let promotableWrites = null;
     if (isPassCacheStore) {
       let pcMap = passCacheStoreRf.passCache.get(calleeFn.id);
       if (!pcMap) {
@@ -903,73 +1055,65 @@ function storeCallSummary(args) {
         passCacheStoreRf.passCache.set(calleeFn.id, pcMap);
       }
       storeTargetMap = pcMap;
+      const promotableOk = siteFreeEntry ||
+        ((!freshWriteKeys || freshWriteKeys.length === 0) &&
+         !returnsObjRef && !splitHasHeapOrSiteRef && !exactNoOpFlowReplay && !cachedExitDynIdx);
+      if (promotableOk && !deferredOwnRecFixpoint &&
+          recordedIntoHeadRf === passCacheStoreRf &&
+          Array.isArray(passCacheHitList) && passCacheHitList.length > 0 &&
+          passCacheHitList.every(h => h && h.rf === passCacheStoreRf)) {
+        promotableWrites = [];
+        const entryRoots = [];
+        if (thisValue) entryRoots.push(thisValue);
+        if (Array.isArray(effectiveArgs)) {
+          for (let ai = 0; ai < effectiveArgs.length; ai++) {
+            if (effectiveArgs[ai]) entryRoots.push(effectiveArgs[ai]);
+          }
+        }
+        if (Array.isArray(closureCaptures)) {
+          for (let ci = 0; ci < closureCaptures.length; ci++) {
+            const c = closureCaptures[ci];
+            if (!c) continue;
+            const cv = c.innerReg != null ? D.getReg(calleeInit, c.innerReg) : c.value;
+            if (cv) entryRoots.push(cv);
+          }
+        }
+        if (!passCacheStoreRf.promotableEntries) passCacheStoreRf.promotableEntries = [];
+        passCacheStoreRf.promotableEntries.push({
+          calleeFn,
+          writes: promotableWrites,
+          entryRoots,
+          rawPreCallHeap,
+        });
+      }
     }
-    const putMapSlot = (map, k, entry, appendList) => {
-      if (!appendList) { map.set(k, entry); return; }
-      const prev = map.get(k);
-      if (Array.isArray(prev)) prev.push(entry);
-      else if (prev) map.set(k, [prev, entry]);
-      else map.set(k, [entry]);
+    const storeMapSlot = (map, k, entry, appendList) => {
+      putMapSlot(map, k, entry, appendList);
+      if (promotableWrites && map === storeTargetMap) {
+        promotableWrites.push({ kind: 'map', key: k, entry, appendList: !!appendList });
+      }
+    };
+    const storeFpBucket = (map, fpKey, entry, snap) => {
+      putFpBucket(map, fpKey, entry, snap);
+      if (promotableWrites && map === storeTargetMap) {
+        promotableWrites.push({ kind: 'fp', key: fpKey, entry, snap });
+      }
     };
     if (ctx.profiler) {
       profilerRecordSummaryStore(ctx.profiler, calleeFn, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id });
     }
     const hasStackAllocChecks = !!(cacheEntry.stackAllocChecks && cacheEntry.stackAllocChecks.length > 0);
     if (isPureStore && anyPathAllowed && pureAnyPathKey) {
-      putMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
+      storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
     } else {
-      putMapSlot(storeTargetMap, storeKey, cacheEntry, !!(isPassCacheStore || hasStackAllocChecks));
+      storeMapSlot(storeTargetMap, storeKey, cacheEntry, !!(isPassCacheStore || hasStackAllocChecks));
     }
-    const putFpBucket = (map, fpKey, entry, snap) => {
-      let bucket = map.get(fpKey);
-      if (!bucket) {
-        bucket = { byFirst: null, byFirstField: null, empty: null };
-        map.set(fpKey, bucket);
-      }
-      if (snap.length >= 2) {
-        if (!bucket.byFirst) bucket.byFirst = new Map();
-        const firstId = snap[0];
-        let fpMap = bucket.byFirst.get(firstId);
-        if (!fpMap) {
-          fpMap = new Map();
-          bucket.byFirst.set(firstId, fpMap);
-        }
-        const firstFp = D.cellCacheFingerprint(snap[1]);
-        let list = fpMap.get(firstFp);
-        if (!list) {
-          list = [];
-          fpMap.set(firstFp, list);
-        }
-        list.push(entry);
-      } else if (entry.fieldReadSnap && entry.fieldReadSnap.length >= 3) {
-        if (!bucket.byFirstField) bucket.byFirstField = new Map();
-        const firstId = entry.fieldReadSnap[0];
-        const firstCell = entry.fieldReadSnap[1];
-        const firstFields = entry.fieldReadSnap[2];
-        const slotKey = firstId + '\0' + firstFields.join('\x1f');
-        let fSlot = bucket.byFirstField.get(slotKey);
-        if (!fSlot) {
-          fSlot = { firstId, fieldNames: firstFields, fpMap: new Map() };
-          bucket.byFirstField.set(slotKey, fSlot);
-        }
-        const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields);
-        let list = fSlot.fpMap.get(firstFp);
-        if (!list) {
-          list = [];
-          fSlot.fpMap.set(firstFp, list);
-        }
-        list.push(entry);
-      } else {
-        if (!bucket.empty) bucket.empty = [];
-        bucket.empty.push(entry);
-      }
-    };
     if (canFpCache && readSnap) {
       const siteFree = siteFreeEntry;
       const fpStoreKey = anyPathAllowed
         ? (siteFree ? fpAnyPBaseKey : fpAnyPSiteKey)
         : (siteFree ? fpBaseKey : fpSiteKey);
-      putFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
+      storeFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
       // Store structural object-arg summary for read-only calls taking freshly
       // allocated plain Object/Array literals so subsequent calls at different
       // literal sites share the cached summary.
@@ -1331,13 +1475,13 @@ function storeCallSummary(args) {
         : cacheEntry;
       if (allowPure && ac.pureKey) {
         const apk = (anyPathAllowed && ac.pureAnyPKey) ? ac.pureAnyPKey : ac.pureKey;
-        putMapSlot(storeTargetMap, apk, alphaEntry, !!(alphaTestedSyms || isPassCacheStore));
+        storeMapSlot(storeTargetMap, apk, alphaEntry, !!(alphaTestedSyms || isPassCacheStore));
       }
       if (allowFp && readSnap) {
         const afpKey = anyPathAllowed
           ? (siteFreeEntry ? ac.fpAnyPBaseKey : ac.fpAnyPSiteKey)
           : (siteFreeEntry ? ac.fpBaseKey : ac.fpSiteKey);
-        putFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
+        storeFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
       }
       calleeFn._hasAlphaCache = true;
     };
@@ -1457,7 +1601,7 @@ function storeCallSummary(args) {
             const mpKey = anyPathAllowed
               ? ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp)
               : ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp);
-            putMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
+            storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || isPassCacheStore || hasStackAllocChecks));
           } else if (canFpCache && readSnap) {
             const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
             const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
@@ -1465,7 +1609,7 @@ function storeCallSummary(args) {
             const mFpKey = anyPathAllowed
               ? (siteFreeEntry ? mFpAnyP : (mFpAnyP + siteSfx))
               : (siteFreeEntry ? mFpBase : (mFpBase + siteSfx));
-            putFpBucket(storeTargetMap, mFpKey, cacheEntry, readSnap);
+            storeFpBucket(storeTargetMap, mFpKey, cacheEntry, readSnap);
           }
           tryStoreAlpha(
             buildAlphaCanonFor(maskStr, maskedPureOk, mEp),
@@ -1492,4 +1636,5 @@ function storeCallSummary(args) {
 
 module.exports = Object.freeze({
   storeCallSummary,
+  promoteConvergedPassCache,
 });

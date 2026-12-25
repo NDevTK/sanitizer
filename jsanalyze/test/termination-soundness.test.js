@@ -1519,6 +1519,84 @@ const tests = [
         'single self-cyclic thenable must break on objId revisit instead of burning PROMISE_UNWRAP_STEP_LIMIT');
     },
   },
+  {
+    name: 'state-merge: auto ~nonspecial & falsy-opaque pairs merge cleanly without weakening explicit prototype-pollution guards',
+    fn: async () => {
+      // Auto-derived ~nonspecial (from `+'\n'`) alongside broader opaque + falsy OneOf merge cleanly.
+      const tMerge = await analyze([
+        'var raw = location.hash.slice(1);',
+        'var item = window.flag ? (raw + "\\n") : raw;',
+        'var sep = window.flag2 ? raw : "";',
+        'var opt = window.anyVal;',
+        'if (opt) { item = item + " "; } else { sep = ""; }',
+        'document.body.innerHTML = item + sep;',
+      ].join('\n'), { z3: false, profile: true });
+      assertEqual(tMerge.partial, false, 'same-path auto-nonspecial + falsy-opaque merge must converge');
+      assert(tMerge.taintFlows.length >= 1, 'tainted output flow must be preserved');
+      assert(tMerge.stats.worklist.maxVariantsAtBlock <= 6,
+        'variant count must stay compact, got ' + tMerge.stats.worklist.maxVariantsAtBlock);
+
+      // Explicit key-exclusion guard (`k !== "__proto__"`) MUST NOT collapse with an unguarded key.
+      const tGuard = await analyze([
+        'var k = new URLSearchParams(location.search).get("k") || "a";',
+        'var v = new URLSearchParams(location.search).get("v") || "b";',
+        'var safe = false;',
+        'if (k !== "__proto__" && k !== "constructor" && k !== "prototype") { safe = true; }',
+        'if (safe) { ({})[k] = v; }',
+        'document.body.innerHTML = ({}).polluted || "";',
+      ].join('\n'), { z3: false });
+      assertEqual(tGuard.taintFlows.length, 0,
+        'explicit prototype-pollution guard must not lose !__proto__ across merge');
+    },
+  },
+  {
+    name: 'recursion & summary-cache: ancestor this-field forwarding, independent inner recursion promotion (zero taint inflation), and widened push idempotency',
+    fn: async () => {
+      // Outer recursive parse() calls independent inner recursive parseInline(tokens, opt = this.renderer)
+      // from multiple call sites, plus a clean call that must NOT inherit taint from promoted passCache entries.
+      const code = [
+        'function Renderer() { this.prefix = "<b>"; }',
+        'Renderer.prototype.text = function(s) { return this.prefix + s + "</b>"; };',
+        'function Parser() { this.renderer = new Renderer(); this.out = []; }',
+        'Parser.prototype.parseInline = function(toks, r) {',
+        '  r = r || this.renderer;',
+        '  var res = "";',
+        '  for (var i = 0; i < toks.length; i++) {',
+        '    var u = toks[i];',
+        '    if (u.kind === "nest") res += this.parseInline(u.children, r);',
+        '    else res += r.text(u.text);',
+        '  }',
+        '  return res;',
+        '};',
+        'Parser.prototype.parse = function(blocks) {',
+        '  var html = "";',
+        '  for (var i = 0; i < blocks.length; i++) {',
+        '    var b = blocks[i];',
+        '    if (b.kind === "group") html += this.parse(b.blocks);',
+        '    else if (b.kind === "p") html += this.parseInline(b.tokens);',
+        '    else html += this.parseInline(b.tokens);',
+        '    this.out.push(b);',
+        '  }',
+        '  return html;',
+        '};',
+        'var p = new Parser();',
+        'var leafClean = [{ kind: "t", text: "ok" }];',
+        'var nestClean = [{ kind: "nest", children: leafClean }];',
+        'var leafBad = [{ kind: "t", text: location.hash.slice(1) }];',
+        'var nestBad = [{ kind: "nest", children: leafBad }];',
+        'var blocks = [];',
+        'for (var k = 0; k < window.n; k++) { blocks.push({ kind: k ? "p" : "h", tokens: nestBad }); }',
+        'var dirty = p.parse(blocks);',
+        'var clean = p.parseInline(nestClean);',
+        'document.getElementById("a").innerHTML = dirty;',
+        'document.getElementById("b").innerHTML = clean;',
+      ].join('\n');
+      const t = await analyze(code, { z3: false, closedWorld: true, profile: true, budget: { timeoutMs: 10000 } });
+      assertEqual(t.partial, false, 'nested independent recursive parser must converge cleanly');
+      assertEqual(t.taintFlows.length, 1, 'dirty output must flow while clean call must not suffer taint inflation');
+      assert(t.stats.worklist.summaryHits > 0, 'promoted inner recursion summaries must produce summary cache hits');
+    },
+  },
 ];
 
 module.exports = { tests };

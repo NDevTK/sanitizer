@@ -33,7 +33,7 @@ const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/conte
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { projectPathKeyForSyms, rebindDynIdx } = require('./alpha-canon.js');
-const { storeCallSummary } = require('./summary-store.js');
+const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
 async function runCalleeWalkAndFixpoint(args) {
@@ -383,7 +383,18 @@ async function runCalleeWalkAndFixpoint(args) {
       if (fr && fr.recFixpoint && !fr.recFixpoint.delegatedTo &&
           fr.recFixpoint.pass === 1 && fr.recFixpoint.cutoffHit &&
           (fr.recFixpoint.cutoffUsedRet || fr.recFixpoint.cutoffUsedArgObj)) {
-        return fr;
+        let touched = calleeCalledFns.has(fr.funcId);
+        if (!touched && ancCutoffSnap) {
+          for (let ai = 0; ai < ancCutoffSnap.length; ai++) {
+            const sn = ancCutoffSnap[ai];
+            if (sn.rf === fr.recFixpoint &&
+                (sn.rf.cutoffCount !== sn.count || (sn.rf.obsCount || 0) !== sn.obsCount)) {
+              touched = true;
+              break;
+            }
+          }
+        }
+        if (touched) return fr;
       }
     }
     return null;
@@ -406,8 +417,14 @@ async function runCalleeWalkAndFixpoint(args) {
       }
     }
   };
+  const nestedHeadRf = (!ownRecFixpoint && existingRecRoot && existingRecRoot.recFixpoint)
+    ? resolveEffectiveHeadRf(existingRecRoot.recFixpoint)
+    : null;
+  const nestedHeadCutoffBefore = nestedHeadRf ? (nestedHeadRf.cutoffCount || 0) : 0;
   calleeResult = await runCalleeWalk(!!ownRecFixpoint);
   let deferredOwnRecFixpoint = false;
+  let recordedIntoHeadRf = null;
+  let ownRecConverged = false;
   if (ownRecFixpoint && ownRecFixpoint.delegatedTo) {
     const targetHead = resolveEffectiveHeadRf(ownRecFixpoint);
     if (targetHead && calleeResult) {
@@ -423,7 +440,20 @@ async function runCalleeWalkAndFixpoint(args) {
       );
       if (ownRecFixpoint.obs) mergeRecPassObs(mObs, ownRecFixpoint.obs, ctx.typeDB);
       targetHead.obsCount = (targetHead.obsCount || 0) + 1;
+      recordedIntoHeadRf = targetHead;
     }
+  } else if (nestedHeadRf && !nestedHeadRf.delegatedTo && nestedHeadRf.obs && calleeResult &&
+      (nestedHeadRf.cutoffCount || 0) !== nestedHeadCutoffBefore) {
+    const nestedExitHeap = calleeResult.exitState
+      ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
+      : null;
+    recordRecPassObservation(
+      nestedHeadRf.obs, rawPreCallHeap, nestedExitHeap,
+      thisValue, effectiveArgs, calleeResult.returnValue,
+      !!calleeResult.alwaysThrows, ctx.typeDB
+    );
+    nestedHeadRf.obsCount = (nestedHeadRf.obsCount || 0) + 1;
+    recordedIntoHeadRf = nestedHeadRf;
   } else if (ownRecFixpoint && ownRecFixpoint.cutoffHit &&
       (ownRecFixpoint.cutoffUsedRet || ownRecFixpoint.cutoffUsedArgObj)) {
     const pass1Anc = findAncestorInPass1Cutoff();
@@ -480,6 +510,7 @@ async function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
       ownRecFixpoint.passCache = new Map();
+      ownRecFixpoint.promotableEntries = null;
       ancCutoffSnap = snapshotAncestorRecCutoffs(state.callStack);
       if (calleeReadLog) {
         calleeReadLog.clear();
@@ -538,6 +569,7 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       if (jointConverged) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, true, 'ok');
+        ownRecConverged = true;
         break;
       }
       if (ctx.profiler) {
@@ -646,6 +678,11 @@ async function runCalleeWalkAndFixpoint(args) {
   }
   const passCacheHasCutoff = !!(deferredOwnRecFixpoint ||
     (passCacheHitList && passCacheHitList.some(h => h.cutoffInc)));
+  if (ownRecFixpoint && ownRecConverged && ancestorCutoffsClean && !deferredOwnRecFixpoint &&
+      !(ctx.budget && ctx.budget.exceeded) &&
+      ownRecFixpoint.promotableEntries && ownRecFixpoint.promotableEntries.length > 0) {
+    promoteConvergedPassCache(ownRecFixpoint);
+  }
   if (parentCalledFns && calleeCalledFns.size > 0) {
     for (const fid of calleeCalledFns) parentCalledFns.add(fid);
   }
@@ -1319,7 +1356,7 @@ async function runCalleeWalkAndFixpoint(args) {
     innerHtmlAfter === innerHtmlBefore
   );
   storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynIdx, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, dynIdxBypassCache, eff, effectiveArgs, epochKey, exactNoOpFlowReplay, exitDynBlocksCache, extraArgsTag, flowsAfter, flowsBefore, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, loc, mergedLiveSlots, noThisSafe, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (calleeResult) {
     const calleeDidOpaqueDelete = !!((ctx.opaque.jsonPropDeletedEpoch || 0) > (sideEffBefore.opaqueJsonPropDeletedEpoch || 0));

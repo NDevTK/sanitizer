@@ -827,6 +827,13 @@ function receiverReachableHasObjId(state, thisVal, targetId) {
     const cid = queue[head++];
     const cell = D.overlayGet(state.heap, cid);
     if (cell) {
+      if (D.cellMeta(cell, 'widened')) {
+        if (head === depthLimit) {
+          depth++;
+          depthLimit = queue.length;
+        }
+        continue;
+      }
       if (cell.fields) {
         for (const fk in cell.fields) {
           if (pushVal(cell.fields[fk])) return true;

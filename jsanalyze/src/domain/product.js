@@ -490,6 +490,36 @@ function sanitizedForEqual(sa, sb) {
   return true;
 }
 
+const AUTO_NONSPECIAL_SET = new Set([
+  '~nonspecial', '!__proto__', '!constructor', '!prototype',
+]);
+
+// True iff `sa` and `sb` agree on every sink sanitizer and every explicit
+// key-exclusion fact, differing only on auto-derived `~nonspecial` facts
+// (where the side carrying those tokens carries `'~nonspecial'`).
+function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
+  if (sanitizedForEqual(sa, sb)) return true;
+  const aHas = !!(sa && sa.size > 0);
+  const bHas = !!(sb && sb.size > 0);
+  const aAuto = aHas && sa.has('~nonspecial');
+  const bAuto = bHas && sb.has('~nonspecial');
+  if (aHas) {
+    for (const x of sa) {
+      if (bHas && sb.has(x)) continue;
+      if (aAuto && AUTO_NONSPECIAL_SET.has(x)) continue;
+      return false;
+    }
+  }
+  if (bHas) {
+    for (const x of sb) {
+      if (aHas && sa.has(x)) continue;
+      if (bAuto && AUTO_NONSPECIAL_SET.has(x)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 function sanitizedForLeq(a, b, db) {
   if (!leqPositional(a, b, db)) return false;
   const sb = b && b.sanitizedFor;
@@ -2812,6 +2842,7 @@ module.exports = {
   freezeSanitizedFor,
   mergeSanitizedFor,
   sanitizedForEqual,
+  sanitizedForEqualModuloAutoNonSpecial,
   sanitizedForLeq,
   // Covariant nominal type sets & TypeDB type helpers
   typeChainIncludes,
