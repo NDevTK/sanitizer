@@ -27397,7 +27397,7 @@ const {
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData',
   'tryCompileDynamicFunction', 'coerceObjectToPrimitive', 'materializeCustomIterable',
   'applyOpaqueCallArgEffects', 'constructEsBuiltin', 'constructWebBuiltin',
-  'isDefinitelyNonIterablePrim',
+  'isDefinitelyNonIterablePrim', 'resolveCallableTargets', 'walkCallback',
 ])));
 
 const {
@@ -75562,6 +75562,13 @@ function createConstructEs(deps) {
   }
 
   async function constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
+    // ECMA-262 §20.4.1.1 (`Symbol`) / §21.2.1.1 (`BigInt`): neither intrinsic
+    // is a constructor; invoking with `new` always throws a TypeError.
+    if (ctorBuiltin === 'Symbol' || ctorBuiltin === 'BigInt') {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state, value: D.bottom() };
+    }
+
     // Builtin `new ArrayBuffer(byteLength)` / `new SharedArrayBuffer(byteLength)`.
     if (ctorBuiltin === 'ArrayBuffer' || ctorBuiltin === 'SharedArrayBuffer') {
       const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
@@ -77692,7 +77699,7 @@ function createConstruct(deps) {
     allocArrayFromValues, siteObjId, markMayThrow, markDefiniteThrow, resolveProxyChain,
     recordCallTaintEscapes, unresolvedCalleeReason, isNonCallableValue, replaceHeapCell, writeHeapCell,
     initHeapCell, noteCodeFromData, tryCompileDynamicFunction, coerceObjectToPrimitive, materializeCustomIterable, applyOpaqueCallArgEffects,
-    constructEsBuiltin, constructWebBuiltin, isDefinitelyNonIterablePrim,
+    constructEsBuiltin, constructWebBuiltin, isDefinitelyNonIterablePrim, resolveCallableTargets, walkCallback,
   } = deps;
 
   async function applyNew(ctx, state, instr) {
@@ -77983,44 +77990,65 @@ function createConstruct(deps) {
         const outVal = tdbValues.length === 1 ? tdbValues[0] : D.disjunct(tdbValues, loc);
         return { state: tdbState, value: outVal };
       }
+
+      // ECMA-262 §13.3.5.1.1 / §7.3.14 / §10.2.2 (`Construct`): an unresolved
+      // or unanalysed constructor executes arbitrary code — it may throw,
+      // invoke callback arguments, mutate mutable/DOM arguments, or return any
+      // Object (custom prototype, Array, callable Proxy, or an aliased object),
+      // while never returning a primitive. Returning `Opaque('Object')` with the
+      // `opaque-call` assumption chain avoids allocating a closed-shape empty
+      // cell whose missing fields would fold to `undefined` or throw spurious
+      // `TypeError`s on method calls.
+      const reachedArgs = collectReachableHeapTaint(state, effectiveArgs);
+      const conservativeChain = reachedArgs.chainIds.slice();
+      if (ctorValue && Array.isArray(ctorValue.assumptionIds) && ctorValue.assumptionIds.length > 0) {
+        for (let i = 0; i < ctorValue.assumptionIds.length; i++) {
+          const cid = ctorValue.assumptionIds[i];
+          if (conservativeChain.indexOf(cid) === -1) conservativeChain.push(cid);
+        }
+      }
+      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue, undefined, effectiveArgs);
+      const a = ctx.assumptions.raise(
+        REASONS.OPAQUE_CALL,
+        'construction with an unresolved or unanalysed constructor — the instance conservatively inherits all argument labels',
+        loc,
+        { chain: conservativeChain.length > 0 ? conservativeChain : undefined }
+      );
+      conservativeChain.push(a.id);
+      for (let ai = 0; ai < effectiveArgs.length; ai++) {
+        const av = effectiveArgs[ai];
+        if (!av) continue;
+        const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
+        for (const target of cbTargets) {
+          await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+            native: target.native,
+            thisValue: target.hasBoundThis ? target.thisValue : null,
+            boundArgs: target.boundArgs,
+            opaqueCallAssumptionId: a.id,
+          });
+        }
+      }
+      if (reachedArgs.labels.size > 0) {
+        recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
+          unresolvedCalleeReason(ctx, ctorValue), a.id);
+      }
+      state = applyOpaqueCallArgEffects(ctx, state, effectiveArgs, a.id, loc);
+      state = markMayThrow(state);
+      return {
+        state,
+        value: D.opaque(conservativeChain, 'Object', loc, reachedArgs.labels),
+      };
     }
-  
+
     let typeName = classTypeName || ctorTypeName(ctx, protoOwner || ctorValue, instr);
     // Avoid colliding a user constructor's inferred name (e.g. `new lib.Request()`)
     // with a built-in Web API TypeDB interface (`Request`, `Response`, `Event`).
-    if (chainEntries.length > 0 && !classTypeName && typeName &&
+    if (!classTypeName && typeName &&
         ctx.typeDB && ctx.typeDB.types && hasOwn(ctx.typeDB.types, typeName)) {
       typeName = 'Object';
     }
     const objId = siteObjId(ctx, state, instr, 'n');
     let thisRef = D.objectRef(objId, typeName, loc);
-    // `new X(tainted)` where X is not analysable: the arguments have
-    // left the analysed code. The instance keeps their labels, and the
-    // hand-off is recorded as a taint escape.
-    if (chainEntries.length === 0 && !classTypeName &&
-        (!ctorValue || ctorValue.kind === D.V.TOP || ctorValue.kind === D.V.BOTTOM ||
-         (ctorValue.kind === D.V.OPAQUE && (!ctorValue.typeName || !hasOwn(ctx.typeDB.types || {}, ctorValue.typeName))))) {
-      const reachedArgs = collectReachableHeapTaint(state, effectiveArgs);
-      const hasMutableObjArg = effectiveArgs.some(av => av && D.disjunctVariants(av).some(v =>
-        v && v.kind === D.V.OBJECT && v.objId &&
-        !v.objId.startsWith('builtin:') && !v.objId.startsWith('dom:') && !v.objId.startsWith('env:')
-      ));
-      if (reachedArgs.labels.size > 0 || hasMutableObjArg) {
-        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'NEW', ctorValue, undefined, effectiveArgs);
-        const a = ctx.assumptions.raise(
-          REASONS.OPAQUE_CALL,
-          'construction with an unresolved or unanalysed constructor — the instance conservatively inherits all argument labels',
-          loc,
-          { chain: reachedArgs.chainIds.length > 0 ? reachedArgs.chainIds : undefined }
-        );
-        if (reachedArgs.labels.size > 0) {
-          recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
-            unresolvedCalleeReason(ctx, ctorValue), a.id);
-        }
-        state = applyOpaqueCallArgEffects(ctx, state, effectiveArgs, a.id, loc);
-        thisRef = D.withAssumptionIds(D.withLabels(thisRef, reachedArgs.labels), reachedArgs.chainIds.concat([a.id]));
-      }
-    }
     const existingCtorCell = D.overlayGet(state.heap, objId);
     const preInitRawHeap = D.overlayWithoutReadLog(state.heap);
     let inRecCtor = false;

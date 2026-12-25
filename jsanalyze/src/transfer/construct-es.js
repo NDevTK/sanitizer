@@ -178,6 +178,13 @@ function createConstructEs(deps) {
   }
 
   async function constructEsBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
+    // ECMA-262 §20.4.1.1 (`Symbol`) / §21.2.1.1 (`BigInt`): neither intrinsic
+    // is a constructor; invoking with `new` always throws a TypeError.
+    if (ctorBuiltin === 'Symbol' || ctorBuiltin === 'BigInt') {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return { state, value: D.bottom() };
+    }
+
     // Builtin `new ArrayBuffer(byteLength)` / `new SharedArrayBuffer(byteLength)`.
     if (ctorBuiltin === 'ArrayBuffer' || ctorBuiltin === 'SharedArrayBuffer') {
       const lenArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;

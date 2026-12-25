@@ -212,6 +212,84 @@ const tests = [
         'o.x must carry opaque-call assumption after new UnknownCtor(o)');
     },
   },
+  {
+    name: 'unresolved constructor returns sound Opaque(Object) with opaque-call linkage, callbacks, and mayThrow (ECMA-262 §10.2.2)',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+
+      // 1. Method call on instance must NOT throw definite TypeError and kill downstream flows.
+      const tMethod = await analyze(
+        'var x = new UnknownCtor(); x.init(); document.body.innerHTML = location.hash;',
+        { z3: false }
+      );
+      assertEqual(tMethod.taintFlows.length, 1, 'method call on new UnknownCtor() must not abort downstream execution');
+
+      // 2. Property read on 0-arg unresolved constructor carries soundness-severity opaque-call assumption.
+      const tRead = await analyze(
+        'var x = new UnknownCtor(); document.body.innerHTML = x.html;',
+        { z3: false }
+      );
+      const readById = new Map(tRead.assumptions.map(a => [a.id, a]));
+      const readVal = tRead.innerHtmlAssignments[0] && tRead.innerHtmlAssignments[0].value;
+      assert(readVal && readVal.kind !== 'concrete', 'new UnknownCtor().html must not fold to concrete undefined');
+      assert(readVal.assumptionIds.some(id => readById.get(id)?.reason === 'opaque-call'),
+        'new UnknownCtor().html must carry opaque-call assumption id');
+
+      // 3. Opaque('Function') constructor (e.g. typeof-narrowed parameter) must NOT drop taint or skip opaque-call.
+      const tOpaqueFn = await analyze(
+        'function run(C) { if (typeof C === "function") { var x = new C(location.hash); document.body.innerHTML = x.val; } } window.run = run;',
+        { z3: false }
+      );
+      assertEqual(tOpaqueFn.taintFlows.length, 1, 'new C(tainted) where C is Opaque(Function) must preserve taint on instance reads');
+      assert(tOpaqueFn.taintEscapes.length >= 1, 'new C(tainted) where C is Opaque(Function) must record taint escape');
+
+      // 4. Returned Object may alias existing objects, be an Array/callable, or have arbitrary own/proto props.
+      const tSoundOps = await analyze([
+        'var o = {};',
+        'var x = new UnknownCtor(o);',
+        'if (x === o) document.body.innerHTML = location.hash;',
+        'if (Array.isArray(x)) document.body.innerHTML = location.hash;',
+        'if (x instanceof Array) document.body.innerHTML = location.hash;',
+        'if ("a" in x) document.body.innerHTML = location.hash;',
+        'for (var k in x) document.body.innerHTML = location.hash;',
+        'x(); document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tSoundOps.taintFlows.length, 6, 'all 6 sound branches/calls on new UnknownCtor() must remain reachable');
+
+      // 5. ECMA-262 §10.2.2 guarantees Construct returns an Object (never null/undefined/falsy primitive).
+      const tNonNull = await analyze([
+        'var x = new UnknownCtor();',
+        'if (!x || x === null || x === undefined || x == null) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tNonNull.taintFlows.length, 0, 'new UnknownCtor() cannot return null, undefined, or a falsy value');
+
+      // 6. Callback closure passed to unresolved constructor is walked with opaque-call assumption id.
+      const tCb = await analyze(
+        'new UnknownCtor(function(v) { document.body.innerHTML = v; });',
+        { z3: false }
+      );
+      const cbById = new Map(tCb.assumptions.map(a => [a.id, a]));
+      const cbVal = tCb.innerHtmlAssignments[0] && tCb.innerHtmlAssignments[0].value;
+      assert(cbVal && cbVal.assumptionIds.some(id => cbById.get(id)?.reason === 'opaque-call'),
+        'callback passed to new UnknownCtor(fn) must be walked with opaque-call assumption id');
+
+      // 7. Unresolved constructor may throw (catch block stays reachable).
+      const tTry = await analyze(
+        'try { new UnknownCtor(); } catch (e) { document.body.innerHTML = location.hash; }',
+        { z3: false }
+      );
+      assertEqual(tTry.taintFlows.length, 1, 'catch block after new UnknownCtor() must be reachable');
+
+      // 8. ECMA-262 §20.4.1.1 / §21.2.1.1: new Symbol() and new BigInt() throw definite TypeError.
+      const tNonCtor = await analyze([
+        'var hit = 0;',
+        'try { new Symbol(); document.body.innerHTML = location.hash; } catch (e) { hit++; }',
+        'try { new BigInt(1); document.body.innerHTML = location.hash; } catch (e) { hit++; }',
+        'if (hit === 2) document.body.innerHTML = location.hash;',
+      ].join('\n'), { z3: false });
+      assertEqual(tNonCtor.taintFlows.length, 1, 'new Symbol() and new BigInt() must throw definite TypeError and take catch');
+    },
+  },
 ];
 
 module.exports = { tests };

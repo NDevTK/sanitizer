@@ -1608,7 +1608,7 @@ const {
   'writeHeapCell', 'initHeapCell', 'noteCodeFromData',
   'tryCompileDynamicFunction', 'coerceObjectToPrimitive', 'materializeCustomIterable',
   'applyOpaqueCallArgEffects', 'constructEsBuiltin', 'constructWebBuiltin',
-  'isDefinitelyNonIterablePrim',
+  'isDefinitelyNonIterablePrim', 'resolveCallableTargets', 'walkCallback',
 ])));
 
 const {
