@@ -440,6 +440,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               const nextCellObj = Object.assign({}, ntc);
               D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
               setProtoOpaqueMeta(nextCellObj);
+              if (typeof nextTgt.objId === 'string' && nextTgt.objId.startsWith('builtin:')) {
+                ctx.tamper.builtinProtoTouched = true;
+                ctx.opaque.metaMutated = true;
+              }
               state = replaceHeapCell(state, nextTgt.objId, Object.freeze(nextCellObj), subWeak);
               noteOk(true);
             }
@@ -458,6 +462,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
             }
             noteOk(null);
             continue;
+          }
+          if (typeof tgtObjId === 'string' && tgtObjId.startsWith('builtin:')) {
+            ctx.tamper.builtinProtoTouched = true;
+            ctx.opaque.metaMutated = true;
           }
           const nextCellObj = Object.assign({}, tc);
           D.applyProtoSet(nextCellObj, protoSet, protoUnknown);

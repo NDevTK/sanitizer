@@ -641,6 +641,7 @@ const _EMPTY_EPOCH_SNAP = Object.freeze({
   hasPromiseBoxes: false,
   flowEmitCount: 0,
   builtinProtoTouched: false,
+  opaqueMetaMutated: false,
   opaqueNonEnumMutated: false,
   jobInvalidatedKey: '',
   tamperedMethodsKey: '',
@@ -657,6 +658,7 @@ function snapshotEpochs(ctx) {
   const promiseEpoch = hasPromiseBoxes ? ((ctx.epochs && ctx.epochs.promise) || 0) : 0;
   const flowEmitCount = (ctx.epochs && ctx.epochs.flowEmit) || 0;
   const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
+  const opaqueMetaMutated = !!(ctx.opaque && ctx.opaque.metaMutated);
   const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
   const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
   const opaqueJsonPropDeleted = !!(ctx.opaque && ctx.opaque.jsonPropDeleted);
@@ -674,6 +676,7 @@ function snapshotEpochs(ctx) {
       rec.hasPromiseBoxes === hasPromiseBoxes &&
       rec.flowEmitCount === flowEmitCount &&
       rec.builtinProtoTouched === builtinProtoTouched &&
+      rec.opaqueMetaMutated === opaqueMetaMutated &&
       rec.opaqueNonEnumMutated === opaqueNonEnumMutated &&
       rec.opaqueArraySparseMutated === opaqueArraySparseMutated &&
       rec.opaqueJsonPropDeleted === opaqueJsonPropDeleted &&
@@ -695,6 +698,7 @@ function snapshotEpochs(ctx) {
     (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
+    (opaqueMetaMutated ? '|om=1' : '') +
     (opaqueNonEnumMutated ? '|one=1' : '') +
     (opaqueArraySparseMutated ? '|oas=1' : '') +
     (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
@@ -706,6 +710,7 @@ function snapshotEpochs(ctx) {
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
         (builtinProtoTouched ? '|bp=1' : '') +
+        (opaqueMetaMutated ? '|om=1' : '') +
         (opaqueNonEnumMutated ? '|one=1' : '') +
         (opaqueArraySparseMutated ? '|oas=1' : '') +
         (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
@@ -719,6 +724,7 @@ function snapshotEpochs(ctx) {
     hasPromiseBoxes,
     flowEmitCount,
     builtinProtoTouched,
+    opaqueMetaMutated,
     opaqueNonEnumMutated,
     opaqueArraySparseMutated,
     opaqueJsonPropDeleted,
@@ -731,7 +737,7 @@ function snapshotEpochs(ctx) {
   if (!rec) {
     rec = {
       mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
-      flowEmitCount, builtinProtoTouched, opaqueNonEnumMutated, opaqueArraySparseMutated,
+      flowEmitCount, builtinProtoTouched, opaqueMetaMutated, opaqueNonEnumMutated, opaqueArraySparseMutated,
       opaqueJsonPropDeleted, opaqueJsonTreeMutated, jiRef, jiSize, tmRef, tmSize, snap,
     };
     _epochSnapCache.set(ctx, rec);
@@ -743,6 +749,7 @@ function snapshotEpochs(ctx) {
     rec.hasPromiseBoxes = hasPromiseBoxes;
     rec.flowEmitCount = flowEmitCount;
     rec.builtinProtoTouched = builtinProtoTouched;
+    rec.opaqueMetaMutated = opaqueMetaMutated;
     rec.opaqueNonEnumMutated = opaqueNonEnumMutated;
     rec.opaqueArraySparseMutated = opaqueArraySparseMutated;
     rec.opaqueJsonPropDeleted = opaqueJsonPropDeleted;
@@ -764,6 +771,7 @@ function epochsChanged(before, after, opts) {
   if (before.tamperEpoch !== after.tamperEpoch) return true;
   if (before.promiseEpoch !== after.promiseEpoch) return true;
   if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
+  if (before.opaqueMetaMutated !== after.opaqueMetaMutated) return true;
   if (before.opaqueNonEnumMutated !== after.opaqueNonEnumMutated) return true;
   if (before.opaqueArraySparseMutated !== after.opaqueArraySparseMutated) return true;
   if (before.opaqueJsonPropDeleted !== after.opaqueJsonPropDeleted) return true;
@@ -783,6 +791,7 @@ function epochCacheTag(ep, includeMutCount) {
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
     (ep.builtinProtoTouched ? '|bp=1' : '') +
+    (ep.opaqueMetaMutated ? '|om=1' : '') +
     (ep.opaqueNonEnumMutated ? '|one=1' : '') +
     (ep.opaqueArraySparseMutated ? '|oas=1' : '') +
     (ep.opaqueJsonPropDeleted ? '|ojpd=1' : '') +

@@ -258,6 +258,58 @@ const tests = [
       assertEqual(t.taintFlows.length, 3, 'super(), super.method(), super getter, default derived ctor, and instanceof Base must all work when extending a function');
     },
   },
+  {
+    name: 'host/WebIDL instanceof UserCtor: prunes dead window/DOM instanceof branches while staying sound under custom elements and setPrototypeOf',
+    fn: async () => {
+      // 1. Sloppy-mode ctor guard: window instanceof Wrap and HTMLElement instanceof Wrap are provably false.
+      const t1 = await analyze(
+        'function Wrap(el) {\n' +
+        '  if (el instanceof Wrap) { document.getElementById("dead1").innerHTML = location.hash; return el; }\n' +
+        '  if (!(this instanceof Wrap)) return new Wrap(el);\n' +
+        '  if (this.location) { document.getElementById("dead2").innerHTML = location.hash; }\n' +
+        '  this.el = el;\n' +
+        '}\n' +
+        'var w = Wrap(document.getElementById("out"));\n' +
+        'w.el.innerHTML = location.hash;\n',
+        { typeDB: TDB, z3: false });
+      assertEqual(t1.partial, false);
+      assertEqual(t1.taintFlows.length, 1, 'only live w.el.innerHTML must fire; dead window/HTMLElement instanceof Wrap branches must be pruned');
+
+      // 2. Custom element subclass (single and multi-level): Node/HTMLElement instanceof MyEl/DeepEl must NOT be falsely pruned.
+      const t2 = await analyze(
+        'class MyEl extends HTMLElement {}\n' +
+        'class DeepEl extends MyEl {}\n' +
+        'var n = document.body.firstChild;\n' +
+        'if (Object.getPrototypeOf(MyEl.prototype) !== HTMLElement.prototype) document.getElementById("badproto").innerHTML = location.hash;\n' +
+        'if (n instanceof MyEl) document.body.innerHTML = location.hash;\n' +
+        'if (n instanceof DeepEl) document.body.innerHTML = location.search;\n',
+        { typeDB: TDB, z3: false });
+      assertEqual(t2.partial, false);
+      assertEqual(t2.taintFlows.length, 2, 'Node instanceof MyEl/DeepEl must remain reachable and Object.getPrototypeOf(MyEl.prototype) must be HTMLElement.prototype');
+
+      // 3. Object.setPrototypeOf on a builtin prototype must remain sound.
+      const t3 = await analyze(
+        'function Custom() {}\n' +
+        'Object.setPrototypeOf(HTMLElement.prototype, Custom.prototype);\n' +
+        'var el = document.body.firstChild;\n' +
+        'if (el instanceof Custom) document.body.innerHTML = location.hash;\n',
+        { typeDB: TDB, z3: false });
+      assertEqual(t3.partial, false);
+      assertEqual(t3.taintFlows.length, 1, 'Object.setPrototypeOf(HTMLElement.prototype, Custom.prototype) must keep el instanceof Custom reachable');
+
+      // 4. Cached callee before/after el.__proto__ = Custom.prototype must invalidate summary cache soundly.
+      const t4 = await analyze(
+        'function Custom() {}\n' +
+        'function check(el) { if (el instanceof Custom) document.body.innerHTML = location.hash; }\n' +
+        'var el = document.body.firstChild;\n' +
+        'check(el);\n' +
+        'el.__proto__ = Custom.prototype;\n' +
+        'check(el);\n',
+        { typeDB: TDB, z3: false });
+      assertEqual(t4.partial, false);
+      assertEqual(t4.taintFlows.length, 1, 'mutating el.__proto__ must invalidate cached instanceof summary and report the flow');
+    },
+  },
 ];
 
 module.exports = { tests };

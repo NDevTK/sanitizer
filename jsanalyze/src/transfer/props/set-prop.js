@@ -216,14 +216,33 @@ function createSetProp(deps, hooks) {
         newState = writeHeapMeta(newState, variant.objId, propName, writeVal);
         if (propName === 'parent' && cell && cell.kind === 'Class' && writeVal) {
           const protoSet = new Set();
+          let builtinBase = null;
+          let builtinBaseMixed = false;
           for (const pv of D.disjunctVariants(writeVal)) {
-            if (pv && pv.kind === D.V.OBJECT && pv.objId) protoSet.add(pv.objId);
-            else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) protoSet.add(null);
+            if (!pv || pv.kind === D.V.BOTTOM) continue;
+            if (pv.kind === D.V.OBJECT && pv.objId) {
+              protoSet.add(pv.objId);
+              builtinBaseMixed = true;
+            } else if (pv.kind === D.V.CONCRETE && pv.value === null) {
+              protoSet.add(null);
+              builtinBaseMixed = true;
+            } else if (pv.kind === D.V.OPAQUE && ctx && ctx.typeDB) {
+              const bn = TDB.builtinNameOf(ctx.typeDB, pv);
+              if (bn) {
+                if (builtinBase === null) builtinBase = bn;
+                else if (builtinBase !== bn) builtinBaseMixed = true;
+              } else {
+                builtinBaseMixed = true;
+              }
+            } else {
+              builtinBaseMixed = true;
+            }
           }
           const clsNow = D.overlayGet(newState.heap, variant.objId);
-          if (clsNow && protoSet.size > 0) {
+          if (clsNow && (protoSet.size > 0 || (builtinBase && !builtinBaseMixed))) {
             const nextCls = Object.assign({}, clsNow);
-            D.applyProtoSet(nextCls, protoSet, false);
+            if (protoSet.size > 0) D.applyProtoSet(nextCls, protoSet, false);
+            if (builtinBase && !builtinBaseMixed) nextCls.builtinBase = builtinBase;
             newState = replaceHeapCell(newState, variant.objId, Object.freeze(nextCls), useWeak);
           }
         }
@@ -732,7 +751,10 @@ function createSetProp(deps, hooks) {
             if (protoBaseCell && useWeak) newState = replaceHeapCell(newState, variant.objId, protoBaseCell, false);
           }
           if (protoBaseCell && (protoSet.size > 0 || protoUnknown)) {
-            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
+            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
+              ctx.tamper.builtinProtoTouched = true;
+              ctx.opaque.metaMutated = true;
+            }
             const nextObj = Object.assign({}, protoBaseCell);
             D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
             if (protoUnknown && !protoUnbounded && protoOpaque && protoOpaque.kind !== D.V.BOTTOM) {
@@ -1240,6 +1262,13 @@ function createSetProp(deps, hooks) {
           if (propKind !== 'symbol') {
             noteOpaquePropWrite(ctx, newState, val, loc, variant, propName);
           }
+        }
+        if (ctx && !defineOwnOnly && propName === '__proto__' && propKind !== 'symbol' &&
+            valueCanIntroduceCustomProto(newState, val)) {
+          if (!ctx.opaque.metaMutated && ctx.profiler) {
+            profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, propName, 'proto-write');
+          }
+          ctx.opaque.metaMutated = true;
         }
         const writeDomCell = variant.domCell || globalBuiltinCell;
         if (!writeDomCell && (variant.typeName === 'Function' ||

@@ -229,6 +229,7 @@ function callStackContains(state, frame, outFlags) {
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
     if (f.funcId !== frame.funcId) continue;
+    if (frame.isConstruct && !f.isConstruct) continue;
     if (!seenSameFn && f.rootHeap) rootHeap = f.rootHeap;
     seenSameFn = true;
     if (f.isRecursive) seenRecursiveSameFn = true;

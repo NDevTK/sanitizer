@@ -41938,6 +41938,7 @@ function callStackContains(state, frame, outFlags) {
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
     if (f.funcId !== frame.funcId) continue;
+    if (frame.isConstruct && !f.isConstruct) continue;
     if (!seenSameFn && f.rootHeap) rootHeap = f.rootHeap;
     seenSameFn = true;
     if (f.isRecursive) seenRecursiveSameFn = true;
@@ -82500,6 +82501,7 @@ const _EMPTY_EPOCH_SNAP = Object.freeze({
   hasPromiseBoxes: false,
   flowEmitCount: 0,
   builtinProtoTouched: false,
+  opaqueMetaMutated: false,
   opaqueNonEnumMutated: false,
   jobInvalidatedKey: '',
   tamperedMethodsKey: '',
@@ -82516,6 +82518,7 @@ function snapshotEpochs(ctx) {
   const promiseEpoch = hasPromiseBoxes ? ((ctx.epochs && ctx.epochs.promise) || 0) : 0;
   const flowEmitCount = (ctx.epochs && ctx.epochs.flowEmit) || 0;
   const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
+  const opaqueMetaMutated = !!(ctx.opaque && ctx.opaque.metaMutated);
   const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
   const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
   const opaqueJsonPropDeleted = !!(ctx.opaque && ctx.opaque.jsonPropDeleted);
@@ -82533,6 +82536,7 @@ function snapshotEpochs(ctx) {
       rec.hasPromiseBoxes === hasPromiseBoxes &&
       rec.flowEmitCount === flowEmitCount &&
       rec.builtinProtoTouched === builtinProtoTouched &&
+      rec.opaqueMetaMutated === opaqueMetaMutated &&
       rec.opaqueNonEnumMutated === opaqueNonEnumMutated &&
       rec.opaqueArraySparseMutated === opaqueArraySparseMutated &&
       rec.opaqueJsonPropDeleted === opaqueJsonPropDeleted &&
@@ -82554,6 +82558,7 @@ function snapshotEpochs(ctx) {
     (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
+    (opaqueMetaMutated ? '|om=1' : '') +
     (opaqueNonEnumMutated ? '|one=1' : '') +
     (opaqueArraySparseMutated ? '|oas=1' : '') +
     (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
@@ -82565,6 +82570,7 @@ function snapshotEpochs(ctx) {
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
         (builtinProtoTouched ? '|bp=1' : '') +
+        (opaqueMetaMutated ? '|om=1' : '') +
         (opaqueNonEnumMutated ? '|one=1' : '') +
         (opaqueArraySparseMutated ? '|oas=1' : '') +
         (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
@@ -82578,6 +82584,7 @@ function snapshotEpochs(ctx) {
     hasPromiseBoxes,
     flowEmitCount,
     builtinProtoTouched,
+    opaqueMetaMutated,
     opaqueNonEnumMutated,
     opaqueArraySparseMutated,
     opaqueJsonPropDeleted,
@@ -82590,7 +82597,7 @@ function snapshotEpochs(ctx) {
   if (!rec) {
     rec = {
       mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
-      flowEmitCount, builtinProtoTouched, opaqueNonEnumMutated, opaqueArraySparseMutated,
+      flowEmitCount, builtinProtoTouched, opaqueMetaMutated, opaqueNonEnumMutated, opaqueArraySparseMutated,
       opaqueJsonPropDeleted, opaqueJsonTreeMutated, jiRef, jiSize, tmRef, tmSize, snap,
     };
     _epochSnapCache.set(ctx, rec);
@@ -82602,6 +82609,7 @@ function snapshotEpochs(ctx) {
     rec.hasPromiseBoxes = hasPromiseBoxes;
     rec.flowEmitCount = flowEmitCount;
     rec.builtinProtoTouched = builtinProtoTouched;
+    rec.opaqueMetaMutated = opaqueMetaMutated;
     rec.opaqueNonEnumMutated = opaqueNonEnumMutated;
     rec.opaqueArraySparseMutated = opaqueArraySparseMutated;
     rec.opaqueJsonPropDeleted = opaqueJsonPropDeleted;
@@ -82623,6 +82631,7 @@ function epochsChanged(before, after, opts) {
   if (before.tamperEpoch !== after.tamperEpoch) return true;
   if (before.promiseEpoch !== after.promiseEpoch) return true;
   if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
+  if (before.opaqueMetaMutated !== after.opaqueMetaMutated) return true;
   if (before.opaqueNonEnumMutated !== after.opaqueNonEnumMutated) return true;
   if (before.opaqueArraySparseMutated !== after.opaqueArraySparseMutated) return true;
   if (before.opaqueJsonPropDeleted !== after.opaqueJsonPropDeleted) return true;
@@ -82642,6 +82651,7 @@ function epochCacheTag(ep, includeMutCount) {
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
     (ep.builtinProtoTouched ? '|bp=1' : '') +
+    (ep.opaqueMetaMutated ? '|om=1' : '') +
     (ep.opaqueNonEnumMutated ? '|one=1' : '') +
     (ep.opaqueArraySparseMutated ? '|oas=1' : '') +
     (ep.opaqueJsonPropDeleted ? '|ojpd=1' : '') +
@@ -106021,6 +106031,10 @@ function createObjectProtoMeta(deps, descHelpers) {
                 const nextCellObj = Object.assign({}, ntc);
                 D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
                 setProtoOpaqueMeta(nextCellObj);
+                if (typeof nextTgt.objId === 'string' && nextTgt.objId.startsWith('builtin:')) {
+                  ctx.tamper.builtinProtoTouched = true;
+                  ctx.opaque.metaMutated = true;
+                }
                 state = replaceHeapCell(state, nextTgt.objId, Object.freeze(nextCellObj), subWeak);
               }
               continue;
@@ -106031,6 +106045,10 @@ function createObjectProtoMeta(deps, descHelpers) {
               continue;
             }
             if (tc) {
+              if (typeof tgtObjId === 'string' && tgtObjId.startsWith('builtin:')) {
+                ctx.tamper.builtinProtoTouched = true;
+                ctx.opaque.metaMutated = true;
+              }
               const nextCellObj = Object.assign({}, tc);
               D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
               setProtoOpaqueMeta(nextCellObj);
@@ -108051,6 +108069,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               const nextCellObj = Object.assign({}, ntc);
               D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
               setProtoOpaqueMeta(nextCellObj);
+              if (typeof nextTgt.objId === 'string' && nextTgt.objId.startsWith('builtin:')) {
+                ctx.tamper.builtinProtoTouched = true;
+                ctx.opaque.metaMutated = true;
+              }
               state = replaceHeapCell(state, nextTgt.objId, Object.freeze(nextCellObj), subWeak);
               noteOk(true);
             }
@@ -108069,6 +108091,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
             }
             noteOk(null);
             continue;
+          }
+          if (typeof tgtObjId === 'string' && tgtObjId.startsWith('builtin:')) {
+            ctx.tamper.builtinProtoTouched = true;
+            ctx.opaque.metaMutated = true;
           }
           const nextCellObj = Object.assign({}, tc);
           D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
@@ -114196,9 +114222,10 @@ function createCtorChain(deps, helpers) {
       // Compute fingerprint AFTER binding params and captures into calleeInit!
       const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, closureCaptures, thisRef, false, effectiveArgs, true);
       const activeForInKey = typeof ctx.frame.activeForInKey === 'string' ? ctx.frame.activeForInKey : null;
-      const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id));
+      const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id && f.isConstruct));
       const ctorFrame = {
         funcId: fn.id,
+        isConstruct: true,
         argsFp: ctorArgsFp,
         callSiteId: instr._id,
         forInKey: activeForInKey,
@@ -117523,6 +117550,131 @@ function createInstanceof(deps) {
             return null;
           }
           return D.concrete(false, 'boolean', loc);
+        }
+        if (!targetBuiltin && db && dbType(db, ov.typeName) &&
+            ov.typeName !== 'Object' && ov.typeName !== 'Function' &&
+            !(ov.typeNames && ov.typeNames.size > 1) &&
+            !(ctx && ctx.opaque && ctx.opaque.metaMutated) &&
+            typeof targetProto === 'string' && !targetProto.startsWith('builtin:') &&
+            (!targetProtoExtra || (typeof targetProtoExtra === 'string' && !targetProtoExtra.startsWith('builtin:')))) {
+          // ECMA-262 §13.10.2 (OrdinaryHasInstance) + WebIDL §3.7.4:
+          // A host / WebIDL / closed built-in opaque instance `ov` inherits only
+          // along its intrinsic prototype chain (`ovChain` and any host subtype
+          // prototypes). When neither `ov.domCell` nor any intrinsic prototype
+          // has had its [[Prototype]] mutated (`!ctx.opaque.metaMutated`), and
+          // `C.prototype` is a user-allocated prototype that does not itself
+          // extend a host/non-Object prototype compatible with `ov.typeName`
+          // (e.g. a custom element `class MyEl extends HTMLElement`), `ov instanceof C`
+          // is provably `false`.
+          const ovTd = dbType(db, ov.typeName);
+          const ovChain = (ovTd && (ovTd.call || ovTd.construct))
+            ? ['Function', 'Object']
+            : builtinProtoChain(db, ov.typeName);
+          let chainClean = true;
+          if (ov.domCell) {
+            const dc = D.overlayGetStruct(state.heap, ov.domCell);
+            if (dc && (dc.nullProto || dc.protoUnknown || dc.proto || (dc.protos && dc.protos.length > 0))) {
+              chainClean = false;
+            }
+          }
+          const nonObjProtos = new Set();
+          for (let ci = 0; ci < ovChain.length && chainClean; ci++) {
+            const bpId = builtinProtoId(ovChain[ci]);
+            if (!bpId) continue;
+            if (ovChain[ci] !== 'Object') nonObjProtos.add(bpId);
+            const bc = D.overlayGetStruct(state.heap, bpId);
+            if (bc && (bc.nullProto || bc.protoUnknown || bc.proto || (bc.protos && bc.protos.length > 0))) {
+              chainClean = false;
+            }
+          }
+          const protoExtendsHost = (pid) => {
+            if (!pid) return false;
+            const seenP = new Set();
+            const workP = [pid];
+            while (workP.length > 0) {
+              const curId = workP.pop();
+              if (!curId || seenP.has(curId)) continue;
+              seenP.add(curId);
+              if (nonObjProtos.has(curId)) return true;
+              if (typeof curId === 'string' && curId.startsWith('builtin:') && curId.endsWith('.prototype')) {
+                const curType = curId.slice(8, -10);
+                if (curType && curType !== 'Object' && builtinProtoChain(db, curType).includes(ov.typeName)) {
+                  return true;
+                }
+                continue;
+              }
+              if (typeof curId === 'string' && curId.endsWith(':proto')) {
+                const clsId = curId.slice(0, -6);
+                const clsCell = D.overlayGetStruct(state.heap, clsId);
+                if (clsCell && clsCell.kind === 'Class') {
+                  const parentVal = D.cellMeta(clsCell, 'parent');
+                  if (parentVal) {
+                    const pVars = D.disjunctVariants(parentVal);
+                    for (let pvi = 0; pvi < pVars.length; pvi++) {
+                      const pv = pVars[pvi];
+                      if (!pv || pv.kind === D.V.BOTTOM) continue;
+                      if (pv.kind === D.V.CONCRETE && pv.value === null) continue;
+                      if (pv.kind === D.V.OBJECT && pv.objId) {
+                        const pCell = D.overlayGet(state.heap, pv.objId);
+                        if (pCell && pCell.kind === 'Class') {
+                          workP.push(pv.objId + ':proto');
+                        } else if (pCell && pCell.fields && pCell.fields.prototype) {
+                          const ppVars = D.disjunctVariants(pCell.fields.prototype);
+                          for (let q = 0; q < ppVars.length; q++) {
+                            const ppv = ppVars[q];
+                            if (!ppv || ppv.kind === D.V.BOTTOM || (ppv.kind === D.V.CONCRETE && ppv.value === null)) continue;
+                            if (ppv.kind === D.V.OBJECT && ppv.objId) workP.push(ppv.objId);
+                            else return true;
+                          }
+                        } else {
+                          workP.push(pv.objId + ':proto');
+                        }
+                      } else if (pv.kind === D.V.CLOSURE && pv.fnCell) {
+                        const fCell = D.overlayGet(state.heap, pv.fnCell);
+                        if (fCell && fCell.fields && fCell.fields.prototype) {
+                          const ppVars = D.disjunctVariants(fCell.fields.prototype);
+                          for (let q = 0; q < ppVars.length; q++) {
+                            const ppv = ppVars[q];
+                            if (!ppv || ppv.kind === D.V.BOTTOM || (ppv.kind === D.V.CONCRETE && ppv.value === null)) continue;
+                            if (ppv.kind === D.V.OBJECT && ppv.objId) workP.push(ppv.objId);
+                            else return true;
+                          }
+                        } else {
+                          workP.push(pv.fnCell + ':proto');
+                        }
+                      } else {
+                        const bn = builtinInstanceTypeOfCtor(db, pv);
+                        if (!bn) return true;
+                        if (bn !== 'Object') workP.push('builtin:' + bn + '.prototype');
+                      }
+                    }
+                  }
+                }
+              }
+              const pc = D.overlayGetStruct(state.heap, curId);
+              if (!pc) {
+                const cp = classProtoParentId(state, curId);
+                if (typeof cp === 'string' && cp !== 'builtin:Object.prototype') workP.push(cp);
+                continue;
+              }
+              if (pc.protoUnknown) return true;
+              const ps = D.cellProtoIds(pc);
+              if (ps.length === 0 && !pc.nullProto) {
+                const cp = classProtoParentId(state, curId);
+                if (typeof cp === 'string' && cp !== 'builtin:Object.prototype') workP.push(cp);
+              }
+              for (let pi = 0; pi < ps.length; pi++) {
+                const nxt = ps[pi];
+                if (typeof nxt === 'string' && nxt !== 'builtin:Object.prototype') {
+                  workP.push(nxt);
+                }
+              }
+            }
+            return false;
+          };
+          if (chainClean && !protoExtendsHost(targetProto) && !protoExtendsHost(targetProtoExtra)) {
+            return D.concrete(false, 'boolean', loc);
+          }
         }
         return null;
       }
@@ -144195,6 +144347,10 @@ function createSetIndex(deps, hooks) {
     const nextObj = Object.assign({}, curCell);
     const nextUnknown = unknownBefore || addUnknown;
     const nextMayAcc = (unknownBefore && curCell.protoMayHaveAccessors !== false) || (addUnknown && addMayHaveAccessors);
+    if (typeof targetId === 'string' && targetId.startsWith('builtin:')) {
+      ctx.tamper.builtinProtoTouched = true;
+      ctx.opaque.metaMutated = true;
+    }
     D.applyProtoSet(nextObj, protoSet, nextUnknown, nextMayAcc ? undefined : false);
     if (addUnknown) {
       const prevPo = D.cellMeta(curCell, 'protoOpaque');
@@ -145188,14 +145344,33 @@ function createSetProp(deps, hooks) {
         newState = writeHeapMeta(newState, variant.objId, propName, writeVal);
         if (propName === 'parent' && cell && cell.kind === 'Class' && writeVal) {
           const protoSet = new Set();
+          let builtinBase = null;
+          let builtinBaseMixed = false;
           for (const pv of D.disjunctVariants(writeVal)) {
-            if (pv && pv.kind === D.V.OBJECT && pv.objId) protoSet.add(pv.objId);
-            else if (pv && pv.kind === D.V.CONCRETE && pv.value === null) protoSet.add(null);
+            if (!pv || pv.kind === D.V.BOTTOM) continue;
+            if (pv.kind === D.V.OBJECT && pv.objId) {
+              protoSet.add(pv.objId);
+              builtinBaseMixed = true;
+            } else if (pv.kind === D.V.CONCRETE && pv.value === null) {
+              protoSet.add(null);
+              builtinBaseMixed = true;
+            } else if (pv.kind === D.V.OPAQUE && ctx && ctx.typeDB) {
+              const bn = TDB.builtinNameOf(ctx.typeDB, pv);
+              if (bn) {
+                if (builtinBase === null) builtinBase = bn;
+                else if (builtinBase !== bn) builtinBaseMixed = true;
+              } else {
+                builtinBaseMixed = true;
+              }
+            } else {
+              builtinBaseMixed = true;
+            }
           }
           const clsNow = D.overlayGet(newState.heap, variant.objId);
-          if (clsNow && protoSet.size > 0) {
+          if (clsNow && (protoSet.size > 0 || (builtinBase && !builtinBaseMixed))) {
             const nextCls = Object.assign({}, clsNow);
-            D.applyProtoSet(nextCls, protoSet, false);
+            if (protoSet.size > 0) D.applyProtoSet(nextCls, protoSet, false);
+            if (builtinBase && !builtinBaseMixed) nextCls.builtinBase = builtinBase;
             newState = replaceHeapCell(newState, variant.objId, Object.freeze(nextCls), useWeak);
           }
         }
@@ -145704,7 +145879,10 @@ function createSetProp(deps, hooks) {
             if (protoBaseCell && useWeak) newState = replaceHeapCell(newState, variant.objId, protoBaseCell, false);
           }
           if (protoBaseCell && (protoSet.size > 0 || protoUnknown)) {
-            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) ctx.tamper.builtinProtoTouched = true;
+            if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
+              ctx.tamper.builtinProtoTouched = true;
+              ctx.opaque.metaMutated = true;
+            }
             const nextObj = Object.assign({}, protoBaseCell);
             D.applyProtoSet(nextObj, protoSet, protoUnknown, protoMayHaveAccessors);
             if (protoUnknown && !protoUnbounded && protoOpaque && protoOpaque.kind !== D.V.BOTTOM) {
@@ -146212,6 +146390,13 @@ function createSetProp(deps, hooks) {
           if (propKind !== 'symbol') {
             noteOpaquePropWrite(ctx, newState, val, loc, variant, propName);
           }
+        }
+        if (ctx && !defineOwnOnly && propName === '__proto__' && propKind !== 'symbol' &&
+            valueCanIntroduceCustomProto(newState, val)) {
+          if (!ctx.opaque.metaMutated && ctx.profiler) {
+            profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, variant, propName, 'proto-write');
+          }
+          ctx.opaque.metaMutated = true;
         }
         const writeDomCell = variant.domCell || globalBuiltinCell;
         if (!writeDomCell && (variant.typeName === 'Function' ||

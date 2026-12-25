@@ -227,6 +227,131 @@ function createInstanceof(deps) {
           }
           return D.concrete(false, 'boolean', loc);
         }
+        if (!targetBuiltin && db && dbType(db, ov.typeName) &&
+            ov.typeName !== 'Object' && ov.typeName !== 'Function' &&
+            !(ov.typeNames && ov.typeNames.size > 1) &&
+            !(ctx && ctx.opaque && ctx.opaque.metaMutated) &&
+            typeof targetProto === 'string' && !targetProto.startsWith('builtin:') &&
+            (!targetProtoExtra || (typeof targetProtoExtra === 'string' && !targetProtoExtra.startsWith('builtin:')))) {
+          // ECMA-262 §13.10.2 (OrdinaryHasInstance) + WebIDL §3.7.4:
+          // A host / WebIDL / closed built-in opaque instance `ov` inherits only
+          // along its intrinsic prototype chain (`ovChain` and any host subtype
+          // prototypes). When neither `ov.domCell` nor any intrinsic prototype
+          // has had its [[Prototype]] mutated (`!ctx.opaque.metaMutated`), and
+          // `C.prototype` is a user-allocated prototype that does not itself
+          // extend a host/non-Object prototype compatible with `ov.typeName`
+          // (e.g. a custom element `class MyEl extends HTMLElement`), `ov instanceof C`
+          // is provably `false`.
+          const ovTd = dbType(db, ov.typeName);
+          const ovChain = (ovTd && (ovTd.call || ovTd.construct))
+            ? ['Function', 'Object']
+            : builtinProtoChain(db, ov.typeName);
+          let chainClean = true;
+          if (ov.domCell) {
+            const dc = D.overlayGetStruct(state.heap, ov.domCell);
+            if (dc && (dc.nullProto || dc.protoUnknown || dc.proto || (dc.protos && dc.protos.length > 0))) {
+              chainClean = false;
+            }
+          }
+          const nonObjProtos = new Set();
+          for (let ci = 0; ci < ovChain.length && chainClean; ci++) {
+            const bpId = builtinProtoId(ovChain[ci]);
+            if (!bpId) continue;
+            if (ovChain[ci] !== 'Object') nonObjProtos.add(bpId);
+            const bc = D.overlayGetStruct(state.heap, bpId);
+            if (bc && (bc.nullProto || bc.protoUnknown || bc.proto || (bc.protos && bc.protos.length > 0))) {
+              chainClean = false;
+            }
+          }
+          const protoExtendsHost = (pid) => {
+            if (!pid) return false;
+            const seenP = new Set();
+            const workP = [pid];
+            while (workP.length > 0) {
+              const curId = workP.pop();
+              if (!curId || seenP.has(curId)) continue;
+              seenP.add(curId);
+              if (nonObjProtos.has(curId)) return true;
+              if (typeof curId === 'string' && curId.startsWith('builtin:') && curId.endsWith('.prototype')) {
+                const curType = curId.slice(8, -10);
+                if (curType && curType !== 'Object' && builtinProtoChain(db, curType).includes(ov.typeName)) {
+                  return true;
+                }
+                continue;
+              }
+              if (typeof curId === 'string' && curId.endsWith(':proto')) {
+                const clsId = curId.slice(0, -6);
+                const clsCell = D.overlayGetStruct(state.heap, clsId);
+                if (clsCell && clsCell.kind === 'Class') {
+                  const parentVal = D.cellMeta(clsCell, 'parent');
+                  if (parentVal) {
+                    const pVars = D.disjunctVariants(parentVal);
+                    for (let pvi = 0; pvi < pVars.length; pvi++) {
+                      const pv = pVars[pvi];
+                      if (!pv || pv.kind === D.V.BOTTOM) continue;
+                      if (pv.kind === D.V.CONCRETE && pv.value === null) continue;
+                      if (pv.kind === D.V.OBJECT && pv.objId) {
+                        const pCell = D.overlayGet(state.heap, pv.objId);
+                        if (pCell && pCell.kind === 'Class') {
+                          workP.push(pv.objId + ':proto');
+                        } else if (pCell && pCell.fields && pCell.fields.prototype) {
+                          const ppVars = D.disjunctVariants(pCell.fields.prototype);
+                          for (let q = 0; q < ppVars.length; q++) {
+                            const ppv = ppVars[q];
+                            if (!ppv || ppv.kind === D.V.BOTTOM || (ppv.kind === D.V.CONCRETE && ppv.value === null)) continue;
+                            if (ppv.kind === D.V.OBJECT && ppv.objId) workP.push(ppv.objId);
+                            else return true;
+                          }
+                        } else {
+                          workP.push(pv.objId + ':proto');
+                        }
+                      } else if (pv.kind === D.V.CLOSURE && pv.fnCell) {
+                        const fCell = D.overlayGet(state.heap, pv.fnCell);
+                        if (fCell && fCell.fields && fCell.fields.prototype) {
+                          const ppVars = D.disjunctVariants(fCell.fields.prototype);
+                          for (let q = 0; q < ppVars.length; q++) {
+                            const ppv = ppVars[q];
+                            if (!ppv || ppv.kind === D.V.BOTTOM || (ppv.kind === D.V.CONCRETE && ppv.value === null)) continue;
+                            if (ppv.kind === D.V.OBJECT && ppv.objId) workP.push(ppv.objId);
+                            else return true;
+                          }
+                        } else {
+                          workP.push(pv.fnCell + ':proto');
+                        }
+                      } else {
+                        const bn = builtinInstanceTypeOfCtor(db, pv);
+                        if (!bn) return true;
+                        if (bn !== 'Object') workP.push('builtin:' + bn + '.prototype');
+                      }
+                    }
+                  }
+                }
+              }
+              const pc = D.overlayGetStruct(state.heap, curId);
+              if (!pc) {
+                const cp = classProtoParentId(state, curId);
+                if (typeof cp === 'string' && cp !== 'builtin:Object.prototype') workP.push(cp);
+                continue;
+              }
+              if (pc.protoUnknown) return true;
+              const ps = D.cellProtoIds(pc);
+              if (ps.length === 0 && !pc.nullProto) {
+                const cp = classProtoParentId(state, curId);
+                if (typeof cp === 'string' && cp !== 'builtin:Object.prototype') workP.push(cp);
+              }
+              for (let pi = 0; pi < ps.length; pi++) {
+                const nxt = ps[pi];
+                if (typeof nxt === 'string' && nxt !== 'builtin:Object.prototype') {
+                  workP.push(nxt);
+                }
+              }
+            }
+            return false;
+          };
+          if (chainClean && !protoExtendsHost(targetProto) && !protoExtendsHost(targetProtoExtra)) {
+            return D.concrete(false, 'boolean', loc);
+          }
+        }
         return null;
       }
       if ((ov.kind === D.V.OBJECT && ov.objId) || (ov.kind === D.V.CLOSURE && ov.fnCell)) {

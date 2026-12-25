@@ -124,9 +124,10 @@ function createCtorChain(deps, helpers) {
       // Compute fingerprint AFTER binding params and captures into calleeInit!
       const ctorArgsFp = buildArgsFingerprint(fn, calleeInit, closureCaptures, thisRef, false, effectiveArgs, true);
       const activeForInKey = typeof ctx.frame.activeForInKey === 'string' ? ctx.frame.activeForInKey : null;
-      const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id));
+      const isRecursiveCtor = !!(newState.callStack && newState.callStack.some(f => f && f.funcId === fn.id && f.isConstruct));
       const ctorFrame = {
         funcId: fn.id,
+        isConstruct: true,
         argsFp: ctorArgsFp,
         callSiteId: instr._id,
         forInKey: activeForInKey,

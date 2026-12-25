@@ -303,6 +303,10 @@ function createSetIndex(deps, hooks) {
     const nextObj = Object.assign({}, curCell);
     const nextUnknown = unknownBefore || addUnknown;
     const nextMayAcc = (unknownBefore && curCell.protoMayHaveAccessors !== false) || (addUnknown && addMayHaveAccessors);
+    if (typeof targetId === 'string' && targetId.startsWith('builtin:')) {
+      ctx.tamper.builtinProtoTouched = true;
+      ctx.opaque.metaMutated = true;
+    }
     D.applyProtoSet(nextObj, protoSet, nextUnknown, nextMayAcc ? undefined : false);
     if (addUnknown) {
       const prevPo = D.cellMeta(curCell, 'protoOpaque');
