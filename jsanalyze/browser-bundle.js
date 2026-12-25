@@ -77180,7 +77180,6 @@ function createCells(deps) {
       cellObj.denseBounded = true;
     }
     const cell = Object.freeze(cellObj);
-    PRIM.noteObjectAllocation(ctx, state, objId);
     const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
@@ -77201,7 +77200,7 @@ function createCells(deps) {
       tag.startsWith('as_') || tag === 'ac' || tag === 'am' || tag === 'af' ||
       tag === 'tr' || tag === 'aw' || tag === 'ts' || tag === 'tsp' || tag === 'sp'));
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
-        (isDeadGcTag || objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
+        (isDeadGcTag || objId.indexOf('@t:') !== -1) &&
         isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrong = true;
       if (ctx.frame) {
@@ -77255,7 +77254,6 @@ function createCells(deps) {
   function allocStatefulRegExpCell(ctx, state, instr, tag, reSpec, labels, loc) {
     const objId = siteObjId(ctx, state, instr, tag);
     const cell = makeStatefulRegExpCell(reSpec, labels, loc);
-    PRIM.noteObjectAllocation(ctx, state, objId);
     const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
@@ -81510,8 +81508,7 @@ function createConstruct(deps) {
        !ctx.alloc.escapedObjIds.has(objId) &&
        !stateRegsMentionObjId(state, objId, excludeReg));
     if (!canStrongOverwrite && existingCtorCell && !inRecCtor && !ctorInputsMentionObj &&
-        (objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
-        isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
+        objId.indexOf('@t:') !== -1 && isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrongOverwrite = true;
       if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
       ctx.frame.deadGcObjIds.add(objId);
@@ -133935,10 +133932,8 @@ function buildExitSplitSummaries(args, opts) {
               } else {
                 bWrittenPatch.set(dk, dv);
                 if (D.overlayGetRaw(rawPreCallHeap, dk) === undefined &&
-                    (!(calleeReadLog && calleeReadLog.has(dk)) ||
-                     (calleeReadLog && calleeReadLog._freshAllocs && calleeReadLog._freshAllocs.has(dk))) &&
-                    !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:') &&
-                    dk.indexOf('#r') === -1 && dk.indexOf('#init') === -1) {
+                    !(calleeReadLog && calleeReadLog.has(dk)) &&
+                    !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:')) {
                   if (!bFreshWriteKeys) bFreshWriteKeys = new Set();
                   bFreshWriteKeys.add(dk);
                 } else {
@@ -134016,13 +134011,24 @@ function buildFpSnapshotsAndPatches(opts) {
   if (splitExtraFpKeys) {
     for (const sk of splitExtraFpKeys) fpKeys.add(sk);
   }
-  const isFreshDeadSafe = (k) =>
+  // Only promote keys out of `readSnap` when:
+  //   1. `isCalleeDeadGcFresh(k)`: `k` was already proven dead-garbage during
+  //      this call (so `calleeDeadGcObjIds` already carries `k` with zero new
+  //      BFS checks added to the summary entry), OR
+  //   2. strictly non-escaping local temporary (`preHeap[k] === undefined` and
+  //      absent from both `writtenPatch` and `thrownPatch`, so subsequent calls
+  //      hit the O(1) absent fast-path in `mutCountOk` without BFS scans).
+  // Escaping first-time allocations (`writtenPatch.has(k)` when absent in
+  // `rawPreCallHeap`) stay in `readSnap` so Call #2 weak-joins and caches an
+  // O(1)-hit live-cell summary instead of burning full-heap BFS scans on
+  // Call #1's entry.
+  const isEligibleFreshKey = (k) =>
     !!(rlFreshAllocs && rlFreshAllocs.has(k)) &&
-    (D.overlayGetRaw(rawPreCallHeap, k) === undefined ||
-      !!(calleeDeadGcSet && calleeDeadGcSet.has(k))) &&
     !(splitExtraFpKeys && splitExtraFpKeys.has(k)) &&
     !k.startsWith('builtin:') && !k.startsWith('dom:') && !k.startsWith('env:') &&
     k.indexOf('#r') === -1 && k.indexOf('#init') === -1;
+  const isCalleeDeadGcFresh = (k) =>
+    isEligibleFreshKey(k) && !!(calleeDeadGcSet && calleeDeadGcSet.has(k));
   const isFreshWriteOnly = (k) =>
     D.overlayGetRaw(rawPreCallHeap, k) === undefined &&
     !(calleeReadLog && calleeReadLog.has(k)) &&
@@ -134042,11 +134048,9 @@ function buildFpSnapshotsAndPatches(opts) {
         if (isFreshWriteOnly(wk)) {
           if (!freshWriteKeys) freshWriteKeys = new Set();
           freshWriteKeys.add(wk);
-        } else if (isFreshDeadSafe(wk)) {
+        } else if (isCalleeDeadGcFresh(wk)) {
           if (!freshWriteKeys) freshWriteKeys = new Set();
           freshWriteKeys.add(wk);
-          if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
-          freshDeadGcKeys.add(wk);
         } else {
           fpKeys.add(wk);
         }
@@ -134063,11 +134067,9 @@ function buildFpSnapshotsAndPatches(opts) {
         if (isFreshWriteOnly(tk)) {
           if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
           freshThrownWriteKeys.add(tk);
-        } else if (isFreshDeadSafe(tk)) {
+        } else if (isCalleeDeadGcFresh(tk)) {
           if (!freshThrownWriteKeys) freshThrownWriteKeys = new Set();
           freshThrownWriteKeys.add(tk);
-          if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
-          freshDeadGcKeys.add(tk);
         } else {
           fpKeys.add(tk);
         }
@@ -134081,10 +134083,18 @@ function buildFpSnapshotsAndPatches(opts) {
   if (hasUwWrites) fpKeys.add('dom:__untracked_writes__');
   const snapKeys = [];
   for (const rk of fpKeys) {
-    if (isFreshDeadSafe(rk) && !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
-      if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
-      freshDeadGcKeys.add(rk);
-      continue;
+    if (!(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+      if (isCalleeDeadGcFresh(rk)) {
+        continue;
+      }
+      if (isEligibleFreshKey(rk) &&
+          D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
+          !(writtenPatch && writtenPatch.has(rk)) &&
+          !(thrownPatch && thrownPatch.has(rk))) {
+        if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
+        freshDeadGcKeys.add(rk);
+        continue;
+      }
     }
     if ((localAllocOnly || thrownLocalAllocOnly) &&
         D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&

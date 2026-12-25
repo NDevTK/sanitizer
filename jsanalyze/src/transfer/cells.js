@@ -344,7 +344,6 @@ function createCells(deps) {
       cellObj.denseBounded = true;
     }
     const cell = Object.freeze(cellObj);
-    PRIM.noteObjectAllocation(ctx, state, objId);
     const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
@@ -365,7 +364,7 @@ function createCells(deps) {
       tag.startsWith('as_') || tag === 'ac' || tag === 'am' || tag === 'af' ||
       tag === 'tr' || tag === 'aw' || tag === 'ts' || tag === 'tsp' || tag === 'sp'));
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&
-        (isDeadGcTag || objId.indexOf('@t:') !== -1 || (ctx.alloc.birthHeap && ctx.alloc.birthHeap.has(objId))) &&
+        (isDeadGcTag || objId.indexOf('@t:') !== -1) &&
         isObjIdDeadGarbage(ctx, state, objId, excludeReg)) {
       canStrong = true;
       if (ctx.frame) {
@@ -419,7 +418,6 @@ function createCells(deps) {
   function allocStatefulRegExpCell(ctx, state, instr, tag, reSpec, labels, loc) {
     const objId = siteObjId(ctx, state, instr, tag);
     const cell = makeStatefulRegExpCell(reSpec, labels, loc);
-    PRIM.noteObjectAllocation(ctx, state, objId);
     const existing = D.overlayGetRaw(state.heap, objId);
     let inRecReentry = false;
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
