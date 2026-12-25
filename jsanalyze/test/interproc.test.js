@@ -291,6 +291,29 @@ const tests = [
         'Call 2 in the same frame must not clobber Call 1 live recency singleton cell (both r1 and r2 must keep url taint)');
     },
   },
+  {
+    name: 'interproc exitDynIdx: dynamic-index summaries with canonical valId params cache cleanly and remap on hit',
+    fn: async () => {
+      const t = await analyze(`
+        function setDyn(obj, k, v) {
+          obj[k] = v;
+        }
+        function roundTrip(k, v) {
+          var bag = {};
+          setDyn(bag, k, v);
+          return bag[k];
+        }
+        var dynK1 = "k_" + (window.unknownKey || "");
+        var dynK2 = "k_" + (window.otherKey || "");
+        var clean = roundTrip(dynK1, "safe");
+        var dirty = roundTrip(dynK2, location.hash);
+        document.getElementById("c").innerHTML = clean;
+        document.getElementById("d").innerHTML = dirty;
+      `, { typeDB: TDB });
+      assertEqual(t.partial, false, 'cached exitDynIdx round-trips converge cleanly');
+      assertEqual(t.taintFlows.length, 1, 'only dirty dynamic-index round-trip flows to innerHTML');
+    },
+  },
 ];
 
 module.exports = { tests };

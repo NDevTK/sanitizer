@@ -192,11 +192,37 @@ function replayAndRemapCalleeResult(args) {
       const nEH = remapHeapDeltaKeyOwners(calleeResult.exitHeap, dKeys, canonToCaller, 'p:', null, hitSeOpt);
       if (nEH !== calleeResult.exitHeap) { resPatch.exitHeap = nEH; resChanged = true; }
     }
-    if (calleeResult.exitState && calleeResult.exitState.heap && !calleeResult.heapClean) {
-      const rawSH = D.overlayWithoutReadLog(calleeResult.exitState.heap);
-      const dKeys = calleeResult.writtenHeapKeys || D.overlaysDelta(baseH, rawSH).keys;
-      const nSH = remapHeapDeltaKeyOwners(rawSH, dKeys, canonToCaller, 'p:', null, hitSeOpt);
-      if (nSH !== rawSH) { resPatch.exitState = D.withHeap(calleeResult.exitState, nSH); resChanged = true; }
+    const remapKoDynIdx = (di) => {
+      if (!di) return di;
+      let out = null;
+      for (const dk in di) {
+        const e = di[dk];
+        if (!e || !e.val) continue;
+        const nv = remapValKeyOwners(e.val, canonToCaller, 'p:', null, hitSeOpt);
+        if (nv !== e.val) {
+          if (!out) out = Object.assign(Object.create(null), di);
+          out[dk] = Object.freeze(Object.assign({}, e, { val: nv }));
+        }
+      }
+      return out ? Object.freeze(out) : di;
+    };
+    if (calleeResult.exitState) {
+      let nEs = calleeResult.exitState;
+      if (nEs.heap && !calleeResult.heapClean) {
+        const rawSH = D.overlayWithoutReadLog(nEs.heap);
+        const dKeys = calleeResult.writtenHeapKeys || D.overlaysDelta(baseH, rawSH).keys;
+        const nSH = remapHeapDeltaKeyOwners(rawSH, dKeys, canonToCaller, 'p:', null, hitSeOpt);
+        if (nSH !== rawSH) nEs = D.withHeap(nEs, nSH);
+      }
+      if (nEs.dynIdx) {
+        const nDi = remapKoDynIdx(nEs.dynIdx);
+        if (nDi !== nEs.dynIdx) nEs = Object.freeze(Object.assign({}, nEs, { dynIdx: nDi }));
+      }
+      if (nEs !== calleeResult.exitState) { resPatch.exitState = nEs; resChanged = true; }
+    }
+    if (calleeResult.exitDynIdx) {
+      const nED = remapKoDynIdx(calleeResult.exitDynIdx);
+      if (nED !== calleeResult.exitDynIdx) { resPatch.exitDynIdx = nED; resChanged = true; }
     }
     if (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.length > 0) {
       let nSplits = null;
@@ -369,6 +395,10 @@ function replayAndRemapCalleeResult(args) {
     if (calleeResult.exitState) {
       const nvES = remapVidExitState(calleeResult.exitState, !calleeResult.heapClean);
       if (nvES !== calleeResult.exitState) { vPatch.exitState = nvES; vChanged = true; }
+    }
+    if (calleeResult.exitDynIdx) {
+      const nvED = remapVidDynIdx(calleeResult.exitDynIdx);
+      if (nvED !== calleeResult.exitDynIdx) { vPatch.exitDynIdx = nvED; vChanged = true; }
     }
     if (calleeResult.thrownHeap) {
       const nvTH = remapVidHeap(calleeResult.thrownHeap, null);
