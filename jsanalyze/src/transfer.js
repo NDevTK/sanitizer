@@ -1450,7 +1450,7 @@ const {
   'domCellRead', 'extractValueFormula',
   'builtinProtoChain', 'builtinProtoId', 'builtinInstanceTypeOfCtor', 'propLookupForVariant',
   'knownBuiltinCtorProps', 'getFnProtoKeys', 'boundMethodCellKey',
-  'strPatternOfKey', 'strPatternMatches', 'strPatternsCouldOverlap',
+  'strPatternOfKey', 'strPatternMatches',
   'resolveProxyChain', 'invokeCalleeValue', 'isArrayCell', 'inspectArrayCell',
   'isSetCell', 'isGeneratorCell', 'isMapCell',
   'collectSetElements', 'collectMapEntries', 'allocArrayFromValues',

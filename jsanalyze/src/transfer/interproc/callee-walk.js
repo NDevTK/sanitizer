@@ -846,6 +846,8 @@ async function runCalleeWalkAndFixpoint(args) {
         if (calleeReadLog._full) calleeReadLog._full.clear();
         if (calleeReadLog._fields) calleeReadLog._fields.clear();
         if (calleeReadLog._auxMeta) calleeReadLog._auxMeta.clear();
+        calleeReadLog._uwQueries = null;
+        calleeReadLog._uwQueryKeys = null;
         delete calleeReadLog._fullScan;
       }
       if (calleeSlotReadLog) calleeSlotReadLog.clear();

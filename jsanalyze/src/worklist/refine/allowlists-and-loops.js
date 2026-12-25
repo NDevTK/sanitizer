@@ -174,7 +174,15 @@ function readExactOpaqueDomProp(state, db, vv, propName) {
     }
   }
   const hasUntrackedDomWrite = () => {
-    const scell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
+    if (state.heap && state.heap._readLog !== undefined) {
+      D.noteUntrackedWriteQuery(state.heap, {
+        kind: 'prop',
+        objTypeName: vv.typeName || null,
+        propName,
+        dedupKey: 'p:' + (vv.typeName || '') + '\x02' + propName,
+      });
+    }
+    const scell = D.overlayGetRaw(state.heap, 'dom:__untracked_writes__');
     if (!scell || !scell.fields) return false;
     for (const bk in scell.fields) {
       const sep = bk.indexOf('\0');

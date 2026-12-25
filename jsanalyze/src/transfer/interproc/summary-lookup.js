@@ -25,6 +25,7 @@ const {
   renamePatchFormulas,
   renameFieldPatchFormulas,
 } = require('./alpha-canon.js');
+const { uwCellsEquivForQueries } = require('../props/helpers.js');
 
 function lookupCallSummary(args) {
   const {
@@ -402,6 +403,13 @@ function lookupCallSummary(args) {
             }
           }
         }
+        if (entry.uwReadSnap) {
+          const curUw = readCellCached('dom:__untracked_writes__');
+          if (!uwCellsEquivForQueries(ctx, curUw, entry.uwReadSnap.cell, entry.uwReadSnap.queries, checkFlow, valueFlowMetaSig)) {
+            if (trackMiss) recordHeapMiss('dom:__untracked_writes__', curUw, entry.uwReadSnap.cell, null);
+            return false;
+          }
+        }
         if (!matchSlotReadSnap(entry.slotReadSnap, checkFlow)) {
           if (trackMiss) missReason = 'slotDiff';
           return false;
@@ -493,6 +501,13 @@ function lookupCallSummary(args) {
             if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); continue; }
             if (!exactFlowOk(e)) { if (trackMiss) missReason = 'flowMetaDiff'; continue; }
             if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; continue; }
+            if (e.uwReadSnap) {
+              const curUw = readCellCached('dom:__untracked_writes__');
+              if (!uwCellsEquivForQueries(ctx, curUw, e.uwReadSnap.cell, e.uwReadSnap.queries, !!e.exactFlowOnly, valueFlowMetaSig)) {
+                if (trackMiss) recordHeapMiss('dom:__untracked_writes__', curUw, e.uwReadSnap.cell, null);
+                continue;
+              }
+            }
             if (!matchSlotReadSnap(e.slotReadSnap, !!e.exactFlowOnly)) { if (trackMiss) missReason = 'slotDiff'; continue; }
             return e;
           }
@@ -556,6 +571,13 @@ function lookupCallSummary(args) {
                   }
                 }
                 if (!fieldOk) continue;
+              }
+              if (e.uwReadSnap) {
+                const curUw = readCellCached('dom:__untracked_writes__');
+                if (!uwCellsEquivForQueries(ctx, curUw, e.uwReadSnap.cell, e.uwReadSnap.queries, false, valueFlowMetaSig)) {
+                  if (trackMiss) recordHeapMiss('dom:__untracked_writes__', curUw, e.uwReadSnap.cell, null);
+                  continue;
+                }
               }
               if (!matchSlotReadSnap(e.slotReadSnap)) { if (trackMiss) missReason = 'slotDiff'; continue; }
               return e;
@@ -1022,6 +1044,24 @@ function lookupCallSummary(args) {
           if ((prev | auxMask) !== prev) parentReadLog._auxMeta.set(cid, prev | auxMask);
         }
       };
+      const markParentUw = (uwSnap) => {
+        if (!uwSnap || !Array.isArray(uwSnap.queries) || uwSnap.queries.length === 0) return;
+        parentReadLog.add('dom:__untracked_writes__');
+        if (parentReadLog._full && parentReadLog._full.has('dom:__untracked_writes__')) return;
+        if (!parentReadLog._uwQueries) {
+          parentReadLog._uwQueries = [];
+          parentReadLog._uwQueryKeys = new Set();
+        }
+        for (let ui = 0; ui < uwSnap.queries.length; ui++) {
+          const q = uwSnap.queries[ui];
+          const dk = q && q.dedupKey;
+          if (dk) {
+            if (parentReadLog._uwQueryKeys.has(dk)) continue;
+            parentReadLog._uwQueryKeys.add(dk);
+          }
+          parentReadLog._uwQueries.push(q);
+        }
+      };
       const hitStructCanon = isStructHit ? getStructCanon() : null;
       if (isStructHit && hitStructCanon) {
         for (let ci = 0; ci < hitStructCanon.canonOids.length; ci++) {
@@ -1035,7 +1075,8 @@ function lookupCallSummary(args) {
         if (ofs) {
           for (let fi = 0; fi < ofs.length; fi += 4) markParentFields(ofs[fi], ofs[fi + 2], ofs[fi + 3]);
         }
-      } else if (calleeResult.readSnap || calleeResult.fieldReadSnap) {
+        if (calleeResult.uwReadSnap) markParentUw(calleeResult.uwReadSnap);
+      } else if (calleeResult.readSnap || calleeResult.fieldReadSnap || calleeResult.uwReadSnap) {
         if (calleeResult.readSnap) {
           for (let si = 0; si < calleeResult.readSnap.length; si += 2) {
             markParentFull(calleeResult.readSnap[si]);
@@ -1046,6 +1087,7 @@ function lookupCallSummary(args) {
             markParentFields(calleeResult.fieldReadSnap[fi], calleeResult.fieldReadSnap[fi + 2], calleeResult.fieldReadSnap[fi + 3]);
           }
         }
+        if (calleeResult.uwReadSnap) markParentUw(calleeResult.uwReadSnap);
       } else if (!calleeResult.isPureHit) {
         parentReadLog._fullScan = true;
       }

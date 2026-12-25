@@ -569,6 +569,10 @@ function mergeDuplicateVariant(a, b, db, _memo) {
     if (pickedType === a.typeName && !a.typeNames && !b.typeNames &&
         (a.implicitProtoKey || null) === (b.implicitProtoKey || null) &&
         (a.valId || null) === (b.valId || null) &&
+        (a.refinedProps || null) === (facets.refinedProps || null) &&
+        (a._via || null) === (facets._via || null) &&
+        (a._protoPath || null) === (facets._protoPath || null) &&
+        (a.formula || null) === (facets.formula || null) &&
         facets.labels === (a.labels || EMPTY_LABELS) &&
         sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
         (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
@@ -2733,6 +2737,10 @@ function join(a, b, db, _memo) {
       if (a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
           (a.implicitProtoKey || null) === (b.implicitProtoKey || null) &&
           (a.valId || null) === (b.valId || null) &&
+          (a.refinedProps || null) === (b.refinedProps || null) &&
+          (a._via || null) === (b._via || null) &&
+          (a._protoPath || null) === (b._protoPath || null) &&
+          (a.formula || null) === (b.formula || null) &&
           mergedLabels === (a.labels || EMPTY_LABELS) &&
           sanitizedForEqual(a.sanitizedFor, hasLabels ? mergedSan : null) &&
           (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {

@@ -1901,8 +1901,93 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
   return { entries, keys };
 }
 
-function applyCellFieldDeltaPatch(curCell, delta) {
-  if (!curCell || !delta || !delta.entries || delta.entries.length === 0) return curCell;
+function buildUwWriteDelta(preCell, postCell) {
+  if (!postCell || !postCell.fields) return null;
+  if (postCell.getters || postCell.setters || postCell.symbols ||
+      postCell.symbolGetters || postCell.symbolSetters || postCell.entries ||
+      postCell.maybeAbsentFields || postCell.absentOwn ||
+      postCell.nonEnum || postCell.nonWritable || postCell.nonConfig ||
+      postCell.protoUnknown || (postCell.protos && postCell.protos.length > 0)) {
+    return null;
+  }
+  const preF = (preCell && preCell.fields) || null;
+  const postF = postCell.fields;
+  const preM = (preCell && preCell.meta) || null;
+  const postM = postCell.meta || null;
+  if (postM) {
+    for (const mk in postM) {
+      if (Object.prototype.hasOwnProperty.call(postM, mk) && !mk.startsWith('key:')) return null;
+    }
+  }
+  if (preF) {
+    for (const bk in preF) {
+      if (Object.prototype.hasOwnProperty.call(preF, bk) &&
+          !Object.prototype.hasOwnProperty.call(postF, bk)) {
+        return null;
+      }
+    }
+  }
+  const entries = [];
+  const keys = [];
+  for (const bk in postF) {
+    if (!Object.prototype.hasOwnProperty.call(postF, bk)) continue;
+    const preV = (preF && Object.prototype.hasOwnProperty.call(preF, bk)) ? preF[bk] : undefined;
+    const postV = postF[bk];
+    const mk = 'key:' + bk;
+    const preK = (preM && Object.prototype.hasOwnProperty.call(preM, mk)) ? preM[mk] : undefined;
+    const postK = (postM && Object.prototype.hasOwnProperty.call(postM, mk)) ? postM[mk] : undefined;
+    if (preV === postV && preK === postK) continue;
+    entries.push({ key: bk, hasVal: true, val: postV, keyMeta: postK });
+    keys.push(bk);
+  }
+  return { isUwDelta: true, entries, keys };
+}
+
+function applyUwDeltaToCell(curCell, delta, typeDB) {
+  const curF = (curCell && curCell.fields) || null;
+  const curM = (curCell && curCell.meta) || null;
+  let nextFields = null;
+  let nextMeta = null;
+  for (let i = 0; i < delta.entries.length; i++) {
+    const e = delta.entries[i];
+    const bk = e.key;
+    const hadCur = !!(curF && Object.prototype.hasOwnProperty.call(curF, bk));
+    const curV = hadCur ? curF[bk] : undefined;
+    const nextV = curV ? (curV === e.val ? curV : join(curV, e.val, typeDB)) : e.val;
+    if (!hadCur || nextV !== curV) {
+      if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
+      nextFields[bk] = nextV;
+    }
+    if (e.keyMeta !== undefined) {
+      const mk = 'key:' + bk;
+      const hadCurM = !!(curM && Object.prototype.hasOwnProperty.call(curM, mk));
+      const curK = hadCurM ? curM[mk] : undefined;
+      const nextK = curK ? (curK === e.keyMeta ? curK : join(curK, e.keyMeta, typeDB)) : e.keyMeta;
+      if (!hadCurM || nextK !== curK) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), curM);
+        nextMeta[mk] = nextK;
+      }
+    }
+  }
+  if (!nextFields && !nextMeta) return curCell;
+  const base = curCell
+    ? Object.assign({}, curCell)
+    : {
+        kind: 'object',
+        fields: Object.freeze(Object.create(null)),
+        typeName: null,
+        origin: null,
+        isDomCell: true,
+      };
+  if (nextFields) base.fields = Object.freeze(nextFields);
+  if (nextMeta) base.meta = Object.freeze(nextMeta);
+  return Object.freeze(base);
+}
+
+function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
+  if (!delta || !delta.entries || delta.entries.length === 0) return curCell;
+  if (delta.isUwDelta) return applyUwDeltaToCell(curCell, delta, typeDB);
+  if (!curCell) return curCell;
   let nextFields = null;
   let nextMa = null;
   let nextAo = null;
@@ -1954,7 +2039,14 @@ function applyCellFieldDeltaPatch(curCell, delta) {
 }
 
 function applyThrownFieldDeltaPatch(curCell, delta, typeDB) {
-  if (!curCell || !delta || !delta.entries || delta.entries.length === 0) {
+  if (!delta || !delta.entries || delta.entries.length === 0) {
+    return { cell: curCell, weakened: false };
+  }
+  if (delta.isUwDelta) {
+    const nextCell = applyUwDeltaToCell(curCell, delta, typeDB);
+    return { cell: nextCell, weakened: nextCell !== curCell };
+  }
+  if (!curCell) {
     return { cell: curCell, weakened: false };
   }
   let nextFields = null;
@@ -2034,6 +2126,7 @@ module.exports = {
   cellFieldsCacheFingerprint,
   cellsFieldsEquivForCache,
   buildCellFieldDeltaPatch,
+  buildUwWriteDelta,
   applyCellFieldDeltaPatch,
   applyThrownFieldDeltaPatch,
 };

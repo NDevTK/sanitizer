@@ -523,9 +523,62 @@ function opaqueWriteKeysDisjoint(ctx, key, readPat, cwKey) {
   return true;
 }
 
+function cwKeyCouldMatchPat(cwKey, keyPat) {
+  if (!cwKey) return true;
+  const wvs = D.disjunctVariants(cwKey);
+  if (wvs.length === 0) return true;
+  for (let i = 0; i < wvs.length; i++) {
+    const wkv = wvs[i];
+    if (!wkv || wkv.kind === D.V.BOTTOM) continue;
+    if (wkv.kind === D.V.CONCRETE) {
+      if (wkv.value === null || (typeof wkv.value !== 'object' && typeof wkv.value !== 'function')) {
+        if (strPatternMatches(keyPat, String(wkv.value))) return true;
+        continue;
+      }
+      return true;
+    }
+    if (wkv.kind === D.V.ONE_OF && Array.isArray(wkv.values) && wkv.values.length > 0) {
+      for (let vi = 0; vi < wkv.values.length; vi++) {
+        const x = wkv.values[vi];
+        if (x !== null && (typeof x === 'object' || typeof x === 'function')) return true;
+        if (strPatternMatches(keyPat, String(x))) return true;
+      }
+      continue;
+    }
+    if (wkv.kind === D.V.OPAQUE && (wkv.typeName === 'Symbol' || wkv.typeName === 'symbol')) {
+      continue;
+    }
+    if (keyPat && keyPat.exactLength !== undefined && keyPat.prefix && keyPat.prefix.length === keyPat.exactLength) {
+      if (cwKeyCouldMatchProp(wkv, keyPat.prefix)) return true;
+      continue;
+    }
+    const wPat = strPatternOfKey(wkv);
+    if (!wPat || strPatternsCouldOverlap(wPat, keyPat)) return true;
+  }
+  return false;
+}
+
 function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat) {
   if (!state.heap) return null;
-  const scell = D.overlayGet(state.heap, summaryCellId);
+  let scell;
+  if (summaryCellId === 'dom:__untracked_writes__') {
+    if (state.heap._readLog !== undefined) {
+      const patTag = readPat
+        ? ((readPat.prefix || '') + '\x01' + (readPat.suffix || '') + '\x01' + (readPat.exactLength != null ? readPat.exactLength : ''))
+        : '';
+      const keyTag = key ? D.valueFingerprint(key, true) : '';
+      D.noteUntrackedWriteQuery(state.heap, {
+        kind: 'read',
+        objTypeName: objTypeName || null,
+        key: key || null,
+        readPat: readPat || null,
+        dedupKey: 'r:' + (objTypeName || '*') + '\x02' + keyTag + '\x02' + patTag,
+      });
+    }
+    scell = D.overlayGetRaw(state.heap, summaryCellId);
+  } else {
+    scell = D.overlayGet(state.heap, summaryCellId);
+  }
   if (!scell || !scell.fields) return null;
   let acc = null;
   for (const bk in scell.fields) {
@@ -545,6 +598,107 @@ function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, rea
   return acc;
 }
 
+function uwCellsEquivForQueries(ctx, curCell, cachedCell, queries, checkFlow, valueFlowMetaSig) {
+  const normCur = curCell || null;
+  const normCached = cachedCell || null;
+  if (normCur === normCached) return true;
+  if (!queries || queries.length === 0) return true;
+  const curF = (normCur && normCur.fields) || null;
+  const cachedF = (normCached && normCached.fields) || null;
+  const curM = (normCur && normCur.meta) || null;
+  const cachedM = (normCached && normCached.meta) || null;
+  const valEq = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (D.valueFingerprint(a, true) !== D.valueFingerprint(b, true)) return false;
+    if (checkFlow && valueFlowMetaSig && valueFlowMetaSig(a) !== valueFlowMetaSig(b)) return false;
+    return true;
+  };
+  let changed = null;
+  const checkBucket = (bk) => {
+    const hasCur = !!(curF && Object.prototype.hasOwnProperty.call(curF, bk));
+    const hasCached = !!(cachedF && Object.prototype.hasOwnProperty.call(cachedF, bk));
+    const cv = hasCur ? curF[bk] : undefined;
+    const ov = hasCached ? cachedF[bk] : undefined;
+    const mk = 'key:' + bk;
+    const ck = (curM && Object.prototype.hasOwnProperty.call(curM, mk)) ? curM[mk] : undefined;
+    const ok = (cachedM && Object.prototype.hasOwnProperty.call(cachedM, mk)) ? cachedM[mk] : undefined;
+    if (hasCur === hasCached && valEq(cv, ov) && valEq(ck, ok)) return;
+    if (!changed) changed = [];
+    const sep = bk.indexOf('\0');
+    changed.push({
+      bk,
+      ut: sep >= 0 ? bk.slice(0, sep) : bk,
+      hasCur,
+      hasCached,
+      cv,
+      ov,
+      ck,
+      ok,
+    });
+  };
+  if (curF) {
+    for (const bk in curF) {
+      if (Object.prototype.hasOwnProperty.call(curF, bk)) checkBucket(bk);
+    }
+  }
+  if (cachedF) {
+    for (const bk in cachedF) {
+      if (Object.prototype.hasOwnProperty.call(cachedF, bk) &&
+          !(curF && Object.prototype.hasOwnProperty.call(curF, bk))) {
+        checkBucket(bk);
+      }
+    }
+  }
+  if (!changed || changed.length === 0) return true;
+  const db = ctx ? ctx.typeDB : null;
+  for (let bi = 0; bi < changed.length; bi++) {
+    const ch = changed[bi];
+    const ut = ch.ut;
+    for (let qi = 0; qi < queries.length; qi++) {
+      const q = queries[qi];
+      if (!q) continue;
+      if (q.kind === 'bucket') {
+        if (ch.bk === q.bucketKey) return false;
+      } else if (q.kind === 'read') {
+        if (ut === '*' || !q.objTypeName || ut === q.objTypeName ||
+            D.typeChainIncludes(db, q.objTypeName, ut) ||
+            D.typeChainIncludes(db, ut, q.objTypeName)) {
+          const cachedContrib = !!(ch.ov && ch.ov.kind !== D.V.BOTTOM && !opaqueWriteKeysDisjoint(ctx, q.key, q.readPat, ch.ok));
+          const curContrib = !!(ch.cv && ch.cv.kind !== D.V.BOTTOM && !opaqueWriteKeysDisjoint(ctx, q.key, q.readPat, ch.ck));
+          if (curContrib !== cachedContrib || (curContrib && !valEq(ch.cv, ch.ov))) {
+            return false;
+          }
+        }
+      } else if (q.kind === 'prop') {
+        if (ut === '*' || ut === q.objTypeName ||
+            D.typeChainIncludes(db, q.objTypeName, ut) ||
+            D.typeChainIncludes(db, ut, q.objTypeName)) {
+          const cachedHit = !!(ch.ov && ch.ov.kind !== D.V.BOTTOM && !(ch.ok && D.keyValueExcludesProp(ch.ok, q.propName)));
+          const curHit = !!(ch.cv && ch.cv.kind !== D.V.BOTTOM && !(ch.ck && D.keyValueExcludesProp(ch.ck, q.propName)));
+          if (curHit !== cachedHit) return false;
+        }
+      } else if (q.kind === 'fn') {
+        if (ut === 'Function' || ut === '*') {
+          const cachedCould = !!(ch.hasCached && !D.keyValueExcludesProp(ch.ok, q.propName, q.guardFact));
+          const curCould = !!(ch.hasCur && !D.keyValueExcludesProp(ch.ck, q.propName, q.guardFact));
+          if (cachedCould || curCould) return false;
+        }
+      } else if (q.kind === 'pat') {
+        if (ut === '*' || !q.objTypeName || ut === q.objTypeName ||
+            (db && (D.typeChainIncludes(db, q.objTypeName, ut) || D.typeChainIncludes(db, ut, q.objTypeName)))) {
+          const cachedHit = !!(ch.hasCached && cwKeyCouldMatchPat(ch.ok, q.readPat));
+          const curHit = !!(ch.hasCur && cwKeyCouldMatchPat(ch.ck, q.readPat));
+          if (curHit !== cachedHit) return false;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -559,6 +713,7 @@ module.exports = Object.freeze({
   builtinProtoHasUnknown,
   builtinProtoHasUnknownSymbol,
   cellSpecialCwForProp,
+  cwKeyCouldMatchPat,
   cwKeyCouldMatchProp,
   exactStrKey,
   globalVarAliasGap,
@@ -571,4 +726,5 @@ module.exports = Object.freeze({
   strPatternOfKey,
   strPatternsCouldOverlap,
   uniqueTagForElementType,
+  uwCellsEquivForQueries,
 });

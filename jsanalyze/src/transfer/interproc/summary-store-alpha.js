@@ -215,10 +215,16 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
     for (const delta of fPatch.values()) {
       if (!delta || !delta.entries) continue;
       for (let ei = 0; ei < delta.entries.length; ei++) {
-        if (delta.entries[ei].hasVal) {
-          const cs = classifyValAlpha(delta.entries[ei].val);
+        const ent = delta.entries[ei];
+        if (ent.hasVal) {
+          const cs = classifyValAlpha(ent.val);
           if (cs === -1) return -1;
           if (cs === 1) status = 1;
+        }
+        if (ent.keyMeta) {
+          const ks = classifyValAlpha(ent.keyMeta);
+          if (ks === -1) return -1;
+          if (ks === 1) status = 1;
         }
       }
     }
@@ -512,7 +518,13 @@ function storeAlphaAndMaskedSummaries(args, opts) {
       calleeFn._usedParamMasks.add(maskStr);
       const mArgsFp = buildMaskedArgsFp(maskStr);
       const mEp = buildMaskedEpochKey(maskStr);
-      let maskedPureOk = effHeapClean && !cacheEntry.exitDynIdx && !extraArgsTag && !returnsObjRef && !cacheEntry.slotReadSnap && !splitHasHeapOrSiteRef &&
+      const hasHeapReads = !!(
+        cacheEntry.readLogFullScan ||
+        (cacheEntry.readSnap && cacheEntry.readSnap.length > 0) ||
+        (cacheEntry.fieldReadSnap && cacheEntry.fieldReadSnap.length > 0) ||
+        cacheEntry.uwReadSnap
+      );
+      let maskedPureOk = !hasHeapReads && effHeapClean && !cacheEntry.exitDynIdx && !extraArgsTag && !returnsObjRef && !cacheEntry.slotReadSnap && !splitHasHeapOrSiteRef &&
         !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
         (noThisSafe || !valueHasHeapHandle(thisValue));
       if (maskedPureOk) {

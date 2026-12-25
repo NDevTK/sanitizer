@@ -153,7 +153,15 @@ function refineKeyNotInheritedSpecial(state, defs, objReg, keyReg, ctx, strictUn
     return valPassesCheck(cell.fields[k]);
   };
   const untrackedFnOverrides = (k, fact) => {
-    const uc = D.overlayGet(state.heap, 'dom:__untracked_writes__');
+    if (state.heap && state.heap._readLog !== undefined) {
+      D.noteUntrackedWriteQuery(state.heap, {
+        kind: 'fn',
+        propName: k,
+        guardFact: fact || null,
+        dedupKey: 'f:' + k + '\x02' + (fact || ''),
+      });
+    }
+    const uc = D.overlayGetRaw(state.heap, 'dom:__untracked_writes__');
     if (!uc || !uc.fields) return false;
     for (const bk in uc.fields) {
       if (!Object.prototype.hasOwnProperty.call(uc.fields, bk)) continue;

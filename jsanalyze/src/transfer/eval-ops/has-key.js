@@ -8,7 +8,7 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
-const { cwKeyCouldMatchProp, cellSpecialCwForProp } = require('../props/helpers.js');
+const { cwKeyCouldMatchProp, cwKeyCouldMatchPat, cellSpecialCwForProp } = require('../props/helpers.js');
 
 const { OBJECT_PROTO_KEYS } = D;
 
@@ -27,7 +27,6 @@ function createHasKey(deps) {
     boundMethodCellKey,
     strPatternOfKey,
     strPatternMatches,
-    strPatternsCouldOverlap,
   } = deps;
 
   // ECMA-262 §17 / §14.7.5.6: standard built-in constructors have no built-in
@@ -856,40 +855,6 @@ function createHasKey(deps) {
       if (sp) return { pat: sp, exact: null };
       return null;
     };
-    const cwKeyCouldMatchPat = (cwKey, keyPat) => {
-      if (!cwKey) return true;
-      const wvs = D.disjunctVariants(cwKey);
-      if (wvs.length === 0) return true;
-      for (let i = 0; i < wvs.length; i++) {
-        const wkv = wvs[i];
-        if (!wkv || wkv.kind === D.V.BOTTOM) continue;
-        if (wkv.kind === D.V.CONCRETE) {
-          if (wkv.value === null || (typeof wkv.value !== 'object' && typeof wkv.value !== 'function')) {
-            if (strPatternMatches(keyPat, String(wkv.value))) return true;
-            continue;
-          }
-          return true;
-        }
-        if (wkv.kind === D.V.ONE_OF && Array.isArray(wkv.values) && wkv.values.length > 0) {
-          for (let vi = 0; vi < wkv.values.length; vi++) {
-            const x = wkv.values[vi];
-            if (x !== null && (typeof x === 'object' || typeof x === 'function')) return true;
-            if (strPatternMatches(keyPat, String(x))) return true;
-          }
-          continue;
-        }
-        if (wkv.kind === D.V.OPAQUE && (wkv.typeName === 'Symbol' || wkv.typeName === 'symbol')) {
-          continue;
-        }
-        if (keyPat && keyPat.exactLength !== undefined && keyPat.prefix && keyPat.prefix.length === keyPat.exactLength) {
-          if (cwKeyCouldMatchProp(wkv, keyPat.prefix)) return true;
-          continue;
-        }
-        const wPat = strPatternOfKey(wkv);
-        if (!wPat || strPatternsCouldOverlap(wPat, keyPat)) return true;
-      }
-      return false;
-    };
     const cellCouldMatchPattern = (cell, keyPat) => {
       if (!cell) return false;
       if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'opaqueSource')) {
@@ -924,7 +889,18 @@ function createHasKey(deps) {
     };
     const untrackedWritesCouldMatchPat = (objTypeName, keyPat) => {
       if (!state || !state.heap) return false;
-      const scell = D.overlayGet(state.heap, 'dom:__untracked_writes__');
+      if (state.heap._readLog !== undefined) {
+        const patTag = keyPat
+          ? ((keyPat.prefix || '') + '\x01' + (keyPat.suffix || '') + '\x01' + (keyPat.exactLength != null ? keyPat.exactLength : ''))
+          : '';
+        D.noteUntrackedWriteQuery(state.heap, {
+          kind: 'pat',
+          objTypeName: objTypeName || null,
+          readPat: keyPat || null,
+          dedupKey: 't:' + (objTypeName || '*') + '\x02' + patTag,
+        });
+      }
+      const scell = D.overlayGetRaw(state.heap, 'dom:__untracked_writes__');
       if (!scell || !scell.fields) return false;
       for (const bk in scell.fields) {
         const sep = bk.indexOf('\0');

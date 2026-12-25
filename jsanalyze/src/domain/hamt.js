@@ -701,6 +701,8 @@ function createReadLog() {
   rl._full = new Set();
   rl._fields = new Map();
   rl._auxMeta = new Map();
+  rl._uwQueries = null;
+  rl._uwQueryKeys = null;
   return rl;
 }
 
@@ -710,6 +712,23 @@ function noteAuxMetaRead(overlay, key, bits) {
   if (!rl._auxMeta || (rl._full && rl._full.has(key))) return;
   const prev = rl._auxMeta.get(key) || 0;
   if ((prev | bits) !== prev) rl._auxMeta.set(key, prev | bits);
+}
+
+function noteUntrackedWriteQuery(overlay, query) {
+  if (!overlay || overlay._readLog === undefined) return;
+  const rl = overlay._readLog;
+  rl.add('dom:__untracked_writes__');
+  if (rl._full && rl._full.has('dom:__untracked_writes__')) return;
+  if (!rl._uwQueries) {
+    rl._uwQueries = [];
+    rl._uwQueryKeys = new Set();
+  }
+  const dk = query && query.dedupKey;
+  if (dk) {
+    if (rl._uwQueryKeys.has(dk)) return;
+    rl._uwQueryKeys.add(dk);
+  }
+  rl._uwQueries.push(query);
 }
 
 function overlayMarkFullRead(overlay, key) {
@@ -945,6 +964,7 @@ module.exports = {
   AUX_META_HAS_NON_WRITABLE,
   AUX_META_ALL,
   noteAuxMetaRead,
+  noteUntrackedWriteQuery,
   overlayGet,
   overlayGetField,
   overlayGetStruct,

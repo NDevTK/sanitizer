@@ -989,7 +989,7 @@ function createInterproc(deps) {
       let updates = null;
       for (const [fk, delta] of fPatch) {
         const curC = D.overlayGetRaw(baseHeap, fk);
-        const nextC = D.applyCellFieldDeltaPatch(curC, delta);
+        const nextC = D.applyCellFieldDeltaPatch(curC, delta, ctx.typeDB);
         if (nextC !== curC) {
           if (!updates) updates = new Map();
           updates.set(fk, nextC);

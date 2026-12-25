@@ -909,6 +909,63 @@ const tests = [
         JSON.stringify(rSpot && { hits: rSpot.summaryHits, miss: rSpot.summaryMisses, mr: rSpot.missReasons, hcd: rSpot.sampleHeapCellDiff }));
     },
   },
+  {
+    name: 'interproc query-scoped dom:__untracked_writes__ caching: disjoint numeric/prop writes preserve hits while matching writes invalidate soundly and uwWriteDelta replays monotonically',
+    fn: async () => {
+      const t = await analyze(`
+        function readTag(el) {
+          return el.customTag;
+        }
+        function writeFoo(el, v) {
+          el.fooBucket = v;
+        }
+        var n1 = document.body.firstChild;
+        var n2 = document.body.lastChild;
+        var idx = Math.floor(Math.random() * 10);
+        n1.keepAlive = location.hash;
+        var r1 = readTag(n1);
+        writeFoo(n1, "safe1");
+        // Disjoint writes into dom:__untracked_writes__ (numeric \\0n and distinct prop \\0e:otherProp)
+        n2[idx] = "numNoise";
+        n2.otherProp = "otherNoise";
+        var r2 = readTag(n1);
+        writeFoo(n1, "safe1");
+        // Keep-alive tainted bucket must survive writeFoo summary replay intact
+        document.getElementById("kept").innerHTML = n2.keepAlive;
+        // Now perform a matching write to customTag: must invalidate readTag summary!
+        n2.customTag = location.hash;
+        var r3 = readTag(n1);
+        document.getElementById("safe").innerHTML = r2;
+        document.getElementById("vuln").innerHTML = r3;
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'query-scoped untracked-write test must converge');
+      const sinks = t.taintFlows.map(f => f.sink && f.sink.prop);
+      assertEqual(t.taintFlows.length, 2,
+        'exact 2 flows (#kept surviving uwWriteDelta replay and #vuln after invalidating readTag, with #safe clean), got ' + t.taintFlows.length + ' (' + JSON.stringify(sinks) + ')');
+      const rSpot = t.stats.hotspots.find(h => h.name === 'readTag');
+      assert(rSpot && rSpot.summaryHits >= 1,
+        'disjoint numeric/prop untracked writes must NOT bust readTag summary cache, got ' +
+        JSON.stringify(rSpot && { hits: rSpot.summaryHits, miss: rSpot.summaryMisses, mr: rSpot.missReasons, hcd: rSpot.sampleHeapCellDiff }));
+      const wSpot = t.stats.hotspots.find(h => h.name === 'writeFoo');
+      assert(wSpot && wSpot.summaryHits >= 1,
+        'disjoint untracked writes must NOT bust writeFoo summary cache, got ' +
+        JSON.stringify(wSpot && { hits: wSpot.summaryHits, miss: wSpot.summaryMisses, mr: wSpot.missReasons, hcd: wSpot.sampleHeapCellDiff }));
+    },
+  },
+  {
+    name: 'domain V.OBJECT join/disjunct drops stale refinedProps when merging with unrefined same-objId ref',
+    fn: async () => {
+      const D = require('../src/domain.js');
+      const base = D.objectRef('O:test:1', 'Object', null);
+      const refined = Object.freeze(Object.assign({}, base, {
+        refinedProps: Object.freeze({ x: D.concrete('safe', 'string', null) }),
+      }));
+      const joined = D.join(refined, base);
+      assert(!joined.refinedProps, 'join(refined, unrefined) must drop refinedProps instead of fast-returning refined');
+      const dedup = D.disjunct([refined, base]);
+      assert(!dedup.refinedProps, 'disjunct([refined, unrefined]) must drop refinedProps instead of fast-returning refined');
+    },
+  },
 ];
 
 module.exports = { tests };

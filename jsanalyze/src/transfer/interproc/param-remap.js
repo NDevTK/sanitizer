@@ -139,7 +139,7 @@ function remapValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) {
       }
     }
     if (!sawOwner && Object.isFrozen(v)) _noKeyOwnerDisjuncts.add(v);
-    return changed ? D.disjunct(next, v.loc) : v;
+    return changed ? D.disjunct(next, v.provenance) : v;
   }
   return remapSingleValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
 }
@@ -200,11 +200,12 @@ function remapFieldDeltaKeyOwners(delta, tokenMap, stripPrefix, hitOut, shrinkEp
   let newEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
-    if (!e || !e.hasVal) continue;
-    const nv = remapValKeyOwners(e.val, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
-    if (nv !== e.val) {
+    if (!e || (!e.hasVal && !e.keyMeta)) continue;
+    const nv = e.hasVal ? remapValKeyOwners(e.val, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) : e.val;
+    const nk = e.keyMeta ? remapValKeyOwners(e.keyMeta, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) : e.keyMeta;
+    if (nv !== e.val || nk !== e.keyMeta) {
       if (!newEntries) newEntries = delta.entries.slice();
-      newEntries[i] = Object.freeze(Object.assign({}, e, { val: nv }));
+      newEntries[i] = Object.freeze(Object.assign({}, e, { val: nv, keyMeta: nk }));
     }
   }
   if (!newEntries) return delta;
@@ -527,11 +528,12 @@ function remapValIdInFieldDelta(delta, vidMap, stripPrefix) {
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
-    if (!e || !e.hasVal) continue;
-    const nv = remapValIdInVal(e.val, vidMap, stripPrefix);
-    if (nv !== e.val) {
+    if (!e || (!e.hasVal && !e.keyMeta)) continue;
+    const nv = e.hasVal ? remapValIdInVal(e.val, vidMap, stripPrefix) : e.val;
+    const nk = e.keyMeta ? remapValIdInVal(e.keyMeta, vidMap, stripPrefix) : e.keyMeta;
+    if (nv !== e.val || nk !== e.keyMeta) {
       if (!nextEntries) nextEntries = delta.entries.slice();
-      nextEntries[i] = Object.freeze(Object.assign({}, e, { val: nv }));
+      nextEntries[i] = Object.freeze(Object.assign({}, e, { val: nv, keyMeta: nk }));
     }
   }
   if (!nextEntries) return delta;

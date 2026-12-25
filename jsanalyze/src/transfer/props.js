@@ -21,7 +21,6 @@ const {
   readOpaqueWriteSummary,
   strPatternMatches,
   strPatternOfKey,
-  strPatternsCouldOverlap,
 } = require('./props/helpers.js');
 const {
   cellHasCustomProtoForMeta,
@@ -1318,7 +1317,6 @@ function createProps(deps) {
     boundMethodCellKey,
     strPatternOfKey,
     strPatternMatches,
-    strPatternsCouldOverlap,
     deletePropFromObjectCell,
     deletePropWithProxy,
     applyDeleteProp,

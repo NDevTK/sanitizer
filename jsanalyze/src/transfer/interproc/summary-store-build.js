@@ -431,11 +431,78 @@ function buildFpSnapshotsAndPatches(opts) {
   }
   const fullSnapArr = [];
   const fieldSnapArr = [];
+  let uwReadSnap = null;
   const rlFull = calleeReadLog && calleeReadLog._full;
   const rlFields = calleeReadLog && calleeReadLog._fields;
+  const rlUwQueries = calleeReadLog && calleeReadLog._uwQueries;
   for (let ki = 0; ki < snapKeys.length; ki++) {
     const rk = snapKeys[ki];
     const rc = D.overlayGetRaw(rawPreCallHeap, rk);
+    if (rk === 'dom:__untracked_writes__' && rlFull && !rlFull.has(rk) &&
+        !(rlFields && rlFields.has(rk)) &&
+        rlUwQueries && rlUwQueries.length > 0 &&
+        !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+      let ok = true;
+      let wDelta = null;
+      let tDelta = null;
+      let sbDeltas = null;
+      if (writtenPatch && writtenPatch.has(rk)) {
+        wDelta = D.buildUwWriteDelta(rc, writtenPatch.get(rk));
+        if (!wDelta) ok = false;
+      }
+      if (ok && thrownPatch && thrownPatch.has(rk)) {
+        tDelta = D.buildUwWriteDelta(rc, thrownPatch.get(rk));
+        if (!tDelta) ok = false;
+      }
+      if (ok && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1) { ok = false; break; }
+          if (sb.writtenPatch && sb.writtenPatch.has(rk)) {
+            const sd = D.buildUwWriteDelta(rc, sb.writtenPatch.get(rk));
+            if (!sd) { ok = false; break; }
+            if (!sbDeltas) sbDeltas = [];
+            sbDeltas.push({ sb, delta: sd });
+          }
+        }
+      }
+      if (ok) {
+        if (rc && !readCellHasRefinedProps && ctx.gens.hasRefinements && rc.fields) {
+          for (const fk in rc.fields) {
+            if (valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
+              readCellHasRefinedProps = true;
+              break;
+            }
+          }
+        }
+        uwReadSnap = { cell: rc || null, queries: Object.freeze(rlUwQueries.slice()) };
+        if (wDelta) {
+          writtenPatch.delete(rk);
+          if (wDelta.entries.length > 0) {
+            if (!writtenFieldPatch) writtenFieldPatch = new Map();
+            writtenFieldPatch.set(rk, wDelta);
+          }
+        }
+        if (tDelta) {
+          thrownPatch.delete(rk);
+          if (tDelta.entries.length > 0) {
+            if (!thrownFieldPatch) thrownFieldPatch = new Map();
+            thrownFieldPatch.set(rk, tDelta);
+          }
+        }
+        if (sbDeltas) {
+          for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+            const { sb, delta } = sbDeltas[si2];
+            sb.writtenPatch.delete(rk);
+            if (delta.entries.length > 0) {
+              if (!sb.writtenFieldPatch) sb.writtenFieldPatch = new Map();
+              sb.writtenFieldPatch.set(rk, delta);
+            }
+          }
+        }
+        continue;
+      }
+    }
     let useFieldGranular = false;
     let fieldNames = null;
     let wDelta = null;
@@ -545,6 +612,7 @@ function buildFpSnapshotsAndPatches(opts) {
   return {
     readSnap: fullSnapArr,
     fieldReadSnap: fieldSnapArr.length > 0 ? fieldSnapArr : null,
+    uwReadSnap,
     writtenPatch,
     freshWriteKeys,
     writtenFieldPatch,
@@ -578,6 +646,7 @@ function checkProjectedPathInvariance(opts) {
     slotReadSnap,
     readSnap,
     fieldReadSnap,
+    uwReadSnap,
     writtenPatch,
     writtenFieldPatch,
     thrownPatch,
@@ -668,6 +737,15 @@ function checkProjectedPathInvariance(opts) {
               if (foreignSyms.size === 0) break;
             }
           }
+          if (uwReadSnap && uwReadSnap.cell && foreignSyms.size > 0) {
+            const rc = uwReadSnap.cell;
+            if (rc.fields) {
+              for (const fk in rc.fields) dropInputValSyms(rc.fields[fk]);
+            }
+            if (rc.meta) {
+              for (const mk in rc.meta) dropInputValSyms(rc.meta[mk]);
+            }
+          }
         }
         if (foreignSyms && foreignSyms.size > 0) {
           const hasForeignSym = (sorts) => {
@@ -717,7 +795,9 @@ function checkProjectedPathInvariance(opts) {
             for (const delta of fPatch.values()) {
               if (!delta || !delta.entries) continue;
               for (let ei = 0; ei < delta.entries.length; ei++) {
-                if (delta.entries[ei].hasVal && valLeaks(delta.entries[ei].val)) return true;
+                const ent = delta.entries[ei];
+                if (ent.hasVal && valLeaks(ent.val)) return true;
+                if (ent.keyMeta && valLeaks(ent.keyMeta)) return true;
               }
             }
             return false;

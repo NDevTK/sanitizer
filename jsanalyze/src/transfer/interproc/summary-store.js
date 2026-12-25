@@ -333,9 +333,11 @@ function storeCallSummary(args) {
         }
       }
       const effHeapClean = (rawExitHeapClean || localAllocOnly) && effThrownClean;
-      const isPureStore = !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
+      const calleeReadHeap = !!(calleeReadLog && (calleeReadLog.size > 0 || calleeReadLog._fullScan));
+      const isPureStore = !calleeReadHeap && !exactNoOpFlowReplay && !cachedExitDynIdx && !requiredEntryDynIdx && !!(pureCacheKey && effHeapClean && !returnsObjRef && !slotReadSnap && !splitHasHeapOrSiteRef);
       let readSnap = null;
       let fieldReadSnap = null;
+      let uwReadSnap = null;
       let writtenPatch = null;
       let freshWriteKeys = null;
       let writtenFieldPatch = null;
@@ -365,6 +367,7 @@ function storeCallSummary(args) {
         });
         readSnap = fpRes.readSnap;
         fieldReadSnap = fpRes.fieldReadSnap;
+        uwReadSnap = fpRes.uwReadSnap;
         writtenPatch = fpRes.writtenPatch;
         freshWriteKeys = fpRes.freshWriteKeys;
         writtenFieldPatch = fpRes.writtenFieldPatch;
@@ -412,6 +415,7 @@ function storeCallSummary(args) {
           slotReadSnap,
           readSnap,
           fieldReadSnap,
+          uwReadSnap,
           writtenPatch,
           writtenFieldPatch,
           thrownPatch,
@@ -464,6 +468,7 @@ function storeCallSummary(args) {
         thrownFieldPatch,
         readSnap,
         fieldReadSnap,
+        uwReadSnap,
         readKeysSet,
         readLogFullScan,
         slotReadSnap,

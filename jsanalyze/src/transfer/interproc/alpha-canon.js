@@ -274,11 +274,12 @@ function renameFieldPatchFormulas(fPatch, symMap, typeDB) {
     const nextEntries = new Array(delta.entries.length);
     for (let ei = 0; ei < delta.entries.length; ei++) {
       const ent = delta.entries[ei];
-      if (ent && ent.hasVal && ent.val) {
-        const nv = renameValFormulas(ent.val, symMap, false, typeDB);
-        if (nv !== ent.val) {
+      if (ent && ((ent.hasVal && ent.val) || ent.keyMeta)) {
+        const nv = (ent.hasVal && ent.val) ? renameValFormulas(ent.val, symMap, false, typeDB) : ent.val;
+        const nk = ent.keyMeta ? renameValFormulas(ent.keyMeta, symMap, false, typeDB) : ent.keyMeta;
+        if (nv !== ent.val || nk !== ent.keyMeta) {
           changed = true;
-          nextEntries[ei] = Object.assign({}, ent, { val: nv });
+          nextEntries[ei] = Object.assign({}, ent, { val: nv, keyMeta: nk });
           continue;
         }
       }

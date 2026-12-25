@@ -635,7 +635,7 @@ function applyThrownHeapWeakening(args) {
     if (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0) {
       for (const [k, delta] of calleeResult.thrownFieldPatch) {
         const sc = D.overlayGetRaw(state.heap, k);
-        if (!sc) continue;
+        if (!sc && !delta.isUwDelta) continue;
         const res = D.applyThrownFieldDeltaPatch(sc, delta, ctx.typeDB);
         if (res.weakened) {
           hasThrownHeapWeakening = true;

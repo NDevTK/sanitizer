@@ -1379,6 +1379,30 @@ function createSetProp(deps, hooks) {
     return await writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
   }
 
+  function isPurelyNumericKeyMeta(keyMetaVal) {
+    if (!keyMetaVal || keyMetaVal.kind === D.V.BOTTOM) return false;
+    const vs = D.disjunctVariants(keyMetaVal);
+    if (vs.length === 0) return false;
+    let sawNumeric = false;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.INTERVAL) {
+        sawNumeric = true;
+      } else if (v.kind === D.V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'BigInt')) {
+        sawNumeric = true;
+      } else if (v.kind === D.V.CONCRETE && (typeof v.value === 'number' || typeof v.value === 'bigint')) {
+        sawNumeric = true;
+      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+          v.values.every(x => typeof x === 'number' || typeof x === 'bigint')) {
+        sawNumeric = true;
+      } else {
+        return false;
+      }
+    }
+    return sawNumeric;
+  }
+
   function untrackedWriteBucket(ctx, writeTypeKey, keyMetaVal) {
     if (!keyMetaVal || keyMetaVal.kind === D.V.BOTTOM) return writeTypeKey;
     if (keyMetaVal.kind === D.V.CONCRETE &&
@@ -1398,25 +1422,60 @@ function createSetProp(deps, hooks) {
     if (keyMetaVal.kind === D.V.STR_PATTERN && (keyMetaVal.prefix || keyMetaVal.suffix)) {
       return writeTypeKey + '\0p:' + (keyMetaVal.prefix || '') + '\x01' + (keyMetaVal.suffix || '');
     }
+    if (isPurelyNumericKeyMeta(keyMetaVal)) {
+      return writeTypeKey + '\0n';
+    }
     return writeTypeKey;
   }
 
   function recordOpaqueWriteSummary(ctx, state, summaryCellId, writeTypeKey, key, val, loc) {
     const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-    const bucketKey = summaryCellId === 'dom:__untracked_writes__'
+    const isUw = summaryCellId === 'dom:__untracked_writes__';
+    const bucketKey = isUw
       ? untrackedWriteBucket(ctx, writeTypeKey, keyMetaVal)
       : writeTypeKey;
-    const scell = D.overlayGet(state.heap, summaryCellId);
+    let scell;
+    if (isUw) {
+      if (state.heap && state.heap._readLog !== undefined) {
+        D.noteUntrackedWriteQuery(state.heap, {
+          kind: 'bucket',
+          bucketKey,
+          dedupKey: 'b:' + bucketKey,
+        });
+      }
+      scell = D.overlayGetRaw(state.heap, summaryCellId);
+    } else {
+      scell = D.overlayGet(state.heap, summaryCellId);
+    }
     const prevUv = scell && scell.fields ? scell.fields[bucketKey] : null;
     const nextUv = prevUv ? D.join(prevUv, val, ctx.typeDB) : val;
     markEscapedObjIds(ctx, val);
-    let cur = writeHeapField(state, summaryCellId, bucketKey, nextUv);
     const prevKey = scell ? D.cellMeta(scell, 'key:' + bucketKey) : null;
     const nextKey = prevUv
       ? (prevKey ? D.join(prevKey, keyMetaVal, ctx ? ctx.typeDB : null) : D.opaque([], 'String', loc))
       : keyMetaVal;
-    cur = writeHeapMeta(cur, summaryCellId, 'key:' + bucketKey, nextKey);
-    if (ctx && ctx.profiler && summaryCellId === 'dom:__untracked_writes__') {
+    let cur = state;
+    if (isUw) {
+      const baseCell = scell || Object.freeze({
+        kind: 'object',
+        fields: Object.freeze(Object.create(null)),
+        typeName: null,
+        origin: null,
+        isDomCell: true,
+      });
+      const fPatch = Object.create(null);
+      fPatch[bucketKey] = nextUv;
+      const mPatch = Object.create(null);
+      mPatch['key:' + bucketKey] = nextKey;
+      const nextCell = D.cellPatchMaps(baseCell, { fields: fPatch, meta: mPatch });
+      if (nextCell !== scell) {
+        cur = replaceHeapCell(state, summaryCellId, nextCell, false);
+      }
+    } else {
+      cur = writeHeapField(state, summaryCellId, bucketKey, nextUv);
+      cur = writeHeapMeta(cur, summaryCellId, 'key:' + bucketKey, nextKey);
+    }
+    if (ctx && ctx.profiler && isUw) {
       profilerRecordComputedWrite(ctx.profiler, 'untrackedWrite', bucketKey, nextKey, nextUv, loc);
     }
     return cur;

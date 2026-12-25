@@ -700,7 +700,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                   return Object.freeze(Object.assign({}, v, { ownKeyOf: D.freezeSet(merged) }));
                 };
                 const nextKey = curKey.kind === D.V.DISJUNCT && Array.isArray(curKey.variants)
-                  ? D.disjunct(curKey.variants.map(addToksToVar), curKey.loc)
+                  ? D.disjunct(curKey.variants.map(addToksToVar), curKey.provenance)
                   : addToksToVar(curKey);
                 if (nextKey !== curKey) {
                   nextState = D.refineReg(nextState, hasOwnKeyReg, nextKey);
