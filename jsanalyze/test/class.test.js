@@ -310,6 +310,82 @@ const tests = [
       assertEqual(t4.taintFlows.length, 1, 'mutating el.__proto__ must invalidate cached instanceof summary and report the flow');
     },
   },
+  {
+    name: 'ctor summary cache: fresh-this alpha canonicalization, valId canonicalization, and field-granular readSnap/patches',
+    fn: async () => {
+      // 1. Cross-site & cross-call-stack fresh-this alpha canonicalization + self-ref remap.
+      const t1 = await analyze(`
+        function Box(v) {
+          this.val = v;
+          this.self = this;
+        }
+        function makeA(x) { return new Box(x); }
+        function makeB(x) { return new Box(x); }
+        var b1 = makeA("safe");
+        var b2 = makeB("safe");
+        var b3 = new Box("safe");
+        var b4 = makeA(location.hash);
+        if (b1.self !== b1 || b2.self !== b2 || b1 === b2) {
+          document.getElementById("impossible").innerHTML = location.hash;
+        }
+        document.getElementById("c1").innerHTML = b1.self.val + b2.self.val + b3.self.val;
+        document.getElementById("c2").innerHTML = b4.self.val;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t1.partial, false, 'ctor canonicalization test must converge');
+      assertEqual(t1.taintFlows.length, 1,
+        'only b4.self.val must taint #c2 while distinct instances keep exact self-identity');
+      const boxSpot = t1.stats.hotspots.find(h => h.name === 'Box');
+      assert(boxSpot && boxSpot.summaryHits >= 2,
+        'Box must hit site-free canonical ctor summary across makeA, makeB, and direct new Box, got: ' +
+        JSON.stringify(boxSpot && { hits: boxSpot.summaryHits, miss: boxSpot.summaryMisses, hk: boxSpot.hitKinds, mr: boxSpot.missReasons }));
+
+      // 2. valId canonicalization: repeated calls passing opaque parameters with
+      //    distinct call-scoped valIds must reuse the constructor summary.
+      const t2 = await analyze(`
+        function Wrap(el) {
+          this.target = el;
+          this.kind = "wrap";
+        }
+        function wrap1(a) { return new Wrap(a); }
+        function wrap2(b) { return new Wrap(b); }
+        var w1 = wrap1(window.opaqueObj);
+        var w2 = wrap2(window.opaqueObj);
+        var w3 = wrap1(window.opaqueObj);
+        document.getElementById("out").innerHTML = w1.kind + w2.kind + w3.kind;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t2.partial, false);
+      assertEqual(t2.taintFlows.length, 0);
+      const wrapSpot = t2.stats.hotspots.find(h => h.name === 'Wrap');
+      assert(wrapSpot && wrapSpot.summaryHits >= 2,
+        'Wrap must hit ctor cache across distinct param valIds, got: ' +
+        JSON.stringify(wrapSpot && { hits: wrapSpot.summaryHits, miss: wrapSpot.summaryMisses, mr: wrapSpot.missReasons }));
+
+      // 3. Field-granular readSnap: mutating an UNREAD config field must NOT
+      //    invalidate the ctor cache, while mutating a READ field MUST invalidate
+      //    and detect the taint flow.
+      const t3 = await analyze(`
+        var cfg = { used: "clean", unrelated: 0 };
+        function Item() {
+          this.out = cfg.used;
+        }
+        var i1 = new Item();
+        cfg.unrelated = 1;
+        var i2 = new Item();
+        cfg.unrelated = 2;
+        var i3 = new Item();
+        cfg.used = location.hash;
+        var i4 = new Item();
+        document.getElementById("safe").innerHTML = i1.out + i2.out + i3.out;
+        document.getElementById("vuln").innerHTML = i4.out;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t3.partial, false);
+      assertEqual(t3.taintFlows.length, 1, 'i4.out must detect tainted cfg.used while i1..i3 stay clean');
+      const itemSpot = t3.stats.hotspots.find(h => h.name === 'Item');
+      assert(itemSpot && itemSpot.summaryHits >= 2,
+        'Item must hit ctor cache across unrelated cfg.unrelated mutations via fieldReadSnap, got: ' +
+        JSON.stringify(itemSpot && { hits: itemSpot.summaryHits, miss: itemSpot.summaryMisses, mr: itemSpot.missReasons, hcd: itemSpot.sampleHeapCellDiff }));
+    },
+  },
 ];
 
 module.exports = { tests };
