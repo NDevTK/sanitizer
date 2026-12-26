@@ -84237,10 +84237,11 @@ function computeModuleEffectSummaries(mod) {
     if (fn && fn.id) byId.set(fn.id, fn);
   }
 
-  // Pass 0: collect per-function `OP.FUNC` (and `OP.COPY` of `OP.FUNC`) register
-  // -> `functionId` maps, per-slotKey all observed live registers, and any
-  // module-wide `OP.SET_GLOBAL` names.
+  // Pass 0: collect per-function `OP.FUNC` register -> `functionId` maps,
+  // flat `OP.COPY` pairs, per-slotKey observed live registers, and module-wide
+  // `OP.SET_GLOBAL` names in a single scan per function.
   const funcRegByFn = new Map(); // fnId -> Map<reg, targetFnId>
+  const copyPairsByFn = new Map(); // fnId -> Array<dest, src, ...> | null
   const slotRegsByFn = new Map(); // defFnId -> Map<slotKey, Set<reg>>
   const setGlobalNames = new Set();
 
@@ -84253,6 +84254,23 @@ function computeModuleEffectSummaries(mod) {
     set.add(reg);
   };
 
+  const propagateCopies = (fmap, copyPairs) => {
+    if (!copyPairs || copyPairs.length === 0 || fmap.size === 0) return;
+    let copyChanged = true;
+    while (copyChanged) {
+      copyChanged = false;
+      for (let i = 0; i < copyPairs.length; i += 2) {
+        const dest = copyPairs[i];
+        if (fmap.has(dest)) continue;
+        const tid = fmap.get(copyPairs[i + 1]);
+        if (tid) {
+          fmap.set(dest, tid);
+          copyChanged = true;
+        }
+      }
+    }
+  };
+
   for (const [fnId, fn] of byId) {
     const fmap = new Map();
     const seenLiveBindings = new Set();
@@ -84261,14 +84279,30 @@ function computeModuleEffectSummaries(mod) {
         if (hasOwn(fn._finalSlotRegs, sk)) recordSlotReg(fnId, sk, fn._finalSlotRegs[sk]);
       }
     }
+    let copyPairs = null;
     if (fn.cfg && fn.cfg.blocks) {
       for (const [, blk] of fn.cfg.blocks) {
-        const instrs = blk.instructions || [];
+        const instrs = blk.instructions;
+        if (!instrs) continue;
         for (let i = 0; i < instrs.length; i++) {
           const ins = instrs[i];
-          if (ins.op === OP.FUNC && ins.dest != null && ins.functionId) {
-            fmap.set(ins.dest, ins.functionId);
-          } else if (ins.op === OP.SET_GLOBAL && ins.name) {
+          const op = ins.op;
+          if (op === OP.FUNC) {
+            if (ins.dest != null && ins.functionId) fmap.set(ins.dest, ins.functionId);
+            if (Array.isArray(ins.captures)) {
+              for (let ci = 0; ci < ins.captures.length; ci++) {
+                const cap = ins.captures[ci];
+                if (!cap || !cap.slotKey) continue;
+                if (cap.outerReg) recordSlotReg(fnId, cap.slotKey, cap.outerReg);
+                if (cap.finalOuterReg) recordSlotReg(fnId, cap.slotKey, cap.finalOuterReg);
+              }
+            }
+          } else if (op === OP.COPY) {
+            if (ins.dest != null && ins.src != null) {
+              if (!copyPairs) copyPairs = [];
+              copyPairs.push(ins.dest, ins.src);
+            }
+          } else if (op === OP.SET_GLOBAL && ins.name) {
             setGlobalNames.add(ins.name);
           }
           if (ins.liveBindings) {
@@ -84283,36 +84317,14 @@ function computeModuleEffectSummaries(mod) {
               lb = Object.getPrototypeOf(lb);
             }
           }
-          if (ins.op === OP.FUNC && Array.isArray(ins.captures)) {
-            for (let ci = 0; ci < ins.captures.length; ci++) {
-              const cap = ins.captures[ci];
-              if (!cap || !cap.slotKey) continue;
-              if (cap.outerReg) recordSlotReg(fnId, cap.slotKey, cap.outerReg);
-              if (cap.finalOuterReg) recordSlotReg(fnId, cap.slotKey, cap.finalOuterReg);
-            }
-          }
         }
       }
-      // Propagate `OP.COPY` of `OP.FUNC` registers iteratively within `fn`.
-      let copyChanged = true;
-      while (copyChanged) {
-        copyChanged = false;
-        for (const [, blk] of fn.cfg.blocks) {
-          const instrs = blk.instructions || [];
-          for (let i = 0; i < instrs.length; i++) {
-            const ins = instrs[i];
-            if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
-              const tid = fmap.get(ins.src);
-              if (tid && !fmap.has(ins.dest)) {
-                fmap.set(ins.dest, tid);
-                copyChanged = true;
-              }
-            }
-          }
-        }
+      if (copyPairs && fmap.size > 0) {
+        propagateCopies(fmap, copyPairs);
       }
     }
     funcRegByFn.set(fnId, fmap);
+    if (copyPairs) copyPairsByFn.set(fnId, copyPairs);
   }
 
   // Resolve whether a capture entry `c` statically denotes a single immutable
@@ -84344,64 +84356,85 @@ function computeModuleEffectSummaries(mod) {
   }
 
   // Propagate immutable static function captures across multi-level nested
-  // closures (e.g. IIFE -> helper -> recursive worker) to a fixed point.
-  let staticCapChanged = true;
-  while (staticCapChanged) {
-    staticCapChanged = false;
-    for (const [fnId, fn] of byId) {
-      const fmap = funcRegByFn.get(fnId);
-      if (!fmap) continue;
-      let fnAdded = false;
-      if (fn.selfReg != null && !fmap.has(fn.selfReg)) {
-        fmap.set(fn.selfReg, fnId);
-        fnAdded = true;
-      }
-      if (Array.isArray(fn.captures)) {
-        for (let ci = 0; ci < fn.captures.length; ci++) {
-          const c = fn.captures[ci];
-          if (!c || c.innerReg == null || fmap.has(c.innerReg)) continue;
-          const tid = staticCapturedFunctionId(c);
-          if (tid) {
-            fmap.set(c.innerReg, tid);
-            fnAdded = true;
-          }
+  // closures via a reverse-dependency worklist (defFnId -> consumerFnIds).
+  const capConsumersByDef = new Map(); // defFnId -> Array<consumerFnId>
+  const staticCapQueue = [];
+  const inStaticCapQueue = new Set();
+  const enqueueStaticCap = (id) => {
+    if (!inStaticCapQueue.has(id)) {
+      inStaticCapQueue.add(id);
+      staticCapQueue.push(id);
+    }
+  };
+  for (const [fnId, fn] of byId) {
+    let hasCandidate = fn.selfReg != null;
+    if (Array.isArray(fn.captures)) {
+      let seenDefs = null;
+      for (let ci = 0; ci < fn.captures.length; ci++) {
+        const c = fn.captures[ci];
+        if (!c || c.innerReg == null || c.boxed || !c.definingFn || !c.definingFn.id || !c.slotKey || !c.outerReg) continue;
+        if (c.name && setGlobalNames.has(c.name)) continue;
+        hasCandidate = true;
+        const defId = c.definingFn.id;
+        if (!seenDefs) seenDefs = new Set();
+        if (!seenDefs.has(defId)) {
+          seenDefs.add(defId);
+          let arr = capConsumersByDef.get(defId);
+          if (!arr) { arr = []; capConsumersByDef.set(defId, arr); }
+          arr.push(fnId);
         }
       }
-      if (fnAdded) {
-        staticCapChanged = true;
-        if (fn.cfg && fn.cfg.blocks) {
-          let copyChanged = true;
-          while (copyChanged) {
-            copyChanged = false;
-            for (const [, blk] of fn.cfg.blocks) {
-              const instrs = blk.instructions || [];
-              for (let i = 0; i < instrs.length; i++) {
-                const ins = instrs[i];
-                if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
-                  const tid = fmap.get(ins.src);
-                  if (tid && !fmap.has(ins.dest)) {
-                    fmap.set(ins.dest, tid);
-                    copyChanged = true;
-                  }
-                }
-              }
-            }
-          }
+    }
+    if (hasCandidate) enqueueStaticCap(fnId);
+  }
+  for (let qi = 0; qi < staticCapQueue.length; qi++) {
+    const fnId = staticCapQueue[qi];
+    inStaticCapQueue.delete(fnId);
+    const fn = byId.get(fnId);
+    const fmap = funcRegByFn.get(fnId);
+    if (!fn || !fmap) continue;
+    let fnAdded = false;
+    if (fn.selfReg != null && !fmap.has(fn.selfReg)) {
+      fmap.set(fn.selfReg, fnId);
+      fnAdded = true;
+    }
+    if (Array.isArray(fn.captures)) {
+      for (let ci = 0; ci < fn.captures.length; ci++) {
+        const c = fn.captures[ci];
+        if (!c || c.innerReg == null || fmap.has(c.innerReg)) continue;
+        const tid = staticCapturedFunctionId(c);
+        if (tid) {
+          fmap.set(c.innerReg, tid);
+          fnAdded = true;
         }
+      }
+    }
+    if (fnAdded) {
+      propagateCopies(fmap, copyPairsByFn.get(fnId));
+      const consumers = capConsumersByDef.get(fnId);
+      if (consumers) {
+        for (let ci = 0; ci < consumers.length; ci++) enqueueStaticCap(consumers[ci]);
       }
     }
   }
 
   // Local pass: collect direct instruction effects and statically resolved
-  // call edges per function.
+  // call edges per function in a single scan over each function's CFG.
   const local = new Map();
   const directEdges = new Map(); // fnId -> Set<calleeFnId>
   const localSlotKeys = new Map(); // fnId -> Set<slotKey>
   const readonlyMethodsByFn = new Map(); // fnId -> Set<string>
   const nonLocalMutEdges = new Map(); // fnId -> Set<calleeFnId> (includes static callback callees)
+  const revDirectEdges = new Map(); // calleeFnId -> Set<callerFnId>
+  const revMutEdges = new Map(); // calleeFnId -> Set<callerFnId>
+  const addRevEdge = (revMap, calleeId, callerId) => {
+    let s = revMap.get(calleeId);
+    if (!s) { s = new Set(); revMap.set(calleeId, s); }
+    s.add(callerId);
+  };
 
   for (const [fnId, fn] of byId) {
-    const funcRegToId = new Map(funcRegByFn.get(fnId) || []);
+    const funcRegToId = funcRegByFn.get(fnId);
     const capturedRegs = new Set();
     const slotKeys = new Set();
     let hasNonStaticCapture = false;
@@ -84412,16 +84445,10 @@ function computeModuleEffectSummaries(mod) {
         if (!c || c.innerReg == null) continue;
         capturedRegs.add(c.innerReg);
         if (c.slotKey) slotKeys.add(c.slotKey);
-        const staticTarget = staticCapturedFunctionId(c);
-        if (staticTarget) {
-          funcRegToId.set(c.innerReg, staticTarget);
-        } else {
+        if (!staticCapturedFunctionId(c)) {
           hasNonStaticCapture = true;
         }
       }
-    }
-    if (fn.selfReg != null) {
-      funcRegToId.set(fn.selfReg, fnId);
     }
 
     const eff = {
@@ -84440,108 +84467,68 @@ function computeModuleEffectSummaries(mod) {
     const edges = new Set();
     const mutEdges = new Set();
     const checkedRoMethods = new Set();
-    const globalNameByReg = new Map();
-    const globalProtoByReg = new Map(); // reg -> 'Object'|'Function'|'Array'|... for `X.prototype`
-    const builtinMethodByReg = new Map(); // reg -> methodName for `Object.prototype.hasOwnProperty` / `Object.hasOwnProperty` / `Function.toString`
-    const localAllocRegs = new Set();
 
     if (fn.cfg && fn.cfg.blocks) {
-      // Propagate `OP.COPY` of captured static function registers too.
-      let copyChanged = true;
-      while (copyChanged) {
-        copyChanged = false;
-        for (const [, blk] of fn.cfg.blocks) {
-          const instrs = blk.instructions || [];
-          for (let i = 0; i < instrs.length; i++) {
-            const ins = instrs[i];
-            if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
-              const tid = funcRegToId.get(ins.src);
-              if (tid && !funcRegToId.has(ins.dest)) {
-                funcRegToId.set(ins.dest, tid);
-                copyChanged = true;
-              }
-            }
-          }
-        }
-      }
+      let globalNameByReg = null;
+      let localAllocRegs = null;
+      let protoPropInstrs = null;
+      let roPropInstrs = null;
+      let writePropObjs = null;
+      let callNewInstrs = null;
+      let allocPropInstrs = null;
 
-      // Pass A: identify locally-allocated registers and clean global/builtin method refs.
+      // Single pass over all instructions in `fn.cfg.blocks`:
       for (const [, blk] of fn.cfg.blocks) {
-        const instrs = blk.instructions || [];
+        const instrs = blk.instructions;
+        if (!instrs) continue;
         for (let i = 0; i < instrs.length; i++) {
           const ins = instrs[i];
           const op = ins.op;
-          if (op === OP.GET_GLOBAL && ins.dest != null && typeof ins.name === 'string') {
-            globalNameByReg.set(ins.dest, ins.name);
-          } else if (op === OP.ALLOC && ins.dest != null &&
-              ins.kind !== 'Proxy' && ins.kind !== 'ClosureCell') {
-            localAllocRegs.add(ins.dest);
-          } else if (op === OP.GET_PROP && ins.dest != null && ins.object != null) {
-            const gn = globalNameByReg.get(ins.object);
-            if (gn && !setGlobalNames.has(gn)) {
-              if (ins.propName === 'prototype') {
-                globalProtoByReg.set(ins.dest, gn);
-              } else if (READONLY_PROTO_METHODS.has(ins.propName)) {
-                builtinMethodByReg.set(ins.dest, ins.propName);
-              }
-            } else {
-              const gp = globalProtoByReg.get(ins.object);
-              if (gp && READONLY_PROTO_METHODS.has(ins.propName)) {
-                builtinMethodByReg.set(ins.dest, ins.propName);
-              }
-            }
-          }
-        }
-      }
-      for (const [, blk] of fn.cfg.blocks) {
-        const instrs = blk.instructions || [];
-        for (let i = 0; i < instrs.length; i++) {
-          const ins = instrs[i];
-          if (ins.dest == null) continue;
-          if (ins.op === OP.NEW && ins.ctor != null) {
-            const gn = globalNameByReg.get(ins.ctor);
-            if (gn && !setGlobalNames.has(gn) && READONLY_CONSTRUCTORS.has(gn)) {
-              localAllocRegs.add(ins.dest);
-            }
-          } else if (ins.op === OP.CALL && ins.thisArg != null) {
-            const gn = globalNameByReg.get(ins.thisArg);
-            if (gn && !setGlobalNames.has(gn) &&
-                ((gn === 'Object' && ins.methodName === 'create') ||
-                 (gn === 'Array' && (ins.methodName === 'from' || ins.methodName === 'of')))) {
-              localAllocRegs.add(ins.dest);
-            }
-          }
-        }
-      }
-      let allocChanged = true;
-      while (allocChanged) {
-        allocChanged = false;
-        for (const [, blk] of fn.cfg.blocks) {
-          const instrs = blk.instructions || [];
-          for (let i = 0; i < instrs.length; i++) {
-            const ins = instrs[i];
-            if (ins.dest == null || localAllocRegs.has(ins.dest)) continue;
-            if (ins.op === OP.COPY && ins.src != null && localAllocRegs.has(ins.src)) {
-              localAllocRegs.add(ins.dest);
-              allocChanged = true;
-            } else if (ins.op === OP.PHI && Array.isArray(ins.incoming) && ins.incoming.length > 0 &&
-                ins.incoming.every(e => e && localAllocRegs.has(e.reg))) {
-              localAllocRegs.add(ins.dest);
-              allocChanged = true;
-            }
-          }
-        }
-      }
-
-      for (const [, blk] of fn.cfg.blocks) {
-        const instrs = blk.instructions || [];
-        for (let i = 0; i < instrs.length; i++) {
-          const ins = instrs[i];
-          const op = ins.op;
-          if (op === OP.GET_THIS) {
-            eff.usesThis = true;
-          } else if (op === OP.GET_GLOBAL) {
+          if (op === OP.GET_GLOBAL) {
             eff.readsGlobalHeap = true;
+            if (ins.dest != null && typeof ins.name === 'string') {
+              if (!globalNameByReg) globalNameByReg = new Map();
+              globalNameByReg.set(ins.dest, ins.name);
+            }
+          } else if (op === OP.GET_PROP) {
+            eff.accessesProps = true;
+            if (ins.dest != null && ins.object != null) {
+              if (ins.propName === 'prototype') {
+                if (!protoPropInstrs) protoPropInstrs = [];
+                protoPropInstrs.push(ins);
+              } else if (READONLY_PROTO_METHODS.has(ins.propName)) {
+                if (!roPropInstrs) roPropInstrs = [];
+                roPropInstrs.push(ins);
+              }
+            }
+          } else if (op === OP.GET_INDEX) {
+            eff.accessesProps = true;
+          } else if (op === OP.ALLOC) {
+            if (ins.dest != null && ins.kind !== 'Proxy' && ins.kind !== 'ClosureCell') {
+              if (!localAllocRegs) localAllocRegs = new Set();
+              localAllocRegs.add(ins.dest);
+            }
+          } else if (op === OP.CALL || op === OP.NEW) {
+            if (!callNewInstrs) callNewInstrs = [];
+            callNewInstrs.push(ins);
+          } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
+                     op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+            eff.accessesProps = true;
+            eff.mutatesHeap = true;
+            if (!eff.mutatesNonLocalHeap) {
+              if (!writePropObjs) writePropObjs = [];
+              writePropObjs.push(ins.object);
+            }
+            if (capturedRegs.has(ins.object)) {
+              eff.writesClosureSlots = true;
+            }
+          } else if (op === OP.COPY || op === OP.PHI) {
+            if (ins.dest != null) {
+              if (!allocPropInstrs) allocPropInstrs = [];
+              allocPropInstrs.push(ins);
+            }
+          } else if (op === OP.GET_THIS) {
+            eff.usesThis = true;
           } else if (op === OP.SET_GLOBAL) {
             eff.readsGlobalHeap = true;
             eff.writesGlobalHeap = true;
@@ -84556,84 +84543,166 @@ function computeModuleEffectSummaries(mod) {
                 if (cap && cap.slotKey) slotKeys.add(cap.slotKey);
               }
             }
-          } else if (op === OP.GET_PROP || op === OP.GET_INDEX) {
-            eff.accessesProps = true;
-          } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
-                     op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
-            eff.accessesProps = true;
+          }
+        }
+      }
+
+      // Resolve `globalProtoByReg` and `builtinMethodByReg` only when needed.
+      let globalProtoByReg = null;
+      let builtinMethodByReg = null;
+      if (globalNameByReg && protoPropInstrs) {
+        for (let i = 0; i < protoPropInstrs.length; i++) {
+          const ins = protoPropInstrs[i];
+          const gn = globalNameByReg.get(ins.object);
+          if (gn && !setGlobalNames.has(gn)) {
+            if (!globalProtoByReg) globalProtoByReg = new Map();
+            globalProtoByReg.set(ins.dest, gn);
+          }
+        }
+      }
+      if ((globalNameByReg || globalProtoByReg) && roPropInstrs) {
+        for (let i = 0; i < roPropInstrs.length; i++) {
+          const ins = roPropInstrs[i];
+          const gn = globalNameByReg ? globalNameByReg.get(ins.object) : undefined;
+          if (gn && !setGlobalNames.has(gn)) {
+            if (!builtinMethodByReg) builtinMethodByReg = new Map();
+            builtinMethodByReg.set(ins.dest, ins.propName);
+          } else if (globalProtoByReg && globalProtoByReg.has(ins.object)) {
+            if (!builtinMethodByReg) builtinMethodByReg = new Map();
+            builtinMethodByReg.set(ins.dest, ins.propName);
+          }
+        }
+      }
+
+      // Compute `localAllocRegs` fixpoint ONLY when the function has property
+      // writes that haven't already marked `mutatesNonLocalHeap`.
+      if (writePropObjs && !eff.mutatesNonLocalHeap) {
+        if (callNewInstrs && globalNameByReg) {
+          for (let i = 0; i < callNewInstrs.length; i++) {
+            const ins = callNewInstrs[i];
+            if (ins.dest == null) continue;
+            if (ins.op === OP.NEW && ins.ctor != null) {
+              const gn = globalNameByReg.get(ins.ctor);
+              if (gn && !setGlobalNames.has(gn) && READONLY_CONSTRUCTORS.has(gn)) {
+                if (!localAllocRegs) localAllocRegs = new Set();
+                localAllocRegs.add(ins.dest);
+              }
+            } else if (ins.op === OP.CALL && ins.thisArg != null) {
+              const gn = globalNameByReg.get(ins.thisArg);
+              if (gn && !setGlobalNames.has(gn) &&
+                  ((gn === 'Object' && ins.methodName === 'create') ||
+                   (gn === 'Array' && (ins.methodName === 'from' || ins.methodName === 'of')))) {
+                if (!localAllocRegs) localAllocRegs = new Set();
+                localAllocRegs.add(ins.dest);
+              }
+            }
+          }
+        }
+        if (localAllocRegs && allocPropInstrs) {
+          let allocChanged = true;
+          while (allocChanged) {
+            allocChanged = false;
+            for (let i = 0; i < allocPropInstrs.length; i++) {
+              const ins = allocPropInstrs[i];
+              if (localAllocRegs.has(ins.dest)) continue;
+              if (ins.op === OP.COPY) {
+                if (ins.src != null && localAllocRegs.has(ins.src)) {
+                  localAllocRegs.add(ins.dest);
+                  allocChanged = true;
+                }
+              } else if (Array.isArray(ins.incoming) && ins.incoming.length > 0) {
+                let allLocal = true;
+                for (let j = 0; j < ins.incoming.length; j++) {
+                  const e = ins.incoming[j];
+                  if (!e || !localAllocRegs.has(e.reg)) { allLocal = false; break; }
+                }
+                if (allLocal) {
+                  localAllocRegs.add(ins.dest);
+                  allocChanged = true;
+                }
+              }
+            }
+          }
+        }
+        for (let i = 0; i < writePropObjs.length; i++) {
+          if (!localAllocRegs || !localAllocRegs.has(writePropObjs[i])) {
+            eff.mutatesNonLocalHeap = true;
+            break;
+          }
+        }
+      }
+
+      // Inspect `CALL` and `NEW` instructions.
+      if (callNewInstrs) {
+        for (let i = 0; i < callNewInstrs.length; i++) {
+          const ins = callNewInstrs[i];
+          const op = ins.op;
+          const targetId = (op === OP.CALL && ins.thisArg == null && ins.callee != null)
+            ? funcRegToId.get(ins.callee)
+            : null;
+          if (targetId && byId.has(targetId)) {
+            edges.add(targetId);
+            mutEdges.add(targetId);
+          } else {
+            // Indirect, method, constructor, or external call: conservatively
+            // assume it may read globals/closures or mutate heap. Note: we do
+            // NOT set `writesGlobalHeap` or `writesClosureSlots` on unknown
+            // method calls (e.g. `c.toUpperCase()`) so callback purity checks
+            // still run dynamic verification instead of false-rejecting pure
+            // string helpers.
+            eff.invokesDynamic = true;
+            eff.readsGlobalHeap = true;
+            eff.readsClosureSlots = true;
             eff.mutatesHeap = true;
-            if (!localAllocRegs.has(ins.object)) {
-              eff.mutatesNonLocalHeap = true;
-            }
-            if (capturedRegs.has(ins.object)) {
-              eff.writesClosureSlots = true;
-            }
-          } else if (op === OP.CALL || op === OP.NEW) {
-            const targetId = (op === OP.CALL && ins.thisArg == null && ins.callee != null)
-              ? funcRegToId.get(ins.callee)
+            const recvGlobal = (op === OP.CALL && ins.thisArg != null && globalNameByReg)
+              ? globalNameByReg.get(ins.thisArg)
               : null;
-            if (targetId && byId.has(targetId)) {
-              edges.add(targetId);
-              mutEdges.add(targetId);
-            } else {
-              // Indirect, method, constructor, or external call: conservatively
-              // assume it may read globals/closures or mutate heap. Note: we do
-              // NOT set `writesGlobalHeap` or `writesClosureSlots` on unknown
-              // method calls (e.g. `c.toUpperCase()`) so callback purity checks
-              // still run dynamic verification instead of false-rejecting pure
-              // string helpers.
-              eff.invokesDynamic = true;
-              eff.readsGlobalHeap = true;
-              eff.readsClosureSlots = true;
-              eff.mutatesHeap = true;
-              const recvGlobal = (op === OP.CALL && ins.thisArg != null) ? globalNameByReg.get(ins.thisArg) : null;
-              const knownSafeMethods = (recvGlobal && !setGlobalNames.has(recvGlobal))
-                ? NON_CALLBACK_GLOBAL_METHODS[recvGlobal]
-                : null;
-              if (!(knownSafeMethods && typeof ins.methodName === 'string' && knownSafeMethods.has(ins.methodName))) {
-                eff.callsDynamicUserFn = true;
+            const knownSafeMethods = (recvGlobal && !setGlobalNames.has(recvGlobal))
+              ? NON_CALLBACK_GLOBAL_METHODS[recvGlobal]
+              : null;
+            if (!(knownSafeMethods && typeof ins.methodName === 'string' && knownSafeMethods.has(ins.methodName))) {
+              eff.callsDynamicUserFn = true;
+            }
+            let callIsReadonly = false;
+            if (op === OP.NEW && ins.ctor != null) {
+              const ctorG = globalNameByReg ? globalNameByReg.get(ins.ctor) : null;
+              if (ctorG && !setGlobalNames.has(ctorG) && READONLY_CONSTRUCTORS.has(ctorG)) {
+                callIsReadonly = true;
               }
-              let callIsReadonly = false;
-              if (op === OP.NEW && ins.ctor != null) {
-                const ctorG = globalNameByReg.get(ins.ctor);
-                if (ctorG && !setGlobalNames.has(ctorG) && READONLY_CONSTRUCTORS.has(ctorG)) {
+            } else if (op === OP.CALL) {
+              const roGlobal = (recvGlobal && !setGlobalNames.has(recvGlobal)) ? READONLY_GLOBAL_METHODS[recvGlobal] : null;
+              if (roGlobal && typeof ins.methodName === 'string' && roGlobal.has(ins.methodName)) {
+                callIsReadonly = true;
+                checkedRoMethods.add(ins.methodName);
+              } else if (recvGlobal === 'Array' && !setGlobalNames.has('Array') && ins.methodName === 'from') {
+                const args = Array.isArray(ins.args) ? ins.args : [];
+                if (args.length <= 1) {
                   callIsReadonly = true;
+                  checkedRoMethods.add('from');
+                } else if (args.length >= 2 && funcRegToId.has(args[1])) {
+                  callIsReadonly = true;
+                  checkedRoMethods.add('from');
+                  mutEdges.add(funcRegToId.get(args[1]));
                 }
-              } else if (op === OP.CALL) {
-                const roGlobal = (recvGlobal && !setGlobalNames.has(recvGlobal)) ? READONLY_GLOBAL_METHODS[recvGlobal] : null;
-                if (roGlobal && typeof ins.methodName === 'string' && roGlobal.has(ins.methodName)) {
-                  callIsReadonly = true;
-                  checkedRoMethods.add(ins.methodName);
-                } else if (recvGlobal === 'Array' && !setGlobalNames.has('Array') && ins.methodName === 'from') {
-                  const args = Array.isArray(ins.args) ? ins.args : [];
-                  if (args.length <= 1) {
-                    callIsReadonly = true;
-                    checkedRoMethods.add('from');
-                  } else if (args.length >= 2 && funcRegToId.has(args[1])) {
-                    callIsReadonly = true;
-                    checkedRoMethods.add('from');
-                    mutEdges.add(funcRegToId.get(args[1]));
-                  }
-                } else if (ins.thisArg != null && (ins.methodName === 'call' || ins.methodName === 'apply') &&
-                    builtinMethodByReg.has(ins.thisArg)) {
-                  callIsReadonly = true;
-                  checkedRoMethods.add(ins.methodName);
-                  checkedRoMethods.add(builtinMethodByReg.get(ins.thisArg));
-                } else if (ins.thisArg != null && typeof ins.methodName === 'string' &&
-                    READONLY_PROTO_METHODS.has(ins.methodName)) {
-                  callIsReadonly = true;
-                  checkedRoMethods.add(ins.methodName);
-                } else if (ins.thisArg != null && typeof ins.methodName === 'string' &&
-                    READONLY_CALLBACK_PROTO_METHODS.has(ins.methodName) &&
-                    Array.isArray(ins.args) && ins.args.length >= 1 && funcRegToId.has(ins.args[0])) {
-                  callIsReadonly = true;
-                  checkedRoMethods.add(ins.methodName);
-                  mutEdges.add(funcRegToId.get(ins.args[0]));
-                }
+              } else if (ins.thisArg != null && (ins.methodName === 'call' || ins.methodName === 'apply') &&
+                  builtinMethodByReg && builtinMethodByReg.has(ins.thisArg)) {
+                callIsReadonly = true;
+                checkedRoMethods.add(ins.methodName);
+                checkedRoMethods.add(builtinMethodByReg.get(ins.thisArg));
+              } else if (ins.thisArg != null && typeof ins.methodName === 'string' &&
+                  READONLY_PROTO_METHODS.has(ins.methodName)) {
+                callIsReadonly = true;
+                checkedRoMethods.add(ins.methodName);
+              } else if (ins.thisArg != null && typeof ins.methodName === 'string' &&
+                  READONLY_CALLBACK_PROTO_METHODS.has(ins.methodName) &&
+                  Array.isArray(ins.args) && ins.args.length >= 1 && funcRegToId.has(ins.args[0])) {
+                callIsReadonly = true;
+                checkedRoMethods.add(ins.methodName);
+                mutEdges.add(funcRegToId.get(ins.args[0]));
               }
-              if (!callIsReadonly) {
-                eff.mutatesNonLocalHeap = true;
-              }
+            }
+            if (!callIsReadonly) {
+              eff.mutatesNonLocalHeap = true;
             }
           }
         }
@@ -84646,58 +84715,81 @@ function computeModuleEffectSummaries(mod) {
     nonLocalMutEdges.set(fnId, mutEdges);
     readonlyMethodsByFn.set(fnId, checkedRoMethods);
     localSlotKeys.set(fnId, slotKeys);
+    for (const calleeId of edges) addRevEdge(revDirectEdges, calleeId, fnId);
+    for (const calleeId of mutEdges) addRevEdge(revMutEdges, calleeId, fnId);
   }
 
-  // Iterative fixed-point propagation along direct static call edges.
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const [fnId, eff] of local) {
-      const edges = directEdges.get(fnId);
-      const myKeys = localSlotKeys.get(fnId);
-      if (edges && edges.size > 0) {
-        for (const calleeId of edges) {
-          const ce = local.get(calleeId);
-          if (!ce) continue;
-          if (ce.readsGlobalHeap && !eff.readsGlobalHeap) { eff.readsGlobalHeap = true; changed = true; }
-          if (ce.writesGlobalHeap && !eff.writesGlobalHeap) { eff.writesGlobalHeap = true; changed = true; }
-          if (ce.readsClosureSlots && !eff.readsClosureSlots) { eff.readsClosureSlots = true; changed = true; }
-          if (ce.writesClosureSlots && !eff.writesClosureSlots) { eff.writesClosureSlots = true; changed = true; }
-          if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; changed = true; }
-          if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; changed = true; }
-          if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; changed = true; }
-          if (ce.callsDynamicUserFn && !eff.callsDynamicUserFn) { eff.callsDynamicUserFn = true; changed = true; }
-          if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; changed = true; }
-          if (!eff.callsDynamicUserFn) {
-            const cKeys = localSlotKeys.get(calleeId);
-            if (cKeys && cKeys.size > 0) {
-              for (const sk of cKeys) {
-                if (!myKeys.has(sk)) { myKeys.add(sk); changed = true; }
-              }
+  // Worklist fixed-point propagation along direct static call edges.
+  const fpQueue = [];
+  const inFpQueue = new Set();
+  const enqueueFp = (id) => {
+    if (!inFpQueue.has(id)) {
+      inFpQueue.add(id);
+      fpQueue.push(id);
+    }
+  };
+  for (const [fnId] of local) {
+    const edges = directEdges.get(fnId);
+    const mEdges = nonLocalMutEdges.get(fnId);
+    if ((edges && edges.size > 0) || (mEdges && mEdges.size > 0)) {
+      enqueueFp(fnId);
+    }
+  }
+  for (let qi = 0; qi < fpQueue.length; qi++) {
+    const fnId = fpQueue[qi];
+    inFpQueue.delete(fnId);
+    const eff = local.get(fnId);
+    let fnChanged = false;
+    const edges = directEdges.get(fnId);
+    const myKeys = localSlotKeys.get(fnId);
+    if (edges && edges.size > 0) {
+      for (const calleeId of edges) {
+        const ce = local.get(calleeId);
+        if (!ce) continue;
+        if (ce.readsGlobalHeap && !eff.readsGlobalHeap) { eff.readsGlobalHeap = true; fnChanged = true; }
+        if (ce.writesGlobalHeap && !eff.writesGlobalHeap) { eff.writesGlobalHeap = true; fnChanged = true; }
+        if (ce.readsClosureSlots && !eff.readsClosureSlots) { eff.readsClosureSlots = true; fnChanged = true; }
+        if (ce.writesClosureSlots && !eff.writesClosureSlots) { eff.writesClosureSlots = true; fnChanged = true; }
+        if (ce.mutatesHeap && !eff.mutatesHeap) { eff.mutatesHeap = true; fnChanged = true; }
+        if (ce.accessesProps && !eff.accessesProps) { eff.accessesProps = true; fnChanged = true; }
+        if (ce.invokesDynamic && !eff.invokesDynamic) { eff.invokesDynamic = true; fnChanged = true; }
+        if (ce.callsDynamicUserFn && !eff.callsDynamicUserFn) { eff.callsDynamicUserFn = true; fnChanged = true; }
+        if (ce.hasNestedFunc && !eff.hasNestedFunc) { eff.hasNestedFunc = true; fnChanged = true; }
+        if (!eff.callsDynamicUserFn) {
+          const cKeys = localSlotKeys.get(calleeId);
+          if (cKeys && cKeys.size > 0) {
+            for (const sk of cKeys) {
+              if (!myKeys.has(sk)) { myKeys.add(sk); fnChanged = true; }
             }
           }
         }
       }
-      const mEdges = nonLocalMutEdges.get(fnId);
-      if (mEdges && mEdges.size > 0) {
-        const myRo = readonlyMethodsByFn.get(fnId);
-        for (const calleeId of mEdges) {
-          const ce = local.get(calleeId);
-          if (!ce) continue;
-          if (ce.mutatesNonLocalHeap && !eff.mutatesNonLocalHeap) {
-            eff.mutatesNonLocalHeap = true;
-            changed = true;
-          }
-          if (!eff.mutatesNonLocalHeap) {
-            const cRo = readonlyMethodsByFn.get(calleeId);
-            if (cRo && cRo.size > 0) {
-              for (const mn of cRo) {
-                if (!myRo.has(mn)) { myRo.add(mn); changed = true; }
-              }
+    }
+    const mEdges = nonLocalMutEdges.get(fnId);
+    if (mEdges && mEdges.size > 0) {
+      const myRo = readonlyMethodsByFn.get(fnId);
+      for (const calleeId of mEdges) {
+        const ce = local.get(calleeId);
+        if (!ce) continue;
+        if (ce.mutatesNonLocalHeap && !eff.mutatesNonLocalHeap) {
+          eff.mutatesNonLocalHeap = true;
+          fnChanged = true;
+        }
+        if (!eff.mutatesNonLocalHeap) {
+          const cRo = readonlyMethodsByFn.get(calleeId);
+          if (cRo && cRo.size > 0) {
+            for (const mn of cRo) {
+              if (!myRo.has(mn)) { myRo.add(mn); fnChanged = true; }
             }
           }
         }
       }
+    }
+    if (fnChanged) {
+      const dCallers = revDirectEdges.get(fnId);
+      if (dCallers) for (const cid of dCallers) enqueueFp(cid);
+      const mCallers = revMutEdges.get(fnId);
+      if (mCallers) for (const cid of mCallers) enqueueFp(cid);
     }
   }
 
