@@ -399,89 +399,104 @@ function createCallSites(deps) {
     return finalResult;
   }
 
+  const USER_CLOSURE_RESOLVED_META = Object.freeze({
+    isUserClosure: true,
+    targetType: null,
+    prop: null,
+    effect: null,
+    returnType: null,
+  });
+  const EMPTY_RESOLVED_META = Object.freeze({
+    isUserClosure: false,
+    targetType: null,
+    prop: null,
+    effect: null,
+    returnType: null,
+  });
+
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
     const effType = (thisValue && thisValue.typeName) ||
       (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType) || null;
-    const text = effMethod
-      ? (effType ? effType + '.' + effMethod : effMethod)
-      : (instr.calleeName || '<anonymous>');
 
     // TypeDB-driven API classification (single source of truth for all consumers —
     // eliminates bare string name-matching FPs on shadowed globals or plain objects).
-    const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
-    const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
-    const allUserClosures = calleeVariants.length > 0 &&
-      calleeVariants.every(cv => cv && cv.kind === D.V.CLOSURE);
+    let allUserClosures = false;
     let resolvedMeta = null;
-    if (!allUserClosures && ctx.typeDB) {
-      let targetType = null;
-      let prop = null;
-      let effect = null;
-      let returnType = null;
-      const argStrings = argValues.map(a =>
-        (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
-      for (const cv of calleeVariants) {
-        if (cv && cv.kind === D.V.CLOSURE) continue;
-        for (const tv of thisVariants) {
-          const res = resolveCallDescriptor(ctx.typeDB, instr, cv, tv, !!isConstruct);
-          if (res && res.desc) {
-            if (!targetType) targetType = res.targetType || null;
-            if (!prop) prop = res.prop || null;
-            if (!effect && res.desc.effect) effect = res.desc.effect;
-            if (!returnType && res.desc.returnType) {
-              returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+    if (callee && callee.kind === D.V.CLOSURE) {
+      allUserClosures = true;
+      resolvedMeta = USER_CLOSURE_RESOLVED_META;
+    } else {
+      const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
+      allUserClosures = calleeVariants.length > 0 &&
+        calleeVariants.every(cv => cv && cv.kind === D.V.CLOSURE);
+      if (allUserClosures) {
+        resolvedMeta = USER_CLOSURE_RESOLVED_META;
+      } else if (ctx.typeDB) {
+        const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+        let targetType = null;
+        let prop = null;
+        let effect = null;
+        let returnType = null;
+        const argStrings = argValues.map(a =>
+          (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+        for (let ci = 0; ci < calleeVariants.length; ci++) {
+          const cv = calleeVariants[ci];
+          if (cv && cv.kind === D.V.CLOSURE) continue;
+          for (let ti = 0; ti < thisVariants.length; ti++) {
+            const tv = thisVariants[ti];
+            const res = resolveCallDescriptor(ctx.typeDB, instr, cv, tv, !!isConstruct);
+            if (res && res.desc) {
+              if (!targetType) targetType = res.targetType || null;
+              if (!prop) prop = res.prop || null;
+              if (!effect && res.desc.effect) effect = res.desc.effect;
+              if (!returnType && res.desc.returnType) {
+                returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+              }
+              continue;
             }
-            continue;
-          }
-          // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
-          // unannotated DOM element parameters like `a.setAttribute("href", tainted)`):
-          // ONLY when the receiver is truly unknown (`Opaque(typeName:null)` or `Top`)
-          // — NEVER for plain JS Objects, primitives, or user Closures!
-          if (!isConstruct && instr && instr.methodName && tv &&
-              ((tv.kind === D.V.OPAQUE && !tv.typeName) || tv.kind === D.V.TOP)) {
-            const domOwners = (instr.methodName === 'createContextualFragment')
-              ? ['Range']
-              : ((instr.methodName === 'setAttribute' || instr.methodName === 'setAttributeNS' ||
-                  instr.methodName === 'insertAdjacentHTML' || instr.methodName === 'setHTMLUnsafe')
-                ? ['Element']
-                : null);
-            if (domOwners) {
-              for (const owner of domOwners) {
-                const d = TDB.lookupMethod(ctx.typeDB, owner, instr.methodName);
-                if (d) {
-                  if (!targetType) targetType = owner;
-                  if (!prop) prop = instr.methodName;
-                  if (!effect && d.effect) effect = d.effect;
-                  if (!returnType && d.returnType) {
-                    returnType = TDB.resolveReturnType(d, argStrings) || null;
+            // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
+            // unannotated DOM element parameters like `a.setAttribute("href", tainted)`):
+            // ONLY when the receiver is truly unknown (`Opaque(typeName:null)` or `Top`)
+            // — NEVER for plain JS Objects, primitives, or user Closures!
+            if (!isConstruct && instr && instr.methodName && tv &&
+                ((tv.kind === D.V.OPAQUE && !tv.typeName) || tv.kind === D.V.TOP)) {
+              const domOwners = (instr.methodName === 'createContextualFragment')
+                ? ['Range']
+                : ((instr.methodName === 'setAttribute' || instr.methodName === 'setAttributeNS' ||
+                    instr.methodName === 'insertAdjacentHTML' || instr.methodName === 'setHTMLUnsafe')
+                  ? ['Element']
+                  : null);
+              if (domOwners) {
+                for (let oi = 0; oi < domOwners.length; oi++) {
+                  const owner = domOwners[oi];
+                  const d = TDB.lookupMethod(ctx.typeDB, owner, instr.methodName);
+                  if (d) {
+                    if (!targetType) targetType = owner;
+                    if (!prop) prop = instr.methodName;
+                    if (!effect && d.effect) effect = d.effect;
+                    if (!returnType && d.returnType) {
+                      returnType = TDB.resolveReturnType(d, argStrings) || null;
+                    }
+                    break;
                   }
-                  break;
                 }
               }
             }
           }
         }
+        if (targetType || effect) {
+          resolvedMeta = Object.freeze({
+            isUserClosure: false,
+            targetType,
+            prop,
+            effect: effect || null,
+            returnType: returnType || null,
+          });
+        }
       }
-      if (targetType || effect) {
-        resolvedMeta = Object.freeze({
-          isUserClosure: false,
-          targetType,
-          prop,
-          effect: effect || null,
-          returnType: returnType || null,
-        });
-      }
-    }
-    if (!resolvedMeta) {
-      resolvedMeta = Object.freeze({
-        isUserClosure: allUserClosures,
-        targetType: null,
-        prop: null,
-        effect: null,
-        returnType: null,
-      });
+      if (!resolvedMeta) resolvedMeta = EMPTY_RESOLVED_META;
     }
 
     // Only snapshot deep heap fields on arguments for TypeDB effect calls
@@ -491,15 +506,12 @@ function createCallSites(deps) {
     // snapshots on `trace.calls`.
     const needsHeapSnapshot = !!(resolvedMeta.effect != null &&
       resolvedMeta.effect.kind !== 'code-eval' && state && state.heap);
-    const snappedArgs = needsHeapSnapshot
-      ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
-      : argValues.slice();
 
     // Incremental deduplication by `(file:pos | typeName | methodOrCalleeName)`
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
     let xhrExtraKey = '';
-    if (resolvedMeta && resolvedMeta.effect &&
+    if (resolvedMeta.effect &&
         resolvedMeta.effect.transport === 'XMLHttpRequest' &&
         resolvedMeta.effect.xhrOp === 'setRequestHeader' &&
         argValues.length > 0 && argValues[0] &&
@@ -511,13 +523,16 @@ function createCallSites(deps) {
       '|' + (effMethod || instr.calleeName || '') +
       '|' + (isConstruct ? '1' : '0') +
       xhrExtraKey;
-    if (resolvedMeta && resolvedMeta.effect) {
+    if (resolvedMeta.effect) {
       ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
       ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
+      const snappedArgs = needsHeapSnapshot
+        ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
+        : argValues;
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
@@ -570,7 +585,7 @@ function createCallSites(deps) {
           }
         }
       }
-      if (resolvedMeta && prev.resolved) {
+      if (resolvedMeta && prev.resolved && prev.resolved !== resolvedMeta) {
         const pr = prev.resolved;
         const nextUser = !!(pr.isUserClosure && resolvedMeta.isUserClosure);
         const nextType = pr.targetType || resolvedMeta.targetType || null;
@@ -595,6 +610,12 @@ function createCallSites(deps) {
       return;
     }
 
+    const text = effMethod
+      ? (effType ? effType + '.' + effMethod : effMethod)
+      : (instr.calleeName || '<anonymous>');
+    const snappedArgs = needsHeapSnapshot
+      ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
+      : argValues.slice();
     const rec = {
       callee: {
         text,

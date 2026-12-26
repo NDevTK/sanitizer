@@ -726,6 +726,95 @@ function sha256B64(str) {
 // so output is bit-for-bit identical to a fresh traversal from `root`.
 // Any node whose raw descriptor exceeds 96 characters is Merkle-compressed with
 // SHA-256 (`#H:<base64url>`) so fingerprint size stays O(1) at arbitrary depth.
+function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
+  const k = v.kind;
+  const labelPart = (v.labels && v.labels.size > 0)
+    ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
+    : '';
+  const sanPart = (v.sanitizedFor && v.sanitizedFor.size > 0)
+    ? ':S[' + Array.from(v.sanitizedFor).sort().join(',') + ']'
+    : '';
+  const formPart = (!ignoreFormulas && v.formula && v.formula.expr)
+    ? (v.formula.witnessOnly ? ':WF[' : ':F[') + v.formula.expr + ']'
+    : '';
+  const metaPart = labelPart + sanPart;
+  let out;
+  switch (k) {
+    case V.BOTTOM:   out = '_'; break;
+    case V.TOP:      out = 'T' + metaPart + formPart; break;
+    case V.CONCRETE: out = 'c:' + canonKey(v.value) + metaPart; break;
+    case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart; break;
+    case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart; break;
+    case V.STR_PATTERN: {
+      const p = v.pattern || {};
+      out = 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
+      break;
+    }
+    case V.BOUND_METHOD:
+      out = 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
+      break;
+    case V.KEY_LIST:
+      out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
+      break;
+    case V.OPAQUE: {
+      const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
+      const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
+      const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
+      const tnPart = (v.typeNames && v.typeNames.size > 0)
+        ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+        : '';
+      const spPart = v.strPattern
+        ? ':SP[' + strPatternKey(v.strPattern) + ']'
+        : '';
+      const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
+        ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
+        : '';
+      const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+      const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
+      const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
+      const kdPart = v.keyDerive
+        ? ':KD[' + v.keyDerive.baseId + ':' + v.keyDerive.extraMin + ':' + (v.keyDerive.exactLen ? 1 : 0) + ':' + (v.keyDerive.pre == null ? '*' : v.keyDerive.pre) + ':' + (v.keyDerive.suf == null ? '*' : v.keyDerive.suf) + ']'
+        : '';
+      const jpPart = v.jsonDecoded
+        ? (v.jsonDepth
+          ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
+          : ':JD')
+        : (v.jsonOrProto ? ':JP' : '');
+      const nnPart = v.notNull ? ':NN' : '';
+      const oonPart = v.objectOrNull ? ':OON' : '';
+      const naPart = v.notArray ? ':NA' : '';
+      const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+      const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+      const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
+        ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
+        : '';
+      const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
+        ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
+        : '';
+      const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+      const dePart = v.domEmpty ? ':DE' : '';
+      const dmPart = v.domMainDoc ? ':DM' : '';
+      const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + metaPart + formPart;
+      break;
+    }
+    case V.OBJECT: {
+      const tnPart = (v.typeNames && v.typeNames.size > 0)
+        ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+        : '';
+      const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+      const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+      out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + vidPart + metaPart;
+      break;
+    }
+    default:
+      out = String(k) + metaPart;
+      break;
+  }
+  return out.length > 96 ? ('#H:' + sha256B64(out)) : out;
+}
+
 function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
   if (!root) return 'none';
   const cache = ignoreFormulas
@@ -733,6 +822,13 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
     : (ignoreAssumptions ? _fpCacheNoAsm : _fpCache);
   const rootHit = cache.get(root);
   if (rootHit !== undefined) return rootHit;
+  const rk = root.kind;
+  if (rk !== V.CLOSURE && rk !== V.DISJUNCT &&
+      !(rk === V.OPAQUE && (root.resolutionValue || root.rejectionValue))) {
+    const out = formatLeafValueFingerprint(root, ignoreAssumptions, ignoreFormulas);
+    if (typeof root === 'object') cache.set(root, out);
+    return out;
+  }
   const rootCache = ignoreFormulas
     ? (ignoreAssumptions ? _fpRootCacheNoAsmNoForm : _fpRootCacheNoForm)
     : (ignoreAssumptions ? _fpRootCacheNoAsm : _fpRootCache);
@@ -746,6 +842,14 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
     const v = stack[stack.length - 1];
     if (!v || memo.has(v) || cache.has(v)) { stack.pop(); continue; }
     const k = v.kind;
+    if (k !== V.CLOSURE && k !== V.DISJUNCT &&
+        !(k === V.OPAQUE && (v.resolutionValue || v.rejectionValue))) {
+      stack.pop();
+      const leafOut = formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas);
+      memo.set(v, leafOut);
+      if (typeof v === 'object') cache.set(v, leafOut);
+      continue;
+    }
     let pending = false;
     if (!active.has(v)) {
       active.add(v);
@@ -794,93 +898,58 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
       : '';
     const metaPart = labelPart + sanPart;
     let out;
-    switch (k) {
-      case V.BOTTOM:   out = '_'; break;
-      case V.TOP:      out = 'T' + metaPart + formPart; break;
-      case V.CONCRETE: out = 'c:' + canonKey(v.value) + metaPart; break;
-      case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart; break;
-      case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart; break;
-      case V.STR_PATTERN: {
-        const p = v.pattern || {};
-        out = 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
-        break;
-      }
-      case V.BOUND_METHOD:
-        out = 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
-        break;
-      case V.KEY_LIST:
-        out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
-        break;
-      case V.OPAQUE: {
-        const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
-        const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
-        const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
-        const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
-        const tnPart = (v.typeNames && v.typeNames.size > 0)
-          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
-          : '';
-        const spPart = v.strPattern
-          ? ':SP[' + strPatternKey(v.strPattern) + ']'
-          : '';
-        const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
-          ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
-          : '';
-        const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
-        const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
-        const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
-        const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
-        const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
-        const kdPart = v.keyDerive
-          ? ':KD[' + v.keyDerive.baseId + ':' + v.keyDerive.extraMin + ':' + (v.keyDerive.exactLen ? 1 : 0) + ':' + (v.keyDerive.pre == null ? '*' : v.keyDerive.pre) + ':' + (v.keyDerive.suf == null ? '*' : v.keyDerive.suf) + ']'
-          : '';
-        const jpPart = v.jsonDecoded
-          ? (v.jsonDepth
-            ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
-            : ':JD')
-          : (v.jsonOrProto ? ':JP' : '');
-        const nnPart = v.notNull ? ':NN' : '';
-        const oonPart = v.objectOrNull ? ':OON' : '';
-        const naPart = v.notArray ? ':NA' : '';
-        const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
-        const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
-        const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
-          ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
-          : '';
-        const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
-          ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
-          : '';
-        const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
-        const dePart = v.domEmpty ? ':DE' : '';
-        const dmPart = v.domMainDoc ? ':DM' : '';
-        const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
-        break;
-      }
-      case V.OBJECT: {
-        const tnPart = (v.typeNames && v.typeNames.size > 0)
-          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
-          : '';
-        const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
-        const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
-        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + vidPart + metaPart;
-        break;
-      }
-      case V.CLOSURE: {
-        const capPart = (v.captures && v.captures.length > 0)
-          ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'
-          : '';
-        const fcPart = v.fnCell ? ':FC[' + v.fnCell + ']' : '';
-        out = 'f:' + v.functionId + fcPart + capPart + metaPart;
-        break;
-      }
-      case V.DISJUNCT: {
-        const parts = v.variants.map(fpOf).sort();
-        out = 'D[' + parts.join('|') + ']' + metaPart + formPart;
-        break;
-      }
-      default:
-        out = String(k) + metaPart;
-        break;
+    if (k === V.OPAQUE) {
+      const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
+      const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
+      const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
+      const tnPart = (v.typeNames && v.typeNames.size > 0)
+        ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+        : '';
+      const spPart = v.strPattern
+        ? ':SP[' + strPatternKey(v.strPattern) + ']'
+        : '';
+      const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
+        ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
+        : '';
+      const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
+      const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
+      const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+      const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
+      const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
+      const kdPart = v.keyDerive
+        ? ':KD[' + v.keyDerive.baseId + ':' + v.keyDerive.extraMin + ':' + (v.keyDerive.exactLen ? 1 : 0) + ':' + (v.keyDerive.pre == null ? '*' : v.keyDerive.pre) + ':' + (v.keyDerive.suf == null ? '*' : v.keyDerive.suf) + ']'
+        : '';
+      const jpPart = v.jsonDecoded
+        ? (v.jsonDepth
+          ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
+          : ':JD')
+        : (v.jsonOrProto ? ':JP' : '');
+      const nnPart = v.notNull ? ':NN' : '';
+      const oonPart = v.objectOrNull ? ':OON' : '';
+      const naPart = v.notArray ? ':NA' : '';
+      const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+      const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+      const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
+        ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
+        : '';
+      const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
+        ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
+        : '';
+      const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+      const dePart = v.domEmpty ? ':DE' : '';
+      const dmPart = v.domMainDoc ? ':DM' : '';
+      const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
+    } else if (k === V.CLOSURE) {
+      const capPart = (v.captures && v.captures.length > 0)
+        ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'
+        : '';
+      const fcPart = v.fnCell ? ':FC[' + v.fnCell + ']' : '';
+      out = 'f:' + v.functionId + fcPart + capPart + metaPart;
+    } else {
+      const parts = v.variants.map(fpOf).sort();
+      out = 'D[' + parts.join('|') + ']' + metaPart + formPart;
     }
     if (out.length > 96) out = '#H:' + sha256B64(out);
     memo.set(v, out);

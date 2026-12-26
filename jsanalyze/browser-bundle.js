@@ -22658,137 +22658,145 @@ function addLabelsInto(target, labels) {
   for (const l of labels) target.add(l);
 }
 
-function addRegLabels(state, reg, out) {
-  if (reg == null) return out;
+function addRegLabelsFast(state, reg, cur) {
+  if (reg == null) return cur;
   const v = D.getReg(state, reg);
-  if (!v || !v.labels || v.labels.size === 0) return out;
-  if (!out) out = new Set();
-  addLabelsInto(out, v.labels);
-  return out;
+  const ls = v && v.labels;
+  if (!ls || ls.size === 0) return cur;
+  if (!cur) return ls;
+  if (cur === ls) return cur;
+  for (const l of ls) {
+    if (!cur.has(l)) {
+      const dst = new Set(cur);
+      for (const l2 of ls) dst.add(l2);
+      return dst;
+    }
+  }
+  return cur;
 }
 
-// Allocation-free fast path when an instruction touches zero tainted values.
+// Allocation-free fast path when an instruction touches zero tainted values
+// or a single label set (the overwhelmingly common case).
 function collectInstrDataLabels(state, instr) {
   if (!state || !instr) return null;
+  const op = instr.op;
+  if (op === OP.FUNC || op === OP.PHI) return null;
+  if (op === OP.CONST || op === OP.GET_GLOBAL || op === OP.GET_THIS ||
+      op === OP.GET_ARGS || op === OP.OPAQUE) {
+    if (instr.dest == null) return null;
+    const v = D.getReg(state, instr.dest);
+    return (v && v.labels && v.labels.size > 0) ? v.labels : null;
+  }
+  if (op === OP.SET_GLOBAL) {
+    if (instr.value == null) return null;
+    const v = D.getReg(state, instr.value);
+    return (v && v.labels && v.labels.size > 0) ? v.labels : null;
+  }
   let out = null;
-  switch (instr.op) {
-    // Function declarations capturing a tainted outer binding do not execute
-    // their body at declaration time; reachable uses inside the body are recorded
-    // when the function actually runs.
-    case OP.FUNC:
-    case OP.PHI:
-      return null;
-    case OP.CONST:
-    case OP.GET_GLOBAL:
-    case OP.GET_THIS:
-    case OP.GET_ARGS:
-    case OP.OPAQUE:
-      return instr.dest != null ? addRegLabels(state, instr.dest, null) : null;
+  switch (op) {
     case OP.BIN_OP:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.left, out);
-      return addRegLabels(state, instr.right, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.left, out);
+      return addRegLabelsFast(state, instr.right, out);
     case OP.UN_OP:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      return addRegLabels(state, instr.operand, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      return addRegLabelsFast(state, instr.operand, out);
     case OP.GET_PROP:
     case OP.DELETE_PROP:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      return addRegLabels(state, instr.object, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      return addRegLabelsFast(state, instr.object, out);
     case OP.GET_INDEX:
     case OP.DELETE_INDEX:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.object, out);
-      return addRegLabels(state, instr.key, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.object, out);
+      return addRegLabelsFast(state, instr.key, out);
     case OP.SET_PROP:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.object, out);
-      return addRegLabels(state, instr.value, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.object, out);
+      return addRegLabelsFast(state, instr.value, out);
     case OP.SET_INDEX:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.object, out);
-      out = addRegLabels(state, instr.key, out);
-      return addRegLabels(state, instr.value, out);
-    case OP.SET_GLOBAL:
-      return addRegLabels(state, instr.value, null);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.object, out);
+      out = addRegLabelsFast(state, instr.key, out);
+      return addRegLabelsFast(state, instr.value, out);
     case OP.CALL:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.callee, out);
-      out = addRegLabels(state, instr.thisArg, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.callee, out);
+      out = addRegLabelsFast(state, instr.thisArg, out);
       if (Array.isArray(instr.args)) {
-        for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
+        for (let i = 0; i < instr.args.length; i++) out = addRegLabelsFast(state, instr.args[i], out);
       }
       return out;
     case OP.NEW:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.ctor, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.ctor, out);
       if (Array.isArray(instr.args)) {
-        for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
+        for (let i = 0; i < instr.args.length; i++) out = addRegLabelsFast(state, instr.args[i], out);
       }
       return out;
     case OP.CAST:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      return addRegLabels(state, instr.source, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      return addRegLabelsFast(state, instr.source, out);
     case OP.YIELD:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      return addRegLabels(state, instr.value, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      return addRegLabelsFast(state, instr.value, out);
     case OP.ALLOC:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.restSource, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.restSource, out);
       if (Array.isArray(instr.elements)) {
-        for (let i = 0; i < instr.elements.length; i++) out = addRegLabels(state, instr.elements[i], out);
+        for (let i = 0; i < instr.elements.length; i++) out = addRegLabelsFast(state, instr.elements[i], out);
       }
       if (instr.properties) {
-        for (const k in instr.properties) out = addRegLabels(state, instr.properties[k], out);
+        for (const k in instr.properties) out = addRegLabelsFast(state, instr.properties[k], out);
       }
       if (Array.isArray(instr.fields)) {
         for (let i = 0; i < instr.fields.length; i++) {
-          if (Array.isArray(instr.fields[i])) out = addRegLabels(state, instr.fields[i][1], out);
+          if (Array.isArray(instr.fields[i])) out = addRegLabelsFast(state, instr.fields[i][1], out);
         }
       }
       if (Array.isArray(instr.entries)) {
         for (let i = 0; i < instr.entries.length; i++) {
           const e = instr.entries[i];
           if (e) {
-            out = addRegLabels(state, e.valReg, out);
-            out = addRegLabels(state, e.keyReg, out);
-            out = addRegLabels(state, e.reg, out);
+            out = addRegLabelsFast(state, e.valReg, out);
+            out = addRegLabelsFast(state, e.keyReg, out);
+            out = addRegLabelsFast(state, e.reg, out);
           }
         }
       }
       if (Array.isArray(instr.computed)) {
         for (let i = 0; i < instr.computed.length; i++) {
-          out = addRegLabels(state, instr.computed[i].keyReg, out);
-          out = addRegLabels(state, instr.computed[i].valReg, out);
+          out = addRegLabelsFast(state, instr.computed[i].keyReg, out);
+          out = addRegLabelsFast(state, instr.computed[i].valReg, out);
         }
       }
       if (Array.isArray(instr.spreads)) {
         for (let i = 0; i < instr.spreads.length; i++) {
           const sp = instr.spreads[i];
-          if (typeof sp === 'string') out = addRegLabels(state, sp, out);
-          else if (sp && sp.reg) out = addRegLabels(state, sp.reg, out);
+          if (typeof sp === 'string') out = addRegLabelsFast(state, sp, out);
+          else if (sp && sp.reg) out = addRegLabelsFast(state, sp.reg, out);
         }
       }
       return out;
     default:
-      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-      out = addRegLabels(state, instr.callee, out);
-      out = addRegLabels(state, instr.ctor, out);
-      out = addRegLabels(state, instr.thisArg, out);
-      out = addRegLabels(state, instr.object, out);
-      out = addRegLabels(state, instr.key, out);
-      out = addRegLabels(state, instr.value, out);
-      out = addRegLabels(state, instr.left, out);
-      out = addRegLabels(state, instr.right, out);
-      out = addRegLabels(state, instr.arg, out);
-      out = addRegLabels(state, instr.operand, out);
-      out = addRegLabels(state, instr.target, out);
-      out = addRegLabels(state, instr.src, out);
-      out = addRegLabels(state, instr.source, out);
-      out = addRegLabels(state, instr.iterable, out);
-      out = addRegLabels(state, instr.restSource, out);
+      if (instr.dest != null) out = addRegLabelsFast(state, instr.dest, out);
+      out = addRegLabelsFast(state, instr.callee, out);
+      out = addRegLabelsFast(state, instr.ctor, out);
+      out = addRegLabelsFast(state, instr.thisArg, out);
+      out = addRegLabelsFast(state, instr.object, out);
+      out = addRegLabelsFast(state, instr.key, out);
+      out = addRegLabelsFast(state, instr.value, out);
+      out = addRegLabelsFast(state, instr.left, out);
+      out = addRegLabelsFast(state, instr.right, out);
+      out = addRegLabelsFast(state, instr.arg, out);
+      out = addRegLabelsFast(state, instr.operand, out);
+      out = addRegLabelsFast(state, instr.target, out);
+      out = addRegLabelsFast(state, instr.src, out);
+      out = addRegLabelsFast(state, instr.source, out);
+      out = addRegLabelsFast(state, instr.iterable, out);
+      out = addRegLabelsFast(state, instr.restSource, out);
       if (Array.isArray(instr.args)) {
-        for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
+        for (let i = 0; i < instr.args.length; i++) out = addRegLabelsFast(state, instr.args[i], out);
       }
       return out;
   }
@@ -22797,26 +22805,36 @@ function collectInstrDataLabels(state, instr) {
 function recordTaintSite(ctx, module, fnId, blockId, instr, kind, labels) {
   if (!ctx || !ctx.walk || !ctx.walk.taintSites || !module || !instr || instr._id == null || !labels) return;
   if (ctx.taintEnabled === false) return;
+  const siteKey = (module === ctx.module) ? instr._id : (fnId + ':' + blockId + ':' + instr._id);
+  let entry = ctx.walk.taintSites.get(siteKey);
+  if (entry) {
+    if (kind === 'data') {
+      if (entry.hasData && entry._lastDataLabels === labels) return;
+      entry.hasData = true;
+      entry._lastDataLabels = labels;
+    } else if (kind === 'control') {
+      if (entry.hasControl && entry._lastCtrlLabels === labels) return;
+      entry.hasControl = true;
+      entry._lastCtrlLabels = labels;
+    }
+    addLabelsInto(entry.labels, labels);
+    return;
+  }
   const rawLoc = module.sourceMap && module.sourceMap.get(instr._id);
   if (!rawLoc || !rawLoc.file) return;
-  const siteKey = fnId + ':' + blockId + ':' + instr._id;
-  let entry = ctx.walk.taintSites.get(siteKey);
-  if (!entry) {
-    entry = {
-      fnId,
-      blockId,
-      op: instr.op,
-      hasData: kind === 'data',
-      hasControl: kind === 'control',
-      labels: new Set(),
-      location: rawLoc,
-    };
-    ctx.walk.taintSites.set(siteKey, entry);
-  } else {
-    if (kind === 'data') entry.hasData = true;
-    if (kind === 'control') entry.hasControl = true;
-  }
+  entry = {
+    fnId,
+    blockId,
+    op: instr.op,
+    hasData: kind === 'data',
+    hasControl: kind === 'control',
+    labels: new Set(),
+    location: rawLoc,
+    _lastDataLabels: kind === 'data' ? labels : null,
+    _lastCtrlLabels: kind === 'control' ? labels : null,
+  };
   addLabelsInto(entry.labels, labels);
+  ctx.walk.taintSites.set(siteKey, entry);
 }
 
 function recordInstrTaintSite(ctx, module, fnId, blockId, state, instr, activeCtrlLabels) {
@@ -22830,22 +22848,30 @@ function recordInstrTaintSite(ctx, module, fnId, blockId, state, instr, activeCt
 function recordTerminatorTaintSite(ctx, module, fnId, blockId, state, term, activeCtrlLabels) {
   if (!ctx || ctx.taintEnabled === false || !ctx.walk || !ctx.walk.taintSites || !term) return;
   if (term.op === OP.RETURN || term.op === OP.THROW) {
-    const valLabels = addRegLabels(state, term.value, null);
-    if (valLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'data', valLabels);
+    if (term.value != null) {
+      const v = D.getReg(state, term.value);
+      if (v && v.labels && v.labels.size > 0) {
+        recordTaintSite(ctx, module, fnId, blockId, term, 'data', v.labels);
+      }
+    }
     if (activeCtrlLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', activeCtrlLabels);
     return;
   }
   if (term.op === OP.BRANCH) {
-    const condLabels = addRegLabels(state, term.cond, null);
-    if (condLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', condLabels);
+    if (term.cond != null) {
+      const v = D.getReg(state, term.cond);
+      if (v && v.labels && v.labels.size > 0) {
+        recordTaintSite(ctx, module, fnId, blockId, term, 'control', v.labels);
+      }
+    }
     if (activeCtrlLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', activeCtrlLabels);
     return;
   }
   if (term.op === OP.SWITCH) {
-    let swLabels = addRegLabels(state, term.discriminant, null);
+    let swLabels = addRegLabelsFast(state, term.discriminant, null);
     if (Array.isArray(term.cases)) {
       for (let i = 0; i < term.cases.length; i++) {
-        swLabels = addRegLabels(state, term.cases[i].test, swLabels);
+        swLabels = addRegLabelsFast(state, term.cases[i].test, swLabels);
       }
     }
     if (swLabels) recordTaintSite(ctx, module, fnId, blockId, term, 'control', swLabels);
@@ -47690,6 +47716,95 @@ function sha256B64(str) {
 // so output is bit-for-bit identical to a fresh traversal from `root`.
 // Any node whose raw descriptor exceeds 96 characters is Merkle-compressed with
 // SHA-256 (`#H:<base64url>`) so fingerprint size stays O(1) at arbitrary depth.
+function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
+  const k = v.kind;
+  const labelPart = (v.labels && v.labels.size > 0)
+    ? ':L[' + Array.from(v.labels).sort().join(',') + ']'
+    : '';
+  const sanPart = (v.sanitizedFor && v.sanitizedFor.size > 0)
+    ? ':S[' + Array.from(v.sanitizedFor).sort().join(',') + ']'
+    : '';
+  const formPart = (!ignoreFormulas && v.formula && v.formula.expr)
+    ? (v.formula.witnessOnly ? ':WF[' : ':F[') + v.formula.expr + ']'
+    : '';
+  const metaPart = labelPart + sanPart;
+  let out;
+  switch (k) {
+    case V.BOTTOM:   out = '_'; break;
+    case V.TOP:      out = 'T' + metaPart + formPart; break;
+    case V.CONCRETE: out = 'c:' + canonKey(v.value) + metaPart; break;
+    case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart; break;
+    case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart; break;
+    case V.STR_PATTERN: {
+      const p = v.pattern || {};
+      out = 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
+      break;
+    }
+    case V.BOUND_METHOD:
+      out = 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
+      break;
+    case V.KEY_LIST:
+      out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
+      break;
+    case V.OPAQUE: {
+      const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
+      const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
+      const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
+      const tnPart = (v.typeNames && v.typeNames.size > 0)
+        ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+        : '';
+      const spPart = v.strPattern
+        ? ':SP[' + strPatternKey(v.strPattern) + ']'
+        : '';
+      const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
+        ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
+        : '';
+      const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+      const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
+      const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
+      const kdPart = v.keyDerive
+        ? ':KD[' + v.keyDerive.baseId + ':' + v.keyDerive.extraMin + ':' + (v.keyDerive.exactLen ? 1 : 0) + ':' + (v.keyDerive.pre == null ? '*' : v.keyDerive.pre) + ':' + (v.keyDerive.suf == null ? '*' : v.keyDerive.suf) + ']'
+        : '';
+      const jpPart = v.jsonDecoded
+        ? (v.jsonDepth
+          ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
+          : ':JD')
+        : (v.jsonOrProto ? ':JP' : '');
+      const nnPart = v.notNull ? ':NN' : '';
+      const oonPart = v.objectOrNull ? ':OON' : '';
+      const naPart = v.notArray ? ':NA' : '';
+      const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+      const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+      const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
+        ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
+        : '';
+      const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
+        ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
+        : '';
+      const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+      const dePart = v.domEmpty ? ':DE' : '';
+      const dmPart = v.domMainDoc ? ':DM' : '';
+      const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + metaPart + formPart;
+      break;
+    }
+    case V.OBJECT: {
+      const tnPart = (v.typeNames && v.typeNames.size > 0)
+        ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+        : '';
+      const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+      const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+      out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + vidPart + metaPart;
+      break;
+    }
+    default:
+      out = String(k) + metaPart;
+      break;
+  }
+  return out.length > 96 ? ('#H:' + sha256B64(out)) : out;
+}
+
 function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
   if (!root) return 'none';
   const cache = ignoreFormulas
@@ -47697,6 +47812,13 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
     : (ignoreAssumptions ? _fpCacheNoAsm : _fpCache);
   const rootHit = cache.get(root);
   if (rootHit !== undefined) return rootHit;
+  const rk = root.kind;
+  if (rk !== V.CLOSURE && rk !== V.DISJUNCT &&
+      !(rk === V.OPAQUE && (root.resolutionValue || root.rejectionValue))) {
+    const out = formatLeafValueFingerprint(root, ignoreAssumptions, ignoreFormulas);
+    if (typeof root === 'object') cache.set(root, out);
+    return out;
+  }
   const rootCache = ignoreFormulas
     ? (ignoreAssumptions ? _fpRootCacheNoAsmNoForm : _fpRootCacheNoForm)
     : (ignoreAssumptions ? _fpRootCacheNoAsm : _fpRootCache);
@@ -47710,6 +47832,14 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
     const v = stack[stack.length - 1];
     if (!v || memo.has(v) || cache.has(v)) { stack.pop(); continue; }
     const k = v.kind;
+    if (k !== V.CLOSURE && k !== V.DISJUNCT &&
+        !(k === V.OPAQUE && (v.resolutionValue || v.rejectionValue))) {
+      stack.pop();
+      const leafOut = formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas);
+      memo.set(v, leafOut);
+      if (typeof v === 'object') cache.set(v, leafOut);
+      continue;
+    }
     let pending = false;
     if (!active.has(v)) {
       active.add(v);
@@ -47758,93 +47888,58 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
       : '';
     const metaPart = labelPart + sanPart;
     let out;
-    switch (k) {
-      case V.BOTTOM:   out = '_'; break;
-      case V.TOP:      out = 'T' + metaPart + formPart; break;
-      case V.CONCRETE: out = 'c:' + canonKey(v.value) + metaPart; break;
-      case V.ONE_OF:   out = 'o:' + (v.values || []).map(canonKey).sort().join(',') + metaPart + formPart; break;
-      case V.INTERVAL: out = 'i:' + v.lo + ':' + v.hi + (v.isInt === false ? ':f' : '') + metaPart + formPart; break;
-      case V.STR_PATTERN: {
-        const p = v.pattern || {};
-        out = 's:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '') + metaPart + formPart;
-        break;
-      }
-      case V.BOUND_METHOD:
-        out = 'BM:' + (v.ownerType || '') + ':' + (v.namespaceName || '') + ':' + (v.methodName || '') + metaPart;
-        break;
-      case V.KEY_LIST:
-        out = 'KL:' + (v.isArrayKeys ? '1:' : '0:') + v.keys.join(',');
-        break;
-      case V.OPAQUE: {
-        const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
-        const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
-        const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
-        const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
-        const tnPart = (v.typeNames && v.typeNames.size > 0)
-          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
-          : '';
-        const spPart = v.strPattern
-          ? ':SP[' + strPatternKey(v.strPattern) + ']'
-          : '';
-        const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
-          ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
-          : '';
-        const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
-        const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
-        const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
-        const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
-        const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
-        const kdPart = v.keyDerive
-          ? ':KD[' + v.keyDerive.baseId + ':' + v.keyDerive.extraMin + ':' + (v.keyDerive.exactLen ? 1 : 0) + ':' + (v.keyDerive.pre == null ? '*' : v.keyDerive.pre) + ':' + (v.keyDerive.suf == null ? '*' : v.keyDerive.suf) + ']'
-          : '';
-        const jpPart = v.jsonDecoded
-          ? (v.jsonDepth
-            ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
-            : ':JD')
-          : (v.jsonOrProto ? ':JP' : '');
-        const nnPart = v.notNull ? ':NN' : '';
-        const oonPart = v.objectOrNull ? ':OON' : '';
-        const naPart = v.notArray ? ':NA' : '';
-        const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
-        const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
-        const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
-          ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
-          : '';
-        const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
-          ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
-          : '';
-        const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
-        const dePart = v.domEmpty ? ':DE' : '';
-        const dmPart = v.domMainDoc ? ':DM' : '';
-        const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
-        break;
-      }
-      case V.OBJECT: {
-        const tnPart = (v.typeNames && v.typeNames.size > 0)
-          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
-          : '';
-        const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
-        const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
-        out = 'R:' + v.objId + ':' + (v.typeName || '?') + tnPart + ipkPart + vidPart + metaPart;
-        break;
-      }
-      case V.CLOSURE: {
-        const capPart = (v.captures && v.captures.length > 0)
-          ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'
-          : '';
-        const fcPart = v.fnCell ? ':FC[' + v.fnCell + ']' : '';
-        out = 'f:' + v.functionId + fcPart + capPart + metaPart;
-        break;
-      }
-      case V.DISJUNCT: {
-        const parts = v.variants.map(fpOf).sort();
-        out = 'D[' + parts.join('|') + ']' + metaPart + formPart;
-        break;
-      }
-      default:
-        out = String(k) + metaPart;
-        break;
+    if (k === V.OPAQUE) {
+      const innerPart = v.innerType ? ':I[' + v.innerType + ']' : '';
+      const etPart = v.elemTypes ? ':ET[' + v.elemTypes + ']' : '';
+      const cellPart = v.domCell ? ':D[' + v.domCell + ']' : '';
+      const gnPart = v.globalName ? ':GN[' + v.globalName + ']' : '';
+      const tnPart = (v.typeNames && v.typeNames.size > 0)
+        ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+        : '';
+      const spPart = v.strPattern
+        ? ':SP[' + strPatternKey(v.strPattern) + ']'
+        : '';
+      const idsPart = (!ignoreAssumptions && v.assumptionIds && v.assumptionIds.length > 0)
+        ? ':A[' + v.assumptionIds.slice().sort(cmpIds).join(',') + ']'
+        : '';
+      const resPart = v.resolutionValue ? ':PR[' + fpOf(v.resolutionValue) + ']' : '';
+      const rejPart = v.rejectionValue ? ':PJ[' + fpOf(v.rejectionValue) + ']' : '';
+      const entPart = v.entityId ? ':E[' + v.entityId + ']' : '';
+      const symPart = v.symbolName ? ':SYM[' + v.symbolName + ']' : '';
+      const skPart = v.singletonKeyId ? ':SK[' + v.singletonKeyId + ']' : '';
+      const kdPart = v.keyDerive
+        ? ':KD[' + v.keyDerive.baseId + ':' + v.keyDerive.extraMin + ':' + (v.keyDerive.exactLen ? 1 : 0) + ':' + (v.keyDerive.pre == null ? '*' : v.keyDerive.pre) + ':' + (v.keyDerive.suf == null ? '*' : v.keyDerive.suf) + ']'
+        : '';
+      const jpPart = v.jsonDecoded
+        ? (v.jsonDepth
+          ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
+          : ':JD')
+        : (v.jsonOrProto ? ':JP' : '');
+      const nnPart = v.notNull ? ':NN' : '';
+      const oonPart = v.objectOrNull ? ':OON' : '';
+      const naPart = v.notArray ? ':NA' : '';
+      const ipkPart = v.implicitProtoKey ? ':IPK[' + v.implicitProtoKey + ']' : '';
+      const vidPart = v.valId ? ':VID[' + v.valId + ']' : '';
+      const sePart = (v.sliceExcl && v.sliceExcl.keys && v.sliceExcl.keys.size > 0)
+        ? ':SE[' + v.sliceExcl.p + ',' + v.sliceExcl.q + ':' + Array.from(v.sliceExcl.keys).sort().join(',') + ']'
+        : '';
+      const nmrPart = (v.notMatchRe && typeof v.notMatchRe.source === 'string')
+        ? ':NMR[' + v.notMatchRe.source + '/' + (v.notMatchRe.flags || '') + ']'
+        : '';
+      const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
+      const dePart = v.domEmpty ? ':DE' : '';
+      const dmPart = v.domMainDoc ? ':DM' : '';
+      const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
+    } else if (k === V.CLOSURE) {
+      const capPart = (v.captures && v.captures.length > 0)
+        ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'
+        : '';
+      const fcPart = v.fnCell ? ':FC[' + v.fnCell + ']' : '';
+      out = 'f:' + v.functionId + fcPart + capPart + metaPart;
+    } else {
+      const parts = v.variants.map(fpOf).sort();
+      out = 'D[' + parts.join('|') + ']' + metaPart + formPart;
     }
     if (out.length > 96) out = '#H:' + sha256B64(out);
     memo.set(v, out);
@@ -158038,89 +158133,104 @@ function createCallSites(deps) {
     return finalResult;
   }
 
+  const USER_CLOSURE_RESOLVED_META = Object.freeze({
+    isUserClosure: true,
+    targetType: null,
+    prop: null,
+    effect: null,
+    returnType: null,
+  });
+  const EMPTY_RESOLVED_META = Object.freeze({
+    isUserClosure: false,
+    targetType: null,
+    prop: null,
+    effect: null,
+    returnType: null,
+  });
+
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
     const effType = (thisValue && thisValue.typeName) ||
       (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType) || null;
-    const text = effMethod
-      ? (effType ? effType + '.' + effMethod : effMethod)
-      : (instr.calleeName || '<anonymous>');
 
     // TypeDB-driven API classification (single source of truth for all consumers —
     // eliminates bare string name-matching FPs on shadowed globals or plain objects).
-    const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
-    const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
-    const allUserClosures = calleeVariants.length > 0 &&
-      calleeVariants.every(cv => cv && cv.kind === D.V.CLOSURE);
+    let allUserClosures = false;
     let resolvedMeta = null;
-    if (!allUserClosures && ctx.typeDB) {
-      let targetType = null;
-      let prop = null;
-      let effect = null;
-      let returnType = null;
-      const argStrings = argValues.map(a =>
-        (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
-      for (const cv of calleeVariants) {
-        if (cv && cv.kind === D.V.CLOSURE) continue;
-        for (const tv of thisVariants) {
-          const res = resolveCallDescriptor(ctx.typeDB, instr, cv, tv, !!isConstruct);
-          if (res && res.desc) {
-            if (!targetType) targetType = res.targetType || null;
-            if (!prop) prop = res.prop || null;
-            if (!effect && res.desc.effect) effect = res.desc.effect;
-            if (!returnType && res.desc.returnType) {
-              returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+    if (callee && callee.kind === D.V.CLOSURE) {
+      allUserClosures = true;
+      resolvedMeta = USER_CLOSURE_RESOLVED_META;
+    } else {
+      const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
+      allUserClosures = calleeVariants.length > 0 &&
+        calleeVariants.every(cv => cv && cv.kind === D.V.CLOSURE);
+      if (allUserClosures) {
+        resolvedMeta = USER_CLOSURE_RESOLVED_META;
+      } else if (ctx.typeDB) {
+        const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+        let targetType = null;
+        let prop = null;
+        let effect = null;
+        let returnType = null;
+        const argStrings = argValues.map(a =>
+          (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+        for (let ci = 0; ci < calleeVariants.length; ci++) {
+          const cv = calleeVariants[ci];
+          if (cv && cv.kind === D.V.CLOSURE) continue;
+          for (let ti = 0; ti < thisVariants.length; ti++) {
+            const tv = thisVariants[ti];
+            const res = resolveCallDescriptor(ctx.typeDB, instr, cv, tv, !!isConstruct);
+            if (res && res.desc) {
+              if (!targetType) targetType = res.targetType || null;
+              if (!prop) prop = res.prop || null;
+              if (!effect && res.desc.effect) effect = res.desc.effect;
+              if (!returnType && res.desc.returnType) {
+                returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+              }
+              continue;
             }
-            continue;
-          }
-          // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
-          // unannotated DOM element parameters like `a.setAttribute("href", tainted)`):
-          // ONLY when the receiver is truly unknown (`Opaque(typeName:null)` or `Top`)
-          // — NEVER for plain JS Objects, primitives, or user Closures!
-          if (!isConstruct && instr && instr.methodName && tv &&
-              ((tv.kind === D.V.OPAQUE && !tv.typeName) || tv.kind === D.V.TOP)) {
-            const domOwners = (instr.methodName === 'createContextualFragment')
-              ? ['Range']
-              : ((instr.methodName === 'setAttribute' || instr.methodName === 'setAttributeNS' ||
-                  instr.methodName === 'insertAdjacentHTML' || instr.methodName === 'setHTMLUnsafe')
-                ? ['Element']
-                : null);
-            if (domOwners) {
-              for (const owner of domOwners) {
-                const d = TDB.lookupMethod(ctx.typeDB, owner, instr.methodName);
-                if (d) {
-                  if (!targetType) targetType = owner;
-                  if (!prop) prop = instr.methodName;
-                  if (!effect && d.effect) effect = d.effect;
-                  if (!returnType && d.returnType) {
-                    returnType = TDB.resolveReturnType(d, argStrings) || null;
+            // Sound fallback for untyped opaque/top receivers (e.g. HTML id globals or
+            // unannotated DOM element parameters like `a.setAttribute("href", tainted)`):
+            // ONLY when the receiver is truly unknown (`Opaque(typeName:null)` or `Top`)
+            // — NEVER for plain JS Objects, primitives, or user Closures!
+            if (!isConstruct && instr && instr.methodName && tv &&
+                ((tv.kind === D.V.OPAQUE && !tv.typeName) || tv.kind === D.V.TOP)) {
+              const domOwners = (instr.methodName === 'createContextualFragment')
+                ? ['Range']
+                : ((instr.methodName === 'setAttribute' || instr.methodName === 'setAttributeNS' ||
+                    instr.methodName === 'insertAdjacentHTML' || instr.methodName === 'setHTMLUnsafe')
+                  ? ['Element']
+                  : null);
+              if (domOwners) {
+                for (let oi = 0; oi < domOwners.length; oi++) {
+                  const owner = domOwners[oi];
+                  const d = TDB.lookupMethod(ctx.typeDB, owner, instr.methodName);
+                  if (d) {
+                    if (!targetType) targetType = owner;
+                    if (!prop) prop = instr.methodName;
+                    if (!effect && d.effect) effect = d.effect;
+                    if (!returnType && d.returnType) {
+                      returnType = TDB.resolveReturnType(d, argStrings) || null;
+                    }
+                    break;
                   }
-                  break;
                 }
               }
             }
           }
         }
+        if (targetType || effect) {
+          resolvedMeta = Object.freeze({
+            isUserClosure: false,
+            targetType,
+            prop,
+            effect: effect || null,
+            returnType: returnType || null,
+          });
+        }
       }
-      if (targetType || effect) {
-        resolvedMeta = Object.freeze({
-          isUserClosure: false,
-          targetType,
-          prop,
-          effect: effect || null,
-          returnType: returnType || null,
-        });
-      }
-    }
-    if (!resolvedMeta) {
-      resolvedMeta = Object.freeze({
-        isUserClosure: allUserClosures,
-        targetType: null,
-        prop: null,
-        effect: null,
-        returnType: null,
-      });
+      if (!resolvedMeta) resolvedMeta = EMPTY_RESOLVED_META;
     }
 
     // Only snapshot deep heap fields on arguments for TypeDB effect calls
@@ -158130,15 +158240,12 @@ function createCallSites(deps) {
     // snapshots on `trace.calls`.
     const needsHeapSnapshot = !!(resolvedMeta.effect != null &&
       resolvedMeta.effect.kind !== 'code-eval' && state && state.heap);
-    const snappedArgs = needsHeapSnapshot
-      ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
-      : argValues.slice();
 
     // Incremental deduplication by `(file:pos | typeName | methodOrCalleeName)`
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
     let xhrExtraKey = '';
-    if (resolvedMeta && resolvedMeta.effect &&
+    if (resolvedMeta.effect &&
         resolvedMeta.effect.transport === 'XMLHttpRequest' &&
         resolvedMeta.effect.xhrOp === 'setRequestHeader' &&
         argValues.length > 0 && argValues[0] &&
@@ -158150,13 +158257,16 @@ function createCallSites(deps) {
       '|' + (effMethod || instr.calleeName || '') +
       '|' + (isConstruct ? '1' : '0') +
       xhrExtraKey;
-    if (resolvedMeta && resolvedMeta.effect) {
+    if (resolvedMeta.effect) {
       ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
       ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
       ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
     }
     const prev = ctx.dedup.callsByKey.get(ck);
     if (prev) {
+      const snappedArgs = needsHeapSnapshot
+        ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
+        : argValues;
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
@@ -158209,7 +158319,7 @@ function createCallSites(deps) {
           }
         }
       }
-      if (resolvedMeta && prev.resolved) {
+      if (resolvedMeta && prev.resolved && prev.resolved !== resolvedMeta) {
         const pr = prev.resolved;
         const nextUser = !!(pr.isUserClosure && resolvedMeta.isUserClosure);
         const nextType = pr.targetType || resolvedMeta.targetType || null;
@@ -158234,6 +158344,12 @@ function createCallSites(deps) {
       return;
     }
 
+    const text = effMethod
+      ? (effType ? effType + '.' + effMethod : effMethod)
+      : (instr.calleeName || '<anonymous>');
+    const snappedArgs = needsHeapSnapshot
+      ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
+      : argValues.slice();
     const rec = {
       callee: {
         text,
