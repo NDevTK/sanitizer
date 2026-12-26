@@ -127127,7 +127127,7 @@ async function runCalleeWalkAndFixpoint(args) {
   }
   const passCacheHasCutoff = !!(deferredOwnRecFixpoint ||
     (passCacheHitList && passCacheHitList.some(h => h.cutoffInc)));
-  const canPromoteOwnRec = !!(ownRecFixpoint && ownRecConverged && ancestorCutoffsClean && !deferredOwnRecFixpoint &&
+  const canPromoteOwnRec = !!(ownRecFixpoint && ownRecConverged && !passCacheHasCutoff && !deferredOwnRecFixpoint &&
     !(ctx.budget && ctx.budget.exceeded) && !(calleeResult && (calleeResult.partial || calleeResult.sliced)) &&
     ownRecFixpoint.promotableEntries && ownRecFixpoint.promotableEntries.length > 0);
   if (parentCalledFns && calleeCalledFns.size > 0) {
@@ -127921,7 +127921,10 @@ async function runCalleeWalkAndFixpoint(args) {
     isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (canPromoteOwnRec) {
-    promoteConvergedPassCache(ownRecFixpoint, headPromotionCtx);
+    const headObsReplayList = (!ancestorCutoffsClean && Array.isArray(passCacheHitList))
+      ? passCacheHitList.filter(h => h && !h.cutoffInc && h.obsInc && (h.obsSnap || h.sccObsSnap))
+      : null;
+    promoteConvergedPassCache(ownRecFixpoint, headPromotionCtx, headObsReplayList);
   }
   if (calleeResult) {
     const calleeDidOpaqueDelete = !!((ctx.opaque.jsonPropDeletedEpoch || 0) > (sideEffBefore.opaqueJsonPropDeletedEpoch || 0));
@@ -139863,6 +139866,23 @@ function collectLabelsInRecSummary(sum, outSet) {
   if (sum.argWrites) {
     for (const [, v] of sum.argWrites) if (v) roots.push(v);
   }
+  if (sum.argWriteKeys) {
+    for (const [, kv] of sum.argWriteKeys) if (kv) roots.push(kv);
+  }
+  if (sum.argProtoMutated) {
+    for (const [, pm] of sum.argProtoMutated) {
+      if (pm && pm.protoOpaque) roots.push(pm.protoOpaque);
+    }
+  }
+  if (sum.argSymMutated) {
+    for (const [, sm] of sum.argSymMutated) {
+      if (!sm) continue;
+      if (sm.anySymbol) roots.push(sm.anySymbol);
+      if (sm.syms) {
+        for (const [, sv] of sm.syms) if (sv) roots.push(sv);
+      }
+    }
+  }
   if (sum.cells) {
     for (const [, c] of sum.cells) {
       if (c) D.forEachCellValue(c, (v) => { if (v) roots.push(v); });
@@ -140085,12 +140105,23 @@ function preHeapMatchesHeadReads(preHeap, headEntry) {
 //       (4) transitive read-set & side-effect closure: `rf`'s converged final-
 //           pass `readSnap`/`fieldReadSnap`/`uwReadSnap`/`ctxSideEffects` are
 //           unioned onto every promoted clone before indexing into `_summaryCache`.
-function promoteConvergedPassCache(rf, headCtx) {
+function promoteConvergedPassCache(rf, headCtx, headObsReplayList) {
   if (!rf || !Array.isArray(rf.promotableEntries) || rf.promotableEntries.length === 0) return;
+  const hasHeadObs = !!(Array.isArray(headObsReplayList) && headObsReplayList.length > 0);
   const sumLabels = new Set();
   collectLabelsInRecSummary(rf.summary, sumLabels);
   if (rf.sccSummaries) {
     for (const [, s] of rf.sccSummaries) collectLabelsInRecSummary(s, sumLabels);
+  }
+  if (hasHeadObs) {
+    for (let hi = 0; hi < headObsReplayList.length; hi++) {
+      const h = headObsReplayList[hi];
+      if (!h) continue;
+      if (h.obsSnap) collectLabelsInRecSummary(h.obsSnap, sumLabels);
+      if (h.sccObsSnap) {
+        for (const [, s] of h.sccObsSnap) collectLabelsInRecSummary(s, sumLabels);
+      }
+    }
   }
   const canInterm = !!(headCtx && headCtx.canPromoteIntermediate && headCtx.headEntry);
   const headEntry = canInterm ? headCtx.headEntry : null;
@@ -140102,6 +140133,7 @@ function promoteConvergedPassCache(rf, headCtx) {
   for (let i = 0; i < rf.promotableEntries.length; i++) {
     const p = rf.promotableEntries[i];
     if (!p || !p.calleeFn || !p.calleeFn._summaryCache || !Array.isArray(p.writes) || p.writes.length === 0) continue;
+    if (hasHeadObs && !p.siteFreeEntry) continue;
     if (p.intermediate) {
       if (!canInterm) continue;
       if (!preHeapMatchesHeadReads(p.rawPreCallHeap, headEntry)) continue;
@@ -140115,6 +140147,12 @@ function promoteConvergedPassCache(rf, headCtx) {
       }
       if (labelInflated) continue;
     }
+    let mergedObs = null;
+    if (p.obsReplayList && p.obsReplayList.length > 0) {
+      mergedObs = hasHeadObs ? p.obsReplayList.concat(headObsReplayList) : p.obsReplayList;
+    } else if (hasHeadObs) {
+      mergedObs = headObsReplayList;
+    }
     const clones = new Map();
     let mergeFailed = false;
     const getPromoted = (orig) => {
@@ -140122,6 +140160,7 @@ function promoteConvergedPassCache(rf, headCtx) {
       if (!c) {
         c = Object.assign({}, orig);
         delete c.passMeta;
+        if (mergedObs) c.obsReplayList = mergedObs;
         if (p.intermediate) {
           if (!mergeHeadIntoPromotedEntry(c, headEntry)) {
             mergeFailed = true;
@@ -140549,10 +140588,28 @@ function storeCallSummary(args) {
           !!passCacheStoreRf.passCutoffSubsumeOk &&
           !exactNoOpFlowReplay &&
           !readLogFullScan;
+        let hasOwnRfHit = false;
+        let hasOtherBlockingHit = false;
+        let otherObsHits = null;
+        if (Array.isArray(passCacheHitList) && passCacheHitList.length > 0) {
+          for (let hi = 0; hi < passCacheHitList.length; hi++) {
+            const h = passCacheHitList[hi];
+            if (!h) { hasOtherBlockingHit = true; break; }
+            if (h.rf === passCacheStoreRf) {
+              hasOwnRfHit = true;
+            } else if (!h.cutoffInc && h.obsInc && (h.obsSnap || h.sccObsSnap)) {
+              if (!otherObsHits) otherObsHits = [];
+              otherObsHits.push(h);
+            } else {
+              hasOtherBlockingHit = true;
+              break;
+            }
+          }
+        }
         if (siteFreeCtx && !deferredOwnRecFixpoint &&
             (isDirectHeadEntry || isIntermediateEntry) &&
-            Array.isArray(passCacheHitList) && passCacheHitList.length > 0 &&
-            passCacheHitList.every(h => h && h.rf === passCacheStoreRf)) {
+            hasOwnRfHit && !hasOtherBlockingHit &&
+            (!otherObsHits || siteFreeEntry)) {
           promotableWrites = [];
           const entryRoots = [];
           if (thisValue) entryRoots.push(thisValue);
@@ -140576,6 +140633,8 @@ function storeCallSummary(args) {
             entryRoots,
             rawPreCallHeap,
             intermediate: !isDirectHeadEntry,
+            siteFreeEntry,
+            obsReplayList: otherObsHits,
           });
         }
       }

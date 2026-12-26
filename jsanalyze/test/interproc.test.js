@@ -1479,6 +1479,39 @@ const tests = [
         'resetV on a summary cell must perform a weak write and keep first.v tainted');
     },
   },
+  {
+    name: 'interproc obs-only ancestor recursion promotion: promotes inner converged SCC entries with obsReplayList and preserves taint precision',
+    fn: async () => {
+      const t = await analyze(`
+        function outer(mode, val, n) {
+          if (n <= 0) return val;
+          if (mode === "leaf") return "ok:" + val;
+          var a = innerA(val, 2);
+          var b = innerB(val, 1);
+          return outer("leaf", a + b, n - 1);
+        }
+        function innerA(v, k) {
+          if (k <= 0) return outer("leaf", v, 1);
+          return innerB(v, k - 1);
+        }
+        function innerB(v, k) {
+          if (k <= 0) return innerA(v, 0);
+          return innerA(v, k - 1);
+        }
+        var clean = outer("go", "safe", 2);
+        var dirty = outer("go", location.hash, 2);
+        document.getElementById("safe").innerHTML = clean;
+        document.getElementById("vuln").innerHTML = dirty;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t.partial, false, 'nested obs-only recursion must converge cleanly');
+      assertEqual(t.taintFlows.length, 1,
+        'only dirty outer() call must taint #vuln while clean call stays untainted');
+      const bSpot = t.stats.hotspots.find(h => h.name === 'innerB');
+      assert(bSpot && bSpot.summaryHits >= 1,
+        'promoted innerB summary must be reused on subsequent calls, got: ' +
+        JSON.stringify(bSpot && { calls: bSpot.calls, hits: bSpot.summaryHits, hk: bSpot.hitKinds, mr: bSpot.missReasons }));
+    },
+  },
 ];
 
 module.exports = { tests };
