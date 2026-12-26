@@ -536,7 +536,7 @@ function createCallbackHelpers(deps, hooks) {
   function resolveEnvCellSlot(heap, c, db) {
     if (!heap || !c || !c.slotKey) return null;
     if (c.envCellId) {
-      const ec = D.overlayGet(heap, c.envCellId);
+      const ec = D.overlayGetField(heap, c.envCellId, c.slotKey);
       if (ec && ec.fields && ec.fields[c.slotKey] && ec.fields[c.slotKey].kind !== D.V.BOTTOM) {
         return ec.fields[c.slotKey];
       }
@@ -545,7 +545,7 @@ function createCallbackHelpers(deps, hooks) {
     if (c.envCellIds && c.envCellIds.size > 0) {
       let acc = null;
       for (const eid of c.envCellIds) {
-        const ec = D.overlayGet(heap, eid);
+        const ec = D.overlayGetField(heap, eid, c.slotKey);
         const v = ec && ec.fields && ec.fields[c.slotKey];
         if (v && v.kind !== D.V.BOTTOM) {
           acc = acc ? D.join(acc, v, db) : v;

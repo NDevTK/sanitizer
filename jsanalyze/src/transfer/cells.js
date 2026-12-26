@@ -167,7 +167,7 @@ function createCells(deps) {
   }
 
   function initHeapCell(state, objId, typeName) {
-    const existing = D.overlayGet(state.heap, objId);
+    const existing = D.overlayGetStruct(state.heap, objId);
     if (existing) return state;
     const base = {
       kind: 'object',

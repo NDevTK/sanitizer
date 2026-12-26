@@ -145,7 +145,7 @@ function createSetProp(deps, hooks) {
       const rv = rvs[ri];
       if (!rv) continue;
       if (rv.kind === D.V.OBJECT && rv.objId) {
-        const rc = D.overlayGet(cur.heap, rv.objId);
+        const rc = D.overlayGetStruct(cur.heap, rv.objId);
         if (rc && rc.kind === 'Proxy') {
           const chain = resolveProxyChain(cur, rv, 'defineProperty');
           if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
@@ -535,7 +535,7 @@ function createSetProp(deps, hooks) {
           if (pid === 'builtin:Object.prototype') return true;
           if (seen.has(pid)) continue;
           seen.add(pid);
-          const pc = D.overlayGet(heap, pid);
+          const pc = D.overlayGetStruct(heap, pid);
           if (!pc) return true;
           stack.push(pc);
         }

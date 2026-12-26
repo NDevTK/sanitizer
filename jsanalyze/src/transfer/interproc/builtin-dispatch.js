@@ -70,7 +70,7 @@ function createBuiltinDispatch(deps, hooks) {
       if (target.objId === 'builtin:DataView.prototype') return 'DataView';
       if (target.objId === 'builtin:ArrayBuffer.prototype') return 'ArrayBuffer';
       if (target.objId === 'builtin:SharedArrayBuffer.prototype') return 'SharedArrayBuffer';
-      const c = D.overlayGet(state.heap, target.objId);
+      const c = D.overlayGetStruct(state.heap, target.objId);
       if (!c) return 'Object';
       if (c.kind === 'Proxy') {
         const chain = resolveProxyChain(state, target, null);
@@ -78,7 +78,7 @@ function createBuiltinDispatch(deps, hooks) {
           const pt = chain.targets[0];
           if (pt && (pt.kind === D.V.CLOSURE || pt.kind === D.V.BOUND_METHOD || pt.boundCall)) return 'Function';
           if (pt && pt.kind === D.V.OBJECT && pt.objId) {
-            const pc = D.overlayGet(state.heap, pt.objId);
+            const pc = D.overlayGetStruct(state.heap, pt.objId);
             if (pc && (pc.kind === 'Array' || pt.typeName === 'Array')) return 'Array';
             if (pc && pc.kind === 'Class') return 'Function';
           }
@@ -346,7 +346,7 @@ function createBuiltinDispatch(deps, hooks) {
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'toString') {
       const protoHasToStringTag = (pid) => {
-        const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        const pc = state && state.heap ? D.overlayGetStruct(state.heap, pid) : null;
         if (!pc) return false;
         if (pc.symbols && Object.prototype.hasOwnProperty.call(pc.symbols, 'toStringTag')) {
           const tv = pc.symbols.toStringTag;
@@ -389,7 +389,7 @@ function createBuiltinDispatch(deps, hooks) {
         const vr = vars[i];
         let customTagVal = null;
         if (vr && vr.kind === D.V.OBJECT && vr.objId) {
-          const vc = D.overlayGet(state.heap, vr.objId);
+          const vc = D.overlayGetStruct(state.heap, vr.objId);
           if (vc && vc.kind === 'Proxy') {
             const chain = resolveProxyChain(state, vr, 'get');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
@@ -623,7 +623,7 @@ function createBuiltinDispatch(deps, hooks) {
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'hasOwnProperty') {
       const recv = unwrapPromiseValue(effThis);
-      const rc = (recv && recv.kind === D.V.OBJECT && recv.objId) ? D.overlayGet(state.heap, recv.objId) : null;
+      const rc = (recv && recv.kind === D.V.OBJECT && recv.objId) ? D.overlayGetStruct(state.heap, recv.objId) : null;
       if (!(rc && rc.kind === 'Proxy')) {
         const res = evalObjectHasKey(state, effThis, effArgs[0], false, loc, ctx.typeDB, ctx);
         if (res) return { state, value: res };

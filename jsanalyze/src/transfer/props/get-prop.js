@@ -1333,7 +1333,7 @@ function createGetProp(deps, hooks) {
           // Instance of a user class: the class object itself.
           if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
             const clsId = cell.classChain[cell.classChain.length - 1];
-            const clsCell = D.overlayGet(state.heap, clsId);
+            const clsCell = D.overlayGetStruct(state.heap, clsId);
             absentOwnFallback = D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
           } else if (selfBuiltinProto) {
             const selfCtor = builtinCtorValue(ctx, selfBuiltinProto[1], loc);
@@ -1346,7 +1346,7 @@ function createGetProp(deps, hooks) {
                 absentOwnFallback = imp;
               } else if (obj.objId.startsWith('O:cls:')) {
                 const clsId = obj.objId.slice(0, -6);
-                const clsCell = state.heap ? D.overlayGet(state.heap, clsId) : null;
+                const clsCell = state.heap ? D.overlayGetStruct(state.heap, clsId) : null;
                 absentOwnFallback = D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
               }
             }
@@ -1402,7 +1402,7 @@ function createGetProp(deps, hooks) {
                     continue;
                   }
                   if (pid.endsWith(':proto')) {
-                    const pcProto = state.heap ? D.overlayGet(state.heap, pid) : null;
+                    const pcProto = state.heap ? D.overlayGetField(state.heap, pid, 'constructor') : null;
                     if (pcProto && pcProto.fields && hasOwn(pcProto.fields, 'constructor') &&
                         !(pcProto.maybeAbsentFields && pcProto.maybeAbsentFields.has('constructor'))) {
                       continue;
@@ -1419,7 +1419,7 @@ function createGetProp(deps, hooks) {
                       }
                       if (pid.startsWith('O:cls:')) {
                         const clsId = pid.slice(0, -6);
-                        const clsCell = state.heap ? D.overlayGet(state.heap, clsId) : null;
+                        const clsCell = state.heap ? D.overlayGetStruct(state.heap, clsId) : null;
                         opaqueProtoCtors.push(
                           D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc)
                         );
@@ -1429,7 +1429,7 @@ function createGetProp(deps, hooks) {
                     }
                     if (!pcProto) { reachedBuiltinTypes.add('Object'); continue; }
                   }
-                  const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
+                  const pc = state.heap ? D.overlayGetField(state.heap, pid, 'constructor') : null;
                   if (!pc) {
                     hasUserCtorProto = true; break;
                   }
@@ -1448,7 +1448,7 @@ function createGetProp(deps, hooks) {
                   }
                   if (Array.isArray(pc.classChain) && pc.classChain.length > 0) {
                     const clsId = pc.classChain[pc.classChain.length - 1];
-                    const clsCell = D.overlayGet(state.heap, clsId);
+                    const clsCell = D.overlayGetStruct(state.heap, clsId);
                     opaqueProtoCtors.push(
                       D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc)
                     );
@@ -1497,7 +1497,7 @@ function createGetProp(deps, hooks) {
                 const cv = builtinCtorValue(ctx, bt, loc);
                 if (cv) ctorParts.push(D.withProtoPath(cv, ['constructor']));
                 else ctorParts.push(unknownBuiltinMember(obj, bt, instr.propName, loc));
-                const bp = state && state.heap ? D.overlayGet(state.heap, builtinProtoId(bt)) : null;
+                const bp = state && state.heap ? D.overlayGetStruct(state.heap, builtinProtoId(bt)) : null;
                 const bpCw = bp ? resolveComputedWriteForProp(bp, D.cellMeta(bp, 'computedWrite'), 'constructor', loc) : null;
                 if (bpCw && bpCw.kind !== D.V.BOTTOM) {
                   ctorParts.push(tagProtoPollutionRead(ctx, bpCw, builtinProtoId(bt), 'constructor', loc));
@@ -1737,7 +1737,7 @@ function createGetProp(deps, hooks) {
               if (bpRes && bpRes.kind !== D.V.BOTTOM) protoParts.push(bpRes);
               continue;
             }
-            const pc = D.overlayGet(state.heap, pid);
+            const pc = D.overlayGetStruct(state.heap, pid);
             if (!pc) { anyNullOrClosedMiss = true; continue; }
             if (pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'urlParamsBacked') ||
                 (pc.kind !== 'Array' && D.cellMeta(pc, 'any'))) {
@@ -1835,8 +1835,8 @@ function createGetProp(deps, hooks) {
         }
       }
       if (instr.propName === '__proto__') {
-        const op = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
-        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + primType + '.prototype') : null;
+        const op = state && state.heap ? D.overlayGetField(state.heap, 'builtin:Object.prototype', '__proto__') : null;
+        const ownP = state && state.heap ? D.overlayGetField(state.heap, 'builtin:' + primType + '.prototype', '__proto__') : null;
         const protoGetterSafe = !(op && (
           D.cellMeta(op, 'definedOwnProto') ||
           D.cellMeta(op, 'opaqueSource') || D.cellMeta(op, 'hasAccessor') ||

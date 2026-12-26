@@ -103,18 +103,18 @@ function createInstanceof(deps) {
       let targetProtoExtra = null;
       let targetBuiltin = null;
       if (cv && cv.kind === D.V.CLOSURE && cv.fnCell) {
-        const fnCell = D.overlayGet(state.heap, cv.fnCell);
+        const fnCell = D.overlayGetField(state.heap, cv.fnCell, 'prototype');
         if (fnCell && fnCell.fields && hasOwn(fnCell.fields, 'prototype')) {
           const customP = fnCell.fields.prototype;
           if (!customP || customP.kind !== D.V.OBJECT || !customP.objId) return null;
-          const pc = D.overlayGet(state.heap, customP.objId);
+          const pc = D.overlayGetStruct(state.heap, customP.objId);
           if (pc && pc.kind === 'Proxy') return null;
           targetProto = customP.objId;
         } else {
           targetProto = cv.fnCell + ':proto';
         }
       } else if (cv && cv.kind === D.V.OBJECT && cv.objId) {
-        const clsCell = D.overlayGet(state.heap, cv.objId);
+        const clsCell = D.overlayGetField(state.heap, cv.objId, 'prototype');
         if (clsCell && D.cellMeta(clsCell, 'ctor')) {
           targetClass = cv.objId;
           targetProto = cv.objId + ':proto';
@@ -150,7 +150,7 @@ function createInstanceof(deps) {
         return D.concrete(false, 'boolean', loc);
       }
       if (ov.kind === D.V.BOUND_METHOD) {
-        const fnProtoCell = D.overlayGet(state.heap, 'builtin:Function.prototype');
+        const fnProtoCell = D.overlayGetStruct(state.heap, 'builtin:Function.prototype');
         const hasCustomFnProto = !!(fnProtoCell && (fnProtoCell.nullProto || fnProtoCell.protoUnknown || fnProtoCell.proto || (fnProtoCell.protos && fnProtoCell.protos.length > 0)));
         if (!hasCustomFnProto) {
           if (targetBuiltin) {
@@ -161,7 +161,7 @@ function createInstanceof(deps) {
         }
       }
       if (ov.kind === D.V.CLOSURE) {
-        const fc = ov.fnCell ? D.overlayGet(state.heap, ov.fnCell) : null;
+        const fc = ov.fnCell ? D.overlayGetStruct(state.heap, ov.fnCell) : null;
         const hasCustomFnProto = !!(fc && (fc.nullProto || fc.protoUnknown || fc.proto || (fc.protos && fc.protos.length > 0)));
         if (!hasCustomFnProto) {
           if (targetBuiltin) {

@@ -1023,7 +1023,7 @@ function createGetIndex(deps, hooks) {
         }, loc);
         return D.setReg(state, instr.dest, v);
       }
-      const cell = D.overlayGet(state.heap, obj.fnCell);
+      const cell = D.overlayGetField(state.heap, obj.fnCell, keyStr);
       if (cell && cell.fields && cell.fields[keyStr] !== undefined) {
         return D.setReg(state, instr.dest, cell.fields[keyStr]);
       }

@@ -1007,39 +1007,48 @@ function createHasKey(deps) {
         }
       }
     }
-    if (!includeProto && obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
+    if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
         kv0 && kv0.kind === D.V.CONCRETE && kv0.value != null &&
         (typeof kv0.value === 'string' || typeof kv0.value === 'number' || typeof kv0.value === 'boolean')) {
-      const cell0 = D.overlayGet(state.heap, obj0.objId);
-      if (cell0 && cell0.kind === 'Array') {
-        const ks0 = String(kv0.value);
-        if (ks0 === 'length') {
+      const ks0 = String(kv0.value);
+      const cell0 = D.overlayGetField(state.heap, obj0.objId, ks0);
+      if (cell0 && (cell0.kind === 'Array' || cell0.kind === 'Object' || cell0.kind === 'object')) {
+        const definiteOwn = (cell0.kind === 'Array' && ks0 === 'length') ||
+          (cell0.fields && hasOwn(cell0.fields, ks0) &&
+            cell0.fields[ks0] && cell0.fields[ks0].kind !== D.V.BOTTOM &&
+            !(cell0.maybeAbsentFields && cell0.maybeAbsentFields.has(ks0))) ||
+          (cell0.getters && hasOwn(cell0.getters, ks0)) ||
+          (cell0.setters && hasOwn(cell0.setters, ks0));
+        if (definiteOwn) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
-        const idx0 = Number(ks0);
-        const isArrIdx0 = Number.isInteger(idx0) && idx0 >= 0 && idx0 < 4294967295 && String(idx0) === ks0;
-        if (!isArrIdx0 && !D.cellMeta(cell0, 'opaqueSource') &&
-            !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
-            !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
-            !(cell0.setters && hasOwn(cell0.setters, ks0))) {
-          const cw0 = D.cellMeta(cell0, 'computedWrite');
-          const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
-          const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
-          if (!cwMatches0) {
-            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
-          }
-        }
-      } else if (cell0 && (cell0.kind === 'Object' || cell0.kind === 'object')) {
-        const ks0 = String(kv0.value);
-        if (!D.cellMeta(cell0, 'opaqueSource') && !D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened') &&
-            !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
-            !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
-            !(cell0.setters && hasOwn(cell0.setters, ks0))) {
-          const cw0 = D.cellMeta(cell0, 'computedWrite');
-          const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
-          const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
-          if (!cwMatches0) {
-            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        if (!includeProto) {
+          if (cell0.kind === 'Array') {
+            const idx0 = Number(ks0);
+            const isArrIdx0 = Number.isInteger(idx0) && idx0 >= 0 && idx0 < 4294967295 && String(idx0) === ks0;
+            if (!isArrIdx0 && !D.cellMeta(cell0, 'opaqueSource') &&
+                !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
+                !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
+                !(cell0.setters && hasOwn(cell0.setters, ks0))) {
+              const cw0 = D.cellMeta(cell0, 'computedWrite');
+              const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
+              const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
+              if (!cwMatches0) {
+                return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              }
+            }
+          } else {
+            if (!D.cellMeta(cell0, 'opaqueSource') && !D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened') &&
+                !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
+                !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
+                !(cell0.setters && hasOwn(cell0.setters, ks0))) {
+              const cw0 = D.cellMeta(cell0, 'computedWrite');
+              const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
+              const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
+              if (!cwMatches0) {
+                return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              }
+            }
           }
         }
       }
@@ -1131,7 +1140,7 @@ function createHasKey(deps) {
         const pid = work.pop();
         if (seen.has(pid)) continue;
         seen.add(pid);
-        const pc = D.overlayGet(state.heap, pid);
+        const pc = D.overlayGetStruct(state.heap, pid);
         if (!pc) {
           if (!pid.startsWith('builtin:')) anyMaybe = true;
           continue;

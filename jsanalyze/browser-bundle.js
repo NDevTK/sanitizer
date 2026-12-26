@@ -77940,7 +77940,7 @@ function createCells(deps) {
   }
 
   function initHeapCell(state, objId, typeName) {
-    const existing = D.overlayGet(state.heap, objId);
+    const existing = D.overlayGetStruct(state.heap, objId);
     if (existing) return state;
     const base = {
       kind: 'object',
@@ -116626,10 +116626,13 @@ function createCtorChain(deps, helpers) {
             let wDelta = null;
             let tDelta = null;
             if (rlFull && rlFields && !rlFull.has(rk) && rc &&
-                (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' || rc.kind === 'Function') &&
+                (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
+                 rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
+                 rc.kind === 'Arguments' || rc.kind === 'RegExp') &&
                 !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
               const rFields = rlFields.get(rk);
-              let ok = !!rFields;
+              const hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));
+              let ok = !!(rFields || hasWrite);
               if (ok && writtenPatch && writtenPatch.has(rk)) {
                 wDelta = D.buildCellFieldDeltaPatch(rc, writtenPatch.get(rk));
                 if (!wDelta) ok = false;
@@ -116639,7 +116642,7 @@ function createCtorChain(deps, helpers) {
                 if (!tDelta) ok = false;
               }
               if (ok) {
-                const fSet = new Set(rFields);
+                const fSet = rFields ? new Set(rFields) : new Set();
                 if (wDelta) for (let di = 0; di < wDelta.keys.length; di++) fSet.add(wDelta.keys[di]);
                 if (tDelta) for (let di = 0; di < tDelta.keys.length; di++) fSet.add(tDelta.keys[di]);
                 fieldNames = Array.from(fSet);
@@ -119280,39 +119283,48 @@ function createHasKey(deps) {
         }
       }
     }
-    if (!includeProto && obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
+    if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
         kv0 && kv0.kind === D.V.CONCRETE && kv0.value != null &&
         (typeof kv0.value === 'string' || typeof kv0.value === 'number' || typeof kv0.value === 'boolean')) {
-      const cell0 = D.overlayGet(state.heap, obj0.objId);
-      if (cell0 && cell0.kind === 'Array') {
-        const ks0 = String(kv0.value);
-        if (ks0 === 'length') {
+      const ks0 = String(kv0.value);
+      const cell0 = D.overlayGetField(state.heap, obj0.objId, ks0);
+      if (cell0 && (cell0.kind === 'Array' || cell0.kind === 'Object' || cell0.kind === 'object')) {
+        const definiteOwn = (cell0.kind === 'Array' && ks0 === 'length') ||
+          (cell0.fields && hasOwn(cell0.fields, ks0) &&
+            cell0.fields[ks0] && cell0.fields[ks0].kind !== D.V.BOTTOM &&
+            !(cell0.maybeAbsentFields && cell0.maybeAbsentFields.has(ks0))) ||
+          (cell0.getters && hasOwn(cell0.getters, ks0)) ||
+          (cell0.setters && hasOwn(cell0.setters, ks0));
+        if (definiteOwn) {
           return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
         }
-        const idx0 = Number(ks0);
-        const isArrIdx0 = Number.isInteger(idx0) && idx0 >= 0 && idx0 < 4294967295 && String(idx0) === ks0;
-        if (!isArrIdx0 && !D.cellMeta(cell0, 'opaqueSource') &&
-            !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
-            !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
-            !(cell0.setters && hasOwn(cell0.setters, ks0))) {
-          const cw0 = D.cellMeta(cell0, 'computedWrite');
-          const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
-          const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
-          if (!cwMatches0) {
-            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
-          }
-        }
-      } else if (cell0 && (cell0.kind === 'Object' || cell0.kind === 'object')) {
-        const ks0 = String(kv0.value);
-        if (!D.cellMeta(cell0, 'opaqueSource') && !D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened') &&
-            !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
-            !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
-            !(cell0.setters && hasOwn(cell0.setters, ks0))) {
-          const cw0 = D.cellMeta(cell0, 'computedWrite');
-          const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
-          const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
-          if (!cwMatches0) {
-            return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+        if (!includeProto) {
+          if (cell0.kind === 'Array') {
+            const idx0 = Number(ks0);
+            const isArrIdx0 = Number.isInteger(idx0) && idx0 >= 0 && idx0 < 4294967295 && String(idx0) === ks0;
+            if (!isArrIdx0 && !D.cellMeta(cell0, 'opaqueSource') &&
+                !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
+                !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
+                !(cell0.setters && hasOwn(cell0.setters, ks0))) {
+              const cw0 = D.cellMeta(cell0, 'computedWrite');
+              const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
+              const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
+              if (!cwMatches0) {
+                return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              }
+            }
+          } else {
+            if (!D.cellMeta(cell0, 'opaqueSource') && !D.cellMeta(cell0, 'any') && !D.cellMeta(cell0, 'widened') &&
+                !(cell0.fields && hasOwn(cell0.fields, ks0)) &&
+                !(cell0.getters && hasOwn(cell0.getters, ks0)) &&
+                !(cell0.setters && hasOwn(cell0.setters, ks0))) {
+              const cw0 = D.cellMeta(cell0, 'computedWrite');
+              const specCw0 = cw0 ? cellSpecialCwForProp(cell0, ks0) : null;
+              const cwMatches0 = cw0 && (specCw0 ? !!specCw0.value : cwKeyCouldMatchProp(D.cellMeta(cell0, 'computedWriteKey'), ks0));
+              if (!cwMatches0) {
+                return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
+              }
+            }
           }
         }
       }
@@ -119404,7 +119416,7 @@ function createHasKey(deps) {
         const pid = work.pop();
         if (seen.has(pid)) continue;
         seen.add(pid);
-        const pc = D.overlayGet(state.heap, pid);
+        const pc = D.overlayGetStruct(state.heap, pid);
         if (!pc) {
           if (!pid.startsWith('builtin:')) anyMaybe = true;
           continue;
@@ -119650,18 +119662,18 @@ function createInstanceof(deps) {
       let targetProtoExtra = null;
       let targetBuiltin = null;
       if (cv && cv.kind === D.V.CLOSURE && cv.fnCell) {
-        const fnCell = D.overlayGet(state.heap, cv.fnCell);
+        const fnCell = D.overlayGetField(state.heap, cv.fnCell, 'prototype');
         if (fnCell && fnCell.fields && hasOwn(fnCell.fields, 'prototype')) {
           const customP = fnCell.fields.prototype;
           if (!customP || customP.kind !== D.V.OBJECT || !customP.objId) return null;
-          const pc = D.overlayGet(state.heap, customP.objId);
+          const pc = D.overlayGetStruct(state.heap, customP.objId);
           if (pc && pc.kind === 'Proxy') return null;
           targetProto = customP.objId;
         } else {
           targetProto = cv.fnCell + ':proto';
         }
       } else if (cv && cv.kind === D.V.OBJECT && cv.objId) {
-        const clsCell = D.overlayGet(state.heap, cv.objId);
+        const clsCell = D.overlayGetField(state.heap, cv.objId, 'prototype');
         if (clsCell && D.cellMeta(clsCell, 'ctor')) {
           targetClass = cv.objId;
           targetProto = cv.objId + ':proto';
@@ -119697,7 +119709,7 @@ function createInstanceof(deps) {
         return D.concrete(false, 'boolean', loc);
       }
       if (ov.kind === D.V.BOUND_METHOD) {
-        const fnProtoCell = D.overlayGet(state.heap, 'builtin:Function.prototype');
+        const fnProtoCell = D.overlayGetStruct(state.heap, 'builtin:Function.prototype');
         const hasCustomFnProto = !!(fnProtoCell && (fnProtoCell.nullProto || fnProtoCell.protoUnknown || fnProtoCell.proto || (fnProtoCell.protos && fnProtoCell.protos.length > 0)));
         if (!hasCustomFnProto) {
           if (targetBuiltin) {
@@ -119708,7 +119720,7 @@ function createInstanceof(deps) {
         }
       }
       if (ov.kind === D.V.CLOSURE) {
-        const fc = ov.fnCell ? D.overlayGet(state.heap, ov.fnCell) : null;
+        const fc = ov.fnCell ? D.overlayGetStruct(state.heap, ov.fnCell) : null;
         const hasCustomFnProto = !!(fc && (fc.nullProto || fc.protoUnknown || fc.proto || (fc.protos && fc.protos.length > 0)));
         if (!hasCustomFnProto) {
           if (targetBuiltin) {
@@ -121035,7 +121047,7 @@ function createBuiltinDispatch(deps, hooks) {
       if (target.objId === 'builtin:DataView.prototype') return 'DataView';
       if (target.objId === 'builtin:ArrayBuffer.prototype') return 'ArrayBuffer';
       if (target.objId === 'builtin:SharedArrayBuffer.prototype') return 'SharedArrayBuffer';
-      const c = D.overlayGet(state.heap, target.objId);
+      const c = D.overlayGetStruct(state.heap, target.objId);
       if (!c) return 'Object';
       if (c.kind === 'Proxy') {
         const chain = resolveProxyChain(state, target, null);
@@ -121043,7 +121055,7 @@ function createBuiltinDispatch(deps, hooks) {
           const pt = chain.targets[0];
           if (pt && (pt.kind === D.V.CLOSURE || pt.kind === D.V.BOUND_METHOD || pt.boundCall)) return 'Function';
           if (pt && pt.kind === D.V.OBJECT && pt.objId) {
-            const pc = D.overlayGet(state.heap, pt.objId);
+            const pc = D.overlayGetStruct(state.heap, pt.objId);
             if (pc && (pc.kind === 'Array' || pt.typeName === 'Array')) return 'Array';
             if (pc && pc.kind === 'Class') return 'Function';
           }
@@ -121311,7 +121323,7 @@ function createBuiltinDispatch(deps, hooks) {
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'toString') {
       const protoHasToStringTag = (pid) => {
-        const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        const pc = state && state.heap ? D.overlayGetStruct(state.heap, pid) : null;
         if (!pc) return false;
         if (pc.symbols && Object.prototype.hasOwnProperty.call(pc.symbols, 'toStringTag')) {
           const tv = pc.symbols.toStringTag;
@@ -121354,7 +121366,7 @@ function createBuiltinDispatch(deps, hooks) {
         const vr = vars[i];
         let customTagVal = null;
         if (vr && vr.kind === D.V.OBJECT && vr.objId) {
-          const vc = D.overlayGet(state.heap, vr.objId);
+          const vc = D.overlayGetStruct(state.heap, vr.objId);
           if (vc && vc.kind === 'Proxy') {
             const chain = resolveProxyChain(state, vr, 'get');
             if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
@@ -121588,7 +121600,7 @@ function createBuiltinDispatch(deps, hooks) {
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'hasOwnProperty') {
       const recv = unwrapPromiseValue(effThis);
-      const rc = (recv && recv.kind === D.V.OBJECT && recv.objId) ? D.overlayGet(state.heap, recv.objId) : null;
+      const rc = (recv && recv.kind === D.V.OBJECT && recv.objId) ? D.overlayGetStruct(state.heap, recv.objId) : null;
       if (!(rc && rc.kind === 'Proxy')) {
         const res = evalObjectHasKey(state, effThis, effArgs[0], false, loc, ctx.typeDB, ctx);
         if (res) return { state, value: res };
@@ -122880,7 +122892,7 @@ function createCallbackHelpers(deps, hooks) {
   function resolveEnvCellSlot(heap, c, db) {
     if (!heap || !c || !c.slotKey) return null;
     if (c.envCellId) {
-      const ec = D.overlayGet(heap, c.envCellId);
+      const ec = D.overlayGetField(heap, c.envCellId, c.slotKey);
       if (ec && ec.fields && ec.fields[c.slotKey] && ec.fields[c.slotKey].kind !== D.V.BOTTOM) {
         return ec.fields[c.slotKey];
       }
@@ -122889,7 +122901,7 @@ function createCallbackHelpers(deps, hooks) {
     if (c.envCellIds && c.envCellIds.size > 0) {
       let acc = null;
       for (const eid of c.envCellIds) {
-        const ec = D.overlayGet(heap, eid);
+        const ec = D.overlayGetField(heap, eid, c.slotKey);
         const v = ec && ec.fields && ec.fields[c.slotKey];
         if (v && v.kind !== D.V.BOTTOM) {
           acc = acc ? D.join(acc, v, db) : v;
@@ -136514,10 +136526,19 @@ function buildFpSnapshotsAndPatches(opts) {
     let tDelta = null;
     let sbDeltas = null;
     if (rlFull && rlFields && !rlFull.has(rk) && rc &&
-        (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' || rc.kind === 'Function') &&
+        (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
+         rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
+         rc.kind === 'Arguments' || rc.kind === 'RegExp') &&
         !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
       const rFields = rlFields.get(rk);
-      let ok = !!rFields;
+      let hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));
+      if (!hasWrite && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (sb.writtenPatch && sb.writtenPatch.has(rk)) { hasWrite = true; break; }
+        }
+      }
+      let ok = !!(rFields || hasWrite);
       if (ok && writtenPatch && writtenPatch.has(rk)) {
         wDelta = D.buildCellFieldDeltaPatch(rc, writtenPatch.get(rk));
         if (!wDelta) ok = false;
@@ -136539,7 +136560,7 @@ function buildFpSnapshotsAndPatches(opts) {
         }
       }
       if (ok) {
-        const fSet = new Set(rFields);
+        const fSet = rFields ? new Set(rFields) : new Set();
         if (wDelta) for (let di = 0; di < wDelta.keys.length; di++) fSet.add(wDelta.keys[di]);
         if (tDelta) for (let di = 0; di < tDelta.keys.length; di++) fSet.add(tDelta.keys[di]);
         if (sbDeltas) {
@@ -140654,7 +140675,7 @@ function createGetIndex(deps, hooks) {
         }, loc);
         return D.setReg(state, instr.dest, v);
       }
-      const cell = D.overlayGet(state.heap, obj.fnCell);
+      const cell = D.overlayGetField(state.heap, obj.fnCell, keyStr);
       if (cell && cell.fields && cell.fields[keyStr] !== undefined) {
         return D.setReg(state, instr.dest, cell.fields[keyStr]);
       }
@@ -143070,7 +143091,7 @@ function createGetPropOpaque(deps, hooks) {
           ? (obj.notArray ? ['Object'] : ['Object', 'Array'])
           : (obj.notArray ? ['String', 'Object', 'Number', 'Boolean'] : ['String', 'Array', 'Object', 'Number', 'Boolean']));
       const protoSafeForProp = (pid) => {
-        const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        const pc = state && state.heap ? D.overlayGetStruct(state.heap, pid) : null;
         if (!pc) return true;
         if (D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
             D.cellMeta(pc, 'hasAccessor')) return false;
@@ -143086,7 +143107,7 @@ function createGetPropOpaque(deps, hooks) {
       };
       const protoMembers = [];
       let bailed = !protoSafeForProp('builtin:Object.prototype');
-      const ocObjProto = !bailed && state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+      const ocObjProto = !bailed && state && state.heap ? D.overlayGetStruct(state.heap, 'builtin:Object.prototype') : null;
       const collectProtoCwForProp = (pid, pc) => {
         if (!pc) return;
         const anyV = D.cellMeta(pc, 'any');
@@ -143125,7 +143146,7 @@ function createGetPropOpaque(deps, hooks) {
           bailed = true;
           break;
         }
-        const pCell = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        const pCell = state && state.heap ? D.overlayGetField(state.heap, pid, instr.propName) : null;
         if (pid === 'builtin:Object.prototype') {
           collectObjProtoCwOnce();
         } else {
@@ -144577,7 +144598,7 @@ function createGetProp(deps, hooks) {
           // Instance of a user class: the class object itself.
           if (cell && Array.isArray(cell.classChain) && cell.classChain.length > 0) {
             const clsId = cell.classChain[cell.classChain.length - 1];
-            const clsCell = D.overlayGet(state.heap, clsId);
+            const clsCell = D.overlayGetStruct(state.heap, clsId);
             absentOwnFallback = D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
           } else if (selfBuiltinProto) {
             const selfCtor = builtinCtorValue(ctx, selfBuiltinProto[1], loc);
@@ -144590,7 +144611,7 @@ function createGetProp(deps, hooks) {
                 absentOwnFallback = imp;
               } else if (obj.objId.startsWith('O:cls:')) {
                 const clsId = obj.objId.slice(0, -6);
-                const clsCell = state.heap ? D.overlayGet(state.heap, clsId) : null;
+                const clsCell = state.heap ? D.overlayGetStruct(state.heap, clsId) : null;
                 absentOwnFallback = D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc);
               }
             }
@@ -144646,7 +144667,7 @@ function createGetProp(deps, hooks) {
                     continue;
                   }
                   if (pid.endsWith(':proto')) {
-                    const pcProto = state.heap ? D.overlayGet(state.heap, pid) : null;
+                    const pcProto = state.heap ? D.overlayGetField(state.heap, pid, 'constructor') : null;
                     if (pcProto && pcProto.fields && hasOwn(pcProto.fields, 'constructor') &&
                         !(pcProto.maybeAbsentFields && pcProto.maybeAbsentFields.has('constructor'))) {
                       continue;
@@ -144663,7 +144684,7 @@ function createGetProp(deps, hooks) {
                       }
                       if (pid.startsWith('O:cls:')) {
                         const clsId = pid.slice(0, -6);
-                        const clsCell = state.heap ? D.overlayGet(state.heap, clsId) : null;
+                        const clsCell = state.heap ? D.overlayGetStruct(state.heap, clsId) : null;
                         opaqueProtoCtors.push(
                           D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc)
                         );
@@ -144673,7 +144694,7 @@ function createGetProp(deps, hooks) {
                     }
                     if (!pcProto) { reachedBuiltinTypes.add('Object'); continue; }
                   }
-                  const pc = state.heap ? D.overlayGet(state.heap, pid) : null;
+                  const pc = state.heap ? D.overlayGetField(state.heap, pid, 'constructor') : null;
                   if (!pc) {
                     hasUserCtorProto = true; break;
                   }
@@ -144692,7 +144713,7 @@ function createGetProp(deps, hooks) {
                   }
                   if (Array.isArray(pc.classChain) && pc.classChain.length > 0) {
                     const clsId = pc.classChain[pc.classChain.length - 1];
-                    const clsCell = D.overlayGet(state.heap, clsId);
+                    const clsCell = D.overlayGetStruct(state.heap, clsId);
                     opaqueProtoCtors.push(
                       D.objectRef(clsId, 'class:' + ((clsCell && clsCell.typeName) || 'anon'), loc)
                     );
@@ -144741,7 +144762,7 @@ function createGetProp(deps, hooks) {
                 const cv = builtinCtorValue(ctx, bt, loc);
                 if (cv) ctorParts.push(D.withProtoPath(cv, ['constructor']));
                 else ctorParts.push(unknownBuiltinMember(obj, bt, instr.propName, loc));
-                const bp = state && state.heap ? D.overlayGet(state.heap, builtinProtoId(bt)) : null;
+                const bp = state && state.heap ? D.overlayGetStruct(state.heap, builtinProtoId(bt)) : null;
                 const bpCw = bp ? resolveComputedWriteForProp(bp, D.cellMeta(bp, 'computedWrite'), 'constructor', loc) : null;
                 if (bpCw && bpCw.kind !== D.V.BOTTOM) {
                   ctorParts.push(tagProtoPollutionRead(ctx, bpCw, builtinProtoId(bt), 'constructor', loc));
@@ -144981,7 +145002,7 @@ function createGetProp(deps, hooks) {
               if (bpRes && bpRes.kind !== D.V.BOTTOM) protoParts.push(bpRes);
               continue;
             }
-            const pc = D.overlayGet(state.heap, pid);
+            const pc = D.overlayGetStruct(state.heap, pid);
             if (!pc) { anyNullOrClosedMiss = true; continue; }
             if (pc.builtinBase || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'urlParamsBacked') ||
                 (pc.kind !== 'Array' && D.cellMeta(pc, 'any'))) {
@@ -145079,8 +145100,8 @@ function createGetProp(deps, hooks) {
         }
       }
       if (instr.propName === '__proto__') {
-        const op = state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
-        const ownP = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + primType + '.prototype') : null;
+        const op = state && state.heap ? D.overlayGetField(state.heap, 'builtin:Object.prototype', '__proto__') : null;
+        const ownP = state && state.heap ? D.overlayGetField(state.heap, 'builtin:' + primType + '.prototype', '__proto__') : null;
         const protoGetterSafe = !(op && (
           D.cellMeta(op, 'definedOwnProto') ||
           D.cellMeta(op, 'opaqueSource') || D.cellMeta(op, 'hasAccessor') ||
@@ -148115,7 +148136,7 @@ function createSetProp(deps, hooks) {
       const rv = rvs[ri];
       if (!rv) continue;
       if (rv.kind === D.V.OBJECT && rv.objId) {
-        const rc = D.overlayGet(cur.heap, rv.objId);
+        const rc = D.overlayGetStruct(cur.heap, rv.objId);
         if (rc && rc.kind === 'Proxy') {
           const chain = resolveProxyChain(cur, rv, 'defineProperty');
           if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
@@ -148505,7 +148526,7 @@ function createSetProp(deps, hooks) {
           if (pid === 'builtin:Object.prototype') return true;
           if (seen.has(pid)) continue;
           seen.add(pid);
-          const pc = D.overlayGet(heap, pid);
+          const pc = D.overlayGetStruct(heap, pid);
           if (!pc) return true;
           stack.push(pc);
         }

@@ -604,10 +604,19 @@ function buildFpSnapshotsAndPatches(opts) {
     let tDelta = null;
     let sbDeltas = null;
     if (rlFull && rlFields && !rlFull.has(rk) && rc &&
-        (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' || rc.kind === 'Function') &&
+        (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
+         rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
+         rc.kind === 'Arguments' || rc.kind === 'RegExp') &&
         !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
       const rFields = rlFields.get(rk);
-      let ok = !!rFields;
+      let hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));
+      if (!hasWrite && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (sb.writtenPatch && sb.writtenPatch.has(rk)) { hasWrite = true; break; }
+        }
+      }
+      let ok = !!(rFields || hasWrite);
       if (ok && writtenPatch && writtenPatch.has(rk)) {
         wDelta = D.buildCellFieldDeltaPatch(rc, writtenPatch.get(rk));
         if (!wDelta) ok = false;
@@ -629,7 +638,7 @@ function buildFpSnapshotsAndPatches(opts) {
         }
       }
       if (ok) {
-        const fSet = new Set(rFields);
+        const fSet = rFields ? new Set(rFields) : new Set();
         if (wDelta) for (let di = 0; di < wDelta.keys.length; di++) fSet.add(wDelta.keys[di]);
         if (tDelta) for (let di = 0; di < tDelta.keys.length; di++) fSet.add(tDelta.keys[di]);
         if (sbDeltas) {

@@ -1072,7 +1072,7 @@ function createGetPropOpaque(deps, hooks) {
           ? (obj.notArray ? ['Object'] : ['Object', 'Array'])
           : (obj.notArray ? ['String', 'Object', 'Number', 'Boolean'] : ['String', 'Array', 'Object', 'Number', 'Boolean']));
       const protoSafeForProp = (pid) => {
-        const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        const pc = state && state.heap ? D.overlayGetStruct(state.heap, pid) : null;
         if (!pc) return true;
         if (D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
             D.cellMeta(pc, 'hasAccessor')) return false;
@@ -1088,7 +1088,7 @@ function createGetPropOpaque(deps, hooks) {
       };
       const protoMembers = [];
       let bailed = !protoSafeForProp('builtin:Object.prototype');
-      const ocObjProto = !bailed && state && state.heap ? D.overlayGet(state.heap, 'builtin:Object.prototype') : null;
+      const ocObjProto = !bailed && state && state.heap ? D.overlayGetStruct(state.heap, 'builtin:Object.prototype') : null;
       const collectProtoCwForProp = (pid, pc) => {
         if (!pc) return;
         const anyV = D.cellMeta(pc, 'any');
@@ -1127,7 +1127,7 @@ function createGetPropOpaque(deps, hooks) {
           bailed = true;
           break;
         }
-        const pCell = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        const pCell = state && state.heap ? D.overlayGetField(state.heap, pid, instr.propName) : null;
         if (pid === 'builtin:Object.prototype') {
           collectObjProtoCwOnce();
         } else {
