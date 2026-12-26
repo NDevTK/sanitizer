@@ -1774,6 +1774,115 @@ function findSpecialStableDynKeys(state, r1, r2, ctx) {
   return hits;
 }
 
+function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs) {
+  if (!dynIdx) return null;
+  let next = null;
+  let kept = 0;
+  for (const dk in dynIdx) {
+    const e = dynIdx[dk];
+    if (!e) {
+      if (!next) {
+        next = Object.create(null);
+        for (const pk in dynIdx) {
+          if (pk === dk) break;
+          next[pk] = dynIdx[pk];
+          kept++;
+        }
+      }
+      continue;
+    }
+    const isKeptReg = (r) => !!((liveRegs && liveRegs.has(r)) || (paramRegs && paramRegs.has(r)));
+    let allRegsLiveOrParam = true;
+    if (e.regs && e.regs.length > 0) {
+      for (let ri = 0; ri < e.regs.length; ri++) {
+        if (!isKeptReg(e.regs[ri])) { allRegsLiveOrParam = false; break; }
+      }
+    }
+    let liveSameCount = 0;
+    let paramSameCount = 0;
+    let hasDeadAlias = false;
+    let hasDeadSame = false;
+    const rawAlias = (!e.partial && e.aliasReg != null) ? e.aliasReg : null;
+    if (rawAlias != null) {
+      const aLive = !!(liveRegs && liveRegs.has(rawAlias));
+      const aParam = !!(paramRegs && paramRegs.has(rawAlias));
+      if (aLive) liveSameCount++;
+      if (aParam) paramSameCount++;
+      if (!aLive && !aParam) hasDeadAlias = true;
+    }
+    if (e.sameValRegs && e.sameValRegs.length > 0) {
+      for (let si = 0; si < e.sameValRegs.length; si++) {
+        const sr = e.sameValRegs[si];
+        if (sr === rawAlias) continue;
+        const sLive = !!(liveRegs && liveRegs.has(sr));
+        const sParam = !!(paramRegs && paramRegs.has(sr));
+        if (sLive) liveSameCount++;
+        if (sParam) paramSameCount++;
+        if (!sLive && !sParam) hasDeadSame = true;
+      }
+    }
+    let keep = allRegsLiveOrParam;
+    if (!keep) {
+      if ((!e.partial || e.specialOnly) && liveSameCount >= 2) {
+        keep = true;
+      } else if (!e.partial && !e.specialOnly && paramSameCount > 0) {
+        const sep = dk.indexOf('\0');
+        if (sep !== -1) {
+          const kp = dk.slice(sep + 1);
+          const keyRebindable = kp.startsWith('c:') || kp.startsWith('p:') ||
+            kp.startsWith('rp:') || (kp.startsWith('r:') && !!(paramRegs && paramRegs.has(kp.slice(2))));
+          if (keyRebindable && Array.isArray(e.coveredObjIds) && e.coveredObjIds.length === 1) {
+            keep = true;
+          }
+        }
+      }
+    }
+    if (keep && e.specialOnly && liveSameCount === 0 && paramSameCount === 0) {
+      keep = false;
+    }
+    let outEntry = e;
+    if (keep && (hasDeadAlias || hasDeadSame)) {
+      const nextAlias = (e.aliasReg != null && isKeptReg(e.aliasReg)) ? e.aliasReg : null;
+      let nextSame = null;
+      if (e.sameValRegs && e.sameValRegs.length > 0) {
+        const arr = [];
+        for (let si = 0; si < e.sameValRegs.length; si++) {
+          const sr = e.sameValRegs[si];
+          if (isKeptReg(sr)) arr.push(sr);
+        }
+        if (arr.length > 0) nextSame = Object.freeze(arr);
+      }
+      if (e.specialOnly && !nextSame) {
+        keep = false;
+      } else {
+        outEntry = Object.freeze(Object.assign({}, e, {
+          aliasReg: nextAlias,
+          sameValRegs: nextSame,
+        }));
+      }
+    }
+    if (!keep || outEntry !== e) {
+      if (!next) {
+        next = Object.create(null);
+        for (const pk in dynIdx) {
+          if (pk === dk) break;
+          next[pk] = dynIdx[pk];
+          kept++;
+        }
+      }
+      if (keep) {
+        next[dk] = outEntry;
+        kept++;
+      }
+    } else if (next) {
+      next[dk] = e;
+      kept++;
+    }
+  }
+  if (!next) return dynIdx;
+  return kept > 0 ? Object.freeze(next) : null;
+}
+
 module.exports = {
   OPAQUE_JSON_COV_ID,
   OPAQUE_JSON_OR_PROTO_COV_ID,
@@ -1790,4 +1899,5 @@ module.exports = {
   sameDynIdxKeys,
   areSameValueRegs,
   findSpecialStableDynKeys,
+  pruneDeadDynIdx,
 };

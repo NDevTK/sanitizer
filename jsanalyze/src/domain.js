@@ -126,6 +126,7 @@ module.exports = {
   propagateDynIdxSameVal: stateMod.propagateDynIdxSameVal,
   invalidateDynIdxForObj: dynIdxMod.invalidateDynIdxForObj,
   invalidateDynIdxForHeap: dynIdxMod.invalidateDynIdxForHeap,
+  pruneDeadDynIdx: dynIdxMod.pruneDeadDynIdx,
   dropOpaqueDynIdx: stateMod.dropOpaqueDynIdx,
   stripKeyFreshFromState: stateMod.stripKeyFreshFromState,
   OPAQUE_JSON_COV_ID: dynIdxMod.OPAQUE_JSON_COV_ID,

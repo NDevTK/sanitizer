@@ -831,6 +831,19 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     keepDeadRegs = fn._keepDeadRegs.size > 0 ? fn._keepDeadRegs : false;
   }
+  let dynParamRegs = null;
+  if (!isTopFn) {
+    if (!fn._dynParamRegs) {
+      const ds = new Set(['__this__']);
+      if (Array.isArray(fn.params)) {
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          if (typeof fn.params[pi] === 'string') ds.add(fn.params[pi]);
+        }
+      }
+      fn._dynParamRegs = ds;
+    }
+    dynParamRegs = fn._dynParamRegs;
+  }
   let blockPerIterSlots = null;
   if (fn._perIterationMutatedRegToSlot && fn._perIterationMutatedRegToSlot.size > 0) {
     if (!fn._blockPerIterSlots) {
@@ -1135,6 +1148,12 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       const scMeta = charScannerLoops.get(fromBlock);
       if (blockId === scMeta.exitBid) {
         baked = narrowCharScannerOnExit(fromBlock, scMeta, baked, currentInFromBlock !== '__backedge__', { typeDB, charScannerRegexes, charScannerBackVisited, charScannerSkipVals, charScannerInitAccs, charScannerFlushRepls });
+      }
+    }
+    if (baked.dynIdx) {
+      const prunedDyn = D.pruneDeadDynIdx(baked.dynIdx, liveAfterPhis.get(blockId), dynParamRegs);
+      if (prunedDyn !== baked.dynIdx) {
+        baked = D.deriveState(baked, { dynIdx: prunedDyn });
       }
     }
     // PHIs for `fromBlock` are already baked into `baked` above. Tag all

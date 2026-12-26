@@ -219,6 +219,46 @@ const tests = [
       assert(v, 'expected concrete sum ' + expected + ' across >64 live registers');
     },
   },
+  {
+    name: 'pruneDeadDynIdx: drops dead-temp entries while preserving live, param-rebindable, and live sameValPair entries',
+    fn: () => {
+      const val = D.concrete(1, 'number');
+      const dm = Object.freeze({
+        'r:%r1\0r:%dead1': Object.freeze({
+          val, objIds: ['O:1'], coveredObjIds: ['O:1'], partial: false,
+          regs: ['%r1', '%dead1'], cells: [], aliasReg: '%dead2', sameValRegs: null,
+        }),
+        'r:%r1\0r:%liveK': Object.freeze({
+          val, objIds: ['O:1'], coveredObjIds: ['O:1'], partial: false,
+          regs: ['%r1', '%liveK'], cells: [], aliasReg: '%deadAlias', sameValRegs: ['%liveK', '%deadSame'],
+        }),
+        'r:%param0\0r:%param1': Object.freeze({
+          val, objIds: ['O:2'], coveredObjIds: ['O:2'], partial: false,
+          regs: ['%param0', '%param1'], cells: [], aliasReg: null, sameValRegs: null,
+        }),
+        'r:%deadObj\0r:%deadKey': Object.freeze({
+          val, objIds: ['O:3'], coveredObjIds: ['O:3'], partial: false,
+          regs: ['%deadObj', '%deadKey'], cells: [], aliasReg: '%liveA', sameValRegs: ['%liveB', '%deadC'],
+        }),
+      });
+      const live = new Set(['%r1', '%liveK', '%liveA', '%liveB']);
+      const params = new Set(['__this__', '%param0', '%param1']);
+      const out = D.pruneDeadDynIdx(dm, live, params);
+      assert(out && !Object.prototype.hasOwnProperty.call(out, 'r:%r1\0r:%dead1'),
+        'dead temporary key entry must be dropped');
+      assert(Object.prototype.hasOwnProperty.call(out, 'r:%r1\0r:%liveK'),
+        'live entry must be kept');
+      assertEqual(out['r:%r1\0r:%liveK'].aliasReg, null, 'dead aliasReg stripped from kept entry');
+      assertEqual(out['r:%r1\0r:%liveK'].sameValRegs.length, 1, 'dead sameValRegs stripped from kept entry');
+      assertEqual(out['r:%r1\0r:%liveK'].sameValRegs[0], '%liveK', 'live sameValReg retained');
+      assert(Object.prototype.hasOwnProperty.call(out, 'r:%param0\0r:%param1'),
+        'parameter-rebindable entry kept for callee exit');
+      assert(Object.prototype.hasOwnProperty.call(out, 'r:%deadObj\0r:%deadKey'),
+        'entry with >=2 live sameValRegs kept for areSameValueRegs');
+      assertEqual(out['r:%deadObj\0r:%deadKey'].sameValRegs.length, 1, 'dead sameValReg stripped');
+      assertEqual(out['r:%deadObj\0r:%deadKey'].sameValRegs[0], '%liveB', 'live sameValReg retained');
+    },
+  },
 ];
 
 module.exports = { tests };
