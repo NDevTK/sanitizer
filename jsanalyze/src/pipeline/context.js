@@ -67,6 +67,51 @@ function createBudgetState(budgetOpt, profiler) {
   };
 }
 
+/**
+ * Create a per-unit budget slice from a global budget when an analysis has
+ * multiple independent walk units, preventing an early unit from starving
+ * later units (e.g. a classic `<script>` bundle starving `<script type="module">`).
+ * Returns `globalBudget` unchanged when `shareFraction >= 1`, or `null` if the
+ * global budget is already exhausted.
+ * @param {object | null | undefined} globalBudget
+ * @param {number} shareFraction
+ * @returns {object | null}
+ */
+function createUnitBudgetSlice(globalBudget, shareFraction) {
+  if (!globalBudget || !(shareFraction > 0 && shareFraction < 1)) return globalBudget || null;
+  const now = Date.now();
+  let unitTimeoutMs = null;
+  let unitDeadlineMs = null;
+  if (globalBudget.deadlineMs != null) {
+    const remMs = globalBudget.deadlineMs - now;
+    if (remMs <= 0) {
+      checkBudget(globalBudget, null, null, false);
+      return null;
+    }
+    unitTimeoutMs = Math.max(1, Math.floor(remMs * shareFraction));
+    unitDeadlineMs = now + unitTimeoutMs;
+  }
+  let unitStepLimit = null;
+  if (globalBudget.stepLimit != null) {
+    const remSteps = globalBudget.stepLimit - globalBudget.steps;
+    if (remSteps <= 0) {
+      checkBudget(globalBudget, null, null, false);
+      return null;
+    }
+    unitStepLimit = Math.max(1, Math.floor(remSteps * shareFraction));
+  }
+  return {
+    startedAt: now,
+    timeoutMs: unitTimeoutMs,
+    deadlineMs: unitDeadlineMs,
+    stepLimit: unitStepLimit,
+    isDefault: globalBudget.isDefault,
+    steps: 0,
+    exceeded: null,
+    profiler: globalBudget.profiler,
+  };
+}
+
 function captureTimeoutStack(budget, now) {
   const prof = budget && budget.profiler;
   if (!prof || prof.timeoutStack || !Array.isArray(prof.timeStack)) return;
@@ -1381,6 +1426,7 @@ module.exports = {
   createAbortError,
   checkAborted,
   createBudgetState,
+  createUnitBudgetSlice,
   checkBudget,
   createProfiler,
   summarizeProfileValue,

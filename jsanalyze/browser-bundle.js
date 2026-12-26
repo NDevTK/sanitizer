@@ -10325,7 +10325,7 @@ const {
   isModuleScriptAttrs,
   JS_SCRIPT_MIME_TYPES,
 } = require('./pipeline/prepare.js');
-const { checkAborted, createBudgetState, checkBudget, createProfiler, createProbeCollector } = require('./pipeline/context.js');
+const { checkAborted, createBudgetState, createUnitBudgetSlice, checkBudget, createProfiler, createProbeCollector } = require('./pipeline/context.js');
 const { computeUnitRootFiles, createAnalysisContext, runUnitFixpoint } = require('./pipeline/schedule.js');
 const { mergeUnitIntoTrace, finalizeTrace } = require('./pipeline/finalize.js');
 
@@ -10930,32 +10930,55 @@ async function analyzeInternal(input, options, moduleCache) {
   if (profiler) profiler.stages.prepareMs = Date.now() - tPrep0;
   checkAborted(signal);
 
-  const solverCheckPathSat = smtSkipped
+  const makeSolverCheckPathSat = (activeBudget) => (smtSkipped
     ? null
     : (formula) => {
         checkAborted(signal);
-        if (budgetState && checkBudget(budgetState, null, null, false)) {
+        if (activeBudget && checkBudget(activeBudget, null, null, false)) {
           return Promise.resolve('unknown');
         }
         let effMs = smtTimeoutMs;
-        if (budgetState && budgetState.deadlineMs != null) {
-          const rem = budgetState.deadlineMs - Date.now();
+        if (activeBudget && activeBudget.deadlineMs != null) {
+          const rem = activeBudget.deadlineMs - Date.now();
           if (rem <= 0) {
-            checkBudget(budgetState, null, null, false);
+            checkBudget(activeBudget, null, null, false);
             return Promise.resolve('unknown');
           }
           if (rem < effMs) effMs = rem;
         }
         return activeSolver.checkPathSat(formula, effMs, signal ? { signal } : undefined);
-      };
+      });
 
   let globalNextFlowId = 1;
   let globalNextSymId = 0;
   let lastScheduleProgress = null;
+  const unitBudgetExceedings = [];
+  let unitWeights = null;
+  let suffixWeights = null;
+  if (budgetState && walkUnits.length > 1) {
+    unitWeights = new Array(walkUnits.length);
+    for (let wi = 0; wi < walkUnits.length; wi++) {
+      const u = walkUnits[wi];
+      const uFiles = (u.order && u.order.length > 0) ? u.order : [u.name];
+      let bytes = 0;
+      for (let fi = 0; fi < uFiles.length; fi++) {
+        const src = workingFiles[uFiles[fi]];
+        if (typeof src === 'string') bytes += src.length;
+      }
+      unitWeights[wi] = bytes > 0 ? bytes : 1;
+    }
+    suffixWeights = new Array(walkUnits.length);
+    let acc = 0;
+    for (let wi = walkUnits.length - 1; wi >= 0; wi--) {
+      acc += unitWeights[wi];
+      suffixWeights[wi] = acc;
+    }
+  }
 
   // Stage 2 + per-unit projection: build IR, run worklist + callback fixpoint,
   // and project each unit's observations into the public Trace.
-  for (const unit of walkUnits) {
+  for (let ui = 0; ui < walkUnits.length; ui++) {
+    const unit = walkUnits[ui];
     checkAborted(signal);
     if (budgetState && checkBudget(budgetState, null, null, false)) break;
     const filename = unit.name;
@@ -10996,6 +11019,23 @@ async function analyzeInternal(input, options, moduleCache) {
       continue;
     }
 
+    // Fair per-unit budget allocation across multi-unit HTML documents / projects:
+    // blend equal share and source-size share so a large classic script bundle
+    // cannot starve later `<script type="module">` or sibling units, while
+    // unused budget from finished units rolls over automatically to later units.
+    const remainingUnits = walkUnits.length - ui;
+    let unitBudget = budgetState;
+    if (budgetState && remainingUnits > 1 && unitWeights && suffixWeights) {
+      const equalShare = 1 / remainingUnits;
+      const sizeShare = unitWeights[ui] / suffixWeights[ui];
+      const share = (equalShare + sizeShare) / 2;
+      unitBudget = createUnitBudgetSlice(budgetState, share);
+      if (unitBudget === null) {
+        if (cacheEntry) cacheEntry.busy = false;
+        break;
+      }
+    }
+
     if (module.assumptions && module.assumptions.length > 0) {
       for (const a of module.assumptions) {
         assumptions.raise(a.reason, a.details, a.loc, a.extra || undefined);
@@ -11014,11 +11054,11 @@ async function analyzeInternal(input, options, moduleCache) {
       nextFlowId: globalNextFlowId,
       externalImportSites,
       smtTimeoutMs,
-      solverCheckPathSat,
+      solverCheckPathSat: makeSolverCheckPathSat(unitBudget),
       accept,
       htmlDomIndex: unitHtmlDomIndex,
       signal,
-      budget: budgetState,
+      budget: unitBudget,
       profiler,
       probes: probeCollector,
     });
@@ -11034,6 +11074,10 @@ async function analyzeInternal(input, options, moduleCache) {
       releaseCacheEntry
     );
     if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
+    if (unitBudget && unitBudget !== budgetState) {
+      budgetState.steps += unitBudget.steps;
+      if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
+    }
     if (result === null) continue;
 
     globalNextFlowId = ctx.nextFlowId;
@@ -11071,18 +11115,27 @@ async function analyzeInternal(input, options, moduleCache) {
     if (budgetState && budgetState.exceeded) break;
   }
 
-  if (budgetState && budgetState.exceeded) {
-    const ex = budgetState.exceeded;
+  if (budgetState && (budgetState.exceeded || unitBudgetExceedings.length > 0)) {
+    const exceedings = unitBudgetExceedings.slice();
+    if (budgetState.exceeded) {
+      exceedings.push(budgetState.exceeded);
+    } else {
+      budgetState.exceeded = exceedings[0];
+      budgetState.unitSliceOnly = true;
+    }
     trace.partial = true;
-    assumptions.raise(
-      REASONS.BUDGET_EXCEEDED,
-      'analysis budget (' + ex.kind + '=' + ex.limit +
-      (budgetState.isDefault ? ', DEFAULT_ANALYSIS_TIMEOUT_MS' : '') +
-      ') exceeded at ' + ex.observed + ' inside ' + ex.fnName +
-      (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
-      ex.loc,
-      { severity: SEVERITIES.SOUNDNESS }
-    );
+    for (let ei = 0; ei < exceedings.length; ei++) {
+      const ex = exceedings[ei];
+      assumptions.raise(
+        REASONS.BUDGET_EXCEEDED,
+        'analysis budget (' + ex.kind + '=' + ex.limit +
+        (budgetState.isDefault ? ', DEFAULT_ANALYSIS_TIMEOUT_MS' : '') +
+        ') exceeded at ' + ex.observed + ' inside ' + ex.fnName +
+        (ex.blockId != null ? ' (B' + ex.blockId + ')' : ''),
+        ex.loc,
+        { severity: SEVERITIES.SOUNDNESS }
+      );
+    }
   }
 
   checkAborted(signal);
@@ -65065,6 +65118,51 @@ function createBudgetState(budgetOpt, profiler) {
   };
 }
 
+/**
+ * Create a per-unit budget slice from a global budget when an analysis has
+ * multiple independent walk units, preventing an early unit from starving
+ * later units (e.g. a classic `<script>` bundle starving `<script type="module">`).
+ * Returns `globalBudget` unchanged when `shareFraction >= 1`, or `null` if the
+ * global budget is already exhausted.
+ * @param {object | null | undefined} globalBudget
+ * @param {number} shareFraction
+ * @returns {object | null}
+ */
+function createUnitBudgetSlice(globalBudget, shareFraction) {
+  if (!globalBudget || !(shareFraction > 0 && shareFraction < 1)) return globalBudget || null;
+  const now = Date.now();
+  let unitTimeoutMs = null;
+  let unitDeadlineMs = null;
+  if (globalBudget.deadlineMs != null) {
+    const remMs = globalBudget.deadlineMs - now;
+    if (remMs <= 0) {
+      checkBudget(globalBudget, null, null, false);
+      return null;
+    }
+    unitTimeoutMs = Math.max(1, Math.floor(remMs * shareFraction));
+    unitDeadlineMs = now + unitTimeoutMs;
+  }
+  let unitStepLimit = null;
+  if (globalBudget.stepLimit != null) {
+    const remSteps = globalBudget.stepLimit - globalBudget.steps;
+    if (remSteps <= 0) {
+      checkBudget(globalBudget, null, null, false);
+      return null;
+    }
+    unitStepLimit = Math.max(1, Math.floor(remSteps * shareFraction));
+  }
+  return {
+    startedAt: now,
+    timeoutMs: unitTimeoutMs,
+    deadlineMs: unitDeadlineMs,
+    stepLimit: unitStepLimit,
+    isDefault: globalBudget.isDefault,
+    steps: 0,
+    exceeded: null,
+    profiler: globalBudget.profiler,
+  };
+}
+
 function captureTimeoutStack(budget, now) {
   const prof = budget && budget.profiler;
   if (!prof || prof.timeoutStack || !Array.isArray(prof.timeStack)) return;
@@ -66379,6 +66477,7 @@ module.exports = {
   createAbortError,
   checkAborted,
   createBudgetState,
+  createUnitBudgetSlice,
   checkBudget,
   createProfiler,
   summarizeProfileValue,
@@ -67016,7 +67115,7 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
   let effectiveSmtTimeout = smtTimeoutMs;
   let budgetSkippedSmt = false;
   if (budgetState) {
-    if (budgetState.exceeded) {
+    if (budgetState.exceeded && !budgetState.unitSliceOnly) {
       budgetSkippedSmt = true;
     } else if (budgetState.deadlineMs != null) {
       const rem = budgetState.deadlineMs - Date.now();

@@ -1907,6 +1907,47 @@ const tests = [
       assert(t.taintFlows.length >= 1, 'nested taint must survive three recursive deep clones');
     },
   },
+  {
+    name: 'termination: multi-unit HTML document fairly budgets later module units even when classic unit hits budget',
+    fn: async () => {
+      // Classic script unit burns many worklist steps with a non-trivial loop
+      // over unknown DOM input; sibling `<script type="module">` unit performs
+      // a fetch and a DOM-XSS sink. Under a tight step budget, Unit 1 hits its
+      // per-unit slice, raising BUDGET_EXCEEDED (`partial: true`), while Unit 2
+      // still receives its fair slice and completes both observations.
+      const heavyLines = [];
+      for (let i = 0; i < 40; i++) {
+        heavyLines.push('if (location.search.indexOf("k' + i + '") >= 0) { acc += ' + i + '; }');
+      }
+      const html =
+        '<!doctype html><html><body>' +
+        '<script>var acc = 0; for (var i = 0; i < window.innerWidth; i++) { ' + heavyLines.join(' ') + ' }</script>' +
+        '<script type="module">' +
+        'const q = location.hash.slice(1);' +
+        'fetch("https://api.example.test/search?q=" + encodeURIComponent(q));' +
+        'document.body.innerHTML = q;' +
+        '</script>' +
+        '</body></html>';
+      const t = await analyze({ 'index.html': html }, { z3: false, budget: { worklistSteps: 120 } });
+      assertEqual(t.partial, true, 'classic unit exhausting its slice must mark trace.partial = true');
+      const budAssumptions = t.assumptions.filter(a => a.reason === REASONS.BUDGET_EXCEEDED);
+      assert(budAssumptions.length >= 1, 'exhausted classic unit slice must raise BUDGET_EXCEEDED');
+      assert(t.taintFlows.length >= 1, 'later <script type="module"> unit must not be starved and must still detect DOM-XSS');
+      const hasFetch = t.calls.some(c => c.callee && c.callee.calleeName === 'fetch');
+      assert(hasFetch, 'later <script type="module"> unit must still record its fetch() call');
+
+      // Unused budget rollover: when Unit 1 is tiny and finishes quickly,
+      // Unit 2 inherits the full unused share and completes without partiality.
+      const smallHtml =
+        '<!doctype html><html><body>' +
+        '<script>var x = 1;</script>' +
+        '<script type="module">var y = 0; for (var j = 0; j < 10; j++) y += j; document.body.innerHTML = location.hash;</script>' +
+        '</body></html>';
+      const tRoll = await analyze({ 'index.html': smallHtml }, { z3: false, budget: { worklistSteps: 500 } });
+      assertEqual(tRoll.partial, false, 'unused budget from fast Unit 1 must roll over so Unit 2 completes cleanly');
+      assert(tRoll.taintFlows.length >= 1, 'Unit 2 flow must be detected after rollover');
+    },
+  },
 ];
 
 module.exports = { tests };

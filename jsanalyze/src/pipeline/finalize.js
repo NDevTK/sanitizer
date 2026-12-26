@@ -605,7 +605,7 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
   let effectiveSmtTimeout = smtTimeoutMs;
   let budgetSkippedSmt = false;
   if (budgetState) {
-    if (budgetState.exceeded) {
+    if (budgetState.exceeded && !budgetState.unitSliceOnly) {
       budgetSkippedSmt = true;
     } else if (budgetState.deadlineMs != null) {
       const rem = budgetState.deadlineMs - Date.now();
