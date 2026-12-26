@@ -14,6 +14,7 @@ const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 const { getFunctionById } = require('../primitives.js');
 const { addFnCtrlTaint } = require('../../taint-sites.js');
 const { profilerRecordOpaqueCall } = require('../../pipeline/context.js');
+const { isEventHandlerIdlAttr } = require('../props/helpers.js');
 
 function createCallbackHelpers(deps, hooks) {
   const {
@@ -175,7 +176,7 @@ function createCallbackHelpers(deps, hooks) {
   // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
   // Returns true if at least one closure handler was registered.
   function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
-    if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
+    if (!isEventHandlerIdlAttr(ctx, propName)) {
       return false;
     }
     // `el.onclick = f` calls `f` with `this` = `el`. Bound functions
@@ -857,9 +858,15 @@ function createCallbackHelpers(deps, hooks) {
   function isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled) {
     if (!onlyIfUncalled || !loc || typeof loc.file !== 'string') return false;
     const domIdx = ctx && ctx.htmlDomIndex;
-    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return false;
-    if (domIdx.loadedScriptFiles && domIdx.loadedScriptFiles.has(loc.file)) return true;
-    return /^https?:\/\//i.test(loc.file);
+    if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts) {
+      if (domIdx.loadedScriptFiles && domIdx.loadedScriptFiles.has(loc.file)) return true;
+      if (/^https?:\/\//i.test(loc.file)) return true;
+    }
+    if (ctx && ctx.cjs && ctx.cjs.cache && ctx.cjs.cache.has(loc.file) &&
+        /(?:^|\/)node_modules\//.test(loc.file)) {
+      return true;
+    }
+    return false;
   }
 
   async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {

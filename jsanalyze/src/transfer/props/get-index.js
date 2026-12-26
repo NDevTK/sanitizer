@@ -1048,34 +1048,55 @@ function createGetIndex(deps, hooks) {
         }
       }
       if (hasActiveKeyVar && allFiniteKeyVars) {
+        const baseSt = D.freezeState(state);
+        const isPureStep = (st) => !!(st &&
+          st.heap === baseSt.heap &&
+          st.throws === baseSt.throws &&
+          st.effects === baseSt.effects &&
+          st.path === baseSt.path &&
+          st.assumptionIds === baseSt.assumptionIds &&
+          st.dynIdx === baseSt.dynIdx &&
+          st.mutationEpoch === baseSt.mutationEpoch &&
+          st.callStack === baseSt.callStack);
         let accState = null;
+        let allPure = true;
+        let sawAny = false;
         const vals = [];
+        const mergeKeyStep = (st) => {
+          if (!isPureStep(st)) {
+            if (allPure) {
+              allPure = false;
+              accState = sawAny ? D.joinStates(baseSt, st, ctx.typeDB) : st;
+            } else {
+              accState = accState ? D.joinStates(accState, st, ctx.typeDB) : st;
+            }
+          } else if (!allPure) {
+            accState = D.joinStates(accState, st, ctx.typeDB);
+          }
+          sawAny = true;
+          const v = D.getReg(st, instr.dest);
+          if (v && v.kind !== D.V.BOTTOM) vals.push(v);
+        };
         for (let ki = 0; ki < key.variants.length; ki++) {
           const kv = key.variants[ki];
           if (!kv || kv.kind === D.V.BOTTOM) continue;
-          const stepRes = indexLookupForVariant(ctx, state, obj, instr, loc, kv);
+          const stepRes = indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv);
           if (stepRes && typeof stepRes.then === 'function') {
             return (async () => {
-              const st0 = await stepRes;
-              accState = accState ? D.joinStates(accState, st0, ctx.typeDB) : st0;
-              const v0 = D.getReg(st0, instr.dest);
-              if (v0 && v0.kind !== D.V.BOTTOM) vals.push(v0);
+              mergeKeyStep(await stepRes);
               for (let kj = ki + 1; kj < key.variants.length; kj++) {
                 const kv2 = key.variants[kj];
                 if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
-                const stJ = await indexLookupForVariant(ctx, state, obj, instr, loc, kv2);
-                accState = accState ? D.joinStates(accState, stJ, ctx.typeDB) : stJ;
-                const vJ = D.getReg(stJ, instr.dest);
-                if (vJ && vJ.kind !== D.V.BOTTOM) vals.push(vJ);
+                mergeKeyStep(await indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv2));
               }
-              return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+              const targetSt = allPure ? state : (accState || baseSt);
+              return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
             })();
           }
-          accState = accState ? D.joinStates(accState, stepRes, ctx.typeDB) : stepRes;
-          const v = D.getReg(stepRes, instr.dest);
-          if (v && v.kind !== D.V.BOTTOM) vals.push(v);
+          mergeKeyStep(stepRes);
         }
-        return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+        const targetSt = allPure ? state : (accState || baseSt);
+        return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
       }
     }
 

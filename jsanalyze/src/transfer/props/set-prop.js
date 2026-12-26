@@ -19,6 +19,7 @@ const {
   boundMethodCellKey,
   builtinProtoHasUnknown,
   globalVarAliasGap,
+  isEventHandlerIdlAttr,
   strPatternMatches,
   strPatternOfKey,
 } = require('./helpers.js');
@@ -556,13 +557,31 @@ function createSetProp(deps, hooks) {
         }
       }
     }
-    const isOnPropName = typeof propName === 'string' && propName.length > 2 && propName.startsWith('on');
+    const isOnPropName = isEventHandlerIdlAttr(ctx, propName);
+    const canAcceptOnHandlerType = (variant, tn) => {
+      if (!variant) return false;
+      if (tn) {
+        if (isDomMutationType(ctx, tn)) return true;
+        if (tn === 'Function' || tn === 'Array' || tn === 'RegExp' || tn === 'Date' ||
+            tn === 'Map' || tn === 'Set' || tn === 'WeakMap' || tn === 'WeakSet' ||
+            tn === 'Promise' || tn === 'Error' || tn === 'ArrayBuffer' || tn === 'DataView' ||
+            tn === 'TypedArray' || PRIMITIVE_OPAQUE_TYPES.has(tn)) {
+          return false;
+        }
+        return variant.kind === D.V.OPAQUE;
+      }
+      return variant.kind === D.V.OPAQUE;
+    };
     let mayRegisterOn = false;
     if (isOnPropName) {
       for (const variant of variants) {
-        if (variant && (variant.kind === D.V.OPAQUE ||
-            (variant.typeNames && variant.typeNames.size > 0) ||
-            (variant.typeName && isDomMutationType(ctx, variant.typeName)))) {
+        if (!variant) continue;
+        if (variant.typeNames && variant.typeNames.size > 0) {
+          for (const tn of D.allTypeNames(variant)) {
+            if (canAcceptOnHandlerType(variant, tn)) { mayRegisterOn = true; break; }
+          }
+          if (mayRegisterOn) break;
+        } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
           mayRegisterOn = true;
           break;
         }
@@ -612,14 +631,13 @@ function createSetProp(deps, hooks) {
           if (isOnPropName && variant) {
             if (variant.typeNames && variant.typeNames.size > 0) {
               for (const tn of D.allTypeNames(variant)) {
-                if (variant.kind === D.V.OPAQUE || isDomMutationType(ctx, tn)) {
+                if (canAcceptOnHandlerType(variant, tn)) {
                   if (await maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
                     registeredOnHandler = true;
                   }
                 }
               }
-            } else if (variant.kind === D.V.OPAQUE ||
-                (variant.typeName && isDomMutationType(ctx, variant.typeName))) {
+            } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
               if (await maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
                 registeredOnHandler = true;
               }
@@ -1396,6 +1414,13 @@ function createSetProp(deps, hooks) {
             D.concrete(propName, 'string', loc), val, loc);
         }
         if (writeDomCell) {
+          // ECMA-262 §19.1.2-19.1.4: global value properties `NaN`, `Infinity`, and
+          // `undefined` have `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`.
+          if (writeDomCell === 'dom:global:window' && propKind !== 'symbol' &&
+              (propName === 'undefined' || propName === 'NaN' || propName === 'Infinity')) {
+            newState = markMayThrow(newState);
+            continue;
+          }
           const cell = D.overlayGetField(newState.heap, writeDomCell, propName);
           const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -1646,6 +1671,9 @@ function createSetProp(deps, hooks) {
       recordStringLiteralSetProp(ctx, { typeName: 'Window' }, instr.name, val, loc);
     }
     const finishSetGlobal = () => {
+      if (instr.name === 'undefined' || instr.name === 'NaN' || instr.name === 'Infinity') {
+        return markMayThrow(state);
+      }
       markEscapedObjIds(ctx, val);
       state = markMayThrow(state);
       state = writeHeapField(state, 'dom:global:window', instr.name, val);

@@ -1425,6 +1425,68 @@ const tests = [
       );
     },
   },
+  {
+    name: 'E22: EventHandler IDL attr allowlist, non-writable global value props, and finite Disjunct correlated self-copy',
+    fn: async () => {
+      // 1. Non-IDL `on*` expando names (e.g. `window.once = fn`) and non-EventTarget
+      //    builtin types (`Function.prototype`, `Array`) must NOT register synthetic
+      //    DOM event handlers, while real HTML5/WebIDL EventHandler attributes still do.
+      const tNoFake = await analyze(
+        'window.once = function(e) { document.body.innerHTML = location.hash; };\n' +
+        'function F() {}\n' +
+        'F.onclick = function() { document.body.innerHTML = location.hash; };',
+        { closedWorld: true }
+      );
+      assertEqual(query.taintFlows(tNoFake).length, 0,
+        'non-IDL window.once and plain-function F.onclick must not run as DOM event handlers');
+      assert(
+        !(tNoFake.assumptions || []).some(a => a.reason === 'ui-interaction'),
+        'non-IDL window.once must not raise ui-interaction assumption'
+      );
+      await expectFlow(
+        'window.onclick = function() { ' + SINK + ' };'
+      );
+      await expectFlow(
+        'var xhr = new XMLHttpRequest();\n' +
+        'xhr.onreadystatechange = function() { ' + SINK + ' };'
+      );
+      await expectFlow(
+        'var mc = new MessageChannel();\n' +
+        'mc.port1.onmessage = function(e) { document.body.innerHTML = e.data; };\n' +
+        'mc.port2.postMessage(' + T + ');'
+      );
+      // 2. ECMA-262 §19.1.2-19.1.4: global `undefined`, `NaN`, `Infinity` are non-writable;
+      //    assigning a function to `window.undefined` must not publish it as a global entry point.
+      const tNonWrit = await analyze(
+        'window["undefined"] = function() { document.body.innerHTML = location.hash; };\n' +
+        'window.NaN = function() { document.body.innerHTML = location.hash; };\n' +
+        'window.Infinity = function() { document.body.innerHTML = location.hash; };'
+      );
+      assertEqual(query.taintFlows(tNonWrit).length, 0,
+        'writes to non-writable global undefined/NaN/Infinity must not publish global entry points');
+      // 3. Finite Disjunct key containing `undefined` (`Disj(c:undefined | OneOf(...))`)
+      //    preserves dynIdx and correlated self-copy precision (`var e = Z[r]; Z[r] = e;`)
+      //    without cross-contaminating sibling fields on plain objects or function objects.
+      await expectNoFlow(
+        'function Z() {}\n' +
+        'Z.safe = function() { return "ok"; };\n' +
+        'Z.bad = function() { return ' + T + '; };\n' +
+        'var r = Math.random() > 0.5 ? undefined : (Math.random() > 0.5 ? "safe" : "bad");\n' +
+        'var e = Z[r];\n' +
+        'Z[r] = e;\n' +
+        'document.body.innerHTML = Z.safe();'
+      );
+      await expectFlow(
+        'function Z() {}\n' +
+        'Z.safe = function() { return "ok"; };\n' +
+        'Z.bad = function() { return ' + T + '; };\n' +
+        'var r = Math.random() > 0.5 ? undefined : (Math.random() > 0.5 ? "safe" : "bad");\n' +
+        'var e = Z[r];\n' +
+        'Z[r] = e;\n' +
+        'document.body.innerHTML = Z.bad();'
+      );
+    },
+  },
 ];
 
 module.exports = { tests };

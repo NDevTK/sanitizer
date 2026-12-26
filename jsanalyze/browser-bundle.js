@@ -50295,12 +50295,68 @@ const T_PLAINTEXT = 4;
 // produced, so the serializer can tell whether `src` still describes it.
 const ORIGINAL_VALUE = Symbol('jsanalyze.html.originalValue');
 
+// WHATWG HTML Living Standard §8.1.7.2 (`GlobalEventHandlers`,
+// `WindowEventHandlers`, `DocumentAndElementEventHandlers`) and standard
+// WebIDL `EventHandler` IDL attributes (XHR, WebSocket, MessagePort, Worker,
+// EventSource, BroadcastChannel, FileReader, IndexedDB, Navigation, WebRTC,
+// ServiceWorker, Media, Pointer/Touch/Animation/Transition).
+// Ordinary JS properties that merely begin with `"on"` (e.g. `once`, `only`)
+// are NOT event handler IDL attributes and must not register DOM listeners.
+const EVENT_HANDLER_IDL_ATTRS = freezeSet([
+  // GlobalEventHandlers
+  'onabort', 'onauxclick', 'onbeforeinput', 'onbeforematch', 'onbeforetoggle',
+  'onblur', 'oncancel', 'oncanplay', 'oncanplaythrough', 'onchange', 'onclick',
+  'onclose', 'oncommand', 'oncontentvisibilityautostatechange', 'oncontextlost',
+  'oncontextmenu', 'oncontextrestored', 'oncopy', 'oncuechange', 'oncut',
+  'ondblclick', 'ondrag', 'ondragend', 'ondragenter', 'ondragexit', 'ondragleave',
+  'ondragover', 'ondragstart', 'ondrop', 'ondurationchange', 'onemptied',
+  'onended', 'onerror', 'onfocus', 'onfocusin', 'onfocusout', 'onformdata',
+  'ongotpointercapture', 'oninput', 'oninvalid', 'onkeydown', 'onkeypress',
+  'onkeyup', 'onload', 'onloadeddata', 'onloadedmetadata', 'onloadstart',
+  'onlostpointercapture', 'onmousedown', 'onmouseenter', 'onmouseleave',
+  'onmousemove', 'onmouseout', 'onmouseover', 'onmouseup', 'onmousewheel',
+  'onpaste', 'onpause', 'onplay', 'onplaying', 'onpointercancel', 'onpointerdown',
+  'onpointerenter', 'onpointerleave', 'onpointermove', 'onpointerout',
+  'onpointerover', 'onpointerrawupdate', 'onpointerup', 'onprogress',
+  'onratechange', 'onreset', 'onresize', 'onscroll', 'onscrollend',
+  'onscrollsnapchange', 'onscrollsnapchanging', 'onsearch',
+  'onsecuritypolicyviolation', 'onseeked', 'onseeking', 'onselect',
+  'onselectionchange', 'onselectstart', 'onshow', 'onslotchange', 'onstalled',
+  'onsubmit', 'onsuspend', 'ontimeupdate', 'ontoggle', 'ontouchcancel',
+  'ontouchend', 'ontouchmove', 'ontouchstart', 'ontransitioncancel',
+  'ontransitionend', 'ontransitionrun', 'ontransitionstart', 'onvolumechange',
+  'onwaiting', 'onwebkitanimationend', 'onwebkitanimationiteration',
+  'onwebkitanimationstart', 'onwebkittransitionend', 'onwheel',
+  'onanimationcancel', 'onanimationend', 'onanimationiteration', 'onanimationstart',
+  'oncompositionend', 'oncompositionstart', 'oncompositionupdate',
+  // WindowEventHandlers & Document
+  'onafterprint', 'onappinstalled', 'onbeforeinstallprompt', 'onbeforeprint',
+  'onbeforeunload', 'ondevicemotion', 'ondeviceorientation',
+  'ondeviceorientationabsolute', 'onfullscreenchange', 'onfullscreenerror',
+  'ongamepadconnected', 'ongamepaddisconnected', 'onhashchange',
+  'onlanguagechange', 'onmessage', 'onmessageerror', 'onoffline', 'ononline',
+  'onpagehide', 'onpagereveal', 'onpageshow', 'onpageswap', 'onpopstate',
+  'onreadystate', 'onreadystatechange', 'onrejectionhandled', 'onstorage',
+  'onunhandledrejection', 'onunload', 'onvisibilitychange',
+  // XHR / FileReader / WebSocket / EventSource / IndexedDB / Navigation / WebRTC / SW
+  'onloadend', 'ontimeout', 'onopen', 'onclosing', 'onbufferedamountlow',
+  'onsuccess', 'onupgradeneeded', 'onblocked', 'oncomplete', 'onversionchange',
+  'onnavigate', 'onnavigatesuccess', 'onnavigateerror', 'oncurrententrychange',
+  'onstatechange', 'onupdatefound', 'oncontrollerchange', 'onactivate', 'onfetch',
+  'oninstall', 'onpush', 'onsync', 'onnotificationclick', 'onnotificationclose',
+  'onicecandidate', 'onicecandidateerror', 'oniceconnectionstatechange',
+  'onicegatheringstatechange', 'onconnectionstatechange', 'onsignalingstatechange',
+  'onnegotiationneeded', 'ondatachannel', 'ontrack', 'onaddstream', 'onremovestream',
+  'onfinish', 'onremove', 'onresourcetimingbufferfull',
+]);
+
 module.exports = {
   VOID_ELEMENTS,
   SERIALIZE_AS_VOID,
   RCDATA_ELEMENTS,
   RAWTEXT_ELEMENTS,
   RAW_TEXT_ELEMENTS,
+  EVENT_HANDLER_IDL_ATTRS,
   NS_HTML,
   NS_SVG,
   NS_MATHML,
@@ -124460,6 +124516,7 @@ const { pushFrameEnv, popFrameEnv } = require('../frame-env.js');
 const { getFunctionById } = require('../primitives.js');
 const { addFnCtrlTaint } = require('../../taint-sites.js');
 const { profilerRecordOpaqueCall } = require('../../pipeline/context.js');
+const { isEventHandlerIdlAttr } = require('../props/helpers.js');
 
 function createCallbackHelpers(deps, hooks) {
   const {
@@ -124621,7 +124678,7 @@ function createCallbackHelpers(deps, hooks) {
   // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
   // Returns true if at least one closure handler was registered.
   function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
-    if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
+    if (!isEventHandlerIdlAttr(ctx, propName)) {
       return false;
     }
     // `el.onclick = f` calls `f` with `this` = `el`. Bound functions
@@ -125303,9 +125360,15 @@ function createCallbackHelpers(deps, hooks) {
   function isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled) {
     if (!onlyIfUncalled || !loc || typeof loc.file !== 'string') return false;
     const domIdx = ctx && ctx.htmlDomIndex;
-    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts) return false;
-    if (domIdx.loadedScriptFiles && domIdx.loadedScriptFiles.has(loc.file)) return true;
-    return /^https?:\/\//i.test(loc.file);
+    if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts) {
+      if (domIdx.loadedScriptFiles && domIdx.loadedScriptFiles.has(loc.file)) return true;
+      if (/^https?:\/\//i.test(loc.file)) return true;
+    }
+    if (ctx && ctx.cjs && ctx.cjs.cache && ctx.cjs.cache.has(loc.file) &&
+        /(?:^|\/)node_modules\//.test(loc.file)) {
+      return true;
+    }
+    return false;
   }
 
   async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {
@@ -143683,34 +143746,55 @@ function createGetIndex(deps, hooks) {
         }
       }
       if (hasActiveKeyVar && allFiniteKeyVars) {
+        const baseSt = D.freezeState(state);
+        const isPureStep = (st) => !!(st &&
+          st.heap === baseSt.heap &&
+          st.throws === baseSt.throws &&
+          st.effects === baseSt.effects &&
+          st.path === baseSt.path &&
+          st.assumptionIds === baseSt.assumptionIds &&
+          st.dynIdx === baseSt.dynIdx &&
+          st.mutationEpoch === baseSt.mutationEpoch &&
+          st.callStack === baseSt.callStack);
         let accState = null;
+        let allPure = true;
+        let sawAny = false;
         const vals = [];
+        const mergeKeyStep = (st) => {
+          if (!isPureStep(st)) {
+            if (allPure) {
+              allPure = false;
+              accState = sawAny ? D.joinStates(baseSt, st, ctx.typeDB) : st;
+            } else {
+              accState = accState ? D.joinStates(accState, st, ctx.typeDB) : st;
+            }
+          } else if (!allPure) {
+            accState = D.joinStates(accState, st, ctx.typeDB);
+          }
+          sawAny = true;
+          const v = D.getReg(st, instr.dest);
+          if (v && v.kind !== D.V.BOTTOM) vals.push(v);
+        };
         for (let ki = 0; ki < key.variants.length; ki++) {
           const kv = key.variants[ki];
           if (!kv || kv.kind === D.V.BOTTOM) continue;
-          const stepRes = indexLookupForVariant(ctx, state, obj, instr, loc, kv);
+          const stepRes = indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv);
           if (stepRes && typeof stepRes.then === 'function') {
             return (async () => {
-              const st0 = await stepRes;
-              accState = accState ? D.joinStates(accState, st0, ctx.typeDB) : st0;
-              const v0 = D.getReg(st0, instr.dest);
-              if (v0 && v0.kind !== D.V.BOTTOM) vals.push(v0);
+              mergeKeyStep(await stepRes);
               for (let kj = ki + 1; kj < key.variants.length; kj++) {
                 const kv2 = key.variants[kj];
                 if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
-                const stJ = await indexLookupForVariant(ctx, state, obj, instr, loc, kv2);
-                accState = accState ? D.joinStates(accState, stJ, ctx.typeDB) : stJ;
-                const vJ = D.getReg(stJ, instr.dest);
-                if (vJ && vJ.kind !== D.V.BOTTOM) vals.push(vJ);
+                mergeKeyStep(await indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv2));
               }
-              return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+              const targetSt = allPure ? state : (accState || baseSt);
+              return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
             })();
           }
-          accState = accState ? D.joinStates(accState, stepRes, ctx.typeDB) : stepRes;
-          const v = D.getReg(stepRes, instr.dest);
-          if (v && v.kind !== D.V.BOTTOM) vals.push(v);
+          mergeKeyStep(stepRes);
         }
-        return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+        const targetSt = allPure ? state : (accState || baseSt);
+        return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
       }
     }
 
@@ -148584,6 +148668,7 @@ module.exports = Object.freeze({
 
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
+const { EVENT_HANDLER_IDL_ATTRS } = require('../../html/entities.js');
 
 const KNOWN_PRIM_PROTO_PROPS = D.KNOWN_PRIM_PROTO_PROPS;
 const KNOWN_ERROR_PROTO_SET = KNOWN_PRIM_PROTO_PROPS.Error;
@@ -149336,6 +149421,20 @@ function uwCellsEquivForQueries(ctx, curCell, cachedCell, queries, checkFlow, va
   return true;
 }
 
+function isEventHandlerIdlAttr(ctx, propName) {
+  if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
+    return false;
+  }
+  if (EVENT_HANDLER_IDL_ATTRS.has(propName)) return true;
+  const db = ctx && ctx.typeDB;
+  if (db) {
+    if (db.attrSinks && db.attrSinks[propName] === 'code') return true;
+    const evName = propName.slice(2).toLowerCase();
+    if (db.eventMap && Object.prototype.hasOwnProperty.call(db.eventMap, evName)) return true;
+  }
+  return false;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -149354,6 +149453,7 @@ module.exports = Object.freeze({
   cwKeyCouldMatchProp,
   exactStrKey,
   globalVarAliasGap,
+  isEventHandlerIdlAttr,
   keyDisjointFromPattern,
   numericKeyCouldMatchProp,
   opaqueWriteKeysDisjoint,
@@ -150299,6 +150399,7 @@ module.exports = Object.freeze({
 const D = require('../../domain.js');
 const { OP } = require('../../ir.js');
 const { REASONS } = require('../../assumptions.js');
+const TDB = require('../../typedb.js');
 const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
@@ -150307,6 +150408,7 @@ const {
   builtinProtoHasUnknown,
   cwKeyCouldMatchProp,
   exactStrKey,
+  isEventHandlerIdlAttr,
   strPatternMatches,
   strPatternOfKey,
 } = require('./helpers.js');
@@ -150321,7 +150423,7 @@ function createSetIndex(deps, hooks) {
     classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType,
     domSubtreeClearChild, extractStringCandidates, getFunctionById, hasOwn, instrLoc,
     intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeCalleeValue,
-    isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty,
+    isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty,
     markEscapedArgsValue, markMayThrow, maybeEmitDynamicDomWriteSink,
     receiverNullishThrowKind, replaceHeapCell, resolveProxyChain, unwrapPromiseValue,
     writeHeapCell, writeHeapField, writeHeapMeta,
@@ -150695,30 +150797,106 @@ function createSetIndex(deps, hooks) {
       }
       return null;
     };
-    const exactKStr = exactStrKey(key);
-    if (exactKStr !== null) {
-      return writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
-    }
-    if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
-      // Fast batch write when receiver is a single plain heap object or closure
-      // without setters/Proxy/freeze (avoids O(|fields| * |keys|) repeated cell copies).
+    const canAcceptOnForOpaque = (v) => {
+      if (!v || v.kind !== D.V.OPAQUE) return false;
+      const checkTn = (tn) => {
+        if (!tn) return true;
+        if (isDomMutationType(ctx, tn)) return true;
+        if (tn === 'Function' || tn === 'Array' || tn === 'RegExp' || tn === 'Date' ||
+            tn === 'Map' || tn === 'Set' || tn === 'WeakMap' || tn === 'WeakSet' ||
+            tn === 'Promise' || tn === 'Error' || tn === 'ArrayBuffer' || tn === 'DataView' ||
+            tn === 'TypedArray' || PRIMITIVE_OPAQUE_TYPES.has(tn)) {
+          return false;
+        }
+        return true;
+      };
+      if (v.typeNames && v.typeNames.size > 0) {
+        for (const tn of D.allTypeNames(v)) {
+          if (checkTn(tn)) return true;
+        }
+        return false;
+      }
+      return checkTn(v.typeName);
+    };
+    const writeFiniteStrKeys = (baseState, keyForMeta, names, forceWeak) => {
+      if (names.length === 1) {
+        return writePropCore(ctx, baseState, obj, names[0], val, loc, !!forceWeak, undefined, undefined, defineOwnOnly);
+      }
       const variants = D.disjunctVariants(obj);
-      if (!defineOwnOnly && variants.length === 1 && variants[0]) {
-        const v0 = variants[0];
-        const cellId = (v0.kind === D.V.OBJECT && v0.objId)
-          ? v0.objId
-          : (((v0.kind === D.V.CLOSURE || v0.boundCall) && v0.fnCell) ? v0.fnCell : null);
-        if (cellId && !String(cellId).startsWith('builtin:')) {
-          const cell = D.overlayGet(state.heap, cellId);
+      // Batched weak write for finite `ONE_OF` / `DISJUNCT` string keys:
+      //  * Plain heap objects / closure `fnCell`s patch all `names` in ONE `D.cellPatchMaps`
+      //    call instead of O(|fields| * |names|) repeated cell copies, preserving correlated
+      //    copy / self-copy (`dst[k] = src[k]`) field precision for both `ONE_OF` and finite
+      //    `DISJUNCT` keys and for single- or multi-variant targets.
+      //  * Untracked `OPAQUE` targets (e.g. `O:Function` during library mixin loops) and
+      //    `BOUND_METHOD` targets record ONE `dom:__untracked_writes__` bucket with exact
+      //    `keyForMeta` via `recordDynamicOpaqueWrite`, dispatching `writePropCore` only for
+      //    keys that match a TypeDB sink/source, DOM mutation/event handler, or `__proto__`.
+      let cur = baseState;
+      const hasProtoKey = names.indexOf('__proto__') !== -1;
+      let nonNullishTargetCount = 0;
+      for (let vi = 0; vi < variants.length; vi++) {
+        const v = variants[vi];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
+        nonNullishTargetCount++;
+      }
+      const isSingleDomTarget = nonNullishTargetCount === 1;
+      const isSingleTarget = variants.length === 1;
+      const corrSrcIdCache = !defineOwnOnly ? findCorrelatedCopySource(baseState) : null;
+      const corrSrcCellCache = corrSrcIdCache ? D.overlayGet(baseState.heap, corrSrcIdCache) : null;
+      const corrSrcValidBase = !!(corrSrcIdCache && corrSrcCellCache && corrSrcCellCache.fields &&
+        corrSrcCellCache.kind !== 'Proxy' && !corrSrcCellCache.getters &&
+        !D.cellMeta(corrSrcCellCache, 'hasAccessor'));
+      const corrSrcPlainBase = !!(corrSrcValidBase && !corrSrcCellCache.protoUnknown &&
+        D.cellProtos(corrSrcCellCache).length === 0 &&
+        !D.cellMeta(corrSrcCellCache, 'computedWrite') &&
+        !D.cellMeta(corrSrcCellCache, 'any') &&
+        !D.cellMeta(corrSrcCellCache, 'opaqueSource'));
+      const keyProvenOwnOfSrcBase = !!(corrSrcValidBase && keyForMeta &&
+        D.disjunctVariants(keyForMeta).every(kv => kv && kv.ownKeyOf && kv.ownKeyOf.has(corrSrcIdCache)));
+      const corrValForKey = (ks) => {
+        if (!corrSrcValidBase) return val;
+        if (hasOwn(corrSrcCellCache.fields, ks)) {
+          const defOwnOnSrc = !(corrSrcCellCache.maybeAbsentFields && corrSrcCellCache.maybeAbsentFields.has(ks)) ||
+            keyProvenOwnOfSrcBase;
+          if (defOwnOnSrc) return corrSrcCellCache.fields[ks];
+          if (corrSrcPlainBase && D.OBJECT_PROTO_KEYS.indexOf(ks) === -1) {
+            return D.join(corrSrcCellCache.fields[ks], D.concrete(undefined, undefined, loc));
+          }
+          return val;
+        }
+        if (corrSrcPlainBase && D.OBJECT_PROTO_KEYS.indexOf(ks) === -1) {
+          return D.concrete(undefined, undefined, loc);
+        }
+        return val;
+      };
+      const pendingTasks = [];
+      const remainingVars = [];
+      for (let vi = 0; vi < variants.length; vi++) {
+        const v = variants[vi];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) {
+          if (variants.length > 1) {
+            cur = markMayThrow(cur);
+          } else {
+            remainingVars.push(v);
+          }
+          continue;
+        }
+        const cellId = (v.kind === D.V.OBJECT && v.objId)
+          ? v.objId
+          : (((v.kind === D.V.CLOSURE || v.boundCall) && v.fnCell) ? v.fnCell : null);
+        if (!defineOwnOnly && !hasProtoKey && cellId && !String(cellId).startsWith('builtin:')) {
+          const cell = D.overlayGet(cur.heap, cellId);
           if (!cell || (cell.kind !== 'Proxy' && cell.kind !== 'Array' && cell.kind !== 'URL' &&
               cell.kind !== 'TypedArray' && cell.kind !== 'ArrayBuffer' && cell.kind !== 'DataView' &&
               cell.kind !== 'Map' && cell.kind !== 'Set' &&
-              !cell.frozen && !cell.nonExtensible && !cell.nonWritable)) {
+              !cell.frozen && !cell.nonExtensible && !(cell.nonWritable && cell.nonWritable.size > 0))) {
             let hasSetter = false;
-            for (let ki = 0; ki < key.values.length; ki++) {
-              const ksCheck = String(key.values[ki]);
-              if (ksCheck === '__proto__' || (cell && cell.setters && hasOwn(cell.setters, ksCheck))) {
-                hasSetter = true; break;
+            if (cell && cell.setters) {
+              for (let ki = 0; ki < names.length; ki++) {
+                if (hasOwn(cell.setters, names[ki])) { hasSetter = true; break; }
               }
             }
             if (!hasSetter) {
@@ -150731,40 +150909,41 @@ function createSetIndex(deps, hooks) {
               const oldFields = baseCell.fields || Object.create(null);
               const isOrdinaryTarget = !baseCell.getters && !baseCell.setters &&
                 !D.cellMeta(baseCell, 'hasAccessor') && !baseCell.sealed;
-              const corrSrcId = isOrdinaryTarget ? findCorrelatedCopySource(state) : null;
-              const corrSrcCell = corrSrcId ? D.overlayGet(state.heap, corrSrcId) : null;
-              const corrSrcValid = !!(corrSrcId && corrSrcCell && corrSrcCell.fields &&
-                corrSrcCell.kind !== 'Proxy' && !corrSrcCell.getters &&
-                !D.cellMeta(corrSrcCell, 'hasAccessor'));
-              const corrSrcPlain = !!(corrSrcValid && !corrSrcCell.protoUnknown &&
-                D.cellProtos(corrSrcCell).length === 0 &&
-                !D.cellMeta(corrSrcCell, 'computedWrite') &&
-                !D.cellMeta(corrSrcCell, 'any') &&
-                !D.cellMeta(corrSrcCell, 'opaqueSource'));
+              const corrSrcId = isOrdinaryTarget ? corrSrcIdCache : null;
+              const corrSrcCell = corrSrcId ? corrSrcCellCache : null;
+              const corrSrcValid = !!(corrSrcId && corrSrcValidBase);
+              const corrSrcPlain = !!(corrSrcValid && corrSrcPlainBase);
               const isRoundTripCopy = !!(corrSrcValid && cell && corrSrcId !== cellId &&
                 corrSrcCell.copiedFrom && !corrSrcCell.copiedFromBroken &&
                 corrSrcCell.copiedFrom.srcId === cellId &&
                 corrSrcCell.copiedFrom.fields === baseCell.fields &&
                 !corrSrcCell.protoUnknown && D.cellProtos(corrSrcCell).length === 0);
-              const keyProvenOwnOfSrc = !!(corrSrcValid && key.ownKeyOf && key.ownKeyOf.has(corrSrcId));
+              const keyProvenOwnOfSrc = !!(corrSrcValid && keyProvenOwnOfSrcBase);
               const valMayBeUndef = !!(isRoundTripCopy && !keyProvenOwnOfSrc &&
                 D.disjunctVariants(val).some(vv => !vv || vv.kind === D.V.TOP ||
                   (vv.kind === D.V.CONCRETE && vv.value === undefined) ||
                   (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.indexOf(undefined) !== -1) ||
                   (vv.kind === D.V.OPAQUE && (!vv.typeName || vv.typeName === 'Undefined'))));
-              const canSetCopiedFrom = !!(corrSrcValid && corrSrcId !== cellId && !isRoundTripCopy &&
+              const canSetCopiedFrom = !!(isSingleTarget && corrSrcValid && corrSrcId !== cellId && !isRoundTripCopy &&
                 !baseCell.copiedFromBroken && (baseCell.kind === 'Object' || baseCell.kind === 'object') &&
                 ((baseCell.copiedFrom && baseCell.copiedFrom.srcId === corrSrcId &&
                   baseCell.copiedFrom.fields === corrSrcCell.fields) ||
                  (!baseCell.copiedFrom && D.isCellSubsetOfFields(baseCell, corrSrcCell.fields))));
               const wasSubsetPlain = !!(canSetCopiedFrom && !baseCell.copiedFrom && D.isCellSubsetOfFields(baseCell, corrSrcCell.fields));
+              const trackAbsent = !(isSingleTarget && keyForMeta && keyForMeta.kind === D.V.ONE_OF) &&
+                !baseCell.isDomCell && (
+                  baseCell.kind === 'Object' || baseCell.kind === 'object' ||
+                  baseCell.kind === 'Function' || baseCell.kind === 'Class' || baseCell.kind === 'Error'
+                );
               const nf = Object.create(null);
               let anyChanged = false;
+              let nextMa = null;
+              let nextAo = null;
               let lastPrev = undefined;
               let lastWriteV = undefined;
               let lastJoined = undefined;
-              for (let ki = 0; ki < key.values.length; ki++) {
-                const ks = String(key.values[ki]);
+              for (let ki = 0; ki < names.length; ki++) {
+                const ks = names[ki];
                 let writeV = val;
                 if (corrSrcValid) {
                   if (isRoundTripCopy && hasOwn(oldFields, ks) &&
@@ -150782,12 +150961,19 @@ function createSetIndex(deps, hooks) {
                     } else if (corrSrcPlain && D.OBJECT_PROTO_KEYS.indexOf(ks) === -1) {
                       writeV = D.join(corrSrcCell.fields[ks], D.concrete(undefined, undefined, loc));
                     }
+                  } else if (corrSrcPlain && D.OBJECT_PROTO_KEYS.indexOf(ks) === -1) {
+                    writeV = D.concrete(undefined, undefined, loc);
                   }
                 }
-                const prev = hasOwn(nf, ks) ? nf[ks] : oldFields[ks];
+                const hadPrev = hasOwn(oldFields, ks);
+                const prev = hasOwn(nf, ks) ? nf[ks] : (hadPrev ? oldFields[ks] : undefined);
                 if (prev === undefined) {
                   nf[ks] = writeV;
                   anyChanged = true;
+                  if (trackAbsent && !(baseCell.maybeAbsentFields && baseCell.maybeAbsentFields.has(ks))) {
+                    if (!nextMa) nextMa = new Set(baseCell.maybeAbsentFields || []);
+                    nextMa.add(ks);
+                  }
                 } else if (prev === writeV) {
                   // No-op for this key.
                 } else if (prev === lastPrev && writeV === lastWriteV) {
@@ -150804,30 +150990,88 @@ function createSetIndex(deps, hooks) {
                     anyChanged = true;
                   }
                 }
+                if (baseCell.absentOwn && baseCell.absentOwn.has(ks)) {
+                  if (!nextAo) nextAo = new Set(baseCell.absentOwn);
+                  nextAo.delete(ks);
+                }
               }
               const alreadySameCopyMeta = !!(canSetCopiedFrom && baseCell.copiedFrom &&
                 baseCell.copiedFrom.srcId === corrSrcId &&
                 baseCell.copiedFrom.fields === corrSrcCell.fields);
-              if (!anyChanged && (!canSetCopiedFrom || alreadySameCopyMeta) && cell) {
-                return state;
+              if (anyChanged || nextMa || nextAo || (canSetCopiedFrom && !alreadySameCopyMeta) || !cell) {
+                let extraProps = null;
+                if (canSetCopiedFrom || nextMa || nextAo) {
+                  extraProps = {};
+                  if (canSetCopiedFrom) {
+                    extraProps.copiedFrom = Object.freeze({ srcId: corrSrcId, fields: corrSrcCell.fields });
+                    extraProps.copiedFromBroken = false;
+                  }
+                  if (nextMa) extraProps.maybeAbsentFields = D.freezeSet(nextMa);
+                  if (nextAo) extraProps.absentOwn = nextAo.size > 0 ? D.freezeSet(nextAo) : undefined;
+                }
+                const patched = D.cellPatchMaps(baseCell, anyChanged ? { fields: nf } : null, extraProps);
+                cur = replaceHeapCell(cur, cellId, patched, !!(wasSubsetPlain && names.length > 1));
               }
-              const extraProps = canSetCopiedFrom
-                ? { copiedFrom: Object.freeze({ srcId: corrSrcId, fields: corrSrcCell.fields }), copiedFromBroken: false }
-                : null;
-              const patched = D.cellPatchMaps(baseCell, anyChanged ? { fields: nf } : null, extraProps);
-              return replaceHeapCell(state, cellId, patched, !!(wasSubsetPlain && key.values.length > 1));
+              continue;
             }
           }
         }
+        if (v.kind === D.V.BOUND_METHOD) {
+          cur = recordDynamicOpaqueWrite(ctx, cur, v, keyForMeta, val, loc, isSingleDomTarget, defineOwnOnly);
+          continue;
+        }
+        if (v.kind === D.V.OPAQUE && !v.domCell && !(v.typeName && v.typeName.startsWith('Global'))) {
+          if (v.typeName && PRIMITIVE_OPAQUE_TYPES.has(v.typeName) && !builtinProtoHasUnknown(cur, v.typeName)) {
+            cur = markMayThrow(cur);
+            continue;
+          }
+          const allowOn = canAcceptOnForOpaque(v);
+          const typeNames = (v.typeNames && v.typeNames.size > 0)
+            ? D.allTypeNames(v)
+            : (v.typeName ? [v.typeName] : null);
+          const hasDomType = !!(isDomStateHolder(ctx, v) || (typeNames && typeNames.some(tn => isDomMutationType(ctx, tn))));
+          const nodeMayBeEl = v.domSelfTag !== '#text' && v.domSelfTag !== '#comment' && v.domSelfTag !== '#document-fragment';
+          for (let ki = 0; ki < names.length; ki++) {
+            const ks = names[ki];
+            let needCore = ks === '__proto__' || (allowOn && isEventHandlerIdlAttr(ctx, ks));
+            if (!needCore && ctx.typeDB && typeNames) {
+              for (let ti = 0; ti < typeNames.length; ti++) {
+                const tn = typeNames[ti];
+                if (TDB.classifySinkByTypeViaDB(ctx.typeDB, tn, ks) ||
+                    (tn === 'Node' && nodeMayBeEl && TDB.classifySinkByTypeViaDB(ctx.typeDB, 'Element', ks))) {
+                  needCore = true; break;
+                }
+                const pd = TDB.lookupProp(ctx.typeDB, tn, ks);
+                if (pd && (pd.source || hasDomType)) { needCore = true; break; }
+              }
+            }
+            if (!needCore && hasDomType &&
+                (ks === 'innerHTML' || ks === 'outerHTML' || propCouldMutateDomAttrs(ctx.typeDB, v, ks, false))) {
+              needCore = true;
+            }
+            if (needCore) pendingTasks.push({ target: v, prop: ks, val: corrValForKey(ks) });
+          }
+          cur = recordDynamicOpaqueWrite(ctx, cur, v, keyForMeta, val, loc, isSingleDomTarget, defineOwnOnly);
+          continue;
+        }
+        remainingVars.push(v);
       }
-      let cur = state;
-      for (let ki = 0; ki < key.values.length; ki++) {
-        const wRes = writePropCore(ctx, cur, obj, String(key.values[ki]), val, loc, true, undefined, undefined, defineOwnOnly);
+      if (remainingVars.length > 0) {
+        const remTarget = remainingVars.length === 1 ? remainingVars[0] : D.disjunct(remainingVars, obj.provenance);
+        for (let ki = 0; ki < names.length; ki++) {
+          const ks = names[ki];
+          pendingTasks.push({ target: remTarget, prop: ks, val: corrValForKey(ks) });
+        }
+      }
+      for (let ti = 0; ti < pendingTasks.length; ti++) {
+        const t = pendingTasks[ti];
+        const wRes = writePropCore(ctx, cur, t.target, t.prop, t.val, loc, true, undefined, undefined, defineOwnOnly);
         if (wRes && typeof wRes.then === 'function') {
           return (async () => {
             let curSt = await wRes;
-            for (let kj = ki + 1; kj < key.values.length; kj++) {
-              curSt = await writePropCore(ctx, curSt, obj, String(key.values[kj]), val, loc, true, undefined, undefined, defineOwnOnly);
+            for (let tj = ti + 1; tj < pendingTasks.length; tj++) {
+              const t2 = pendingTasks[tj];
+              curSt = await writePropCore(ctx, curSt, t2.target, t2.prop, t2.val, loc, true, undefined, undefined, defineOwnOnly);
             }
             return curSt;
           })();
@@ -150835,6 +151079,15 @@ function createSetIndex(deps, hooks) {
         cur = wRes;
       }
       return cur;
+    };
+    const exactKStr = exactStrKey(key);
+    if (exactKStr !== null) {
+      return writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
+    }
+    if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
+      const names = new Array(key.values.length);
+      for (let ki = 0; ki < key.values.length; ki++) names[ki] = String(key.values[ki]);
+      return writeFiniteStrKeys(state, key, names, true);
     }
     // Symbol property writes (`obj[Symbol.iterator] = fn`, `obj[Symbol.toStringTag] = "Tag"`):
     // per ECMA-262, Symbol keys occupy a disjoint key space and can NEVER
@@ -150931,36 +151184,17 @@ function createSetIndex(deps, hooks) {
             curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
           }
           if (nonSymVars.length === 0) return curSt;
+          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
           const finiteRest = extractFiniteStrKeys(nonSymVars);
           if (finiteRest) {
-            let curD = curSt;
-            for (let fi = 0; fi < finiteRest.length; fi++) {
-              curD = await writePropCore(ctx, curD, obj, finiteRest[fi], val, loc, true, undefined, undefined, defineOwnOnly);
-            }
-            return curD;
+            return await writeFiniteStrKeys(curSt, restKey, finiteRest, true);
           }
-          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
           return await finishUnresolvedSetIndex(curSt, restKey);
         })();
       }
       const finiteNames = extractFiniteStrKeys(nonSymVars);
       if (finiteNames) {
-        let cur = state;
-        const weak = finiteNames.length > 1;
-        for (let fi = 0; fi < finiteNames.length; fi++) {
-          const wRes = writePropCore(ctx, cur, obj, finiteNames[fi], val, loc, weak, undefined, undefined, defineOwnOnly);
-          if (wRes && typeof wRes.then === 'function') {
-            return (async () => {
-              let curSt = await wRes;
-              for (let fj = fi + 1; fj < finiteNames.length; fj++) {
-                curSt = await writePropCore(ctx, curSt, obj, finiteNames[fj], val, loc, weak, undefined, undefined, defineOwnOnly);
-              }
-              return curSt;
-            })();
-          }
-          cur = wRes;
-        }
-        return cur;
+        return writeFiniteStrKeys(state, key, finiteNames, finiteNames.length > 1);
       }
     }
     return finishUnresolvedSetIndex(state, key);
@@ -151509,6 +151743,7 @@ const {
   boundMethodCellKey,
   builtinProtoHasUnknown,
   globalVarAliasGap,
+  isEventHandlerIdlAttr,
   strPatternMatches,
   strPatternOfKey,
 } = require('./helpers.js');
@@ -152046,13 +152281,31 @@ function createSetProp(deps, hooks) {
         }
       }
     }
-    const isOnPropName = typeof propName === 'string' && propName.length > 2 && propName.startsWith('on');
+    const isOnPropName = isEventHandlerIdlAttr(ctx, propName);
+    const canAcceptOnHandlerType = (variant, tn) => {
+      if (!variant) return false;
+      if (tn) {
+        if (isDomMutationType(ctx, tn)) return true;
+        if (tn === 'Function' || tn === 'Array' || tn === 'RegExp' || tn === 'Date' ||
+            tn === 'Map' || tn === 'Set' || tn === 'WeakMap' || tn === 'WeakSet' ||
+            tn === 'Promise' || tn === 'Error' || tn === 'ArrayBuffer' || tn === 'DataView' ||
+            tn === 'TypedArray' || PRIMITIVE_OPAQUE_TYPES.has(tn)) {
+          return false;
+        }
+        return variant.kind === D.V.OPAQUE;
+      }
+      return variant.kind === D.V.OPAQUE;
+    };
     let mayRegisterOn = false;
     if (isOnPropName) {
       for (const variant of variants) {
-        if (variant && (variant.kind === D.V.OPAQUE ||
-            (variant.typeNames && variant.typeNames.size > 0) ||
-            (variant.typeName && isDomMutationType(ctx, variant.typeName)))) {
+        if (!variant) continue;
+        if (variant.typeNames && variant.typeNames.size > 0) {
+          for (const tn of D.allTypeNames(variant)) {
+            if (canAcceptOnHandlerType(variant, tn)) { mayRegisterOn = true; break; }
+          }
+          if (mayRegisterOn) break;
+        } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
           mayRegisterOn = true;
           break;
         }
@@ -152102,14 +152355,13 @@ function createSetProp(deps, hooks) {
           if (isOnPropName && variant) {
             if (variant.typeNames && variant.typeNames.size > 0) {
               for (const tn of D.allTypeNames(variant)) {
-                if (variant.kind === D.V.OPAQUE || isDomMutationType(ctx, tn)) {
+                if (canAcceptOnHandlerType(variant, tn)) {
                   if (await maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
                     registeredOnHandler = true;
                   }
                 }
               }
-            } else if (variant.kind === D.V.OPAQUE ||
-                (variant.typeName && isDomMutationType(ctx, variant.typeName))) {
+            } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
               if (await maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
                 registeredOnHandler = true;
               }
@@ -152886,6 +153138,13 @@ function createSetProp(deps, hooks) {
             D.concrete(propName, 'string', loc), val, loc);
         }
         if (writeDomCell) {
+          // ECMA-262 §19.1.2-19.1.4: global value properties `NaN`, `Infinity`, and
+          // `undefined` have `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`.
+          if (writeDomCell === 'dom:global:window' && propKind !== 'symbol' &&
+              (propName === 'undefined' || propName === 'NaN' || propName === 'Infinity')) {
+            newState = markMayThrow(newState);
+            continue;
+          }
           const cell = D.overlayGetField(newState.heap, writeDomCell, propName);
           const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
@@ -153136,6 +153395,9 @@ function createSetProp(deps, hooks) {
       recordStringLiteralSetProp(ctx, { typeName: 'Window' }, instr.name, val, loc);
     }
     const finishSetGlobal = () => {
+      if (instr.name === 'undefined' || instr.name === 'NaN' || instr.name === 'Infinity') {
+        return markMayThrow(state);
+      }
       markEscapedObjIds(ctx, val);
       state = markMayThrow(state);
       state = writeHeapField(state, 'dom:global:window', instr.name, val);

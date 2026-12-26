@@ -239,12 +239,68 @@ const T_PLAINTEXT = 4;
 // produced, so the serializer can tell whether `src` still describes it.
 const ORIGINAL_VALUE = Symbol('jsanalyze.html.originalValue');
 
+// WHATWG HTML Living Standard §8.1.7.2 (`GlobalEventHandlers`,
+// `WindowEventHandlers`, `DocumentAndElementEventHandlers`) and standard
+// WebIDL `EventHandler` IDL attributes (XHR, WebSocket, MessagePort, Worker,
+// EventSource, BroadcastChannel, FileReader, IndexedDB, Navigation, WebRTC,
+// ServiceWorker, Media, Pointer/Touch/Animation/Transition).
+// Ordinary JS properties that merely begin with `"on"` (e.g. `once`, `only`)
+// are NOT event handler IDL attributes and must not register DOM listeners.
+const EVENT_HANDLER_IDL_ATTRS = freezeSet([
+  // GlobalEventHandlers
+  'onabort', 'onauxclick', 'onbeforeinput', 'onbeforematch', 'onbeforetoggle',
+  'onblur', 'oncancel', 'oncanplay', 'oncanplaythrough', 'onchange', 'onclick',
+  'onclose', 'oncommand', 'oncontentvisibilityautostatechange', 'oncontextlost',
+  'oncontextmenu', 'oncontextrestored', 'oncopy', 'oncuechange', 'oncut',
+  'ondblclick', 'ondrag', 'ondragend', 'ondragenter', 'ondragexit', 'ondragleave',
+  'ondragover', 'ondragstart', 'ondrop', 'ondurationchange', 'onemptied',
+  'onended', 'onerror', 'onfocus', 'onfocusin', 'onfocusout', 'onformdata',
+  'ongotpointercapture', 'oninput', 'oninvalid', 'onkeydown', 'onkeypress',
+  'onkeyup', 'onload', 'onloadeddata', 'onloadedmetadata', 'onloadstart',
+  'onlostpointercapture', 'onmousedown', 'onmouseenter', 'onmouseleave',
+  'onmousemove', 'onmouseout', 'onmouseover', 'onmouseup', 'onmousewheel',
+  'onpaste', 'onpause', 'onplay', 'onplaying', 'onpointercancel', 'onpointerdown',
+  'onpointerenter', 'onpointerleave', 'onpointermove', 'onpointerout',
+  'onpointerover', 'onpointerrawupdate', 'onpointerup', 'onprogress',
+  'onratechange', 'onreset', 'onresize', 'onscroll', 'onscrollend',
+  'onscrollsnapchange', 'onscrollsnapchanging', 'onsearch',
+  'onsecuritypolicyviolation', 'onseeked', 'onseeking', 'onselect',
+  'onselectionchange', 'onselectstart', 'onshow', 'onslotchange', 'onstalled',
+  'onsubmit', 'onsuspend', 'ontimeupdate', 'ontoggle', 'ontouchcancel',
+  'ontouchend', 'ontouchmove', 'ontouchstart', 'ontransitioncancel',
+  'ontransitionend', 'ontransitionrun', 'ontransitionstart', 'onvolumechange',
+  'onwaiting', 'onwebkitanimationend', 'onwebkitanimationiteration',
+  'onwebkitanimationstart', 'onwebkittransitionend', 'onwheel',
+  'onanimationcancel', 'onanimationend', 'onanimationiteration', 'onanimationstart',
+  'oncompositionend', 'oncompositionstart', 'oncompositionupdate',
+  // WindowEventHandlers & Document
+  'onafterprint', 'onappinstalled', 'onbeforeinstallprompt', 'onbeforeprint',
+  'onbeforeunload', 'ondevicemotion', 'ondeviceorientation',
+  'ondeviceorientationabsolute', 'onfullscreenchange', 'onfullscreenerror',
+  'ongamepadconnected', 'ongamepaddisconnected', 'onhashchange',
+  'onlanguagechange', 'onmessage', 'onmessageerror', 'onoffline', 'ononline',
+  'onpagehide', 'onpagereveal', 'onpageshow', 'onpageswap', 'onpopstate',
+  'onreadystate', 'onreadystatechange', 'onrejectionhandled', 'onstorage',
+  'onunhandledrejection', 'onunload', 'onvisibilitychange',
+  // XHR / FileReader / WebSocket / EventSource / IndexedDB / Navigation / WebRTC / SW
+  'onloadend', 'ontimeout', 'onopen', 'onclosing', 'onbufferedamountlow',
+  'onsuccess', 'onupgradeneeded', 'onblocked', 'oncomplete', 'onversionchange',
+  'onnavigate', 'onnavigatesuccess', 'onnavigateerror', 'oncurrententrychange',
+  'onstatechange', 'onupdatefound', 'oncontrollerchange', 'onactivate', 'onfetch',
+  'oninstall', 'onpush', 'onsync', 'onnotificationclick', 'onnotificationclose',
+  'onicecandidate', 'onicecandidateerror', 'oniceconnectionstatechange',
+  'onicegatheringstatechange', 'onconnectionstatechange', 'onsignalingstatechange',
+  'onnegotiationneeded', 'ondatachannel', 'ontrack', 'onaddstream', 'onremovestream',
+  'onfinish', 'onremove', 'onresourcetimingbufferfull',
+]);
+
 module.exports = {
   VOID_ELEMENTS,
   SERIALIZE_AS_VOID,
   RCDATA_ELEMENTS,
   RAWTEXT_ELEMENTS,
   RAW_TEXT_ELEMENTS,
+  EVENT_HANDLER_IDL_ATTRS,
   NS_HTML,
   NS_SVG,
   NS_MATHML,

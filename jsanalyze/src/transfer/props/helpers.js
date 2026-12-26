@@ -7,6 +7,7 @@
 
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
+const { EVENT_HANDLER_IDL_ATTRS } = require('../../html/entities.js');
 
 const KNOWN_PRIM_PROTO_PROPS = D.KNOWN_PRIM_PROTO_PROPS;
 const KNOWN_ERROR_PROTO_SET = KNOWN_PRIM_PROTO_PROPS.Error;
@@ -759,6 +760,20 @@ function uwCellsEquivForQueries(ctx, curCell, cachedCell, queries, checkFlow, va
   return true;
 }
 
+function isEventHandlerIdlAttr(ctx, propName) {
+  if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
+    return false;
+  }
+  if (EVENT_HANDLER_IDL_ATTRS.has(propName)) return true;
+  const db = ctx && ctx.typeDB;
+  if (db) {
+    if (db.attrSinks && db.attrSinks[propName] === 'code') return true;
+    const evName = propName.slice(2).toLowerCase();
+    if (db.eventMap && Object.prototype.hasOwnProperty.call(db.eventMap, evName)) return true;
+  }
+  return false;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -777,6 +792,7 @@ module.exports = Object.freeze({
   cwKeyCouldMatchProp,
   exactStrKey,
   globalVarAliasGap,
+  isEventHandlerIdlAttr,
   keyDisjointFromPattern,
   numericKeyCouldMatchProp,
   opaqueWriteKeysDisjoint,
