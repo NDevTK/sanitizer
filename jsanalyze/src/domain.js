@@ -225,6 +225,7 @@ module.exports = {
   overlayEntries: hamt.overlayEntries,
   overlayKeys: hamt.overlayKeys,
   overlayForEach: hamt.overlayForEach,
+  overlaySome: hamt.overlaySome,
   overlaySize: hamt.overlaySize,
   overlayFlatten: hamt.overlayFlatten,
   overlayEqual: hamt.overlayEqual,

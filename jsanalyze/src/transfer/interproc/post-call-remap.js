@@ -311,11 +311,12 @@ function replayAndRemapCalleeResult(args) {
     for (let vi = 0; vi < entryCanonToVid.length; vi++) {
       canonBackMap.set('$v' + vi, entryCanonToVid[vi]);
     }
+    const remapValMemo = new Map();
     const remapVidPatchMap = (pm) => {
       if (!pm || pm.size === 0) return pm;
       let out = null;
       for (const [k, cell] of pm) {
-        const nc = remapValIdInCell(cell, canonBackMap, null);
+        const nc = remapValIdInCell(cell, canonBackMap, null, remapValMemo);
         if (nc !== cell) {
           if (!out) out = new Map(pm);
           out.set(k, nc);
@@ -327,7 +328,7 @@ function replayAndRemapCalleeResult(args) {
       if (!fpm || fpm.size === 0) return fpm;
       let out = null;
       for (const [k, delta] of fpm) {
-        const nd = remapValIdInFieldDelta(delta, canonBackMap, null);
+        const nd = remapValIdInFieldDelta(delta, canonBackMap, null, remapValMemo);
         if (nd !== delta) {
           if (!out) out = new Map(fpm);
           out.set(k, nd);
@@ -370,7 +371,7 @@ function replayAndRemapCalleeResult(args) {
         remapRawHeapMemo.set(raw, raw);
         return h;
       }
-      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null, remapCellMemo);
+      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null, remapCellMemo, remapValMemo);
       remapRawHeapMemo.set(raw, nextRaw);
       if (nextRaw === raw) return h;
       return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
@@ -381,7 +382,7 @@ function replayAndRemapCalleeResult(args) {
       for (const dk in di) {
         const e = di[dk];
         if (!e || !e.val) continue;
-        const nv = remapValIdInVal(e.val, canonBackMap, null);
+        const nv = remapValIdInVal(e.val, canonBackMap, null, remapValMemo);
         if (nv !== e.val) {
           if (!out) out = Object.assign(Object.create(null), di);
           out[dk] = Object.freeze(Object.assign({}, e, { val: nv }));
@@ -402,7 +403,7 @@ function replayAndRemapCalleeResult(args) {
           const pr = calleeFn.params[pi];
           const pv = D.getReg(cur, pr);
           if (!pv) continue;
-          const npv = remapValIdInVal(pv, canonBackMap, null);
+          const npv = remapValIdInVal(pv, canonBackMap, null, remapValMemo);
           if (npv !== pv) cur = D.setReg(cur, pr, npv);
         }
       }
@@ -411,7 +412,7 @@ function replayAndRemapCalleeResult(args) {
           const sr = calleeFn._finalSlotRegs[sk];
           const sv = D.getReg(cur, sr);
           if (!sv) continue;
-          const nsv = remapValIdInVal(sv, canonBackMap, null);
+          const nsv = remapValIdInVal(sv, canonBackMap, null, remapValMemo);
           if (nsv !== sv) cur = D.setReg(cur, sr, nsv);
         }
       }
@@ -423,10 +424,10 @@ function replayAndRemapCalleeResult(args) {
     };
     const vPatch = {};
     let vChanged = false;
-    const nvRet = remapValIdInVal(calleeResult.returnValue, canonBackMap, null);
+    const nvRet = remapValIdInVal(calleeResult.returnValue, canonBackMap, null, remapValMemo);
     if (nvRet !== calleeResult.returnValue) { vPatch.returnValue = nvRet; vChanged = true; }
     if (calleeResult.thrownValue) {
-      const nvThr = remapValIdInVal(calleeResult.thrownValue, canonBackMap, null);
+      const nvThr = remapValIdInVal(calleeResult.thrownValue, canonBackMap, null, remapValMemo);
       if (nvThr !== calleeResult.thrownValue) { vPatch.thrownValue = nvThr; vChanged = true; }
     }
     const nvWP = remapVidPatchMap(calleeResult.writtenPatch);
@@ -461,7 +462,7 @@ function replayAndRemapCalleeResult(args) {
       if (!es) return es;
       let nextEs = null;
       for (const sk in es) {
-        const nv = remapValIdInVal(es[sk], canonBackMap, null);
+        const nv = remapValIdInVal(es[sk], canonBackMap, null, remapValMemo);
         if (nv !== es[sk]) {
           if (!nextEs) nextEs = Object.assign(Object.create(null), es);
           nextEs[sk] = nv;
@@ -478,11 +479,11 @@ function replayAndRemapCalleeResult(args) {
       for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
         const sb = calleeResult.splitSummaries[bi];
         if (!sb) continue;
-        const nv = remapValIdInVal(sb.value, canonBackMap, null);
+        const nv = remapValIdInVal(sb.value, canonBackMap, null, remapValMemo);
         const nsp = remapVidPatchMap(sb.writtenPatch);
         const nsfp = remapVidFieldPatchMap(sb.writtenFieldPatch);
         const nsh = sb.heap ? remapVidHeap(sb.heap, null) : sb.heap;
-        const np0 = sb.param0 ? remapValIdInVal(sb.param0, canonBackMap, null) : sb.param0;
+        const np0 = sb.param0 ? remapValIdInVal(sb.param0, canonBackMap, null, remapValMemo) : sb.param0;
         const nes = sb.envSnapshot ? remapVidEnvSnap(sb.envSnapshot) : sb.envSnapshot;
         const nsed = sb.exitDynIdx ? remapVidDynIdx(sb.exitDynIdx) : sb.exitDynIdx;
         let npn = sb.paramNarrowings;
@@ -490,7 +491,7 @@ function replayAndRemapCalleeResult(args) {
           let nextPN = null;
           for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
             const pn = sb.paramNarrowings[ni];
-            const nnv = pn && pn.val ? remapValIdInVal(pn.val, canonBackMap, null) : pn && pn.val;
+            const nnv = pn && pn.val ? remapValIdInVal(pn.val, canonBackMap, null, remapValMemo) : pn && pn.val;
             if (pn && nnv !== pn.val) {
               if (!nextPN) nextPN = sb.paramNarrowings.slice();
               nextPN[ni] = { pi: pn.pi, val: nnv };
@@ -533,7 +534,7 @@ function replayAndRemapCalleeResult(args) {
       let nvEvR = null;
       for (let vi = 0; vi < calleeResult.exitVariantReturns.length; vi++) {
         const rv = calleeResult.exitVariantReturns[vi];
-        const nrv = remapValIdInVal(rv, canonBackMap, null);
+        const nrv = remapValIdInVal(rv, canonBackMap, null, remapValMemo);
         if (nrv !== rv) {
           if (!nvEvR) nvEvR = calleeResult.exitVariantReturns.slice();
           nvEvR[vi] = nrv;

@@ -617,10 +617,11 @@ function createConstruct(deps) {
       if (ctx && Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length !== yieldsBefore) return true;
       if (ctx && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) return true;
       if (ctx && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) return true;
+      const seen = new Set();
       if (ctx && ((ctx.epochs && ctx.epochs.dispatchedEvent) || 0) !== dispatchedEventBefore &&
           ctx.events.dispatchedEvents && ctx.events.dispatchedEvents.size > 0) {
         for (const evVal of ctx.events.dispatchedEvents.values()) {
-          if (valueMentionsObjId(evVal, workObjId)) return true;
+          if (valueMentionsObjId(evVal, workObjId, seen)) return true;
         }
       }
       if (ctx && ((ctx.epochs && ctx.epochs.channelMsg) || 0) !== channelMsgBefore &&
@@ -629,37 +630,37 @@ function createConstruct(deps) {
           for (let mi = 0; mi < msgList.length; mi++) {
             const msg = msgList[mi];
             if (!msg) continue;
-            if (msg.senderObjId === workObjId || (msg.evRef && valueMentionsObjId(msg.evRef, workObjId))) return true;
+            if (msg.senderObjId === workObjId || (msg.evRef && valueMentionsObjId(msg.evRef, workObjId, seen))) return true;
           }
         }
       }
-      if (thrownVal && valueMentionsObjId(thrownVal, workObjId)) return true;
+      if (thrownVal && valueMentionsObjId(thrownVal, workObjId, seen)) return true;
       if (curSt && curSt.throws) {
-        if (curSt.throws.pending && valueMentionsObjId(curSt.throws.pending, workObjId)) return true;
-        if (curSt.throws.value && valueMentionsObjId(curSt.throws.value, workObjId)) return true;
+        if (curSt.throws.pending && valueMentionsObjId(curSt.throws.pending, workObjId, seen)) return true;
+        if (curSt.throws.value && valueMentionsObjId(curSt.throws.value, workObjId, seen)) return true;
       }
       if (retVal) {
         for (const rv of D.disjunctVariants(retVal)) {
           if (!rv) continue;
           if (rv.kind === D.V.OBJECT && rv.objId === workObjId) {
             if (rv._promiseBox && rv._promiseBox.objId === workObjId) return true;
-            if (rv.resolutionValue && valueMentionsObjId(rv.resolutionValue, workObjId)) return true;
-            if (rv.rejectionValue && valueMentionsObjId(rv.rejectionValue, workObjId)) return true;
+            if (rv.resolutionValue && valueMentionsObjId(rv.resolutionValue, workObjId, seen)) return true;
+            if (rv.rejectionValue && valueMentionsObjId(rv.rejectionValue, workObjId, seen)) return true;
             if (rv.boundCall) {
-              if (valueMentionsObjId(rv.boundCall.target, workObjId)) return true;
-              if (valueMentionsObjId(rv.boundCall.thisArg, workObjId)) return true;
+              if (valueMentionsObjId(rv.boundCall.target, workObjId, seen)) return true;
+              if (valueMentionsObjId(rv.boundCall.thisArg, workObjId, seen)) return true;
               if (Array.isArray(rv.boundCall.args)) {
                 for (let bi = 0; bi < rv.boundCall.args.length; bi++) {
-                  if (valueMentionsObjId(rv.boundCall.args[bi], workObjId)) return true;
+                  if (valueMentionsObjId(rv.boundCall.args[bi], workObjId, seen)) return true;
                 }
               }
             }
             if (rv.refinedProps && typeof rv.refinedProps === 'object') {
               for (const pk in rv.refinedProps) {
-                if (pk !== '_epoch' && valueMentionsObjId(rv.refinedProps[pk], workObjId)) return true;
+                if (pk !== '_epoch' && valueMentionsObjId(rv.refinedProps[pk], workObjId, seen)) return true;
               }
             }
-          } else if (valueMentionsObjId(rv, workObjId)) {
+          } else if (valueMentionsObjId(rv, workObjId, seen)) {
             return true;
           }
         }
@@ -668,7 +669,7 @@ function createConstruct(deps) {
       const delta = D.overlaysDelta(preInitRawHeap, rawCurHeap);
       for (const dk of delta.keys) {
         const dc = D.overlayGetRaw(rawCurHeap, dk);
-        if (dc && cellMentionsObjId(dc, workObjId)) return true;
+        if (dc && cellMentionsObjId(dc, workObjId, seen)) return true;
       }
       return false;
     };

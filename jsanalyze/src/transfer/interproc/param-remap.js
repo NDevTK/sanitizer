@@ -463,7 +463,7 @@ function collectValIdsFromCell(cell, vidToCanon, canonToVid) {
   return true;
 }
 
-function remapSingleValId(u, vidMap, stripPrefix) {
+function remapSingleValId(u, vidMap, stripPrefix, valMemo) {
   if (!u || typeof u !== 'object') return u;
   if (u.kind === D.V.OPAQUE || u.kind === D.V.OBJECT) {
     const curId = u.valId;
@@ -481,24 +481,32 @@ function remapSingleValId(u, vidMap, stripPrefix) {
     return Object.freeze(copy);
   }
   if (u.kind === D.V.CLOSURE && Array.isArray(u.captures) && u.captures.length > 0) {
-    if (!valIdsNeedRemap(getValValIds(u), vidMap, stripPrefix)) return u;
+    if (valMemo && valMemo.has(u)) return valMemo.get(u);
+    if (!valIdsNeedRemap(getValValIds(u), vidMap, stripPrefix)) {
+      if (valMemo) valMemo.set(u, u);
+      return u;
+    }
+    const memo = valMemo || new Map();
     let nextCaps = null;
     for (let i = 0; i < u.captures.length; i++) {
       const c = u.captures[i];
       if (!c || !c.value) continue;
-      const nv = remapValIdInVal(c.value, vidMap, stripPrefix);
+      const nv = remapValIdInVal(c.value, vidMap, stripPrefix, memo);
       if (nv !== c.value) {
         if (!nextCaps) nextCaps = u.captures.slice();
         nextCaps[i] = Object.freeze(Object.assign({}, c, { value: nv }));
       }
     }
-    if (!nextCaps) return u;
-    return Object.freeze(Object.assign({}, u, { captures: Object.freeze(nextCaps) }));
+    const res = nextCaps
+      ? Object.freeze(Object.assign({}, u, { captures: Object.freeze(nextCaps) }))
+      : u;
+    memo.set(u, res);
+    return res;
   }
   return u;
 }
 
-function remapValIdInVal(v, vidMap, stripPrefix) {
+function remapValIdInVal(v, vidMap, stripPrefix, valMemo) {
   if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return v;
   if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
     const curId = v.valId;
@@ -516,26 +524,34 @@ function remapValIdInVal(v, vidMap, stripPrefix) {
     return Object.freeze(copy);
   }
   if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return v;
-  if (!valIdsNeedRemap(getValValIds(v), vidMap, stripPrefix)) return v;
+  if (valMemo && valMemo.has(v)) return valMemo.get(v);
+  if (!valIdsNeedRemap(getValValIds(v), vidMap, stripPrefix)) {
+    if (valMemo) valMemo.set(v, v);
+    return v;
+  }
+  const memo = valMemo || new Map();
   if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
     let changed = false;
     let next = null;
     for (let i = 0; i < v.variants.length; i++) {
-      const nv = remapSingleValId(v.variants[i], vidMap, stripPrefix);
+      const nv = remapSingleValId(v.variants[i], vidMap, stripPrefix, memo);
       if (nv !== v.variants[i]) {
         if (!changed) { changed = true; next = v.variants.slice(); }
         next[i] = nv;
       }
     }
-    return changed ? D.disjunct(next, v.provenance) : v;
+    const res = changed ? D.disjunct(next, v.provenance) : v;
+    memo.set(v, res);
+    return res;
   }
-  return remapSingleValId(v, vidMap, stripPrefix);
+  return remapSingleValId(v, vidMap, stripPrefix, memo);
 }
 
-function remapValIdInCell(cell, vidMap, stripPrefix) {
+function remapValIdInCell(cell, vidMap, stripPrefix, valMemo) {
   if (!cell) return cell;
   const info = getCellValIdInfo(cell);
   if (!info || !valIdsNeedRemap(info.ids, vidMap, stripPrefix)) return cell;
+  const memo = valMemo || new Map();
   const slots = info.slots;
   let copyMaps = null;
   let nextIds = null;
@@ -556,7 +572,7 @@ function remapValIdInCell(cell, vidMap, stripPrefix) {
     const srcMap = cell[mapName];
     if (!srcMap) continue;
     const v = srcMap[k];
-    const nv = remapValIdInVal(v, vidMap, stripPrefix);
+    const nv = remapValIdInVal(v, vidMap, stripPrefix, memo);
     if (nv !== v) {
       if (!copyMaps) copyMaps = Object.create(null);
       let dst = copyMaps[mapName];
@@ -593,14 +609,14 @@ function remapValIdInCell(cell, vidMap, stripPrefix) {
   return frozenCopy;
 }
 
-function remapValIdInFieldDelta(delta, vidMap, stripPrefix) {
+function remapValIdInFieldDelta(delta, vidMap, stripPrefix, valMemo) {
   if (!delta || !Array.isArray(delta.entries)) return delta;
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
     if (!e || (!e.hasVal && !e.keyMeta)) continue;
-    const nv = e.hasVal ? remapValIdInVal(e.val, vidMap, stripPrefix) : e.val;
-    const nk = e.keyMeta ? remapValIdInVal(e.keyMeta, vidMap, stripPrefix) : e.keyMeta;
+    const nv = e.hasVal ? remapValIdInVal(e.val, vidMap, stripPrefix, valMemo) : e.val;
+    const nk = e.keyMeta ? remapValIdInVal(e.keyMeta, vidMap, stripPrefix, valMemo) : e.keyMeta;
     if (nv !== e.val || nk !== e.keyMeta) {
       if (!nextEntries) nextEntries = delta.entries.slice();
       nextEntries[i] = Object.freeze(Object.assign({}, e, { val: nv, keyMeta: nk }));
@@ -610,9 +626,10 @@ function remapValIdInFieldDelta(delta, vidMap, stripPrefix) {
   return Object.freeze(Object.assign({}, delta, { entries: Object.freeze(nextEntries) }));
 }
 
-function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo) {
+function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo, valMemo) {
   if (!heap || !keysIter) return heap;
   let updates = null;
+  const memo = valMemo || new Map();
   for (const k of keysIter) {
     const c = D.overlayGetRaw(heap, k);
     if (!c) continue;
@@ -620,7 +637,7 @@ function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo) {
     if (cellMemo && cellMemo.has(c)) {
       nc = cellMemo.get(c);
     } else {
-      nc = remapValIdInCell(c, vidMap, stripPrefix);
+      nc = remapValIdInCell(c, vidMap, stripPrefix, memo);
       if (cellMemo) cellMemo.set(c, nc);
     }
     if (nc !== c) {

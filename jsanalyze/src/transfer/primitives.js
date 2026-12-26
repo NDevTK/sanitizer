@@ -1174,7 +1174,7 @@ function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
   return false;
 }
 
-function valueMentionsObjId(val, objId) {
+function valueMentionsObjId(val, objId, sharedSeen) {
   if (!val || typeof val !== 'object') return false;
   if (val.kind !== D.V.OBJECT && val.kind !== D.V.CLOSURE && val.kind !== D.V.DISJUNCT &&
       !val.boundCall && !val.fnCell && !val.domCell && !val._promiseBox &&
@@ -1185,11 +1185,23 @@ function valueMentionsObjId(val, objId) {
       !val.resolutionValue && !val.rejectionValue && !val.boundCall && !val.fnCell && !val.domCell) {
     return val.objId === objId;
   }
+  if (sharedSeen && sharedSeen.has(val)) return false;
   const stack = [val];
-  const seen = new Set();
+  const seen = sharedSeen || new Set();
   while (stack.length > 0) {
     const v = stack.pop();
-    if (!v || typeof v !== 'object' || seen.has(v)) continue;
+    if (!v || typeof v !== 'object') continue;
+    if (v.kind === D.V.OBJECT && !v.refinedProps && !v._promiseBox &&
+        !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.fnCell && !v.domCell) {
+      if (v.objId === objId) return true;
+      continue;
+    }
+    if (v.kind !== D.V.OBJECT && v.kind !== D.V.CLOSURE && v.kind !== D.V.DISJUNCT &&
+        !v.boundCall && !v.fnCell && !v.domCell && !v._promiseBox &&
+        !v.resolutionValue && !v.rejectionValue && !v.refinedProps) {
+      continue;
+    }
+    if (seen.has(v)) continue;
     seen.add(v);
     if (v.kind === D.V.OBJECT) {
       if (v.objId === objId) return true;
@@ -1232,8 +1244,9 @@ function valueMentionsObjId(val, objId) {
   return false;
 }
 
-function cellMentionsObjId(cell, objId) {
+function cellMentionsObjId(cell, objId, sharedSeen) {
   if (!cell || typeof cell !== 'object') return false;
+  if (sharedSeen && sharedSeen.has(cell)) return false;
   if (cell.proto === objId) return true;
   if (cell.copiedFrom && cell.copiedFrom.srcId === objId) return true;
   if (cell.cwCopiedFrom && cell.cwCopiedFrom.srcId === objId) return true;
@@ -1256,9 +1269,10 @@ function cellMentionsObjId(cell, objId) {
     const m = cell[maps[mi]];
     if (!m) continue;
     for (const k in m) {
-      if (valueMentionsObjId(m[k], objId)) return true;
+      if (valueMentionsObjId(m[k], objId, sharedSeen)) return true;
     }
   }
+  if (sharedSeen) sharedSeen.add(cell);
   return false;
 }
 
@@ -1273,10 +1287,10 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
   if (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(objId)) return false;
   if (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(objId)) return false;
   if (state.callStack && stackHasObjId(state.callStack, objId)) return false;
+  const seen = new Set();
   if (state.regs) {
-    for (const [reg, v] of D.overlayEntries(state.regs)) {
-      if (excludeReg && reg === excludeReg) continue;
-      if (valueMentionsObjId(v, objId)) return false;
+    if (D.overlaySome(state.regs, (reg, v) => (!excludeReg || reg !== excludeReg) && valueMentionsObjId(v, objId, seen))) {
+      return false;
     }
   }
   const callerStack = ctx.walk.callerRegsStack;
@@ -1284,35 +1298,33 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
     for (let fi = 0; fi < callerStack.length; fi++) {
       const fr = callerStack[fi];
       if (!fr) continue;
-      if (fr.thisVal && valueMentionsObjId(fr.thisVal, objId)) return false;
+      if (fr.thisVal && valueMentionsObjId(fr.thisVal, objId, seen)) return false;
       if (Array.isArray(fr.args)) {
         for (let ai = 0; ai < fr.args.length; ai++) {
-          if (valueMentionsObjId(fr.args[ai], objId)) return false;
+          if (valueMentionsObjId(fr.args[ai], objId, seen)) return false;
         }
       }
       if (fr.regs) {
-        for (const [, v] of D.overlayEntries(fr.regs)) {
-          if (valueMentionsObjId(v, objId)) return false;
-        }
+        if (D.overlaySome(fr.regs, (_reg, v) => valueMentionsObjId(v, objId, seen))) return false;
       }
     }
   }
   if (state.throws) {
-    if (state.throws.pending && valueMentionsObjId(state.throws.pending, objId)) return false;
-    if (state.throws.value && valueMentionsObjId(state.throws.value, objId)) return false;
+    if (state.throws.pending && valueMentionsObjId(state.throws.pending, objId, seen)) return false;
+    if (state.throws.value && valueMentionsObjId(state.throws.value, objId, seen)) return false;
   }
   if (state.dynIdx) {
     for (const dk in state.dynIdx) {
       const entry = state.dynIdx[dk];
       if (!entry) continue;
-      if (entry.val && valueMentionsObjId(entry.val, objId)) return false;
+      if (entry.val && valueMentionsObjId(entry.val, objId, seen)) return false;
       if (Array.isArray(entry.objIds) && entry.objIds.indexOf(objId) !== -1) return false;
       if (Array.isArray(entry.cells) && entry.cells.indexOf(objId) !== -1) return false;
     }
   }
   if (Array.isArray(ctx.frame.generatorYields) && ctx.frame.generatorYields.length > 0) {
     for (let gi = 0; gi < ctx.frame.generatorYields.length; gi++) {
-      if (valueMentionsObjId(ctx.frame.generatorYields[gi], objId)) return false;
+      if (valueMentionsObjId(ctx.frame.generatorYields[gi], objId, seen)) return false;
     }
   }
   const cbs = ctx.events.registeredCallbacks;
@@ -1320,11 +1332,11 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
     for (let ci = 0; ci < cbs.length; ci++) {
       const cb = cbs[ci];
       if (!cb) continue;
-      if (cb.thisVal && valueMentionsObjId(cb.thisVal, objId)) return false;
+      if (cb.thisVal && valueMentionsObjId(cb.thisVal, objId, seen)) return false;
       if (cb.fnCell === objId) return false;
       if (Array.isArray(cb.boundArgs)) {
         for (let bi = 0; bi < cb.boundArgs.length; bi++) {
-          if (valueMentionsObjId(cb.boundArgs[bi], objId)) return false;
+          if (valueMentionsObjId(cb.boundArgs[bi], objId, seen)) return false;
         }
       }
       if (Array.isArray(cb.captures)) {
@@ -1333,7 +1345,7 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
           if (!cap) continue;
           if (cap.envCellId === objId) return false;
           if (cap.envCellIds && cap.envCellIds.has(objId)) return false;
-          if (cap.value && valueMentionsObjId(cap.value, objId)) return false;
+          if (cap.value && valueMentionsObjId(cap.value, objId, seen)) return false;
         }
       }
     }
@@ -1346,7 +1358,7 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
     const hint = ctx.alloc && ctx.alloc.lastLiveHolder ? ctx.alloc.lastLiveHolder.get(objId) : null;
     if (hint && hint !== objId) {
       const hc = D.overlayGetRaw(rawHeap, hint);
-      if (hc && cellMentionsObjId(hc, objId)) return false;
+      if (hc && cellMentionsObjId(hc, objId, seen)) return false;
     }
     const birth = ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
     if (birth) {
@@ -1354,20 +1366,23 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
       // before `objId` was first created cannot possibly contain `objId`.
       const delta = D.overlaysDelta(birth, rawHeap);
       for (const k of delta.keys) {
-        if (k === objId) continue;
+        if (k === objId || k === hint) continue;
         const c = D.overlayGetRaw(rawHeap, k);
-        if (c && cellMentionsObjId(c, objId)) {
+        if (c && cellMentionsObjId(c, objId, seen)) {
           if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
           return false;
         }
       }
     } else {
-      for (const [k, c] of D.overlayEntries(rawHeap)) {
-        if (k === objId) continue;
-        if (cellMentionsObjId(c, objId)) {
-          if (ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
-          return false;
-        }
+      let holder = null;
+      D.overlaySome(rawHeap, (k, c) => {
+        if (k === objId || k === hint) return false;
+        if (cellMentionsObjId(c, objId, seen)) { holder = k; return true; }
+        return false;
+      });
+      if (holder !== null) {
+        if (ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, holder);
+        return false;
       }
     }
   }
@@ -1380,30 +1395,34 @@ function isObjIdDeadGarbage(ctx, state, objId, excludeReg) {
 // `unaliasedObjIds` guards run in O(delta) without scanning unchanged cells.
 function findHeapCellMentioningObjId(ctx, rawHeap, objId) {
   if (!rawHeap || !objId) return null;
+  const seen = new Set();
   const hint = ctx && ctx.alloc && ctx.alloc.lastLiveHolder ? ctx.alloc.lastLiveHolder.get(objId) : null;
   if (hint && hint !== objId) {
     const hc = D.overlayGetRaw(rawHeap, hint);
-    if (hc && cellMentionsObjId(hc, objId)) return hint;
+    if (hc && cellMentionsObjId(hc, objId, seen)) return hint;
   }
   const birth = ctx && ctx.alloc && ctx.alloc.birthHeap ? ctx.alloc.birthHeap.get(objId) : null;
   if (birth) {
     const delta = D.overlaysDelta(birth, rawHeap);
     for (const k of delta.keys) {
-      if (k === objId) continue;
+      if (k === objId || k === hint) continue;
       const c = D.overlayGetRaw(rawHeap, k);
-      if (c && cellMentionsObjId(c, objId)) {
+      if (c && cellMentionsObjId(c, objId, seen)) {
         if (ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
         return k;
       }
     }
     return null;
   }
-  for (const [k, c] of D.overlayEntries(rawHeap)) {
-    if (k === objId) continue;
-    if (cellMentionsObjId(c, objId)) {
-      if (ctx && ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, k);
-      return k;
-    }
+  let holder = null;
+  D.overlaySome(rawHeap, (k, c) => {
+    if (k === objId || k === hint) return false;
+    if (cellMentionsObjId(c, objId, seen)) { holder = k; return true; }
+    return false;
+  });
+  if (holder !== null) {
+    if (ctx && ctx.alloc && ctx.alloc.lastLiveHolder) ctx.alloc.lastLiveHolder.set(objId, holder);
+    return holder;
   }
   return null;
 }

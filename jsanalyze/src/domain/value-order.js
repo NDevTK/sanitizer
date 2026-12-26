@@ -133,12 +133,36 @@ function _oneOfHasValue(v, rawVal) {
   return entry.set.has(canonKey(rawVal));
 }
 
+let _lastExactDb = null;
+let _lastExactByA = null;
+let _lastIgnoreDb = null;
+let _lastIgnoreByA = null;
+
 function _leqCacheMap(db, ignoreAssumptions) {
-  const root = ignoreAssumptions ? _leqCacheIgnore : _leqCacheExact;
   const dbKey = db || _DEFAULT_LEQ_DB;
-  let byA = root.get(dbKey);
-  if (!byA) { byA = new WeakMap(); root.set(dbKey, byA); }
+  if (ignoreAssumptions) {
+    if (dbKey === _lastIgnoreDb) return _lastIgnoreByA;
+    let byA = _leqCacheIgnore.get(dbKey);
+    if (!byA) { byA = new WeakMap(); _leqCacheIgnore.set(dbKey, byA); }
+    _lastIgnoreDb = dbKey;
+    _lastIgnoreByA = byA;
+    return byA;
+  }
+  if (dbKey === _lastExactDb) return _lastExactByA;
+  let byA = _leqCacheExact.get(dbKey);
+  if (!byA) { byA = new WeakMap(); _leqCacheExact.set(dbKey, byA); }
+  _lastExactDb = dbKey;
+  _lastExactByA = byA;
   return byA;
+}
+
+function _shouldCacheDisjunctLeq(a, b) {
+  const avs = a.variants;
+  if (avs.length >= 4 || b.variants.length >= 4) return true;
+  for (let i = 0; i < avs.length; i++) {
+    if (avs[i] && avs[i].kind === V.CLOSURE) return true;
+  }
+  return false;
 }
 
 function _leqCacheGet(db, ignoreAssumptions, a, b) {
@@ -220,7 +244,8 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (a.labels && a.labels.size > 0 && b.sanitizedFor && b.sanitizedFor.size > 0 && !sanitizedForLeq(a, b, db)) {
       return false;
     }
-    if (b.kind === V.DISJUNCT) {
+    const cacheDisj = b.kind === V.DISJUNCT && _shouldCacheDisjunctLeq(a, b);
+    if (cacheDisj) {
       const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
       if (cached !== undefined) return cached;
     }
@@ -233,14 +258,14 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     for (let i = 0; i < avs.length; i++) {
       if (!leq(avs[i], b, db, memo, ignoreAssumptions)) {
         if (memo) _pairSet(memo, a, b, false);
-        if (b.kind === V.DISJUNCT && (!memo || !memo._hitCycle || !_memo)) {
+        if (cacheDisj && (!memo || !memo._hitCycle || !_memo)) {
           _leqCacheSet(db, ignoreAssumptions, a, b, false);
         }
         return false;
       }
     }
     if (memo) _pairSet(memo, a, b, true);
-    if (b.kind === V.DISJUNCT && (!memo || !memo._hitCycle || !_memo)) {
+    if (cacheDisj && (!memo || !memo._hitCycle || !_memo)) {
       _leqCacheSet(db, ignoreAssumptions, a, b, true);
     }
     return true;
@@ -383,6 +408,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
     if (!sanitizedForLeq(a, b, db)) return false;
+    if (a.captures === b.captures || !a.captures || a.captures.length === 0) return true;
     const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
     if (cached !== undefined) return cached;
     const memo = _memo || new Map();

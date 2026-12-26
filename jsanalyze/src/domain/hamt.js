@@ -176,12 +176,15 @@ const _delPathBits = new Int32Array(8);
 const _delPathIdx = new Int32Array(8);
 
 // Reentrant cursor-indexed traversal stacks for `trieForEachDiff`,
-// `trieDeltaKeys`, `collectSubtreeKeys`, and `trieForEach`. Callers record
-// `base = stack.length`, sync `stack.length = top` before invoking any user
-// callback so nested reentrant calls partition above `top`, and clear + restore
-// `stack.length = base` in a `finally` block (zero `catch`, zero GC retention).
+// `trieDeltaKeys`, `collectSubtreeKeys`, `trieForEach`, and `trieSome`.
+// Callers record `base = _diffTop` / `_subTop`, sync the integer cursor before
+// invoking any user callback so nested reentrant calls partition above `top`,
+// and null out slots `[base..top)` + restore the cursor in `finally` (zero
+// `catch`, zero GC retention, zero JSArray `.length` shrinking per leaf).
 const _diffStack = [];
+let _diffTop = 0;
 const _subStack = [];
+let _subTop = 0;
 
 function trieSet(root, key, val) {
   const h = hashOverlayKey(key);
@@ -414,7 +417,7 @@ function trieSetMany(root, mapOrEntries) {
 function collectSubtreeKeys(node, out) {
   if (!node) return;
   if (node.tag === TAG_LEAF) { out.add(node.key); return; }
-  const base = _subStack.length;
+  const base = _subTop;
   let top = base;
   _subStack[top++] = node;
   try {
@@ -433,14 +436,14 @@ function collectSubtreeKeys(node, out) {
       }
     }
   } finally {
-    for (let i = base; i < _subStack.length; i++) _subStack[i] = null;
-    _subStack.length = base;
+    for (let i = base; i < top; i++) _subStack[i] = null;
+    _subTop = base;
   }
 }
 
 function trieDeltaKeys(rootA, rootB, out) {
   if (rootA === rootB) return;
-  const base = _diffStack.length;
+  const base = _diffTop;
   let top = base;
   _diffStack[top++] = rootA;
   _diffStack[top++] = rootB;
@@ -519,7 +522,7 @@ function trieDeltaKeys(rootA, rootB, out) {
         const aKey = a.key;
         const aVal = a.val;
         let matchedA = false;
-        const subBase = _subStack.length;
+        const subBase = _subTop;
         let subTop = subBase;
         _subStack[subTop++] = b;
         try {
@@ -551,8 +554,8 @@ function trieDeltaKeys(rootA, rootB, out) {
             }
           }
         } finally {
-          for (let i = subBase; i < _subStack.length; i++) _subStack[i] = null;
-          _subStack.length = subBase;
+          for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+          _subTop = subBase;
         }
         if (!matchedA) out.add(aKey);
         continue;
@@ -561,7 +564,7 @@ function trieDeltaKeys(rootA, rootB, out) {
         const bKey = b.key;
         const bVal = b.val;
         let matchedB = false;
-        const subBase = _subStack.length;
+        const subBase = _subTop;
         let subTop = subBase;
         _subStack[subTop++] = a;
         try {
@@ -593,8 +596,8 @@ function trieDeltaKeys(rootA, rootB, out) {
             }
           }
         } finally {
-          for (let i = subBase; i < _subStack.length; i++) _subStack[i] = null;
-          _subStack.length = subBase;
+          for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+          _subTop = subBase;
         }
         if (!matchedB) out.add(bKey);
         continue;
@@ -609,8 +612,8 @@ function trieDeltaKeys(rootA, rootB, out) {
       }
     }
   } finally {
-    for (let i = base; i < _diffStack.length; i++) _diffStack[i] = null;
-    _diffStack.length = base;
+    for (let i = base; i < top; i++) _diffStack[i] = null;
+    _diffTop = base;
   }
 }
 
@@ -620,7 +623,7 @@ function visitSubtreeDiff(node, isRightOnly, visitor) {
       ? visitor(node.key, undefined, node.val) !== false
       : visitor(node.key, node.val, undefined) !== false;
   }
-  const subBase = _subStack.length;
+  const subBase = _subTop;
   let subTop = subBase;
   _subStack[subTop++] = node;
   try {
@@ -629,13 +632,13 @@ function visitSubtreeDiff(node, isRightOnly, visitor) {
       _subStack[subTop] = null;
       if (!n) continue;
       if (n.tag === TAG_LEAF) {
-        _subStack.length = subTop;
+        _subTop = subTop;
         if ((isRightOnly ? visitor(n.key, undefined, n.val) : visitor(n.key, n.val, undefined)) === false) {
           return false;
         }
       } else if (n.tag === TAG_COLLISION) {
         const entries = n.entries;
-        _subStack.length = subTop;
+        _subTop = subTop;
         for (let i = 0; i < entries.length; i++) {
           if ((isRightOnly
             ? visitor(entries[i][0], undefined, entries[i][1])
@@ -650,8 +653,8 @@ function visitSubtreeDiff(node, isRightOnly, visitor) {
     }
     return true;
   } finally {
-    for (let i = subBase; i < _subStack.length; i++) _subStack[i] = null;
-    _subStack.length = subBase;
+    for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+    _subTop = subBase;
   }
 }
 
@@ -660,7 +663,7 @@ function visitSubtreeDiff(node, isRightOnly, visitor) {
 // soon as `visitor(key, valA, valB)` returns `false`.
 function trieForEachDiff(rootA, rootB, visitor) {
   if (rootA === rootB) return true;
-  const base = _diffStack.length;
+  const base = _diffTop;
   let top = base;
   _diffStack[top++] = rootA;
   _diffStack[top++] = rootB;
@@ -672,12 +675,12 @@ function trieForEachDiff(rootA, rootB, visitor) {
       _diffStack[top] = null;
       if (a === b) continue;
       if (!a) {
-        _diffStack.length = top;
+        _diffTop = top;
         if (!visitSubtreeDiff(b, true, visitor)) return false;
         continue;
       }
       if (!b) {
-        _diffStack.length = top;
+        _diffTop = top;
         if (!visitSubtreeDiff(a, false, visitor)) return false;
         continue;
       }
@@ -694,11 +697,11 @@ function trieForEachDiff(rootA, rootB, visitor) {
             if (childA.tag === TAG_LEAF && childB.tag === TAG_LEAF) {
               if (childA.key === childB.key) {
                 if (childA.val !== childB.val) {
-                  _diffStack.length = top;
+                  _diffTop = top;
                   if (visitor(childA.key, childA.val, childB.val) === false) return false;
                 }
               } else {
-                _diffStack.length = top;
+                _diffTop = top;
                 if (visitor(childA.key, childA.val, undefined) === false) return false;
                 if (visitor(childB.key, undefined, childB.val) === false) return false;
               }
@@ -723,19 +726,19 @@ function trieForEachDiff(rootA, rootB, visitor) {
           if (childA && childB && childA.tag === TAG_LEAF && childB.tag === TAG_LEAF) {
             if (childA.key === childB.key) {
               if (childA.val !== childB.val) {
-                _diffStack.length = top;
+                _diffTop = top;
                 if (visitor(childA.key, childA.val, childB.val) === false) return false;
               }
             } else {
-              _diffStack.length = top;
+              _diffTop = top;
               if (visitor(childA.key, childA.val, undefined) === false) return false;
               if (visitor(childB.key, undefined, childB.val) === false) return false;
             }
           } else if (!childA && childB.tag === TAG_LEAF) {
-            _diffStack.length = top;
+            _diffTop = top;
             if (visitor(childB.key, undefined, childB.val) === false) return false;
           } else if (!childB && childA.tag === TAG_LEAF) {
-            _diffStack.length = top;
+            _diffTop = top;
             if (visitor(childA.key, childA.val, undefined) === false) return false;
           } else {
             _diffStack[top++] = childA;
@@ -745,7 +748,7 @@ function trieForEachDiff(rootA, rootB, visitor) {
         continue;
       }
       if (a.tag === TAG_LEAF && b.tag === TAG_LEAF) {
-        _diffStack.length = top;
+        _diffTop = top;
         if (a.key === b.key) {
           if (a.val !== b.val && visitor(a.key, a.val, b.val) === false) return false;
         } else {
@@ -755,11 +758,11 @@ function trieForEachDiff(rootA, rootB, visitor) {
         continue;
       }
       if (a.tag === TAG_LEAF && b.tag === TAG_BRANCH) {
-        _diffStack.length = top;
+        _diffTop = top;
         const aKey = a.key;
         const aVal = a.val;
         let matchedA = false;
-        const subBase = _subStack.length;
+        const subBase = _subTop;
         let subTop = subBase;
         _subStack[subTop++] = b;
         try {
@@ -768,7 +771,7 @@ function trieForEachDiff(rootA, rootB, visitor) {
             _subStack[subTop] = null;
             if (!n) continue;
             if (n.tag === TAG_LEAF) {
-              _subStack.length = subTop;
+              _subTop = subTop;
               if (n.key === aKey) {
                 matchedA = true;
                 if (aVal !== n.val && visitor(aKey, aVal, n.val) === false) return false;
@@ -776,7 +779,7 @@ function trieForEachDiff(rootA, rootB, visitor) {
                 if (visitor(n.key, undefined, n.val) === false) return false;
               }
             } else if (n.tag === TAG_COLLISION) {
-              _subStack.length = subTop;
+              _subTop = subTop;
               const entries = n.entries;
               for (let i = 0; i < entries.length; i++) {
                 const ek = entries[i][0];
@@ -794,18 +797,18 @@ function trieForEachDiff(rootA, rootB, visitor) {
             }
           }
         } finally {
-          for (let i = subBase; i < _subStack.length; i++) _subStack[i] = null;
-          _subStack.length = subBase;
+          for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+          _subTop = subBase;
         }
         if (!matchedA && visitor(aKey, aVal, undefined) === false) return false;
         continue;
       }
       if (b.tag === TAG_LEAF && a.tag === TAG_BRANCH) {
-        _diffStack.length = top;
+        _diffTop = top;
         const bKey = b.key;
         const bVal = b.val;
         let matchedB = false;
-        const subBase = _subStack.length;
+        const subBase = _subTop;
         let subTop = subBase;
         _subStack[subTop++] = a;
         try {
@@ -814,7 +817,7 @@ function trieForEachDiff(rootA, rootB, visitor) {
             _subStack[subTop] = null;
             if (!n) continue;
             if (n.tag === TAG_LEAF) {
-              _subStack.length = subTop;
+              _subTop = subTop;
               if (n.key === bKey) {
                 matchedB = true;
                 if (n.val !== bVal && visitor(bKey, n.val, bVal) === false) return false;
@@ -822,7 +825,7 @@ function trieForEachDiff(rootA, rootB, visitor) {
                 if (visitor(n.key, n.val, undefined) === false) return false;
               }
             } else if (n.tag === TAG_COLLISION) {
-              _subStack.length = subTop;
+              _subTop = subTop;
               const entries = n.entries;
               for (let i = 0; i < entries.length; i++) {
                 const ek = entries[i][0];
@@ -840,15 +843,15 @@ function trieForEachDiff(rootA, rootB, visitor) {
             }
           }
         } finally {
-          for (let i = subBase; i < _subStack.length; i++) _subStack[i] = null;
-          _subStack.length = subBase;
+          for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+          _subTop = subBase;
         }
         if (!matchedB && visitor(bKey, undefined, bVal) === false) return false;
         continue;
       }
       // Mixed collision vs branch/collision: collect keys of both subtrees and
       // compare exact values in both roots.
-      _diffStack.length = top;
+      _diffTop = top;
       const keys = new Set();
       collectSubtreeKeys(a, keys);
       collectSubtreeKeys(b, keys);
@@ -860,8 +863,8 @@ function trieForEachDiff(rootA, rootB, visitor) {
     }
     return true;
   } finally {
-    for (let i = base; i < _diffStack.length; i++) _diffStack[i] = null;
-    _diffStack.length = base;
+    for (let i = base; i < top; i++) _diffStack[i] = null;
+    _diffTop = base;
   }
 }
 
@@ -878,7 +881,7 @@ function trieEqual(rootA, rootB, valEq) {
 function trieForEach(root, fn) {
   if (!root) return;
   if (root.tag === TAG_LEAF) { fn(root.val, root.key); return; }
-  const base = _subStack.length;
+  const base = _subTop;
   let top = base;
   _subStack[top++] = root;
   try {
@@ -887,10 +890,10 @@ function trieForEach(root, fn) {
       _subStack[top] = null;
       if (!n) continue;
       if (n.tag === TAG_LEAF) {
-        _subStack.length = top;
+        _subTop = top;
         fn(n.val, n.key);
       } else if (n.tag === TAG_COLLISION) {
-        _subStack.length = top;
+        _subTop = top;
         const entries = n.entries;
         for (let i = 0; i < entries.length; i++) fn(entries[i][1], entries[i][0]);
       } else {
@@ -899,8 +902,40 @@ function trieForEach(root, fn) {
       }
     }
   } finally {
-    for (let i = base; i < _subStack.length; i++) _subStack[i] = null;
-    _subStack.length = base;
+    for (let i = base; i < top; i++) _subStack[i] = null;
+    _subTop = base;
+  }
+}
+
+function trieSome(root, pred) {
+  if (!root) return false;
+  if (root.tag === TAG_LEAF) return !!pred(root.key, root.val);
+  const base = _subTop;
+  let top = base;
+  _subStack[top++] = root;
+  try {
+    while (top > base) {
+      const n = _subStack[--top];
+      _subStack[top] = null;
+      if (!n) continue;
+      if (n.tag === TAG_LEAF) {
+        _subTop = top;
+        if (pred(n.key, n.val)) return true;
+      } else if (n.tag === TAG_COLLISION) {
+        _subTop = top;
+        const entries = n.entries;
+        for (let i = 0; i < entries.length; i++) {
+          if (pred(entries[i][0], entries[i][1])) return true;
+        }
+      } else {
+        const ch = n.children;
+        for (let i = ch.length - 1; i >= 0; i--) _subStack[top++] = ch[i];
+      }
+    }
+    return false;
+  } finally {
+    for (let i = base; i < top; i++) _subStack[i] = null;
+    _subTop = base;
   }
 }
 
@@ -1350,6 +1385,25 @@ function overlayForEach(overlay, fn) {
   for (const [k, v] of overlayEntries(overlay)) fn(v, k, overlay);
 }
 
+function overlaySome(overlay, pred) {
+  if (!overlay) return false;
+  if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
+  if (overlay._trie !== undefined) {
+    const own = overlay.own;
+    if (!own || own.size === 0) {
+      return trieSome(overlay._trie, pred);
+    }
+    for (const [k, v] of own) {
+      if (pred(k, v)) return true;
+    }
+    return trieSome(overlay._trie, (k, v) => !own.has(k) && pred(k, v));
+  }
+  for (const [k, v] of overlayEntries(overlay)) {
+    if (pred(k, v)) return true;
+  }
+  return false;
+}
+
 function overlaySize(overlay) {
   if (!overlay) return 0;
   if (overlay._readLog !== undefined) overlay._readLog._fullScan = true;
@@ -1566,6 +1620,7 @@ module.exports = {
   overlayEntries,
   overlayKeys,
   overlayForEach,
+  overlaySome,
   overlaySize,
   overlayFlatten,
   overlayEqual,

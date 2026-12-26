@@ -756,19 +756,20 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   const curLive = buildLiveRegFilter(curFn, ctx.frame ? ctx.frame.blockId : null, instr || null);
   if (stateRegsMentionObjId(state, recentId, excludeReg, curLive)) return null;
   if (state.callStack && stackHasObjId(state.callStack, recentId, null)) return null;
+  const seen = new Set();
   if (state.throws) {
-    if (state.throws.pending && valueMentionsObjId(state.throws.pending, recentId)) return null;
-    if (state.throws.value && valueMentionsObjId(state.throws.value, recentId)) return null;
+    if (state.throws.pending && valueMentionsObjId(state.throws.pending, recentId, seen)) return null;
+    if (state.throws.value && valueMentionsObjId(state.throws.value, recentId, seen)) return null;
   }
   if (Array.isArray(state.pendingJobs) && state.pendingJobs.length > 0) {
     for (let ji = 0; ji < state.pendingJobs.length; ji++) {
       const job = state.pendingJobs[ji];
       if (!job) continue;
-      if (job.fn && valueMentionsObjId(job.fn, recentId)) return null;
-      if (job.thisVal && valueMentionsObjId(job.thisVal, recentId)) return null;
+      if (job.fn && valueMentionsObjId(job.fn, recentId, seen)) return null;
+      if (job.thisVal && valueMentionsObjId(job.thisVal, recentId, seen)) return null;
       if (Array.isArray(job.args)) {
         for (let ai = 0; ai < job.args.length; ai++) {
-          if (valueMentionsObjId(job.args[ai], recentId)) return null;
+          if (valueMentionsObjId(job.args[ai], recentId, seen)) return null;
         }
       }
     }
@@ -780,10 +781,10 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
     for (let fi = ownerIdx; fi < cs.length; fi++) {
       const fr = cs[fi];
       if (!fr) continue;
-      if (fr.thisVal && valueMentionsObjId(fr.thisVal, recentId)) return null;
+      if (fr.thisVal && valueMentionsObjId(fr.thisVal, recentId, seen)) return null;
       if (Array.isArray(fr.args)) {
         for (let ai = 0; ai < fr.args.length; ai++) {
-          if (valueMentionsObjId(fr.args[ai], recentId)) return null;
+          if (valueMentionsObjId(fr.args[ai], recentId, seen)) return null;
         }
       }
       if (fr.regs) {
@@ -797,12 +798,11 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
           for (const reg of frLive) {
             if (frExcl && reg === frExcl) continue;
             const rv = D.overlayGetRaw(fr.regs, reg);
-            if (rv && valueMentionsObjId(rv, recentId)) return null;
+            if (rv && valueMentionsObjId(rv, recentId, seen)) return null;
           }
         } else {
-          for (const [reg, rv] of D.overlayEntries(fr.regs)) {
-            if (frExcl && reg === frExcl) continue;
-            if (valueMentionsObjId(rv, recentId)) return null;
+          if (D.overlaySome(fr.regs, (reg, rv) => (!frExcl || reg !== frExcl) && valueMentionsObjId(rv, recentId, seen))) {
+            return null;
           }
         }
       }
@@ -814,14 +814,14 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
       for (const box of promBoxes.values()) {
         if (!box) continue;
         if (box.objId === recentId) return null;
-        if (box.value && valueMentionsObjId(box.value, recentId)) return null;
-        if (box.rejected && valueMentionsObjId(box.rejected, recentId)) return null;
+        if (box.value && valueMentionsObjId(box.value, recentId, seen)) return null;
+        if (box.rejected && valueMentionsObjId(box.rejected, recentId, seen)) return null;
       }
     }
     const dispEv = ctx.events.dispatchedEvents;
     if (dispEv && dispEv.size > 0) {
       for (const evVal of dispEv.values()) {
-        if (valueMentionsObjId(evVal, recentId)) return null;
+        if (valueMentionsObjId(evVal, recentId, seen)) return null;
       }
     }
     const chanMsgs = ctx.events.channelMessages;
@@ -829,14 +829,14 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
       for (const msgList of chanMsgs.values()) {
         if (!Array.isArray(msgList)) continue;
         for (let mi = 0; mi < msgList.length; mi++) {
-          if (valueMentionsObjId(msgList[mi], recentId)) return null;
+          if (valueMentionsObjId(msgList[mi], recentId, seen)) return null;
         }
       }
     }
   }
   if (ctx.frame && Array.isArray(ctx.frame.generatorYields)) {
     for (let yi = 0; yi < ctx.frame.generatorYields.length; yi++) {
-      if (valueMentionsObjId(ctx.frame.generatorYields[yi], recentId)) return null;
+      if (valueMentionsObjId(ctx.frame.generatorYields[yi], recentId, seen)) return null;
     }
   }
   if (ctx.tamper && ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0) {
@@ -845,8 +845,8 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
       for (let pi = 0; pi < arr.length; pi++) {
         const pw = arr[pi];
         if (!pw) continue;
-        if (pw.value && valueMentionsObjId(pw.value, recentId)) return null;
-        if (pw.target && valueMentionsObjId(pw.target, recentId)) return null;
+        if (pw.value && valueMentionsObjId(pw.value, recentId, seen)) return null;
+        if (pw.target && valueMentionsObjId(pw.target, recentId, seen)) return null;
       }
     }
   }
