@@ -550,10 +550,33 @@ function createSummaryKeyBuilder(deps, hooks) {
     const valHasRefinedProps = (root, entryMutCount) => valueHasLiveEpochRefinedProps(ctx, root, entryMutCount);
     const liveRefPropsFp = (root) => {
       if (!root || !ctx.gens.hasRefinements) return '';
+      const epMap = ctx.gens.refinementEpoch;
+      if (root.kind !== D.V.DISJUNCT) {
+        if (!root.refinedProps || !GEN.refinementLive(ctx, root.refinedProps)) return '';
+        const ks = Object.keys(root.refinedProps).sort();
+        if (ks.length === 0) return '';
+        let s = (epMap.has(root.refinedProps) ? '*' : '!') + '{';
+        for (let ki = 0; ki < ks.length; ki++) {
+          if (ki > 0) s += ',';
+          s += ks[ki] + '=' + D.valueFingerprint(root.refinedProps[ks[ki]], true);
+        }
+        return s + '}';
+      }
+      if (!root.refinedProps && Array.isArray(root.variants)) {
+        let anyCandidate = false;
+        const vs = root.variants;
+        for (let i = 0; i < vs.length; i++) {
+          const cv = vs[i];
+          if (cv && (cv.refinedProps || cv.kind === D.V.DISJUNCT)) {
+            anyCandidate = true;
+            break;
+          }
+        }
+        if (!anyCandidate) return '';
+      }
       const parts = [];
       const st = [root];
       const seen = new Set();
-      const epMap = ctx.gens.refinementEpoch;
       while (st.length > 0) {
         const v = st.pop();
         if (!v || seen.has(v)) continue;
@@ -578,8 +601,12 @@ function createSummaryKeyBuilder(deps, hooks) {
       return parts.length > 0 ? parts.join('+') : '';
     };
     const liveKeyDelFp = (root) => {
-      if (!root) return '';
-      const vs = D.disjunctVariants(root);
+      if (!root || root.kind === D.V.BOTTOM) return '';
+      if (root.kind !== D.V.DISJUNCT) {
+        return root.keyFresh ? 'kf1' : '';
+      }
+      const vs = root.variants;
+      if (!vs || vs.length === 0) return '';
       let has = false;
       let allFresh = true;
       for (let i = 0; i < vs.length; i++) {

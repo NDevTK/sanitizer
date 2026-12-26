@@ -41,6 +41,7 @@ const {
   remapObjIdInKeyList,
 } = require('./ctor-canon.js');
 const { getSpreadTail } = require('./spread-args.js');
+const { valueHasLiveEpochRefinedProps } = require('../interproc/recursion-helpers.js');
 
 function computeCtorReturn(ctorFn, exitSt) {
   if (!ctorFn || !exitSt || !ctorFn.returns || ctorFn.returns.length === 0) return null;
@@ -121,30 +122,8 @@ function createCtorChain(deps, helpers) {
     let lastFn = null;
     let lastCachedReturn = null;
     let anyThrownVal = null;
-    const valHasRefinedPropsCtor = (root, entryMutCount) => {
-      if (!root || !ctx.gens.hasRefinements) return false;
-      const epMap = ctx.gens.refinementEpoch;
-      const wantEp = entryMutCount != null ? entryMutCount : (ctx.epochs.mutCount || 0);
-      if (root.refinedProps && epMap.get(root.refinedProps) === wantEp) return true;
-      if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
-      const st = [root];
-      const seen = new Set();
-      while (st.length > 0) {
-        const v = st.pop();
-        if (!v || seen.has(v)) continue;
-        seen.add(v);
-        if (v.refinedProps && epMap.get(v.refinedProps) === wantEp) return true;
-        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-          for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
-        } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-          for (let i = 0; i < v.captures.length; i++) {
-            const cv = v.captures[i] && v.captures[i].value;
-            if (cv) st.push(cv);
-          }
-        }
-      }
-      return false;
-    };
+    const valHasRefinedPropsCtor = (root, entryMutCount) =>
+      valueHasLiveEpochRefinedProps(ctx, root, entryMutCount);
 
     for (let entryIdx = 0; entryIdx < chainEntries.length; entryIdx++) {
       const entry = chainEntries[entryIdx];

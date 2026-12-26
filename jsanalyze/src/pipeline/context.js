@@ -1149,6 +1149,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     refinedObj: false,
     hasRefinements: false,
     refinementEpoch: new WeakMap(),
+    maxRefinementEpoch: new WeakMap(),
   });
 
   // Sealed callback, event, channel & promise registries (replaces 13 flat ctx._* fields).

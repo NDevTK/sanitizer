@@ -679,35 +679,126 @@ function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   }
 }
 
-const _valHasRefinedPropsCache = new WeakMap();
-function valueHasRefinedProps(root) {
-  if (!root || typeof root !== 'object') return false;
-  if (root.refinedProps) return true;
-  if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
-  const hit = _valHasRefinedPropsCache.get(root);
-  if (hit !== undefined) return hit;
-  const st = [root];
-  const seen = new Set();
-  let found = false;
-  while (st.length > 0) {
-    const v = st.pop();
-    if (!v || seen.has(v)) continue;
-    seen.add(v);
-    if (v.refinedProps) { found = true; break; }
+// Bottom-up iterative max non-permanent refinement epoch over an immutable Value
+// graph (DISJUNCT variants + CLOSURE captures), memoized per run on
+// `ctx.gens.maxRefinementEpoch` for composite (DISJUNCT/CLOSURE) nodes only.
+// Leaf values return in O(1) without touching any WeakMap. Returns -1 when no
+// epoch-bound `refinedProps` is reachable (permanent refinements are absent
+// from `ctx.gens.refinementEpoch` and stay live across every epoch).
+function valueMaxRefinementEpoch(ctx, root) {
+  if (!root || typeof root !== 'object') return -1;
+  const epMap = ctx.gens.refinementEpoch;
+  if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) {
+    if (!root.refinedProps) return -1;
+    const e = epMap.get(root.refinedProps);
+    return e !== undefined ? e : -1;
+  }
+  const cache = ctx.gens.maxRefinementEpoch;
+  if (cache) {
+    const hit = cache.get(root);
+    if (hit !== undefined) return hit;
+  }
+  // Iterative post-order DFS over composite nodes (`DISJUNCT` / `CLOSURE`).
+  const nodeSt = [root];
+  const phaseSt = [0];
+  const maxSt = [-1];
+  const cycSt = [0];
+  const visiting = new Set();
+  const localMemo = cache ? null : new Map();
+  let sp = 1;
+  let lastVal = -1;
+  while (sp > 0) {
+    sp--;
+    const v = nodeSt[sp];
+    const phase = phaseSt[sp];
+    if (phase === 1) {
+      const m = maxSt[sp];
+      const sawCycle = cycSt[sp];
+      visiting.delete(v);
+      if (!sawCycle) {
+        if (cache) cache.set(v, m);
+        else localMemo.set(v, m);
+      }
+      lastVal = m;
+      if (sp > 0) {
+        if (m > maxSt[sp - 1]) maxSt[sp - 1] = m;
+        if (sawCycle) cycSt[sp - 1] = 1;
+      }
+      continue;
+    }
+    const cached = cache ? cache.get(v) : localMemo.get(v);
+    if (cached !== undefined) {
+      lastVal = cached;
+      if (sp > 0 && cached > maxSt[sp - 1]) maxSt[sp - 1] = cached;
+      continue;
+    }
+    if (visiting.has(v)) {
+      if (sp > 0) cycSt[sp - 1] = 1;
+      continue;
+    }
+    visiting.add(v);
+    let ownMax = -1;
+    if (v.refinedProps) {
+      const e = epMap.get(v.refinedProps);
+      if (e !== undefined && e > ownMax) ownMax = e;
+    }
+    const curSlot = sp;
+    nodeSt[sp] = v;
+    phaseSt[sp] = 1;
+    maxSt[sp] = ownMax;
+    cycSt[sp] = 0;
+    sp++;
     if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-      const subHit = _valHasRefinedPropsCache.get(v);
-      if (subHit === true) { found = true; break; }
-      if (subHit === false) continue;
-      for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
+      const vs = v.variants;
+      for (let i = 0; i < vs.length; i++) {
+        const c = vs[i];
+        if (!c || typeof c !== 'object') continue;
+        if (c.kind !== D.V.DISJUNCT && c.kind !== D.V.CLOSURE) {
+          if (c.refinedProps) {
+            const ce = epMap.get(c.refinedProps);
+            if (ce !== undefined && ce > maxSt[curSlot]) maxSt[curSlot] = ce;
+          }
+          continue;
+        }
+        const cc = cache ? cache.get(c) : localMemo.get(c);
+        if (cc !== undefined) {
+          if (cc > maxSt[curSlot]) maxSt[curSlot] = cc;
+          continue;
+        }
+        if (visiting.has(c)) { cycSt[curSlot] = 1; continue; }
+        nodeSt[sp] = c;
+        phaseSt[sp] = 0;
+        maxSt[sp] = -1;
+        cycSt[sp] = 0;
+        sp++;
+      }
     } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-      for (let i = 0; i < v.captures.length; i++) {
-        const cv = v.captures[i] && v.captures[i].value;
-        if (cv) st.push(cv);
+      const caps = v.captures;
+      for (let i = 0; i < caps.length; i++) {
+        const cv = caps[i] && caps[i].value;
+        if (!cv || typeof cv !== 'object') continue;
+        if (cv.kind !== D.V.DISJUNCT && cv.kind !== D.V.CLOSURE) {
+          if (cv.refinedProps) {
+            const ce = epMap.get(cv.refinedProps);
+            if (ce !== undefined && ce > maxSt[curSlot]) maxSt[curSlot] = ce;
+          }
+          continue;
+        }
+        const cc = cache ? cache.get(cv) : localMemo.get(cv);
+        if (cc !== undefined) {
+          if (cc > maxSt[curSlot]) maxSt[curSlot] = cc;
+          continue;
+        }
+        if (visiting.has(cv)) { cycSt[curSlot] = 1; continue; }
+        nodeSt[sp] = cv;
+        phaseSt[sp] = 0;
+        maxSt[sp] = -1;
+        cycSt[sp] = 0;
+        sp++;
       }
     }
   }
-  _valHasRefinedPropsCache.set(root, found);
-  return found;
+  return lastVal;
 }
 
 // Returns true iff `root` carries a `refinedProps` map whose liveness was
@@ -717,23 +808,55 @@ function valueHasRefinedProps(root) {
 // strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
   if (!ctx || !ctx.gens || !ctx.gens.hasRefinements || !root || typeof root !== 'object') return false;
-  if (!valueHasRefinedProps(root)) return false;
+  const wantEp = entryMutCount != null ? entryMutCount : (ctx.epochs.mutCount || 0);
   const epMap = ctx.gens.refinementEpoch;
-  if (root.refinedProps && epMap.get(root.refinedProps) === entryMutCount) return true;
-  if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) return false;
+  if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) {
+    return !!(root.refinedProps && epMap.get(root.refinedProps) === wantEp);
+  }
+  const maxEp = valueMaxRefinementEpoch(ctx, root);
+  if (maxEp < wantEp) return false;
+  if (maxEp === wantEp) return true;
+  // Exact pruned fallback only if a value containing a newer epoch (> wantEp)
+  // is ever queried against an older `wantEp`.
+  const cache = ctx.gens.maxRefinementEpoch;
   const st = [root];
   const seen = new Set();
   while (st.length > 0) {
     const v = st.pop();
     if (!v || seen.has(v)) continue;
     seen.add(v);
-    if (v.refinedProps && epMap.get(v.refinedProps) === entryMutCount) return true;
+    if (v.refinedProps && epMap.get(v.refinedProps) === wantEp) return true;
     if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-      for (let i = 0; i < v.variants.length; i++) st.push(v.variants[i]);
+      const vs = v.variants;
+      for (let i = 0; i < vs.length; i++) {
+        const c = vs[i];
+        if (!c || typeof c !== 'object') continue;
+        if (c.kind !== D.V.DISJUNCT && c.kind !== D.V.CLOSURE) {
+          if (c.refinedProps && epMap.get(c.refinedProps) === wantEp) return true;
+          continue;
+        }
+        const ce = cache ? cache.get(c) : undefined;
+        if (ce !== undefined) {
+          if (ce < wantEp) continue;
+          if (ce === wantEp) return true;
+        }
+        st.push(c);
+      }
     } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-      for (let i = 0; i < v.captures.length; i++) {
-        const cv = v.captures[i] && v.captures[i].value;
-        if (cv) st.push(cv);
+      const caps = v.captures;
+      for (let i = 0; i < caps.length; i++) {
+        const cv = caps[i] && caps[i].value;
+        if (!cv || typeof cv !== 'object') continue;
+        if (cv.kind !== D.V.DISJUNCT && cv.kind !== D.V.CLOSURE) {
+          if (cv.refinedProps && epMap.get(cv.refinedProps) === wantEp) return true;
+          continue;
+        }
+        const ce = cache ? cache.get(cv) : undefined;
+        if (ce !== undefined) {
+          if (ce < wantEp) continue;
+          if (ce === wantEp) return true;
+        }
+        st.push(cv);
       }
     }
   }
