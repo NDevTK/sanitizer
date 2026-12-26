@@ -105,6 +105,7 @@ function computeModuleEffectSummaries(mod) {
 
   for (const [fnId, fn] of byId) {
     const fmap = new Map();
+    const seenLiveBindings = new Set();
     if (fn._finalSlotRegs) {
       for (const sk in fn._finalSlotRegs) {
         if (hasOwn(fn._finalSlotRegs, sk)) recordSlotReg(fnId, sk, fn._finalSlotRegs[sk]);
@@ -121,8 +122,15 @@ function computeModuleEffectSummaries(mod) {
             setGlobalNames.add(ins.name);
           }
           if (ins.liveBindings) {
-            for (const sk in ins.liveBindings) {
-              if (hasOwn(ins.liveBindings, sk)) recordSlotReg(fnId, sk, ins.liveBindings[sk]);
+            let lb = ins.liveBindings;
+            while (lb && lb !== Object.prototype && !seenLiveBindings.has(lb)) {
+              seenLiveBindings.add(lb);
+              const ks = Object.keys(lb);
+              for (let ki = 0; ki < ks.length; ki++) {
+                const sk = ks[ki];
+                recordSlotReg(fnId, sk, lb[sk]);
+              }
+              lb = Object.getPrototypeOf(lb);
             }
           }
           if (ins.op === OP.FUNC && Array.isArray(ins.captures)) {

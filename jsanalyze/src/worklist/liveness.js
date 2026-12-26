@@ -122,12 +122,44 @@ function computeBlockLiveIn(fn, defs) {
   const blockPhis = new Map();   // blockId -> Array<PhiInstr>
   const branchPhiPredUses = new Map(); // predBlockId -> Set<reg> (for BRANCH short-circuit PHI slices)
   const branchPhiRefRegs = new Map();  // blockId -> Set<reg> (dead operand regs preserved across merges for refineForBranch)
+  const lbRegsCache = new Map();
+  const getLbRegs = (lb) => {
+    let arr = lbRegsCache.get(lb);
+    if (arr !== undefined) return arr;
+    arr = [];
+    for (const k in lb) {
+      const r = lb[k];
+      if (typeof r === 'string') arr.push(r);
+    }
+    lbRegsCache.set(lb, arr);
+    return arr;
+  };
 
   for (const [bid, block] of cfg.blocks) {
     const use = new Set();
     const def = new Set();
     const pDef = new Set();
     const phis = [];
+    const seenLbInBlock = new Set();
+    const addLiveBindingsToUse = (lb) => {
+      if (!lb || seenLbInBlock.has(lb)) return;
+      const proto = Object.getPrototypeOf(lb);
+      if (proto && seenLbInBlock.has(proto)) {
+        seenLbInBlock.add(lb);
+        const ks = Object.keys(lb);
+        for (let ki = 0; ki < ks.length; ki++) {
+          const r = lb[ks[ki]];
+          if (typeof r === 'string' && !def.has(r)) use.add(r);
+        }
+        return;
+      }
+      seenLbInBlock.add(lb);
+      const regs = getLbRegs(lb);
+      for (let ri = 0; ri < regs.length; ri++) {
+        const r = regs[ri];
+        if (!def.has(r)) use.add(r);
+      }
+    };
 
     let addedHoistedInBlock = hoistedCaptureRegs.size === 0;
     const markHoistedLive = () => {
@@ -232,17 +264,13 @@ function computeBlockLiveIn(fn, defs) {
         case OP.CALL:
           ops.push(instr.callee, instr.thisArg);
           if (instr.args) for (const a of instr.args) ops.push(a);
-          if (instr.liveBindings) {
-            for (const k in instr.liveBindings) ops.push(instr.liveBindings[k]);
-          }
+          if (instr.liveBindings) addLiveBindingsToUse(instr.liveBindings);
           markHoistedLive();
           break;
         case OP.NEW:
           ops.push(instr.ctor);
           if (instr.args) for (const a of instr.args) ops.push(a);
-          if (instr.liveBindings) {
-            for (const k in instr.liveBindings) ops.push(instr.liveBindings[k]);
-          }
+          if (instr.liveBindings) addLiveBindingsToUse(instr.liveBindings);
           markHoistedLive();
           break;
         case OP.GET_THIS:
@@ -1409,6 +1437,19 @@ function computeSingleUseReadRegs(cfg, fn) {
     if (next === 1 && isPureObjRead) singleReadOk.add(r);
     else if (next > 1) singleReadOk.delete(r);
   };
+  const seenLb = new Set();
+  const noteLiveBindings = (lb) => {
+    if (!lb || seenLb.has(lb)) return;
+    const proto = Object.getPrototypeOf(lb);
+    if (proto && seenLb.has(proto)) {
+      seenLb.add(lb);
+      const ks = Object.keys(lb);
+      for (let ki = 0; ki < ks.length; ki++) noteUse(lb[ks[ki]], false);
+      return;
+    }
+    seenLb.add(lb);
+    for (const k in lb) noteUse(lb[k], false);
+  };
   if (fn) {
     if (fn._finalScope) {
       for (const k in fn._finalScope) noteUse(fn._finalScope[k], false);
@@ -1531,18 +1572,14 @@ function computeSingleUseReadRegs(cfg, fn) {
           if (instr.args) {
             for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false);
           }
-          if (instr.liveBindings) {
-            for (const k in instr.liveBindings) noteUse(instr.liveBindings[k], false);
-          }
+          if (instr.liveBindings) noteLiveBindings(instr.liveBindings);
           break;
         case OP.NEW:
           noteUse(instr.ctor, false);
           if (instr.args) {
             for (let i = 0; i < instr.args.length; i++) noteUse(instr.args[i], false);
           }
-          if (instr.liveBindings) {
-            for (const k in instr.liveBindings) noteUse(instr.liveBindings[k], false);
-          }
+          if (instr.liveBindings) noteLiveBindings(instr.liveBindings);
           break;
         case OP.CAST:
           noteUse(instr.source, false);
