@@ -141948,11 +141948,15 @@ function lookupCallSummary(args) {
               if (trackMiss && !missReason) missReason = 'structCellDiff';
               return false;
             }
-            if (e.otherObjIds) {
-              for (let ci = 0; ci < sc.canonOids.length; ci++) {
-                if (e.otherObjIds.has(sc.canonOids[ci])) {
-                  if (trackMiss && !missReason) missReason = 'structCellDiff';
-                  return false;
+            if (e.otherObjIdSets) {
+              const sets = e.otherObjIdSets;
+              for (let si = 0; si < sets.length; si++) {
+                const s = sets[si];
+                for (let ci = 0; ci < sc.canonOids.length; ci++) {
+                  if (s.has(sc.canonOids[ci])) {
+                    if (trackMiss && !missReason) missReason = 'structCellDiff';
+                    return false;
+                  }
                 }
               }
             }
@@ -144524,43 +144528,132 @@ const {
   remapObjIdInFieldPatchMap,
 } = require('../construct/ctor-canon.js');
 
-function collectValObjIds(root, outSet) {
-  if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return;
+const _cellObjIdsCache = new WeakMap();
+const _NO_OBJ_IDS = Object.freeze({});
+
+function collectValObjIds(root, outSet, seen, stk) {
+  if (!root || typeof root !== 'object') return;
   const rk = root.kind;
-  if (rk === D.V.CONCRETE || rk === D.V.INTERVAL || rk === D.V.ONE_OF || rk === D.V.STR_PATTERN) {
-    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
-  } else if (rk === D.V.OBJECT) {
+  if (rk === D.V.BOTTOM) return;
+  if (rk === D.V.OBJECT || rk === D.V.KEY_LIST) {
     if (root.objId) outSet.add(root.objId);
     if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
+  } else if (rk !== D.V.DISJUNCT && rk !== D.V.CLOSURE) {
+    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
+  } else if (rk === D.V.CLOSURE) {
+    if ((!root.captures || root.captures.length === 0) &&
+        !root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
   }
-  const seen = new Set();
-  const stk = [root];
-  while (stk.length > 0) {
-    const cur = stk.pop();
-    if (!cur || typeof cur !== 'object' || cur.kind === D.V.BOTTOM || seen.has(cur)) continue;
-    seen.add(cur);
-    if ((cur.kind === D.V.OBJECT || cur.kind === D.V.KEY_LIST) && cur.objId) {
-      outSet.add(cur.objId);
-    } else if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
-      for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
-    } else if (cur.kind === D.V.CLOSURE && Array.isArray(cur.captures)) {
+  const vSeen = seen || new Set();
+  if (vSeen.has(root)) return;
+  const stack = stk || [];
+  const baseLen = stack.length;
+  stack.push(root);
+  while (stack.length > baseLen) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    const ck = cur.kind;
+    if (ck === D.V.BOTTOM) continue;
+    if (ck === D.V.OBJECT || ck === D.V.KEY_LIST) {
+      if (cur.objId) outSet.add(cur.objId);
+      if (!cur.boundCall && !cur.resolutionValue && !cur.rejectionValue) continue;
+    } else if (ck !== D.V.DISJUNCT && ck !== D.V.CLOSURE) {
+      if (!cur.boundCall && !cur.resolutionValue && !cur.rejectionValue) continue;
+    }
+    if (vSeen.has(cur)) continue;
+    vSeen.add(cur);
+    if (ck === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) stack.push(cur.variants[i]);
+    } else if (ck === D.V.CLOSURE && Array.isArray(cur.captures)) {
       for (let i = 0; i < cur.captures.length; i++) {
         const cap = cur.captures[i];
-        if (cap && cap.value) stk.push(cap.value);
+        if (cap && cap.value) stack.push(cap.value);
       }
     }
-    if (cur.resolutionValue) stk.push(cur.resolutionValue);
-    if (cur.rejectionValue) stk.push(cur.rejectionValue);
+    if (cur.resolutionValue) stack.push(cur.resolutionValue);
+    if (cur.rejectionValue) stack.push(cur.rejectionValue);
     if (cur.boundCall) {
-      if (cur.boundCall.target) stk.push(cur.boundCall.target);
-      if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
-      if (cur.boundCall.boundThis) stk.push(cur.boundCall.boundThis);
+      if (cur.boundCall.target) stack.push(cur.boundCall.target);
+      if (cur.boundCall.thisArg) stack.push(cur.boundCall.thisArg);
+      if (cur.boundCall.boundThis) stack.push(cur.boundCall.boundThis);
       const bArgs = cur.boundCall.boundArgs || cur.boundCall.args;
       if (Array.isArray(bArgs)) {
-        for (let i = 0; i < bArgs.length; i++) stk.push(bArgs[i]);
+        for (let i = 0; i < bArgs.length; i++) stack.push(bArgs[i]);
       }
     }
   }
+}
+
+// Collect all objIds reachable from a HeapCell `rc`. Large or compound cells
+// (frozen cells with >= 8 visited slots or closure/disjunct children) are
+// cached as a shared Set in `_cellObjIdsCache` so repeatedly-read shared cells
+// (global env, namespace objects, prototypes) pay O(1) per summary store. Tiny
+// primitive/object-only cells emit directly via `onId(oid)` with zero Set or
+// WeakMap allocations so ephemeral heap cells never retain extra memory.
+// Returns true if clean, false if `onSet`/`onId` requested early bailout.
+function visitCellObjIds(rc, onSet, onId) {
+  if (!rc) return true;
+  const frozen = Object.isFrozen(rc);
+  if (frozen) {
+    const cached = _cellObjIdsCache.get(rc);
+    if (cached !== undefined) {
+      return cached === _NO_OBJ_IDS ? true : onSet(cached);
+    }
+  }
+  const small = [];
+  let out = null;
+  let seen = null;
+  let stk = null;
+  let slots = 0;
+  const pushId = (id) => {
+    if (out) { out.add(id); return; }
+    for (let i = 0; i < small.length; i++) if (small[i] === id) return;
+    if (small.length < 6) {
+      small.push(id);
+    } else {
+      out = new Set(small);
+      out.add(id);
+    }
+  };
+  const ps = D.cellProtos(rc);
+  for (let pi = 0; pi < ps.length; pi++) {
+    if (typeof ps[pi] === 'string') pushId(ps[pi]);
+  }
+  const maps = D.CELL_VALUE_MAPS;
+  for (let mi = 0; mi < maps.length; mi++) {
+    const m = rc[maps[mi]];
+    if (!m) continue;
+    for (const k in m) {
+      slots++;
+      const v = m[k];
+      if (!v || typeof v !== 'object') continue;
+      const vk = v.kind;
+      if (vk === D.V.BOTTOM) continue;
+      if (vk === D.V.OBJECT || vk === D.V.KEY_LIST) {
+        if (v.objId) pushId(v.objId);
+        if (!v.boundCall && !v.resolutionValue && !v.rejectionValue) continue;
+      } else if (vk !== D.V.DISJUNCT && vk !== D.V.CLOSURE) {
+        if (!v.boundCall && !v.resolutionValue && !v.rejectionValue) continue;
+      } else if (vk === D.V.CLOSURE && (!v.captures || v.captures.length === 0) &&
+                 !v.boundCall && !v.resolutionValue && !v.rejectionValue) {
+        continue;
+      }
+      if (!out) out = new Set(small);
+      if (!seen) { seen = new Set(); stk = []; }
+      collectValObjIds(v, out, seen, stk);
+    }
+  }
+  const shouldCache = frozen && (out !== null || slots >= 8);
+  if (shouldCache) {
+    const finalSet = out || (small.length > 0 ? new Set(small) : null);
+    _cellObjIdsCache.set(rc, finalSet || _NO_OBJ_IDS);
+    return finalSet ? onSet(finalSet) : true;
+  }
+  if (out) return onSet(out);
+  for (let i = 0; i < small.length; i++) {
+    if (!onId(small[i])) return false;
+  }
+  return true;
 }
 
 function putMapSlot(map, k, entry, appendList) {
@@ -145547,112 +145640,170 @@ function storeCallSummary(args) {
           const sc = getStructCanon();
           if (sc && (canStructReadOnly || sc.canonOids.length === 1) &&
               (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
-            const oidToIdx = new Map();
-            for (let ci = 0; ci < sc.canonOids.length; ci++) oidToIdx.set(sc.canonOids[ci], ci);
-            const canonReadSpecs = new Array(sc.canonOids.length).fill(null);
-            const otherReadSnap = [];
-            let otherMasksArr = null;
-            let anyNonAllOther = false;
-            const otherObjIds = new Set();
-            let structSound = true;
-            for (let si = 0; si < readSnap.length; si += 2) {
-              const rk = readSnap[si];
-              const rc = readSnap[si + 1];
-              const m = readSnapAuxMasks ? readSnapAuxMasks[si >> 1] : D.AUX_META_ALL;
-              const cIdx = oidToIdx.get(rk);
-              if (cIdx !== undefined) {
-                canonReadSpecs[cIdx] = { kind: 'full', cell: rc, auxMask: m };
-              } else {
-                if (rc && (rc.kind === 'Map' || rc.kind === 'Set' || rc.kind === 'WeakMap' || rc.kind === 'WeakSet')) {
-                  structSound = false;
-                  break;
+            const canonOids = sc.canonOids;
+            const nCanon = canonOids.length;
+            const escaped0 = !canStructReadOnly && !!(
+              (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(canonOids[0])) ||
+              (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(canonOids[0])) ||
+              (entryDeadGcObjIds && entryDeadGcObjIds.indexOf(canonOids[0]) !== -1)
+            );
+            let stEntry = null;
+            let canonReadSpecs = null;
+            if (!escaped0) {
+              let oidToIdx = null;
+              if (nCanon > 4) {
+                oidToIdx = new Map();
+                for (let ci = 0; ci < nCanon; ci++) oidToIdx.set(canonOids[ci], ci);
+              }
+              canonReadSpecs = new Array(nCanon).fill(null);
+              const otherReadSnap = [];
+              let otherMasksArr = null;
+              let anyNonAllOther = false;
+              const otherObjIdSets = [];
+              let otherObjIdSetsSeen = null;
+              let extraObjIds = null;
+              let extraSeen = null;
+              let extraStk = null;
+              const addOtherSet = (s) => {
+                if (!s || s.size === 0) return true;
+                for (let ci = 0; ci < nCanon; ci++) {
+                  if (s.has(canonOids[ci])) return false;
                 }
-                if (rc) {
-                  const ps = D.cellProtos(rc);
-                  for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') otherObjIds.add(ps[pi]);
-                  D.forEachCellValue(rc, (v) => collectValObjIds(v, otherObjIds));
+                if (otherObjIdSets.length === 1 && otherObjIdSets[0] === s) return true;
+                if (otherObjIdSets.length >= 2) {
+                  if (!otherObjIdSetsSeen) otherObjIdSetsSeen = new Set(otherObjIdSets);
+                  if (otherObjIdSetsSeen.has(s)) return true;
+                  otherObjIdSetsSeen.add(s);
                 }
-                otherReadSnap.push(rk, rc);
-                if (m !== D.AUX_META_ALL) anyNonAllOther = true;
-                if (anyNonAllOther) {
-                  if (!otherMasksArr) otherMasksArr = new Array((otherReadSnap.length >> 1) - 1).fill(D.AUX_META_ALL);
-                  otherMasksArr.push(m);
+                otherObjIdSets.push(s);
+                return true;
+              };
+              const addExtraId = (oid) => {
+                for (let ci = 0; ci < nCanon; ci++) {
+                  if (oid === canonOids[ci]) return false;
+                }
+                if (!extraObjIds) extraObjIds = new Set();
+                extraObjIds.add(oid);
+                return true;
+              };
+              const addExtraVal = (v) => {
+                if (!v || typeof v !== 'object') return;
+                const vk = v.kind;
+                if (vk === D.V.BOTTOM) return;
+                if (vk === D.V.OBJECT || vk === D.V.KEY_LIST) {
+                  if (v.objId) {
+                    if (!extraObjIds) extraObjIds = new Set();
+                    extraObjIds.add(v.objId);
+                  }
+                  if (!v.boundCall && !v.resolutionValue && !v.rejectionValue) return;
+                } else if (vk !== D.V.DISJUNCT && vk !== D.V.CLOSURE) {
+                  if (!v.boundCall && !v.resolutionValue && !v.rejectionValue) return;
+                } else if (vk === D.V.CLOSURE && (!v.captures || v.captures.length === 0) &&
+                           !v.boundCall && !v.resolutionValue && !v.rejectionValue) {
+                  return;
+                }
+                if (!extraObjIds) extraObjIds = new Set();
+                if (!extraSeen) { extraSeen = new Set(); extraStk = []; }
+                collectValObjIds(v, extraObjIds, extraSeen, extraStk);
+              };
+              let structSound = true;
+              for (let si = 0; si < readSnap.length; si += 2) {
+                const rk = readSnap[si];
+                const rc = readSnap[si + 1];
+                const m = readSnapAuxMasks ? readSnapAuxMasks[si >> 1] : D.AUX_META_ALL;
+                const cIdx = oidToIdx ? oidToIdx.get(rk) : canonOids.indexOf(rk);
+                if (cIdx !== undefined && cIdx >= 0) {
+                  canonReadSpecs[cIdx] = { kind: 'full', cell: rc, auxMask: m };
+                } else {
+                  if (rc && (rc.kind === 'Map' || rc.kind === 'Set' || rc.kind === 'WeakMap' || rc.kind === 'WeakSet')) {
+                    structSound = false;
+                    break;
+                  }
+                  if (rc && !visitCellObjIds(rc, addOtherSet, addExtraId)) {
+                    structSound = false;
+                    break;
+                  }
+                  otherReadSnap.push(rk, rc);
+                  if (m !== D.AUX_META_ALL) anyNonAllOther = true;
+                  if (anyNonAllOther) {
+                    if (!otherMasksArr) otherMasksArr = new Array((otherReadSnap.length >> 1) - 1).fill(D.AUX_META_ALL);
+                    otherMasksArr.push(m);
+                  }
                 }
               }
-            }
-            const otherReadSnapAuxMasks = otherMasksArr ? Uint8Array.from(otherMasksArr) : null;
-            let otherFieldReadSnap = null;
-            if (structSound && fieldReadSnap && fieldReadSnap.length > 0) {
-              for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
-                const fk = fieldReadSnap[fi];
-                const fc = fieldReadSnap[fi + 1];
-                const fNames = fieldReadSnap[fi + 2];
-                const fMask = fieldReadSnap[fi + 3];
-                const cIdx = oidToIdx.get(fk);
-                if (cIdx !== undefined) {
-                  if (!canonReadSpecs[cIdx]) {
-                    canonReadSpecs[cIdx] = { kind: 'field', cell: fc, fieldNames: fNames, auxMask: fMask };
-                  }
-                } else {
-                  if (fc) {
-                    const ps = D.cellProtos(fc);
-                    for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') otherObjIds.add(ps[pi]);
-                    if (fc.fields) {
-                      for (let ni = 0; ni < fNames.length; ni++) {
-                        collectValObjIds(fc.fields[fNames[ni]], otherObjIds);
+              const otherReadSnapAuxMasks = otherMasksArr ? Uint8Array.from(otherMasksArr) : null;
+              let otherFieldReadSnap = null;
+              if (structSound && fieldReadSnap && fieldReadSnap.length > 0) {
+                const maps = D.CELL_VALUE_MAPS;
+                for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
+                  const fk = fieldReadSnap[fi];
+                  const fc = fieldReadSnap[fi + 1];
+                  const fNames = fieldReadSnap[fi + 2];
+                  const fMask = fieldReadSnap[fi + 3];
+                  const cIdx = oidToIdx ? oidToIdx.get(fk) : canonOids.indexOf(fk);
+                  if (cIdx !== undefined && cIdx >= 0) {
+                    if (!canonReadSpecs[cIdx]) {
+                      canonReadSpecs[cIdx] = { kind: 'field', cell: fc, fieldNames: fNames, auxMask: fMask };
+                    }
+                  } else {
+                    if (fc) {
+                      const ps = D.cellProtos(fc);
+                      for (let pi = 0; pi < ps.length; pi++) {
+                        if (typeof ps[pi] === 'string') {
+                          if (!extraObjIds) extraObjIds = new Set();
+                          extraObjIds.add(ps[pi]);
+                        }
+                      }
+                      if (fc.fields) {
+                        for (let ni = 0; ni < fNames.length; ni++) {
+                          addExtraVal(fc.fields[fNames[ni]]);
+                        }
+                      }
+                      if (fc.meta) {
+                        if (fc.meta.any) addExtraVal(fc.meta.any);
+                        if (fc.meta.computedWrite) addExtraVal(fc.meta.computedWrite);
+                        if (fc.meta.opaqueSource) addExtraVal(fc.meta.opaqueSource);
+                      }
+                      for (let mi = 2; mi < maps.length; mi++) {
+                        const cm = fc[maps[mi]];
+                        if (!cm) continue;
+                        for (const ck in cm) addExtraVal(cm[ck]);
                       }
                     }
-                    if (fc.meta) {
-                      if (fc.meta.any) collectValObjIds(fc.meta.any, otherObjIds);
-                      if (fc.meta.computedWrite) collectValObjIds(fc.meta.computedWrite, otherObjIds);
-                      if (fc.meta.opaqueSource) collectValObjIds(fc.meta.opaqueSource, otherObjIds);
-                    }
-                    if (fc.getters) for (const gk in fc.getters) collectValObjIds(fc.getters[gk], otherObjIds);
-                    if (fc.setters) for (const sk2 in fc.setters) collectValObjIds(fc.setters[sk2], otherObjIds);
-                    if (fc.symbolFields) for (const syk in fc.symbolFields) collectValObjIds(fc.symbolFields[syk], otherObjIds);
+                    if (!otherFieldReadSnap) otherFieldReadSnap = [];
+                    otherFieldReadSnap.push(fk, fc, fNames, fMask);
                   }
-                  if (!otherFieldReadSnap) otherFieldReadSnap = [];
-                  otherFieldReadSnap.push(fk, fc, fNames, fMask);
                 }
               }
-            }
-            if (structSound && slotReadSnap && slotReadSnap.length > 0) {
-              for (let si = 1; si < slotReadSnap.length; si += 2) {
-                collectValObjIds(slotReadSnap[si], otherObjIds);
+              if (structSound && slotReadSnap && slotReadSnap.length > 0) {
+                for (let si = 1; si < slotReadSnap.length; si += 2) {
+                  addExtraVal(slotReadSnap[si]);
+                }
               }
-            }
-            if (structSound && closureCaptures && closureCaptures.length > 0) {
-              for (let ci = 0; ci < closureCaptures.length; ci++) {
-                const cap = closureCaptures[ci];
-                if (!cap || cap.innerReg == null) continue;
-                collectValObjIds(D.getReg(calleeInit, cap.innerReg), otherObjIds);
+              if (structSound && closureCaptures && closureCaptures.length > 0) {
+                for (let ci = 0; ci < closureCaptures.length; ci++) {
+                  const cap = closureCaptures[ci];
+                  if (!cap || cap.innerReg == null) continue;
+                  addExtraVal(D.getReg(calleeInit, cap.innerReg));
+                }
               }
-            }
-            if (structSound) {
-              for (let ci = 0; ci < sc.canonOids.length; ci++) {
-                if (otherObjIds.has(sc.canonOids[ci])) { structSound = false; break; }
+              if (structSound && extraObjIds && !addOtherSet(extraObjIds)) {
+                structSound = false;
               }
-            }
-            let stEntry = null;
-            if (structSound) {
-              if (canStructReadOnly) {
-                stEntry = Object.assign({}, cacheEntry, {
-                  canonReadSpecs,
-                  otherReadSnap,
-                  otherReadSnapAuxMasks,
-                  otherFieldReadSnap,
-                  otherObjIds: otherObjIds.size > 0 ? otherObjIds : null,
-                  structRemapTag: null,
-                });
-              } else {
-                const oid0 = sc.canonOids[0];
-                const canonTag0 = '$A0';
-                const escaped0 = !!(
-                  (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(oid0)) ||
-                  (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(oid0)) ||
-                  (entryDeadGcObjIds && entryDeadGcObjIds.indexOf(oid0) !== -1)
-                );
-                if (!escaped0) {
+              if (structSound) {
+                const effOtherSets = otherObjIdSets.length > 0 ? otherObjIdSets : null;
+                if (canStructReadOnly) {
+                  stEntry = Object.assign({}, cacheEntry, {
+                    canonReadSpecs,
+                    otherReadSnap,
+                    otherReadSnapAuxMasks,
+                    otherFieldReadSnap,
+                    otherObjIdSets: effOtherSets,
+                    structRemapTag: null,
+                  });
+                } else {
+                  const oid0 = canonOids[0];
+                  const canonTag0 = '$A0';
                   const mRet = remapObjIdInVal(cacheEntry.returnValue, oid0, canonTag0);
                   const mThr = cacheEntry.thrownValue
                     ? remapObjIdInVal(cacheEntry.thrownValue, oid0, canonTag0)
@@ -145672,7 +145823,7 @@ function storeCallSummary(args) {
                       otherReadSnap,
                       otherReadSnapAuxMasks,
                       otherFieldReadSnap,
-                      otherObjIds: otherObjIds.size > 0 ? otherObjIds : null,
+                      otherObjIdSets: effOtherSets,
                       structRemapTag: canonTag0,
                     });
                   }

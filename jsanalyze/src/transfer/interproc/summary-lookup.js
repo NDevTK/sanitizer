@@ -611,11 +611,15 @@ function lookupCallSummary(args) {
               if (trackMiss && !missReason) missReason = 'structCellDiff';
               return false;
             }
-            if (e.otherObjIds) {
-              for (let ci = 0; ci < sc.canonOids.length; ci++) {
-                if (e.otherObjIds.has(sc.canonOids[ci])) {
-                  if (trackMiss && !missReason) missReason = 'structCellDiff';
-                  return false;
+            if (e.otherObjIdSets) {
+              const sets = e.otherObjIdSets;
+              for (let si = 0; si < sets.length; si++) {
+                const s = sets[si];
+                for (let ci = 0; ci < sc.canonOids.length; ci++) {
+                  if (s.has(sc.canonOids[ci])) {
+                    if (trackMiss && !missReason) missReason = 'structCellDiff';
+                    return false;
+                  }
                 }
               }
             }
