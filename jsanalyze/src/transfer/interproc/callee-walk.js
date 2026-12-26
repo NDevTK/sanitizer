@@ -36,7 +36,7 @@ const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/conte
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
-const { projectPathKeyForSyms, rebindDynIdx } = require('./alpha-canon.js');
+const { projectPathKeyForSyms, rebindDynIdx, filterRebindableExitDynIdx } = require('./alpha-canon.js');
 const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
@@ -1775,73 +1775,12 @@ async function runCalleeWalkAndFixpoint(args) {
   if (!calleeFn.isAsync && !calleeFn.isGenerator &&
       calleeResult && !calleeResult.alwaysThrows &&
       calleeResult.exitState && calleeResult.exitState.dynIdx) {
-    const exitDm = calleeResult.exitState.dynIdx;
-    const calleeThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
-    let paramKeySet = null;
-    if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
-      paramKeySet = new Set();
-      for (let pi = 0; pi < calleeFn.params.length; pi++) {
-        if (calleeFn.params[pi] != null) paramKeySet.add('r:' + calleeFn.params[pi]);
-      }
-    }
-    const isRebindablePart = (part) => (
-      part.startsWith('c:') || part.startsWith('p:') ||
-      (calleeThisPrefix !== null && part.startsWith(calleeThisPrefix)) ||
-      !!(paramKeySet && paramKeySet.has(part))
+    cachedExitDynIdx = filterRebindableExitDynIdx(
+      calleeResult.exitState.dynIdx,
+      calleeFn,
+      calleeThisDynKey,
+      entryDynEntryByKey
     );
-    const arrEqStr = (a, b) => {
-      const al = a ? a.length : 0;
-      const bl = b ? b.length : 0;
-      if (al !== bl) return false;
-      for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
-      return true;
-    };
-    const rebindableSameRegs = (ent) => {
-      if (!paramKeySet || !ent) return null;
-      let out = null;
-      const push = (r) => {
-        if (r == null || !paramKeySet.has('r:' + r)) return;
-        if (!out) out = [];
-        if (out.indexOf(r) === -1) out.push(r);
-      };
-      if (!ent.partial || ent.specialOnly) {
-        if (!ent.partial && ent.aliasReg != null) push(ent.aliasReg);
-        if (ent.sameValRegs && ent.sameValRegs.length > 0) {
-          for (let i = 0; i < ent.sameValRegs.length; i++) push(ent.sameValRegs[i]);
-        }
-      }
-      return out;
-    };
-    let kept = null;
-    for (const dk in exitDm) {
-      const e = exitDm[dk];
-      const entryE = entryDynEntryByKey ? entryDynEntryByKey.get(dk) : undefined;
-      if (entryE && e === entryE) continue;
-      const sep = dk.indexOf('\0');
-      if (sep === -1) continue;
-      if (!isRebindablePart(dk.slice(0, sep)) || !isRebindablePart(dk.slice(sep + 1))) continue;
-      if (!e || (!e.specialOnly && (!e.val || e.val.kind === D.V.BOTTOM))) continue;
-      if (e.coveredObjIds && (e.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
-          e.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) continue;
-      if (entryE &&
-          !!e.partial === !!entryE.partial &&
-          !!e.specialOnly === !!entryE.specialOnly &&
-          !!e.protoStable === !!entryE.protoStable &&
-          !!e.ctorStable === !!entryE.ctorStable &&
-          arrEqStr(e.objIds, entryE.objIds) &&
-          arrEqStr(e.coveredObjIds, entryE.coveredObjIds) &&
-          arrEqStr(e.cells, entryE.cells) &&
-          arrEqStr(e.stableProps, entryE.stableProps) &&
-          (e.specialOnly || e.val === entryE.val || (e.val && entryE.val && D.equals(e.val, entryE.val))) &&
-          arrEqStr(rebindableSameRegs(e), rebindableSameRegs(entryE))) {
-        continue;
-      }
-      if (!kept) kept = Object.create(null);
-      kept[dk] = e;
-    }
-    if (kept) {
-      cachedExitDynIdx = Object.freeze(kept);
-    }
   }
   // Safe even when `ctx.walk.inRecPass1 > 0`: every `exactFlowOnly` summary is
   // stamped with `ctx.epochs.recRollback`, which `rollbackCtxForRecPass`

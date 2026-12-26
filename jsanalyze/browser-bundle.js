@@ -6147,6 +6147,7 @@ module.exports = {
   isDomCellKey: heapMod.isDomCellKey,
   forEachCellValue: heapMod.forEachCellValue,
   mapCellValues: heapMod.mapCellValues,
+  joinDynIdx: (a, b, db) => dynIdxMod.joinDynIdx(a, b, value.join, db),
   joinPaths: stateMod.joinPaths,
   widenPaths: stateMod.widenPaths,
   stateLeq: stateMod.stateLeq,
@@ -118880,6 +118881,87 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
   return out;
 }
 
+function filterRebindableExitDynIdx(exitDm, calleeFn, calleeThisDynKey, entryDynEntryByKey) {
+  if (!exitDm) return null;
+  const calleeThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
+  let paramKeySet = null;
+  if (calleeFn && Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+    paramKeySet = new Set();
+    for (let pi = 0; pi < calleeFn.params.length; pi++) {
+      if (calleeFn.params[pi] != null) paramKeySet.add('r:' + calleeFn.params[pi]);
+    }
+  }
+  const isRebindablePart = (part) => (
+    part.startsWith('c:') || part.startsWith('p:') ||
+    (calleeThisPrefix !== null && part.startsWith(calleeThisPrefix)) ||
+    !!(paramKeySet && paramKeySet.has(part))
+  );
+  const arrEqStr = (a, b) => {
+    const al = a ? a.length : 0;
+    const bl = b ? b.length : 0;
+    if (al !== bl) return false;
+    for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  const rebindableSameRegs = (ent) => {
+    if (!paramKeySet || !ent) return null;
+    let out = null;
+    const push = (r) => {
+      if (r == null || !paramKeySet.has('r:' + r)) return;
+      if (!out) out = [];
+      if (out.indexOf(r) === -1) out.push(r);
+    };
+    if (!ent.partial || ent.specialOnly) {
+      if (!ent.partial && ent.aliasReg != null) push(ent.aliasReg);
+      if (ent.sameValRegs && ent.sameValRegs.length > 0) {
+        for (let i = 0; i < ent.sameValRegs.length; i++) push(ent.sameValRegs[i]);
+      }
+    }
+    return out;
+  };
+  let kept = null;
+  for (const dk in exitDm) {
+    const e = exitDm[dk];
+    const entryE = entryDynEntryByKey ? entryDynEntryByKey.get(dk) : undefined;
+    if (entryE && e === entryE) continue;
+    const sep = dk.indexOf('\0');
+    if (sep === -1) continue;
+    const keyPart = dk.slice(sep + 1);
+    if (!isRebindablePart(keyPart)) continue;
+    if (!e || (!e.specialOnly && (!e.val || e.val.kind === D.V.BOTTOM))) continue;
+    if (e.coveredObjIds && (e.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
+        e.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) continue;
+    const rebSame = rebindableSameRegs(e);
+    if (e.specialOnly && (!rebSame || rebSame.length === 0)) continue;
+    const objPart = dk.slice(0, sep);
+    if (!isRebindablePart(objPart)) {
+      const canRebindViaCell = !e.partial && !e.specialOnly &&
+        rebSame && rebSame.length > 0 &&
+        Array.isArray(e.coveredObjIds) && e.coveredObjIds.length === 1 &&
+        typeof e.coveredObjIds[0] === 'string' &&
+        !e.coveredObjIds[0].startsWith('prim:') && !e.coveredObjIds[0].startsWith('ctor:') &&
+        !e.coveredObjIds[0].startsWith('bm:') && e.coveredObjIds[0] !== 'fn:jp';
+      if (!canRebindViaCell) continue;
+    }
+    if (entryE &&
+        !!e.partial === !!entryE.partial &&
+        !!e.specialOnly === !!entryE.specialOnly &&
+        !!e.protoStable === !!entryE.protoStable &&
+        !!e.ctorStable === !!entryE.ctorStable &&
+        arrEqStr(e.objIds, entryE.objIds) &&
+        arrEqStr(e.coveredObjIds, entryE.coveredObjIds) &&
+        arrEqStr(e.cells, entryE.cells) &&
+        arrEqStr(e.stableProps, entryE.stableProps) &&
+        (e.specialOnly || e.val === entryE.val || (e.val && entryE.val && D.equals(e.val, entryE.val))) &&
+        arrEqStr(rebSame, rebindableSameRegs(entryE))) {
+      continue;
+    }
+    if (!kept) kept = Object.create(null);
+    kept[dk] = e;
+  }
+  return kept ? Object.freeze(kept) : null;
+}
+
 function projectPathKeyForSyms(p, symSet) {
   if (!p || !symSet || symSet.size === 0) return '';
   if (p.incompatible) return null;
@@ -119461,6 +119543,7 @@ function createAlphaCanonBuilders(args) {
 
 module.exports = {
   rebindDynIdx,
+  filterRebindableExitDynIdx,
   projectPathKeyForSyms,
   renameValFormulas,
   renamePatchFormulas,
@@ -120432,6 +120515,21 @@ async function buildCallReturn(args) {
                 vs = refineImplicitProtoKeyReads(vs, callerDefs, argReg, nv.sanitizedFor);
               }
             }
+          }
+        }
+      }
+      if (sb.exitDynIdx) {
+        const sbDyn = rebindDynIdx(
+          sb.exitDynIdx,
+          calleeThisDynKey,
+          callerThisDynKey,
+          callerThisDynKey === 'this' ? null : callerThisArgReg,
+          thisObjIdForDyn,
+          paramToCallerDyn
+        );
+        if (sbDyn && sbDyn.length > 0) {
+          for (let di = 0; di < sbDyn.length; di++) {
+            vs = D.setDynIdx(vs, sbDyn[di].key, sbDyn[di].entry);
           }
         }
       }
@@ -122436,7 +122534,7 @@ const { checkBudget, profilerRecordRecFixpoint } = require('../../pipeline/conte
 const { computeFreshExitSplits } = require('./exit-splits.js');
 const { popFrameEnv, pushFrameEnv } = require('../frame-env.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
-const { projectPathKeyForSyms, rebindDynIdx } = require('./alpha-canon.js');
+const { projectPathKeyForSyms, rebindDynIdx, filterRebindableExitDynIdx } = require('./alpha-canon.js');
 const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
@@ -124175,73 +124273,12 @@ async function runCalleeWalkAndFixpoint(args) {
   if (!calleeFn.isAsync && !calleeFn.isGenerator &&
       calleeResult && !calleeResult.alwaysThrows &&
       calleeResult.exitState && calleeResult.exitState.dynIdx) {
-    const exitDm = calleeResult.exitState.dynIdx;
-    const calleeThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
-    let paramKeySet = null;
-    if (Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
-      paramKeySet = new Set();
-      for (let pi = 0; pi < calleeFn.params.length; pi++) {
-        if (calleeFn.params[pi] != null) paramKeySet.add('r:' + calleeFn.params[pi]);
-      }
-    }
-    const isRebindablePart = (part) => (
-      part.startsWith('c:') || part.startsWith('p:') ||
-      (calleeThisPrefix !== null && part.startsWith(calleeThisPrefix)) ||
-      !!(paramKeySet && paramKeySet.has(part))
+    cachedExitDynIdx = filterRebindableExitDynIdx(
+      calleeResult.exitState.dynIdx,
+      calleeFn,
+      calleeThisDynKey,
+      entryDynEntryByKey
     );
-    const arrEqStr = (a, b) => {
-      const al = a ? a.length : 0;
-      const bl = b ? b.length : 0;
-      if (al !== bl) return false;
-      for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
-      return true;
-    };
-    const rebindableSameRegs = (ent) => {
-      if (!paramKeySet || !ent) return null;
-      let out = null;
-      const push = (r) => {
-        if (r == null || !paramKeySet.has('r:' + r)) return;
-        if (!out) out = [];
-        if (out.indexOf(r) === -1) out.push(r);
-      };
-      if (!ent.partial || ent.specialOnly) {
-        if (!ent.partial && ent.aliasReg != null) push(ent.aliasReg);
-        if (ent.sameValRegs && ent.sameValRegs.length > 0) {
-          for (let i = 0; i < ent.sameValRegs.length; i++) push(ent.sameValRegs[i]);
-        }
-      }
-      return out;
-    };
-    let kept = null;
-    for (const dk in exitDm) {
-      const e = exitDm[dk];
-      const entryE = entryDynEntryByKey ? entryDynEntryByKey.get(dk) : undefined;
-      if (entryE && e === entryE) continue;
-      const sep = dk.indexOf('\0');
-      if (sep === -1) continue;
-      if (!isRebindablePart(dk.slice(0, sep)) || !isRebindablePart(dk.slice(sep + 1))) continue;
-      if (!e || (!e.specialOnly && (!e.val || e.val.kind === D.V.BOTTOM))) continue;
-      if (e.coveredObjIds && (e.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
-          e.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) continue;
-      if (entryE &&
-          !!e.partial === !!entryE.partial &&
-          !!e.specialOnly === !!entryE.specialOnly &&
-          !!e.protoStable === !!entryE.protoStable &&
-          !!e.ctorStable === !!entryE.ctorStable &&
-          arrEqStr(e.objIds, entryE.objIds) &&
-          arrEqStr(e.coveredObjIds, entryE.coveredObjIds) &&
-          arrEqStr(e.cells, entryE.cells) &&
-          arrEqStr(e.stableProps, entryE.stableProps) &&
-          (e.specialOnly || e.val === entryE.val || (e.val && entryE.val && D.equals(e.val, entryE.val))) &&
-          arrEqStr(rebindableSameRegs(e), rebindableSameRegs(entryE))) {
-        continue;
-      }
-      if (!kept) kept = Object.create(null);
-      kept[dk] = e;
-    }
-    if (kept) {
-      cachedExitDynIdx = Object.freeze(kept);
-    }
   }
   // Safe even when `ctx.walk.inRecPass1 > 0`: every `exactFlowOnly` summary is
   // stamped with `ctx.epochs.recRollback`, which `rollbackCtxForRecPass`
@@ -126862,7 +126899,14 @@ function replayAndRemapCalleeResult(args) {
       if (calleeResult.thrownValue) dropFnCellsFromVal(calleeResult.thrownValue);
       if (calleeResult.splitSummaries) {
         for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
-          dropFnCellsFromVal(calleeResult.splitSummaries[bi].value);
+          const sb = calleeResult.splitSummaries[bi];
+          dropFnCellsFromVal(sb.value);
+          if (sb.exitDynIdx) {
+            for (const dk in sb.exitDynIdx) {
+              const de = sb.exitDynIdx[dk];
+              if (de && de.val) dropFnCellsFromVal(de.val);
+            }
+          }
         }
       }
       if (calleeResult.writtenPatch) {
@@ -126998,9 +127042,11 @@ function replayAndRemapCalleeResult(args) {
           const dKeys = D.overlaysDelta(baseH, sb.heap).keys;
           nsh = remapHeapDeltaKeyOwners(sb.heap, dKeys, canonToCaller, 'p:', null, hitSeOpt);
         }
-        if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch || nsh !== sb.heap) {
+        const nsed = sb.exitDynIdx ? remapKoDynIdx(sb.exitDynIdx) : sb.exitDynIdx;
+        if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
+            nsh !== sb.heap || nsed !== sb.exitDynIdx) {
           if (!nSplits) nSplits = calleeResult.splitSummaries.slice();
-          nSplits[bi] = Object.assign({}, sb, { value: nv, writtenPatch: nsp, writtenFieldPatch: nsfp, heap: nsh });
+          nSplits[bi] = Object.assign({}, sb, { value: nv, writtenPatch: nsp, writtenFieldPatch: nsfp, heap: nsh, exitDynIdx: nsed });
         }
       }
       if (nSplits) { resPatch.splitSummaries = nSplits; resChanged = true; }
@@ -127196,6 +127242,7 @@ function replayAndRemapCalleeResult(args) {
         const nsh = sb.heap ? remapVidHeap(sb.heap, null) : sb.heap;
         const np0 = sb.param0 ? remapValIdInVal(sb.param0, canonBackMap, null) : sb.param0;
         const nes = sb.envSnapshot ? remapVidEnvSnap(sb.envSnapshot) : sb.envSnapshot;
+        const nsed = sb.exitDynIdx ? remapVidDynIdx(sb.exitDynIdx) : sb.exitDynIdx;
         let npn = sb.paramNarrowings;
         if (Array.isArray(sb.paramNarrowings) && sb.paramNarrowings.length > 0) {
           let nextPN = null;
@@ -127210,7 +127257,8 @@ function replayAndRemapCalleeResult(args) {
           if (nextPN) npn = nextPN;
         }
         if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
-            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings || nes !== sb.envSnapshot) {
+            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings ||
+            nes !== sb.envSnapshot || nsed !== sb.exitDynIdx) {
           if (!nvSplits) nvSplits = calleeResult.splitSummaries.slice();
           nvSplits[bi] = Object.assign({}, sb, {
             value: nv,
@@ -127220,6 +127268,7 @@ function replayAndRemapCalleeResult(args) {
             param0: np0,
             paramNarrowings: npn,
             envSnapshot: nes,
+            exitDynIdx: nsed,
           });
         }
       }
@@ -133813,6 +133862,11 @@ const {
 
 function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp, opts) {
   if (!ac || cacheEntry.exitDynIdx) return;
+  if (Array.isArray(cacheEntry.splitSummaries)) {
+    for (let bi = 0; bi < cacheEntry.splitSummaries.length; bi++) {
+      if (cacheEntry.splitSummaries[bi] && cacheEntry.splitSummaries[bi].exitDynIdx) return;
+    }
+  }
   const {
     anyPathAllowed,
     siteFreeEntry,
@@ -134390,6 +134444,7 @@ const {
   paramSplitFp,
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
+const { filterRebindableExitDynIdx } = require('./alpha-canon.js');
 
 // Cross-call-site caching is alias-safe whenever the callee does not
 // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
@@ -134431,23 +134486,19 @@ function buildExitSplitSummaries(args, opts) {
     calleeResult,
     calleeThisDynKey,
     callerPath,
-    callerThisArgReg,
-    callerThisDynKey,
     cbsAfter,
     cbsBefore,
     ctx,
     effectiveArgs,
+    entryDynEntryByKey,
     freshEnvSnapshot,
     freshHasThrown,
     hasParamCallabilitySplit,
     loc,
-    paramToCallerDyn,
     rawPreCallHeap,
-    rebindDynIdx,
     splitChangedParamIndices,
     splitDiscPropPairs,
     state,
-    thisObjIdForDyn,
   } = args;
   const {
     deltaKeysFor,
@@ -134461,6 +134512,7 @@ function buildExitSplitSummaries(args, opts) {
   let splitSummaries = null;
   let splitAllCleanDelta = false;
   let splitHasHeapOrSiteRef = false;
+  let splitHasDynIdx = false;
   let skipSplitStore = false;
   let skipSplitStoreReason = null;
   const splitExtraFpKeys = new Set();
@@ -134468,7 +134520,7 @@ function buildExitSplitSummaries(args, opts) {
   const evs = calleeResult.exitVariants;
   const ervs = calleeResult.exitVariantReturns;
   const pureSplitEligible = heapClean && !returnsObjRef && !freshStrengthenedPath && effThrownClean && !freshEnvSnapshot;
-  const siteSplitEligible = !pureSplitEligible && canFpCacheBase;
+  const siteSplitEligible = canFpCacheBase;
   const throwBlocksSplit = (freshHasThrown || calleeResult.mayThrow) && (
     calleeResult.alwaysThrows ||
     (!effThrownClean && !siteSplitEligible)
@@ -134497,9 +134549,13 @@ function buildExitSplitSummaries(args, opts) {
       const evHasHeap = !!(rawVh && !isEmptyOverlayOver(rawVh, rawPreCallHeap));
       if (evHasHeap && !siteSplitEligible) { allEvOk = false; break; }
       if (evHasHeap) splitHasHeapOrSiteRef = true;
+      let evExitDynIdx = null;
       if (ev.dynIdx) {
-        const evDyn = rebindDynIdx(ev.dynIdx, calleeThisDynKey, callerThisDynKey, callerThisDynKey === 'this' ? null : callerThisArgReg, thisObjIdForDyn, paramToCallerDyn);
-        if (evDyn && evDyn.length > 0) { allEvOk = false; break; }
+        evExitDynIdx = filterRebindableExitDynIdx(ev.dynIdx, calleeFn, calleeThisDynKey, entryDynEntryByKey);
+        if (evExitDynIdx) {
+          if (!siteSplitEligible) { allEvOk = false; break; }
+          splitHasHeapOrSiteRef = true;
+        }
       }
       const vv = ervs[vi] || D.concrete(undefined, undefined, loc);
       if (hasCallScopedRef(vv)) {
@@ -134603,7 +134659,17 @@ function buildExitSplitSummaries(args, opts) {
           }
         }
       }
-      const bk = retKey + '\x01' + retLbl + '\x01' + retSan + '\x01' + retForm + '\x01' + pKey + '\x01' + oKey;
+      let dKey = '';
+      if (evExitDynIdx) {
+        const dp = [];
+        for (const dk in evExitDynIdx) {
+          const de = evExitDynIdx[dk];
+          dp.push(dk + '=' + (de.specialOnly ? 'S' : D.valueFingerprint(de.val, true)));
+        }
+        if (dp.length > 1) dp.sort();
+        dKey = dp.join(';');
+      }
+      const bk = retKey + '\x01' + retLbl + '\x01' + retSan + '\x01' + retForm + '\x01' + pKey + '\x01' + oKey + '\x01' + dKey;
       const existingIdx = bMap.get(bk);
       if (existingIdx !== undefined) {
         const prev = buckets[existingIdx];
@@ -134618,6 +134684,9 @@ function buildExitSplitSummaries(args, opts) {
             D.withPath(D.withHeap(state, pb), ev.path || null),
             ctx.typeDB
           ).heap;
+        }
+        if (evExitDynIdx || prev.exitDynIdx) {
+          prev.exitDynIdx = D.joinDynIdx(prev.exitDynIdx, evExitDynIdx, ctx.typeDB);
         }
         if (vEnvSnap) {
           if (!prev.envSnapshot) {
@@ -134645,7 +134714,15 @@ function buildExitSplitSummaries(args, opts) {
         }
       } else {
         bMap.set(bk, buckets.length);
-        buckets.push({ value: vv, path: ev.path || null, param0: splitParam0, pNarrow, heap: evHasHeap ? rawVh : null, envSnapshot: vEnvSnap });
+        buckets.push({
+          value: vv,
+          path: ev.path || null,
+          param0: splitParam0,
+          pNarrow,
+          heap: evHasHeap ? rawVh : null,
+          envSnapshot: vEnvSnap,
+          exitDynIdx: evExitDynIdx,
+        });
       }
     }
     if (!allEvOk || buckets.length < 2) {
@@ -134692,6 +134769,8 @@ function buildExitSplitSummaries(args, opts) {
             }
           }
         }
+        const bExitDynIdx = b.exitDynIdx || null;
+        if (bExitDynIdx) splitHasDynIdx = true;
         splitSummaries[bi] = {
           value: b.value,
           param0: b.param0,
@@ -134703,6 +134782,7 @@ function buildExitSplitSummaries(args, opts) {
           freshWriteKeys: bFreshWriteKeys,
           deletedKeys: bDeletedKeys,
           envSnapshot: b.envSnapshot || null,
+          exitDynIdx: bExitDynIdx,
         };
       }
     }
@@ -134712,6 +134792,7 @@ function buildExitSplitSummaries(args, opts) {
     splitSummaries,
     splitAllCleanDelta,
     splitHasHeapOrSiteRef,
+    splitHasDynIdx,
     skipSplitStore,
     skipSplitStoreReason,
     splitExtraFpKeys,
@@ -135300,6 +135381,13 @@ function checkProjectedPathInvariance(opts) {
               if (sb.envSnapshot) {
                 for (const sk in sb.envSnapshot) {
                   if (valLeaks(sb.envSnapshot[sk])) { leaksForeign = true; break; }
+                }
+                if (leaksForeign) break;
+              }
+              if (sb.exitDynIdx) {
+                for (const dk in sb.exitDynIdx) {
+                  const de = sb.exitDynIdx[dk];
+                  if (de && de.val && valLeaks(de.val)) { leaksForeign = true; break; }
                 }
                 if (leaksForeign) break;
               }
@@ -135943,6 +136031,7 @@ function storeCallSummary(args) {
     let splitSummaries = null;
     let splitAllCleanDelta = false;
     let splitHasHeapOrSiteRef = false;
+    let splitHasDynIdx = false;
     let skipSplitStore = false;
     let skipSplitStoreReason = null;
     const postEp = snapshotEpochs(ctx);
@@ -135962,6 +136051,7 @@ function storeCallSummary(args) {
       splitSummaries = splitRes.splitSummaries;
       splitAllCleanDelta = splitRes.splitAllCleanDelta;
       splitHasHeapOrSiteRef = splitRes.splitHasHeapOrSiteRef;
+      splitHasDynIdx = splitRes.splitHasDynIdx;
       skipSplitStore = splitRes.skipSplitStore;
       skipSplitStoreReason = splitRes.skipSplitStoreReason;
       splitExtraFpKeys = splitRes.splitExtraFpKeys;
@@ -136406,7 +136496,8 @@ function storeCallSummary(args) {
           !hasHoistedRecency &&
           !hasUnaliasedObjIds &&
           !(calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) &&
-          !cachedExitDynIdx
+          !cachedExitDynIdx &&
+          !splitHasDynIdx
         );
         if (canPromoteIntermediate && rf.passCutoffMutatedKeys && readKeysSet) {
           for (const mk of rf.passCutoffMutatedKeys) {

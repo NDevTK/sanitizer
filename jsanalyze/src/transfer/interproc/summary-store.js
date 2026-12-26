@@ -517,6 +517,7 @@ function storeCallSummary(args) {
     let splitSummaries = null;
     let splitAllCleanDelta = false;
     let splitHasHeapOrSiteRef = false;
+    let splitHasDynIdx = false;
     let skipSplitStore = false;
     let skipSplitStoreReason = null;
     const postEp = snapshotEpochs(ctx);
@@ -536,6 +537,7 @@ function storeCallSummary(args) {
       splitSummaries = splitRes.splitSummaries;
       splitAllCleanDelta = splitRes.splitAllCleanDelta;
       splitHasHeapOrSiteRef = splitRes.splitHasHeapOrSiteRef;
+      splitHasDynIdx = splitRes.splitHasDynIdx;
       skipSplitStore = splitRes.skipSplitStore;
       skipSplitStoreReason = splitRes.skipSplitStoreReason;
       splitExtraFpKeys = splitRes.splitExtraFpKeys;
@@ -980,7 +982,8 @@ function storeCallSummary(args) {
           !hasHoistedRecency &&
           !hasUnaliasedObjIds &&
           !(calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) &&
-          !cachedExitDynIdx
+          !cachedExitDynIdx &&
+          !splitHasDynIdx
         );
         if (canPromoteIntermediate && rf.passCutoffMutatedKeys && readKeysSet) {
           for (const mk of rf.passCutoffMutatedKeys) {

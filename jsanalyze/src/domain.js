@@ -171,6 +171,7 @@ module.exports = {
   isDomCellKey: heapMod.isDomCellKey,
   forEachCellValue: heapMod.forEachCellValue,
   mapCellValues: heapMod.mapCellValues,
+  joinDynIdx: (a, b, db) => dynIdxMod.joinDynIdx(a, b, value.join, db),
   joinPaths: stateMod.joinPaths,
   widenPaths: stateMod.widenPaths,
   stateLeq: stateMod.stateLeq,

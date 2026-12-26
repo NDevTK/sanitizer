@@ -181,6 +181,21 @@ async function buildCallReturn(args) {
           }
         }
       }
+      if (sb.exitDynIdx) {
+        const sbDyn = rebindDynIdx(
+          sb.exitDynIdx,
+          calleeThisDynKey,
+          callerThisDynKey,
+          callerThisDynKey === 'this' ? null : callerThisArgReg,
+          thisObjIdForDyn,
+          paramToCallerDyn
+        );
+        if (sbDyn && sbDyn.length > 0) {
+          for (let di = 0; di < sbDyn.length; di++) {
+            vs = D.setDynIdx(vs, sbDyn[di].key, sbDyn[di].entry);
+          }
+        }
+      }
       if (!calleeFn.isAsync && !isolateThrowSplit) {
         if (thrownValue && thrownValue.kind !== D.V.BOTTOM) {
           vs = D.addPendingThrown(vs, thrownValue);

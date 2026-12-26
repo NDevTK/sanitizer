@@ -113,7 +113,14 @@ function replayAndRemapCalleeResult(args) {
       if (calleeResult.thrownValue) dropFnCellsFromVal(calleeResult.thrownValue);
       if (calleeResult.splitSummaries) {
         for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
-          dropFnCellsFromVal(calleeResult.splitSummaries[bi].value);
+          const sb = calleeResult.splitSummaries[bi];
+          dropFnCellsFromVal(sb.value);
+          if (sb.exitDynIdx) {
+            for (const dk in sb.exitDynIdx) {
+              const de = sb.exitDynIdx[dk];
+              if (de && de.val) dropFnCellsFromVal(de.val);
+            }
+          }
         }
       }
       if (calleeResult.writtenPatch) {
@@ -249,9 +256,11 @@ function replayAndRemapCalleeResult(args) {
           const dKeys = D.overlaysDelta(baseH, sb.heap).keys;
           nsh = remapHeapDeltaKeyOwners(sb.heap, dKeys, canonToCaller, 'p:', null, hitSeOpt);
         }
-        if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch || nsh !== sb.heap) {
+        const nsed = sb.exitDynIdx ? remapKoDynIdx(sb.exitDynIdx) : sb.exitDynIdx;
+        if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
+            nsh !== sb.heap || nsed !== sb.exitDynIdx) {
           if (!nSplits) nSplits = calleeResult.splitSummaries.slice();
-          nSplits[bi] = Object.assign({}, sb, { value: nv, writtenPatch: nsp, writtenFieldPatch: nsfp, heap: nsh });
+          nSplits[bi] = Object.assign({}, sb, { value: nv, writtenPatch: nsp, writtenFieldPatch: nsfp, heap: nsh, exitDynIdx: nsed });
         }
       }
       if (nSplits) { resPatch.splitSummaries = nSplits; resChanged = true; }
@@ -447,6 +456,7 @@ function replayAndRemapCalleeResult(args) {
         const nsh = sb.heap ? remapVidHeap(sb.heap, null) : sb.heap;
         const np0 = sb.param0 ? remapValIdInVal(sb.param0, canonBackMap, null) : sb.param0;
         const nes = sb.envSnapshot ? remapVidEnvSnap(sb.envSnapshot) : sb.envSnapshot;
+        const nsed = sb.exitDynIdx ? remapVidDynIdx(sb.exitDynIdx) : sb.exitDynIdx;
         let npn = sb.paramNarrowings;
         if (Array.isArray(sb.paramNarrowings) && sb.paramNarrowings.length > 0) {
           let nextPN = null;
@@ -461,7 +471,8 @@ function replayAndRemapCalleeResult(args) {
           if (nextPN) npn = nextPN;
         }
         if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
-            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings || nes !== sb.envSnapshot) {
+            nsh !== sb.heap || np0 !== sb.param0 || npn !== sb.paramNarrowings ||
+            nes !== sb.envSnapshot || nsed !== sb.exitDynIdx) {
           if (!nvSplits) nvSplits = calleeResult.splitSummaries.slice();
           nvSplits[bi] = Object.assign({}, sb, {
             value: nv,
@@ -471,6 +482,7 @@ function replayAndRemapCalleeResult(args) {
             param0: np0,
             paramNarrowings: npn,
             envSnapshot: nes,
+            exitDynIdx: nsed,
           });
         }
       }

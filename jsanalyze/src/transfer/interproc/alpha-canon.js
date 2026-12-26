@@ -96,6 +96,87 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
   return out;
 }
 
+function filterRebindableExitDynIdx(exitDm, calleeFn, calleeThisDynKey, entryDynEntryByKey) {
+  if (!exitDm) return null;
+  const calleeThisPrefix = calleeThisDynKey != null ? ('rp:' + calleeThisDynKey + ':') : null;
+  let paramKeySet = null;
+  if (calleeFn && Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
+    paramKeySet = new Set();
+    for (let pi = 0; pi < calleeFn.params.length; pi++) {
+      if (calleeFn.params[pi] != null) paramKeySet.add('r:' + calleeFn.params[pi]);
+    }
+  }
+  const isRebindablePart = (part) => (
+    part.startsWith('c:') || part.startsWith('p:') ||
+    (calleeThisPrefix !== null && part.startsWith(calleeThisPrefix)) ||
+    !!(paramKeySet && paramKeySet.has(part))
+  );
+  const arrEqStr = (a, b) => {
+    const al = a ? a.length : 0;
+    const bl = b ? b.length : 0;
+    if (al !== bl) return false;
+    for (let i = 0; i < al; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  const rebindableSameRegs = (ent) => {
+    if (!paramKeySet || !ent) return null;
+    let out = null;
+    const push = (r) => {
+      if (r == null || !paramKeySet.has('r:' + r)) return;
+      if (!out) out = [];
+      if (out.indexOf(r) === -1) out.push(r);
+    };
+    if (!ent.partial || ent.specialOnly) {
+      if (!ent.partial && ent.aliasReg != null) push(ent.aliasReg);
+      if (ent.sameValRegs && ent.sameValRegs.length > 0) {
+        for (let i = 0; i < ent.sameValRegs.length; i++) push(ent.sameValRegs[i]);
+      }
+    }
+    return out;
+  };
+  let kept = null;
+  for (const dk in exitDm) {
+    const e = exitDm[dk];
+    const entryE = entryDynEntryByKey ? entryDynEntryByKey.get(dk) : undefined;
+    if (entryE && e === entryE) continue;
+    const sep = dk.indexOf('\0');
+    if (sep === -1) continue;
+    const keyPart = dk.slice(sep + 1);
+    if (!isRebindablePart(keyPart)) continue;
+    if (!e || (!e.specialOnly && (!e.val || e.val.kind === D.V.BOTTOM))) continue;
+    if (e.coveredObjIds && (e.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
+        e.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) continue;
+    const rebSame = rebindableSameRegs(e);
+    if (e.specialOnly && (!rebSame || rebSame.length === 0)) continue;
+    const objPart = dk.slice(0, sep);
+    if (!isRebindablePart(objPart)) {
+      const canRebindViaCell = !e.partial && !e.specialOnly &&
+        rebSame && rebSame.length > 0 &&
+        Array.isArray(e.coveredObjIds) && e.coveredObjIds.length === 1 &&
+        typeof e.coveredObjIds[0] === 'string' &&
+        !e.coveredObjIds[0].startsWith('prim:') && !e.coveredObjIds[0].startsWith('ctor:') &&
+        !e.coveredObjIds[0].startsWith('bm:') && e.coveredObjIds[0] !== 'fn:jp';
+      if (!canRebindViaCell) continue;
+    }
+    if (entryE &&
+        !!e.partial === !!entryE.partial &&
+        !!e.specialOnly === !!entryE.specialOnly &&
+        !!e.protoStable === !!entryE.protoStable &&
+        !!e.ctorStable === !!entryE.ctorStable &&
+        arrEqStr(e.objIds, entryE.objIds) &&
+        arrEqStr(e.coveredObjIds, entryE.coveredObjIds) &&
+        arrEqStr(e.cells, entryE.cells) &&
+        arrEqStr(e.stableProps, entryE.stableProps) &&
+        (e.specialOnly || e.val === entryE.val || (e.val && entryE.val && D.equals(e.val, entryE.val))) &&
+        arrEqStr(rebSame, rebindableSameRegs(entryE))) {
+      continue;
+    }
+    if (!kept) kept = Object.create(null);
+    kept[dk] = e;
+  }
+  return kept ? Object.freeze(kept) : null;
+}
+
 function projectPathKeyForSyms(p, symSet) {
   if (!p || !symSet || symSet.size === 0) return '';
   if (p.incompatible) return null;
@@ -677,6 +758,7 @@ function createAlphaCanonBuilders(args) {
 
 module.exports = {
   rebindDynIdx,
+  filterRebindableExitDynIdx,
   projectPathKeyForSyms,
   renameValFormulas,
   renamePatchFormulas,

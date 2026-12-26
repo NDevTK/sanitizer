@@ -13,6 +13,7 @@ const {
   paramSplitFp,
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
+const { filterRebindableExitDynIdx } = require('./alpha-canon.js');
 
 // Cross-call-site caching is alias-safe whenever the callee does not
 // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
@@ -54,23 +55,19 @@ function buildExitSplitSummaries(args, opts) {
     calleeResult,
     calleeThisDynKey,
     callerPath,
-    callerThisArgReg,
-    callerThisDynKey,
     cbsAfter,
     cbsBefore,
     ctx,
     effectiveArgs,
+    entryDynEntryByKey,
     freshEnvSnapshot,
     freshHasThrown,
     hasParamCallabilitySplit,
     loc,
-    paramToCallerDyn,
     rawPreCallHeap,
-    rebindDynIdx,
     splitChangedParamIndices,
     splitDiscPropPairs,
     state,
-    thisObjIdForDyn,
   } = args;
   const {
     deltaKeysFor,
@@ -84,6 +81,7 @@ function buildExitSplitSummaries(args, opts) {
   let splitSummaries = null;
   let splitAllCleanDelta = false;
   let splitHasHeapOrSiteRef = false;
+  let splitHasDynIdx = false;
   let skipSplitStore = false;
   let skipSplitStoreReason = null;
   const splitExtraFpKeys = new Set();
@@ -91,7 +89,7 @@ function buildExitSplitSummaries(args, opts) {
   const evs = calleeResult.exitVariants;
   const ervs = calleeResult.exitVariantReturns;
   const pureSplitEligible = heapClean && !returnsObjRef && !freshStrengthenedPath && effThrownClean && !freshEnvSnapshot;
-  const siteSplitEligible = !pureSplitEligible && canFpCacheBase;
+  const siteSplitEligible = canFpCacheBase;
   const throwBlocksSplit = (freshHasThrown || calleeResult.mayThrow) && (
     calleeResult.alwaysThrows ||
     (!effThrownClean && !siteSplitEligible)
@@ -120,9 +118,13 @@ function buildExitSplitSummaries(args, opts) {
       const evHasHeap = !!(rawVh && !isEmptyOverlayOver(rawVh, rawPreCallHeap));
       if (evHasHeap && !siteSplitEligible) { allEvOk = false; break; }
       if (evHasHeap) splitHasHeapOrSiteRef = true;
+      let evExitDynIdx = null;
       if (ev.dynIdx) {
-        const evDyn = rebindDynIdx(ev.dynIdx, calleeThisDynKey, callerThisDynKey, callerThisDynKey === 'this' ? null : callerThisArgReg, thisObjIdForDyn, paramToCallerDyn);
-        if (evDyn && evDyn.length > 0) { allEvOk = false; break; }
+        evExitDynIdx = filterRebindableExitDynIdx(ev.dynIdx, calleeFn, calleeThisDynKey, entryDynEntryByKey);
+        if (evExitDynIdx) {
+          if (!siteSplitEligible) { allEvOk = false; break; }
+          splitHasHeapOrSiteRef = true;
+        }
       }
       const vv = ervs[vi] || D.concrete(undefined, undefined, loc);
       if (hasCallScopedRef(vv)) {
@@ -226,7 +228,17 @@ function buildExitSplitSummaries(args, opts) {
           }
         }
       }
-      const bk = retKey + '\x01' + retLbl + '\x01' + retSan + '\x01' + retForm + '\x01' + pKey + '\x01' + oKey;
+      let dKey = '';
+      if (evExitDynIdx) {
+        const dp = [];
+        for (const dk in evExitDynIdx) {
+          const de = evExitDynIdx[dk];
+          dp.push(dk + '=' + (de.specialOnly ? 'S' : D.valueFingerprint(de.val, true)));
+        }
+        if (dp.length > 1) dp.sort();
+        dKey = dp.join(';');
+      }
+      const bk = retKey + '\x01' + retLbl + '\x01' + retSan + '\x01' + retForm + '\x01' + pKey + '\x01' + oKey + '\x01' + dKey;
       const existingIdx = bMap.get(bk);
       if (existingIdx !== undefined) {
         const prev = buckets[existingIdx];
@@ -241,6 +253,9 @@ function buildExitSplitSummaries(args, opts) {
             D.withPath(D.withHeap(state, pb), ev.path || null),
             ctx.typeDB
           ).heap;
+        }
+        if (evExitDynIdx || prev.exitDynIdx) {
+          prev.exitDynIdx = D.joinDynIdx(prev.exitDynIdx, evExitDynIdx, ctx.typeDB);
         }
         if (vEnvSnap) {
           if (!prev.envSnapshot) {
@@ -268,7 +283,15 @@ function buildExitSplitSummaries(args, opts) {
         }
       } else {
         bMap.set(bk, buckets.length);
-        buckets.push({ value: vv, path: ev.path || null, param0: splitParam0, pNarrow, heap: evHasHeap ? rawVh : null, envSnapshot: vEnvSnap });
+        buckets.push({
+          value: vv,
+          path: ev.path || null,
+          param0: splitParam0,
+          pNarrow,
+          heap: evHasHeap ? rawVh : null,
+          envSnapshot: vEnvSnap,
+          exitDynIdx: evExitDynIdx,
+        });
       }
     }
     if (!allEvOk || buckets.length < 2) {
@@ -315,6 +338,8 @@ function buildExitSplitSummaries(args, opts) {
             }
           }
         }
+        const bExitDynIdx = b.exitDynIdx || null;
+        if (bExitDynIdx) splitHasDynIdx = true;
         splitSummaries[bi] = {
           value: b.value,
           param0: b.param0,
@@ -326,6 +351,7 @@ function buildExitSplitSummaries(args, opts) {
           freshWriteKeys: bFreshWriteKeys,
           deletedKeys: bDeletedKeys,
           envSnapshot: b.envSnapshot || null,
+          exitDynIdx: bExitDynIdx,
         };
       }
     }
@@ -335,6 +361,7 @@ function buildExitSplitSummaries(args, opts) {
     splitSummaries,
     splitAllCleanDelta,
     splitHasHeapOrSiteRef,
+    splitHasDynIdx,
     skipSplitStore,
     skipSplitStoreReason,
     splitExtraFpKeys,
@@ -923,6 +950,13 @@ function checkProjectedPathInvariance(opts) {
               if (sb.envSnapshot) {
                 for (const sk in sb.envSnapshot) {
                   if (valLeaks(sb.envSnapshot[sk])) { leaksForeign = true; break; }
+                }
+                if (leaksForeign) break;
+              }
+              if (sb.exitDynIdx) {
+                for (const dk in sb.exitDynIdx) {
+                  const de = sb.exitDynIdx[dk];
+                  if (de && de.val && valLeaks(de.val)) { leaksForeign = true; break; }
                 }
                 if (leaksForeign) break;
               }

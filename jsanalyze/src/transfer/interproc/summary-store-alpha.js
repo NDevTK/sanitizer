@@ -16,6 +16,11 @@ const {
 
 function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp, opts) {
   if (!ac || cacheEntry.exitDynIdx) return;
+  if (Array.isArray(cacheEntry.splitSummaries)) {
+    for (let bi = 0; bi < cacheEntry.splitSummaries.length; bi++) {
+      if (cacheEntry.splitSummaries[bi] && cacheEntry.splitSummaries[bi].exitDynIdx) return;
+    }
+  }
   const {
     anyPathAllowed,
     siteFreeEntry,

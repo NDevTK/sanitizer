@@ -1233,6 +1233,47 @@ const tests = [
         JSON.stringify(liveSpot && { hits: liveSpot.summaryHits, miss: liveSpot.summaryMisses, mr: liveSpot.missReasons, hcd: liveSpot.sampleHeapCellDiff }));
     },
   },
+  {
+    name: 'interproc exit-splits: per-bucket exitDynIdx caches without split:evNotOk and replays per-branch dynIdx accurately',
+    fn: async () => {
+      const t = await analyze(`
+        (function() {
+          var key = "expando_" + window.expandoId;
+          function ensureSlot(owner, k, payload) {
+            var cur = owner[k];
+            if (!cur) {
+              owner[k] = payload;
+              return true;
+            }
+            return false;
+          }
+          function run(el, payload, sinkId) {
+            if (ensureSlot(el, key, payload)) {
+              document.getElementById(sinkId).innerHTML = el[key];
+            }
+          }
+          var cleanEl = {};
+          cleanEl[window.initKey] = "seed";
+          run(cleanEl, "safe", "out1");
+          run(cleanEl, "safe", "out2");
+          run(cleanEl, "safe", "out3");
+          var dirtyEl = {};
+          dirtyEl[window.initKey] = "seed";
+          run(dirtyEl, location.hash, "out4");
+        })();
+      `, { typeDB: TDB, profile: true });
+      assertEqual(t.partial, false, 'exit-split exitDynIdx test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'clean calls must stay untainted while tainted call must detect flow via replayed per-bucket exitDynIdx');
+      const spot = t.stats.hotspots.find(h => h.name === 'ensureSlot');
+      assert(spot && !(spot.storeSkips && spot.storeSkips['split:evNotOk']),
+        'ensureSlot must not skip summary store with split:evNotOk, got: ' +
+        JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, skips: spot.storeSkips }));
+      assert(spot && spot.summaryHits >= 1,
+        'repeat ensureSlot calls must hit cached split summary with per-bucket exitDynIdx, got: ' +
+        JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, mr: spot.missReasons, skips: spot.storeSkips }));
+    },
+  },
 ];
 
 module.exports = { tests };
