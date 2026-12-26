@@ -42971,6 +42971,109 @@ function pushCallStack(state, frame) {
   });
 }
 
+// Strictly finite 1-hop own-field type/site/closure discriminants for plain
+// non-widened object arguments (`slot.field:kindTag`). Finite universe
+// (`<= |params| * |staticFieldNames| * (8 + |Functions| + |AllocSites| + |TypeDB|)`)
+// ensures Pigeonhole termination while distinguishing polymorphic tagged records
+// allocated at a shared factory site (e.g. VNode/AST `type: Object` vs `type: String`).
+const _frameFieldTagsMemo = new WeakMap();
+
+function baseObjSiteForFieldTag(oid) {
+  if (typeof oid !== 'string') return null;
+  if (oid.startsWith('builtin:')) return oid;
+  const m = /^O:[^:]+:(i\d+|u\d+)/.exec(oid);
+  return m ? m[1] : null;
+}
+
+function finiteFieldKindTag(fv) {
+  if (!fv || fv.kind === V.BOTTOM) return null;
+  if (fv.kind === V.CONCRETE) {
+    if (fv.value === null) return 'null';
+    if (fv.value === undefined) return 'undefined';
+    const t = typeof fv.value;
+    if (t === 'boolean') return fv.value ? 'boolean:true' : 'boolean:false';
+    if (t === 'number' || t === 'string' || t === 'bigint' || t === 'symbol') return t;
+    return null;
+  }
+  if (fv.kind === V.ONE_OF) {
+    if (fv.typeName === 'string' || fv.typeName === 'number' || fv.typeName === 'boolean') {
+      return fv.typeName;
+    }
+    return null;
+  }
+  if (fv.kind === V.INTERVAL) return 'number';
+  if (fv.kind === V.STR_PATTERN) return 'string';
+  if (fv.kind === V.CLOSURE) return fv.functionId ? ('closure:' + fv.functionId) : 'closure';
+  if (fv.kind === V.BOUND_METHOD) return 'bound';
+  if (fv.kind === V.OBJECT) {
+    const bs = baseObjSiteForFieldTag(fv.objId);
+    return bs ? ('site:' + bs) : null;
+  }
+  if (fv.kind === V.OPAQUE) {
+    if (fv.typeName === 'String') return 'string';
+    if (fv.typeName === 'Number') return 'number';
+    if (fv.typeName === 'Boolean') return 'boolean';
+    if (fv.typeName === 'Symbol') return 'symbol';
+    return 'opaque:' + (fv.typeName || '');
+  }
+  if (fv.kind === V.DISJUNCT && Array.isArray(fv.variants)) {
+    let common = null;
+    for (let i = 0; i < fv.variants.length; i++) {
+      const vv = fv.variants[i];
+      if (!vv || vv.kind === V.BOTTOM) continue;
+      const t = finiteFieldKindTag(vv);
+      if (t === null) return null;
+      if (common === null) common = t;
+      else if (common !== t) return null;
+    }
+    return common;
+  }
+  return null;
+}
+
+function collectSlotFieldTags(v, slotIdx, heap, out) {
+  if (!v || v.kind === V.BOTTOM || !heap) return;
+  const vs = (v.kind === V.DISJUNCT && Array.isArray(v.variants)) ? v.variants : [v];
+  for (let vi = 0; vi < vs.length; vi++) {
+    const vv = vs[vi];
+    if (!vv || vv.kind !== V.OBJECT || !vv.objId) continue;
+    const c = overlayGetRaw(heap, vv.objId);
+    if (!c || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
+        cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
+        cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
+      continue;
+    }
+    for (const fk in c.fields) {
+      if (/^\d+$/.test(fk)) continue;
+      const tag = finiteFieldKindTag(c.fields[fk]);
+      if (tag !== null) out.add(slotIdx + '.' + fk + ':' + tag);
+    }
+  }
+}
+
+function extractFrameFieldTags(frame, heap) {
+  if (frame.argFieldTags) return frame.argFieldTags;
+  const cached = _frameFieldTagsMemo.get(frame);
+  if (cached !== undefined) return cached;
+  const h = heap || frame.rootHeap;
+  if (!h) {
+    _frameFieldTagsMemo.set(frame, null);
+    return null;
+  }
+  const out = new Set();
+  if (frame.usesThis && frame.thisVal) {
+    collectSlotFieldTags(frame.thisVal, -1, h, out);
+  }
+  if (Array.isArray(frame.argVals)) {
+    for (let ai = 0; ai < frame.argVals.length; ai++) {
+      collectSlotFieldTags(frame.argVals[ai], ai, h, out);
+    }
+  }
+  const res = out.size > 0 ? out : null;
+  _frameFieldTagsMemo.set(frame, res);
+  return res;
+}
+
 // D7 recursion guard: true iff any frame on the call stack cycles on
 // `(funcId, recFp/argsFp)`, widened recursive params, opaque call-site, or
 // heap-graph allocation-site cycle.
@@ -42994,13 +43097,17 @@ function callStackContains(state, frame, outFlags) {
   let ancestorScalars = null;
   let ancestorCapFnIds = null;
   let ancestorArgFnIds = null;
+  let ancestorFieldTags = null;
   let rootHeap = null;
+  let sameFnAncestors = null;
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
     if (f.funcId !== frame.funcId) continue;
     if (frame.isConstruct && !f.isConstruct) continue;
     if (!seenSameFn && f.rootHeap) rootHeap = f.rootHeap;
     seenSameFn = true;
+    if (!sameFnAncestors) sameFnAncestors = [f];
+    else sameFnAncestors.push(f);
     if (f.isRecursive) seenRecursiveSameFn = true;
     if (f.hasOpaqueArg) ancestorHasOpaqueArg = true;
     if (!f.argObjIds || f.argObjIds.size === 0) ancestorHadZeroObjIds = true;
@@ -43057,6 +43164,30 @@ function callStackContains(state, frame, outFlags) {
       for (const id of f.argFnIds) ancestorArgFnIds.add(id);
     }
   }
+  let hasFreshFieldTag = false;
+  let freshFieldTag = null;
+  if (seenSameFn && !sameRecFp && !widenedParamsMatch &&
+      frame.argObjIds && frame.argObjIds.size > 0 && sameFnAncestors) {
+    const frameFieldTags = extractFrameFieldTags(frame, state.heap);
+    if (frameFieldTags) {
+      for (let ai = 0; ai < sameFnAncestors.length; ai++) {
+        const fTags = extractFrameFieldTags(sameFnAncestors[ai], sameFnAncestors[ai].rootHeap);
+        if (fTags) {
+          if (!ancestorFieldTags) ancestorFieldTags = new Set();
+          for (const t of fTags) ancestorFieldTags.add(t);
+        }
+      }
+      if (ancestorFieldTags) {
+        for (const t of frameFieldTags) {
+          if (!ancestorFieldTags.has(t)) {
+            hasFreshFieldTag = true;
+            freshFieldTag = t;
+            break;
+          }
+        }
+      }
+    }
+  }
   let hasFreshIntrinsic = false;
   let freshIntrinsicId = null;
   if (frame.argIntrinsicIds && frame.argIntrinsicIds.size > 0) {
@@ -43092,7 +43223,7 @@ function callStackContains(state, frame, outFlags) {
   const hasObjToNonObjDrop = !!(seenSameFn && !ancestorHadZeroObjIds &&
     ancestorObjIds && ancestorObjIds.size > 0 &&
     (!frame.argObjIds || frame.argObjIds.size === 0));
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) return true;
   let hasFreshCapFn = false;
   let freshCapFnId = null;
   if (frame.capFnIds && frame.capFnIds.size > 0) {
@@ -43257,12 +43388,13 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) return true;
       if (outFlags && outFlags.recordReason) {
         outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
           : hasFreshScalar ? ('freshScalar:' + freshScalarVal)
           : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
           : hasFreshArgFn ? ('freshArgFn:' + freshArgFnId)
+          : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
           : hasScalarToArrayNorm ? 'scalarToArrayNorm'
           : hasObjToNonObjDrop ? 'objToNonObjDrop'
           : hasFreshThisProgress ? 'freshThisProgress'
@@ -43273,6 +43405,7 @@ function callStackContains(state, frame, outFlags) {
     outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
       : hasFreshCapScalar ? 'freshCapScalar'
       : hasFreshThisProgress ? 'freshThisProgress'
+      : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
       : hasObjToNonObjDrop ? 'objToNonObjDrop'
       : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
@@ -87493,7 +87626,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       tn === 'BigInt' || tn === 'bigint' ||
       tn === 'Undefined' || tn === 'undefined' ||
       tn === 'Null' || tn === 'null';
-    const isProvablyNonSymbol = (v) => {
+    const isProvablyDisjointFromSymbol = (v, targetSymName) => {
       if (!v || v.kind === D.V.BOTTOM) return true;
       if (v.kind === D.V.CONCRETE) return typeof v.value !== 'symbol';
       if (v.kind === D.V.ONE_OF) {
@@ -87506,7 +87639,10 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return isStrictOp;
       }
       if (v.kind === D.V.OPAQUE) {
-        if (v.typeName === 'Symbol' || v.typeName === 'symbol') return false;
+        if (v.typeName === 'Symbol' || v.typeName === 'symbol') {
+          return !!(targetSymName && targetSymName !== 'any' &&
+            v.symbolName && v.symbolName !== 'any' && v.symbolName !== targetSymName);
+        }
         if (v.typeNames && v.typeNames.size > 0) {
           for (const tn of v.typeNames) {
             if (tn === 'Symbol' || tn === 'symbol') return false;
@@ -87523,11 +87659,12 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return false;
       }
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
-        return v.variants.every(isProvablyNonSymbol);
+        return v.variants.every(vv => isProvablyDisjointFromSymbol(vv, targetSymName));
       }
       return false;
     };
-    if ((aIsSym && isProvablyNonSymbol(b)) || (bIsSym && isProvablyNonSymbol(a))) {
+    if ((aIsSym && isProvablyDisjointFromSymbol(b, a.symbolName)) ||
+        (bIsSym && isProvablyDisjointFromSymbol(a, b.symbolName))) {
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
   }

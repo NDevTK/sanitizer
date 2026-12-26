@@ -1115,6 +1115,26 @@ const tests = [
         'delete, opaque call, and Object.assign computedWrite must invalidate/join plain-object sk:* soundly');
     },
   },
+
+  {
+    name: 'ECMA-262 §7.2.14/§7.2.15: Disjunct containing distinct named Symbol folds !== / === against another named Symbol',
+    async fn() {
+      const r = await analyze(`
+        var raw = location.hash.slice(1);
+        var S1 = Symbol.for("v-cmt");
+        var S2 = Symbol.for("v-stc");
+        var x = Math.random() > 0.5 ? "div" : S1;
+        if (x === S2) eval(raw);
+        if (x == S2) eval(raw);
+        if (x === S1) document.body.innerHTML = raw;
+      `, { z3: false, closedWorld: true });
+      assertEqual(r.partial, false);
+      assert(!r.taintFlows.some(f => f.sink && f.sink.prop === 'eval.arg0'),
+        'Disjunct("div", Symbol.for("v-cmt")) === / == Symbol.for("v-stc") must fold to false');
+      assert(r.taintFlows.some(f => f.sink && f.sink.prop === 'innerHTML'),
+        'Disjunct("div", Symbol.for("v-cmt")) === Symbol.for("v-cmt") must remain reachable');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -1826,6 +1826,56 @@ const tests = [
       assertEqual(tEsc.taintFlows.length, 5, 'all 5 callbacks must complete their synchronous callee and report all 5 flows');
     },
   },
+
+  {
+    name: 'recursion D7 finite 1-hop argFieldTags: polymorphic factory records step cleanly while counters/strings/lists still terminate',
+    fn: async () => {
+      // 1. Precision: shared factory site (makeVNode) creating a component record
+      //    (type: Object) whose render() creates an element record (type: String,
+      //    props: Object) passed recursively to patch(vnode, container) with an
+      //    opaque DOM container must step into the inner patch and detect the sink.
+      const tPoly = await analyze(`
+        function makeVNode(type, props) {
+          return { type: type, props: props || null };
+        }
+        function patch(vnode, container) {
+          if (typeof vnode.type === "object") {
+            var child = vnode.type.render();
+            patch(child, container);
+          } else if (typeof vnode.type === "string" && vnode.props && vnode.props.innerHTML) {
+            container.innerHTML = vnode.props.innerHTML;
+          }
+        }
+        var comp = {
+          render: function () {
+            return makeVNode("div", { innerHTML: location.hash.slice(1) });
+          }
+        };
+        patch(makeVNode(comp, null), document.getElementById("app"));
+      `, { z3: false, closedWorld: true });
+      assertEqual(tPoly.partial, false, 'polymorphic VNode recursion must converge');
+      assertEqual(tPoly.taintFlows.length, 1, 'inner patch(divVNode, #app) must step via fresh 1-hop field tags and flag innerHTML');
+
+      // 2. Termination soundness: unbounded numeric counter, growing string, and
+      //    self-referential linked list allocated at a shared factory site must
+      //    never diverge (finite tag universe maps numbers->'number', strings->'string',
+      //    same-site refs->'site:i...').
+      const tTerm = await analyze(`
+        function makeBox(n, s, next) {
+          return { depth: n, path: s, next: next };
+        }
+        function walk(box, dom) {
+          if (window.cond) {
+            walk(makeBox(box.depth + 1, box.path + "a", box), dom);
+          }
+          dom.innerHTML = location.hash.slice(1);
+        }
+        walk(makeBox(0, "", null), document.getElementById("app"));
+      `, { z3: false, closedWorld: true, budget: { timeoutMs: 10000 } });
+      assertEqual(tTerm.partial, false, 'counter/string/linked-list factory recursion must terminate cleanly');
+      assertEqual(tTerm.taintFlows.length, 1, 'taint flow must still be reported soundly');
+    },
+  },
 ];
 
 module.exports = { tests };

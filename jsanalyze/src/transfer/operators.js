@@ -648,7 +648,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       tn === 'BigInt' || tn === 'bigint' ||
       tn === 'Undefined' || tn === 'undefined' ||
       tn === 'Null' || tn === 'null';
-    const isProvablyNonSymbol = (v) => {
+    const isProvablyDisjointFromSymbol = (v, targetSymName) => {
       if (!v || v.kind === D.V.BOTTOM) return true;
       if (v.kind === D.V.CONCRETE) return typeof v.value !== 'symbol';
       if (v.kind === D.V.ONE_OF) {
@@ -661,7 +661,10 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return isStrictOp;
       }
       if (v.kind === D.V.OPAQUE) {
-        if (v.typeName === 'Symbol' || v.typeName === 'symbol') return false;
+        if (v.typeName === 'Symbol' || v.typeName === 'symbol') {
+          return !!(targetSymName && targetSymName !== 'any' &&
+            v.symbolName && v.symbolName !== 'any' && v.symbolName !== targetSymName);
+        }
         if (v.typeNames && v.typeNames.size > 0) {
           for (const tn of v.typeNames) {
             if (tn === 'Symbol' || tn === 'symbol') return false;
@@ -678,11 +681,12 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         return false;
       }
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
-        return v.variants.every(isProvablyNonSymbol);
+        return v.variants.every(vv => isProvablyDisjointFromSymbol(vv, targetSymName));
       }
       return false;
     };
-    if ((aIsSym && isProvablyNonSymbol(b)) || (bIsSym && isProvablyNonSymbol(a))) {
+    if ((aIsSym && isProvablyDisjointFromSymbol(b, a.symbolName)) ||
+        (bIsSym && isProvablyDisjointFromSymbol(a, b.symbolName))) {
       return attach(D.concrete(!isEqOp, 'boolean', loc));
     }
   }
