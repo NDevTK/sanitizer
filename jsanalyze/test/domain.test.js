@@ -358,6 +358,37 @@ const tests = [
       assertEqual(byKey.get('g').ao, true);
     },
   },
+  {
+    name: 'boolean top: OneOf([false, true]) canonicalizes to Opaque(Boolean) with exact refineEq/refineNeq',
+    fn: () => {
+      const opqBool = D.opaque([], 'Boolean');
+      const fromOneOf = D.oneOf([true, false], 'boolean');
+      const fromJoin = D.join(D.concrete(false, 'boolean'), D.concrete(true, 'boolean'));
+      const fromJoinMany = D.joinMany([D.concrete(true, 'boolean'), D.concrete(false, 'boolean')]);
+      for (const v of [fromOneOf, fromJoin, fromJoinMany]) {
+        assertEqual(v.kind, D.V.OPAQUE);
+        assertEqual(v.typeName, 'Boolean');
+        assertEqual(D.equals(v, opqBool), true);
+        assertEqual(D.valueFingerprint(v, true), D.valueFingerprint(opqBool, true));
+      }
+      // Mixed OneOf containing false & true plus another primitive remains ONE_OF.
+      const mixed = D.oneOf([false, true, null], null);
+      assertEqual(mixed.kind, D.V.ONE_OF);
+      assertEqual(mixed.values.length, 3);
+      // Exact refinement of Opaque('Boolean') under === and !==.
+      const eqTrue = D.refineEq(opqBool, true);
+      assertEqual(eqTrue.kind, D.V.CONCRETE);
+      assertEqual(eqTrue.value, true);
+      const eqWrongType = D.refineEq(opqBool, 1);
+      assertEqual(eqWrongType.kind, D.V.BOTTOM);
+      const neqTrue = D.refineNeq(opqBool, true);
+      assertEqual(neqTrue.kind, D.V.CONCRETE);
+      assertEqual(neqTrue.value, false);
+      const neqFalse = D.refineNeq(opqBool, false);
+      assertEqual(neqFalse.kind, D.V.CONCRETE);
+      assertEqual(neqFalse.value, true);
+    },
+  },
 ];
 
 module.exports = { tests };

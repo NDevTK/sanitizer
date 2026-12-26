@@ -994,9 +994,21 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       op === 'in' || op === 'instanceof');
   const isNumericOp = (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
       op === '|' || op === '&' || op === '^' || op === '<<' || op === '>>' || op === '>>>');
-  // Both OneOf → cartesian product, bounded by BOUNDS.ONEOF_PRODUCT_LIMIT.
-  if (a && a.kind === D.V.ONE_OF && b && b.kind === D.V.ONE_OF) {
-    const productSize = a.values.length * b.values.length;
+  const BOOL_DOMAIN = [false, true];
+  const finitePrimValues = (v) => {
+    if (!v) return null;
+    if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) return v.values;
+    if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
+        !(v.typeNames && v.typeNames.size > 1) && (!isBoolCmp || !v.formula)) {
+      return BOOL_DOMAIN;
+    }
+    return null;
+  };
+  const aFinite = finitePrimValues(a);
+  const bFinite = finitePrimValues(b);
+  // Both finite primitive sets → cartesian product, bounded by BOUNDS.ONEOF_PRODUCT_LIMIT.
+  if (aFinite && bFinite) {
+    const productSize = aFinite.length * bFinite.length;
     if (productSize > BOUNDS.ONEOF_PRODUCT_LIMIT) {
       let ids = chainIds;
       const asm = BOUNDS.bounded(
@@ -1008,13 +1020,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       );
       if (asm) ids = chainIds.concat([asm.id]);
       if (!plusIsString && (op === '+' || op === '-' || op === '*') &&
-          a.values.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
-          b.values.every(x => typeof x === 'number' && !Number.isNaN(x))) {
-        const aLo = Math.min(...a.values), aHi = Math.max(...a.values);
-        const bLo = Math.min(...b.values), bHi = Math.max(...b.values);
+          aFinite.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
+          bFinite.every(x => typeof x === 'number' && !Number.isNaN(x))) {
+        const aLo = Math.min(...aFinite), aHi = Math.max(...aFinite);
+        const bLo = Math.min(...bFinite), bHi = Math.max(...bFinite);
         const iv = computeIntervalBinOp(op, aLo, aHi, bLo, bHi);
         if (iv && !(labels && labels.size > 0)) {
-          const allInt = a.values.every(Number.isInteger) && b.values.every(Number.isInteger);
+          const allInt = aFinite.every(Number.isInteger) && bFinite.every(Number.isInteger);
           let out = D.interval(iv.lo, iv.hi, loc, undefined, allInt);
           if (ids && ids.length > 0) out = D.withAssumptionIds(out, ids);
           return attach(out);
@@ -1025,8 +1037,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     const results = [];
     let anyUnhandled = false;
-    for (const va of a.values) {
-      for (const vb of b.values) {
+    for (const va of aFinite) {
+      for (const vb of bFinite) {
         const r = evalJsBinOp(op, va, vb);
         if (r !== undefined) results.push(r);
         else if (!primBigIntThrow(op, va, vb)) anyUnhandled = true;
@@ -1036,11 +1048,11 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return mkFolded(results);
     }
   }
-  // Concrete × OneOf → broadcast.
-  if (a && a.kind === D.V.CONCRETE && b && b.kind === D.V.ONE_OF) {
+  // Concrete × finite primitive set → broadcast.
+  if (a && a.kind === D.V.CONCRETE && bFinite) {
     const results = [];
     let anyUnhandled = false;
-    for (const vb of b.values) {
+    for (const vb of bFinite) {
       const r = evalJsBinOp(op, a.value, vb);
       if (r !== undefined) results.push(r);
       else if (!primBigIntThrow(op, a.value, vb)) anyUnhandled = true;
@@ -1049,10 +1061,10 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return mkFolded(results);
     }
   }
-  if (b && b.kind === D.V.CONCRETE && a && a.kind === D.V.ONE_OF) {
+  if (b && b.kind === D.V.CONCRETE && aFinite) {
     const results = [];
     let anyUnhandled = false;
-    for (const va of a.values) {
+    for (const va of aFinite) {
       const r = evalJsBinOp(op, va, b.value);
       if (r !== undefined) results.push(r);
       else if (!primBigIntThrow(op, va, b.value)) anyUnhandled = true;
@@ -1070,6 +1082,10 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (v.kind === D.V.CONCRETE) {
         if (v.value !== null && typeof v.value === 'object') return null;
         return [v.value];
+      }
+      if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
+          !(v.typeNames && v.typeNames.size > 1) && (!isBoolCmp || !v.formula)) {
+        return BOOL_DOMAIN;
       }
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
         if (v.values.length > BOUNDS.ONEOF_PRODUCT_LIMIT) return null;

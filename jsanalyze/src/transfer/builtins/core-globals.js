@@ -288,6 +288,13 @@ function createCoreGlobals(deps, hooks) {
           return { state, value: out };
         }
       }
+      if (arg.kind === D.V.OPAQUE && arg.typeName === 'Boolean' && !(arg.typeNames && arg.typeNames.size > 1)) {
+        let out = D.oneOf(['false', 'true'], 'string', loc, arg.labels);
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+        if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
+        if (argVia) out = D.withVia(out, argVia);
+        return { state, value: out };
+      }
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
       const argF = extractValueFormula(arg);
@@ -351,6 +358,9 @@ function createCoreGlobals(deps, hooks) {
       }
       if (arg.kind === D.V.INTERVAL) {
         return { state, value: wrapNumResult(arg, [arg]) };
+      }
+      if (arg.kind === D.V.OPAQUE && arg.typeName === 'Boolean' && !(arg.typeNames && arg.typeNames.size > 1)) {
+        return { state, value: wrapNumResult(D.oneOf([0, 1], 'number', loc), [arg]) };
       }
       return { state, value: wrapNumResult(D.opaque([], 'Number', loc), [arg]) };
     }

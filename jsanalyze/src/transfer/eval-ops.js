@@ -623,6 +623,11 @@ function createEvalOps(deps) {
         state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
         return D.setReg(state, instr.dest, D.bottom());
       }
+      if ((op === '+' || op === '-' || op === '~') && operand.typeName === 'Boolean' &&
+          !(operand.typeNames && operand.typeNames.size > 1) && !(preserveTaint && opLabels.size > 0)) {
+        const vals = op === '+' ? [0, 1] : (op === '-' ? [-1, -0] : [-2, -1]);
+        return D.setReg(state, instr.dest, attachUnOpMeta(D.oneOf(vals, 'number', loc)));
+      }
       const chainIds = opIds.slice();
       // Formula preservation: translate '-', '+', '!' to SMT
       // primitives when the operand has a formula. Other unary ops

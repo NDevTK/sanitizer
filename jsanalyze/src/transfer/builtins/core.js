@@ -436,6 +436,14 @@ function createCoreBuiltins(deps) {
     if (m === 'valueOf' && (tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
       return { state, value: tv };
     }
+    if (tv.kind === D.V.OPAQUE && tv.typeName === 'Boolean' && !(tv.typeNames && tv.typeNames.size > 1)) {
+      if (m === 'valueOf') return { state, value: tv };
+      if (m === 'toString') {
+        let out = D.oneOf(['false', 'true'], 'string', loc, tv.labels);
+        if (tv.assumptionIds && tv.assumptionIds.length > 0) out = D.withAssumptionIds(out, tv.assumptionIds);
+        return { state, value: out };
+      }
+    }
     if (tv.kind !== D.V.CONCRETE) return null;
     const v = tv.value;
 

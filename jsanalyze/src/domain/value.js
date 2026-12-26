@@ -1155,7 +1155,7 @@ function disjunct(variants, provenance, db, _memo) {
           }
           const mergedType = mk === '*mixed*' ? null : mk;
           const oBase = oneOf(vals, mergedType, prov, base.labels);
-          const mergedVal = oBase.values.length === 1
+          const mergedVal = (oBase.kind === V.ONE_OF && oBase.values.length === 1)
             ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via)
             : applyPureMeta(oBase, base, prov, ids, via);
           unique[i] = mergedVal;
@@ -2874,7 +2874,7 @@ function joinMany(values, db) {
     }
     const prov = mergeProvenanceMany(srcs);
     const oo = oneOf(raw, typeName, prov, mergedLabels);
-    if (oo.values.length === 1) {
+    if (oo.kind === V.ONE_OF && oo.values.length === 1) {
       let single = srcs[0];
       for (let i = 1; i < srcs.length; i++) single = join(single, srcs[i], db);
       return single;

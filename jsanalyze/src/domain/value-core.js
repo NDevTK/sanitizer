@@ -193,6 +193,12 @@ function oneOf(values, typeName, provenance, labels) {
       if (sameType) resolvedType = t0;
     }
   }
+  // ECMA-262 §6.1.2: the Boolean type has exact finite cardinality 2
+  // ({false, true}). Canonicalize OneOf([false, true]) to Opaque('Boolean')
+  // so Boolean top has a single canonical lattice representation.
+  if (clean.length === 2 && clean[0] === false && clean[1] === true) {
+    return opaque([], 'Boolean', provenance, labels);
+  }
   return Object.freeze({
     kind: V.ONE_OF,
     values: Object.freeze(clean),

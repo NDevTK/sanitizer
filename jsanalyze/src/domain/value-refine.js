@@ -104,6 +104,12 @@ function refineEq(value, literal) {
       }
     }
   }
+  if (value.kind === V.OPAQUE && value.typeName === 'Boolean' && !(value.typeNames && value.typeNames.size > 1)) {
+    if (typeof literal === 'boolean') {
+      return preserveValueMeta(value, concrete(literal, 'boolean', value.provenance, value.labels));
+    }
+    return BOTTOM_VALUE;
+  }
   return value;
 }
 
@@ -205,6 +211,10 @@ function refineNeq(value, literal) {
       return preserveValueMeta(value, concrete(remaining[0], value.typeName, value.provenance, value.labels));
     }
     return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
+  }
+  if (typeof literal === 'boolean' && value.kind === V.OPAQUE && value.typeName === 'Boolean' &&
+      !(value.typeNames && value.typeNames.size > 1)) {
+    return preserveValueMeta(value, concrete(!literal, 'boolean', value.provenance, value.labels));
   }
   if (literal === null && value.kind === V.OPAQUE && !value.typeName) {
     if (value.objectOrNull) {

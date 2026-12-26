@@ -43836,6 +43836,12 @@ function oneOf(values, typeName, provenance, labels) {
       if (sameType) resolvedType = t0;
     }
   }
+  // ECMA-262 §6.1.2: the Boolean type has exact finite cardinality 2
+  // ({false, true}). Canonicalize OneOf([false, true]) to Opaque('Boolean')
+  // so Boolean top has a single canonical lattice representation.
+  if (clean.length === 2 && clean[0] === false && clean[1] === true) {
+    return opaque([], 'Boolean', provenance, labels);
+  }
   return Object.freeze({
     kind: V.ONE_OF,
     values: Object.freeze(clean),
@@ -45206,6 +45212,12 @@ function refineEq(value, literal) {
       }
     }
   }
+  if (value.kind === V.OPAQUE && value.typeName === 'Boolean' && !(value.typeNames && value.typeNames.size > 1)) {
+    if (typeof literal === 'boolean') {
+      return preserveValueMeta(value, concrete(literal, 'boolean', value.provenance, value.labels));
+    }
+    return BOTTOM_VALUE;
+  }
   return value;
 }
 
@@ -45307,6 +45319,10 @@ function refineNeq(value, literal) {
       return preserveValueMeta(value, concrete(remaining[0], value.typeName, value.provenance, value.labels));
     }
     return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
+  }
+  if (typeof literal === 'boolean' && value.kind === V.OPAQUE && value.typeName === 'Boolean' &&
+      !(value.typeNames && value.typeNames.size > 1)) {
+    return preserveValueMeta(value, concrete(!literal, 'boolean', value.provenance, value.labels));
   }
   if (literal === null && value.kind === V.OPAQUE && !value.typeName) {
     if (value.objectOrNull) {
@@ -46790,7 +46806,7 @@ function disjunct(variants, provenance, db, _memo) {
           }
           const mergedType = mk === '*mixed*' ? null : mk;
           const oBase = oneOf(vals, mergedType, prov, base.labels);
-          const mergedVal = oBase.values.length === 1
+          const mergedVal = (oBase.kind === V.ONE_OF && oBase.values.length === 1)
             ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via)
             : applyPureMeta(oBase, base, prov, ids, via);
           unique[i] = mergedVal;
@@ -48509,7 +48525,7 @@ function joinMany(values, db) {
     }
     const prov = mergeProvenanceMany(srcs);
     const oo = oneOf(raw, typeName, prov, mergedLabels);
-    if (oo.values.length === 1) {
+    if (oo.kind === V.ONE_OF && oo.values.length === 1) {
       let single = srcs[0];
       for (let i = 1; i < srcs.length; i++) single = join(single, srcs[i], db);
       return single;
@@ -84110,6 +84126,11 @@ function createEvalOps(deps) {
         state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
         return D.setReg(state, instr.dest, D.bottom());
       }
+      if ((op === '+' || op === '-' || op === '~') && operand.typeName === 'Boolean' &&
+          !(operand.typeNames && operand.typeNames.size > 1) && !(preserveTaint && opLabels.size > 0)) {
+        const vals = op === '+' ? [0, 1] : (op === '-' ? [-1, -0] : [-2, -1]);
+        return D.setReg(state, instr.dest, attachUnOpMeta(D.oneOf(vals, 'number', loc)));
+      }
       const chainIds = opIds.slice();
       // Formula preservation: translate '-', '+', '!' to SMT
       // primitives when the operand has a formula. Other unary ops
@@ -86966,9 +86987,21 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       op === 'in' || op === 'instanceof');
   const isNumericOp = (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
       op === '|' || op === '&' || op === '^' || op === '<<' || op === '>>' || op === '>>>');
-  // Both OneOf → cartesian product, bounded by BOUNDS.ONEOF_PRODUCT_LIMIT.
-  if (a && a.kind === D.V.ONE_OF && b && b.kind === D.V.ONE_OF) {
-    const productSize = a.values.length * b.values.length;
+  const BOOL_DOMAIN = [false, true];
+  const finitePrimValues = (v) => {
+    if (!v) return null;
+    if (v.kind === D.V.ONE_OF && Array.isArray(v.values)) return v.values;
+    if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
+        !(v.typeNames && v.typeNames.size > 1) && (!isBoolCmp || !v.formula)) {
+      return BOOL_DOMAIN;
+    }
+    return null;
+  };
+  const aFinite = finitePrimValues(a);
+  const bFinite = finitePrimValues(b);
+  // Both finite primitive sets → cartesian product, bounded by BOUNDS.ONEOF_PRODUCT_LIMIT.
+  if (aFinite && bFinite) {
+    const productSize = aFinite.length * bFinite.length;
     if (productSize > BOUNDS.ONEOF_PRODUCT_LIMIT) {
       let ids = chainIds;
       const asm = BOUNDS.bounded(
@@ -86980,13 +87013,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       );
       if (asm) ids = chainIds.concat([asm.id]);
       if (!plusIsString && (op === '+' || op === '-' || op === '*') &&
-          a.values.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
-          b.values.every(x => typeof x === 'number' && !Number.isNaN(x))) {
-        const aLo = Math.min(...a.values), aHi = Math.max(...a.values);
-        const bLo = Math.min(...b.values), bHi = Math.max(...b.values);
+          aFinite.every(x => typeof x === 'number' && !Number.isNaN(x)) &&
+          bFinite.every(x => typeof x === 'number' && !Number.isNaN(x))) {
+        const aLo = Math.min(...aFinite), aHi = Math.max(...aFinite);
+        const bLo = Math.min(...bFinite), bHi = Math.max(...bFinite);
         const iv = computeIntervalBinOp(op, aLo, aHi, bLo, bHi);
         if (iv && !(labels && labels.size > 0)) {
-          const allInt = a.values.every(Number.isInteger) && b.values.every(Number.isInteger);
+          const allInt = aFinite.every(Number.isInteger) && bFinite.every(Number.isInteger);
           let out = D.interval(iv.lo, iv.hi, loc, undefined, allInt);
           if (ids && ids.length > 0) out = D.withAssumptionIds(out, ids);
           return attach(out);
@@ -86997,8 +87030,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     const results = [];
     let anyUnhandled = false;
-    for (const va of a.values) {
-      for (const vb of b.values) {
+    for (const va of aFinite) {
+      for (const vb of bFinite) {
         const r = evalJsBinOp(op, va, vb);
         if (r !== undefined) results.push(r);
         else if (!primBigIntThrow(op, va, vb)) anyUnhandled = true;
@@ -87008,11 +87041,11 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return mkFolded(results);
     }
   }
-  // Concrete × OneOf → broadcast.
-  if (a && a.kind === D.V.CONCRETE && b && b.kind === D.V.ONE_OF) {
+  // Concrete × finite primitive set → broadcast.
+  if (a && a.kind === D.V.CONCRETE && bFinite) {
     const results = [];
     let anyUnhandled = false;
-    for (const vb of b.values) {
+    for (const vb of bFinite) {
       const r = evalJsBinOp(op, a.value, vb);
       if (r !== undefined) results.push(r);
       else if (!primBigIntThrow(op, a.value, vb)) anyUnhandled = true;
@@ -87021,10 +87054,10 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       return mkFolded(results);
     }
   }
-  if (b && b.kind === D.V.CONCRETE && a && a.kind === D.V.ONE_OF) {
+  if (b && b.kind === D.V.CONCRETE && aFinite) {
     const results = [];
     let anyUnhandled = false;
-    for (const va of a.values) {
+    for (const va of aFinite) {
       const r = evalJsBinOp(op, va, b.value);
       if (r !== undefined) results.push(r);
       else if (!primBigIntThrow(op, va, b.value)) anyUnhandled = true;
@@ -87042,6 +87075,10 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (v.kind === D.V.CONCRETE) {
         if (v.value !== null && typeof v.value === 'object') return null;
         return [v.value];
+      }
+      if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
+          !(v.typeNames && v.typeNames.size > 1) && (!isBoolCmp || !v.formula)) {
+        return BOOL_DOMAIN;
       }
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
         if (v.values.length > BOUNDS.ONEOF_PRODUCT_LIMIT) return null;
@@ -100803,6 +100840,13 @@ function createCoreGlobals(deps, hooks) {
           return { state, value: out };
         }
       }
+      if (arg.kind === D.V.OPAQUE && arg.typeName === 'Boolean' && !(arg.typeNames && arg.typeNames.size > 1)) {
+        let out = D.oneOf(['false', 'true'], 'string', loc, arg.labels);
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) out = D.withAssumptionIds(out, arg.assumptionIds);
+        if (arg.sanitizedFor && arg.labels && arg.labels.size > 0) out = D.withSanitizedFor(out, arg.sanitizedFor);
+        if (argVia) out = D.withVia(out, argVia);
+        return { state, value: out };
+      }
       const reached = collectReachableHeapTaint(state, [arg]);
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
       const argF = extractValueFormula(arg);
@@ -100866,6 +100910,9 @@ function createCoreGlobals(deps, hooks) {
       }
       if (arg.kind === D.V.INTERVAL) {
         return { state, value: wrapNumResult(arg, [arg]) };
+      }
+      if (arg.kind === D.V.OPAQUE && arg.typeName === 'Boolean' && !(arg.typeNames && arg.typeNames.size > 1)) {
+        return { state, value: wrapNumResult(D.oneOf([0, 1], 'number', loc), [arg]) };
       }
       return { state, value: wrapNumResult(D.opaque([], 'Number', loc), [arg]) };
     }
@@ -103363,6 +103410,14 @@ function createCoreBuiltins(deps) {
     // `valueOf` of any primitive-valued abstract value is the value itself.
     if (m === 'valueOf' && (tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
       return { state, value: tv };
+    }
+    if (tv.kind === D.V.OPAQUE && tv.typeName === 'Boolean' && !(tv.typeNames && tv.typeNames.size > 1)) {
+      if (m === 'valueOf') return { state, value: tv };
+      if (m === 'toString') {
+        let out = D.oneOf(['false', 'true'], 'string', loc, tv.labels);
+        if (tv.assumptionIds && tv.assumptionIds.length > 0) out = D.withAssumptionIds(out, tv.assumptionIds);
+        return { state, value: out };
+      }
     }
     if (tv.kind !== D.V.CONCRETE) return null;
     const v = tv.value;
