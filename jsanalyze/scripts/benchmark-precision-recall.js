@@ -1059,12 +1059,11 @@ const CONSUMER_CASES = [
 // 4. Optional cached real-world corpus scale checks (--corpus)
 // ---------------------------------------------------------------------------
 
-function buildCorpusHtml(bodyHtml, libFiles, appJs, preScript) {
+function buildCorpusHtml(bodyHtml, libFiles, appJs) {
   const scripts = (Array.isArray(libFiles) ? libFiles : [libFiles])
     .map(f => '<script src="' + f + '"></script>')
     .join('');
   return '<!doctype html><html><body>' + bodyHtml +
-    (preScript ? '<script>' + preScript + '</script>' : '') +
     scripts +
     '<script>' + appJs + '</script>' +
     '</body></html>';
@@ -1292,6 +1291,56 @@ const CORPUS_CASES = [
       return hit ? null : 'expected innerHTML html flow inside vue.prod.min.js';
     },
   },
+  {
+    id: 'corpus-vue-3-createApp-text-tn',
+    bundle: 'vue.prod.min.js',
+    bodyHtml: '<div id="app"></div>',
+    appJs: 'Vue.createApp({ render() { return Vue.h("div", location.hash.slice(1)); } }).mount("#app");',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const appMount = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'mount');
+      if (!appMount) return 'app script on index.html did not invoke app.mount() (vacuous)';
+      const textMut = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.site && m.site.file === 'vue.prod.min.js'
+      );
+      return textMut ? null : 'Vue.createApp().mount() did not reach textContent DOM mutation inside vue.prod.min.js (vacuous)';
+    },
+  },
+  {
+    id: 'corpus-vue-3-createApp-href-tp',
+    bundle: 'vue.prod.min.js',
+    bodyHtml: '<div id="app"></div>',
+    appJs: 'Vue.createApp({ render() { return Vue.h("a", { href: location.hash.slice(1) }, "Go"); } }).mount("#app");',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' &&
+        (f.sink.prop === 'setAttribute(href)' || f.sink.prop === 'href') &&
+        f.sink.location && f.sink.location.file === 'vue.prod.min.js'
+      );
+      return hit ? null : 'expected href url flow inside vue.prod.min.js';
+    },
+  },
+  {
+    id: 'corpus-vue-3-createApp-innerHTML-tp',
+    bundle: 'vue.prod.min.js',
+    bodyHtml: '<div id="app"></div>',
+    appJs: 'Vue.createApp({ render() { return Vue.h("div", { innerHTML: location.hash.slice(1) }); } }).mount("#app");',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
+        f.sink.location && f.sink.location.file === 'vue.prod.min.js'
+      );
+      return hit ? null : 'expected innerHTML html flow inside vue.prod.min.js';
+    },
+  },
   // Three.js r128 (603 KB minified ES6 classes + inheritance)
   {
     id: 'corpus-three-r128-fileloader-html-tp',
@@ -1357,17 +1406,16 @@ const CORPUS_CASES = [
       return hasSink ? null : 'innerHTML assignment on index.html was not reached (vacuous)';
     },
   },
-  // ReactDOM 18.2.0 (131 KB minified UMD with minimal React host shim)
+  // React 18.2.0 + ReactDOM 18.2.0 (real production UMD peer bundles, zero stubs)
   {
     id: 'corpus-reactdom-18-text-tn',
-    bundle: 'react-dom.min.js',
+    bundles: ['react.min.js', 'react-dom.min.js'],
     bodyHtml: '<div id="root"></div>',
-    preScript: 'window.React={Component:function(p){this.props=p;this.refs={};},createElement:function(t,p,c){var o=p?Object.assign({},p):{};if(arguments.length>2)o.children=c;return{$$typeof:Symbol.for("react.element"),type:t,key:o.key||null,ref:o.ref||null,props:o,_owner:null};},__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED:{ReactCurrentDispatcher:{current:null},ReactCurrentBatchConfig:{transition:null},ReactCurrentOwner:{current:null},Scheduler:{unstable_ImmediatePriority:1,unstable_UserBlockingPriority:2,unstable_NormalPriority:3,unstable_LowPriority:4,unstable_IdlePriority:5,unstable_now:function(){return 0;},unstable_shouldYield:function(){return false;},unstable_requestPaint:function(){},unstable_getCurrentPriorityLevel:function(){return 3;},unstable_cancelCallback:function(){},unstable_scheduleCallback:function(p,cb){cb(false);return{};}}}};window.React.Component.prototype.isReactComponent={};',
     appJs: 'ReactDOM.render(React.createElement("div", null, location.hash.slice(1)), document.getElementById("root"));',
     expectedMaxFlows: 0,
     allowPartial: true,
     options: { z3: false },
-    budget: { timeoutMs: 12000 },
+    budget: { timeoutMs: 25000 },
     verify: (trace) => {
       const appRender = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'render');
       if (!appRender) return 'app script on index.html did not invoke ReactDOM.render() (vacuous)';
@@ -1377,14 +1425,13 @@ const CORPUS_CASES = [
   },
   {
     id: 'corpus-reactdom-18-dangerous-html-tp',
-    bundle: 'react-dom.min.js',
+    bundles: ['react.min.js', 'react-dom.min.js'],
     bodyHtml: '<div id="root"></div>',
-    preScript: 'window.React={Component:function(p){this.props=p;this.refs={};},createElement:function(t,p,c){var o=p?Object.assign({},p):{};if(arguments.length>2)o.children=c;return{$$typeof:Symbol.for("react.element"),type:t,key:o.key||null,ref:o.ref||null,props:o,_owner:null};},__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED:{ReactCurrentDispatcher:{current:null},ReactCurrentBatchConfig:{transition:null},ReactCurrentOwner:{current:null},Scheduler:{unstable_ImmediatePriority:1,unstable_UserBlockingPriority:2,unstable_NormalPriority:3,unstable_LowPriority:4,unstable_IdlePriority:5,unstable_now:function(){return 0;},unstable_shouldYield:function(){return false;},unstable_requestPaint:function(){},unstable_getCurrentPriorityLevel:function(){return 3;},unstable_cancelCallback:function(){},unstable_scheduleCallback:function(p,cb){cb(false);return{};}}}};window.React.Component.prototype.isReactComponent={};',
     appJs: 'ReactDOM.render(React.createElement("div", { dangerouslySetInnerHTML: { __html: location.hash.slice(1) } }), document.getElementById("root"));',
     expectedMinFlows: 1,
     allowPartial: true,
     options: { z3: false },
-    budget: { timeoutMs: 12000 },
+    budget: { timeoutMs: 25000 },
     verify: (trace) => {
       const hit = trace.taintFlows.some(f =>
         f.sink && f.sink.kind === 'html' && f.sink.prop === 'innerHTML' &&
@@ -1395,14 +1442,13 @@ const CORPUS_CASES = [
   },
   {
     id: 'corpus-reactdom-18-href-tp',
-    bundle: 'react-dom.min.js',
+    bundles: ['react.min.js', 'react-dom.min.js'],
     bodyHtml: '<div id="root"></div>',
-    preScript: 'window.React={Component:function(p){this.props=p;this.refs={};},createElement:function(t,p,c){var o=p?Object.assign({},p):{};if(arguments.length>2)o.children=c;return{$$typeof:Symbol.for("react.element"),type:t,key:o.key||null,ref:o.ref||null,props:o,_owner:null};},__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED:{ReactCurrentDispatcher:{current:null},ReactCurrentBatchConfig:{transition:null},ReactCurrentOwner:{current:null},Scheduler:{unstable_ImmediatePriority:1,unstable_UserBlockingPriority:2,unstable_NormalPriority:3,unstable_LowPriority:4,unstable_IdlePriority:5,unstable_now:function(){return 0;},unstable_shouldYield:function(){return false;},unstable_requestPaint:function(){},unstable_getCurrentPriorityLevel:function(){return 3;},unstable_cancelCallback:function(){},unstable_scheduleCallback:function(p,cb){cb(false);return{};}}}};window.React.Component.prototype.isReactComponent={};',
     appJs: 'ReactDOM.render(React.createElement("a", { href: location.hash.slice(1) }, "go"), document.getElementById("root"));',
     expectedMinFlows: 1,
     allowPartial: true,
     options: { z3: false },
-    budget: { timeoutMs: 12000 },
+    budget: { timeoutMs: 25000 },
     verify: (trace) => {
       const hit = trace.taintFlows.some(f =>
         f.sink && f.sink.kind === 'url' && f.sink.prop === 'setAttribute(href)' &&
@@ -1842,16 +1888,15 @@ const CORPUS_CASES = [
       return hitParse ? null : 'expected DOMPurify 3.1.6 to trace tainted input through DOMParser.parseFromString';
     },
   },
-  // 9. Bootstrap 4.3.0 vs 4.5.3 + jQuery 3.5.0 — CVE-2019-8331 Tooltip XSS
+  // 9. Bootstrap 4.3.0 vs 4.5.3 (real bundle with Popper) + jQuery 3.5.0 — CVE-2019-8331 Tooltip XSS
   //    (`allowPartial: true`: Bootstrap registers 11+ global `$(document).on('click.bs.*')`
   //     plugin handlers explored fairly via Tier 3 round-robin callback slicing within 30s).
   {
     id: 'cve-bootstrap-4.3.0-tooltip-html-vuln',
     classification: 'vuln',
-    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.min.js'],
-    bodyHtml: '<button id="tip">t</button>',
-    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
-    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: true, title: location.hash.slice(1) }); t.setContent();',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.bundle.min.js'],
+    bodyHtml: '<button id="tip">Hover</button>',
+    appJs: '$("#tip").tooltip({ html: true, title: location.hash.slice(1) }).tooltip("show");',
     expectedMinFlows: 1,
     allowPartial: true,
     options: { closedWorld: true, z3: false },
@@ -1864,7 +1909,7 @@ const CORPUS_CASES = [
       if (!hitInner) return 'expected innerHTML XSS flow inside jquery-3.5.0.min.js';
       const hadSanitize = trace.taintFlows.some(f =>
         f.sink && f.sink.prop === 'parseFromString.arg0' &&
-        f.sink.location && f.sink.location.file === 'bootstrap-4.3.0.min.js'
+        f.sink.location && f.sink.location.file === 'bootstrap-4.3.0.bundle.min.js'
       );
       return hadSanitize ? 'unexpected parseFromString sanitizer in vulnerable bootstrap-4.3.0' : null;
     },
@@ -1872,26 +1917,28 @@ const CORPUS_CASES = [
   {
     id: 'cve-bootstrap-4.3.0-tooltip-text-tn',
     classification: 'safe',
-    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.min.js'],
-    bodyHtml: '<button id="tip">t</button>',
-    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
-    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: false, title: location.hash.slice(1) }); t.setContent();',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.3.0.bundle.min.js'],
+    bodyHtml: '<button id="tip">Hover</button>',
+    appJs: '$("#tip").tooltip({ html: false, title: location.hash.slice(1) }).tooltip("show");',
     expectedMaxFlows: 0,
     allowPartial: true,
     options: { closedWorld: true, z3: false },
     budget: { timeoutMs: 30000 },
     verify: (trace) => {
-      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'setContent');
-      return hit ? null : 'app script did not invoke t.setContent() (vacuous)';
+      const hitCall = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'tooltip');
+      if (!hitCall) return 'app script did not invoke .tooltip() (vacuous)';
+      const hitText = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.site && m.site.file === 'jquery-3.5.0.min.js'
+      );
+      return hitText ? null : 'Bootstrap tooltip({ html: false }).tooltip("show") did not reach textContent DOM mutation inside jquery-3.5.0.min.js (vacuous)';
     },
   },
   {
     id: 'cve-bootstrap-4.5.3-tooltip-sanitize-check',
     classification: 'sound-warning',
-    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.min.js'],
-    bodyHtml: '<button id="tip">t</button>',
-    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
-    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: true, title: location.hash.slice(1) }); t.setContent();',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.bundle.min.js'],
+    bodyHtml: '<button id="tip">Hover</button>',
+    appJs: '$("#tip").tooltip({ html: true, title: location.hash.slice(1) }).tooltip("show");',
     expectedMinFlows: 1,
     allowPartial: true,
     options: { closedWorld: true, z3: false },
@@ -1899,7 +1946,7 @@ const CORPUS_CASES = [
     verify: (trace) => {
       const hitSan = trace.taintFlows.some(f =>
         f.sink && f.sink.prop === 'parseFromString.arg0' &&
-        f.sink.location && f.sink.location.file === 'bootstrap-4.5.3.min.js'
+        f.sink.location && f.sink.location.file === 'bootstrap-4.5.3.bundle.min.js'
       );
       return hitSan ? null : 'expected bootstrap-4.5.3 sanitizeHtml DOMParser.parseFromString invocation';
     },
@@ -1907,17 +1954,20 @@ const CORPUS_CASES = [
   {
     id: 'cve-bootstrap-4.5.3-tooltip-text-tn',
     classification: 'safe',
-    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.min.js'],
-    bodyHtml: '<button id="tip">t</button>',
-    preScript: 'window.Popper = function() { this.update = function() {}; this.destroy = function() {}; };',
-    appJs: 'var el = document.getElementById("tip"); var t = new $.fn.tooltip.Constructor(el, { html: false, title: location.hash.slice(1) }); t.setContent();',
+    bundles: ['cve-ab/jquery-3.5.0.min.js', 'cve-ab/bootstrap-4.5.3.bundle.min.js'],
+    bodyHtml: '<button id="tip">Hover</button>',
+    appJs: '$("#tip").tooltip({ html: false, title: location.hash.slice(1) }).tooltip("show");',
     expectedMaxFlows: 0,
     allowPartial: true,
     options: { closedWorld: true, z3: false },
     budget: { timeoutMs: 30000 },
     verify: (trace) => {
-      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'setContent');
-      return hit ? null : 'app script did not invoke t.setContent() (vacuous)';
+      const hitCall = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'tooltip');
+      if (!hitCall) return 'app script did not invoke .tooltip() (vacuous)';
+      const hitText = trace.domMutations.some(m =>
+        m.kind === 'textContent' && m.site && m.site.file === 'jquery-3.5.0.min.js'
+      );
+      return hitText ? null : 'Bootstrap tooltip({ html: false }).tooltip("show") did not reach textContent DOM mutation inside jquery-3.5.0.min.js (vacuous)';
     },
   },
   // --- Real Minified Node.js CommonJS (`node_modules`) CVE A/B Pairs ---
@@ -2587,11 +2637,14 @@ function fmtPct(n) {
 }
 
 async function main() {
-  const args = new Set(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const args = new Set(argv);
   const wantJson = args.has('--json');
   const verbose = args.has('--verbose');
   const wantCorpus = args.has('--corpus');
   const wantOracle = args.has('--oracle') || wantCorpus;
+  const corpusFilterArg = argv.find(a => a.startsWith('--corpus-filter='));
+  const corpusFilter = corpusFilterArg ? corpusFilterArg.slice('--corpus-filter='.length).split(',').filter(Boolean) : null;
 
   const tStart = Date.now();
   let tp = 0, fp = 0, fn = 0, tn = 0, partialCount = 0, verifyFailures = 0;
@@ -2722,6 +2775,10 @@ async function main() {
   const corpusCounts = { vuln: 0, safe: 0, soundWarning: 0, skipped: 0 };
   if (wantCorpus) {
     for (const c of CORPUS_CASES) {
+      if (Object.prototype.hasOwnProperty.call(c, 'preScript')) {
+        throw new Error('preScript stubs are forbidden in CORPUS_CASES: ' + c.id);
+      }
+      if (corpusFilter && !corpusFilter.some(f => c.id.includes(f))) continue;
       const classification = c.classification || (c.expectedMinFlows != null ? 'vuln' : 'safe');
       const bundleList = Array.isArray(c.bundles) ? c.bundles : [c.bundle];
       let missing = false;
@@ -2754,7 +2811,7 @@ async function main() {
       if (c.mode === 'node-cjs') {
         analyzeOpts = Object.assign({ platform: 'node' }, c.options || {}, { budget: c.budget });
       } else {
-        files['index.html'] = buildCorpusHtml(c.bodyHtml, scriptNames, c.appJs, c.preScript);
+        files['index.html'] = buildCorpusHtml(c.bodyHtml, scriptNames, c.appJs);
         analyzeOpts = Object.assign({}, c.options || {}, { budget: c.budget });
       }
       const t0 = Date.now();

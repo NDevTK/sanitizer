@@ -36,6 +36,7 @@ const CACHE = path.join(__dirname, '..', '.corpus');
 // Vue), a compiler bundle (TypeScript, Babel), an app-scale
 // bundle (Monaco), and heavy numeric code (three.js).
 const CORPUS = [
+  ['react.min.js',      'https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js'],
   ['react-dom.min.js',  'https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js'],
   ['vue.prod.min.js',   'https://cdnjs.cloudflare.com/ajax/libs/vue/3.4.21/vue.global.prod.min.js'],
   ['jquery.min.js',     'https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js'],
