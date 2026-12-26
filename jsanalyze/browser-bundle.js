@@ -139362,17 +139362,36 @@ function createGetIndexOpaque(deps, hooks) {
     pushProtoChainIndexMatches, resolveOwnKeyRefToken, resolveSummaryArrRegToken,
   } = hooks;
 
-  async function lookupOpaqueIndex(ctx, state, obj, instr, loc, key, exactKStr) {
+  function lookupOpaqueIndex(ctx, state, obj, instr, loc, key, exactKStr) {
     if (obj.typeNames && obj.typeNames.size > 1) {
+      const tns = Array.from(obj.typeNames);
       let accState = state;
       const parts = [];
-      for (const tn of obj.typeNames) {
+      for (let ti = 0; ti < tns.length; ti++) {
         const copy = Object.assign({}, obj);
-        copy.typeName = tn;
+        copy.typeName = tns[ti];
         delete copy.typeNames;
-        const stTn = await lookupOpaqueIndex(ctx, state, Object.freeze(copy), instr, loc, key, exactKStr);
-        accState = accState === state ? stTn : D.joinStates(accState, stTn, ctx.typeDB);
-        const vTn = D.getReg(stTn, instr.dest);
+        const stRes = lookupOpaqueIndex(ctx, state, Object.freeze(copy), instr, loc, key, exactKStr);
+        if (stRes && typeof stRes.then === 'function') {
+          return (async () => {
+            const stTn0 = await stRes;
+            accState = accState === state ? stTn0 : D.joinStates(accState, stTn0, ctx.typeDB);
+            const v0 = D.getReg(stTn0, instr.dest);
+            if (v0 && v0.kind !== D.V.BOTTOM) parts.push(v0);
+            for (let tj = ti + 1; tj < tns.length; tj++) {
+              const cp = Object.assign({}, obj);
+              cp.typeName = tns[tj];
+              delete cp.typeNames;
+              const stTn = await lookupOpaqueIndex(ctx, state, Object.freeze(cp), instr, loc, key, exactKStr);
+              accState = accState === state ? stTn : D.joinStates(accState, stTn, ctx.typeDB);
+              const vTn = D.getReg(stTn, instr.dest);
+              if (vTn && vTn.kind !== D.V.BOTTOM) parts.push(vTn);
+            }
+            return D.setReg(accState, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
+          })();
+        }
+        accState = accState === state ? stRes : D.joinStates(accState, stRes, ctx.typeDB);
+        const vTn = D.getReg(stRes, instr.dest);
         if (vTn && vTn.kind !== D.V.BOTTOM) parts.push(vTn);
       }
       return D.setReg(accState, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
@@ -140339,8 +140358,7 @@ function createGetIndexOpaque(deps, hooks) {
       const gcFallback = D.overlayGet(state.heap, 'dom:global:' + CLOSED_CTOR_META[obj.typeName].name);
       if (gcFallback && gcFallback.getters) {
         const readPatG = strPatternOfKey(key);
-        let gAccState = state;
-        let ranGetter = false;
+        const matchGetters = [];
         for (const gk in gcFallback.getters) {
           if (!hasOwn(gcFallback.getters, gk)) continue;
           if (readPatG && !strPatternMatches(readPatG, gk)) continue;
@@ -140352,17 +140370,28 @@ function createGetIndexOpaque(deps, hooks) {
           for (let gi = 0; gi < gVars.length; gi++) {
             const gv = gVars[gi];
             if (!gv || (gv.kind !== D.V.CLOSURE && !gv.boundCall)) continue;
-            const r = await invokeAccessor(ctx, state, gv, obj, [], loc);
-            ranGetter = true;
-            if (r && r.state) gAccState = D.joinStates(gAccState, r.state, ctx.typeDB);
-            if (r && r.value && r.value.kind !== D.V.BOTTOM) {
-              fallbackVal = D.join(fallbackVal, r.value, ctx.typeDB);
-            }
+            matchGetters.push(gv);
           }
         }
-        if (ranGetter) state = gAccState;
+        if (matchGetters.length > 0) {
+          return (async () => {
+            let gAccState = state;
+            for (let mi = 0; mi < matchGetters.length; mi++) {
+              const r = await invokeAccessor(ctx, state, matchGetters[mi], obj, [], loc);
+              if (r && r.state) gAccState = D.joinStates(gAccState, r.state, ctx.typeDB);
+              if (r && r.value && r.value.kind !== D.V.BOTTOM) {
+                fallbackVal = D.join(fallbackVal, r.value, ctx.typeDB);
+              }
+            }
+            state = gAccState;
+            return finishOpaqueIndexTail();
+          })();
+        }
       }
     }
+    return finishOpaqueIndexTail();
+
+    function finishOpaqueIndexTail() {
     const readPat = strPatternOfKey(key);
     const isWebIdlDisjointDomKey = (() => {
       if (!readPat || (!readPat.prefix && !readPat.suffix)) return false;
@@ -140491,6 +140520,7 @@ function createGetIndexOpaque(deps, hooks) {
       return D.setReg(state, instr.dest, D.join(untrackedVal, fallbackVal));
     }
     return D.setReg(state, instr.dest, fallbackVal);
+    }
   }
 
   return { lookupOpaqueIndex };
@@ -140600,54 +140630,66 @@ function createGetIndex(deps, hooks) {
     return multi;
   }
 
-  async function applyGetIndex(ctx, state, instr, noSplit) {
+  function applyGetIndex(ctx, state, instr, noSplit) {
     const _outerIdxDedup = ctx && ctx.step ? ctx.step.idxProtoDedup : null;
-    if (_outerIdxDedup) ctx.step.idxProtoDedup = null;
-    try {
-      return await applyGetIndexInner(ctx, state, instr, noSplit);
-    } finally {
-      if (_outerIdxDedup) ctx.step.idxProtoDedup = _outerIdxDedup;
+    if (!_outerIdxDedup) return applyGetIndexInner(ctx, state, instr, noSplit);
+    ctx.step.idxProtoDedup = null;
+    const res = applyGetIndexInner(ctx, state, instr, noSplit);
+    if (res && typeof res.then === 'function') {
+      return res.then(
+        (v) => { ctx.step.idxProtoDedup = _outerIdxDedup; return v; },
+        (e) => { ctx.step.idxProtoDedup = _outerIdxDedup; throw e; }
+      );
     }
+    ctx.step.idxProtoDedup = _outerIdxDedup;
+    return res;
   }
 
-  async function applyGetIndexInner(ctx, state, instr, noSplit) {
+  function applyGetIndexInner(ctx, state, instr, noSplit) {
     const loc = instrLoc(ctx, instr);
-    let obj = D.getReg(state, instr.object);
-    let key = D.getReg(state, instr.key);
+    const obj = D.getReg(state, instr.object);
+    const key = D.getReg(state, instr.key);
     if (!obj || obj.kind === D.V.BOTTOM || !key || key.kind === D.V.BOTTOM) {
       return D.setReg(state, instr.dest, D.bottom());
     }
     if (key && ((key.kind === D.V.OBJECT && key.objId) ||
         (key.kind === D.V.DISJUNCT && D.disjunctVariants(key).some(v => v && v.kind === D.V.OBJECT && v.objId)))) {
-      const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-      state = kr.state;
-      if (kr.value && kr.value !== key) key = kr.value;
+      return (async () => {
+        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+        return applyGetIndexPostCoerce(ctx, kr.state, instr, noSplit, obj, (kr.value && kr.value !== key) ? kr.value : key, loc);
+      })();
     }
+    return applyGetIndexPostCoerce(ctx, state, instr, noSplit, obj, key, loc);
+  }
+
+  function applyGetIndexPostCoerce(ctx, state, instr, noSplit, obj, key, loc) {
     if (instr.superProp && key) {
       const isSymKey = !!(key.kind === D.V.OPAQUE && key.typeName === 'Symbol');
       const keyCands = isSymKey
         ? [key.symbolName || 'any']
         : extractStringCandidates(key);
       if (keyCands.length > 0) {
-        let joined = null;
-        let curSt = state;
-        for (const ks of keyCands) {
-          const subInstr = {
-            op: OP.GET_PROP,
-            dest: instr.dest,
-            object: instr.object,
-            propName: ks,
-            propKind: isSymKey ? 'symbol' : undefined,
-            superProp: true,
-            superFallbackThis: instr.superFallbackThis,
-            superIsProtoObj: instr.superIsProtoObj,
-            _id: instr._id,
-          };
-          curSt = await applyGetProp(ctx, curSt, subInstr);
-          const v = D.getReg(curSt, instr.dest);
-          if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
-        }
-        return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+        return (async () => {
+          let joined = null;
+          let curSt = state;
+          for (const ks of keyCands) {
+            const subInstr = {
+              op: OP.GET_PROP,
+              dest: instr.dest,
+              object: instr.object,
+              propName: ks,
+              propKind: isSymKey ? 'symbol' : undefined,
+              superProp: true,
+              superFallbackThis: instr.superFallbackThis,
+              superIsProtoObj: instr.superIsProtoObj,
+              _id: instr._id,
+            };
+            curSt = await applyGetProp(ctx, curSt, subInstr);
+            const v = D.getReg(curSt, instr.dest);
+            if (v && v.kind !== D.V.BOTTOM) joined = joined ? D.join(joined, v) : v;
+          }
+          return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+        })();
       }
     }
     const keyIsPromiseMethod = key && key.kind === D.V.CONCRETE &&
@@ -140887,7 +140929,7 @@ function createGetIndex(deps, hooks) {
       const nextObj = kept.length === 1 ? kept[0] : D.disjunct(kept, curObj.provenance || loc);
       return { state: D.refineReg(st, instr.object, nextObj), narrowed: true, infeasible: false };
     };
-    const maybeSplitSpecialProtoKeyRead = async (outState) => {
+    const maybeSplitSpecialProtoKeyRead = (outState) => {
       if (noSplit || !ctx || ctx.step.callSplitStates != null ||
           instr.superProp || !outState || outState.heap !== state.heap ||
           D.isDefiniteThrow(outState) || instr.dest == null ||
@@ -140897,17 +140939,19 @@ function createGetIndex(deps, hooks) {
       }
       if (key && key.kind === D.V.CONCRETE && typeof key.value === 'string' &&
           (key.value === '__proto__' || key.value === 'constructor' || key.value === 'prototype')) {
-        const nr = narrowObjByEnumerableSpecialKey(state, key, key.value);
-        const baseSt = (nr.narrowed && !nr.infeasible) ? nr.state : state;
-        const recvSplits = await splitDisjunctSpecialReceiver(baseSt, key.value);
-        if (recvSplits) {
-          ctx.step.callSplitStates = recvSplits;
-          return recvSplits[0];
-        }
-        if (nr.narrowed && !nr.infeasible) {
-          return await applyGetIndex(ctx, baseSt, instr, true);
-        }
-        return null;
+        return (async () => {
+          const nr = narrowObjByEnumerableSpecialKey(state, key, key.value);
+          const baseSt = (nr.narrowed && !nr.infeasible) ? nr.state : state;
+          const recvSplits = await splitDisjunctSpecialReceiver(baseSt, key.value);
+          if (recvSplits) {
+            ctx.step.callSplitStates = recvSplits;
+            return recvSplits[0];
+          }
+          if (nr.narrowed && !nr.infeasible) {
+            return await applyGetIndex(ctx, baseSt, instr, true);
+          }
+          return null;
+        })();
       }
       const curFn = (ctx && ctx.module && ctx.step.currentFnId != null)
         ? getFunctionById(ctx.module, ctx.step.currentFnId)
@@ -140965,80 +141009,82 @@ function createGetIndex(deps, hooks) {
       // complement (`!__proto__`, `!constructor`, `!prototype`) so downstream
       // correlated reads/writes on the same key never mix prototype-escape
       // objects (`Object.prototype`, `Object`) with ordinary property values.
-      const baseFrozen = D.freezeState(state);
-      const splits = [];
-      const mergedLabels = key.labels;
-      const mergedIds = key.assumptionIds;
-      const mergedVia = key._via;
-      const singleFormula = (key.formula && !key.formula.incompatible) ? key.formula : null;
-      for (let si = 0; si < presentSp.length; si++) {
-        const sk = presentSp[si];
-        let concKey = D.concrete(sk, 'string', loc, mergedLabels);
-        if (mergedIds && mergedIds.length > 0) concKey = D.withAssumptionIds(concKey, mergedIds);
-        if (mergedVia && mergedVia.length > 0) concKey = D.withVia(concKey, mergedVia);
-        const ex = {};
-        let hasEx = false;
-        if (key.ownKeyOf) { ex.ownKeyOf = key.ownKeyOf; hasEx = true; }
-        if (key.forInOf) { ex.forInOf = key.forInOf; hasEx = true; }
-        if (key.keyFresh) { ex.keyFresh = true; hasEx = true; }
-        if (key._keySourceSym) { ex._keySourceSym = key._keySourceSym; hasEx = true; }
-        if (hasEx) concKey = Object.freeze(Object.assign({}, concKey, ex));
-        let spState = D.refineReg(baseFrozen, instr.key, concKey);
-        const nr = narrowObjByEnumerableSpecialKey(spState, concKey, sk);
-        if (nr.infeasible) continue;
-        if (nr.narrowed) spState = nr.state;
-        if (singleFormula) {
-          const eqF = SMT.mkCmp('===', singleFormula, SMT.mkConst(sk));
-          if (eqF && !eqF.incompatible) {
-            spState = D.withPath(spState, spState.path ? SMT.mkAnd(spState.path, eqF) : eqF);
-          }
-        }
-        const recvSplits = await splitDisjunctSpecialReceiver(spState, sk);
-        if (recvSplits) {
-          for (let ri = 0; ri < recvSplits.length; ri++) splits.push(recvSplits[ri]);
-        } else {
-          spState = await applyGetIndex(ctx, spState, instr, true);
-          splits.push(spState);
-        }
-      }
-      const exclFacts = D.freezeSet(presentSp.map(sk => '!' + sk));
-      const otherKey = D.disjunctMap(key, (kv) => {
-        if (!kv || kv.kind === D.V.BOTTOM) return kv;
-        if (kv.kind === D.V.CONCRETE && typeof kv.value === 'string') {
-          return presentSp.indexOf(kv.value) !== -1 ? D.bottom() : kv;
-        }
-        if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
-          const rem = kv.values.filter(x => presentSp.indexOf(x) === -1);
-          if (rem.length === 0) return D.bottom();
-          if (rem.length === kv.values.length) return kv;
-          let nv = rem.length === 1
-            ? D.concrete(rem[0], 'string', kv.provenance || loc, kv.labels)
-            : D.oneOf(rem, 'string', kv.provenance || loc, kv.labels);
-          if (kv.assumptionIds && kv.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, kv.assumptionIds);
-          if (kv._via && kv._via.length > 0) nv = D.withVia(nv, kv._via);
-          return nv;
-        }
-        return D.withSanitizedFor(kv, TF.unionFacts(exclFacts, kv.sanitizedFor));
-      });
-      if (otherKey && otherKey.kind !== D.V.BOTTOM) {
-        let otherState = D.refineReg(baseFrozen, instr.key, otherKey);
-        if (singleFormula) {
-          for (let si = 0; si < presentSp.length; si++) {
-            const neqF = SMT.mkCmp('!==', singleFormula, SMT.mkConst(presentSp[si]));
-            if (neqF && !neqF.incompatible) {
-              otherState = D.withPath(otherState, otherState.path ? SMT.mkAnd(otherState.path, neqF) : neqF);
+      return (async () => {
+        const baseFrozen = D.freezeState(state);
+        const splits = [];
+        const mergedLabels = key.labels;
+        const mergedIds = key.assumptionIds;
+        const mergedVia = key._via;
+        const singleFormula = (key.formula && !key.formula.incompatible) ? key.formula : null;
+        for (let si = 0; si < presentSp.length; si++) {
+          const sk = presentSp[si];
+          let concKey = D.concrete(sk, 'string', loc, mergedLabels);
+          if (mergedIds && mergedIds.length > 0) concKey = D.withAssumptionIds(concKey, mergedIds);
+          if (mergedVia && mergedVia.length > 0) concKey = D.withVia(concKey, mergedVia);
+          const ex = {};
+          let hasEx = false;
+          if (key.ownKeyOf) { ex.ownKeyOf = key.ownKeyOf; hasEx = true; }
+          if (key.forInOf) { ex.forInOf = key.forInOf; hasEx = true; }
+          if (key.keyFresh) { ex.keyFresh = true; hasEx = true; }
+          if (key._keySourceSym) { ex._keySourceSym = key._keySourceSym; hasEx = true; }
+          if (hasEx) concKey = Object.freeze(Object.assign({}, concKey, ex));
+          let spState = D.refineReg(baseFrozen, instr.key, concKey);
+          const nr = narrowObjByEnumerableSpecialKey(spState, concKey, sk);
+          if (nr.infeasible) continue;
+          if (nr.narrowed) spState = nr.state;
+          if (singleFormula) {
+            const eqF = SMT.mkCmp('===', singleFormula, SMT.mkConst(sk));
+            if (eqF && !eqF.incompatible) {
+              spState = D.withPath(spState, spState.path ? SMT.mkAnd(spState.path, eqF) : eqF);
             }
           }
+          const recvSplits = await splitDisjunctSpecialReceiver(spState, sk);
+          if (recvSplits) {
+            for (let ri = 0; ri < recvSplits.length; ri++) splits.push(recvSplits[ri]);
+          } else {
+            spState = await applyGetIndex(ctx, spState, instr, true);
+            splits.push(spState);
+          }
         }
-        otherState = await applyGetIndex(ctx, otherState, instr, true);
-        splits.push(otherState);
-      }
-      if (splits.length >= 2) {
-        ctx.step.callSplitStates = splits;
-        return splits[0];
-      }
-      if (splits.length === 1) return splits[0];
-      return null;
+        const exclFacts = D.freezeSet(presentSp.map(sk => '!' + sk));
+        const otherKey = D.disjunctMap(key, (kv) => {
+          if (!kv || kv.kind === D.V.BOTTOM) return kv;
+          if (kv.kind === D.V.CONCRETE && typeof kv.value === 'string') {
+            return presentSp.indexOf(kv.value) !== -1 ? D.bottom() : kv;
+          }
+          if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+            const rem = kv.values.filter(x => presentSp.indexOf(x) === -1);
+            if (rem.length === 0) return D.bottom();
+            if (rem.length === kv.values.length) return kv;
+            let nv = rem.length === 1
+              ? D.concrete(rem[0], 'string', kv.provenance || loc, kv.labels)
+              : D.oneOf(rem, 'string', kv.provenance || loc, kv.labels);
+            if (kv.assumptionIds && kv.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, kv.assumptionIds);
+            if (kv._via && kv._via.length > 0) nv = D.withVia(nv, kv._via);
+            return nv;
+          }
+          return D.withSanitizedFor(kv, TF.unionFacts(exclFacts, kv.sanitizedFor));
+        });
+        if (otherKey && otherKey.kind !== D.V.BOTTOM) {
+          let otherState = D.refineReg(baseFrozen, instr.key, otherKey);
+          if (singleFormula) {
+            for (let si = 0; si < presentSp.length; si++) {
+              const neqF = SMT.mkCmp('!==', singleFormula, SMT.mkConst(presentSp[si]));
+              if (neqF && !neqF.incompatible) {
+                otherState = D.withPath(otherState, otherState.path ? SMT.mkAnd(otherState.path, neqF) : neqF);
+              }
+            }
+          }
+          otherState = await applyGetIndex(ctx, otherState, instr, true);
+          splits.push(otherState);
+        }
+        if (splits.length >= 2) {
+          ctx.step.callSplitStates = splits;
+          return splits[0];
+        }
+        if (splits.length === 1) return splits[0];
+        return null;
+      })();
     };
     const recordPureDynRead = (outState) => {
       if (instr.superProp || !outState || outState.heap !== state.heap ||
@@ -141185,8 +141231,96 @@ function createGetIndex(deps, hooks) {
         : null;
       ctx.step.idxProtoDedup = dedup;
       let bufRecvVia = null;
+      const finishDisjunctGetIndex = (curState) => {
+        if (symBrandRows && symBrandRows.length >= 2 && !usedDynCovered &&
+            curState.heap === state.heap && !D.isDefiniteThrow(curState) &&
+            (!dedup || (dedup.impreciseBuf.length === 0 && dedup.directBuf.length === 0))) {
+          const symBrandBucketKey = (val) => {
+            const tr = D.truthiness(val);
+            if (tr === false) return 'falsy';
+            if (val.kind === D.V.CONCRETE) return 'c:' + typeof val.value + ':' + String(val.value);
+            const normOid = (oid) => {
+              const tIdx = oid.indexOf('~');
+              return tIdx > 0 ? oid.slice(0, tIdx) : oid;
+            };
+            if (val.kind === D.V.OBJECT && val.objId) return 'obj:' + normOid(val.objId);
+            if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants) && val.variants.length > 0 &&
+                val.variants.every(u => u && u.kind === D.V.OBJECT && u.objId)) {
+              const first = normOid(val.variants[0].objId);
+              if (val.variants.every(u => normOid(u.objId) === first)) return 'obj:' + first;
+            }
+            return 'other:' + String(tr);
+          };
+          const symBuckets = new Map();
+          for (let ri = 0; ri < symBrandRows.length; ri++) {
+            const row = symBrandRows[ri];
+            const bk = symBrandBucketKey(row.val);
+            let b = symBuckets.get(bk);
+            if (!b) { b = { variants: [], vals: [] }; symBuckets.set(bk, b); }
+            b.variants.push(row.variant);
+            b.vals.push(row.val);
+          }
+          if (symBuckets.size >= 2 && symBuckets.size <= 4) {
+            const frozenPost = D.freezeState(curState);
+            const symSplits = [];
+            for (const b of symBuckets.values()) {
+              const bObj = b.variants.length === 1 ? b.variants[0] : D.disjunct(b.variants, obj.provenance || loc);
+              const bVal = b.vals.length === 1 ? b.vals[0] : D.joinMany(b.vals, ctx.typeDB);
+              symSplits.push(D.setReg(D.refineReg(frozenPost, instr.object, bObj), instr.dest, bVal));
+            }
+            ctx.step.callSplitStates = symSplits;
+            return symSplits[0];
+          }
+        }
+        if (dedup && dedup.impreciseBuf.length > 0) {
+          let joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
+          if (bufRecvVia) joinedImp = attachViaIfFlowCarrier(joinedImp, bufRecvVia);
+          const a = ctx.assumptions.raise(
+            REASONS.UNIMPLEMENTED,
+            'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
+            loc
+          );
+          collected.push(D.withAssumptionIds(joinedImp, [a.id]));
+        }
+        if (dedup && dedup.directBuf.length > 0) {
+          for (let di = 0; di < dedup.directBuf.length; di++) {
+            const dv = dedup.directBuf[di];
+            collected.push(bufRecvVia ? attachViaIfFlowCarrier(dv, bufRecvVia) : dv);
+          }
+        }
+        const disjOut = D.setReg(curState, instr.dest, collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : D.bottom());
+        const finishDisjPostSplit = (outSt) => {
+          if (allDynCovered && dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
+            return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+          }
+          if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(outSt) &&
+              outSt.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
+            return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+          }
+          return recordPureDynRead(outSt);
+        };
+        const splitDisj = maybeSplitSpecialProtoKeyRead(disjOut);
+        if (splitDisj && typeof splitDisj.then === 'function') {
+          return splitDisj.then((sp) => sp || finishDisjPostSplit(disjOut));
+        }
+        if (splitDisj) return splitDisj;
+        return finishDisjPostSplit(disjOut);
+      };
+      const recordVariantOutcome = (variant, vVia, impBefore, dirBefore, stOut) => {
+        if (vVia && dedup && (dedup.impreciseBuf.length > impBefore || dedup.directBuf.length > dirBefore)) {
+          bufRecvVia = D.mergeVia(bufRecvVia, vVia);
+        }
+        const v = D.getReg(stOut, instr.dest);
+        if (v && v.kind !== D.V.BOTTOM) {
+          const taggedV = vVia ? attachViaIfFlowCarrier(v, vVia) : v;
+          collected.push(taggedV);
+          if (symBrandRows) symBrandRows.push({ variant, val: taggedV });
+        }
+      };
+      let handedToAsync = false;
       try {
-        for (const variant of iterVariants) {
+        for (let vi = 0; vi < iterVariants.length; vi++) {
+          const variant = iterVariants[vi];
           const vVia = (variant && variant._via && variant._via.length > 0) ? variant._via : null;
           const covId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(variant) : null;
           if (covId && dynEntry.coveredObjIds.indexOf(covId) !== -1) {
@@ -141206,89 +141340,50 @@ function createGetIndex(deps, hooks) {
           }
           const impBefore = dedup ? dedup.impreciseBuf.length : 0;
           const dirBefore = dedup ? dedup.directBuf.length : 0;
-          newState = await indexLookupForVariant(ctx, newState, variant, instr, loc, key);
-          if (vVia && dedup && (dedup.impreciseBuf.length > impBefore || dedup.directBuf.length > dirBefore)) {
-            bufRecvVia = D.mergeVia(bufRecvVia, vVia);
+          const stepRes = indexLookupForVariant(ctx, newState, variant, instr, loc, key);
+          if (stepRes && typeof stepRes.then === 'function') {
+            handedToAsync = true;
+            return (async () => {
+              try {
+                newState = await stepRes;
+                recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+                for (let vj = vi + 1; vj < iterVariants.length; vj++) {
+                  const v2 = iterVariants[vj];
+                  const v2Via = (v2 && v2._via && v2._via.length > 0) ? v2._via : null;
+                  const c2Id = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(v2) : null;
+                  if (c2Id && dynEntry.coveredObjIds.indexOf(c2Id) !== -1) {
+                    if (!usedDynCovered || v2Via) {
+                      usedDynCovered = true;
+                      if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
+                        collected.push(v2Via ? attachViaIfFlowCarrier(dynEntry.val, v2Via) : dynEntry.val);
+                      }
+                    }
+                    continue;
+                  }
+                  allDynCovered = false;
+                  if (dedup && newState.heap !== dedup.heap) {
+                    dedup.heap = newState.heap;
+                    dedup.seen.clear();
+                    dedup.objSeen.clear();
+                  }
+                  const iB2 = dedup ? dedup.impreciseBuf.length : 0;
+                  const dB2 = dedup ? dedup.directBuf.length : 0;
+                  newState = await indexLookupForVariant(ctx, newState, v2, instr, loc, key);
+                  recordVariantOutcome(v2, v2Via, iB2, dB2, newState);
+                }
+              } finally {
+                ctx.step.idxProtoDedup = prevDedup;
+              }
+              return finishDisjunctGetIndex(newState);
+            })();
           }
-          const v = D.getReg(newState, instr.dest);
-          if (v && v.kind !== D.V.BOTTOM) {
-            const taggedV = vVia ? attachViaIfFlowCarrier(v, vVia) : v;
-            collected.push(taggedV);
-            if (symBrandRows) symBrandRows.push({ variant, val: taggedV });
-          }
+          newState = stepRes;
+          recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
         }
       } finally {
-        ctx.step.idxProtoDedup = prevDedup;
+        if (!handedToAsync) ctx.step.idxProtoDedup = prevDedup;
       }
-      if (symBrandRows && symBrandRows.length >= 2 && !usedDynCovered &&
-          newState.heap === state.heap && !D.isDefiniteThrow(newState) &&
-          (!dedup || (dedup.impreciseBuf.length === 0 && dedup.directBuf.length === 0))) {
-        const symBrandBucketKey = (val) => {
-          const tr = D.truthiness(val);
-          if (tr === false) return 'falsy';
-          if (val.kind === D.V.CONCRETE) return 'c:' + typeof val.value + ':' + String(val.value);
-          const normOid = (oid) => {
-            const tIdx = oid.indexOf('~');
-            return tIdx > 0 ? oid.slice(0, tIdx) : oid;
-          };
-          if (val.kind === D.V.OBJECT && val.objId) return 'obj:' + normOid(val.objId);
-          if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants) && val.variants.length > 0 &&
-              val.variants.every(u => u && u.kind === D.V.OBJECT && u.objId)) {
-            const first = normOid(val.variants[0].objId);
-            if (val.variants.every(u => normOid(u.objId) === first)) return 'obj:' + first;
-          }
-          return 'other:' + String(tr);
-        };
-        const symBuckets = new Map();
-        for (let ri = 0; ri < symBrandRows.length; ri++) {
-          const row = symBrandRows[ri];
-          const bk = symBrandBucketKey(row.val);
-          let b = symBuckets.get(bk);
-          if (!b) { b = { variants: [], vals: [] }; symBuckets.set(bk, b); }
-          b.variants.push(row.variant);
-          b.vals.push(row.val);
-        }
-        if (symBuckets.size >= 2 && symBuckets.size <= 4) {
-          const frozenPost = D.freezeState(newState);
-          const symSplits = [];
-          for (const b of symBuckets.values()) {
-            const bObj = b.variants.length === 1 ? b.variants[0] : D.disjunct(b.variants, obj.provenance || loc);
-            const bVal = b.vals.length === 1 ? b.vals[0] : D.joinMany(b.vals, ctx.typeDB);
-            symSplits.push(D.setReg(D.refineReg(frozenPost, instr.object, bObj), instr.dest, bVal));
-          }
-          ctx.step.callSplitStates = symSplits;
-          return symSplits[0];
-        }
-      }
-      if (dedup && dedup.impreciseBuf.length > 0) {
-        let joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
-        if (bufRecvVia) joinedImp = attachViaIfFlowCarrier(joinedImp, bufRecvVia);
-        const a = ctx.assumptions.raise(
-          REASONS.UNIMPLEMENTED,
-          'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
-          loc
-        );
-        collected.push(D.withAssumptionIds(joinedImp, [a.id]));
-      }
-      if (dedup && dedup.directBuf.length > 0) {
-        for (let di = 0; di < dedup.directBuf.length; di++) {
-          const dv = dedup.directBuf[di];
-          collected.push(bufRecvVia ? attachViaIfFlowCarrier(dv, bufRecvVia) : dv);
-        }
-      }
-      let disjOut = D.setReg(newState, instr.dest, collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : D.bottom());
-      const splitDisj = await maybeSplitSpecialProtoKeyRead(disjOut);
-      if (splitDisj) return splitDisj;
-      if (allDynCovered && dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
-        disjOut = D.addDynIdxSameValReg(disjOut, dynKeyHit, instr.dest);
-        return disjOut;
-      }
-      if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(disjOut) &&
-          disjOut.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
-        disjOut = D.addDynIdxSameValReg(disjOut, dynKeyHit, instr.dest);
-        return disjOut;
-      }
-      return recordPureDynRead(disjOut);
+      return finishDisjunctGetIndex(newState);
     }
     const singleObjVia = (obj && obj._via && obj._via.length > 0) ? obj._via : null;
     const singleCovId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds)
@@ -141309,20 +141404,31 @@ function createGetIndex(deps, hooks) {
       }
       return hitSt;
     }
-    let singleOut = await indexLookupForVariant(ctx, state, obj, instr, loc, key);
-    if (singleObjVia) {
-      const sv = D.getReg(singleOut, instr.dest);
-      const taggedSv = attachViaIfFlowCarrier(sv, singleObjVia);
-      if (taggedSv !== sv) singleOut = D.setReg(singleOut, instr.dest, taggedSv);
+    const finishSingleGetIndex = (singleOut) => {
+      if (singleObjVia) {
+        const sv = D.getReg(singleOut, instr.dest);
+        const taggedSv = attachViaIfFlowCarrier(sv, singleObjVia);
+        if (taggedSv !== sv) singleOut = D.setReg(singleOut, instr.dest, taggedSv);
+      }
+      const finishSinglePostSplit = (outSt) => {
+        if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(outSt) &&
+            outSt.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
+          return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+        }
+        return recordPureDynRead(outSt);
+      };
+      const splitSingle = maybeSplitSpecialProtoKeyRead(singleOut);
+      if (splitSingle && typeof splitSingle.then === 'function') {
+        return splitSingle.then((sp) => sp || finishSinglePostSplit(singleOut));
+      }
+      if (splitSingle) return splitSingle;
+      return finishSinglePostSplit(singleOut);
+    };
+    const singleRes = indexLookupForVariant(ctx, state, obj, instr, loc, key);
+    if (singleRes && typeof singleRes.then === 'function') {
+      return singleRes.then(finishSingleGetIndex);
     }
-    const splitSingle = await maybeSplitSpecialProtoKeyRead(singleOut);
-    if (splitSingle) return splitSingle;
-    if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(singleOut) &&
-        singleOut.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
-      singleOut = D.addDynIdxSameValReg(singleOut, dynKeyHit, instr.dest);
-      return singleOut;
-    }
-    return recordPureDynRead(singleOut);
+    return finishSingleGetIndex(singleRes);
   }
 
   // A JSON-decoded opaque Object/Array receiver whose pure reads a `dynIdx`
@@ -141395,7 +141501,7 @@ function createGetIndex(deps, hooks) {
     return matched;
   }
 
-  async function indexLookupForVariant(ctx, state, obj, instr, loc, resolvedKey) {
+  function indexLookupForVariant(ctx, state, obj, instr, loc, resolvedKey) {
     const key = resolvedKey !== undefined ? resolvedKey : D.getReg(state, instr.key);
     if (!obj || obj.kind === D.V.BOTTOM || !key || key.kind === D.V.BOTTOM) {
       return D.setReg(state, instr.dest, D.bottom());
@@ -141425,46 +141531,50 @@ function createGetIndex(deps, hooks) {
     if (obj && obj.kind === D.V.OBJECT && obj.objId) {
       const pCell = D.overlayGetRaw(state.heap, obj.objId);
       if (pCell && pCell.kind === 'Proxy') {
-        const chain = resolveProxyChain(state, obj, 'get');
-        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-          return D.setReg(state, instr.dest, D.bottom());
-        }
-        if (chain.revoked) state = markMayThrow(state);
-        let outState = null;
-        let outVal = null;
-        const trapKey = toProxyTrapKey(ctx, state, key, loc);
-        for (const tr of chain.traps) {
-          const r = await invokeCalleeValue(
-            ctx, state, instr, tr.trap, tr.handler,
-            [tr.target, trapKey, tr.proxy], loc
-          );
-          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-        }
-        for (const tgt of chain.targets) {
-          const st2 = await indexLookupForVariant(ctx, state, tgt, instr, loc, key);
-          const v2 = D.getReg(st2, instr.dest);
-          outState = outState ? D.joinStates(outState, st2, ctx.typeDB) : st2;
-          outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
-        }
-        if (outState) {
-          return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
-        }
-        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+        return (async () => {
+          const chain = resolveProxyChain(state, obj, 'get');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return D.setReg(state, instr.dest, D.bottom());
+          }
+          if (chain.revoked) state = markMayThrow(state);
+          let outState = null;
+          let outVal = null;
+          const trapKey = toProxyTrapKey(ctx, state, key, loc);
+          for (const tr of chain.traps) {
+            const r = await invokeCalleeValue(
+              ctx, state, instr, tr.trap, tr.handler,
+              [tr.target, trapKey, tr.proxy], loc
+            );
+            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          }
+          for (const tgt of chain.targets) {
+            const st2 = await indexLookupForVariant(ctx, state, tgt, instr, loc, key);
+            const v2 = D.getReg(st2, instr.dest);
+            outState = outState ? D.joinStates(outState, st2, ctx.typeDB) : st2;
+            outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
+          }
+          if (outState) {
+            return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
+          }
+          return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+        })();
       }
     }
 
     if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0 &&
         key.variants.every(kv => kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' && kv.symbolName)) {
-      let accState = state;
-      const vals = [];
-      for (let ki = 0; ki < key.variants.length; ki++) {
-        accState = await indexLookupForVariant(ctx, accState, obj, instr, loc, key.variants[ki]);
-        const v = D.getReg(accState, instr.dest);
-        if (v && v.kind !== D.V.BOTTOM) vals.push(v);
-      }
-      return D.setReg(accState, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+      return (async () => {
+        let accState = state;
+        const vals = [];
+        for (let ki = 0; ki < key.variants.length; ki++) {
+          accState = await indexLookupForVariant(ctx, accState, obj, instr, loc, key.variants[ki]);
+          const v = D.getReg(accState, instr.dest);
+          if (v && v.kind !== D.V.BOTTOM) vals.push(v);
+        }
+        return D.setReg(accState, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+      })();
     }
 
     const exactKStr = exactStrKey(key);
@@ -141481,29 +141591,31 @@ function createGetIndex(deps, hooks) {
         isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key);
       const getters = accessorClosures(state, obj, 'get', keyStr, isSymKey ? 'symbol' : 'field');
       if (getters.length > 0) {
-        let joined = null;
-        let newState = state;
-        for (const getter of getters) {
-          const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
-          newState = r.state;
-          const v = r.value || D.concrete(undefined, undefined, loc);
-          if (v && v.kind !== D.V.BOTTOM) {
-            joined = joined ? D.join(joined, v) : v;
+        return (async () => {
+          let joined = null;
+          let newState = state;
+          for (const getter of getters) {
+            const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
+            newState = r.state;
+            const v = r.value || D.concrete(undefined, undefined, loc);
+            if (v && v.kind !== D.V.BOTTOM) {
+              joined = joined ? D.join(joined, v) : v;
+            }
           }
-        }
-        if (getters.mayMiss) {
-          const fv = propLookupForVariant(ctx, newState, obj, {
-            object: instr.object,
-            propName: keyStr,
-            propKind: isSymKey ? 'symbol' : undefined,
-            dest: instr.dest,
-            keyInBounds: keyInBounds1,
-          }, loc);
-          if (fv && fv.kind !== D.V.BOTTOM) {
-            joined = joined ? D.join(joined, fv) : fv;
+          if (getters.mayMiss) {
+            const fv = propLookupForVariant(ctx, newState, obj, {
+              object: instr.object,
+              propName: keyStr,
+              propKind: isSymKey ? 'symbol' : undefined,
+              dest: instr.dest,
+              keyInBounds: keyInBounds1,
+            }, loc);
+            if (fv && fv.kind !== D.V.BOTTOM) {
+              joined = joined ? D.join(joined, fv) : fv;
+            }
           }
-        }
-        return D.setReg(newState, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          return D.setReg(newState, instr.dest, joined || D.concrete(undefined, undefined, loc));
+        })();
       }
       const v = propLookupForVariant(ctx, state, obj, {
         object: instr.object,
@@ -141674,31 +141786,53 @@ function createGetIndex(deps, hooks) {
         };
         if (hasOwn(STD_CLOSED_PROTOS, bpType) && key && key.kind !== D.V.BOTTOM) {
           if (key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
-            const collected = [];
-            let newState = state;
-            for (const kv of key.values) {
-              const ks = String(kv);
-              const getters = accessorClosures(newState, obj, 'get', ks, 'field');
-              if (getters.length > 0) {
-                for (const getter of getters) {
-                  const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
-                  newState = r.state;
-                  collected.push(r.value || D.concrete(undefined, undefined, loc));
-                }
-                if (getters.mayMiss) {
-                  collected.push(propLookupForVariant(ctx, newState, obj, {
-                    object: instr.object, propName: ks, dest: instr.dest,
-                  }, loc));
-                }
-              } else {
-                collected.push(propLookupForVariant(ctx, newState, obj, {
-                  object: instr.object, propName: ks, dest: instr.dest,
-                }, loc));
+            let hasBpGetter = false;
+            for (let ki = 0; ki < key.values.length; ki++) {
+              if (accessorClosures(state, obj, 'get', String(key.values[ki]), 'field').length > 0) {
+                hasBpGetter = true;
+                break;
               }
+            }
+            if (hasBpGetter) {
+              return (async () => {
+                const collected = [];
+                let newState = state;
+                for (const kv of key.values) {
+                  const ks = String(kv);
+                  const getters = accessorClosures(newState, obj, 'get', ks, 'field');
+                  if (getters.length > 0) {
+                    for (const getter of getters) {
+                      const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
+                      newState = r.state;
+                      collected.push(r.value || D.concrete(undefined, undefined, loc));
+                    }
+                    if (getters.mayMiss) {
+                      collected.push(propLookupForVariant(ctx, newState, obj, {
+                        object: instr.object, propName: ks, dest: instr.dest,
+                      }, loc));
+                    }
+                  } else {
+                    collected.push(propLookupForVariant(ctx, newState, obj, {
+                      object: instr.object, propName: ks, dest: instr.dest,
+                    }, loc));
+                  }
+                }
+                if (collected.length > 0) {
+                  const joined = D.joinMany(collected, ctx.typeDB);
+                  if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+                }
+                return D.setReg(newState, instr.dest, D.bottom());
+              })();
+            }
+            const collected = [];
+            for (const kv of key.values) {
+              collected.push(propLookupForVariant(ctx, state, obj, {
+                object: instr.object, propName: String(kv), dest: instr.dest,
+              }, loc));
             }
             if (collected.length > 0) {
               const joined = D.joinMany(collected, ctx.typeDB);
-              if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+              if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(state, instr.dest, joined);
             }
           }
           const keyCouldBeSymBp = indexKeyCouldBeSymbol(ctx, state, key);
@@ -141971,25 +142105,45 @@ function createGetIndex(deps, hooks) {
 
         // Case 2: OneOf key.
         if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
-          const collected = [];
-          let newState = state;
-          for (const kv of key.values) {
-            const ks = String(kv);
-            const getters = accessorClosures(newState, obj, 'get', ks, 'field');
-            if (getters.length > 0) {
-              for (const getter of getters) {
-                const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
-                newState = r.state;
-                collected.push(r.value || D.concrete(undefined, undefined, loc));
-              }
-              if (getters.mayMiss) collected.push(lookup(ks));
-            } else {
-              collected.push(lookup(ks));
+          let hasOneOfGetter = false;
+          for (let ki = 0; ki < key.values.length; ki++) {
+            if (accessorClosures(state, obj, 'get', String(key.values[ki]), 'field').length > 0) {
+              hasOneOfGetter = true;
+              break;
             }
+          }
+          if (hasOneOfGetter) {
+            return (async () => {
+              const collected = [];
+              let newState = state;
+              for (const kv of key.values) {
+                const ks = String(kv);
+                const getters = accessorClosures(newState, obj, 'get', ks, 'field');
+                if (getters.length > 0) {
+                  for (const getter of getters) {
+                    const r = await invokeAccessor(ctx, newState, getter, obj, [], loc);
+                    newState = r.state;
+                    collected.push(r.value || D.concrete(undefined, undefined, loc));
+                  }
+                  if (getters.mayMiss) collected.push(lookup(ks));
+                } else {
+                  collected.push(lookup(ks));
+                }
+              }
+              if (collected.length > 0) {
+                const joined = D.joinMany(collected, ctx.typeDB);
+                if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+              }
+              return D.setReg(newState, instr.dest, D.bottom());
+            })();
+          }
+          const collected = [];
+          for (const kv of key.values) {
+            collected.push(lookup(String(kv)));
           }
           if (collected.length > 0) {
             const joined = D.joinMany(collected, ctx.typeDB);
-            if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(newState, instr.dest, joined);
+            if (joined && joined.kind !== D.V.BOTTOM) return D.setReg(state, instr.dest, joined);
           }
         }
 
@@ -142158,6 +142312,7 @@ function createGetIndex(deps, hooks) {
           if (!fv) continue;
           collected.push(fv);
         }
+        let pendingGetters = null;
         if (cell.getters) {
           for (const gk in cell.getters) {
             if (isArrayCell && gk === 'length') continue;
@@ -142173,24 +142328,8 @@ function createGetIndex(deps, hooks) {
               if (!gv || gv.kind === D.V.BOTTOM) continue;
               if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
                 invokedAny = true;
-                const savedGetterThrew = ctx.step.instrThrew;
-                ctx.step.instrThrew = false;
-                const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
-                const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
-                ctx.step.instrThrew = savedGetterThrew;
-                if (gr.state && gr.state !== state) {
-                  if (gDefThrow) {
-                    const pt = gr.state.throws && gr.state.throws.pending;
-                    let nonDef = D.setMayThrow(D.clearThrows(gr.state), true);
-                    if (pt && pt.kind !== D.V.BOTTOM) nonDef = D.addPendingThrown(nonDef, pt, ctx.typeDB);
-                    state = D.joinStates(state, nonDef, ctx.typeDB);
-                  } else {
-                    state = D.joinStates(state, gr.state, ctx.typeDB);
-                  }
-                }
-                if (gr.value && gr.value.kind !== D.V.BOTTOM) {
-                  collected.push(gr.value);
-                }
+                if (!pendingGetters) pendingGetters = [];
+                pendingGetters.push({ gv, isBuiltinPid: false, pid: null, pk: null });
               } else if (!(gv.kind === D.V.CONCRETE && gv.value === undefined)) {
                 hasNonClosure = true;
               }
@@ -142392,25 +142531,8 @@ function createGetIndex(deps, hooks) {
                     if (!gv || gv.kind === D.V.BOTTOM) continue;
                     if (gv.kind === D.V.CLOSURE || gv.kind === D.V.BOUND_METHOD || gv.boundCall) {
                       invokedAny = true;
-                      const savedGetterThrew = ctx.step.instrThrew;
-                      ctx.step.instrThrew = false;
-                      const gr = await invokeAccessor(ctx, state, gv, obj, [], loc);
-                      const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
-                      ctx.step.instrThrew = savedGetterThrew;
-                      if (gr.state && gr.state !== state) {
-                        if (gDefThrow) {
-                          const pt = gr.state.throws && gr.state.throws.pending;
-                          let nonDef = D.setMayThrow(D.clearThrows(gr.state), true);
-                          if (pt && pt.kind !== D.V.BOTTOM) nonDef = D.addPendingThrown(nonDef, pt, ctx.typeDB);
-                          state = D.joinStates(state, nonDef, ctx.typeDB);
-                        } else {
-                          state = D.joinStates(state, gr.state, ctx.typeDB);
-                        }
-                      }
-                      if (gr.value && gr.value.kind !== D.V.BOTTOM) {
-                        const retV = isBuiltinPid ? tagProtoPollutionRead(ctx, gr.value, pid, pk, loc) : gr.value;
-                        collected.push(retV);
-                      }
+                      if (!pendingGetters) pendingGetters = [];
+                      pendingGetters.push({ gv, isBuiltinPid, pid, pk });
                     } else if (!(gv.kind === D.V.CONCRETE && gv.value === undefined)) {
                       hasNonClosure = true;
                     }
@@ -142500,47 +142622,91 @@ function createGetIndex(deps, hooks) {
         if (D.cellMeta(cell, 'urlParamsBacked')) {
           collected.push(D.opaque(obj.assumptionIds || [], 'String', loc, ['url']));
         }
-        if (collected.length > 0) {
-          if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
-            collected.push(D.concrete(undefined, undefined, loc));
+        const finishCase4 = () => {
+          if (collected.length > 0) {
+            if (isArrayCell || cell.kind === 'Object' || cell.kind === 'object') {
+              collected.push(D.concrete(undefined, undefined, loc));
+            }
+            const bulk = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.key === key &&
+              ctx.step.idxProtoDedup.impreciseBuf ? ctx.step.idxProtoDedup : null;
+            if (bulk) {
+              for (let ci = 0; ci < collected.length; ci++) {
+                const cv = collected[ci];
+                if (cv && cv.kind !== D.V.BOTTOM && !bulk.impreciseSeen.has(cv)) {
+                  bulk.impreciseSeen.add(cv);
+                  bulk.impreciseBuf.push(cv);
+                }
+              }
+              return D.setReg(state, instr.dest, D.bottom());
+            }
+            const joined = D.joinMany(collected, ctx.typeDB);
+            const a = ctx.assumptions.raise(
+              REASONS.UNIMPLEMENTED,
+              'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
+              loc
+            );
+            const withIds = D.withAssumptionIds(joined, [a.id]);
+            return D.setReg(state, instr.dest, withIds);
           }
-          const bulk = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.key === key &&
-            ctx.step.idxProtoDedup.impreciseBuf ? ctx.step.idxProtoDedup : null;
-          if (bulk) {
-            for (let ci = 0; ci < collected.length; ci++) {
-              const cv = collected[ci];
-              if (cv && cv.kind !== D.V.BOTTOM && !bulk.impreciseSeen.has(cv)) {
-                bulk.impreciseSeen.add(cv);
-                bulk.impreciseBuf.push(cv);
+          if ((cell.kind === 'String' || cell.kind === 'Number' || cell.kind === 'Boolean') &&
+              !builtinProtoHasOpaqueMeta(state, cell.kind)) {
+            const boxPrim = primIndexLookup(ctx, state, obj, cell.kind, key, loc);
+            if (boxPrim) return D.setReg(state, instr.dest, boxPrim);
+          }
+          if (protoDedupHit) {
+            return D.setReg(state, instr.dest,
+              (isArrayCell || cell.kind === 'Object' || cell.kind === 'object')
+                ? D.concrete(undefined, undefined, loc) : D.bottom());
+          }
+          // Empty array / plain object cell with no matching own or inherited
+          // properties after walking the prototype chain yields `undefined`.
+          if ((isArrayCell || ((cell.kind === 'Object' || cell.kind === 'object') && !cell.protoUnknown)) &&
+              !(obj.labels && obj.labels.size > 0)) {
+            return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+          }
+          return null;
+        };
+        if (pendingGetters && pendingGetters.length > 0) {
+          return (async () => {
+            const preGetterState = state;
+            for (let pgi = 0; pgi < pendingGetters.length; pgi++) {
+              const pg = pendingGetters[pgi];
+              const savedGetterThrew = ctx.step.instrThrew;
+              ctx.step.instrThrew = false;
+              const gr = await invokeAccessor(ctx, preGetterState, pg.gv, obj, [], loc);
+              const gDefThrow = !!(ctx.step.instrThrew || (gr.state && D.isDefiniteThrow(gr.state)));
+              ctx.step.instrThrew = savedGetterThrew;
+              if (gr.state && gr.state !== preGetterState) {
+                if (gDefThrow) {
+                  const pt = gr.state.throws && gr.state.throws.pending;
+                  let nonDef = D.setMayThrow(D.clearThrows(gr.state), true);
+                  if (pt && pt.kind !== D.V.BOTTOM) nonDef = D.addPendingThrown(nonDef, pt, ctx.typeDB);
+                  state = D.joinStates(state, nonDef, ctx.typeDB);
+                } else {
+                  state = D.joinStates(state, gr.state, ctx.typeDB);
+                }
+              }
+              if (gr.value && gr.value.kind !== D.V.BOTTOM) {
+                const retV = pg.isBuiltinPid ? tagProtoPollutionRead(ctx, gr.value, pg.pid, pg.pk, loc) : gr.value;
+                collected.push(retV);
               }
             }
-            return D.setReg(state, instr.dest, D.bottom());
-          }
-          const joined = D.joinMany(collected, ctx.typeDB);
-          const a = ctx.assumptions.raise(
-            REASONS.UNIMPLEMENTED,
-            'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
-            loc
-          );
-          const withIds = D.withAssumptionIds(joined, [a.id]);
-          return D.setReg(state, instr.dest, withIds);
+            const out4 = finishCase4();
+            if (out4) return out4;
+            const a = ctx.assumptions.raise(
+              REASONS.UNIMPLEMENTED,
+              'computed index access with unresolved target or key — may-be lattice did not narrow the dispatch',
+              loc
+            );
+            const chainIds = [a.id];
+            if (obj && obj.assumptionIds) {
+              for (const id of obj.assumptionIds) chainIds.push(id);
+            }
+            return D.setReg(state, instr.dest, D.opaque(chainIds, null, loc, obj && obj.labels));
+          })();
         }
-        if ((cell.kind === 'String' || cell.kind === 'Number' || cell.kind === 'Boolean') &&
-            !builtinProtoHasOpaqueMeta(state, cell.kind)) {
-          const boxPrim = primIndexLookup(ctx, state, obj, cell.kind, key, loc);
-          if (boxPrim) return D.setReg(state, instr.dest, boxPrim);
-        }
-        if (protoDedupHit) {
-          return D.setReg(state, instr.dest,
-            (isArrayCell || cell.kind === 'Object' || cell.kind === 'object')
-              ? D.concrete(undefined, undefined, loc) : D.bottom());
-        }
-        // Empty array / plain object cell with no matching own or inherited
-        // properties after walking the prototype chain yields `undefined`.
-        if ((isArrayCell || ((cell.kind === 'Object' || cell.kind === 'object') && !cell.protoUnknown)) &&
-            !(obj.labels && obj.labels.size > 0)) {
-          return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
-        }
+        const out4 = finishCase4();
+        if (out4) return out4;
       }
     }
 
@@ -148088,16 +148254,21 @@ function createSetIndex(deps, hooks) {
     return replaceHeapCell(cur, targetId, Object.freeze(nextObj), false);
   }
 
-  async function applySetIndex(ctx, state, instr) {
+  function applySetIndex(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = unwrapPromiseValue(D.getReg(state, instr.object));
-    let key = D.getReg(state, instr.key);
+    const key = D.getReg(state, instr.key);
     const val = D.getReg(state, instr.value);
     if (key && key.kind === D.V.OBJECT && key.objId) {
-      const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-      state = kr.state;
-      if (kr.value && kr.value !== key) key = kr.value;
+      return (async () => {
+        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+        return applySetIndexPostCoerce(ctx, kr.state, instr, obj, (kr.value && kr.value !== key) ? kr.value : key, val, loc);
+      })();
     }
+    return applySetIndexPostCoerce(ctx, state, instr, obj, key, val, loc);
+  }
+
+  function applySetIndexPostCoerce(ctx, state, instr, obj, key, val, loc) {
     // Snapshot pre-write dynIdx entry BEFORE heap mutations run: within a
     // block `state` is transient (`!state._frozen`), so `writeHeapField`/
     // `writeHeapMeta` invalidate `state.dynIdx` in-place during the loop below.
@@ -148140,7 +148311,17 @@ function createSetIndex(deps, hooks) {
             : (instr.accessorKind === 'set' ? 'setter' : undefined);
         }
         for (let ki = 0; ki < rawKeys.length; ki++) {
-          state = await writePropCore(ctx, state, obj, rawKeys[ki], val, loc, weak, propKind);
+          const wRes = writePropCore(ctx, state, obj, rawKeys[ki], val, loc, weak, propKind);
+          if (wRes && typeof wRes.then === 'function') {
+            return (async () => {
+              let curSt = await wRes;
+              for (let kj = ki + 1; kj < rawKeys.length; kj++) {
+                curSt = await writePropCore(ctx, curSt, obj, rawKeys[kj], val, loc, weak, propKind);
+              }
+              return curSt;
+            })();
+          }
+          state = wRes;
         }
         return state;
       }
@@ -148167,7 +148348,7 @@ function createSetIndex(deps, hooks) {
     };
     const exactKStr = exactStrKey(key);
     if (exactKStr !== null) {
-      return await writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
+      return writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
     }
     if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
       // Fast batch write when receiver is a single plain heap object or closure
@@ -148291,8 +148472,18 @@ function createSetIndex(deps, hooks) {
         }
       }
       let cur = state;
-      for (const kv of key.values) {
-        cur = await writePropCore(ctx, cur, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+      for (let ki = 0; ki < key.values.length; ki++) {
+        const wRes = writePropCore(ctx, cur, obj, String(key.values[ki]), val, loc, true, undefined, undefined, defineOwnOnly);
+        if (wRes && typeof wRes.then === 'function') {
+          return (async () => {
+            let curSt = await wRes;
+            for (let kj = ki + 1; kj < key.values.length; kj++) {
+              curSt = await writePropCore(ctx, curSt, obj, String(key.values[kj]), val, loc, true, undefined, undefined, defineOwnOnly);
+            }
+            return curSt;
+          })();
+        }
+        cur = wRes;
       }
       return cur;
     }
@@ -148346,7 +148537,7 @@ function createSetIndex(deps, hooks) {
           }
         }
       }
-      return await writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
+      return writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
     }
     if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants)) {
       const symVars = [];
@@ -148358,28 +148549,33 @@ function createSetIndex(deps, hooks) {
         else nonSymVars.push(kv);
       }
       if (symVars.length > 0) {
-        const symWeak = nonSymVars.length > 0 || symVars.length > 1;
-        for (let si = 0; si < symVars.length; si++) {
-          const sv = symVars[si];
-          state = await writePropCore(ctx, state, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
-        }
-        if (nonSymVars.length === 0) return state;
-        const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
-        const restExact = exactStrKey(restKey);
-        if (restExact !== null) {
-          return await writePropCore(ctx, state, obj, restExact, val, loc, true, undefined, undefined, defineOwnOnly);
-        }
-        if (restKey && restKey.kind === D.V.ONE_OF && Array.isArray(restKey.values) && restKey.values.length > 0) {
-          let curD = state;
-          for (const kv of restKey.values) {
-            curD = await writePropCore(ctx, curD, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+        return (async () => {
+          let curSt = state;
+          const symWeak = nonSymVars.length > 0 || symVars.length > 1;
+          for (let si = 0; si < symVars.length; si++) {
+            const sv = symVars[si];
+            curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
           }
-          return curD;
-        }
-        key = restKey;
+          if (nonSymVars.length === 0) return curSt;
+          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
+          const restExact = exactStrKey(restKey);
+          if (restExact !== null) {
+            return await writePropCore(ctx, curSt, obj, restExact, val, loc, true, undefined, undefined, defineOwnOnly);
+          }
+          if (restKey && restKey.kind === D.V.ONE_OF && Array.isArray(restKey.values) && restKey.values.length > 0) {
+            let curD = curSt;
+            for (const kv of restKey.values) {
+              curD = await writePropCore(ctx, curD, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+            }
+            return curD;
+          }
+          return await finishUnresolvedSetIndex(curSt, restKey);
+        })();
       }
     }
+    return finishUnresolvedSetIndex(state, key);
 
+    function finishUnresolvedSetIndex(cur, key) {
     // Unresolved / interval / opaque key: raise assumption and
     // conservatively perform a weak write onto reachable heap
     // cells so taint written via `arr[idx] = h` is never dropped.
@@ -148390,7 +148586,7 @@ function createSetIndex(deps, hooks) {
     );
     const keyIsNumeric = !!(key && (key.kind === D.V.INTERVAL ||
       (key.kind === D.V.OPAQUE && key.typeName === 'Number')));
-    let cur = state;
+    let symPromise = null;
     if (!keyIsNumeric && indexKeyCouldBeSymbol(ctx, cur, key)) {
       let symTarget = obj;
       if (!defineOwnOnly && cur && cur.heap) {
@@ -148404,63 +148600,91 @@ function createSetIndex(deps, hooks) {
           : (nonProxyVars.length === 1 ? nonProxyVars[0] : D.disjunct(nonProxyVars, loc));
       }
       if (symTarget) {
-        cur = await writePropCore(ctx, cur, symTarget, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
+        const sRes = writePropCore(ctx, cur, symTarget, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
+        if (sRes && typeof sRes.then === 'function') symPromise = sRes;
+        else cur = sRes;
       }
     }
     const objVariants = D.disjunctVariants(obj).slice();
-    const seenProxyIds = new Set();
     const isSingleDomTarget = objVariants.length === 1;
     let cachedKeyMetaVal = null;
     const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
+    let hasProxyUnres = false;
+    if (!defineOwnOnly && !symPromise) {
+      for (let ovi = 0; ovi < objVariants.length; ovi++) {
+        const v = objVariants[ovi];
+        if (v && v.kind === D.V.OBJECT && v.objId) {
+          const c = D.overlayGetRaw(cur.heap, v.objId);
+          if (c && c.kind === 'Proxy') { hasProxyUnres = true; break; }
+        }
+      }
+    }
+    if (symPromise || hasProxyUnres) {
+      return (async () => {
+        if (symPromise) cur = await symPromise;
+        const seenProxyIds = new Set();
+        for (let ovi = 0; ovi < objVariants.length; ovi++) {
+          const variant = objVariants[ovi];
+          if (!variant) continue;
+          if (!defineOwnOnly && variant.kind === D.V.OBJECT && variant.objId) {
+            const cell = D.overlayGet(cur.heap, variant.objId);
+            if (cell && cell.kind === 'Proxy') {
+              if (seenProxyIds.has(variant.objId)) continue;
+              seenProxyIds.add(variant.objId);
+              const chain = resolveProxyChain(cur, variant, 'set');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                if (objVariants.length === 1) {
+                  return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
+                }
+                cur = markMayThrow(cur);
+                continue;
+              }
+              if (chain.revoked) cur = markMayThrow(cur);
+              const trapKey = toProxyTrapKey(ctx, cur, key, loc);
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(
+                  ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                  [tr.target, trapKey, val, tr.proxy], loc
+                );
+                cur = r.state;
+              }
+              for (const tgt of chain.targets) {
+                const tgtVars = D.disjunctVariants(tgt);
+                for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
+              }
+              continue;
+            }
+          }
+          cur = writeUnresolvedVariantSync(cur, variant);
+        }
+        return finishUnresolvedDynIdx(cur);
+      })();
+    }
     for (let ovi = 0; ovi < objVariants.length; ovi++) {
       const variant = objVariants[ovi];
       if (!variant) continue;
+      cur = writeUnresolvedVariantSync(cur, variant);
+    }
+    return finishUnresolvedDynIdx(cur);
+
+    function writeUnresolvedVariantSync(cur, variant) {
       if (variant.kind === D.V.BOUND_METHOD) {
-        cur = recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
-        continue;
+        return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
       }
       if (variant.kind === D.V.OPAQUE) {
         if (!variant.domCell && variant.typeName && PRIMITIVE_OPAQUE_TYPES.has(variant.typeName) &&
             !builtinProtoHasUnknown(cur, variant.typeName)) {
-          cur = markMayThrow(cur);
-          continue;
+          return markMayThrow(cur);
         }
         if (!keyIsNumeric && variant.typeName) {
           maybeEmitDynamicDomWriteSink(ctx, variant, val, loc, '<dynamic>');
         }
-        cur = recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
-        continue;
+        return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
       }
       const isFnDynTarget = (variant.kind === D.V.CLOSURE || !!variant.boundCall) && !!variant.fnCell;
-      if (variant.kind !== D.V.OBJECT && !isFnDynTarget) continue;
+      if (variant.kind !== D.V.OBJECT && !isFnDynTarget) return cur;
       const targetId = isFnDynTarget ? variant.fnCell : variant.objId;
       let cell = D.overlayGet(cur.heap, targetId);
-      if (!defineOwnOnly && !isFnDynTarget && cell && cell.kind === 'Proxy') {
-        if (seenProxyIds.has(targetId)) continue;
-        seenProxyIds.add(targetId);
-        const chain = resolveProxyChain(cur, variant, 'set');
-        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-          if (objVariants.length === 1) {
-            return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
-          }
-          cur = markMayThrow(cur);
-          continue;
-        }
-        if (chain.revoked) cur = markMayThrow(cur);
-        const trapKey = toProxyTrapKey(ctx, cur, key, loc);
-        for (const tr of chain.traps) {
-          const r = await invokeCalleeValue(
-            ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
-            [tr.target, trapKey, val, tr.proxy], loc
-          );
-          cur = r.state;
-        }
-        for (const tgt of chain.targets) {
-          const tgtVars = D.disjunctVariants(tgt);
-          for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
-        }
-        continue;
-      }
       if (isFnDynTarget && !cell) {
         cell = Object.freeze({
           kind: 'object',
@@ -148481,10 +148705,9 @@ function createSetIndex(deps, hooks) {
           cur = writeHeapCell(cur, targetId, cell);
         }
       }
-      if (!cell || !cell.fields) continue;
+      if (!cell || !cell.fields) return cur;
       if (cell.frozen) {
-        cur = markMayThrow(cur);
-        continue;
+        return markMayThrow(cur);
       }
       if (typeof targetId === 'string' && targetId.startsWith('builtin:') && !cell.nonExtensible) {
         recordProtoPollutionWrite(ctx, targetId, variant, null, key, val, loc);
@@ -148812,7 +149035,10 @@ function createSetIndex(deps, hooks) {
           }
         }
       }
+      return cur;
     }
+
+    function finishUnresolvedDynIdx(cur) {
     if (!defineOwnOnly) {
       const oRef = resolveDynRef(ctx, cur, instr.object);
       const kRef = resolveDynRef(ctx, cur, instr.key);
@@ -148835,6 +149061,8 @@ function createSetIndex(deps, hooks) {
       }
     }
     return cur;
+    }
+    }
   }
 
   return {

@@ -320,16 +320,21 @@ function createSetIndex(deps, hooks) {
     return replaceHeapCell(cur, targetId, Object.freeze(nextObj), false);
   }
 
-  async function applySetIndex(ctx, state, instr) {
+  function applySetIndex(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = unwrapPromiseValue(D.getReg(state, instr.object));
-    let key = D.getReg(state, instr.key);
+    const key = D.getReg(state, instr.key);
     const val = D.getReg(state, instr.value);
     if (key && key.kind === D.V.OBJECT && key.objId) {
-      const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-      state = kr.state;
-      if (kr.value && kr.value !== key) key = kr.value;
+      return (async () => {
+        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+        return applySetIndexPostCoerce(ctx, kr.state, instr, obj, (kr.value && kr.value !== key) ? kr.value : key, val, loc);
+      })();
     }
+    return applySetIndexPostCoerce(ctx, state, instr, obj, key, val, loc);
+  }
+
+  function applySetIndexPostCoerce(ctx, state, instr, obj, key, val, loc) {
     // Snapshot pre-write dynIdx entry BEFORE heap mutations run: within a
     // block `state` is transient (`!state._frozen`), so `writeHeapField`/
     // `writeHeapMeta` invalidate `state.dynIdx` in-place during the loop below.
@@ -372,7 +377,17 @@ function createSetIndex(deps, hooks) {
             : (instr.accessorKind === 'set' ? 'setter' : undefined);
         }
         for (let ki = 0; ki < rawKeys.length; ki++) {
-          state = await writePropCore(ctx, state, obj, rawKeys[ki], val, loc, weak, propKind);
+          const wRes = writePropCore(ctx, state, obj, rawKeys[ki], val, loc, weak, propKind);
+          if (wRes && typeof wRes.then === 'function') {
+            return (async () => {
+              let curSt = await wRes;
+              for (let kj = ki + 1; kj < rawKeys.length; kj++) {
+                curSt = await writePropCore(ctx, curSt, obj, rawKeys[kj], val, loc, weak, propKind);
+              }
+              return curSt;
+            })();
+          }
+          state = wRes;
         }
         return state;
       }
@@ -399,7 +414,7 @@ function createSetIndex(deps, hooks) {
     };
     const exactKStr = exactStrKey(key);
     if (exactKStr !== null) {
-      return await writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
+      return writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
     }
     if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
       // Fast batch write when receiver is a single plain heap object or closure
@@ -523,8 +538,18 @@ function createSetIndex(deps, hooks) {
         }
       }
       let cur = state;
-      for (const kv of key.values) {
-        cur = await writePropCore(ctx, cur, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+      for (let ki = 0; ki < key.values.length; ki++) {
+        const wRes = writePropCore(ctx, cur, obj, String(key.values[ki]), val, loc, true, undefined, undefined, defineOwnOnly);
+        if (wRes && typeof wRes.then === 'function') {
+          return (async () => {
+            let curSt = await wRes;
+            for (let kj = ki + 1; kj < key.values.length; kj++) {
+              curSt = await writePropCore(ctx, curSt, obj, String(key.values[kj]), val, loc, true, undefined, undefined, defineOwnOnly);
+            }
+            return curSt;
+          })();
+        }
+        cur = wRes;
       }
       return cur;
     }
@@ -578,7 +603,7 @@ function createSetIndex(deps, hooks) {
           }
         }
       }
-      return await writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
+      return writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
     }
     if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants)) {
       const symVars = [];
@@ -590,28 +615,33 @@ function createSetIndex(deps, hooks) {
         else nonSymVars.push(kv);
       }
       if (symVars.length > 0) {
-        const symWeak = nonSymVars.length > 0 || symVars.length > 1;
-        for (let si = 0; si < symVars.length; si++) {
-          const sv = symVars[si];
-          state = await writePropCore(ctx, state, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
-        }
-        if (nonSymVars.length === 0) return state;
-        const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
-        const restExact = exactStrKey(restKey);
-        if (restExact !== null) {
-          return await writePropCore(ctx, state, obj, restExact, val, loc, true, undefined, undefined, defineOwnOnly);
-        }
-        if (restKey && restKey.kind === D.V.ONE_OF && Array.isArray(restKey.values) && restKey.values.length > 0) {
-          let curD = state;
-          for (const kv of restKey.values) {
-            curD = await writePropCore(ctx, curD, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+        return (async () => {
+          let curSt = state;
+          const symWeak = nonSymVars.length > 0 || symVars.length > 1;
+          for (let si = 0; si < symVars.length; si++) {
+            const sv = symVars[si];
+            curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
           }
-          return curD;
-        }
-        key = restKey;
+          if (nonSymVars.length === 0) return curSt;
+          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
+          const restExact = exactStrKey(restKey);
+          if (restExact !== null) {
+            return await writePropCore(ctx, curSt, obj, restExact, val, loc, true, undefined, undefined, defineOwnOnly);
+          }
+          if (restKey && restKey.kind === D.V.ONE_OF && Array.isArray(restKey.values) && restKey.values.length > 0) {
+            let curD = curSt;
+            for (const kv of restKey.values) {
+              curD = await writePropCore(ctx, curD, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+            }
+            return curD;
+          }
+          return await finishUnresolvedSetIndex(curSt, restKey);
+        })();
       }
     }
+    return finishUnresolvedSetIndex(state, key);
 
+    function finishUnresolvedSetIndex(cur, key) {
     // Unresolved / interval / opaque key: raise assumption and
     // conservatively perform a weak write onto reachable heap
     // cells so taint written via `arr[idx] = h` is never dropped.
@@ -622,7 +652,7 @@ function createSetIndex(deps, hooks) {
     );
     const keyIsNumeric = !!(key && (key.kind === D.V.INTERVAL ||
       (key.kind === D.V.OPAQUE && key.typeName === 'Number')));
-    let cur = state;
+    let symPromise = null;
     if (!keyIsNumeric && indexKeyCouldBeSymbol(ctx, cur, key)) {
       let symTarget = obj;
       if (!defineOwnOnly && cur && cur.heap) {
@@ -636,63 +666,91 @@ function createSetIndex(deps, hooks) {
           : (nonProxyVars.length === 1 ? nonProxyVars[0] : D.disjunct(nonProxyVars, loc));
       }
       if (symTarget) {
-        cur = await writePropCore(ctx, cur, symTarget, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
+        const sRes = writePropCore(ctx, cur, symTarget, 'any', val, loc, true, 'symbol', undefined, defineOwnOnly);
+        if (sRes && typeof sRes.then === 'function') symPromise = sRes;
+        else cur = sRes;
       }
     }
     const objVariants = D.disjunctVariants(obj).slice();
-    const seenProxyIds = new Set();
     const isSingleDomTarget = objVariants.length === 1;
     let cachedKeyMetaVal = null;
     const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
+    let hasProxyUnres = false;
+    if (!defineOwnOnly && !symPromise) {
+      for (let ovi = 0; ovi < objVariants.length; ovi++) {
+        const v = objVariants[ovi];
+        if (v && v.kind === D.V.OBJECT && v.objId) {
+          const c = D.overlayGetRaw(cur.heap, v.objId);
+          if (c && c.kind === 'Proxy') { hasProxyUnres = true; break; }
+        }
+      }
+    }
+    if (symPromise || hasProxyUnres) {
+      return (async () => {
+        if (symPromise) cur = await symPromise;
+        const seenProxyIds = new Set();
+        for (let ovi = 0; ovi < objVariants.length; ovi++) {
+          const variant = objVariants[ovi];
+          if (!variant) continue;
+          if (!defineOwnOnly && variant.kind === D.V.OBJECT && variant.objId) {
+            const cell = D.overlayGet(cur.heap, variant.objId);
+            if (cell && cell.kind === 'Proxy') {
+              if (seenProxyIds.has(variant.objId)) continue;
+              seenProxyIds.add(variant.objId);
+              const chain = resolveProxyChain(cur, variant, 'set');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                if (objVariants.length === 1) {
+                  return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
+                }
+                cur = markMayThrow(cur);
+                continue;
+              }
+              if (chain.revoked) cur = markMayThrow(cur);
+              const trapKey = toProxyTrapKey(ctx, cur, key, loc);
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(
+                  ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                  [tr.target, trapKey, val, tr.proxy], loc
+                );
+                cur = r.state;
+              }
+              for (const tgt of chain.targets) {
+                const tgtVars = D.disjunctVariants(tgt);
+                for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
+              }
+              continue;
+            }
+          }
+          cur = writeUnresolvedVariantSync(cur, variant);
+        }
+        return finishUnresolvedDynIdx(cur);
+      })();
+    }
     for (let ovi = 0; ovi < objVariants.length; ovi++) {
       const variant = objVariants[ovi];
       if (!variant) continue;
+      cur = writeUnresolvedVariantSync(cur, variant);
+    }
+    return finishUnresolvedDynIdx(cur);
+
+    function writeUnresolvedVariantSync(cur, variant) {
       if (variant.kind === D.V.BOUND_METHOD) {
-        cur = recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
-        continue;
+        return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
       }
       if (variant.kind === D.V.OPAQUE) {
         if (!variant.domCell && variant.typeName && PRIMITIVE_OPAQUE_TYPES.has(variant.typeName) &&
             !builtinProtoHasUnknown(cur, variant.typeName)) {
-          cur = markMayThrow(cur);
-          continue;
+          return markMayThrow(cur);
         }
         if (!keyIsNumeric && variant.typeName) {
           maybeEmitDynamicDomWriteSink(ctx, variant, val, loc, '<dynamic>');
         }
-        cur = recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
-        continue;
+        return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
       }
       const isFnDynTarget = (variant.kind === D.V.CLOSURE || !!variant.boundCall) && !!variant.fnCell;
-      if (variant.kind !== D.V.OBJECT && !isFnDynTarget) continue;
+      if (variant.kind !== D.V.OBJECT && !isFnDynTarget) return cur;
       const targetId = isFnDynTarget ? variant.fnCell : variant.objId;
       let cell = D.overlayGet(cur.heap, targetId);
-      if (!defineOwnOnly && !isFnDynTarget && cell && cell.kind === 'Proxy') {
-        if (seenProxyIds.has(targetId)) continue;
-        seenProxyIds.add(targetId);
-        const chain = resolveProxyChain(cur, variant, 'set');
-        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-          if (objVariants.length === 1) {
-            return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
-          }
-          cur = markMayThrow(cur);
-          continue;
-        }
-        if (chain.revoked) cur = markMayThrow(cur);
-        const trapKey = toProxyTrapKey(ctx, cur, key, loc);
-        for (const tr of chain.traps) {
-          const r = await invokeCalleeValue(
-            ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
-            [tr.target, trapKey, val, tr.proxy], loc
-          );
-          cur = r.state;
-        }
-        for (const tgt of chain.targets) {
-          const tgtVars = D.disjunctVariants(tgt);
-          for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
-        }
-        continue;
-      }
       if (isFnDynTarget && !cell) {
         cell = Object.freeze({
           kind: 'object',
@@ -713,10 +771,9 @@ function createSetIndex(deps, hooks) {
           cur = writeHeapCell(cur, targetId, cell);
         }
       }
-      if (!cell || !cell.fields) continue;
+      if (!cell || !cell.fields) return cur;
       if (cell.frozen) {
-        cur = markMayThrow(cur);
-        continue;
+        return markMayThrow(cur);
       }
       if (typeof targetId === 'string' && targetId.startsWith('builtin:') && !cell.nonExtensible) {
         recordProtoPollutionWrite(ctx, targetId, variant, null, key, val, loc);
@@ -1044,7 +1101,10 @@ function createSetIndex(deps, hooks) {
           }
         }
       }
+      return cur;
     }
+
+    function finishUnresolvedDynIdx(cur) {
     if (!defineOwnOnly) {
       const oRef = resolveDynRef(ctx, cur, instr.object);
       const kRef = resolveDynRef(ctx, cur, instr.key);
@@ -1067,6 +1127,8 @@ function createSetIndex(deps, hooks) {
       }
     }
     return cur;
+    }
+    }
   }
 
   return {

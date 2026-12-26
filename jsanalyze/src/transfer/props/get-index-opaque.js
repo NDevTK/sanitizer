@@ -41,17 +41,36 @@ function createGetIndexOpaque(deps, hooks) {
     pushProtoChainIndexMatches, resolveOwnKeyRefToken, resolveSummaryArrRegToken,
   } = hooks;
 
-  async function lookupOpaqueIndex(ctx, state, obj, instr, loc, key, exactKStr) {
+  function lookupOpaqueIndex(ctx, state, obj, instr, loc, key, exactKStr) {
     if (obj.typeNames && obj.typeNames.size > 1) {
+      const tns = Array.from(obj.typeNames);
       let accState = state;
       const parts = [];
-      for (const tn of obj.typeNames) {
+      for (let ti = 0; ti < tns.length; ti++) {
         const copy = Object.assign({}, obj);
-        copy.typeName = tn;
+        copy.typeName = tns[ti];
         delete copy.typeNames;
-        const stTn = await lookupOpaqueIndex(ctx, state, Object.freeze(copy), instr, loc, key, exactKStr);
-        accState = accState === state ? stTn : D.joinStates(accState, stTn, ctx.typeDB);
-        const vTn = D.getReg(stTn, instr.dest);
+        const stRes = lookupOpaqueIndex(ctx, state, Object.freeze(copy), instr, loc, key, exactKStr);
+        if (stRes && typeof stRes.then === 'function') {
+          return (async () => {
+            const stTn0 = await stRes;
+            accState = accState === state ? stTn0 : D.joinStates(accState, stTn0, ctx.typeDB);
+            const v0 = D.getReg(stTn0, instr.dest);
+            if (v0 && v0.kind !== D.V.BOTTOM) parts.push(v0);
+            for (let tj = ti + 1; tj < tns.length; tj++) {
+              const cp = Object.assign({}, obj);
+              cp.typeName = tns[tj];
+              delete cp.typeNames;
+              const stTn = await lookupOpaqueIndex(ctx, state, Object.freeze(cp), instr, loc, key, exactKStr);
+              accState = accState === state ? stTn : D.joinStates(accState, stTn, ctx.typeDB);
+              const vTn = D.getReg(stTn, instr.dest);
+              if (vTn && vTn.kind !== D.V.BOTTOM) parts.push(vTn);
+            }
+            return D.setReg(accState, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
+          })();
+        }
+        accState = accState === state ? stRes : D.joinStates(accState, stRes, ctx.typeDB);
+        const vTn = D.getReg(stRes, instr.dest);
         if (vTn && vTn.kind !== D.V.BOTTOM) parts.push(vTn);
       }
       return D.setReg(accState, instr.dest, parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom());
@@ -1018,8 +1037,7 @@ function createGetIndexOpaque(deps, hooks) {
       const gcFallback = D.overlayGet(state.heap, 'dom:global:' + CLOSED_CTOR_META[obj.typeName].name);
       if (gcFallback && gcFallback.getters) {
         const readPatG = strPatternOfKey(key);
-        let gAccState = state;
-        let ranGetter = false;
+        const matchGetters = [];
         for (const gk in gcFallback.getters) {
           if (!hasOwn(gcFallback.getters, gk)) continue;
           if (readPatG && !strPatternMatches(readPatG, gk)) continue;
@@ -1031,17 +1049,28 @@ function createGetIndexOpaque(deps, hooks) {
           for (let gi = 0; gi < gVars.length; gi++) {
             const gv = gVars[gi];
             if (!gv || (gv.kind !== D.V.CLOSURE && !gv.boundCall)) continue;
-            const r = await invokeAccessor(ctx, state, gv, obj, [], loc);
-            ranGetter = true;
-            if (r && r.state) gAccState = D.joinStates(gAccState, r.state, ctx.typeDB);
-            if (r && r.value && r.value.kind !== D.V.BOTTOM) {
-              fallbackVal = D.join(fallbackVal, r.value, ctx.typeDB);
-            }
+            matchGetters.push(gv);
           }
         }
-        if (ranGetter) state = gAccState;
+        if (matchGetters.length > 0) {
+          return (async () => {
+            let gAccState = state;
+            for (let mi = 0; mi < matchGetters.length; mi++) {
+              const r = await invokeAccessor(ctx, state, matchGetters[mi], obj, [], loc);
+              if (r && r.state) gAccState = D.joinStates(gAccState, r.state, ctx.typeDB);
+              if (r && r.value && r.value.kind !== D.V.BOTTOM) {
+                fallbackVal = D.join(fallbackVal, r.value, ctx.typeDB);
+              }
+            }
+            state = gAccState;
+            return finishOpaqueIndexTail();
+          })();
+        }
       }
     }
+    return finishOpaqueIndexTail();
+
+    function finishOpaqueIndexTail() {
     const readPat = strPatternOfKey(key);
     const isWebIdlDisjointDomKey = (() => {
       if (!readPat || (!readPat.prefix && !readPat.suffix)) return false;
@@ -1170,6 +1199,7 @@ function createGetIndexOpaque(deps, hooks) {
       return D.setReg(state, instr.dest, D.join(untrackedVal, fallbackVal));
     }
     return D.setReg(state, instr.dest, fallbackVal);
+    }
   }
 
   return { lookupOpaqueIndex };
