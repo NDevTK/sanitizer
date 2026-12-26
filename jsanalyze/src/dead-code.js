@@ -42,12 +42,13 @@ function indexTraceReachability(trace) {
   if (!trace || !(trace.reachability instanceof Map)) {
     return { byFile: new Map(), countsByUnit: new Map() };
   }
-  const reachSize = trace.reachability.size;
-  const cached = REACHABILITY_INDEX_CACHE.get(trace);
+  const reachMap = trace.reachability;
+  const reachSize = reachMap.size;
+  const cached = REACHABILITY_INDEX_CACHE.get(reachMap);
   if (cached && cached.size === reachSize) return cached;
 
   const byFileMaps = new Map();
-  for (const [loc, status] of trace.reachability) {
+  for (const [loc, status] of reachMap) {
     if (!loc || !loc.file || typeof loc.line !== 'number') continue;
     let fileMap = byFileMaps.get(loc.file);
     if (!fileMap) {
@@ -71,7 +72,7 @@ function indexTraceReachability(trace) {
     byFile.set(file, pts);
   }
   const entry = { size: reachSize, byFile, countsByUnit: new Map() };
-  REACHABILITY_INDEX_CACHE.set(trace, entry);
+  REACHABILITY_INDEX_CACHE.set(reachMap, entry);
   return entry;
 }
 

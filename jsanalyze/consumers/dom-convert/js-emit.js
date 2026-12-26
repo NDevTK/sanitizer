@@ -81,14 +81,22 @@ function mixedValueExpr(E, tpl, parts, wrap) {
     if (p.lit !== undefined) return { lit: true, text: JSON.stringify(p.lit) };
     const part = tpl.dyn[p.dyn];
     let src = partSource(E, part);
-    if (wrap) src = wrap(part, src);
+    let joinCoerced = false;
+    if (part.coerce === 'join' && !part.pre && !nonNullProven(part)) {
+      const t = part.tempOf ? src : E.temp('__t');
+      if (!part.tempOf) E.push('const ' + t + ' = ' + src + ';');
+      src = '(' + t + ' == null ? "" : `${' + t + '}`)';
+      joinCoerced = true;
+    }
+    if (wrap) src = wrap(part, src, joinCoerced);
+    else if (joinCoerced) { /* already string-coerced and parenthesized */ }
     else if (part.hint === 'tostring' && parts.length > 1 && !part.pre) src = 'String(' + src + ')';
     else if (part.hint === 'string' && parts.length > 1) src = '`${' + src + '}`';
     else if (!part.tempOf && exprNeedsParens(part.node)) src = '(' + src + ')';
-    return { lit: false, text: src, part };
+    return { lit: false, text: src, part, joinCoerced };
   });
   if (bits.length === 1) {
-    if (!bits[0].lit && !wrap && !bits[0].part.tempOf && bits[0].text[0] === '(') {
+    if (!bits[0].lit && !wrap && !bits[0].joinCoerced && !bits[0].part.tempOf && bits[0].text[0] === '(') {
       return fc.text(bits[0].part.node);
     }
     return bits[0].text;
@@ -193,9 +201,9 @@ function emitAttr(E, tpl, v, el, attr) {
   const taintSensitive = name === 'style' || isUrlAttr(name);
   const untrusted = (taintSensitive && !!(tpl.K && tpl.K.tainted)) ||
     attr.parts.some(p => p.dyn !== undefined && tpl.dyn[p.dyn].cls === 'untrusted');
-  const wrap = (part, src) => {
+  const wrap = (part, src, joinCoerced) => {
     if (part.cls === 'markup') return fc.helper('attr') + '(' + src + ')';
-    if (attr.parts.length === 1) return src;
+    if (joinCoerced || attr.parts.length === 1) return src;
     if (part.hint === 'string') return '`${' + src + '}`';
     return (!part.tempOf && !part.pre && exprNeedsParens(part.node)) ? '(' + src + ')' : src;
   };
@@ -1048,10 +1056,21 @@ function convertSinkSite(fc, site, state) {
       const src = fc.text(p.node);
       if (parts.length === 1) {
         lines.push('const ' + t + ' = ' + src + ';');
-        valueExpr = t;
         const s = temp('__v');
-        lines.push('const ' + s + ' = ' + t + ' === null ? "" : String(' + t + ');');
+        if (p.coerce === 'join') {
+          lines.push('const ' + s + ' = ' + t + ' == null ? "" : `${' + t + '}`;');
+          valueExpr = s;
+        } else {
+          valueExpr = t;
+          lines.push('const ' + s + ' = ' + t + ' === null ? "" : String(' + t + ');');
+        }
         p.pre = s;
+      } else if (p.coerce === 'join') {
+        const raw = temp('__v');
+        lines.push('const ' + raw + ' = ' + src + ';');
+        lines.push('const ' + t + ' = ' + raw + ' == null ? "" : `${' + raw + '}`;');
+        p.pre = t;
+        bits.push(t);
       } else {
         lines.push('const ' + t + ' = ' + (p.hint === 'string' ? '`${' + src + '}`' : '"" + (' + src + ')') + ';');
         p.pre = t;
@@ -1219,6 +1238,11 @@ function escapedStringExpr(fc, rootParts) {
       }
       const src = '(' + fc.text(p.node) + ')';
       const sv = HtmlTemplates.staticValue(p.node, fc.staticEnv);
+      if (p.coerce === 'join' && !nonNullProven(p)) {
+        const inner = HtmlTemplates.isPlainStatic(sv) ? '__v' : (fc.helper('esc') + '(__v)');
+        fr.out.push('((__v) => __v == null ? "" : ' + inner + ')' + src);
+        continue;
+      }
       if (HtmlTemplates.isPlainStatic(sv)) { fr.out.push(src); continue; }
       fr.out.push(fc.helper('esc') + src);
       continue;

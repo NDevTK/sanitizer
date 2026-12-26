@@ -805,6 +805,32 @@ function matchMapJoin(fc, node) {
   return null;
 }
 
+function matchArrayLiteralJoin(fc, node) {
+  if (!node || node.type !== 'CallExpression' || node.optional) return null;
+  const jc = node.callee;
+  if (!jc || jc.type !== 'MemberExpression' || jc.optional || AST.memberName(jc) !== 'join') return null;
+  if (!jc.object || jc.object.type !== 'ArrayExpression') return null;
+  const elems = jc.object.elements || [];
+  for (let i = 0; i < elems.length; i++) {
+    if (elems[i] && elems[i].type === 'SpreadElement') return null;
+  }
+  const args = node.arguments || [];
+  if (args.length > 1) return null;
+  let sep = ',';
+  if (args.length === 1) {
+    const a0 = args[0];
+    if (!a0 || a0.type === 'SpreadElement') return null;
+    if (a0.type === 'Identifier' && a0.name === 'undefined' && fc.scopes.resolve(a0) === null) {
+      sep = ',';
+    } else {
+      const lit = HtmlTemplates.isPureStringLiteral(a0);
+      if (lit === null) return null;
+      sep = lit;
+    }
+  }
+  return { elements: elems, sep };
+}
+
 // isStringExpr(fc, node) — the expression certainly evaluates to a string, so
 // a `+` it takes part in is a concatenation (never an addition).
 function isStringExpr(fc, rootNode) {
@@ -892,7 +918,8 @@ function isStringExpr(fc, rootNode) {
           if (c.type === 'MemberExpression' && !c.optional) {
             const m = AST.memberName(c);
             // Array.prototype.join and String.prototype methods of string receivers.
-            if (m === 'join' && node.arguments.length <= 1 && c.object.type === 'CallExpression') {
+            if (m === 'join' && node.arguments.length <= 1 &&
+                (c.object.type === 'CallExpression' || c.object.type === 'ArrayExpression')) {
               memo.set(node, true);
               fr.deliver(true);
               break;
@@ -1104,6 +1131,26 @@ function flattenHtmlExpr(fc, root, opt) {
         stack: [{ node: node.right, hint: sub === 'arg' ? 'tostring' : 'default', top: true }],
       });
       continue;
+    }
+    if (node.type === 'CallExpression') {
+      const arrJoin = matchArrayLiteralJoin(fc, node);
+      if (arrJoin) {
+        const elems = arrJoin.elements;
+        const sep = arrJoin.sep;
+        for (let i = elems.length - 1; i >= 0; i--) {
+          if (i < elems.length - 1 && sep !== '') {
+            tasks.push({ mode: 'join', out, stack: [{ lit: sep }] });
+          }
+          if (elems[i] != null) {
+            tasks.push({
+              mode: 'join',
+              out,
+              stack: [{ node: elems[i], hint: 'string', top: true }],
+            });
+          }
+        }
+        continue;
+      }
     }
     if (structure && node.type === 'CallExpression') {
       const loop = matchMapJoin(fc, node);

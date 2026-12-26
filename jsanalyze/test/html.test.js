@@ -576,6 +576,38 @@ const tests = [
       assertEqual(assigns.length, 0);
     },
   },
+  {
+    name: 'html: isExecutableScriptAttrs and isModuleScriptAttrs accept both array and parsed object attrs',
+    fn: () => {
+      // Token-array form (`html.tokenize()`)
+      assertEqual(html.isExecutableScriptAttrs([]), true);
+      assertEqual(html.isExecutableScriptAttrs([{ name: 'type', value: 'text/javascript' }]), true);
+      assertEqual(html.isExecutableScriptAttrs([{ name: 'type', value: 'module' }]), true);
+      assertEqual(html.isExecutableScriptAttrs([{ name: 'type', value: 'application/json' }]), false);
+      assertEqual(html.isExecutableScriptAttrs([{ name: 'language', value: 'vbscript' }]), false);
+      assertEqual(html.isModuleScriptAttrs([{ name: 'type', value: 'module' }]), true);
+      assertEqual(html.isModuleScriptAttrs([{ name: 'type', value: 'text/javascript' }]), false);
+      // Plain-object form (`html.parse()` element `.attrs`)
+      const doc = html.parse(
+        '<script>1</script>' +
+        '<script type="module">2</script>' +
+        '<script type="application/ld+json">{}</script>' +
+        '<script language="JavaScript1.2">3</script>' +
+        '<script language="vbscript">4</script>'
+      );
+      const scripts = doc.children;
+      assertEqual(html.isExecutableScriptAttrs(scripts[0].attrs), true);
+      assertEqual(html.isModuleScriptAttrs(scripts[0].attrs), false);
+      assertEqual(html.isExecutableScriptAttrs(scripts[1].attrs), true);
+      assertEqual(html.isModuleScriptAttrs(scripts[1].attrs), true);
+      assertEqual(html.isExecutableScriptAttrs(scripts[2].attrs), false);
+      assertEqual(html.isModuleScriptAttrs(scripts[2].attrs), false);
+      assertEqual(html.isExecutableScriptAttrs(scripts[3].attrs), true);
+      assertEqual(html.isExecutableScriptAttrs(scripts[4].attrs), false);
+      assertEqual(html.isExecutableScriptAttrs({ TYPE: 'Application/JSON' }), false);
+      assertEqual(html.isModuleScriptAttrs({ TYPE: ' MODULE ' }), true);
+    },
+  },
 ];
 
 module.exports = { tests };

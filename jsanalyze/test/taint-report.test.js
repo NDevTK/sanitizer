@@ -271,6 +271,30 @@ const tests = [
         (flow.poc && flow.poc.verdict));
     },
   },
+  {
+    name: 'taint-report: accept smt-skipped skips Z3 PoC synthesis and enrichedTrace reuses trace caches',
+    fn: async () => {
+      const { analyze, query, ast: AST } = require('../src/index.js');
+      const src = 'var x = location.hash; if (x.indexOf("ok") >= 0) { document.body.innerHTML = x; }';
+      const trace = await analyze(src, { z3: false });
+      const rep = await tr.analyze(trace, { accept: ['smt-skipped'], includeTrace: true });
+      assertEqual(rep.flows.length, 1);
+      assertEqual(rep.flows[0].poc.verdict, 'unsolvable');
+      assert(/smt-skipped/i.test(rep.flows[0].poc.note || ''), 'expected smt-skipped note');
+      // Calling parseAndAnalyze / deadCode / attackerSlice on the shallow-cloned
+      // enrichedTrace reuses the exact same cached AST/scopes object as `trace`.
+      assert(rep.trace !== trace, 'enrichedTrace is a distinct shallow copy');
+      const pOrig = AST.parseAndAnalyze(src, 'input.js', { trace });
+      const pEnriched = AST.parseAndAnalyze(src, 'input.js', { trace: rep.trace });
+      assertEqual(pEnriched, pOrig, 'enrichedTrace hits the exact same cached parseAndAnalyze entry');
+      const dcOrig = query.deadCode(trace);
+      const dcEnriched = query.deadCode(rep.trace);
+      assertEqual(dcEnriched.summary.total, dcOrig.summary.total);
+      const asOrig = query.attackerSlice(trace);
+      const asEnriched = query.attackerSlice(rep.trace);
+      assertEqual(asEnriched.summary.statements, asOrig.summary.statements);
+    },
+  },
 ];
 
 module.exports = { tests };

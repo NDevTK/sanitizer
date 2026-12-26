@@ -800,15 +800,21 @@ const SCOPE_INFO_CACHE = new WeakMap();
 const TRACE_PARSED_UNIT_CACHE = new WeakMap();
 const TRACE_RAW_AST_CACHE = new WeakMap();
 
+function traceAstCacheKey(trace) {
+  if (!trace || typeof trace !== 'object') return null;
+  return (Array.isArray(trace.units) && trace.units.length > 0) ? trace.units : trace;
+}
+
 // Register an unmodified AST already parsed by `analyze()` for `trace` so
 // `parseAndAnalyze` skips reparsing the exact same JS source.
 function registerTraceAst(trace, source, sourceType, ast) {
-  if (!trace || typeof trace !== 'object' || typeof source !== 'string' || !ast) return;
+  const key = traceAstCacheKey(trace);
+  if (!key || typeof source !== 'string' || !ast) return;
   const st = sourceType === 'module' ? 'module' : 'script';
-  let perTrace = TRACE_RAW_AST_CACHE.get(trace);
+  let perTrace = TRACE_RAW_AST_CACHE.get(key);
   if (!perTrace) {
     perTrace = { script: new Map(), module: new Map() };
-    TRACE_RAW_AST_CACHE.set(trace, perTrace);
+    TRACE_RAW_AST_CACHE.set(key, perTrace);
   }
   const bucket = st === 'module' ? perTrace.module : perTrace.script;
   if (!bucket.has(source)) bucket.set(source, ast);
@@ -817,26 +823,27 @@ function registerTraceAst(trace, source, sourceType, ast) {
 // Parse `source` (via non-throwing `tryParse`, or reuse the unmodified AST
 // already parsed during `analyze()`) and compute its lexical `analyzeScopes(ast)`,
 // memoizing per `(trace, sourceType, source)` in a Trace-scoped `WeakMap` so
-// `deadCode`, `attackerSlice`, and `domConvert` sharing the same Trace parse
-// and scope-analyze each file at most once.
+// `deadCode`, `attackerSlice`, and `domConvert` sharing the same Trace (or a
+// shallow-cloned enriched Trace from `taintReport`) parse and scope-analyze
+// each file at most once.
 function parseAndAnalyze(source, filename, options) {
   if (typeof source !== 'string') return null;
   const opts = options || {};
   const sourceType = opts.sourceType === 'module' ? 'module' : 'script';
-  const trace = (opts.trace && typeof opts.trace === 'object') ? opts.trace : null;
+  const cacheKey = traceAstCacheKey(opts.trace);
   let bucket = null;
-  if (trace) {
-    let perTrace = TRACE_PARSED_UNIT_CACHE.get(trace);
+  if (cacheKey) {
+    let perTrace = TRACE_PARSED_UNIT_CACHE.get(cacheKey);
     if (!perTrace) {
       perTrace = { script: new Map(), module: new Map() };
-      TRACE_PARSED_UNIT_CACHE.set(trace, perTrace);
+      TRACE_PARSED_UNIT_CACHE.set(cacheKey, perTrace);
     }
     bucket = sourceType === 'module' ? perTrace.module : perTrace.script;
     if (bucket.has(source)) return bucket.get(source);
   }
   let ast = null;
-  if (trace) {
-    const rawPerTrace = TRACE_RAW_AST_CACHE.get(trace);
+  if (cacheKey) {
+    const rawPerTrace = TRACE_RAW_AST_CACHE.get(cacheKey);
     if (rawPerTrace) {
       const rawBucket = sourceType === 'module' ? rawPerTrace.module : rawPerTrace.script;
       if (rawBucket.has(source)) ast = rawBucket.get(source);
@@ -3500,12 +3507,13 @@ function indexTraceReachability(trace) {
   if (!trace || !(trace.reachability instanceof Map)) {
     return { byFile: new Map(), countsByUnit: new Map() };
   }
-  const reachSize = trace.reachability.size;
-  const cached = REACHABILITY_INDEX_CACHE.get(trace);
+  const reachMap = trace.reachability;
+  const reachSize = reachMap.size;
+  const cached = REACHABILITY_INDEX_CACHE.get(reachMap);
   if (cached && cached.size === reachSize) return cached;
 
   const byFileMaps = new Map();
-  for (const [loc, status] of trace.reachability) {
+  for (const [loc, status] of reachMap) {
     if (!loc || !loc.file || typeof loc.line !== 'number') continue;
     let fileMap = byFileMaps.get(loc.file);
     if (!fileMap) {
@@ -3529,7 +3537,7 @@ function indexTraceReachability(trace) {
     byFile.set(file, pts);
   }
   const entry = { size: reachSize, byFile, countsByUnit: new Map() };
-  REACHABILITY_INDEX_CACHE.set(trace, entry);
+  REACHABILITY_INDEX_CACHE.set(reachMap, entry);
   return entry;
 }
 
@@ -69394,25 +69402,47 @@ const JS_SCRIPT_MIME_TYPES = new Set([
   'text/javascript1.5',
 ]);
 
+function findScriptAttrValue(attrs, lowerName) {
+  if (!attrs) return undefined;
+  if (Array.isArray(attrs)) {
+    for (let i = 0; i < attrs.length; i++) {
+      const a = attrs[i];
+      if (a && typeof a.name === 'string' && a.name.toLowerCase() === lowerName) {
+        return a.value;
+      }
+    }
+    return undefined;
+  }
+  if (typeof attrs === 'object') {
+    if (Object.prototype.hasOwnProperty.call(attrs, lowerName)) return attrs[lowerName];
+    for (const k in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, k) && k.toLowerCase() === lowerName) {
+        return attrs[k];
+      }
+    }
+  }
+  return undefined;
+}
+
 function isExecutableScriptAttrs(attrs) {
-  if (!attrs || attrs.length === 0) return true;
-  const typeAttr = attrs.find(a => a.name === 'type');
-  if (!typeAttr || typeAttr.value == null) {
+  if (!attrs || (Array.isArray(attrs) && attrs.length === 0)) return true;
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) {
     // Without `type`, a non-empty `language` names the script language:
     // `language="vbscript"` is not run, `language="JavaScript1.2"` is.
-    const langAttr = attrs.find(a => a.name === 'language');
-    if (!langAttr || !langAttr.value) return true;
-    return JS_SCRIPT_MIME_TYPES.has('text/' + String(langAttr.value).toLowerCase());
+    const langVal = findScriptAttrValue(attrs, 'language');
+    if (!langVal) return true;
+    return JS_SCRIPT_MIME_TYPES.has('text/' + String(langVal).toLowerCase());
   }
-  const mime = String(typeAttr.value).split(';')[0].trim().toLowerCase();
+  const mime = String(typeVal).split(';')[0].trim().toLowerCase();
   return JS_SCRIPT_MIME_TYPES.has(mime);
 }
 
 function isModuleScriptAttrs(attrs) {
-  if (!attrs || attrs.length === 0) return false;
-  const typeAttr = attrs.find(a => a.name === 'type');
-  if (!typeAttr || typeAttr.value == null) return false;
-  return String(typeAttr.value).split(';')[0].trim().toLowerCase() === 'module';
+  if (!attrs || (Array.isArray(attrs) && attrs.length === 0)) return false;
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) return false;
+  return String(typeVal).split(';')[0].trim().toLowerCase() === 'module';
 }
 
 // The URLs in attribute `attrName` of start tag `tok` that a browser
@@ -184138,6 +184168,32 @@ function matchMapJoin(fc, node) {
   return null;
 }
 
+function matchArrayLiteralJoin(fc, node) {
+  if (!node || node.type !== 'CallExpression' || node.optional) return null;
+  const jc = node.callee;
+  if (!jc || jc.type !== 'MemberExpression' || jc.optional || AST.memberName(jc) !== 'join') return null;
+  if (!jc.object || jc.object.type !== 'ArrayExpression') return null;
+  const elems = jc.object.elements || [];
+  for (let i = 0; i < elems.length; i++) {
+    if (elems[i] && elems[i].type === 'SpreadElement') return null;
+  }
+  const args = node.arguments || [];
+  if (args.length > 1) return null;
+  let sep = ',';
+  if (args.length === 1) {
+    const a0 = args[0];
+    if (!a0 || a0.type === 'SpreadElement') return null;
+    if (a0.type === 'Identifier' && a0.name === 'undefined' && fc.scopes.resolve(a0) === null) {
+      sep = ',';
+    } else {
+      const lit = HtmlTemplates.isPureStringLiteral(a0);
+      if (lit === null) return null;
+      sep = lit;
+    }
+  }
+  return { elements: elems, sep };
+}
+
 // isStringExpr(fc, node) — the expression certainly evaluates to a string, so
 // a `+` it takes part in is a concatenation (never an addition).
 function isStringExpr(fc, rootNode) {
@@ -184225,7 +184281,8 @@ function isStringExpr(fc, rootNode) {
           if (c.type === 'MemberExpression' && !c.optional) {
             const m = AST.memberName(c);
             // Array.prototype.join and String.prototype methods of string receivers.
-            if (m === 'join' && node.arguments.length <= 1 && c.object.type === 'CallExpression') {
+            if (m === 'join' && node.arguments.length <= 1 &&
+                (c.object.type === 'CallExpression' || c.object.type === 'ArrayExpression')) {
               memo.set(node, true);
               fr.deliver(true);
               break;
@@ -184437,6 +184494,26 @@ function flattenHtmlExpr(fc, root, opt) {
         stack: [{ node: node.right, hint: sub === 'arg' ? 'tostring' : 'default', top: true }],
       });
       continue;
+    }
+    if (node.type === 'CallExpression') {
+      const arrJoin = matchArrayLiteralJoin(fc, node);
+      if (arrJoin) {
+        const elems = arrJoin.elements;
+        const sep = arrJoin.sep;
+        for (let i = elems.length - 1; i >= 0; i--) {
+          if (i < elems.length - 1 && sep !== '') {
+            tasks.push({ mode: 'join', out, stack: [{ lit: sep }] });
+          }
+          if (elems[i] != null) {
+            tasks.push({
+              mode: 'join',
+              out,
+              stack: [{ node: elems[i], hint: 'string', top: true }],
+            });
+          }
+        }
+        continue;
+      }
     }
     if (structure && node.type === 'CallExpression') {
       const loop = matchMapJoin(fc, node);
@@ -185444,14 +185521,22 @@ function mixedValueExpr(E, tpl, parts, wrap) {
     if (p.lit !== undefined) return { lit: true, text: JSON.stringify(p.lit) };
     const part = tpl.dyn[p.dyn];
     let src = partSource(E, part);
-    if (wrap) src = wrap(part, src);
+    let joinCoerced = false;
+    if (part.coerce === 'join' && !part.pre && !nonNullProven(part)) {
+      const t = part.tempOf ? src : E.temp('__t');
+      if (!part.tempOf) E.push('const ' + t + ' = ' + src + ';');
+      src = '(' + t + ' == null ? "" : `${' + t + '}`)';
+      joinCoerced = true;
+    }
+    if (wrap) src = wrap(part, src, joinCoerced);
+    else if (joinCoerced) { /* already string-coerced and parenthesized */ }
     else if (part.hint === 'tostring' && parts.length > 1 && !part.pre) src = 'String(' + src + ')';
     else if (part.hint === 'string' && parts.length > 1) src = '`${' + src + '}`';
     else if (!part.tempOf && exprNeedsParens(part.node)) src = '(' + src + ')';
-    return { lit: false, text: src, part };
+    return { lit: false, text: src, part, joinCoerced };
   });
   if (bits.length === 1) {
-    if (!bits[0].lit && !wrap && !bits[0].part.tempOf && bits[0].text[0] === '(') {
+    if (!bits[0].lit && !wrap && !bits[0].joinCoerced && !bits[0].part.tempOf && bits[0].text[0] === '(') {
       return fc.text(bits[0].part.node);
     }
     return bits[0].text;
@@ -185556,9 +185641,9 @@ function emitAttr(E, tpl, v, el, attr) {
   const taintSensitive = name === 'style' || isUrlAttr(name);
   const untrusted = (taintSensitive && !!(tpl.K && tpl.K.tainted)) ||
     attr.parts.some(p => p.dyn !== undefined && tpl.dyn[p.dyn].cls === 'untrusted');
-  const wrap = (part, src) => {
+  const wrap = (part, src, joinCoerced) => {
     if (part.cls === 'markup') return fc.helper('attr') + '(' + src + ')';
-    if (attr.parts.length === 1) return src;
+    if (joinCoerced || attr.parts.length === 1) return src;
     if (part.hint === 'string') return '`${' + src + '}`';
     return (!part.tempOf && !part.pre && exprNeedsParens(part.node)) ? '(' + src + ')' : src;
   };
@@ -186411,10 +186496,21 @@ function convertSinkSite(fc, site, state) {
       const src = fc.text(p.node);
       if (parts.length === 1) {
         lines.push('const ' + t + ' = ' + src + ';');
-        valueExpr = t;
         const s = temp('__v');
-        lines.push('const ' + s + ' = ' + t + ' === null ? "" : String(' + t + ');');
+        if (p.coerce === 'join') {
+          lines.push('const ' + s + ' = ' + t + ' == null ? "" : `${' + t + '}`;');
+          valueExpr = s;
+        } else {
+          valueExpr = t;
+          lines.push('const ' + s + ' = ' + t + ' === null ? "" : String(' + t + ');');
+        }
         p.pre = s;
+      } else if (p.coerce === 'join') {
+        const raw = temp('__v');
+        lines.push('const ' + raw + ' = ' + src + ';');
+        lines.push('const ' + t + ' = ' + raw + ' == null ? "" : `${' + raw + '}`;');
+        p.pre = t;
+        bits.push(t);
       } else {
         lines.push('const ' + t + ' = ' + (p.hint === 'string' ? '`${' + src + '}`' : '"" + (' + src + ')') + ';');
         p.pre = t;
@@ -186582,6 +186678,11 @@ function escapedStringExpr(fc, rootParts) {
       }
       const src = '(' + fc.text(p.node) + ')';
       const sv = HtmlTemplates.staticValue(p.node, fc.staticEnv);
+      if (p.coerce === 'join' && !nonNullProven(p)) {
+        const inner = HtmlTemplates.isPlainStatic(sv) ? '__v' : (fc.helper('esc') + '(__v)');
+        fr.out.push('((__v) => __v == null ? "" : ' + inner + ')' + src);
+        continue;
+      }
       if (HtmlTemplates.isPlainStatic(sv)) { fr.out.push(src); continue; }
       fr.out.push(fc.helper('esc') + src);
       continue;

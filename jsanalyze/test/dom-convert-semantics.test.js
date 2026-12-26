@@ -1212,6 +1212,50 @@ const tests = [
       assert(/convertProjectDetailed/.test(header) && /diagnostics/.test(header), 'diagnostics API documented in the header');
     },
   },
+  {
+    name: 'array-literal .join() builds structural DOM with ECMAScript null/undefined coercion and taint safety',
+    fn: async () => {
+      // Real-world pattern (e.g. Bootstrap docs alert builder): array of template chunks joined with ""
+      const res = await convert(
+        'function renderAlert(type, msg) {' +
+        '  var w = document.createElement("div");' +
+        '  w.innerHTML = [`<div class="alert theme-${type}" role="alert">`, `<div>${msg}</div>`, `<button type="button"></button>`, `</div>`].join("");' +
+        '  return w;' +
+        '}' +
+        'renderAlert(location.hash.slice(1), location.search.slice(1));'
+      );
+      assert(!/\.innerHTML/.test(res.code), 'array-literal join innerHTML fully converted: ' + res.code);
+      assert(/createElement\("div"\)/.test(res.code) && /createElement\("button"\)/.test(res.code), res.code);
+      assert(/createTextNode\(msg\)/.test(res.code), 'tainted body coerced to text node: ' + res.code);
+      // Direct element in array literal preserves null/undefined -> "" coercion per Array.prototype.join.
+      const resNull = await convert(
+        'function f(x, cls) {' +
+        '  var d = document.getElementById("out");' +
+        '  d.innerHTML = ["<span class=\\"", cls, "\\">", x, "</span>"].join("");' +
+        '}' +
+        'f(location.hash, location.search);'
+      );
+      assert(!/\.innerHTML/.test(resNull.code), resNull.code);
+      assert(/== null \? "" :/.test(resNull.code), 'join null/undefined coercion emitted: ' + resNull.code);
+      // Separator and holes in array literal join work cleanly.
+      const resSep = await convert(
+        'var d = document.getElementById("out");' +
+        'd.innerHTML = ["<b>a</b>", , "<i>b</i>"].join(" ");'
+      );
+      assert(!/\.innerHTML/.test(resSep.code), resSep.code);
+      assert(/createElement\("b"\)/.test(resSep.code) && /createElement\("i"\)/.test(resSep.code), resSep.code);
+      // Expression-position assignment preserves Array.prototype.join string return value.
+      const resExpr = await convert(
+        'var d = document.getElementById("out");' +
+        'var s = (d.innerHTML = ["<p>", location.hash, "</p>"].join(""));'
+      );
+      assert(!/\.innerHTML/.test(resExpr.code), resExpr.code);
+      assert(/== null \? "" :/.test(resExpr.code), resExpr.code);
+      // Idempotence check: converting the output again changes nothing.
+      const second = await convert(res.code);
+      assertEqual(second.code, res.code, 'array-literal join conversion is idempotent');
+    },
+  },
 ];
 
 module.exports = { tests };

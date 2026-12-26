@@ -179,25 +179,47 @@ const JS_SCRIPT_MIME_TYPES = new Set([
   'text/javascript1.5',
 ]);
 
+function findScriptAttrValue(attrs, lowerName) {
+  if (!attrs) return undefined;
+  if (Array.isArray(attrs)) {
+    for (let i = 0; i < attrs.length; i++) {
+      const a = attrs[i];
+      if (a && typeof a.name === 'string' && a.name.toLowerCase() === lowerName) {
+        return a.value;
+      }
+    }
+    return undefined;
+  }
+  if (typeof attrs === 'object') {
+    if (Object.prototype.hasOwnProperty.call(attrs, lowerName)) return attrs[lowerName];
+    for (const k in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, k) && k.toLowerCase() === lowerName) {
+        return attrs[k];
+      }
+    }
+  }
+  return undefined;
+}
+
 function isExecutableScriptAttrs(attrs) {
-  if (!attrs || attrs.length === 0) return true;
-  const typeAttr = attrs.find(a => a.name === 'type');
-  if (!typeAttr || typeAttr.value == null) {
+  if (!attrs || (Array.isArray(attrs) && attrs.length === 0)) return true;
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) {
     // Without `type`, a non-empty `language` names the script language:
     // `language="vbscript"` is not run, `language="JavaScript1.2"` is.
-    const langAttr = attrs.find(a => a.name === 'language');
-    if (!langAttr || !langAttr.value) return true;
-    return JS_SCRIPT_MIME_TYPES.has('text/' + String(langAttr.value).toLowerCase());
+    const langVal = findScriptAttrValue(attrs, 'language');
+    if (!langVal) return true;
+    return JS_SCRIPT_MIME_TYPES.has('text/' + String(langVal).toLowerCase());
   }
-  const mime = String(typeAttr.value).split(';')[0].trim().toLowerCase();
+  const mime = String(typeVal).split(';')[0].trim().toLowerCase();
   return JS_SCRIPT_MIME_TYPES.has(mime);
 }
 
 function isModuleScriptAttrs(attrs) {
-  if (!attrs || attrs.length === 0) return false;
-  const typeAttr = attrs.find(a => a.name === 'type');
-  if (!typeAttr || typeAttr.value == null) return false;
-  return String(typeAttr.value).split(';')[0].trim().toLowerCase() === 'module';
+  if (!attrs || (Array.isArray(attrs) && attrs.length === 0)) return false;
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) return false;
+  return String(typeVal).split(';')[0].trim().toLowerCase() === 'module';
 }
 
 // The URLs in attribute `attrName` of start tag `tok` that a browser

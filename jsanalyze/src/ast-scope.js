@@ -174,15 +174,21 @@ const SCOPE_INFO_CACHE = new WeakMap();
 const TRACE_PARSED_UNIT_CACHE = new WeakMap();
 const TRACE_RAW_AST_CACHE = new WeakMap();
 
+function traceAstCacheKey(trace) {
+  if (!trace || typeof trace !== 'object') return null;
+  return (Array.isArray(trace.units) && trace.units.length > 0) ? trace.units : trace;
+}
+
 // Register an unmodified AST already parsed by `analyze()` for `trace` so
 // `parseAndAnalyze` skips reparsing the exact same JS source.
 function registerTraceAst(trace, source, sourceType, ast) {
-  if (!trace || typeof trace !== 'object' || typeof source !== 'string' || !ast) return;
+  const key = traceAstCacheKey(trace);
+  if (!key || typeof source !== 'string' || !ast) return;
   const st = sourceType === 'module' ? 'module' : 'script';
-  let perTrace = TRACE_RAW_AST_CACHE.get(trace);
+  let perTrace = TRACE_RAW_AST_CACHE.get(key);
   if (!perTrace) {
     perTrace = { script: new Map(), module: new Map() };
-    TRACE_RAW_AST_CACHE.set(trace, perTrace);
+    TRACE_RAW_AST_CACHE.set(key, perTrace);
   }
   const bucket = st === 'module' ? perTrace.module : perTrace.script;
   if (!bucket.has(source)) bucket.set(source, ast);
@@ -191,26 +197,27 @@ function registerTraceAst(trace, source, sourceType, ast) {
 // Parse `source` (via non-throwing `tryParse`, or reuse the unmodified AST
 // already parsed during `analyze()`) and compute its lexical `analyzeScopes(ast)`,
 // memoizing per `(trace, sourceType, source)` in a Trace-scoped `WeakMap` so
-// `deadCode`, `attackerSlice`, and `domConvert` sharing the same Trace parse
-// and scope-analyze each file at most once.
+// `deadCode`, `attackerSlice`, and `domConvert` sharing the same Trace (or a
+// shallow-cloned enriched Trace from `taintReport`) parse and scope-analyze
+// each file at most once.
 function parseAndAnalyze(source, filename, options) {
   if (typeof source !== 'string') return null;
   const opts = options || {};
   const sourceType = opts.sourceType === 'module' ? 'module' : 'script';
-  const trace = (opts.trace && typeof opts.trace === 'object') ? opts.trace : null;
+  const cacheKey = traceAstCacheKey(opts.trace);
   let bucket = null;
-  if (trace) {
-    let perTrace = TRACE_PARSED_UNIT_CACHE.get(trace);
+  if (cacheKey) {
+    let perTrace = TRACE_PARSED_UNIT_CACHE.get(cacheKey);
     if (!perTrace) {
       perTrace = { script: new Map(), module: new Map() };
-      TRACE_PARSED_UNIT_CACHE.set(trace, perTrace);
+      TRACE_PARSED_UNIT_CACHE.set(cacheKey, perTrace);
     }
     bucket = sourceType === 'module' ? perTrace.module : perTrace.script;
     if (bucket.has(source)) return bucket.get(source);
   }
   let ast = null;
-  if (trace) {
-    const rawPerTrace = TRACE_RAW_AST_CACHE.get(trace);
+  if (cacheKey) {
+    const rawPerTrace = TRACE_RAW_AST_CACHE.get(cacheKey);
     if (rawPerTrace) {
       const rawBucket = sourceType === 'module' ? rawPerTrace.module : rawPerTrace.script;
       if (rawBucket.has(source)) ast = rawBucket.get(source);
