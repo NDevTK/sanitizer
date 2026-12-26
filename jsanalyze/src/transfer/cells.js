@@ -1328,6 +1328,7 @@ function createCells(deps) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
     const existing = D.overlayGet(state.heap, cellId);
     if (existing) {
+      D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_IS_SUMMARY);
       if (!existing.isSummary) {
         state = replaceHeapCell(state, cellId, Object.freeze(Object.assign({}, existing, { isSummary: true })), false);
       }
@@ -1338,7 +1339,7 @@ function createCells(deps) {
 
   function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
-    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
     const cell = D.overlayGet(state.heap, cellId);
     const prevMeta = cell && cell.meta ? cell.meta.domSubtreeHtml : null;
     const prevDh = prevMeta && prevMeta.domHtml ? prevMeta.domHtml : null;

@@ -113,6 +113,9 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && lenDef.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(lenDef.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
+      if (singleCell && singleCell.kind === 'Array') {
+        D.noteAuxMetaRead(st.heap, singleObj.objId, D.AUX_META_IS_SUMMARY);
+      }
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&
         !D.cellMeta(singleCell, 'hasDeletedProp') && !D.cellMeta(singleCell, 'hasHoles'));
@@ -446,6 +449,9 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         if (arrV && arrV.kind === D.V.OBJECT && arrV.objId) {
           const ac = D.overlayGet(state.heap, arrV.objId);
           const escaped = !!(ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(arrV.objId));
+          if (ac && ac.kind === 'Array') {
+            D.noteAuxMetaRead(state.heap, arrV.objId, D.AUX_META_IS_SUMMARY);
+          }
           if (ac && ac.kind === 'Array' && !ac.isSummary && ac.fields &&
               ac.fields.length && D.leq(varValue, ac.fields.length) && D.leq(ac.fields.length, varValue) &&
               !D.cellMeta(ac, 'hasDeletedProp') && !D.cellMeta(ac, 'hasHoles') &&

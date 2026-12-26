@@ -967,7 +967,9 @@ function createInterproc(deps) {
             const sv = argReg != null ? D.getReg(state, argReg) : null;
             if (!sv || sv.kind !== D.V.OBJECT || !sv.objId) break;
             const sc = D.overlayGet(state.heap, sv.objId);
-            if (!sc || sc.kind !== 'Array' || sc.isSummary || !sc.fields ||
+            if (!sc || sc.kind !== 'Array') break;
+            D.noteAuxMetaRead(state.heap, sv.objId, D.AUX_META_IS_SUMMARY);
+            if (sc.isSummary || !sc.fields ||
                 !sc.fields.length || sc.fields.length.kind !== D.V.CONCRETE ||
                 typeof sc.fields.length.value !== 'number' ||
                 D.cellMeta(sc, 'widened') || D.cellMeta(sc, 'any') ||
@@ -1327,6 +1329,7 @@ function createInterproc(deps) {
     if (effCallee && effCallee._proxyRevokeTarget) {
       const rPid = effCallee._proxyRevokeTarget;
       const rCell = D.overlayGet(state.heap, rPid);
+      if (rCell) D.noteAuxMetaRead(state.heap, rPid, D.AUX_META_IS_SUMMARY);
       const nextRev = (rCell && rCell.isSummary)
         ? D.join(D.cellMeta(rCell, 'revoked') || D.concrete(false, 'boolean', loc), D.concrete(true, 'boolean', loc))
         : D.concrete(true, 'boolean', loc);

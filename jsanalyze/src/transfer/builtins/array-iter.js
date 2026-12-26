@@ -258,6 +258,9 @@ function createArrayIterBuiltins(deps, helpers) {
           let filterKeptAcc = null;
           let filterCanNarrow = (m === 'filter' || m === 'find' || m === 'findLast');
           let predElemAcc = null;
+          if ((m === 'some' || m === 'every') && preIterCell && tv && tv.objId) {
+            D.noteAuxMetaRead(state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+          }
           let predCanNarrow = (m === 'some' || m === 'every') && !!(preIterCell && !preIterCell.isSummary);
           const wantPredTruth = m === 'every';
           const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
@@ -343,6 +346,9 @@ function createArrayIterBuiltins(deps, helpers) {
           if (m === 'filter') {
             const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
             const res = allocArrayFromValues(ctx, state, instr, 'afl', [keptElem], null, loc);
+            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems && preIterCell && tv && tv.objId) {
+              D.noteAuxMetaRead(res.state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+            }
             if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems &&
                 preIterCell && !preIterCell.isSummary &&
                 tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preIterCell) {

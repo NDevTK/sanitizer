@@ -1437,6 +1437,48 @@ const tests = [
         'for..in-allocated object literals must stay separated per key (only dst.a.v tainted)');
     },
   },
+  {
+    name: 'interproc AUX_META_IS_SUMMARY: read-only callees reuse summaries across isSummary transitions while mutators preserve weak-write soundness',
+    fn: async () => {
+      // 1. Read-only callee reading a field of a cell whose `isSummary` flips
+      //    from false (first allocation) to true (loop re-allocation) hits the
+      //    cached summary without a `heapCellDiff` miss.
+      const t1 = await analyze(`
+        function readTag(o) { return o.tag; }
+        var out = "";
+        for (var i = 0; i < 4; i++) {
+          var box = { tag: "ok" };
+          out = readTag(box);
+        }
+        if (out !== "ok") document.body.innerHTML = location.hash;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t1.partial, false);
+      assertEqual(t1.taintFlows.length, 0);
+      const rSpot = t1.stats.hotspots.find(h => h.name === 'readTag');
+      assert(rSpot && rSpot.summaryHits >= 2 && !(rSpot.missReasons && rSpot.missReasons.heapCellDiff),
+        'readTag must reuse cached summary across isSummary transition without heapCellDiff, got: ' +
+        JSON.stringify(rSpot && { calls: rSpot.calls, hits: rSpot.summaryHits, mr: rSpot.missReasons, hcd: rSpot.sampleHeapCellDiff }));
+
+      // 2. Soundness control: a mutator (`o.v = "safe"`) MUST NOT reuse a
+      //    non-summary strong-write summary when `o` later becomes a summary
+      //    cell — the tainted prior value on another instance sharing the
+      //    summary cell must remain reachable.
+      const t2 = await analyze(`
+        function resetV(o) { o.v = "safe"; }
+        var first = null;
+        var cur = null;
+        for (var i = 0; i < 3; i++) {
+          cur = { v: i === 0 ? location.hash : "init" };
+          if (i === 0) first = cur;
+          if (i === 2) resetV(cur);
+        }
+        document.body.innerHTML = first.v;
+      `, { typeDB: TDB, z3: false });
+      assertEqual(t2.partial, false);
+      assertEqual(t2.taintFlows.length, 1,
+        'resetV on a summary cell must perform a weak write and keep first.v tainted');
+    },
+  },
 ];
 
 module.exports = { tests };

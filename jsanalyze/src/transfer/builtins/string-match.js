@@ -42,8 +42,12 @@ function createStringMatchBuiltins(deps, helpers) {
     attachMatchMetadata,
   } = helpers;
 
-  function readConcreteLastIndex(cell, loc) {
-    if (!cell || cell.isSummary || D.cellMeta(cell, 'widened') ||
+  function readConcreteLastIndex(heap, objId, cell, loc) {
+    if (!cell) {
+      return { exact: false, threw: false, idx: 0, prevVal: null };
+    }
+    if (heap && objId) D.noteAuxMetaRead(heap, objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary || D.cellMeta(cell, 'widened') ||
         D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'opaqueSource')) {
       return { exact: false, threw: false, idx: 0, prevVal: null };
     }
@@ -96,7 +100,7 @@ function createStringMatchBuiltins(deps, helpers) {
       }
       // Exact stateful `/g` or `/y` stepping when `lastIndex` and subject are both concrete.
       if (isStatefulCell && strArg && parsed && parsed.ok) {
-        const liInfo = readConcreteLastIndex(testReTarget.cell, loc);
+        const liInfo = readConcreteLastIndex(state.heap, testReTarget.objId, testReTarget.cell, loc);
         if (liInfo.threw) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
@@ -626,7 +630,7 @@ function createStringMatchBuiltins(deps, helpers) {
         let matchAllStartIdx = 0;
         let matchAllWidened = reLastIndexMutated;
         if (!matchAllWidened && reInfo && reInfo.objId && reInfo.cell) {
-          const liInfo = readConcreteLastIndex(reInfo.cell, loc);
+          const liInfo = readConcreteLastIndex(state.heap, reInfo.objId, reInfo.cell, loc);
           if (liInfo.threw) {
             return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
           }
@@ -690,7 +694,7 @@ function createStringMatchBuiltins(deps, helpers) {
       if (!isMatchAll && reNative && !reTampered && reInfo && reInfo.objId && reInfo.cell &&
           ((m === 'exec' && (reNative.global || reNative.sticky)) ||
            (m === 'match' && !reNative.global && reNative.sticky))) {
-        const liInfo = readConcreteLastIndex(reInfo.cell, loc);
+        const liInfo = readConcreteLastIndex(state.heap, reInfo.objId, reInfo.cell, loc);
         if (liInfo.threw) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }

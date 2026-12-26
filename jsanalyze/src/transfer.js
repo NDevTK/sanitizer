@@ -603,6 +603,7 @@ function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   if (callee && callee._proxyRevokeTarget) {
     const rPid = callee._proxyRevokeTarget;
     const rCell = D.overlayGet(state.heap, rPid);
+    if (rCell) D.noteAuxMetaRead(state.heap, rPid, D.AUX_META_IS_SUMMARY);
     const nextRev = (rCell && rCell.isSummary)
       ? D.join(D.cellMeta(rCell, 'revoked') || D.concrete(false, 'boolean', loc), D.concrete(true, 'boolean', loc))
       : D.concrete(true, 'boolean', loc);

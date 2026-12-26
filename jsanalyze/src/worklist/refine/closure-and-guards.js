@@ -1055,7 +1055,9 @@ function refineArrayElementsExclude(state, arrVal, lit) {
     const av = variants[vi];
     if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
     const cell = D.overlayGet(curState.heap, av.objId);
-    if (!cell || cell.kind !== 'Array' || cell.isSummary) continue;
+    if (!cell || cell.kind !== 'Array') continue;
+    D.noteAuxMetaRead(curState.heap, av.objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary) continue;
     let changedFields = null;
     if (cell.fields) {
       for (const k in cell.fields) {
@@ -1127,6 +1129,7 @@ function peelSimpleDynRef(state, defs, reg) {
           if (cell && (cell.kind === 'Object' || cell.kind === 'object') &&
               cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, d.propName) &&
               !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, d.propName))) {
+            D.noteAuxMetaRead(state.heap, cv.objId, D.AUX_META_IS_SUMMARY);
             if (!cell.isSummary && !D.cellMeta(cell, 'widened') &&
                 !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName))) {
               return { key: 'p:' + cv.objId + ':' + d.propName, reg: null, cellId: cv.objId };

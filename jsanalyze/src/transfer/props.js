@@ -79,6 +79,7 @@ function createProps(deps) {
             if (cell && (cell.kind === 'Object' || cell.kind === 'object') &&
                 cell.fields && hasOwn(cell.fields, d.propName) &&
                 !(cell.getters && hasOwn(cell.getters, d.propName))) {
+              D.noteAuxMetaRead(state.heap, cv.objId, D.AUX_META_IS_SUMMARY);
               if (!cell.isSummary && !D.cellMeta(cell, 'widened') &&
                   !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName))) {
                 return { key: 'p:' + cv.objId + ':' + d.propName, reg: null, cellId: cv.objId };
@@ -375,12 +376,13 @@ function createProps(deps) {
     return false;
   }
 
-  function isKeyInBoundsForDenseArray(ctx, cell, objId, objReg, keyVal) {
+  function isKeyInBoundsForDenseArray(ctx, cell, objId, objReg, keyVal, heap) {
     if (!cell || cell.kind !== 'Array' || !keyVal || !keyVal.inBoundsOf) return false;
     if (D.cellMeta(cell, 'hasDeletedProp') || D.cellMeta(cell, 'hasHoles')) {
       return false;
     }
     const shrunk = !!D.cellMeta(cell, 'lengthShrunk');
+    if (heap) D.noteAuxMetaRead(heap, objId, D.AUX_META_IS_SUMMARY);
     if (!cell.isSummary) {
       for (const rawTok of keyVal.inBoundsOf) {
         if (stripValidInBoundsShrinkEpoch(ctx, rawTok, shrunk) === objId) return true;

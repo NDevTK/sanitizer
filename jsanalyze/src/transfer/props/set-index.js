@@ -254,6 +254,7 @@ function createSetIndex(deps, hooks) {
       } else if (pv.kind === D.V.OBJECT && pv.objId) {
         if (pv.objId === targetId) {
           hasSelfCycle = true;
+          if (cell) D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
           if (cell && cell.isSummary) addedProtos.push(pv.objId);
         } else {
           addedProtos.push(pv.objId);
@@ -844,7 +845,7 @@ function createSetIndex(deps, hooks) {
           meta: { any: bNextAny, writer: bNextW },
         }), true);
       };
-      const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key);
+      const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key, cur.heap);
       if (key && key.kind === D.V.INTERVAL) {
         const ivWriteVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : val;
         let nf = null;
@@ -1108,6 +1109,9 @@ function createSetIndex(deps, hooks) {
               const plainSkId = (key && key.singletonKeyId && ctx && ctx.alloc &&
                   !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId))
                 ? key.singletonKeyId : null;
+              if (plainSkId && isSingleDomTarget) {
+                D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
+              }
               if (plainSkId && isSingleDomTarget && !curObjCell.isSummary &&
                   (curObjCell.kind === 'Object' || curObjCell.kind === 'object') &&
                   !curObjCell.frozen && !curObjCell.nonExtensible &&

@@ -739,6 +739,7 @@ function createSetProp(deps, hooks) {
           // obj.__proto__ = prev; prev = obj;`) share `targetOid` without forming
           // a runtime cycle — record `hasCyclicProto` (may throw) AND retain the
           // prototype edge.
+          if (cell) D.noteAuxMetaRead(newState.heap, variant.objId, D.AUX_META_IS_SUMMARY);
           const targetIsSummary = !!(cell && cell.isSummary);
           const isProtoCycleCandidate = (candId, targetOid) => {
             if (candId === targetOid) return true;
@@ -992,6 +993,7 @@ function createSetProp(deps, hooks) {
           if (mayRangeErr || mayTypeErr) newState = markMayThrow(newState);
           effVal = validParts.length === 1 ? validParts[0] : D.joinMany(validParts, ctx ? ctx.typeDB : null);
         }
+        if (!useWeak && cell) D.noteAuxMetaRead(newState.heap, variant.objId, D.AUX_META_IS_SUMMARY);
         const cellWeak = useWeak || !!(cell && cell.isSummary);
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (cellWeak && oldVal !== undefined) ? D.join(oldVal, effVal) : effVal;

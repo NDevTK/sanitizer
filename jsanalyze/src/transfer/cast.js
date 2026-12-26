@@ -1101,8 +1101,11 @@ function createCast(deps) {
               const sv = nonNullVars[0];
               const sc = (sv.kind === D.V.OBJECT && sv.objId && state && state.heap)
                 ? D.overlayGet(state.heap, sv.objId) : null;
-              if (sv.kind === D.V.OBJECT && sv.objId && (!sc || !sc.isSummary)) {
-                ids.push(sv.objId);
+              if (sv.kind === D.V.OBJECT && sv.objId) {
+                if (sc) D.noteAuxMetaRead(state.heap, sv.objId, D.AUX_META_IS_SUMMARY);
+                if (!sc || !sc.isSummary) {
+                  ids.push(sv.objId);
+                }
               }
             }
             if (resolveOwnKeyRefToken && instr && instr.source != null) {

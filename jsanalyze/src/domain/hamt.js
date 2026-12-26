@@ -862,7 +862,8 @@ function overlayGetRaw(overlay, key) {
 
 const AUX_META_DOM_SUBTREE = 1;
 const AUX_META_HAS_NON_WRITABLE = 2;
-const AUX_META_ALL = 3;
+const AUX_META_IS_SUMMARY = 4;
+const AUX_META_ALL = 7;
 
 function createReadLog() {
   const rl = new Set();
@@ -1297,6 +1298,7 @@ module.exports = {
   createReadLog,
   AUX_META_DOM_SUBTREE,
   AUX_META_HAS_NON_WRITABLE,
+  AUX_META_IS_SUMMARY,
   AUX_META_ALL,
   noteAuxMetaRead,
   noteUntrackedWriteQuery,

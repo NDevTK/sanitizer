@@ -189,6 +189,7 @@ module.exports = {
   createReadLog: hamt.createReadLog,
   AUX_META_DOM_SUBTREE: hamt.AUX_META_DOM_SUBTREE,
   AUX_META_HAS_NON_WRITABLE: hamt.AUX_META_HAS_NON_WRITABLE,
+  AUX_META_IS_SUMMARY: hamt.AUX_META_IS_SUMMARY,
   AUX_META_ALL: hamt.AUX_META_ALL,
   noteAuxMetaRead: hamt.noteAuxMetaRead,
   noteUntrackedWriteQuery: hamt.noteUntrackedWriteQuery,

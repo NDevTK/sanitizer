@@ -100,6 +100,9 @@ function createBuiltins(deps) {
       ctx.tamper.builtinProtoTouched = true;
     }
     const info = inspectArrayCell(arrCell);
+    if (!weak && _arrayHelpers.PROXY_ARRAY_MUTATE_METHODS.has(m)) {
+      D.noteAuxMetaRead(state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+    }
     const mutWeak = weak || !!arrCell.isSummary;
     const r1 = await _arrayMethods.handle(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
     if (r1 !== null) return r1;

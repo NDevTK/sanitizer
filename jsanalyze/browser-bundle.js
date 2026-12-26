@@ -6165,6 +6165,7 @@ module.exports = {
   createReadLog: hamt.createReadLog,
   AUX_META_DOM_SUBTREE: hamt.AUX_META_DOM_SUBTREE,
   AUX_META_HAS_NON_WRITABLE: hamt.AUX_META_HAS_NON_WRITABLE,
+  AUX_META_IS_SUMMARY: hamt.AUX_META_IS_SUMMARY,
   AUX_META_ALL: hamt.AUX_META_ALL,
   noteAuxMetaRead: hamt.noteAuxMetaRead,
   noteUntrackedWriteQuery: hamt.noteUntrackedWriteQuery,
@@ -22959,6 +22960,7 @@ function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   if (callee && callee._proxyRevokeTarget) {
     const rPid = callee._proxyRevokeTarget;
     const rCell = D.overlayGet(state.heap, rPid);
+    if (rCell) D.noteAuxMetaRead(state.heap, rPid, D.AUX_META_IS_SUMMARY);
     const nextRev = (rCell && rCell.isSummary)
       ? D.join(D.cellMeta(rCell, 'revoked') || D.concrete(false, 'boolean', loc), D.concrete(true, 'boolean', loc))
       : D.concrete(true, 'boolean', loc);
@@ -33757,7 +33759,8 @@ function overlayGetRaw(overlay, key) {
 
 const AUX_META_DOM_SUBTREE = 1;
 const AUX_META_HAS_NON_WRITABLE = 2;
-const AUX_META_ALL = 3;
+const AUX_META_IS_SUMMARY = 4;
+const AUX_META_ALL = 7;
 
 function createReadLog() {
   const rl = new Set();
@@ -34192,6 +34195,7 @@ module.exports = {
   createReadLog,
   AUX_META_DOM_SUBTREE,
   AUX_META_HAS_NON_WRITABLE,
+  AUX_META_IS_SUMMARY,
   AUX_META_ALL,
   noteAuxMetaRead,
   noteUntrackedWriteQuery,
@@ -35846,9 +35850,9 @@ function setCacheTag(s) {
   return s.size + ':' + Array.from(s).sort().join('\x1f');
 }
 
-function cellFlagsTag(c) {
+function cellFlagsTag(c, skipIsSummary) {
   return (c.isDomCell ? 1 : 0) |
-    (c.isSummary ? 2 : 0) |
+    ((!skipIsSummary && c.isSummary) ? 2 : 0) |
     (c.frozen ? 4 : 0) |
     (c.sealed ? 8 : 0) |
     (c.nonExtensible ? 16 : 0) |
@@ -35914,11 +35918,12 @@ function hasAnyDomSubtreeAuxMeta(m) {
 function cellCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
   const metaSkip = effMask !== AUX_META_ALL && c.meta && (
     (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
     (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
   );
-  if (!metaSkip) {
+  if (!metaSkip && !skipSummary) {
     const hit = _cellCacheFpMemo.get(c);
     if (hit !== undefined) return hit;
   }
@@ -35938,7 +35943,7 @@ function cellCacheFingerprint(c, auxMetaMask) {
     c.kind || '',
     c.typeName || '',
     classChainCacheTag(c.classChain),
-    cellFlagsTag(c),
+    cellFlagsTag(c, skipSummary),
     c.copiedFrom ? c.copiedFrom.srcId : '',
     cwCopiedFromCacheTag(c.cwCopiedFrom),
     protoTag,
@@ -35958,7 +35963,7 @@ function cellCacheFingerprint(c, auxMetaMask) {
     parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
-  if (!metaSkip && Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
+  if (!metaSkip && !skipSummary && Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
   return fp;
 }
 
@@ -35969,7 +35974,8 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
-  if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
+  const skipSummary = !(effMask & AUX_META_IS_SUMMARY);
+  if (cellFlagsTag(ca, skipSummary) !== cellFlagsTag(cb, skipSummary)) return false;
   if ((ca.copiedFrom || cb.copiedFrom) &&
       !(ca.copiedFrom && cb.copiedFrom &&
         ca.copiedFrom.srcId === cb.copiedFrom.srcId &&
@@ -35995,7 +36001,7 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const isMeta = mName === 'meta' && effMask !== AUX_META_ALL;
+    const isMeta = mName === 'meta' && (skipDh || skipNw);
     const ha = isMeta ? metaMapHashFiltered(ma, effMask) : valueMapHash(ma);
     const hb = isMeta ? metaMapHashFiltered(mb, effMask) : valueMapHash(mb);
     const caCount = ha ? ha.count : 0;
@@ -36021,7 +36027,8 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
 const _cellStructCacheFpMemo = new WeakMap();
 const AUX_META_DOM_SUBTREE = 1;
 const AUX_META_HAS_NON_WRITABLE = 2;
-const AUX_META_ALL = 3;
+const AUX_META_IS_SUMMARY = 4;
+const AUX_META_ALL = 7;
 
 function metaMapHashFiltered(m, auxMetaMask) {
   if (!m) return null;
@@ -36063,11 +36070,12 @@ function metaMapHashFiltered(m, auxMetaMask) {
 function cellStructCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
+  const skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
   const metaSkip = effMask !== AUX_META_ALL && c.meta && (
     (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
     (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
   );
-  if (!metaSkip) {
+  if (!metaSkip && !skipSummary) {
     const hit = _cellStructCacheFpMemo.get(c);
     if (hit !== undefined) return hit;
   }
@@ -36088,7 +36096,7 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
     c.typeName || '',
     c.builtinBase || '',
     classChainCacheTag(c.classChain),
-    cellFlagsTag(c),
+    cellFlagsTag(c, skipSummary),
     c.copiedFrom ? c.copiedFrom.srcId : '',
     cwCopiedFromCacheTag(c.cwCopiedFrom),
     protoTag,
@@ -36104,7 +36112,7 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
     parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
-  if (!metaSkip && Object.isFrozen(c)) _cellStructCacheFpMemo.set(c, fp);
+  if (!metaSkip && !skipSummary && Object.isFrozen(c)) _cellStructCacheFpMemo.set(c, fp);
   return fp;
 }
 
@@ -36116,7 +36124,8 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
       ca.builtinBase !== cb.builtinBase || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
-  if (cellFlagsTag(ca) !== cellFlagsTag(cb)) return false;
+  const skipSummary = !(effMask & AUX_META_IS_SUMMARY);
+  if (cellFlagsTag(ca, skipSummary) !== cellFlagsTag(cb, skipSummary)) return false;
   if ((ca.copiedFrom || cb.copiedFrom) &&
       !(ca.copiedFrom && cb.copiedFrom &&
         ca.copiedFrom.srcId === cb.copiedFrom.srcId &&
@@ -36138,7 +36147,7 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const isMeta = mName === 'meta' && effMask !== AUX_META_ALL;
+    const isMeta = mName === 'meta' && (skipDh || skipNw);
     const ha = isMeta ? metaMapHashFiltered(ma, effMask) : valueMapHash(ma);
     const hb = isMeta ? metaMapHashFiltered(mb, effMask) : valueMapHash(mb);
     const caCount = ha ? ha.count : 0;
@@ -43317,6 +43326,8 @@ const {
   overlaySet,
   overlayMergeMap,
   overlayForEach,
+  noteAuxMetaRead,
+  AUX_META_IS_SUMMARY,
 } = require('./hamt.js');
 const { V, unionAssumptionIdArrays } = require('./product.js');
 const { cellMeta, joinObject, objectCellLeq } = require('./heap.js');
@@ -43571,7 +43582,9 @@ function collectSlotFieldTags(v, slotIdx, heap, out) {
     const vv = vs[vi];
     if (!vv || vv.kind !== V.OBJECT || !vv.objId) continue;
     const c = overlayGetRaw(heap, vv.objId);
-    if (!c || c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
+    if (!c) continue;
+    noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
+    if (c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
         cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
       continue;
@@ -43842,6 +43855,7 @@ function callStackContains(state, frame, outFlags) {
               (rcLen.kind === V.INTERVAL && !Number.isFinite(rcLen.hi)) ||
               rcLen.kind === V.OPAQUE || rcLen.kind === V.TOP
             ));
+            if (rc && state && state.heap) noteAuxMetaRead(state.heap, id, AUX_META_IS_SUMMARY);
             if (rc && !rc.isSummary && rc.kind !== 'TypedArray' && !rcUnboundedArr && !cellMeta(rc, 'widened') &&
                 !cellMeta(rc, 'computedWrite') && !cellMeta(rc, 'any') && !cellMeta(rc, 'opaqueSource') &&
                 rc.fields && Object.keys(rc.fields).length > 0) {
@@ -76990,6 +77004,9 @@ function createBuiltins(deps) {
       ctx.tamper.builtinProtoTouched = true;
     }
     const info = inspectArrayCell(arrCell);
+    if (!weak && _arrayHelpers.PROXY_ARRAY_MUTATE_METHODS.has(m)) {
+      D.noteAuxMetaRead(state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+    }
     const mutWeak = weak || !!arrCell.isSummary;
     const r1 = await _arrayMethods.handle(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
     if (r1 !== null) return r1;
@@ -78917,8 +78934,11 @@ function createCast(deps) {
               const sv = nonNullVars[0];
               const sc = (sv.kind === D.V.OBJECT && sv.objId && state && state.heap)
                 ? D.overlayGet(state.heap, sv.objId) : null;
-              if (sv.kind === D.V.OBJECT && sv.objId && (!sc || !sc.isSummary)) {
-                ids.push(sv.objId);
+              if (sv.kind === D.V.OBJECT && sv.objId) {
+                if (sc) D.noteAuxMetaRead(state.heap, sv.objId, D.AUX_META_IS_SUMMARY);
+                if (!sc || !sc.isSummary) {
+                  ids.push(sv.objId);
+                }
               }
             }
             if (resolveOwnKeyRefToken && instr && instr.source != null) {
@@ -80375,6 +80395,7 @@ function createCells(deps) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
     const existing = D.overlayGet(state.heap, cellId);
     if (existing) {
+      D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_IS_SUMMARY);
       if (!existing.isSummary) {
         state = replaceHeapCell(state, cellId, Object.freeze(Object.assign({}, existing, { isSummary: true })), false);
       }
@@ -80385,7 +80406,7 @@ function createCells(deps) {
 
   function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
-    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
     const cell = D.overlayGet(state.heap, cellId);
     const prevMeta = cell && cell.meta ? cell.meta.domSubtreeHtml : null;
     const prevDh = prevMeta && prevMeta.domHtml ? prevMeta.domHtml : null;
@@ -83937,8 +83958,11 @@ function createConstruct(deps) {
       newState = replaceHeapCell(state, objId, Object.freeze(emptyBase), false);
     } else {
       newState = initHeapCell(state, workObjId, typeName);
-      if (existedBefore && existingCtorCell && !existingCtorCell.isSummary) {
-        newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+      if (existedBefore && existingCtorCell) {
+        D.noteAuxMetaRead(state.heap, objId, D.AUX_META_IS_SUMMARY);
+        if (!existingCtorCell.isSummary) {
+          newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+        }
       }
     }
 
@@ -87215,7 +87239,9 @@ function createInterproc(deps) {
             const sv = argReg != null ? D.getReg(state, argReg) : null;
             if (!sv || sv.kind !== D.V.OBJECT || !sv.objId) break;
             const sc = D.overlayGet(state.heap, sv.objId);
-            if (!sc || sc.kind !== 'Array' || sc.isSummary || !sc.fields ||
+            if (!sc || sc.kind !== 'Array') break;
+            D.noteAuxMetaRead(state.heap, sv.objId, D.AUX_META_IS_SUMMARY);
+            if (sc.isSummary || !sc.fields ||
                 !sc.fields.length || sc.fields.length.kind !== D.V.CONCRETE ||
                 typeof sc.fields.length.value !== 'number' ||
                 D.cellMeta(sc, 'widened') || D.cellMeta(sc, 'any') ||
@@ -87575,6 +87601,7 @@ function createInterproc(deps) {
     if (effCallee && effCallee._proxyRevokeTarget) {
       const rPid = effCallee._proxyRevokeTarget;
       const rCell = D.overlayGet(state.heap, rPid);
+      if (rCell) D.noteAuxMetaRead(state.heap, rPid, D.AUX_META_IS_SUMMARY);
       const nextRev = (rCell && rCell.isSummary)
         ? D.join(D.cellMeta(rCell, 'revoked') || D.concrete(false, 'boolean', loc), D.concrete(true, 'boolean', loc))
         : D.concrete(true, 'boolean', loc);
@@ -91754,6 +91781,7 @@ function createProps(deps) {
             if (cell && (cell.kind === 'Object' || cell.kind === 'object') &&
                 cell.fields && hasOwn(cell.fields, d.propName) &&
                 !(cell.getters && hasOwn(cell.getters, d.propName))) {
+              D.noteAuxMetaRead(state.heap, cv.objId, D.AUX_META_IS_SUMMARY);
               if (!cell.isSummary && !D.cellMeta(cell, 'widened') &&
                   !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName))) {
                 return { key: 'p:' + cv.objId + ':' + d.propName, reg: null, cellId: cv.objId };
@@ -92050,12 +92078,13 @@ function createProps(deps) {
     return false;
   }
 
-  function isKeyInBoundsForDenseArray(ctx, cell, objId, objReg, keyVal) {
+  function isKeyInBoundsForDenseArray(ctx, cell, objId, objReg, keyVal, heap) {
     if (!cell || cell.kind !== 'Array' || !keyVal || !keyVal.inBoundsOf) return false;
     if (D.cellMeta(cell, 'hasDeletedProp') || D.cellMeta(cell, 'hasHoles')) {
       return false;
     }
     const shrunk = !!D.cellMeta(cell, 'lengthShrunk');
+    if (heap) D.noteAuxMetaRead(heap, objId, D.AUX_META_IS_SUMMARY);
     if (!cell.isSummary) {
       for (const rawTok of keyVal.inBoundsOf) {
         if (stripValidInBoundsShrinkEpoch(ctx, rawTok, shrunk) === objId) return true;
@@ -97459,6 +97488,9 @@ function createArrayIterBuiltins(deps, helpers) {
           let filterKeptAcc = null;
           let filterCanNarrow = (m === 'filter' || m === 'find' || m === 'findLast');
           let predElemAcc = null;
+          if ((m === 'some' || m === 'every') && preIterCell && tv && tv.objId) {
+            D.noteAuxMetaRead(state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+          }
           let predCanNarrow = (m === 'some' || m === 'every') && !!(preIterCell && !preIterCell.isSummary);
           const wantPredTruth = m === 'every';
           const elemAliasOpts = (tv && tv.kind === D.V.OBJECT && tv.objId)
@@ -97544,6 +97576,9 @@ function createArrayIterBuiltins(deps, helpers) {
           if (m === 'filter') {
             const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
             const res = allocArrayFromValues(ctx, state, instr, 'afl', [keptElem], null, loc);
+            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems && preIterCell && tv && tv.objId) {
+              D.noteAuxMetaRead(res.state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+            }
             if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems &&
                 preIterCell && !preIterCell.isSummary &&
                 tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preIterCell) {
@@ -107532,8 +107567,12 @@ function createObjectKeysEntries(deps, descHelpers) {
                 const cid = (rv && rv.kind === D.V.OBJECT && rv.objId) ? rv.objId
                   : ((rv && rv.kind === D.V.CLOSURE && rv.fnCell) ? rv.fnCell : null);
                 if (!cid || !c || (c.kind !== 'Object' && c.kind !== 'object' &&
-                    c.kind !== 'Array' && c.kind !== 'array' && c.kind !== 'Function') ||
-                    c.isSummary || D.cellMeta(c, 'hasDeletedProp')) {
+                    c.kind !== 'Array' && c.kind !== 'array' && c.kind !== 'Function')) {
+                  allPlainNonSummary = false;
+                  break;
+                }
+                D.noteAuxMetaRead(state.heap, cid, D.AUX_META_IS_SUMMARY);
+                if (c.isSummary || D.cellMeta(c, 'hasDeletedProp')) {
                   allPlainNonSummary = false;
                   break;
                 }
@@ -111767,8 +111806,12 @@ function createStringMatchBuiltins(deps, helpers) {
     attachMatchMetadata,
   } = helpers;
 
-  function readConcreteLastIndex(cell, loc) {
-    if (!cell || cell.isSummary || D.cellMeta(cell, 'widened') ||
+  function readConcreteLastIndex(heap, objId, cell, loc) {
+    if (!cell) {
+      return { exact: false, threw: false, idx: 0, prevVal: null };
+    }
+    if (heap && objId) D.noteAuxMetaRead(heap, objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary || D.cellMeta(cell, 'widened') ||
         D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'opaqueSource')) {
       return { exact: false, threw: false, idx: 0, prevVal: null };
     }
@@ -111821,7 +111864,7 @@ function createStringMatchBuiltins(deps, helpers) {
       }
       // Exact stateful `/g` or `/y` stepping when `lastIndex` and subject are both concrete.
       if (isStatefulCell && strArg && parsed && parsed.ok) {
-        const liInfo = readConcreteLastIndex(testReTarget.cell, loc);
+        const liInfo = readConcreteLastIndex(state.heap, testReTarget.objId, testReTarget.cell, loc);
         if (liInfo.threw) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
@@ -112351,7 +112394,7 @@ function createStringMatchBuiltins(deps, helpers) {
         let matchAllStartIdx = 0;
         let matchAllWidened = reLastIndexMutated;
         if (!matchAllWidened && reInfo && reInfo.objId && reInfo.cell) {
-          const liInfo = readConcreteLastIndex(reInfo.cell, loc);
+          const liInfo = readConcreteLastIndex(state.heap, reInfo.objId, reInfo.cell, loc);
           if (liInfo.threw) {
             return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
           }
@@ -112415,7 +112458,7 @@ function createStringMatchBuiltins(deps, helpers) {
       if (!isMatchAll && reNative && !reTampered && reInfo && reInfo.objId && reInfo.cell &&
           ((m === 'exec' && (reNative.global || reNative.sticky)) ||
            (m === 'match' && !reNative.global && reNative.sticky))) {
-        const liInfo = readConcreteLastIndex(reInfo.cell, loc);
+        const liInfo = readConcreteLastIndex(state.heap, reInfo.objId, reInfo.cell, loc);
         if (liInfo.threw) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
@@ -135440,7 +135483,7 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+    const isMeta = mName === 'meta' && (skipDh || skipNw);
     const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
     if (!ma || !mb) {
       if (!isMeta) return false;
@@ -136769,7 +136812,7 @@ function lookupCallSummary(args) {
           const ma = ca[mName];
           const mb = cb[mName];
           if (ma === mb) continue;
-          const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+          const isMeta = mName === 'meta' && (skipDh || skipNw);
           const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
           if (!ma || !mb) {
             const m = ma || mb;
@@ -139069,7 +139112,8 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      const auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
+      let auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
+      if (wDelta || tDelta || sbDeltas) auxMask |= D.AUX_META_IS_SUMMARY;
       fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
         writtenPatch.delete(rk);
@@ -140771,7 +140815,9 @@ function createDeleteProp(deps, hooks) {
       return { state, result: D.concrete(true, 'boolean', loc), failed: false };
     }
     const appendRestOmit = (c) => {
-      if (weak || isSym || c.isSummary ||
+      if (weak || isSym) return c;
+      D.noteAuxMetaRead(state.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
+      if (c.isSummary ||
           !(D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'computedWrite'))) {
         return c;
       }
@@ -143614,7 +143660,7 @@ function createGetIndex(deps, hooks) {
       const isNumIdx1 = !isSymKey && /^\d+$/.test(keyStr);
       const cell1 = (isNumIdx1 && state.heap) ? D.overlayGetField(state.heap, obj.objId, 'length') : null;
       const keyInBounds1 = isNumIdx1 &&
-        isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key);
+        isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key, state.heap);
       const getters = accessorClosures(state, obj, 'get', keyStr, isSymKey ? 'symbol' : 'field');
       if (getters.length > 0) {
         return (async () => {
@@ -144121,7 +144167,7 @@ function createGetIndex(deps, hooks) {
       }
       const cell = D.overlayGet(state.heap, obj.objId);
       if (cell && cell.fields) {
-        const keyInBoundsDense = isKeyInBoundsForDenseArray(ctx, cell, obj.objId, instr.object, key);
+        const keyInBoundsDense = isKeyInBoundsForDenseArray(ctx, cell, obj.objId, instr.object, key, state.heap);
         const lookup = (keyStr) => propLookupForVariant(ctx, state, obj, {
           object: instr.object,
           propName: keyStr,
@@ -144386,16 +144432,24 @@ function createGetIndex(deps, hooks) {
         const recvRefTok = (instr && instr.object != null)
           ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
           : null;
-        const isOwnKeyVariant = (kv) => !!(obj && obj.objId &&
-          !D.cellMeta(cell, 'hasDeletedProp') && kv && kv.ownKeyOf && (
-            (!cell.isSummary && kv.ownKeyOf.has(obj.objId)) ||
-            (recvRefTok && kv.ownKeyOf.has(recvRefTok))
-          ));
-        const isForInKeyVariant = (kv) => !!(obj && obj.objId &&
-          !D.cellMeta(cell, 'hasDeletedProp') && kv && kv.forInOf && (
-            (!cell.isSummary && kv.forInOf.has(obj.objId)) ||
-            (recvRefTok && kv.forInOf.has(recvRefTok))
-          ));
+        const isOwnKeyVariant = (kv) => {
+          if (!obj || !obj.objId || D.cellMeta(cell, 'hasDeletedProp') || !kv || !kv.ownKeyOf) return false;
+          if (recvRefTok && kv.ownKeyOf.has(recvRefTok)) return true;
+          if (kv.ownKeyOf.has(obj.objId)) {
+            D.noteAuxMetaRead(state.heap, obj.objId, D.AUX_META_IS_SUMMARY);
+            return !cell.isSummary;
+          }
+          return false;
+        };
+        const isForInKeyVariant = (kv) => {
+          if (!obj || !obj.objId || D.cellMeta(cell, 'hasDeletedProp') || !kv || !kv.forInOf) return false;
+          if (recvRefTok && kv.forInOf.has(recvRefTok)) return true;
+          if (kv.forInOf.has(obj.objId)) {
+            D.noteAuxMetaRead(state.heap, obj.objId, D.AUX_META_IS_SUMMARY);
+            return !cell.isSummary;
+          }
+          return false;
+        };
         const keyVariantsForProto = (key && key.kind !== D.V.BOTTOM)
           ? D.disjunctVariants(key).filter((kv) => !isOwnKeyVariant(kv))
           : [];
@@ -150425,6 +150479,7 @@ function createSetIndex(deps, hooks) {
       } else if (pv.kind === D.V.OBJECT && pv.objId) {
         if (pv.objId === targetId) {
           hasSelfCycle = true;
+          if (cell) D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
           if (cell && cell.isSummary) addedProtos.push(pv.objId);
         } else {
           addedProtos.push(pv.objId);
@@ -151015,7 +151070,7 @@ function createSetIndex(deps, hooks) {
           meta: { any: bNextAny, writer: bNextW },
         }), true);
       };
-      const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key);
+      const keyProvenInBounds = isArr && isKeyInBoundsForDenseArray(ctx, cell, targetId, instr.object, key, cur.heap);
       if (key && key.kind === D.V.INTERVAL) {
         const ivWriteVal = isTypedArr ? coerceTypedArrayWriteVal(cell, val, loc) : val;
         let nf = null;
@@ -151279,6 +151334,9 @@ function createSetIndex(deps, hooks) {
               const plainSkId = (key && key.singletonKeyId && ctx && ctx.alloc &&
                   !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId))
                 ? key.singletonKeyId : null;
+              if (plainSkId && isSingleDomTarget) {
+                D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
+              }
               if (plainSkId && isSingleDomTarget && !curObjCell.isSummary &&
                   (curObjCell.kind === 'Object' || curObjCell.kind === 'object') &&
                   !curObjCell.frozen && !curObjCell.nonExtensible &&
@@ -152106,6 +152164,7 @@ function createSetProp(deps, hooks) {
           // obj.__proto__ = prev; prev = obj;`) share `targetOid` without forming
           // a runtime cycle — record `hasCyclicProto` (may throw) AND retain the
           // prototype edge.
+          if (cell) D.noteAuxMetaRead(newState.heap, variant.objId, D.AUX_META_IS_SUMMARY);
           const targetIsSummary = !!(cell && cell.isSummary);
           const isProtoCycleCandidate = (candId, targetOid) => {
             if (candId === targetOid) return true;
@@ -152359,6 +152418,7 @@ function createSetProp(deps, hooks) {
           if (mayRangeErr || mayTypeErr) newState = markMayThrow(newState);
           effVal = validParts.length === 1 ? validParts[0] : D.joinMany(validParts, ctx ? ctx.typeDB : null);
         }
+        if (!useWeak && cell) D.noteAuxMetaRead(newState.heap, variant.objId, D.AUX_META_IS_SUMMARY);
         const cellWeak = useWeak || !!(cell && cell.isSummary);
         const oldVal = (cell && cell.fields) ? cell.fields[propName] : undefined;
         const writeVal = (cellWeak && oldVal !== undefined) ? D.join(oldVal, effVal) : effVal;
@@ -159895,7 +159955,9 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId || !curState.heap) return curState;
     if (typeof propName !== 'string') return curState;
     const cell = D.overlayGetField(curState.heap, objVal.objId, propName);
-    if (!cell || !cell.fields || cell.isSummary || cell.isDomCell) return curState;
+    if (!cell || !cell.fields || cell.isDomCell) return curState;
+    D.noteAuxMetaRead(curState.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary) return curState;
     if (cell.kind !== 'Array' && cell.kind !== 'Object' && cell.kind !== 'object') return curState;
     if (cell.proto !== undefined || cell.protos || cell.protoUnknown) return curState;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
@@ -162034,6 +162096,9 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && d.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(d.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
+      if (singleCell && singleCell.kind === 'Array') {
+        D.noteAuxMetaRead(state.heap, singleObj.objId, D.AUX_META_IS_SUMMARY);
+      }
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&
         !D.cellMeta(singleCell, 'hasDeletedProp') && !D.cellMeta(singleCell, 'hasHoles'));
@@ -162221,7 +162286,10 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName, mustCo
   if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
   const cell = D.overlayGet(state.heap, recvVal.objId);
   if (!cell || !cell.fields || cell.kind === 'Proxy') return null;
-  if (mustContain && cell.isSummary) return null;
+  if (mustContain) {
+    D.noteAuxMetaRead(state.heap, recvVal.objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary) return null;
+  }
   const fields = cell.fields;
   if (Object.prototype.hasOwnProperty.call(fields, methodName)) return null;
   if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, methodName)) return null;
@@ -162851,6 +162919,7 @@ function excludeDefiniteOwnKeys(curState, defs, objVal, keyReg, includeInherited
         vKeys = intactObjProtoKeys();
       } else if (ov.kind === D.V.OBJECT && ov.objId && !ov.objId.startsWith('builtin:')) {
         const hc = D.overlayGet(curState.heap, ov.objId);
+        if (hc) D.noteAuxMetaRead(curState.heap, ov.objId, D.AUX_META_IS_SUMMARY);
         if (hc && !hc.isSummary && (hc.kind === 'Object' || hc.kind === 'object' || hc.kind === 'Array') &&
             !D.cellMeta(hc, 'hasDeletedProp')) {
           vKeys = new Set();
@@ -163390,6 +163459,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
             if (objVarsOwn.length === 1 && objVarsOwn[0] && objVarsOwn[0].kind === D.V.OBJECT &&
                 objVarsOwn[0].objId && nextState.heap) {
               const oc = D.overlayGet(nextState.heap, objVarsOwn[0].objId);
+              if (oc) D.noteAuxMetaRead(nextState.heap, objVarsOwn[0].objId, D.AUX_META_IS_SUMMARY);
               if (!oc || !oc.isSummary) ownTokens.push(objVarsOwn[0].objId);
             }
             if (ctx && ctx.walk.fnStack && ctx.walk.fnActStack &&
@@ -163784,6 +163854,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       if (negKeyStr !== null && negObjVal && negObjVal.kind === D.V.OBJECT &&
           negObjVal.objId && !negObjVal.objId.startsWith('builtin:')) {
         const hc = D.overlayGet(state.heap, negObjVal.objId);
+        if (hc) D.noteAuxMetaRead(state.heap, negObjVal.objId, D.AUX_META_IS_SUMMARY);
         if (hc && !hc.isSummary && (hc.kind === 'Object' || hc.kind === 'object' || hc.kind === 'Array')) {
           const hasDefOwn = !!(
             (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, negKeyStr) &&
@@ -163836,6 +163907,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
           if (baseRef && baseVal && baseVal.kind === D.V.OBJECT && baseVal.objId &&
               !baseVal.objId.startsWith('builtin:')) {
             const bc = D.overlayGet(state.heap, baseVal.objId);
+            if (bc) D.noteAuxMetaRead(state.heap, baseVal.objId, D.AUX_META_IS_SUMMARY);
             if (bc && !bc.isSummary && (bc.kind === 'Object' || bc.kind === 'object' || bc.kind === 'Array') &&
                 !(bc.getters && Object.prototype.hasOwnProperty.call(bc.getters, objDef.propName)) &&
                 !D.cellMeta(bc, 'dynamicGetter')) {
@@ -163934,6 +164006,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                 break;
               }
               watchedObjIds.add(ov.objId);
+              D.noteAuxMetaRead(state.heap, ov.objId, D.AUX_META_IS_SUMMARY);
               if (!hc.isSummary) {
                 const hasDefOwn = !!(
                   (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, negKeyStr) &&
@@ -165958,7 +166031,9 @@ function refineArrayElementsExclude(state, arrVal, lit) {
     const av = variants[vi];
     if (!av || av.kind !== D.V.OBJECT || !av.objId) continue;
     const cell = D.overlayGet(curState.heap, av.objId);
-    if (!cell || cell.kind !== 'Array' || cell.isSummary) continue;
+    if (!cell || cell.kind !== 'Array') continue;
+    D.noteAuxMetaRead(curState.heap, av.objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary) continue;
     let changedFields = null;
     if (cell.fields) {
       for (const k in cell.fields) {
@@ -166030,6 +166105,7 @@ function peelSimpleDynRef(state, defs, reg) {
           if (cell && (cell.kind === 'Object' || cell.kind === 'object') &&
               cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, d.propName) &&
               !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, d.propName))) {
+            D.noteAuxMetaRead(state.heap, cv.objId, D.AUX_META_IS_SUMMARY);
             if (!cell.isSummary && !D.cellMeta(cell, 'widened') &&
                 !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(d.propName))) {
               return { key: 'p:' + cv.objId + ':' + d.propName, reg: null, cellId: cv.objId };
@@ -168715,6 +168791,9 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && lenDef.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(lenDef.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
+      if (singleCell && singleCell.kind === 'Array') {
+        D.noteAuxMetaRead(st.heap, singleObj.objId, D.AUX_META_IS_SUMMARY);
+      }
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&
         !D.cellMeta(singleCell, 'hasDeletedProp') && !D.cellMeta(singleCell, 'hasHoles'));
@@ -169048,6 +169127,9 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         if (arrV && arrV.kind === D.V.OBJECT && arrV.objId) {
           const ac = D.overlayGet(state.heap, arrV.objId);
           const escaped = !!(ctx && ctx.alloc && ctx.alloc.escapedObjIds.has(arrV.objId));
+          if (ac && ac.kind === 'Array') {
+            D.noteAuxMetaRead(state.heap, arrV.objId, D.AUX_META_IS_SUMMARY);
+          }
           if (ac && ac.kind === 'Array' && !ac.isSummary && ac.fields &&
               ac.fields.length && D.leq(varValue, ac.fields.length) && D.leq(ac.fields.length, varValue) &&
               !D.cellMeta(ac, 'hasDeletedProp') && !D.cellMeta(ac, 'hasHoles') &&

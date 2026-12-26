@@ -1191,6 +1191,9 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       const curShrinkEp = (ctx && ctx.epochs.arrShrink) || 0;
       const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && d.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(d.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
+      if (singleCell && singleCell.kind === 'Array') {
+        D.noteAuxMetaRead(state.heap, singleObj.objId, D.AUX_META_IS_SUMMARY);
+      }
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&
         !D.cellMeta(singleCell, 'hasDeletedProp') && !D.cellMeta(singleCell, 'hasHoles'));
@@ -1378,7 +1381,10 @@ function extractExactConcreteCollectionValues(state, recvVal, methodName, mustCo
   if (!recvVal || recvVal.kind !== D.V.OBJECT || !recvVal.objId || !state.heap) return null;
   const cell = D.overlayGet(state.heap, recvVal.objId);
   if (!cell || !cell.fields || cell.kind === 'Proxy') return null;
-  if (mustContain && cell.isSummary) return null;
+  if (mustContain) {
+    D.noteAuxMetaRead(state.heap, recvVal.objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary) return null;
+  }
   const fields = cell.fields;
   if (Object.prototype.hasOwnProperty.call(fields, methodName)) return null;
   if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, methodName)) return null;

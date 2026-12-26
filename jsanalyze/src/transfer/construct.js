@@ -446,8 +446,11 @@ function createConstruct(deps) {
       newState = replaceHeapCell(state, objId, Object.freeze(emptyBase), false);
     } else {
       newState = initHeapCell(state, workObjId, typeName);
-      if (existedBefore && existingCtorCell && !existingCtorCell.isSummary) {
-        newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+      if (existedBefore && existingCtorCell) {
+        D.noteAuxMetaRead(state.heap, objId, D.AUX_META_IS_SUMMARY);
+        if (!existingCtorCell.isSummary) {
+          newState = replaceHeapCell(newState, objId, Object.freeze(Object.assign({}, existingCtorCell, { isSummary: true })), false);
+        }
       }
     }
 

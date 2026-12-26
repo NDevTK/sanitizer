@@ -1090,7 +1090,7 @@ function createGetIndex(deps, hooks) {
       const isNumIdx1 = !isSymKey && /^\d+$/.test(keyStr);
       const cell1 = (isNumIdx1 && state.heap) ? D.overlayGetField(state.heap, obj.objId, 'length') : null;
       const keyInBounds1 = isNumIdx1 &&
-        isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key);
+        isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key, state.heap);
       const getters = accessorClosures(state, obj, 'get', keyStr, isSymKey ? 'symbol' : 'field');
       if (getters.length > 0) {
         return (async () => {
@@ -1597,7 +1597,7 @@ function createGetIndex(deps, hooks) {
       }
       const cell = D.overlayGet(state.heap, obj.objId);
       if (cell && cell.fields) {
-        const keyInBoundsDense = isKeyInBoundsForDenseArray(ctx, cell, obj.objId, instr.object, key);
+        const keyInBoundsDense = isKeyInBoundsForDenseArray(ctx, cell, obj.objId, instr.object, key, state.heap);
         const lookup = (keyStr) => propLookupForVariant(ctx, state, obj, {
           object: instr.object,
           propName: keyStr,
@@ -1862,16 +1862,24 @@ function createGetIndex(deps, hooks) {
         const recvRefTok = (instr && instr.object != null)
           ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
           : null;
-        const isOwnKeyVariant = (kv) => !!(obj && obj.objId &&
-          !D.cellMeta(cell, 'hasDeletedProp') && kv && kv.ownKeyOf && (
-            (!cell.isSummary && kv.ownKeyOf.has(obj.objId)) ||
-            (recvRefTok && kv.ownKeyOf.has(recvRefTok))
-          ));
-        const isForInKeyVariant = (kv) => !!(obj && obj.objId &&
-          !D.cellMeta(cell, 'hasDeletedProp') && kv && kv.forInOf && (
-            (!cell.isSummary && kv.forInOf.has(obj.objId)) ||
-            (recvRefTok && kv.forInOf.has(recvRefTok))
-          ));
+        const isOwnKeyVariant = (kv) => {
+          if (!obj || !obj.objId || D.cellMeta(cell, 'hasDeletedProp') || !kv || !kv.ownKeyOf) return false;
+          if (recvRefTok && kv.ownKeyOf.has(recvRefTok)) return true;
+          if (kv.ownKeyOf.has(obj.objId)) {
+            D.noteAuxMetaRead(state.heap, obj.objId, D.AUX_META_IS_SUMMARY);
+            return !cell.isSummary;
+          }
+          return false;
+        };
+        const isForInKeyVariant = (kv) => {
+          if (!obj || !obj.objId || D.cellMeta(cell, 'hasDeletedProp') || !kv || !kv.forInOf) return false;
+          if (recvRefTok && kv.forInOf.has(recvRefTok)) return true;
+          if (kv.forInOf.has(obj.objId)) {
+            D.noteAuxMetaRead(state.heap, obj.objId, D.AUX_META_IS_SUMMARY);
+            return !cell.isSummary;
+          }
+          return false;
+        };
         const keyVariantsForProto = (key && key.kind !== D.V.BOTTOM)
           ? D.disjunctVariants(key).filter((kv) => !isOwnKeyVariant(kv))
           : [];

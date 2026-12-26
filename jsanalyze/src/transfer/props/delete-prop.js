@@ -58,7 +58,9 @@ function createDeleteProp(deps, hooks) {
       return { state, result: D.concrete(true, 'boolean', loc), failed: false };
     }
     const appendRestOmit = (c) => {
-      if (weak || isSym || c.isSummary ||
+      if (weak || isSym) return c;
+      D.noteAuxMetaRead(state.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
+      if (c.isSummary ||
           !(D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'computedWrite'))) {
         return c;
       }

@@ -715,8 +715,12 @@ function createObjectKeysEntries(deps, descHelpers) {
                 const cid = (rv && rv.kind === D.V.OBJECT && rv.objId) ? rv.objId
                   : ((rv && rv.kind === D.V.CLOSURE && rv.fnCell) ? rv.fnCell : null);
                 if (!cid || !c || (c.kind !== 'Object' && c.kind !== 'object' &&
-                    c.kind !== 'Array' && c.kind !== 'array' && c.kind !== 'Function') ||
-                    c.isSummary || D.cellMeta(c, 'hasDeletedProp')) {
+                    c.kind !== 'Array' && c.kind !== 'array' && c.kind !== 'Function')) {
+                  allPlainNonSummary = false;
+                  break;
+                }
+                D.noteAuxMetaRead(state.heap, cid, D.AUX_META_IS_SUMMARY);
+                if (c.isSummary || D.cellMeta(c, 'hasDeletedProp')) {
                   allPlainNonSummary = false;
                   break;
                 }

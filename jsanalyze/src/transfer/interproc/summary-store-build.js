@@ -663,7 +663,8 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      const auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
+      let auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
+      if (wDelta || tDelta || sbDeltas) auxMask |= D.AUX_META_IS_SUMMARY;
       fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
         writtenPatch.delete(rk);

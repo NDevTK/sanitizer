@@ -360,7 +360,7 @@ function lookupCallSummary(args) {
           const ma = ca[mName];
           const mb = cb[mName];
           if (ma === mb) continue;
-          const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+          const isMeta = mName === 'meta' && (skipDh || skipNw);
           const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
           if (!ma || !mb) {
             const m = ma || mb;

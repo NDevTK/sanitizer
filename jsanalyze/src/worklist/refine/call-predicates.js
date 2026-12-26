@@ -91,6 +91,7 @@ function excludeDefiniteOwnKeys(curState, defs, objVal, keyReg, includeInherited
         vKeys = intactObjProtoKeys();
       } else if (ov.kind === D.V.OBJECT && ov.objId && !ov.objId.startsWith('builtin:')) {
         const hc = D.overlayGet(curState.heap, ov.objId);
+        if (hc) D.noteAuxMetaRead(curState.heap, ov.objId, D.AUX_META_IS_SUMMARY);
         if (hc && !hc.isSummary && (hc.kind === 'Object' || hc.kind === 'object' || hc.kind === 'Array') &&
             !D.cellMeta(hc, 'hasDeletedProp')) {
           vKeys = new Set();
@@ -630,6 +631,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
             if (objVarsOwn.length === 1 && objVarsOwn[0] && objVarsOwn[0].kind === D.V.OBJECT &&
                 objVarsOwn[0].objId && nextState.heap) {
               const oc = D.overlayGet(nextState.heap, objVarsOwn[0].objId);
+              if (oc) D.noteAuxMetaRead(nextState.heap, objVarsOwn[0].objId, D.AUX_META_IS_SUMMARY);
               if (!oc || !oc.isSummary) ownTokens.push(objVarsOwn[0].objId);
             }
             if (ctx && ctx.walk.fnStack && ctx.walk.fnActStack &&
@@ -1024,6 +1026,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       if (negKeyStr !== null && negObjVal && negObjVal.kind === D.V.OBJECT &&
           negObjVal.objId && !negObjVal.objId.startsWith('builtin:')) {
         const hc = D.overlayGet(state.heap, negObjVal.objId);
+        if (hc) D.noteAuxMetaRead(state.heap, negObjVal.objId, D.AUX_META_IS_SUMMARY);
         if (hc && !hc.isSummary && (hc.kind === 'Object' || hc.kind === 'object' || hc.kind === 'Array')) {
           const hasDefOwn = !!(
             (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, negKeyStr) &&
@@ -1076,6 +1079,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
           if (baseRef && baseVal && baseVal.kind === D.V.OBJECT && baseVal.objId &&
               !baseVal.objId.startsWith('builtin:')) {
             const bc = D.overlayGet(state.heap, baseVal.objId);
+            if (bc) D.noteAuxMetaRead(state.heap, baseVal.objId, D.AUX_META_IS_SUMMARY);
             if (bc && !bc.isSummary && (bc.kind === 'Object' || bc.kind === 'object' || bc.kind === 'Array') &&
                 !(bc.getters && Object.prototype.hasOwnProperty.call(bc.getters, objDef.propName)) &&
                 !D.cellMeta(bc, 'dynamicGetter')) {
@@ -1174,6 +1178,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                 break;
               }
               watchedObjIds.add(ov.objId);
+              D.noteAuxMetaRead(state.heap, ov.objId, D.AUX_META_IS_SUMMARY);
               if (!hc.isSummary) {
                 const hasDefOwn = !!(
                   (hc.fields && Object.prototype.hasOwnProperty.call(hc.fields, negKeyStr) &&
