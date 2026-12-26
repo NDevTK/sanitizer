@@ -1487,6 +1487,48 @@ const tests = [
       );
     },
   },
+  {
+    name: 'E23: borrowed mutating Array.prototype.push/unshift operate on the real array-like receiver per ECMA-262 §23.1.3',
+    fn: async () => {
+      // 1. `[].push.call(obj, x)` must mutate `obj` itself (not a throwaway arrayLikeView
+      //    clone), updating `obj[len]` and `obj.length` accurately for both own and
+      //    prototype-inherited `length`.
+      await expectFlow(
+        'var o = { length: 0 };\n' +
+        'Array.prototype.push.call(o, ' + T + ');\n' +
+        'if (o.length === 1 && 0 in o) { document.body.innerHTML = o[0]; }'
+      );
+      await expectNoFlow(
+        'var o = { length: 0 };\n' +
+        'Array.prototype.push.call(o, "safe");\n' +
+        'Array.prototype.push.call(o, ' + T + ');\n' +
+        'if (o.length !== 2 || !(1 in o)) { ' + SINK + ' }\n' +
+        'document.body.innerHTML = o[0];'
+      );
+      await expectFlow(
+        'var proto = { length: 0 };\n' +
+        'var inst = Object.create(proto);\n' +
+        'Array.prototype.push.call(inst, ' + T + ');\n' +
+        'if (inst.length === 1 && 0 in inst) { document.body.innerHTML = inst[0]; }'
+      );
+      await expectFlow(
+        'var u = { length: 0 };\n' +
+        'Array.prototype.unshift.call(u, ' + T + ');\n' +
+        'if (u.length === 1) { document.body.innerHTML = u[0]; }'
+      );
+      // 2. Non-mutating `[].slice.call(arrayLike)` still returns a fresh Array copy.
+      await expectFlow(
+        'var al = { 0: ' + T + ', 1: "safe", length: 2 };\n' +
+        'var copy = Array.prototype.slice.call(al);\n' +
+        'document.body.innerHTML = copy[0];'
+      );
+      await expectNoFlow(
+        'var al = { 0: ' + T + ', 1: "safe", length: 2 };\n' +
+        'var copy = Array.prototype.slice.call(al);\n' +
+        'document.body.innerHTML = copy[1];'
+      );
+    },
+  },
 ];
 
 module.exports = { tests };

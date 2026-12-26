@@ -15,6 +15,10 @@ const { getFunctionById } = require('../primitives.js');
 const { refineClosureCellIfRead } = require('../../worklist/refine.js');
 const { coalesceSplitsForCaller } = require('./recursion-helpers.js');
 
+const ARRAY_MUTATING_METHODS = D.freezeSet([
+  'push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin',
+]);
+
 function createBuiltinDispatch(deps, hooks) {
   const {
     dbType, unwrapPromiseValue, iteratedElementTypeForValue, evalObjectHasKey,
@@ -689,8 +693,11 @@ function createBuiltinDispatch(deps, hooks) {
       };
       // An Array method borrowed for an array-LIKE object
       // (`[].slice.call({0: x, length: 1})`) reads `length` and the
-      // index properties: run the Array model on that view.
-      if (effCallee.ownerType === 'Array') {
+      // index properties: run the Array model on that view ONLY for
+      // non-mutating methods. Mutating methods (push, pop, shift, unshift,
+      // splice, reverse, sort, fill, copyWithin) must operate on the real
+      // receiver so writes to index properties and `length` persist.
+      if (effCallee.ownerType === 'Array' && !ARRAY_MUTATING_METHODS.has(effCallee.methodName)) {
         const view = arrayLikeView(ctx, state, detachedInstr, dispatchThis, loc);
         if (view) {
           const vRes = await applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);

@@ -409,12 +409,136 @@ function createBuiltins(deps) {
     return (fb && typeof fb.then === 'function') ? await fb : fb;
   }
 
+  function applyGenericArrayPushUnshift(ctx, state, tv, tvCell, methodName, effectiveArgs, loc, weak) {
+    const kArgs = effectiveArgs.length;
+    const isPlainWritable = !tvCell.frozen && !tvCell.sealed && !tvCell.nonExtensible &&
+      !tvCell.getters && !tvCell.setters && !D.cellMeta(tvCell, 'hasAccessor') &&
+      !(tvCell.nonWritable && tvCell.nonWritable.size > 0);
+    let exactLen = null;
+    if (isPlainWritable && (methodName === 'push' || methodName === 'unshift')) {
+      let protoClean = !tvCell.protoUnknown;
+      if (protoClean) {
+        const seenP = new Set([tv.objId]);
+        const pQueue = D.cellProtos(tvCell).slice();
+        if (!tvCell.nullProto && pQueue.length === 0) pQueue.push('builtin:Object.prototype');
+        for (let qi = 0; qi < pQueue.length; qi++) {
+          const pid = pQueue[qi];
+          if (pid === null || seenP.has(pid)) continue;
+          seenP.add(pid);
+          if (pid === 'builtin:Function.prototype' || pid === 'builtin:String.prototype' ||
+              pid === 'builtin:Array.prototype') {
+            if (!(tvCell.fields && hasOwn(tvCell.fields, 'length'))) { protoClean = false; break; }
+          }
+          const pc = D.overlayGet(state.heap, pid);
+          if (!pc) {
+            if (typeof pid === 'string' && pid.startsWith('builtin:')) continue;
+            protoClean = false;
+            break;
+          }
+          if (pc.kind === 'Proxy' || pc.protoUnknown || pc.getters || pc.setters ||
+              D.cellMeta(pc, 'hasAccessor') || (pc.nonWritable && pc.nonWritable.size > 0)) {
+            protoClean = false;
+            break;
+          }
+          const nextPs = D.cellProtos(pc);
+          if (nextPs.length > 0) {
+            for (let npi = 0; npi < nextPs.length; npi++) pQueue.push(nextPs[npi]);
+          } else if (!pc.nullProto && pid !== 'builtin:Object.prototype') {
+            pQueue.push('builtin:Object.prototype');
+          }
+        }
+      }
+      if (protoClean) {
+        const lenVal = propLookupForVariant(ctx, state, tv, { propName: 'length' }, loc);
+        if (lenVal && lenVal.kind === D.V.CONCRETE) {
+          const lv = lenVal.value;
+          if (lv === undefined || lv === null || lv === false || lv === '') {
+            exactLen = 0;
+          } else if (lv === true) {
+            exactLen = 1;
+          } else if (typeof lv === 'number' || typeof lv === 'string') {
+            const n = Number(lv);
+            exactLen = (Number.isNaN(n) || n <= 0)
+              ? 0
+              : (n === Infinity ? 9007199254740991 : Math.min(Math.trunc(n), 9007199254740991));
+          }
+        }
+      }
+    }
+    if (exactLen !== null && exactLen + kArgs <= 9007199254740991 &&
+        (methodName === 'push' || (methodName === 'unshift' && exactLen === 0))) {
+      const oldFields = tvCell.fields || Object.create(null);
+      const isWeakWrite = !!(weak || tvCell.isSummary);
+      const fieldsPatch = Object.create(null);
+      let nextMa = tvCell.maybeAbsentFields ? new Set(tvCell.maybeAbsentFields) : null;
+      let nextAo = tvCell.absentOwn ? new Set(tvCell.absentOwn) : null;
+      let maChanged = false;
+      let aoChanged = false;
+      const writeSlot = (k, v) => {
+        const hadPrev = hasOwn(oldFields, k);
+        fieldsPatch[k] = (isWeakWrite && hadPrev) ? D.join(oldFields[k], v, ctx.typeDB) : v;
+        if (!isWeakWrite) {
+          if (nextMa && nextMa.delete(k)) maChanged = true;
+          if (nextAo && nextAo.delete(k)) aoChanged = true;
+        } else if (!hadPrev) {
+          if (!nextMa) nextMa = new Set();
+          if (!nextMa.has(k)) { nextMa.add(k); maChanged = true; }
+          if (nextAo && nextAo.delete(k)) aoChanged = true;
+        }
+      };
+      for (let i = 0; i < kArgs; i++) {
+        writeSlot(String(exactLen + i), effectiveArgs[i]);
+      }
+      const retLen = D.concrete(exactLen + kArgs, 'number', loc);
+      writeSlot('length', retLen);
+      let extraProps = null;
+      if (maChanged || aoChanged) {
+        extraProps = {};
+        if (maChanged) extraProps.maybeAbsentFields = nextMa && nextMa.size > 0 ? D.freezeSet(nextMa) : undefined;
+        if (aoChanged) extraProps.absentOwn = nextAo && nextAo.size > 0 ? D.freezeSet(nextAo) : undefined;
+      }
+      const updatedCell = D.cellPatchMaps(tvCell, { fields: fieldsPatch }, extraProps);
+      return {
+        state: replaceHeapCell(state, tv.objId, updatedCell, false),
+        value: retLen,
+        cellMayThrow: false,
+      };
+    }
+    const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
+    let nextStateObj = state;
+    if (!tvCell.frozen) {
+      const nf = Object.assign(Object.create(null), tvCell.fields);
+      if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
+        nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
+      }
+      const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
+      if (kArgs > 0) {
+        const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
+        if (argAcc && argAcc.kind !== D.V.BOTTOM) {
+          nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
+          nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
+          delete nextMeta.computedWriteKey;
+          delete nextMeta.cwSpecialTracked;
+          delete nextMeta.cwCopiedFrom;
+        }
+      }
+      const updatedCell = Object.freeze(Object.assign({}, tvCell, {
+        fields: Object.freeze(nf),
+        meta: Object.freeze(nextMeta),
+      }));
+      nextStateObj = replaceHeapCell(state, tv.objId, updatedCell, !!weak);
+    }
+    const cellMayThrow = !!(tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable);
+    return { state: nextStateObj, value: retLen, cellMayThrow };
+  }
+
   function finishSingleVariantFallback(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke) {
     const v0 = variants[0];
     if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
         v0 && v0.kind === D.V.OBJECT && v0.objId && callee && callee.kind !== D.V.BOTTOM) {
       const tvCell = D.overlayGet(state.heap, v0.objId);
-      if (tvCell && !tvCell.isDomCell && (tvCell.kind === 'Object' || tvCell.kind === 'object')) {
+      if (tvCell && !tvCell.isDomCell &&
+          (tvCell.kind === 'Object' || tvCell.kind === 'object' || tvCell.kind === 'Arguments')) {
         const cVars = D.disjunctVariants(callee);
         let hasArrayBm = false;
         let hasOtherCallable = false;
@@ -432,34 +556,11 @@ function createBuiltins(deps) {
           }
         }
         if (hasArrayBm && !hasOtherCallable) {
-          const kArgs = effectiveArgs.length;
-          const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
-          let nextStateObj = state;
-          if (!tvCell.frozen) {
-            const nf = Object.assign(Object.create(null), tvCell.fields);
-            if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
-              nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
-            }
-            const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
-            if (kArgs > 0) {
-              const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
-              if (argAcc && argAcc.kind !== D.V.BOTTOM) {
-                nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
-                nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
-                delete nextMeta.computedWriteKey;
-                delete nextMeta.cwSpecialTracked;
-                delete nextMeta.cwCopiedFrom;
-              }
-            }
-            const updatedCell = Object.freeze(Object.assign({}, tvCell, {
-              fields: Object.freeze(nf),
-              meta: Object.freeze(nextMeta),
-            }));
-            nextStateObj = replaceHeapCell(state, v0.objId, updatedCell, false);
-          }
-          const mayThrow = hasNonCallable || !!(tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable);
+          const gr = applyGenericArrayPushUnshift(ctx, state, v0, tvCell, instr.methodName, effectiveArgs, loc, false);
+          let nextStateObj = gr.state;
+          const mayThrow = hasNonCallable || gr.cellMayThrow;
           if (mayThrow) nextStateObj = D.setMayThrow(nextStateObj, true);
-          return propagateBuiltinVia(ctx, { state: nextStateObj, value: retLen, mayThrow }, thisValue, effectiveArgs, state, loc);
+          return propagateBuiltinVia(ctx, { state: nextStateObj, value: gr.value, mayThrow }, thisValue, effectiveArgs, state, loc);
         }
       }
     }
@@ -764,7 +865,8 @@ function createBuiltins(deps) {
           if (!isProxyTv && (instr.methodName === 'push' || instr.methodName === 'unshift') &&
               tv && tv.kind === D.V.OBJECT && tv.objId && tvCallee && tvCallee.kind !== D.V.BOTTOM) {
             const tvCell = D.overlayGet(tvState.heap, tv.objId);
-            if (tvCell && !tvCell.isDomCell && (tvCell.kind === 'Object' || tvCell.kind === 'object')) {
+            if (tvCell && !tvCell.isDomCell &&
+                (tvCell.kind === 'Object' || tvCell.kind === 'object' || tvCell.kind === 'Arguments')) {
               const cVars = D.disjunctVariants(tvCallee);
               let hasArrayBm = false;
               let hasOtherCallable = false;
@@ -789,38 +891,12 @@ function createBuiltins(deps) {
                   const te = D.opaque([], 'TypeError', loc);
                   thrownAcc = thrownAcc ? D.join(thrownAcc, te, ctx.typeDB) : te;
                 }
-                if (tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable) {
-                  anyMayThrow = true;
-                }
-                const kArgs = effectiveArgs.length;
-                const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
-                let nextStateObj = tvState;
-                if (!tvCell.frozen) {
-                  const nf = Object.assign(Object.create(null), tvCell.fields);
-                  if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
-                    nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
-                  }
-                  const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
-                  if (kArgs > 0) {
-                    const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
-                    if (argAcc && argAcc.kind !== D.V.BOTTOM) {
-                      nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
-                      nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
-                      delete nextMeta.computedWriteKey;
-                      delete nextMeta.cwSpecialTracked;
-                      delete nextMeta.cwCopiedFrom;
-                    }
-                  }
-                  const updatedCell = Object.freeze(Object.assign({}, tvCell, {
-                    fields: Object.freeze(nf),
-                    meta: Object.freeze(nextMeta),
-                  }));
-                  nextStateObj = replaceHeapCell(tvState, tv.objId, updatedCell, true);
-                }
+                const gr = applyGenericArrayPushUnshift(ctx, tvState, tv, tvCell, instr.methodName, effectiveArgs, loc, true);
+                if (gr.cellMayThrow) anyMayThrow = true;
                 survivingThis.push(tv);
-                joinVariantState(nextStateObj);
+                joinVariantState(gr.state);
                 allThrew = false;
-                outVal = outVal ? D.join(outVal, retLen, ctx.typeDB) : retLen;
+                outVal = outVal ? D.join(outVal, gr.value, ctx.typeDB) : gr.value;
                 continue;
               }
             }
