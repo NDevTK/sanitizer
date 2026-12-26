@@ -830,6 +830,44 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       fn._keepDeadRegs = s;
     }
     keepDeadRegs = fn._keepDeadRegs.size > 0 ? fn._keepDeadRegs : false;
+    if (!fn._paramAliasRegs) {
+      const pa = new Set();
+      if (Array.isArray(fn.params) && fn.params.length > 0) {
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          if (typeof fn.params[pi] === 'string') pa.add(fn.params[pi]);
+        }
+        if (pa.size > 0 && cfg && cfg.blocks) {
+          let changed = true;
+          while (changed) {
+            changed = false;
+            for (const [, blk] of cfg.blocks) {
+              const ins = blk && blk.instructions;
+              if (!ins) continue;
+              for (let ii = 0; ii < ins.length; ii++) {
+                const inst = ins[ii];
+                if (!inst || inst.dest == null || pa.has(inst.dest)) continue;
+                if (inst.op === OP.PHI && Array.isArray(inst.incoming)) {
+                  for (let ki = 0; ki < inst.incoming.length; ki++) {
+                    const inc = inst.incoming[ki];
+                    if (inc && typeof inc.value === 'string' && pa.has(inc.value)) {
+                      pa.add(inst.dest);
+                      changed = true;
+                      break;
+                    }
+                  }
+                } else if (inst.op === OP.CALL && Array.isArray(inst.args) &&
+                    inst.args.length === 1 && pa.has(inst.args[0]) &&
+                    (inst.thisArg == null || inst.methodName === 'String')) {
+                  pa.add(inst.dest);
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+      fn._paramAliasRegs = pa;
+    }
   }
   let dynParamRegs = null;
   if (!isTopFn) {
@@ -1705,6 +1743,99 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       : null;
     const inExactLoop = !!(exactForInLoopOfBlock.has(blockId) || exactArrLoopOfBlock.has(blockId) ||
       (bodyConcreteStep != null) || (exactConcreteStep != null));
+    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs) {
+      let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
+      if (!baseKeep) {
+        if (!fn._blockPruneKeep) fn._blockPruneKeep = new Map();
+        baseKeep = new Set();
+        const lSet = liveAfterPhis.get(blockId);
+        if (lSet) for (const r of lSet) baseKeep.add(r);
+        const dlSet = dynLiveAfterPhis.get(blockId);
+        if (dlSet && dlSet !== lSet) for (const r of dlSet) baseKeep.add(r);
+        if (blockKeepDead instanceof Set) for (const r of blockKeepDead) baseKeep.add(r);
+        if (dynParamRegs) for (const r of dynParamRegs) baseKeep.add(r);
+        if (fn._paramAliasRegs) for (const r of fn._paramAliasRegs) baseKeep.add(r);
+        if (Array.isArray(fn.returns)) {
+          for (let ri = 0; ri < fn.returns.length; ri++) {
+            if (typeof fn.returns[ri] === 'string') baseKeep.add(fn.returns[ri]);
+          }
+        }
+        if (noMergeRegs) for (const r of noMergeRegs) baseKeep.add(r);
+        const exNM = loopNoMergeRegs.get(blockId);
+        if (exNM) {
+          for (const [r, lReg] of exNM) {
+            baseKeep.add(r);
+            if (lReg) baseKeep.add(lReg);
+          }
+        }
+        const fiBlk = exactForInLoopOfBlock.get(blockId);
+        if (fiBlk) {
+          if (fiBlk.keysReg) baseKeep.add(fiBlk.keysReg);
+          if (fiBlk.idxReg) baseKeep.add(fiBlk.idxReg);
+          if (fiBlk.lenReg) baseKeep.add(fiBlk.lenReg);
+        }
+        if (target && target._exactForInIdx) {
+          if (target._exactForInIdx.keysReg) baseKeep.add(target._exactForInIdx.keysReg);
+          if (target._exactForInIdx.idxReg) baseKeep.add(target._exactForInIdx.idxReg);
+          if (target._exactForInIdx.lenReg) baseKeep.add(target._exactForInIdx.lenReg);
+        }
+        const eaBlk = exactArrLoopOfBlock.get(blockId);
+        if (eaBlk) {
+          if (eaBlk.arrReg) baseKeep.add(eaBlk.arrReg);
+          if (eaBlk.idxReg) baseKeep.add(eaBlk.idxReg);
+          if (eaBlk.lenReg) baseKeep.add(eaBlk.lenReg);
+        }
+        const eaHdr = exactArrLoops.get(blockId);
+        if (eaHdr) {
+          if (eaHdr.arrReg) baseKeep.add(eaHdr.arrReg);
+          if (eaHdr.idxReg) baseKeep.add(eaHdr.idxReg);
+          if (eaHdr.lenReg) baseKeep.add(eaHdr.lenReg);
+        }
+        fn._blockPruneKeep.set(blockId, baseKeep);
+      }
+      let keepSet = baseKeep;
+      const addDyn = (r) => {
+        if (typeof r === 'string' && !keepSet.has(r)) {
+          if (keepSet === baseKeep) keepSet = new Set(baseKeep);
+          keepSet.add(r);
+        }
+      };
+      if (exactLoopIdxReg) addDyn(exactLoopIdxReg);
+      if (exactShrinkSpec && exactShrinkSpec.cand && exactShrinkSpec.cand.kind === 'reg') {
+        addDyn(exactShrinkSpec.cand.reg);
+      }
+      if (outerShrinkCand && outerShrinkCand.kind === 'reg') {
+        addDyn(outerShrinkCand.reg);
+      }
+      let shHdr = shrinkLoopOfBlock.get(blockId);
+      if (shHdr == null && shrinkLoopStates.has(blockId)) shHdr = blockId;
+      const shSls = shHdr != null ? shrinkLoopStates.get(shHdr) : null;
+      if (shSls) {
+        if (shSls.locked && shSls.locked.kind === 'reg') addDyn(shSls.locked.reg);
+        else if (!shSls.locked) {
+          for (let ci = 0; ci < shSls.cands.length; ci++) {
+            const c = shSls.cands[ci];
+            if (c && !c.dead && c.kind === 'reg') addDyn(c.reg);
+          }
+        }
+      }
+      if (stamped.dynIdx) {
+        for (const dk in stamped.dynIdx) {
+          const de = stamped.dynIdx[dk];
+          if (!de) continue;
+          if (de.regs) for (let ri = 0; ri < de.regs.length; ri++) addDyn(de.regs[ri]);
+          if (de.aliasReg) addDyn(de.aliasReg);
+          if (de.sameValRegs) for (let si = 0; si < de.sameValRegs.length; si++) addDyn(de.sameValRegs[si]);
+        }
+      }
+      const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
+      if (isJoinOrHeader || D.overlaySize(stamped.regs) > keepSet.size * 2 + 16) {
+        const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet);
+        if (prunedRegs !== stamped.regs) {
+          stamped = D.deriveState(stamped, { regs: prunedRegs });
+        }
+      }
+    }
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),

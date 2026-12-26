@@ -271,6 +271,36 @@ function collectFunctionExitSummary(
       });
     }
   }
+  const getExitLiveRegs = () => {
+    if (isTopFn) return null;
+    if (fn._exitLiveRegs !== undefined) return fn._exitLiveRegs;
+    const s = new Set();
+    if (fn._finalSlotRegs) {
+      for (const sk in fn._finalSlotRegs) {
+        if (fn._finalSlotRegs[sk] != null) s.add(fn._finalSlotRegs[sk]);
+      }
+    }
+    if (fn.returns) {
+      for (let ri = 0; ri < fn.returns.length; ri++) {
+        if (fn.returns[ri] != null) s.add(fn.returns[ri]);
+      }
+    }
+    if (fn.params) {
+      for (let pi = 0; pi < fn.params.length; pi++) {
+        if (typeof fn.params[pi] === 'string') s.add(fn.params[pi]);
+      }
+    }
+    if (fn._paramAliasRegs) {
+      for (const r of fn._paramAliasRegs) s.add(r);
+    }
+    if (fn.name && fn._finalScope) {
+      for (const vn in fn._finalScope) {
+        if (fn._finalScope[vn] != null) s.add(fn._finalScope[vn]);
+      }
+    }
+    fn._exitLiveRegs = s;
+    return s;
+  };
   // When every exit variant returns a concrete boolean (`true` / `false`),
   // collapse all `true` variants into one and all `false` variants into one so
   // chained predicates (`a || b || c`) always produce at most 2 exit variants.
@@ -287,6 +317,7 @@ function collectFunctionExitSummary(
       }
     }
     if (allBoolConc) {
+      const collapseLiveRegs = getExitLiveRegs();
       let splitParamIdx = -1;
       if (fn && Array.isArray(fn.params) && fn.params.length >= 1 && fn.params.length <= 2) {
         for (let pi = 0; pi < fn.params.length; pi++) {
@@ -324,7 +355,7 @@ function collectFunctionExitSummary(
             bucketMap.set(bk, entry);
             buckets.push(entry);
           } else {
-            entry.st = D.joinStates(entry.st, exitVariants[i], typeDB);
+            entry.st = D.joinStates(entry.st, exitVariants[i], typeDB, collapseLiveRegs);
             entry.ret = D.join(entry.ret, exitVariantReturns[i], typeDB);
           }
         }
@@ -341,10 +372,10 @@ function collectFunctionExitSummary(
         let fRet = null;
         for (let i = 0; i < exitVariants.length; i++) {
           if (exitVariantReturns[i].value === true) {
-            tState = tState ? D.joinStates(tState, exitVariants[i], typeDB) : exitVariants[i];
+            tState = tState ? D.joinStates(tState, exitVariants[i], typeDB, collapseLiveRegs) : exitVariants[i];
             tRet = tRet ? D.join(tRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
           } else {
-            fState = fState ? D.joinStates(fState, exitVariants[i], typeDB) : exitVariants[i];
+            fState = fState ? D.joinStates(fState, exitVariants[i], typeDB, collapseLiveRegs) : exitVariants[i];
             fRet = fRet ? D.join(fRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
           }
         }
@@ -363,36 +394,7 @@ function collectFunctionExitSummary(
       exitVariantReturns.push(D.concrete(undefined, undefined, null));
     });
   }
-  let exitLiveRegs = null;
-  if (!isTopFn && exitVariants.length > 1) {
-    if (fn._exitLiveRegs !== undefined) {
-      exitLiveRegs = fn._exitLiveRegs;
-    } else {
-      const s = new Set();
-      if (fn._finalSlotRegs) {
-        for (const sk in fn._finalSlotRegs) {
-          if (fn._finalSlotRegs[sk] != null) s.add(fn._finalSlotRegs[sk]);
-        }
-      }
-      if (fn.returns) {
-        for (let ri = 0; ri < fn.returns.length; ri++) {
-          if (fn.returns[ri] != null) s.add(fn.returns[ri]);
-        }
-      }
-      if (fn.params) {
-        for (let pi = 0; pi < fn.params.length; pi++) {
-          if (typeof fn.params[pi] === 'string') s.add(fn.params[pi]);
-        }
-      }
-      if (fn.name && fn._finalScope) {
-        for (const vn in fn._finalScope) {
-          if (fn._finalScope[vn] != null) s.add(fn._finalScope[vn]);
-        }
-      }
-      fn._exitLiveRegs = s;
-      exitLiveRegs = s;
-    }
-  }
+  const exitLiveRegs = (!isTopFn && exitVariants.length > 1) ? getExitLiveRegs() : null;
   let exitState = null;
   for (const s of exitVariants) {
     exitState = exitState ? D.joinStates(exitState, s, typeDB, exitLiveRegs) : s;

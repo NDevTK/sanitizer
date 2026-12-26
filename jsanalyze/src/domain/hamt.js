@@ -1025,6 +1025,66 @@ function overlayFromMap(map) {
   return overlayMergeMap(EMPTY_FROZEN_OVERLAY, map);
 }
 
+// Prune an overlay to retain only keys present in `keepSet`.
+// Preserves structural HAMT sharing by deleting individual dead keys when
+// dead keys are fewer than kept keys, and rebuilds directly from `keepSet`
+// when dead keys outnumber kept keys. Returns the frozen overlay unchanged
+// when no dead keys are present.
+function overlayPruneKeys(overlay, keepSet) {
+  if (!overlay || !keepSet) return overlay;
+  const t = overlayToTrie(overlay);
+  if (!t) return overlay;
+  const curSize = trieSize(t);
+  if (curSize === 0) return overlay;
+  if (keepSet.size === 0) {
+    return overlay._readLog !== undefined
+      ? makeFrozenOverlay(null, overlay._readLog)
+      : EMPTY_FROZEN_OVERLAY;
+  }
+  if (curSize > keepSet.size * 2) {
+    let kept = null;
+    for (const k of keepSet) {
+      const v = trieGet(t, k);
+      if (v !== undefined) {
+        if (!kept) kept = new Map();
+        kept.set(k, v);
+      }
+    }
+    if (!kept) {
+      return overlay._readLog !== undefined
+        ? makeFrozenOverlay(null, overlay._readLog)
+        : EMPTY_FROZEN_OVERLAY;
+    }
+    return makeFrozenOverlay(trieSetMany(null, kept), overlay._readLog);
+  }
+  let deadKeys = null;
+  trieForEach(t, (_v, k) => {
+    if (!keepSet.has(k)) {
+      if (!deadKeys) deadKeys = [];
+      deadKeys.push(k);
+    }
+  });
+  if (!deadKeys) return freezeOverlay(overlay);
+  if (deadKeys.length === curSize) {
+    return overlay._readLog !== undefined
+      ? makeFrozenOverlay(null, overlay._readLog)
+      : EMPTY_FROZEN_OVERLAY;
+  }
+  const keptCount = curSize - deadKeys.length;
+  if (deadKeys.length < keptCount) {
+    let next = t;
+    for (let i = 0; i < deadKeys.length; i++) {
+      next = trieDelete(next, deadKeys[i]);
+    }
+    return makeFrozenOverlay(next, overlay._readLog);
+  }
+  const kept = new Map();
+  trieForEach(t, (v, k) => {
+    if (keepSet.has(k)) kept.set(k, v);
+  });
+  return makeFrozenOverlay(trieSetMany(null, kept), overlay._readLog);
+}
+
 function overlayGetRaw(overlay, key) {
   if (!overlay) return undefined;
   if (overlay._trie !== undefined) {
@@ -1474,6 +1534,7 @@ function overlayMatchingDiffKeys(baseOverlay, curOverlay, valPredicate, nodeCach
 
 module.exports = {
   trieGet,
+  trieSize,
   trieForEachDiff,
   overlayToTrie,
   overlayFreeze: freezeOverlay,
@@ -1501,6 +1562,7 @@ module.exports = {
   overlayDelete,
   overlayMergeMap,
   overlayFromMap,
+  overlayPruneKeys,
   overlayEntries,
   overlayKeys,
   overlayForEach,

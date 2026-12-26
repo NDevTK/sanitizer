@@ -488,6 +488,36 @@ const tests = [
       assert(fnVar2 && fnVar2._protoPath && fnVar2._protoPath.length === 2, 'merged _protoPath must retain both steps');
     },
   },
+  {
+    name: 'overlayPruneKeys: preserves identity when clean, deletes dead keys, and rebuilds when dead keys dominate',
+    fn: () => {
+      const m = new Map();
+      for (let i = 0; i < 30; i++) m.set('%r' + i, D.concrete(i, 'number'));
+      const full = D.overlayFromMap(m);
+      const allKeys = new Set(m.keys());
+      // 1. No dead keys -> exact pointer identity.
+      const same = D.overlayPruneKeys(full, allKeys);
+      assert(same === full, 'overlayPruneKeys with all keys kept must return exact same overlay');
+      // 2. Few dead keys (3 dead, 27 kept -> trieDelete path).
+      const keepMost = new Set();
+      for (let i = 0; i < 27; i++) keepMost.add('%r' + i);
+      const prunedFew = D.overlayPruneKeys(full, keepMost);
+      assertEqual(D.overlaySize(prunedFew), 27, 'prunedFew must retain exactly 27 keys');
+      for (let i = 0; i < 27; i++) assertEqual(D.overlayGet(prunedFew, '%r' + i).value, i);
+      for (let i = 27; i < 30; i++) assertEqual(D.overlayGet(prunedFew, '%r' + i), undefined);
+      // 3. Many dead keys (26 dead, 4 kept -> rebuild from keepSet path).
+      const keepFew = new Set(['%r0', '%r5', '%r10', '%r99']);
+      const prunedMany = D.overlayPruneKeys(full, keepFew);
+      assertEqual(D.overlaySize(prunedMany), 3, 'prunedMany must retain only the 3 present kept keys');
+      assertEqual(D.overlayGet(prunedMany, '%r0').value, 0);
+      assertEqual(D.overlayGet(prunedMany, '%r5').value, 5);
+      assertEqual(D.overlayGet(prunedMany, '%r10').value, 10);
+      assertEqual(D.overlayGet(prunedMany, '%r1'), undefined);
+      // 4. Empty keepSet -> empty frozen overlay.
+      const prunedEmpty = D.overlayPruneKeys(full, new Set());
+      assertEqual(D.overlaySize(prunedEmpty), 0, 'empty keepSet must produce size 0 overlay');
+    },
+  },
 ];
 
 module.exports = { tests };

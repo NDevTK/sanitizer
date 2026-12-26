@@ -128,9 +128,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           assumptionIds: joined.assumptionIds,
           effects: joined.effects,
         });
+        if (pcChanged && list._pathBuckets) list._pathBuckets = null;
         return { added: pcChanged, variantIdx: i };
       }
       list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+      if (list._pathBuckets) list._pathBuckets = null;
       return { added: true, variantIdx: i };
     }
     list.push(newState);
@@ -185,11 +187,38 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             }
           }
           if (!outerIdxMatches) continue;
-          const joined = D.joinStates(existing, newState, typeDB);
-          if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB)) {
+          let joined = D.joinStates(existing, newState, typeDB, liveRegs);
+          let deadPropagate = false;
+          if (keepDeadRegs) {
+            const deadMerge = D.mergeDeadRegs(joined, newState, liveRegs, keepDeadRegs);
+            if (deadMerge.changed) {
+              joined = D.deriveState(joined, { regs: deadMerge.regs });
+              deadPropagate = (keepDeadRegs instanceof Set);
+            }
+          }
+          const sameCore = !deadPropagate &&
+            joined.regs === existing.regs && joined.heap === existing.heap &&
+            joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+            joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel &&
+            joined.path === existing.path;
+          if (sameCore && joined.assumptionIds === existing.assumptionIds &&
+              joined.effects === existing.effects) {
+            return { added: false, variantIdx: i };
+          }
+          if (!deadPropagate && (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB))) {
+            if (joined.assumptionIds !== existing.assumptionIds || joined.effects !== existing.effects ||
+                joined.regs !== existing.regs) {
+              list[i] = D.deriveState(sameCore ? existing : joined, {
+                _fromBlock: existing._fromBlock,
+                regs: joined.regs,
+                assumptionIds: joined.assumptionIds,
+                effects: joined.effects,
+              });
+            }
             return { added: false, variantIdx: i };
           }
           list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+          if (list._pathBuckets) list._pathBuckets = null;
           return { added: true, variantIdx: i };
         }
       }
@@ -260,9 +289,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             assumptionIds: joined.assumptionIds,
             effects: joined.effects,
           });
+          if (pcChanged && list._pathBuckets) list._pathBuckets = null;
           return { added: pcChanged, variantIdx: i };
         }
         list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        if (list._pathBuckets) list._pathBuckets = null;
         return { added: true, variantIdx: i };
       }
     }
@@ -366,11 +397,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             assumptionIds: joined.assumptionIds,
             effects: joined.effects,
           });
+          if (pcChanged && list._pathBuckets) list._pathBuckets = null;
           return { added: pcChanged, variantIdx: i };
         }
         // Widening grew the variant — replace in place and
         // re-process. Preserve _fromBlock tag.
         list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        if (list._pathBuckets) list._pathBuckets = null;
         return { added: true, variantIdx: i };
       }
     }
@@ -483,21 +516,56 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   };
   const candLen = candIndices ? candIndices.length : list.length;
   // Both `liveStateSubsumes(existing, newState)` and `liveStateSubsumes(newState, existing)`
-  // require identical path ASTs; check path equality at most once per candidate.
+  // require identical path ASTs; bucket by structural path AST hash when scanning
+  // larger unindexed lists so non-matching paths skip subsumption in O(1).
   const newPath = newState.path;
   let newPathAst = undefined;
+  let newPathHash = undefined;
+  let subCandIndices = candIndices;
+  if (!candIndices && list.length >= 8) {
+    if (!list._pathBuckets) {
+      list._pathBuckets = new Map();
+      list._pathIndexedLen = 0;
+    }
+    while (list._pathIndexedLen < list.length) {
+      const idx = list._pathIndexedLen++;
+      const ex = list[idx];
+      if (!ex) continue;
+      let pk = -1;
+      if (ex.path) {
+        const ea = SMT.astOf(ex.path);
+        pk = ea ? SMT.astHash(ea) : -2;
+      }
+      let pb = list._pathBuckets.get(pk);
+      if (!pb) { pb = []; list._pathBuckets.set(pk, pb); }
+      pb.push(idx);
+    }
+    let npk = -1;
+    if (newPath) {
+      newPathAst = SMT.astOf(newPath);
+      newPathHash = newPathAst ? SMT.astHash(newPathAst) : -2;
+      npk = newPathHash;
+    }
+    subCandIndices = list._pathBuckets.get(npk) || null;
+  }
+  const subCandLen = subCandIndices
+    ? subCandIndices.length
+    : (!candIndices && list.length >= 8 ? 0 : candLen);
   let samePathMask = 0;
-  let samePathFlags = candLen > 30 ? new Uint8Array(candLen) : null;
-  for (let ci = 0; ci < candLen; ci++) {
-    const i = candIndices ? candIndices[ci] : ci;
+  let samePathFlags = subCandLen > 30 ? new Uint8Array(subCandLen) : null;
+  for (let ci = 0; ci < subCandLen; ci++) {
+    const i = subCandIndices ? subCandIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     const exPath = existing.path;
     let sameP = (exPath === newPath);
     if (!sameP && exPath && newPath) {
-      if (newPathAst === undefined) newPathAst = SMT.astOf(newPath);
+      if (newPathAst === undefined) {
+        newPathAst = SMT.astOf(newPath);
+        newPathHash = newPathAst ? SMT.astHash(newPathAst) : -2;
+      }
       const exAst = newPathAst ? SMT.astOf(exPath) : null;
-      sameP = !!(exAst && SMT.astEquals(exAst, newPathAst));
+      sameP = !!(exAst && SMT.astHash(exAst) === newPathHash && SMT.astEquals(exAst, newPathAst));
     }
     if (!sameP) continue;
     if (samePathFlags) samePathFlags[ci] = 1;
@@ -538,9 +606,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedHasRefProps = !!newState._hasRefProps;
   let anySubsumedTombstoned = false;
   if (samePathFlags || samePathMask !== 0) {
-    for (let ci = 0; ci < candLen; ci++) {
+    for (let ci = 0; ci < subCandLen; ci++) {
       if (samePathFlags ? !samePathFlags[ci] : ((samePathMask & (1 << ci)) === 0)) continue;
-      const i = candIndices ? candIndices[ci] : ci;
+      const i = subCandIndices ? subCandIndices[ci] : ci;
       const existing = list[i];
       if (!existing) continue;
       if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true)) {
@@ -631,6 +699,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
     let anyCascaded = false;
     if (pcChanged) {
+      if (list._pathBuckets) list._pathBuckets = null;
       let cascaded = true;
       while (cascaded) {
         cascaded = false;
@@ -753,6 +822,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
       list[capTargetIdx] = nextState;
+      if (pcChanged && list._pathBuckets) list._pathBuckets = null;
       if (capCrossBucket && list._nmSig !== undefined) list._nmSig = undefined;
       return {
         added: !subsumed || pcChanged || fromCleared || deadPropagate,

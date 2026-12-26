@@ -220,6 +220,7 @@ module.exports = {
   overlayDelete: hamt.overlayDelete,
   overlayMergeMap: hamt.overlayMergeMap,
   overlayFromMap: hamt.overlayFromMap,
+  overlayPruneKeys: hamt.overlayPruneKeys,
   overlayEntries: hamt.overlayEntries,
   overlayKeys: hamt.overlayKeys,
   overlayForEach: hamt.overlayForEach,

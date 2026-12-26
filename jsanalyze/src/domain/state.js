@@ -7,6 +7,7 @@
 
 const {
   trieGet,
+  trieSize,
   trieForEachDiff,
   overlayEmpty,
   overlayFreeze,
@@ -1231,7 +1232,7 @@ function joinStatesCore(a, b, combine, opts) {
       const ta = overlayToTrie(a.regs);
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
-        if (liveRegs.size > 12) {
+        if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
           trieForEachDiff(ta, tb, (name, rawA, rawB) => {
             if (!liveRegs.has(name)) return true;
             const va = rawA || bottom();

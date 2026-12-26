@@ -6642,6 +6642,7 @@ module.exports = {
   overlayDelete: hamt.overlayDelete,
   overlayMergeMap: hamt.overlayMergeMap,
   overlayFromMap: hamt.overlayFromMap,
+  overlayPruneKeys: hamt.overlayPruneKeys,
   overlayEntries: hamt.overlayEntries,
   overlayKeys: hamt.overlayKeys,
   overlayForEach: hamt.overlayForEach,
@@ -27536,6 +27537,44 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       fn._keepDeadRegs = s;
     }
     keepDeadRegs = fn._keepDeadRegs.size > 0 ? fn._keepDeadRegs : false;
+    if (!fn._paramAliasRegs) {
+      const pa = new Set();
+      if (Array.isArray(fn.params) && fn.params.length > 0) {
+        for (let pi = 0; pi < fn.params.length; pi++) {
+          if (typeof fn.params[pi] === 'string') pa.add(fn.params[pi]);
+        }
+        if (pa.size > 0 && cfg && cfg.blocks) {
+          let changed = true;
+          while (changed) {
+            changed = false;
+            for (const [, blk] of cfg.blocks) {
+              const ins = blk && blk.instructions;
+              if (!ins) continue;
+              for (let ii = 0; ii < ins.length; ii++) {
+                const inst = ins[ii];
+                if (!inst || inst.dest == null || pa.has(inst.dest)) continue;
+                if (inst.op === OP.PHI && Array.isArray(inst.incoming)) {
+                  for (let ki = 0; ki < inst.incoming.length; ki++) {
+                    const inc = inst.incoming[ki];
+                    if (inc && typeof inc.value === 'string' && pa.has(inc.value)) {
+                      pa.add(inst.dest);
+                      changed = true;
+                      break;
+                    }
+                  }
+                } else if (inst.op === OP.CALL && Array.isArray(inst.args) &&
+                    inst.args.length === 1 && pa.has(inst.args[0]) &&
+                    (inst.thisArg == null || inst.methodName === 'String')) {
+                  pa.add(inst.dest);
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+      fn._paramAliasRegs = pa;
+    }
   }
   let dynParamRegs = null;
   if (!isTopFn) {
@@ -28411,6 +28450,99 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       : null;
     const inExactLoop = !!(exactForInLoopOfBlock.has(blockId) || exactArrLoopOfBlock.has(blockId) ||
       (bodyConcreteStep != null) || (exactConcreteStep != null));
+    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs) {
+      let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
+      if (!baseKeep) {
+        if (!fn._blockPruneKeep) fn._blockPruneKeep = new Map();
+        baseKeep = new Set();
+        const lSet = liveAfterPhis.get(blockId);
+        if (lSet) for (const r of lSet) baseKeep.add(r);
+        const dlSet = dynLiveAfterPhis.get(blockId);
+        if (dlSet && dlSet !== lSet) for (const r of dlSet) baseKeep.add(r);
+        if (blockKeepDead instanceof Set) for (const r of blockKeepDead) baseKeep.add(r);
+        if (dynParamRegs) for (const r of dynParamRegs) baseKeep.add(r);
+        if (fn._paramAliasRegs) for (const r of fn._paramAliasRegs) baseKeep.add(r);
+        if (Array.isArray(fn.returns)) {
+          for (let ri = 0; ri < fn.returns.length; ri++) {
+            if (typeof fn.returns[ri] === 'string') baseKeep.add(fn.returns[ri]);
+          }
+        }
+        if (noMergeRegs) for (const r of noMergeRegs) baseKeep.add(r);
+        const exNM = loopNoMergeRegs.get(blockId);
+        if (exNM) {
+          for (const [r, lReg] of exNM) {
+            baseKeep.add(r);
+            if (lReg) baseKeep.add(lReg);
+          }
+        }
+        const fiBlk = exactForInLoopOfBlock.get(blockId);
+        if (fiBlk) {
+          if (fiBlk.keysReg) baseKeep.add(fiBlk.keysReg);
+          if (fiBlk.idxReg) baseKeep.add(fiBlk.idxReg);
+          if (fiBlk.lenReg) baseKeep.add(fiBlk.lenReg);
+        }
+        if (target && target._exactForInIdx) {
+          if (target._exactForInIdx.keysReg) baseKeep.add(target._exactForInIdx.keysReg);
+          if (target._exactForInIdx.idxReg) baseKeep.add(target._exactForInIdx.idxReg);
+          if (target._exactForInIdx.lenReg) baseKeep.add(target._exactForInIdx.lenReg);
+        }
+        const eaBlk = exactArrLoopOfBlock.get(blockId);
+        if (eaBlk) {
+          if (eaBlk.arrReg) baseKeep.add(eaBlk.arrReg);
+          if (eaBlk.idxReg) baseKeep.add(eaBlk.idxReg);
+          if (eaBlk.lenReg) baseKeep.add(eaBlk.lenReg);
+        }
+        const eaHdr = exactArrLoops.get(blockId);
+        if (eaHdr) {
+          if (eaHdr.arrReg) baseKeep.add(eaHdr.arrReg);
+          if (eaHdr.idxReg) baseKeep.add(eaHdr.idxReg);
+          if (eaHdr.lenReg) baseKeep.add(eaHdr.lenReg);
+        }
+        fn._blockPruneKeep.set(blockId, baseKeep);
+      }
+      let keepSet = baseKeep;
+      const addDyn = (r) => {
+        if (typeof r === 'string' && !keepSet.has(r)) {
+          if (keepSet === baseKeep) keepSet = new Set(baseKeep);
+          keepSet.add(r);
+        }
+      };
+      if (exactLoopIdxReg) addDyn(exactLoopIdxReg);
+      if (exactShrinkSpec && exactShrinkSpec.cand && exactShrinkSpec.cand.kind === 'reg') {
+        addDyn(exactShrinkSpec.cand.reg);
+      }
+      if (outerShrinkCand && outerShrinkCand.kind === 'reg') {
+        addDyn(outerShrinkCand.reg);
+      }
+      let shHdr = shrinkLoopOfBlock.get(blockId);
+      if (shHdr == null && shrinkLoopStates.has(blockId)) shHdr = blockId;
+      const shSls = shHdr != null ? shrinkLoopStates.get(shHdr) : null;
+      if (shSls) {
+        if (shSls.locked && shSls.locked.kind === 'reg') addDyn(shSls.locked.reg);
+        else if (!shSls.locked) {
+          for (let ci = 0; ci < shSls.cands.length; ci++) {
+            const c = shSls.cands[ci];
+            if (c && !c.dead && c.kind === 'reg') addDyn(c.reg);
+          }
+        }
+      }
+      if (stamped.dynIdx) {
+        for (const dk in stamped.dynIdx) {
+          const de = stamped.dynIdx[dk];
+          if (!de) continue;
+          if (de.regs) for (let ri = 0; ri < de.regs.length; ri++) addDyn(de.regs[ri]);
+          if (de.aliasReg) addDyn(de.aliasReg);
+          if (de.sameValRegs) for (let si = 0; si < de.sameValRegs.length; si++) addDyn(de.sameValRegs[si]);
+        }
+      }
+      const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
+      if (isJoinOrHeader || D.overlaySize(stamped.regs) > keepSet.size * 2 + 16) {
+        const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet);
+        if (prunedRegs !== stamped.regs) {
+          stamped = D.deriveState(stamped, { regs: prunedRegs });
+        }
+      }
+    }
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),
@@ -35190,6 +35322,66 @@ function overlayFromMap(map) {
   return overlayMergeMap(EMPTY_FROZEN_OVERLAY, map);
 }
 
+// Prune an overlay to retain only keys present in `keepSet`.
+// Preserves structural HAMT sharing by deleting individual dead keys when
+// dead keys are fewer than kept keys, and rebuilds directly from `keepSet`
+// when dead keys outnumber kept keys. Returns the frozen overlay unchanged
+// when no dead keys are present.
+function overlayPruneKeys(overlay, keepSet) {
+  if (!overlay || !keepSet) return overlay;
+  const t = overlayToTrie(overlay);
+  if (!t) return overlay;
+  const curSize = trieSize(t);
+  if (curSize === 0) return overlay;
+  if (keepSet.size === 0) {
+    return overlay._readLog !== undefined
+      ? makeFrozenOverlay(null, overlay._readLog)
+      : EMPTY_FROZEN_OVERLAY;
+  }
+  if (curSize > keepSet.size * 2) {
+    let kept = null;
+    for (const k of keepSet) {
+      const v = trieGet(t, k);
+      if (v !== undefined) {
+        if (!kept) kept = new Map();
+        kept.set(k, v);
+      }
+    }
+    if (!kept) {
+      return overlay._readLog !== undefined
+        ? makeFrozenOverlay(null, overlay._readLog)
+        : EMPTY_FROZEN_OVERLAY;
+    }
+    return makeFrozenOverlay(trieSetMany(null, kept), overlay._readLog);
+  }
+  let deadKeys = null;
+  trieForEach(t, (_v, k) => {
+    if (!keepSet.has(k)) {
+      if (!deadKeys) deadKeys = [];
+      deadKeys.push(k);
+    }
+  });
+  if (!deadKeys) return freezeOverlay(overlay);
+  if (deadKeys.length === curSize) {
+    return overlay._readLog !== undefined
+      ? makeFrozenOverlay(null, overlay._readLog)
+      : EMPTY_FROZEN_OVERLAY;
+  }
+  const keptCount = curSize - deadKeys.length;
+  if (deadKeys.length < keptCount) {
+    let next = t;
+    for (let i = 0; i < deadKeys.length; i++) {
+      next = trieDelete(next, deadKeys[i]);
+    }
+    return makeFrozenOverlay(next, overlay._readLog);
+  }
+  const kept = new Map();
+  trieForEach(t, (v, k) => {
+    if (keepSet.has(k)) kept.set(k, v);
+  });
+  return makeFrozenOverlay(trieSetMany(null, kept), overlay._readLog);
+}
+
 function overlayGetRaw(overlay, key) {
   if (!overlay) return undefined;
   if (overlay._trie !== undefined) {
@@ -35639,6 +35831,7 @@ function overlayMatchingDiffKeys(baseOverlay, curOverlay, valPredicate, nodeCach
 
 module.exports = {
   trieGet,
+  trieSize,
   trieForEachDiff,
   overlayToTrie,
   overlayFreeze: freezeOverlay,
@@ -35666,6 +35859,7 @@ module.exports = {
   overlayDelete,
   overlayMergeMap,
   overlayFromMap,
+  overlayPruneKeys,
   overlayEntries,
   overlayKeys,
   overlayForEach,
@@ -42468,6 +42662,7 @@ module.exports = {
 
 const {
   trieGet,
+  trieSize,
   trieForEachDiff,
   overlayToTrie,
   overlayGet,
@@ -43549,7 +43744,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
         return true;
       };
-      if (liveRegs.size > 12) {
+      if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
         const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
           if (!liveRegs.has(k)) return true;
           return checkLiveRegDiff(k, rawA || bottom(), rawB || bottom());
@@ -44478,7 +44673,7 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
         }
       }
     };
-    if (deadFilter.size > 12) {
+    if (deadFilter.size > 12 && deadFilter.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
       trieForEachDiff(ta, tb, (k, rawA, rawB) => {
         if (!deadFilter.has(k) || (liveRegs && liveRegs.has(k))) return true;
         mergeKey(k, rawA, rawB);
@@ -44762,7 +44957,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
     const ta = overlayToTrie(smaller.regs);
     const tb = overlayToTrie(bigger.regs);
     if (ta !== tb) {
-      if (liveRegs.size > 12) {
+      if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
         const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
           if (!liveRegs.has(k)) return true;
           const va = rawA || bottom();
@@ -44859,7 +45054,7 @@ function scoreVariantSimilarity(a, b, liveRegs) {
   const ta = overlayToTrie(a.regs);
   const tb = overlayToTrie(b.regs);
   if (ta === tb) return liveRegs.size * 4;
-  if (liveRegs.size > 12) {
+  if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
     let score = liveRegs.size * 4;
     trieForEachDiff(ta, tb, (rName, rawA, rawB) => {
       if (!liveRegs.has(rName)) return true;
@@ -44907,6 +45102,7 @@ module.exports = {
 
 const {
   trieGet,
+  trieSize,
   trieForEachDiff,
   overlayEmpty,
   overlayFreeze,
@@ -46131,7 +46327,7 @@ function joinStatesCore(a, b, combine, opts) {
       const ta = overlayToTrie(a.regs);
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
-        if (liveRegs.size > 12) {
+        if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
           trieForEachDiff(ta, tb, (name, rawA, rawB) => {
             if (!liveRegs.has(name)) return true;
             const va = rawA || bottom();
@@ -161069,6 +161265,36 @@ function collectFunctionExitSummary(
       });
     }
   }
+  const getExitLiveRegs = () => {
+    if (isTopFn) return null;
+    if (fn._exitLiveRegs !== undefined) return fn._exitLiveRegs;
+    const s = new Set();
+    if (fn._finalSlotRegs) {
+      for (const sk in fn._finalSlotRegs) {
+        if (fn._finalSlotRegs[sk] != null) s.add(fn._finalSlotRegs[sk]);
+      }
+    }
+    if (fn.returns) {
+      for (let ri = 0; ri < fn.returns.length; ri++) {
+        if (fn.returns[ri] != null) s.add(fn.returns[ri]);
+      }
+    }
+    if (fn.params) {
+      for (let pi = 0; pi < fn.params.length; pi++) {
+        if (typeof fn.params[pi] === 'string') s.add(fn.params[pi]);
+      }
+    }
+    if (fn._paramAliasRegs) {
+      for (const r of fn._paramAliasRegs) s.add(r);
+    }
+    if (fn.name && fn._finalScope) {
+      for (const vn in fn._finalScope) {
+        if (fn._finalScope[vn] != null) s.add(fn._finalScope[vn]);
+      }
+    }
+    fn._exitLiveRegs = s;
+    return s;
+  };
   // When every exit variant returns a concrete boolean (`true` / `false`),
   // collapse all `true` variants into one and all `false` variants into one so
   // chained predicates (`a || b || c`) always produce at most 2 exit variants.
@@ -161085,6 +161311,7 @@ function collectFunctionExitSummary(
       }
     }
     if (allBoolConc) {
+      const collapseLiveRegs = getExitLiveRegs();
       let splitParamIdx = -1;
       if (fn && Array.isArray(fn.params) && fn.params.length >= 1 && fn.params.length <= 2) {
         for (let pi = 0; pi < fn.params.length; pi++) {
@@ -161122,7 +161349,7 @@ function collectFunctionExitSummary(
             bucketMap.set(bk, entry);
             buckets.push(entry);
           } else {
-            entry.st = D.joinStates(entry.st, exitVariants[i], typeDB);
+            entry.st = D.joinStates(entry.st, exitVariants[i], typeDB, collapseLiveRegs);
             entry.ret = D.join(entry.ret, exitVariantReturns[i], typeDB);
           }
         }
@@ -161139,10 +161366,10 @@ function collectFunctionExitSummary(
         let fRet = null;
         for (let i = 0; i < exitVariants.length; i++) {
           if (exitVariantReturns[i].value === true) {
-            tState = tState ? D.joinStates(tState, exitVariants[i], typeDB) : exitVariants[i];
+            tState = tState ? D.joinStates(tState, exitVariants[i], typeDB, collapseLiveRegs) : exitVariants[i];
             tRet = tRet ? D.join(tRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
           } else {
-            fState = fState ? D.joinStates(fState, exitVariants[i], typeDB) : exitVariants[i];
+            fState = fState ? D.joinStates(fState, exitVariants[i], typeDB, collapseLiveRegs) : exitVariants[i];
             fRet = fRet ? D.join(fRet, exitVariantReturns[i], typeDB) : exitVariantReturns[i];
           }
         }
@@ -161161,36 +161388,7 @@ function collectFunctionExitSummary(
       exitVariantReturns.push(D.concrete(undefined, undefined, null));
     });
   }
-  let exitLiveRegs = null;
-  if (!isTopFn && exitVariants.length > 1) {
-    if (fn._exitLiveRegs !== undefined) {
-      exitLiveRegs = fn._exitLiveRegs;
-    } else {
-      const s = new Set();
-      if (fn._finalSlotRegs) {
-        for (const sk in fn._finalSlotRegs) {
-          if (fn._finalSlotRegs[sk] != null) s.add(fn._finalSlotRegs[sk]);
-        }
-      }
-      if (fn.returns) {
-        for (let ri = 0; ri < fn.returns.length; ri++) {
-          if (fn.returns[ri] != null) s.add(fn.returns[ri]);
-        }
-      }
-      if (fn.params) {
-        for (let pi = 0; pi < fn.params.length; pi++) {
-          if (typeof fn.params[pi] === 'string') s.add(fn.params[pi]);
-        }
-      }
-      if (fn.name && fn._finalScope) {
-        for (const vn in fn._finalScope) {
-          if (fn._finalScope[vn] != null) s.add(fn._finalScope[vn]);
-        }
-      }
-      fn._exitLiveRegs = s;
-      exitLiveRegs = s;
-    }
-  }
+  const exitLiveRegs = (!isTopFn && exitVariants.length > 1) ? getExitLiveRegs() : null;
   let exitState = null;
   for (const s of exitVariants) {
     exitState = exitState ? D.joinStates(exitState, s, typeDB, exitLiveRegs) : s;
@@ -164132,9 +164330,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           assumptionIds: joined.assumptionIds,
           effects: joined.effects,
         });
+        if (pcChanged && list._pathBuckets) list._pathBuckets = null;
         return { added: pcChanged, variantIdx: i };
       }
       list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+      if (list._pathBuckets) list._pathBuckets = null;
       return { added: true, variantIdx: i };
     }
     list.push(newState);
@@ -164189,11 +164389,38 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             }
           }
           if (!outerIdxMatches) continue;
-          const joined = D.joinStates(existing, newState, typeDB);
-          if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB)) {
+          let joined = D.joinStates(existing, newState, typeDB, liveRegs);
+          let deadPropagate = false;
+          if (keepDeadRegs) {
+            const deadMerge = D.mergeDeadRegs(joined, newState, liveRegs, keepDeadRegs);
+            if (deadMerge.changed) {
+              joined = D.deriveState(joined, { regs: deadMerge.regs });
+              deadPropagate = (keepDeadRegs instanceof Set);
+            }
+          }
+          const sameCore = !deadPropagate &&
+            joined.regs === existing.regs && joined.heap === existing.heap &&
+            joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+            joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel &&
+            joined.path === existing.path;
+          if (sameCore && joined.assumptionIds === existing.assumptionIds &&
+              joined.effects === existing.effects) {
+            return { added: false, variantIdx: i };
+          }
+          if (!deadPropagate && (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB))) {
+            if (joined.assumptionIds !== existing.assumptionIds || joined.effects !== existing.effects ||
+                joined.regs !== existing.regs) {
+              list[i] = D.deriveState(sameCore ? existing : joined, {
+                _fromBlock: existing._fromBlock,
+                regs: joined.regs,
+                assumptionIds: joined.assumptionIds,
+                effects: joined.effects,
+              });
+            }
             return { added: false, variantIdx: i };
           }
           list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+          if (list._pathBuckets) list._pathBuckets = null;
           return { added: true, variantIdx: i };
         }
       }
@@ -164264,9 +164491,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             assumptionIds: joined.assumptionIds,
             effects: joined.effects,
           });
+          if (pcChanged && list._pathBuckets) list._pathBuckets = null;
           return { added: pcChanged, variantIdx: i };
         }
         list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        if (list._pathBuckets) list._pathBuckets = null;
         return { added: true, variantIdx: i };
       }
     }
@@ -164370,11 +164599,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             assumptionIds: joined.assumptionIds,
             effects: joined.effects,
           });
+          if (pcChanged && list._pathBuckets) list._pathBuckets = null;
           return { added: pcChanged, variantIdx: i };
         }
         // Widening grew the variant — replace in place and
         // re-process. Preserve _fromBlock tag.
         list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        if (list._pathBuckets) list._pathBuckets = null;
         return { added: true, variantIdx: i };
       }
     }
@@ -164487,21 +164718,56 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   };
   const candLen = candIndices ? candIndices.length : list.length;
   // Both `liveStateSubsumes(existing, newState)` and `liveStateSubsumes(newState, existing)`
-  // require identical path ASTs; check path equality at most once per candidate.
+  // require identical path ASTs; bucket by structural path AST hash when scanning
+  // larger unindexed lists so non-matching paths skip subsumption in O(1).
   const newPath = newState.path;
   let newPathAst = undefined;
+  let newPathHash = undefined;
+  let subCandIndices = candIndices;
+  if (!candIndices && list.length >= 8) {
+    if (!list._pathBuckets) {
+      list._pathBuckets = new Map();
+      list._pathIndexedLen = 0;
+    }
+    while (list._pathIndexedLen < list.length) {
+      const idx = list._pathIndexedLen++;
+      const ex = list[idx];
+      if (!ex) continue;
+      let pk = -1;
+      if (ex.path) {
+        const ea = SMT.astOf(ex.path);
+        pk = ea ? SMT.astHash(ea) : -2;
+      }
+      let pb = list._pathBuckets.get(pk);
+      if (!pb) { pb = []; list._pathBuckets.set(pk, pb); }
+      pb.push(idx);
+    }
+    let npk = -1;
+    if (newPath) {
+      newPathAst = SMT.astOf(newPath);
+      newPathHash = newPathAst ? SMT.astHash(newPathAst) : -2;
+      npk = newPathHash;
+    }
+    subCandIndices = list._pathBuckets.get(npk) || null;
+  }
+  const subCandLen = subCandIndices
+    ? subCandIndices.length
+    : (!candIndices && list.length >= 8 ? 0 : candLen);
   let samePathMask = 0;
-  let samePathFlags = candLen > 30 ? new Uint8Array(candLen) : null;
-  for (let ci = 0; ci < candLen; ci++) {
-    const i = candIndices ? candIndices[ci] : ci;
+  let samePathFlags = subCandLen > 30 ? new Uint8Array(subCandLen) : null;
+  for (let ci = 0; ci < subCandLen; ci++) {
+    const i = subCandIndices ? subCandIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     const exPath = existing.path;
     let sameP = (exPath === newPath);
     if (!sameP && exPath && newPath) {
-      if (newPathAst === undefined) newPathAst = SMT.astOf(newPath);
+      if (newPathAst === undefined) {
+        newPathAst = SMT.astOf(newPath);
+        newPathHash = newPathAst ? SMT.astHash(newPathAst) : -2;
+      }
       const exAst = newPathAst ? SMT.astOf(exPath) : null;
-      sameP = !!(exAst && SMT.astEquals(exAst, newPathAst));
+      sameP = !!(exAst && SMT.astHash(exAst) === newPathHash && SMT.astEquals(exAst, newPathAst));
     }
     if (!sameP) continue;
     if (samePathFlags) samePathFlags[ci] = 1;
@@ -164542,9 +164808,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedHasRefProps = !!newState._hasRefProps;
   let anySubsumedTombstoned = false;
   if (samePathFlags || samePathMask !== 0) {
-    for (let ci = 0; ci < candLen; ci++) {
+    for (let ci = 0; ci < subCandLen; ci++) {
       if (samePathFlags ? !samePathFlags[ci] : ((samePathMask & (1 << ci)) === 0)) continue;
-      const i = candIndices ? candIndices[ci] : ci;
+      const i = subCandIndices ? subCandIndices[ci] : ci;
       const existing = list[i];
       if (!existing) continue;
       if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true)) {
@@ -164635,6 +164901,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
     let anyCascaded = false;
     if (pcChanged) {
+      if (list._pathBuckets) list._pathBuckets = null;
       let cascaded = true;
       while (cascaded) {
         cascaded = false;
@@ -164757,6 +165024,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
       list[capTargetIdx] = nextState;
+      if (pcChanged && list._pathBuckets) list._pathBuckets = null;
       if (capCrossBucket && list._nmSig !== undefined) list._nmSig = undefined;
       return {
         added: !subsumed || pcChanged || fromCleared || deadPropagate,

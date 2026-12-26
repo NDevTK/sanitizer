@@ -7,6 +7,7 @@
 
 const {
   trieGet,
+  trieSize,
   trieForEachDiff,
   overlayToTrie,
   overlayGet,
@@ -1088,7 +1089,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
         return true;
       };
-      if (liveRegs.size > 12) {
+      if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
         const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
           if (!liveRegs.has(k)) return true;
           return checkLiveRegDiff(k, rawA || bottom(), rawB || bottom());
@@ -2017,7 +2018,7 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
         }
       }
     };
-    if (deadFilter.size > 12) {
+    if (deadFilter.size > 12 && deadFilter.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
       trieForEachDiff(ta, tb, (k, rawA, rawB) => {
         if (!deadFilter.has(k) || (liveRegs && liveRegs.has(k))) return true;
         mergeKey(k, rawA, rawB);
@@ -2301,7 +2302,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
     const ta = overlayToTrie(smaller.regs);
     const tb = overlayToTrie(bigger.regs);
     if (ta !== tb) {
-      if (liveRegs.size > 12) {
+      if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
         const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
           if (!liveRegs.has(k)) return true;
           const va = rawA || bottom();
@@ -2398,7 +2399,7 @@ function scoreVariantSimilarity(a, b, liveRegs) {
   const ta = overlayToTrie(a.regs);
   const tb = overlayToTrie(b.regs);
   if (ta === tb) return liveRegs.size * 4;
-  if (liveRegs.size > 12) {
+  if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
     let score = liveRegs.size * 4;
     trieForEachDiff(ta, tb, (rName, rawA, rawB) => {
       if (!liveRegs.has(rName)) return true;
