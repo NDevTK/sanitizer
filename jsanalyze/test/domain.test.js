@@ -334,6 +334,39 @@ const tests = [
     },
   },
   {
+    name: 'hamt: overlaysDelta excludes unchanged sibling leaves when insertions split a leaf into a branch',
+    fn: () => {
+      let base = D.overlayEmpty();
+      const vals = [];
+      for (let i = 0; i < 64; i++) {
+        const v = Object.freeze({ id: i });
+        vals.push(v);
+        base = D.overlaySet(base, 'pre_' + i, v);
+      }
+      // Insert new keys that collide on 5-bit HAMT buckets with pre-existing leaves.
+      let cur = base;
+      const inserted = new Set();
+      for (let j = 0; j < 20; j++) {
+        const k = 'tmp_alloc_' + j;
+        inserted.add(k);
+        cur = D.overlaySet(cur, k, Object.freeze({ tmp: j }));
+      }
+      const dFwd = D.overlaysDelta(base, cur).keys;
+      const dRev = D.overlaysDelta(cur, base).keys;
+      assertEqual(dFwd.size, inserted.size, 'forward delta must contain only inserted keys');
+      assertEqual(dRev.size, inserted.size, 'reverse delta must contain only removed keys');
+      for (const k of inserted) {
+        assert(dFwd.has(k), 'missing inserted key in forward delta: ' + k);
+        assert(dRev.has(k), 'missing inserted key in reverse delta: ' + k);
+      }
+      // Mutate one pre-existing key and verify only it plus inserted keys appear.
+      cur = D.overlaySet(cur, 'pre_7', Object.freeze({ id: 7, mutated: true }));
+      const dMut = D.overlaysDelta(base, cur).keys;
+      assertEqual(dMut.size, inserted.size + 1);
+      assert(dMut.has('pre_7'));
+    },
+  },
+  {
     name: 'heap: buildCellFieldDeltaPatch captures field, maybeAbsentFields, and absentOwn deltas accurately',
     fn: () => {
       const mkCell = (fields, ma, ao) => Object.freeze({

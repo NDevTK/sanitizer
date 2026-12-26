@@ -33296,11 +33296,19 @@ function trieDeltaKeys(rootA, rootB, out) {
     if (!a) { collectSubtreeKeys(b, out); continue; }
     if (!b) { collectSubtreeKeys(a, out); continue; }
     if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
-      let mask = (a.bitmap | b.bitmap) | 0;
       const bmA = a.bitmap;
       const bmB = b.bitmap;
       const ca = a.children;
       const cb = b.children;
+      if (bmA === bmB) {
+        for (let i = 0; i < ca.length; i++) {
+          const childA = ca[i];
+          const childB = cb[i];
+          if (childA !== childB) stack.push(childA, childB);
+        }
+        continue;
+      }
+      let mask = (bmA | bmB) | 0;
       let ia = 0;
       let ib = 0;
       while (mask !== 0) {
@@ -33323,8 +33331,82 @@ function trieDeltaKeys(rootA, rootB, out) {
       }
       continue;
     }
-    collectSubtreeKeys(a, out);
-    collectSubtreeKeys(b, out);
+    if (a.tag === TAG_LEAF && b.tag === TAG_BRANCH) {
+      const aKey = a.key;
+      const aVal = a.val;
+      let matchedA = false;
+      const sub = [b];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === TAG_LEAF) {
+          if (n.key === aKey) {
+            matchedA = true;
+            if (aVal !== n.val) out.add(aKey);
+          } else {
+            out.add(n.key);
+          }
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            const ek = entries[i][0];
+            if (ek === aKey) {
+              matchedA = true;
+              if (aVal !== entries[i][1]) out.add(aKey);
+            } else {
+              out.add(ek);
+            }
+          }
+        } else {
+          const ch = n.children;
+          for (let i = 0; i < ch.length; i++) sub.push(ch[i]);
+        }
+      }
+      if (!matchedA) out.add(aKey);
+      continue;
+    }
+    if (b.tag === TAG_LEAF && a.tag === TAG_BRANCH) {
+      const bKey = b.key;
+      const bVal = b.val;
+      let matchedB = false;
+      const sub = [a];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === TAG_LEAF) {
+          if (n.key === bKey) {
+            matchedB = true;
+            if (n.val !== bVal) out.add(bKey);
+          } else {
+            out.add(n.key);
+          }
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            const ek = entries[i][0];
+            if (ek === bKey) {
+              matchedB = true;
+              if (entries[i][1] !== bVal) out.add(bKey);
+            } else {
+              out.add(ek);
+            }
+          }
+        } else {
+          const ch = n.children;
+          for (let i = 0; i < ch.length; i++) sub.push(ch[i]);
+        }
+      }
+      if (!matchedB) out.add(bKey);
+      continue;
+    }
+    const cand = new Set();
+    collectSubtreeKeys(a, cand);
+    collectSubtreeKeys(b, cand);
+    for (const k of cand) {
+      if (trieGet(rootA, k) !== trieGet(rootB, k) || trieHas(rootA, k) !== trieHas(rootB, k)) {
+        out.add(k);
+      }
+    }
   }
 }
 
@@ -136552,12 +136634,16 @@ function lookupCallSummary(args) {
       return true;
     };
     const recordGuardMiss = () => {
-      missReason = lastGuardReason;
-      if (needGuardDetail && !missDetail && lastGuardDetail) missDetail = lastGuardDetail;
+      if (!missReason || missReason === 'heapCellDiff') {
+        missReason = lastGuardReason;
+        if (needGuardDetail && lastGuardDetail) missDetail = lastGuardDetail;
+      }
     };
     const recordDynMiss = () => {
-      missReason = 'dynIdxBypass';
-      if (needDynDetail && !missDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
+      if (!missReason || missReason === 'heapCellDiff') {
+        missReason = 'dynIdxBypass';
+        if (needDynDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
+      }
     };
     const checkSlotGuards = (e, checkExactFlow, checkProj) => {
       if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); return false; }
@@ -136676,9 +136762,11 @@ function lookupCallSummary(args) {
         return true;
       };
       const recordHeapMiss = (cid, curCell, cachedCell, fieldNames) => {
-        missReason = 'heapCellDiff';
-        if (needHeapDetail && !missDetail) {
-          missDetail = describeCellDiffForProfile(cid, curCell, cachedCell, fieldNames);
+        if (!missReason) {
+          missReason = 'heapCellDiff';
+          if (needHeapDetail && !missDetail) {
+            missDetail = describeCellDiffForProfile(cid, curCell, cachedCell, fieldNames);
+          }
         }
       };
       const matchEntrySnap = (entry, startIdx, checkProj) => {

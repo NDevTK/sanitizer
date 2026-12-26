@@ -253,12 +253,16 @@ function lookupCallSummary(args) {
       return true;
     };
     const recordGuardMiss = () => {
-      missReason = lastGuardReason;
-      if (needGuardDetail && !missDetail && lastGuardDetail) missDetail = lastGuardDetail;
+      if (!missReason || missReason === 'heapCellDiff') {
+        missReason = lastGuardReason;
+        if (needGuardDetail && lastGuardDetail) missDetail = lastGuardDetail;
+      }
     };
     const recordDynMiss = () => {
-      missReason = 'dynIdxBypass';
-      if (needDynDetail && !missDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
+      if (!missReason || missReason === 'heapCellDiff') {
+        missReason = 'dynIdxBypass';
+        if (needDynDetail && lastDynFailDetail) missDetail = lastDynFailDetail;
+      }
     };
     const checkSlotGuards = (e, checkExactFlow, checkProj) => {
       if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); return false; }
@@ -377,9 +381,11 @@ function lookupCallSummary(args) {
         return true;
       };
       const recordHeapMiss = (cid, curCell, cachedCell, fieldNames) => {
-        missReason = 'heapCellDiff';
-        if (needHeapDetail && !missDetail) {
-          missDetail = describeCellDiffForProfile(cid, curCell, cachedCell, fieldNames);
+        if (!missReason) {
+          missReason = 'heapCellDiff';
+          if (needHeapDetail && !missDetail) {
+            missDetail = describeCellDiffForProfile(cid, curCell, cachedCell, fieldNames);
+          }
         }
       };
       const matchEntrySnap = (entry, startIdx, checkProj) => {
