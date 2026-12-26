@@ -272,12 +272,12 @@ function createInterproc(deps) {
   // calls use (the property-access instruction being applied carries
   // `liveBindings` just like a `Call`), `arguments` is the argument
   // list, recursion is guarded, and the summary cache applies.
-  async function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
+  function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
     const fn = closureValue && closureValue.functionId
       ? getFunctionById(ctx.module, closureValue.functionId)
       : null;
     if (!fn || !fn.cfg) return { state, value: null };
-    return await invokeUserFunction(
+    return invokeUserFunction(
       ctx, state, implicitCallInstr(ctx, 'acc:' + fn.id), closureValue, fn,
       thisValue || null, args || [], loc
     );
@@ -950,17 +950,22 @@ function createInterproc(deps) {
         profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
       }
       const discardReturn = !!(callOpts && callOpts.discardReturn);
-      return (async () => {
-        ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
-          ...summaryMeta,
-          activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
-        }));
+      const applyWalkOut = (wo) => {
+        ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = wo);
         if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
           ctx.step.instrSliced = true;
           return { state, value: D.bottom(), sliced: true };
         }
         return finishPostWalk();
-      })();
+      };
+      const walkOut = runCalleeWalkAndFixpoint({
+        ...summaryMeta,
+        activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
+      });
+      if (walkOut && typeof walkOut.then === 'function') {
+        return walkOut.then(applyWalkOut);
+      }
+      return applyWalkOut(walkOut);
     }
     if (calleeResult && (calleeResult.envSnapshot ||
         (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.some(sb => sb && sb.envSnapshot)))) {
@@ -1273,7 +1278,7 @@ function createInterproc(deps) {
   // Invoke a dynamic callee Value (used by Function.prototype.call/apply,
   // Array higher-order methods, Promise.then chaining, and Disjunct
   // callee fan-out). Returns `{ state, value }`.
-  async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc, callOpts) {
+  function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc, callOpts) {
     const unwrapped = unwrapPromiseValue(calleeVal);
     if (!unwrapped || unwrapped.kind === D.V.BOTTOM) {
       return { state, value: D.concrete(undefined, undefined, loc) };
@@ -1343,6 +1348,32 @@ function createInterproc(deps) {
       let outVal = null;
       let allThrew = unwrapped.variants.length > 0;
       let anyThrew = false;
+      const accumVariant = (r) => {
+        if (ctx.step.instrSliced || (r && r.sliced)) {
+          ctx.step.instrSliced = true;
+          ctx.step.instrThrew = savedInstrThrew;
+          return true;
+        }
+        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+        if (vDefThrew) anyThrew = true;
+        else allThrew = false;
+        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+        if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        return false;
+      };
+      const finishDisjunct = () => {
+        ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
+        if (anyThrew && !allThrew && outState) {
+          outState = D.setDefiniteThrow(outState, false);
+          outState = D.setMayThrow(outState, true);
+        }
+        return {
+          state: outState || state,
+          value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)),
+        };
+      };
       for (let vi = 0; vi < unwrapped.variants.length; vi++) {
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
           outVal = D.top(loc);
@@ -1352,29 +1383,29 @@ function createInterproc(deps) {
         const variant = unwrapped.variants[vi];
         const variantThis = pairedThisList ? pairedThisList[vi] : thisVal;
         ctx.step.instrThrew = false;
-        const r = await invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
-        if (ctx.step.instrSliced || (r && r.sliced)) {
-          ctx.step.instrSliced = true;
-          ctx.step.instrThrew = savedInstrThrew;
-          return { state, value: D.bottom(), sliced: true };
+        const r = invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
+        if (r && typeof r.then === 'function') {
+          return (async () => {
+            if (accumVariant(await r)) return { state, value: D.bottom(), sliced: true };
+            for (let vj = vi + 1; vj < unwrapped.variants.length; vj++) {
+              if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+                outVal = D.top(loc);
+                allThrew = false;
+                break;
+              }
+              const v2 = unwrapped.variants[vj];
+              const vt2 = pairedThisList ? pairedThisList[vj] : thisVal;
+              ctx.step.instrThrew = false;
+              if (accumVariant(await invokeCalleeValue(ctx, state, instr, v2, vt2, args, loc, callOpts))) {
+                return { state, value: D.bottom(), sliced: true };
+              }
+            }
+            return finishDisjunct();
+          })();
         }
-        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-        if (vDefThrew) anyThrew = true;
-        else allThrew = false;
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-        }
+        if (accumVariant(r)) return { state, value: D.bottom(), sliced: true };
       }
-      ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
-      if (anyThrew && !allThrew && outState) {
-        outState = D.setDefiniteThrow(outState, false);
-        outState = D.setMayThrow(outState, true);
-      }
-      return {
-        state: outState || state,
-        value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)),
-      };
+      return finishDisjunct();
     }
     const bound = unwrapBoundCall(unwrapped, thisVal, args);
     const effCallee = bound.callee;
@@ -1396,73 +1427,78 @@ function createInterproc(deps) {
     if (effCallee && effCallee.kind === D.V.OBJECT && effCallee.objId) {
       const pCell = D.overlayGet(state.heap, effCallee.objId);
       if (pCell && pCell.kind === 'Proxy') {
-        const chain = resolveProxyChain(state, effCallee, 'apply');
-        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-          return { state, value: D.bottom() };
-        }
-        if (chain.revoked) state = markMayThrow(state);
-        state = D.freezeState(state);
-        const savedInstrThrew = ctx.step.instrThrew;
-        let outState = null;
-        let outVal = null;
-        const totalBranches = chain.traps.length + chain.targets.length;
-        let allThrew = totalBranches > 0;
-        let anyThrew = false;
-        for (const tr of chain.traps) {
-          ctx.step.instrThrew = false;
-          const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
-          const r = await invokeCalleeValue(
-            ctx, argArr.state, instr, tr.trap, tr.handler,
-            [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
-          );
-          if (ctx.step.instrSliced || (r && r.sliced)) {
-            ctx.step.instrSliced = true;
-            ctx.step.instrThrew = savedInstrThrew;
-            return { state, value: D.bottom(), sliced: true };
+        return (async () => {
+          const chain = resolveProxyChain(state, effCallee, 'apply');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
           }
-          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-          if (vDefThrew) anyThrew = true;
-          else allThrew = false;
-          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
-            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          if (chain.revoked) state = markMayThrow(state);
+          state = D.freezeState(state);
+          const savedInstrThrew = ctx.step.instrThrew;
+          let outState = null;
+          let outVal = null;
+          const totalBranches = chain.traps.length + chain.targets.length;
+          let allThrew = totalBranches > 0;
+          let anyThrew = false;
+          for (const tr of chain.traps) {
+            ctx.step.instrThrew = false;
+            const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
+            const r = await invokeCalleeValue(
+              ctx, argArr.state, instr, tr.trap, tr.handler,
+              [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
+            );
+            if (ctx.step.instrSliced || (r && r.sliced)) {
+              ctx.step.instrSliced = true;
+              ctx.step.instrThrew = savedInstrThrew;
+              return { state, value: D.bottom(), sliced: true };
+            }
+            const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+            if (vDefThrew) anyThrew = true;
+            else allThrew = false;
+            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+            if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+            }
           }
-        }
-        for (const tgt of chain.targets) {
-          ctx.step.instrThrew = false;
-          const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
-          if (ctx.step.instrSliced || (r && r.sliced)) {
-            ctx.step.instrSliced = true;
-            ctx.step.instrThrew = savedInstrThrew;
-            return { state, value: D.bottom(), sliced: true };
+          for (const tgt of chain.targets) {
+            ctx.step.instrThrew = false;
+            const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
+            if (ctx.step.instrSliced || (r && r.sliced)) {
+              ctx.step.instrSliced = true;
+              ctx.step.instrThrew = savedInstrThrew;
+              return { state, value: D.bottom(), sliced: true };
+            }
+            const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+            if (vDefThrew) anyThrew = true;
+            else allThrew = false;
+            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+            if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+            }
           }
-          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-          if (vDefThrew) anyThrew = true;
-          else allThrew = false;
-          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
-            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
+          if (outState) {
+            if (anyThrew && !allThrew) {
+              outState = D.setDefiniteThrow(outState, false);
+              outState = D.setMayThrow(outState, true);
+            }
+            return { state: outState, value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)) };
           }
-        }
-        ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
-        if (outState) {
-          if (anyThrew && !allThrew) {
-            outState = D.setDefiniteThrow(outState, false);
-            outState = D.setMayThrow(outState, true);
-          }
-          return { state: outState, value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)) };
-        }
-        const reached = collectReachableHeapTaint(state, effArgs);
-        return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
+          const reached = collectReachableHeapTaint(state, effArgs);
+          return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
+        })();
       }
     }
     if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
       const isReject = !effCallee._promiseResolveToken;
       const box = ctx.events.promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
       if (box) {
-        state = await settlePromiseBox(ctx, state, instr, box, isReject,
-          effArgs[0] || D.concrete(undefined, undefined, loc), loc);
+        return (async () => {
+          const nextSt = await settlePromiseBox(ctx, state, instr, box, isReject,
+            effArgs[0] || D.concrete(undefined, undefined, loc), loc);
+          return { state: nextSt, value: D.concrete(undefined, undefined, loc) };
+        })();
       }
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
@@ -1490,117 +1526,156 @@ function createInterproc(deps) {
     if (effCallee && effCallee.kind === D.V.CLOSURE && effCallee.functionId) {
       const fn = getFunctionById(ctx.module, effCallee.functionId);
       if (fn && fn.cfg) {
-        return await invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc, fwdCallOpts);
+        return invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc, fwdCallOpts);
       }
     }
+    const finishBmRes = (bmRes) => {
+      if (!bmRes) return null;
+      if (bmRes.threw) {
+        const nextSt = markDefiniteThrow(
+          ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+        );
+        return { state: nextSt, value: D.bottom() };
+      }
+      let nextSt = bmRes.state;
+      if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
+      if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
+        return { state: nextSt, value: bmRes.value, splitOutputs: bmRes.splitOutputs };
+      }
+      return { state: nextSt, value: bmRes.value };
+    };
+    const finishGRes = (gRes) => {
+      if (!gRes) return null;
+      if (gRes.threw) {
+        const nextSt = markDefiniteThrow(
+          ctx, gRes.state, gRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+        );
+        return { state: nextSt, value: D.bottom() };
+      }
+      let nextSt = gRes.state;
+      if (gRes.mayThrow) nextSt = markMayThrow(nextSt);
+      return { state: nextSt, value: gRes.value };
+    };
+    const continuePostBuiltin = (curState) => {
+      const tdbRes = resolveCallReturnViaDB(ctx, curState, syntheticInstr, effThis, effArgs, loc, effCallee, false);
+      if (tdbRes) {
+        if (tdbRes.definiteThrow) {
+          const nextState = markDefiniteThrow(
+            ctx, curState, tdbRes.thrownValue || D.opaque([], 'DOMException', loc), loc
+          );
+          return { state: nextState, value: D.bottom() };
+        }
+        const finishTdb = (stAfterCb) => {
+          let nextState = applyCallWrites(ctx, stAfterCb, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
+          if (tdbRes.mayThrow) {
+            if (tdbRes.thrownValue) nextState = D.addPendingThrown(nextState, tdbRes.thrownValue);
+            nextState = markMayThrow(nextState);
+          }
+          return { state: nextState, value: tdbRes.value };
+        };
+        // A TypeDB-described method reached indirectly
+        // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
+        // invokes / registers its callback arguments just as a direct call does.
+        if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
+          const cbRes = walkCallbackArgs(ctx, curState, syntheticInstr, effThis, effArgs, loc, effCallee);
+          if (cbRes && typeof cbRes.then === 'function') {
+            return cbRes.then((r) => finishTdb((r && r.state) ? r.state : curState));
+          }
+          return finishTdb((cbRes && cbRes.state) ? cbRes.state : curState);
+        }
+        return finishTdb(curState);
+      }
+      if (isDefinitelyNotCallable(ctx, curState, syntheticInstr, effCallee, effThis)) {
+        const nextState = markDefiniteThrow(ctx, curState, D.opaque([], 'TypeError', loc), loc);
+        return { state: nextState, value: D.bottom() };
+      }
+      const reached = collectReachableHeapTaint(curState, effThis ? [effThis, ...effArgs] : effArgs);
+      // A callee value the analysis cannot see into, invoked indirectly
+      // (`f.call(x, v)`, a stored callback): same contract as a direct
+      // unresolved call.
+      const chain = reached.chainIds.slice();
+      const isUnknownCallable = !!(effCallee && (effCallee.kind === D.V.TOP ||
+        (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
+         (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
+      const finishUnknown = (stAfterUnknown) => {
+        let retVal = D.opaque(chain, null, loc, reached.labels);
+        if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&
+            !(ctx && ctx.opaque.jsonOrProtoMutated) &&
+            (!effThis || valueStaysInJsonClosure(stAfterUnknown, effThis, true)) &&
+            effArgs.every(av => valueStaysInJsonClosure(stAfterUnknown, av, true)) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Object.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Array.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Function.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:String.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Number.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Boolean.prototype', false, true)) {
+          retVal = Object.freeze(Object.assign({}, retVal, { jsonOrProto: true }));
+        }
+        return { state: stAfterUnknown, value: retVal };
+      };
+      if (isUnknownCallable) {
+        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee, effThis, effArgs);
+        const a = ctx.assumptions.raise(
+          REASONS.OPAQUE_CALL,
+          'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+          loc,
+          { chain: chain.length > 0 ? chain : undefined }
+        );
+        chain.push(a.id);
+        const cbTasks = [];
+        for (let ai = 0; ai < effArgs.length; ai++) {
+          const av = effArgs[ai];
+          if (!av) continue;
+          const cbTargets = resolveCallableTargets(ctx, curState, av, loc, { listenerObject: false }).targets;
+          for (let ti = 0; ti < cbTargets.length; ti++) cbTasks.push(cbTargets[ti]);
+        }
+        const finishUnknownAfterCbs = () => {
+          recordCallTaintEscapes(ctx, curState, syntheticInstr, loc, effCallee, effThis, effArgs,
+            unresolvedCalleeReason(ctx, effCallee), a.id);
+          const argPool = effThis ? [effThis, ...effArgs] : effArgs;
+          const stMut = applyOpaqueCallArgEffects(ctx, curState, argPool, a.id, loc);
+          return finishUnknown(stMut);
+        };
+        if (cbTasks.length > 0) {
+          return (async () => {
+            for (let ti = 0; ti < cbTasks.length; ti++) {
+              const target = cbTasks[ti];
+              await walkCallback(ctx, curState, target.closure, loc, null, null, null, null, true, {
+                native: target.native,
+                thisValue: target.hasBoundThis ? target.thisValue : null,
+                boundArgs: target.boundArgs,
+                opaqueCallAssumptionId: a.id,
+              });
+            }
+            return finishUnknownAfterCbs();
+          })();
+        }
+        return finishUnknownAfterCbs();
+      }
+      return finishUnknown(curState);
+    };
+    const continuePostBoundMethod = () => {
+      if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
+        const gRes = applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+        if (gRes && typeof gRes.then === 'function') {
+          return gRes.then((r) => finishGRes(r) || continuePostBuiltin(state));
+        }
+        const doneG = finishGRes(gRes);
+        if (doneG) return doneG;
+      }
+      return continuePostBuiltin(state);
+    };
     // Detached Object.prototype.toString / hasOwnProperty, Function.prototype.toString,
     // Array.prototype.*, and TypeDB static namespace methods (`Object.getPrototypeOf`, `Array.isArray`, ...).
     if (effCallee && effCallee.kind === D.V.BOUND_METHOD) {
-      const bmRes = await dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
-      if (bmRes) {
-        if (bmRes.threw) {
-          const nextSt = markDefiniteThrow(
-            ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
-          );
-          return { state: nextSt, value: D.bottom() };
-        }
-        let nextSt = bmRes.state;
-        if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
-        if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
-          return { state: nextSt, value: bmRes.value, splitOutputs: bmRes.splitOutputs };
-        }
-        return { state: nextSt, value: bmRes.value };
+      const bmRes = dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
+      if (bmRes && typeof bmRes.then === 'function') {
+        return bmRes.then((r) => finishBmRes(r) || continuePostBoundMethod());
       }
+      const doneBm = finishBmRes(bmRes);
+      if (doneBm) return doneBm;
     }
-    if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
-      const gRes = await applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
-      if (gRes) {
-        if (gRes.threw) {
-          const nextSt = markDefiniteThrow(
-            ctx, gRes.state, gRes.thrownValue || D.opaque([], 'TypeError', loc), loc
-          );
-          return { state: nextSt, value: D.bottom() };
-        }
-        let nextSt = gRes.state;
-        if (gRes.mayThrow) nextSt = markMayThrow(nextSt);
-        return { state: nextSt, value: gRes.value };
-      }
-    }
-    const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
-    if (tdbRes) {
-      if (tdbRes.definiteThrow) {
-        const nextState = markDefiniteThrow(
-          ctx, state, tdbRes.thrownValue || D.opaque([], 'DOMException', loc), loc
-        );
-        return { state: nextState, value: D.bottom() };
-      }
-      // A TypeDB-described method reached indirectly
-      // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
-      // invokes / registers its callback arguments just as a direct call does.
-      if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
-        const cbRes = await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
-        if (cbRes && cbRes.state) state = cbRes.state;
-      }
-      let nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
-      if (tdbRes.mayThrow) {
-        if (tdbRes.thrownValue) nextState = D.addPendingThrown(nextState, tdbRes.thrownValue);
-        nextState = markMayThrow(nextState);
-      }
-      return { state: nextState, value: tdbRes.value };
-    }
-    if (isDefinitelyNotCallable(ctx, state, syntheticInstr, effCallee, effThis)) {
-      const nextState = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-      return { state: nextState, value: D.bottom() };
-    }
-    const reached = collectReachableHeapTaint(state, effThis ? [effThis, ...effArgs] : effArgs);
-    // A callee value the analysis cannot see into, invoked indirectly
-    // (`f.call(x, v)`, a stored callback): same contract as a direct
-    // unresolved call.
-    const chain = reached.chainIds.slice();
-    const isUnknownCallable = !!(effCallee && (effCallee.kind === D.V.TOP ||
-      (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
-       (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
-    if (isUnknownCallable) {
-      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee, effThis, effArgs);
-      const a = ctx.assumptions.raise(
-        REASONS.OPAQUE_CALL,
-        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
-        loc,
-        { chain: chain.length > 0 ? chain : undefined }
-      );
-      chain.push(a.id);
-      for (let ai = 0; ai < effArgs.length; ai++) {
-        const av = effArgs[ai];
-        if (!av) continue;
-        const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
-        for (const target of cbTargets) {
-          await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
-            native: target.native,
-            thisValue: target.hasBoundThis ? target.thisValue : null,
-            boundArgs: target.boundArgs,
-            opaqueCallAssumptionId: a.id,
-          });
-        }
-      }
-      recordCallTaintEscapes(ctx, state, syntheticInstr, loc, effCallee, effThis, effArgs,
-        unresolvedCalleeReason(ctx, effCallee), a.id);
-      const argPool = effThis ? [effThis, ...effArgs] : effArgs;
-      state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
-    }
-    let retVal = D.opaque(chain, null, loc, reached.labels);
-    if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&
-        !(ctx && ctx.opaque.jsonOrProtoMutated) &&
-        (!effThis || valueStaysInJsonClosure(state, effThis, true)) &&
-        effArgs.every(av => valueStaysInJsonClosure(state, av, true)) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)) {
-      retVal = Object.freeze(Object.assign({}, retVal, { jsonOrProto: true }));
-    }
-    return { state, value: retVal };
+    return continuePostBoundMethod();
   }
 
 

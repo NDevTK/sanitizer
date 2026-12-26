@@ -318,10 +318,10 @@ function createBuiltinDispatch(deps, hooks) {
     return { state: joinedState || state, value: joinedVal };
   }
 
-  async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
+  function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
     if (!effCallee || effCallee.kind !== D.V.BOUND_METHOD) return null;
     if (effCallee.ownerType === 'CjsRequire') {
-      return await execCjsRequire(ctx, state, instr, effCallee.methodName || '', effArgs, loc);
+      return execCjsRequire(ctx, state, instr, effCallee.methodName || '', effArgs, loc);
     }
     if (effCallee.namespaceName && effCallee.methodName) {
       const nsRecv = D.opaque([], effCallee.ownerType, loc);
@@ -333,9 +333,9 @@ function createBuiltinDispatch(deps, hooks) {
         spreadAt: (instr && instr.spreadAt) || null,
         spreadIndices: (instr && instr.spreadIndices) || null,
       };
-      const res = await applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
-      if (res) return res;
-      return null;
+      const res = applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
+      if (res && typeof res.then === 'function') return res.then(r => r || null);
+      return res || null;
     }
     if (effCallee.ownerType === 'Function' && effCallee.methodName === 'toString') {
       const target = unwrapPromiseValue(effThis);
@@ -389,36 +389,15 @@ function createBuiltinDispatch(deps, hooks) {
       };
       let acc = null;
       let allKnown = vars.length > 0;
+      let hasProxyVar = false;
       for (let i = 0; i < vars.length; i++) {
         const vr = vars[i];
-        let customTagVal = null;
         if (vr && vr.kind === D.V.OBJECT && vr.objId) {
           const vc = D.overlayGetStruct(state.heap, vr.objId);
-          if (vc && vc.kind === 'Proxy') {
-            const chain = resolveProxyChain(state, vr, 'get');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-            }
-            if (chain.revoked) state = markMayThrow(state);
-            const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'toStringTag' }));
-            for (let ti = 0; ti < chain.traps.length; ti++) {
-              const tr = chain.traps[ti];
-              const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, vr], loc);
-              state = r.state;
-              if (r.value && r.value.kind !== D.V.BOTTOM) {
-                customTagVal = customTagVal ? D.join(customTagVal, r.value, ctx.typeDB) : r.value;
-              }
-            }
-            for (let ti = 0; ti < chain.targets.length; ti++) {
-              const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'toStringTag', propKind: 'symbol' }, loc);
-              if (tv && tv.kind !== D.V.BOTTOM) {
-                customTagVal = customTagVal ? D.join(customTagVal, tv, ctx.typeDB) : tv;
-              }
-            }
-          } else {
-            customTagVal = propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc);
-          }
+          if (vc && vc.kind === 'Proxy') { hasProxyVar = true; break; }
         }
+      }
+      const applyToStringVariant = (vr, customTagVal) => {
         if (customTagVal && customTagVal.kind === D.V.CONCRETE && typeof customTagVal.value === 'string') {
           let v = D.concrete('[object ' + customTagVal.value + ']', 'string', loc, customTagVal.labels);
           if (customTagVal.assumptionIds && customTagVal.assumptionIds.length > 0) {
@@ -426,21 +405,21 @@ function createBuiltinDispatch(deps, hooks) {
           }
           acc = acc ? D.join(acc, v) : v;
           addToBucket(vr, v);
-          continue;
+          return true;
         }
         if (customTagVal && (customTagVal.typeName === 'String' || customTagVal.kind === D.V.STR_PATTERN ||
             (customTagVal.kind === D.V.ONE_OF && customTagVal.typeName === 'string'))) {
           const v = D.opaque(customTagVal.assumptionIds || [], 'String', loc, customTagVal.labels);
           acc = acc ? D.join(acc, v) : v;
           addToBucket(vr, v);
-          continue;
+          return true;
         }
         const tag = objectToStringTag(state, vr, ctx.typeDB);
         if (tag) {
           const v = D.concrete('[object ' + tag + ']', 'string', loc);
           acc = acc ? D.join(acc, v) : v;
           addToBucket(vr, v);
-          continue;
+          return true;
         }
         if (vr && vr.kind === D.V.ONE_OF && Array.isArray(vr.values) && vr.values.length > 0) {
           const objTagMut = protoHasToStringTag('builtin:Object.prototype');
@@ -472,7 +451,7 @@ function createBuiltinDispatch(deps, hooks) {
             const v = tags.length === 1 ? D.concrete(tags[0], 'string', loc) : D.oneOf(tags, 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
         }
         if (vr && vr.kind === D.V.OPAQUE && vr.typeNames && vr.typeNames.size > 0) {
@@ -514,7 +493,7 @@ function createBuiltinDispatch(deps, hooks) {
             const v = tags.length === 1 ? D.concrete(tags[0], 'string', loc) : D.oneOf(tags, 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
         }
         if (vr && vr.kind === D.V.OPAQUE && (vr.jsonDecoded || vr.jsonOrProto) && !(ctx && ctx.opaque.toStringTagMutated)) {
@@ -524,7 +503,7 @@ function createBuiltinDispatch(deps, hooks) {
             const v = D.concrete('[object Array]', 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
           if (vr.typeName === 'Object' && objTagClean) {
             const v = vr.notArray
@@ -532,13 +511,13 @@ function createBuiltinDispatch(deps, hooks) {
               : D.oneOf(['[object Object]', '[object Array]'], 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
           if (vr.jsonOrProto && vr.typeName === 'Function' && objTagClean && !protoHasToStringTag('builtin:Function.prototype')) {
             const v = D.concrete('[object Function]', 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
           if (!vr.typeName && objTagClean &&
               !protoHasToStringTag('builtin:String.prototype') &&
@@ -557,65 +536,113 @@ function createBuiltinDispatch(deps, hooks) {
               : D.oneOf(tags, 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
         }
         allKnown = false;
-        if (!rawGroups) break;
+        if (!rawGroups) return false;
         addToBucket(vr, D.opaque([], 'String', loc));
-      }
-      const joinedVal = (allKnown && acc) ? acc : D.opaque([], 'String', loc);
-      if (rawGroups && rawGroups.size >= 2 && state.heap === origHeap && !D.isDefiniteThrow(state)) {
-        const thisReg = instr.thisArg;
-        const ordered = [];
-        const pushKey = (k) => {
-          if (rawGroups.has(k)) {
-            ordered.push({ key: k, g: rawGroups.get(k) });
-            rawGroups.delete(k);
-          }
-        };
-        pushKey('c:[object Object]');
-        pushKey('c:[object Array]');
-        pushKey('c:[object Function]');
-        for (const [k, g] of rawGroups) {
-          if (ordered.length < 3) {
-            ordered.push({ key: k, g });
-          } else {
-            let tail = ordered.length === 4 ? ordered[3] : null;
-            if (!tail) {
-              tail = { key: 'other', g: { argVars: [], tagVal: null } };
-              ordered.push(tail);
+        return true;
+      };
+      const finishToString = () => {
+        const joinedVal = (allKnown && acc) ? acc : D.opaque([], 'String', loc);
+        if (rawGroups && rawGroups.size >= 2 && state.heap === origHeap && !D.isDefiniteThrow(state)) {
+          const thisReg = instr.thisArg;
+          const ordered = [];
+          const pushKey = (k) => {
+            if (rawGroups.has(k)) {
+              ordered.push({ key: k, g: rawGroups.get(k) });
+              rawGroups.delete(k);
             }
-            for (let ai = 0; ai < g.argVars.length; ai++) tail.g.argVars.push(g.argVars[ai]);
-            tail.g.tagVal = tail.g.tagVal ? D.join(tail.g.tagVal, g.tagVal, ctx.typeDB) : g.tagVal;
+          };
+          pushKey('c:[object Object]');
+          pushKey('c:[object Array]');
+          pushKey('c:[object Function]');
+          for (const [k, g] of rawGroups) {
+            if (ordered.length < 3) {
+              ordered.push({ key: k, g });
+            } else {
+              let tail = ordered.length === 4 ? ordered[3] : null;
+              if (!tail) {
+                tail = { key: 'other', g: { argVars: [], tagVal: null } };
+                ordered.push(tail);
+              }
+              for (let ai = 0; ai < g.argVars.length; ai++) tail.g.argVars.push(g.argVars[ai]);
+              tail.g.tagVal = tail.g.tagVal ? D.join(tail.g.tagVal, g.tagVal, ctx.typeDB) : g.tagVal;
+            }
+          }
+          if (ordered.length >= 2) {
+            const baseState = D.freezeState(state);
+            const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+              ? getFunctionById(ctx.module, ctx.step.currentFnId)
+              : null;
+            const callerDefs = curFn && curFn._defs;
+            const splitOutputs = [];
+            for (let oi = 0; oi < ordered.length; oi++) {
+              const og = ordered[oi].g;
+              const gThis = og.argVars.length === 1 ? og.argVars[0] : D.joinMany(og.argVars, ctx.typeDB);
+              let gSt = D.refineReg(baseState, thisReg, gThis);
+              if (callerDefs) gSt = refineClosureCellIfRead(gSt, callerDefs, thisReg, gThis);
+              splitOutputs.push({ state: gSt, value: og.tagVal });
+            }
+            const finalToStrSplits = coalesceSplitsForCaller(
+              splitOutputs, curFn, instr ? instr.dest : null, baseState.heap, ctx.typeDB
+            );
+            if (finalToStrSplits.length >= 2) {
+              return { state: baseState, value: joinedVal, splitOutputs: finalToStrSplits };
+            }
+            if (finalToStrSplits.length === 1) {
+              return { state: finalToStrSplits[0].state, value: finalToStrSplits[0].value };
+            }
           }
         }
-        if (ordered.length >= 2) {
-          const baseState = D.freezeState(state);
-          const curFn = (ctx && ctx.module && ctx.step.currentFnId)
-            ? getFunctionById(ctx.module, ctx.step.currentFnId)
-            : null;
-          const callerDefs = curFn && curFn._defs;
-          const splitOutputs = [];
-          for (let oi = 0; oi < ordered.length; oi++) {
-            const og = ordered[oi].g;
-            const gThis = og.argVars.length === 1 ? og.argVars[0] : D.joinMany(og.argVars, ctx.typeDB);
-            let gSt = D.refineReg(baseState, thisReg, gThis);
-            if (callerDefs) gSt = refineClosureCellIfRead(gSt, callerDefs, thisReg, gThis);
-            splitOutputs.push({ state: gSt, value: og.tagVal });
+        return { state, value: joinedVal };
+      };
+      if (hasProxyVar) {
+        return (async () => {
+          for (let i = 0; i < vars.length; i++) {
+            const vr = vars[i];
+            let customTagVal = null;
+            if (vr && vr.kind === D.V.OBJECT && vr.objId) {
+              const vc = D.overlayGetStruct(state.heap, vr.objId);
+              if (vc && vc.kind === 'Proxy') {
+                const chain = resolveProxyChain(state, vr, 'get');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (chain.revoked) state = markMayThrow(state);
+                const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'toStringTag' }));
+                for (let ti = 0; ti < chain.traps.length; ti++) {
+                  const tr = chain.traps[ti];
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, vr], loc);
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    customTagVal = customTagVal ? D.join(customTagVal, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+                for (let ti = 0; ti < chain.targets.length; ti++) {
+                  const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'toStringTag', propKind: 'symbol' }, loc);
+                  if (tv && tv.kind !== D.V.BOTTOM) {
+                    customTagVal = customTagVal ? D.join(customTagVal, tv, ctx.typeDB) : tv;
+                  }
+                }
+              } else {
+                customTagVal = propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc);
+              }
+            }
+            if (!applyToStringVariant(vr, customTagVal)) break;
           }
-          const finalToStrSplits = coalesceSplitsForCaller(
-            splitOutputs, curFn, instr ? instr.dest : null, baseState.heap, ctx.typeDB
-          );
-          if (finalToStrSplits.length >= 2) {
-            return { state: baseState, value: joinedVal, splitOutputs: finalToStrSplits };
-          }
-          if (finalToStrSplits.length === 1) {
-            return { state: finalToStrSplits[0].state, value: finalToStrSplits[0].value };
-          }
-        }
+          return finishToString();
+        })();
       }
-      return { state, value: joinedVal };
+      for (let i = 0; i < vars.length; i++) {
+        const vr = vars[i];
+        const customTagVal = (vr && vr.kind === D.V.OBJECT && vr.objId)
+          ? propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc)
+          : null;
+        if (!applyToStringVariant(vr, customTagVal)) break;
+      }
+      return finishToString();
     }
     // `Object.prototype.valueOf` returns its receiver unchanged.
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'valueOf' && effThis) {
@@ -697,15 +724,24 @@ function createBuiltinDispatch(deps, hooks) {
       // non-mutating methods. Mutating methods (push, pop, shift, unshift,
       // splice, reverse, sort, fill, copyWithin) must operate on the real
       // receiver so writes to index properties and `length` persist.
+      const attachMayThrow = (r) => (r ? (fnCallMayThrow ? Object.assign({}, r, { mayThrow: true }) : r) : null);
       if (effCallee.ownerType === 'Array' && !ARRAY_MUTATING_METHODS.has(effCallee.methodName)) {
         const view = arrayLikeView(ctx, state, detachedInstr, dispatchThis, loc);
         if (view) {
-          const vRes = await applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
-          if (vRes) return fnCallMayThrow ? Object.assign({}, vRes, { mayThrow: true }) : vRes;
+          const vRes = applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
+          if (vRes && typeof vRes.then === 'function') {
+            return vRes.then((r) => {
+              if (r) return attachMayThrow(r);
+              const bm = applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
+              return (bm && typeof bm.then === 'function') ? bm.then(attachMayThrow) : attachMayThrow(bm);
+            });
+          }
+          if (vRes) return attachMayThrow(vRes);
         }
       }
-      const bmRes = await applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
-      if (bmRes) return fnCallMayThrow ? Object.assign({}, bmRes, { mayThrow: true }) : bmRes;
+      const bmRes = applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
+      if (bmRes && typeof bmRes.then === 'function') return bmRes.then(attachMayThrow);
+      if (bmRes) return attachMayThrow(bmRes);
     }
     return null;
   }

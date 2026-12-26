@@ -40,7 +40,7 @@ const { projectPathKeyForSyms, rebindDynIdx, filterRebindableExitDynIdx } = requ
 const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
-async function runCalleeWalkAndFixpoint(args) {
+function runCalleeWalkAndFixpoint(args) {
   let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryDynSrcKeyByKey, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, siteCacheKeyNoFk, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
   const userInvokeStart = ctx.epochs.userInvoke || 0;
   const incomingResume = ctx.walk.resumeCallIn;
@@ -224,7 +224,7 @@ async function runCalleeWalkAndFixpoint(args) {
   let calleeHoistedRecency = null;
   let calleeHoistedRolledOver = false;
   let completedResume = null;
-  const runCalleeWalk = async (isSpecPass1) => {
+  const runCalleeWalk = (isSpecPass1) => {
     calleeHoistedRecency = null;
     calleeHoistedRolledOver = false;
     const resuming = !!activeResume;
@@ -265,6 +265,7 @@ async function runCalleeWalkAndFixpoint(args) {
     let mintedVid = false;
     let savedValIdBaseHeap = ctx.walk.valIdBaseHeap;
     let walkSliced = false;
+    let walkHandedOff = false;
     if (!ctx.walk.callerRegsStack) ctx.walk.callerRegsStack = [];
     ctx.walk.callerRegsStack.push({
       regs: state.regs,
@@ -275,9 +276,85 @@ async function runCalleeWalkAndFixpoint(args) {
       callerBlockId: savedCallFrame ? savedCallFrame.blockId : null,
       callInstr: instr || null,
     });
+    const cleanupWalk = () => {
+      if (mintedVid) {
+        ctx.walk.liveValIdCount = Math.max(0, (ctx.walk.liveValIdCount || 1) - 1);
+        if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = null;
+        else ctx.walk.valIdBaseHeap = savedValIdBaseHeap;
+      }
+      ctx.walk.callerRegsStack.pop();
+      if (pushedSregKeys && ctx.walk.fnParamSregMap) {
+        for (let bi = 0; bi < pushedSregKeys.length; bi++) {
+          ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
+        }
+      }
+      if (walkSliced) {
+        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
+        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
+        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
+        popFrameEnv(ctx, savedCallFrame);
+      } else {
+        const usedDeadGc = ctx.frame.deadGcObjIds;
+        calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
+        const usedUnaliased = ctx.frame.unaliasedObjIds;
+        calleeUnaliasedObjIds = (usedUnaliased && usedUnaliased.size > 0) ? Array.from(usedUnaliased) : null;
+        const usedStackAlloc = ctx.frame.stackAllocObjIds;
+        calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
+        if (ctx.frame.shrunkArrLength) calleeShrunkArrLength = true;
+        let mergedDynHits = null;
+        if (ctx.walk.entryDynIdxHitKeys && ctx.walk.entryDynIdxHitKeys.size > 0) {
+          mergedDynHits = new Set(ctx.walk.entryDynIdxHitKeys);
+        }
+        if (completedResume && completedResume.hitEntryDynKeys && completedResume.hitEntryDynKeys.size > 0) {
+          if (!mergedDynHits) mergedDynHits = new Set();
+          for (const dk of completedResume.hitEntryDynKeys) mergedDynHits.add(dk);
+        }
+        calleeHitEntryDynKeys = mergedDynHits;
+        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
+        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
+        if (calleeHitEntryDynKeys && savedEntryDynKeys && entryDynSrcKeyByKey) {
+          for (const dk of calleeHitEntryDynKeys) {
+            const srcKey = entryDynSrcKeyByKey.get(dk);
+            if (srcKey && savedEntryDynKeys.has(srcKey)) {
+              if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+              ctx.walk.entryDynIdxHitKeys.add(srcKey);
+            }
+          }
+        }
+        const curArgsIds = ctx.frame.argsIds ? ctx.frame.argsIds.slice() : null;
+        if (completedResume && completedResume.accumArgsIds && completedResume.accumArgsIds.length > 0) {
+          calleeFreshArgsIds = curArgsIds
+            ? completedResume.accumArgsIds.concat(curArgsIds)
+            : completedResume.accumArgsIds.slice();
+        } else {
+          calleeFreshArgsIds = curArgsIds;
+        }
+        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
+        popFrameEnv(ctx, savedCallFrame);
+        if (calleeShrunkArrLength) ctx.frame.shrunkArrLength = true;
+        if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
+          if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+          for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
+            ctx.frame.deadGcObjIds.add(calleeDeadGcObjIds[di]);
+          }
+        }
+        if (calleeUnaliasedObjIds && calleeUnaliasedObjIds.length > 0) {
+          if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
+          for (let ui = 0; ui < calleeUnaliasedObjIds.length; ui++) {
+            ctx.frame.unaliasedObjIds.add(calleeUnaliasedObjIds[ui]);
+          }
+        }
+        if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
+          if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
+          for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
+            ctx.frame.stackAllocObjIds.add(calleeStackAllocObjIds[si]);
+          }
+        }
+      }
+    };
     try {
       const analyse = getAnalyseFunction(ctx);
-      let res;
+      let rawRes;
       let mintedVidPrefix = resuming ? activeResume.mintedVidPrefix : null;
       let walkBaseHeap = resuming ? activeResume.walkBaseHeap : null;
       let preActId = resuming ? activeResume.preActId : null;
@@ -300,8 +377,10 @@ async function runCalleeWalkAndFixpoint(args) {
           ctx.walk.liveValIdCount++;
           mintedVid = true;
         }
-        const resumeOpts = preActId != null ? { actId: preActId, sessionBox } : { sessionBox };
-        res = await analyse(ctx.module, calleeFn, walkInit, ctx, resumeOpts);
+        const resumeOpts = preActId != null
+          ? { actId: preActId, sessionBox, allowSync: true }
+          : { sessionBox, allowSync: true };
+        rawRes = analyse(ctx.module, calleeFn, walkInit, ctx, resumeOpts);
       } else {
         let mintParamIndices = null;
         if (!calleeFn.usesArguments && !calleeFn.hasDirectEval &&
@@ -378,11 +457,18 @@ async function runCalleeWalkAndFixpoint(args) {
             ctx.walk.liveValIdCount++;
             mintedVid = true;
           }
-          res = await analyse(ctx.module, calleeFn, walkInit, ctx, sessionBox ? { actId: preActId, sessionBox } : { actId: preActId });
+          rawRes = analyse(
+            ctx.module, calleeFn, walkInit, ctx,
+            sessionBox ? { actId: preActId, sessionBox, allowSync: true } : { actId: preActId, allowSync: true }
+          );
         } else {
-          res = await analyse(ctx.module, calleeFn, calleeInit, ctx, sessionBox ? { sessionBox } : undefined);
+          rawRes = analyse(
+            ctx.module, calleeFn, calleeInit, ctx,
+            sessionBox ? { sessionBox, allowSync: true } : { allowSync: true }
+          );
         }
       }
+      const finishWalk = (res) => {
       if (res && res.sliced) {
         walkSliced = true;
         if (sessionBox && sessionBox.session && rfIdle(ownRecFixpoint) && !(ctx.budget && ctx.budget.exceeded)) {
@@ -666,81 +752,20 @@ async function runCalleeWalkAndFixpoint(args) {
         }
       }
       return res;
+      };
+      if (rawRes && typeof rawRes.then === 'function') {
+        walkHandedOff = true;
+        return (async () => {
+          try {
+            return finishWalk(await rawRes);
+          } finally {
+            cleanupWalk();
+          }
+        })();
+      }
+      return finishWalk(rawRes);
     } finally {
-      if (mintedVid) {
-        ctx.walk.liveValIdCount = Math.max(0, (ctx.walk.liveValIdCount || 1) - 1);
-        if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = null;
-        else ctx.walk.valIdBaseHeap = savedValIdBaseHeap;
-      }
-      ctx.walk.callerRegsStack.pop();
-      if (pushedSregKeys && ctx.walk.fnParamSregMap) {
-        for (let bi = 0; bi < pushedSregKeys.length; bi++) {
-          ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
-        }
-      }
-      if (walkSliced) {
-        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
-        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
-        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
-        popFrameEnv(ctx, savedCallFrame);
-      } else {
-        const usedDeadGc = ctx.frame.deadGcObjIds;
-        calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
-        const usedUnaliased = ctx.frame.unaliasedObjIds;
-        calleeUnaliasedObjIds = (usedUnaliased && usedUnaliased.size > 0) ? Array.from(usedUnaliased) : null;
-        const usedStackAlloc = ctx.frame.stackAllocObjIds;
-        calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
-        if (ctx.frame.shrunkArrLength) calleeShrunkArrLength = true;
-        let mergedDynHits = null;
-        if (ctx.walk.entryDynIdxHitKeys && ctx.walk.entryDynIdxHitKeys.size > 0) {
-          mergedDynHits = new Set(ctx.walk.entryDynIdxHitKeys);
-        }
-        if (completedResume && completedResume.hitEntryDynKeys && completedResume.hitEntryDynKeys.size > 0) {
-          if (!mergedDynHits) mergedDynHits = new Set();
-          for (const dk of completedResume.hitEntryDynKeys) mergedDynHits.add(dk);
-        }
-        calleeHitEntryDynKeys = mergedDynHits;
-        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
-        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
-        if (calleeHitEntryDynKeys && savedEntryDynKeys && entryDynSrcKeyByKey) {
-          for (const dk of calleeHitEntryDynKeys) {
-            const srcKey = entryDynSrcKeyByKey.get(dk);
-            if (srcKey && savedEntryDynKeys.has(srcKey)) {
-              if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
-              ctx.walk.entryDynIdxHitKeys.add(srcKey);
-            }
-          }
-        }
-        const curArgsIds = ctx.frame.argsIds ? ctx.frame.argsIds.slice() : null;
-        if (completedResume && completedResume.accumArgsIds && completedResume.accumArgsIds.length > 0) {
-          calleeFreshArgsIds = curArgsIds
-            ? completedResume.accumArgsIds.concat(curArgsIds)
-            : completedResume.accumArgsIds.slice();
-        } else {
-          calleeFreshArgsIds = curArgsIds;
-        }
-        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
-        popFrameEnv(ctx, savedCallFrame);
-        if (calleeShrunkArrLength) ctx.frame.shrunkArrLength = true;
-        if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
-          if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
-          for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
-            ctx.frame.deadGcObjIds.add(calleeDeadGcObjIds[di]);
-          }
-        }
-        if (calleeUnaliasedObjIds && calleeUnaliasedObjIds.length > 0) {
-          if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
-          for (let ui = 0; ui < calleeUnaliasedObjIds.length; ui++) {
-            ctx.frame.unaliasedObjIds.add(calleeUnaliasedObjIds[ui]);
-          }
-        }
-        if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
-          if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
-          for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
-            ctx.frame.stackAllocObjIds.add(calleeStackAllocObjIds[si]);
-          }
-        }
-      }
+      if (!walkHandedOff) cleanupWalk();
     }
   };
   const findAncestorInPass1Cutoff = () => {
@@ -788,14 +813,18 @@ async function runCalleeWalkAndFixpoint(args) {
     ? resolveEffectiveHeadRf(existingRecRoot.recFixpoint)
     : null;
   const nestedHeadCutoffBefore = nestedHeadRf ? (nestedHeadRf.cutoffCount || 0) : 0;
-  calleeResult = await runCalleeWalk(!!ownRecFixpoint);
-  if (calleeResult && calleeResult.sliced) {
-    ctx.step.instrSliced = true;
-    return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
-  }
   let deferredOwnRecFixpoint = false;
   let recordedIntoHeadRf = null;
   let ownRecConverged = false;
+  const slicedReturn = () => {
+    ctx.step.instrSliced = true;
+    return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+  };
+  const afterFirstWalk = (firstWalkRes) => {
+  calleeResult = firstWalkRes;
+  if (calleeResult && calleeResult.sliced) {
+    return slicedReturn();
+  }
   if (ownRecFixpoint && ownRecFixpoint.delegatedTo) {
     const targetHead = resolveEffectiveHeadRf(ownRecFixpoint);
     if (targetHead && calleeResult) {
@@ -868,13 +897,13 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       ownRecFixpoint.pass = 2;
     }
-    while (true) {
+    const prepNextFixpointPass = () => {
       if (checkBudget(ctx.budget, calleeFn, null, false)) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
-        break;
+        return false;
       }
       const loopAnc = findAncestorInPass1Cutoff();
-      if (loopAnc) { deferToPass1Anc(loopAnc); break; }
+      if (loopAnc) { deferToPass1Anc(loopAnc); return false; }
       rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs);
       ownRecFixpoint.obs = createRecPassObs();
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
@@ -913,17 +942,17 @@ async function runCalleeWalkAndFixpoint(args) {
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       siteAllocBefore = ctx.epochs.siteAlloc || 0;
       forInKeyUsedBefore = ctx.epochs.forInKeyUsed || 0;
-      calleeResult = await runCalleeWalk(false);
-      if (calleeResult && calleeResult.sliced) {
-        ctx.step.instrSliced = true;
-        return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
-      }
+      return true;
+    };
+    const finishFixpointPass = (passWalkRes) => {
+      calleeResult = passWalkRes;
+      if (calleeResult && calleeResult.sliced) return 'sliced';
       if (ownRecFixpoint.topFallback) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'topFallback');
-        break;
+        return 'break';
       }
       const postAnc = findAncestorInPass1Cutoff();
-      if (postAnc) { deferToPass1Anc(postAnc); break; }
+      if (postAnc) { deferToPass1Anc(postAnc); return 'break'; }
       const curExitHeap = (calleeResult && calleeResult.exitState)
         ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
         : null;
@@ -950,7 +979,7 @@ async function runCalleeWalkAndFixpoint(args) {
       if (jointConverged) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, true, 'ok');
         ownRecConverged = true;
-        break;
+        return 'break';
       }
       if (ctx.profiler) {
         const failR = ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason);
@@ -986,9 +1015,36 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       if (anyUnsafe) ownRecFixpoint.topFallback = true;
       ownRecFixpoint.pass++;
+      return 'continue';
+    };
+    while (prepNextFixpointPass()) {
+      const passRaw = runCalleeWalk(false);
+      if (passRaw && typeof passRaw.then === 'function') {
+        return (async () => {
+          let st = finishFixpointPass(await passRaw);
+          if (st === 'sliced') return slicedReturn();
+          while (st === 'continue' && prepNextFixpointPass()) {
+            st = finishFixpointPass(await runCalleeWalk(false));
+            if (st === 'sliced') return slicedReturn();
+          }
+          return finishPostFixpoint();
+        })();
+      }
+      const st = finishFixpointPass(passRaw);
+      if (st === 'sliced') return slicedReturn();
+      if (st === 'break') break;
     }
     }
   }
+  return finishPostFixpoint();
+  };
+  const firstWalkRaw = runCalleeWalk(!!ownRecFixpoint);
+  if (firstWalkRaw && typeof firstWalkRaw.then === 'function') {
+    return firstWalkRaw.then(afterFirstWalk);
+  }
+  return afterFirstWalk(firstWalkRaw);
+
+  function finishPostFixpoint() {
   let ancestorCutoffsClean = true;
   let passCacheStoreRf = null;
   let cutoffStoreRf = null;
@@ -1890,6 +1946,7 @@ async function runCalleeWalkAndFixpoint(args) {
     });
   }
   return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+  }
 }
 
 module.exports = { runCalleeWalkAndFixpoint };

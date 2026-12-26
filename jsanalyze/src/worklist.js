@@ -425,7 +425,12 @@ async function yieldForAbort(ctx) {
   checkAborted(ctx.signal);
 }
 
-async function analyseFunction(module, fn, initialState, ctx, opts) {
+// Bounce through one microtask hop every 64 nested worklist walks so deep
+// non-recursive call chains never overflow V8's JS call stack while normal
+// call depths stay 100% synchronous without Promise allocations.
+const SYNC_CALL_DEPTH_STRIDE = 64;
+
+function analyseFunctionCore(module, fn, initialState, ctx, opts) {
   if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
   if (ctx && ctx.walk && ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) {
     return {
@@ -461,7 +466,16 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   } else {
     sess = createWorklistSession(module, fn, initialState, ctx, opts);
   }
-  return await stepWorklistSession(sess, opts && opts.slice ? opts.slice : null);
+  return sess.step(opts && opts.slice ? opts.slice : null);
+}
+
+async function analyseFunctionAsync(module, fn, initialState, ctx, opts) {
+  return await analyseFunctionCore(module, fn, initialState, ctx, opts);
+}
+
+function analyseFunction(module, fn, initialState, ctx, opts) {
+  if (opts && opts.allowSync) return analyseFunctionCore(module, fn, initialState, ctx, opts);
+  return analyseFunctionAsync(module, fn, initialState, ctx, opts);
 }
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
@@ -1987,7 +2001,16 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     return rawRes;
   }
 
-  async function step(sliceOpts) {
+  function step(sliceOpts) {
+    if (done && finalResult) return finalResult;
+    const depth = ctx.walk.walkDepth || 0;
+    if (depth > 0 && (depth & (SYNC_CALL_DEPTH_STRIDE - 1)) === 0) {
+      return Promise.resolve().then(() => stepInner(sliceOpts));
+    }
+    return stepInner(sliceOpts);
+  }
+
+  function stepInner(sliceOpts) {
     if (done && finalResult) return finalResult;
     const _savedFnId = ctx.step.currentFnId;
     const _savedIdxDedup = ctx.step.idxProtoDedup;
@@ -2050,21 +2073,142 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     let budgetHit = false;
     let sliceHit = false;
     let walkRes = null;
-    try {
+
+    const cleanupStep = () => {
+      if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
+      ctx.walk.fnStack.pop();
+      ctx.walk.fnActStack.pop();
+      if (depth === 0) {
+        ctx.gens.jobKey = savedJobKey;
+        ctx.gens.jobInvalidated = savedInvalidated;
+      }
+      ctx.walk.walkDepth = depth;
+      ctx.step.currentFnId = _savedFnId;
+      ctx.step.idxProtoDedup = _savedIdxDedup;
+      ctx.step.instrSliced = _savedInstrSliced;
+      ctx.walk.activeSlice = _savedActiveSlice;
+    };
+
+    const runTerminators = (tBlockId, tInState, tTerm, tLiveOut, tBlockCtrlLabels, startLi) => {
+      for (let li = startLi; li < tLiveOut.length; li++) {
+        const outState = tLiveOut[li];
+        if (ctx.taintEnabled !== false) {
+          recordTerminatorTaintSite(ctx, module, fn.id, tBlockId, outState, tTerm, tBlockCtrlLabels);
+        }
+        switch (tTerm.op) {
+          case OP.JUMP: {
+            enqueue(tTerm.target, outState, tBlockId);
+            break;
+          }
+          case OP.BRANCH: {
+            const brRes = handleBranchTerminator(
+              module, fn, cfg, tBlockId, tInState, outState, tTerm, defs, ctx, enqueue,
+              () => disableConcreteLoopsForBlock(tBlockId),
+              (condLabels) => markTaintedCtrlSplit(tBlockId, condLabels)
+            );
+            if (brRes && typeof brRes.then === 'function') {
+              return {
+                done: false,
+                kind: 'branch',
+                promise: brRes,
+                blockId: tBlockId,
+                inState: tInState,
+                term: tTerm,
+                liveOut: tLiveOut,
+                blockCtrlLabels: tBlockCtrlLabels,
+                nextLi: li + 1,
+              };
+            }
+            break;
+          }
+          case OP.RETURN: {
+            break;
+          }
+          case OP.THROW: {
+            break;
+          }
+          case OP.SWITCH: {
+            const branchCount = (tTerm.cases ? tTerm.cases.length : 0) + (tTerm.default ? 1 : 0);
+            if (branchCount >= 2) {
+              disableConcreteLoopsForBlock(tBlockId);
+              if (ctx.taintEnabled !== false && tTerm.discriminant != null) {
+                const discVal = D.getReg(outState, tTerm.discriminant);
+                if (hasLabels(discVal)) markTaintedCtrlSplit(tBlockId, discVal.labels);
+              }
+            }
+            for (const c of tTerm.cases) enqueue(c.target, outState, tBlockId);
+            if (tTerm.default) enqueue(tTerm.default, outState, tBlockId);
+            break;
+          }
+          case OP.UNREACHABLE: break;
+          default:
+            throw new Error('worklist: unknown terminator ' + tTerm.op);
+        }
+      }
+      return null;
+    };
+
+    const driveSync = (resumePause) => {
       // No built-in iteration cap (see D14). The value lattice has finite height
       // and the per-block variant set is bounded structurally; only an opt-in
       // caller `options.budget` (or fair-scheduling soft slice) pauses the worklist.
-      while (pending.length > 0) {
+      while (true) {
+        if (resumePause && resumePause.kind === 'branch') {
+          const rp = resumePause;
+          resumePause = null;
+          const brPause = runTerminators(rp.blockId, rp.inState, rp.term, rp.liveOut, rp.blockCtrlLabels, rp.nextLi);
+          if (brPause) return brPause;
+          continue;
+        }
+        let blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState;
+        let prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey;
+        let bKey, maxIntraBlockSplits, resumed, activeStates, resumeIi, resumeAi, resumeNextActive, resumeNestedCall;
+        let prevCallSplitStates, prevCtrlTaint, blockCtrlLabels;
+        let resumingInstr = null;
+        if (resumePause && resumePause.kind === 'instr') {
+          resumingInstr = resumePause;
+          resumePause = null;
+          const bc = resumingInstr.bCtx;
+          blockId = bc.blockId;
+          variantIdx = bc.variantIdx;
+          curWave = bc.curWave;
+          curItemKey = bc.curItemKey;
+          curSeq = bc.curSeq;
+          curWaitLoopHdr = bc.curWaitLoopHdr;
+          blkHdrs = bc.blkHdrs;
+          block = bc.block;
+          inState = bc.inState;
+          prevPath = bc.prevPath;
+          prevBlockId = bc.prevBlockId;
+          prevFromBlock = bc.prevFromBlock;
+          prevInLoopBlock = bc.prevInLoopBlock;
+          prevStateIds = bc.prevStateIds;
+          prevForInKey = bc.prevForInKey;
+          bKey = bc.bKey;
+          maxIntraBlockSplits = bc.maxIntraBlockSplits;
+          resumed = true;
+          activeStates = bc.activeStates;
+          resumeIi = resumingInstr.ii;
+          resumeAi = resumingInstr.ai;
+          resumeNextActive = resumingInstr.nextActive;
+          resumeNestedCall = null;
+          prevCallSplitStates = bc.prevCallSplitStates;
+          prevCtrlTaint = bc.prevCtrlTaint;
+          blockCtrlLabels = bc.blockCtrlLabels;
+        } else {
+        if (pending.length === 0) break;
         if (ctx && ctx.signal) {
           checkAborted(ctx.signal);
-          if (abortYieldDue(ctx)) await yieldForAbort(ctx);
+          if (abortYieldDue(ctx)) {
+            return { done: false, kind: 'abort', promise: yieldForAbort(ctx) };
+          }
         }
         if (ownSlice && isSliceHit(ownSlice)) {
           sliceHit = true;
           break;
         }
         const item = dequeueVariant();
-        const { blockId, variantIdx, wave: curWave, key: curItemKey, seq: curSeq, waitLoopHdr: curWaitLoopHdr } = item;
+        ({ blockId, variantIdx, wave: curWave, key: curItemKey, seq: curSeq, waitLoopHdr: curWaitLoopHdr } = item);
         // Tier 1 wait-on-exited-loop guard: if this block exited a loop that
         // yielded to a higher wave and still has pending work inside it, defer
         // this post-loop exit behind the loop's new wave so loop-exit invariants
@@ -2084,7 +2228,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         ctx.walk.stepSeq = (ctx.walk.stepSeq || 0) + 1;
         if (ownSlice) tickSlice(ownSlice, ctx);
         if (prof) profilerRecordStep(prof, fn, blockId);
-        const blkHdrs = enclosingLoopHeaders.get(blockId);
+        blkHdrs = enclosingLoopHeaders.get(blockId);
         if (blkHdrs) {
           for (let hi = 0; hi < blkHdrs.length; hi++) {
             const h = blkHdrs[hi];
@@ -2094,11 +2238,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
         }
 
-        const block = cfg.blocks.get(blockId);
+        block = cfg.blocks.get(blockId);
         if (!block) continue;
         const variants = blockVariants.get(blockId);
         if (!variants || variantIdx >= variants.length) continue;
-        const inState = variants[variantIdx];
+        inState = variants[variantIdx];
         if (!inState) continue;
         latestState = inState;
         currentInFromBlock = inState._fromBlock || null;
@@ -2117,12 +2261,12 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         // `ctx.frame.path` is a read-only side channel; transfer
         // functions must not mutate it.
         const currentPath = state.path;
-        const prevPath = ctx.frame.path;
-        const prevBlockId = ctx.frame.blockId;
-        const prevFromBlock = ctx.frame.fromBlock;
-        const prevInLoopBlock = ctx.step.inLoopBlock;
-        const prevStateIds = ctx.step.stateAssumptionIds;
-        const prevForInKey = ctx.frame.activeForInKey;
+        prevPath = ctx.frame.path;
+        prevBlockId = ctx.frame.blockId;
+        prevFromBlock = ctx.frame.fromBlock;
+        prevInLoopBlock = ctx.step.inLoopBlock;
+        prevStateIds = ctx.step.stateAssumptionIds;
+        prevForInKey = ctx.frame.activeForInKey;
         let activeForInKey = null;
         const forInInfo = exactForInLoopOfBlock.get(blockId);
         if (forInInfo) {
@@ -2203,26 +2347,39 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         ctx.step.stateAssumptionIds = state.assumptionIds || [];
         ctx.frame.activeForInKey = activeForInKey;
 
-        const bKey = makeKey(blockId, variantIdx);
+        bKey = makeKey(blockId, variantIdx);
         const curBlkList = blockVariants.get(blockId);
         let curBlkLive = 0;
         if (curBlkList) {
           for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
         }
-        const maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
-        const resumed = suspendedBlocks.get(bKey) || null;
+        maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
+        resumed = suspendedBlocks.get(bKey) || null;
         if (resumed) suspendedBlocks.delete(bKey);
-        let activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
-        const resumeIi = resumed ? resumed.ii : 0;
-        const resumeAi = resumed ? resumed.ai : 0;
-        const resumeNextActive = resumed ? resumed.nextActive : null;
-        const resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
-        const prevCallSplitStates = ctx.step.callSplitStates;
-        const prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
-        const blockCtrlLabels = getBlockCtrlLabels(blockId);
+        activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
+        resumeIi = resumed ? resumed.ii : 0;
+        resumeAi = resumed ? resumed.ai : 0;
+        resumeNextActive = resumed ? resumed.nextActive : null;
+        resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
+        prevCallSplitStates = ctx.step.callSplitStates;
+        prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
+        blockCtrlLabels = getBlockCtrlLabels(blockId);
         ctx.step.callSplitStates = null;
         ctx.step.activeCtrlTaintLabels = blockCtrlLabels;
+        }
+        const restoreBlockFrame = () => {
+          ctx.frame.path = prevPath;
+          ctx.frame.blockId = prevBlockId;
+          ctx.frame.fromBlock = prevFromBlock;
+          ctx.step.inLoopBlock = prevInLoopBlock;
+          ctx.step.stateAssumptionIds = prevStateIds;
+          ctx.frame.activeForInKey = prevForInKey;
+          ctx.step.instrThrew = false;
+          ctx.step.callSplitStates = prevCallSplitStates;
+          ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
+        };
         let blockSuspended = false;
+        let bHandedOff = false;
         try {
           if (!resumed) activeStates[0].state = D.unfreezeState(activeStates[0].state);
           const instrs = block.instructions;
@@ -2237,12 +2394,34 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             const startAi = (ii === resumeIi) ? resumeAi : 0;
             for (let ai = startAi; ai < activeStates.length; ai++) {
               const entry = activeStates[ai];
-              if (entry.instrThrew) {
+              if (!resumingInstr && entry.instrThrew) {
                 if (nextActive) nextActive.push(entry);
                 continue;
               }
-              let curState = entry.state._frozen ? D.unfreezeState(entry.state) : entry.state;
-              const wasDefiniteThrow = D.isDefiniteThrow(curState);
+              let curState, wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements;
+              let outerSliceNow, op, opaqueWriteRisk, userInvokeBefore;
+              let probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap, emittedResume;
+              if (resumingInstr) {
+                const ri = resumingInstr;
+                resumingInstr = null;
+                curState = ri.resolved;
+                wasDefiniteThrow = ri.wasDefiniteThrow;
+                mutSeqBefore = ri.mutSeqBefore;
+                mutCountBefore = ri.mutCountBefore;
+                dropRefinements = ri.dropRefinements;
+                outerSliceNow = ri.outerSliceNow;
+                op = ri.op;
+                opaqueWriteRisk = ri.opaqueWriteRisk;
+                userInvokeBefore = ri.userInvokeBefore;
+                probeHits = ri.probeHits;
+                probePreInputs = ri.probePreInputs;
+                savedPreInstrState = ri.savedPreInstrState;
+                childSlice = ri.childSlice;
+                prevHeap = ri.prevHeap;
+                emittedResume = ri.emittedResume;
+              } else {
+              curState = entry.state._frozen ? D.unfreezeState(entry.state) : entry.state;
+              wasDefiniteThrow = D.isDefiniteThrow(curState);
               ctx.frame.path = curState.path;
               ctx.step.stateAssumptionIds = curState.assumptionIds || [];
               if (isTopFn) ctx.walk.liveTopState = curState;
@@ -2250,9 +2429,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               ctx.step.instrSliced = false;
               ctx.step.callSplitStates = null;
               ctx.step.curInstrId = instr._id;
-              const mutSeqBefore = ctx.epochs.mutSeq || 0;
-              const mutCountBefore = ctx.epochs.mutCount || 0;
-              let dropRefinements = false;
+              mutSeqBefore = ctx.epochs.mutSeq || 0;
+              mutCountBefore = ctx.epochs.mutCount || 0;
+              dropRefinements = false;
           if (instr.op === OP.CALL || instr.op === OP.NEW) {
             const calleeVal = D.getReg(curState, instr.op === OP.CALL ? instr.callee : instr.ctor);
             const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
@@ -2289,7 +2468,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             GEN.markOpaqueMutated(ctx, recvVal);
             if (recvVal && recvVal.refinedProps) dropRefinements = true;
           }
-          const outerSliceNow = ctx.walk.activeSlice;
+          outerSliceNow = ctx.walk.activeSlice;
           let outerSliceActive = false;
           if (outerSliceNow) {
             const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
@@ -2311,10 +2490,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           // predicates without spread arguments (e.g. `Array.isArray`,
           // `ArrayBuffer.isView`, `Object.is`, `Number.isNaN/isFinite/isInteger/isSafeInteger`)
           // cannot observe or mutate any object property per ECMA-262.
-          const op = instr.op;
+          op = instr.op;
           let pureZeroTrapChecked = false;
           let isPureZeroTrapCall = false;
-          let opaqueWriteRisk = false;
+          opaqueWriteRisk = false;
           if (curState.dynIdx) {
             if (op === OP.CALL) {
               pureZeroTrapChecked = true;
@@ -2327,9 +2506,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
             }
           }
-          const userInvokeBefore = ctx.epochs.userInvoke || 0;
-          let probeHits = null;
-          let probePreInputs = null;
+          userInvokeBefore = ctx.epochs.userInvoke || 0;
+          probeHits = null;
+          probePreInputs = null;
           if (ctx.probes) {
             const pLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
               { file: module.name, line: 0, col: 0, pos: 0 };
@@ -2371,13 +2550,13 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
           const shouldArmChild = canInvoke && canArmChild;
           const needPreSnap = canInvoke && (outerSliceActive || shouldArmChild);
-          let savedPreInstrState = null;
-          let childSlice = null;
+          savedPreInstrState = null;
+          childSlice = null;
           if (needPreSnap) {
             savedPreInstrState = D.freezeState(curState);
             curState = D.unfreezeState(savedPreInstrState);
           }
-          const prevHeap = curState.heap;
+          prevHeap = curState.heap;
           if (shouldArmChild) {
             let childRemaining = null;
             let childDeadlineMs = null;
@@ -2420,17 +2599,49 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           const savedResumeOut = ctx.walk.resumeCallOut;
           ctx.walk.resumeCallIn = (ii === resumeIi && ai === resumeAi && resumeNestedCall) ? resumeNestedCall : null;
           ctx.walk.resumeCallOut = null;
-          let emittedResume = null;
+          emittedResume = null;
           let stepRes;
+          let iHandedOff = false;
           try {
             stepRes = applyInstruction(ctx, curState, instr);
-            curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
+            if (stepRes && typeof stepRes.then === 'function') {
+              iHandedOff = true;
+              bHandedOff = true;
+              const pauseObj = {
+                done: false,
+                kind: 'instr',
+                promise: stepRes,
+                resolved: null,
+                emittedResume: null,
+                finishApplyFinally: () => {
+                  pauseObj.emittedResume = ctx.walk.resumeCallOut;
+                  ctx.walk.resumeCallIn = savedResumeIn;
+                  ctx.walk.resumeCallOut = savedResumeOut;
+                  if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+                },
+                restoreBlockFrame,
+                bCtx: {
+                  blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState,
+                  prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey,
+                  bKey, maxIntraBlockSplits, activeStates, prevCallSplitStates, prevCtrlTaint, blockCtrlLabels,
+                },
+                ii, ai, nextActive,
+                wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements,
+                outerSliceNow, op, opaqueWriteRisk, userInvokeBefore,
+                probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap,
+              };
+              return pauseObj;
+            }
+            curState = stepRes;
           } finally {
-            emittedResume = ctx.walk.resumeCallOut;
-            ctx.walk.resumeCallIn = savedResumeIn;
-            ctx.walk.resumeCallOut = savedResumeOut;
-            if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+            if (!iHandedOff) {
+              emittedResume = ctx.walk.resumeCallOut;
+              ctx.walk.resumeCallIn = savedResumeIn;
+              ctx.walk.resumeCallOut = savedResumeOut;
+              if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+            }
           }
+              }
           if (ctx.step.instrSliced) {
             ctx.step.instrSliced = false;
             ctx.step.instrThrew = false;
@@ -2614,8 +2825,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
                 let routedToCheck = false;
                 if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  const tr = applyInstruction(ctx, sp, lastInstr);
-                  sp = (tr && typeof tr.then === 'function') ? await tr : tr;
+                  sp = applyInstruction(ctx, sp, lastInstr);
                   routedToCheck = true;
                 }
                 nextActive.push({
@@ -2636,8 +2846,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
                 let routedToCheck = false;
                 if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  const tr = applyInstruction(ctx, sp, lastInstr);
-                  sp = (tr && typeof tr.then === 'function') ? await tr : tr;
+                  sp = applyInstruction(ctx, sp, lastInstr);
                   routedToCheck = true;
                 }
                 const fsp = D.freezeState(sp);
@@ -2694,8 +2903,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             curState = finalizeStep(curState);
             entry.instrThrew = true;
             if (hasTrailingThrowCheck && ii < instrs.length - 1) {
-              const tr = applyInstruction(ctx, curState, lastInstr);
-              curState = (tr && typeof tr.then === 'function') ? await tr : tr;
+              curState = applyInstruction(ctx, curState, lastInstr);
               entry.threwRoutedToCheck = true;
             }
             entry.state = curState;
@@ -2730,15 +2938,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     } finally {
-      ctx.frame.path = prevPath;
-      ctx.frame.blockId = prevBlockId;
-      ctx.frame.fromBlock = prevFromBlock;
-      ctx.step.inLoopBlock = prevInLoopBlock;
-      ctx.step.stateAssumptionIds = prevStateIds;
-      ctx.frame.activeForInKey = prevForInKey;
-      ctx.step.instrThrew = false;
-      ctx.step.callSplitStates = prevCallSplitStates;
-      ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
+      if (!bHandedOff) restoreBlockFrame();
     }
 
     if (blockSuspended) continue;
@@ -2774,49 +2974,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     if (!term) continue;
 
     if (liveOut.length >= 2) disableConcreteLoopsForBlock(blockId);
-    for (let li = 0; li < liveOut.length; li++) {
-      const outState = liveOut[li];
-      if (ctx.taintEnabled !== false) {
-        recordTerminatorTaintSite(ctx, module, fn.id, blockId, outState, term, blockCtrlLabels);
-      }
-      switch (term.op) {
-        case OP.JUMP: {
-          enqueue(term.target, outState, blockId);
-          break;
-        }
-        case OP.BRANCH: {
-          const brRes = handleBranchTerminator(
-            module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
-            () => disableConcreteLoopsForBlock(blockId),
-            (condLabels) => markTaintedCtrlSplit(blockId, condLabels)
-          );
-          if (brRes && typeof brRes.then === 'function') await brRes;
-          break;
-        }
-        case OP.RETURN: {
-          break;
-        }
-        case OP.THROW: {
-          break;
-        }
-        case OP.SWITCH: {
-          const branchCount = (term.cases ? term.cases.length : 0) + (term.default ? 1 : 0);
-          if (branchCount >= 2) {
-            disableConcreteLoopsForBlock(blockId);
-            if (ctx.taintEnabled !== false && term.discriminant != null) {
-              const discVal = D.getReg(outState, term.discriminant);
-              if (hasLabels(discVal)) markTaintedCtrlSplit(blockId, discVal.labels);
-            }
-          }
-          for (const c of term.cases) enqueue(c.target, outState, blockId);
-          if (term.default) enqueue(term.default, outState, blockId);
-          break;
-        }
-        case OP.UNREACHABLE: break;
-        default:
-          throw new Error('worklist: unknown terminator ' + term.op);
-      }
-    }
+    const brPause = runTerminators(blockId, inState, term, liveOut, blockCtrlLabels, 0);
+    if (brPause) return brPause;
       }
 
       if (sliceHit && !budgetHit && pending.length > 0) {
@@ -2833,23 +2992,49 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           liveState: latestState,
           _actId: actId,
         };
-        return walkRes;
+        return { done: true, result: walkRes };
       }
       walkRes = finalize(budgetHit);
-      return walkRes;
-    } finally {
-      if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
-      ctx.walk.fnStack.pop();
-      ctx.walk.fnActStack.pop();
-      if (depth === 0) {
-        ctx.gens.jobKey = savedJobKey;
-        ctx.gens.jobInvalidated = savedInvalidated;
+      return { done: true, result: walkRes };
+    };
+
+    const driveAsync = async (pause) => {
+      try {
+        while (!pause.done) {
+          if (pause.kind === 'abort') {
+            await pause.promise;
+            pause = driveSync(null);
+          } else if (pause.kind === 'instr') {
+            let resolved;
+            let settledOk = false;
+            try {
+              resolved = await pause.promise;
+              settledOk = true;
+            } finally {
+              pause.finishApplyFinally();
+              if (!settledOk) pause.restoreBlockFrame();
+            }
+            pause.resolved = resolved;
+            pause = driveSync(pause);
+          } else if (pause.kind === 'branch') {
+            await pause.promise;
+            pause = driveSync(pause);
+          }
+        }
+        return pause.result;
+      } finally {
+        cleanupStep();
       }
-      ctx.walk.walkDepth = depth;
-      ctx.step.currentFnId = _savedFnId;
-      ctx.step.idxProtoDedup = _savedIdxDedup;
-      ctx.step.instrSliced = _savedInstrSliced;
-      ctx.walk.activeSlice = _savedActiveSlice;
+    };
+
+    let handedOffAsync = false;
+    try {
+      const syncOut = driveSync(null);
+      if (syncOut.done) return syncOut.result;
+      handedOffAsync = true;
+      return driveAsync(syncOut);
+    } finally {
+      if (!handedOffAsync) cleanupStep();
     }
   }
 

@@ -221,7 +221,7 @@ function createCorePromise(deps, hooks) {
     return { state: curState, fulVal, rejVal, explicitRejVal, canFulfill, canReject, definiteReject };
   }
 
-  async function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 1. Function.prototype.call / apply / bind ---
     let tvCallable = isCallableValue(ctx, tv) ||
       !!(tv && tv.kind === D.V.OPAQUE && tv.typeName === 'Function');
@@ -257,29 +257,29 @@ function createCorePromise(deps, hooks) {
         ));
         return { state, value: boundVal };
       }
-      let callArgs;
       if (m === 'call') {
-        callArgs = effectiveArgs.slice(1);
+        const callArgs = effectiveArgs.slice(1);
         const st = getSpreadTail(effectiveArgs);
         if (st) {
           withSpreadTail(callArgs, st.tail, Math.max(0, st.tailStart - 1), Math.max(0, st.minLen - 1));
         }
-      } else {
-        const arrArg = effectiveArgs[1];
-        if (!arrArg || (arrArg.kind === D.V.CONCRETE && arrArg.value == null)) {
-          callArgs = [];
-        } else {
-          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
-          state = exp.state;
-          if (exp.threw) return { state, value: D.bottom(), threw: true };
-          callArgs = exp.args;
-        }
+        return invokeCalleeValue(ctx, state, instr, tv, boundThis, callArgs, loc);
       }
-      return await invokeCalleeValue(ctx, state, instr, tv, boundThis, callArgs, loc);
+      const arrArg = effectiveArgs[1];
+      if (!arrArg || (arrArg.kind === D.V.CONCRETE && arrArg.value == null)) {
+        return invokeCalleeValue(ctx, state, instr, tv, boundThis, [], loc);
+      }
+      return (async () => {
+        const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
+        state = exp.state;
+        if (exp.threw) return { state, value: D.bottom(), threw: true };
+        return invokeCalleeValue(ctx, state, instr, tv, boundThis, exp.args, loc);
+      })();
     }
 
     // --- 2. Promise.prototype.then / catch / finally value chaining ---
     if (PROMISE_METHODS.has(m) && tv.typeName === 'Promise') {
+      return (async () => {
       const db = ctx.typeDB;
       const box = tv._promiseBox || null;
       const curRes = (box && box.value)
@@ -468,6 +468,8 @@ function createCorePromise(deps, hooks) {
         }
         return { state, value: tv };
       }
+      return null;
+      })();
     }
     return null;
   }

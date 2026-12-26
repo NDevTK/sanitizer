@@ -27343,7 +27343,12 @@ async function yieldForAbort(ctx) {
   checkAborted(ctx.signal);
 }
 
-async function analyseFunction(module, fn, initialState, ctx, opts) {
+// Bounce through one microtask hop every 64 nested worklist walks so deep
+// non-recursive call chains never overflow V8's JS call stack while normal
+// call depths stay 100% synchronous without Promise allocations.
+const SYNC_CALL_DEPTH_STRIDE = 64;
+
+function analyseFunctionCore(module, fn, initialState, ctx, opts) {
   if (ctx && !ctx.analyseFunction) ctx.analyseFunction = analyseFunction;
   if (ctx && ctx.walk && ctx.walk.activeSlice && isSliceHit(ctx.walk.activeSlice)) {
     return {
@@ -27379,7 +27384,16 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
   } else {
     sess = createWorklistSession(module, fn, initialState, ctx, opts);
   }
-  return await stepWorklistSession(sess, opts && opts.slice ? opts.slice : null);
+  return sess.step(opts && opts.slice ? opts.slice : null);
+}
+
+async function analyseFunctionAsync(module, fn, initialState, ctx, opts) {
+  return await analyseFunctionCore(module, fn, initialState, ctx, opts);
+}
+
+function analyseFunction(module, fn, initialState, ctx, opts) {
+  if (opts && opts.allowSync) return analyseFunctionCore(module, fn, initialState, ctx, opts);
+  return analyseFunctionAsync(module, fn, initialState, ctx, opts);
 }
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
@@ -28905,7 +28919,16 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     return rawRes;
   }
 
-  async function step(sliceOpts) {
+  function step(sliceOpts) {
+    if (done && finalResult) return finalResult;
+    const depth = ctx.walk.walkDepth || 0;
+    if (depth > 0 && (depth & (SYNC_CALL_DEPTH_STRIDE - 1)) === 0) {
+      return Promise.resolve().then(() => stepInner(sliceOpts));
+    }
+    return stepInner(sliceOpts);
+  }
+
+  function stepInner(sliceOpts) {
     if (done && finalResult) return finalResult;
     const _savedFnId = ctx.step.currentFnId;
     const _savedIdxDedup = ctx.step.idxProtoDedup;
@@ -28968,21 +28991,142 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     let budgetHit = false;
     let sliceHit = false;
     let walkRes = null;
-    try {
+
+    const cleanupStep = () => {
+      if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
+      ctx.walk.fnStack.pop();
+      ctx.walk.fnActStack.pop();
+      if (depth === 0) {
+        ctx.gens.jobKey = savedJobKey;
+        ctx.gens.jobInvalidated = savedInvalidated;
+      }
+      ctx.walk.walkDepth = depth;
+      ctx.step.currentFnId = _savedFnId;
+      ctx.step.idxProtoDedup = _savedIdxDedup;
+      ctx.step.instrSliced = _savedInstrSliced;
+      ctx.walk.activeSlice = _savedActiveSlice;
+    };
+
+    const runTerminators = (tBlockId, tInState, tTerm, tLiveOut, tBlockCtrlLabels, startLi) => {
+      for (let li = startLi; li < tLiveOut.length; li++) {
+        const outState = tLiveOut[li];
+        if (ctx.taintEnabled !== false) {
+          recordTerminatorTaintSite(ctx, module, fn.id, tBlockId, outState, tTerm, tBlockCtrlLabels);
+        }
+        switch (tTerm.op) {
+          case OP.JUMP: {
+            enqueue(tTerm.target, outState, tBlockId);
+            break;
+          }
+          case OP.BRANCH: {
+            const brRes = handleBranchTerminator(
+              module, fn, cfg, tBlockId, tInState, outState, tTerm, defs, ctx, enqueue,
+              () => disableConcreteLoopsForBlock(tBlockId),
+              (condLabels) => markTaintedCtrlSplit(tBlockId, condLabels)
+            );
+            if (brRes && typeof brRes.then === 'function') {
+              return {
+                done: false,
+                kind: 'branch',
+                promise: brRes,
+                blockId: tBlockId,
+                inState: tInState,
+                term: tTerm,
+                liveOut: tLiveOut,
+                blockCtrlLabels: tBlockCtrlLabels,
+                nextLi: li + 1,
+              };
+            }
+            break;
+          }
+          case OP.RETURN: {
+            break;
+          }
+          case OP.THROW: {
+            break;
+          }
+          case OP.SWITCH: {
+            const branchCount = (tTerm.cases ? tTerm.cases.length : 0) + (tTerm.default ? 1 : 0);
+            if (branchCount >= 2) {
+              disableConcreteLoopsForBlock(tBlockId);
+              if (ctx.taintEnabled !== false && tTerm.discriminant != null) {
+                const discVal = D.getReg(outState, tTerm.discriminant);
+                if (hasLabels(discVal)) markTaintedCtrlSplit(tBlockId, discVal.labels);
+              }
+            }
+            for (const c of tTerm.cases) enqueue(c.target, outState, tBlockId);
+            if (tTerm.default) enqueue(tTerm.default, outState, tBlockId);
+            break;
+          }
+          case OP.UNREACHABLE: break;
+          default:
+            throw new Error('worklist: unknown terminator ' + tTerm.op);
+        }
+      }
+      return null;
+    };
+
+    const driveSync = (resumePause) => {
       // No built-in iteration cap (see D14). The value lattice has finite height
       // and the per-block variant set is bounded structurally; only an opt-in
       // caller `options.budget` (or fair-scheduling soft slice) pauses the worklist.
-      while (pending.length > 0) {
+      while (true) {
+        if (resumePause && resumePause.kind === 'branch') {
+          const rp = resumePause;
+          resumePause = null;
+          const brPause = runTerminators(rp.blockId, rp.inState, rp.term, rp.liveOut, rp.blockCtrlLabels, rp.nextLi);
+          if (brPause) return brPause;
+          continue;
+        }
+        let blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState;
+        let prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey;
+        let bKey, maxIntraBlockSplits, resumed, activeStates, resumeIi, resumeAi, resumeNextActive, resumeNestedCall;
+        let prevCallSplitStates, prevCtrlTaint, blockCtrlLabels;
+        let resumingInstr = null;
+        if (resumePause && resumePause.kind === 'instr') {
+          resumingInstr = resumePause;
+          resumePause = null;
+          const bc = resumingInstr.bCtx;
+          blockId = bc.blockId;
+          variantIdx = bc.variantIdx;
+          curWave = bc.curWave;
+          curItemKey = bc.curItemKey;
+          curSeq = bc.curSeq;
+          curWaitLoopHdr = bc.curWaitLoopHdr;
+          blkHdrs = bc.blkHdrs;
+          block = bc.block;
+          inState = bc.inState;
+          prevPath = bc.prevPath;
+          prevBlockId = bc.prevBlockId;
+          prevFromBlock = bc.prevFromBlock;
+          prevInLoopBlock = bc.prevInLoopBlock;
+          prevStateIds = bc.prevStateIds;
+          prevForInKey = bc.prevForInKey;
+          bKey = bc.bKey;
+          maxIntraBlockSplits = bc.maxIntraBlockSplits;
+          resumed = true;
+          activeStates = bc.activeStates;
+          resumeIi = resumingInstr.ii;
+          resumeAi = resumingInstr.ai;
+          resumeNextActive = resumingInstr.nextActive;
+          resumeNestedCall = null;
+          prevCallSplitStates = bc.prevCallSplitStates;
+          prevCtrlTaint = bc.prevCtrlTaint;
+          blockCtrlLabels = bc.blockCtrlLabels;
+        } else {
+        if (pending.length === 0) break;
         if (ctx && ctx.signal) {
           checkAborted(ctx.signal);
-          if (abortYieldDue(ctx)) await yieldForAbort(ctx);
+          if (abortYieldDue(ctx)) {
+            return { done: false, kind: 'abort', promise: yieldForAbort(ctx) };
+          }
         }
         if (ownSlice && isSliceHit(ownSlice)) {
           sliceHit = true;
           break;
         }
         const item = dequeueVariant();
-        const { blockId, variantIdx, wave: curWave, key: curItemKey, seq: curSeq, waitLoopHdr: curWaitLoopHdr } = item;
+        ({ blockId, variantIdx, wave: curWave, key: curItemKey, seq: curSeq, waitLoopHdr: curWaitLoopHdr } = item);
         // Tier 1 wait-on-exited-loop guard: if this block exited a loop that
         // yielded to a higher wave and still has pending work inside it, defer
         // this post-loop exit behind the loop's new wave so loop-exit invariants
@@ -29002,7 +29146,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         ctx.walk.stepSeq = (ctx.walk.stepSeq || 0) + 1;
         if (ownSlice) tickSlice(ownSlice, ctx);
         if (prof) profilerRecordStep(prof, fn, blockId);
-        const blkHdrs = enclosingLoopHeaders.get(blockId);
+        blkHdrs = enclosingLoopHeaders.get(blockId);
         if (blkHdrs) {
           for (let hi = 0; hi < blkHdrs.length; hi++) {
             const h = blkHdrs[hi];
@@ -29012,11 +29156,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
         }
 
-        const block = cfg.blocks.get(blockId);
+        block = cfg.blocks.get(blockId);
         if (!block) continue;
         const variants = blockVariants.get(blockId);
         if (!variants || variantIdx >= variants.length) continue;
-        const inState = variants[variantIdx];
+        inState = variants[variantIdx];
         if (!inState) continue;
         latestState = inState;
         currentInFromBlock = inState._fromBlock || null;
@@ -29035,12 +29179,12 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         // `ctx.frame.path` is a read-only side channel; transfer
         // functions must not mutate it.
         const currentPath = state.path;
-        const prevPath = ctx.frame.path;
-        const prevBlockId = ctx.frame.blockId;
-        const prevFromBlock = ctx.frame.fromBlock;
-        const prevInLoopBlock = ctx.step.inLoopBlock;
-        const prevStateIds = ctx.step.stateAssumptionIds;
-        const prevForInKey = ctx.frame.activeForInKey;
+        prevPath = ctx.frame.path;
+        prevBlockId = ctx.frame.blockId;
+        prevFromBlock = ctx.frame.fromBlock;
+        prevInLoopBlock = ctx.step.inLoopBlock;
+        prevStateIds = ctx.step.stateAssumptionIds;
+        prevForInKey = ctx.frame.activeForInKey;
         let activeForInKey = null;
         const forInInfo = exactForInLoopOfBlock.get(blockId);
         if (forInInfo) {
@@ -29121,26 +29265,39 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         ctx.step.stateAssumptionIds = state.assumptionIds || [];
         ctx.frame.activeForInKey = activeForInKey;
 
-        const bKey = makeKey(blockId, variantIdx);
+        bKey = makeKey(blockId, variantIdx);
         const curBlkList = blockVariants.get(blockId);
         let curBlkLive = 0;
         if (curBlkList) {
           for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
         }
-        const maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
-        const resumed = suspendedBlocks.get(bKey) || null;
+        maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
+        resumed = suspendedBlocks.get(bKey) || null;
         if (resumed) suspendedBlocks.delete(bKey);
-        let activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
-        const resumeIi = resumed ? resumed.ii : 0;
-        const resumeAi = resumed ? resumed.ai : 0;
-        const resumeNextActive = resumed ? resumed.nextActive : null;
-        const resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
-        const prevCallSplitStates = ctx.step.callSplitStates;
-        const prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
-        const blockCtrlLabels = getBlockCtrlLabels(blockId);
+        activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
+        resumeIi = resumed ? resumed.ii : 0;
+        resumeAi = resumed ? resumed.ai : 0;
+        resumeNextActive = resumed ? resumed.nextActive : null;
+        resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
+        prevCallSplitStates = ctx.step.callSplitStates;
+        prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
+        blockCtrlLabels = getBlockCtrlLabels(blockId);
         ctx.step.callSplitStates = null;
         ctx.step.activeCtrlTaintLabels = blockCtrlLabels;
+        }
+        const restoreBlockFrame = () => {
+          ctx.frame.path = prevPath;
+          ctx.frame.blockId = prevBlockId;
+          ctx.frame.fromBlock = prevFromBlock;
+          ctx.step.inLoopBlock = prevInLoopBlock;
+          ctx.step.stateAssumptionIds = prevStateIds;
+          ctx.frame.activeForInKey = prevForInKey;
+          ctx.step.instrThrew = false;
+          ctx.step.callSplitStates = prevCallSplitStates;
+          ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
+        };
         let blockSuspended = false;
+        let bHandedOff = false;
         try {
           if (!resumed) activeStates[0].state = D.unfreezeState(activeStates[0].state);
           const instrs = block.instructions;
@@ -29155,12 +29312,34 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             const startAi = (ii === resumeIi) ? resumeAi : 0;
             for (let ai = startAi; ai < activeStates.length; ai++) {
               const entry = activeStates[ai];
-              if (entry.instrThrew) {
+              if (!resumingInstr && entry.instrThrew) {
                 if (nextActive) nextActive.push(entry);
                 continue;
               }
-              let curState = entry.state._frozen ? D.unfreezeState(entry.state) : entry.state;
-              const wasDefiniteThrow = D.isDefiniteThrow(curState);
+              let curState, wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements;
+              let outerSliceNow, op, opaqueWriteRisk, userInvokeBefore;
+              let probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap, emittedResume;
+              if (resumingInstr) {
+                const ri = resumingInstr;
+                resumingInstr = null;
+                curState = ri.resolved;
+                wasDefiniteThrow = ri.wasDefiniteThrow;
+                mutSeqBefore = ri.mutSeqBefore;
+                mutCountBefore = ri.mutCountBefore;
+                dropRefinements = ri.dropRefinements;
+                outerSliceNow = ri.outerSliceNow;
+                op = ri.op;
+                opaqueWriteRisk = ri.opaqueWriteRisk;
+                userInvokeBefore = ri.userInvokeBefore;
+                probeHits = ri.probeHits;
+                probePreInputs = ri.probePreInputs;
+                savedPreInstrState = ri.savedPreInstrState;
+                childSlice = ri.childSlice;
+                prevHeap = ri.prevHeap;
+                emittedResume = ri.emittedResume;
+              } else {
+              curState = entry.state._frozen ? D.unfreezeState(entry.state) : entry.state;
+              wasDefiniteThrow = D.isDefiniteThrow(curState);
               ctx.frame.path = curState.path;
               ctx.step.stateAssumptionIds = curState.assumptionIds || [];
               if (isTopFn) ctx.walk.liveTopState = curState;
@@ -29168,9 +29347,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               ctx.step.instrSliced = false;
               ctx.step.callSplitStates = null;
               ctx.step.curInstrId = instr._id;
-              const mutSeqBefore = ctx.epochs.mutSeq || 0;
-              const mutCountBefore = ctx.epochs.mutCount || 0;
-              let dropRefinements = false;
+              mutSeqBefore = ctx.epochs.mutSeq || 0;
+              mutCountBefore = ctx.epochs.mutCount || 0;
+              dropRefinements = false;
           if (instr.op === OP.CALL || instr.op === OP.NEW) {
             const calleeVal = D.getReg(curState, instr.op === OP.CALL ? instr.callee : instr.ctor);
             const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
@@ -29207,7 +29386,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             GEN.markOpaqueMutated(ctx, recvVal);
             if (recvVal && recvVal.refinedProps) dropRefinements = true;
           }
-          const outerSliceNow = ctx.walk.activeSlice;
+          outerSliceNow = ctx.walk.activeSlice;
           let outerSliceActive = false;
           if (outerSliceNow) {
             const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
@@ -29229,10 +29408,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           // predicates without spread arguments (e.g. `Array.isArray`,
           // `ArrayBuffer.isView`, `Object.is`, `Number.isNaN/isFinite/isInteger/isSafeInteger`)
           // cannot observe or mutate any object property per ECMA-262.
-          const op = instr.op;
+          op = instr.op;
           let pureZeroTrapChecked = false;
           let isPureZeroTrapCall = false;
-          let opaqueWriteRisk = false;
+          opaqueWriteRisk = false;
           if (curState.dynIdx) {
             if (op === OP.CALL) {
               pureZeroTrapChecked = true;
@@ -29245,9 +29424,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
             }
           }
-          const userInvokeBefore = ctx.epochs.userInvoke || 0;
-          let probeHits = null;
-          let probePreInputs = null;
+          userInvokeBefore = ctx.epochs.userInvoke || 0;
+          probeHits = null;
+          probePreInputs = null;
           if (ctx.probes) {
             const pLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
               { file: module.name, line: 0, col: 0, pos: 0 };
@@ -29289,13 +29468,13 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
           const shouldArmChild = canInvoke && canArmChild;
           const needPreSnap = canInvoke && (outerSliceActive || shouldArmChild);
-          let savedPreInstrState = null;
-          let childSlice = null;
+          savedPreInstrState = null;
+          childSlice = null;
           if (needPreSnap) {
             savedPreInstrState = D.freezeState(curState);
             curState = D.unfreezeState(savedPreInstrState);
           }
-          const prevHeap = curState.heap;
+          prevHeap = curState.heap;
           if (shouldArmChild) {
             let childRemaining = null;
             let childDeadlineMs = null;
@@ -29338,17 +29517,49 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           const savedResumeOut = ctx.walk.resumeCallOut;
           ctx.walk.resumeCallIn = (ii === resumeIi && ai === resumeAi && resumeNestedCall) ? resumeNestedCall : null;
           ctx.walk.resumeCallOut = null;
-          let emittedResume = null;
+          emittedResume = null;
           let stepRes;
+          let iHandedOff = false;
           try {
             stepRes = applyInstruction(ctx, curState, instr);
-            curState = (stepRes && typeof stepRes.then === 'function') ? await stepRes : stepRes;
+            if (stepRes && typeof stepRes.then === 'function') {
+              iHandedOff = true;
+              bHandedOff = true;
+              const pauseObj = {
+                done: false,
+                kind: 'instr',
+                promise: stepRes,
+                resolved: null,
+                emittedResume: null,
+                finishApplyFinally: () => {
+                  pauseObj.emittedResume = ctx.walk.resumeCallOut;
+                  ctx.walk.resumeCallIn = savedResumeIn;
+                  ctx.walk.resumeCallOut = savedResumeOut;
+                  if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+                },
+                restoreBlockFrame,
+                bCtx: {
+                  blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState,
+                  prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey,
+                  bKey, maxIntraBlockSplits, activeStates, prevCallSplitStates, prevCtrlTaint, blockCtrlLabels,
+                },
+                ii, ai, nextActive,
+                wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements,
+                outerSliceNow, op, opaqueWriteRisk, userInvokeBefore,
+                probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap,
+              };
+              return pauseObj;
+            }
+            curState = stepRes;
           } finally {
-            emittedResume = ctx.walk.resumeCallOut;
-            ctx.walk.resumeCallIn = savedResumeIn;
-            ctx.walk.resumeCallOut = savedResumeOut;
-            if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+            if (!iHandedOff) {
+              emittedResume = ctx.walk.resumeCallOut;
+              ctx.walk.resumeCallIn = savedResumeIn;
+              ctx.walk.resumeCallOut = savedResumeOut;
+              if (childSlice) ctx.walk.activeSlice = outerSliceNow;
+            }
           }
+              }
           if (ctx.step.instrSliced) {
             ctx.step.instrSliced = false;
             ctx.step.instrThrew = false;
@@ -29532,8 +29743,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
                 let routedToCheck = false;
                 if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  const tr = applyInstruction(ctx, sp, lastInstr);
-                  sp = (tr && typeof tr.then === 'function') ? await tr : tr;
+                  sp = applyInstruction(ctx, sp, lastInstr);
                   routedToCheck = true;
                 }
                 nextActive.push({
@@ -29554,8 +29764,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
                 let routedToCheck = false;
                 if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  const tr = applyInstruction(ctx, sp, lastInstr);
-                  sp = (tr && typeof tr.then === 'function') ? await tr : tr;
+                  sp = applyInstruction(ctx, sp, lastInstr);
                   routedToCheck = true;
                 }
                 const fsp = D.freezeState(sp);
@@ -29612,8 +29821,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             curState = finalizeStep(curState);
             entry.instrThrew = true;
             if (hasTrailingThrowCheck && ii < instrs.length - 1) {
-              const tr = applyInstruction(ctx, curState, lastInstr);
-              curState = (tr && typeof tr.then === 'function') ? await tr : tr;
+              curState = applyInstruction(ctx, curState, lastInstr);
               entry.threwRoutedToCheck = true;
             }
             entry.state = curState;
@@ -29648,15 +29856,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     } finally {
-      ctx.frame.path = prevPath;
-      ctx.frame.blockId = prevBlockId;
-      ctx.frame.fromBlock = prevFromBlock;
-      ctx.step.inLoopBlock = prevInLoopBlock;
-      ctx.step.stateAssumptionIds = prevStateIds;
-      ctx.frame.activeForInKey = prevForInKey;
-      ctx.step.instrThrew = false;
-      ctx.step.callSplitStates = prevCallSplitStates;
-      ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
+      if (!bHandedOff) restoreBlockFrame();
     }
 
     if (blockSuspended) continue;
@@ -29692,49 +29892,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     if (!term) continue;
 
     if (liveOut.length >= 2) disableConcreteLoopsForBlock(blockId);
-    for (let li = 0; li < liveOut.length; li++) {
-      const outState = liveOut[li];
-      if (ctx.taintEnabled !== false) {
-        recordTerminatorTaintSite(ctx, module, fn.id, blockId, outState, term, blockCtrlLabels);
-      }
-      switch (term.op) {
-        case OP.JUMP: {
-          enqueue(term.target, outState, blockId);
-          break;
-        }
-        case OP.BRANCH: {
-          const brRes = handleBranchTerminator(
-            module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
-            () => disableConcreteLoopsForBlock(blockId),
-            (condLabels) => markTaintedCtrlSplit(blockId, condLabels)
-          );
-          if (brRes && typeof brRes.then === 'function') await brRes;
-          break;
-        }
-        case OP.RETURN: {
-          break;
-        }
-        case OP.THROW: {
-          break;
-        }
-        case OP.SWITCH: {
-          const branchCount = (term.cases ? term.cases.length : 0) + (term.default ? 1 : 0);
-          if (branchCount >= 2) {
-            disableConcreteLoopsForBlock(blockId);
-            if (ctx.taintEnabled !== false && term.discriminant != null) {
-              const discVal = D.getReg(outState, term.discriminant);
-              if (hasLabels(discVal)) markTaintedCtrlSplit(blockId, discVal.labels);
-            }
-          }
-          for (const c of term.cases) enqueue(c.target, outState, blockId);
-          if (term.default) enqueue(term.default, outState, blockId);
-          break;
-        }
-        case OP.UNREACHABLE: break;
-        default:
-          throw new Error('worklist: unknown terminator ' + term.op);
-      }
-    }
+    const brPause = runTerminators(blockId, inState, term, liveOut, blockCtrlLabels, 0);
+    if (brPause) return brPause;
       }
 
       if (sliceHit && !budgetHit && pending.length > 0) {
@@ -29751,23 +29910,49 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           liveState: latestState,
           _actId: actId,
         };
-        return walkRes;
+        return { done: true, result: walkRes };
       }
       walkRes = finalize(budgetHit);
-      return walkRes;
-    } finally {
-      if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
-      ctx.walk.fnStack.pop();
-      ctx.walk.fnActStack.pop();
-      if (depth === 0) {
-        ctx.gens.jobKey = savedJobKey;
-        ctx.gens.jobInvalidated = savedInvalidated;
+      return { done: true, result: walkRes };
+    };
+
+    const driveAsync = async (pause) => {
+      try {
+        while (!pause.done) {
+          if (pause.kind === 'abort') {
+            await pause.promise;
+            pause = driveSync(null);
+          } else if (pause.kind === 'instr') {
+            let resolved;
+            let settledOk = false;
+            try {
+              resolved = await pause.promise;
+              settledOk = true;
+            } finally {
+              pause.finishApplyFinally();
+              if (!settledOk) pause.restoreBlockFrame();
+            }
+            pause.resolved = resolved;
+            pause = driveSync(pause);
+          } else if (pause.kind === 'branch') {
+            await pause.promise;
+            pause = driveSync(pause);
+          }
+        }
+        return pause.result;
+      } finally {
+        cleanupStep();
       }
-      ctx.walk.walkDepth = depth;
-      ctx.step.currentFnId = _savedFnId;
-      ctx.step.idxProtoDedup = _savedIdxDedup;
-      ctx.step.instrSliced = _savedInstrSliced;
-      ctx.walk.activeSlice = _savedActiveSlice;
+    };
+
+    let handedOffAsync = false;
+    try {
+      const syncOut = driveSync(null);
+      if (syncOut.done) return syncOut.result;
+      handedOffAsync = true;
+      return driveAsync(syncOut);
+    } finally {
+      if (!handedOffAsync) cleanupStep();
     }
   }
 
@@ -90456,12 +90641,12 @@ function createInterproc(deps) {
   // calls use (the property-access instruction being applied carries
   // `liveBindings` just like a `Call`), `arguments` is the argument
   // list, recursion is guarded, and the summary cache applies.
-  async function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
+  function invokeAccessor(ctx, state, closureValue, thisValue, args, loc) {
     const fn = closureValue && closureValue.functionId
       ? getFunctionById(ctx.module, closureValue.functionId)
       : null;
     if (!fn || !fn.cfg) return { state, value: null };
-    return await invokeUserFunction(
+    return invokeUserFunction(
       ctx, state, implicitCallInstr(ctx, 'acc:' + fn.id), closureValue, fn,
       thisValue || null, args || [], loc
     );
@@ -91134,17 +91319,22 @@ function createInterproc(deps) {
         profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
       }
       const discardReturn = !!(callOpts && callOpts.discardReturn);
-      return (async () => {
-        ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
-          ...summaryMeta,
-          activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
-        }));
+      const applyWalkOut = (wo) => {
+        ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = wo);
         if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
           ctx.step.instrSliced = true;
           return { state, value: D.bottom(), sliced: true };
         }
         return finishPostWalk();
-      })();
+      };
+      const walkOut = runCalleeWalkAndFixpoint({
+        ...summaryMeta,
+        activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
+      });
+      if (walkOut && typeof walkOut.then === 'function') {
+        return walkOut.then(applyWalkOut);
+      }
+      return applyWalkOut(walkOut);
     }
     if (calleeResult && (calleeResult.envSnapshot ||
         (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.some(sb => sb && sb.envSnapshot)))) {
@@ -91457,7 +91647,7 @@ function createInterproc(deps) {
   // Invoke a dynamic callee Value (used by Function.prototype.call/apply,
   // Array higher-order methods, Promise.then chaining, and Disjunct
   // callee fan-out). Returns `{ state, value }`.
-  async function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc, callOpts) {
+  function invokeCalleeValue(ctx, state, instr, calleeVal, thisVal, args, loc, callOpts) {
     const unwrapped = unwrapPromiseValue(calleeVal);
     if (!unwrapped || unwrapped.kind === D.V.BOTTOM) {
       return { state, value: D.concrete(undefined, undefined, loc) };
@@ -91527,6 +91717,32 @@ function createInterproc(deps) {
       let outVal = null;
       let allThrew = unwrapped.variants.length > 0;
       let anyThrew = false;
+      const accumVariant = (r) => {
+        if (ctx.step.instrSliced || (r && r.sliced)) {
+          ctx.step.instrSliced = true;
+          ctx.step.instrThrew = savedInstrThrew;
+          return true;
+        }
+        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+        if (vDefThrew) anyThrew = true;
+        else allThrew = false;
+        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+        if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        return false;
+      };
+      const finishDisjunct = () => {
+        ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
+        if (anyThrew && !allThrew && outState) {
+          outState = D.setDefiniteThrow(outState, false);
+          outState = D.setMayThrow(outState, true);
+        }
+        return {
+          state: outState || state,
+          value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)),
+        };
+      };
       for (let vi = 0; vi < unwrapped.variants.length; vi++) {
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
           outVal = D.top(loc);
@@ -91536,29 +91752,29 @@ function createInterproc(deps) {
         const variant = unwrapped.variants[vi];
         const variantThis = pairedThisList ? pairedThisList[vi] : thisVal;
         ctx.step.instrThrew = false;
-        const r = await invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
-        if (ctx.step.instrSliced || (r && r.sliced)) {
-          ctx.step.instrSliced = true;
-          ctx.step.instrThrew = savedInstrThrew;
-          return { state, value: D.bottom(), sliced: true };
+        const r = invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
+        if (r && typeof r.then === 'function') {
+          return (async () => {
+            if (accumVariant(await r)) return { state, value: D.bottom(), sliced: true };
+            for (let vj = vi + 1; vj < unwrapped.variants.length; vj++) {
+              if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
+                outVal = D.top(loc);
+                allThrew = false;
+                break;
+              }
+              const v2 = unwrapped.variants[vj];
+              const vt2 = pairedThisList ? pairedThisList[vj] : thisVal;
+              ctx.step.instrThrew = false;
+              if (accumVariant(await invokeCalleeValue(ctx, state, instr, v2, vt2, args, loc, callOpts))) {
+                return { state, value: D.bottom(), sliced: true };
+              }
+            }
+            return finishDisjunct();
+          })();
         }
-        const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-        if (vDefThrew) anyThrew = true;
-        else allThrew = false;
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
-          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-        }
+        if (accumVariant(r)) return { state, value: D.bottom(), sliced: true };
       }
-      ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
-      if (anyThrew && !allThrew && outState) {
-        outState = D.setDefiniteThrow(outState, false);
-        outState = D.setMayThrow(outState, true);
-      }
-      return {
-        state: outState || state,
-        value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)),
-      };
+      return finishDisjunct();
     }
     const bound = unwrapBoundCall(unwrapped, thisVal, args);
     const effCallee = bound.callee;
@@ -91580,73 +91796,78 @@ function createInterproc(deps) {
     if (effCallee && effCallee.kind === D.V.OBJECT && effCallee.objId) {
       const pCell = D.overlayGet(state.heap, effCallee.objId);
       if (pCell && pCell.kind === 'Proxy') {
-        const chain = resolveProxyChain(state, effCallee, 'apply');
-        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-          return { state, value: D.bottom() };
-        }
-        if (chain.revoked) state = markMayThrow(state);
-        state = D.freezeState(state);
-        const savedInstrThrew = ctx.step.instrThrew;
-        let outState = null;
-        let outVal = null;
-        const totalBranches = chain.traps.length + chain.targets.length;
-        let allThrew = totalBranches > 0;
-        let anyThrew = false;
-        for (const tr of chain.traps) {
-          ctx.step.instrThrew = false;
-          const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
-          const r = await invokeCalleeValue(
-            ctx, argArr.state, instr, tr.trap, tr.handler,
-            [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
-          );
-          if (ctx.step.instrSliced || (r && r.sliced)) {
-            ctx.step.instrSliced = true;
-            ctx.step.instrThrew = savedInstrThrew;
-            return { state, value: D.bottom(), sliced: true };
+        return (async () => {
+          const chain = resolveProxyChain(state, effCallee, 'apply');
+          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+            return { state, value: D.bottom() };
           }
-          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-          if (vDefThrew) anyThrew = true;
-          else allThrew = false;
-          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
-            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          if (chain.revoked) state = markMayThrow(state);
+          state = D.freezeState(state);
+          const savedInstrThrew = ctx.step.instrThrew;
+          let outState = null;
+          let outVal = null;
+          const totalBranches = chain.traps.length + chain.targets.length;
+          let allThrew = totalBranches > 0;
+          let anyThrew = false;
+          for (const tr of chain.traps) {
+            ctx.step.instrThrew = false;
+            const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effArgs, effArgs.length, loc);
+            const r = await invokeCalleeValue(
+              ctx, argArr.state, instr, tr.trap, tr.handler,
+              [tr.target, effThis || D.concrete(undefined, undefined, loc), argArr.ref], loc
+            );
+            if (ctx.step.instrSliced || (r && r.sliced)) {
+              ctx.step.instrSliced = true;
+              ctx.step.instrThrew = savedInstrThrew;
+              return { state, value: D.bottom(), sliced: true };
+            }
+            const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+            if (vDefThrew) anyThrew = true;
+            else allThrew = false;
+            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+            if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+            }
           }
-        }
-        for (const tgt of chain.targets) {
-          ctx.step.instrThrew = false;
-          const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
-          if (ctx.step.instrSliced || (r && r.sliced)) {
-            ctx.step.instrSliced = true;
-            ctx.step.instrThrew = savedInstrThrew;
-            return { state, value: D.bottom(), sliced: true };
+          for (const tgt of chain.targets) {
+            ctx.step.instrThrew = false;
+            const r = await invokeCalleeValue(ctx, state, instr, tgt, effThis, effArgs, loc);
+            if (ctx.step.instrSliced || (r && r.sliced)) {
+              ctx.step.instrSliced = true;
+              ctx.step.instrThrew = savedInstrThrew;
+              return { state, value: D.bottom(), sliced: true };
+            }
+            const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+            if (vDefThrew) anyThrew = true;
+            else allThrew = false;
+            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+            if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+            }
           }
-          const vDefThrew = !!(ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-          if (vDefThrew) anyThrew = true;
-          else allThrew = false;
-          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-          if (!vDefThrew && r.value && r.value.kind !== D.V.BOTTOM) {
-            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+          ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
+          if (outState) {
+            if (anyThrew && !allThrew) {
+              outState = D.setDefiniteThrow(outState, false);
+              outState = D.setMayThrow(outState, true);
+            }
+            return { state: outState, value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)) };
           }
-        }
-        ctx.step.instrThrew = allThrew ? true : savedInstrThrew;
-        if (outState) {
-          if (anyThrew && !allThrew) {
-            outState = D.setDefiniteThrow(outState, false);
-            outState = D.setMayThrow(outState, true);
-          }
-          return { state: outState, value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)) };
-        }
-        const reached = collectReachableHeapTaint(state, effArgs);
-        return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
+          const reached = collectReachableHeapTaint(state, effArgs);
+          return { state, value: D.opaque(reached.chainIds, null, loc, reached.labels) };
+        })();
       }
     }
     if (effCallee && (effCallee._promiseResolveToken || effCallee._promiseRejectToken) && ctx.events.promiseResolveBoxes) {
       const isReject = !effCallee._promiseResolveToken;
       const box = ctx.events.promiseResolveBoxes.get(effCallee._promiseResolveToken || effCallee._promiseRejectToken);
       if (box) {
-        state = await settlePromiseBox(ctx, state, instr, box, isReject,
-          effArgs[0] || D.concrete(undefined, undefined, loc), loc);
+        return (async () => {
+          const nextSt = await settlePromiseBox(ctx, state, instr, box, isReject,
+            effArgs[0] || D.concrete(undefined, undefined, loc), loc);
+          return { state: nextSt, value: D.concrete(undefined, undefined, loc) };
+        })();
       }
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
@@ -91674,117 +91895,156 @@ function createInterproc(deps) {
     if (effCallee && effCallee.kind === D.V.CLOSURE && effCallee.functionId) {
       const fn = getFunctionById(ctx.module, effCallee.functionId);
       if (fn && fn.cfg) {
-        return await invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc, fwdCallOpts);
+        return invokeUserFunction(ctx, state, instr, effCallee, fn, effThis, effArgs, loc, fwdCallOpts);
       }
     }
+    const finishBmRes = (bmRes) => {
+      if (!bmRes) return null;
+      if (bmRes.threw) {
+        const nextSt = markDefiniteThrow(
+          ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+        );
+        return { state: nextSt, value: D.bottom() };
+      }
+      let nextSt = bmRes.state;
+      if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
+      if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
+        return { state: nextSt, value: bmRes.value, splitOutputs: bmRes.splitOutputs };
+      }
+      return { state: nextSt, value: bmRes.value };
+    };
+    const finishGRes = (gRes) => {
+      if (!gRes) return null;
+      if (gRes.threw) {
+        const nextSt = markDefiniteThrow(
+          ctx, gRes.state, gRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+        );
+        return { state: nextSt, value: D.bottom() };
+      }
+      let nextSt = gRes.state;
+      if (gRes.mayThrow) nextSt = markMayThrow(nextSt);
+      return { state: nextSt, value: gRes.value };
+    };
+    const continuePostBuiltin = (curState) => {
+      const tdbRes = resolveCallReturnViaDB(ctx, curState, syntheticInstr, effThis, effArgs, loc, effCallee, false);
+      if (tdbRes) {
+        if (tdbRes.definiteThrow) {
+          const nextState = markDefiniteThrow(
+            ctx, curState, tdbRes.thrownValue || D.opaque([], 'DOMException', loc), loc
+          );
+          return { state: nextState, value: D.bottom() };
+        }
+        const finishTdb = (stAfterCb) => {
+          let nextState = applyCallWrites(ctx, stAfterCb, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
+          if (tdbRes.mayThrow) {
+            if (tdbRes.thrownValue) nextState = D.addPendingThrown(nextState, tdbRes.thrownValue);
+            nextState = markMayThrow(nextState);
+          }
+          return { state: nextState, value: tdbRes.value };
+        };
+        // A TypeDB-described method reached indirectly
+        // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
+        // invokes / registers its callback arguments just as a direct call does.
+        if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
+          const cbRes = walkCallbackArgs(ctx, curState, syntheticInstr, effThis, effArgs, loc, effCallee);
+          if (cbRes && typeof cbRes.then === 'function') {
+            return cbRes.then((r) => finishTdb((r && r.state) ? r.state : curState));
+          }
+          return finishTdb((cbRes && cbRes.state) ? cbRes.state : curState);
+        }
+        return finishTdb(curState);
+      }
+      if (isDefinitelyNotCallable(ctx, curState, syntheticInstr, effCallee, effThis)) {
+        const nextState = markDefiniteThrow(ctx, curState, D.opaque([], 'TypeError', loc), loc);
+        return { state: nextState, value: D.bottom() };
+      }
+      const reached = collectReachableHeapTaint(curState, effThis ? [effThis, ...effArgs] : effArgs);
+      // A callee value the analysis cannot see into, invoked indirectly
+      // (`f.call(x, v)`, a stored callback): same contract as a direct
+      // unresolved call.
+      const chain = reached.chainIds.slice();
+      const isUnknownCallable = !!(effCallee && (effCallee.kind === D.V.TOP ||
+        (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
+         (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
+      const finishUnknown = (stAfterUnknown) => {
+        let retVal = D.opaque(chain, null, loc, reached.labels);
+        if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&
+            !(ctx && ctx.opaque.jsonOrProtoMutated) &&
+            (!effThis || valueStaysInJsonClosure(stAfterUnknown, effThis, true)) &&
+            effArgs.every(av => valueStaysInJsonClosure(stAfterUnknown, av, true)) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Object.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Array.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Function.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:String.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Number.prototype', false, true) &&
+            protoCellStaysInJsonClosure(stAfterUnknown, 'builtin:Boolean.prototype', false, true)) {
+          retVal = Object.freeze(Object.assign({}, retVal, { jsonOrProto: true }));
+        }
+        return { state: stAfterUnknown, value: retVal };
+      };
+      if (isUnknownCallable) {
+        if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee, effThis, effArgs);
+        const a = ctx.assumptions.raise(
+          REASONS.OPAQUE_CALL,
+          'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
+          loc,
+          { chain: chain.length > 0 ? chain : undefined }
+        );
+        chain.push(a.id);
+        const cbTasks = [];
+        for (let ai = 0; ai < effArgs.length; ai++) {
+          const av = effArgs[ai];
+          if (!av) continue;
+          const cbTargets = resolveCallableTargets(ctx, curState, av, loc, { listenerObject: false }).targets;
+          for (let ti = 0; ti < cbTargets.length; ti++) cbTasks.push(cbTargets[ti]);
+        }
+        const finishUnknownAfterCbs = () => {
+          recordCallTaintEscapes(ctx, curState, syntheticInstr, loc, effCallee, effThis, effArgs,
+            unresolvedCalleeReason(ctx, effCallee), a.id);
+          const argPool = effThis ? [effThis, ...effArgs] : effArgs;
+          const stMut = applyOpaqueCallArgEffects(ctx, curState, argPool, a.id, loc);
+          return finishUnknown(stMut);
+        };
+        if (cbTasks.length > 0) {
+          return (async () => {
+            for (let ti = 0; ti < cbTasks.length; ti++) {
+              const target = cbTasks[ti];
+              await walkCallback(ctx, curState, target.closure, loc, null, null, null, null, true, {
+                native: target.native,
+                thisValue: target.hasBoundThis ? target.thisValue : null,
+                boundArgs: target.boundArgs,
+                opaqueCallAssumptionId: a.id,
+              });
+            }
+            return finishUnknownAfterCbs();
+          })();
+        }
+        return finishUnknownAfterCbs();
+      }
+      return finishUnknown(curState);
+    };
+    const continuePostBoundMethod = () => {
+      if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
+        const gRes = applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+        if (gRes && typeof gRes.then === 'function') {
+          return gRes.then((r) => finishGRes(r) || continuePostBuiltin(state));
+        }
+        const doneG = finishGRes(gRes);
+        if (doneG) return doneG;
+      }
+      return continuePostBuiltin(state);
+    };
     // Detached Object.prototype.toString / hasOwnProperty, Function.prototype.toString,
     // Array.prototype.*, and TypeDB static namespace methods (`Object.getPrototypeOf`, `Array.isArray`, ...).
     if (effCallee && effCallee.kind === D.V.BOUND_METHOD) {
-      const bmRes = await dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
-      if (bmRes) {
-        if (bmRes.threw) {
-          const nextSt = markDefiniteThrow(
-            ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
-          );
-          return { state: nextSt, value: D.bottom() };
-        }
-        let nextSt = bmRes.state;
-        if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
-        if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
-          return { state: nextSt, value: bmRes.value, splitOutputs: bmRes.splitOutputs };
-        }
-        return { state: nextSt, value: bmRes.value };
+      const bmRes = dispatchBuiltinBoundMethod(ctx, state, syntheticInstr, effCallee, effThis, effArgs, loc);
+      if (bmRes && typeof bmRes.then === 'function') {
+        return bmRes.then((r) => finishBmRes(r) || continuePostBoundMethod());
       }
+      const doneBm = finishBmRes(bmRes);
+      if (doneBm) return doneBm;
     }
-    if (effCallee && TDB.builtinNameOf(ctx.typeDB, effCallee)) {
-      const gRes = await applyBuiltinMethodCall(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
-      if (gRes) {
-        if (gRes.threw) {
-          const nextSt = markDefiniteThrow(
-            ctx, gRes.state, gRes.thrownValue || D.opaque([], 'TypeError', loc), loc
-          );
-          return { state: nextSt, value: D.bottom() };
-        }
-        let nextSt = gRes.state;
-        if (gRes.mayThrow) nextSt = markMayThrow(nextSt);
-        return { state: nextSt, value: gRes.value };
-      }
-    }
-    const tdbRes = resolveCallReturnViaDB(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee, false);
-    if (tdbRes) {
-      if (tdbRes.definiteThrow) {
-        const nextState = markDefiniteThrow(
-          ctx, state, tdbRes.thrownValue || D.opaque([], 'DOMException', loc), loc
-        );
-        return { state: nextState, value: D.bottom() };
-      }
-      // A TypeDB-described method reached indirectly
-      // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
-      // invokes / registers its callback arguments just as a direct call does.
-      if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
-        const cbRes = await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
-        if (cbRes && cbRes.state) state = cbRes.state;
-      }
-      let nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
-      if (tdbRes.mayThrow) {
-        if (tdbRes.thrownValue) nextState = D.addPendingThrown(nextState, tdbRes.thrownValue);
-        nextState = markMayThrow(nextState);
-      }
-      return { state: nextState, value: tdbRes.value };
-    }
-    if (isDefinitelyNotCallable(ctx, state, syntheticInstr, effCallee, effThis)) {
-      const nextState = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-      return { state: nextState, value: D.bottom() };
-    }
-    const reached = collectReachableHeapTaint(state, effThis ? [effThis, ...effArgs] : effArgs);
-    // A callee value the analysis cannot see into, invoked indirectly
-    // (`f.call(x, v)`, a stored callback): same contract as a direct
-    // unresolved call.
-    const chain = reached.chainIds.slice();
-    const isUnknownCallable = !!(effCallee && (effCallee.kind === D.V.TOP ||
-      (effCallee.kind === D.V.OPAQUE && !effCallee.unknownMemberOf &&
-       (!effCallee.typeName || effCallee.typeName === 'Function' || effCallee.typeName === 'Object'))));
-    if (isUnknownCallable) {
-      if (ctx.profiler) profilerRecordOpaqueCall(ctx.profiler, loc, 'CALL_INDIRECT', effCallee, effThis, effArgs);
-      const a = ctx.assumptions.raise(
-        REASONS.OPAQUE_CALL,
-        'indirect call to an unresolved or unanalysed callee — return value conservatively inherits all argument labels',
-        loc,
-        { chain: chain.length > 0 ? chain : undefined }
-      );
-      chain.push(a.id);
-      for (let ai = 0; ai < effArgs.length; ai++) {
-        const av = effArgs[ai];
-        if (!av) continue;
-        const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
-        for (const target of cbTargets) {
-          await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
-            native: target.native,
-            thisValue: target.hasBoundThis ? target.thisValue : null,
-            boundArgs: target.boundArgs,
-            opaqueCallAssumptionId: a.id,
-          });
-        }
-      }
-      recordCallTaintEscapes(ctx, state, syntheticInstr, loc, effCallee, effThis, effArgs,
-        unresolvedCalleeReason(ctx, effCallee), a.id);
-      const argPool = effThis ? [effThis, ...effArgs] : effArgs;
-      state = applyOpaqueCallArgEffects(ctx, state, argPool, a.id, loc);
-    }
-    let retVal = D.opaque(chain, null, loc, reached.labels);
-    if (effCallee && effCallee.kind === D.V.OPAQUE && effCallee.jsonOrProto &&
-        !(ctx && ctx.opaque.jsonOrProtoMutated) &&
-        (!effThis || valueStaysInJsonClosure(state, effThis, true)) &&
-        effArgs.every(av => valueStaysInJsonClosure(state, av, true)) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
-        protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)) {
-      retVal = Object.freeze(Object.assign({}, retVal, { jsonOrProto: true }));
-    }
-    return { state, value: retVal };
+    return continuePostBoundMethod();
   }
 
 
@@ -108672,7 +108932,7 @@ function createCorePromise(deps, hooks) {
     return { state: curState, fulVal, rejVal, explicitRejVal, canFulfill, canReject, definiteReject };
   }
 
-  async function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 1. Function.prototype.call / apply / bind ---
     let tvCallable = isCallableValue(ctx, tv) ||
       !!(tv && tv.kind === D.V.OPAQUE && tv.typeName === 'Function');
@@ -108708,29 +108968,29 @@ function createCorePromise(deps, hooks) {
         ));
         return { state, value: boundVal };
       }
-      let callArgs;
       if (m === 'call') {
-        callArgs = effectiveArgs.slice(1);
+        const callArgs = effectiveArgs.slice(1);
         const st = getSpreadTail(effectiveArgs);
         if (st) {
           withSpreadTail(callArgs, st.tail, Math.max(0, st.tailStart - 1), Math.max(0, st.minLen - 1));
         }
-      } else {
-        const arrArg = effectiveArgs[1];
-        if (!arrArg || (arrArg.kind === D.V.CONCRETE && arrArg.value == null)) {
-          callArgs = [];
-        } else {
-          const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
-          state = exp.state;
-          if (exp.threw) return { state, value: D.bottom(), threw: true };
-          callArgs = exp.args;
-        }
+        return invokeCalleeValue(ctx, state, instr, tv, boundThis, callArgs, loc);
       }
-      return await invokeCalleeValue(ctx, state, instr, tv, boundThis, callArgs, loc);
+      const arrArg = effectiveArgs[1];
+      if (!arrArg || (arrArg.kind === D.V.CONCRETE && arrArg.value == null)) {
+        return invokeCalleeValue(ctx, state, instr, tv, boundThis, [], loc);
+      }
+      return (async () => {
+        const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
+        state = exp.state;
+        if (exp.threw) return { state, value: D.bottom(), threw: true };
+        return invokeCalleeValue(ctx, state, instr, tv, boundThis, exp.args, loc);
+      })();
     }
 
     // --- 2. Promise.prototype.then / catch / finally value chaining ---
     if (PROMISE_METHODS.has(m) && tv.typeName === 'Promise') {
+      return (async () => {
       const db = ctx.typeDB;
       const box = tv._promiseBox || null;
       const curRes = (box && box.value)
@@ -108919,6 +109179,8 @@ function createCorePromise(deps, hooks) {
         }
         return { state, value: tv };
       }
+      return null;
+      })();
     }
     return null;
   }
@@ -127552,10 +127814,10 @@ function createBuiltinDispatch(deps, hooks) {
     return { state: joinedState || state, value: joinedVal };
   }
 
-  async function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
+  function dispatchBuiltinBoundMethod(ctx, state, instr, effCallee, effThis, effArgs, loc) {
     if (!effCallee || effCallee.kind !== D.V.BOUND_METHOD) return null;
     if (effCallee.ownerType === 'CjsRequire') {
-      return await execCjsRequire(ctx, state, instr, effCallee.methodName || '', effArgs, loc);
+      return execCjsRequire(ctx, state, instr, effCallee.methodName || '', effArgs, loc);
     }
     if (effCallee.namespaceName && effCallee.methodName) {
       const nsRecv = D.opaque([], effCallee.ownerType, loc);
@@ -127567,9 +127829,9 @@ function createBuiltinDispatch(deps, hooks) {
         spreadAt: (instr && instr.spreadAt) || null,
         spreadIndices: (instr && instr.spreadIndices) || null,
       };
-      const res = await applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
-      if (res) return res;
-      return null;
+      const res = applyBuiltinMethodCall(ctx, state, nsInstr, nsRecv, effArgs, loc, effCallee);
+      if (res && typeof res.then === 'function') return res.then(r => r || null);
+      return res || null;
     }
     if (effCallee.ownerType === 'Function' && effCallee.methodName === 'toString') {
       const target = unwrapPromiseValue(effThis);
@@ -127623,36 +127885,15 @@ function createBuiltinDispatch(deps, hooks) {
       };
       let acc = null;
       let allKnown = vars.length > 0;
+      let hasProxyVar = false;
       for (let i = 0; i < vars.length; i++) {
         const vr = vars[i];
-        let customTagVal = null;
         if (vr && vr.kind === D.V.OBJECT && vr.objId) {
           const vc = D.overlayGetStruct(state.heap, vr.objId);
-          if (vc && vc.kind === 'Proxy') {
-            const chain = resolveProxyChain(state, vr, 'get');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-            }
-            if (chain.revoked) state = markMayThrow(state);
-            const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'toStringTag' }));
-            for (let ti = 0; ti < chain.traps.length; ti++) {
-              const tr = chain.traps[ti];
-              const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, vr], loc);
-              state = r.state;
-              if (r.value && r.value.kind !== D.V.BOTTOM) {
-                customTagVal = customTagVal ? D.join(customTagVal, r.value, ctx.typeDB) : r.value;
-              }
-            }
-            for (let ti = 0; ti < chain.targets.length; ti++) {
-              const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'toStringTag', propKind: 'symbol' }, loc);
-              if (tv && tv.kind !== D.V.BOTTOM) {
-                customTagVal = customTagVal ? D.join(customTagVal, tv, ctx.typeDB) : tv;
-              }
-            }
-          } else {
-            customTagVal = propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc);
-          }
+          if (vc && vc.kind === 'Proxy') { hasProxyVar = true; break; }
         }
+      }
+      const applyToStringVariant = (vr, customTagVal) => {
         if (customTagVal && customTagVal.kind === D.V.CONCRETE && typeof customTagVal.value === 'string') {
           let v = D.concrete('[object ' + customTagVal.value + ']', 'string', loc, customTagVal.labels);
           if (customTagVal.assumptionIds && customTagVal.assumptionIds.length > 0) {
@@ -127660,21 +127901,21 @@ function createBuiltinDispatch(deps, hooks) {
           }
           acc = acc ? D.join(acc, v) : v;
           addToBucket(vr, v);
-          continue;
+          return true;
         }
         if (customTagVal && (customTagVal.typeName === 'String' || customTagVal.kind === D.V.STR_PATTERN ||
             (customTagVal.kind === D.V.ONE_OF && customTagVal.typeName === 'string'))) {
           const v = D.opaque(customTagVal.assumptionIds || [], 'String', loc, customTagVal.labels);
           acc = acc ? D.join(acc, v) : v;
           addToBucket(vr, v);
-          continue;
+          return true;
         }
         const tag = objectToStringTag(state, vr, ctx.typeDB);
         if (tag) {
           const v = D.concrete('[object ' + tag + ']', 'string', loc);
           acc = acc ? D.join(acc, v) : v;
           addToBucket(vr, v);
-          continue;
+          return true;
         }
         if (vr && vr.kind === D.V.ONE_OF && Array.isArray(vr.values) && vr.values.length > 0) {
           const objTagMut = protoHasToStringTag('builtin:Object.prototype');
@@ -127706,7 +127947,7 @@ function createBuiltinDispatch(deps, hooks) {
             const v = tags.length === 1 ? D.concrete(tags[0], 'string', loc) : D.oneOf(tags, 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
         }
         if (vr && vr.kind === D.V.OPAQUE && vr.typeNames && vr.typeNames.size > 0) {
@@ -127748,7 +127989,7 @@ function createBuiltinDispatch(deps, hooks) {
             const v = tags.length === 1 ? D.concrete(tags[0], 'string', loc) : D.oneOf(tags, 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
         }
         if (vr && vr.kind === D.V.OPAQUE && (vr.jsonDecoded || vr.jsonOrProto) && !(ctx && ctx.opaque.toStringTagMutated)) {
@@ -127758,7 +127999,7 @@ function createBuiltinDispatch(deps, hooks) {
             const v = D.concrete('[object Array]', 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
           if (vr.typeName === 'Object' && objTagClean) {
             const v = vr.notArray
@@ -127766,13 +128007,13 @@ function createBuiltinDispatch(deps, hooks) {
               : D.oneOf(['[object Object]', '[object Array]'], 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
           if (vr.jsonOrProto && vr.typeName === 'Function' && objTagClean && !protoHasToStringTag('builtin:Function.prototype')) {
             const v = D.concrete('[object Function]', 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
           if (!vr.typeName && objTagClean &&
               !protoHasToStringTag('builtin:String.prototype') &&
@@ -127791,65 +128032,113 @@ function createBuiltinDispatch(deps, hooks) {
               : D.oneOf(tags, 'string', loc);
             acc = acc ? D.join(acc, v) : v;
             addToBucket(vr, v);
-            continue;
+            return true;
           }
         }
         allKnown = false;
-        if (!rawGroups) break;
+        if (!rawGroups) return false;
         addToBucket(vr, D.opaque([], 'String', loc));
-      }
-      const joinedVal = (allKnown && acc) ? acc : D.opaque([], 'String', loc);
-      if (rawGroups && rawGroups.size >= 2 && state.heap === origHeap && !D.isDefiniteThrow(state)) {
-        const thisReg = instr.thisArg;
-        const ordered = [];
-        const pushKey = (k) => {
-          if (rawGroups.has(k)) {
-            ordered.push({ key: k, g: rawGroups.get(k) });
-            rawGroups.delete(k);
-          }
-        };
-        pushKey('c:[object Object]');
-        pushKey('c:[object Array]');
-        pushKey('c:[object Function]');
-        for (const [k, g] of rawGroups) {
-          if (ordered.length < 3) {
-            ordered.push({ key: k, g });
-          } else {
-            let tail = ordered.length === 4 ? ordered[3] : null;
-            if (!tail) {
-              tail = { key: 'other', g: { argVars: [], tagVal: null } };
-              ordered.push(tail);
+        return true;
+      };
+      const finishToString = () => {
+        const joinedVal = (allKnown && acc) ? acc : D.opaque([], 'String', loc);
+        if (rawGroups && rawGroups.size >= 2 && state.heap === origHeap && !D.isDefiniteThrow(state)) {
+          const thisReg = instr.thisArg;
+          const ordered = [];
+          const pushKey = (k) => {
+            if (rawGroups.has(k)) {
+              ordered.push({ key: k, g: rawGroups.get(k) });
+              rawGroups.delete(k);
             }
-            for (let ai = 0; ai < g.argVars.length; ai++) tail.g.argVars.push(g.argVars[ai]);
-            tail.g.tagVal = tail.g.tagVal ? D.join(tail.g.tagVal, g.tagVal, ctx.typeDB) : g.tagVal;
+          };
+          pushKey('c:[object Object]');
+          pushKey('c:[object Array]');
+          pushKey('c:[object Function]');
+          for (const [k, g] of rawGroups) {
+            if (ordered.length < 3) {
+              ordered.push({ key: k, g });
+            } else {
+              let tail = ordered.length === 4 ? ordered[3] : null;
+              if (!tail) {
+                tail = { key: 'other', g: { argVars: [], tagVal: null } };
+                ordered.push(tail);
+              }
+              for (let ai = 0; ai < g.argVars.length; ai++) tail.g.argVars.push(g.argVars[ai]);
+              tail.g.tagVal = tail.g.tagVal ? D.join(tail.g.tagVal, g.tagVal, ctx.typeDB) : g.tagVal;
+            }
+          }
+          if (ordered.length >= 2) {
+            const baseState = D.freezeState(state);
+            const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+              ? getFunctionById(ctx.module, ctx.step.currentFnId)
+              : null;
+            const callerDefs = curFn && curFn._defs;
+            const splitOutputs = [];
+            for (let oi = 0; oi < ordered.length; oi++) {
+              const og = ordered[oi].g;
+              const gThis = og.argVars.length === 1 ? og.argVars[0] : D.joinMany(og.argVars, ctx.typeDB);
+              let gSt = D.refineReg(baseState, thisReg, gThis);
+              if (callerDefs) gSt = refineClosureCellIfRead(gSt, callerDefs, thisReg, gThis);
+              splitOutputs.push({ state: gSt, value: og.tagVal });
+            }
+            const finalToStrSplits = coalesceSplitsForCaller(
+              splitOutputs, curFn, instr ? instr.dest : null, baseState.heap, ctx.typeDB
+            );
+            if (finalToStrSplits.length >= 2) {
+              return { state: baseState, value: joinedVal, splitOutputs: finalToStrSplits };
+            }
+            if (finalToStrSplits.length === 1) {
+              return { state: finalToStrSplits[0].state, value: finalToStrSplits[0].value };
+            }
           }
         }
-        if (ordered.length >= 2) {
-          const baseState = D.freezeState(state);
-          const curFn = (ctx && ctx.module && ctx.step.currentFnId)
-            ? getFunctionById(ctx.module, ctx.step.currentFnId)
-            : null;
-          const callerDefs = curFn && curFn._defs;
-          const splitOutputs = [];
-          for (let oi = 0; oi < ordered.length; oi++) {
-            const og = ordered[oi].g;
-            const gThis = og.argVars.length === 1 ? og.argVars[0] : D.joinMany(og.argVars, ctx.typeDB);
-            let gSt = D.refineReg(baseState, thisReg, gThis);
-            if (callerDefs) gSt = refineClosureCellIfRead(gSt, callerDefs, thisReg, gThis);
-            splitOutputs.push({ state: gSt, value: og.tagVal });
+        return { state, value: joinedVal };
+      };
+      if (hasProxyVar) {
+        return (async () => {
+          for (let i = 0; i < vars.length; i++) {
+            const vr = vars[i];
+            let customTagVal = null;
+            if (vr && vr.kind === D.V.OBJECT && vr.objId) {
+              const vc = D.overlayGetStruct(state.heap, vr.objId);
+              if (vc && vc.kind === 'Proxy') {
+                const chain = resolveProxyChain(state, vr, 'get');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                }
+                if (chain.revoked) state = markMayThrow(state);
+                const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: 'toStringTag' }));
+                for (let ti = 0; ti < chain.traps.length; ti++) {
+                  const tr = chain.traps[ti];
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, vr], loc);
+                  state = r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    customTagVal = customTagVal ? D.join(customTagVal, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+                for (let ti = 0; ti < chain.targets.length; ti++) {
+                  const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'toStringTag', propKind: 'symbol' }, loc);
+                  if (tv && tv.kind !== D.V.BOTTOM) {
+                    customTagVal = customTagVal ? D.join(customTagVal, tv, ctx.typeDB) : tv;
+                  }
+                }
+              } else {
+                customTagVal = propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc);
+              }
+            }
+            if (!applyToStringVariant(vr, customTagVal)) break;
           }
-          const finalToStrSplits = coalesceSplitsForCaller(
-            splitOutputs, curFn, instr ? instr.dest : null, baseState.heap, ctx.typeDB
-          );
-          if (finalToStrSplits.length >= 2) {
-            return { state: baseState, value: joinedVal, splitOutputs: finalToStrSplits };
-          }
-          if (finalToStrSplits.length === 1) {
-            return { state: finalToStrSplits[0].state, value: finalToStrSplits[0].value };
-          }
-        }
+          return finishToString();
+        })();
       }
-      return { state, value: joinedVal };
+      for (let i = 0; i < vars.length; i++) {
+        const vr = vars[i];
+        const customTagVal = (vr && vr.kind === D.V.OBJECT && vr.objId)
+          ? propLookupForVariant(ctx, state, vr, { propName: 'toStringTag', propKind: 'symbol' }, loc)
+          : null;
+        if (!applyToStringVariant(vr, customTagVal)) break;
+      }
+      return finishToString();
     }
     // `Object.prototype.valueOf` returns its receiver unchanged.
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'valueOf' && effThis) {
@@ -127931,15 +128220,24 @@ function createBuiltinDispatch(deps, hooks) {
       // non-mutating methods. Mutating methods (push, pop, shift, unshift,
       // splice, reverse, sort, fill, copyWithin) must operate on the real
       // receiver so writes to index properties and `length` persist.
+      const attachMayThrow = (r) => (r ? (fnCallMayThrow ? Object.assign({}, r, { mayThrow: true }) : r) : null);
       if (effCallee.ownerType === 'Array' && !ARRAY_MUTATING_METHODS.has(effCallee.methodName)) {
         const view = arrayLikeView(ctx, state, detachedInstr, dispatchThis, loc);
         if (view) {
-          const vRes = await applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
-          if (vRes) return fnCallMayThrow ? Object.assign({}, vRes, { mayThrow: true }) : vRes;
+          const vRes = applyBuiltinMethodCall(ctx, view.state, detachedInstr, view.value, effArgs, loc, effCallee);
+          if (vRes && typeof vRes.then === 'function') {
+            return vRes.then((r) => {
+              if (r) return attachMayThrow(r);
+              const bm = applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
+              return (bm && typeof bm.then === 'function') ? bm.then(attachMayThrow) : attachMayThrow(bm);
+            });
+          }
+          if (vRes) return attachMayThrow(vRes);
         }
       }
-      const bmRes = await applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
-      if (bmRes) return fnCallMayThrow ? Object.assign({}, bmRes, { mayThrow: true }) : bmRes;
+      const bmRes = applyBuiltinMethodCall(ctx, state, detachedInstr, dispatchThis, effArgs, loc, effCallee);
+      if (bmRes && typeof bmRes.then === 'function') return bmRes.then(attachMayThrow);
+      if (bmRes) return attachMayThrow(bmRes);
     }
     return null;
   }
@@ -130450,7 +130748,7 @@ const { projectPathKeyForSyms, rebindDynIdx, filterRebindableExitDynIdx } = requ
 const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
 
-async function runCalleeWalkAndFixpoint(args) {
+function runCalleeWalkAndFixpoint(args) {
   let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryDynSrcKeyByKey, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, siteCacheKeyNoFk, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
   const userInvokeStart = ctx.epochs.userInvoke || 0;
   const incomingResume = ctx.walk.resumeCallIn;
@@ -130634,7 +130932,7 @@ async function runCalleeWalkAndFixpoint(args) {
   let calleeHoistedRecency = null;
   let calleeHoistedRolledOver = false;
   let completedResume = null;
-  const runCalleeWalk = async (isSpecPass1) => {
+  const runCalleeWalk = (isSpecPass1) => {
     calleeHoistedRecency = null;
     calleeHoistedRolledOver = false;
     const resuming = !!activeResume;
@@ -130675,6 +130973,7 @@ async function runCalleeWalkAndFixpoint(args) {
     let mintedVid = false;
     let savedValIdBaseHeap = ctx.walk.valIdBaseHeap;
     let walkSliced = false;
+    let walkHandedOff = false;
     if (!ctx.walk.callerRegsStack) ctx.walk.callerRegsStack = [];
     ctx.walk.callerRegsStack.push({
       regs: state.regs,
@@ -130685,9 +130984,85 @@ async function runCalleeWalkAndFixpoint(args) {
       callerBlockId: savedCallFrame ? savedCallFrame.blockId : null,
       callInstr: instr || null,
     });
+    const cleanupWalk = () => {
+      if (mintedVid) {
+        ctx.walk.liveValIdCount = Math.max(0, (ctx.walk.liveValIdCount || 1) - 1);
+        if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = null;
+        else ctx.walk.valIdBaseHeap = savedValIdBaseHeap;
+      }
+      ctx.walk.callerRegsStack.pop();
+      if (pushedSregKeys && ctx.walk.fnParamSregMap) {
+        for (let bi = 0; bi < pushedSregKeys.length; bi++) {
+          ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
+        }
+      }
+      if (walkSliced) {
+        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
+        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
+        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
+        popFrameEnv(ctx, savedCallFrame);
+      } else {
+        const usedDeadGc = ctx.frame.deadGcObjIds;
+        calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
+        const usedUnaliased = ctx.frame.unaliasedObjIds;
+        calleeUnaliasedObjIds = (usedUnaliased && usedUnaliased.size > 0) ? Array.from(usedUnaliased) : null;
+        const usedStackAlloc = ctx.frame.stackAllocObjIds;
+        calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
+        if (ctx.frame.shrunkArrLength) calleeShrunkArrLength = true;
+        let mergedDynHits = null;
+        if (ctx.walk.entryDynIdxHitKeys && ctx.walk.entryDynIdxHitKeys.size > 0) {
+          mergedDynHits = new Set(ctx.walk.entryDynIdxHitKeys);
+        }
+        if (completedResume && completedResume.hitEntryDynKeys && completedResume.hitEntryDynKeys.size > 0) {
+          if (!mergedDynHits) mergedDynHits = new Set();
+          for (const dk of completedResume.hitEntryDynKeys) mergedDynHits.add(dk);
+        }
+        calleeHitEntryDynKeys = mergedDynHits;
+        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
+        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
+        if (calleeHitEntryDynKeys && savedEntryDynKeys && entryDynSrcKeyByKey) {
+          for (const dk of calleeHitEntryDynKeys) {
+            const srcKey = entryDynSrcKeyByKey.get(dk);
+            if (srcKey && savedEntryDynKeys.has(srcKey)) {
+              if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
+              ctx.walk.entryDynIdxHitKeys.add(srcKey);
+            }
+          }
+        }
+        const curArgsIds = ctx.frame.argsIds ? ctx.frame.argsIds.slice() : null;
+        if (completedResume && completedResume.accumArgsIds && completedResume.accumArgsIds.length > 0) {
+          calleeFreshArgsIds = curArgsIds
+            ? completedResume.accumArgsIds.concat(curArgsIds)
+            : completedResume.accumArgsIds.slice();
+        } else {
+          calleeFreshArgsIds = curArgsIds;
+        }
+        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
+        popFrameEnv(ctx, savedCallFrame);
+        if (calleeShrunkArrLength) ctx.frame.shrunkArrLength = true;
+        if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
+          if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
+          for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
+            ctx.frame.deadGcObjIds.add(calleeDeadGcObjIds[di]);
+          }
+        }
+        if (calleeUnaliasedObjIds && calleeUnaliasedObjIds.length > 0) {
+          if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
+          for (let ui = 0; ui < calleeUnaliasedObjIds.length; ui++) {
+            ctx.frame.unaliasedObjIds.add(calleeUnaliasedObjIds[ui]);
+          }
+        }
+        if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
+          if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
+          for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
+            ctx.frame.stackAllocObjIds.add(calleeStackAllocObjIds[si]);
+          }
+        }
+      }
+    };
     try {
       const analyse = getAnalyseFunction(ctx);
-      let res;
+      let rawRes;
       let mintedVidPrefix = resuming ? activeResume.mintedVidPrefix : null;
       let walkBaseHeap = resuming ? activeResume.walkBaseHeap : null;
       let preActId = resuming ? activeResume.preActId : null;
@@ -130710,8 +131085,10 @@ async function runCalleeWalkAndFixpoint(args) {
           ctx.walk.liveValIdCount++;
           mintedVid = true;
         }
-        const resumeOpts = preActId != null ? { actId: preActId, sessionBox } : { sessionBox };
-        res = await analyse(ctx.module, calleeFn, walkInit, ctx, resumeOpts);
+        const resumeOpts = preActId != null
+          ? { actId: preActId, sessionBox, allowSync: true }
+          : { sessionBox, allowSync: true };
+        rawRes = analyse(ctx.module, calleeFn, walkInit, ctx, resumeOpts);
       } else {
         let mintParamIndices = null;
         if (!calleeFn.usesArguments && !calleeFn.hasDirectEval &&
@@ -130788,11 +131165,18 @@ async function runCalleeWalkAndFixpoint(args) {
             ctx.walk.liveValIdCount++;
             mintedVid = true;
           }
-          res = await analyse(ctx.module, calleeFn, walkInit, ctx, sessionBox ? { actId: preActId, sessionBox } : { actId: preActId });
+          rawRes = analyse(
+            ctx.module, calleeFn, walkInit, ctx,
+            sessionBox ? { actId: preActId, sessionBox, allowSync: true } : { actId: preActId, allowSync: true }
+          );
         } else {
-          res = await analyse(ctx.module, calleeFn, calleeInit, ctx, sessionBox ? { sessionBox } : undefined);
+          rawRes = analyse(
+            ctx.module, calleeFn, calleeInit, ctx,
+            sessionBox ? { sessionBox, allowSync: true } : { allowSync: true }
+          );
         }
       }
+      const finishWalk = (res) => {
       if (res && res.sliced) {
         walkSliced = true;
         if (sessionBox && sessionBox.session && rfIdle(ownRecFixpoint) && !(ctx.budget && ctx.budget.exceeded)) {
@@ -131076,81 +131460,20 @@ async function runCalleeWalkAndFixpoint(args) {
         }
       }
       return res;
+      };
+      if (rawRes && typeof rawRes.then === 'function') {
+        walkHandedOff = true;
+        return (async () => {
+          try {
+            return finishWalk(await rawRes);
+          } finally {
+            cleanupWalk();
+          }
+        })();
+      }
+      return finishWalk(rawRes);
     } finally {
-      if (mintedVid) {
-        ctx.walk.liveValIdCount = Math.max(0, (ctx.walk.liveValIdCount || 1) - 1);
-        if (ctx.walk.liveValIdCount === 0) ctx.walk.valIdBaseHeap = null;
-        else ctx.walk.valIdBaseHeap = savedValIdBaseHeap;
-      }
-      ctx.walk.callerRegsStack.pop();
-      if (pushedSregKeys && ctx.walk.fnParamSregMap) {
-        for (let bi = 0; bi < pushedSregKeys.length; bi++) {
-          ctx.walk.fnParamSregMap.delete(pushedSregKeys[bi]);
-        }
-      }
-      if (walkSliced) {
-        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
-        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
-        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
-        popFrameEnv(ctx, savedCallFrame);
-      } else {
-        const usedDeadGc = ctx.frame.deadGcObjIds;
-        calleeDeadGcObjIds = (usedDeadGc && usedDeadGc.size > 0) ? Array.from(usedDeadGc) : null;
-        const usedUnaliased = ctx.frame.unaliasedObjIds;
-        calleeUnaliasedObjIds = (usedUnaliased && usedUnaliased.size > 0) ? Array.from(usedUnaliased) : null;
-        const usedStackAlloc = ctx.frame.stackAllocObjIds;
-        calleeStackAllocObjIds = (usedStackAlloc && usedStackAlloc.size > 0) ? Array.from(usedStackAlloc) : null;
-        if (ctx.frame.shrunkArrLength) calleeShrunkArrLength = true;
-        let mergedDynHits = null;
-        if (ctx.walk.entryDynIdxHitKeys && ctx.walk.entryDynIdxHitKeys.size > 0) {
-          mergedDynHits = new Set(ctx.walk.entryDynIdxHitKeys);
-        }
-        if (completedResume && completedResume.hitEntryDynKeys && completedResume.hitEntryDynKeys.size > 0) {
-          if (!mergedDynHits) mergedDynHits = new Set();
-          for (const dk of completedResume.hitEntryDynKeys) mergedDynHits.add(dk);
-        }
-        calleeHitEntryDynKeys = mergedDynHits;
-        ctx.walk.entryDynIdxKeys = savedEntryDynKeys;
-        ctx.walk.entryDynIdxHitKeys = savedEntryDynHitKeys;
-        if (calleeHitEntryDynKeys && savedEntryDynKeys && entryDynSrcKeyByKey) {
-          for (const dk of calleeHitEntryDynKeys) {
-            const srcKey = entryDynSrcKeyByKey.get(dk);
-            if (srcKey && savedEntryDynKeys.has(srcKey)) {
-              if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
-              ctx.walk.entryDynIdxHitKeys.add(srcKey);
-            }
-          }
-        }
-        const curArgsIds = ctx.frame.argsIds ? ctx.frame.argsIds.slice() : null;
-        if (completedResume && completedResume.accumArgsIds && completedResume.accumArgsIds.length > 0) {
-          calleeFreshArgsIds = curArgsIds
-            ? completedResume.accumArgsIds.concat(curArgsIds)
-            : completedResume.accumArgsIds.slice();
-        } else {
-          calleeFreshArgsIds = curArgsIds;
-        }
-        if (isSpecPass1) ctx.walk.inRecPass1 = Math.max(0, (ctx.walk.inRecPass1 || 1) - 1);
-        popFrameEnv(ctx, savedCallFrame);
-        if (calleeShrunkArrLength) ctx.frame.shrunkArrLength = true;
-        if (calleeDeadGcObjIds && calleeDeadGcObjIds.length > 0) {
-          if (!ctx.frame.deadGcObjIds) ctx.frame.deadGcObjIds = new Set();
-          for (let di = 0; di < calleeDeadGcObjIds.length; di++) {
-            ctx.frame.deadGcObjIds.add(calleeDeadGcObjIds[di]);
-          }
-        }
-        if (calleeUnaliasedObjIds && calleeUnaliasedObjIds.length > 0) {
-          if (!ctx.frame.unaliasedObjIds) ctx.frame.unaliasedObjIds = new Set();
-          for (let ui = 0; ui < calleeUnaliasedObjIds.length; ui++) {
-            ctx.frame.unaliasedObjIds.add(calleeUnaliasedObjIds[ui]);
-          }
-        }
-        if (calleeStackAllocObjIds && calleeStackAllocObjIds.length > 0) {
-          if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
-          for (let si = 0; si < calleeStackAllocObjIds.length; si++) {
-            ctx.frame.stackAllocObjIds.add(calleeStackAllocObjIds[si]);
-          }
-        }
-      }
+      if (!walkHandedOff) cleanupWalk();
     }
   };
   const findAncestorInPass1Cutoff = () => {
@@ -131198,14 +131521,18 @@ async function runCalleeWalkAndFixpoint(args) {
     ? resolveEffectiveHeadRf(existingRecRoot.recFixpoint)
     : null;
   const nestedHeadCutoffBefore = nestedHeadRf ? (nestedHeadRf.cutoffCount || 0) : 0;
-  calleeResult = await runCalleeWalk(!!ownRecFixpoint);
-  if (calleeResult && calleeResult.sliced) {
-    ctx.step.instrSliced = true;
-    return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
-  }
   let deferredOwnRecFixpoint = false;
   let recordedIntoHeadRf = null;
   let ownRecConverged = false;
+  const slicedReturn = () => {
+    ctx.step.instrSliced = true;
+    return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+  };
+  const afterFirstWalk = (firstWalkRes) => {
+  calleeResult = firstWalkRes;
+  if (calleeResult && calleeResult.sliced) {
+    return slicedReturn();
+  }
   if (ownRecFixpoint && ownRecFixpoint.delegatedTo) {
     const targetHead = resolveEffectiveHeadRf(ownRecFixpoint);
     if (targetHead && calleeResult) {
@@ -131278,13 +131605,13 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       ownRecFixpoint.pass = 2;
     }
-    while (true) {
+    const prepNextFixpointPass = () => {
       if (checkBudget(ctx.budget, calleeFn, null, false)) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'budget');
-        break;
+        return false;
       }
       const loopAnc = findAncestorInPass1Cutoff();
-      if (loopAnc) { deferToPass1Anc(loopAnc); break; }
+      if (loopAnc) { deferToPass1Anc(loopAnc); return false; }
       rollbackCtxForRecPass(ctx, recPassSnap, !canRollbackSideOutputs);
       ownRecFixpoint.obs = createRecPassObs();
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
@@ -131323,17 +131650,17 @@ async function runCalleeWalkAndFixpoint(args) {
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       siteAllocBefore = ctx.epochs.siteAlloc || 0;
       forInKeyUsedBefore = ctx.epochs.forInKeyUsed || 0;
-      calleeResult = await runCalleeWalk(false);
-      if (calleeResult && calleeResult.sliced) {
-        ctx.step.instrSliced = true;
-        return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
-      }
+      return true;
+    };
+    const finishFixpointPass = (passWalkRes) => {
+      calleeResult = passWalkRes;
+      if (calleeResult && calleeResult.sliced) return 'sliced';
       if (ownRecFixpoint.topFallback) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, false, 'topFallback');
-        break;
+        return 'break';
       }
       const postAnc = findAncestorInPass1Cutoff();
-      if (postAnc) { deferToPass1Anc(postAnc); break; }
+      if (postAnc) { deferToPass1Anc(postAnc); return 'break'; }
       const curExitHeap = (calleeResult && calleeResult.exitState)
         ? D.overlayWithoutReadLog(calleeResult.exitState.heap)
         : null;
@@ -131360,7 +131687,7 @@ async function runCalleeWalkAndFixpoint(args) {
       if (jointConverged) {
         if (ctx.profiler) profilerRecordRecFixpoint(ctx.profiler, calleeFn, ownRecFixpoint.pass, true, 'ok');
         ownRecConverged = true;
-        break;
+        return 'break';
       }
       if (ctx.profiler) {
         const failR = ownRecFixpoint.sccMemberAddedThisPass ? 'sccMemberAdded' : (subDiag && subDiag.reason);
@@ -131396,9 +131723,36 @@ async function runCalleeWalkAndFixpoint(args) {
       }
       if (anyUnsafe) ownRecFixpoint.topFallback = true;
       ownRecFixpoint.pass++;
+      return 'continue';
+    };
+    while (prepNextFixpointPass()) {
+      const passRaw = runCalleeWalk(false);
+      if (passRaw && typeof passRaw.then === 'function') {
+        return (async () => {
+          let st = finishFixpointPass(await passRaw);
+          if (st === 'sliced') return slicedReturn();
+          while (st === 'continue' && prepNextFixpointPass()) {
+            st = finishFixpointPass(await runCalleeWalk(false));
+            if (st === 'sliced') return slicedReturn();
+          }
+          return finishPostFixpoint();
+        })();
+      }
+      const st = finishFixpointPass(passRaw);
+      if (st === 'sliced') return slicedReturn();
+      if (st === 'break') break;
     }
     }
   }
+  return finishPostFixpoint();
+  };
+  const firstWalkRaw = runCalleeWalk(!!ownRecFixpoint);
+  if (firstWalkRaw && typeof firstWalkRaw.then === 'function') {
+    return firstWalkRaw.then(afterFirstWalk);
+  }
+  return afterFirstWalk(firstWalkRaw);
+
+  function finishPostFixpoint() {
   let ancestorCutoffsClean = true;
   let passCacheStoreRf = null;
   let cutoffStoreRf = null;
@@ -132300,6 +132654,7 @@ async function runCalleeWalkAndFixpoint(args) {
     });
   }
   return { calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs };
+  }
 }
 
 module.exports = { runCalleeWalkAndFixpoint };
