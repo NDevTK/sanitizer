@@ -221,7 +221,9 @@ function jsReprPreservingOwnProto(v) {
 }
 
 function acceptsSmtSkipped(options) {
-  if (!options || !options.accept) return false;
+  if (!options) return false;
+  if (options.z3 === false) return true;
+  if (!options.accept) return false;
   if (options.accept instanceof Set) return options.accept.has('smt-skipped');
   if (Array.isArray(options.accept)) return options.accept.indexOf('smt-skipped') >= 0;
   return false;

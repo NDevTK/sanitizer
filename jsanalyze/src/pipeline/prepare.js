@@ -1743,7 +1743,10 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
         }
         if (bodyStart >= 0 && (doc.host ? body.trim().length > 0 : body.length > 0)) {
           const linesBeforeBody = doc.host ? linesBeforeTag : countNewlines(htmlSource, 0, bodyStart);
-          const aligned = '\n'.repeat(linesBeforeBody) + body;
+          const colBeforeBody = doc.host
+            ? 0
+            : (bodyStart - (bodyStart > 0 ? (htmlSource.lastIndexOf('\n', bodyStart - 1) + 1) : 0));
+          const aligned = '\n'.repeat(linesBeforeBody) + (colBeforeBody > 0 ? ' '.repeat(colBeforeBody) : '') + body;
           const synth = base + (doc.host ? '.inline.srcdoc.' : '.inline.') + idx + '.js';
           idx++;
           extracted[synth] = aligned;

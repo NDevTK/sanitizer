@@ -355,6 +355,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
   };
   const initialReservedNames = new Set();
   for (const p of jsPaths) {
+    if (externalEnabled && /^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
     pendingJs[p] = files[p];
     const parsed = parseFileOnce(files[p], p);
     if (parsed && parsed.scopes) {
@@ -432,7 +433,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
             parsedJsByPath.set(vendorPath, parsedJsByPath.get(remoteKey));
           }
           delete pendingJs[remoteKey];
-          if (srcAttr.value && srcAttr.value !== remoteKey) delete pendingJs[srcAttr.value];
+          delete output[remoteKey];
+          if (srcAttr.value && srcAttr.value !== remoteKey) {
+            delete pendingJs[srcAttr.value];
+            delete output[srcAttr.value];
+          }
           if (!vendoredPaths.has(vendorPath)) {
             vendoredPaths.add(vendorPath);
             vendorUrlByPath[vendorPath] = remoteKey;
@@ -469,7 +474,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
     const moduleScanQueue = [];
     const scannedModules = new Set();
     for (const p of Object.keys(pendingJs)) {
-      if (!styleOnlyJs.has(p)) moduleScanQueue.push(p);
+      if (styleOnlyJs.has(p)) continue;
+      if (/^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
+      moduleScanQueue.push(p);
     }
     for (let qi = 0; qi < moduleScanQueue.length; qi++) {
       const curPath = moduleScanQueue[qi];
@@ -533,7 +540,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
             parsedJsByPath.set(depVendorPath, parsedJsByPath.get(remoteKey));
           }
           delete pendingJs[remoteKey];
-          if (spec && spec !== remoteKey) delete pendingJs[spec];
+          delete output[remoteKey];
+          if (spec && spec !== remoteKey) {
+            delete pendingJs[spec];
+            delete output[spec];
+          }
           if (!vendoredPaths.has(depVendorPath)) {
             vendoredPaths.add(depVendorPath);
             vendorUrlByPath[depVendorPath] = remoteKey;
@@ -712,19 +723,30 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const list = byOriginFile[loc.file];
       if (!list) return shiftBySpecEdits(loc);
       const line = loc.line;
+      const col = typeof loc.col === 'number' ? loc.col : null;
       const pos = loc.pos;
       let match = null;
-      // Match by disjoint HTML line range first: `prepare.js` pads each inline
-      // `<script>` independently with `linesBeforeBody` newlines, so scripts on
-      // different lines have disjoint `[startLine, endLine]` ranges even when
-      // their padded `pos` intervals overlap.
+      // Match by disjoint 2D HTML (line, col) span first: `prepare.js` pads
+      // each inline `<script>` with `linesBeforeBody` newlines and
+      // `colBeforeBody` spaces, so even multiple `<script>` blocks on the same
+      // minified HTML line have disjoint `[startLine:startCol, endLine:endCol]`.
       if (typeof line === 'number' && line >= 1) {
+        let singleLineHit = null;
+        let lineHitCount = 0;
         for (let i = 0; i < list.length; i++) {
           const o = list[i].origin;
-          if (line >= o.startLine && line <= o.endLine) {
+          if (line < o.startLine || line > o.endLine) continue;
+          if (col !== null) {
+            if (line === o.startLine && col < o.startCol) continue;
+            if (line === o.endLine && col > o.endCol) continue;
             match = list[i];
             break;
           }
+          singleLineHit = list[i];
+          lineHitCount++;
+        }
+        if (!match && col === null && lineHitCount === 1) {
+          match = singleLineHit;
         }
       }
       if (!match && typeof pos === 'number') {
@@ -888,13 +910,17 @@ async function convertProjectDetailed(filesOrTrace, options) {
         break;
       }
       if (canReuseProjectTrace && projectExtracted.length > 1) {
-        const sorted = projectExtracted.slice().sort((a, b) =>
-          (a.origin.file < b.origin.file ? -1 : (a.origin.file > b.origin.file ? 1 : a.origin.startLine - b.origin.startLine))
-        );
+        const sorted = projectExtracted.slice().sort((a, b) => {
+          if (a.origin.file !== b.origin.file) return a.origin.file < b.origin.file ? -1 : 1;
+          if (a.origin.startLine !== b.origin.startLine) return a.origin.startLine - b.origin.startLine;
+          return a.origin.startCol - b.origin.startCol;
+        });
         for (let si = 1; si < sorted.length; si++) {
           const prev = sorted[si - 1].origin;
           const cur = sorted[si].origin;
-          if (cur.file === prev.file && cur.startLine <= prev.endLine) {
+          if (cur.file === prev.file &&
+              (cur.startLine < prev.endLine ||
+               (cur.startLine === prev.endLine && cur.startCol <= prev.endCol))) {
             canReuseProjectTrace = false;
             break;
           }

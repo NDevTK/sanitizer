@@ -285,7 +285,7 @@ const tests = [
         'same-origin img/srcset collapses to self while preserving cross-origin: ' + JSON.stringify(pol['img-src']));
 
       // taintReport.analyze(trace) inherits trace.contextUrl for PoC exploitUrl & reproducer.
-      const report = await rootApi.security.taintReport.analyze(trace, { z3: false });
+      const report = await rootApi.security.taintReport.analyze(trace);
       assert(report.flows.length >= 1, 'finds innerHTML taint flow');
       const poc = report.flows[0].poc;
       assert(poc && poc.exploitUrl && poc.exploitUrl.startsWith('https://app.example/home#'),
@@ -333,6 +333,32 @@ const tests = [
       assert(im && im.site, 'srcdoc img-src site recorded');
       assertEqual(im.site.line, 5, 'srcdoc resource points to host iframe line 5');
       assertEqual(im.site.col, 2, 'srcdoc resource points to host iframe col 2');
+    },
+  },
+  {
+    name: 'csp: CSS resource lexer extracts @import, url(), image-set(), @font-face, ignores comments/strings, and deduplicates data: origins',
+    fn: async () => {
+      const css = [
+        '/* url(https://commented.example/bad.png) @import "https://commented.example/bad.css"; */',
+        '@import "https://styles.example/a.css";',
+        '@import url("https://styles.example/a.css");',
+        '@font-face { font-family: F; src: url(https://fonts.example/f1) format("woff2"); }',
+        '.a { content: "url(https://string.example/bad.png)"; background: url("data:image/svg+xml,%3Csvg%20id=1%3E"); }',
+        '.b { background: url("data:image/svg+xml,%3Csvg%20id=2%3E"); }',
+        '.c { background-image: -webkit-image-set(url("https://img1.example/a.png") 1x, "https://img2.example/b.png" 2x); }',
+      ].join('\n');
+      const html = '<!doctype html><html><head><style>' + css + '</style></head><body></body></html>';
+      const pol = await csp.derive({ 'index.html': html }, { contextUrl: 'https://app.example/' });
+      assert(pol['style-src'].includes('https://styles.example'), 'style-src extracts @import');
+      assert(!pol['style-src'].includes('https://commented.example'), 'commented @import ignored');
+      assert(pol['font-src'].includes('https://fonts.example'), 'extensionless @font-face routes to font-src');
+      assert(pol['img-src'].includes('data:'), 'data: SVG background extracted');
+      assert(pol['img-src'].includes('https://img1.example'), 'image-set url() extracted');
+      assert(pol['img-src'].includes('https://img2.example'), 'image-set bare string extracted');
+      assert(!pol['img-src'].includes('https://commented.example'), 'commented url() ignored');
+      assert(!pol['img-src'].includes('https://string.example'), 'CSS string content url() ignored');
+      const dataEntries = pol.meta.sources['img-src'].filter(s => s.origin === 'data:');
+      assertEqual(dataEntries.length, 1, 'duplicate data: origins in same stylesheet deduplicated');
     },
   },
 ];

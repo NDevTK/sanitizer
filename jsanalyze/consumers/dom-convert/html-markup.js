@@ -306,23 +306,32 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
           return c;
         };
         const linesBeforeBody = countNl(htmlContent, 0, rawBodyStart);
+        const lastHtmlNl = rawBodyStart > 0 ? htmlContent.lastIndexOf('\n', rawBodyStart - 1) : -1;
+        const colBeforeBody = rawBodyStart - (lastHtmlNl + 1);
         const leadWs = bodyRaw.length - bodyRaw.trimStart().length;
         const leadNl = countNl(bodyRaw, 0, leadWs);
-        const lastLeadNl = bodyRaw.lastIndexOf('\n', leadWs - 1);
-        const firstLineLeadCol = leadWs > 0
-          ? (lastLeadNl >= 0 ? (leadWs - lastLeadNl - 1) : leadWs)
-          : 0;
+        const lastLeadNl = leadWs > 0 ? bodyRaw.lastIndexOf('\n', leadWs - 1) : -1;
+        const firstLineLeadCol = leadNl > 0
+          ? (leadWs - lastLeadNl - 1)
+          : (colBeforeBody + leadWs);
         const bodyNl = countNl(body, 0, body.length);
+        const lastBodyNl = bodyNl > 0 ? body.lastIndexOf('\n') : -1;
         const startLine = linesBeforeBody + leadNl + 1;
+        const endLine = startLine + bodyNl;
+        const startCol = firstLineLeadCol;
+        const endCol = bodyNl > 0 ? (body.length - lastBodyNl - 1) : (firstLineLeadCol + body.length);
         origin = {
           file: pagePath || '',
           linesBeforeBody,
+          colBeforeBody,
           leadWs,
           leadNl,
           firstLineLeadCol,
           startLine,
-          endLine: startLine + bodyNl,
-          posOffset: linesBeforeBody + leadWs,
+          endLine,
+          startCol,
+          endCol,
+          posOffset: linesBeforeBody + colBeforeBody + leadWs,
           bodyLen: body.length,
         };
       }

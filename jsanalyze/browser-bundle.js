@@ -71745,7 +71745,10 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
         }
         if (bodyStart >= 0 && (doc.host ? body.trim().length > 0 : body.length > 0)) {
           const linesBeforeBody = doc.host ? linesBeforeTag : countNewlines(htmlSource, 0, bodyStart);
-          const aligned = '\n'.repeat(linesBeforeBody) + body;
+          const colBeforeBody = doc.host
+            ? 0
+            : (bodyStart - (bodyStart > 0 ? (htmlSource.lastIndexOf('\n', bodyStart - 1) + 1) : 0));
+          const aligned = '\n'.repeat(linesBeforeBody) + (colBeforeBody > 0 ? ' '.repeat(colBeforeBody) : '') + body;
           const synth = base + (doc.host ? '.inline.srcdoc.' : '.inline.') + idx + '.js';
           idx++;
           extracted[synth] = aligned;
@@ -176117,6 +176120,8 @@ function isIdentCharCode(c) {
     (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
 }
 
+const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|@import\b)/i;
+
 // Iterative CSS lexer extracting `@import` targets, `url(...)`, and
 // `image-set(...)` / `-webkit-image-set(...)` resources while ignoring CSS
 // comments, ignoring `url(...)` inside CSS string property values (e.g.
@@ -176128,6 +176133,7 @@ function extractCssResources(cssText) {
   const n = s.length;
   const imports = [];
   const urls = [];
+  if (n === 0 || !CSS_RESOURCE_HINT_RE.test(s)) return { imports, urls };
   let i = 0;
   let braceDepth = 0;
   let pendingFontFace = false;
@@ -176135,12 +176141,12 @@ function extractCssResources(cssText) {
 
   function skipWsAndComments() {
     while (i < n) {
-      const ch = s[i];
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+      const c = s.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12) {
         i++;
         continue;
       }
-      if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+      if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
         const end = s.indexOf('*/', i + 2);
         i = end < 0 ? n : end + 2;
         continue;
@@ -176149,19 +176155,63 @@ function extractCssResources(cssText) {
     }
   }
 
-  function readCssString() {
-    const quote = s[i++];
-    let out = '';
+  function skipCssString() {
+    const quoteCode = s.charCodeAt(i++);
     while (i < n) {
-      const ch = s[i++];
-      if (ch === '\\') {
-        if (i < n) out += s[i++];
+      const c = s.charCodeAt(i++);
+      if (c === 92) {
+        if (i < n) i++;
         continue;
       }
-      if (ch === quote) break;
-      out += ch;
+      if (c === quoteCode) break;
     }
+  }
+
+  function readCssString() {
+    const quoteCode = s.charCodeAt(i++);
+    let start = i;
+    let out = '';
+    while (i < n) {
+      const c = s.charCodeAt(i);
+      if (c === 92) {
+        if (i > start) out += s.slice(start, i);
+        i++;
+        if (i < n) out += s[i++];
+        start = i;
+        continue;
+      }
+      if (c === quoteCode) {
+        if (i > start) out += s.slice(start, i);
+        i++;
+        return out;
+      }
+      i++;
+    }
+    if (i > start) out += s.slice(start, i);
     return out;
+  }
+
+  function matchUrlAt(pos) {
+    if (pos + 4 > n) return false;
+    const c1 = s.charCodeAt(pos + 1);
+    const c2 = s.charCodeAt(pos + 2);
+    return (c1 === 114 || c1 === 82) && (c2 === 108 || c2 === 76) && s.charCodeAt(pos + 3) === 40;
+  }
+
+  function matchImageSetAt(pos) {
+    if (pos + 10 > n) return false;
+    const c1 = s.charCodeAt(pos + 1);
+    if (c1 !== 109 && c1 !== 77) return false;
+    if (s.charCodeAt(pos + 9) !== 40) return false;
+    return s.slice(pos, pos + 10).toLowerCase() === 'image-set(';
+  }
+
+  function matchWebkitImageSetAt(pos) {
+    if (pos + 18 > n) return false;
+    const c1 = s.charCodeAt(pos + 1);
+    if (c1 !== 119 && c1 !== 87) return false;
+    if (s.charCodeAt(pos + 17) !== 40) return false;
+    return s.slice(pos, pos + 18).toLowerCase() === '-webkit-image-set(';
   }
 
   function readUrlArg() {
@@ -176169,27 +176219,41 @@ function extractCssResources(cssText) {
     skipWsAndComments();
     if (i >= n) return null;
     let raw = '';
-    if (s[i] === '"' || s[i] === "'") {
+    const fc = s.charCodeAt(i);
+    if (fc === 34 || fc === 39) {
       raw = readCssString();
       skipWsAndComments();
-      if (i < n && s[i] === ')') i++;
+      if (i < n && s.charCodeAt(i) === 41) i++;
       else {
         const closeIdx = s.indexOf(')', i);
         i = closeIdx < 0 ? n : closeIdx + 1;
       }
     } else {
+      let start = i;
       while (i < n) {
-        const ch = s[i];
-        if (ch === ')') { i++; break; }
-        if (ch === '\\' && i + 1 < n) { raw += s[i + 1]; i += 2; continue; }
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
-          skipWsAndComments();
-          if (i < n && s[i] === ')') i++;
+        const c = s.charCodeAt(i);
+        if (c === 41) {
+          if (i > start) raw += s.slice(start, i);
+          i++;
           break;
         }
-        raw += ch;
+        if (c === 92 && i + 1 < n) {
+          if (i > start) raw += s.slice(start, i);
+          raw += s[i + 1];
+          i += 2;
+          start = i;
+          continue;
+        }
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12) {
+          if (i > start) raw += s.slice(start, i);
+          skipWsAndComments();
+          if (i < n && s.charCodeAt(i) === 41) i++;
+          start = i;
+          break;
+        }
         i++;
       }
+      if (i >= n && i > start) raw += s.slice(start, i);
     }
     const trimmed = raw.trim();
     return trimmed || null;
@@ -176199,37 +176263,38 @@ function extractCssResources(cssText) {
     // Assumes caller already positioned right after `image-set(` or `-webkit-image-set(`.
     let depth = 1;
     while (i < n && depth > 0) {
-      const ch = s[i];
-      if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+      const c = s.charCodeAt(i);
+      if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
         const end = s.indexOf('*/', i + 2);
         i = end < 0 ? n : end + 2;
         continue;
       }
-      if (ch === ')') { depth--; i++; continue; }
-      if (ch === '(') { depth++; i++; continue; }
-      if ((ch === 'u' || ch === 'U') && i + 4 <= n &&
-          s.slice(i, i + 4).toLowerCase() === 'url(' &&
+      if (c === 41) { depth--; i++; continue; }
+      if (c === 40) { depth++; i++; continue; }
+      if ((c === 117 || c === 85) && matchUrlAt(i) &&
           (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
         i += 4;
         const u = readUrlArg();
         if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
         continue;
       }
-      if ((ch === 't' || ch === 'T') && i + 5 <= n &&
+      if ((c === 116 || c === 84) && i + 5 <= n &&
+          s.charCodeAt(i + 4) === 40 &&
           s.slice(i, i + 5).toLowerCase() === 'type(' &&
           (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
         // Skip MIME argument of `type("image/avif")` so it is not read as a URL.
         i += 5;
         let td = 1;
         while (i < n && td > 0) {
-          if (s[i] === '"' || s[i] === "'") readCssString();
-          else if (s[i] === '(') { td++; i++; }
-          else if (s[i] === ')') { td--; i++; }
+          const tc = s.charCodeAt(i);
+          if (tc === 34 || tc === 39) skipCssString();
+          else if (tc === 40) { td++; i++; }
+          else if (tc === 41) { td--; i++; }
           else i++;
         }
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if (c === 34 || c === 39) {
         const str = readCssString().trim();
         if (depth === 1 && str) {
           urls.push({ url: str, inFontFace: fontFaceDepth !== null });
@@ -176241,18 +176306,18 @@ function extractCssResources(cssText) {
   }
 
   while (i < n) {
-    const ch = s[i];
-    if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+    const c = s.charCodeAt(i);
+    if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
       const end = s.indexOf('*/', i + 2);
       i = end < 0 ? n : end + 2;
       continue;
     }
     // Consume standalone CSS string literals so `content: "url(...)"` is ignored.
-    if (ch === '"' || ch === "'") {
-      readCssString();
+    if (c === 34 || c === 39) {
+      skipCssString();
       continue;
     }
-    if (ch === '{') {
+    if (c === 123) {
       braceDepth++;
       if (pendingFontFace) {
         fontFaceDepth = braceDepth;
@@ -176261,7 +176326,7 @@ function extractCssResources(cssText) {
       i++;
       continue;
     }
-    if (ch === '}') {
+    if (c === 125) {
       if (fontFaceDepth !== null && braceDepth === fontFaceDepth) {
         fontFaceDepth = null;
       }
@@ -176270,27 +176335,27 @@ function extractCssResources(cssText) {
       i++;
       continue;
     }
-    if (ch === ';') {
+    if (c === 59) {
       pendingFontFace = false;
       i++;
       continue;
     }
-    if (ch === '@') {
+    if (c === 64) {
       const start = i + 1;
       let j = start;
       while (j < n && isIdentCharCode(s.charCodeAt(j))) j++;
-      const atName = s.slice(start, j).toLowerCase();
+      const atLen = j - start;
       i = j;
-      if (atName === 'font-face') {
+      if (atLen === 9 && s.slice(start, j).toLowerCase() === 'font-face') {
         pendingFontFace = true;
         continue;
       }
-      if (atName === 'import') {
+      if (atLen === 6 && s.slice(start, j).toLowerCase() === 'import') {
         skipWsAndComments();
-        if (i < n && (s[i] === '"' || s[i] === "'")) {
+        if (i < n && (s.charCodeAt(i) === 34 || s.charCodeAt(i) === 39)) {
           const imp = readCssString().trim();
           if (imp) imports.push(imp);
-        } else if (i + 4 <= n && s.slice(i, i + 4).toLowerCase() === 'url(') {
+        } else if (i < n && (s.charCodeAt(i) === 117 || s.charCodeAt(i) === 85) && matchUrlAt(i)) {
           i += 4;
           const imp = readUrlArg();
           if (imp) imports.push(imp);
@@ -176299,26 +176364,20 @@ function extractCssResources(cssText) {
       }
       continue;
     }
-    if ((ch === 'u' || ch === 'U') &&
-        i + 4 <= n &&
-        s.slice(i, i + 4).toLowerCase() === 'url(' &&
+    if ((c === 117 || c === 85) && matchUrlAt(i) &&
         (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
       i += 4;
       const u = readUrlArg();
       if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
       continue;
     }
-    if ((ch === 'i' || ch === 'I') &&
-        i + 10 <= n &&
-        s.slice(i, i + 10).toLowerCase() === 'image-set(' &&
+    if ((c === 105 || c === 73) && matchImageSetAt(i) &&
         (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
       i += 10;
       readImageSetArgs();
       continue;
     }
-    if (ch === '-' &&
-        i + 18 <= n &&
-        s.slice(i, i + 18).toLowerCase() === '-webkit-image-set(' &&
+    if (c === 45 && matchWebkitImageSetAt(i) &&
         (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
       i += 18;
       readImageSetArgs();
@@ -176362,45 +176421,49 @@ function resolveDocumentBaseHref(trace, contextUrl) {
 }
 
 function normalizeOriginOpts(baseOrOpts) {
-  if (!baseOrOpts) return { contextUrl: null, baseHref: null };
-  if (typeof baseOrOpts === 'string') return { contextUrl: baseOrOpts, baseHref: null };
+  if (!baseOrOpts) return { contextUrl: null, baseHref: null, parsedContext: null, parsedBase: null };
+  if (typeof baseOrOpts === 'string') return { contextUrl: baseOrOpts, baseHref: null, parsedContext: null, parsedBase: null };
   return {
     contextUrl: typeof baseOrOpts.contextUrl === 'string' ? baseOrOpts.contextUrl : null,
     baseHref: typeof baseOrOpts.baseHref === 'string' ? baseOrOpts.baseHref : null,
+    parsedContext: baseOrOpts.parsedContext || null,
+    parsedBase: baseOrOpts.parsedBase || null,
   };
 }
 
 function isSameOriginRelativeUrl(rawUrl, opts) {
   if (typeof rawUrl !== 'string') return false;
-  const cleaned = rawUrl
-    .replace(/[\t\n\r]+/g, '')
-    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  const hasTabOrNl = rawUrl.indexOf('\t') >= 0 || rawUrl.indexOf('\n') >= 0 || rawUrl.indexOf('\r') >= 0;
+  let cleaned = hasTabOrNl ? rawUrl.replace(/[\t\n\r]+/g, '') : rawUrl;
+  if (cleaned.length > 0 && (cleaned.charCodeAt(0) <= 32 || cleaned.charCodeAt(cleaned.length - 1) <= 32)) {
+    cleaned = cleaned.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  }
   if (!cleaned) return false;
-  const lower = cleaned.toLowerCase();
-  if (lower.startsWith('javascript:') ||
-      lower.startsWith('vbscript:') ||
-      lower.startsWith('about:') ||
-      lower.startsWith('mailto:') ||
-      lower.startsWith('tel:') ||
-      lower.startsWith('file:') ||
-      lower.startsWith('data:') ||
-      lower.startsWith('blob:') ||
-      lower.startsWith('filesystem:') ||
-      lower.startsWith('mediastream:')) {
+  const lowerHead = cleaned.slice(0, 16).toLowerCase();
+  if (lowerHead.startsWith('javascript:') ||
+      lowerHead.startsWith('vbscript:') ||
+      lowerHead.startsWith('about:') ||
+      lowerHead.startsWith('mailto:') ||
+      lowerHead.startsWith('tel:') ||
+      lowerHead.startsWith('file:') ||
+      lowerHead.startsWith('data:') ||
+      lowerHead.startsWith('blob:') ||
+      lowerHead.startsWith('filesystem:') ||
+      lowerHead.startsWith('mediastream:')) {
     return false;
   }
   if (cleaned.startsWith('//')) return false;
   if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
     const o = normalizeOriginOpts(opts);
     if (!o.contextUrl) return false;
-    const pc = tryParseUrl(o.contextUrl);
+    const pc = o.parsedContext || tryParseUrl(o.contextUrl);
     const pu = tryParseUrl(cleaned);
     return !!(pc && pu && pc.origin && pc.origin !== 'null' && pc.origin === pu.origin);
   }
   const o = normalizeOriginOpts(opts);
   if (o.baseHref) {
-    const pb = tryParseUrl(o.baseHref);
-    const pc = o.contextUrl ? tryParseUrl(o.contextUrl) : null;
+    const pb = o.parsedBase || tryParseUrl(o.baseHref);
+    const pc = o.parsedContext || (o.contextUrl ? tryParseUrl(o.contextUrl) : null);
     if (pb && pc && pb.origin && pc.origin && pb.origin !== pc.origin) return false;
   }
   return true;
@@ -176425,8 +176488,9 @@ function fromTrace(trace, options) {
   const contextOrigin = (parsedContextUrl && ALLOWED_NETWORK_SCHEMES.has(parsedContextUrl.protocol) &&
     parsedContextUrl.origin && parsedContextUrl.origin !== 'null') ? parsedContextUrl.origin : null;
   const baseHref = resolveDocumentBaseHref(trace, contextUrl);
-  const originOpts = { contextUrl, baseHref, contextOrigin };
-  const baseUriOriginOpts = { contextUrl, baseHref: null, contextOrigin };
+  const parsedBaseHref = baseHref ? tryParseUrl(baseHref) : null;
+  const originOpts = { contextUrl, baseHref, contextOrigin, parsedContext: parsedContextUrl, parsedBase: parsedBaseHref };
+  const baseUriOriginOpts = { contextUrl, baseHref: null, contextOrigin, parsedContext: parsedContextUrl, parsedBase: null };
 
   const defaultSrc     = new Set(["'self'"]);
   const scriptSrc      = new Set();
@@ -176557,22 +176621,53 @@ function fromTrace(trace, options) {
     const srcTag = sourceLabel || 'css';
     const useOpts = cssOriginOpts || originOpts;
     const { imports, urls } = extractCssResources(cssText);
-    for (const imp of imports) {
-      const origin = originOf(imp, useOpts);
-      if (origin && !(contextOrigin && origin === contextOrigin)) {
-        styleSrc.add(origin);
-        sources['style-src'].push({ origin, site, source: srcTag });
+    if (imports.length > 0) {
+      const seenImpUrls = imports.length > 1 ? new Set() : null;
+      const seenImpOrigins = imports.length > 1 ? new Set() : null;
+      for (let i = 0; i < imports.length; i++) {
+        const imp = imports[i];
+        if (seenImpUrls) {
+          if (seenImpUrls.has(imp)) continue;
+          seenImpUrls.add(imp);
+        }
+        const origin = originOf(imp, useOpts);
+        if (origin && !(contextOrigin && origin === contextOrigin)) {
+          if (seenImpOrigins) {
+            if (seenImpOrigins.has(origin)) continue;
+            seenImpOrigins.add(origin);
+          }
+          styleSrc.add(origin);
+          sources['style-src'].push({ origin, site, source: srcTag });
+        }
       }
     }
-    for (const item of urls) {
-      const origin = originOf(item.url, useOpts);
-      if (!origin || (contextOrigin && origin === contextOrigin)) continue;
-      if (forceFont || item.inFontFace || /\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(item.url)) {
-        fontSrc.add(origin);
-        sources['font-src'].push({ origin, site, source: srcTag });
-      } else {
-        imgSrc.add(origin);
-        sources['img-src'].push({ origin, site, source: srcTag });
+    if (urls.length > 0) {
+      const seenImgUrls = urls.length > 1 ? new Set() : null;
+      const seenFontUrls = urls.length > 1 ? new Set() : null;
+      const seenImgOrigins = urls.length > 1 ? new Set() : null;
+      const seenFontOrigins = urls.length > 1 ? new Set() : null;
+      for (let i = 0; i < urls.length; i++) {
+        const item = urls[i];
+        const isFont = forceFont || item.inFontFace || /\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(item.url);
+        const urlSet = isFont ? seenFontUrls : seenImgUrls;
+        if (urlSet) {
+          if (urlSet.has(item.url)) continue;
+          urlSet.add(item.url);
+        }
+        const origin = originOf(item.url, useOpts);
+        if (!origin || (contextOrigin && origin === contextOrigin)) continue;
+        const origSet = isFont ? seenFontOrigins : seenImgOrigins;
+        if (origSet) {
+          if (origSet.has(origin)) continue;
+          origSet.add(origin);
+        }
+        if (isFont) {
+          fontSrc.add(origin);
+          sources['font-src'].push({ origin, site, source: srcTag });
+        } else {
+          imgSrc.add(origin);
+          sources['img-src'].push({ origin, site, source: srcTag });
+        }
       }
     }
   }
@@ -177283,33 +177378,35 @@ function extractLockedOriginFromFormula(expr, originOpts) {
 // rejecting any CSP-unsafe characters to prevent directive/header injection.
 function originOf(url, baseOrOpts) {
   if (typeof url !== 'string') return null;
-  const cleaned = url
-    .replace(/[\t\n\r]+/g, '')
-    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  const hasTabOrNl = url.indexOf('\t') >= 0 || url.indexOf('\n') >= 0 || url.indexOf('\r') >= 0;
+  let cleaned = hasTabOrNl ? url.replace(/[\t\n\r]+/g, '') : url;
+  if (cleaned.length > 0 && (cleaned.charCodeAt(0) <= 32 || cleaned.charCodeAt(cleaned.length - 1) <= 32)) {
+    cleaned = cleaned.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  }
   if (!cleaned) return null;
-  const lower = cleaned.toLowerCase();
+  const lowerHead = cleaned.slice(0, 16).toLowerCase();
 
   // Explicitly reject non-origin/dangerous schemes BEFORE any URL parse.
-  if (lower.startsWith('javascript:') ||
-      lower.startsWith('vbscript:') ||
-      lower.startsWith('about:') ||
-      lower.startsWith('mailto:') ||
-      lower.startsWith('tel:') ||
-      lower.startsWith('file:')) {
+  if (lowerHead.startsWith('javascript:') ||
+      lowerHead.startsWith('vbscript:') ||
+      lowerHead.startsWith('about:') ||
+      lowerHead.startsWith('mailto:') ||
+      lowerHead.startsWith('tel:') ||
+      lowerHead.startsWith('file:')) {
     return null;
   }
 
   // Case-insensitive CSP scheme-sources.
-  if (lower.startsWith('data:')) return 'data:';
-  if (lower.startsWith('blob:')) return 'blob:';
-  if (lower.startsWith('filesystem:')) return 'filesystem:';
-  if (lower.startsWith('mediastream:')) return 'mediastream:';
+  if (lowerHead.startsWith('data:')) return 'data:';
+  if (lowerHead.startsWith('blob:')) return 'blob:';
+  if (lowerHead.startsWith('filesystem:')) return 'filesystem:';
+  if (lowerHead.startsWith('mediastream:')) return 'mediastream:';
 
   const opts = normalizeOriginOpts(baseOrOpts);
-  const parsedContext = opts.contextUrl ? tryParseUrl(opts.contextUrl) : null;
+  const parsedContext = opts.parsedContext || (opts.contextUrl ? tryParseUrl(opts.contextUrl) : null);
   const contextOrigin = (parsedContext && ALLOWED_NETWORK_SCHEMES.has(parsedContext.protocol) &&
     parsedContext.origin && parsedContext.origin !== 'null') ? parsedContext.origin : null;
-  const parsedBase = opts.baseHref ? tryParseUrl(opts.baseHref) : null;
+  const parsedBase = opts.parsedBase || (opts.baseHref ? tryParseUrl(opts.baseHref) : null);
 
   let u = null;
   if (cleaned.startsWith('//')) {
@@ -177733,6 +177830,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
   };
   const initialReservedNames = new Set();
   for (const p of jsPaths) {
+    if (externalEnabled && /^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
     pendingJs[p] = files[p];
     const parsed = parseFileOnce(files[p], p);
     if (parsed && parsed.scopes) {
@@ -177810,7 +177908,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
             parsedJsByPath.set(vendorPath, parsedJsByPath.get(remoteKey));
           }
           delete pendingJs[remoteKey];
-          if (srcAttr.value && srcAttr.value !== remoteKey) delete pendingJs[srcAttr.value];
+          delete output[remoteKey];
+          if (srcAttr.value && srcAttr.value !== remoteKey) {
+            delete pendingJs[srcAttr.value];
+            delete output[srcAttr.value];
+          }
           if (!vendoredPaths.has(vendorPath)) {
             vendoredPaths.add(vendorPath);
             vendorUrlByPath[vendorPath] = remoteKey;
@@ -177847,7 +177949,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
     const moduleScanQueue = [];
     const scannedModules = new Set();
     for (const p of Object.keys(pendingJs)) {
-      if (!styleOnlyJs.has(p)) moduleScanQueue.push(p);
+      if (styleOnlyJs.has(p)) continue;
+      if (/^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
+      moduleScanQueue.push(p);
     }
     for (let qi = 0; qi < moduleScanQueue.length; qi++) {
       const curPath = moduleScanQueue[qi];
@@ -177911,7 +178015,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
             parsedJsByPath.set(depVendorPath, parsedJsByPath.get(remoteKey));
           }
           delete pendingJs[remoteKey];
-          if (spec && spec !== remoteKey) delete pendingJs[spec];
+          delete output[remoteKey];
+          if (spec && spec !== remoteKey) {
+            delete pendingJs[spec];
+            delete output[spec];
+          }
           if (!vendoredPaths.has(depVendorPath)) {
             vendoredPaths.add(depVendorPath);
             vendorUrlByPath[depVendorPath] = remoteKey;
@@ -178090,19 +178198,30 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const list = byOriginFile[loc.file];
       if (!list) return shiftBySpecEdits(loc);
       const line = loc.line;
+      const col = typeof loc.col === 'number' ? loc.col : null;
       const pos = loc.pos;
       let match = null;
-      // Match by disjoint HTML line range first: `prepare.js` pads each inline
-      // `<script>` independently with `linesBeforeBody` newlines, so scripts on
-      // different lines have disjoint `[startLine, endLine]` ranges even when
-      // their padded `pos` intervals overlap.
+      // Match by disjoint 2D HTML (line, col) span first: `prepare.js` pads
+      // each inline `<script>` with `linesBeforeBody` newlines and
+      // `colBeforeBody` spaces, so even multiple `<script>` blocks on the same
+      // minified HTML line have disjoint `[startLine:startCol, endLine:endCol]`.
       if (typeof line === 'number' && line >= 1) {
+        let singleLineHit = null;
+        let lineHitCount = 0;
         for (let i = 0; i < list.length; i++) {
           const o = list[i].origin;
-          if (line >= o.startLine && line <= o.endLine) {
+          if (line < o.startLine || line > o.endLine) continue;
+          if (col !== null) {
+            if (line === o.startLine && col < o.startCol) continue;
+            if (line === o.endLine && col > o.endCol) continue;
             match = list[i];
             break;
           }
+          singleLineHit = list[i];
+          lineHitCount++;
+        }
+        if (!match && col === null && lineHitCount === 1) {
+          match = singleLineHit;
         }
       }
       if (!match && typeof pos === 'number') {
@@ -178266,13 +178385,17 @@ async function convertProjectDetailed(filesOrTrace, options) {
         break;
       }
       if (canReuseProjectTrace && projectExtracted.length > 1) {
-        const sorted = projectExtracted.slice().sort((a, b) =>
-          (a.origin.file < b.origin.file ? -1 : (a.origin.file > b.origin.file ? 1 : a.origin.startLine - b.origin.startLine))
-        );
+        const sorted = projectExtracted.slice().sort((a, b) => {
+          if (a.origin.file !== b.origin.file) return a.origin.file < b.origin.file ? -1 : 1;
+          if (a.origin.startLine !== b.origin.startLine) return a.origin.startLine - b.origin.startLine;
+          return a.origin.startCol - b.origin.startCol;
+        });
         for (let si = 1; si < sorted.length; si++) {
           const prev = sorted[si - 1].origin;
           const cur = sorted[si].origin;
-          if (cur.file === prev.file && cur.startLine <= prev.endLine) {
+          if (cur.file === prev.file &&
+              (cur.startLine < prev.endLine ||
+               (cur.startLine === prev.endLine && cur.startCol <= prev.endCol))) {
             canReuseProjectTrace = false;
             break;
           }
@@ -181454,7 +181577,9 @@ function jsReprPreservingOwnProto(v) {
 }
 
 function acceptsSmtSkipped(options) {
-  if (!options || !options.accept) return false;
+  if (!options) return false;
+  if (options.z3 === false) return true;
+  if (!options.accept) return false;
   if (options.accept instanceof Set) return options.accept.has('smt-skipped');
   if (Array.isArray(options.accept)) return options.accept.indexOf('smt-skipped') >= 0;
   return false;
@@ -183782,23 +183907,32 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
           return c;
         };
         const linesBeforeBody = countNl(htmlContent, 0, rawBodyStart);
+        const lastHtmlNl = rawBodyStart > 0 ? htmlContent.lastIndexOf('\n', rawBodyStart - 1) : -1;
+        const colBeforeBody = rawBodyStart - (lastHtmlNl + 1);
         const leadWs = bodyRaw.length - bodyRaw.trimStart().length;
         const leadNl = countNl(bodyRaw, 0, leadWs);
-        const lastLeadNl = bodyRaw.lastIndexOf('\n', leadWs - 1);
-        const firstLineLeadCol = leadWs > 0
-          ? (lastLeadNl >= 0 ? (leadWs - lastLeadNl - 1) : leadWs)
-          : 0;
+        const lastLeadNl = leadWs > 0 ? bodyRaw.lastIndexOf('\n', leadWs - 1) : -1;
+        const firstLineLeadCol = leadNl > 0
+          ? (leadWs - lastLeadNl - 1)
+          : (colBeforeBody + leadWs);
         const bodyNl = countNl(body, 0, body.length);
+        const lastBodyNl = bodyNl > 0 ? body.lastIndexOf('\n') : -1;
         const startLine = linesBeforeBody + leadNl + 1;
+        const endLine = startLine + bodyNl;
+        const startCol = firstLineLeadCol;
+        const endCol = bodyNl > 0 ? (body.length - lastBodyNl - 1) : (firstLineLeadCol + body.length);
         origin = {
           file: pagePath || '',
           linesBeforeBody,
+          colBeforeBody,
           leadWs,
           leadNl,
           firstLineLeadCol,
           startLine,
-          endLine: startLine + bodyNl,
-          posOffset: linesBeforeBody + leadWs,
+          endLine,
+          startCol,
+          endCol,
+          posOffset: linesBeforeBody + colBeforeBody + leadWs,
           bodyLen: body.length,
         };
       }

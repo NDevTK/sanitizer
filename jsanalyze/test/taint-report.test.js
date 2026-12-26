@@ -295,6 +295,23 @@ const tests = [
       assertEqual(asEnriched.summary.statements, asOrig.summary.statements);
     },
   },
+  {
+    name: 'taint-report: z3: false skips Z3 PoC synthesis without invoking solver',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const src = 'var x = location.hash; if (x.indexOf("ok") >= 0) { document.body.innerHTML = x; }';
+      const trace = await analyze(src, { z3: false });
+      let solverCalled = false;
+      const badSolver = {
+        async getModelWithStatus() { solverCalled = true; throw new Error('solver must not be called when z3: false'); },
+      };
+      const rep = await tr.analyze(trace, { z3: false, solver: badSolver });
+      assertEqual(solverCalled, false, 'z3: false must skip solver invocation');
+      assertEqual(rep.flows.length, 1, 'flow preserved');
+      assertEqual(rep.flows[0].poc.verdict, 'unsolvable', 'PoC marked unsolvable when z3: false');
+      assert(/smt-skipped/i.test(rep.flows[0].poc.note || ''), 'expected smt-skipped note');
+    },
+  },
 ];
 
 module.exports = { tests };

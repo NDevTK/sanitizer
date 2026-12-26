@@ -1308,6 +1308,57 @@ const tests = [
       assertEqual(postTrace.taintFlows.length, 0, 'converted code must have 0 taint flows');
     },
   },
+  {
+    name: 'dom-convert project: reuses precomputed trace across multiple inline scripts on the same minified HTML line',
+    fn: async () => {
+      const api = require('../index.js');
+      const html = '<!doctype html><html><body><div id="a"></div><div id="b"></div>' +
+        '<script>var v="ok";document.getElementById("a").innerHTML="<b>"+v+"</b>";</script>' +
+        '<script>document.getElementById("b").innerHTML="<i>"+location.hash+"</i>";</script>' +
+        '</body></html>';
+      const trace = await api.analyze({ 'index.html': html }, { z3: false });
+      // Verify exact column alignment in prepare.js (distinct cols on line 1).
+      assertEqual(trace.innerHtmlAssignments.length, 2, 'two innerHTML assignments recorded');
+      assertEqual(trace.innerHtmlAssignments[0].location.line, 1, 'first inline script on line 1');
+      assertEqual(trace.innerHtmlAssignments[1].location.line, 1, 'second inline script on line 1');
+      assert(trace.innerHtmlAssignments[1].location.col > trace.innerHtmlAssignments[0].location.col,
+        'second inline script column strictly exceeds first');
+      // Pass a frozen trace copy; convertProjectDetailed must reuse it without re-analyzing.
+      const conv = await dc.convertProjectDetailed(trace, { z3: false });
+      assert(conv.files['index.js'] && conv.files['index.1.js'],
+        'both same-line inline scripts extracted: ' + JSON.stringify(Object.keys(conv.files)));
+      assert(!conv.files['index.js'].includes('.innerHTML'), 'first script converted: ' + conv.files['index.js']);
+      assert(!conv.files['index.1.js'].includes('.innerHTML'), 'second script converted: ' + conv.files['index.1.js']);
+      assert(conv.diagnostics.some(d => d.file === 'index.1.js' && d.kind === 'text-coerced'),
+        'second same-line script receives its tainted diagnostic: ' + JSON.stringify(conv.diagnostics));
+      assert(!conv.diagnostics.some(d => d.file === 'index.js' && d.kind === 'text-coerced'),
+        'first same-line script does not inherit taint from second script: ' + JSON.stringify(conv.diagnostics));
+    },
+  },
+  {
+    name: 'dom-convert project: transitive remote ES module vendoring with trace.files emits zero leaked https:// keys',
+    fn: async () => {
+      const api = require('../index.js');
+      const html = '<!doctype html><html><head><script type="module" src="https://cdn.example/assets/entry.js"></script></head><body><div id="out"></div></body></html>';
+      const remoteFiles = {
+        'https://cdn.example/assets/entry.js': 'import { render } from "./dep.js"; render(document.getElementById("out"));',
+        'https://cdn.example/assets/dep.js': 'import { leaf } from "./leaf.js"; export function render(el) { leaf(el); }',
+        'https://cdn.example/assets/leaf.js': 'export function leaf(el) { el.innerHTML = "<em>hi</em>"; }',
+      };
+      const loadExternal = async (spec, info) => remoteFiles[(info && info.resolvedUrl) || spec] || null;
+      const trace = await api.analyze({ 'index.html': html }, { z3: false, loadExternal });
+      assert(typeof trace.files['https://cdn.example/assets/dep.js'] === 'string', 'trace.files contains transitive middle module');
+      assert(typeof trace.files['https://cdn.example/assets/leaf.js'] === 'string', 'trace.files contains transitive leaf module');
+      const res = await dc.convertProjectDetailed(trace.files, { z3: false, trace });
+      const remoteKeys = Object.keys(res.files).filter(k => /^https?:\/\//i.test(k));
+      assertEqual(remoteKeys.length, 0, 'must not leak raw remote URL keys: ' + JSON.stringify(remoteKeys));
+      assert(res.files['external/cdn.example/assets/entry.js'], 'entry module vendored');
+      assert(res.files['external/cdn.example/assets/dep.js'], 'middle module vendored');
+      assert(res.files['external/cdn.example/assets/leaf.js'], 'leaf module vendored');
+      assert(!res.files['external/cdn.example/assets/leaf.js'].includes('.innerHTML'),
+        'transitive leaf module innerHTML rewritten: ' + res.files['external/cdn.example/assets/leaf.js']);
+    },
+  },
 ];
 
 module.exports = { tests };
