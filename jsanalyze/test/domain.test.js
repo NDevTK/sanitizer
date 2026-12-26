@@ -457,6 +457,37 @@ const tests = [
       assertEqual(merged, null, 'Concrete(false) vs Opaque(Boolean) on ctrlReg must not merge unrelated siblings');
     },
   },
+  {
+    name: 'widen: Disjunct fast-path preserves pointer identity when _via/_protoPath are subsumed and preserves unseen witness steps',
+    fn: () => {
+      const viaA = Object.freeze([{ kind: 'prop', target: 'obj', property: 'x', writeLoc: { file: 'a.js', pos: 10 } }]);
+      const viaB = Object.freeze([{ kind: 'prop', target: 'obj', property: 'y', writeLoc: { file: 'a.js', pos: 20 } }]);
+      const ppA = Object.freeze(['__proto__']);
+      const ppB = Object.freeze(['constructor']);
+      const lbl = new Set(['url']);
+      const objA = D.withProtoPath(D.withVia(D.opaque([1], 'Function', null, lbl), viaA), ppA);
+      const nullV = D.concrete(null, 'null');
+      const d = D.disjunct([nullV, objA]);
+      // 1. Subsumed single variant carrying already-present _via and _protoPath -> exact === d identity.
+      const wSame = D.widen(d, objA);
+      assert(wSame === d, 'converged widen with subsumed _via/_protoPath must return exact === a');
+      // 2. Subsumed disjunct carrying already-present _via and _protoPath -> exact === d identity.
+      const dSub = D.disjunct([D.concrete(null, 'null'), D.withProtoPath(D.withVia(D.opaque([1], 'Function', null, lbl), viaA), ppA)]);
+      const wSameDisj = D.widen(d, dSub);
+      assert(wSameDisj === d, 'converged Disjunct-to-Disjunct widen must return exact === a');
+      // 3. Semantically subsumed variant carrying an UNSEEN _via step must NOT drop the new witness step.
+      const objNewVia = D.withProtoPath(D.withVia(D.opaque([1], 'Function', null, lbl), viaB), ppA);
+      const wNewVia = D.widen(d, objNewVia);
+      assert(wNewVia !== d, 'unseen _via step must not be dropped by fast-path');
+      const fnVar = wNewVia.variants.find(v => v.kind === 'opaque' && v.typeName === 'Function');
+      assert(fnVar && fnVar._via && fnVar._via.length === 2, 'merged _via must retain both witness steps');
+      // 4. Semantically subsumed variant carrying an UNSEEN _protoPath step must NOT drop it.
+      const objNewPp = D.withProtoPath(D.withVia(D.opaque([1], 'Function', null, lbl), viaA), ppB);
+      const wNewPp = D.widen(d, objNewPp);
+      const fnVar2 = wNewPp.variants.find(v => v.kind === 'opaque' && v.typeName === 'Function');
+      assert(fnVar2 && fnVar2._protoPath && fnVar2._protoPath.length === 2, 'merged _protoPath must retain both steps');
+    },
+  },
 ];
 
 module.exports = { tests };

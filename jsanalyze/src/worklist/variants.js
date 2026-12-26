@@ -111,13 +111,22 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       if (!existing) continue;
       if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
       const joined = D.widenStates(existing, newState, widenOpts);
-      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+      const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
+        joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+        joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
+      if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
         const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = existing.path !== mergedPath &&
           !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-        list[i] = D.deriveState(joined, {
+        if (sameCore && !pcChanged && joined.assumptionIds === existing.assumptionIds &&
+            joined.effects === existing.effects) {
+          return { added: false, variantIdx: i };
+        }
+        list[i] = D.deriveState(sameCore ? existing : joined, {
           _fromBlock: existing._fromBlock,
           path: mergedPath,
+          assumptionIds: joined.assumptionIds,
+          effects: joined.effects,
         });
         return { added: pcChanged, variantIdx: i };
       }
@@ -234,13 +243,22 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         }
         if (!outerIdxMatches) continue;
         const joined = D.widenStates(existing, newState, widenOpts);
-        if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+        const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
+          joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+          joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
+        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
           const mergedPath = D.widenPaths(existing.path, newState.path);
           const pcChanged = existing.path !== mergedPath &&
             !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-          list[i] = D.deriveState(joined, {
+          if (sameCore && !pcChanged && joined.assumptionIds === existing.assumptionIds &&
+              joined.effects === existing.effects) {
+            return { added: false, variantIdx: i };
+          }
+          list[i] = D.deriveState(sameCore ? existing : joined, {
             _fromBlock: existing._fromBlock,
             path: mergedPath,
+            assumptionIds: joined.assumptionIds,
+            effects: joined.effects,
           });
           return { added: pcChanged, variantIdx: i };
         }
@@ -328,16 +346,25 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
         const joined = D.widenStates(existing, newState, widenOpts);
-        if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+        const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
+          joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+          joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
+        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
           // Widening is a no-op on every semantic facet of (liveRegs, heap):
           // retain merged assumptionIds and widened path in place, and only
           // re-enqueue if the path condition itself actually weakened.
           const mergedPath = D.widenPaths(existing.path, newState.path);
           const pcChanged = existing.path !== mergedPath &&
             !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-          list[i] = D.deriveState(joined, {
+          if (sameCore && !pcChanged && joined.assumptionIds === existing.assumptionIds &&
+              joined.effects === existing.effects) {
+            return { added: false, variantIdx: i };
+          }
+          list[i] = D.deriveState(sameCore ? existing : joined, {
             _fromBlock: existing._fromBlock,
             path: mergedPath,
+            assumptionIds: joined.assumptionIds,
+            effects: joined.effects,
           });
           return { added: pcChanged, variantIdx: i };
         }

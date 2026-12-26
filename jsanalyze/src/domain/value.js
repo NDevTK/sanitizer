@@ -1905,6 +1905,146 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out, thresholds) {
   }
 }
 
+const _widenIdempCache = new WeakMap();
+const _DEFAULT_WIDEN_IDEMP_DB = Object.freeze({});
+
+// Exact WeakMap-cached predicate: true iff `a` (a V.DISJUNCT) is already a
+// fixpoint of every internal collapse rule executed by `widen` (primitive
+// bucket collapse, duplicate closure functionId, TypeDB subtype->supertype
+// fold, duplicate plain-opaque base key, and untyped-opaque absorption).
+function isWidenIdempotentDisjunct(a, db) {
+  const dbKey = db || _DEFAULT_WIDEN_IDEMP_DB;
+  let byVal = _widenIdempCache.get(dbKey);
+  if (byVal) {
+    const hit = byVal.get(a);
+    if (hit !== undefined) return hit;
+  } else {
+    byVal = new WeakMap();
+    _widenIdempCache.set(dbKey, byVal);
+  }
+  const avs = a.variants;
+  let ok = true;
+  if (Array.isArray(avs) && avs.length > 1) {
+    let nNum = 0, nBig = 0, nStr = 0, nBool = 0;
+    let closIds = null;
+    let plainTyped = null;
+    let namedSymNames = null;
+    let hasUnnamedSym = false;
+    let hasUntypedPlainOpq = false;
+    let plainJsOpqCount = 0;
+    let spCount = 0;
+    let klCount = 0;
+    let opqs = null;
+    for (let i = 0; i < avs.length; i++) {
+      const v = avs[i];
+      if (!v) continue;
+      if (isNumSide(v)) { if (++nNum > 1) { ok = false; break; } continue; }
+      if (isBigIntSide(v)) { if (++nBig > 1) { ok = false; break; } continue; }
+      if (isStringSide(v)) { if (++nStr > 1) { ok = false; break; } continue; }
+      if (isBoolSide(v)) { if (++nBool > 1) { ok = false; break; } continue; }
+      if (v.kind === V.CLOSURE) {
+        if (!closIds) closIds = new Set();
+        if (closIds.has(v.functionId)) { ok = false; break; }
+        closIds.add(v.functionId);
+        continue;
+      }
+      if (v.kind === V.KEY_LIST) {
+        if (++klCount >= 2) { ok = false; break; }
+        continue;
+      }
+      if (v.kind === V.OPAQUE) {
+        if (v.strPattern && ++spCount >= 2) { ok = false; break; }
+        if (db && v.typeName && !v.domCell && !v.innerType && !v.globalName &&
+            !v.formula && !v.strPattern && !v.resolutionValue && !v.rejectionValue &&
+            !v.entityId && !v.boundCall) {
+          if (!plainTyped) plainTyped = [v];
+          else plainTyped.push(v);
+        }
+        if (!v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.entityId) {
+          if (v.typeName === 'Symbol') {
+            if (v.symbolName) {
+              if (!namedSymNames) namedSymNames = new Set();
+              namedSymNames.add(v.symbolName);
+            } else {
+              hasUnnamedSym = true;
+            }
+          }
+          if (!opqs) opqs = [v];
+          else opqs.push(v);
+          if (!v.innerType && !v.domCell && !v.globalName && !v.strPattern) {
+            if (isUntypedOpaque(v)) hasUntypedPlainOpq = true;
+            else if (isPlainJsOpaque(v)) plainJsOpqCount++;
+          }
+        }
+      }
+    }
+    if (ok && hasUntypedPlainOpq && plainJsOpqCount > 0) ok = false;
+    if (ok && plainTyped && plainTyped.length >= 2) {
+      for (let i = 0; i < plainTyped.length && ok; i++) {
+        const vi = plainTyped[i];
+        for (let j = 0; j < plainTyped.length; j++) {
+          if (i === j) continue;
+          const vj = plainTyped[j];
+          if (vi.typeName !== vj.typeName &&
+              typeChainIncludes(db, vi.typeName, vj.typeName) &&
+              labelsLeq(vi, vj)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (ok && opqs && opqs.length >= 2) {
+      const keepDistinctNamedSyms = !!(namedSymNames && !hasUnnamedSym && namedSymNames.size <= 8);
+      const seenBase = new Set();
+      for (let i = 0; i < opqs.length; i++) {
+        const v = opqs[i];
+        const bk = (v.typeName || (v.typeNames && v.typeNames.size > 0 ? '\x01prim' : '')) + '\0' +
+          (keepDistinctNamedSyms && v.typeName === 'Symbol' ? (v.symbolName || '') : '') + '\0' +
+          (v.innerType || '') + '\0' +
+          (v.elemTypes || '') + '\0' +
+          (v.domCell || '') + '\0' + (v.globalName || '') + '\0' +
+          (v.strPattern ? strPatternKey(v.strPattern) : '');
+        if (seenBase.has(bk)) { ok = false; break; }
+        seenBase.add(bk);
+      }
+    }
+  }
+  byVal.set(a, ok);
+  return ok;
+}
+
+// Verify every non-lattice witness facet (`_via`, `_protoPath`, `_keySourceSym`)
+// and any non-identical closure / strPattern variant in `b` is already subsumed
+// by its matching variant in `a` so returning `a` loses zero witness steps.
+function metaFacetsSubsumedInDisjunct(a, b) {
+  if (b.kind === V.DISJUNCT) {
+    if (b._via && b._via.length > 0 && mergeVia(a._via, b._via) !== a._via) return false;
+  }
+  const bVars = b.kind === V.DISJUNCT ? b.variants : null;
+  const len = bVars ? bVars.length : 1;
+  let idx = null;
+  for (let i = 0; i < len; i++) {
+    const bv = bVars ? bVars[i] : b;
+    if (!bv) continue;
+    const hasVia = !!(bv._via && bv._via.length > 0);
+    const hasPp = !!(bv._protoPath && bv._protoPath.length > 0);
+    const hasKss = !!bv._keySourceSym;
+    const isClos = bv.kind === V.CLOSURE;
+    const hasSp = !!(bv.kind === V.OPAQUE && bv.strPattern);
+    if (!hasVia && !hasPp && !hasKss && !isClos && !hasSp) continue;
+    if (!idx) idx = _getDisjunctIndex(a);
+    const av = idx.byKey.get(variantKey(bv));
+    if (!av) return false;
+    if (av === bv) continue;
+    if (isClos) return false;
+    if (hasVia && mergeVia(av._via, bv._via) !== av._via) return false;
+    if (hasPp && mergeProtoPath(av._protoPath, bv._protoPath) !== av._protoPath) return false;
+    if (hasKss && av._keySourceSym !== bv._keySourceSym) return false;
+  }
+  return true;
+}
+
 function widen(a, b, db, _memo, thresholds) {
   if (a === b) return a;
   if (!a || a.kind === V.BOTTOM) return b;
@@ -1929,25 +2069,14 @@ function widen(a, b, db, _memo, thresholds) {
     const memo = _memo || new Map();
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
-    if (a.kind === V.DISJUNCT && !b._via && !b._protoPath && !b._keySourceSym && leq(b, a, db, null, true)) {
-      let hasUnabsorbedPrim = false;
-      const avs = a.variants;
-      if (Array.isArray(avs)) {
-        let hasPrim = false;
-        let hasOpq = false;
-        for (let ai = 0; ai < avs.length; ai++) {
-          const av = avs[ai];
-          if (!av) continue;
-          if (av.kind === V.CONCRETE || av.kind === V.ONE_OF || av.kind === V.INTERVAL) hasPrim = true;
-          else if (av.kind === V.OPAQUE) hasOpq = true;
-          if (hasPrim && hasOpq) { hasUnabsorbedPrim = true; break; }
-        }
-      }
-      if (!hasUnabsorbedPrim) {
-        const stableRes = mergedIds ? attachMeta(a, mergedIds, null) : a;
-        const r = _pairSet(memo, a, b, stableRes);
-        return hasThresholds ? r : _widenCacheSet(db, a, b, r);
-      }
+    if (a.kind === V.DISJUNCT && leq(b, a, db, null, true) &&
+        metaFacetsSubsumedInDisjunct(a, b) && isWidenIdempotentDisjunct(a, db)) {
+      const bHasIds = !!(b.assumptionIds && b.assumptionIds.length > 0);
+      const stableRes = (bHasIds && mergedIds && mergedIds !== a.assumptionIds)
+        ? attachMeta(a, mergedIds, null)
+        : a;
+      const r = _pairSet(memo, a, b, stableRes);
+      return hasThresholds ? r : _widenCacheSet(db, a, b, r);
     }
     if (a.kind !== V.DISJUNCT && isStringPatternOpaque(a) && a.strPattern && leq(b, a, db, memo, true)) {
       const r = _pairSet(memo, a, b, mergedIds ? attachMeta(a, mergedIds, null) : a);
