@@ -1343,6 +1343,55 @@ const tests = [
         'isSpecial(special) must NOT false-hit struct summary cached for isSpecial(normal)');
     },
   },
+  {
+    name: 'interproc dynamic masking: masks unread this and unread closureCaptures without losing precision on read branches',
+    fn: async () => {
+      // 1. Dynamically unread `this`: when `useThis` is false, distinct `this`
+      //    receivers hit the masked summary; when true, `this.secret` flows.
+      const t1 = await analyze(`
+        var api = {
+          read: function read(useThis) {
+            if (useThis) return this.secret;
+            return "constant";
+          }
+        };
+        var a = { secret: location.hash, read: api.read };
+        var b = { secret: "clean", read: api.read };
+        var c = { secret: location.hash, extra: 1, read: api.read };
+        document.getElementById("safe").innerHTML = a.read(false) + b.read(false) + c.read(false);
+        document.getElementById("vuln").innerHTML = a.read(true);
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t1.partial, false);
+      assertEqual(t1.taintFlows.length, 1, 'a.read(true) must report flow while false calls stay clean');
+      const rSpot = t1.stats.hotspots.find(h => h.name === 'read');
+      assert(rSpot && rSpot.summaryHits >= 2,
+        'read(false) across distinct receivers must hit masked summary, got: ' +
+        JSON.stringify(rSpot && { hits: rSpot.summaryHits, hk: rSpot.hitKinds, mr: rSpot.missReasons }));
+
+      // 2. Dynamically unread `closureCaptures`: closures from a factory with
+      //    different captured `tag` values share the masked summary on the branch
+      //    that ignores `tag`, while keeping taint exact on the branch that reads `tag`.
+      const t2 = await analyze(`
+        function makeHandler(secret, label) {
+          return function handle(mode) {
+            if (mode === "safe") return label;
+            return secret;
+          };
+        }
+        var h1 = makeHandler(location.hash, "ok");
+        var h2 = makeHandler("other", "ok");
+        var h3 = makeHandler(location.hash + "2", "ok");
+        document.getElementById("safe").innerHTML = h1("safe") + h2("safe") + h3("safe");
+        document.getElementById("vuln").innerHTML = h1("secret");
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t2.partial, false);
+      assertEqual(t2.taintFlows.length, 1, 'only h1("secret") must taint #vuln while "safe" calls stay clean');
+      const hSpot = t2.stats.hotspots.find(h => h.name === 'handle');
+      assert(hSpot && hSpot.summaryHits >= 2 && hSpot.hitKinds && (hSpot.hitKinds.maskedPure || hSpot.hitKinds.maskedFp),
+        'handle("safe") across distinct unread secret captures must hit masked summary, got: ' +
+        JSON.stringify(hSpot && { hits: hSpot.summaryHits, hk: hSpot.hitKinds, mr: hSpot.missReasons }));
+    },
+  },
 ];
 
 module.exports = { tests };

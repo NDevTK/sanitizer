@@ -755,6 +755,7 @@ function lookupCallSummary(args) {
         const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
         for (const maskStr of calleeFn._usedParamMasks) {
           const mArgsFp = buildMaskedArgsFp(maskStr);
+          if (!mArgsFp) continue;
           const mEp = buildMaskedEpochKey(maskStr);
           const mPureKey = 'mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
           const mPureAnyPKey = 'mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
@@ -767,7 +768,7 @@ function lookupCallSummary(args) {
             matchFpBucket(map, mFpAnyP, true, extraOk) ||
             matchFpBucket(map, mFpAnyP + siteSfx, true, extraOk);
           if (mfh) return { entry: mfh, isFp: true, isAlpha: false, ac: null };
-          if (calleeFn._hasAlphaCache) {
+          if (calleeFn._hasAlphaCache && maskStr.indexOf('|') < 0) {
             const mac = buildAlphaCanonFor(maskStr, !extraArgsTag, mEp);
             const mah = tryAlphaLookup(map, mac, extraOk);
             if (mah) return { entry: mah.entry, isFp: mah.isFp, isAlpha: true, ac: mah.ac };

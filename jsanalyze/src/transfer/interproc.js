@@ -112,13 +112,17 @@ function createInterproc(deps) {
       base += extraArgsPart;
     }
     let caps = '';
+    let capFps = null;
     if (closureCaptures && closureCaptures.length > 0) {
+      capFps = new Array(closureCaptures.length);
       const cp = ['|c='];
       for (let i = 0; i < closureCaptures.length; i++) {
         const c = closureCaptures[i];
-        if (!c) continue;
+        if (!c) { capFps[i] = null; continue; }
         const v = c.innerReg != null ? D.getReg(calleeInit, c.innerReg) : null;
-        cp.push(D.valueFingerprint(v, ignoreAssumptions), ',');
+        const fp = D.valueFingerprint(v, ignoreAssumptions);
+        capFps[i] = fp;
+        cp.push(fp, ',');
       }
       caps = cp.join('');
     }
@@ -128,6 +132,7 @@ function createInterproc(deps) {
       noCaps: base + thisPart,
       noThis: base + caps,
       paramFps,
+      capFps,
       extraArgsPart,
       capsPart: caps,
       thisPart,

@@ -505,14 +505,39 @@ function createSummaryKeyBuilder(deps, hooks) {
       calleeFn.restParamIndex == null && !calleeFn.isGenerator &&
       !calleeFn.isAsync && !elemAliasTag
     );
+    const parseMaskStr = (maskStr) => {
+      const bar1 = maskStr.indexOf('|');
+      if (bar1 < 0) return { pBits: maskStr, thisUsed: true, cBits: null };
+      const bar2 = maskStr.indexOf('|', bar1 + 1);
+      return {
+        pBits: maskStr.slice(0, bar1),
+        thisUsed: maskStr[bar1 + 1] !== '0',
+        cBits: bar2 >= 0 ? maskStr.slice(bar2 + 1) : null,
+      };
+    };
     const buildMaskedArgsFp = (maskStr) => {
+      const { pBits, thisUsed, cBits } = parseMaskStr(maskStr);
       const pfs = recFpParts.paramFps;
+      if (pBits.length !== pfs.length) return null;
       const parts = ['pm=', maskStr, '|p='];
       for (let i = 0; i < pfs.length; i++) {
-        parts.push(maskStr[i] === '1' ? pfs[i] : '*', ',');
+        parts.push(pBits[i] === '1' ? pfs[i] : '*', ',');
       }
-      if (recFpParts.capsPart) parts.push(recFpParts.capsPart);
-      if (!noThisSafe && recFpParts.thisPart) parts.push(recFpParts.thisPart);
+      if (cBits !== null) {
+        const cfs = recFpParts.capFps;
+        const nCaps = cfs ? cfs.length : 0;
+        if (cBits.length !== nCaps) return null;
+        if (nCaps > 0) {
+          parts.push('|c=');
+          for (let i = 0; i < nCaps; i++) {
+            if (cfs[i] === null) continue;
+            parts.push(cBits[i] === '1' ? cfs[i] : '*', ',');
+          }
+        }
+      } else if (recFpParts.capsPart) {
+        parts.push(recFpParts.capsPart);
+      }
+      if (!noThisSafe && thisUsed && recFpParts.thisPart) parts.push(recFpParts.thisPart);
       if (extraArgsTag) parts.push(extraArgsTag);
       return parts.join('');
     };
@@ -600,8 +625,8 @@ function createSummaryKeyBuilder(deps, hooks) {
           if (cRp) {
             const tok = 'c' + ci + ':' + cRp;
             rpParts.push(tok);
-            if (!rpCapParts) rpCapParts = [];
-            rpCapParts.push(tok);
+            if (!rpCapParts) rpCapParts = new Map();
+            rpCapParts.set(ci, tok);
           }
         }
       }
@@ -612,18 +637,21 @@ function createSummaryKeyBuilder(deps, hooks) {
     const epochKey = baseEpochKey + liveRpTag;
     const buildMaskedEpochKey = (maskStr) => {
       if (!liveRpTag) return baseEpochKey;
+      const { pBits, thisUsed, cBits } = parseMaskStr(maskStr);
       const parts = [];
-      if (rpThisPart) parts.push(rpThisPart);
+      if (rpThisPart && thisUsed) parts.push(rpThisPart);
       if (rpArgParts) {
-        for (let ai = 0; ai < maskStr.length; ai++) {
-          if (maskStr[ai] === '1') {
+        for (let ai = 0; ai < pBits.length; ai++) {
+          if (pBits[ai] === '1') {
             const tok = rpArgParts.get(ai);
             if (tok) parts.push(tok);
           }
         }
       }
       if (rpCapParts) {
-        for (let ci = 0; ci < rpCapParts.length; ci++) parts.push(rpCapParts[ci]);
+        for (const [ci, tok] of rpCapParts) {
+          if (!cBits || cBits[ci] === '1') parts.push(tok);
+        }
       }
       return parts.length > 0 ? (baseEpochKey + '|rp=' + parts.join(';')) : baseEpochKey;
     };

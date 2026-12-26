@@ -84887,13 +84887,17 @@ function createInterproc(deps) {
       base += extraArgsPart;
     }
     let caps = '';
+    let capFps = null;
     if (closureCaptures && closureCaptures.length > 0) {
+      capFps = new Array(closureCaptures.length);
       const cp = ['|c='];
       for (let i = 0; i < closureCaptures.length; i++) {
         const c = closureCaptures[i];
-        if (!c) continue;
+        if (!c) { capFps[i] = null; continue; }
         const v = c.innerReg != null ? D.getReg(calleeInit, c.innerReg) : null;
-        cp.push(D.valueFingerprint(v, ignoreAssumptions), ',');
+        const fp = D.valueFingerprint(v, ignoreAssumptions);
+        capFps[i] = fp;
+        cp.push(fp, ',');
       }
       caps = cp.join('');
     }
@@ -84903,6 +84907,7 @@ function createInterproc(deps) {
       noCaps: base + thisPart,
       noThis: base + caps,
       paramFps,
+      capFps,
       extraArgsPart,
       capsPart: caps,
       thisPart,
@@ -134146,14 +134151,39 @@ function createSummaryKeyBuilder(deps, hooks) {
       calleeFn.restParamIndex == null && !calleeFn.isGenerator &&
       !calleeFn.isAsync && !elemAliasTag
     );
+    const parseMaskStr = (maskStr) => {
+      const bar1 = maskStr.indexOf('|');
+      if (bar1 < 0) return { pBits: maskStr, thisUsed: true, cBits: null };
+      const bar2 = maskStr.indexOf('|', bar1 + 1);
+      return {
+        pBits: maskStr.slice(0, bar1),
+        thisUsed: maskStr[bar1 + 1] !== '0',
+        cBits: bar2 >= 0 ? maskStr.slice(bar2 + 1) : null,
+      };
+    };
     const buildMaskedArgsFp = (maskStr) => {
+      const { pBits, thisUsed, cBits } = parseMaskStr(maskStr);
       const pfs = recFpParts.paramFps;
+      if (pBits.length !== pfs.length) return null;
       const parts = ['pm=', maskStr, '|p='];
       for (let i = 0; i < pfs.length; i++) {
-        parts.push(maskStr[i] === '1' ? pfs[i] : '*', ',');
+        parts.push(pBits[i] === '1' ? pfs[i] : '*', ',');
       }
-      if (recFpParts.capsPart) parts.push(recFpParts.capsPart);
-      if (!noThisSafe && recFpParts.thisPart) parts.push(recFpParts.thisPart);
+      if (cBits !== null) {
+        const cfs = recFpParts.capFps;
+        const nCaps = cfs ? cfs.length : 0;
+        if (cBits.length !== nCaps) return null;
+        if (nCaps > 0) {
+          parts.push('|c=');
+          for (let i = 0; i < nCaps; i++) {
+            if (cfs[i] === null) continue;
+            parts.push(cBits[i] === '1' ? cfs[i] : '*', ',');
+          }
+        }
+      } else if (recFpParts.capsPart) {
+        parts.push(recFpParts.capsPart);
+      }
+      if (!noThisSafe && thisUsed && recFpParts.thisPart) parts.push(recFpParts.thisPart);
       if (extraArgsTag) parts.push(extraArgsTag);
       return parts.join('');
     };
@@ -134241,8 +134271,8 @@ function createSummaryKeyBuilder(deps, hooks) {
           if (cRp) {
             const tok = 'c' + ci + ':' + cRp;
             rpParts.push(tok);
-            if (!rpCapParts) rpCapParts = [];
-            rpCapParts.push(tok);
+            if (!rpCapParts) rpCapParts = new Map();
+            rpCapParts.set(ci, tok);
           }
         }
       }
@@ -134253,18 +134283,21 @@ function createSummaryKeyBuilder(deps, hooks) {
     const epochKey = baseEpochKey + liveRpTag;
     const buildMaskedEpochKey = (maskStr) => {
       if (!liveRpTag) return baseEpochKey;
+      const { pBits, thisUsed, cBits } = parseMaskStr(maskStr);
       const parts = [];
-      if (rpThisPart) parts.push(rpThisPart);
+      if (rpThisPart && thisUsed) parts.push(rpThisPart);
       if (rpArgParts) {
-        for (let ai = 0; ai < maskStr.length; ai++) {
-          if (maskStr[ai] === '1') {
+        for (let ai = 0; ai < pBits.length; ai++) {
+          if (pBits[ai] === '1') {
             const tok = rpArgParts.get(ai);
             if (tok) parts.push(tok);
           }
         }
       }
       if (rpCapParts) {
-        for (let ci = 0; ci < rpCapParts.length; ci++) parts.push(rpCapParts[ci]);
+        for (const [ci, tok] of rpCapParts) {
+          if (!cBits || cBits[ci] === '1') parts.push(tok);
+        }
       }
       return parts.length > 0 ? (baseEpochKey + '|rp=' + parts.join(';')) : baseEpochKey;
     };
@@ -135157,6 +135190,7 @@ function lookupCallSummary(args) {
         const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
         for (const maskStr of calleeFn._usedParamMasks) {
           const mArgsFp = buildMaskedArgsFp(maskStr);
+          if (!mArgsFp) continue;
           const mEp = buildMaskedEpochKey(maskStr);
           const mPureKey = 'mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
           const mPureAnyPKey = 'mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
@@ -135169,7 +135203,7 @@ function lookupCallSummary(args) {
             matchFpBucket(map, mFpAnyP, true, extraOk) ||
             matchFpBucket(map, mFpAnyP + siteSfx, true, extraOk);
           if (mfh) return { entry: mfh, isFp: true, isAlpha: false, ac: null };
-          if (calleeFn._hasAlphaCache) {
+          if (calleeFn._hasAlphaCache && maskStr.indexOf('|') < 0) {
             const mac = buildAlphaCanonFor(maskStr, !extraArgsTag, mEp);
             const mah = tryAlphaLookup(map, mac, extraOk);
             if (mah) return { entry: mah.entry, isFp: mah.isFp, isAlpha: true, ac: mah.ac };
@@ -136184,16 +136218,52 @@ function storeAlphaAndMaskedSummaries(args, opts) {
         }
       }
     }
+    const nCaps = closureCaptures ? closureCaptures.length : 0;
+    const usedCapBits = nCaps > 0 ? new Uint8Array(nCaps) : null;
+    const capRegToIdx = nCaps > 0 ? new Map() : null;
+    const readKeys = cacheEntry.readKeysSet;
+    const hasEnvLeakRisk = !!(returnsObjRef || !effHeapClean || cacheEntry.readLogFullScan);
+    for (let ci = 0; ci < nCaps; ci++) {
+      const c = closureCaptures[ci];
+      if (!c || c.innerReg == null || cacheEntry.readLogFullScan) {
+        usedCapBits[ci] = 1;
+        continue;
+      }
+      if (c.envCellId && (hasEnvLeakRisk || (readKeys && readKeys.has(c.envCellId)))) {
+        usedCapBits[ci] = 1;
+        continue;
+      }
+      if (c.envCellIds && c.envCellIds.size > 0) {
+        if (hasEnvLeakRisk) {
+          usedCapBits[ci] = 1;
+          continue;
+        }
+        if (readKeys) {
+          let hit = false;
+          for (const eid of c.envCellIds) { if (readKeys.has(eid)) { hit = true; break; } }
+          if (hit) { usedCapBits[ci] = 1; continue; }
+        }
+      }
+      capRegToIdx.set(c.innerReg, ci);
+    }
+    let thisUsed = !!(noThisSafe || !recFpParts.thisPart || calleeFn.isArrow ||
+      calleeFn.hasExplicitSuper || cacheEntry.readLogFullScan);
+    const thisReg = calleeFn.thisReg;
+    const markRegUsed = (reg) => {
+      if (typeof reg !== 'string') return;
+      const pi = paramRegToIdx.get(reg);
+      if (pi !== undefined) usedBits[pi] = 1;
+      if (!thisUsed && (reg === '__this__' || (thisReg != null && reg === thisReg))) {
+        thisUsed = true;
+      }
+      if (capRegToIdx) {
+        const ci = capRegToIdx.get(reg);
+        if (ci !== undefined) usedCapBits[ci] = 1;
+      }
+    };
     if (freshEnvSnapshot && calleeFn._finalSlotRegs) {
       for (const sk in freshEnvSnapshot) {
-        const pi = paramRegToIdx.get(calleeFn._finalSlotRegs[sk]);
-        if (pi !== undefined) usedBits[pi] = 1;
-      }
-    }
-    if (Array.isArray(calleeFn.returns)) {
-      for (let ri = 0; ri < calleeFn.returns.length; ri++) {
-        const pi = paramRegToIdx.get(calleeFn.returns[ri]);
-        if (pi !== undefined) usedBits[pi] = 1;
+        markRegUsed(calleeFn._finalSlotRegs[sk]);
       }
     }
     const bvMap = calleeResult.blockVariants;
@@ -136207,6 +136277,14 @@ function storeAlphaAndMaskedSummaries(args, opts) {
         for (let pi = 0; pi < nParams; pi++) {
           if (!usedBits[pi] && bu.has(params[pi])) usedBits[pi] = 1;
         }
+        if (!thisUsed && (bu.has('__this__') || (thisReg != null && bu.has(thisReg)))) {
+          thisUsed = true;
+        }
+        if (usedCapBits) {
+          for (let ci = 0; ci < nCaps; ci++) {
+            if (!usedCapBits[ci] && bu.has(closureCaptures[ci].innerReg)) usedCapBits[ci] = 1;
+          }
+        }
       }
       const phis = blockPhisMap && blockPhisMap.get(bid);
       if (phis && phis.length > 0) {
@@ -136217,78 +136295,93 @@ function storeAlphaAndMaskedSummaries(args, opts) {
             const inc = incList[ii];
             const edgeTaken = takenEdges ? takenEdges.has(inc.pred + '\0' + bid) : bvMap.has(inc.pred);
             if (inc && typeof inc.value === 'string' && edgeTaken) {
-              const pi = paramRegToIdx.get(inc.value);
-              if (pi !== undefined) usedBits[pi] = 1;
+              markRegUsed(inc.value);
             }
           }
         }
       }
     }
-    let maskStr = '';
+    let paramBits = '';
     let hasNewZero = false;
     for (let pi = 0; pi < nParams; pi++) {
-      if (usedBits[pi]) maskStr += '1';
+      if (usedBits[pi]) paramBits += '1';
       else {
-        maskStr += '0';
+        paramBits += '0';
         if (!(staticUsedParams && pi < staticUsedParams.length && !staticUsedParams[pi])) {
           hasNewZero = true;
         }
       }
     }
-    if (hasNewZero || recFpParts.extraArgsPart.length > 0) {
-      if (!calleeFn._usedParamMasks) calleeFn._usedParamMasks = new Set();
-      calleeFn._usedParamMasks.add(maskStr);
+    let capBits = '';
+    let hasCapZero = false;
+    for (let ci = 0; ci < nCaps; ci++) {
+      if (usedCapBits[ci]) capBits += '1';
+      else { capBits += '0'; hasCapZero = true; }
+    }
+    const hasThisZero = !thisUsed && !noThisSafe && !!recFpParts.thisPart;
+    const hasThisOrCapZero = hasThisZero || hasCapZero;
+    const maskStr = hasThisOrCapZero
+      ? (paramBits + '|' + (thisUsed ? '1' : '0') + '|' + capBits)
+      : paramBits;
+    if (hasNewZero || hasThisOrCapZero || recFpParts.extraArgsPart.length > 0) {
       const mArgsFp = buildMaskedArgsFp(maskStr);
-      const mEp = buildMaskedEpochKey(maskStr);
-      const hasHeapReads = !!(
-        cacheEntry.readLogFullScan ||
-        (cacheEntry.readSnap && cacheEntry.readSnap.length > 0) ||
-        (cacheEntry.fieldReadSnap && cacheEntry.fieldReadSnap.length > 0) ||
-        cacheEntry.uwReadSnap
-      );
-      let maskedPureOk = !cacheEntry.passMeta && !hasHeapReads && effHeapClean && !cacheEntry.exitDynIdx && !extraArgsTag && !returnsObjRef && !cacheEntry.slotReadSnap && !splitHasHeapOrSiteRef &&
-        !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
-        (noThisSafe || !valueHasHeapHandle(thisValue));
-      if (maskedPureOk) {
-        for (let pi = 0; pi < nParams; pi++) {
-          if (usedBits[pi] && valueHasHeapHandle(D.getReg(calleeInit, params[pi]))) {
-            maskedPureOk = false;
-            break;
+      if (mArgsFp) {
+        if (!calleeFn._usedParamMasks) calleeFn._usedParamMasks = new Set();
+        calleeFn._usedParamMasks.add(maskStr);
+        const mEp = buildMaskedEpochKey(maskStr);
+        const hasHeapReads = !!(
+          cacheEntry.readLogFullScan ||
+          (cacheEntry.readSnap && cacheEntry.readSnap.length > 0) ||
+          (cacheEntry.fieldReadSnap && cacheEntry.fieldReadSnap.length > 0) ||
+          cacheEntry.uwReadSnap
+        );
+        let maskedPureOk = !cacheEntry.passMeta && !hasHeapReads && effHeapClean && !cacheEntry.exitDynIdx && !extraArgsTag && !returnsObjRef && !cacheEntry.slotReadSnap && !splitHasHeapOrSiteRef &&
+          !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
+          (noThisSafe || !thisUsed || !valueHasHeapHandle(thisValue));
+        if (maskedPureOk) {
+          for (let pi = 0; pi < nParams; pi++) {
+            if (usedBits[pi] && valueHasHeapHandle(D.getReg(calleeInit, params[pi]))) {
+              maskedPureOk = false;
+              break;
+            }
           }
         }
-      }
-      if (maskedPureOk && closureCaptures) {
-        for (let ci = 0; ci < closureCaptures.length; ci++) {
-          const c = closureCaptures[ci];
-          if (c && c.innerReg != null && valueHasHeapHandle(D.getReg(calleeInit, c.innerReg))) {
-            maskedPureOk = false;
-            break;
+        if (maskedPureOk && closureCaptures) {
+          for (let ci = 0; ci < closureCaptures.length; ci++) {
+            if (usedCapBits && !usedCapBits[ci]) continue;
+            const c = closureCaptures[ci];
+            if (c && c.innerReg != null && valueHasHeapHandle(D.getReg(calleeInit, c.innerReg))) {
+              maskedPureOk = false;
+              break;
+            }
           }
         }
+        if (maskedPureOk) {
+          const mpKey = anyPathAllowed
+            ? ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp)
+            : ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp);
+          storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
+        } else if (canFpCache && readSnap) {
+          const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+          const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
+          const mFpAnyP = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
+          const mFpKey = anyPathAllowed
+            ? (siteFreeEntry ? mFpAnyP : (mFpAnyP + siteSfx))
+            : (siteFreeEntry ? mFpBase : (mFpBase + siteSfx));
+          storeFpBucket(storeTargetMap, mFpKey, cacheEntry, readSnap);
+        }
+        if (!hasThisOrCapZero) {
+          tryStoreAlphaSummary(
+            ctx,
+            calleeFn,
+            cacheEntry,
+            buildAlphaCanonFor(maskStr, maskedPureOk, mEp),
+            maskedPureOk,
+            !maskedPureOk && !!(canFpCache && readSnap),
+            alphaOpts
+          );
+        }
       }
-      if (maskedPureOk) {
-        const mpKey = anyPathAllowed
-          ? ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp)
-          : ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp);
-        storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
-      } else if (canFpCache && readSnap) {
-        const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
-        const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
-        const mFpAnyP = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
-        const mFpKey = anyPathAllowed
-          ? (siteFreeEntry ? mFpAnyP : (mFpAnyP + siteSfx))
-          : (siteFreeEntry ? mFpBase : (mFpBase + siteSfx));
-        storeFpBucket(storeTargetMap, mFpKey, cacheEntry, readSnap);
-      }
-      tryStoreAlphaSummary(
-        ctx,
-        calleeFn,
-        cacheEntry,
-        buildAlphaCanonFor(maskStr, maskedPureOk, mEp),
-        maskedPureOk,
-        !maskedPureOk && !!(canFpCache && readSnap),
-        alphaOpts
-      );
     }
   }
 }
