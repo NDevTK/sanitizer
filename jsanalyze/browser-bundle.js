@@ -70125,17 +70125,29 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   } = local;
 
   const resolvedByPendingIdx = new Map();
-  const scriptOutcomes = pendingExternalScripts.length > 0
-    ? await Promise.all(pendingExternalScripts.map((p) =>
-      externalLoader.resolveAndLoad(p.targetUrl, {
-        fromFile: p.filename,
-        kind: 'html-script',
-        isModule: p.isMod,
-        integrity: p.integrity,
-        crossorigin: p.crossorigin,
-      })
-    ))
-    : [];
+  const hasExtStylesheets = !!(trace.htmlResources && pendingExternalStylesheets.length > 0);
+  const [scriptOutcomes, styleOutcomes] = await Promise.all([
+    pendingExternalScripts.length > 0
+      ? Promise.all(pendingExternalScripts.map((p) =>
+        externalLoader.resolveAndLoad(p.targetUrl, {
+          fromFile: p.filename,
+          kind: 'html-script',
+          isModule: p.isMod,
+          integrity: p.integrity,
+          crossorigin: p.crossorigin,
+        })
+      ))
+      : Promise.resolve([]),
+    hasExtStylesheets
+      ? Promise.all(pendingExternalStylesheets.map((p) =>
+        externalLoader.resolveAndLoad(p.targetUrl, {
+          fromFile: p.filename,
+          kind: 'html-stylesheet',
+          isModule: false,
+        })
+      ))
+      : Promise.resolve([]),
+  ]);
   for (let pi = 0; pi < pendingExternalScripts.length; pi++) {
     const p = pendingExternalScripts[pi];
     const outcome = scriptOutcomes[pi];
@@ -70200,27 +70212,20 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // JS `EXTERNAL_MODULE` soundness assumptions.
   if (trace.htmlResources) {
     const seenCssUrls = new Set();
-    const cssImportQueue = [];
+    let cssImportWave = [];
     for (let ci = 0; ci < trace.htmlResources.cssTexts.length; ci++) {
       const entry = trace.htmlResources.cssTexts[ci];
       if (!entry || entry.source === 'html-inline-style' || !entry.css) continue;
-      cssImportQueue.push({
+      cssImportWave.push({
         css: entry.css,
         fromFile: (entry.site && entry.site.file) || '',
         site: entry.site || null,
       });
     }
-    if (pendingExternalStylesheets.length > 0) {
-      const outcomes = await Promise.all(pendingExternalStylesheets.map((p) =>
-        externalLoader.resolveAndLoad(p.targetUrl, {
-          fromFile: p.filename,
-          kind: 'html-stylesheet',
-          isModule: false,
-        })
-      ));
+    if (hasExtStylesheets) {
       for (let pi = 0; pi < pendingExternalStylesheets.length; pi++) {
         const p = pendingExternalStylesheets[pi];
-        const outcome = outcomes[pi];
+        const outcome = styleOutcomes[pi];
         const resolvedUrl = (outcome && outcome.resolvedUrl) || null;
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const cssKey = resolvedUrl || p.targetUrl || p.hrefValue;
@@ -70242,7 +70247,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
               source: 'external-css',
               baseUrl: resolvedUrl || p.targetUrl,
             });
-            cssImportQueue.push({
+            cssImportWave.push({
               css: outcome.source,
               fromFile: resolvedUrl || p.targetUrl || p.filename,
               site: p.cssSite,
@@ -70263,24 +70268,37 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       }
     }
     if (externalLoader.enabled) {
-      for (let qi = 0; qi < cssImportQueue.length; qi++) {
-        const cur = cssImportQueue[qi];
-        const imports = extractCssImports(cur.css);
-        for (let ii = 0; ii < imports.length; ii++) {
-          const impUrl = imports[ii];
-          if (!impUrl) continue;
-          if (cur.fromFile && !/^https?:\/\//i.test(cur.fromFile) &&
-              resolveLocalScriptPath(cur.fromFile, impUrl, files)) {
-            continue;
+      while (cssImportWave.length > 0) {
+        const curWave = cssImportWave;
+        cssImportWave = [];
+        const pendingCssLoads = [];
+        for (let qi = 0; qi < curWave.length; qi++) {
+          const cur = curWave[qi];
+          const imports = extractCssImports(cur.css);
+          for (let ii = 0; ii < imports.length; ii++) {
+            const impUrl = imports[ii];
+            if (!impUrl) continue;
+            if (cur.fromFile && !/^https?:\/\//i.test(cur.fromFile) &&
+                resolveLocalScriptPath(cur.fromFile, impUrl, files)) {
+              continue;
+            }
+            const preKey = cur.fromFile + '\0' + impUrl;
+            if (seenCssUrls.has(preKey)) continue;
+            seenCssUrls.add(preKey);
+            pendingCssLoads.push({ cur, impUrl });
           }
-          const preKey = cur.fromFile + '\0' + impUrl;
-          if (seenCssUrls.has(preKey)) continue;
-          seenCssUrls.add(preKey);
-          const outcome = await externalLoader.resolveAndLoad(impUrl, {
+        }
+        if (pendingCssLoads.length === 0) break;
+        const cssWaveOutcomes = await Promise.all(pendingCssLoads.map(({ cur, impUrl }) =>
+          externalLoader.resolveAndLoad(impUrl, {
             fromFile: cur.fromFile,
             kind: 'css-import',
             isModule: false,
-          });
+          })
+        ));
+        for (let li = 0; li < pendingCssLoads.length; li++) {
+          const { cur, impUrl } = pendingCssLoads[li];
+          const outcome = cssWaveOutcomes[li];
           const resolvedUrl = (outcome && outcome.resolvedUrl) || null;
           if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
             const cssKey = resolvedUrl || impUrl;
@@ -70302,7 +70320,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
                 source: 'css-import',
                 baseUrl: resolvedUrl || impUrl,
               });
-              cssImportQueue.push({
+              cssImportWave.push({
                 css: outcome.source,
                 fromFile: resolvedUrl || impUrl,
                 site: cur.site,
@@ -70328,10 +70346,10 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // Resolve static ES `import` / `export ... from` and (in `platform: 'node'`)
   // CommonJS `require('...')` specifiers that are not in `workingFiles` or
   // `jsonFiles` (including in-memory `node_modules/`). When `fetchExternal` or
-  // `loadExternal` is enabled, newly loaded JS libraries are queued iteratively
-  // so transitive imports/requires inside `node_modules/` are traced until they
-  // reach a native platform built-in (`activeTypeDB.modules`) or `.node` addon
-  // (cycles terminate via `scannedModuleFiles`).
+  // `loadExternal` is enabled, newly loaded JS libraries are queued in BFS
+  // frontier waves and fetched concurrently via `Promise.all` (applied in
+  // deterministic discovery order) so transitive imports/requires are traced
+  // without serializing network round-trips (cycles terminate via `scannedModuleFiles`).
   const isNodePlatform = !!(options && options.platform === 'node');
   const resolvedSpecifiers = new Map();
   let hasJsonFiles = !!local.hasJsonFiles;
@@ -70345,118 +70363,153 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     moduleScanQueue.push(fn);
   }
   while (moduleScanQueue.length > 0) {
-    const fn = moduleScanQueue.shift();
-    if (scannedModuleFiles.has(fn)) continue;
-    scannedModuleFiles.add(fn);
-    const src = workingFiles[fn];
-    if (!src) continue;
-    const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
-    const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
-    if (!hasEsKw && !hasReqKw) continue;
-    const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform });
-    for (let si = 0; si < foundSpecs.length; si++) {
-      const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
-      if (!spec || isDynamic) continue;
-      if (activeTypeDB && lookupModule(activeTypeDB, spec)) continue;
-      const resolveOpts = {
+    const waveFiles = moduleScanQueue.splice(0, moduleScanQueue.length);
+    const pendingModuleLoads = [];
+    for (let wi = 0; wi < waveFiles.length; wi++) {
+      const fn = waveFiles[wi];
+      if (scannedModuleFiles.has(fn)) continue;
+      scannedModuleFiles.add(fn);
+      const src = workingFiles[fn];
+      if (!src) continue;
+      const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
+      const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
+      if (!hasEsKw && !hasReqKw) continue;
+      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform });
+      for (let si = 0; si < foundSpecs.length; si++) {
+        const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
+        if (!spec || isDynamic) continue;
+        if (activeTypeDB && lookupModule(activeTypeDB, spec)) continue;
+        const resolveOpts = {
+          nodeModules: isNodePlatform,
+          jsonFiles: hasJsonFiles ? jsonFiles : null,
+          resolvedSpecifiers,
+          condition: isRequire ? 'require' : 'import',
+        };
+        const candidateMaps = (!isRequire && hasMultipleDocImportMaps)
+          ? (inlineOrigin[fn] && htmlImportMapsByFile[inlineOrigin[fn]]
+              ? [htmlImportMapsByFile[inlineOrigin[fn]]]
+              : perDocImportMaps)
+          : [importMap];
+        const seenMapped = new Set();
+        for (let cmi = 0; cmi < candidateMaps.length; cmi++) {
+          const curIm = candidateMaps[cmi];
+          if (resolveRelativeModulePath(fn, spec, workingFiles, curIm, resolveOpts)) continue;
+          if (isRequire && hasJsonFiles &&
+              resolveRelativeModulePath(fn, spec, jsonFiles, curIm, Object.assign({ allowJson: true }, resolveOpts))) {
+            continue;
+          }
+          const mappedSpec = (!isRequire && curIm) ? applyImportMap(fn, spec, curIm) : spec;
+          if (seenMapped.has(mappedSpec)) continue;
+          seenMapped.add(mappedSpec);
+          const impSite = remapLocation({
+            file: fn,
+            pos: impPos,
+            endPos: impEndPos,
+            line: countNewlines(src, 0, impPos) + 1,
+            col: 0,
+          }, inlineOrigin);
+          const loadKind = isRequire ? 'cjs-require' : 'es-import';
+          pendingModuleLoads.push({
+            fn,
+            spec,
+            mappedSpec,
+            impPos,
+            impSite,
+            isRequire,
+            loadKind,
+            curIm,
+          });
+        }
+      }
+    }
+    if (pendingModuleLoads.length === 0) continue;
+    const waveOutcomes = await Promise.all(pendingModuleLoads.map((req) =>
+      externalLoader.resolveAndLoad(req.mappedSpec, {
+        fromFile: req.fn,
+        kind: req.loadKind,
+        isModule: !req.isRequire,
+      })
+    ));
+    for (let li = 0; li < pendingModuleLoads.length; li++) {
+      const req = pendingModuleLoads[li];
+      const { fn, spec, mappedSpec, impPos, impSite, isRequire, loadKind, curIm } = req;
+      const resolveOptsNow = {
         nodeModules: isNodePlatform,
         jsonFiles: hasJsonFiles ? jsonFiles : null,
         resolvedSpecifiers,
         condition: isRequire ? 'require' : 'import',
       };
-      const candidateMaps = (!isRequire && hasMultipleDocImportMaps)
-        ? (inlineOrigin[fn] && htmlImportMapsByFile[inlineOrigin[fn]]
-            ? [htmlImportMapsByFile[inlineOrigin[fn]]]
-            : perDocImportMaps)
-        : [importMap];
-      const seenMapped = new Set();
-      for (let cmi = 0; cmi < candidateMaps.length; cmi++) {
-        const curIm = candidateMaps[cmi];
-        if (resolveRelativeModulePath(fn, spec, workingFiles, curIm, resolveOpts)) continue;
-        if (isRequire && hasJsonFiles &&
-            resolveRelativeModulePath(fn, spec, jsonFiles, curIm, Object.assign({ allowJson: true }, resolveOpts))) {
-          continue;
+      // If an earlier item in this same wave already materialized this target
+      // into `workingFiles` / `jsonFiles`, match sequential behavior exactly.
+      if (resolveRelativeModulePath(fn, spec, workingFiles, curIm, resolveOptsNow)) continue;
+      if (isRequire && hasJsonFiles &&
+          resolveRelativeModulePath(fn, spec, jsonFiles, curIm, Object.assign({ allowJson: true }, resolveOptsNow))) {
+        continue;
+      }
+      const outcome = waveOutcomes[li];
+      if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
+        const fetchedKey = outcome.resolvedUrl || mappedSpec;
+        if (mappedSpec !== spec) {
+          resolvedSpecifiers.set(fn + '\0' + mappedSpec, fetchedKey);
+          if (!hasMultipleDocImportMaps) resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
+        } else {
+          resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
         }
-        const mappedSpec = (!isRequire && curIm) ? applyImportMap(fn, spec, curIm) : spec;
-        if (seenMapped.has(mappedSpec)) continue;
-        seenMapped.add(mappedSpec);
-        const impSite = remapLocation({
-          file: fn,
-          pos: impPos,
-          endPos: impEndPos,
-          line: countNewlines(src, 0, impPos) + 1,
-          col: 0,
-        }, inlineOrigin);
-        const loadKind = isRequire ? 'cjs-require' : 'es-import';
-        const outcome = await externalLoader.resolveAndLoad(mappedSpec, {
-          fromFile: fn,
+        if (isNodePlatform && /\.json$/i.test(fetchedKey)) {
+          jsonFiles[fetchedKey] = outcome.source;
+          hasJsonFiles = true;
+        } else {
+          if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+          if (!(fetchedKey in workingFiles)) {
+            workingFiles[fetchedKey] = outcome.source;
+            moduleScanQueue.push(fetchedKey);
+          }
+        }
+        trace.htmlResources.scripts.push({
+          url: spec,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: fetchedKey,
+          fromFile: impSite.file,
           kind: loadKind,
           isModule: !isRequire,
+          integrity: null,
+          crossorigin: null,
+          async: false,
+          defer: false,
+          status: 'fetched',
+          error: null,
+          site: impSite,
         });
-        if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
-          const fetchedKey = outcome.resolvedUrl || mappedSpec;
-          if (mappedSpec !== spec) {
-            resolvedSpecifiers.set(fn + '\0' + mappedSpec, fetchedKey);
-            if (!hasMultipleDocImportMaps) resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
-          } else {
-            resolvedSpecifiers.set(fn + '\0' + spec, fetchedKey);
-          }
-          if (isNodePlatform && /\.json$/i.test(fetchedKey)) {
-            jsonFiles[fetchedKey] = outcome.source;
-            hasJsonFiles = true;
-          } else {
-            if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
-            if (!(fetchedKey in workingFiles)) {
-              workingFiles[fetchedKey] = outcome.source;
-              moduleScanQueue.push(fetchedKey);
-            }
-          }
-          trace.htmlResources.scripts.push({
-            url: spec,
-            resolvedUrl: outcome.resolvedUrl,
-            resolvedPath: fetchedKey,
-            fromFile: impSite.file,
-            kind: loadKind,
-            isModule: !isRequire,
-            integrity: null,
-            crossorigin: null,
-            async: false,
-            defer: false,
-            status: 'fetched',
-            error: null,
-            site: impSite,
-          });
-        } else {
-          trace.htmlResources.scripts.push({
-            url: spec,
-            resolvedUrl: outcome.resolvedUrl,
-            resolvedPath: null,
-            fromFile: impSite.file,
-            kind: loadKind,
-            isModule: !isRequire,
-            integrity: null,
-            crossorigin: null,
-            async: false,
-            defer: false,
-            status: outcome.status,
-            error: outcome.error || null,
-            site: impSite,
-          });
-          if (!isRequire) {
-            externalImportSites.add(fn + ':' + impPos);
-            assumptions.raise(
-              REASONS.EXTERNAL_MODULE,
-              'external ES module `' + spec + '` was not analyzed' +
-                (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
-              impSite
-            );
-          } else if (outcome.status === 'fetch-failed') {
-            assumptions.raise(
-              REASONS.EXTERNAL_MODULE,
-              'external CommonJS module `' + spec + '` failed to load (' + (outcome.error || 'unknown error') + ')',
-              impSite
-            );
-          }
+      } else {
+        trace.htmlResources.scripts.push({
+          url: spec,
+          resolvedUrl: outcome.resolvedUrl,
+          resolvedPath: null,
+          fromFile: impSite.file,
+          kind: loadKind,
+          isModule: !isRequire,
+          integrity: null,
+          crossorigin: null,
+          async: false,
+          defer: false,
+          status: outcome.status,
+          error: outcome.error || null,
+          site: impSite,
+        });
+        if (!isRequire) {
+          externalImportSites.add(fn + ':' + impPos);
+          assumptions.raise(
+            REASONS.EXTERNAL_MODULE,
+            'external ES module `' + spec + '` was not analyzed' +
+              (outcome.error ? ' (' + outcome.error + ')' : ' (pass fetchExternal: true or loadExternal to analyze)'),
+            impSite
+          );
+        } else if (outcome.status === 'fetch-failed') {
+          assumptions.raise(
+            REASONS.EXTERNAL_MODULE,
+            'external CommonJS module `' + spec + '` failed to load (' + (outcome.error || 'unknown error') + ')',
+            impSite
+          );
         }
       }
     }

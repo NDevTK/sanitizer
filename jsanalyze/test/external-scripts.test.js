@@ -316,6 +316,41 @@ const tests = [
         'CSP font-src must include @font-face origin from <link rel="preload" as="style">: ' + JSON.stringify(csp['font-src']));
     },
   },
+  {
+    name: 'external scripts: ES module import graph fetches each BFS wave concurrently in deterministic order',
+    fn: async () => {
+      let inFlight = 0;
+      let peakInFlight = 0;
+      const bodies = {
+        'https://cdn.example/entry.js': 'import { a } from "./a.js"; import { b } from "./b.js"; document.getElementById("out").innerHTML = a + b;',
+        'https://cdn.example/a.js': 'import { leaf } from "./leaf.js"; export const a = leaf;',
+        'https://cdn.example/b.js': 'export const b = "ok";',
+        'https://cdn.example/leaf.js': 'export const leaf = location.hash.slice(1);',
+      };
+      const fakeFetch = async (url) => {
+        inFlight++;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        await new Promise(r => setTimeout(r, 15));
+        inFlight--;
+        if (Object.prototype.hasOwnProperty.call(bodies, url)) {
+          return { ok: true, status: 200, text: async () => bodies[url] };
+        }
+        return { ok: false, status: 404, text: async () => '' };
+      };
+      const files = {
+        'index.html': '<!DOCTYPE html><html><body><div id="out"></div><script type="module" src="https://cdn.example/entry.js"></script></body></html>',
+      };
+      const tr = await analyze(files, {
+        contextUrl: 'https://app.example/',
+        fetchExternal: { fetch: fakeFetch },
+        z3: false,
+      });
+      assert(peakInFlight >= 2, 'sibling ES imports in the same BFS wave must fetch concurrently (peak=' + peakInFlight + ')');
+      assertEqual(tr.taintFlows.length, 1, 'transitive tainted export across BFS waves must reach innerHTML');
+      const importRecords = (tr.htmlResources.scripts || []).filter(s => s.kind === 'es-import').map(s => s.url);
+      assertEqual(importRecords.join(','), './a.js,./b.js,./leaf.js', 'deterministic BFS discovery order preserved');
+    },
+  },
 ];
 
 module.exports = { tests };
