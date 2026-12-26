@@ -1466,11 +1466,14 @@ function emitAccumArm(E, rootT, target, ctx) {
       continue;
     }
     if (t.kind === 'branch') {
+      const emptyAlt = t.alternate && t.alternate.kind === 'concrete' && t.alternate.html === '';
       E.push('if (' + fc.slice(t.testExpr.start, t.testExpr.end) + ') {');
       E.depth++;
       stack.push({ kind: 'close' });
-      stack.push({ kind: 'arm', t: t.alternate });
-      stack.push({ kind: 'else' });
+      if (!emptyAlt) {
+        stack.push({ kind: 'arm', t: t.alternate });
+        stack.push({ kind: 'else' });
+      }
       stack.push({ kind: 'arm', t: t.consequent });
       continue;
     }

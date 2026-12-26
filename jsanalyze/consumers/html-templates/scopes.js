@@ -48,6 +48,40 @@ const ARRAY_PRODUCING_METHODS = new Set(['map', 'filter', 'slice', 'concat', 'fl
   'splice', 'toReversed', 'toSorted', 'toSpliced', 'with']);
 const TYPED_ARRAY_CTORS = new Set(['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
   'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
+const ARRAY_NUMERIC_PROTO_METHODS = new Set(['indexOf', 'lastIndexOf', 'findIndex', 'findLastIndex', 'push', 'unshift']);
+const STRING_NUMERIC_PROTO_METHODS = new Set(['indexOf', 'lastIndexOf', 'charCodeAt', 'localeCompare']);
+
+function blockDefinitelyExits(rootStmt) {
+  if (!rootStmt) return false;
+  // Iterative conservative check: returns true iff every control-flow path
+  // through `rootStmt` ends in `return` or `throw` (no fall-through to `undefined`).
+  const stack = [rootStmt];
+  while (stack.length > 0) {
+    const stmt = stack.pop();
+    if (!stmt) return false;
+    if (stmt.type === 'ReturnStatement' || stmt.type === 'ThrowStatement') continue;
+    if (stmt.type === 'BlockStatement') {
+      const body = stmt.body || [];
+      let found = null;
+      for (let i = body.length - 1; i >= 0; i--) {
+        const s = body[i];
+        if (!s || s.type === 'EmptyStatement' || s.type === 'FunctionDeclaration') continue;
+        found = s;
+        break;
+      }
+      if (!found) return false;
+      stack.push(found);
+      continue;
+    }
+    if (stmt.type === 'IfStatement') {
+      if (!stmt.alternate) return false;
+      stack.push(stmt.consequent, stmt.alternate);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 
 function isMarkupFree(v) {
   const s = typeof v === 'symbol' ? '' : String(v);
@@ -198,13 +232,21 @@ function staticArrayElements(node, env) {
   return null;
 }
 
+function isNonStringStatic(r) {
+  if (!r) return false;
+  if (r.values) return r.values.every(v => typeof v !== 'string');
+  return !!(r.plain && (r.nonString || r.type === 'number' || r.type === 'boolean' || r.type === 'bigint'));
+}
+
 function unionStatic(list) {
   let values = [];
   let allPlain = true;
+  let allNonString = true;
   let type = null;
   let first = true;
   for (const r of list) {
     if (!r) return null;
+    if (!isNonStringStatic(r)) allNonString = false;
     if (r.values) {
       if (values) {
         for (const v of r.values) if (values.indexOf(v) < 0) values.push(v);
@@ -221,7 +263,8 @@ function unionStatic(list) {
     first = false;
   }
   if (values) return { values };
-  return allPlain ? { plain: true, type } : null;
+  if (!allPlain) return null;
+  return allNonString ? { plain: true, type, nonString: true } : { plain: true, type };
 }
 
 function isPlainStatic(r) {
@@ -541,19 +584,87 @@ function staticValue(rootNode, env) {
           case 'CallExpression': {
             const callee = node.callee;
             if (!callee || node.optional) { popFrame(null); break; }
-            if (callee.type === 'Identifier' && env.scopes.resolve(callee) === null) {
-              if (NUMERIC_GLOBAL_CALLS.has(callee.name)) {
-                popFrame({ plain: true, type: 'number' });
-              } else if (PLAIN_STRING_CALLS.has(callee.name)) {
-                popFrame({ plain: true, type: 'string' });
-              } else if (callee.name === 'String' && node.arguments.length === 1) {
-                replaceTop({ kind: 'CALL_STRING' });
-                stack.push({ kind: 'EVAL', node: node.arguments[0] });
-              } else if (callee.name === 'Boolean') {
-                popFrame({ plain: true, type: 'boolean' });
-              } else {
-                popFrame(null);
+            if (callee.type === 'Identifier') {
+              const b = env.scopes.resolve(callee);
+              if (b === null) {
+                if (NUMERIC_GLOBAL_CALLS.has(callee.name)) {
+                  popFrame({ plain: true, type: 'number' });
+                } else if (PLAIN_STRING_CALLS.has(callee.name)) {
+                  popFrame({ plain: true, type: 'string' });
+                } else if (callee.name === 'String' && node.arguments.length === 1) {
+                  replaceTop({ kind: 'CALL_STRING' });
+                  stack.push({ kind: 'EVAL', node: node.arguments[0] });
+                } else if (callee.name === 'Boolean') {
+                  popFrame({ plain: true, type: 'boolean' });
+                } else {
+                  popFrame(null);
+                }
+                break;
               }
+              if (b && isSingleAssignment(b) && b.fnNode && !b.dynamic &&
+                  !b.fnNode.async && !b.fnNode.generator && !activeBindings.has(b)) {
+                const fnBody = b.fnNode.body;
+                if (fnBody && fnBody.type !== 'BlockStatement') {
+                  activeBindings.add(b);
+                  replaceTop({
+                    kind: 'UNION',
+                    nodes: [fnBody],
+                    idx: 0,
+                    results: [],
+                    waiting: false,
+                    appendUndefined: false,
+                    nonStringOnly: true,
+                    releaseBinding: b,
+                  });
+                  break;
+                }
+                if (fnBody && fnBody.type === 'BlockStatement') {
+                  const retArgs = [];
+                  let hasBareReturn = false;
+                  const walkSt = [fnBody];
+                  while (walkSt.length > 0) {
+                    const cur = walkSt.pop();
+                    if (!cur || typeof cur !== 'object') continue;
+                    if (cur !== fnBody && (isFunctionNode(cur) || cur.type === 'ClassDeclaration' || cur.type === 'ClassExpression')) {
+                      continue;
+                    }
+                    if (cur.type === 'ReturnStatement') {
+                      if (cur.argument) retArgs.push(cur.argument);
+                      else hasBareReturn = true;
+                      continue;
+                    }
+                    for (const k in cur) {
+                      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue;
+                      const ch = cur[k];
+                      if (Array.isArray(ch)) {
+                        for (let ci = ch.length - 1; ci >= 0; ci--) {
+                          if (ch[ci] && typeof ch[ci] === 'object' && ch[ci].type) walkSt.push(ch[ci]);
+                        }
+                      } else if (ch && typeof ch === 'object' && ch.type) {
+                        walkSt.push(ch);
+                      }
+                    }
+                  }
+                  const definitelyExits = blockDefinitelyExits(fnBody);
+                  if (retArgs.length === 0) {
+                    popFrame(definitelyExits && !hasBareReturn ? null : { values: [undefined] });
+                    break;
+                  }
+                  activeBindings.add(b);
+                  replaceTop({
+                    kind: 'UNION',
+                    nodes: retArgs,
+                    idx: 0,
+                    results: [],
+                    waiting: false,
+                    appendUndefined: hasBareReturn || !definitelyExits,
+                    nonStringOnly: true,
+                    releaseBinding: b,
+                  });
+                  break;
+                }
+              }
+              popFrame(null);
               break;
             }
             if (callee.type === 'MemberExpression') {
@@ -565,6 +676,21 @@ function staticValue(rootNode, env) {
                 if (obj.name === 'Number' && (m === 'parseInt' || m === 'parseFloat')) {
                   popFrame({ plain: true, type: 'number' });
                   break;
+                }
+              }
+              if ((m === 'call' || m === 'apply') && obj && obj.type === 'MemberExpression' && !obj.optional) {
+                const protoMethod = memberName(obj);
+                const protoExpr = obj.object;
+                if (protoMethod && protoExpr && protoExpr.type === 'MemberExpression' && !protoExpr.optional &&
+                    memberName(protoExpr) === 'prototype' &&
+                    protoExpr.object && protoExpr.object.type === 'Identifier' &&
+                    env.scopes.resolve(protoExpr.object) === null) {
+                  const ctorName = protoExpr.object.name;
+                  if ((ctorName === 'Array' && ARRAY_NUMERIC_PROTO_METHODS.has(protoMethod)) ||
+                      (ctorName === 'String' && STRING_NUMERIC_PROTO_METHODS.has(protoMethod))) {
+                    popFrame({ plain: true, type: 'number' });
+                    break;
+                  }
                 }
               }
               if (m && PLAIN_RESULT_NUMBER_METHODS.has(m)) {
@@ -628,7 +754,7 @@ function staticValue(rootNode, env) {
       case 'UNION': {
         if (frame.waiting) {
           frame.waiting = false;
-          if (!result) { popFrame(null); break; }
+          if (!result || (frame.nonStringOnly && !isNonStringStatic(result))) { popFrame(null); break; }
           frame.results.push(result);
         }
         if (frame.idx < frame.nodes.length) {
@@ -636,7 +762,8 @@ function staticValue(rootNode, env) {
           stack.push({ kind: 'EVAL', node: frame.nodes[frame.idx++] });
         } else {
           if (frame.appendUndefined) frame.results.push({ values: [undefined] });
-          popFrame(unionStatic(frame.results));
+          const u = unionStatic(frame.results);
+          popFrame(frame.nonStringOnly && !isNonStringStatic(u) ? null : u);
         }
         break;
       }

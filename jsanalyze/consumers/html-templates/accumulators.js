@@ -210,13 +210,12 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
   // Cases 1+2: an IfStatement immediately before the assignment whose
   // branches write to X.
   if (!prev || prev.type !== 'IfStatement') return null;
-  if (referencesIdentifier(prev.test, varName)) return null;
-  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp);
-  if (!tpl) return null;
-
-  // Look one statement further back for an optional single-declarator
-  // side-effect-free `var X;` or `var X = '';` declaration.
+  // Check optional single-declarator side-effect-free `var X;` or `var X = '<lit>';`
+  // immediately preceding the IfStatement. When initialized with a pure string
+  // literal, that literal serves as the implicit `else` arm when the `if` (or a
+  // trailing `else if`) omits `else`.
   let rangeStart = prev.start;
+  let defaultAlt = null;
   if (assignIdx - 2 >= 0) {
     const declStmt = stmts[assignIdx - 2];
     if (declStmt && declStmt.type === 'VariableDeclaration' &&
@@ -225,9 +224,16 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
       if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
           isSideEffectFreeInit(d.init)) {
         rangeStart = declStmt.start;
+        const initLit = d.init ? isPureStringLiteral(d.init) : null;
+        if (initLit !== null) {
+          defaultAlt = concreteTemplate(initLit, targetProp);
+        }
       }
     }
   }
+
+  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp, defaultAlt);
+  if (!tpl) return null;
 
   tpl.rangeStart = rangeStart;
   tpl.rangeEnd = stmts[assignIdx].end;
@@ -236,7 +242,7 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
 
 // Iterative O(1)-stack builder for nested `if (...) ... else if (...) ... else ...`
 // templates writing `varName`.
-function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
+function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp, defaultAlt) {
   if (!rootIfStmt || rootIfStmt.type !== 'IfStatement') return null;
   const prop = targetProp || 'innerHTML';
   const rootHolder = { slot: null };
@@ -246,7 +252,8 @@ function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
     const { node, target, key } = stack.pop();
     if (!node) return null;
     if (node.type === 'IfStatement') {
-      if (!node.test || !node.alternate) return null;
+      if (!node.test) return null;
+      if (!node.alternate && !defaultAlt) return null;
       if (referencesIdentifier(node.test, varName)) return null;
       const tpl = {
         kind: 'branch',
@@ -259,7 +266,11 @@ function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
         rangeEnd: node.end,
       };
       target[key] = tpl;
-      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      if (node.alternate) {
+        stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      } else {
+        tpl.alternate = defaultAlt;
+      }
       stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
       continue;
     }
@@ -538,7 +549,7 @@ function childTemplateFromExpr(exprNode, targetProp) {
   if (!exprNode) return null;
   const frags = flattenConcat(exprNode);
   if (!frags) return null;
-  const parsed = parseLoopBodyFragments(frags);
+  const parsed = parseLoopBodyFragments(frags) || parseFragmentTree(frags, true);
   if (!parsed) return null;
   return {
     kind: 'child',
@@ -552,6 +563,7 @@ function childTemplateFromExpr(exprNode, targetProp) {
         : null,
       textParts: parsed.textParts || null,
       tree: parsed.tree || null,
+      treeNodes: parsed.treeNodes || null,
     },
   };
 }

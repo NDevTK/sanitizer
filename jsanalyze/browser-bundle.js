@@ -172025,9 +172025,12 @@ function fromTrace(trace, options) {
   options = options || {};
 
   const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;
+  const parsedContextUrl = contextUrl ? tryParseUrl(contextUrl) : null;
+  const contextOrigin = (parsedContextUrl && ALLOWED_NETWORK_SCHEMES.has(parsedContextUrl.protocol) &&
+    parsedContextUrl.origin && parsedContextUrl.origin !== 'null') ? parsedContextUrl.origin : null;
   const baseHref = resolveDocumentBaseHref(trace, contextUrl);
-  const originOpts = { contextUrl, baseHref };
-  const baseUriOriginOpts = { contextUrl, baseHref: null };
+  const originOpts = { contextUrl, baseHref, contextOrigin };
+  const baseUriOriginOpts = { contextUrl, baseHref: null, contextOrigin };
 
   const defaultSrc     = new Set(["'self'"]);
   const scriptSrc      = new Set();
@@ -172092,6 +172095,12 @@ function fromTrace(trace, options) {
     const useOpts = optsOverride || originOpts;
     const origin = originOf(rawUrl, useOpts);
     if (origin) {
+      if (contextOrigin && origin === contextOrigin) {
+        if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName)) {
+          sameOriginDirectives.add(directiveName);
+        }
+        return;
+      }
       set.add(origin);
       list.push({ origin, site, source: sourceLabel || 'html' });
     } else if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName) && isSameOriginRelativeUrl(rawUrl, useOpts)) {
@@ -172710,6 +172719,17 @@ function fromTrace(trace, options) {
 
 function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
   if (!rootValue) return;
+  const ctxOrigin = originOpts && originOpts.contextOrigin ? originOpts.contextOrigin : null;
+  const recordOrigin = (origin, sourceTag, labels) => {
+    if (!origin) return;
+    if (ctxOrigin && origin === ctxOrigin) {
+      if (onSameOrigin) onSameOrigin();
+      return;
+    }
+    set.add(origin);
+    if (labels && labels.length > 0) sources.push({ origin, site, source: sourceTag, labels });
+    else sources.push({ origin, site, source: sourceTag });
+  };
   const worklist = [rootValue];
   const seenObjs = new Set();
   while (worklist.length > 0) {
@@ -172721,8 +172741,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
           if (typeof x.value !== 'string') return;
           const origin = originOf(x.value, originOpts);
           if (origin) {
-            set.add(origin);
-            sources.push({ origin, site, source: 'concrete' });
+            recordOrigin(origin, 'concrete');
           } else if (onSameOrigin && isSameOriginRelativeUrl(x.value, originOpts)) {
             onSameOrigin();
           }
@@ -172731,8 +172750,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
           for (const s of V.concreteStrings(x).values) {
             const origin = originOf(s, originOpts);
             if (origin) {
-              set.add(origin);
-              sources.push({ origin, site, source: 'oneOf' });
+              recordOrigin(origin, 'oneOf');
             } else if (onSameOrigin && isSameOriginRelativeUrl(s, originOpts)) {
               onSameOrigin();
             }
@@ -172745,11 +172763,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
             const locked = extractLockedOriginFromPrefix(prefix, originOpts);
             if (locked) {
               if (locked !== "'self'") {
-                set.add(locked);
-                const lbls = V.labels(x);
-                sources.push(lbls.length > 0
-                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
-                  : { origin: locked, site, source: 'strPattern.prefix' });
+                recordOrigin(locked, 'strPattern.prefix', V.labels(x));
               } else if (onSameOrigin) {
                 onSameOrigin();
               }
@@ -172769,11 +172783,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
             const locked = extractLockedOriginFromPrefix(pat.prefix, originOpts);
             if (locked) {
               if (locked !== "'self'") {
-                set.add(locked);
-                const lbls = V.labels(x);
-                sources.push(lbls.length > 0
-                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
-                  : { origin: locked, site, source: 'strPattern.prefix' });
+                recordOrigin(locked, 'strPattern.prefix', V.labels(x));
               } else if (onSameOrigin) {
                 onSameOrigin();
               }
@@ -172785,11 +172795,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
             const locked = extractLockedOriginFromFormula(fExpr, originOpts);
             if (locked) {
               if (locked !== "'self'") {
-                set.add(locked);
-                const lbls = V.labels(x);
-                sources.push(lbls.length > 0
-                  ? { origin: locked, site, source: 'formula.prefix', labels: lbls }
-                  : { origin: locked, site, source: 'formula.prefix' });
+                recordOrigin(locked, 'formula.prefix', V.labels(x));
               } else if (onSameOrigin) {
                 onSameOrigin();
               }
@@ -183562,11 +183568,14 @@ function emitAccumArm(E, rootT, target, ctx) {
       continue;
     }
     if (t.kind === 'branch') {
+      const emptyAlt = t.alternate && t.alternate.kind === 'concrete' && t.alternate.html === '';
       E.push('if (' + fc.slice(t.testExpr.start, t.testExpr.end) + ') {');
       E.depth++;
       stack.push({ kind: 'close' });
-      stack.push({ kind: 'arm', t: t.alternate });
-      stack.push({ kind: 'else' });
+      if (!emptyAlt) {
+        stack.push({ kind: 'arm', t: t.alternate });
+        stack.push({ kind: 'else' });
+      }
       stack.push({ kind: 'arm', t: t.consequent });
       continue;
     }
@@ -186060,13 +186069,12 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
   // Cases 1+2: an IfStatement immediately before the assignment whose
   // branches write to X.
   if (!prev || prev.type !== 'IfStatement') return null;
-  if (referencesIdentifier(prev.test, varName)) return null;
-  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp);
-  if (!tpl) return null;
-
-  // Look one statement further back for an optional single-declarator
-  // side-effect-free `var X;` or `var X = '';` declaration.
+  // Check optional single-declarator side-effect-free `var X;` or `var X = '<lit>';`
+  // immediately preceding the IfStatement. When initialized with a pure string
+  // literal, that literal serves as the implicit `else` arm when the `if` (or a
+  // trailing `else if`) omits `else`.
   let rangeStart = prev.start;
+  let defaultAlt = null;
   if (assignIdx - 2 >= 0) {
     const declStmt = stmts[assignIdx - 2];
     if (declStmt && declStmt.type === 'VariableDeclaration' &&
@@ -186075,9 +186083,16 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
       if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
           isSideEffectFreeInit(d.init)) {
         rangeStart = declStmt.start;
+        const initLit = d.init ? isPureStringLiteral(d.init) : null;
+        if (initLit !== null) {
+          defaultAlt = concreteTemplate(initLit, targetProp);
+        }
       }
     }
   }
+
+  const tpl = branchTemplateFromStmt(prev, varName, receiverNode, targetProp, defaultAlt);
+  if (!tpl) return null;
 
   tpl.rangeStart = rangeStart;
   tpl.rangeEnd = stmts[assignIdx].end;
@@ -186086,7 +186101,7 @@ function detectBranchAccumulator(jsSource, stmts, assignIdx, varName, receiverNo
 
 // Iterative O(1)-stack builder for nested `if (...) ... else if (...) ... else ...`
 // templates writing `varName`.
-function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
+function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp, defaultAlt) {
   if (!rootIfStmt || rootIfStmt.type !== 'IfStatement') return null;
   const prop = targetProp || 'innerHTML';
   const rootHolder = { slot: null };
@@ -186096,7 +186111,8 @@ function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
     const { node, target, key } = stack.pop();
     if (!node) return null;
     if (node.type === 'IfStatement') {
-      if (!node.test || !node.alternate) return null;
+      if (!node.test) return null;
+      if (!node.alternate && !defaultAlt) return null;
       if (referencesIdentifier(node.test, varName)) return null;
       const tpl = {
         kind: 'branch',
@@ -186109,7 +186125,11 @@ function branchTemplateFromStmt(rootIfStmt, varName, receiverNode, targetProp) {
         rangeEnd: node.end,
       };
       target[key] = tpl;
-      stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      if (node.alternate) {
+        stack.push({ node: node.alternate, target: tpl, key: 'alternate' });
+      } else {
+        tpl.alternate = defaultAlt;
+      }
       stack.push({ node: node.consequent, target: tpl, key: 'consequent' });
       continue;
     }
@@ -186388,7 +186408,7 @@ function childTemplateFromExpr(exprNode, targetProp) {
   if (!exprNode) return null;
   const frags = flattenConcat(exprNode);
   if (!frags) return null;
-  const parsed = parseLoopBodyFragments(frags);
+  const parsed = parseLoopBodyFragments(frags) || parseFragmentTree(frags, true);
   if (!parsed) return null;
   return {
     kind: 'child',
@@ -186402,6 +186422,7 @@ function childTemplateFromExpr(exprNode, targetProp) {
         : null,
       textParts: parsed.textParts || null,
       tree: parsed.tree || null,
+      treeNodes: parsed.treeNodes || null,
     },
   };
 }
@@ -188831,6 +188852,40 @@ const ARRAY_PRODUCING_METHODS = new Set(['map', 'filter', 'slice', 'concat', 'fl
   'splice', 'toReversed', 'toSorted', 'toSpliced', 'with']);
 const TYPED_ARRAY_CTORS = new Set(['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
   'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
+const ARRAY_NUMERIC_PROTO_METHODS = new Set(['indexOf', 'lastIndexOf', 'findIndex', 'findLastIndex', 'push', 'unshift']);
+const STRING_NUMERIC_PROTO_METHODS = new Set(['indexOf', 'lastIndexOf', 'charCodeAt', 'localeCompare']);
+
+function blockDefinitelyExits(rootStmt) {
+  if (!rootStmt) return false;
+  // Iterative conservative check: returns true iff every control-flow path
+  // through `rootStmt` ends in `return` or `throw` (no fall-through to `undefined`).
+  const stack = [rootStmt];
+  while (stack.length > 0) {
+    const stmt = stack.pop();
+    if (!stmt) return false;
+    if (stmt.type === 'ReturnStatement' || stmt.type === 'ThrowStatement') continue;
+    if (stmt.type === 'BlockStatement') {
+      const body = stmt.body || [];
+      let found = null;
+      for (let i = body.length - 1; i >= 0; i--) {
+        const s = body[i];
+        if (!s || s.type === 'EmptyStatement' || s.type === 'FunctionDeclaration') continue;
+        found = s;
+        break;
+      }
+      if (!found) return false;
+      stack.push(found);
+      continue;
+    }
+    if (stmt.type === 'IfStatement') {
+      if (!stmt.alternate) return false;
+      stack.push(stmt.consequent, stmt.alternate);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 
 function isMarkupFree(v) {
   const s = typeof v === 'symbol' ? '' : String(v);
@@ -188981,13 +189036,21 @@ function staticArrayElements(node, env) {
   return null;
 }
 
+function isNonStringStatic(r) {
+  if (!r) return false;
+  if (r.values) return r.values.every(v => typeof v !== 'string');
+  return !!(r.plain && (r.nonString || r.type === 'number' || r.type === 'boolean' || r.type === 'bigint'));
+}
+
 function unionStatic(list) {
   let values = [];
   let allPlain = true;
+  let allNonString = true;
   let type = null;
   let first = true;
   for (const r of list) {
     if (!r) return null;
+    if (!isNonStringStatic(r)) allNonString = false;
     if (r.values) {
       if (values) {
         for (const v of r.values) if (values.indexOf(v) < 0) values.push(v);
@@ -189004,7 +189067,8 @@ function unionStatic(list) {
     first = false;
   }
   if (values) return { values };
-  return allPlain ? { plain: true, type } : null;
+  if (!allPlain) return null;
+  return allNonString ? { plain: true, type, nonString: true } : { plain: true, type };
 }
 
 function isPlainStatic(r) {
@@ -189324,19 +189388,87 @@ function staticValue(rootNode, env) {
           case 'CallExpression': {
             const callee = node.callee;
             if (!callee || node.optional) { popFrame(null); break; }
-            if (callee.type === 'Identifier' && env.scopes.resolve(callee) === null) {
-              if (NUMERIC_GLOBAL_CALLS.has(callee.name)) {
-                popFrame({ plain: true, type: 'number' });
-              } else if (PLAIN_STRING_CALLS.has(callee.name)) {
-                popFrame({ plain: true, type: 'string' });
-              } else if (callee.name === 'String' && node.arguments.length === 1) {
-                replaceTop({ kind: 'CALL_STRING' });
-                stack.push({ kind: 'EVAL', node: node.arguments[0] });
-              } else if (callee.name === 'Boolean') {
-                popFrame({ plain: true, type: 'boolean' });
-              } else {
-                popFrame(null);
+            if (callee.type === 'Identifier') {
+              const b = env.scopes.resolve(callee);
+              if (b === null) {
+                if (NUMERIC_GLOBAL_CALLS.has(callee.name)) {
+                  popFrame({ plain: true, type: 'number' });
+                } else if (PLAIN_STRING_CALLS.has(callee.name)) {
+                  popFrame({ plain: true, type: 'string' });
+                } else if (callee.name === 'String' && node.arguments.length === 1) {
+                  replaceTop({ kind: 'CALL_STRING' });
+                  stack.push({ kind: 'EVAL', node: node.arguments[0] });
+                } else if (callee.name === 'Boolean') {
+                  popFrame({ plain: true, type: 'boolean' });
+                } else {
+                  popFrame(null);
+                }
+                break;
               }
+              if (b && isSingleAssignment(b) && b.fnNode && !b.dynamic &&
+                  !b.fnNode.async && !b.fnNode.generator && !activeBindings.has(b)) {
+                const fnBody = b.fnNode.body;
+                if (fnBody && fnBody.type !== 'BlockStatement') {
+                  activeBindings.add(b);
+                  replaceTop({
+                    kind: 'UNION',
+                    nodes: [fnBody],
+                    idx: 0,
+                    results: [],
+                    waiting: false,
+                    appendUndefined: false,
+                    nonStringOnly: true,
+                    releaseBinding: b,
+                  });
+                  break;
+                }
+                if (fnBody && fnBody.type === 'BlockStatement') {
+                  const retArgs = [];
+                  let hasBareReturn = false;
+                  const walkSt = [fnBody];
+                  while (walkSt.length > 0) {
+                    const cur = walkSt.pop();
+                    if (!cur || typeof cur !== 'object') continue;
+                    if (cur !== fnBody && (isFunctionNode(cur) || cur.type === 'ClassDeclaration' || cur.type === 'ClassExpression')) {
+                      continue;
+                    }
+                    if (cur.type === 'ReturnStatement') {
+                      if (cur.argument) retArgs.push(cur.argument);
+                      else hasBareReturn = true;
+                      continue;
+                    }
+                    for (const k in cur) {
+                      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue;
+                      const ch = cur[k];
+                      if (Array.isArray(ch)) {
+                        for (let ci = ch.length - 1; ci >= 0; ci--) {
+                          if (ch[ci] && typeof ch[ci] === 'object' && ch[ci].type) walkSt.push(ch[ci]);
+                        }
+                      } else if (ch && typeof ch === 'object' && ch.type) {
+                        walkSt.push(ch);
+                      }
+                    }
+                  }
+                  const definitelyExits = blockDefinitelyExits(fnBody);
+                  if (retArgs.length === 0) {
+                    popFrame(definitelyExits && !hasBareReturn ? null : { values: [undefined] });
+                    break;
+                  }
+                  activeBindings.add(b);
+                  replaceTop({
+                    kind: 'UNION',
+                    nodes: retArgs,
+                    idx: 0,
+                    results: [],
+                    waiting: false,
+                    appendUndefined: hasBareReturn || !definitelyExits,
+                    nonStringOnly: true,
+                    releaseBinding: b,
+                  });
+                  break;
+                }
+              }
+              popFrame(null);
               break;
             }
             if (callee.type === 'MemberExpression') {
@@ -189348,6 +189480,21 @@ function staticValue(rootNode, env) {
                 if (obj.name === 'Number' && (m === 'parseInt' || m === 'parseFloat')) {
                   popFrame({ plain: true, type: 'number' });
                   break;
+                }
+              }
+              if ((m === 'call' || m === 'apply') && obj && obj.type === 'MemberExpression' && !obj.optional) {
+                const protoMethod = memberName(obj);
+                const protoExpr = obj.object;
+                if (protoMethod && protoExpr && protoExpr.type === 'MemberExpression' && !protoExpr.optional &&
+                    memberName(protoExpr) === 'prototype' &&
+                    protoExpr.object && protoExpr.object.type === 'Identifier' &&
+                    env.scopes.resolve(protoExpr.object) === null) {
+                  const ctorName = protoExpr.object.name;
+                  if ((ctorName === 'Array' && ARRAY_NUMERIC_PROTO_METHODS.has(protoMethod)) ||
+                      (ctorName === 'String' && STRING_NUMERIC_PROTO_METHODS.has(protoMethod))) {
+                    popFrame({ plain: true, type: 'number' });
+                    break;
+                  }
                 }
               }
               if (m && PLAIN_RESULT_NUMBER_METHODS.has(m)) {
@@ -189411,7 +189558,7 @@ function staticValue(rootNode, env) {
       case 'UNION': {
         if (frame.waiting) {
           frame.waiting = false;
-          if (!result) { popFrame(null); break; }
+          if (!result || (frame.nonStringOnly && !isNonStringStatic(result))) { popFrame(null); break; }
           frame.results.push(result);
         }
         if (frame.idx < frame.nodes.length) {
@@ -189419,7 +189566,8 @@ function staticValue(rootNode, env) {
           stack.push({ kind: 'EVAL', node: frame.nodes[frame.idx++] });
         } else {
           if (frame.appendUndefined) frame.results.push({ values: [undefined] });
-          popFrame(unionStatic(frame.results));
+          const u = unionStatic(frame.results);
+          popFrame(frame.nonStringOnly && !isNonStringStatic(u) ? null : u);
         }
         break;
       }

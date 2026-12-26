@@ -390,9 +390,12 @@ function fromTrace(trace, options) {
   options = options || {};
 
   const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;
+  const parsedContextUrl = contextUrl ? tryParseUrl(contextUrl) : null;
+  const contextOrigin = (parsedContextUrl && ALLOWED_NETWORK_SCHEMES.has(parsedContextUrl.protocol) &&
+    parsedContextUrl.origin && parsedContextUrl.origin !== 'null') ? parsedContextUrl.origin : null;
   const baseHref = resolveDocumentBaseHref(trace, contextUrl);
-  const originOpts = { contextUrl, baseHref };
-  const baseUriOriginOpts = { contextUrl, baseHref: null };
+  const originOpts = { contextUrl, baseHref, contextOrigin };
+  const baseUriOriginOpts = { contextUrl, baseHref: null, contextOrigin };
 
   const defaultSrc     = new Set(["'self'"]);
   const scriptSrc      = new Set();
@@ -457,6 +460,12 @@ function fromTrace(trace, options) {
     const useOpts = optsOverride || originOpts;
     const origin = originOf(rawUrl, useOpts);
     if (origin) {
+      if (contextOrigin && origin === contextOrigin) {
+        if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName)) {
+          sameOriginDirectives.add(directiveName);
+        }
+        return;
+      }
       set.add(origin);
       list.push({ origin, site, source: sourceLabel || 'html' });
     } else if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName) && isSameOriginRelativeUrl(rawUrl, useOpts)) {
@@ -1075,6 +1084,17 @@ function fromTrace(trace, options) {
 
 function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
   if (!rootValue) return;
+  const ctxOrigin = originOpts && originOpts.contextOrigin ? originOpts.contextOrigin : null;
+  const recordOrigin = (origin, sourceTag, labels) => {
+    if (!origin) return;
+    if (ctxOrigin && origin === ctxOrigin) {
+      if (onSameOrigin) onSameOrigin();
+      return;
+    }
+    set.add(origin);
+    if (labels && labels.length > 0) sources.push({ origin, site, source: sourceTag, labels });
+    else sources.push({ origin, site, source: sourceTag });
+  };
   const worklist = [rootValue];
   const seenObjs = new Set();
   while (worklist.length > 0) {
@@ -1086,8 +1106,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
           if (typeof x.value !== 'string') return;
           const origin = originOf(x.value, originOpts);
           if (origin) {
-            set.add(origin);
-            sources.push({ origin, site, source: 'concrete' });
+            recordOrigin(origin, 'concrete');
           } else if (onSameOrigin && isSameOriginRelativeUrl(x.value, originOpts)) {
             onSameOrigin();
           }
@@ -1096,8 +1115,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
           for (const s of V.concreteStrings(x).values) {
             const origin = originOf(s, originOpts);
             if (origin) {
-              set.add(origin);
-              sources.push({ origin, site, source: 'oneOf' });
+              recordOrigin(origin, 'oneOf');
             } else if (onSameOrigin && isSameOriginRelativeUrl(s, originOpts)) {
               onSameOrigin();
             }
@@ -1110,11 +1128,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
             const locked = extractLockedOriginFromPrefix(prefix, originOpts);
             if (locked) {
               if (locked !== "'self'") {
-                set.add(locked);
-                const lbls = V.labels(x);
-                sources.push(lbls.length > 0
-                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
-                  : { origin: locked, site, source: 'strPattern.prefix' });
+                recordOrigin(locked, 'strPattern.prefix', V.labels(x));
               } else if (onSameOrigin) {
                 onSameOrigin();
               }
@@ -1134,11 +1148,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
             const locked = extractLockedOriginFromPrefix(pat.prefix, originOpts);
             if (locked) {
               if (locked !== "'self'") {
-                set.add(locked);
-                const lbls = V.labels(x);
-                sources.push(lbls.length > 0
-                  ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
-                  : { origin: locked, site, source: 'strPattern.prefix' });
+                recordOrigin(locked, 'strPattern.prefix', V.labels(x));
               } else if (onSameOrigin) {
                 onSameOrigin();
               }
@@ -1150,11 +1160,7 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
             const locked = extractLockedOriginFromFormula(fExpr, originOpts);
             if (locked) {
               if (locked !== "'self'") {
-                set.add(locked);
-                const lbls = V.labels(x);
-                sources.push(lbls.length > 0
-                  ? { origin: locked, site, source: 'formula.prefix', labels: lbls }
-                  : { origin: locked, site, source: 'formula.prefix' });
+                recordOrigin(locked, 'formula.prefix', V.labels(x));
               } else if (onSameOrigin) {
                 onSameOrigin();
               }

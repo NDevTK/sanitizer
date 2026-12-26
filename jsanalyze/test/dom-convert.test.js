@@ -1186,6 +1186,52 @@ const tests = [
         'converted HTML must reference vendored external script');
     },
   },
+  {
+    name: 'dom-convert js: var-initialized if-without-else branch accumulator converts multi-root HTML safely',
+    fn: async () => {
+      const src = [
+        'function renderToggle(id, show) {',
+        '  var unv = "";',
+        '  if (show) {',
+        '    unv = " | <a id=\\"u_" + id + "\\" href=\\"" + location.hash + "\\">undo</a>";',
+        '  }',
+        '  document.getElementById("slot").innerHTML = unv;',
+        '}',
+        'renderToggle(location.search, true);',
+      ].join('\n');
+      const trace = await analyze({ 'test.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'test.js');
+      assert(!res.code.includes('.innerHTML'), 'innerHTML must be rewritten: ' + res.code);
+      assert(res.code.includes('if (show)'), 'conditional branch preserved: ' + res.code);
+      assert(!res.code.includes('} else {'), 'empty else branch omitted: ' + res.code);
+      assert(res.code.includes('createTextNode(" | ")'), 'leading text node created: ' + res.code);
+      assert(res.code.includes('createElement("a")'), 'anchor element created: ' + res.code);
+      assert(res.code.includes('__safeNav('), 'untrusted href guarded by __safeNav: ' + res.code);
+      assert(res.diagnostics.some(d => d.kind === 'converted' && d.detail && d.detail.how === 'accumulator-branch'),
+        'must report accumulator-branch conversion: ' + JSON.stringify(res.diagnostics));
+    },
+  },
+  {
+    name: 'dom-convert js: local numeric helper and Array.prototype.indexOf.call emit createTextNode instead of runtime-fragment',
+    fn: async () => {
+      const src = [
+        'function posf(f, a) { for (var i = 0; i < a.length; i++) { if (f(a[i])) return i; } return -1; }',
+        'function apos(x, a) { return typeof x == "function" ? posf(x, a) : Array.prototype.indexOf.call(a, x); }',
+        'function tonum(x) { var n = parseFloat(x); return isNaN(n) ? null : n; }',
+        'var base = tonum(document.title) || 1;',
+        'function paint(el, list) {',
+        '  el.innerHTML = (apos(el, list) + base) + ".";',
+        '}',
+      ].join('\n');
+      const trace = await analyze(src, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'test.js');
+      assert(!res.code.includes('.innerHTML'), 'innerHTML must be rewritten: ' + res.code);
+      assert(res.code.includes('document.createTextNode('), 'plain text node emitted: ' + res.code);
+      assert(!res.code.includes('__jsaHtml'), 'must not emit runtime-fragment fallback: ' + res.code);
+      assert(!res.diagnostics.some(d => d.kind === 'sanitized-fallback'),
+        'must not emit sanitized-fallback diagnostic: ' + JSON.stringify(res.diagnostics));
+    },
+  },
 ];
 
 module.exports = { tests };

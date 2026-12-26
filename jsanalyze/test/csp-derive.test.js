@@ -199,6 +199,30 @@ const tests = [
         'mixed object-src must keep self and cross-origin: ' + JSON.stringify(policy['object-src']));
     },
   },
+  {
+    name: 'csp: same-origin resolved ES imports and absolute URLs collapse into self when contextUrl matches',
+    fn: async () => {
+      const mockFetch = async (url) => {
+        if (url === 'https://site.example/app.js') {
+          return { ok: true, status: 200, text: async () => 'import { run } from "./chunk.js"; run();' };
+        }
+        if (url === 'https://site.example/chunk.js') {
+          return { ok: true, status: 200, text: async () => 'export function run() { fetch("https://site.example/api"); fetch("https://api.other.example/v1"); }' };
+        }
+        return { ok: false, status: 404, text: async () => '' };
+      };
+      const policy = await csp.derive({
+        'index.html': '<script type="module" src="/app.js"></script>',
+      }, {
+        contextUrl: 'https://site.example/',
+        fetchExternal: { fetch: mockFetch },
+      });
+      assertEqual(JSON.stringify(policy['script-src']), JSON.stringify(["'self'"]),
+        'same-origin resolved ES import must not duplicate page origin in script-src: ' + JSON.stringify(policy['script-src']));
+      assertEqual(JSON.stringify(policy['connect-src']), JSON.stringify(["'self'", 'https://api.other.example']),
+        'same-origin absolute fetch URL must collapse into self while keeping cross-origin: ' + JSON.stringify(policy['connect-src']));
+    },
+  },
 ];
 
 module.exports = { tests };
