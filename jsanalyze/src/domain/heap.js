@@ -1535,7 +1535,13 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
   return true;
 }
 
-const _cellCacheFpMemo = new WeakMap();
+const AUX_META_DOM_SUBTREE = 1;
+const AUX_META_HAS_NON_WRITABLE = 2;
+const AUX_META_IS_SUMMARY = 4;
+const AUX_META_ALL = 7;
+
+const _cellCacheFpMemos = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
+const _cellStructCacheFpMemos = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
 const _valueMapHashMemo = new WeakMap();
 
 function fnvMixStr1(seed, s) {
@@ -1690,15 +1696,20 @@ function hasAnyDomSubtreeAuxMeta(m) {
 function cellCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
-  const skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
-  const metaSkip = effMask !== AUX_META_ALL && c.meta && (
-    (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
-    (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
-  );
-  if (!metaSkip && !skipSummary) {
-    const hit = _cellCacheFpMemo.get(c);
-    if (hit !== undefined) return hit;
+  let skipSummary = false;
+  let skipDh = false;
+  let skipNw = false;
+  if (effMask !== AUX_META_ALL) {
+    skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
+    if (c.meta) {
+      skipDh = !(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta);
+      skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable');
+    }
   }
+  const metaSkip = skipDh || skipNw;
+  const memo = _cellCacheFpMemos[(skipDh ? AUX_META_DOM_SUBTREE : 0) | (skipNw ? AUX_META_HAS_NON_WRITABLE : 0) | (skipSummary ? AUX_META_IS_SUMMARY : 0)];
+  const hit = memo.get(c);
+  if (hit !== undefined) return hit;
   const ps = cellProtos(c);
   let protoTag;
   if (ps.length === 0) {
@@ -1735,7 +1746,7 @@ function cellCacheFingerprint(c, auxMetaMask) {
     parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
-  if (!metaSkip && !skipSummary && Object.isFrozen(c)) _cellCacheFpMemo.set(c, fp);
+  if (Object.isFrozen(c)) memo.set(c, fp);
   return fp;
 }
 
@@ -1796,12 +1807,6 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   return true;
 }
 
-const _cellStructCacheFpMemo = new WeakMap();
-const AUX_META_DOM_SUBTREE = 1;
-const AUX_META_HAS_NON_WRITABLE = 2;
-const AUX_META_IS_SUMMARY = 4;
-const AUX_META_ALL = 7;
-
 function metaMapHashFiltered(m, auxMetaMask) {
   if (!m) return null;
   const base = valueMapHash(m);
@@ -1842,15 +1847,20 @@ function metaMapHashFiltered(m, auxMetaMask) {
 function cellStructCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
-  const skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
-  const metaSkip = effMask !== AUX_META_ALL && c.meta && (
-    (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
-    (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
-  );
-  if (!metaSkip && !skipSummary) {
-    const hit = _cellStructCacheFpMemo.get(c);
-    if (hit !== undefined) return hit;
+  let skipSummary = false;
+  let skipDh = false;
+  let skipNw = false;
+  if (effMask !== AUX_META_ALL) {
+    skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
+    if (c.meta) {
+      skipDh = !(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta);
+      skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable');
+    }
   }
+  const metaSkip = skipDh || skipNw;
+  const memo = _cellStructCacheFpMemos[(skipDh ? AUX_META_DOM_SUBTREE : 0) | (skipNw ? AUX_META_HAS_NON_WRITABLE : 0) | (skipSummary ? AUX_META_IS_SUMMARY : 0)];
+  const hit = memo.get(c);
+  if (hit !== undefined) return hit;
   const ps = cellProtos(c);
   let protoTag;
   if (ps.length === 0) {
@@ -1884,7 +1894,7 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
     parts.push(mh.count === 0 ? '' : (mh.count + ':' + mh.h1 + ':' + mh.h2));
   }
   const fp = parts.join('\x1c');
-  if (!metaSkip && !skipSummary && Object.isFrozen(c)) _cellStructCacheFpMemo.set(c, fp);
+  if (Object.isFrozen(c)) memo.set(c, fp);
   return fp;
 }
 
