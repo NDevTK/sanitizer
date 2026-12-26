@@ -9,14 +9,12 @@
 
 'use strict';
 
-const { tryParse } = require('./parse.js');
 const AST = require('./ast-scope.js');
 const {
   SOUNDNESS_BLOCKING_REASONS: DEAD_CODE_BLOCKING_REASONS,
   cmpPos,
   lowerBoundPoint,
   upperBoundPoint,
-  locContainsNode,
   nodeLocation,
   snippetForNode,
   inferFunctionName,
@@ -49,13 +47,16 @@ function indexTraceReachability(trace) {
   return byFile;
 }
 
-function analyzeUnit(unit, fileReachPoints, soundness, opts) {
+function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
   const findings = [];
   if (!unit.source || unit.source.trim().length === 0) return findings;
-  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
-  const tree = tryParse(unit.source, unit.file, parseOpts);
-  if (!tree) return findings;
-  const scopeInfo = AST.analyzeScopes(tree);
+  const parsed = AST.parseAndAnalyze(unit.source, unit.file, {
+    trace,
+    sourceType: unit.isModule ? 'module' : 'script',
+  });
+  if (!parsed) return findings;
+  const tree = parsed.ast;
+  const scopeInfo = parsed.scopes;
 
   const reachConfidence = soundness.provablyComplete ? 'provably-dead' : 'assumed-dead';
   const reachBlockingIds = soundness.provablyComplete ? Object.freeze([]) : soundness.blockingIds;
@@ -100,11 +101,9 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
           continue;
         }
         dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
-        const keys = Object.keys(node);
+        const keys = AST.childKeys(node);
         for (let ki = keys.length - 1; ki >= 0; ki--) {
-          const k = keys[ki];
-          if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-          const child = node[k];
+          const child = node[keys[ki]];
           if (!child || typeof child !== 'object') continue;
           if (Array.isArray(child)) {
             for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -130,11 +129,15 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
     return c.unreach > 0 && c.reach === 0;
   };
 
-  const coveredNodes = [];
+  const coveredNodeSet = new Set();
   const deadFnBindings = new Set();
   const isInsideCovered = (node) => {
-    for (let i = 0; i < coveredNodes.length; i++) {
-      if (locContainsNode(coveredNodes[i], node)) return true;
+    if (coveredNodeSet.size === 0) return false;
+    for (let cur = node; cur; ) {
+      if (coveredNodeSet.has(cur)) return true;
+      const link = scopeInfo.link(cur);
+      if (!link || !link.parent) break;
+      cur = link.parent;
     }
     return false;
   };
@@ -178,7 +181,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
           reachBlockingIds,
           node
         );
-        coveredNodes.push(node);
+        coveredNodeSet.add(node);
         continue;
       }
       stack.push({ node: node.body, parent: node });
@@ -192,7 +195,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
         if (node.alternate) {
           if (altDead) {
             pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
-            coveredNodes.push(node.alternate);
+            coveredNodeSet.add(node.alternate);
           } else {
             stack.push({ node: node.alternate, parent: node });
           }
@@ -200,7 +203,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
         if (node.consequent) {
           if (consDead) {
             pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
-            coveredNodes.push(node.consequent);
+            coveredNodeSet.add(node.consequent);
           } else {
             stack.push({ node: node.consequent, parent: node });
           }
@@ -227,14 +230,14 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
             reachBlockingIds,
             node
           );
-          coveredNodes.push(node);
+          coveredNodeSet.add(node);
           continue;
         }
       }
 
       if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
         pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
-        coveredNodes.push(node);
+        coveredNodeSet.add(node);
         continue;
       }
 
@@ -242,7 +245,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
            node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
           node.body && isDeadNode(node.body)) {
         pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
-        coveredNodes.push(node.body);
+        coveredNodeSet.add(node.body);
         if (node.init) stack.push({ node: node.init, parent: node });
         if (node.test) stack.push({ node: node.test, parent: node });
         if (node.right) stack.push({ node: node.right, parent: node });
@@ -258,7 +261,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
         if (!AST.isAstNode(stmt)) continue;
         if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
           pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
-          coveredNodes.push(stmt);
+          coveredNodeSet.add(stmt);
           continue;
         }
         stack.push({ node: stmt, parent: node });
@@ -266,11 +269,9 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
       continue;
     }
 
-    const keys = Object.keys(node);
+    const keys = AST.childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const k = keys[ki];
-      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-      const child = node[k];
+      const child = node[keys[ki]];
       if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -289,6 +290,14 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
       includeParams: false,
       includeDestructuredParams: true,
     });
+    const bindingBySpan = new Map();
+    for (let bi = 0; bi < scopeInfo.bindings.length; bi++) {
+      const cand = scopeInfo.bindings[bi];
+      if (cand && cand.idNode && typeof cand.idNode.start === 'number') {
+        const spanKey = cand.idNode.start + ':' + cand.idNode.end + ':' + cand.name;
+        if (!bindingBySpan.has(spanKey)) bindingBySpan.set(spanKey, cand);
+      }
+    }
     const exportedNames = new Set();
     for (let i = 0; i < (tree.body || []).length; i++) {
       const st = tree.body[i];
@@ -315,15 +324,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
       const u = unused[i];
       if (opts.ignoreUnderscore && u.name.startsWith('_')) continue;
       if (u.kind === 'fn-name') continue;
-      let bindingObj = null;
-      for (let bi = 0; bi < scopeInfo.bindings.length; bi++) {
-        const cand = scopeInfo.bindings[bi];
-        if (cand.name === u.name && cand.idNode &&
-            cand.idNode.start === u.start && cand.idNode.end === u.end) {
-          bindingObj = cand;
-          break;
-        }
-      }
+      const bindingObj = bindingBySpan.get(u.start + ':' + u.end + ':' + u.name) || null;
       if (!bindingObj) continue;
       if (deadFnBindings.has(bindingObj)) continue;
       const isTopLevel = bindingObj.scope === scopeInfo.rootScope;
@@ -383,7 +384,7 @@ function deadCode(trace, options) {
   const findings = [];
   for (let i = 0; i < units.length; i++) {
     const unit = units[i];
-    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts);
+    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts, trace);
     for (let j = 0; j < unitFindings.length; j++) findings.push(unitFindings[j]);
   }
 

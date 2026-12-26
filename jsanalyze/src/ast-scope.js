@@ -24,37 +24,183 @@ const {
 
 const AST_SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range', 'parent']);
 
+// Static child-key table per ESTree ES2025 node type in canonical traversal
+// order, eliminating `Object.keys(node)` array allocations on every AST node.
+// Unknown node types fall back cleanly to filtered `Object.keys(node)`.
+const EMPTY_KEYS = Object.freeze([]);
+const ESTREE_CHILD_KEYS = Object.freeze(Object.assign(Object.create(null), {
+  Program: Object.freeze(['body']),
+  BlockStatement: Object.freeze(['body']),
+  StaticBlock: Object.freeze(['body']),
+  ExpressionStatement: Object.freeze(['expression']),
+  EmptyStatement: EMPTY_KEYS,
+  DebuggerStatement: EMPTY_KEYS,
+  ThisExpression: EMPTY_KEYS,
+  Super: EMPTY_KEYS,
+  Literal: EMPTY_KEYS,
+  Identifier: EMPTY_KEYS,
+  PrivateIdentifier: EMPTY_KEYS,
+  TemplateElement: EMPTY_KEYS,
+  ReturnStatement: Object.freeze(['argument']),
+  ThrowStatement: Object.freeze(['argument']),
+  BreakStatement: Object.freeze(['label']),
+  ContinueStatement: Object.freeze(['label']),
+  LabeledStatement: Object.freeze(['label', 'body']),
+  WithStatement: Object.freeze(['object', 'body']),
+  IfStatement: Object.freeze(['test', 'consequent', 'alternate']),
+  SwitchStatement: Object.freeze(['discriminant', 'cases']),
+  SwitchCase: Object.freeze(['test', 'consequent']),
+  WhileStatement: Object.freeze(['test', 'body']),
+  DoWhileStatement: Object.freeze(['body', 'test']),
+  ForStatement: Object.freeze(['init', 'test', 'update', 'body']),
+  ForInStatement: Object.freeze(['left', 'right', 'body']),
+  ForOfStatement: Object.freeze(['left', 'right', 'body']),
+  TryStatement: Object.freeze(['block', 'handler', 'finalizer']),
+  CatchClause: Object.freeze(['param', 'body']),
+  VariableDeclaration: Object.freeze(['declarations']),
+  VariableDeclarator: Object.freeze(['id', 'init']),
+  FunctionDeclaration: Object.freeze(['id', 'params', 'body']),
+  FunctionExpression: Object.freeze(['id', 'params', 'body']),
+  ArrowFunctionExpression: Object.freeze(['params', 'body']),
+  ClassDeclaration: Object.freeze(['id', 'superClass', 'body']),
+  ClassExpression: Object.freeze(['id', 'superClass', 'body']),
+  ClassBody: Object.freeze(['body']),
+  MethodDefinition: Object.freeze(['key', 'value']),
+  PropertyDefinition: Object.freeze(['key', 'value']),
+  Property: Object.freeze(['key', 'value']),
+  ObjectExpression: Object.freeze(['properties']),
+  ObjectPattern: Object.freeze(['properties']),
+  ArrayExpression: Object.freeze(['elements']),
+  ArrayPattern: Object.freeze(['elements']),
+  RestElement: Object.freeze(['argument']),
+  SpreadElement: Object.freeze(['argument']),
+  AssignmentPattern: Object.freeze(['left', 'right']),
+  AssignmentExpression: Object.freeze(['left', 'right']),
+  BinaryExpression: Object.freeze(['left', 'right']),
+  LogicalExpression: Object.freeze(['left', 'right']),
+  UnaryExpression: Object.freeze(['argument']),
+  UpdateExpression: Object.freeze(['argument']),
+  AwaitExpression: Object.freeze(['argument']),
+  YieldExpression: Object.freeze(['argument']),
+  ConditionalExpression: Object.freeze(['test', 'consequent', 'alternate']),
+  SequenceExpression: Object.freeze(['expressions']),
+  MemberExpression: Object.freeze(['object', 'property']),
+  CallExpression: Object.freeze(['callee', 'arguments']),
+  NewExpression: Object.freeze(['callee', 'arguments']),
+  ChainExpression: Object.freeze(['expression']),
+  TemplateLiteral: Object.freeze(['quasis', 'expressions']),
+  TaggedTemplateExpression: Object.freeze(['tag', 'quasi']),
+  MetaProperty: Object.freeze(['meta', 'property']),
+  ImportExpression: Object.freeze(['source', 'options']),
+  ImportDeclaration: Object.freeze(['specifiers', 'source', 'attributes']),
+  ImportSpecifier: Object.freeze(['imported', 'local']),
+  ImportDefaultSpecifier: Object.freeze(['local']),
+  ImportNamespaceSpecifier: Object.freeze(['local']),
+  ImportAttribute: Object.freeze(['key', 'value']),
+  ExportNamedDeclaration: Object.freeze(['declaration', 'specifiers', 'source', 'attributes']),
+  ExportDefaultDeclaration: Object.freeze(['declaration']),
+  ExportAllDeclaration: Object.freeze(['exported', 'source', 'attributes']),
+  ExportSpecifier: Object.freeze(['local', 'exported']),
+}));
+
+function childKeys(node) {
+  if (!node || typeof node !== 'object') return EMPTY_KEYS;
+  const known = ESTREE_CHILD_KEYS[node.type];
+  if (known !== undefined) return known;
+  const raw = Object.keys(node);
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!AST_SKIP_KEYS.has(raw[i])) out.push(raw[i]);
+  }
+  return out;
+}
+
 function isAstNode(v) {
   return !!v && typeof v === 'object' && typeof v.type === 'string';
 }
 
-// traverse(root, enter, leave?) — iterative pre/post-order walk. `enter` may
-// return false to skip a node's children.
+// traverse(root, enter, leave?) — iterative pre/post-order walk using flat
+// parallel stacks and static ESTree child-key lookup (zero per-node frame
+// objects or `Object.keys` allocations). `enter` may return false to skip a
+// node's children.
 function traverse(root, enter, leave) {
   if (!isAstNode(root)) return;
-  const stack = [{ node: root, parent: null, key: null, index: -1, phase: 0 }];
-  while (stack.length > 0) {
-    const fr = stack.pop();
-    if (fr.phase === 1) {
-      if (leave) leave(fr.node, fr.parent, fr.key, fr.index);
+  const nodeStack = [root];
+  const parentStack = [null];
+  const keyStack = [null];
+  const idxStack = [-1];
+  if (!leave) {
+    while (nodeStack.length > 0) {
+      const node = nodeStack.pop();
+      const parent = parentStack.pop();
+      const key = keyStack.pop();
+      const index = idxStack.pop();
+      if (enter(node, parent, key, index) === false) continue;
+      const keys = childKeys(node);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const k = keys[ki];
+        const child = node[k];
+        if (!child || typeof child !== 'object') continue;
+        if (Array.isArray(child)) {
+          for (let ci = child.length - 1; ci >= 0; ci--) {
+            const elem = child[ci];
+            if (isAstNode(elem)) {
+              nodeStack.push(elem);
+              parentStack.push(node);
+              keyStack.push(k);
+              idxStack.push(ci);
+            }
+          }
+        } else if (isAstNode(child)) {
+          nodeStack.push(child);
+          parentStack.push(node);
+          keyStack.push(k);
+          idxStack.push(-1);
+        }
+      }
+    }
+    return;
+  }
+  const phaseStack = [0];
+  while (nodeStack.length > 0) {
+    const node = nodeStack.pop();
+    const parent = parentStack.pop();
+    const key = keyStack.pop();
+    const index = idxStack.pop();
+    const phase = phaseStack.pop();
+    if (phase === 1) {
+      leave(node, parent, key, index);
       continue;
     }
-    const node = fr.node;
-    const descend = enter(node, fr.parent, fr.key, fr.index);
-    if (leave) stack.push({ node, parent: fr.parent, key: fr.key, index: fr.index, phase: 1 });
+    const descend = enter(node, parent, key, index);
+    nodeStack.push(node);
+    parentStack.push(parent);
+    keyStack.push(key);
+    idxStack.push(index);
+    phaseStack.push(1);
     if (descend === false) continue;
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (AST_SKIP_KEYS.has(key)) continue;
-      const child = node[key];
+      const k = keys[ki];
+      const child = node[k];
       if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
-          if (isAstNode(child[ci])) stack.push({ node: child[ci], parent: node, key, index: ci, phase: 0 });
+          const elem = child[ci];
+          if (isAstNode(elem)) {
+            nodeStack.push(elem);
+            parentStack.push(node);
+            keyStack.push(k);
+            idxStack.push(ci);
+            phaseStack.push(0);
+          }
         }
       } else if (isAstNode(child)) {
-        stack.push({ node: child, parent: node, key, index: -1, phase: 0 });
+        nodeStack.push(child);
+        parentStack.push(node);
+        keyStack.push(k);
+        idxStack.push(-1);
+        phaseStack.push(0);
       }
     }
   }
@@ -90,7 +236,39 @@ function hasUseStrictDirective(body) {
   return false;
 }
 
+const SCOPE_INFO_CACHE = new WeakMap();
+const TRACE_PARSED_UNIT_CACHE = new WeakMap();
+
+// Parse `source` (via non-throwing `tryParse`) and compute its lexical
+// `analyzeScopes(ast)`, memoizing per `(trace, sourceType, source)` in a
+// Trace-scoped `WeakMap` so `deadCode`, `attackerSlice`, and `domConvert`
+// sharing the same Trace parse and scope-analyze each file at most once.
+function parseAndAnalyze(source, filename, options) {
+  if (typeof source !== 'string') return null;
+  const opts = options || {};
+  const sourceType = opts.sourceType === 'module' ? 'module' : 'script';
+  const trace = (opts.trace && typeof opts.trace === 'object') ? opts.trace : null;
+  let bucket = null;
+  if (trace) {
+    let perTrace = TRACE_PARSED_UNIT_CACHE.get(trace);
+    if (!perTrace) {
+      perTrace = { script: new Map(), module: new Map() };
+      TRACE_PARSED_UNIT_CACHE.set(trace, perTrace);
+    }
+    bucket = sourceType === 'module' ? perTrace.module : perTrace.script;
+    if (bucket.has(source)) return bucket.get(source);
+  }
+  const ast = tryParse(source, filename || '<input>.js', sourceType === 'module' ? { sourceType: 'module' } : undefined);
+  const res = ast ? { ast, scopes: analyzeScopes(ast) } : null;
+  if (bucket) bucket.set(source, res);
+  return res;
+}
+
 function analyzeScopes(ast) {
+  if (ast && typeof ast === 'object') {
+    const cached = SCOPE_INFO_CACHE.get(ast);
+    if (cached) return cached;
+  }
   const parents = new Map();
   const scopeOfNode = new Map();
   const resolved = new Map();
@@ -336,7 +514,7 @@ function analyzeScopes(ast) {
     return root;
   }
 
-  return {
+  const info = {
     ast,
     allNames,
     bindings,
@@ -353,6 +531,8 @@ function analyzeScopes(ast) {
     scopeAt,
     isStrictAt: (node) => scopeAt(node).strict,
   };
+  if (ast && typeof ast === 'object') SCOPE_INFO_CACHE.set(ast, info);
+  return info;
 }
 
 // True when the binding holds one value for its whole lifetime.
@@ -1615,10 +1795,12 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
 
 module.exports = Object.freeze({
   isAstNode,
+  childKeys,
   traverse,
   isFunctionNode,
   collectPatternIdentifiers,
   hasUseStrictDirective,
+  parseAndAnalyze,
   analyzeScopes,
   isSingleAssignment,
   usesFunctionContext,

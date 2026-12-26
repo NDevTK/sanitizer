@@ -48,12 +48,6 @@ function upperBoundPoint(points, lo, hi, line, col) {
   return l;
 }
 
-function locContainsNode(outer, inner) {
-  if (!outer || !inner || !outer.loc || !inner.loc) return false;
-  return cmpPos(outer.loc.start.line, outer.loc.start.column, inner.loc.start.line, inner.loc.start.column) <= 0 &&
-    cmpPos(inner.loc.end.line, inner.loc.end.column, outer.loc.end.line, outer.loc.end.column) <= 0;
-}
-
 function nodeLocation(file, node) {
   const s = (node && node.loc && node.loc.start) || { line: 0, column: 0 };
   const e = (node && node.loc && node.loc.end) || s;
@@ -167,7 +161,6 @@ module.exports = Object.freeze({
   cmpPos,
   lowerBoundPoint,
   upperBoundPoint,
-  locContainsNode,
   nodeLocation,
   snippetForNode,
   inferFunctionName,

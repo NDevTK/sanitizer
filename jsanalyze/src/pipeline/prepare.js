@@ -414,11 +414,13 @@ function extractCssImports(cssText) {
 // are tokenised exactly as the grammar reads them. The stream never throws:
 // for a file that does not parse it ends where the parser stopped (the parse
 // error itself is reported when the file is built).
+const ES_MODULE_KW_RE = /(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/;
+const CJS_REQ_KW_RE = /(?:^|[^A-Za-z0-9_$])require(?![A-Za-z0-9_$])/;
+
 function scanStaticModuleSpecifiers(src, fn, opts) {
   const specs = [];
   const includeRequire = !!(opts && opts.includeRequire);
-  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0 &&
-      (!includeRequire || src.indexOf('require') < 0))) {
+  if (!src || (!ES_MODULE_KW_RE.test(src) && (!includeRequire || !CJS_REQ_KW_RE.test(src)))) {
     return specs;
   }
   const quoteAt = (pos) => (typeof pos === 'number' && src[pos] === "'" ? "'" : '"');
@@ -649,7 +651,7 @@ function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolve
 }
 
 function hasTopLevelEsModuleSyntax(src, fn) {
-  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return false;
+  if (!src || !ES_MODULE_KW_RE.test(src)) return false;
   const lex = createTokenStream(src, fn);
   let depth = 0;
   let prevLabel = null;

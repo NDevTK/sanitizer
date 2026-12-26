@@ -134,7 +134,6 @@
 
 const { analyze, html, external, ast: AST } = require('../src/index.js');
 const { assertPlainOptions, isTrace, extractAnalyzeOptions, checkAborted } = require('./shared.js');
-const HtmlTemplates = require('./html-templates.js');
 const EditTree = require('./dom-convert/edit-tree.js');
 const {
   jsSingleQuote,
@@ -341,14 +340,26 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const usedPaths = new Set(keys);
 
   const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
+  const parsedJsByPath = new Map();
+  const parseFileOnce = (src, filePath) => {
+    if (typeof src !== 'string') return null;
+    const isMod = scriptKinds[filePath] === 'module' || /\.mjs$/i.test(filePath);
+    const sourceType = isMod ? 'module' : 'script';
+    const prev = parsedJsByPath.get(filePath);
+    if (prev && prev.src === src && prev.sourceType === sourceType) return prev;
+    const res = AST.parseAndAnalyze(src, filePath, { trace: options.trace, sourceType });
+    const entry = res ? { src, sourceType, ast: res.ast, scopes: res.scopes } : null;
+    if (entry) parsedJsByPath.set(filePath, entry);
+    return entry;
+  };
   const initialReservedNames = new Set();
   for (const p of jsPaths) {
     pendingJs[p] = files[p];
-    try {
-      const sc = AST.analyzeScopes(HtmlTemplates.parseAst(files[p], p, null));
-      for (const [name, b] of sc.rootScope.vars) { if (b) initialReservedNames.add(name); }
-      for (const name of sc.unresolved.keys()) initialReservedNames.add(name);
-    } catch (_) { /* unparsable file: nothing to reserve */ }
+    const parsed = parseFileOnce(files[p], p);
+    if (parsed && parsed.scopes) {
+      for (const [name, b] of parsed.scopes.rootScope.vars) { if (b) initialReservedNames.add(name); }
+      for (const name of parsed.scopes.unresolved.keys()) initialReservedNames.add(name);
+    }
   }
 
   for (const page of htmlPaths) {
@@ -411,6 +422,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const remoteKey = outcome.resolvedUrl || srcAttr.value;
           const vendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
+          noteScriptKind(vendorPath, isMod ? 'module'
+            : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
+              : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
           if (!vendoredPaths.has(vendorPath)) {
             vendoredPaths.add(vendorPath);
             vendorUrlByPath[vendorPath] = remoteKey;
@@ -454,7 +468,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (scannedModules.has(curPath)) continue;
       scannedModules.add(curPath);
       const src = pendingJs[curPath];
-      if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
+      if (!src || !/(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/.test(src)) continue;
       const fromRef = vendorUrlByPath[curPath] || curPath;
       const curDir = dirOf(curPath);
       const specEdits = [];
@@ -472,6 +486,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const remoteKey = outcome.resolvedUrl || spec;
           const depVendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
+          noteScriptKind(depVendorPath, 'module');
           if (!vendoredPaths.has(depVendorPath)) {
             vendoredPaths.add(depVendorPath);
             vendorUrlByPath[depVendorPath] = remoteKey;
@@ -580,11 +595,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
   // global scope.
   const reservedNames = new Set();
   for (const p of Object.keys(pendingJs)) {
-    try {
-      const sc = AST.analyzeScopes(HtmlTemplates.parseAst(pendingJs[p], p, null));
-      for (const [name, b] of sc.rootScope.vars) { if (b) reservedNames.add(name); }
-      for (const name of sc.unresolved.keys()) reservedNames.add(name);
-    } catch (_) { /* unparsable file: nothing to reserve */ }
+    const parsed = parseFileOnce(pendingJs[p], p);
+    if (parsed && parsed.scopes) {
+      for (const [name, b] of parsed.scopes.rootScope.vars) { if (b) reservedNames.add(name); }
+      for (const name of parsed.scopes.unresolved.keys()) reservedNames.add(name);
+    }
   }
   const mergedIds = Object.create(null);
   for (const hp of htmlPaths) {
@@ -867,6 +882,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (src == null) continue;
       const converted = convertJsFileDetailed(src, trace, jsPath, {
         reservedNames,
+        preParsed: parsedJsByPath.get(jsPath) || null,
         pageElements: { ids: project.page ? (pageIds[project.page] || mergedIds) : mergedIds },
         scriptKind: scriptKinds[jsPath] || (htmlPaths.length > 0 && !project.page ? null : 'classic'),
         untrustedUrlSchemes: options.untrustedUrlSchemes,

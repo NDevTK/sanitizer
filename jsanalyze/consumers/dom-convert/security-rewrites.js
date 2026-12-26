@@ -186,11 +186,47 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     return loc.file === filename;
   };
 
-  // Assignment / call nodes by source span.
+  // Assignment / call nodes by source span + single-pass candidate collection
+  // so large files are never walked 8 separate times when sinks are absent.
   const nodeBySpan = new Map();
+  const evalFuncNodes = [];
+  const docWriteNodes = [];
+  const libHtmlNodes = [];
+  const computedHtmlAssigns = [];
+  let hasSetAttrCall = false;
+  let hasStyleCreateCall = false;
+  let hasHtmlPropAssign = false;
+  let hasHtmlSinkCall = false;
   AST.traverse(fc.ast, (node) => {
-    if (node.type === 'AssignmentExpression' || node.type === 'CallExpression' || node.type === 'NewExpression') {
+    const t = node.type;
+    if (t === 'AssignmentExpression') {
       nodeBySpan.set(node.start + ':' + node.end, node);
+      const lhs = node.left;
+      if (lhs && lhs.type === 'MemberExpression') {
+        const m = AST.memberName(lhs);
+        if (m === 'innerHTML' || m === 'outerHTML') {
+          hasHtmlPropAssign = true;
+          if (lhs.computed) computedHtmlAssigns.push({ node, name: m });
+        }
+      }
+      return;
+    }
+    if (t === 'CallExpression' || t === 'NewExpression') {
+      nodeBySpan.set(node.start + ':' + node.end, node);
+      const cal = node.callee;
+      if (cal && cal.type === 'Identifier' && (cal.name === 'eval' || cal.name === 'Function')) {
+        evalFuncNodes.push(node);
+      } else if (t === 'CallExpression' && cal && cal.type === 'MemberExpression') {
+        const m = AST.memberName(cal);
+        if (m === 'setAttribute' || m === 'setAttributeNS') hasSetAttrCall = true;
+        else if (m === 'createElement' || m === 'createElementNS') hasStyleCreateCall = true;
+        else if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'createContextualFragment') hasHtmlSinkCall = true;
+        else if (m === 'write' || m === 'writeln') docWriteNodes.push({ node, name: m });
+        else if (!cal.computed && cal.property && cal.property.name === 'html' && node.arguments.length === 1 &&
+            !AST.isFunctionNode(node.arguments[0])) {
+          libHtmlNodes.push(node);
+        }
+      }
     }
   });
   const nodeAt = (pos, endPos) => nodeBySpan.get(pos + ':' + endPos) ||
@@ -1073,7 +1109,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Priority 3: Uncalled/exported `el.setAttribute('style', ...)` fallback.
-  const astStyleAttrs = HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache);
+  const astStyleAttrs = hasSetAttrCall ? HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache) : [];
   for (const sc of astStyleAttrs) {
     if (inHelper(sc.pos)) continue;
     secOps.push({
@@ -1130,17 +1166,16 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   for (const op of secOps) op.run();
 
   // eval / Function in code the engine did not walk.
-  AST.traverse(fc.ast, (node) => {
-    if (inHelper(node.start)) return false;
-    if (node.type !== 'CallExpression' && node.type !== 'NewExpression') return;
+  for (let ei = 0; ei < evalFuncNodes.length; ei++) {
+    const node = evalFuncNodes[ei];
+    if (inHelper(node.start)) continue;
     const cal = node.callee;
-    if (!cal || cal.type !== 'Identifier' || (cal.name !== 'eval' && cal.name !== 'Function')) return;
-    if (fc.scopes.resolve(cal) !== null) return;
-    if (node.type === 'NewExpression' && cal.name !== 'Function') return;
-    if (callBySpan[node.start + ':' + node.end]) return;
+    if (fc.scopes.resolve(cal) !== null) continue;
+    if (node.type === 'NewExpression' && cal.name !== 'Function') continue;
+    if (callBySpan[node.start + ':' + node.end]) continue;
     fc.diag('unconverted', 'unanalysed-code-evaluation', node,
       cal.name + ' call in code the analysis did not reach was left unchanged', { sink: cal.name });
-  });
+  }
 
   // --- Stage B: Self-contained `HTMLStyleElement` injections (TypeDB-driven) ---
   // Derive `styleCreateSpans`, `textNodeCreateSpans`, `domAppendSpans`, and
@@ -1171,12 +1206,14 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (eff && eff.kind === 'dom-text-create') textNodeCreateSpans.add(ck);
     if (res.targetType && (res.prop === 'appendChild' || res.prop === 'append')) domAppendSpans.add(ck);
   }
-  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache, {
-    styleCreateSpans,
-    textNodeCreateSpans,
-    domAppendSpans,
-    walkedCallSpans,
-  });
+  const styleInjections = (hasStyleCreateCall || styleCreateSpans.size > 0)
+    ? HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache, {
+        styleCreateSpans,
+        textNodeCreateSpans,
+        domAppendSpans,
+        walkedCallSpans,
+      })
+    : [];
   const styleOwnedInnerHtmlSpans = new Set();
   for (const inj of styleInjections) {
     // Skip any <style> element that receives tainted/blocked CSS writes so
@@ -1233,7 +1270,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // --- Stage C: HTML sinks → DOM construction ------------------------------
   const sites = [];
   const siteKeys = new Set();
-  for (const s of HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache)) {
+  const astAssignments = hasHtmlPropAssign ? HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache) : [];
+  for (const s of astAssignments) {
     if (s.kind !== 'innerHTML' && s.kind !== 'outerHTML') continue;
     if (inHelper(s.pos)) continue;
     const key = s.pos + ':' + s.endPos;
@@ -1269,7 +1307,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
-  for (const ac of HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache)) {
+  const astHtmlSinkCalls = hasHtmlSinkCall ? HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache) : [];
+  for (const ac of astHtmlSinkCalls) {
     const key = ac.pos + ':' + ac.endPos;
     if (htmlCallKinds.has(key) || inHelper(ac.pos)) continue;
     if (walkedNonDomCallSites.has(key)) {
@@ -1281,16 +1320,14 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     htmlCallKinds.set(key, ac.methodName);
   }
   // document.write in code the engine did not walk.
-  AST.traverse(fc.ast, (node) => {
-    if (node.type !== 'CallExpression' || !node.callee || node.callee.type !== 'MemberExpression') return;
-    const m = AST.memberName(node.callee);
-    if (m !== 'write' && m !== 'writeln') return;
+  for (let di = 0; di < docWriteNodes.length; di++) {
+    const { node, name: m } = docWriteNodes[di];
     const o = node.callee.object;
-    if (!o || o.type !== 'Identifier' || o.name !== 'document' || fc.scopes.resolve(o) !== null) return;
+    if (!o || o.type !== 'Identifier' || o.name !== 'document' || fc.scopes.resolve(o) !== null) continue;
     const key = node.start + ':' + node.end;
-    if (htmlCallKinds.has(key) || walkedNonDomCallSites.has(key)) return;
+    if (htmlCallKinds.has(key) || walkedNonDomCallSites.has(key)) continue;
     htmlCallKinds.set(key, m);
-  });
+  }
   for (const [key, kind] of htmlCallKinds) {
     if (siteKeys.has(key) || handledSinkSpans.has(key)) continue;
     siteKeys.add(key);
@@ -1409,27 +1446,22 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Recognised HTML sinks this converter has no model for.
-  AST.traverse(fc.ast, (node) => {
-    if (inHelper(node.start)) return false;
-    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'MemberExpression' &&
-        !node.callee.computed && node.callee.property.name === 'html' && node.arguments.length === 1 &&
-        !AST.isFunctionNode(node.arguments[0])) {
-      const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
-      if (lit === null || /[<&]/.test(lit)) {
-        fc.diag('unconverted', 'library-html-call', node,
-          '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
-          { sink: '.html()' });
-      }
+  for (let li = 0; li < libHtmlNodes.length; li++) {
+    const node = libHtmlNodes[li];
+    if (inHelper(node.start)) continue;
+    const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
+    if (lit === null || /[<&]/.test(lit)) {
+      fc.diag('unconverted', 'library-html-call', node,
+        '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
+        { sink: '.html()' });
     }
-    if (node.type === 'AssignmentExpression' && node.left && node.left.type === 'MemberExpression' &&
-        node.left.computed) {
-      const m = AST.memberName(node.left);
-      if (m === 'innerHTML' || m === 'outerHTML') {
-        fc.diag('unconverted', 'computed-property', node,
-          m + ' written through a computed property access was left unchanged', { sink: m });
-      }
-    }
-  });
+  }
+  for (let ci = 0; ci < computedHtmlAssigns.length; ci++) {
+    const { node, name: m } = computedHtmlAssigns[ci];
+    if (inHelper(node.start)) continue;
+    fc.diag('unconverted', 'computed-property', node,
+      m + ' written through a computed property access was left unchanged', { sink: m });
+  }
 
   // Composition checks that had to wait for a helper twin to be complete.
   for (const chk of fc.deferredChecks) {

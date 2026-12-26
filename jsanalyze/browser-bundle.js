@@ -540,37 +540,183 @@ const {
 
 const AST_SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range', 'parent']);
 
+// Static child-key table per ESTree ES2025 node type in canonical traversal
+// order, eliminating `Object.keys(node)` array allocations on every AST node.
+// Unknown node types fall back cleanly to filtered `Object.keys(node)`.
+const EMPTY_KEYS = Object.freeze([]);
+const ESTREE_CHILD_KEYS = Object.freeze(Object.assign(Object.create(null), {
+  Program: Object.freeze(['body']),
+  BlockStatement: Object.freeze(['body']),
+  StaticBlock: Object.freeze(['body']),
+  ExpressionStatement: Object.freeze(['expression']),
+  EmptyStatement: EMPTY_KEYS,
+  DebuggerStatement: EMPTY_KEYS,
+  ThisExpression: EMPTY_KEYS,
+  Super: EMPTY_KEYS,
+  Literal: EMPTY_KEYS,
+  Identifier: EMPTY_KEYS,
+  PrivateIdentifier: EMPTY_KEYS,
+  TemplateElement: EMPTY_KEYS,
+  ReturnStatement: Object.freeze(['argument']),
+  ThrowStatement: Object.freeze(['argument']),
+  BreakStatement: Object.freeze(['label']),
+  ContinueStatement: Object.freeze(['label']),
+  LabeledStatement: Object.freeze(['label', 'body']),
+  WithStatement: Object.freeze(['object', 'body']),
+  IfStatement: Object.freeze(['test', 'consequent', 'alternate']),
+  SwitchStatement: Object.freeze(['discriminant', 'cases']),
+  SwitchCase: Object.freeze(['test', 'consequent']),
+  WhileStatement: Object.freeze(['test', 'body']),
+  DoWhileStatement: Object.freeze(['body', 'test']),
+  ForStatement: Object.freeze(['init', 'test', 'update', 'body']),
+  ForInStatement: Object.freeze(['left', 'right', 'body']),
+  ForOfStatement: Object.freeze(['left', 'right', 'body']),
+  TryStatement: Object.freeze(['block', 'handler', 'finalizer']),
+  CatchClause: Object.freeze(['param', 'body']),
+  VariableDeclaration: Object.freeze(['declarations']),
+  VariableDeclarator: Object.freeze(['id', 'init']),
+  FunctionDeclaration: Object.freeze(['id', 'params', 'body']),
+  FunctionExpression: Object.freeze(['id', 'params', 'body']),
+  ArrowFunctionExpression: Object.freeze(['params', 'body']),
+  ClassDeclaration: Object.freeze(['id', 'superClass', 'body']),
+  ClassExpression: Object.freeze(['id', 'superClass', 'body']),
+  ClassBody: Object.freeze(['body']),
+  MethodDefinition: Object.freeze(['key', 'value']),
+  PropertyDefinition: Object.freeze(['key', 'value']),
+  Property: Object.freeze(['key', 'value']),
+  ObjectExpression: Object.freeze(['properties']),
+  ObjectPattern: Object.freeze(['properties']),
+  ArrayExpression: Object.freeze(['elements']),
+  ArrayPattern: Object.freeze(['elements']),
+  RestElement: Object.freeze(['argument']),
+  SpreadElement: Object.freeze(['argument']),
+  AssignmentPattern: Object.freeze(['left', 'right']),
+  AssignmentExpression: Object.freeze(['left', 'right']),
+  BinaryExpression: Object.freeze(['left', 'right']),
+  LogicalExpression: Object.freeze(['left', 'right']),
+  UnaryExpression: Object.freeze(['argument']),
+  UpdateExpression: Object.freeze(['argument']),
+  AwaitExpression: Object.freeze(['argument']),
+  YieldExpression: Object.freeze(['argument']),
+  ConditionalExpression: Object.freeze(['test', 'consequent', 'alternate']),
+  SequenceExpression: Object.freeze(['expressions']),
+  MemberExpression: Object.freeze(['object', 'property']),
+  CallExpression: Object.freeze(['callee', 'arguments']),
+  NewExpression: Object.freeze(['callee', 'arguments']),
+  ChainExpression: Object.freeze(['expression']),
+  TemplateLiteral: Object.freeze(['quasis', 'expressions']),
+  TaggedTemplateExpression: Object.freeze(['tag', 'quasi']),
+  MetaProperty: Object.freeze(['meta', 'property']),
+  ImportExpression: Object.freeze(['source', 'options']),
+  ImportDeclaration: Object.freeze(['specifiers', 'source', 'attributes']),
+  ImportSpecifier: Object.freeze(['imported', 'local']),
+  ImportDefaultSpecifier: Object.freeze(['local']),
+  ImportNamespaceSpecifier: Object.freeze(['local']),
+  ImportAttribute: Object.freeze(['key', 'value']),
+  ExportNamedDeclaration: Object.freeze(['declaration', 'specifiers', 'source', 'attributes']),
+  ExportDefaultDeclaration: Object.freeze(['declaration']),
+  ExportAllDeclaration: Object.freeze(['exported', 'source', 'attributes']),
+  ExportSpecifier: Object.freeze(['local', 'exported']),
+}));
+
+function childKeys(node) {
+  if (!node || typeof node !== 'object') return EMPTY_KEYS;
+  const known = ESTREE_CHILD_KEYS[node.type];
+  if (known !== undefined) return known;
+  const raw = Object.keys(node);
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!AST_SKIP_KEYS.has(raw[i])) out.push(raw[i]);
+  }
+  return out;
+}
+
 function isAstNode(v) {
   return !!v && typeof v === 'object' && typeof v.type === 'string';
 }
 
-// traverse(root, enter, leave?) — iterative pre/post-order walk. `enter` may
-// return false to skip a node's children.
+// traverse(root, enter, leave?) — iterative pre/post-order walk using flat
+// parallel stacks and static ESTree child-key lookup (zero per-node frame
+// objects or `Object.keys` allocations). `enter` may return false to skip a
+// node's children.
 function traverse(root, enter, leave) {
   if (!isAstNode(root)) return;
-  const stack = [{ node: root, parent: null, key: null, index: -1, phase: 0 }];
-  while (stack.length > 0) {
-    const fr = stack.pop();
-    if (fr.phase === 1) {
-      if (leave) leave(fr.node, fr.parent, fr.key, fr.index);
+  const nodeStack = [root];
+  const parentStack = [null];
+  const keyStack = [null];
+  const idxStack = [-1];
+  if (!leave) {
+    while (nodeStack.length > 0) {
+      const node = nodeStack.pop();
+      const parent = parentStack.pop();
+      const key = keyStack.pop();
+      const index = idxStack.pop();
+      if (enter(node, parent, key, index) === false) continue;
+      const keys = childKeys(node);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const k = keys[ki];
+        const child = node[k];
+        if (!child || typeof child !== 'object') continue;
+        if (Array.isArray(child)) {
+          for (let ci = child.length - 1; ci >= 0; ci--) {
+            const elem = child[ci];
+            if (isAstNode(elem)) {
+              nodeStack.push(elem);
+              parentStack.push(node);
+              keyStack.push(k);
+              idxStack.push(ci);
+            }
+          }
+        } else if (isAstNode(child)) {
+          nodeStack.push(child);
+          parentStack.push(node);
+          keyStack.push(k);
+          idxStack.push(-1);
+        }
+      }
+    }
+    return;
+  }
+  const phaseStack = [0];
+  while (nodeStack.length > 0) {
+    const node = nodeStack.pop();
+    const parent = parentStack.pop();
+    const key = keyStack.pop();
+    const index = idxStack.pop();
+    const phase = phaseStack.pop();
+    if (phase === 1) {
+      leave(node, parent, key, index);
       continue;
     }
-    const node = fr.node;
-    const descend = enter(node, fr.parent, fr.key, fr.index);
-    if (leave) stack.push({ node, parent: fr.parent, key: fr.key, index: fr.index, phase: 1 });
+    const descend = enter(node, parent, key, index);
+    nodeStack.push(node);
+    parentStack.push(parent);
+    keyStack.push(key);
+    idxStack.push(index);
+    phaseStack.push(1);
     if (descend === false) continue;
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (AST_SKIP_KEYS.has(key)) continue;
-      const child = node[key];
+      const k = keys[ki];
+      const child = node[k];
       if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
-          if (isAstNode(child[ci])) stack.push({ node: child[ci], parent: node, key, index: ci, phase: 0 });
+          const elem = child[ci];
+          if (isAstNode(elem)) {
+            nodeStack.push(elem);
+            parentStack.push(node);
+            keyStack.push(k);
+            idxStack.push(ci);
+            phaseStack.push(0);
+          }
         }
       } else if (isAstNode(child)) {
-        stack.push({ node: child, parent: node, key, index: -1, phase: 0 });
+        nodeStack.push(child);
+        parentStack.push(node);
+        keyStack.push(k);
+        idxStack.push(-1);
+        phaseStack.push(0);
       }
     }
   }
@@ -606,7 +752,39 @@ function hasUseStrictDirective(body) {
   return false;
 }
 
+const SCOPE_INFO_CACHE = new WeakMap();
+const TRACE_PARSED_UNIT_CACHE = new WeakMap();
+
+// Parse `source` (via non-throwing `tryParse`) and compute its lexical
+// `analyzeScopes(ast)`, memoizing per `(trace, sourceType, source)` in a
+// Trace-scoped `WeakMap` so `deadCode`, `attackerSlice`, and `domConvert`
+// sharing the same Trace parse and scope-analyze each file at most once.
+function parseAndAnalyze(source, filename, options) {
+  if (typeof source !== 'string') return null;
+  const opts = options || {};
+  const sourceType = opts.sourceType === 'module' ? 'module' : 'script';
+  const trace = (opts.trace && typeof opts.trace === 'object') ? opts.trace : null;
+  let bucket = null;
+  if (trace) {
+    let perTrace = TRACE_PARSED_UNIT_CACHE.get(trace);
+    if (!perTrace) {
+      perTrace = { script: new Map(), module: new Map() };
+      TRACE_PARSED_UNIT_CACHE.set(trace, perTrace);
+    }
+    bucket = sourceType === 'module' ? perTrace.module : perTrace.script;
+    if (bucket.has(source)) return bucket.get(source);
+  }
+  const ast = tryParse(source, filename || '<input>.js', sourceType === 'module' ? { sourceType: 'module' } : undefined);
+  const res = ast ? { ast, scopes: analyzeScopes(ast) } : null;
+  if (bucket) bucket.set(source, res);
+  return res;
+}
+
 function analyzeScopes(ast) {
+  if (ast && typeof ast === 'object') {
+    const cached = SCOPE_INFO_CACHE.get(ast);
+    if (cached) return cached;
+  }
   const parents = new Map();
   const scopeOfNode = new Map();
   const resolved = new Map();
@@ -852,7 +1030,7 @@ function analyzeScopes(ast) {
     return root;
   }
 
-  return {
+  const info = {
     ast,
     allNames,
     bindings,
@@ -869,6 +1047,8 @@ function analyzeScopes(ast) {
     scopeAt,
     isStrictAt: (node) => scopeAt(node).strict,
   };
+  if (ast && typeof ast === 'object') SCOPE_INFO_CACHE.set(ast, info);
+  return info;
 }
 
 // True when the binding holds one value for its whole lifetime.
@@ -2131,10 +2311,12 @@ function findPropertyAccesses(scopeInfoOrAst, targetName, opts) {
 
 module.exports = Object.freeze({
   isAstNode,
+  childKeys,
   traverse,
   isFunctionNode,
   collectPatternIdentifiers,
   hasUseStrictDirective,
+  parseAndAnalyze,
   analyzeScopes,
   isSingleAssignment,
   usesFunctionContext,
@@ -2167,7 +2349,6 @@ module.exports = Object.freeze({
 
 'use strict';
 
-const { tryParse } = require('./parse.js');
 const AST = require('./ast-scope.js');
 const {
   cmpPos,
@@ -2428,11 +2609,9 @@ function effectiveStatementBounds(stmtNode, loc, isCompoundHeader) {
         }
         continue;
       }
-      const keys = Object.keys(cur);
+      const keys = AST.childKeys(cur);
       for (let ki = keys.length - 1; ki >= 0; ki--) {
-        const k = keys[ki];
-        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-        const child = cur[k];
+        const child = cur[keys[ki]];
         if (!child || typeof child !== 'object') continue;
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -2594,7 +2773,7 @@ function findEnclosingStatementAndFn(node, scopeInfo) {
   return { stmtNode, stmtIsCompoundHeader, fnNode };
 }
 
-function analyzeUnitForSlice(unit, filePointMap, opts) {
+function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
   const source = unit.source || '';
   const lines = source.length > 0 ? source.split(/\r?\n/) : [];
   const totalLines = lines.length;
@@ -2610,8 +2789,11 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
       escapeIds: new Set(),
     };
   }
-  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
-  const tree = tryParse(source, unit.file, parseOpts);
+  const parsed = AST.parseAndAnalyze(source, unit.file, {
+    trace,
+    sourceType: unit.isModule ? 'module' : 'script',
+  });
+  const tree = parsed ? parsed.ast : null;
   if (!tree || !tree.loc || !tree.loc.start || !tree.loc.end) {
     return {
       totalLines,
@@ -2624,7 +2806,7 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
       escapeIds: new Set(),
     };
   }
-  const scopeInfo = AST.analyzeScopes(tree);
+  const scopeInfo = parsed.scopes;
   const points = Array.from(filePointMap.values());
   points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
 
@@ -2706,11 +2888,9 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
         continue;
       }
       dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
-      const keys = Object.keys(node);
+      const keys = AST.childKeys(node);
       for (let ki = keys.length - 1; ki >= 0; ki--) {
-        const k = keys[ki];
-        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-        const child = node[k];
+        const child = node[keys[ki]];
         if (!child || typeof child !== 'object') continue;
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -2877,7 +3057,7 @@ function attackerSlice(trace, options) {
       };
       perFileAcc.set(unit.file, fAcc);
     }
-    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts);
+    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts, trace);
     for (let j = 0; j < res.functions.length; j++) {
       allFunctions.push(res.functions[j]);
       fAcc.functionCount++;
@@ -3186,14 +3366,12 @@ module.exports = Object.freeze({
 
 'use strict';
 
-const { tryParse } = require('./parse.js');
 const AST = require('./ast-scope.js');
 const {
   SOUNDNESS_BLOCKING_REASONS: DEAD_CODE_BLOCKING_REASONS,
   cmpPos,
   lowerBoundPoint,
   upperBoundPoint,
-  locContainsNode,
   nodeLocation,
   snippetForNode,
   inferFunctionName,
@@ -3226,13 +3404,16 @@ function indexTraceReachability(trace) {
   return byFile;
 }
 
-function analyzeUnit(unit, fileReachPoints, soundness, opts) {
+function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
   const findings = [];
   if (!unit.source || unit.source.trim().length === 0) return findings;
-  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
-  const tree = tryParse(unit.source, unit.file, parseOpts);
-  if (!tree) return findings;
-  const scopeInfo = AST.analyzeScopes(tree);
+  const parsed = AST.parseAndAnalyze(unit.source, unit.file, {
+    trace,
+    sourceType: unit.isModule ? 'module' : 'script',
+  });
+  if (!parsed) return findings;
+  const tree = parsed.ast;
+  const scopeInfo = parsed.scopes;
 
   const reachConfidence = soundness.provablyComplete ? 'provably-dead' : 'assumed-dead';
   const reachBlockingIds = soundness.provablyComplete ? Object.freeze([]) : soundness.blockingIds;
@@ -3277,11 +3458,9 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
           continue;
         }
         dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
-        const keys = Object.keys(node);
+        const keys = AST.childKeys(node);
         for (let ki = keys.length - 1; ki >= 0; ki--) {
-          const k = keys[ki];
-          if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-          const child = node[k];
+          const child = node[keys[ki]];
           if (!child || typeof child !== 'object') continue;
           if (Array.isArray(child)) {
             for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -3307,11 +3486,15 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
     return c.unreach > 0 && c.reach === 0;
   };
 
-  const coveredNodes = [];
+  const coveredNodeSet = new Set();
   const deadFnBindings = new Set();
   const isInsideCovered = (node) => {
-    for (let i = 0; i < coveredNodes.length; i++) {
-      if (locContainsNode(coveredNodes[i], node)) return true;
+    if (coveredNodeSet.size === 0) return false;
+    for (let cur = node; cur; ) {
+      if (coveredNodeSet.has(cur)) return true;
+      const link = scopeInfo.link(cur);
+      if (!link || !link.parent) break;
+      cur = link.parent;
     }
     return false;
   };
@@ -3355,7 +3538,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
           reachBlockingIds,
           node
         );
-        coveredNodes.push(node);
+        coveredNodeSet.add(node);
         continue;
       }
       stack.push({ node: node.body, parent: node });
@@ -3369,7 +3552,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
         if (node.alternate) {
           if (altDead) {
             pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
-            coveredNodes.push(node.alternate);
+            coveredNodeSet.add(node.alternate);
           } else {
             stack.push({ node: node.alternate, parent: node });
           }
@@ -3377,7 +3560,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
         if (node.consequent) {
           if (consDead) {
             pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
-            coveredNodes.push(node.consequent);
+            coveredNodeSet.add(node.consequent);
           } else {
             stack.push({ node: node.consequent, parent: node });
           }
@@ -3404,14 +3587,14 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
             reachBlockingIds,
             node
           );
-          coveredNodes.push(node);
+          coveredNodeSet.add(node);
           continue;
         }
       }
 
       if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
         pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
-        coveredNodes.push(node);
+        coveredNodeSet.add(node);
         continue;
       }
 
@@ -3419,7 +3602,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
            node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
           node.body && isDeadNode(node.body)) {
         pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
-        coveredNodes.push(node.body);
+        coveredNodeSet.add(node.body);
         if (node.init) stack.push({ node: node.init, parent: node });
         if (node.test) stack.push({ node: node.test, parent: node });
         if (node.right) stack.push({ node: node.right, parent: node });
@@ -3435,7 +3618,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
         if (!AST.isAstNode(stmt)) continue;
         if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
           pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
-          coveredNodes.push(stmt);
+          coveredNodeSet.add(stmt);
           continue;
         }
         stack.push({ node: stmt, parent: node });
@@ -3443,11 +3626,9 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
       continue;
     }
 
-    const keys = Object.keys(node);
+    const keys = AST.childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const k = keys[ki];
-      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-      const child = node[k];
+      const child = node[keys[ki]];
       if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -3466,6 +3647,14 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
       includeParams: false,
       includeDestructuredParams: true,
     });
+    const bindingBySpan = new Map();
+    for (let bi = 0; bi < scopeInfo.bindings.length; bi++) {
+      const cand = scopeInfo.bindings[bi];
+      if (cand && cand.idNode && typeof cand.idNode.start === 'number') {
+        const spanKey = cand.idNode.start + ':' + cand.idNode.end + ':' + cand.name;
+        if (!bindingBySpan.has(spanKey)) bindingBySpan.set(spanKey, cand);
+      }
+    }
     const exportedNames = new Set();
     for (let i = 0; i < (tree.body || []).length; i++) {
       const st = tree.body[i];
@@ -3492,15 +3681,7 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts) {
       const u = unused[i];
       if (opts.ignoreUnderscore && u.name.startsWith('_')) continue;
       if (u.kind === 'fn-name') continue;
-      let bindingObj = null;
-      for (let bi = 0; bi < scopeInfo.bindings.length; bi++) {
-        const cand = scopeInfo.bindings[bi];
-        if (cand.name === u.name && cand.idNode &&
-            cand.idNode.start === u.start && cand.idNode.end === u.end) {
-          bindingObj = cand;
-          break;
-        }
-      }
+      const bindingObj = bindingBySpan.get(u.start + ':' + u.end + ':' + u.name) || null;
       if (!bindingObj) continue;
       if (deadFnBindings.has(bindingObj)) continue;
       const isTopLevel = bindingObj.scope === scopeInfo.rootScope;
@@ -3560,7 +3741,7 @@ function deadCode(trace, options) {
   const findings = [];
   for (let i = 0; i < units.length; i++) {
     const unit = units[i];
-    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts);
+    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts, trace);
     for (let j = 0; j < unitFindings.length; j++) findings.push(unitFindings[j]);
   }
 
@@ -25378,12 +25559,6 @@ function upperBoundPoint(points, lo, hi, line, col) {
   return l;
 }
 
-function locContainsNode(outer, inner) {
-  if (!outer || !inner || !outer.loc || !inner.loc) return false;
-  return cmpPos(outer.loc.start.line, outer.loc.start.column, inner.loc.start.line, inner.loc.start.column) <= 0 &&
-    cmpPos(inner.loc.end.line, inner.loc.end.column, outer.loc.end.line, outer.loc.end.column) <= 0;
-}
-
 function nodeLocation(file, node) {
   const s = (node && node.loc && node.loc.start) || { line: 0, column: 0 };
   const e = (node && node.loc && node.loc.end) || s;
@@ -25497,7 +25672,6 @@ module.exports = Object.freeze({
   cmpPos,
   lowerBoundPoint,
   upperBoundPoint,
-  locContainsNode,
   nodeLocation,
   snippetForNode,
   inferFunctionName,
@@ -67380,11 +67554,13 @@ function extractCssImports(cssText) {
 // are tokenised exactly as the grammar reads them. The stream never throws:
 // for a file that does not parse it ends where the parser stopped (the parse
 // error itself is reported when the file is built).
+const ES_MODULE_KW_RE = /(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/;
+const CJS_REQ_KW_RE = /(?:^|[^A-Za-z0-9_$])require(?![A-Za-z0-9_$])/;
+
 function scanStaticModuleSpecifiers(src, fn, opts) {
   const specs = [];
   const includeRequire = !!(opts && opts.includeRequire);
-  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0 &&
-      (!includeRequire || src.indexOf('require') < 0))) {
+  if (!src || (!ES_MODULE_KW_RE.test(src) && (!includeRequire || !CJS_REQ_KW_RE.test(src)))) {
     return specs;
   }
   const quoteAt = (pos) => (typeof pos === 'number' && src[pos] === "'" ? "'" : '"');
@@ -67615,7 +67791,7 @@ function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolve
 }
 
 function hasTopLevelEsModuleSyntax(src, fn) {
-  if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) return false;
+  if (!src || !ES_MODULE_KW_RE.test(src)) return false;
   const lex = createTokenStream(src, fn);
   let depth = 0;
   let prevLabel = null;
@@ -172292,7 +172468,6 @@ module.exports = Object.freeze({
 
 const { analyze, html, external, ast: AST } = require('../src/index.js');
 const { assertPlainOptions, isTrace, extractAnalyzeOptions, checkAborted } = require('./shared.js');
-const HtmlTemplates = require('./html-templates.js');
 const EditTree = require('./dom-convert/edit-tree.js');
 const {
   jsSingleQuote,
@@ -172499,14 +172674,26 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const usedPaths = new Set(keys);
 
   const jsPaths = keys.filter(p => /\.m?js$/i.test(p));
+  const parsedJsByPath = new Map();
+  const parseFileOnce = (src, filePath) => {
+    if (typeof src !== 'string') return null;
+    const isMod = scriptKinds[filePath] === 'module' || /\.mjs$/i.test(filePath);
+    const sourceType = isMod ? 'module' : 'script';
+    const prev = parsedJsByPath.get(filePath);
+    if (prev && prev.src === src && prev.sourceType === sourceType) return prev;
+    const res = AST.parseAndAnalyze(src, filePath, { trace: options.trace, sourceType });
+    const entry = res ? { src, sourceType, ast: res.ast, scopes: res.scopes } : null;
+    if (entry) parsedJsByPath.set(filePath, entry);
+    return entry;
+  };
   const initialReservedNames = new Set();
   for (const p of jsPaths) {
     pendingJs[p] = files[p];
-    try {
-      const sc = AST.analyzeScopes(HtmlTemplates.parseAst(files[p], p, null));
-      for (const [name, b] of sc.rootScope.vars) { if (b) initialReservedNames.add(name); }
-      for (const name of sc.unresolved.keys()) initialReservedNames.add(name);
-    } catch (_) { /* unparsable file: nothing to reserve */ }
+    const parsed = parseFileOnce(files[p], p);
+    if (parsed && parsed.scopes) {
+      for (const [name, b] of parsed.scopes.rootScope.vars) { if (b) initialReservedNames.add(name); }
+      for (const name of parsed.scopes.unresolved.keys()) initialReservedNames.add(name);
+    }
   }
 
   for (const page of htmlPaths) {
@@ -172569,6 +172756,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const remoteKey = outcome.resolvedUrl || srcAttr.value;
           const vendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
+          noteScriptKind(vendorPath, isMod ? 'module'
+            : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
+              : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
           if (!vendoredPaths.has(vendorPath)) {
             vendoredPaths.add(vendorPath);
             vendorUrlByPath[vendorPath] = remoteKey;
@@ -172612,7 +172802,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (scannedModules.has(curPath)) continue;
       scannedModules.add(curPath);
       const src = pendingJs[curPath];
-      if (!src || (src.indexOf('import') < 0 && src.indexOf('export') < 0)) continue;
+      if (!src || !/(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/.test(src)) continue;
       const fromRef = vendorUrlByPath[curPath] || curPath;
       const curDir = dirOf(curPath);
       const specEdits = [];
@@ -172630,6 +172820,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
         if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
           const remoteKey = outcome.resolvedUrl || spec;
           const depVendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
+          noteScriptKind(depVendorPath, 'module');
           if (!vendoredPaths.has(depVendorPath)) {
             vendoredPaths.add(depVendorPath);
             vendorUrlByPath[depVendorPath] = remoteKey;
@@ -172738,11 +172929,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
   // global scope.
   const reservedNames = new Set();
   for (const p of Object.keys(pendingJs)) {
-    try {
-      const sc = AST.analyzeScopes(HtmlTemplates.parseAst(pendingJs[p], p, null));
-      for (const [name, b] of sc.rootScope.vars) { if (b) reservedNames.add(name); }
-      for (const name of sc.unresolved.keys()) reservedNames.add(name);
-    } catch (_) { /* unparsable file: nothing to reserve */ }
+    const parsed = parseFileOnce(pendingJs[p], p);
+    if (parsed && parsed.scopes) {
+      for (const [name, b] of parsed.scopes.rootScope.vars) { if (b) reservedNames.add(name); }
+      for (const name of parsed.scopes.unresolved.keys()) reservedNames.add(name);
+    }
   }
   const mergedIds = Object.create(null);
   for (const hp of htmlPaths) {
@@ -173025,6 +173216,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (src == null) continue;
       const converted = convertJsFileDetailed(src, trace, jsPath, {
         reservedNames,
+        preParsed: parsedJsByPath.get(jsPath) || null,
         pageElements: { ids: project.page ? (pageIds[project.page] || mergedIds) : mergedIds },
         scriptKind: scriptKinds[jsPath] || (htmlPaths.length > 0 && !project.page ? null : 'classic'),
         untrustedUrlSchemes: options.untrustedUrlSchemes,
@@ -179864,24 +180056,45 @@ function createFileContext(jsSource, filename, trace, options, carry) {
   const astCache = Object.create(null);
   let ast = null;
   let scopes = null;
-  try {
-    ast = HtmlTemplates.parseAst(jsSource, fileTag, astCache);
-    scopes = AST.analyzeScopes(ast);
+  const pre = options && options.preParsed;
+  if (pre && pre.src === jsSource && pre.ast && pre.scopes) {
+    ast = pre.ast;
+    scopes = pre.scopes;
+    astCache.ast = ast;
     astCache.scopes = scopes;
-  } catch (_) {
-    ast = null;
-    scopes = null;
+  } else {
+    try {
+      ast = HtmlTemplates.parseAst(jsSource, fileTag, astCache);
+      scopes = AST.analyzeScopes(ast);
+      astCache.scopes = scopes;
+    } catch (_) {
+      ast = null;
+      scopes = null;
+    }
   }
-  const reserved = new Set(options.reservedNames || []);
-  if (scopes) for (const n of scopes.allNames) reserved.add(n);
-  // Names that only occur inside strings or comments are reserved too: a
-  // helper named like text in the file would be confusing even when legal.
-  const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
-  let m;
-  while ((m = idRe.exec(jsSource)) !== null) {
-    if (m[0].charCodeAt(0) === 95 /* _ */) reserved.add(m[0]);
-  }
-  const identifiers = scopes ? scopes.allNames : reserved;
+  let reserved = null;
+  const ensureReserved = () => {
+    if (reserved) return reserved;
+    reserved = new Set(options.reservedNames || []);
+    if (scopes) for (const n of scopes.allNames) reserved.add(n);
+    // Names that only occur inside strings or comments are reserved too: a
+    // helper named like text in the file would be confusing even when legal.
+    // Match only `_`-prefixed identifiers (bounded on the left) instead of
+    // scanning every identifier in large minified libraries.
+    const idRe = /_[A-Za-z0-9_$]*/g;
+    let m;
+    while ((m = idRe.exec(jsSource)) !== null) {
+      if (m.index > 0) {
+        const prev = jsSource.charCodeAt(m.index - 1);
+        const isIdPrev = (prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) ||
+          (prev >= 97 && prev <= 122) || prev === 95 || prev === 36;
+        if (isIdPrev) continue;
+      }
+      reserved.add(m[0]);
+    }
+    return reserved;
+  };
+  const identifiers = scopes ? scopes.allNames : ensureReserved();
   const fixedNames = Object.create(null);
   const helpers = Object.create(null);
   const present = Object.create(null);
@@ -179931,7 +180144,7 @@ function createFileContext(jsSource, filename, trace, options, carry) {
       fixedNames[base] = name;
       return name;
     },
-    isFree(name) { return !reserved.has(name) && !isTakenFixed(name); },
+    isFree(name) { return !ensureReserved().has(name) && !isTakenFixed(name); },
     helper(kind) {
       if (!helpers[kind]) {
         // A previous conversion of this file may already have added the
@@ -183630,11 +183843,47 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     return loc.file === filename;
   };
 
-  // Assignment / call nodes by source span.
+  // Assignment / call nodes by source span + single-pass candidate collection
+  // so large files are never walked 8 separate times when sinks are absent.
   const nodeBySpan = new Map();
+  const evalFuncNodes = [];
+  const docWriteNodes = [];
+  const libHtmlNodes = [];
+  const computedHtmlAssigns = [];
+  let hasSetAttrCall = false;
+  let hasStyleCreateCall = false;
+  let hasHtmlPropAssign = false;
+  let hasHtmlSinkCall = false;
   AST.traverse(fc.ast, (node) => {
-    if (node.type === 'AssignmentExpression' || node.type === 'CallExpression' || node.type === 'NewExpression') {
+    const t = node.type;
+    if (t === 'AssignmentExpression') {
       nodeBySpan.set(node.start + ':' + node.end, node);
+      const lhs = node.left;
+      if (lhs && lhs.type === 'MemberExpression') {
+        const m = AST.memberName(lhs);
+        if (m === 'innerHTML' || m === 'outerHTML') {
+          hasHtmlPropAssign = true;
+          if (lhs.computed) computedHtmlAssigns.push({ node, name: m });
+        }
+      }
+      return;
+    }
+    if (t === 'CallExpression' || t === 'NewExpression') {
+      nodeBySpan.set(node.start + ':' + node.end, node);
+      const cal = node.callee;
+      if (cal && cal.type === 'Identifier' && (cal.name === 'eval' || cal.name === 'Function')) {
+        evalFuncNodes.push(node);
+      } else if (t === 'CallExpression' && cal && cal.type === 'MemberExpression') {
+        const m = AST.memberName(cal);
+        if (m === 'setAttribute' || m === 'setAttributeNS') hasSetAttrCall = true;
+        else if (m === 'createElement' || m === 'createElementNS') hasStyleCreateCall = true;
+        else if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'createContextualFragment') hasHtmlSinkCall = true;
+        else if (m === 'write' || m === 'writeln') docWriteNodes.push({ node, name: m });
+        else if (!cal.computed && cal.property && cal.property.name === 'html' && node.arguments.length === 1 &&
+            !AST.isFunctionNode(node.arguments[0])) {
+          libHtmlNodes.push(node);
+        }
+      }
     }
   });
   const nodeAt = (pos, endPos) => nodeBySpan.get(pos + ':' + endPos) ||
@@ -184517,7 +184766,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Priority 3: Uncalled/exported `el.setAttribute('style', ...)` fallback.
-  const astStyleAttrs = HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache);
+  const astStyleAttrs = hasSetAttrCall ? HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache) : [];
   for (const sc of astStyleAttrs) {
     if (inHelper(sc.pos)) continue;
     secOps.push({
@@ -184574,17 +184823,16 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   for (const op of secOps) op.run();
 
   // eval / Function in code the engine did not walk.
-  AST.traverse(fc.ast, (node) => {
-    if (inHelper(node.start)) return false;
-    if (node.type !== 'CallExpression' && node.type !== 'NewExpression') return;
+  for (let ei = 0; ei < evalFuncNodes.length; ei++) {
+    const node = evalFuncNodes[ei];
+    if (inHelper(node.start)) continue;
     const cal = node.callee;
-    if (!cal || cal.type !== 'Identifier' || (cal.name !== 'eval' && cal.name !== 'Function')) return;
-    if (fc.scopes.resolve(cal) !== null) return;
-    if (node.type === 'NewExpression' && cal.name !== 'Function') return;
-    if (callBySpan[node.start + ':' + node.end]) return;
+    if (fc.scopes.resolve(cal) !== null) continue;
+    if (node.type === 'NewExpression' && cal.name !== 'Function') continue;
+    if (callBySpan[node.start + ':' + node.end]) continue;
     fc.diag('unconverted', 'unanalysed-code-evaluation', node,
       cal.name + ' call in code the analysis did not reach was left unchanged', { sink: cal.name });
-  });
+  }
 
   // --- Stage B: Self-contained `HTMLStyleElement` injections (TypeDB-driven) ---
   // Derive `styleCreateSpans`, `textNodeCreateSpans`, `domAppendSpans`, and
@@ -184615,12 +184863,14 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (eff && eff.kind === 'dom-text-create') textNodeCreateSpans.add(ck);
     if (res.targetType && (res.prop === 'appendChild' || res.prop === 'append')) domAppendSpans.add(ck);
   }
-  const styleInjections = HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache, {
-    styleCreateSpans,
-    textNodeCreateSpans,
-    domAppendSpans,
-    walkedCallSpans,
-  });
+  const styleInjections = (hasStyleCreateCall || styleCreateSpans.size > 0)
+    ? HtmlTemplates.findAllStyleElementInjections(jsSource, fileTag, astCache, {
+        styleCreateSpans,
+        textNodeCreateSpans,
+        domAppendSpans,
+        walkedCallSpans,
+      })
+    : [];
   const styleOwnedInnerHtmlSpans = new Set();
   for (const inj of styleInjections) {
     // Skip any <style> element that receives tainted/blocked CSS writes so
@@ -184677,7 +184927,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // --- Stage C: HTML sinks → DOM construction ------------------------------
   const sites = [];
   const siteKeys = new Set();
-  for (const s of HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache)) {
+  const astAssignments = hasHtmlPropAssign ? HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache) : [];
+  for (const s of astAssignments) {
     if (s.kind !== 'innerHTML' && s.kind !== 'outerHTML') continue;
     if (inHelper(s.pos)) continue;
     const key = s.pos + ':' + s.endPos;
@@ -184713,7 +184964,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
-  for (const ac of HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache)) {
+  const astHtmlSinkCalls = hasHtmlSinkCall ? HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache) : [];
+  for (const ac of astHtmlSinkCalls) {
     const key = ac.pos + ':' + ac.endPos;
     if (htmlCallKinds.has(key) || inHelper(ac.pos)) continue;
     if (walkedNonDomCallSites.has(key)) {
@@ -184725,16 +184977,14 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     htmlCallKinds.set(key, ac.methodName);
   }
   // document.write in code the engine did not walk.
-  AST.traverse(fc.ast, (node) => {
-    if (node.type !== 'CallExpression' || !node.callee || node.callee.type !== 'MemberExpression') return;
-    const m = AST.memberName(node.callee);
-    if (m !== 'write' && m !== 'writeln') return;
+  for (let di = 0; di < docWriteNodes.length; di++) {
+    const { node, name: m } = docWriteNodes[di];
     const o = node.callee.object;
-    if (!o || o.type !== 'Identifier' || o.name !== 'document' || fc.scopes.resolve(o) !== null) return;
+    if (!o || o.type !== 'Identifier' || o.name !== 'document' || fc.scopes.resolve(o) !== null) continue;
     const key = node.start + ':' + node.end;
-    if (htmlCallKinds.has(key) || walkedNonDomCallSites.has(key)) return;
+    if (htmlCallKinds.has(key) || walkedNonDomCallSites.has(key)) continue;
     htmlCallKinds.set(key, m);
-  });
+  }
   for (const [key, kind] of htmlCallKinds) {
     if (siteKeys.has(key) || handledSinkSpans.has(key)) continue;
     siteKeys.add(key);
@@ -184853,27 +185103,22 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Recognised HTML sinks this converter has no model for.
-  AST.traverse(fc.ast, (node) => {
-    if (inHelper(node.start)) return false;
-    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'MemberExpression' &&
-        !node.callee.computed && node.callee.property.name === 'html' && node.arguments.length === 1 &&
-        !AST.isFunctionNode(node.arguments[0])) {
-      const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
-      if (lit === null || /[<&]/.test(lit)) {
-        fc.diag('unconverted', 'library-html-call', node,
-          '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
-          { sink: '.html()' });
-      }
+  for (let li = 0; li < libHtmlNodes.length; li++) {
+    const node = libHtmlNodes[li];
+    if (inHelper(node.start)) continue;
+    const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
+    if (lit === null || /[<&]/.test(lit)) {
+      fc.diag('unconverted', 'library-html-call', node,
+        '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
+        { sink: '.html()' });
     }
-    if (node.type === 'AssignmentExpression' && node.left && node.left.type === 'MemberExpression' &&
-        node.left.computed) {
-      const m = AST.memberName(node.left);
-      if (m === 'innerHTML' || m === 'outerHTML') {
-        fc.diag('unconverted', 'computed-property', node,
-          m + ' written through a computed property access was left unchanged', { sink: m });
-      }
-    }
-  });
+  }
+  for (let ci = 0; ci < computedHtmlAssigns.length; ci++) {
+    const { node, name: m } = computedHtmlAssigns[ci];
+    if (inHelper(node.start)) continue;
+    fc.diag('unconverted', 'computed-property', node,
+      m + ' written through a computed property access was left unchanged', { sink: m });
+  }
 
   // Composition checks that had to wait for a helper twin to be complete.
   for (const chk of fc.deferredChecks) {

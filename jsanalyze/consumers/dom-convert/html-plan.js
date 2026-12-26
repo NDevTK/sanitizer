@@ -608,24 +608,45 @@ function createFileContext(jsSource, filename, trace, options, carry) {
   const astCache = Object.create(null);
   let ast = null;
   let scopes = null;
-  try {
-    ast = HtmlTemplates.parseAst(jsSource, fileTag, astCache);
-    scopes = AST.analyzeScopes(ast);
+  const pre = options && options.preParsed;
+  if (pre && pre.src === jsSource && pre.ast && pre.scopes) {
+    ast = pre.ast;
+    scopes = pre.scopes;
+    astCache.ast = ast;
     astCache.scopes = scopes;
-  } catch (_) {
-    ast = null;
-    scopes = null;
+  } else {
+    try {
+      ast = HtmlTemplates.parseAst(jsSource, fileTag, astCache);
+      scopes = AST.analyzeScopes(ast);
+      astCache.scopes = scopes;
+    } catch (_) {
+      ast = null;
+      scopes = null;
+    }
   }
-  const reserved = new Set(options.reservedNames || []);
-  if (scopes) for (const n of scopes.allNames) reserved.add(n);
-  // Names that only occur inside strings or comments are reserved too: a
-  // helper named like text in the file would be confusing even when legal.
-  const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
-  let m;
-  while ((m = idRe.exec(jsSource)) !== null) {
-    if (m[0].charCodeAt(0) === 95 /* _ */) reserved.add(m[0]);
-  }
-  const identifiers = scopes ? scopes.allNames : reserved;
+  let reserved = null;
+  const ensureReserved = () => {
+    if (reserved) return reserved;
+    reserved = new Set(options.reservedNames || []);
+    if (scopes) for (const n of scopes.allNames) reserved.add(n);
+    // Names that only occur inside strings or comments are reserved too: a
+    // helper named like text in the file would be confusing even when legal.
+    // Match only `_`-prefixed identifiers (bounded on the left) instead of
+    // scanning every identifier in large minified libraries.
+    const idRe = /_[A-Za-z0-9_$]*/g;
+    let m;
+    while ((m = idRe.exec(jsSource)) !== null) {
+      if (m.index > 0) {
+        const prev = jsSource.charCodeAt(m.index - 1);
+        const isIdPrev = (prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) ||
+          (prev >= 97 && prev <= 122) || prev === 95 || prev === 36;
+        if (isIdPrev) continue;
+      }
+      reserved.add(m[0]);
+    }
+    return reserved;
+  };
+  const identifiers = scopes ? scopes.allNames : ensureReserved();
   const fixedNames = Object.create(null);
   const helpers = Object.create(null);
   const present = Object.create(null);
@@ -675,7 +696,7 @@ function createFileContext(jsSource, filename, trace, options, carry) {
       fixedNames[base] = name;
       return name;
     },
-    isFree(name) { return !reserved.has(name) && !isTakenFixed(name); },
+    isFree(name) { return !ensureReserved().has(name) && !isTakenFixed(name); },
     helper(kind) {
       if (!helpers[kind]) {
         // A previous conversion of this file may already have added the

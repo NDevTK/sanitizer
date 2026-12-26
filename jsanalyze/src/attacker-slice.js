@@ -12,7 +12,6 @@
 
 'use strict';
 
-const { tryParse } = require('./parse.js');
 const AST = require('./ast-scope.js');
 const {
   cmpPos,
@@ -273,11 +272,9 @@ function effectiveStatementBounds(stmtNode, loc, isCompoundHeader) {
         }
         continue;
       }
-      const keys = Object.keys(cur);
+      const keys = AST.childKeys(cur);
       for (let ki = keys.length - 1; ki >= 0; ki--) {
-        const k = keys[ki];
-        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-        const child = cur[k];
+        const child = cur[keys[ki]];
         if (!child || typeof child !== 'object') continue;
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -439,7 +436,7 @@ function findEnclosingStatementAndFn(node, scopeInfo) {
   return { stmtNode, stmtIsCompoundHeader, fnNode };
 }
 
-function analyzeUnitForSlice(unit, filePointMap, opts) {
+function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
   const source = unit.source || '';
   const lines = source.length > 0 ? source.split(/\r?\n/) : [];
   const totalLines = lines.length;
@@ -455,8 +452,11 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
       escapeIds: new Set(),
     };
   }
-  const parseOpts = unit.isModule ? { sourceType: 'module' } : undefined;
-  const tree = tryParse(source, unit.file, parseOpts);
+  const parsed = AST.parseAndAnalyze(source, unit.file, {
+    trace,
+    sourceType: unit.isModule ? 'module' : 'script',
+  });
+  const tree = parsed ? parsed.ast : null;
   if (!tree || !tree.loc || !tree.loc.start || !tree.loc.end) {
     return {
       totalLines,
@@ -469,7 +469,7 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
       escapeIds: new Set(),
     };
   }
-  const scopeInfo = AST.analyzeScopes(tree);
+  const scopeInfo = parsed.scopes;
   const points = Array.from(filePointMap.values());
   points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
 
@@ -551,11 +551,9 @@ function analyzeUnitForSlice(unit, filePointMap, opts) {
         continue;
       }
       dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
-      const keys = Object.keys(node);
+      const keys = AST.childKeys(node);
       for (let ki = keys.length - 1; ki >= 0; ki--) {
-        const k = keys[ki];
-        if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range' || k === 'parent') continue;
-        const child = node[k];
+        const child = node[keys[ki]];
         if (!child || typeof child !== 'object') continue;
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
@@ -722,7 +720,7 @@ function attackerSlice(trace, options) {
       };
       perFileAcc.set(unit.file, fAcc);
     }
-    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts);
+    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts, trace);
     for (let j = 0; j < res.functions.length; j++) {
       allFunctions.push(res.functions[j]);
       fAcc.functionCount++;
