@@ -26991,6 +26991,94 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     dynParamRegs = fn._dynParamRegs;
   }
+  if (!fn._dynLiveAfterPhis) {
+    const defs = fn._defs;
+    const dynRefDep = new Map();
+    if (defs) {
+      const peelStatic = (reg) => {
+        let cur = reg;
+        const seen = new Set();
+        while (cur != null && !seen.has(cur)) {
+          seen.add(cur);
+          const d = defs.get(cur);
+          if (!d) break;
+          if (d.op === OP.COPY && d.src != null) { cur = d.src; continue; }
+          if (d.op === OP.UN_OP && d.operator === '+' && d.operand != null) { cur = d.operand; continue; }
+          if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !d.superProp && !d.propKind && d.object != null) {
+            return d.object;
+          }
+          break;
+        }
+        return cur;
+      };
+      for (const [reg, d] of defs) {
+        const base = peelStatic(reg);
+        if (base != null && base !== reg) {
+          dynRefDep.set(reg, base);
+        } else if (d && d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+          let common = null;
+          let uniform = true;
+          for (let i = 0; i < d.incoming.length; i++) {
+            const inc = d.incoming[i];
+            if (!inc || inc.value == null) { uniform = false; break; }
+            const sub = peelStatic(inc.value);
+            if (common === null) common = sub;
+            else if (common !== sub) { uniform = false; break; }
+          }
+          if (uniform && common != null && common !== reg) {
+            dynRefDep.set(reg, common);
+          }
+        }
+      }
+    }
+    if (dynRefDep.size === 0 && universalGuardLoopOfBlock.size === 0) {
+      fn._dynLiveAfterPhis = liveAfterPhis;
+    } else {
+      const m = new Map();
+      const addWithDeps = (baseSet, extRef, reg) => {
+        if (reg == null) return extRef;
+        let out = extRef;
+        if (!baseSet.has(reg)) {
+          if (!out) out = new Set(baseSet);
+          out.add(reg);
+        }
+        let cur = dynRefDep.get(reg);
+        if (cur == null) return out;
+        let seenDep = null;
+        while (cur != null) {
+          if (!baseSet.has(cur)) {
+            if (!out) out = new Set(baseSet);
+            out.add(cur);
+          }
+          const nextCur = dynRefDep.get(cur);
+          if (nextCur == null || nextCur === reg || nextCur === cur) break;
+          if (!seenDep) seenDep = new Set([reg, cur]);
+          else if (seenDep.has(nextCur)) break;
+          else seenDep.add(nextCur);
+          cur = nextCur;
+        }
+        return out;
+      };
+      for (const [bid, liveSet] of liveAfterPhis) {
+        let ext = null;
+        for (const r of liveSet) {
+          ext = addWithDeps(liveSet, ext, r);
+        }
+        const guardHdrs = universalGuardLoopOfBlock.get(bid);
+        if (guardHdrs) {
+          for (let gi = 0; gi < guardHdrs.length; gi++) {
+            const gm = universalArrGuardLoops.get(guardHdrs[gi]);
+            if (!gm) continue;
+            ext = addWithDeps(liveSet, ext, gm.arrReg);
+            ext = addWithDeps(liveSet, ext, gm.idxReg);
+          }
+        }
+        m.set(bid, ext || liveSet);
+      }
+      fn._dynLiveAfterPhis = m;
+    }
+  }
+  const dynLiveAfterPhis = fn._dynLiveAfterPhis;
   let blockPerIterSlots = null;
   if (fn._perIterationMutatedRegToSlot && fn._perIterationMutatedRegToSlot.size > 0) {
     if (!fn._blockPerIterSlots) {
@@ -27298,7 +27386,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       }
     }
     if (baked.dynIdx) {
-      const prunedDyn = D.pruneDeadDynIdx(baked.dynIdx, liveAfterPhis.get(blockId), dynParamRegs);
+      const prunedDyn = D.pruneDeadDynIdx(baked.dynIdx, dynLiveAfterPhis.get(blockId), dynParamRegs);
       if (prunedDyn !== baked.dynIdx) {
         baked = D.deriveState(baked, { dynIdx: prunedDyn });
       }
