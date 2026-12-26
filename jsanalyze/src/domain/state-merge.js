@@ -342,6 +342,128 @@ function summarizeMergeVal(v) {
  * @param {object} [opts]
  * @returns {object | null}
  */
+function addReachableVal(root, seenVals, addId) {
+  if (!root) return;
+  const rk = root.kind;
+  if (rk === V.CONCRETE || rk === V.INTERVAL || rk === V.ONE_OF || rk === V.BOTTOM) {
+    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue && !root._proxyRevokeTarget) return;
+  } else if (rk === V.OBJECT) {
+    if (root.objId) addId(root.objId);
+    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
+  } else if (rk === V.OPAQUE) {
+    if (root._proxyRevokeTarget) addId(root._proxyRevokeTarget);
+    else if (root.domCell) addId(root.domCell);
+    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
+  }
+  if (seenVals.has(root)) return;
+  const stk = [root];
+  while (stk.length > 0) {
+    const cur = stk.pop();
+    if (!cur || cur.kind === V.BOTTOM || seenVals.has(cur)) continue;
+    seenVals.add(cur);
+    if (cur.kind === V.OBJECT && cur.objId) addId(cur.objId);
+    else if (cur._proxyRevokeTarget) addId(cur._proxyRevokeTarget);
+    else if (cur.kind === V.CLOSURE) {
+      if (cur.fnCell) addId(cur.fnCell);
+      if (Array.isArray(cur.captures)) {
+        for (let i = 0; i < cur.captures.length; i++) {
+          const cap = cur.captures[i];
+          if (cap) {
+            if (cap.envCellId) addId(cap.envCellId);
+            if (cap.envCellIds) {
+              for (const eid of cap.envCellIds) addId(eid);
+            }
+            if (cap.value && !seenVals.has(cap.value)) stk.push(cap.value);
+          }
+        }
+      }
+    } else if (cur.kind === V.OPAQUE && cur.domCell) addId(cur.domCell);
+    else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) {
+        const vv = cur.variants[i];
+        if (vv && !seenVals.has(vv)) stk.push(vv);
+      }
+    }
+    if (cur.boundCall) {
+      if (cur.boundCall.target) stk.push(cur.boundCall.target);
+      if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
+      const bArgs = cur.boundCall.boundArgs || cur.boundCall.args;
+      if (Array.isArray(bArgs)) {
+        for (let i = 0; i < bArgs.length; i++) stk.push(bArgs[i]);
+      }
+    }
+    if (cur.resolutionValue) stk.push(cur.resolutionValue);
+    if (cur.rejectionValue) stk.push(cur.rejectionValue);
+  }
+}
+
+function scanReachableCell(c, seenVals, addId) {
+  if (!c) return;
+  const ps = cellProtos(c);
+  for (let i = 0; i < ps.length; i++) if (typeof ps[i] === 'string') addId(ps[i]);
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const m = c[CELL_VALUE_MAPS[mi]];
+    if (!m) continue;
+    for (const fk in m) addReachableVal(m[fk], seenVals, addId);
+  }
+}
+
+function computeSingleStateReachable(st, enTrie, liveRegs, keepDeadRegs, reachCache) {
+  const regsTrie = overlayToTrie(st.regs);
+  const heapTrie = overlayToTrie(st.heap);
+  if (reachCache) {
+    const cached = reachCache.get(st);
+    if (cached && cached.regsTrie === regsTrie && cached.heapTrie === heapTrie) {
+      return cached.reach;
+    }
+  }
+  const reach = new Set();
+  const queue = [];
+  const addId = (id) => {
+    if (typeof id === 'string' && !reach.has(id)) { reach.add(id); queue.push(id); }
+  };
+  const seenVals = new Set();
+  if (liveRegs) {
+    for (const r of liveRegs) addReachableVal(trieGet(regsTrie, r), seenVals, addId);
+  }
+  if (keepDeadRegs instanceof Set) {
+    for (const r of keepDeadRegs) addReachableVal(trieGet(regsTrie, r), seenVals, addId);
+  }
+  const stThrows = st.throws || EMPTY_THROWS;
+  if (stThrows.pending) addReachableVal(stThrows.pending, seenVals, addId);
+  const dm = st.dynIdx;
+  if (dm) {
+    for (const dk in dm) {
+      const entry = dm[dk];
+      if (entry) {
+        addReachableVal(entry.val, seenVals, addId);
+        addReachableVal(entry.obj, seenVals, addId);
+        addReachableVal(entry.key, seenVals, addId);
+      }
+    }
+  }
+  if (heapTrie !== enTrie) {
+    trieForEachDiff(enTrie, heapTrie, (hk, enC, stC) => {
+      if (stC && typeof hk === 'string' &&
+          (enC !== undefined || isDomCellKey(hk) || hk.startsWith('builtin:') || hk.startsWith('env:') || stC.kind === 'ClosureCell')) {
+        addId(hk);
+      }
+      return true;
+    });
+  }
+  for (let qi = 0; qi < queue.length; qi++) {
+    const id = queue[qi];
+    const enC = trieGet(enTrie, id);
+    const stC = trieGet(heapTrie, id);
+    if (stC === enC) continue;
+    scanReachableCell(stC, seenVals, addId);
+  }
+  if (reachCache) {
+    reachCache.set(st, { regsTrie, heapTrie, reach });
+  }
+  return reach;
+}
+
 function tryMergeVariantStates(existing, incoming, opts) {
   const {
     liveRegs = null,
@@ -354,6 +476,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     ctrlLengthRegs = null,
     diagOut = null,
     typeDB = null,
+    reachCache = null,
   } = opts || {};
   const reject = (reason, key, va, vb) => {
     if (diagOut) {
@@ -975,134 +1098,59 @@ function tryMergeVariantStates(existing, incoming, opts) {
     return true;
   };
 
-  let _reachableHeapIds = undefined;
+  let _reachEx = undefined;
+  let _reachIn = undefined;
+  let _crossReach = undefined;
   const isDeadLocalHeapCell = (k, ca, cb) => {
     if (!entryHeap || keepDeadRegs === true) return false;
     if (isDomCellKey(k) || k.startsWith('builtin:') || k.startsWith('env:')) return false;
     if ((ca && ca.kind === 'ClosureCell') || (cb && cb.kind === 'ClosureCell')) return false;
     if (overlayGetRaw(entryHeap, k)) return false;
-    if (_reachableHeapIds === undefined) {
-      const reach = new Set();
-      const queue = [];
-      const addId = (id) => {
-        if (typeof id === 'string' && !reach.has(id)) { reach.add(id); queue.push(id); }
-      };
-      const seenVals = new Set();
-      const addVal = (root) => {
-        if (!root || seenVals.has(root)) return;
-        const stk = [root];
-        while (stk.length > 0) {
-          const cur = stk.pop();
-          if (!cur || cur.kind === V.BOTTOM || seenVals.has(cur)) continue;
-          seenVals.add(cur);
-          if (cur.kind === V.OBJECT && cur.objId) addId(cur.objId);
-          else if (cur._proxyRevokeTarget) addId(cur._proxyRevokeTarget);
-          else if (cur.kind === V.CLOSURE) {
-            if (cur.fnCell) addId(cur.fnCell);
-            if (Array.isArray(cur.captures)) {
-              for (let i = 0; i < cur.captures.length; i++) {
-                const cap = cur.captures[i];
-                if (cap) {
-                  if (cap.envCellId) addId(cap.envCellId);
-                  if (cap.envCellIds) {
-                    for (const eid of cap.envCellIds) addId(eid);
-                  }
-                  if (cap.value && !seenVals.has(cap.value)) stk.push(cap.value);
-                }
-              }
-            }
-          } else if (cur.kind === V.OPAQUE && cur.domCell) addId(cur.domCell);
-          else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
-            for (let i = 0; i < cur.variants.length; i++) {
-              const vv = cur.variants[i];
-              if (vv && !seenVals.has(vv)) stk.push(vv);
-            }
-          }
-          if (cur.boundCall) {
-            if (cur.boundCall.target) stk.push(cur.boundCall.target);
-            if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
-            const bArgs = cur.boundCall.boundArgs || cur.boundCall.args;
-            if (Array.isArray(bArgs)) {
-              for (let i = 0; i < bArgs.length; i++) stk.push(bArgs[i]);
-            }
-          }
-          if (cur.resolutionValue) stk.push(cur.resolutionValue);
-          if (cur.rejectionValue) stk.push(cur.rejectionValue);
-        }
-      };
-      if (liveRegs) {
-        const ta = overlayToTrie(existing.regs);
-        const tb = overlayToTrie(incoming.regs);
-        for (const r of liveRegs) {
-          addVal(trieGet(ta, r));
-          addVal(trieGet(tb, r));
-        }
-      }
-      if (keepDeadRegs instanceof Set) {
-        const ta = overlayToTrie(existing.regs);
-        const tb = overlayToTrie(incoming.regs);
-        for (const r of keepDeadRegs) {
-          addVal(trieGet(ta, r));
-          addVal(trieGet(tb, r));
-        }
-      }
-      if (exThrows.pending) addVal(exThrows.pending);
-      if (inThrows.pending) addVal(inThrows.pending);
-      const addDynRoots = (dm) => {
-        if (!dm) return;
-        for (const dk in dm) {
-          const entry = dm[dk];
-          if (entry) { addVal(entry.val); addVal(entry.obj); addVal(entry.key); }
-        }
-      };
-      addDynRoots(existing.dynIdx);
-      addDynRoots(incoming.dynIdx);
-      const enTrie = overlayToTrie(entryHeap);
+    const enTrie = overlayToTrie(entryHeap);
+    if (_reachEx === undefined) {
+      _reachEx = computeSingleStateReachable(existing, enTrie, liveRegs, keepDeadRegs, reachCache);
+    }
+    if (_reachEx.has(k)) return false;
+    if (_reachIn === undefined) {
+      _reachIn = computeSingleStateReachable(incoming, enTrie, liveRegs, keepDeadRegs, reachCache);
+    }
+    if (_reachIn.has(k)) return false;
+    if (_crossReach === undefined) {
       const exTrie = overlayToTrie(existing.heap);
       const inTrie = overlayToTrie(incoming.heap);
-      const addModifiedRoot = (hk, hc, enC) => {
-        if (!hc || typeof hk !== 'string') return;
-        if (enC !== undefined || isDomCellKey(hk) || hk.startsWith('builtin:') || hk.startsWith('env:') || hc.kind === 'ClosureCell') {
-          addId(hk);
-        }
-      };
-      if (exTrie !== enTrie) {
-        trieForEachDiff(enTrie, exTrie, (hk, enC, exC) => {
-          addModifiedRoot(hk, exC, enC);
+      if (exTrie === inTrie) {
+        _crossReach = null;
+      } else {
+        const cross = new Set();
+        const crossQ = [];
+        const seenVals = new Set();
+        const addCrossId = (id) => {
+          if (typeof id === 'string' && !_reachEx.has(id) && !_reachIn.has(id) && !cross.has(id)) {
+            cross.add(id);
+            crossQ.push(id);
+          }
+        };
+        trieForEachDiff(exTrie, inTrie, (id, exC, inC) => {
+          if (_reachEx.has(id) && !_reachIn.has(id)) {
+            if (inC && inC !== trieGet(enTrie, id)) scanReachableCell(inC, seenVals, addCrossId);
+          } else if (_reachIn.has(id) && !_reachEx.has(id)) {
+            if (exC && exC !== trieGet(enTrie, id)) scanReachableCell(exC, seenVals, addCrossId);
+          }
           return true;
         });
-      }
-      if (inTrie !== enTrie) {
-        trieForEachDiff(enTrie, inTrie, (hk, enC, inC) => {
-          addModifiedRoot(hk, inC, enC);
-          return true;
-        });
-      }
-      const scanCell = (c) => {
-        if (!c) return;
-        const ps = cellProtos(c);
-        for (let i = 0; i < ps.length; i++) if (typeof ps[i] === 'string') addId(ps[i]);
-        for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
-          const m = c[CELL_VALUE_MAPS[mi]];
-          if (!m) continue;
-          for (const fk in m) addVal(m[fk]);
+        for (let qi = 0; qi < crossQ.length; qi++) {
+          const id = crossQ[qi];
+          const enC = trieGet(enTrie, id);
+          const exC = trieGet(exTrie, id);
+          const inC = trieGet(inTrie, id);
+          if (exC === enC && inC === enC) continue;
+          if (exC !== enC) scanReachableCell(exC, seenVals, addCrossId);
+          if (inC !== enC && inC !== exC) scanReachableCell(inC, seenVals, addCrossId);
         }
-      };
-      for (let qi = 0; qi < queue.length; qi++) {
-        const id = queue[qi];
-        const enC = trieGet(enTrie, id);
-        const exC = trieGet(exTrie, id);
-        const inC = trieGet(inTrie, id);
-        // Any cell identical to its frozen entryHeap snapshot cannot reference
-        // a fresh post-entry cell `k` (all its references existed at entry; any
-        // subsequently mutated pre-entry target is already seeded above).
-        if (exC === enC && inC === enC) continue;
-        if (exC !== enC) scanCell(exC);
-        if (inC !== enC && inC !== exC) scanCell(inC);
+        _crossReach = cross.size > 0 ? cross : null;
       }
-      _reachableHeapIds = reach;
     }
-    return !_reachableHeapIds.has(k);
+    return !(_crossReach && _crossReach.has(k));
   };
 
   let _ctrlLengthObjIds = undefined;
@@ -1303,8 +1351,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
           !ca.getters && !ca.setters && !cb.getters && !cb.setters;
         const metaEquiv = valueMapEquivalentForMerge(ca.meta, cb.meta);
         const maybeAbsentDiff = !setsEq(ca.maybeAbsentFields, cb.maybeAbsentFields);
-        const fa = ca.fields || Object.create(null);
-        const fb = cb.fields || Object.create(null);
+        const fa = ca.fields || EMPTY_FROZEN_OBJ_MAP;
+        const fb = cb.fields || EMPTY_FROZEN_OBJ_MAP;
         if (isTrackedCelCell) {
           if (maybeAbsentDiff || !valueMapEquivalentForMerge(fa, fb)) return failOrDead();
           if (!metaEquiv) {
@@ -2074,7 +2122,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
           if (va === vb) return true;
           if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
           if (!valuePreservesOpaqueTypes(va, vb)) return false;
-          if (!valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+          if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
           return true;
         });
         if (!okRegs) return false;
@@ -2085,7 +2133,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
           if (va === vb) continue;
           if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
           if (!valuePreservesOpaqueTypes(va, vb)) return false;
-          if (!valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+          if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
         }
       }
     }
@@ -2112,7 +2160,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
             const vb = (mb && mb[f]) || bottom();
             if (va === vb || (va === lastA && vb === lastB)) continue;
             if (!valuePreservesOpaqueTypes(va, vb)) return false;
-            if (!valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+            if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
             lastA = va;
             lastB = vb;
           }

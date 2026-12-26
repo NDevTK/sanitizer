@@ -328,7 +328,7 @@ async function analyseFunction(module, fn, initialState, ctx, opts) {
 
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit, onTaintedBranchSplit) {
+function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit, onTaintedBranchSplit) {
   const varPath = state.path;
   const rawCond = term.cond ? D.overlayGet(state.regs, term.cond) : undefined;
   const cond = rawCond || D.bottom();
@@ -444,6 +444,26 @@ async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, 
     if (falseFormulaDead && !falseRefDead && !(condForm && isFormulaTrue(condForm))) prunedByCallerPath = true;
   }
 
+  const finishBranch = () => {
+    if (prunedByCallerPath) {
+      ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+      if (varPath.incompatible || (condForm && condForm.incompatible)) {
+        ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+      }
+    }
+    recordBranchProbe(!trueDead, !falseDead);
+    if (!trueDead && !falseDead) {
+      if (onBranchSplit) onBranchSplit();
+      if (onTaintedBranchSplit && hasLabels(cond)) onTaintedBranchSplit(cond.labels);
+    }
+    if (!trueDead) {
+      enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
+    }
+    if (!falseDead) {
+      enqueue(term.falseTarget, D.withPath(falseState, falseEdge), blockId);
+    }
+  };
+
   // Layer 5 (SMT): if both sides are still reachable
   // after value-level refinement, ask Z3 whether each
   // edge's `path` is satisfiable. UNSAT edges are dead.
@@ -457,53 +477,44 @@ async function handleBranchTerminator(module, fn, cfg, blockId, inState, state, 
   if ((!trueDead || !falseDead) &&
       condForm &&
       ctx.solverCheckPathSat) {
-    const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
-      { file: module.name, line: 0, col: 0, pos: 0 };
-    if (!trueDead && SMT.hasSym(trueEdge) && !trueEdge.incompatible && !SMT.tryWitnessSat(trueEdge)) {
-      const verdict = await ctx.solverCheckPathSat(trueEdge);
-      if (verdict === 'unsat') {
-        trueDead = true;
-        if (varPath !== null) prunedByCallerPath = true;
-      } else if (verdict === 'unknown' && ctx.assumptions) {
-        ctx.assumptions.raise(
-          REASONS.UNSOLVABLE_MATH,
-          'Z3 returned unknown on branch true-edge feasibility — kept edge conservatively',
-          termLoc
-        );
-      }
-    }
-    if (!falseDead && SMT.hasSym(falseEdge) && !falseEdge.incompatible && !SMT.tryWitnessSat(falseEdge)) {
-      const verdict = await ctx.solverCheckPathSat(falseEdge);
-      if (verdict === 'unsat') {
-        falseDead = true;
-        if (varPath !== null) prunedByCallerPath = true;
-      } else if (verdict === 'unknown' && ctx.assumptions) {
-        ctx.assumptions.raise(
-          REASONS.UNSOLVABLE_MATH,
-          'Z3 returned unknown on branch false-edge feasibility — kept edge conservatively',
-          termLoc
-        );
-      }
+    const needTrueSmt = !trueDead && SMT.hasSym(trueEdge) && !trueEdge.incompatible && !SMT.tryWitnessSat(trueEdge);
+    const needFalseSmt = !falseDead && SMT.hasSym(falseEdge) && !falseEdge.incompatible && !SMT.tryWitnessSat(falseEdge);
+    if (needTrueSmt || needFalseSmt) {
+      return (async () => {
+        const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
+          { file: module.name, line: 0, col: 0, pos: 0 };
+        if (needTrueSmt) {
+          const verdict = await ctx.solverCheckPathSat(trueEdge);
+          if (verdict === 'unsat') {
+            trueDead = true;
+            if (varPath !== null) prunedByCallerPath = true;
+          } else if (verdict === 'unknown' && ctx.assumptions) {
+            ctx.assumptions.raise(
+              REASONS.UNSOLVABLE_MATH,
+              'Z3 returned unknown on branch true-edge feasibility — kept edge conservatively',
+              termLoc
+            );
+          }
+        }
+        if (needFalseSmt) {
+          const verdict = await ctx.solverCheckPathSat(falseEdge);
+          if (verdict === 'unsat') {
+            falseDead = true;
+            if (varPath !== null) prunedByCallerPath = true;
+          } else if (verdict === 'unknown' && ctx.assumptions) {
+            ctx.assumptions.raise(
+              REASONS.UNSOLVABLE_MATH,
+              'Z3 returned unknown on branch false-edge feasibility — kept edge conservatively',
+              termLoc
+            );
+          }
+        }
+        finishBranch();
+      })();
     }
   }
 
-  if (prunedByCallerPath) {
-    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
-    if (varPath.incompatible || (condForm && condForm.incompatible)) {
-      ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
-    }
-  }
-  recordBranchProbe(!trueDead, !falseDead);
-  if (!trueDead && !falseDead) {
-    if (onBranchSplit) onBranchSplit();
-    if (onTaintedBranchSplit && hasLabels(cond)) onTaintedBranchSplit(cond.labels);
-  }
-  if (!trueDead) {
-    enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
-  }
-  if (!falseDead) {
-    enqueue(term.falseTarget, D.withPath(falseState, falseEdge), blockId);
-  }
+  finishBranch();
 }
 
 function createWorklistSession(module, fn, initialState, ctx, opts) {
@@ -2501,11 +2512,12 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           break;
         }
         case OP.BRANCH: {
-          await handleBranchTerminator(
+          const brRes = handleBranchTerminator(
             module, fn, cfg, blockId, inState, outState, term, defs, ctx, enqueue,
             () => disableConcreteLoopsForBlock(blockId),
             (condLabels) => markTaintedCtrlSplit(blockId, condLabels)
           );
+          if (brRes && typeof brRes.then === 'function') await brRes;
           break;
         }
         case OP.RETURN: {

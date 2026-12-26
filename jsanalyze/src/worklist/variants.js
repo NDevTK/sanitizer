@@ -456,9 +456,17 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     return { added: true, variantIdx: subsumedIdx };
   }
+  if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+      list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+    list._reachCache = new WeakMap();
+    list._reachEntryHeap = entryHeap;
+    list._reachLiveRegs = liveRegs;
+    list._reachKeepDeadRegs = keepDeadRegs;
+  }
   const mergeOpts = {
     liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
     singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
+    reachCache: list._reachCache,
   };
   const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
   for (let ci = 0; ci < candLen; ci++) {
