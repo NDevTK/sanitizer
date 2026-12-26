@@ -1275,6 +1275,35 @@ function joinStatesCore(a, b, combine, opts) {
   });
 }
 
+function joinHeaps(heapA, heapB, db) {
+  if (heapA === heapB) return overlayFreeze(heapA);
+  if (!heapA) return overlayFreeze(heapB);
+  if (!heapB) return overlayFreeze(heapA);
+  let newHeap = overlayFreeze(heapA);
+  const ha = overlayToTrie(heapA);
+  const hb = overlayToTrie(heapB);
+  if (ha !== hb) {
+    const opts = db ? { typeDB: db } : undefined;
+    let newHeapOwn = null;
+    trieForEachDiff(ha, hb, (id, oa, ob) => {
+      let joined;
+      if (!oa) joined = ob;
+      else if (!ob) joined = oa;
+      else joined = joinObject(oa, ob, null, null, opts, join);
+      if (joined !== oa) {
+        if (!newHeapOwn) newHeapOwn = new Map();
+        newHeapOwn.set(id, joined);
+      }
+      return true;
+    });
+    if (newHeapOwn) newHeap = overlayMergeMap(newHeap, newHeapOwn);
+  }
+  if (newHeap._readLog === undefined && heapB._readLog !== undefined) {
+    newHeap = overlayWithReadLog(newHeap, heapB._readLog);
+  }
+  return newHeap;
+}
+
 function widenStates(a, b, opts) {
   return joinStatesCore(a, b, widen, opts);
 }
@@ -1489,6 +1518,7 @@ module.exports = {
   epochEquals,
   joinThrows,
   throwsLeq,
+  joinHeaps,
   joinStates,
   widenStates,
   gatherStates,

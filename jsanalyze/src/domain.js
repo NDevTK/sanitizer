@@ -136,6 +136,7 @@ module.exports = {
   dynIdxKeyAndMeta: dynIdxMod.dynIdxKeyAndMeta,
   collectOwnObjectValues: dynIdxMod.collectOwnObjectValues,
   deriveState: stateMod.deriveState,
+  joinHeaps: stateMod.joinHeaps,
   joinStates: stateMod.joinStates,
   widenStates: stateMod.widenStates,
   gatherStates: stateMod.gatherStates,

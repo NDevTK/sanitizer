@@ -407,17 +407,18 @@ function collectFunctionExitSummary(
   // dereferenceable in the caller's exception handler.
   let thrownValue = null;
   let thrownHeap = null;
+  let seenThrownHeaps = null;
   const mergeThrownHeap = (h) => {
     if (!h) return;
     if (!thrownHeap) {
       thrownHeap = h;
-    } else if (thrownHeap !== h) {
-      thrownHeap = D.joinStates(
-        D.withHeap(D.createState(), thrownHeap),
-        D.withHeap(D.createState(), h),
-        typeDB
-      ).heap;
+      return;
     }
+    if (thrownHeap === h) return;
+    if (!seenThrownHeaps) seenThrownHeaps = new Set([thrownHeap]);
+    if (seenThrownHeaps.has(h)) return;
+    seenThrownHeaps.add(h);
+    thrownHeap = D.joinHeaps(thrownHeap, h, typeDB);
   };
   let hasThrownPathSample = false;
   let thrownPath = null;
