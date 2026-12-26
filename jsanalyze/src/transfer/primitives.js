@@ -1095,34 +1095,33 @@ function markEscapedObjIds(ctx, val) {
   }
 }
 
-function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
-  if (!state || !state.regs) return false;
-  for (const [reg, v] of D.overlayEntries(state.regs)) {
-    if (excludeReg && reg === excludeReg) continue;
-    if (liveFilter && !liveFilter.has(reg)) continue;
-    if (!v) continue;
-    if (v.kind === D.V.OBJECT && v.objId === objId) return true;
-    if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+function regValMentionsObjId(v, objId) {
+  if (!v) return false;
+  if (v.kind === D.V.OBJECT) return v.objId === objId;
+  if (v.kind === D.V.CLOSURE) {
+    if (Array.isArray(v.captures)) {
       for (let ci = 0; ci < v.captures.length; ci++) {
         const cv = v.captures[ci] && v.captures[ci].value;
-        if (cv && cv.kind === D.V.OBJECT && cv.objId === objId) return true;
-        if (cv && cv.kind === D.V.DISJUNCT && Array.isArray(cv.variants)) {
+        if (!cv) continue;
+        if (cv.kind === D.V.OBJECT && cv.objId === objId) return true;
+        if (cv.kind === D.V.DISJUNCT && Array.isArray(cv.variants)) {
           for (let j = 0; j < cv.variants.length; j++) {
             if (cv.variants[j] && cv.variants[j].kind === D.V.OBJECT && cv.variants[j].objId === objId) return true;
           }
         }
       }
     }
-    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-      for (let i = 0; i < v.variants.length; i++) {
-        const vv = v.variants[i];
-        if (!vv) continue;
-        if (vv.kind === D.V.OBJECT && vv.objId === objId) return true;
-        if (vv.kind === D.V.CLOSURE && Array.isArray(vv.captures)) {
-          for (let ci = 0; ci < vv.captures.length; ci++) {
-            const cv = vv.captures[ci] && vv.captures[ci].value;
-            if (cv && cv.kind === D.V.OBJECT && cv.objId === objId) return true;
-          }
+    return false;
+  }
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    for (let i = 0; i < v.variants.length; i++) {
+      const vv = v.variants[i];
+      if (!vv) continue;
+      if (vv.kind === D.V.OBJECT && vv.objId === objId) return true;
+      if (vv.kind === D.V.CLOSURE && Array.isArray(vv.captures)) {
+        for (let ci = 0; ci < vv.captures.length; ci++) {
+          const cv = vv.captures[ci] && vv.captures[ci].value;
+          if (cv && cv.kind === D.V.OBJECT && cv.objId === objId) return true;
         }
       }
     }
@@ -1130,8 +1129,30 @@ function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
   return false;
 }
 
+function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
+  if (!state || !state.regs) return false;
+  if (liveFilter) {
+    for (const reg of liveFilter) {
+      if (excludeReg && reg === excludeReg) continue;
+      const v = D.overlayGetRaw(state.regs, reg);
+      if (v && regValMentionsObjId(v, objId)) return true;
+    }
+    return false;
+  }
+  for (const [reg, v] of D.overlayEntries(state.regs)) {
+    if (excludeReg && reg === excludeReg) continue;
+    if (v && regValMentionsObjId(v, objId)) return true;
+  }
+  return false;
+}
+
 function valueMentionsObjId(val, objId) {
   if (!val || typeof val !== 'object') return false;
+  if (val.kind !== D.V.OBJECT && val.kind !== D.V.CLOSURE && val.kind !== D.V.DISJUNCT &&
+      !val.boundCall && !val.fnCell && !val.domCell && !val._promiseBox &&
+      !val.resolutionValue && !val.rejectionValue && !val.refinedProps) {
+    return false;
+  }
   if (val.kind === D.V.OBJECT && !val.refinedProps && !val._promiseBox &&
       !val.resolutionValue && !val.rejectionValue && !val.boundCall && !val.fnCell && !val.domCell) {
     return val.objId === objId;

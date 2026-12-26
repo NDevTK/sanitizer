@@ -1317,6 +1317,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     lenReadShrinkEpoch: null,
     recencyPreHeap: null,
     recencyAllocs: null,
+    recencyCleanHeaps: null,
     discardReturn: false,
   });
 

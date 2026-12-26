@@ -1212,9 +1212,12 @@ function lookupCallSummary(args) {
     }
     if (calleeResult.hoistedRecency && calleeResult.hoistedRecency.length > 0) {
       if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+      if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+      const cleanSnap = D.overlayFreeze(rawPreCallHeap);
       for (let hi = 0; hi < calleeResult.hoistedRecency.length; hi++) {
         const pair = calleeResult.hoistedRecency[hi];
         ctx.frame.recencyAllocs.set(pair[0], pair[1]);
+        ctx.frame.recencyCleanHeaps.set(pair[0], cleanSnap);
       }
     }
     if (calleeResult.shrunkArrLength) {

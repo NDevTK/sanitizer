@@ -405,6 +405,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           regs: deadMerge.regs,
           assumptionIds: Object.freeze(mergedIds),
           _fromBlock: nextFrom,
+          _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
         });
       }
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
@@ -420,12 +421,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedRegs = newState.regs;
   let subsumedIds = null;
   let subsumedFrom = newState._fromBlock;
+  let subsumedHasRefProps = !!newState._hasRefProps;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
       if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
+      if (existing._hasRefProps) subsumedHasRefProps = true;
       if (keepDeadRegs) {
         const deadMerge = D.mergeDeadRegs(
           { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
@@ -446,6 +449,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       regs: subsumedRegs,
       assumptionIds: Object.freeze(Array.from(subsumedIds)),
       _fromBlock: subsumedFrom,
+      _hasRefProps: subsumedHasRefProps,
     });
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
@@ -485,6 +489,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         dynIdx: merged.dynIdx,
         assumptionIds: Object.freeze(mergedIds),
         _fromBlock: nextFrom,
+        _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
       });
     }
     // When a complementary-path merge simplified `list[i].path` (e.g.
@@ -523,6 +528,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             dynIdx: cm.dynIdx,
             assumptionIds: Object.freeze(cIds),
             _fromBlock: cFrom,
+            _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
           });
           list[activeIdx] = null;
           activeIdx = j;
@@ -608,6 +614,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         regs: deadMerge.regs,
         path: mergedPath,
         _fromBlock: nextFrom,
+        _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
       });
       const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
@@ -647,6 +654,7 @@ function withFromBlock(state, fromBlock) {
 // Drop every value-level refinement of opaque-object fields
 // (`refinedProps`) from the registers of `state`.
 function stripRefinedProps(state) {
+  if (!state || state._hasRefProps === false) return state;
   const hits = [];
   for (const [reg, value] of D.overlayEntries(state.regs)) {
     if (value && value.refinedProps) hits.push([reg, value]);
@@ -657,7 +665,11 @@ function stripRefinedProps(state) {
     delete base.refinedProps;
     next = D.setReg(next, hits[i][0], Object.freeze(base));
   }
-  return next;
+  if (!next._frozen) {
+    next._hasRefProps = false;
+    return next;
+  }
+  return D.deriveState(next, { _hasRefProps: false });
 }
 
 // True when a [[Set]] / [[Delete]] on `recv` could reach an object without a

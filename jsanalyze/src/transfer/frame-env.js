@@ -44,6 +44,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   'lenReadShrinkEpoch',
   'recencyPreHeap',
   'recencyAllocs',
+  'recencyCleanHeaps',
   'discardReturn',
 ]);
 
@@ -75,6 +76,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
  * @property {object | null | undefined} recencyPreHeap
  * @property {Map<string, string> | null | undefined} recencyAllocs
+ * @property {Map<string, object> | null | undefined} recencyCleanHeaps
  * @property {boolean} discardReturn
  * @property {boolean} _ownsFrameArgs
  */
@@ -122,6 +124,7 @@ function pushFrameEnv(ctx, patch) {
     lenReadShrinkEpoch: frame.lenReadShrinkEpoch,
     recencyPreHeap: frame.recencyPreHeap,
     recencyAllocs: frame.recencyAllocs,
+    recencyCleanHeaps: frame.recencyCleanHeaps,
     discardReturn: !!frame.discardReturn,
     _ownsFrameArgs: ownsFrameArgs,
   };

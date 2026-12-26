@@ -84,14 +84,15 @@ function createRecencyRewriter(foldMap) {
 
   function rewriteVal(val) {
     if (!val || typeof val !== 'object') return val;
-    if (valMemo.has(val)) return valMemo.get(val);
     // Fast path for plain non-reference leaf values without extra facets.
+    // Avoid touching valMemo for primitive leaves so we don't allocate/hash
+    // thousands of untouched leaf entries per rollover.
     if (val.kind !== D.V.OBJECT && val.kind !== D.V.CLOSURE && val.kind !== D.V.DISJUNCT &&
         !val.boundCall && !val.refinedProps && !val.resolutionValue && !val.rejectionValue &&
         !val.ownKeyOf && !val.forInOf && !val.fnCell && !val.domCell && !val._proxyRevokeTarget) {
-      valMemo.set(val, val);
       return val;
     }
+    if (valMemo.has(val)) return valMemo.get(val);
     // Guard against any unexpected reference cycle by seeding memo first.
     valMemo.set(val, val);
 
@@ -209,18 +210,29 @@ function createRecencyRewriter(foldMap) {
       if (nr !== val.rejectionValue) setField('rejectionValue', nr);
     }
     if (val.refinedProps && typeof val.refinedProps === 'object') {
-      let rpChanged = false;
-      const nextRp = Object.create(null);
-      for (const pk in val.refinedProps) {
+      const rp = val.refinedProps;
+      let nextRp = null;
+      for (const pk in rp) {
         if (pk === '_epoch') {
-          nextRp._epoch = val.refinedProps._epoch;
+          if (nextRp) nextRp._epoch = rp._epoch;
           continue;
         }
-        const nv = rewriteVal(val.refinedProps[pk]);
-        if (nv !== val.refinedProps[pk]) rpChanged = true;
-        nextRp[pk] = nv;
+        const orig = rp[pk];
+        const nv = rewriteVal(orig);
+        if (nv !== orig) {
+          if (!nextRp) {
+            nextRp = Object.create(null);
+            for (const qk in rp) {
+              if (qk === pk) break;
+              nextRp[qk] = rp[qk];
+            }
+          }
+          nextRp[pk] = nv;
+        } else if (nextRp) {
+          nextRp[pk] = orig;
+        }
       }
-      if (rpChanged) setField('refinedProps', Object.freeze(nextRp));
+      if (nextRp) setField('refinedProps', Object.freeze(nextRp));
     }
     if (val.ownKeyOf) {
       const nextOwn = rewriteSetDropRecents(val.ownKeyOf, foldMap);
@@ -273,14 +285,24 @@ function createRecencyRewriter(foldMap) {
       const mn = maps[mi];
       const m = cell[mn];
       if (!m) continue;
-      let mChanged = false;
-      const nm = Object.create(null);
+      let nm = null;
       for (const k in m) {
-        const nv = rewriteVal(m[k]);
-        if (nv !== m[k]) mChanged = true;
-        nm[k] = nv;
+        const orig = m[k];
+        const nv = rewriteVal(orig);
+        if (nv !== orig) {
+          if (!nm) {
+            nm = Object.create(null);
+            for (const pk in m) {
+              if (pk === k) break;
+              nm[pk] = m[pk];
+            }
+          }
+          nm[k] = nv;
+        } else if (nm) {
+          nm[k] = orig;
+        }
       }
-      if (mChanged) setField(mn, Object.freeze(nm));
+      if (nm) setField(mn, Object.freeze(nm));
     }
     return patch ? Object.freeze(patch) : cell;
   }
@@ -539,13 +561,20 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
 
   const rewriter = createRecencyRewriter(foldMap);
   const typeDB = ctx ? ctx.typeDB : null;
+  let exitBaseHeap = preCallHeap;
+  if (foldMap.size === 1 && ctx && ctx.frame && ctx.frame.recencyCleanHeaps) {
+    for (const rid of foldMap.keys()) {
+      const ch = ctx.frame.recencyCleanHeaps.get(rid);
+      if (ch) exitBaseHeap = ch;
+    }
+  }
 
   const foldState = (st) => {
     if (!st) return st;
     let cur = st;
     const origDynIdx = cur.dynIdx;
     if (cur.heap) {
-      const nH = foldHeapWithMap(cur.heap, preCallHeap, foldMap, rewriter, typeDB);
+      const nH = foldHeapWithMap(cur.heap, exitBaseHeap, foldMap, rewriter, typeDB);
       if (nH !== cur.heap) cur = D.withHeap(cur, nH);
     }
     if (cur.throws) {
@@ -698,14 +727,19 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
     return null;
   }
   let ownerPreHeap = null;
+  let ownerFrame = null;
+  const cs = (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) ? ctx.walk.callerRegsStack : null;
+  let ownerIdx = cs ? cs.length : 0;
   if (ctx.frame && ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.has(recentId)) {
     ownerPreHeap = ctx.frame.recencyPreHeap;
-  } else if (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) {
-    const cs = ctx.walk.callerRegsStack;
+    ownerFrame = ctx.frame;
+  } else if (cs) {
     for (let fi = cs.length - 1; fi >= 0; fi--) {
       const sf = cs[fi] && cs[fi].savedFrame;
       if (sf && sf.recencyAllocs && sf.recencyAllocs.has(recentId)) {
         ownerPreHeap = sf.recencyPreHeap;
+        ownerFrame = sf;
+        ownerIdx = fi;
         break;
       }
     }
@@ -734,9 +768,11 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
       }
     }
   }
-  if (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) {
-    const cs = ctx.walk.callerRegsStack;
-    for (let fi = 0; fi < cs.length; fi++) {
+  // Because `ownerPreHeap` does not contain `recentId`, caller frames strictly
+  // below `ownerIdx` were saved before `ownerFrame` started and cannot mention
+  // `recentId`. Only scan from `ownerIdx` upward.
+  if (cs && ownerIdx < cs.length) {
+    for (let fi = ownerIdx; fi < cs.length; fi++) {
       const fr = cs[fi];
       if (!fr) continue;
       if (fr.thisVal && valueMentionsObjId(fr.thisVal, recentId)) return null;
@@ -746,7 +782,11 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
         }
       }
       if (fr.regs) {
-        const frLive = buildLiveRegFilter(fr.callerFn, fr.callerBlockId, fr.callInstr);
+        let frLive = fr._liveFilter;
+        if (frLive === undefined) {
+          frLive = buildLiveRegFilter(fr.callerFn, fr.callerBlockId, fr.callInstr);
+          fr._liveFilter = frLive;
+        }
         const frExcl = fr.callInstr && fr.callInstr.dest ? fr.callInstr.dest : null;
         if (frLive) {
           for (const reg of frLive) {
@@ -809,8 +849,13 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   const foldMap = new Map([[recentId, baseId]]);
   const rewriter = createRecencyRewriter(foldMap);
   let nextState = state;
-  const nH = foldHeapWithMap(nextState.heap, ownerPreHeap, foldMap, rewriter, ctx.typeDB);
+  const diffBaseHeap = (ownerFrame && ownerFrame.recencyCleanHeaps && ownerFrame.recencyCleanHeaps.get(recentId)) || ownerPreHeap;
+  const nH = foldHeapWithMap(nextState.heap, diffBaseHeap, foldMap, rewriter, ctx.typeDB);
   if (nH !== nextState.heap) nextState = D.withHeap(nextState, nH);
+  if (ownerFrame) {
+    if (!ownerFrame.recencyCleanHeaps) ownerFrame.recencyCleanHeaps = new Map();
+    ownerFrame.recencyCleanHeaps.set(recentId, D.overlayFreeze(D.overlayWithoutReadLog(nH)));
+  }
   if (nextState.dynIdx) {
     const ndi = foldDynIdxWithMap(nextState.dynIdx, foldMap, rewriter);
     if (ndi !== nextState.dynIdx) nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: ndi }));

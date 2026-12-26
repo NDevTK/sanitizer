@@ -156,6 +156,7 @@ async function runCalleeWalkAndFixpoint(args) {
     lenReadShrinkEpoch: null,
     recencyPreHeap: calleeFn.isGenerator ? null : D.overlayFreeze(rawPreCallHeap),
     recencyAllocs: null,
+    recencyCleanHeaps: null,
     discardReturn: !!discardReturn,
   };
   const calleeBranchSyms = framePatch.branchTestSyms;
@@ -226,7 +227,10 @@ async function runCalleeWalkAndFixpoint(args) {
     const sliceSinkObsStart = ctx.epochs.sinkObs || 0;
     const sliceSiteAllocStart = ctx.epochs.siteAlloc || 0;
     const savedCallFrame = pushFrameEnv(ctx, framePatch);
-    if (!resuming) ctx.frame.recencyAllocs = null;
+    if (!resuming) {
+      ctx.frame.recencyAllocs = null;
+      ctx.frame.recencyCleanHeaps = null;
+    }
     const recencySnap = resuming ? activeResume.recencySnap : {
       promBoxesBefore: ctx.events.promiseResolveBoxes ? ctx.events.promiseResolveBoxes.size : 0,
       promEpochBefore: ctx.epochs.promise || 0,
@@ -374,6 +378,7 @@ async function runCalleeWalkAndFixpoint(args) {
           framePatch.unaliasedObjIds = ctx.frame.unaliasedObjIds;
           framePatch.stackAllocObjIds = ctx.frame.stackAllocObjIds;
           framePatch.recencyAllocs = ctx.frame.recencyAllocs;
+          framePatch.recencyCleanHeaps = ctx.frame.recencyCleanHeaps;
           framePatch.shrunkArrLength = !!ctx.frame.shrunkArrLength;
           framePatch.lenReadShrinkEpoch = ctx.frame.lenReadShrinkEpoch;
           framePatch.argsIds = null;
@@ -616,6 +621,11 @@ async function runCalleeWalkAndFixpoint(args) {
           const pairs = [];
           for (const [rid, baseId] of hoistedOut) {
             savedCallFrame.recencyAllocs.set(rid, baseId);
+            const ch = ctx.frame.recencyCleanHeaps && ctx.frame.recencyCleanHeaps.get(rid);
+            if (ch) {
+              if (!savedCallFrame.recencyCleanHeaps) savedCallFrame.recencyCleanHeaps = new Map();
+              savedCallFrame.recencyCleanHeaps.set(rid, ch);
+            }
             if (D.overlayGetRaw(rawPreCallHeap, rid) !== undefined) {
               calleeHoistedRolledOver = true;
             }

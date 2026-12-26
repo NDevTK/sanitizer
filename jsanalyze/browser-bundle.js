@@ -42515,6 +42515,7 @@ function setDynIdx(state, dynKey, entry) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: frozenMap,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -42557,6 +42558,7 @@ function createState() {
     throws: EMPTY_THROWS,
     mutationEpoch: null,
     dynIdx: null,
+    _hasRefProps: false,
     _frozen: true,
   });
 }
@@ -42573,6 +42575,7 @@ function withHeap(state, newHeap) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap),
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -42588,6 +42591,7 @@ function withPath(state, newPath) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -42604,6 +42608,7 @@ function pushCallStack(state, frame) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -42934,6 +42939,7 @@ function createStateSharingHeap(callerState) {
     throws: EMPTY_THROWS,
     mutationEpoch: null,
     dynIdx: null,
+    _hasRefProps: false,
     _frozen: true,
   });
 }
@@ -42942,6 +42948,7 @@ function setReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
     state.regs.own.set(register, value);
+    if (value && value.refinedProps) state._hasRefProps = true;
     if (state.dynIdx) state.dynIdx = invalidateDynIdxForReg(state.dynIdx, register);
     return state;
   }
@@ -42956,6 +42963,7 @@ function setReg(state, register, value) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: invalidateDynIdxForReg(state.dynIdx, register),
+    _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
     _frozen: true,
   });
 }
@@ -42968,6 +42976,7 @@ function refineReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
     state.regs.own.set(register, value);
+    if (value && value.refinedProps) state._hasRefProps = true;
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
@@ -42981,6 +42990,7 @@ function refineReg(state, register, value) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
     _frozen: true,
   });
 }
@@ -43026,6 +43036,7 @@ function withThrows(state, nextThrows) {
     throws: t,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -43087,6 +43098,7 @@ function withMutationEpoch(state, epoch) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: next,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -43104,6 +43116,7 @@ function unfreezeState(state) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: false,
   };
 }
@@ -43120,6 +43133,7 @@ function freezeState(state) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -43133,6 +43147,9 @@ function deriveState(state, patch) {
     : (patch && patch.heap !== undefined
       ? invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap)
       : (state.dynIdx || null));
+  const nextHasRefProps = (patch && Object.prototype.hasOwnProperty.call(patch, '_hasRefProps'))
+    ? !!patch._hasRefProps
+    : (patch && patch.regs !== undefined ? true : !!state._hasRefProps);
   const out = {
     regs: patch && patch.regs !== undefined ? overlayFreeze(patch.regs) : overlayFreeze(state.regs),
     heap: nextHeap,
@@ -43143,6 +43160,7 @@ function deriveState(state, patch) {
     throws: patch && patch.throws !== undefined ? (patch.throws || EMPTY_THROWS) : (state.throws || EMPTY_THROWS),
     mutationEpoch: patch && patch.mutationEpoch !== undefined ? (patch.mutationEpoch || null) : (state.mutationEpoch || null),
     dynIdx: nextDynIdx,
+    _hasRefProps: nextHasRefProps,
     _frozen: true,
   };
   if (patch && Object.prototype.hasOwnProperty.call(patch, '_fromBlock')) {
@@ -43490,11 +43508,17 @@ function joinStatesCore(a, b, combine, opts) {
   }
 
   const ids = unionAssumptionIdArrays(a.assumptionIds, b.assumptionIds) || EMPTY_ASSUMPTION_IDS;
-  const effSeen = new Set(a.effects);
-  const effMerged = a.effects.slice();
-  for (let i = 0; i < b.effects.length; i++) {
-    const e = b.effects[i];
-    if (!effSeen.has(e)) { effSeen.add(e); effMerged.push(e); }
+  let joinedEffects;
+  if (a.effects === b.effects) {
+    joinedEffects = a.effects;
+  } else {
+    const effSeen = new Set(a.effects);
+    const effMerged = a.effects.slice();
+    for (let i = 0; i < b.effects.length; i++) {
+      const e = b.effects[i];
+      if (!effSeen.has(e)) { effSeen.add(e); effMerged.push(e); }
+    }
+    joinedEffects = Object.freeze(effMerged);
   }
 
   const joinedPath = isWidening
@@ -43507,12 +43531,13 @@ function joinStatesCore(a, b, combine, opts) {
     regs: newRegs,
     heap: newHeap,
     path: joinedPath,
-    effects: Object.freeze(effMerged),
+    effects: joinedEffects,
     assumptionIds: ids,
     callStack: a.callStack,
     throws: joinedThrows,
     mutationEpoch: joinedEpoch,
     dynIdx: joinedDynIdx,
+    _hasRefProps: !!(a._hasRefProps || b._hasRefProps),
     _frozen: true,
   });
 }
@@ -64645,6 +64670,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     lenReadShrinkEpoch: null,
     recencyPreHeap: null,
     recencyAllocs: null,
+    recencyCleanHeaps: null,
     discardReturn: false,
   });
 
@@ -75480,6 +75506,8 @@ function createAlloc(deps) {
           canStrongOverwrite = true;
           if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
           ctx.frame.recencyAllocs.set(recentId, objId);
+          if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+          ctx.frame.recencyCleanHeaps.set(recentId, D.overlayFreeze(rawCurHeap));
         } else if (D.overlayGetRaw(rawCurHeap, recentId)) {
           const rolled = tryRolloverRecencyId(ctx, state, recentId, objId, excludeReg, instr);
           if (rolled) {
@@ -78038,6 +78066,8 @@ function createCells(deps) {
           canStrong = true;
           if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
           ctx.frame.recencyAllocs.set(recentId, objId);
+          if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+          ctx.frame.recencyCleanHeaps.set(recentId, D.overlayFreeze(rawCurHeap));
         } else if (D.overlayGetRaw(rawCurHeap, recentId)) {
           const rolled = tryRolloverRecencyId(ctx, state, recentId, objId, excludeReg, instr);
           if (rolled) {
@@ -84378,6 +84408,7 @@ const FRAME_ENV_KEYS = Object.freeze([
   'lenReadShrinkEpoch',
   'recencyPreHeap',
   'recencyAllocs',
+  'recencyCleanHeaps',
   'discardReturn',
 ]);
 
@@ -84409,6 +84440,7 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
  * @property {object | null | undefined} recencyPreHeap
  * @property {Map<string, string> | null | undefined} recencyAllocs
+ * @property {Map<string, object> | null | undefined} recencyCleanHeaps
  * @property {boolean} discardReturn
  * @property {boolean} _ownsFrameArgs
  */
@@ -84456,6 +84488,7 @@ function pushFrameEnv(ctx, patch) {
     lenReadShrinkEpoch: frame.lenReadShrinkEpoch,
     recencyPreHeap: frame.recencyPreHeap,
     recencyAllocs: frame.recencyAllocs,
+    recencyCleanHeaps: frame.recencyCleanHeaps,
     discardReturn: !!frame.discardReturn,
     _ownsFrameArgs: ownsFrameArgs,
   };
@@ -89480,34 +89513,33 @@ function markEscapedObjIds(ctx, val) {
   }
 }
 
-function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
-  if (!state || !state.regs) return false;
-  for (const [reg, v] of D.overlayEntries(state.regs)) {
-    if (excludeReg && reg === excludeReg) continue;
-    if (liveFilter && !liveFilter.has(reg)) continue;
-    if (!v) continue;
-    if (v.kind === D.V.OBJECT && v.objId === objId) return true;
-    if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+function regValMentionsObjId(v, objId) {
+  if (!v) return false;
+  if (v.kind === D.V.OBJECT) return v.objId === objId;
+  if (v.kind === D.V.CLOSURE) {
+    if (Array.isArray(v.captures)) {
       for (let ci = 0; ci < v.captures.length; ci++) {
         const cv = v.captures[ci] && v.captures[ci].value;
-        if (cv && cv.kind === D.V.OBJECT && cv.objId === objId) return true;
-        if (cv && cv.kind === D.V.DISJUNCT && Array.isArray(cv.variants)) {
+        if (!cv) continue;
+        if (cv.kind === D.V.OBJECT && cv.objId === objId) return true;
+        if (cv.kind === D.V.DISJUNCT && Array.isArray(cv.variants)) {
           for (let j = 0; j < cv.variants.length; j++) {
             if (cv.variants[j] && cv.variants[j].kind === D.V.OBJECT && cv.variants[j].objId === objId) return true;
           }
         }
       }
     }
-    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-      for (let i = 0; i < v.variants.length; i++) {
-        const vv = v.variants[i];
-        if (!vv) continue;
-        if (vv.kind === D.V.OBJECT && vv.objId === objId) return true;
-        if (vv.kind === D.V.CLOSURE && Array.isArray(vv.captures)) {
-          for (let ci = 0; ci < vv.captures.length; ci++) {
-            const cv = vv.captures[ci] && vv.captures[ci].value;
-            if (cv && cv.kind === D.V.OBJECT && cv.objId === objId) return true;
-          }
+    return false;
+  }
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    for (let i = 0; i < v.variants.length; i++) {
+      const vv = v.variants[i];
+      if (!vv) continue;
+      if (vv.kind === D.V.OBJECT && vv.objId === objId) return true;
+      if (vv.kind === D.V.CLOSURE && Array.isArray(vv.captures)) {
+        for (let ci = 0; ci < vv.captures.length; ci++) {
+          const cv = vv.captures[ci] && vv.captures[ci].value;
+          if (cv && cv.kind === D.V.OBJECT && cv.objId === objId) return true;
         }
       }
     }
@@ -89515,8 +89547,30 @@ function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
   return false;
 }
 
+function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
+  if (!state || !state.regs) return false;
+  if (liveFilter) {
+    for (const reg of liveFilter) {
+      if (excludeReg && reg === excludeReg) continue;
+      const v = D.overlayGetRaw(state.regs, reg);
+      if (v && regValMentionsObjId(v, objId)) return true;
+    }
+    return false;
+  }
+  for (const [reg, v] of D.overlayEntries(state.regs)) {
+    if (excludeReg && reg === excludeReg) continue;
+    if (v && regValMentionsObjId(v, objId)) return true;
+  }
+  return false;
+}
+
 function valueMentionsObjId(val, objId) {
   if (!val || typeof val !== 'object') return false;
+  if (val.kind !== D.V.OBJECT && val.kind !== D.V.CLOSURE && val.kind !== D.V.DISJUNCT &&
+      !val.boundCall && !val.fnCell && !val.domCell && !val._promiseBox &&
+      !val.resolutionValue && !val.rejectionValue && !val.refinedProps) {
+    return false;
+  }
   if (val.kind === D.V.OBJECT && !val.refinedProps && !val._promiseBox &&
       !val.resolutionValue && !val.rejectionValue && !val.boundCall && !val.fnCell && !val.domCell) {
     return val.objId === objId;
@@ -123915,6 +123969,7 @@ async function runCalleeWalkAndFixpoint(args) {
     lenReadShrinkEpoch: null,
     recencyPreHeap: calleeFn.isGenerator ? null : D.overlayFreeze(rawPreCallHeap),
     recencyAllocs: null,
+    recencyCleanHeaps: null,
     discardReturn: !!discardReturn,
   };
   const calleeBranchSyms = framePatch.branchTestSyms;
@@ -123985,7 +124040,10 @@ async function runCalleeWalkAndFixpoint(args) {
     const sliceSinkObsStart = ctx.epochs.sinkObs || 0;
     const sliceSiteAllocStart = ctx.epochs.siteAlloc || 0;
     const savedCallFrame = pushFrameEnv(ctx, framePatch);
-    if (!resuming) ctx.frame.recencyAllocs = null;
+    if (!resuming) {
+      ctx.frame.recencyAllocs = null;
+      ctx.frame.recencyCleanHeaps = null;
+    }
     const recencySnap = resuming ? activeResume.recencySnap : {
       promBoxesBefore: ctx.events.promiseResolveBoxes ? ctx.events.promiseResolveBoxes.size : 0,
       promEpochBefore: ctx.epochs.promise || 0,
@@ -124133,6 +124191,7 @@ async function runCalleeWalkAndFixpoint(args) {
           framePatch.unaliasedObjIds = ctx.frame.unaliasedObjIds;
           framePatch.stackAllocObjIds = ctx.frame.stackAllocObjIds;
           framePatch.recencyAllocs = ctx.frame.recencyAllocs;
+          framePatch.recencyCleanHeaps = ctx.frame.recencyCleanHeaps;
           framePatch.shrunkArrLength = !!ctx.frame.shrunkArrLength;
           framePatch.lenReadShrinkEpoch = ctx.frame.lenReadShrinkEpoch;
           framePatch.argsIds = null;
@@ -124375,6 +124434,11 @@ async function runCalleeWalkAndFixpoint(args) {
           const pairs = [];
           for (const [rid, baseId] of hoistedOut) {
             savedCallFrame.recencyAllocs.set(rid, baseId);
+            const ch = ctx.frame.recencyCleanHeaps && ctx.frame.recencyCleanHeaps.get(rid);
+            if (ch) {
+              if (!savedCallFrame.recencyCleanHeaps) savedCallFrame.recencyCleanHeaps = new Map();
+              savedCallFrame.recencyCleanHeaps.set(rid, ch);
+            }
             if (D.overlayGetRaw(rawPreCallHeap, rid) !== undefined) {
               calleeHoistedRolledOver = true;
             }
@@ -129974,14 +130038,15 @@ function createRecencyRewriter(foldMap) {
 
   function rewriteVal(val) {
     if (!val || typeof val !== 'object') return val;
-    if (valMemo.has(val)) return valMemo.get(val);
     // Fast path for plain non-reference leaf values without extra facets.
+    // Avoid touching valMemo for primitive leaves so we don't allocate/hash
+    // thousands of untouched leaf entries per rollover.
     if (val.kind !== D.V.OBJECT && val.kind !== D.V.CLOSURE && val.kind !== D.V.DISJUNCT &&
         !val.boundCall && !val.refinedProps && !val.resolutionValue && !val.rejectionValue &&
         !val.ownKeyOf && !val.forInOf && !val.fnCell && !val.domCell && !val._proxyRevokeTarget) {
-      valMemo.set(val, val);
       return val;
     }
+    if (valMemo.has(val)) return valMemo.get(val);
     // Guard against any unexpected reference cycle by seeding memo first.
     valMemo.set(val, val);
 
@@ -130099,18 +130164,29 @@ function createRecencyRewriter(foldMap) {
       if (nr !== val.rejectionValue) setField('rejectionValue', nr);
     }
     if (val.refinedProps && typeof val.refinedProps === 'object') {
-      let rpChanged = false;
-      const nextRp = Object.create(null);
-      for (const pk in val.refinedProps) {
+      const rp = val.refinedProps;
+      let nextRp = null;
+      for (const pk in rp) {
         if (pk === '_epoch') {
-          nextRp._epoch = val.refinedProps._epoch;
+          if (nextRp) nextRp._epoch = rp._epoch;
           continue;
         }
-        const nv = rewriteVal(val.refinedProps[pk]);
-        if (nv !== val.refinedProps[pk]) rpChanged = true;
-        nextRp[pk] = nv;
+        const orig = rp[pk];
+        const nv = rewriteVal(orig);
+        if (nv !== orig) {
+          if (!nextRp) {
+            nextRp = Object.create(null);
+            for (const qk in rp) {
+              if (qk === pk) break;
+              nextRp[qk] = rp[qk];
+            }
+          }
+          nextRp[pk] = nv;
+        } else if (nextRp) {
+          nextRp[pk] = orig;
+        }
       }
-      if (rpChanged) setField('refinedProps', Object.freeze(nextRp));
+      if (nextRp) setField('refinedProps', Object.freeze(nextRp));
     }
     if (val.ownKeyOf) {
       const nextOwn = rewriteSetDropRecents(val.ownKeyOf, foldMap);
@@ -130163,14 +130239,24 @@ function createRecencyRewriter(foldMap) {
       const mn = maps[mi];
       const m = cell[mn];
       if (!m) continue;
-      let mChanged = false;
-      const nm = Object.create(null);
+      let nm = null;
       for (const k in m) {
-        const nv = rewriteVal(m[k]);
-        if (nv !== m[k]) mChanged = true;
-        nm[k] = nv;
+        const orig = m[k];
+        const nv = rewriteVal(orig);
+        if (nv !== orig) {
+          if (!nm) {
+            nm = Object.create(null);
+            for (const pk in m) {
+              if (pk === k) break;
+              nm[pk] = m[pk];
+            }
+          }
+          nm[k] = nv;
+        } else if (nm) {
+          nm[k] = orig;
+        }
       }
-      if (mChanged) setField(mn, Object.freeze(nm));
+      if (nm) setField(mn, Object.freeze(nm));
     }
     return patch ? Object.freeze(patch) : cell;
   }
@@ -130429,13 +130515,20 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
 
   const rewriter = createRecencyRewriter(foldMap);
   const typeDB = ctx ? ctx.typeDB : null;
+  let exitBaseHeap = preCallHeap;
+  if (foldMap.size === 1 && ctx && ctx.frame && ctx.frame.recencyCleanHeaps) {
+    for (const rid of foldMap.keys()) {
+      const ch = ctx.frame.recencyCleanHeaps.get(rid);
+      if (ch) exitBaseHeap = ch;
+    }
+  }
 
   const foldState = (st) => {
     if (!st) return st;
     let cur = st;
     const origDynIdx = cur.dynIdx;
     if (cur.heap) {
-      const nH = foldHeapWithMap(cur.heap, preCallHeap, foldMap, rewriter, typeDB);
+      const nH = foldHeapWithMap(cur.heap, exitBaseHeap, foldMap, rewriter, typeDB);
       if (nH !== cur.heap) cur = D.withHeap(cur, nH);
     }
     if (cur.throws) {
@@ -130588,14 +130681,19 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
     return null;
   }
   let ownerPreHeap = null;
+  let ownerFrame = null;
+  const cs = (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) ? ctx.walk.callerRegsStack : null;
+  let ownerIdx = cs ? cs.length : 0;
   if (ctx.frame && ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.has(recentId)) {
     ownerPreHeap = ctx.frame.recencyPreHeap;
-  } else if (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) {
-    const cs = ctx.walk.callerRegsStack;
+    ownerFrame = ctx.frame;
+  } else if (cs) {
     for (let fi = cs.length - 1; fi >= 0; fi--) {
       const sf = cs[fi] && cs[fi].savedFrame;
       if (sf && sf.recencyAllocs && sf.recencyAllocs.has(recentId)) {
         ownerPreHeap = sf.recencyPreHeap;
+        ownerFrame = sf;
+        ownerIdx = fi;
         break;
       }
     }
@@ -130624,9 +130722,11 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
       }
     }
   }
-  if (ctx.walk && Array.isArray(ctx.walk.callerRegsStack)) {
-    const cs = ctx.walk.callerRegsStack;
-    for (let fi = 0; fi < cs.length; fi++) {
+  // Because `ownerPreHeap` does not contain `recentId`, caller frames strictly
+  // below `ownerIdx` were saved before `ownerFrame` started and cannot mention
+  // `recentId`. Only scan from `ownerIdx` upward.
+  if (cs && ownerIdx < cs.length) {
+    for (let fi = ownerIdx; fi < cs.length; fi++) {
       const fr = cs[fi];
       if (!fr) continue;
       if (fr.thisVal && valueMentionsObjId(fr.thisVal, recentId)) return null;
@@ -130636,7 +130736,11 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
         }
       }
       if (fr.regs) {
-        const frLive = buildLiveRegFilter(fr.callerFn, fr.callerBlockId, fr.callInstr);
+        let frLive = fr._liveFilter;
+        if (frLive === undefined) {
+          frLive = buildLiveRegFilter(fr.callerFn, fr.callerBlockId, fr.callInstr);
+          fr._liveFilter = frLive;
+        }
         const frExcl = fr.callInstr && fr.callInstr.dest ? fr.callInstr.dest : null;
         if (frLive) {
           for (const reg of frLive) {
@@ -130699,8 +130803,13 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   const foldMap = new Map([[recentId, baseId]]);
   const rewriter = createRecencyRewriter(foldMap);
   let nextState = state;
-  const nH = foldHeapWithMap(nextState.heap, ownerPreHeap, foldMap, rewriter, ctx.typeDB);
+  const diffBaseHeap = (ownerFrame && ownerFrame.recencyCleanHeaps && ownerFrame.recencyCleanHeaps.get(recentId)) || ownerPreHeap;
+  const nH = foldHeapWithMap(nextState.heap, diffBaseHeap, foldMap, rewriter, ctx.typeDB);
   if (nH !== nextState.heap) nextState = D.withHeap(nextState, nH);
+  if (ownerFrame) {
+    if (!ownerFrame.recencyCleanHeaps) ownerFrame.recencyCleanHeaps = new Map();
+    ownerFrame.recencyCleanHeaps.set(recentId, D.overlayFreeze(D.overlayWithoutReadLog(nH)));
+  }
   if (nextState.dynIdx) {
     const ndi = foldDynIdxWithMap(nextState.dynIdx, foldMap, rewriter);
     if (ndi !== nextState.dynIdx) nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: ndi }));
@@ -135082,9 +135191,12 @@ function lookupCallSummary(args) {
     }
     if (calleeResult.hoistedRecency && calleeResult.hoistedRecency.length > 0) {
       if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
+      if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+      const cleanSnap = D.overlayFreeze(rawPreCallHeap);
       for (let hi = 0; hi < calleeResult.hoistedRecency.length; hi++) {
         const pair = calleeResult.hoistedRecency[hi];
         ctx.frame.recencyAllocs.set(pair[0], pair[1]);
+        ctx.frame.recencyCleanHeaps.set(pair[0], cleanSnap);
       }
     }
     if (calleeResult.shrunkArrLength) {
@@ -156699,6 +156811,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           regs: deadMerge.regs,
           assumptionIds: Object.freeze(mergedIds),
           _fromBlock: nextFrom,
+          _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
         });
       }
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
@@ -156714,12 +156827,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedRegs = newState.regs;
   let subsumedIds = null;
   let subsumedFrom = newState._fromBlock;
+  let subsumedHasRefProps = !!newState._hasRefProps;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
     if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
       if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
+      if (existing._hasRefProps) subsumedHasRefProps = true;
       if (keepDeadRegs) {
         const deadMerge = D.mergeDeadRegs(
           { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
@@ -156740,6 +156855,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       regs: subsumedRegs,
       assumptionIds: Object.freeze(Array.from(subsumedIds)),
       _fromBlock: subsumedFrom,
+      _hasRefProps: subsumedHasRefProps,
     });
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
@@ -156779,6 +156895,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         dynIdx: merged.dynIdx,
         assumptionIds: Object.freeze(mergedIds),
         _fromBlock: nextFrom,
+        _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
       });
     }
     // When a complementary-path merge simplified `list[i].path` (e.g.
@@ -156817,6 +156934,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             dynIdx: cm.dynIdx,
             assumptionIds: Object.freeze(cIds),
             _fromBlock: cFrom,
+            _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
           });
           list[activeIdx] = null;
           activeIdx = j;
@@ -156902,6 +157020,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         regs: deadMerge.regs,
         path: mergedPath,
         _fromBlock: nextFrom,
+        _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
       });
       const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
@@ -156941,6 +157060,7 @@ function withFromBlock(state, fromBlock) {
 // Drop every value-level refinement of opaque-object fields
 // (`refinedProps`) from the registers of `state`.
 function stripRefinedProps(state) {
+  if (!state || state._hasRefProps === false) return state;
   const hits = [];
   for (const [reg, value] of D.overlayEntries(state.regs)) {
     if (value && value.refinedProps) hits.push([reg, value]);
@@ -156951,7 +157071,11 @@ function stripRefinedProps(state) {
     delete base.refinedProps;
     next = D.setReg(next, hits[i][0], Object.freeze(base));
   }
-  return next;
+  if (!next._frozen) {
+    next._hasRefProps = false;
+    return next;
+  }
+  return D.deriveState(next, { _hasRefProps: false });
 }
 
 // True when a [[Set]] / [[Delete]] on `recv` could reach an object without a

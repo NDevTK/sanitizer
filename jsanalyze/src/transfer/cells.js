@@ -386,6 +386,8 @@ function createCells(deps) {
           canStrong = true;
           if (!ctx.frame.recencyAllocs) ctx.frame.recencyAllocs = new Map();
           ctx.frame.recencyAllocs.set(recentId, objId);
+          if (!ctx.frame.recencyCleanHeaps) ctx.frame.recencyCleanHeaps = new Map();
+          ctx.frame.recencyCleanHeaps.set(recentId, D.overlayFreeze(rawCurHeap));
         } else if (D.overlayGetRaw(rawCurHeap, recentId)) {
           const rolled = tryRolloverRecencyId(ctx, state, recentId, objId, excludeReg, instr);
           if (rolled) {

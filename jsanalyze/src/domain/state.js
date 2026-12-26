@@ -109,6 +109,7 @@ function setDynIdx(state, dynKey, entry) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: frozenMap,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -151,6 +152,7 @@ function createState() {
     throws: EMPTY_THROWS,
     mutationEpoch: null,
     dynIdx: null,
+    _hasRefProps: false,
     _frozen: true,
   });
 }
@@ -167,6 +169,7 @@ function withHeap(state, newHeap) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap),
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -182,6 +185,7 @@ function withPath(state, newPath) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -198,6 +202,7 @@ function pushCallStack(state, frame) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -528,6 +533,7 @@ function createStateSharingHeap(callerState) {
     throws: EMPTY_THROWS,
     mutationEpoch: null,
     dynIdx: null,
+    _hasRefProps: false,
     _frozen: true,
   });
 }
@@ -536,6 +542,7 @@ function setReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
     state.regs.own.set(register, value);
+    if (value && value.refinedProps) state._hasRefProps = true;
     if (state.dynIdx) state.dynIdx = invalidateDynIdxForReg(state.dynIdx, register);
     return state;
   }
@@ -550,6 +557,7 @@ function setReg(state, register, value) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: invalidateDynIdxForReg(state.dynIdx, register),
+    _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
     _frozen: true,
   });
 }
@@ -562,6 +570,7 @@ function refineReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
     state.regs.own.set(register, value);
+    if (value && value.refinedProps) state._hasRefProps = true;
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
@@ -575,6 +584,7 @@ function refineReg(state, register, value) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
     _frozen: true,
   });
 }
@@ -620,6 +630,7 @@ function withThrows(state, nextThrows) {
     throws: t,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -681,6 +692,7 @@ function withMutationEpoch(state, epoch) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: next,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -698,6 +710,7 @@ function unfreezeState(state) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: false,
   };
 }
@@ -714,6 +727,7 @@ function freezeState(state) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
 }
@@ -727,6 +741,9 @@ function deriveState(state, patch) {
     : (patch && patch.heap !== undefined
       ? invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap)
       : (state.dynIdx || null));
+  const nextHasRefProps = (patch && Object.prototype.hasOwnProperty.call(patch, '_hasRefProps'))
+    ? !!patch._hasRefProps
+    : (patch && patch.regs !== undefined ? true : !!state._hasRefProps);
   const out = {
     regs: patch && patch.regs !== undefined ? overlayFreeze(patch.regs) : overlayFreeze(state.regs),
     heap: nextHeap,
@@ -737,6 +754,7 @@ function deriveState(state, patch) {
     throws: patch && patch.throws !== undefined ? (patch.throws || EMPTY_THROWS) : (state.throws || EMPTY_THROWS),
     mutationEpoch: patch && patch.mutationEpoch !== undefined ? (patch.mutationEpoch || null) : (state.mutationEpoch || null),
     dynIdx: nextDynIdx,
+    _hasRefProps: nextHasRefProps,
     _frozen: true,
   };
   if (patch && Object.prototype.hasOwnProperty.call(patch, '_fromBlock')) {
@@ -1084,11 +1102,17 @@ function joinStatesCore(a, b, combine, opts) {
   }
 
   const ids = unionAssumptionIdArrays(a.assumptionIds, b.assumptionIds) || EMPTY_ASSUMPTION_IDS;
-  const effSeen = new Set(a.effects);
-  const effMerged = a.effects.slice();
-  for (let i = 0; i < b.effects.length; i++) {
-    const e = b.effects[i];
-    if (!effSeen.has(e)) { effSeen.add(e); effMerged.push(e); }
+  let joinedEffects;
+  if (a.effects === b.effects) {
+    joinedEffects = a.effects;
+  } else {
+    const effSeen = new Set(a.effects);
+    const effMerged = a.effects.slice();
+    for (let i = 0; i < b.effects.length; i++) {
+      const e = b.effects[i];
+      if (!effSeen.has(e)) { effSeen.add(e); effMerged.push(e); }
+    }
+    joinedEffects = Object.freeze(effMerged);
   }
 
   const joinedPath = isWidening
@@ -1101,12 +1125,13 @@ function joinStatesCore(a, b, combine, opts) {
     regs: newRegs,
     heap: newHeap,
     path: joinedPath,
-    effects: Object.freeze(effMerged),
+    effects: joinedEffects,
     assumptionIds: ids,
     callStack: a.callStack,
     throws: joinedThrows,
     mutationEpoch: joinedEpoch,
     dynIdx: joinedDynIdx,
+    _hasRefProps: !!(a._hasRefProps || b._hasRefProps),
     _frozen: true,
   });
 }
