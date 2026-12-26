@@ -875,12 +875,16 @@ function createGetPropOpaque(deps, hooks) {
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
             const dirtyStar = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
-            let docDirty = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
-            if (!docDirty && state && state.heap) {
-              const dirtyDoc = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'doc:*');
-              docDirty = !!(dirtyDoc && dirtyDoc.fields && dirtyDoc.fields['doc:*']);
+            let clobbered = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
+            if (!clobbered && state && state.heap) {
+              const dirtyNamed = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+              if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) clobbered = true;
             }
-            let clobbered = docDirty;
+            if (!clobbered && state && state.heap) {
+              const dirtyStruct = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+              const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
+              if (namedKey && cwKeyCouldMatchProp(namedKey, instr.propName)) clobbered = true;
+            }
             if (!clobbered && domIdx.byName) {
               const nameTags = domIdx.byName.get(instr.propName);
               if (nameTags) {

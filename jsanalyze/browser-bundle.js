@@ -70456,12 +70456,27 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               }
             }
           }
+          const curOpaqueFlags = () => {
+            const o = ctx.opaque;
+            const t = ctx.tamper;
+            return (o && o.metaMutated ? 1 : 0) |
+              (o && o.nonEnumMutated ? 2 : 0) |
+              (o && o.arraySparseMutated ? 4 : 0) |
+              (o && o.jsonPropDeleted ? 8 : 0) |
+              (o && o.jsonTreeMutated ? 16 : 0) |
+              (t && t.builtinProtoTouched ? 32 : 0);
+          };
+          if (item.sliceCount > 0 && item.pausedOpaqueFlags !== undefined &&
+              curOpaqueFlags() !== item.pausedOpaqueFlags) {
+            item.siblingOpaqueShift = true;
+          }
           const walkOpts = sliceSpec
             ? { sessionBox: item.sessionBox, slice: sliceSpec }
             : (item.sessionBox && item.sessionBox.session ? { sessionBox: item.sessionBox, slice: null } : undefined);
           const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
           if (cbResult && cbResult.sliced) {
             item.sliceCount++;
+            item.pausedOpaqueFlags = curOpaqueFlags();
             if (cbFnId) pausedFnIds.add(cbFnId);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
@@ -70500,7 +70515,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               }
             }
           }
-          const shiftedWhileSliced = pathShifted || readKeyChanged || !!cb._dirty;
+          const shiftedWhileSliced = pathShifted || readKeyChanged || !!cb._dirty || !!item.siblingOpaqueShift;
           if (!cbResult.partial && !(ctx.budget && ctx.budget.exceeded) &&
               !shiftedWhileSliced &&
               !item.readLog._fullScan && !cb.promiseBox &&
@@ -127822,21 +127837,22 @@ async function runCalleeWalkAndFixpoint(args) {
       incomingResume.pausedDomMutLen === (ctx.domMutations ? ctx.domMutations.length : 0) &&
       incomingResume.pausedTaintEscapesLen === (ctx.taintEscapes ? ctx.taintEscapes.length : 0) &&
       incomingResume.pausedInnerHtmlLen === (ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0);
-    // Validate against `pausedEpochTag` (post-Slice-1) rather than pre-Slice-1
-    // `baseEpochKey`: the paused callee itself may have advanced a monotonic
-    // epoch (e.g. `jobInvalidated`, `arraySparseMutated`) during Slice 1.
-    // Do not require `pausedMutCount === curMut` or unchanged sibling side
-    // outputs: sibling callbacks bumping `mutCount` or appending callbacks/flows
-    // never invalidate the paused session's frozen HAMT heap; if a recursive
-    // Pass-2 rollback is later needed, `canRollbackSideOutputs` prevents
-    // truncating sibling-interleaved append-only output lists.
-    if (incomingResume.pausedEpochTag === curEpTag &&
-        incomingResume.pausedRecRollback === curRb &&
-        incomingResume.pausedJsonEscSize === curJE &&
-        incomingResume.pausedJsonProtoEscSize === curJPE &&
-        incomingResume.pausedPwTotal === curPw) {
+    const epochOrSideUnchanged =
+      incomingResume.pausedEpochTag === curEpTag &&
+      incomingResume.pausedJsonEscSize === curJE &&
+      incomingResume.pausedJsonProtoEscSize === curJPE &&
+      incomingResume.pausedPwTotal === curPw;
+    // Allow resuming across sibling-induced monotonic epoch/side shifts as
+    // long as no recursion rollback occurred (`pausedRecRollback === curRb`):
+    // the paused session's frozen HAMT heap is unaffected by sibling runs, so
+    // finishing it avoids discarding multi-second walks. When an epoch or side
+    // flag shifted mid-pause, mark `_epochShiftedDuringPause` so this mixed-
+    // epoch walk is not stored into `_summaryCache` under a stale epoch key,
+    // and `schedule.js` re-walks the outer callback cleanly on the next pass.
+    if (incomingResume.pausedRecRollback === curRb) {
       activeResume = incomingResume;
       activeResume._resumedSideOutputsUnchanged = sideOutputsUnchanged;
+      activeResume._epochShiftedDuringPause = !!(incomingResume.epochShiftedDuringPause || !epochOrSideUnchanged);
       if (activeResume.ownRecFixpoint) ownRecFixpoint = activeResume.ownRecFixpoint;
       rawPreCallHeap = activeResume.startRawPreCallHeap;
       restEntryCell = activeResume.startRestEntryCell;
@@ -128212,6 +128228,7 @@ async function runCalleeWalkAndFixpoint(args) {
             pausedTaintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
             pausedInnerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
             canRollbackSideOutputs,
+            epochShiftedDuringPause: !!(activeResume && activeResume._epochShiftedDuringPause),
             pausedJsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
             pausedJsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
             pausedPwTotal: protoWriteTotal(),
@@ -128236,14 +128253,25 @@ async function runCalleeWalkAndFixpoint(args) {
         };
       }
       if (mintedVidPrefix && res) {
+        const stripRawHeapMemo = new Map();
+        const stripCellMemo = new Map();
         const stripHeap = (h) => {
           if (!h) return h;
           const rl = h._readLog;
           const raw = D.overlayWithoutReadLog(h);
           if (!raw || raw === walkBaseHeap) return h;
+          if (stripRawHeapMemo.has(raw)) {
+            const cachedRaw = stripRawHeapMemo.get(raw);
+            if (cachedRaw === raw) return h;
+            return rl !== undefined ? D.overlayWithReadLog(cachedRaw, rl) : cachedRaw;
+          }
           const dk = findValIdDiffKeys(walkBaseHeap, raw);
-          if (dk.length === 0) return h;
-          const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix);
+          if (dk.length === 0) {
+            stripRawHeapMemo.set(raw, raw);
+            return h;
+          }
+          const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix, stripCellMemo);
+          stripRawHeapMemo.set(raw, nextRaw);
           if (nextRaw === raw) return h;
           return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
         };
@@ -129577,7 +129605,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const allocFreeWalk = (ctx.epochs.siteAlloc || 0) === siteAllocBefore;
   const forInKeyFreeWalk = (ctx.epochs.forInKeyUsed || 0) === forInKeyUsedBefore;
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause), cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (canPromoteOwnRec) {
     const headObsReplayList = (!ancestorCutoffsClean && Array.isArray(passCacheHitList))
@@ -132067,13 +132095,19 @@ function remapValIdInFieldDelta(delta, vidMap, stripPrefix) {
   return Object.freeze(Object.assign({}, delta, { entries: Object.freeze(nextEntries) }));
 }
 
-function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix) {
+function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo) {
   if (!heap || !keysIter) return heap;
   let updates = null;
   for (const k of keysIter) {
     const c = D.overlayGetRaw(heap, k);
     if (!c) continue;
-    const nc = remapValIdInCell(c, vidMap, stripPrefix);
+    let nc;
+    if (cellMemo && cellMemo.has(c)) {
+      nc = cellMemo.get(c);
+    } else {
+      nc = remapValIdInCell(c, vidMap, stripPrefix);
+      if (cellMemo) cellMemo.set(c, nc);
+    }
     if (nc !== c) {
       if (!updates) updates = new Map();
       updates.set(k, nc);
@@ -132439,10 +132473,28 @@ function replayAndRemapCalleeResult(args) {
       }
       return out || fpm;
     };
+    const remapRawHeapMemo = new Map();
+    const remapCellMemo = new Map();
+    if (entryValIdCellKeys && entryValIdCellKeys.length > 0 && preCallHeap && rawPreCallHeap) {
+      const rawOrigPreCallHeap = D.overlayWithoutReadLog(preCallHeap);
+      for (let ei = 0; ei < entryValIdCellKeys.length; ei++) {
+        const ek = entryValIdCellKeys[ei];
+        const canonC = D.overlayGetRaw(rawPreCallHeap, ek);
+        const origC = D.overlayGetRaw(rawOrigPreCallHeap, ek);
+        if (canonC && origC && canonC !== origC) {
+          remapCellMemo.set(canonC, origC);
+        }
+      }
+    }
     const remapVidHeap = (h, knownKeys) => {
       if (!h) return h;
       const rl = h._readLog;
       const raw = D.overlayWithoutReadLog(h);
+      if (remapRawHeapMemo.has(raw)) {
+        const cachedRaw = remapRawHeapMemo.get(raw);
+        if (cachedRaw === raw) return h;
+        return rl !== undefined ? D.overlayWithReadLog(cachedRaw, rl) : cachedRaw;
+      }
       let keysToRemap = null;
       if (entryValIdCellKeys && entryValIdCellKeys.length > 0) {
         keysToRemap = new Set(entryValIdCellKeys);
@@ -132452,8 +132504,12 @@ function replayAndRemapCalleeResult(args) {
         if (!keysToRemap) keysToRemap = dk;
         else { for (const k of dk) keysToRemap.add(k); }
       }
-      if (!keysToRemap) return h;
-      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null);
+      if (!keysToRemap) {
+        remapRawHeapMemo.set(raw, raw);
+        return h;
+      }
+      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null, remapCellMemo);
+      remapRawHeapMemo.set(raw, nextRaw);
       if (nextRaw === raw) return h;
       return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
     };
@@ -147895,12 +147951,16 @@ function createGetPropOpaque(deps, hooks) {
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
             const dirtyStar = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
-            let docDirty = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
-            if (!docDirty && state && state.heap) {
-              const dirtyDoc = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'doc:*');
-              docDirty = !!(dirtyDoc && dirtyDoc.fields && dirtyDoc.fields['doc:*']);
+            let clobbered = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
+            if (!clobbered && state && state.heap) {
+              const dirtyNamed = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
+              if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) clobbered = true;
             }
-            let clobbered = docDirty;
+            if (!clobbered && state && state.heap) {
+              const dirtyStruct = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+              const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
+              if (namedKey && cwKeyCouldMatchProp(namedKey, instr.propName)) clobbered = true;
+            }
             if (!clobbered && domIdx.byName) {
               const nameTags = domIdx.byName.get(instr.propName);
               if (nameTags) {

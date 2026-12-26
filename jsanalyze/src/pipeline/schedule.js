@@ -678,12 +678,27 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               }
             }
           }
+          const curOpaqueFlags = () => {
+            const o = ctx.opaque;
+            const t = ctx.tamper;
+            return (o && o.metaMutated ? 1 : 0) |
+              (o && o.nonEnumMutated ? 2 : 0) |
+              (o && o.arraySparseMutated ? 4 : 0) |
+              (o && o.jsonPropDeleted ? 8 : 0) |
+              (o && o.jsonTreeMutated ? 16 : 0) |
+              (t && t.builtinProtoTouched ? 32 : 0);
+          };
+          if (item.sliceCount > 0 && item.pausedOpaqueFlags !== undefined &&
+              curOpaqueFlags() !== item.pausedOpaqueFlags) {
+            item.siblingOpaqueShift = true;
+          }
           const walkOpts = sliceSpec
             ? { sessionBox: item.sessionBox, slice: sliceSpec }
             : (item.sessionBox && item.sessionBox.session ? { sessionBox: item.sessionBox, slice: null } : undefined);
           const cbResult = await walkCallbackGuarded(ctx, cb, item.cbWalkState, walkRegisteredCallback, walkOpts);
           if (cbResult && cbResult.sliced) {
             item.sliceCount++;
+            item.pausedOpaqueFlags = curOpaqueFlags();
             if (cbFnId) pausedFnIds.add(cbFnId);
             roundQueue.push(item);
             enqueueNewCallbacks(roundQueue);
@@ -722,7 +737,7 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               }
             }
           }
-          const shiftedWhileSliced = pathShifted || readKeyChanged || !!cb._dirty;
+          const shiftedWhileSliced = pathShifted || readKeyChanged || !!cb._dirty || !!item.siblingOpaqueShift;
           if (!cbResult.partial && !(ctx.budget && ctx.budget.exceeded) &&
               !shiftedWhileSliced &&
               !item.readLog._fullScan && !cb.promiseBox &&

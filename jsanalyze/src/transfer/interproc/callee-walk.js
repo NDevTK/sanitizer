@@ -80,21 +80,22 @@ async function runCalleeWalkAndFixpoint(args) {
       incomingResume.pausedDomMutLen === (ctx.domMutations ? ctx.domMutations.length : 0) &&
       incomingResume.pausedTaintEscapesLen === (ctx.taintEscapes ? ctx.taintEscapes.length : 0) &&
       incomingResume.pausedInnerHtmlLen === (ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0);
-    // Validate against `pausedEpochTag` (post-Slice-1) rather than pre-Slice-1
-    // `baseEpochKey`: the paused callee itself may have advanced a monotonic
-    // epoch (e.g. `jobInvalidated`, `arraySparseMutated`) during Slice 1.
-    // Do not require `pausedMutCount === curMut` or unchanged sibling side
-    // outputs: sibling callbacks bumping `mutCount` or appending callbacks/flows
-    // never invalidate the paused session's frozen HAMT heap; if a recursive
-    // Pass-2 rollback is later needed, `canRollbackSideOutputs` prevents
-    // truncating sibling-interleaved append-only output lists.
-    if (incomingResume.pausedEpochTag === curEpTag &&
-        incomingResume.pausedRecRollback === curRb &&
-        incomingResume.pausedJsonEscSize === curJE &&
-        incomingResume.pausedJsonProtoEscSize === curJPE &&
-        incomingResume.pausedPwTotal === curPw) {
+    const epochOrSideUnchanged =
+      incomingResume.pausedEpochTag === curEpTag &&
+      incomingResume.pausedJsonEscSize === curJE &&
+      incomingResume.pausedJsonProtoEscSize === curJPE &&
+      incomingResume.pausedPwTotal === curPw;
+    // Allow resuming across sibling-induced monotonic epoch/side shifts as
+    // long as no recursion rollback occurred (`pausedRecRollback === curRb`):
+    // the paused session's frozen HAMT heap is unaffected by sibling runs, so
+    // finishing it avoids discarding multi-second walks. When an epoch or side
+    // flag shifted mid-pause, mark `_epochShiftedDuringPause` so this mixed-
+    // epoch walk is not stored into `_summaryCache` under a stale epoch key,
+    // and `schedule.js` re-walks the outer callback cleanly on the next pass.
+    if (incomingResume.pausedRecRollback === curRb) {
       activeResume = incomingResume;
       activeResume._resumedSideOutputsUnchanged = sideOutputsUnchanged;
+      activeResume._epochShiftedDuringPause = !!(incomingResume.epochShiftedDuringPause || !epochOrSideUnchanged);
       if (activeResume.ownRecFixpoint) ownRecFixpoint = activeResume.ownRecFixpoint;
       rawPreCallHeap = activeResume.startRawPreCallHeap;
       restEntryCell = activeResume.startRestEntryCell;
@@ -470,6 +471,7 @@ async function runCalleeWalkAndFixpoint(args) {
             pausedTaintEscapesLen: ctx.taintEscapes ? ctx.taintEscapes.length : 0,
             pausedInnerHtmlLen: ctx.innerHtmlAssignments ? ctx.innerHtmlAssignments.length : 0,
             canRollbackSideOutputs,
+            epochShiftedDuringPause: !!(activeResume && activeResume._epochShiftedDuringPause),
             pausedJsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
             pausedJsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
             pausedPwTotal: protoWriteTotal(),
@@ -494,14 +496,25 @@ async function runCalleeWalkAndFixpoint(args) {
         };
       }
       if (mintedVidPrefix && res) {
+        const stripRawHeapMemo = new Map();
+        const stripCellMemo = new Map();
         const stripHeap = (h) => {
           if (!h) return h;
           const rl = h._readLog;
           const raw = D.overlayWithoutReadLog(h);
           if (!raw || raw === walkBaseHeap) return h;
+          if (stripRawHeapMemo.has(raw)) {
+            const cachedRaw = stripRawHeapMemo.get(raw);
+            if (cachedRaw === raw) return h;
+            return rl !== undefined ? D.overlayWithReadLog(cachedRaw, rl) : cachedRaw;
+          }
           const dk = findValIdDiffKeys(walkBaseHeap, raw);
-          if (dk.length === 0) return h;
-          const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix);
+          if (dk.length === 0) {
+            stripRawHeapMemo.set(raw, raw);
+            return h;
+          }
+          const nextRaw = remapValIdInHeapKeys(raw, dk, null, mintedVidPrefix, stripCellMemo);
+          stripRawHeapMemo.set(raw, nextRaw);
           if (nextRaw === raw) return h;
           return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
         };
@@ -1835,7 +1848,7 @@ async function runCalleeWalkAndFixpoint(args) {
   const allocFreeWalk = (ctx.epochs.siteAlloc || 0) === siteAllocBefore;
   const forInKeyFreeWalk = (ctx.epochs.forInKeyUsed || 0) === forInKeyUsedBefore;
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause), cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (canPromoteOwnRec) {
     const headObsReplayList = (!ancestorCutoffsClean && Array.isArray(passCacheHitList))

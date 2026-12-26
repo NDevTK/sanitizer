@@ -610,13 +610,19 @@ function remapValIdInFieldDelta(delta, vidMap, stripPrefix) {
   return Object.freeze(Object.assign({}, delta, { entries: Object.freeze(nextEntries) }));
 }
 
-function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix) {
+function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo) {
   if (!heap || !keysIter) return heap;
   let updates = null;
   for (const k of keysIter) {
     const c = D.overlayGetRaw(heap, k);
     if (!c) continue;
-    const nc = remapValIdInCell(c, vidMap, stripPrefix);
+    let nc;
+    if (cellMemo && cellMemo.has(c)) {
+      nc = cellMemo.get(c);
+    } else {
+      nc = remapValIdInCell(c, vidMap, stripPrefix);
+      if (cellMemo) cellMemo.set(c, nc);
+    }
     if (nc !== c) {
       if (!updates) updates = new Map();
       updates.set(k, nc);

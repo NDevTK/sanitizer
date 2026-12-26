@@ -335,10 +335,28 @@ function replayAndRemapCalleeResult(args) {
       }
       return out || fpm;
     };
+    const remapRawHeapMemo = new Map();
+    const remapCellMemo = new Map();
+    if (entryValIdCellKeys && entryValIdCellKeys.length > 0 && preCallHeap && rawPreCallHeap) {
+      const rawOrigPreCallHeap = D.overlayWithoutReadLog(preCallHeap);
+      for (let ei = 0; ei < entryValIdCellKeys.length; ei++) {
+        const ek = entryValIdCellKeys[ei];
+        const canonC = D.overlayGetRaw(rawPreCallHeap, ek);
+        const origC = D.overlayGetRaw(rawOrigPreCallHeap, ek);
+        if (canonC && origC && canonC !== origC) {
+          remapCellMemo.set(canonC, origC);
+        }
+      }
+    }
     const remapVidHeap = (h, knownKeys) => {
       if (!h) return h;
       const rl = h._readLog;
       const raw = D.overlayWithoutReadLog(h);
+      if (remapRawHeapMemo.has(raw)) {
+        const cachedRaw = remapRawHeapMemo.get(raw);
+        if (cachedRaw === raw) return h;
+        return rl !== undefined ? D.overlayWithReadLog(cachedRaw, rl) : cachedRaw;
+      }
       let keysToRemap = null;
       if (entryValIdCellKeys && entryValIdCellKeys.length > 0) {
         keysToRemap = new Set(entryValIdCellKeys);
@@ -348,8 +366,12 @@ function replayAndRemapCalleeResult(args) {
         if (!keysToRemap) keysToRemap = dk;
         else { for (const k of dk) keysToRemap.add(k); }
       }
-      if (!keysToRemap) return h;
-      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null);
+      if (!keysToRemap) {
+        remapRawHeapMemo.set(raw, raw);
+        return h;
+      }
+      const nextRaw = remapValIdInHeapKeys(raw, keysToRemap, canonBackMap, null, remapCellMemo);
+      remapRawHeapMemo.set(raw, nextRaw);
       if (nextRaw === raw) return h;
       return rl !== undefined ? D.overlayWithReadLog(nextRaw, rl) : nextRaw;
     };

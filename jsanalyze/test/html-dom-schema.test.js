@@ -888,11 +888,15 @@ const tests = [
             d.innerHTML = "<a id='x'>hi</a>";
             document.body.appendChild(d);
             if (typeof document.onshow === "function") eval(raw);
+            var d2 = document.createElement("div");
+            d2.className = "box";
+            document.body.appendChild(d2);
+            if (document.hasAttribute) eval(raw);
           </script>
         </body></html>`,
       }, { z3: false, closedWorld: true });
       assertEqual(evalFlows(tOnClean).length, 0,
-        'unset on* GlobalEventHandlers must fold to non-function when no inline/JS on* exists');
+        'unset on* GlobalEventHandlers and un-clobbered Document Element-only members must fold after nameless DOM insertions');
 
       const tOnInline = await analyze({
         'index.html': `<!doctype html><html><body>
