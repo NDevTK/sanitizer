@@ -1274,6 +1274,75 @@ const tests = [
         JSON.stringify(spot && { hits: spot.summaryHits, miss: spot.summaryMisses, mr: spot.missReasons, skips: spot.storeSkips }));
     },
   },
+  {
+    name: 'interproc struct cache: field-granular reads across shapes, fluent mutator replay, and identity-comparison soundness',
+    fn: async () => {
+      // 1. Field-granular read-only struct cache: reading only `obj.kind` must hit
+      //    across distinct objects with completely different unread properties.
+      const t1 = await analyze(`
+        function getKind(o) { return o.kind; }
+        var a = { kind: "safe", extra1: location.hash };
+        var b = { kind: "safe", extra2: 123, extra3: location.hash };
+        var c = { kind: "safe", other: true };
+        var d = { kind: location.hash, extra4: 0 };
+        document.getElementById("clean").innerHTML = getKind(a) + getKind(b) + getKind(c);
+        document.getElementById("vuln").innerHTML = getKind(d);
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t1.partial, false);
+      assertEqual(t1.taintFlows.length, 1, 'only getKind(d) must taint #vuln while a/b/c stay clean');
+      const gkSpot = t1.stats.hotspots.find(h => h.name === 'getKind');
+      assert(gkSpot && gkSpot.hitKinds && gkSpot.hitKinds.struct >= 2,
+        'getKind must hit field-granular struct cache across distinct unread shapes, got: ' +
+        JSON.stringify(gkSpot && { hits: gkSpot.summaryHits, hk: gkSpot.hitKinds, mr: gkSpot.missReasons }));
+
+      // 2. Alloc-free single-object fluent mutator (`this.val = v; return this;`):
+      //    must hit struct cache across distinct receiver instances while keeping
+      //    mutations and return identity isolated per instance.
+      const t2 = await analyze(`
+        var proto = {
+          setVal: function setVal(v) {
+            this.val = v;
+            return this;
+          }
+        };
+        var o1 = Object.create(proto); o1.tag = "a";
+        var o2 = Object.create(proto); o2.tag = "b";
+        var o3 = Object.create(proto); o3.tag = "c";
+        var r1 = o1.setVal("clean");
+        var r2 = o2.setVal("clean");
+        var r3 = o3.setVal(location.hash);
+        if (r1.tag !== "a" || r2.tag !== "b" || r3.tag !== "c" || r1 === r2) {
+          document.getElementById("impossible").innerHTML = location.hash;
+        }
+        document.getElementById("safe").innerHTML = r1.val + r2.val + o1.val + o2.val;
+        document.getElementById("vuln").innerHTML = r3.val;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t2.partial, false);
+      assertEqual(t2.taintFlows.length, 1, 'only r3.val must taint #vuln and receiver identity must stay exact');
+      const svSpot = t2.stats.hotspots.find(h => h.name === 'setVal');
+      assert(svSpot && svSpot.hitKinds && svSpot.hitKinds.struct >= 1,
+        'fluent mutator setVal must hit struct cache across distinct instances, got: ' +
+        JSON.stringify(svSpot && { hits: svSpot.summaryHits, hk: svSpot.hitKinds, mr: svSpot.missReasons }));
+
+      // 3. Identity-comparison soundness: `isSpecial(normal)` followed by
+      //    `isSpecial(special)` MUST NOT false-hit when `cfg.special` holds `special`.
+      const t3 = await analyze(`
+        var special = { tag: "x" };
+        var normal = { tag: "x" };
+        var cfg = { target: special };
+        function isSpecial(x) { return x === cfg.target; }
+        if (isSpecial(normal)) {
+          document.getElementById("dead").innerHTML = location.hash;
+        }
+        if (isSpecial(special)) {
+          document.getElementById("live").innerHTML = location.hash;
+        }
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t3.partial, false);
+      assertEqual(t3.taintFlows.length, 1,
+        'isSpecial(special) must NOT false-hit struct summary cached for isSpecial(normal)');
+    },
+  },
 ];
 
 module.exports = { tests };

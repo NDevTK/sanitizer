@@ -120808,13 +120808,12 @@ function renameFieldPatchFormulas(fPatch, symMap, typeDB) {
 }
 
 function createStructCanonGetter(args) {
-  const { cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, pathKey, rawPreCallHeap, recFpParts, thisValue } = args;
-  // Structural canonicalization for freshly allocated plain Object/Array
-  // arguments (`f({ a, b })` at different literal/call sites): alpha-rename
-  // non-captured, non-global plain data `objId`s to `$A0, $A1, ...` + cell
-  // fingerprint so read-only callees (e.g. error formatters / helpers) hit
-  // the summary cache across distinct literal allocation sites while
-  // preserving exact ECMA-262 §7.2.15 reference aliasing (`f(x, x)` vs `f(x, y)`).
+  const { cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue } = args;
+  // Structural canonicalization for plain Object/Array/Function/RegExp/Arguments
+  // receivers & arguments (`obj.m(...)`, `f({ a, b })` at distinct allocation
+  // sites): alpha-rename non-captured, non-global `objId`s to `$A0:<kind>, ...`
+  // so field-granular and mutator summaries hit across distinct object shapes
+  // while preserving exact ECMA-262 §7.2.15 reference aliasing (`f(x, x)` vs `f(x, y)`).
   let structCanon = undefined;
   const getStructCanon = () => {
     if (structCanon !== undefined) return structCanon;
@@ -120839,7 +120838,8 @@ function createStructCanonGetter(args) {
       if (typeof oid !== 'string' || oidToCanon.has(oid) || capObjIds.has(oid)) return;
       if (oid.startsWith('builtin:') || oid.startsWith('dom:') || oid.startsWith('env:')) return;
       const c = D.overlayGetRaw(rawPreCallHeap, oid);
-      if (!c || (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array')) return;
+      if (!c || (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array' &&
+                 c.kind !== 'Function' && c.kind !== 'RegExp' && c.kind !== 'Arguments')) return;
       if (c.getters || c.setters || D.cellMeta(c, 'hasAccessor')) return;
       oidToCanon.set(oid, '$A' + canonOids.length);
       canonOids.push(oid);
@@ -120849,7 +120849,8 @@ function createStructCanonGetter(args) {
       if (!v || v.kind === D.V.BOTTOM) return;
       if (v.kind === D.V.OBJECT && v.objId) tryAddOid(v.objId);
     };
-    if (eff.usesThis && thisValue) scanArg(thisValue);
+    const includeThis = !noThisSafe || !!(eff && eff.usesThis);
+    if (includeThis && thisValue) scanArg(thisValue);
     if (effectiveArgs) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) {
         if (isArgDeadForRec(ai)) continue;
@@ -120857,11 +120858,30 @@ function createStructCanonGetter(args) {
       }
     }
     if (canonOids.length === 0) return null;
-    let stArgsFp = eff.usesThis ? cacheArgsFp : recFpParts.noThis;
-    for (let i = 0; i < canonOids.length; i++) {
+    let stArgsFp = includeThis ? cacheArgsFp : recFpParts.noThis;
+    const isDelim = (ch) => !ch || ch === ':' || ch === ',' || ch === '|' || ch === '=' || ch === '[' || ch === ']';
+    const order = canonOids.map((_, i) => i).sort((a, b) => canonOids[b].length - canonOids[a].length);
+    for (let oi = 0; oi < order.length; oi++) {
+      const i = order[oi];
       const oid = canonOids[i];
-      const tag = '$A' + i + '@' + D.cellCacheFingerprint(canonCells[i]);
-      stArgsFp = stArgsFp.split(oid).join(tag);
+      const tag = '$A' + i + ':' + canonCells[i].kind;
+      let out = '';
+      let pos = 0;
+      let hit = stArgsFp.indexOf(oid, pos);
+      if (hit < 0) continue;
+      while (hit >= 0) {
+        const before = hit > 0 ? stArgsFp[hit - 1] : '';
+        const after = hit + oid.length < stArgsFp.length ? stArgsFp[hit + oid.length] : '';
+        if (isDelim(before) && isDelim(after)) {
+          out += stArgsFp.slice(pos, hit) + tag;
+          pos = hit + oid.length;
+        } else {
+          out += stArgsFp.slice(pos, hit + oid.length);
+          pos = hit + oid.length;
+        }
+        hit = stArgsFp.indexOf(oid, pos);
+      }
+      stArgsFp = out + stArgsFp.slice(pos);
     }
     structCanon = {
       oidToCanon,
@@ -134250,7 +134270,7 @@ function createSummaryKeyBuilder(deps, hooks) {
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
     const getStructCanon = createStructCanonGetter({
-      cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, pathKey, rawPreCallHeap, recFpParts, thisValue,
+      cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
     });
     const { buildAlphaCanonFor, getAlphaCanon } = createAlphaCanonBuilders({
       activeForInKey, calleeFn, calleeInit, callerPath, closureCaptures, ctx, effectiveArgs, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, recFpParts, thisValue,
@@ -134388,6 +134408,13 @@ const {
   renameFieldPatchFormulas,
 } = require('./alpha-canon.js');
 const { uwCellsEquivForQueries } = require('../props/helpers.js');
+const {
+  UNMAPPABLE,
+  remapObjIdInVal,
+  remapObjIdInKeyList,
+  remapObjIdInPatchMap,
+  remapObjIdInFieldPatchMap,
+} = require('../construct/ctor-canon.js');
 
 function lookupCallSummary(args) {
   const {
@@ -134935,73 +134962,124 @@ function lookupCallSummary(args) {
       if (!cacheHit && calleeFn._hasStructCache) {
         const sc = getStructCanon();
         if (sc) {
-          const matchStructList = (list, checkProj) => {
-            if (!list) return null;
+          const matchStructEntry = (e, checkProj) => {
+            if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); return false; }
+            if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); return false; }
+            if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; return false; }
+            if (!e.canonReadSpecs || e.canonReadSpecs.length !== sc.canonCells.length) {
+              if (trackMiss && !missReason) missReason = 'structCellDiff';
+              return false;
+            }
+            if (e.otherObjIds) {
+              for (let ci = 0; ci < sc.canonOids.length; ci++) {
+                if (e.otherObjIds.has(sc.canonOids[ci])) {
+                  if (trackMiss && !missReason) missReason = 'structCellDiff';
+                  return false;
+                }
+              }
+            }
+            for (let ci = 0; ci < sc.canonCells.length; ci++) {
+              const spec = e.canonReadSpecs[ci];
+              if (!spec) continue;
+              const ca = sc.canonCells[ci];
+              const cb = spec.cell;
+              if (ca !== cb) {
+                const eq = spec.kind === 'field'
+                  ? D.cellsFieldsEquivForCache(ca, cb, spec.fieldNames, spec.auxMask)
+                  : D.cellsEquivalentForCache(ca, cb, spec.auxMask);
+                if (!eq) {
+                  if (trackMiss) missReason = 'structCellDiff';
+                  return false;
+                }
+              }
+            }
+            const os = e.otherReadSnap;
+            const oMasks = e.otherReadSnapAuxMasks || null;
+            for (let si = 0; si < os.length; si += 2) {
+              const curC = readCellCached(os[si]);
+              const cabC = os[si + 1];
+              const oAuxMask = oMasks ? oMasks[si >> 1] : D.AUX_META_ALL;
+              if (curC !== cabC && !D.cellsEquivalentForCache(curC, cabC, oAuxMask)) {
+                if (trackMiss) recordHeapMiss(os[si], curC, cabC, null);
+                return false;
+              }
+            }
+            const ofs = e.otherFieldReadSnap;
+            if (ofs && ofs.length > 0) {
+              for (let fi = 0; fi < ofs.length; fi += 4) {
+                const curC = readCellCached(ofs[fi]);
+                const cabC = ofs[fi + 1];
+                if (curC !== cabC && !D.cellsFieldsEquivForCache(curC, cabC, ofs[fi + 2], ofs[fi + 3])) {
+                  if (trackMiss) recordHeapMiss(ofs[fi], curC, cabC, ofs[fi + 2]);
+                  return false;
+                }
+              }
+            }
+            if (e.uwReadSnap) {
+              const curUw = readCellCached('dom:__untracked_writes__');
+              if (!uwCellsEquivForQueries(ctx, curUw, e.uwReadSnap.cell, e.uwReadSnap.queries, false, valueFlowMetaSig)) {
+                if (trackMiss) recordHeapMiss('dom:__untracked_writes__', curUw, e.uwReadSnap.cell, null);
+                return false;
+              }
+            }
+            if (!matchSlotReadSnap(e.slotReadSnap)) { if (trackMiss) missReason = 'slotDiff'; return false; }
+            return true;
+          };
+          const matchStructBucket = (bucket, checkProj) => {
+            if (!bucket) return null;
             if (!heapLookupCache) heapLookupCache = new Map();
-            for (let bi = list.length - 1; bi >= 0; bi--) {
-              const e = list[bi];
-              if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); continue; }
-              if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); continue; }
-              if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; continue; }
-              if (!e.canonCells || e.canonCells.length !== sc.canonCells.length) {
-                if (trackMiss && !missReason) missReason = 'structCellDiff';
-                continue;
-              }
-              let cellsOk = true;
-              for (let ci = 0; ci < sc.canonCells.length; ci++) {
-                const ca = sc.canonCells[ci];
-                const cb = e.canonCells[ci];
-                if (ca !== cb && !D.cellsEquivalentForCache(ca, cb)) { cellsOk = false; break; }
-              }
-              if (!cellsOk) { if (trackMiss) missReason = 'structCellDiff'; continue; }
-              const os = e.otherReadSnap;
-              const oMasks = e.otherReadSnapAuxMasks || null;
-              let otherOk = true;
-              for (let si = 0; si < os.length; si += 2) {
-                const curC = readCellCached(os[si]);
-                const cabC = os[si + 1];
-                const oAuxMask = oMasks ? oMasks[si >> 1] : D.AUX_META_ALL;
-                if (curC !== cabC && !D.cellsEquivalentForCache(curC, cabC, oAuxMask)) {
-                  otherOk = false;
-                  if (trackMiss) recordHeapMiss(os[si], curC, cabC, null);
-                  break;
+            if (bucket.byCanon0) {
+              for (const cSlot of bucket.byCanon0.values()) {
+                if (cSlot.ci >= sc.canonCells.length) continue;
+                const curC = sc.canonCells[cSlot.ci];
+                const fp = cSlot.kind === 'field'
+                  ? D.cellFieldsCacheFingerprint(curC, cSlot.fieldNames, cSlot.auxMask)
+                  : D.cellCacheFingerprint(curC, cSlot.auxMask);
+                const list = cSlot.fpMap.get(fp);
+                if (!list) continue;
+                for (let bi = list.length - 1; bi >= 0; bi--) {
+                  if (matchStructEntry(list[bi], checkProj)) return list[bi];
                 }
               }
-              if (!otherOk) continue;
-              const ofs = e.otherFieldReadSnap;
-              if (ofs && ofs.length > 0) {
-                let fieldOk = true;
-                for (let fi = 0; fi < ofs.length; fi += 4) {
-                  const curC = readCellCached(ofs[fi]);
-                  const cabC = ofs[fi + 1];
-                  if (curC !== cabC && !D.cellsFieldsEquivForCache(curC, cabC, ofs[fi + 2], ofs[fi + 3])) {
-                    fieldOk = false;
-                    if (trackMiss) recordHeapMiss(ofs[fi], curC, cabC, ofs[fi + 2]);
-                    break;
-                  }
-                }
-                if (!fieldOk) continue;
+            }
+            if (bucket.empty) {
+              for (let bi = bucket.empty.length - 1; bi >= 0; bi--) {
+                if (matchStructEntry(bucket.empty[bi], checkProj)) return bucket.empty[bi];
               }
-              if (e.uwReadSnap) {
-                const curUw = readCellCached('dom:__untracked_writes__');
-                if (!uwCellsEquivForQueries(ctx, curUw, e.uwReadSnap.cell, e.uwReadSnap.queries, false, valueFlowMetaSig)) {
-                  if (trackMiss) recordHeapMiss('dom:__untracked_writes__', curUw, e.uwReadSnap.cell, null);
-                  continue;
-                }
-              }
-              if (!matchSlotReadSnap(e.slotReadSnap)) { if (trackMiss) missReason = 'slotDiff'; continue; }
-              return e;
             }
             return null;
           };
-          const stHit = matchStructList(calleeFn._summaryCache.get(sc.structKey), false) ||
-            matchStructList(calleeFn._summaryCache.get(sc.structAnyPKey), true);
+          const stHit = matchStructBucket(calleeFn._summaryCache.get(sc.structKey), false) ||
+            matchStructBucket(calleeFn._summaryCache.get(sc.structAnyPKey), true);
           if (stHit) {
-            calleeResult = stHit;
-            cacheHit = true;
-            hitKind = 'struct';
-            isFpHit = true;
-            isStructHit = true;
+            if (stHit.structRemapTag) {
+              const tag = stHit.structRemapTag;
+              const oid0 = sc.canonOids[0];
+              const rRet = remapObjIdInVal(stHit.returnValue, tag, oid0);
+              const rThr = stHit.thrownValue ? remapObjIdInVal(stHit.thrownValue, tag, oid0) : null;
+              const rWP = remapObjIdInPatchMap(stHit.writtenPatch, tag, oid0);
+              const rWFP = remapObjIdInFieldPatchMap(stHit.writtenFieldPatch, tag, oid0);
+              if (rRet !== UNMAPPABLE && rThr !== UNMAPPABLE && rWP !== UNMAPPABLE && rWFP !== UNMAPPABLE) {
+                calleeResult = Object.assign({}, stHit, {
+                  returnValue: rRet,
+                  thrownValue: rThr,
+                  writtenHeapKeys: remapObjIdInKeyList(stHit.writtenHeapKeys, tag, oid0),
+                  deletedKeys: remapObjIdInKeyList(stHit.deletedKeys, tag, oid0),
+                  writtenPatch: rWP,
+                  writtenFieldPatch: rWFP,
+                });
+                cacheHit = true;
+                hitKind = 'struct';
+                isFpHit = true;
+                isStructHit = true;
+              }
+            } else {
+              calleeResult = stHit;
+              cacheHit = true;
+              hitKind = 'struct';
+              isFpHit = true;
+              isStructHit = true;
+            }
           }
         }
       }
@@ -135499,8 +135577,12 @@ function lookupCallSummary(args) {
       };
       const hitStructCanon = isStructHit ? getStructCanon() : null;
       if (isStructHit && hitStructCanon) {
+        const specs = calleeResult.canonReadSpecs;
         for (let ci = 0; ci < hitStructCanon.canonOids.length; ci++) {
-          markParentFull(hitStructCanon.canonOids[ci], D.AUX_META_ALL);
+          const spec = specs ? specs[ci] : null;
+          if (!spec) continue;
+          if (spec.kind === 'field') markParentFields(hitStructCanon.canonOids[ci], spec.fieldNames, spec.auxMask);
+          else markParentFull(hitStructCanon.canonOids[ci], spec.auxMask);
         }
         const os = calleeResult.otherReadSnap;
         const oMasks = calleeResult.otherReadSnapAuxMasks || null;
@@ -137315,6 +137397,52 @@ const {
   collectCtxSideEffects,
 } = require('./summary-store-build.js');
 const { storeAlphaAndMaskedSummaries } = require('./summary-store-alpha.js');
+const {
+  UNMAPPABLE,
+  remapObjIdInVal,
+  remapObjIdInKeyList,
+  remapObjIdInPatchMap,
+  remapObjIdInFieldPatchMap,
+} = require('../construct/ctor-canon.js');
+
+function collectValObjIds(root, outSet) {
+  if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return;
+  const rk = root.kind;
+  if (rk === D.V.CONCRETE || rk === D.V.INTERVAL || rk === D.V.ONE_OF || rk === D.V.STR_PATTERN) {
+    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
+  } else if (rk === D.V.OBJECT) {
+    if (root.objId) outSet.add(root.objId);
+    if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
+  }
+  const seen = new Set();
+  const stk = [root];
+  while (stk.length > 0) {
+    const cur = stk.pop();
+    if (!cur || typeof cur !== 'object' || cur.kind === D.V.BOTTOM || seen.has(cur)) continue;
+    seen.add(cur);
+    if ((cur.kind === D.V.OBJECT || cur.kind === D.V.KEY_LIST) && cur.objId) {
+      outSet.add(cur.objId);
+    } else if (cur.kind === D.V.DISJUNCT && Array.isArray(cur.variants)) {
+      for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+    } else if (cur.kind === D.V.CLOSURE && Array.isArray(cur.captures)) {
+      for (let i = 0; i < cur.captures.length; i++) {
+        const cap = cur.captures[i];
+        if (cap && cap.value) stk.push(cap.value);
+      }
+    }
+    if (cur.resolutionValue) stk.push(cur.resolutionValue);
+    if (cur.rejectionValue) stk.push(cur.rejectionValue);
+    if (cur.boundCall) {
+      if (cur.boundCall.target) stk.push(cur.boundCall.target);
+      if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
+      if (cur.boundCall.boundThis) stk.push(cur.boundCall.boundThis);
+      const bArgs = cur.boundCall.boundArgs || cur.boundCall.args;
+      if (Array.isArray(bArgs)) {
+        for (let i = 0; i < bArgs.length; i++) stk.push(bArgs[i]);
+      }
+    }
+  }
+}
 
 function putMapSlot(map, k, entry, appendList) {
   const prev = map.get(k);
@@ -138195,20 +138323,50 @@ function storeCallSummary(args) {
           ? (siteFreeCtx ? fpAnyPBaseKey : fpAnyPSiteKey)
           : (siteFreeCtx ? fpBaseKey : fpSiteKey);
         storeFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
-        // Store structural object-arg summary for read-only calls taking freshly
-        // allocated plain Object/Array literals so subsequent calls at different
-        // literal sites share the cached summary.
-        if (!isPassCacheStore && siteFreeEntry && effThrownClean && !splitSummaries && !freshEnvSnapshot &&
+        // Store field-granular structural object-arg/receiver summaries (read-only
+        // or single-object alloc-free mutators/fluent methods) indexed by the first
+        // read canonical cell's field-granular fingerprint so callers at distinct
+        // allocation sites and distinct unread shapes share summaries in O(1).
+        const canStructReadOnly = !!(siteFreeEntry);
+        const canStructMutator = !!(
+          !siteFreeEntry && allocFreeMutator &&
+          !cacheEntry.obsReplayList && !cacheEntry.hoistedRecency &&
+          !cacheEntry.hasCanonKeyOwners && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
+          (!ctxSideEffects || (!ctxSideEffects.pwDelta && !ctxSideEffects.jsonEscDelta &&
+            !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta))
+        );
+        if (!isPassCacheStore && (canStructReadOnly || canStructMutator) &&
+            effThrownClean && !splitSummaries && !freshEnvSnapshot &&
             !thrownHasCallScopedRef && !hasRequiredEntryDynIdx) {
           const sc = getStructCanon();
-          if (sc && (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
+          if (sc && (canStructReadOnly || sc.canonOids.length === 1) &&
+              (!calleeUnaliasedObjIds || calleeUnaliasedObjIds.every(uoid => !sc.oidToCanon.has(uoid)))) {
+            const oidToIdx = new Map();
+            for (let ci = 0; ci < sc.canonOids.length; ci++) oidToIdx.set(sc.canonOids[ci], ci);
+            const canonReadSpecs = new Array(sc.canonOids.length).fill(null);
             const otherReadSnap = [];
             let otherMasksArr = null;
             let anyNonAllOther = false;
+            const otherObjIds = new Set();
+            let structSound = true;
             for (let si = 0; si < readSnap.length; si += 2) {
-              if (!sc.oidToCanon.has(readSnap[si])) {
-                otherReadSnap.push(readSnap[si], readSnap[si + 1]);
-                const m = readSnapAuxMasks ? readSnapAuxMasks[si >> 1] : D.AUX_META_ALL;
+              const rk = readSnap[si];
+              const rc = readSnap[si + 1];
+              const m = readSnapAuxMasks ? readSnapAuxMasks[si >> 1] : D.AUX_META_ALL;
+              const cIdx = oidToIdx.get(rk);
+              if (cIdx !== undefined) {
+                canonReadSpecs[cIdx] = { kind: 'full', cell: rc, auxMask: m };
+              } else {
+                if (rc && (rc.kind === 'Map' || rc.kind === 'Set' || rc.kind === 'WeakMap' || rc.kind === 'WeakSet')) {
+                  structSound = false;
+                  break;
+                }
+                if (rc) {
+                  const ps = D.cellProtos(rc);
+                  for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') otherObjIds.add(ps[pi]);
+                  D.forEachCellValue(rc, (v) => collectValObjIds(v, otherObjIds));
+                }
+                otherReadSnap.push(rk, rc);
                 if (m !== D.AUX_META_ALL) anyNonAllOther = true;
                 if (anyNonAllOther) {
                   if (!otherMasksArr) otherMasksArr = new Array((otherReadSnap.length >> 1) - 1).fill(D.AUX_META_ALL);
@@ -138218,27 +138376,143 @@ function storeCallSummary(args) {
             }
             const otherReadSnapAuxMasks = otherMasksArr ? Uint8Array.from(otherMasksArr) : null;
             let otherFieldReadSnap = null;
-            if (fieldReadSnap && fieldReadSnap.length > 0) {
+            if (structSound && fieldReadSnap && fieldReadSnap.length > 0) {
               for (let fi = 0; fi < fieldReadSnap.length; fi += 4) {
-                if (!sc.oidToCanon.has(fieldReadSnap[fi])) {
+                const fk = fieldReadSnap[fi];
+                const fc = fieldReadSnap[fi + 1];
+                const fNames = fieldReadSnap[fi + 2];
+                const fMask = fieldReadSnap[fi + 3];
+                const cIdx = oidToIdx.get(fk);
+                if (cIdx !== undefined) {
+                  if (!canonReadSpecs[cIdx]) {
+                    canonReadSpecs[cIdx] = { kind: 'field', cell: fc, fieldNames: fNames, auxMask: fMask };
+                  }
+                } else {
+                  if (fc) {
+                    const ps = D.cellProtos(fc);
+                    for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') otherObjIds.add(ps[pi]);
+                    if (fc.fields) {
+                      for (let ni = 0; ni < fNames.length; ni++) {
+                        collectValObjIds(fc.fields[fNames[ni]], otherObjIds);
+                      }
+                    }
+                    if (fc.meta) {
+                      if (fc.meta.any) collectValObjIds(fc.meta.any, otherObjIds);
+                      if (fc.meta.computedWrite) collectValObjIds(fc.meta.computedWrite, otherObjIds);
+                      if (fc.meta.opaqueSource) collectValObjIds(fc.meta.opaqueSource, otherObjIds);
+                    }
+                    if (fc.getters) for (const gk in fc.getters) collectValObjIds(fc.getters[gk], otherObjIds);
+                    if (fc.setters) for (const sk2 in fc.setters) collectValObjIds(fc.setters[sk2], otherObjIds);
+                    if (fc.symbolFields) for (const syk in fc.symbolFields) collectValObjIds(fc.symbolFields[syk], otherObjIds);
+                  }
                   if (!otherFieldReadSnap) otherFieldReadSnap = [];
-                  otherFieldReadSnap.push(fieldReadSnap[fi], fieldReadSnap[fi + 1], fieldReadSnap[fi + 2], fieldReadSnap[fi + 3]);
+                  otherFieldReadSnap.push(fk, fc, fNames, fMask);
                 }
               }
             }
-            const stKey = anyPathAllowed ? sc.structAnyPKey : sc.structKey;
-            let stList = calleeFn._summaryCache.get(stKey);
-            if (!stList) {
-              stList = [];
-              calleeFn._summaryCache.set(stKey, stList);
+            if (structSound && slotReadSnap && slotReadSnap.length > 0) {
+              for (let si = 1; si < slotReadSnap.length; si += 2) {
+                collectValObjIds(slotReadSnap[si], otherObjIds);
+              }
             }
-            stList.push(Object.assign({}, cacheEntry, {
-              canonCells: sc.canonCells,
-              otherReadSnap,
-              otherReadSnapAuxMasks,
-              otherFieldReadSnap,
-            }));
-            calleeFn._hasStructCache = true;
+            if (structSound && closureCaptures && closureCaptures.length > 0) {
+              for (let ci = 0; ci < closureCaptures.length; ci++) {
+                const cap = closureCaptures[ci];
+                if (!cap || cap.innerReg == null) continue;
+                collectValObjIds(D.getReg(calleeInit, cap.innerReg), otherObjIds);
+              }
+            }
+            if (structSound) {
+              for (let ci = 0; ci < sc.canonOids.length; ci++) {
+                if (otherObjIds.has(sc.canonOids[ci])) { structSound = false; break; }
+              }
+            }
+            let stEntry = null;
+            if (structSound) {
+              if (canStructReadOnly) {
+                stEntry = Object.assign({}, cacheEntry, {
+                  canonReadSpecs,
+                  otherReadSnap,
+                  otherReadSnapAuxMasks,
+                  otherFieldReadSnap,
+                  otherObjIds: otherObjIds.size > 0 ? otherObjIds : null,
+                  structRemapTag: null,
+                });
+              } else {
+                const oid0 = sc.canonOids[0];
+                const canonTag0 = '$A0';
+                const escaped0 = !!(
+                  (ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(oid0)) ||
+                  (ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(oid0)) ||
+                  (entryDeadGcObjIds && entryDeadGcObjIds.indexOf(oid0) !== -1)
+                );
+                if (!escaped0) {
+                  const mRet = remapObjIdInVal(cacheEntry.returnValue, oid0, canonTag0);
+                  const mThr = cacheEntry.thrownValue
+                    ? remapObjIdInVal(cacheEntry.thrownValue, oid0, canonTag0)
+                    : null;
+                  const mWP = remapObjIdInPatchMap(cacheEntry.writtenPatch, oid0, canonTag0);
+                  const mWFP = remapObjIdInFieldPatchMap(cacheEntry.writtenFieldPatch, oid0, canonTag0);
+                  if (mRet !== UNMAPPABLE && mThr !== UNMAPPABLE && mWP !== UNMAPPABLE && mWFP !== UNMAPPABLE) {
+                    stEntry = Object.assign({}, cacheEntry, {
+                      exitHeap: null,
+                      returnValue: mRet,
+                      thrownValue: mThr,
+                      writtenHeapKeys: remapObjIdInKeyList(cacheEntry.writtenHeapKeys, oid0, canonTag0),
+                      deletedKeys: remapObjIdInKeyList(cacheEntry.deletedKeys, oid0, canonTag0),
+                      writtenPatch: mWP,
+                      writtenFieldPatch: mWFP,
+                      canonReadSpecs,
+                      otherReadSnap,
+                      otherReadSnapAuxMasks,
+                      otherFieldReadSnap,
+                      otherObjIds: otherObjIds.size > 0 ? otherObjIds : null,
+                      structRemapTag: canonTag0,
+                    });
+                  }
+                }
+              }
+            }
+            if (stEntry) {
+              const stKey = anyPathAllowed ? sc.structAnyPKey : sc.structKey;
+              let stBucket = calleeFn._summaryCache.get(stKey);
+              if (!stBucket) {
+                stBucket = { byCanon0: null, empty: null };
+                calleeFn._summaryCache.set(stKey, stBucket);
+              }
+              let idxCi = -1;
+              for (let ci = 0; ci < canonReadSpecs.length; ci++) {
+                if (canonReadSpecs[ci] !== null) { idxCi = ci; break; }
+              }
+              if (idxCi >= 0) {
+                const spec = canonReadSpecs[idxCi];
+                const slotKey = spec.kind === 'field'
+                  ? (idxCi + '\0f\0' + spec.auxMask + '\0' + spec.fieldNames.join('\x01'))
+                  : (idxCi + '\0a\0' + spec.auxMask);
+                const firstFp = spec.kind === 'field'
+                  ? D.cellFieldsCacheFingerprint(spec.cell, spec.fieldNames, spec.auxMask)
+                  : D.cellCacheFingerprint(spec.cell, spec.auxMask);
+                if (!stBucket.byCanon0) stBucket.byCanon0 = new Map();
+                let cSlot = stBucket.byCanon0.get(slotKey);
+                if (!cSlot) {
+                  cSlot = {
+                    ci: idxCi,
+                    kind: spec.kind,
+                    fieldNames: spec.kind === 'field' ? spec.fieldNames : null,
+                    auxMask: spec.auxMask,
+                    fpMap: new Map(),
+                  };
+                  stBucket.byCanon0.set(slotKey, cSlot);
+                }
+                let list = cSlot.fpMap.get(firstFp);
+                if (!list) { list = []; cSlot.fpMap.set(firstFp, list); }
+                list.push(stEntry);
+              } else {
+                if (!stBucket.empty) stBucket.empty = [];
+                stBucket.empty.push(stEntry);
+              }
+              calleeFn._hasStructCache = true;
+            }
           }
         }
       }

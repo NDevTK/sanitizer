@@ -375,13 +375,12 @@ function renameFieldPatchFormulas(fPatch, symMap, typeDB) {
 }
 
 function createStructCanonGetter(args) {
-  const { cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, pathKey, rawPreCallHeap, recFpParts, thisValue } = args;
-  // Structural canonicalization for freshly allocated plain Object/Array
-  // arguments (`f({ a, b })` at different literal/call sites): alpha-rename
-  // non-captured, non-global plain data `objId`s to `$A0, $A1, ...` + cell
-  // fingerprint so read-only callees (e.g. error formatters / helpers) hit
-  // the summary cache across distinct literal allocation sites while
-  // preserving exact ECMA-262 §7.2.15 reference aliasing (`f(x, x)` vs `f(x, y)`).
+  const { cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue } = args;
+  // Structural canonicalization for plain Object/Array/Function/RegExp/Arguments
+  // receivers & arguments (`obj.m(...)`, `f({ a, b })` at distinct allocation
+  // sites): alpha-rename non-captured, non-global `objId`s to `$A0:<kind>, ...`
+  // so field-granular and mutator summaries hit across distinct object shapes
+  // while preserving exact ECMA-262 §7.2.15 reference aliasing (`f(x, x)` vs `f(x, y)`).
   let structCanon = undefined;
   const getStructCanon = () => {
     if (structCanon !== undefined) return structCanon;
@@ -406,7 +405,8 @@ function createStructCanonGetter(args) {
       if (typeof oid !== 'string' || oidToCanon.has(oid) || capObjIds.has(oid)) return;
       if (oid.startsWith('builtin:') || oid.startsWith('dom:') || oid.startsWith('env:')) return;
       const c = D.overlayGetRaw(rawPreCallHeap, oid);
-      if (!c || (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array')) return;
+      if (!c || (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array' &&
+                 c.kind !== 'Function' && c.kind !== 'RegExp' && c.kind !== 'Arguments')) return;
       if (c.getters || c.setters || D.cellMeta(c, 'hasAccessor')) return;
       oidToCanon.set(oid, '$A' + canonOids.length);
       canonOids.push(oid);
@@ -416,7 +416,8 @@ function createStructCanonGetter(args) {
       if (!v || v.kind === D.V.BOTTOM) return;
       if (v.kind === D.V.OBJECT && v.objId) tryAddOid(v.objId);
     };
-    if (eff.usesThis && thisValue) scanArg(thisValue);
+    const includeThis = !noThisSafe || !!(eff && eff.usesThis);
+    if (includeThis && thisValue) scanArg(thisValue);
     if (effectiveArgs) {
       for (let ai = 0; ai < effectiveArgs.length; ai++) {
         if (isArgDeadForRec(ai)) continue;
@@ -424,11 +425,30 @@ function createStructCanonGetter(args) {
       }
     }
     if (canonOids.length === 0) return null;
-    let stArgsFp = eff.usesThis ? cacheArgsFp : recFpParts.noThis;
-    for (let i = 0; i < canonOids.length; i++) {
+    let stArgsFp = includeThis ? cacheArgsFp : recFpParts.noThis;
+    const isDelim = (ch) => !ch || ch === ':' || ch === ',' || ch === '|' || ch === '=' || ch === '[' || ch === ']';
+    const order = canonOids.map((_, i) => i).sort((a, b) => canonOids[b].length - canonOids[a].length);
+    for (let oi = 0; oi < order.length; oi++) {
+      const i = order[oi];
       const oid = canonOids[i];
-      const tag = '$A' + i + '@' + D.cellCacheFingerprint(canonCells[i]);
-      stArgsFp = stArgsFp.split(oid).join(tag);
+      const tag = '$A' + i + ':' + canonCells[i].kind;
+      let out = '';
+      let pos = 0;
+      let hit = stArgsFp.indexOf(oid, pos);
+      if (hit < 0) continue;
+      while (hit >= 0) {
+        const before = hit > 0 ? stArgsFp[hit - 1] : '';
+        const after = hit + oid.length < stArgsFp.length ? stArgsFp[hit + oid.length] : '';
+        if (isDelim(before) && isDelim(after)) {
+          out += stArgsFp.slice(pos, hit) + tag;
+          pos = hit + oid.length;
+        } else {
+          out += stArgsFp.slice(pos, hit + oid.length);
+          pos = hit + oid.length;
+        }
+        hit = stArgsFp.indexOf(oid, pos);
+      }
+      stArgsFp = out + stArgsFp.slice(pos);
     }
     structCanon = {
       oidToCanon,
