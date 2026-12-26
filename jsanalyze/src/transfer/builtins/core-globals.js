@@ -163,6 +163,29 @@ function createCoreGlobals(deps, hooks) {
         } else if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
                    v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
           out = v;
+        } else if (v.kind === D.V.OPAQUE && v.typeNames && v.typeNames.size > 0) {
+          let tnAcc = null;
+          for (const tn of v.typeNames) {
+            let sub;
+            if (tn === 'null' || tn === 'undefined') {
+              if (!emptyRef) emptyRef = allocEmptyObj();
+              sub = emptyRef;
+            } else if (tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+                       tn === 'BigInt' || tn === 'Symbol') {
+              sub = boxPrimitive(tn, v);
+            } else {
+              const base = D.opaque(v.assumptionIds || [], tn, loc, v.labels);
+              if (v.jsonDecoded) {
+                sub = Object.freeze(Object.assign({}, base, v.jsonDepth ? { jsonDecoded: true, jsonDepth: v.jsonDepth } : { jsonDecoded: true }));
+              } else if (v.jsonOrProto) {
+                sub = Object.freeze(Object.assign({}, base, { jsonOrProto: true }));
+              } else {
+                sub = base;
+              }
+            }
+            tnAcc = tnAcc ? D.join(tnAcc, sub, ctx.typeDB) : sub;
+          }
+          out = tnAcc || allocEmptyObj();
         } else if (v.kind === D.V.OPAQUE && v.typeName &&
                    v.typeName !== 'String' && v.typeName !== 'Number' &&
                    v.typeName !== 'Boolean' && v.typeName !== 'BigInt' && v.typeName !== 'Symbol') {
@@ -178,6 +201,7 @@ function createCoreGlobals(deps, hooks) {
           let seenStr = false;
           let seenNum = false;
           let seenBool = false;
+          let seenBigInt = false;
           let seenNullish = false;
           let seenOther = false;
           for (let oi = 0; oi < v.values.length; oi++) {
@@ -186,6 +210,7 @@ function createCoreGlobals(deps, hooks) {
             else if (typeof x === 'string') seenStr = true;
             else if (typeof x === 'number') seenNum = true;
             else if (typeof x === 'boolean') seenBool = true;
+            else if (typeof x === 'bigint') seenBigInt = true;
             else seenOther = true;
           }
           if (seenNullish) {
@@ -204,26 +229,33 @@ function createCoreGlobals(deps, hooks) {
             const b = boxPrimitive('Boolean', v);
             oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
           }
+          if (seenBigInt) {
+            const b = boxPrimitive('BigInt', v);
+            oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
+          }
           if (seenOther || !oneAcc) {
             const b = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
             oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
           }
           out = oneAcc;
         } else {
-          // ECMA-262 §7.1.18 ToObject: box String/Number/Boolean primitives into
-          // their standard wrapper objects so prototype checks (e.g. `Symbol.toStringTag
-          // in Object(v)`) and `Object.prototype.toString` remain exact.
+          // ECMA-262 §7.1.18 ToObject: box String/Number/Boolean/BigInt/Symbol
+          // primitives into their standard wrapper objects so prototype checks
+          // (`Symbol.toStringTag in Object(v)`), `Object.prototype.toString`,
+          // and `for..in` enumeration remain exact.
           let boxKind = null;
           if (v.kind === D.V.CONCRETE) {
             if (typeof v.value === 'string') boxKind = 'String';
             else if (typeof v.value === 'number') boxKind = 'Number';
             else if (typeof v.value === 'boolean') boxKind = 'Boolean';
+            else if (typeof v.value === 'bigint') boxKind = 'BigInt';
           } else if (v.kind === D.V.INTERVAL) {
             boxKind = 'Number';
           } else if (v.kind === D.V.STR_PATTERN) {
             boxKind = 'String';
           } else if (v.kind === D.V.OPAQUE &&
-              (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) {
+              (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+               v.typeName === 'BigInt' || v.typeName === 'Symbol')) {
             boxKind = v.typeName;
           }
           if (boxKind) {

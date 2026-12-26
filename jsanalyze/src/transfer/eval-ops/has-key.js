@@ -58,20 +58,53 @@ function createHasKey(deps) {
     if (variants.length !== 1) return null;
     const v = variants[0];
     if (v.kind === D.V.CONCRETE) {
-      if (v.value === null || v.value === undefined ||
-          typeof v.value === 'boolean' || typeof v.value === 'number' || typeof v.value === 'bigint') {
-        return { keys: [], nullProto: false, isArray: false, isFn: false, cell: null };
+      if (v.value === null || v.value === undefined) {
+        return { keys: [], nullProto: true, isArray: false, isFn: false, cell: null };
+      }
+      if (typeof v.value === 'boolean' || typeof v.value === 'number' || typeof v.value === 'bigint') {
+        const bp = typeof v.value === 'boolean' ? 'builtin:Boolean.prototype'
+          : (typeof v.value === 'number' ? 'builtin:Number.prototype' : 'builtin:BigInt.prototype');
+        return { keys: [], nullProto: false, isArray: false, isFn: false, proto: bp, protos: [bp], cell: null };
       }
       if (typeof v.value === 'string') {
         const sk = [];
         for (let i = 0; i < v.value.length; i++) sk.push(String(i));
-        return { keys: sk, nullProto: true, isArray: v.value.length > 64, isFn: false, cell: null };
+        return { keys: sk, nullProto: false, isArray: v.value.length > 64, isFn: false, proto: 'builtin:String.prototype', protos: ['builtin:String.prototype'], cell: null };
       }
       return null;
     }
-    if (v.kind === D.V.INTERVAL ||
-        (v.kind === D.V.OPAQUE && (v.typeName === 'Boolean' || v.typeName === 'Number'))) {
-      return { keys: [], nullProto: false, isArray: false, isFn: false, cell: null };
+    if (v.kind === D.V.INTERVAL) {
+      return { keys: [], nullProto: false, isArray: false, isFn: false, proto: 'builtin:Number.prototype', protos: ['builtin:Number.prototype'], cell: null };
+    }
+    if (v.kind === D.V.OPAQUE) {
+      if (v.typeNames && v.typeNames.size > 0) {
+        const pList = [];
+        let allZeroOwnPrim = true;
+        for (const tn of v.typeNames) {
+          if (tn === 'null' || tn === 'undefined') continue;
+          if (tn === 'Boolean' || tn === 'Number' || tn === 'BigInt' || tn === 'Symbol') {
+            pList.push('builtin:' + tn + '.prototype');
+          } else {
+            allZeroOwnPrim = false;
+            break;
+          }
+        }
+        if (allZeroOwnPrim) {
+          return {
+            keys: [],
+            nullProto: pList.length === 0,
+            isArray: false,
+            isFn: false,
+            proto: pList.length === 1 ? pList[0] : undefined,
+            protos: pList.length > 0 ? pList : undefined,
+            cell: null,
+          };
+        }
+      } else if (v.typeName === 'Boolean' || v.typeName === 'Number' ||
+                 v.typeName === 'BigInt' || v.typeName === 'Symbol') {
+        const bp = 'builtin:' + v.typeName + '.prototype';
+        return { keys: [], nullProto: false, isArray: false, isFn: false, proto: bp, protos: [bp], cell: null };
+      }
     }
     let cellId = null;
     let isBuiltinCtor = false;
@@ -127,7 +160,9 @@ function createHasKey(deps) {
     }
     if (cell.kind === 'Proxy') return null;
     if (v.kind === D.V.OBJECT && cell.kind !== 'object' && cell.kind !== 'Object' &&
-        cell.kind !== 'Array' && cell.kind !== 'Arguments') return null;
+        cell.kind !== 'Array' && cell.kind !== 'Arguments' &&
+        cell.kind !== 'Number' && cell.kind !== 'Boolean' &&
+        cell.kind !== 'BigInt' && cell.kind !== 'Symbol' && cell.kind !== 'String') return null;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
         D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
     const fields = cell.fields;
@@ -259,7 +294,11 @@ function createHasKey(deps) {
       seenCells.add(protoId);
       const pc = D.overlayGet(state.heap, protoId);
       if (!pc) {
-        if (!protoId.startsWith('builtin:')) endsAtNull = false;
+        if (protoId.startsWith('builtin:') && protoId !== 'builtin:Object.prototype') {
+          if (!seenCells.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
+        } else if (!protoId.startsWith('builtin:')) {
+          endsAtNull = false;
+        }
         continue;
       }
       const inherited = extractExactOwnObjectKeys(state, D.objectRef(protoId, 'Object', null));
@@ -272,7 +311,11 @@ function createHasKey(deps) {
       }
       if (inherited.nullProto) continue;
       if (!inherited.protos || inherited.protos.length === 0) {
-        if (!protoId.startsWith('builtin:')) endsAtNull = false;
+        if (protoId.startsWith('builtin:') && protoId !== 'builtin:Object.prototype') {
+          if (!seenCells.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
+        } else if (!protoId.startsWith('builtin:')) {
+          endsAtNull = false;
+        }
         continue;
       }
       for (let i = 0; i < inherited.protos.length; i++) {

@@ -1246,6 +1246,20 @@ const tests = [
       );
     },
   },
+  {
+    name: 'E17: Object(primitive/typeNames) boxes primitives and for..in enumerates zero keys unless prototypes are polluted (and zero on null)',
+    fn: async () => {
+      await expectNoFlow('var x = Number(' + T + '); var out = []; for (var k in Object(x)) out.push(k); if (out.length > 0) { ' + SINK + ' }');
+      await expectNoFlow('var x = Boolean(' + T + '); var out = []; for (var k in Object(x)) out.push(k); if (out.length > 0) { ' + SINK + ' }');
+      await expectNoFlow(
+        'var x = JSON.parse(' + T + '); if (x != null && typeof x !== "object" && typeof x !== "function" && typeof x !== "string") { ' +
+        'var out = []; for (var k in Object(x)) out.push(k); if (out.length > 0) { ' + SINK + ' } }'
+      );
+      await expectNoFlow('Object.prototype.p = 1; var out = []; for (var k in null) out.push(k); if (out.length > 0) { ' + SINK + ' }');
+      // Soundness control: prototype pollution on Object.prototype IS enumerated through Number.prototype -> Object.prototype.
+      await expectFlow('Object.prototype.p = 1; var x = Number(' + T + '); var out = []; for (var k in Object(x)) out.push(k); if (out.length > 0) { ' + SINK + ' }');
+    },
+  },
 ];
 
 module.exports = { tests };

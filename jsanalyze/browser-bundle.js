@@ -100817,6 +100817,29 @@ function createCoreGlobals(deps, hooks) {
         } else if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE ||
                    v.kind === D.V.BOUND_METHOD || v.kind === D.V.KEY_LIST) {
           out = v;
+        } else if (v.kind === D.V.OPAQUE && v.typeNames && v.typeNames.size > 0) {
+          let tnAcc = null;
+          for (const tn of v.typeNames) {
+            let sub;
+            if (tn === 'null' || tn === 'undefined') {
+              if (!emptyRef) emptyRef = allocEmptyObj();
+              sub = emptyRef;
+            } else if (tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+                       tn === 'BigInt' || tn === 'Symbol') {
+              sub = boxPrimitive(tn, v);
+            } else {
+              const base = D.opaque(v.assumptionIds || [], tn, loc, v.labels);
+              if (v.jsonDecoded) {
+                sub = Object.freeze(Object.assign({}, base, v.jsonDepth ? { jsonDecoded: true, jsonDepth: v.jsonDepth } : { jsonDecoded: true }));
+              } else if (v.jsonOrProto) {
+                sub = Object.freeze(Object.assign({}, base, { jsonOrProto: true }));
+              } else {
+                sub = base;
+              }
+            }
+            tnAcc = tnAcc ? D.join(tnAcc, sub, ctx.typeDB) : sub;
+          }
+          out = tnAcc || allocEmptyObj();
         } else if (v.kind === D.V.OPAQUE && v.typeName &&
                    v.typeName !== 'String' && v.typeName !== 'Number' &&
                    v.typeName !== 'Boolean' && v.typeName !== 'BigInt' && v.typeName !== 'Symbol') {
@@ -100832,6 +100855,7 @@ function createCoreGlobals(deps, hooks) {
           let seenStr = false;
           let seenNum = false;
           let seenBool = false;
+          let seenBigInt = false;
           let seenNullish = false;
           let seenOther = false;
           for (let oi = 0; oi < v.values.length; oi++) {
@@ -100840,6 +100864,7 @@ function createCoreGlobals(deps, hooks) {
             else if (typeof x === 'string') seenStr = true;
             else if (typeof x === 'number') seenNum = true;
             else if (typeof x === 'boolean') seenBool = true;
+            else if (typeof x === 'bigint') seenBigInt = true;
             else seenOther = true;
           }
           if (seenNullish) {
@@ -100858,26 +100883,33 @@ function createCoreGlobals(deps, hooks) {
             const b = boxPrimitive('Boolean', v);
             oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
           }
+          if (seenBigInt) {
+            const b = boxPrimitive('BigInt', v);
+            oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
+          }
           if (seenOther || !oneAcc) {
             const b = D.opaque(v.assumptionIds || [], 'Object', loc, v.labels);
             oneAcc = oneAcc ? D.join(oneAcc, b, ctx.typeDB) : b;
           }
           out = oneAcc;
         } else {
-          // ECMA-262 §7.1.18 ToObject: box String/Number/Boolean primitives into
-          // their standard wrapper objects so prototype checks (e.g. `Symbol.toStringTag
-          // in Object(v)`) and `Object.prototype.toString` remain exact.
+          // ECMA-262 §7.1.18 ToObject: box String/Number/Boolean/BigInt/Symbol
+          // primitives into their standard wrapper objects so prototype checks
+          // (`Symbol.toStringTag in Object(v)`), `Object.prototype.toString`,
+          // and `for..in` enumeration remain exact.
           let boxKind = null;
           if (v.kind === D.V.CONCRETE) {
             if (typeof v.value === 'string') boxKind = 'String';
             else if (typeof v.value === 'number') boxKind = 'Number';
             else if (typeof v.value === 'boolean') boxKind = 'Boolean';
+            else if (typeof v.value === 'bigint') boxKind = 'BigInt';
           } else if (v.kind === D.V.INTERVAL) {
             boxKind = 'Number';
           } else if (v.kind === D.V.STR_PATTERN) {
             boxKind = 'String';
           } else if (v.kind === D.V.OPAQUE &&
-              (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean')) {
+              (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean' ||
+               v.typeName === 'BigInt' || v.typeName === 'Symbol')) {
             boxKind = v.typeName;
           }
           if (boxKind) {
@@ -118144,20 +118176,53 @@ function createHasKey(deps) {
     if (variants.length !== 1) return null;
     const v = variants[0];
     if (v.kind === D.V.CONCRETE) {
-      if (v.value === null || v.value === undefined ||
-          typeof v.value === 'boolean' || typeof v.value === 'number' || typeof v.value === 'bigint') {
-        return { keys: [], nullProto: false, isArray: false, isFn: false, cell: null };
+      if (v.value === null || v.value === undefined) {
+        return { keys: [], nullProto: true, isArray: false, isFn: false, cell: null };
+      }
+      if (typeof v.value === 'boolean' || typeof v.value === 'number' || typeof v.value === 'bigint') {
+        const bp = typeof v.value === 'boolean' ? 'builtin:Boolean.prototype'
+          : (typeof v.value === 'number' ? 'builtin:Number.prototype' : 'builtin:BigInt.prototype');
+        return { keys: [], nullProto: false, isArray: false, isFn: false, proto: bp, protos: [bp], cell: null };
       }
       if (typeof v.value === 'string') {
         const sk = [];
         for (let i = 0; i < v.value.length; i++) sk.push(String(i));
-        return { keys: sk, nullProto: true, isArray: v.value.length > 64, isFn: false, cell: null };
+        return { keys: sk, nullProto: false, isArray: v.value.length > 64, isFn: false, proto: 'builtin:String.prototype', protos: ['builtin:String.prototype'], cell: null };
       }
       return null;
     }
-    if (v.kind === D.V.INTERVAL ||
-        (v.kind === D.V.OPAQUE && (v.typeName === 'Boolean' || v.typeName === 'Number'))) {
-      return { keys: [], nullProto: false, isArray: false, isFn: false, cell: null };
+    if (v.kind === D.V.INTERVAL) {
+      return { keys: [], nullProto: false, isArray: false, isFn: false, proto: 'builtin:Number.prototype', protos: ['builtin:Number.prototype'], cell: null };
+    }
+    if (v.kind === D.V.OPAQUE) {
+      if (v.typeNames && v.typeNames.size > 0) {
+        const pList = [];
+        let allZeroOwnPrim = true;
+        for (const tn of v.typeNames) {
+          if (tn === 'null' || tn === 'undefined') continue;
+          if (tn === 'Boolean' || tn === 'Number' || tn === 'BigInt' || tn === 'Symbol') {
+            pList.push('builtin:' + tn + '.prototype');
+          } else {
+            allZeroOwnPrim = false;
+            break;
+          }
+        }
+        if (allZeroOwnPrim) {
+          return {
+            keys: [],
+            nullProto: pList.length === 0,
+            isArray: false,
+            isFn: false,
+            proto: pList.length === 1 ? pList[0] : undefined,
+            protos: pList.length > 0 ? pList : undefined,
+            cell: null,
+          };
+        }
+      } else if (v.typeName === 'Boolean' || v.typeName === 'Number' ||
+                 v.typeName === 'BigInt' || v.typeName === 'Symbol') {
+        const bp = 'builtin:' + v.typeName + '.prototype';
+        return { keys: [], nullProto: false, isArray: false, isFn: false, proto: bp, protos: [bp], cell: null };
+      }
     }
     let cellId = null;
     let isBuiltinCtor = false;
@@ -118213,7 +118278,9 @@ function createHasKey(deps) {
     }
     if (cell.kind === 'Proxy') return null;
     if (v.kind === D.V.OBJECT && cell.kind !== 'object' && cell.kind !== 'Object' &&
-        cell.kind !== 'Array' && cell.kind !== 'Arguments') return null;
+        cell.kind !== 'Array' && cell.kind !== 'Arguments' &&
+        cell.kind !== 'Number' && cell.kind !== 'Boolean' &&
+        cell.kind !== 'BigInt' && cell.kind !== 'Symbol' && cell.kind !== 'String') return null;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') || D.cellMeta(cell, 'urlParamsBacked') ||
         D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'computedWrite')) return null;
     const fields = cell.fields;
@@ -118345,7 +118412,11 @@ function createHasKey(deps) {
       seenCells.add(protoId);
       const pc = D.overlayGet(state.heap, protoId);
       if (!pc) {
-        if (!protoId.startsWith('builtin:')) endsAtNull = false;
+        if (protoId.startsWith('builtin:') && protoId !== 'builtin:Object.prototype') {
+          if (!seenCells.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
+        } else if (!protoId.startsWith('builtin:')) {
+          endsAtNull = false;
+        }
         continue;
       }
       const inherited = extractExactOwnObjectKeys(state, D.objectRef(protoId, 'Object', null));
@@ -118358,7 +118429,11 @@ function createHasKey(deps) {
       }
       if (inherited.nullProto) continue;
       if (!inherited.protos || inherited.protos.length === 0) {
-        if (!protoId.startsWith('builtin:')) endsAtNull = false;
+        if (protoId.startsWith('builtin:') && protoId !== 'builtin:Object.prototype') {
+          if (!seenCells.has('builtin:Object.prototype')) work.push('builtin:Object.prototype');
+        } else if (!protoId.startsWith('builtin:')) {
+          endsAtNull = false;
+        }
         continue;
       }
       for (let i = 0; i < inherited.protos.length; i++) {
