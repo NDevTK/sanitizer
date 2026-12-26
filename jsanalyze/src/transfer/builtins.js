@@ -228,8 +228,8 @@ function createBuiltins(deps) {
         }
         return null;
       case 8:
-        if (tvBuiltin !== null || tv.typeName === 'GlobalRegExp' ||
-            tv.typeName === 'GlobalMath' || tv.typeName === 'GlobalNumber') {
+        if ((tvBuiltin !== null && tvBuiltin !== 'Array' && tvBuiltin !== 'ArrayBuffer' && tvBuiltin !== 'Buffer') ||
+            tv.typeName === 'GlobalRegExp' || tv.typeName === 'GlobalMath' || tv.typeName === 'GlobalNumber') {
           return _core.handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
         }
         return null;

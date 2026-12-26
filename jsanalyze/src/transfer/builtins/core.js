@@ -37,24 +37,8 @@ function createCoreBuiltins(deps) {
     return String(v.value);
   }
 
-  async function coerceToStringArg(ctx, state, instr, rawArg, loc) {
-    let arg = rawArg;
-    if (!arg || arg.kind === D.V.BOTTOM) return { state, value: arg, threw: false };
-    if (isSymbolVal(arg)) {
-      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-    }
-    if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
-      const cr = await coerceObjectToPrimitive(ctx, state, instr, arg, 'string', loc);
-      state = cr.state;
-      if (cr.threw || D.isDefiniteThrow(state)) {
-        return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
-      }
-      if (cr.value && isSymbolVal(cr.value)) {
-        return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-      }
-      if (cr.value && cr.value.kind !== D.V.BOTTOM) arg = cr.value;
-    }
-    if (arg.kind === D.V.CONCRETE && typeof arg.value !== 'string') {
+  function finishCoerceToString(state, arg, loc) {
+    if (arg && arg.kind === D.V.CONCRETE && typeof arg.value !== 'string') {
       const s = concretePrimOrRegexToString(arg);
       if (s !== null) {
         let out = D.withFormula(D.concrete(s, 'string', loc, arg.labels), SMT.mkConst(s));
@@ -63,6 +47,30 @@ function createCoreBuiltins(deps) {
       }
     }
     return { state, value: arg, threw: false };
+  }
+
+  function coerceToStringArg(ctx, state, instr, rawArg, loc) {
+    let arg = rawArg;
+    if (!arg || arg.kind === D.V.BOTTOM) return { state, value: arg, threw: false };
+    if (isSymbolVal(arg)) {
+      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+    }
+    if (arg.kind === D.V.OBJECT || arg.kind === D.V.DISJUNCT) {
+      const cr = coerceObjectToPrimitive(ctx, state, instr, arg, 'string', loc);
+      const after = (crRes) => {
+        const st = crRes.state;
+        if (crRes.threw || D.isDefiniteThrow(st)) {
+          return { state: st, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(st) || D.opaque([], 'TypeError', loc) };
+        }
+        if (crRes.value && isSymbolVal(crRes.value)) {
+          return { state: st, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        const nextArg = (crRes.value && crRes.value.kind !== D.V.BOTTOM) ? crRes.value : arg;
+        return finishCoerceToString(st, nextArg, loc);
+      };
+      return (cr && typeof cr.then === 'function') ? cr.then(after) : after(cr);
+    }
+    return finishCoerceToString(state, arg, loc);
   }
 
   // Preserve taint labels and assumptionIds on numeric/boolean conversions
@@ -128,7 +136,7 @@ function createCoreBuiltins(deps) {
     deepCloneValue,
   });
 
-  async function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     // --- 4z. ES2025 Error.isError(arg) (checks internal [[ErrorData]] without unwrapping Proxy) ---
     if (tvBuiltin === 'Error' && m === 'isError') {
@@ -319,20 +327,23 @@ function createCoreBuiltins(deps) {
     if (tvBuiltin === 'Symbol') {
       if (m === 'for') {
         const rawArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
-        const cr = await coerceToStringArg(ctx, state, instr, rawArg, loc);
-        state = cr.state;
-        if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
-        const arg = cr.value;
-        if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
-          const sym = Object.freeze(Object.assign(
-            {},
-            D.opaque(arg.assumptionIds || [], 'Symbol', loc, arg.labels),
-            { symbolName: 'for:' + arg.value }
-          ));
-          return { state, value: sym };
-        }
-        const reached = collectReachableHeapTaint(state, arg === rawArg ? (rawArg ? [rawArg] : []) : [rawArg, arg]);
-        return { state, value: D.opaque(reached.chainIds, 'Symbol', loc, reached.labels) };
+        const cr = coerceToStringArg(ctx, state, instr, rawArg, loc);
+        const finishSymFor = (crRes) => {
+          const st = crRes.state;
+          if (crRes.threw) return { state: st, value: D.bottom(), threw: true, thrownValue: crRes.thrownValue };
+          const arg = crRes.value;
+          if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+            const sym = Object.freeze(Object.assign(
+              {},
+              D.opaque(arg.assumptionIds || [], 'Symbol', loc, arg.labels),
+              { symbolName: 'for:' + arg.value }
+            ));
+            return { state: st, value: sym };
+          }
+          const reached = collectReachableHeapTaint(st, arg === rawArg ? (rawArg ? [rawArg] : []) : [rawArg, arg]);
+          return { state: st, value: D.opaque(reached.chainIds, 'Symbol', loc, reached.labels) };
+        };
+        return (cr && typeof cr.then === 'function') ? cr.then(finishSymFor) : finishSymFor(cr);
       }
       if (m === 'keyFor') {
         const arg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);

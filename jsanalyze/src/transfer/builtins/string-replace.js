@@ -37,7 +37,14 @@ function createStringReplaceBuiltins(deps, helpers) {
     singleCharSetOf,
   } = helpers;
 
-  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function finishNoOpReplace(rc, tv) {
+    if (rc && typeof rc.then === 'function') {
+      return rc.then(r => r.threw ? { state: r.state, threw: true, thrownValue: r.thrownValue } : { state: r.state, value: tv });
+    }
+    return rc.threw ? { state: rc.state, threw: true, thrownValue: rc.thrownValue } : { state: rc.state, value: tv };
+  }
+
+  function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 9b. String.prototype.replace / replaceAll ---
     //
     // Sanitizer facts of the result are derived by `TF.replaceFacts` from
@@ -95,12 +102,9 @@ function createStringReplaceBuiltins(deps, helpers) {
       if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string' && patArg) {
         if (patIsString) {
           if (tv.value.indexOf(patArg.value) === -1) {
-            if (!replIsCallable && replArg) {
-              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
-              state = rc.state;
-              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
-            }
-            return { state, value: tv };
+            return (!replIsCallable && replArg)
+              ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+              : { state, value: tv };
           }
           if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
             const folded = m === 'replaceAll'
@@ -110,108 +114,26 @@ function createStringReplaceBuiltins(deps, helpers) {
             return { state, value: D.concrete(folded, 'string', loc, outLbls) };
           }
           if (replIsCallable) {
-            const matches = [];
-            const needle = patArg.value;
-            const src = tv.value;
-            if (needle.length === 0) {
-              if (m === 'replaceAll') {
-                for (let p = 0; p <= src.length; p++) matches.push({ text: '', index: p });
-              } else {
-                matches.push({ text: '', index: 0 });
-              }
-            } else {
-              let pos = 0;
-              while (pos <= src.length) {
-                const idx = src.indexOf(needle, pos);
-                if (idx === -1) break;
-                matches.push({ text: needle, index: idx });
-                if (m !== 'replaceAll') break;
-                pos = idx + needle.length;
-              }
-            }
-            let curState = state;
-            let outStr = '';
-            let lastEnd = 0;
-            let exact = true;
-            let outLbls = tv.labels;
-            let anyMayThrow = false;
-            const undefVal = D.concrete(undefined, undefined, loc);
-            for (let mi = 0; mi < matches.length; mi++) {
-              const mt = matches[mi];
-              const cbArgs = [
-                D.concrete(mt.text, 'string', loc, tv.labels),
-                D.concrete(mt.index, 'number', loc),
-                tv,
-              ];
-              const savedCbThrew = ctx.step.instrThrew;
-              ctx.step.instrThrew = false;
-              const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
-              const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
-              ctx.step.instrThrew = savedCbThrew;
-              curState = r.state;
-              if (cbThrew) {
-                return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
-              }
-              if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
-              const rv = r.value;
-              if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') {
-                return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-              }
-              if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
-              if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
-                outStr += src.slice(lastEnd, mt.index) + String(rv.value);
-                lastEnd = mt.index + mt.text.length;
-              } else {
-                exact = false;
-              }
-            }
-            if (anyMayThrow) curState = markMayThrow(curState);
-            if (exact) {
-              outStr += src.slice(lastEnd);
-              return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
-            }
-            return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
-          }
-        } else if (patReValue && !patReTampered) {
-          const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
-          if (reObj && !(reObj.sticky && !reObj.global)) {
-            const matched = reObj.test(tv.value);
-            reObj.lastIndex = 0;
-            if (!matched) {
-              if (!replIsCallable && replArg) {
-                const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
-                state = rc.state;
-                if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
-              }
-              return { state, value: tv };
-            }
-            if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
-                (m === 'replace' || reInfo.flags.indexOf('g') !== -1)) {
-              const folded = tv.value.replace(reObj, replArg.value);
-              reObj.lastIndex = 0;
-              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
-              return { state, value: D.concrete(folded, 'string', loc, outLbls) };
-            }
-            if (replIsCallable && (m === 'replace' || reObj.global)) {
-              const src = tv.value;
+            return (async () => {
               const matches = [];
-              reObj.lastIndex = 0;
-              if (reObj.global) {
-                const unicodeMode = !!(reObj.unicode || reObj.unicodeSets);
-                let mt;
-                while ((mt = reObj.exec(src)) !== null) {
-                  matches.push(mt);
-                  if (mt[0].length === 0) {
-                    const cp = unicodeMode ? src.codePointAt(reObj.lastIndex) : undefined;
-                    reObj.lastIndex += (cp !== undefined && cp > 0xffff) ? 2 : 1;
-                    if (reObj.lastIndex > src.length) break;
-                  }
+              const needle = patArg.value;
+              const src = tv.value;
+              if (needle.length === 0) {
+                if (m === 'replaceAll') {
+                  for (let p = 0; p <= src.length; p++) matches.push({ text: '', index: p });
+                } else {
+                  matches.push({ text: '', index: 0 });
                 }
               } else {
-                const mt = reObj.exec(src);
-                if (mt) matches.push(mt);
+                let pos = 0;
+                while (pos <= src.length) {
+                  const idx = src.indexOf(needle, pos);
+                  if (idx === -1) break;
+                  matches.push({ text: needle, index: idx });
+                  if (m !== 'replaceAll') break;
+                  pos = idx + needle.length;
+                }
               }
-              reObj.lastIndex = 0;
               let curState = state;
               let outStr = '';
               let lastEnd = 0;
@@ -221,26 +143,11 @@ function createStringReplaceBuiltins(deps, helpers) {
               const undefVal = D.concrete(undefined, undefined, loc);
               for (let mi = 0; mi < matches.length; mi++) {
                 const mt = matches[mi];
-                const cbArgs = [D.concrete(mt[0], 'string', loc, tv.labels)];
-                for (let gi = 1; gi < mt.length; gi++) {
-                  cbArgs.push(mt[gi] === undefined ? undefVal : D.concrete(mt[gi], 'string', loc, tv.labels));
-                }
-                cbArgs.push(D.concrete(mt.index, 'number', loc), tv);
-                if (mt.groups) {
-                  const gId = siteObjId(ctx, curState, instr, 'rcbg');
-                  const gFields = Object.create(null);
-                  for (const [gn, gv] of Object.entries(mt.groups)) {
-                    gFields[gn] = gv === undefined ? undefVal : D.concrete(gv, 'string', loc, tv.labels);
-                  }
-                  curState = writeHeapCell(curState, gId, Object.freeze({
-                    kind: 'object',
-                    fields: Object.freeze(gFields),
-                    proto: null,
-                    typeName: null,
-                    origin: null,
-                  }));
-                  cbArgs.push(D.objectRef(gId, null, loc));
-                }
+                const cbArgs = [
+                  D.concrete(mt.text, 'string', loc, tv.labels),
+                  D.concrete(mt.index, 'number', loc),
+                  tv,
+                ];
                 const savedCbThrew = ctx.step.instrThrew;
                 ctx.step.instrThrew = false;
                 const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
@@ -252,14 +159,13 @@ function createStringReplaceBuiltins(deps, helpers) {
                 }
                 if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
                 const rv = r.value;
-                if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
-                    (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {
+                if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') {
                   return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
                 }
                 if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
                 if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
                   outStr += src.slice(lastEnd, mt.index) + String(rv.value);
-                  lastEnd = mt.index + mt[0].length;
+                  lastEnd = mt.index + mt.text.length;
                 } else {
                   exact = false;
                 }
@@ -270,6 +176,105 @@ function createStringReplaceBuiltins(deps, helpers) {
                 return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
               }
               return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+            })();
+          }
+        } else if (patReValue && !patReTampered) {
+          const reObj = nativeRegexFor(ctx, patReValue, tv.value, loc);
+          if (reObj && !(reObj.sticky && !reObj.global)) {
+            const matched = reObj.test(tv.value);
+            reObj.lastIndex = 0;
+            if (!matched) {
+              return (!replIsCallable && replArg)
+                ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+                : { state, value: tv };
+            }
+            if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+                (m === 'replace' || reInfo.flags.indexOf('g') !== -1)) {
+              const folded = tv.value.replace(reObj, replArg.value);
+              reObj.lastIndex = 0;
+              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+              return { state, value: D.concrete(folded, 'string', loc, outLbls) };
+            }
+            if (replIsCallable && (m === 'replace' || reObj.global)) {
+              return (async () => {
+                const src = tv.value;
+                const matches = [];
+                reObj.lastIndex = 0;
+                if (reObj.global) {
+                  const unicodeMode = !!(reObj.unicode || reObj.unicodeSets);
+                  let mt;
+                  while ((mt = reObj.exec(src)) !== null) {
+                    matches.push(mt);
+                    if (mt[0].length === 0) {
+                      const cp = unicodeMode ? src.codePointAt(reObj.lastIndex) : undefined;
+                      reObj.lastIndex += (cp !== undefined && cp > 0xffff) ? 2 : 1;
+                      if (reObj.lastIndex > src.length) break;
+                    }
+                  }
+                } else {
+                  const mt = reObj.exec(src);
+                  if (mt) matches.push(mt);
+                }
+                reObj.lastIndex = 0;
+                let curState = state;
+                let outStr = '';
+                let lastEnd = 0;
+                let exact = true;
+                let outLbls = tv.labels;
+                let anyMayThrow = false;
+                const undefVal = D.concrete(undefined, undefined, loc);
+                for (let mi = 0; mi < matches.length; mi++) {
+                  const mt = matches[mi];
+                  const cbArgs = [D.concrete(mt[0], 'string', loc, tv.labels)];
+                  for (let gi = 1; gi < mt.length; gi++) {
+                    cbArgs.push(mt[gi] === undefined ? undefVal : D.concrete(mt[gi], 'string', loc, tv.labels));
+                  }
+                  cbArgs.push(D.concrete(mt.index, 'number', loc), tv);
+                  if (mt.groups) {
+                    const gId = siteObjId(ctx, curState, instr, 'rcbg');
+                    const gFields = Object.create(null);
+                    for (const [gn, gv] of Object.entries(mt.groups)) {
+                      gFields[gn] = gv === undefined ? undefVal : D.concrete(gv, 'string', loc, tv.labels);
+                    }
+                    curState = writeHeapCell(curState, gId, Object.freeze({
+                      kind: 'object',
+                      fields: Object.freeze(gFields),
+                      proto: null,
+                      typeName: null,
+                      origin: null,
+                    }));
+                    cbArgs.push(D.objectRef(gId, null, loc));
+                  }
+                  const savedCbThrew = ctx.step.instrThrew;
+                  ctx.step.instrThrew = false;
+                  const r = await invokeCalleeValue(ctx, curState, instr, replArg, undefVal, cbArgs, loc);
+                  const cbThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));
+                  ctx.step.instrThrew = savedCbThrew;
+                  curState = r.state;
+                  if (cbThrew) {
+                    return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
+                  }
+                  if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
+                  const rv = r.value;
+                  if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
+                      (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {
+                    return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  }
+                  if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
+                  if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
+                    outStr += src.slice(lastEnd, mt.index) + String(rv.value);
+                    lastEnd = mt.index + mt[0].length;
+                  } else {
+                    exact = false;
+                  }
+                }
+                if (anyMayThrow) curState = markMayThrow(curState);
+                if (exact) {
+                  outStr += src.slice(lastEnd);
+                  return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
+                }
+                return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+              })();
             }
           }
         }
@@ -282,12 +287,9 @@ function createStringReplaceBuiltins(deps, helpers) {
         if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) if (outChain.indexOf(id) < 0) outChain.push(id);
         if (patIsString) {
           if (tv.values.every(s => s.indexOf(patArg.value) === -1)) {
-            if (replArg) {
-              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
-              state = rc.state;
-              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
-            }
-            return { state, value: tv };
+            return replArg
+              ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+              : { state, value: tv };
           }
           if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
             const outLbls = mergeLabelSets(tv.labels, replArg.labels);
@@ -315,12 +317,9 @@ function createStringReplaceBuiltins(deps, helpers) {
           }
           if (allChecked) {
             if (!anyMatched) {
-              if (replArg) {
-                const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
-                state = rc.state;
-                if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
-              }
-              return { state, value: tv };
+              return replArg
+                ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+                : { state, value: tv };
             }
             if (replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string') {
               const outLbls = mergeLabelSets(tv.labels, replArg.labels);
@@ -396,12 +395,9 @@ function createStringReplaceBuiltins(deps, helpers) {
             }
           }
           if (provablyDisagrees) {
-            if (!replIsCallable && replArg) {
-              const rc = await coerceStringArgForNoOp(ctx, state, instr, replArg, loc);
-              state = rc.state;
-              if (rc.threw) return { state, threw: true, thrownValue: rc.thrownValue };
-            }
-            return { state, value: tv };
+            return (!replIsCallable && replArg)
+              ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+              : { state, value: tv };
           }
         }
       }
@@ -495,96 +491,7 @@ function createStringReplaceBuiltins(deps, helpers) {
           TF.CHAR_TOKENS.some(c => classStr.indexOf(c) !== -1);
         if (classStr !== null && classStr.length > 0 &&
             (replNoDollar || (replArg.kind === D.V.CLOSURE && classIsEscaperLike))) {
-          const replByChar = new Map();          // char -> string[] of possible replacements
-          let allKnown = true;
-          let postCbState = state;
-          if (replNoDollar) {
-            for (const ch of classStr) replByChar.set(ch, [replArg.value]);
-          } else {
-            const replFn = replArg.functionId
-              ? getFunctionById(ctx.module, replArg.functionId)
-              : null;
-            const replEff = replFn ? effectSummaryOf(ctx, replFn) : null;
-            if (replEff && (replEff.writesGlobalHeap || replEff.writesClosureSlots)) {
-              // Statically known to mutate globals or captured closure slots:
-              // fast-reject without pretending it is a pure per-char escaper.
-              allKnown = false;
-            } else {
-              const baseRegs = D.overlayFlatten(state.regs);
-              const baseHeap = D.overlayFlatten(state.heap);
-              const callbackMutated = (afterState, preEp) => {
-                if (epochsChanged(preEp, snapshotEpochs(ctx))) return true;
-                if (state.regs !== afterState.regs) {
-                  for (const [k, bv] of baseRegs) {
-                    if (D.overlayGet(afterState.regs, k) !== bv) return true;
-                  }
-                }
-                if (state.heap !== afterState.heap) {
-                  for (const [k, bc] of baseHeap) {
-                    if (D.overlayGet(afterState.heap, k) !== bc) return true;
-                  }
-                  const aHeap = D.overlayFlatten(afterState.heap);
-                  for (const [k] of aHeap) {
-                    if (!baseHeap.has(k) && (k.startsWith('dom:') || k.startsWith('env:'))) return true;
-                  }
-                }
-                return false;
-              };
-              let curState = state;
-              for (const ch of classStr) {
-                const preEp = snapshotEpochs(ctx);
-                const chVal = D.concrete(ch, 'string', loc);
-                const cbArgs = [chVal];
-                for (let gi = 0; gi < classInfo.captureCount; gi++) cbArgs.push(chVal);
-                cbArgs.push(D.interval(0, Infinity, loc, undefined, true), tv);
-                if (classInfo.namedGroups.length > 0) {
-                  const gId = siteObjId(ctx, curState, instr, 'rg:' + ch.codePointAt(0));
-                  const gFields = Object.create(null);
-                  for (let ni = 0; ni < classInfo.namedGroups.length; ni++) {
-                    gFields[classInfo.namedGroups[ni]] = chVal;
-                  }
-                  curState = writeHeapCell(curState, gId, Object.freeze({
-                    kind: 'object',
-                    fields: Object.freeze(gFields),
-                    proto: null,
-                    typeName: null,
-                    origin: null,
-                  }));
-                  cbArgs.push(D.objectRef(gId, null, loc));
-                }
-                const r = await invokeCalleeValue(
-                  ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
-                  cbArgs, loc
-                );
-                curState = r.state;
-                if (callbackMutated(curState, preEp)) {
-                  // Stateful callback (e.g. counter/flag toggling after the
-                  // first match): cannot be certified as a pure per-character
-                  // escaper; fall through to the conservative callback path.
-                  allKnown = false;
-                  break;
-                }
-                const rv = r.value;
-                const variants = (rv && rv.kind !== D.V.BOTTOM && !(rv.labels && rv.labels.size > 0))
-                  ? D.disjunctVariants(rv) : [];
-                const texts = [];
-                for (const v of variants) {
-                  if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') texts.push(v.value);
-                  else if (v && v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.every(x => typeof x === 'string')) {
-                    for (const x of v.values) texts.push(x);
-                  } else { texts.length = 0; break; }
-                }
-                if (variants.length === 0 || texts.length === 0) {
-                  allKnown = false;
-                  break;
-                }
-                replByChar.set(ch, texts);
-              }
-              postCbState = curState;
-            }
-          }
-          if (allKnown) {
-            state = postCbState;
+          const finishSingleCharClass = (finalState, replByChar) => {
             const labels = tv.labels || D.EMPTY_LABELS;
             const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
             let single = true;
@@ -676,8 +583,101 @@ function createStringReplaceBuiltins(deps, helpers) {
               : null;
             if (preservedExactSan && replNoDollar) outFacts = TF.unionFacts(outFacts, preservedExactSan);
             if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
-            return { state, value: outVal };
+            return { state: finalState, value: outVal };
+          };
+          if (replNoDollar) {
+            const replByChar = new Map();
+            for (const ch of classStr) replByChar.set(ch, [replArg.value]);
+            return finishSingleCharClass(state, replByChar);
           }
+          return (async () => {
+            const replByChar = new Map();
+            let allKnown = true;
+            let postCbState = state;
+            const replFn = replArg.functionId
+              ? getFunctionById(ctx.module, replArg.functionId)
+              : null;
+            const replEff = replFn ? effectSummaryOf(ctx, replFn) : null;
+            if (replEff && (replEff.writesGlobalHeap || replEff.writesClosureSlots)) {
+              // Statically known to mutate globals or captured closure slots:
+              // fast-reject without pretending it is a pure per-char escaper.
+              allKnown = false;
+            } else {
+              const baseRegs = D.overlayFlatten(state.regs);
+              const baseHeap = D.overlayFlatten(state.heap);
+              const callbackMutated = (afterState, preEp) => {
+                if (epochsChanged(preEp, snapshotEpochs(ctx))) return true;
+                if (state.regs !== afterState.regs) {
+                  for (const [k, bv] of baseRegs) {
+                    if (D.overlayGet(afterState.regs, k) !== bv) return true;
+                  }
+                }
+                if (state.heap !== afterState.heap) {
+                  for (const [k, bc] of baseHeap) {
+                    if (D.overlayGet(afterState.heap, k) !== bc) return true;
+                  }
+                  const aHeap = D.overlayFlatten(afterState.heap);
+                  for (const [k] of aHeap) {
+                    if (!baseHeap.has(k) && (k.startsWith('dom:') || k.startsWith('env:'))) return true;
+                  }
+                }
+                return false;
+              };
+              let curState = state;
+              for (const ch of classStr) {
+                const preEp = snapshotEpochs(ctx);
+                const chVal = D.concrete(ch, 'string', loc);
+                const cbArgs = [chVal];
+                for (let gi = 0; gi < classInfo.captureCount; gi++) cbArgs.push(chVal);
+                cbArgs.push(D.interval(0, Infinity, loc, undefined, true), tv);
+                if (classInfo.namedGroups.length > 0) {
+                  const gId = siteObjId(ctx, curState, instr, 'rg:' + ch.codePointAt(0));
+                  const gFields = Object.create(null);
+                  for (let ni = 0; ni < classInfo.namedGroups.length; ni++) {
+                    gFields[classInfo.namedGroups[ni]] = chVal;
+                  }
+                  curState = writeHeapCell(curState, gId, Object.freeze({
+                    kind: 'object',
+                    fields: Object.freeze(gFields),
+                    proto: null,
+                    typeName: null,
+                    origin: null,
+                  }));
+                  cbArgs.push(D.objectRef(gId, null, loc));
+                }
+                const r = await invokeCalleeValue(
+                  ctx, curState, instr, replArg, D.concrete(undefined, undefined, loc),
+                  cbArgs, loc
+                );
+                curState = r.state;
+                if (callbackMutated(curState, preEp)) {
+                  // Stateful callback (e.g. counter/flag toggling after the
+                  // first match): cannot be certified as a pure per-character
+                  // escaper; fall through to the conservative callback path.
+                  allKnown = false;
+                  break;
+                }
+                const rv = r.value;
+                const variants = (rv && rv.kind !== D.V.BOTTOM && !(rv.labels && rv.labels.size > 0))
+                  ? D.disjunctVariants(rv) : [];
+                const texts = [];
+                for (const v of variants) {
+                  if (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') texts.push(v.value);
+                  else if (v && v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.every(x => typeof x === 'string')) {
+                    for (const x of v.values) texts.push(x);
+                  } else { texts.length = 0; break; }
+                }
+                if (variants.length === 0 || texts.length === 0) {
+                  allKnown = false;
+                  break;
+                }
+                replByChar.set(ch, texts);
+              }
+              postCbState = curState;
+            }
+            if (allKnown) return finishSingleCharClass(postCbState, replByChar);
+            return runCallableReplace(state);
+          })();
         }
       }
 
@@ -701,7 +701,9 @@ function createStringReplaceBuiltins(deps, helpers) {
       // argument list `(match, p1, ..., pN, offset, string[, groups])` so sinks,
       // outer-variable mutations, positional captures, and named `groups` objects
       // all propagate cleanly.
-      if (replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg)) {
+      function runCallableReplace(initState) {
+        return (async () => {
+        let st = initState;
         const subMatchFacts = tvTainted ? TF.propagate('substring', tvFacts) : null;
         const patMatchFacts = (reOk && patParsed && patParsed.ast && tvTainted)
           ? TF.factsFromRegexNode(patParsed.ast, patParsed.flags)
@@ -748,8 +750,8 @@ function createStringReplaceBuiltins(deps, helpers) {
           }
           cbArgs.push(offsetArg, tv);
           if (hasNamed) {
-            const grpId = siteObjId(ctx, state, instr, 'rcg');
-            state = writeHeapCell(state, grpId, Object.freeze({
+            const grpId = siteObjId(ctx, st, instr, 'rcg');
+            st = writeHeapCell(st, grpId, Object.freeze({
               kind: 'Object',
               fields: Object.freeze(namedFields),
               proto: null,
@@ -768,7 +770,7 @@ function createStringReplaceBuiltins(deps, helpers) {
           cbArgs = [matchArg, p1, p2, p3];
         }
         const mayRepeat = isGlobalReplace || hasHeapRePat || (!patIsString && !reOk);
-        let curState = state;
+        let curState = st;
         let rvAcc = null;
         if (mayRepeat) {
           let iter = 0;
@@ -805,21 +807,21 @@ function createStringReplaceBuiltins(deps, helpers) {
           curState = D.joinStates(curState, r.state, ctx.typeDB);
           rvAcc = r.value;
         }
-        state = curState;
+        st = curState;
         let rv = rvAcc;
         if (rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.DISJUNCT)) {
-          const cr = await coerceObjectToPrimitive(ctx, state, instr, rv, 'string', loc);
-          state = cr.state;
-          if (cr.threw || D.isDefiniteThrow(state)) {
-            return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+          const cr = await coerceObjectToPrimitive(ctx, st, instr, rv, 'string', loc);
+          st = cr.state;
+          if (cr.threw || D.isDefiniteThrow(st)) {
+            return { state: st, threw: true, thrownValue: D.pendingThrown(st) || D.opaque([], 'TypeError', loc) };
           }
           if (cr.value && cr.value.kind !== D.V.BOTTOM) rv = cr.value;
         } else if (isSymbolValue(rv)) {
-          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+          return { state: st, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
         let outLabels = tv.labels || D.EMPTY_LABELS;
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-        const reachedRv = collectReachableHeapTaint(state, rv ? [rv, rvAcc] : (rvAcc ? [rvAcc] : []));
+        const reachedRv = collectReachableHeapTaint(st, rv ? [rv, rvAcc] : (rvAcc ? [rvAcc] : []));
         if (reachedRv.labels && reachedRv.labels.size > 0) outLabels = mergeLabelSets(outLabels, reachedRv.labels);
         for (const id of reachedRv.chainIds) if (outChain.indexOf(id) < 0) outChain.push(id);
         let outVal = D.opaque(outChain, 'String', loc, outLabels);
@@ -839,7 +841,11 @@ function createStringReplaceBuiltins(deps, helpers) {
           const cbFacts = TF.replaceCallbackFacts(ctx.typeDB, tvFacts, rv, removedChars, isGlobalReplace);
           if (cbFacts) outVal = D.withSanitizedFor(outVal, cbFacts);
         }
-        return { state, value: outVal };
+        return { state: st, value: outVal };
+        })();
+      }
+      if (replArg && replArg.kind !== D.V.BOTTOM && isCallableValue(ctx, replArg)) {
+        return runCallableReplace(state);
       }
 
       // Exact prefix/suffix preservation when replacing in a concrete string

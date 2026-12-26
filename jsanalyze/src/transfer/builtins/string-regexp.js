@@ -883,13 +883,13 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           (limArg.value >>> 0) === 0) {
         // ECMA-262 §22.1.3.23 Step 5: ToString(separator) runs before returning [] when lim === 0.
         if (sepArg && !(sepArg.kind === D.V.CONCRETE && sepArg.value === undefined)) {
-          return (async () => {
-            const sc = await coerceStringArgForNoOp(ctx, state, instr, sepArg, loc);
-            state = sc.state;
-            if (sc.threw) return { state, threw: true, thrownValue: sc.thrownValue };
-            const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
+          const sc = coerceStringArgForNoOp(ctx, state, instr, sepArg, loc);
+          const finishSplitZero = (scRes) => {
+            if (scRes.threw) return { state: scRes.state, threw: true, thrownValue: scRes.thrownValue };
+            const res = allocArrayFromValues(ctx, scRes.state, instr, 'sp0', [], 0, loc);
             return { state: res.state, value: res.ref };
-          })();
+          };
+          return (sc && typeof sc.then === 'function') ? sc.then(finishSplitZero) : finishSplitZero(sc);
         }
         const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
         return { state: res.state, value: res.ref };

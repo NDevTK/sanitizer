@@ -572,21 +572,6 @@ function createSetProp(deps, hooks) {
       }
       return variant.kind === D.V.OPAQUE;
     };
-    let mayRegisterOn = false;
-    if (isOnPropName) {
-      for (const variant of variants) {
-        if (!variant) continue;
-        if (variant.typeNames && variant.typeNames.size > 0) {
-          for (const tn of D.allTypeNames(variant)) {
-            if (canAcceptOnHandlerType(variant, tn)) { mayRegisterOn = true; break; }
-          }
-          if (mayRegisterOn) break;
-        } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
-          mayRegisterOn = true;
-          break;
-        }
-      }
-    }
     let hasProxyOrEffRecv = false;
     if (!defineOwnOnly) {
       for (const variant of variants) {
@@ -598,7 +583,7 @@ function createSetProp(deps, hooks) {
       }
     }
 
-    if (needSinkCoerce || hasFieldSetter || mayRegisterOn || hasProxyOrEffRecv) {
+    if (needSinkCoerce || hasFieldSetter || hasProxyOrEffRecv) {
       return (async () => {
         let curSt = state;
         let curVal = val;
@@ -632,13 +617,13 @@ function createSetProp(deps, hooks) {
             if (variant.typeNames && variant.typeNames.size > 0) {
               for (const tn of D.allTypeNames(variant)) {
                 if (canAcceptOnHandlerType(variant, tn)) {
-                  if (await maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
+                  if (maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
                     registeredOnHandler = true;
                   }
                 }
               }
             } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
-              if (await maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
+              if (maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
                 registeredOnHandler = true;
               }
             }
@@ -712,14 +697,30 @@ function createSetProp(deps, hooks) {
     if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
       ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
     }
+    let registeredOnHandler = false;
     for (const variant of variants) {
       maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc);
       maybeRecordInnerHtmlAssignment(ctx, variant, propName, val, loc);
       recordDomMutationForWrite(ctx, variant, propName, val, loc);
       recordStringLiteralSetProp(ctx, variant, propName, val, loc);
+      if (isOnPropName && variant) {
+        if (variant.typeNames && variant.typeNames.size > 0) {
+          for (const tn of D.allTypeNames(variant)) {
+            if (canAcceptOnHandlerType(variant, tn)) {
+              if (maybeRegisterOnEventHandler(ctx, state, tn, propName, val, loc, variant)) {
+                registeredOnHandler = true;
+              }
+            }
+          }
+        } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
+          if (maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc, variant)) {
+            registeredOnHandler = true;
+          }
+        }
+      }
     }
     state = runDomPoolWrites(state, val);
-    return writeOrdinaryVariantsSync(state, val, null, false, variants);
+    return writeOrdinaryVariantsSync(state, val, null, registeredOnHandler, variants);
 
     function writeOrdinaryVariantsSync(newState, val, handledBySetter, registeredOnHandler, varList) {
       for (const variant of varList) {

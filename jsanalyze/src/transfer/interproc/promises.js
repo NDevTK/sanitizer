@@ -162,12 +162,12 @@ function createPromiseHelpers(deps, hooks) {
   // with the promise's resolving functions. Returns `{ state, value }`
   // with a boxed promise, or null when no variant of `value` is a
   // thenable and the ordinary representation applies.
-  async function promiseResolvedWith(ctx, state, instr, value, loc, tag) {
+  function promiseResolvedWith(ctx, state, instr, value, loc, tag) {
     if (!value || value.kind === D.V.BOTTOM) return null;
     if (!D.disjunctVariants(value).some(v => userThenOf(ctx, state, v, loc))) return null;
     const box = promiseBoxFor(ctx, siteObjId(ctx, state, instr, tag || 'thn'));
-    state = await settlePromiseBox(ctx, state, instr, box, false, value, loc);
-    return { state, value: withPromiseBox(null, box, loc) };
+    return settlePromiseBox(ctx, state, instr, box, false, value, loc)
+      .then((st) => ({ state: st, value: withPromiseBox(null, box, loc) }));
   }
 
   // settlePromiseBox — record that `box` may be resolved (or rejected)

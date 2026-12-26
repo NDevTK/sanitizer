@@ -210,10 +210,20 @@ function createEvalOps(deps) {
         return applyBinOpPostCoerce(ctx, curSt, instr, left, right, loc, op);
       })();
     }
+    const needsObjectCoercion = (v) => {
+      if (!v) return false;
+      if (v.kind === D.V.OBJECT) return true;
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let i = 0; i < v.variants.length; i++) {
+          if (v.variants[i] && v.variants[i].kind === D.V.OBJECT) return true;
+        }
+      }
+      return false;
+    };
     // ECMA-262 implicit ToPrimitive coercions on Object operands:
     if (op === '+') {
-      const needL = !!(left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT));
-      const needR = !!(right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT));
+      const needL = needsObjectCoercion(left);
+      const needR = needsObjectCoercion(right);
       if (needL || needR) {
         const hint = instr.isTemplateConcat ? 'string' : 'default';
         return (async () => {
@@ -234,8 +244,8 @@ function createEvalOps(deps) {
     } else if (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
                op === '&' || op === '|' || op === '^' || op === '<<' || op === '>>' || op === '>>>' ||
                op === '<' || op === '<=' || op === '>' || op === '>=') {
-      const needL = !!(left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT));
-      const needR = !!(right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT));
+      const needL = needsObjectCoercion(left);
+      const needR = needsObjectCoercion(right);
       if (needL || needR) {
         return (async () => {
           let curSt = state;
@@ -407,8 +417,10 @@ function createEvalOps(deps) {
     const operand = D.getReg(state, instr.operand);
     const loc = instrLoc(ctx, instr);
     const op = instr.operator;
-    if ((op === '+' || op === '-' || op === '~') &&
-        operand && (operand.kind === D.V.OBJECT || operand.kind === D.V.DISJUNCT)) {
+    if ((op === '+' || op === '-' || op === '~') && operand &&
+        (operand.kind === D.V.OBJECT ||
+         (operand.kind === D.V.DISJUNCT && Array.isArray(operand.variants) &&
+          operand.variants.some(v => v && v.kind === D.V.OBJECT)))) {
       return (async () => {
         const cr = await coerceObjectToPrimitive(ctx, state, instr, operand, 'number', loc);
         return applyUnOpPostCoerce(ctx, cr.state, instr, cr.value, loc, op);

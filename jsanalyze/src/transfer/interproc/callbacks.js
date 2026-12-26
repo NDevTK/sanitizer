@@ -145,7 +145,7 @@ function createCallbackHelpers(deps, hooks) {
     return { targets, unknown };
   }
 
-  async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue, eventTarget) {
+  function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue, eventTarget) {
     if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
     const evs = ctx.events;
     let list = evs.channelListeners.get(chanInfo.key);
@@ -177,7 +177,7 @@ function createCallbackHelpers(deps, hooks) {
         // WHATWG HTML §9.5.3 / §9.4: queued channel messages are delivered
         // asynchronously as event-loop tasks, never synchronously inside
         // listener registration or the onmessage setter.
-        await walkCallback(
+        walkCallback(
           ctx, state, cb, loc, 'MessageEvent', handlerContext,
           msg.evRef, null, false,
           {
@@ -232,21 +232,19 @@ function createCallbackHelpers(deps, hooks) {
     // `onmessage = f`) run with `this` = window, which is the default.
     const targetIsGlobal = !!(targetVal && targetVal.domCell === 'dom:global:window');
     const platformThis = (targetVal && !targetIsGlobal) ? targetVal : null;
-    return (async () => {
-      for (const target of resolvedCb.targets) {
-        const callOpts = {
-          native: target.native,
-          thisValue: target.hasBoundThis ? target.thisValue : platformThis,
-          boundArgs: target.boundArgs,
-          eventTarget: targetVal || null,
-        };
-        if (chanInfo && target.closure) {
-          await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal, targetVal || null);
-        }
-        await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
+    for (const target of resolvedCb.targets) {
+      const callOpts = {
+        native: target.native,
+        thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+        boundArgs: target.boundArgs,
+        eventTarget: targetVal || null,
+      };
+      if (chanInfo && target.closure) {
+        registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal, targetVal || null);
       }
-      return true;
-    })();
+      walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
+    }
+    return true;
   }
 
 
@@ -370,7 +368,7 @@ function createCallbackHelpers(deps, hooks) {
       for (let ti = 0; ti < resolvedCb.targets.length; ti++) {
         const target = resolvedCb.targets[ti];
         if (!target || !target.closure) continue;
-        await walkCallback(
+        walkCallback(
           ctx, curState, target.closure, loc,
           firstParamType, handlerContext, firstParamVal, extraArgs, false,
           {
@@ -412,18 +410,34 @@ function createCallbackHelpers(deps, hooks) {
     return walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched);
   }
 
-  async function walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched) {
+  function walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched) {
     let curState = state;
     for (let mi = 0; mi < matched.length; mi++) {
-      const { tv, resolved, desc } = matched[mi];
-      if (desc.customElementDefine) {
-        curState = await registerCustomElementDefinition(ctx, curState, instr, argValues, loc, db);
-        continue;
+      const entry = matched[mi];
+      if (entry.desc.customElementDefine) {
+        return (async () => {
+          for (let j = mi; j < matched.length; j++) {
+            const e = matched[j];
+            if (e.desc.customElementDefine) {
+              curState = await registerCustomElementDefinition(ctx, curState, instr, argValues, loc, db);
+            } else {
+              walkCallbackArgsMatchedOne(ctx, state, instr, argValues, loc, db, e);
+            }
+          }
+          if (curState !== state) return { state: curState };
+        })();
       }
-      if (tv && tv.kind === D.V.OPAQUE && tv.domEmpty === true &&
-          (resolved.prop === 'forEach' || instr.methodName === 'forEach')) {
-        continue;
-      }
+      walkCallbackArgsMatchedOne(ctx, state, instr, argValues, loc, db, entry);
+    }
+    return undefined;
+  }
+
+  function walkCallbackArgsMatchedOne(ctx, state, instr, argValues, loc, db, entry) {
+    const { tv, resolved, desc } = entry;
+    if (tv && tv.kind === D.V.OPAQUE && tv.domEmpty === true &&
+        (resolved.prop === 'forEach' || instr.methodName === 'forEach')) {
+      return;
+    }
 
       // Infer the typeName of the callback's first parameter
       // when the descriptor declares `callbackEventNameArg`.
@@ -529,7 +543,7 @@ function createCallbackHelpers(deps, hooks) {
           webCollectionExtraArgs = [firstParamValue, tv];
         }
       }
-      if (skipEmptyLiveForEach) continue;
+      if (skipEmptyLiveForEach) return;
 
       let typedExtraCbArgs = null;
       if (Array.isArray(desc.callbackParamTypes) && desc.callbackParamTypes.length > 0) {
@@ -622,12 +636,12 @@ function createCallbackHelpers(deps, hooks) {
           }
           if (!v) {
             // Promise resolver used directly as the callback.
-            await walkCallback(ctx, state, null, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+            walkCallback(ctx, state, null, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
             continue;
           }
           {
             if (msgChanInfo) {
-              await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv, tv || null);
+              registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv, tv || null);
             }
             if (eventName) {
               const evs = ctx.events;
@@ -666,12 +680,10 @@ function createCallbackHelpers(deps, hooks) {
               }
               if (anyCbOnStack) continue;
             }
-            await walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
+            walkCallback(ctx, state, v, loc, cbParamType, handlerContext, cbParamVal, extraCbArgs, false, callOpts);
           }
         }
       }
-    }
-    if (curState !== state) return { state: curState };
   }
 
   // Event type a target delivers for an event name the global
@@ -920,10 +932,10 @@ function createCallbackHelpers(deps, hooks) {
   // Returns the number of targets registered. A callable the engine
   // cannot resolve raises a soundness assumption: its body, and any
   // sink in it, is not analysed.
-  async function registerCallable(ctx, state, value, loc, spec) {
+  function registerCallable(ctx, state, value, loc, spec) {
     const res = resolveCallableTargets(ctx, state, value, loc, { listenerObject: !!spec.listenerObject });
     for (const t of res.targets) {
-      await walkCallback(
+      walkCallback(
         ctx, state, t.closure, loc, spec.firstParamType || null, spec.handlerContext || null,
         spec.firstParamValue || null, spec.extraArgs || null, !!spec.opaqueFallback,
         {
@@ -972,7 +984,7 @@ function createCallbackHelpers(deps, hooks) {
       for (const v of D.disjunctVariants(unwrapPromiseValue(value))) {
         if (!v) continue;
         if (v.kind === D.V.CLOSURE || v.boundCall) {
-          await registerEntryCallable(ctx, state, v, entry.name, null, entry.onlyIfUncalled);
+          registerEntryCallable(ctx, state, v, entry.name, null, entry.onlyIfUncalled);
           continue;
         }
         if (v.kind !== D.V.OBJECT || !v.objId) continue;
@@ -986,7 +998,7 @@ function createCallbackHelpers(deps, hooks) {
         if (cell.fields) {
           for (const k in cell.fields) {
             const fv = entryPointValue(state, cell.fields[k]);
-            if (fv) await registerEntryCallable(ctx, state, fv, entry.name + '.' + k, v, entry.onlyIfUncalled);
+            if (fv) registerEntryCallable(ctx, state, fv, entry.name + '.' + k, v, entry.onlyIfUncalled);
           }
         }
       }
@@ -1027,13 +1039,13 @@ function createCallbackHelpers(deps, hooks) {
     return false;
   }
 
-  async function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {
+  function registerEntryCallable(ctx, state, value, name, thisValue, onlyIfUncalled) {
     const res = resolveCallableTargets(ctx, state, value, null, { listenerObject: false });
     for (const t of res.targets) {
       if (!t.closure) continue;
       const loc = entryPointLoc(ctx, t.closure);
       if (isExternalLibraryGlobalEntry(ctx, loc, onlyIfUncalled)) continue;
-      await walkCallback(ctx, state, t.closure, loc, null, null, null, null, true, {
+      walkCallback(ctx, state, t.closure, loc, null, null, null, null, true, {
         thisValue: t.hasBoundThis ? t.thisValue : (thisValue || null),
         boundArgs: t.boundArgs,
         entryPoint: name,
@@ -1084,7 +1096,7 @@ function createCallbackHelpers(deps, hooks) {
         if (!pm) continue;
         for (const k in pm) {
           const mv = pm[k];
-          if (mv) await registerEntryCallable(ctx, state, mv, name + '.prototype.' + k, thisForMethods, onlyIfUncalled);
+          if (mv) registerEntryCallable(ctx, state, mv, name + '.prototype.' + k, thisForMethods, onlyIfUncalled);
         }
       }
       const parent = D.cellMeta(cls, 'parent');
@@ -1095,7 +1107,7 @@ function createCallbackHelpers(deps, hooks) {
       for (const k in classCell.fields) {
         const sv = classCell.fields[k];
         if (sv && (sv.kind === D.V.CLOSURE || sv.boundCall)) {
-          await registerEntryCallable(ctx, state, sv, name + '.' + k, classRef, onlyIfUncalled);
+          registerEntryCallable(ctx, state, sv, name + '.' + k, classRef, onlyIfUncalled);
         }
       }
     }
@@ -1124,8 +1136,8 @@ function createCallbackHelpers(deps, hooks) {
     return uses;
   }
 
-  async function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
-                              firstParamValue, extraArgs, opaqueFallback, callOpts) {
+  function walkCallback(ctx, state, closureValue, loc, firstParamType, handlerContext,
+                        firstParamValue, extraArgs, opaqueFallback, callOpts) {
     const nativeCallee = (callOpts && callOpts.native) || null;
     const calleeFn = closureValue
       ? getFunctionById(ctx.module, closureValue.functionId)

@@ -188,7 +188,7 @@ function createStringRegexpHelpers(deps) {
 
   // Run `ToString(v)` side effects/throws for a non-callable string argument
   // before a no-op short-circuit (ECMA-262 evaluates `ToString` prior to match).
-  async function coerceStringArgForNoOp(ctx, state, instr, v, loc) {
+  function coerceStringArgForNoOp(ctx, state, instr, v, loc) {
     if (!v || v.kind === D.V.BOTTOM) return { state, ok: true };
     if (isSymbolValue(v)) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
     if (v.kind === D.V.CONCRETE) {
@@ -203,15 +203,18 @@ function createStringRegexpHelpers(deps) {
       return { state, ok: true };
     }
     if (v.kind === D.V.OBJECT || v.kind === D.V.DISJUNCT) {
-      const cr = await coerceObjectToPrimitive(ctx, state, instr, v, 'string', loc);
-      state = cr.state;
-      if (cr.threw || D.isDefiniteThrow(state)) {
-        return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
-      }
-      if (cr.value && isSymbolValue(cr.value)) {
-        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-      }
-      return { state, ok: true };
+      const cr = coerceObjectToPrimitive(ctx, state, instr, v, 'string', loc);
+      const after = (crRes) => {
+        const st = crRes.state;
+        if (crRes.threw || D.isDefiniteThrow(st)) {
+          return { state: st, threw: true, thrownValue: D.pendingThrown(st) || D.opaque([], 'TypeError', loc) };
+        }
+        if (crRes.value && isSymbolValue(crRes.value)) {
+          return { state: st, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        return { state: st, ok: true };
+      };
+      return (cr && typeof cr.then === 'function') ? cr.then(after) : after(cr);
     }
     return { state, ok: false };
   }

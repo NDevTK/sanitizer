@@ -873,7 +873,10 @@ function createCtorChain(deps, helpers) {
       let ctorUnaliasedObjIds = null;
       try {
         const analyse = getAnalyseFunction(ctx);
-        calleeResult = await analyse(ctx.module, fn, calleeInit, ctx);
+        const rawCtorRes = analyse(ctx.module, fn, calleeInit, ctx, { allowSync: true });
+        calleeResult = (rawCtorRes && typeof rawCtorRes.then === 'function')
+          ? await rawCtorRes
+          : rawCtorRes;
       } finally {
         const usedUnaliased = ctx.frame.unaliasedObjIds;
         ctorUnaliasedObjIds = (usedUnaliased && usedUnaliased.size > 0) ? Array.from(usedUnaliased) : null;

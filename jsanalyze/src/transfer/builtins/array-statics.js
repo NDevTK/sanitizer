@@ -21,7 +21,7 @@ function createArrayStatics(deps, helpers) {
     TYPED_ARRAY_BPE, nonCallableKind, allocTypedArrayFromValues,
   } = helpers;
 
-  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
     if (tvBuiltin === 'ArrayBuffer' && m === 'isView') {
       const arg = unwrapPromiseValue(effectiveArgs[0]);
@@ -389,6 +389,7 @@ function createArrayStatics(deps, helpers) {
         return { state, value: outVal };
       }
       if (m === 'from' || (!isTypedArrayCtor && m === 'fromAsync')) {
+        return (async () => {
         const isAsync = m === 'fromAsync';
         const failFrom = (st, errVal) => isAsync
           ? { state: st, value: wrapPromiseValue(null, loc, errVal) }
@@ -575,6 +576,7 @@ function createArrayStatics(deps, helpers) {
         }
         const res = allocArrayFromValues(ctx, state, instr, 'af', elems, exact ? elems.length : null, loc);
         return { state: res.state, value: res.ref };
+        })();
       }
     }
     return null;
