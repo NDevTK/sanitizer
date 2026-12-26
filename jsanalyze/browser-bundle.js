@@ -40011,7 +40011,7 @@ function unionAssumptionIdArrays(ia, ib) {
     if (ia[0] === ib[0]) return Object.isFrozen(ia) ? ia : Object.freeze([ia[0]]);
     return Object.freeze(cmpIds(ia[0], ib[0]) < 0 ? [ia[0], ib[0]] : [ib[0], ia[0]]);
   }
-  const cacheable = Object.isFrozen(ia) && Object.isFrozen(ib);
+  const cacheable = (al > 2 || bl > 2) && Object.isFrozen(ia) && Object.isFrozen(ib);
   if (cacheable) {
     const byB = IDS_UNION_CACHE.get(ia);
     if (byB) {
@@ -40023,38 +40023,62 @@ function unionAssumptionIdArrays(ia, ib) {
   if (isSortedIds(ia) && isSortedIds(ib)) {
     if (bl === 1) {
       const id0 = ib[0];
-      let pos = al;
+      let lo = 0;
+      let hi = al;
       let found = false;
-      for (let i = 0; i < al; i++) {
-        const c = cmpIds(ia[i], id0);
-        if (c === 0) { found = true; break; }
-        if (c > 0) { pos = i; break; }
+      if (al <= 8) {
+        while (lo < al) {
+          const c = cmpIds(ia[lo], id0);
+          if (c === 0) { found = true; break; }
+          if (c > 0) break;
+          lo++;
+        }
+      } else {
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const c = cmpIds(ia[mid], id0);
+          if (c === 0) { found = true; break; }
+          if (c < 0) lo = mid + 1;
+          else hi = mid;
+        }
       }
       if (found) {
         res = Object.isFrozen(ia) ? ia : Object.freeze(ia.slice());
       } else {
         const out = new Array(al + 1);
-        for (let i = 0; i < pos; i++) out[i] = ia[i];
-        out[pos] = id0;
-        for (let i = pos; i < al; i++) out[i + 1] = ia[i];
+        for (let i = 0; i < lo; i++) out[i] = ia[i];
+        out[lo] = id0;
+        for (let i = lo; i < al; i++) out[i + 1] = ia[i];
         res = Object.freeze(out);
       }
     } else if (al === 1) {
       const id0 = ia[0];
-      let pos = bl;
+      let lo = 0;
+      let hi = bl;
       let found = false;
-      for (let j = 0; j < bl; j++) {
-        const c = cmpIds(ib[j], id0);
-        if (c === 0) { found = true; break; }
-        if (c > 0) { pos = j; break; }
+      if (bl <= 8) {
+        while (lo < bl) {
+          const c = cmpIds(ib[lo], id0);
+          if (c === 0) { found = true; break; }
+          if (c > 0) break;
+          lo++;
+        }
+      } else {
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const c = cmpIds(ib[mid], id0);
+          if (c === 0) { found = true; break; }
+          if (c < 0) lo = mid + 1;
+          else hi = mid;
+        }
       }
       if (found) {
         res = Object.isFrozen(ib) ? ib : Object.freeze(ib.slice());
       } else {
         const out = new Array(bl + 1);
-        for (let j = 0; j < pos; j++) out[j] = ib[j];
-        out[pos] = id0;
-        for (let j = pos; j < bl; j++) out[j + 1] = ib[j];
+        for (let j = 0; j < lo; j++) out[j] = ib[j];
+        out[lo] = id0;
+        for (let j = lo; j < bl; j++) out[j + 1] = ib[j];
         res = Object.freeze(out);
       }
     } else {
@@ -40175,13 +40199,20 @@ function mergeProvenance(a, b) {
   if (pa.length === 0) return pb;
   if (pb.length === 0) return pa;
   if (pa === pb) return pa;
+  if (pa.length === 1 && pb.length === 1) {
+    const p0 = pa[0];
+    const p1 = pb[0];
+    if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+  }
   const byB = PROV_MERGE_CACHE.get(pa);
   if (byB) {
     const hit = byB.get(pb);
     if (hit !== undefined) return hit;
   }
   let res;
-  if (pb.length === 1) {
+  if (pa.length === 1 && pb.length === 1) {
+    res = Object.freeze([pa[0], pb[0]]);
+  } else if (pb.length === 1) {
     const p1 = pb[0];
     let found = false;
     for (let i = 0; i < pa.length; i++) {
@@ -40244,11 +40275,16 @@ function mergeProvenanceMany(values) {
   }
   if (first === null) return EMPTY_PROVENANCE;
   if (allSame) return first;
+  const seenArr = values.length > 4 ? new Set() : null;
   const seen = new Set();
   const out = [];
   for (let vi = 0; vi < values.length; vi++) {
     const pv = values[vi] && values[vi].provenance;
     if (!pv || pv.length === 0) continue;
+    if (seenArr) {
+      if (seenArr.has(pv)) continue;
+      seenArr.add(pv);
+    }
     for (let i = 0; i < pv.length; i++) {
       const p = pv[i];
       const k = p.pos + ':' + p.file;
@@ -47210,24 +47246,83 @@ function concrete(value, typeName, provenance, labels) {
   });
 }
 
+function oneOfSortedStrings(sortedValues, provenance, labels) {
+  return Object.freeze({
+    kind: V.ONE_OF,
+    values: Object.isFrozen(sortedValues) ? sortedValues : Object.freeze(sortedValues),
+    typeName: 'string',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
 function oneOf(values, typeName, provenance, labels) {
+  const len = values.length;
+  if (len === 2) {
+    const v0 = values[0];
+    const v1 = values[1];
+    if (typeof v0 === 'string' && typeof v1 === 'string') {
+      const clean = v0 === v1 ? [v0] : (v0 < v1 ? [v0, v1] : [v1, v0]);
+      return Object.freeze({
+        kind: V.ONE_OF,
+        values: Object.freeze(clean),
+        typeName: typeName || 'string',
+        provenance: freezeProvenance(provenance),
+        labels: freezeLabels(labels),
+      });
+    }
+    if (typeof v0 === 'boolean' && typeof v1 === 'boolean' && v0 !== v1) {
+      return opaque([], 'Boolean', provenance, labels);
+    }
+    const k0 = canonKey(v0);
+    const k1 = canonKey(v1);
+    const clean = k0 === k1 ? [v0] : (k0 < k1 ? [v0, v1] : [v1, v0]);
+    let resolvedType = typeName;
+    if (!resolvedType) {
+      const t0 = inferTypeName(clean[0]);
+      if (clean.length === 1 || inferTypeName(clean[1]) === t0) resolvedType = t0;
+    }
+    return Object.freeze({
+      kind: V.ONE_OF,
+      values: Object.freeze(clean),
+      typeName: resolvedType || null,
+      provenance: freezeProvenance(provenance),
+      labels: freezeLabels(labels),
+    });
+  }
   let clean;
   let allStrings = true;
-  for (let i = 0; i < values.length; i++) {
+  for (let i = 0; i < len; i++) {
     if (typeof values[i] !== 'string') { allStrings = false; break; }
   }
   if (allStrings) {
-    const seen = new Set();
-    clean = [];
-    for (let i = 0; i < values.length; i++) {
-      const v = values[i];
-      if (!seen.has(v)) { seen.add(v); clean.push(v); }
+    if (len <= 8) {
+      clean = [];
+      for (let i = 0; i < len; i++) {
+        const v = values[i];
+        let pos = 0;
+        let dup = false;
+        while (pos < clean.length) {
+          const cur = clean[pos];
+          if (cur === v) { dup = true; break; }
+          if (cur > v) break;
+          pos++;
+        }
+        if (!dup) clean.splice(pos, 0, v);
+      }
+    } else {
+      const seen = new Set();
+      clean = [];
+      for (let i = 0; i < len; i++) {
+        const v = values[i];
+        if (!seen.has(v)) { seen.add(v); clean.push(v); }
+      }
+      clean.sort();
     }
-    clean.sort();
   } else {
     const seen = new Set();
     const pairs = [];
-    for (let i = 0; i < values.length; i++) {
+    for (let i = 0; i < len; i++) {
       const v = values[i];
       const k = canonKey(v);
       if (!seen.has(k)) { seen.add(k); pairs.push([k, v]); }
@@ -47603,6 +47698,8 @@ function singleVariantKey(v) {
 
 function variantKey(root) {
   if (!root) return 'null';
+  if (root.kind === V.BOTTOM) return 'B';
+  if (root.kind === V.TOP) return 'T';
   const hit = _vkCache.get(root);
   if (hit !== undefined) return hit;
   if (root.kind !== V.DISJUNCT) {
@@ -47680,7 +47777,7 @@ const _fpRootCacheNoAsmNoForm = new WeakMap();
 // used to Merkle-compress large `valueFingerprint` nodes. Guarantees every
 // node's fingerprint is <= 96 characters regardless of closure/disjunct DAG
 // depth (preventing exponential ConsString blowup on large module bundles)
-// with zero mutable global state and zero runtime dependencies.
+// with zero semantic cross-run state and zero runtime dependencies.
 const SHA256_K = Object.freeze([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -47692,6 +47789,9 @@ const SHA256_K = Object.freeze([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const _shaW = new Int32Array(64);
+const _shaDigest = new Uint8Array(32);
+let _shaBuf = new Uint8Array(2048);
 
 function sha256B64(str) {
   const n = str.length;
@@ -47700,7 +47800,12 @@ function sha256B64(str) {
     byteLen += str.charCodeAt(i) < 0x80 ? 1 : 3;
   }
   const totalLen = ((byteLen + 9 + 63) & ~63);
-  const buf = new Uint8Array(totalLen);
+  if (totalLen > _shaBuf.length) {
+    let cap = _shaBuf.length;
+    while (cap < totalLen) cap <<= 1;
+    _shaBuf = new Uint8Array(cap);
+  }
+  const buf = _shaBuf;
   let p = 0;
   for (let i = 0; i < n; i++) {
     const c = str.charCodeAt(i);
@@ -47712,7 +47817,9 @@ function sha256B64(str) {
       buf[p++] = c & 0x3f;
     }
   }
-  buf[p] = 0x80;
+  buf[p++] = 0x80;
+  const padEnd = totalLen - 8;
+  for (let i = p; i < padEnd; i++) buf[i] = 0;
   const hiBits = Math.floor(byteLen / 0x20000000) >>> 0;
   const loBits = (byteLen << 3) >>> 0;
   buf[totalLen - 8] = (hiBits >>> 24) & 0xff;
@@ -47726,7 +47833,7 @@ function sha256B64(str) {
 
   let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
   let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  const W = new Int32Array(64);
+  const W = _shaW;
   for (let off = 0; off < totalLen; off += 64) {
     for (let i = 0; i < 16; i++) {
       const j = off + (i << 2);
@@ -47753,15 +47860,15 @@ function sha256B64(str) {
     h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
     h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
   }
-  const digest = new Uint8Array(32);
-  const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
-  for (let i = 0; i < 8; i++) {
-    const w = hs[i];
-    digest[i * 4] = (w >>> 24) & 0xff;
-    digest[i * 4 + 1] = (w >>> 16) & 0xff;
-    digest[i * 4 + 2] = (w >>> 8) & 0xff;
-    digest[i * 4 + 3] = w & 0xff;
-  }
+  const digest = _shaDigest;
+  digest[0] = (h0 >>> 24) & 0xff; digest[1] = (h0 >>> 16) & 0xff; digest[2] = (h0 >>> 8) & 0xff; digest[3] = h0 & 0xff;
+  digest[4] = (h1 >>> 24) & 0xff; digest[5] = (h1 >>> 16) & 0xff; digest[6] = (h1 >>> 8) & 0xff; digest[7] = h1 & 0xff;
+  digest[8] = (h2 >>> 24) & 0xff; digest[9] = (h2 >>> 16) & 0xff; digest[10] = (h2 >>> 8) & 0xff; digest[11] = h2 & 0xff;
+  digest[12] = (h3 >>> 24) & 0xff; digest[13] = (h3 >>> 16) & 0xff; digest[14] = (h3 >>> 8) & 0xff; digest[15] = h3 & 0xff;
+  digest[16] = (h4 >>> 24) & 0xff; digest[17] = (h4 >>> 16) & 0xff; digest[18] = (h4 >>> 8) & 0xff; digest[19] = h4 & 0xff;
+  digest[20] = (h5 >>> 24) & 0xff; digest[21] = (h5 >>> 16) & 0xff; digest[22] = (h5 >>> 8) & 0xff; digest[23] = h5 & 0xff;
+  digest[24] = (h6 >>> 24) & 0xff; digest[25] = (h6 >>> 16) & 0xff; digest[26] = (h6 >>> 8) & 0xff; digest[27] = h6 & 0xff;
+  digest[28] = (h7 >>> 24) & 0xff; digest[29] = (h7 >>> 16) & 0xff; digest[30] = (h7 >>> 8) & 0xff; digest[31] = h7 & 0xff;
   let res = '';
   for (let i = 0; i < 30; i += 3) {
     const tri = (digest[i] << 16) | (digest[i + 1] << 8) | digest[i + 2];
@@ -48107,6 +48214,7 @@ module.exports = {
   top,
   concrete,
   oneOf,
+  oneOfSortedStrings,
   interval,
   strPattern,
   objectRef,
@@ -48203,41 +48311,63 @@ const _leqCacheIgnore = new WeakMap();
 
 function _getDisjunctIndex(d) {
   let idx = _disjunctIdxCache.get(d);
-  if (idx) return idx;
-  const byKey = new Map();
-  const byObjId = new Map();
-  const byFnId = new Map();
-  const broad = [];
-  const vs = d.variants;
-  for (let i = 0; i < vs.length; i++) {
-    const v = vs[i];
-    if (!v) continue;
-    byKey.set(variantKey(v), v);
-    if (v.kind === V.OBJECT) {
+  if (!idx) {
+    idx = { d, byKey: null, byObjId: null, byFnId: null, broad: null };
+    _disjunctIdxCache.set(d, idx);
+  }
+  return idx;
+}
+
+function _getDisjunctByKey(d) {
+  const idx = _getDisjunctIndex(d);
+  if (idx.byKey === null) {
+    const byKey = new Map();
+    const broad = [];
+    const vs = d.variants;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v) continue;
+      byKey.set(variantKey(v), v);
+      if (v.kind === V.ONE_OF || v.kind === V.INTERVAL || v.kind === V.OPAQUE || v.kind === V.TOP) {
+        broad.push(v);
+      }
+    }
+    idx.byKey = byKey;
+    idx.broad = broad;
+  }
+  return idx;
+}
+
+function _getDisjunctByObjId(d) {
+  const idx = _getDisjunctIndex(d);
+  if (idx.byObjId === null) {
+    const byObjId = new Map();
+    const vs = d.variants;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind !== V.OBJECT) continue;
       const prev = byObjId.get(v.objId);
       if (prev === undefined) byObjId.set(v.objId, v);
       else if (Array.isArray(prev)) prev.push(v);
       else byObjId.set(v.objId, [prev, v]);
-    } else if (v.kind === V.CLOSURE) {
-      byFnId.set(v.functionId, v);
-    } else if (v.kind === V.ONE_OF || v.kind === V.INTERVAL || v.kind === V.OPAQUE || v.kind === V.TOP) {
-      broad.push(v);
     }
+    idx.byObjId = byObjId;
   }
-  idx = { byKey, byObjId, byFnId, broad };
-  _disjunctIdxCache.set(d, idx);
-  return idx;
+  return idx.byObjId;
 }
 
-function _disjunctHasExact(d, v) {
-  const vs = d.variants;
-  if (vs.length < 4) {
+function _getDisjunctByFnId(d) {
+  const idx = _getDisjunctIndex(d);
+  if (idx.byFnId === null) {
+    const byFnId = new Map();
+    const vs = d.variants;
     for (let i = 0; i < vs.length; i++) {
-      if (vs[i] === v) return true;
+      const v = vs[i];
+      if (v && v.kind === V.CLOSURE) byFnId.set(v.functionId, v);
     }
-    return false;
+    idx.byFnId = byFnId;
   }
-  return _getDisjunctIndex(d).byKey.get(variantKey(v)) === v;
+  return idx.byFnId;
 }
 
 const _oneOfLookupCache = new WeakMap();
@@ -48261,6 +48391,32 @@ function _getOneOfLookup(v) {
 }
 
 function _oneOfHasValue(v, rawVal) {
+  const vs = v.values;
+  const len = vs.length;
+  if (len === 0) return false;
+  if (v.typeName === 'string' && typeof vs[0] === 'string') {
+    if (typeof rawVal !== 'string') return false;
+    if (len <= 8) {
+      for (let i = 0; i < len; i++) if (vs[i] === rawVal) return true;
+      return false;
+    }
+    let lo = 0;
+    let hi = len - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const mv = vs[mid];
+      if (mv === rawVal) return true;
+      if (mv < rawVal) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return false;
+  }
+  if (len <= 8 && (typeof rawVal !== 'object' || rawVal === null)) {
+    for (let i = 0; i < len; i++) {
+      if (Object.is(vs[i], rawVal)) return true;
+    }
+    return false;
+  }
   const entry = _getOneOfLookup(v);
   if (entry.allStrings) return typeof rawVal === 'string' && entry.set.has(rawVal);
   return entry.set.has(canonKey(rawVal));
@@ -48412,10 +48568,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       if (hit !== undefined) return hit;
     }
     const bvs = b.variants;
-    if (bvs.length >= 4) {
-      const idx = _getDisjunctIndex(b);
+    if (bvs.length >= 8) {
       if (a.kind === V.OBJECT) {
-        const cand = idx.byObjId.get(a.objId);
+        const cand = _getDisjunctByObjId(b).get(a.objId);
         let ok = false;
         if (cand !== undefined) {
           if (Array.isArray(cand)) {
@@ -48429,10 +48584,11 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         return _memo ? _pairSet(_memo, a, b, ok) : ok;
       }
       if (a.kind === V.CLOSURE) {
-        const cand = idx.byFnId.get(a.functionId);
+        const cand = _getDisjunctByFnId(b).get(a.functionId);
         const ok = cand !== undefined && leq(a, cand, db, _memo, ignoreAssumptions);
         return _memo ? _pairSet(_memo, a, b, ok) : ok;
       }
+      const idx = _getDisjunctByKey(b);
       const exact = idx.byKey.get(variantKey(a));
       if (exact !== undefined && leq(a, exact, db, _memo, ignoreAssumptions)) {
         return _memo ? _pairSet(_memo, a, b, true) : true;
@@ -48457,6 +48613,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         }
       }
       return _memo ? _pairSet(_memo, a, b, multiOk) : multiOk;
+    }
+    for (let i = 0; i < bvs.length; i++) {
+      if (bvs[i] === a) return _memo ? _pairSet(_memo, a, b, true) : true;
     }
     for (let i = 0; i < bvs.length; i++) {
       if (leq(a, bvs[i], db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, true) : true;
@@ -48503,17 +48662,39 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.values !== b.values) {
-      if (a.values.length > b.values.length) return false;
-      const bLookup = _getOneOfLookup(b);
       const avs = a.values;
-      if (bLookup.allStrings && a.typeName === 'string') {
-        const bset = bLookup.set;
-        for (let i = 0; i < avs.length; i++) {
-          if (!bset.has(avs[i])) return false;
+      const bvs = b.values;
+      if (avs.length > bvs.length) return false;
+      if (a.typeName === 'string' && b.typeName === 'string' &&
+          (avs.length === 0 || typeof avs[0] === 'string') &&
+          (bvs.length === 0 || typeof bvs[0] === 'string')) {
+        let ia = 0;
+        let ib = 0;
+        const al = avs.length;
+        const bl = bvs.length;
+        while (ia < al && ib < bl) {
+          const sa = avs[ia];
+          const sb = bvs[ib];
+          if (sa === sb) { ia++; ib++; }
+          else if (sb < sa) { ib++; }
+          else return false;
         }
-      } else {
+        if (ia < al) return false;
+      } else if (bvs.length <= 8) {
         for (let i = 0; i < avs.length; i++) {
           if (!_oneOfHasValue(b, avs[i])) return false;
+        }
+      } else {
+        const bLookup = _getOneOfLookup(b);
+        if (bLookup.allStrings && a.typeName === 'string') {
+          const bset = bLookup.set;
+          for (let i = 0; i < avs.length; i++) {
+            if (!bset.has(avs[i])) return false;
+          }
+        } else {
+          for (let i = 0; i < avs.length; i++) {
+            if (!_oneOfHasValue(b, avs[i])) return false;
+          }
         }
       }
     }
@@ -48668,8 +48849,7 @@ function equals(a, b) {
 }
 
 module.exports = {
-  _getDisjunctIndex,
-  _disjunctHasExact,
+  _getDisjunctIndex: _getDisjunctByKey,
   _oneOfHasValue,
   leq,
   equals,
@@ -49309,6 +49489,7 @@ const {
   top,
   concrete,
   oneOf,
+  oneOfSortedStrings,
   interval,
   objectRef,
   closure,
@@ -49326,7 +49507,6 @@ const {
 } = require('./value-core.js');
 const {
   _getDisjunctIndex,
-  _disjunctHasExact,
   _oneOfHasValue,
   leq,
 } = require('./value-order.js');
@@ -50000,11 +50180,85 @@ function pureMergeKind(u) {
   return null;
 }
 
+function isCanonicalDisjunct(v) {
+  return !!(v && v.kind === V.DISJUNCT && Array.isArray(v.variants) && v.provenance !== undefined);
+}
+
+// Binary search for `targetKey` inside a canonical Disjunct's sorted `variants`.
+// Returns matching index `>= 0` when found, or `~insertPos` (`< 0`) when absent.
+function findKeyIdxSorted(variants, targetKey) {
+  let lo = 0;
+  let hi = variants.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const mk = variantKey(variants[mid]);
+    if (mk === targetKey) return mid;
+    if (mk < targetKey) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return ~lo;
+}
+
+function insertSortedString(arr, s) {
+  const len = arr.length;
+  let lo = 0;
+  let hi = len - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const mv = arr[mid];
+    if (mv === s) return arr;
+    if (mv < s) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  const out = new Array(len + 1);
+  for (let i = 0; i < lo; i++) out[i] = arr[i];
+  out[lo] = s;
+  for (let i = lo; i < len; i++) out[i + 1] = arr[i];
+  return Object.freeze(out);
+}
+
+function mergeSortedStrings(a, b) {
+  if (a === b) return a;
+  const al = a.length;
+  const bl = b.length;
+  if (al === 0) return b;
+  if (bl === 0) return a;
+  let ia = 0;
+  let ib = 0;
+  let aHasExtra = false;
+  let bHasExtra = false;
+  while (ia < al && ib < bl) {
+    const sa = a[ia];
+    const sb = b[ib];
+    if (sa === sb) { ia++; ib++; }
+    else if (sa < sb) { aHasExtra = true; ia++; }
+    else { bHasExtra = true; ib++; }
+  }
+  if (ia < al) aHasExtra = true;
+  if (ib < bl) bHasExtra = true;
+  if (!bHasExtra) return a;
+  if (!aHasExtra) return b;
+  const out = [];
+  ia = 0;
+  ib = 0;
+  while (ia < al && ib < bl) {
+    const sa = a[ia];
+    const sb = b[ib];
+    if (sa === sb) { out.push(sa); ia++; ib++; }
+    else if (sa < sb) { out.push(sa); ia++; }
+    else { out.push(sb); ib++; }
+  }
+  while (ia < al) out.push(a[ia++]);
+  while (ib < bl) out.push(b[ib++]);
+  return Object.freeze(out);
+}
+
 function disjunct(variants, provenance, db, _memo) {
   // Fast zero-allocation paths for the overwhelmingly common 2-argument
   // `disjunct([a, b])` case (from `join` / `widen`).
   let unique = null;
   let uniqueKeys = null;
+  let alreadySorted = false;
   if (variants.length === 2) {
     const a = variants[0];
     const b = variants[1];
@@ -50020,36 +50274,116 @@ function disjunct(variants, provenance, db, _memo) {
       const ka = variantKey(a);
       const kb = variantKey(b);
       if (ka === kb) return mergeDuplicateVariant(a, b, db, _memo);
-      unique = [a, b];
-      uniqueKeys = [ka, kb];
-    } else if (!provenance) {
-      if (a.kind === V.DISJUNCT && b.kind !== V.DISJUNCT && b.kind !== V.TOP && Array.isArray(a.variants)) {
-        const av = a.variants;
-        for (let i = 0; i < av.length; i++) {
-          if (av[i] === b) return a;
-        }
-      } else if (b.kind === V.DISJUNCT && a.kind !== V.DISJUNCT && a.kind !== V.TOP && Array.isArray(b.variants)) {
-        const bv = b.variants;
-        for (let i = 0; i < bv.length; i++) {
-          if (bv[i] === a) return b;
-        }
-      } else if (a.kind === V.DISJUNCT && b.kind === V.DISJUNCT && Array.isArray(a.variants) && Array.isArray(b.variants)) {
-        const av = a.variants;
-        const bv = b.variants;
-        if (av.length >= bv.length) {
-          let allIn = true;
-          for (let i = 0; i < bv.length; i++) {
-            if (av.indexOf(bv[i]) === -1) { allIn = false; break; }
-          }
-          if (allIn) return a;
+      if (ka < kb) {
+        unique = [a, b];
+        uniqueKeys = [ka, kb];
+      } else {
+        unique = [b, a];
+        uniqueKeys = [kb, ka];
+      }
+      alreadySorted = true;
+    } else if (isCanonicalDisjunct(a) && b.kind !== V.DISJUNCT && b.kind !== V.TOP) {
+      const av = a.variants;
+      const kb = variantKey(b);
+      const idx = findKeyIdxSorted(av, kb);
+      if (idx >= 0) {
+        if (av[idx] === b) {
+          if (!provenance || provenance === a.provenance) return a;
+          unique = av.slice();
+          alreadySorted = true;
         } else {
-          let allIn = true;
-          for (let i = 0; i < av.length; i++) {
-            if (bv.indexOf(av[i]) === -1) { allIn = false; break; }
-          }
-          if (allIn) return b;
+          const merged = mergeDuplicateVariant(av[idx], b, db, _memo);
+          if (merged === av[idx] && (!provenance || provenance === a.provenance)) return a;
+          unique = av.slice();
+          unique[idx] = merged;
+          alreadySorted = (merged === av[idx] || variantKey(merged) === kb);
+        }
+      } else {
+        const ins = ~idx;
+        const n = av.length;
+        unique = new Array(n + 1);
+        for (let i = 0; i < ins; i++) unique[i] = av[i];
+        unique[ins] = b;
+        for (let i = ins; i < n; i++) unique[i + 1] = av[i];
+        alreadySorted = true;
+      }
+    } else if (isCanonicalDisjunct(b) && a.kind !== V.DISJUNCT && a.kind !== V.TOP) {
+      const bv = b.variants;
+      const ka = variantKey(a);
+      const idx = findKeyIdxSorted(bv, ka);
+      if (idx >= 0) {
+        if (bv[idx] === a) {
+          if (!provenance || provenance === b.provenance) return b;
+          unique = bv.slice();
+          alreadySorted = true;
+        } else {
+          const merged = mergeDuplicateVariant(a, bv[idx], db, _memo);
+          if (merged === bv[idx] && (!provenance || provenance === b.provenance)) return b;
+          unique = bv.slice();
+          unique[idx] = merged;
+          alreadySorted = (merged === bv[idx] || variantKey(merged) === ka);
+        }
+      } else {
+        const ins = ~idx;
+        const n = bv.length;
+        unique = new Array(n + 1);
+        for (let i = 0; i < ins; i++) unique[i] = bv[i];
+        unique[ins] = a;
+        for (let i = ins; i < n; i++) unique[i + 1] = bv[i];
+        alreadySorted = true;
+      }
+    } else if (isCanonicalDisjunct(a) && isCanonicalDisjunct(b)) {
+      const av = a.variants;
+      const bv = b.variants;
+      const al = av.length;
+      const bl = bv.length;
+      const out = [];
+      let ia = 0;
+      let ib = 0;
+      let allInA = true;
+      let allInB = true;
+      let sortedOk = true;
+      while (ia < al && ib < bl) {
+        const va = av[ia];
+        const vb = bv[ib];
+        if (va === vb) {
+          out.push(va);
+          ia++;
+          ib++;
+          continue;
+        }
+        const ka = variantKey(va);
+        const kb = variantKey(vb);
+        if (ka === kb) {
+          const merged = mergeDuplicateVariant(va, vb, db, _memo);
+          if (merged !== va) allInA = false;
+          if (merged !== vb) allInB = false;
+          if (merged !== va && merged !== vb && variantKey(merged) !== ka) sortedOk = false;
+          out.push(merged);
+          ia++;
+          ib++;
+        } else if (ka < kb) {
+          allInB = false;
+          out.push(va);
+          ia++;
+        } else {
+          allInA = false;
+          out.push(vb);
+          ib++;
         }
       }
+      if (ia < al) {
+        allInB = false;
+        while (ia < al) out.push(av[ia++]);
+      }
+      if (ib < bl) {
+        allInA = false;
+        while (ib < bl) out.push(bv[ib++]);
+      }
+      if (allInA && (!provenance || provenance === a.provenance)) return a;
+      if (allInB && (!provenance || provenance === b.provenance)) return b;
+      unique = out;
+      alreadySorted = sortedOk;
     }
   }
   if (!unique) {
@@ -50270,7 +50604,8 @@ function disjunct(variants, provenance, db, _memo) {
             delete copy.notArray;
             const merged = Object.freeze(copy);
             unique[i] = merged;
-            uniqueKeys[i] = variantKey(merged);
+            if (uniqueKeys) uniqueKeys[i] = variantKey(merged);
+            else alreadySorted = false;
             dropped[j] = true;
             pureOpaqueIdx.push(i);
             anyChanged = true;
@@ -50434,11 +50769,13 @@ function disjunct(variants, provenance, db, _memo) {
           } else if (trimmed.length === 1) {
             const cBase = concrete(trimmed[0], inferTypeName(trimmed[0]), v.provenance, v.labels);
             unique[i] = applyPureMeta(cBase, v, v.provenance, v.assumptionIds, v._via);
-            uniqueKeys[i] = variantKey(unique[i]);
+            if (uniqueKeys) uniqueKeys[i] = variantKey(unique[i]);
+            else alreadySorted = false;
           } else {
             const oBase = oneOf(trimmed, null, v.provenance, v.labels);
             unique[i] = applyPureMeta(oBase, v, v.provenance, v.assumptionIds, v._via);
-            uniqueKeys[i] = variantKey(unique[i]);
+            if (uniqueKeys) uniqueKeys[i] = variantKey(unique[i]);
+            else alreadySorted = false;
           }
           anyChanged = true;
         }
@@ -50489,7 +50826,8 @@ function disjunct(variants, provenance, db, _memo) {
             ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via)
             : applyPureMeta(oBase, base, prov, ids, via);
           unique[i] = mergedVal;
-          uniqueKeys[i] = variantKey(mergedVal);
+          if (uniqueKeys) uniqueKeys[i] = variantKey(mergedVal);
+          else alreadySorted = false;
           anyChanged = true;
         }
       }
@@ -50585,12 +50923,12 @@ function disjunct(variants, provenance, db, _memo) {
       for (let i = 0; i < unique.length; i++) {
         if (!dropped[i]) {
           unique[wIdx] = unique[i];
-          uniqueKeys[wIdx] = uniqueKeys[i];
+          if (uniqueKeys) uniqueKeys[wIdx] = uniqueKeys[i];
           wIdx++;
         }
       }
       unique.length = wIdx;
-      uniqueKeys.length = wIdx;
+      if (uniqueKeys) uniqueKeys.length = wIdx;
       if (unique.length === 1) return unique[0];
     }
   }
@@ -50619,7 +50957,8 @@ function disjunct(variants, provenance, db, _memo) {
         const prevIdx = byIb.get(k);
         if (prevIdx !== undefined) {
           unique[prevIdx] = join(unique[prevIdx], v, db, _memo);
-          uniqueKeys[prevIdx] = variantKey(unique[prevIdx]);
+          if (uniqueKeys) uniqueKeys[prevIdx] = variantKey(unique[prevIdx]);
+          else alreadySorted = false;
           droppedIb[i] = true;
           mergedIb = true;
         } else {
@@ -50631,12 +50970,12 @@ function disjunct(variants, provenance, db, _memo) {
         for (let i = 0; i < unique.length; i++) {
           if (!droppedIb[i]) {
             unique[wIdx] = unique[i];
-            uniqueKeys[wIdx] = uniqueKeys[i];
+            if (uniqueKeys) uniqueKeys[wIdx] = uniqueKeys[i];
             wIdx++;
           }
         }
         unique.length = wIdx;
-        uniqueKeys.length = wIdx;
+        if (uniqueKeys) uniqueKeys.length = wIdx;
         if (unique.length === 1) return unique[0];
       }
     }
@@ -50808,23 +51147,29 @@ function disjunct(variants, provenance, db, _memo) {
     ? freezeProvenance(provenance)
     : mergeProvenanceMany(unique);
 
-  if (unique.length === 2) {
-    if (uniqueKeys[0] > uniqueKeys[1]) {
-      const tmp = unique[0];
-      unique[0] = unique[1];
-      unique[1] = tmp;
+  if (!alreadySorted) {
+    if (!uniqueKeys) {
+      uniqueKeys = new Array(unique.length);
+      for (let i = 0; i < unique.length; i++) uniqueKeys[i] = variantKey(unique[i]);
     }
-  } else {
-    const order = new Array(unique.length);
-    for (let i = 0; i < unique.length; i++) order[i] = i;
-    order.sort((ia, ib) => {
-      const ka = uniqueKeys[ia];
-      const kb = uniqueKeys[ib];
-      return ka < kb ? -1 : ka > kb ? 1 : 0;
-    });
-    const sorted = new Array(unique.length);
-    for (let i = 0; i < order.length; i++) sorted[i] = unique[order[i]];
-    for (let i = 0; i < order.length; i++) unique[i] = sorted[i];
+    if (unique.length === 2) {
+      if (uniqueKeys[0] > uniqueKeys[1]) {
+        const tmp = unique[0];
+        unique[0] = unique[1];
+        unique[1] = tmp;
+      }
+    } else {
+      const order = new Array(unique.length);
+      for (let i = 0; i < unique.length; i++) order[i] = i;
+      order.sort((ia, ib) => {
+        const ka = uniqueKeys[ia];
+        const kb = uniqueKeys[ib];
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
+      const sorted = new Array(unique.length);
+      for (let i = 0; i < order.length; i++) sorted[i] = unique[order[i]];
+      for (let i = 0; i < order.length; i++) unique[i] = sorted[i];
+    }
   }
 
   const env = {
@@ -51817,7 +52162,13 @@ function widen(a, b, db, _memo, thresholds) {
         return a;
       }
       return attachWidenKeyAndVia(
-        attachMeta(oneOf(a.values, a.typeName, mergeProvenance(a, b), mergedLabels), mergedIds, mergedSan),
+        attachMeta(Object.freeze({
+          kind: V.ONE_OF,
+          values: a.values,
+          typeName: a.typeName,
+          provenance: mergeProvenance(a, b),
+          labels: mergedLabels,
+        }), mergedIds, mergedSan),
         a, b
       );
     }
@@ -51934,95 +52285,132 @@ function join(a, b, db, _memo) {
     const cached = _joinCacheGet(db, a, b);
     if (cached !== undefined) return cached;
   }
+  let provAB = null;
   if (a.kind === V.DISJUNCT && b.kind !== V.DISJUNCT && b.kind !== V.TOP) {
-    if (_disjunctHasExact(a, b)) {
-      if (_memo) return _pairSet(_memo, a, b, a);
-      return _joinCacheSet(db, a, b, a);
-    }
     let av;
-    if (a.variants.length >= 4) {
-      av = _getDisjunctIndex(a).byKey.get(variantKey(b));
+    if (isCanonicalDisjunct(a)) {
+      const idx = findKeyIdxSorted(a.variants, variantKey(b));
+      if (idx >= 0) av = a.variants[idx];
     } else {
       const bk = variantKey(b);
       for (let i = 0; i < a.variants.length; i++) {
         if (variantKey(a.variants[i]) === bk) { av = a.variants[i]; break; }
       }
     }
-    if (av !== undefined && mergeDuplicateVariant(av, b, db, _memo) === av &&
+    if (av !== undefined && (av === b || mergeDuplicateVariant(av, b, db, _memo) === av) &&
         (!b.assumptionIds || b.assumptionIds.length === 0 || unionAssumptionIds(a, b) === a.assumptionIds) &&
-        mergeProvenance(a, b) === a.provenance) {
+        (av === b || (provAB = mergeProvenance(a, b)) === a.provenance)) {
       if (_memo) return _pairSet(_memo, a, b, a);
       return _joinCacheSet(db, a, b, a);
     }
   } else if (b.kind === V.DISJUNCT && a.kind !== V.DISJUNCT && a.kind !== V.TOP) {
-    if (_disjunctHasExact(b, a)) {
-      if (_memo) return _pairSet(_memo, a, b, b);
-      return _joinCacheSet(db, a, b, b);
-    }
     let bv;
-    if (b.variants.length >= 4) {
-      bv = _getDisjunctIndex(b).byKey.get(variantKey(a));
+    if (isCanonicalDisjunct(b)) {
+      const idx = findKeyIdxSorted(b.variants, variantKey(a));
+      if (idx >= 0) bv = b.variants[idx];
     } else {
       const ak = variantKey(a);
       for (let i = 0; i < b.variants.length; i++) {
         if (variantKey(b.variants[i]) === ak) { bv = b.variants[i]; break; }
       }
     }
-    if (bv !== undefined && mergeDuplicateVariant(bv, a, db, _memo) === bv &&
+    if (bv !== undefined && (bv === a || mergeDuplicateVariant(bv, a, db, _memo) === bv) &&
         (!a.assumptionIds || a.assumptionIds.length === 0 || unionAssumptionIds(b, a) === b.assumptionIds) &&
-        mergeProvenance(b, a) === b.provenance) {
+        (bv === a || (provAB = mergeProvenance(b, a)) === b.provenance)) {
       if (_memo) return _pairSet(_memo, a, b, b);
       return _joinCacheSet(db, a, b, b);
     }
   } else if (a.kind === V.DISJUNCT && b.kind === V.DISJUNCT) {
-    if (b.variants.length <= a.variants.length) {
-      const idxA = _getDisjunctIndex(a);
-      let allInA = true;
-      for (let i = 0; i < b.variants.length; i++) {
-        const bv = b.variants[i];
-        const av = idxA.byKey.get(variantKey(bv));
-        if (av === undefined || (av !== bv && mergeDuplicateVariant(av, bv, db, _memo) !== av)) {
+    if (isCanonicalDisjunct(a) && isCanonicalDisjunct(b)) {
+      const avs = a.variants;
+      const bvs = b.variants;
+      const al = avs.length;
+      const bl = bvs.length;
+      let ia = 0;
+      let ib = 0;
+      let allInA = bl <= al;
+      let allInB = al <= bl;
+      while (ia < al && ib < bl && (allInA || allInB)) {
+        const va = avs[ia];
+        const vb = bvs[ib];
+        if (va === vb) { ia++; ib++; continue; }
+        const ka = variantKey(va);
+        const kb = variantKey(vb);
+        if (ka === kb) {
+          if (allInA && mergeDuplicateVariant(va, vb, db, _memo) !== va) allInA = false;
+          if (allInB && mergeDuplicateVariant(vb, va, db, _memo) !== vb) allInB = false;
+          ia++;
+          ib++;
+        } else if (ka < kb) {
+          allInB = false;
+          ia++;
+        } else {
           allInA = false;
-          break;
+          ib++;
         }
       }
+      if (ia < al) allInB = false;
+      if (ib < bl) allInA = false;
       if (allInA &&
           (!b.assumptionIds || b.assumptionIds.length === 0 || unionAssumptionIds(a, b) === a.assumptionIds) &&
-          mergeProvenance(a, b) === a.provenance) {
+          (provAB = mergeProvenance(a, b)) === a.provenance) {
         if (_memo) return _pairSet(_memo, a, b, a);
         return _joinCacheSet(db, a, b, a);
       }
-    }
-    if (a.variants.length <= b.variants.length) {
-      const idxB = _getDisjunctIndex(b);
-      let allInB = true;
-      for (let i = 0; i < a.variants.length; i++) {
-        const av = a.variants[i];
-        const bv = idxB.byKey.get(variantKey(av));
-        if (bv === undefined || (bv !== av && mergeDuplicateVariant(bv, av, db, _memo) !== bv)) {
-          allInB = false;
-          break;
-        }
-      }
       if (allInB &&
           (!a.assumptionIds || a.assumptionIds.length === 0 || unionAssumptionIds(b, a) === b.assumptionIds) &&
-          mergeProvenance(b, a) === b.provenance) {
+          (provAB || (provAB = mergeProvenance(b, a))) === b.provenance) {
         if (_memo) return _pairSet(_memo, a, b, b);
         return _joinCacheSet(db, a, b, b);
+      }
+    } else {
+      if (b.variants.length <= a.variants.length) {
+        const idxA = _getDisjunctIndex(a);
+        let allInA = true;
+        for (let i = 0; i < b.variants.length; i++) {
+          const bv = b.variants[i];
+          const av = idxA.byKey.get(variantKey(bv));
+          if (av === undefined || (av !== bv && mergeDuplicateVariant(av, bv, db, _memo) !== av)) {
+            allInA = false;
+            break;
+          }
+        }
+        if (allInA &&
+            (!b.assumptionIds || b.assumptionIds.length === 0 || unionAssumptionIds(a, b) === a.assumptionIds) &&
+            (provAB = mergeProvenance(a, b)) === a.provenance) {
+          if (_memo) return _pairSet(_memo, a, b, a);
+          return _joinCacheSet(db, a, b, a);
+        }
+      }
+      if (a.variants.length <= b.variants.length) {
+        const idxB = _getDisjunctIndex(b);
+        let allInB = true;
+        for (let i = 0; i < a.variants.length; i++) {
+          const av = a.variants[i];
+          const bv = idxB.byKey.get(variantKey(av));
+          if (bv === undefined || (bv !== av && mergeDuplicateVariant(bv, av, db, _memo) !== bv)) {
+            allInB = false;
+            break;
+          }
+        }
+        if (allInB &&
+            (!a.assumptionIds || a.assumptionIds.length === 0 || unionAssumptionIds(b, a) === b.assumptionIds) &&
+            (provAB || (provAB = mergeProvenance(b, a))) === b.provenance) {
+          if (_memo) return _pairSet(_memo, a, b, b);
+          return _joinCacheSet(db, a, b, b);
+        }
       }
     }
   }
   const mergedLabels = unionLabels(a, b);
   const mergedIds = unionAssumptionIds(a, b);
   if (a.kind === V.TOP || b.kind === V.TOP) {
-    const res = attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
+    const res = attachMeta(top(provAB || mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
     return cachePair ? _joinCacheSet(db, a, b, res) : res;
   }
 
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {
-    const aVariants = a.kind === V.DISJUNCT ? a.variants : [a];
-    const bVariants = b.kind === V.DISJUNCT ? b.variants : [b];
-    let res = disjunct(aVariants.concat(bVariants), mergeProvenance(a, b), db, _memo);
+    let res = disjunct([a, b], provAB || mergeProvenance(a, b), db, _memo);
     if (mergedIds && mergedIds.length > (res.assumptionIds ? res.assumptionIds.length : 0)) {
       res = attachMeta(res, mergedIds, null);
     }
@@ -52146,6 +52534,11 @@ function join(a, b, db, _memo) {
   if (a.kind === V.ONE_OF && b.kind === V.CONCRETE) {
     if (a.typeName && a.typeName === b.typeName) {
       const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (a.typeName === 'string' && typeof b.value === 'string' &&
+          (a.values.length === 0 || typeof a.values[0] === 'string')) {
+        const nextVals = insertSortedString(a.values, b.value);
+        return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
+      }
       if (a.values.length > 8 && _oneOfHasValue(a, b.value)) {
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: a.values, typeName: a.typeName,
@@ -52159,6 +52552,11 @@ function join(a, b, db, _memo) {
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     if (b.typeName && a.typeName === b.typeName) {
       const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (b.typeName === 'string' && typeof a.value === 'string' &&
+          (b.values.length === 0 || typeof b.values[0] === 'string')) {
+        const nextVals = insertSortedString(b.values, a.value);
+        return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
+      }
       if (b.values.length > 8 && _oneOfHasValue(b, a.value)) {
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: b.values, typeName: b.typeName,
@@ -52177,6 +52575,12 @@ function join(a, b, db, _memo) {
           kind: V.ONE_OF, values: a.values, typeName: a.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
         }), mergedIds, san);
+      }
+      if (a.typeName === 'string' &&
+          (a.values.length === 0 || typeof a.values[0] === 'string') &&
+          (b.values.length === 0 || typeof b.values[0] === 'string')) {
+        const nextVals = mergeSortedStrings(a.values, b.values);
+        return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
       if (a.values.length === b.values.length && a.values.length > 8) {
         let sameVals = true;

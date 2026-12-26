@@ -142,7 +142,7 @@ function unionAssumptionIdArrays(ia, ib) {
     if (ia[0] === ib[0]) return Object.isFrozen(ia) ? ia : Object.freeze([ia[0]]);
     return Object.freeze(cmpIds(ia[0], ib[0]) < 0 ? [ia[0], ib[0]] : [ib[0], ia[0]]);
   }
-  const cacheable = Object.isFrozen(ia) && Object.isFrozen(ib);
+  const cacheable = (al > 2 || bl > 2) && Object.isFrozen(ia) && Object.isFrozen(ib);
   if (cacheable) {
     const byB = IDS_UNION_CACHE.get(ia);
     if (byB) {
@@ -154,38 +154,62 @@ function unionAssumptionIdArrays(ia, ib) {
   if (isSortedIds(ia) && isSortedIds(ib)) {
     if (bl === 1) {
       const id0 = ib[0];
-      let pos = al;
+      let lo = 0;
+      let hi = al;
       let found = false;
-      for (let i = 0; i < al; i++) {
-        const c = cmpIds(ia[i], id0);
-        if (c === 0) { found = true; break; }
-        if (c > 0) { pos = i; break; }
+      if (al <= 8) {
+        while (lo < al) {
+          const c = cmpIds(ia[lo], id0);
+          if (c === 0) { found = true; break; }
+          if (c > 0) break;
+          lo++;
+        }
+      } else {
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const c = cmpIds(ia[mid], id0);
+          if (c === 0) { found = true; break; }
+          if (c < 0) lo = mid + 1;
+          else hi = mid;
+        }
       }
       if (found) {
         res = Object.isFrozen(ia) ? ia : Object.freeze(ia.slice());
       } else {
         const out = new Array(al + 1);
-        for (let i = 0; i < pos; i++) out[i] = ia[i];
-        out[pos] = id0;
-        for (let i = pos; i < al; i++) out[i + 1] = ia[i];
+        for (let i = 0; i < lo; i++) out[i] = ia[i];
+        out[lo] = id0;
+        for (let i = lo; i < al; i++) out[i + 1] = ia[i];
         res = Object.freeze(out);
       }
     } else if (al === 1) {
       const id0 = ia[0];
-      let pos = bl;
+      let lo = 0;
+      let hi = bl;
       let found = false;
-      for (let j = 0; j < bl; j++) {
-        const c = cmpIds(ib[j], id0);
-        if (c === 0) { found = true; break; }
-        if (c > 0) { pos = j; break; }
+      if (bl <= 8) {
+        while (lo < bl) {
+          const c = cmpIds(ib[lo], id0);
+          if (c === 0) { found = true; break; }
+          if (c > 0) break;
+          lo++;
+        }
+      } else {
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const c = cmpIds(ib[mid], id0);
+          if (c === 0) { found = true; break; }
+          if (c < 0) lo = mid + 1;
+          else hi = mid;
+        }
       }
       if (found) {
         res = Object.isFrozen(ib) ? ib : Object.freeze(ib.slice());
       } else {
         const out = new Array(bl + 1);
-        for (let j = 0; j < pos; j++) out[j] = ib[j];
-        out[pos] = id0;
-        for (let j = pos; j < bl; j++) out[j + 1] = ib[j];
+        for (let j = 0; j < lo; j++) out[j] = ib[j];
+        out[lo] = id0;
+        for (let j = lo; j < bl; j++) out[j + 1] = ib[j];
         res = Object.freeze(out);
       }
     } else {
@@ -306,13 +330,20 @@ function mergeProvenance(a, b) {
   if (pa.length === 0) return pb;
   if (pb.length === 0) return pa;
   if (pa === pb) return pa;
+  if (pa.length === 1 && pb.length === 1) {
+    const p0 = pa[0];
+    const p1 = pb[0];
+    if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+  }
   const byB = PROV_MERGE_CACHE.get(pa);
   if (byB) {
     const hit = byB.get(pb);
     if (hit !== undefined) return hit;
   }
   let res;
-  if (pb.length === 1) {
+  if (pa.length === 1 && pb.length === 1) {
+    res = Object.freeze([pa[0], pb[0]]);
+  } else if (pb.length === 1) {
     const p1 = pb[0];
     let found = false;
     for (let i = 0; i < pa.length; i++) {
@@ -375,11 +406,16 @@ function mergeProvenanceMany(values) {
   }
   if (first === null) return EMPTY_PROVENANCE;
   if (allSame) return first;
+  const seenArr = values.length > 4 ? new Set() : null;
   const seen = new Set();
   const out = [];
   for (let vi = 0; vi < values.length; vi++) {
     const pv = values[vi] && values[vi].provenance;
     if (!pv || pv.length === 0) continue;
+    if (seenArr) {
+      if (seenArr.has(pv)) continue;
+      seenArr.add(pv);
+    }
     for (let i = 0; i < pv.length; i++) {
       const p = pv[i];
       const k = p.pos + ':' + p.file;

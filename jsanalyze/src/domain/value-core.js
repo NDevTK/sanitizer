@@ -156,24 +156,83 @@ function concrete(value, typeName, provenance, labels) {
   });
 }
 
+function oneOfSortedStrings(sortedValues, provenance, labels) {
+  return Object.freeze({
+    kind: V.ONE_OF,
+    values: Object.isFrozen(sortedValues) ? sortedValues : Object.freeze(sortedValues),
+    typeName: 'string',
+    provenance: freezeProvenance(provenance),
+    labels: freezeLabels(labels),
+  });
+}
+
 function oneOf(values, typeName, provenance, labels) {
+  const len = values.length;
+  if (len === 2) {
+    const v0 = values[0];
+    const v1 = values[1];
+    if (typeof v0 === 'string' && typeof v1 === 'string') {
+      const clean = v0 === v1 ? [v0] : (v0 < v1 ? [v0, v1] : [v1, v0]);
+      return Object.freeze({
+        kind: V.ONE_OF,
+        values: Object.freeze(clean),
+        typeName: typeName || 'string',
+        provenance: freezeProvenance(provenance),
+        labels: freezeLabels(labels),
+      });
+    }
+    if (typeof v0 === 'boolean' && typeof v1 === 'boolean' && v0 !== v1) {
+      return opaque([], 'Boolean', provenance, labels);
+    }
+    const k0 = canonKey(v0);
+    const k1 = canonKey(v1);
+    const clean = k0 === k1 ? [v0] : (k0 < k1 ? [v0, v1] : [v1, v0]);
+    let resolvedType = typeName;
+    if (!resolvedType) {
+      const t0 = inferTypeName(clean[0]);
+      if (clean.length === 1 || inferTypeName(clean[1]) === t0) resolvedType = t0;
+    }
+    return Object.freeze({
+      kind: V.ONE_OF,
+      values: Object.freeze(clean),
+      typeName: resolvedType || null,
+      provenance: freezeProvenance(provenance),
+      labels: freezeLabels(labels),
+    });
+  }
   let clean;
   let allStrings = true;
-  for (let i = 0; i < values.length; i++) {
+  for (let i = 0; i < len; i++) {
     if (typeof values[i] !== 'string') { allStrings = false; break; }
   }
   if (allStrings) {
-    const seen = new Set();
-    clean = [];
-    for (let i = 0; i < values.length; i++) {
-      const v = values[i];
-      if (!seen.has(v)) { seen.add(v); clean.push(v); }
+    if (len <= 8) {
+      clean = [];
+      for (let i = 0; i < len; i++) {
+        const v = values[i];
+        let pos = 0;
+        let dup = false;
+        while (pos < clean.length) {
+          const cur = clean[pos];
+          if (cur === v) { dup = true; break; }
+          if (cur > v) break;
+          pos++;
+        }
+        if (!dup) clean.splice(pos, 0, v);
+      }
+    } else {
+      const seen = new Set();
+      clean = [];
+      for (let i = 0; i < len; i++) {
+        const v = values[i];
+        if (!seen.has(v)) { seen.add(v); clean.push(v); }
+      }
+      clean.sort();
     }
-    clean.sort();
   } else {
     const seen = new Set();
     const pairs = [];
-    for (let i = 0; i < values.length; i++) {
+    for (let i = 0; i < len; i++) {
       const v = values[i];
       const k = canonKey(v);
       if (!seen.has(k)) { seen.add(k); pairs.push([k, v]); }
@@ -549,6 +608,8 @@ function singleVariantKey(v) {
 
 function variantKey(root) {
   if (!root) return 'null';
+  if (root.kind === V.BOTTOM) return 'B';
+  if (root.kind === V.TOP) return 'T';
   const hit = _vkCache.get(root);
   if (hit !== undefined) return hit;
   if (root.kind !== V.DISJUNCT) {
@@ -626,7 +687,7 @@ const _fpRootCacheNoAsmNoForm = new WeakMap();
 // used to Merkle-compress large `valueFingerprint` nodes. Guarantees every
 // node's fingerprint is <= 96 characters regardless of closure/disjunct DAG
 // depth (preventing exponential ConsString blowup on large module bundles)
-// with zero mutable global state and zero runtime dependencies.
+// with zero semantic cross-run state and zero runtime dependencies.
 const SHA256_K = Object.freeze([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -638,6 +699,9 @@ const SHA256_K = Object.freeze([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const _shaW = new Int32Array(64);
+const _shaDigest = new Uint8Array(32);
+let _shaBuf = new Uint8Array(2048);
 
 function sha256B64(str) {
   const n = str.length;
@@ -646,7 +710,12 @@ function sha256B64(str) {
     byteLen += str.charCodeAt(i) < 0x80 ? 1 : 3;
   }
   const totalLen = ((byteLen + 9 + 63) & ~63);
-  const buf = new Uint8Array(totalLen);
+  if (totalLen > _shaBuf.length) {
+    let cap = _shaBuf.length;
+    while (cap < totalLen) cap <<= 1;
+    _shaBuf = new Uint8Array(cap);
+  }
+  const buf = _shaBuf;
   let p = 0;
   for (let i = 0; i < n; i++) {
     const c = str.charCodeAt(i);
@@ -658,7 +727,9 @@ function sha256B64(str) {
       buf[p++] = c & 0x3f;
     }
   }
-  buf[p] = 0x80;
+  buf[p++] = 0x80;
+  const padEnd = totalLen - 8;
+  for (let i = p; i < padEnd; i++) buf[i] = 0;
   const hiBits = Math.floor(byteLen / 0x20000000) >>> 0;
   const loBits = (byteLen << 3) >>> 0;
   buf[totalLen - 8] = (hiBits >>> 24) & 0xff;
@@ -672,7 +743,7 @@ function sha256B64(str) {
 
   let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
   let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  const W = new Int32Array(64);
+  const W = _shaW;
   for (let off = 0; off < totalLen; off += 64) {
     for (let i = 0; i < 16; i++) {
       const j = off + (i << 2);
@@ -699,15 +770,15 @@ function sha256B64(str) {
     h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
     h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
   }
-  const digest = new Uint8Array(32);
-  const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
-  for (let i = 0; i < 8; i++) {
-    const w = hs[i];
-    digest[i * 4] = (w >>> 24) & 0xff;
-    digest[i * 4 + 1] = (w >>> 16) & 0xff;
-    digest[i * 4 + 2] = (w >>> 8) & 0xff;
-    digest[i * 4 + 3] = w & 0xff;
-  }
+  const digest = _shaDigest;
+  digest[0] = (h0 >>> 24) & 0xff; digest[1] = (h0 >>> 16) & 0xff; digest[2] = (h0 >>> 8) & 0xff; digest[3] = h0 & 0xff;
+  digest[4] = (h1 >>> 24) & 0xff; digest[5] = (h1 >>> 16) & 0xff; digest[6] = (h1 >>> 8) & 0xff; digest[7] = h1 & 0xff;
+  digest[8] = (h2 >>> 24) & 0xff; digest[9] = (h2 >>> 16) & 0xff; digest[10] = (h2 >>> 8) & 0xff; digest[11] = h2 & 0xff;
+  digest[12] = (h3 >>> 24) & 0xff; digest[13] = (h3 >>> 16) & 0xff; digest[14] = (h3 >>> 8) & 0xff; digest[15] = h3 & 0xff;
+  digest[16] = (h4 >>> 24) & 0xff; digest[17] = (h4 >>> 16) & 0xff; digest[18] = (h4 >>> 8) & 0xff; digest[19] = h4 & 0xff;
+  digest[20] = (h5 >>> 24) & 0xff; digest[21] = (h5 >>> 16) & 0xff; digest[22] = (h5 >>> 8) & 0xff; digest[23] = h5 & 0xff;
+  digest[24] = (h6 >>> 24) & 0xff; digest[25] = (h6 >>> 16) & 0xff; digest[26] = (h6 >>> 8) & 0xff; digest[27] = h6 & 0xff;
+  digest[28] = (h7 >>> 24) & 0xff; digest[29] = (h7 >>> 16) & 0xff; digest[30] = (h7 >>> 8) & 0xff; digest[31] = h7 & 0xff;
   let res = '';
   for (let i = 0; i < 30; i += 3) {
     const tri = (digest[i] << 16) | (digest[i + 1] << 8) | digest[i + 2];
@@ -1053,6 +1124,7 @@ module.exports = {
   top,
   concrete,
   oneOf,
+  oneOfSortedStrings,
   interval,
   strPattern,
   objectRef,

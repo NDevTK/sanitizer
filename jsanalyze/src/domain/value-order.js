@@ -70,41 +70,63 @@ const _leqCacheIgnore = new WeakMap();
 
 function _getDisjunctIndex(d) {
   let idx = _disjunctIdxCache.get(d);
-  if (idx) return idx;
-  const byKey = new Map();
-  const byObjId = new Map();
-  const byFnId = new Map();
-  const broad = [];
-  const vs = d.variants;
-  for (let i = 0; i < vs.length; i++) {
-    const v = vs[i];
-    if (!v) continue;
-    byKey.set(variantKey(v), v);
-    if (v.kind === V.OBJECT) {
+  if (!idx) {
+    idx = { d, byKey: null, byObjId: null, byFnId: null, broad: null };
+    _disjunctIdxCache.set(d, idx);
+  }
+  return idx;
+}
+
+function _getDisjunctByKey(d) {
+  const idx = _getDisjunctIndex(d);
+  if (idx.byKey === null) {
+    const byKey = new Map();
+    const broad = [];
+    const vs = d.variants;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v) continue;
+      byKey.set(variantKey(v), v);
+      if (v.kind === V.ONE_OF || v.kind === V.INTERVAL || v.kind === V.OPAQUE || v.kind === V.TOP) {
+        broad.push(v);
+      }
+    }
+    idx.byKey = byKey;
+    idx.broad = broad;
+  }
+  return idx;
+}
+
+function _getDisjunctByObjId(d) {
+  const idx = _getDisjunctIndex(d);
+  if (idx.byObjId === null) {
+    const byObjId = new Map();
+    const vs = d.variants;
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind !== V.OBJECT) continue;
       const prev = byObjId.get(v.objId);
       if (prev === undefined) byObjId.set(v.objId, v);
       else if (Array.isArray(prev)) prev.push(v);
       else byObjId.set(v.objId, [prev, v]);
-    } else if (v.kind === V.CLOSURE) {
-      byFnId.set(v.functionId, v);
-    } else if (v.kind === V.ONE_OF || v.kind === V.INTERVAL || v.kind === V.OPAQUE || v.kind === V.TOP) {
-      broad.push(v);
     }
+    idx.byObjId = byObjId;
   }
-  idx = { byKey, byObjId, byFnId, broad };
-  _disjunctIdxCache.set(d, idx);
-  return idx;
+  return idx.byObjId;
 }
 
-function _disjunctHasExact(d, v) {
-  const vs = d.variants;
-  if (vs.length < 4) {
+function _getDisjunctByFnId(d) {
+  const idx = _getDisjunctIndex(d);
+  if (idx.byFnId === null) {
+    const byFnId = new Map();
+    const vs = d.variants;
     for (let i = 0; i < vs.length; i++) {
-      if (vs[i] === v) return true;
+      const v = vs[i];
+      if (v && v.kind === V.CLOSURE) byFnId.set(v.functionId, v);
     }
-    return false;
+    idx.byFnId = byFnId;
   }
-  return _getDisjunctIndex(d).byKey.get(variantKey(v)) === v;
+  return idx.byFnId;
 }
 
 const _oneOfLookupCache = new WeakMap();
@@ -128,6 +150,32 @@ function _getOneOfLookup(v) {
 }
 
 function _oneOfHasValue(v, rawVal) {
+  const vs = v.values;
+  const len = vs.length;
+  if (len === 0) return false;
+  if (v.typeName === 'string' && typeof vs[0] === 'string') {
+    if (typeof rawVal !== 'string') return false;
+    if (len <= 8) {
+      for (let i = 0; i < len; i++) if (vs[i] === rawVal) return true;
+      return false;
+    }
+    let lo = 0;
+    let hi = len - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const mv = vs[mid];
+      if (mv === rawVal) return true;
+      if (mv < rawVal) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return false;
+  }
+  if (len <= 8 && (typeof rawVal !== 'object' || rawVal === null)) {
+    for (let i = 0; i < len; i++) {
+      if (Object.is(vs[i], rawVal)) return true;
+    }
+    return false;
+  }
   const entry = _getOneOfLookup(v);
   if (entry.allStrings) return typeof rawVal === 'string' && entry.set.has(rawVal);
   return entry.set.has(canonKey(rawVal));
@@ -279,10 +327,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       if (hit !== undefined) return hit;
     }
     const bvs = b.variants;
-    if (bvs.length >= 4) {
-      const idx = _getDisjunctIndex(b);
+    if (bvs.length >= 8) {
       if (a.kind === V.OBJECT) {
-        const cand = idx.byObjId.get(a.objId);
+        const cand = _getDisjunctByObjId(b).get(a.objId);
         let ok = false;
         if (cand !== undefined) {
           if (Array.isArray(cand)) {
@@ -296,10 +343,11 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         return _memo ? _pairSet(_memo, a, b, ok) : ok;
       }
       if (a.kind === V.CLOSURE) {
-        const cand = idx.byFnId.get(a.functionId);
+        const cand = _getDisjunctByFnId(b).get(a.functionId);
         const ok = cand !== undefined && leq(a, cand, db, _memo, ignoreAssumptions);
         return _memo ? _pairSet(_memo, a, b, ok) : ok;
       }
+      const idx = _getDisjunctByKey(b);
       const exact = idx.byKey.get(variantKey(a));
       if (exact !== undefined && leq(a, exact, db, _memo, ignoreAssumptions)) {
         return _memo ? _pairSet(_memo, a, b, true) : true;
@@ -324,6 +372,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         }
       }
       return _memo ? _pairSet(_memo, a, b, multiOk) : multiOk;
+    }
+    for (let i = 0; i < bvs.length; i++) {
+      if (bvs[i] === a) return _memo ? _pairSet(_memo, a, b, true) : true;
     }
     for (let i = 0; i < bvs.length; i++) {
       if (leq(a, bvs[i], db, _memo, ignoreAssumptions)) return _memo ? _pairSet(_memo, a, b, true) : true;
@@ -370,17 +421,39 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.values !== b.values) {
-      if (a.values.length > b.values.length) return false;
-      const bLookup = _getOneOfLookup(b);
       const avs = a.values;
-      if (bLookup.allStrings && a.typeName === 'string') {
-        const bset = bLookup.set;
-        for (let i = 0; i < avs.length; i++) {
-          if (!bset.has(avs[i])) return false;
+      const bvs = b.values;
+      if (avs.length > bvs.length) return false;
+      if (a.typeName === 'string' && b.typeName === 'string' &&
+          (avs.length === 0 || typeof avs[0] === 'string') &&
+          (bvs.length === 0 || typeof bvs[0] === 'string')) {
+        let ia = 0;
+        let ib = 0;
+        const al = avs.length;
+        const bl = bvs.length;
+        while (ia < al && ib < bl) {
+          const sa = avs[ia];
+          const sb = bvs[ib];
+          if (sa === sb) { ia++; ib++; }
+          else if (sb < sa) { ib++; }
+          else return false;
         }
-      } else {
+        if (ia < al) return false;
+      } else if (bvs.length <= 8) {
         for (let i = 0; i < avs.length; i++) {
           if (!_oneOfHasValue(b, avs[i])) return false;
+        }
+      } else {
+        const bLookup = _getOneOfLookup(b);
+        if (bLookup.allStrings && a.typeName === 'string') {
+          const bset = bLookup.set;
+          for (let i = 0; i < avs.length; i++) {
+            if (!bset.has(avs[i])) return false;
+          }
+        } else {
+          for (let i = 0; i < avs.length; i++) {
+            if (!_oneOfHasValue(b, avs[i])) return false;
+          }
         }
       }
     }
@@ -535,8 +608,7 @@ function equals(a, b) {
 }
 
 module.exports = {
-  _getDisjunctIndex,
-  _disjunctHasExact,
+  _getDisjunctIndex: _getDisjunctByKey,
   _oneOfHasValue,
   leq,
   equals,
