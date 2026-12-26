@@ -178,6 +178,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const narrowed = narrowValByTruthiness(condVal, curTaken);
     if (narrowed !== condVal && !(sub && narrowed.kind === D.V.BOTTOM)) {
       state = D.refineReg(state, condReg, narrowed);
+      state = refineClosureCellIfRead(state, defs, condReg, narrowed);
     }
   }
   const seen = new Set();

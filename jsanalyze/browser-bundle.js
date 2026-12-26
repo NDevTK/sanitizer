@@ -37937,22 +37937,34 @@ function withTypeNames(v, names) {
   return Object.freeze(copy);
 }
 
-function isUntypedOpaque(v) {
-  return !!(v && v.kind === V.OPAQUE && !v.typeName && (!v.typeNames || v.typeNames.size === 0));
+// Plain ECMAScript built-in value types that carry no DOM/WebIDL sink/source
+// descriptors of their own. Untyped `Opaque(null)` soundly subsumes plain-JS
+// Opaques (never DOM/WebIDL host types, `Global*` ctors, or `class:*` types).
+const PLAIN_JS_OPAQUE_TYPES = freezeSet([
+  'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Object', 'Array', 'Function',
+]);
+
+function isPlainJsTypeName(tn) {
+  return typeof tn === 'string' && PLAIN_JS_OPAQUE_TYPES.has(tn);
 }
 
-function isPrimitiveOnlyOpaque(v) {
+function isPlainJsOpaque(v) {
   if (!v || v.kind !== V.OPAQUE) return false;
+  if (v.symbolName) return false;
   if (v.typeName) {
-    if (!isPrimitiveTypeName(v.typeName)) return false;
+    if (!PLAIN_JS_OPAQUE_TYPES.has(v.typeName)) return false;
     if (v.typeNames && v.typeNames.size > 0) {
-      for (const t of v.typeNames) if (!isPrimitiveTypeName(t)) return false;
+      for (const t of v.typeNames) if (!PLAIN_JS_OPAQUE_TYPES.has(t)) return false;
     }
     return true;
   }
   if (!v.typeNames || v.typeNames.size === 0) return false;
-  for (const t of v.typeNames) if (!isPrimitiveTypeName(t)) return false;
+  for (const t of v.typeNames) if (!PLAIN_JS_OPAQUE_TYPES.has(t)) return false;
   return true;
+}
+
+function isUntypedOpaque(v) {
+  return !!(v && v.kind === V.OPAQUE && !v.typeName && (!v.typeNames || v.typeNames.size === 0));
 }
 
 // Compute the covariant nominal type set merging `a` and `b`.
@@ -37960,8 +37972,10 @@ function isPrimitiveOnlyOpaque(v) {
 // TypeDB ancestor, the LUB supertype is also included so both the common
 // supertype and every concrete subtype are preserved.
 function mergeTypeNames(a, b, db) {
-  if ((isUntypedOpaque(a) && isPrimitiveOnlyOpaque(b)) ||
-      (isUntypedOpaque(b) && isPrimitiveOnlyOpaque(a))) {
+  const plainAbsorbable = (x) => !!(isPlainJsOpaque(x) &&
+    !x.domCell && !x.globalName && !x.entityId && !x.boundCall && !x.innerType);
+  if ((isUntypedOpaque(a) && plainAbsorbable(b)) ||
+      (isUntypedOpaque(b) && plainAbsorbable(a))) {
     return EMPTY_TYPE_NAMES;
   }
   if (a && b && a.kind !== V.DISJUNCT && b.kind !== V.DISJUNCT &&
@@ -37997,9 +38011,10 @@ function mergeTypeNames(a, b, db) {
 
 // Product-lattice ordering on (primary typeName, covariant typeNames):
 //   a ⊑ b iff:
-//     1. Primary type: on OPAQUE, untyped subsumes primitive-only opaques (not
-//        host/object types), untyped is never subsumed by typed/typeNames-restricted
-//        opaques, and a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
+//     1. Primary type: on OPAQUE, untyped subsumes plain-JS opaques (never
+//        host/DOM types, `Global*`, `class:*`, or named Symbols), untyped is
+//        never subsumed by typed/typeNames-restricted opaques, and
+//        a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
 //     2. Covariant set: if `a.typeNames` is present, `a.typeNames ⊆ b.typeNames`.
 function typeNamesLeq(a, b, db) {
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
@@ -38007,12 +38022,14 @@ function typeNamesLeq(a, b, db) {
     const bUntyped = isUntypedOpaque(b);
     if (aUntyped) return bUntyped;
     if (bUntyped) {
-      return !!(isPrimitiveOnlyOpaque(a) &&
-        !b.domCell && !b.globalName && !b.entityId && !b.boundCall);
+      return !!(isPlainJsOpaque(a) &&
+        !a.domCell && !a.globalName && !a.entityId && !a.boundCall && !a.innerType &&
+        !b.domCell && !b.globalName && !b.entityId && !b.boundCall && !b.innerType);
     }
     if (a.typeName && !b.typeName) {
-      if (!(isPrimitiveTypeName(a.typeName) && b.typeNames && b.typeNames.has(a.typeName) &&
-            !b.domCell && !b.globalName && !b.entityId && !b.boundCall)) {
+      if (!(isPlainJsTypeName(a.typeName) && b.typeNames && b.typeNames.has(a.typeName) &&
+            !a.domCell && !a.globalName && !a.entityId && !a.boundCall && !a.innerType &&
+            !b.domCell && !b.globalName && !b.entityId && !b.boundCall && !b.innerType)) {
         return false;
       }
     }
@@ -38996,7 +39013,14 @@ const SEMANTIC_FACETS = Object.freeze({
         }
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === V.OPAQUE) {
-          return !!(v.notArray || (v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy'));
+          if (v.notArray) return true;
+          if (v.typeNames && v.typeNames.size > 0) {
+            for (const tn of v.typeNames) {
+              if (tn === 'Object' || tn === 'Array' || tn === 'Proxy') return false;
+            }
+            return true;
+          }
+          return !!(v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy');
         }
         return false;
       };
@@ -39013,7 +39037,14 @@ const SEMANTIC_FACETS = Object.freeze({
         }
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === V.OPAQUE) {
-          return !!(v.notArray || (v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy'));
+          if (v.notArray) return true;
+          if (v.typeNames && v.typeNames.size > 0) {
+            for (const tn of v.typeNames) {
+              if (tn === 'Object' || tn === 'Array' || tn === 'Proxy') return false;
+            }
+            return true;
+          }
+          return !!(v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy');
         }
         return false;
       };
@@ -40164,8 +40195,9 @@ module.exports = {
   typeChainIncludes,
   typeNameToTypeof,
   isPrimitiveTypeName,
+  PLAIN_JS_OPAQUE_TYPES,
+  isPlainJsOpaque,
   isUntypedOpaque,
-  isPrimitiveOnlyOpaque,
   hasTypeInDB,
   allTypeNames,
   withTypeNames,
@@ -40215,6 +40247,8 @@ const {
   sanitizedForLeq,
   formulaHasSym,
   allTypeNames,
+  PLAIN_JS_OPAQUE_TYPES,
+  isUntypedOpaque,
 } = require('./product.js');
 const {
   CELL_VALUE_MAPS,
@@ -40651,6 +40685,13 @@ function tryMergeVariantStates(existing, incoming, opts) {
     return !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
       !hasPathConstrainedFormula(vb, existing.path, incoming.path);
   };
+  // ECMA-262 §6.1.2: pure Opaque('Boolean') is the canonical finite 2-element
+  // Boolean domain {false, true} (former OneOf([false, true])), so control-flow
+  // and merge guards must treat it as a finite primitive set, NOT as an
+  // unbounded non-discriminating opaque value.
+  const isFiniteBoolTop = (v) => !!(
+    v && v.kind === V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)
+  );
   const hasConcretePrimVal = (v, ignoreUndef) => {
     if (!v || v.kind === V.BOTTOM) return false;
     if (v.kind === V.CONCRETE) return !(ignoreUndef && v.value === undefined);
@@ -40658,6 +40699,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       if (!ignoreUndef) return true;
       return Array.isArray(v.values) && v.values.some(x => x !== undefined);
     }
+    if (isFiniteBoolTop(v)) return true;
     if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
       for (let i = 0; i < v.variants.length; i++) {
         if (hasConcretePrimVal(v.variants[i], ignoreUndef)) return true;
@@ -40684,7 +40726,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
         if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
         if (cur.kind === V.OPAQUE) {
-          if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return null;
+          if (isFiniteBoolTop(cur) || cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return null;
           continue;
         }
         if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return null;
@@ -40720,7 +40762,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
         if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
         if (cur.kind === V.OPAQUE) {
-          if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return false;
+          if (isFiniteBoolTop(cur) || cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return false;
           continue;
         }
         if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return false;
@@ -40858,6 +40900,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (va && vb && va.kind === V.OPAQUE && vb.kind === V.OPAQUE &&
+        !isFiniteBoolTop(va) && !isFiniteBoolTop(vb) &&
         !va.domCell && !vb.domCell && !va.boundCall && !vb.boundCall &&
         !va._promiseBox && !vb._promiseBox && !va.strPattern && !vb.strPattern &&
         !!va.jsonDecoded === !!vb.jsonDecoded && !!va.jsonOrProto === !!vb.jsonOrProto &&
@@ -40866,7 +40909,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (va && vb && (leq(va, vb) || leq(vb, va))) {
       const big = leq(va, vb) ? vb : va;
-      if (big.kind === V.OPAQUE && !big.domCell && !big.boundCall && !big._promiseBox &&
+      if (big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
+          !big.domCell && !big.boundCall && !big._promiseBox &&
           !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
           truthiness(big) === null) {
         return true;
@@ -40889,7 +40933,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
       if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
-          va.kind === V.ONE_OF || vb.kind === V.ONE_OF) return false;
+          va.kind === V.ONE_OF || vb.kind === V.ONE_OF ||
+          isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
       const unconstrained = samePath &&
         !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(vb, existing.path, incoming.path);
@@ -41059,6 +41104,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         sanitizedForEqual(diffReg.va && diffReg.va.sanitizedFor, diffReg.vb && diffReg.vb.sanitizedFor) &&
         diffReg.va.kind !== V.CONCRETE && diffReg.vb.kind !== V.CONCRETE &&
         diffReg.va.kind !== V.ONE_OF && diffReg.vb.kind !== V.ONE_OF &&
+        !isFiniteBoolTop(diffReg.va) && !isFiniteBoolTop(diffReg.vb) &&
         !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
       if (!regUnconstrained) {
@@ -41319,7 +41365,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
   // correlate with a path condition in a downstream equality check.
   const hasConcretePrimDiff = (v) => {
     if (!v || v.kind === V.BOTTOM) return false;
-    if (v.kind === V.CONCRETE || v.kind === V.ONE_OF) return true;
+    if (v.kind === V.CONCRETE || v.kind === V.ONE_OF || isFiniteBoolTop(v)) return true;
     if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
       for (let i = 0; i < v.variants.length; i++) {
         if (hasConcretePrimDiff(v.variants[i])) return true;
@@ -42170,9 +42216,13 @@ function valuePreservesOpaqueTypes(a, b) {
   const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
   const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
   let bOpaqueTypes = null;
+  let bHasPlainUntyped = false;
   for (let j = 0; j < bVars.length; j++) {
     const vb = bVars[j];
     if (!vb || vb.kind !== V.OPAQUE) continue;
+    if (isUntypedOpaque(vb) && !vb.domCell && !vb.globalName && !vb.entityId && !vb.boundCall && !vb.innerType) {
+      bHasPlainUntyped = true;
+    }
     const tns = allTypeNames(vb);
     if (tns.size > 0) {
       if (!bOpaqueTypes) bOpaqueTypes = new Set(tns);
@@ -42184,9 +42234,12 @@ function valuePreservesOpaqueTypes(a, b) {
     if (!va || va.kind !== V.OPAQUE) continue;
     const aTypes = allTypeNames(va);
     if (aTypes.size === 0) continue;
-    if (!bOpaqueTypes) return false;
+    const vaPlainAbsorbable = !!(bHasPlainUntyped &&
+      !va.symbolName && !va.domCell && !va.globalName && !va.entityId && !va.boundCall && !va.innerType);
     for (const t of aTypes) {
-      if (!bOpaqueTypes.has(t)) return false;
+      if (bOpaqueTypes && bOpaqueTypes.has(t)) continue;
+      if (vaPlainAbsorbable && PLAIN_JS_OPAQUE_TYPES.has(t)) continue;
+      return false;
     }
   }
   return true;
@@ -45073,7 +45126,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.objectOrNull && !v.notNull && !v.notArray
+    !v.objectOrNull
   );
   const isPrimSubsumingOpaque = (v, primType, allowStrPattern, sub) => !!(
     v && v.kind === V.OPAQUE &&
@@ -45095,17 +45148,18 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return null;
   };
   if (a.kind === V.CONCRETE && (a.value === null || a.value === undefined) &&
+      !(a.value === null && b.notNull) &&
       (isUntypedSubsumingOpaque(b, a) ||
-       (isPrimSubsumingOpaque(b, a.value === null ? 'null' : 'undefined', false, a) &&
-        !(a.value === null && b.notNull)))) {
+       isPrimSubsumingOpaque(b, a.value === null ? 'null' : 'undefined', false, a))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.ONE_OF && !a.typeName && Array.isArray(a.values) && a.values.length > 0 &&
+      !(b.notNull && a.values.includes(null)) &&
       (isUntypedSubsumingOpaque(b, a)
         ? a.values.every(x => primOpaqueTypeOfVal(x) !== null)
         : a.values.every(x => {
             const pt = primOpaqueTypeOfVal(x);
-            return pt !== null && !(x === null && b.notNull) && isPrimSubsumingOpaque(b, pt, false, a);
+            return pt !== null && isPrimSubsumingOpaque(b, pt, false, a);
           }))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
@@ -45732,7 +45786,8 @@ const {
   sanitizedForLeq,
   typeChainIncludes,
   isUntypedOpaque,
-  isPrimitiveOnlyOpaque,
+  PLAIN_JS_OPAQUE_TYPES,
+  isPlainJsOpaque,
   formulaHasSym,
   SEMANTIC_FACETS,
   mergeVia,
@@ -45740,8 +45795,6 @@ const {
   mergeProductFacets,
   attachProductFacets,
 } = require('./product.js');
-
-const PLAIN_JS_OPAQUE_TYPES = new Set(['String', 'Number', 'Boolean', 'Object', 'Array', 'Function']);
 
 function isPlainJsTypeNames(typeNames) {
   if (!typeNames || typeNames.size === 0) return true;
@@ -46566,7 +46619,7 @@ function disjunct(variants, provenance, db, _memo) {
             if (u.strPattern) patStrIdx.push(i);
             else plainStrIdx.push(i);
           }
-          if (pureOpaqueIdx && !u.strPattern && isPlainJsTypeNames(u.typeNames)) {
+          if (pureOpaqueIdx && !u.strPattern && !u.symbolName && isPlainJsTypeNames(u.typeNames)) {
             pureOpaqueIdx.push(i);
           }
         } else if (notArrayUntypedIdx && isPureNotArrayUntypedOpaque(u)) {
@@ -47800,8 +47853,9 @@ function widen(a, b, db, _memo, thresholds) {
       otherFinal = nextList;
     }
 
-    // Untyped plain Opaque absorbs primitive-only plain Opaques on widen
-    // (never absorbing host/DOM types whose sink/source descriptors must survive).
+    // Untyped plain Opaque absorbs plain-JS Opaques on widen (matching
+    // `typeNamesLeq` and `disjunct` Pass 0; never absorbing host/DOM types,
+    // `Global*`, `class:*`, `innerType`, or named Symbols).
     let untypedOpqIdx = -1;
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
@@ -47817,7 +47871,7 @@ function widen(a, b, db, _memo, thresholds) {
       for (let i = 0; i < otherFinal.length; i++) {
         if (i === untypedOpqIdx) continue;
         const v = otherFinal[i];
-        if (isPrimitiveOnlyOpaque(v) && !v.domCell && !v.globalName &&
+        if (isPlainJsOpaque(v) && !v.innerType && !v.domCell && !v.globalName &&
             !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern && !v.entityId) {
           const facets = mergeProductFacets(accU, v, 'widen', db, (x, y) => widen(x, y, db, memo));
           const base = opaque(facets.assumptionIds || [], null, facets.provenance, facets.labels);
@@ -125765,6 +125819,14 @@ function computeFreshExitSplits(args) {
       if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
       if (v.kind === D.V.INTERVAL) return 'number';
       if (v.kind === D.V.ONE_OF && v.typeName) return v.typeName;
+      if (v.kind === D.V.OPAQUE && v.typeName && !(v.typeNames && v.typeNames.size > 1)) {
+        if (v.typeName === 'Boolean') return 'boolean';
+        if (v.typeName === 'Number') return 'number';
+        if (v.typeName === 'String') return 'string';
+        if (v.typeName === 'BigInt') return 'bigint';
+        if (v.typeName === 'Symbol') return 'symbol';
+        if (v.typeName === 'Function') return 'function';
+      }
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
         let uniform = null;
         for (let i = 0; i < v.variants.length; i++) {
@@ -125782,6 +125844,7 @@ function computeFreshExitSplits(args) {
       if (!v) return null;
       if (v.kind === D.V.CONCRETE) return [v.value];
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) return v.values;
+      if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)) return [false, true];
       return null;
     };
     const setsDisjoint = (a, b) => {
@@ -131153,7 +131216,11 @@ function buildRecursionFrame(args) {
   const concParts = [];
   const isKnownSymbolVal = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Symbol' &&
     typeof v.symbolName === 'string' && v.symbolName.length > 0 && v.symbolName !== 'any');
-  const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && (
+  // ECMA-262 §6.1.2: pure Opaque('Boolean') is the canonical finite 2-element
+  // Boolean domain {false, true} (former OneOf([false, true])), NOT unbounded.
+  const isFiniteBoolTop = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
+    !(v.typeNames && v.typeNames.size > 1));
+  const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && !isFiniteBoolTop(v) && (
     v.kind === D.V.OPAQUE || v.kind === D.V.TOP ||
     (v.kind === D.V.INTERVAL && (!Number.isFinite(v.lo) || !Number.isFinite(v.hi)))
   ));
@@ -131608,7 +131675,7 @@ function buildRecursionFrame(args) {
       let hasUntypedOpq = false;
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
-        if (vv && !isKnownSymbolVal(vv) && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) {
+        if (vv && !isKnownSymbolVal(vv) && !isFiniteBoolTop(vv) && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) {
           hasOpaquePrim = true;
           if (isUntypedOpaque(vv)) hasUntypedOpq = true;
         }
@@ -131705,7 +131772,7 @@ function buildRecursionFrame(args) {
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
         if (!vv) continue;
-        if (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE) {
+        if (vv.kind === D.V.TOP || (vv.kind === D.V.OPAQUE && !isFiniteBoolTop(vv))) {
           hasOpq = true;
           if (isUntypedOpaque(vv)) hasUnt = true;
         } else if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Object.prototype') {
@@ -155726,6 +155793,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     const narrowed = narrowValByTruthiness(condVal, curTaken);
     if (narrowed !== condVal && !(sub && narrowed.kind === D.V.BOTTOM)) {
       state = D.refineReg(state, condReg, narrowed);
+      state = refineClosureCellIfRead(state, defs, condReg, narrowed);
     }
   }
   const seen = new Set();
@@ -156779,6 +156847,9 @@ function receiverMayBeNonOrdinary(state, recv) {
     if (!v || v.kind === D.V.BOTTOM) continue;
     if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
         v.kind === D.V.STR_PATTERN) continue;
+    if (v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) && (
+        v.typeName === 'Boolean' || v.typeName === 'Number' || v.typeName === 'String' ||
+        v.typeName === 'BigInt' || v.typeName === 'Symbol')) continue;
     if (v.kind === D.V.OBJECT && v.objId) {
       const c = state.heap ? D.overlayGetRaw(state.heap, v.objId) : null;
       if (c && c.kind !== 'Proxy') continue;
@@ -163388,23 +163459,24 @@ function narrowSingleByTruthiness(v, taken) {
     return preserveMeta(D.oneOf(FALSY_PRIMITIVES, null, v.provenance, v.labels), null);
   }
   if (v.kind === D.V.OPAQUE) {
-    if (v.typeName === 'Boolean') {
+    const singleType = !(v.typeNames && v.typeNames.size > 1);
+    if (singleType && v.typeName === 'Boolean') {
       return preserveMeta(
         D.concrete(taken, 'boolean', v.provenance, v.labels, v.assumptionIds),
         SMT.mkConst(taken)
       );
     }
     if (!taken) {
-      if (v.typeName === 'String') {
+      if (singleType && v.typeName === 'String') {
         return preserveMeta(
           D.concrete('', 'string', v.provenance, v.labels, v.assumptionIds),
           SMT.mkConst('')
         );
       }
-      if (v.typeName === 'Number') {
+      if (singleType && v.typeName === 'Number') {
         return preserveMeta(D.oneOf(FALSY_NUMBERS, 'number', v.provenance, v.labels), null);
       }
-      if (v.typeName === 'BigInt') {
+      if (singleType && v.typeName === 'BigInt') {
         return preserveMeta(D.concrete(0n, 'bigint', v.provenance, v.labels, v.assumptionIds), null);
       }
       if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId) {

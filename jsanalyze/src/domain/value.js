@@ -33,7 +33,8 @@ const {
   sanitizedForLeq,
   typeChainIncludes,
   isUntypedOpaque,
-  isPrimitiveOnlyOpaque,
+  PLAIN_JS_OPAQUE_TYPES,
+  isPlainJsOpaque,
   formulaHasSym,
   SEMANTIC_FACETS,
   mergeVia,
@@ -41,8 +42,6 @@ const {
   mergeProductFacets,
   attachProductFacets,
 } = require('./product.js');
-
-const PLAIN_JS_OPAQUE_TYPES = new Set(['String', 'Number', 'Boolean', 'Object', 'Array', 'Function']);
 
 function isPlainJsTypeNames(typeNames) {
   if (!typeNames || typeNames.size === 0) return true;
@@ -867,7 +866,7 @@ function disjunct(variants, provenance, db, _memo) {
             if (u.strPattern) patStrIdx.push(i);
             else plainStrIdx.push(i);
           }
-          if (pureOpaqueIdx && !u.strPattern && isPlainJsTypeNames(u.typeNames)) {
+          if (pureOpaqueIdx && !u.strPattern && !u.symbolName && isPlainJsTypeNames(u.typeNames)) {
             pureOpaqueIdx.push(i);
           }
         } else if (notArrayUntypedIdx && isPureNotArrayUntypedOpaque(u)) {
@@ -2101,8 +2100,9 @@ function widen(a, b, db, _memo, thresholds) {
       otherFinal = nextList;
     }
 
-    // Untyped plain Opaque absorbs primitive-only plain Opaques on widen
-    // (never absorbing host/DOM types whose sink/source descriptors must survive).
+    // Untyped plain Opaque absorbs plain-JS Opaques on widen (matching
+    // `typeNamesLeq` and `disjunct` Pass 0; never absorbing host/DOM types,
+    // `Global*`, `class:*`, `innerType`, or named Symbols).
     let untypedOpqIdx = -1;
     for (let i = 0; i < otherFinal.length; i++) {
       const v = otherFinal[i];
@@ -2118,7 +2118,7 @@ function widen(a, b, db, _memo, thresholds) {
       for (let i = 0; i < otherFinal.length; i++) {
         if (i === untypedOpqIdx) continue;
         const v = otherFinal[i];
-        if (isPrimitiveOnlyOpaque(v) && !v.domCell && !v.globalName &&
+        if (isPlainJsOpaque(v) && !v.innerType && !v.domCell && !v.globalName &&
             !v.resolutionValue && !v.rejectionValue && !v.boundCall && !v.strPattern && !v.entityId) {
           const facets = mergeProductFacets(accU, v, 'widen', db, (x, y) => widen(x, y, db, memo));
           const base = opaque(facets.assumptionIds || [], null, facets.provenance, facets.labels);

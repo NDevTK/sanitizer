@@ -22,6 +22,8 @@ const {
   sanitizedForLeq,
   formulaHasSym,
   allTypeNames,
+  PLAIN_JS_OPAQUE_TYPES,
+  isUntypedOpaque,
 } = require('./product.js');
 const {
   CELL_VALUE_MAPS,
@@ -458,6 +460,13 @@ function tryMergeVariantStates(existing, incoming, opts) {
     return !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
       !hasPathConstrainedFormula(vb, existing.path, incoming.path);
   };
+  // ECMA-262 §6.1.2: pure Opaque('Boolean') is the canonical finite 2-element
+  // Boolean domain {false, true} (former OneOf([false, true])), so control-flow
+  // and merge guards must treat it as a finite primitive set, NOT as an
+  // unbounded non-discriminating opaque value.
+  const isFiniteBoolTop = (v) => !!(
+    v && v.kind === V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)
+  );
   const hasConcretePrimVal = (v, ignoreUndef) => {
     if (!v || v.kind === V.BOTTOM) return false;
     if (v.kind === V.CONCRETE) return !(ignoreUndef && v.value === undefined);
@@ -465,6 +474,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       if (!ignoreUndef) return true;
       return Array.isArray(v.values) && v.values.some(x => x !== undefined);
     }
+    if (isFiniteBoolTop(v)) return true;
     if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
       for (let i = 0; i < v.variants.length; i++) {
         if (hasConcretePrimVal(v.variants[i], ignoreUndef)) return true;
@@ -491,7 +501,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
         if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
         if (cur.kind === V.OPAQUE) {
-          if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return null;
+          if (isFiniteBoolTop(cur) || cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return null;
           continue;
         }
         if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return null;
@@ -527,7 +537,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         }
         if (cur.kind === V.CONCRETE && cur.value === undefined) continue;
         if (cur.kind === V.OPAQUE) {
-          if (cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return false;
+          if (isFiniteBoolTop(cur) || cur.domCell || cur.boundCall || cur._promiseBox || valueCallabilityTag(cur, typeDB) === 'fn') return false;
           continue;
         }
         if (cur.kind !== V.OBJECT || !cur.objId || typeof cur.objId !== 'string') return false;
@@ -665,6 +675,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (va && vb && va.kind === V.OPAQUE && vb.kind === V.OPAQUE &&
+        !isFiniteBoolTop(va) && !isFiniteBoolTop(vb) &&
         !va.domCell && !vb.domCell && !va.boundCall && !vb.boundCall &&
         !va._promiseBox && !vb._promiseBox && !va.strPattern && !vb.strPattern &&
         !!va.jsonDecoded === !!vb.jsonDecoded && !!va.jsonOrProto === !!vb.jsonOrProto &&
@@ -673,7 +684,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (va && vb && (leq(va, vb) || leq(vb, va))) {
       const big = leq(va, vb) ? vb : va;
-      if (big.kind === V.OPAQUE && !big.domCell && !big.boundCall && !big._promiseBox &&
+      if (big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
+          !big.domCell && !big.boundCall && !big._promiseBox &&
           !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
           truthiness(big) === null) {
         return true;
@@ -696,7 +708,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
       if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
-          va.kind === V.ONE_OF || vb.kind === V.ONE_OF) return false;
+          va.kind === V.ONE_OF || vb.kind === V.ONE_OF ||
+          isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
       const unconstrained = samePath &&
         !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(vb, existing.path, incoming.path);
@@ -866,6 +879,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         sanitizedForEqual(diffReg.va && diffReg.va.sanitizedFor, diffReg.vb && diffReg.vb.sanitizedFor) &&
         diffReg.va.kind !== V.CONCRETE && diffReg.vb.kind !== V.CONCRETE &&
         diffReg.va.kind !== V.ONE_OF && diffReg.vb.kind !== V.ONE_OF &&
+        !isFiniteBoolTop(diffReg.va) && !isFiniteBoolTop(diffReg.vb) &&
         !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
       if (!regUnconstrained) {
@@ -1126,7 +1140,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
   // correlate with a path condition in a downstream equality check.
   const hasConcretePrimDiff = (v) => {
     if (!v || v.kind === V.BOTTOM) return false;
-    if (v.kind === V.CONCRETE || v.kind === V.ONE_OF) return true;
+    if (v.kind === V.CONCRETE || v.kind === V.ONE_OF || isFiniteBoolTop(v)) return true;
     if (v.kind === V.DISJUNCT && Array.isArray(v.variants)) {
       for (let i = 0; i < v.variants.length; i++) {
         if (hasConcretePrimDiff(v.variants[i])) return true;
@@ -1977,9 +1991,13 @@ function valuePreservesOpaqueTypes(a, b) {
   const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
   const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
   let bOpaqueTypes = null;
+  let bHasPlainUntyped = false;
   for (let j = 0; j < bVars.length; j++) {
     const vb = bVars[j];
     if (!vb || vb.kind !== V.OPAQUE) continue;
+    if (isUntypedOpaque(vb) && !vb.domCell && !vb.globalName && !vb.entityId && !vb.boundCall && !vb.innerType) {
+      bHasPlainUntyped = true;
+    }
     const tns = allTypeNames(vb);
     if (tns.size > 0) {
       if (!bOpaqueTypes) bOpaqueTypes = new Set(tns);
@@ -1991,9 +2009,12 @@ function valuePreservesOpaqueTypes(a, b) {
     if (!va || va.kind !== V.OPAQUE) continue;
     const aTypes = allTypeNames(va);
     if (aTypes.size === 0) continue;
-    if (!bOpaqueTypes) return false;
+    const vaPlainAbsorbable = !!(bHasPlainUntyped &&
+      !va.symbolName && !va.domCell && !va.globalName && !va.entityId && !va.boundCall && !va.innerType);
     for (const t of aTypes) {
-      if (!bOpaqueTypes.has(t)) return false;
+      if (bOpaqueTypes && bOpaqueTypes.has(t)) continue;
+      if (vaPlainAbsorbable && PLAIN_JS_OPAQUE_TYPES.has(t)) continue;
+      return false;
     }
   }
   return true;

@@ -389,6 +389,41 @@ const tests = [
       assertEqual(neqFalse.value, true);
     },
   },
+  {
+    name: 'lattice soundness: plain-JS Opaques satisfy a <= widen(a, b) with untyped Opaque while DOM subtypes stay distinct',
+    fn: () => {
+      const lbl = new Set(['argv']);
+      const oNotNull = Object.freeze(Object.assign({}, D.opaque([], null, null, lbl), { notNull: true }));
+      const oNFO = Object.freeze(Object.assign({}, D.opaque([], 'Object', null, lbl), { typeNames: D.freezeSet(['Number', 'Function', 'Object']) }));
+      const oNull = D.opaque([], null, null, lbl);
+      const oFnJp = Object.freeze(Object.assign({}, D.opaque([], 'Function', null), { jsonOrProto: true }));
+      const oFOJp = Object.freeze(Object.assign({}, D.opaque([], 'Object', null, lbl), { jsonOrProto: true, notArray: true, typeNames: D.freezeSet(['Function', 'Object']) }));
+      const oldD = D.disjunct([oNotNull, oNFO]);
+      const newD = D.disjunct([oNull, oFnJp, oFOJp]);
+      const widened = D.widen(oldD, newD);
+      assertEqual(D.leq(oldD, widened, null, null, true), true, 'a <= widen(a, b) must hold');
+      assertEqual(D.leq(newD, widened, null, null, true), true, 'b <= widen(a, b) must hold');
+      // Plain-JS Opaque subsumed by untyped Opaque(null) matches disjunct Pass 0.
+      const oPlainMulti = D.withTypeNames(D.opaque([], 'Object', null, lbl), new Set(['Object', 'Array']));
+      const folded = D.disjunct([oNull, oPlainMulti]);
+      assertEqual(D.leq(oPlainMulti, folded, null, null, true), true, 'x <= disjunct([x, y]) must hold');
+      // Non-null primitives are subsumed by Opaque(null, notNull: true); null is not.
+      assertEqual(D.leq(D.interval(0, 10), oNotNull), true, 'Interval <= Opaque(null, notNull)');
+      assertEqual(D.leq(D.concrete(null, 'null'), oNotNull), false, 'null must not be <= Opaque(null, notNull)');
+      // DOM/WebIDL subtypes and named Symbols must NEVER be subsumed by untyped Opaque(null).
+      assertEqual(D.leq(D.opaque([], 'HTMLScriptElement'), D.opaque([], null)), false);
+      const symIter = Object.freeze(Object.assign({}, D.opaque([], 'Symbol'), { symbolName: 'iterator' }));
+      assertEqual(D.leq(symIter, D.opaque([], null)), false);
+      // Finite Opaque('Boolean') on a ctrlReg must NOT merge with Concrete(false) alongside a second differing live reg.
+      const sFalse = D.setReg(D.setReg(D.createState(), '%flag', D.concrete(false, 'boolean')), '%x', D.concrete('a', 'string'));
+      const sBool = D.setReg(D.setReg(D.createState(), '%flag', D.opaque([], 'Boolean')), '%x', D.concrete('b', 'string'));
+      const merged = D.tryMergeVariantStates(sFalse, sBool, {
+        liveRegs: new Set(['%flag', '%x']),
+        ctrlRegs: new Set(['%flag']),
+      });
+      assertEqual(merged, null, 'Concrete(false) vs Opaque(Boolean) on ctrlReg must not merge unrelated siblings');
+    },
+  },
 ];
 
 module.exports = { tests };

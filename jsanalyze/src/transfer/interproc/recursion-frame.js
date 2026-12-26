@@ -24,7 +24,11 @@ function buildRecursionFrame(args) {
   const concParts = [];
   const isKnownSymbolVal = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Symbol' &&
     typeof v.symbolName === 'string' && v.symbolName.length > 0 && v.symbolName !== 'any');
-  const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && (
+  // ECMA-262 §6.1.2: pure Opaque('Boolean') is the canonical finite 2-element
+  // Boolean domain {false, true} (former OneOf([false, true])), NOT unbounded.
+  const isFiniteBoolTop = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
+    !(v.typeNames && v.typeNames.size > 1));
+  const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && !isFiniteBoolTop(v) && (
     v.kind === D.V.OPAQUE || v.kind === D.V.TOP ||
     (v.kind === D.V.INTERVAL && (!Number.isFinite(v.lo) || !Number.isFinite(v.hi)))
   ));
@@ -479,7 +483,7 @@ function buildRecursionFrame(args) {
       let hasUntypedOpq = false;
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
-        if (vv && !isKnownSymbolVal(vv) && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) {
+        if (vv && !isKnownSymbolVal(vv) && !isFiniteBoolTop(vv) && (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE)) {
           hasOpaquePrim = true;
           if (isUntypedOpaque(vv)) hasUntypedOpq = true;
         }
@@ -576,7 +580,7 @@ function buildRecursionFrame(args) {
       for (let vi = 0; vi < v.variants.length; vi++) {
         const vv = v.variants[vi];
         if (!vv) continue;
-        if (vv.kind === D.V.TOP || vv.kind === D.V.OPAQUE) {
+        if (vv.kind === D.V.TOP || (vv.kind === D.V.OPAQUE && !isFiniteBoolTop(vv))) {
           hasOpq = true;
           if (isUntypedOpaque(vv)) hasUnt = true;
         } else if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Object.prototype') {

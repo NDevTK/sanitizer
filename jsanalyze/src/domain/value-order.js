@@ -385,7 +385,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.objectOrNull && !v.notNull && !v.notArray
+    !v.objectOrNull
   );
   const isPrimSubsumingOpaque = (v, primType, allowStrPattern, sub) => !!(
     v && v.kind === V.OPAQUE &&
@@ -407,17 +407,18 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return null;
   };
   if (a.kind === V.CONCRETE && (a.value === null || a.value === undefined) &&
+      !(a.value === null && b.notNull) &&
       (isUntypedSubsumingOpaque(b, a) ||
-       (isPrimSubsumingOpaque(b, a.value === null ? 'null' : 'undefined', false, a) &&
-        !(a.value === null && b.notNull)))) {
+       isPrimSubsumingOpaque(b, a.value === null ? 'null' : 'undefined', false, a))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.ONE_OF && !a.typeName && Array.isArray(a.values) && a.values.length > 0 &&
+      !(b.notNull && a.values.includes(null)) &&
       (isUntypedSubsumingOpaque(b, a)
         ? a.values.every(x => primOpaqueTypeOfVal(x) !== null)
         : a.values.every(x => {
             const pt = primOpaqueTypeOfVal(x);
-            return pt !== null && !(x === null && b.notNull) && isPrimSubsumingOpaque(b, pt, false, a);
+            return pt !== null && isPrimSubsumingOpaque(b, pt, false, a);
           }))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }

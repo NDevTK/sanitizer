@@ -758,22 +758,34 @@ function withTypeNames(v, names) {
   return Object.freeze(copy);
 }
 
-function isUntypedOpaque(v) {
-  return !!(v && v.kind === V.OPAQUE && !v.typeName && (!v.typeNames || v.typeNames.size === 0));
+// Plain ECMAScript built-in value types that carry no DOM/WebIDL sink/source
+// descriptors of their own. Untyped `Opaque(null)` soundly subsumes plain-JS
+// Opaques (never DOM/WebIDL host types, `Global*` ctors, or `class:*` types).
+const PLAIN_JS_OPAQUE_TYPES = freezeSet([
+  'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Object', 'Array', 'Function',
+]);
+
+function isPlainJsTypeName(tn) {
+  return typeof tn === 'string' && PLAIN_JS_OPAQUE_TYPES.has(tn);
 }
 
-function isPrimitiveOnlyOpaque(v) {
+function isPlainJsOpaque(v) {
   if (!v || v.kind !== V.OPAQUE) return false;
+  if (v.symbolName) return false;
   if (v.typeName) {
-    if (!isPrimitiveTypeName(v.typeName)) return false;
+    if (!PLAIN_JS_OPAQUE_TYPES.has(v.typeName)) return false;
     if (v.typeNames && v.typeNames.size > 0) {
-      for (const t of v.typeNames) if (!isPrimitiveTypeName(t)) return false;
+      for (const t of v.typeNames) if (!PLAIN_JS_OPAQUE_TYPES.has(t)) return false;
     }
     return true;
   }
   if (!v.typeNames || v.typeNames.size === 0) return false;
-  for (const t of v.typeNames) if (!isPrimitiveTypeName(t)) return false;
+  for (const t of v.typeNames) if (!PLAIN_JS_OPAQUE_TYPES.has(t)) return false;
   return true;
+}
+
+function isUntypedOpaque(v) {
+  return !!(v && v.kind === V.OPAQUE && !v.typeName && (!v.typeNames || v.typeNames.size === 0));
 }
 
 // Compute the covariant nominal type set merging `a` and `b`.
@@ -781,8 +793,10 @@ function isPrimitiveOnlyOpaque(v) {
 // TypeDB ancestor, the LUB supertype is also included so both the common
 // supertype and every concrete subtype are preserved.
 function mergeTypeNames(a, b, db) {
-  if ((isUntypedOpaque(a) && isPrimitiveOnlyOpaque(b)) ||
-      (isUntypedOpaque(b) && isPrimitiveOnlyOpaque(a))) {
+  const plainAbsorbable = (x) => !!(isPlainJsOpaque(x) &&
+    !x.domCell && !x.globalName && !x.entityId && !x.boundCall && !x.innerType);
+  if ((isUntypedOpaque(a) && plainAbsorbable(b)) ||
+      (isUntypedOpaque(b) && plainAbsorbable(a))) {
     return EMPTY_TYPE_NAMES;
   }
   if (a && b && a.kind !== V.DISJUNCT && b.kind !== V.DISJUNCT &&
@@ -818,9 +832,10 @@ function mergeTypeNames(a, b, db) {
 
 // Product-lattice ordering on (primary typeName, covariant typeNames):
 //   a ⊑ b iff:
-//     1. Primary type: on OPAQUE, untyped subsumes primitive-only opaques (not
-//        host/object types), untyped is never subsumed by typed/typeNames-restricted
-//        opaques, and a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
+//     1. Primary type: on OPAQUE, untyped subsumes plain-JS opaques (never
+//        host/DOM types, `Global*`, `class:*`, or named Symbols), untyped is
+//        never subsumed by typed/typeNames-restricted opaques, and
+//        a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
 //     2. Covariant set: if `a.typeNames` is present, `a.typeNames ⊆ b.typeNames`.
 function typeNamesLeq(a, b, db) {
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
@@ -828,12 +843,14 @@ function typeNamesLeq(a, b, db) {
     const bUntyped = isUntypedOpaque(b);
     if (aUntyped) return bUntyped;
     if (bUntyped) {
-      return !!(isPrimitiveOnlyOpaque(a) &&
-        !b.domCell && !b.globalName && !b.entityId && !b.boundCall);
+      return !!(isPlainJsOpaque(a) &&
+        !a.domCell && !a.globalName && !a.entityId && !a.boundCall && !a.innerType &&
+        !b.domCell && !b.globalName && !b.entityId && !b.boundCall && !b.innerType);
     }
     if (a.typeName && !b.typeName) {
-      if (!(isPrimitiveTypeName(a.typeName) && b.typeNames && b.typeNames.has(a.typeName) &&
-            !b.domCell && !b.globalName && !b.entityId && !b.boundCall)) {
+      if (!(isPlainJsTypeName(a.typeName) && b.typeNames && b.typeNames.has(a.typeName) &&
+            !a.domCell && !a.globalName && !a.entityId && !a.boundCall && !a.innerType &&
+            !b.domCell && !b.globalName && !b.entityId && !b.boundCall && !b.innerType)) {
         return false;
       }
     }
@@ -1817,7 +1834,14 @@ const SEMANTIC_FACETS = Object.freeze({
         }
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === V.OPAQUE) {
-          return !!(v.notArray || (v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy'));
+          if (v.notArray) return true;
+          if (v.typeNames && v.typeNames.size > 0) {
+            for (const tn of v.typeNames) {
+              if (tn === 'Object' || tn === 'Array' || tn === 'Proxy') return false;
+            }
+            return true;
+          }
+          return !!(v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy');
         }
         return false;
       };
@@ -1834,7 +1858,14 @@ const SEMANTIC_FACETS = Object.freeze({
         }
         if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === V.OPAQUE) {
-          return !!(v.notArray || (v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy'));
+          if (v.notArray) return true;
+          if (v.typeNames && v.typeNames.size > 0) {
+            for (const tn of v.typeNames) {
+              if (tn === 'Object' || tn === 'Array' || tn === 'Proxy') return false;
+            }
+            return true;
+          }
+          return !!(v.typeName && v.typeName !== 'Object' && v.typeName !== 'Array' && v.typeName !== 'Proxy');
         }
         return false;
       };
@@ -2985,8 +3016,9 @@ module.exports = {
   typeChainIncludes,
   typeNameToTypeof,
   isPrimitiveTypeName,
+  PLAIN_JS_OPAQUE_TYPES,
+  isPlainJsOpaque,
   isUntypedOpaque,
-  isPrimitiveOnlyOpaque,
   hasTypeInDB,
   allTypeNames,
   withTypeNames,

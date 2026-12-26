@@ -353,23 +353,24 @@ function narrowSingleByTruthiness(v, taken) {
     return preserveMeta(D.oneOf(FALSY_PRIMITIVES, null, v.provenance, v.labels), null);
   }
   if (v.kind === D.V.OPAQUE) {
-    if (v.typeName === 'Boolean') {
+    const singleType = !(v.typeNames && v.typeNames.size > 1);
+    if (singleType && v.typeName === 'Boolean') {
       return preserveMeta(
         D.concrete(taken, 'boolean', v.provenance, v.labels, v.assumptionIds),
         SMT.mkConst(taken)
       );
     }
     if (!taken) {
-      if (v.typeName === 'String') {
+      if (singleType && v.typeName === 'String') {
         return preserveMeta(
           D.concrete('', 'string', v.provenance, v.labels, v.assumptionIds),
           SMT.mkConst('')
         );
       }
-      if (v.typeName === 'Number') {
+      if (singleType && v.typeName === 'Number') {
         return preserveMeta(D.oneOf(FALSY_NUMBERS, 'number', v.provenance, v.labels), null);
       }
-      if (v.typeName === 'BigInt') {
+      if (singleType && v.typeName === 'BigInt') {
         return preserveMeta(D.concrete(0n, 'bigint', v.provenance, v.labels, v.assumptionIds), null);
       }
       if (!v.typeName && !v.domCell && !v.boundCall && !v.entityId) {

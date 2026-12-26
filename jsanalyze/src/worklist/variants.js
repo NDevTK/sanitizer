@@ -673,6 +673,9 @@ function receiverMayBeNonOrdinary(state, recv) {
     if (!v || v.kind === D.V.BOTTOM) continue;
     if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL ||
         v.kind === D.V.STR_PATTERN) continue;
+    if (v.kind === D.V.OPAQUE && !(v.typeNames && v.typeNames.size > 1) && (
+        v.typeName === 'Boolean' || v.typeName === 'Number' || v.typeName === 'String' ||
+        v.typeName === 'BigInt' || v.typeName === 'Symbol')) continue;
     if (v.kind === D.V.OBJECT && v.objId) {
       const c = state.heap ? D.overlayGetRaw(state.heap, v.objId) : null;
       if (c && c.kind !== 'Proxy') continue;

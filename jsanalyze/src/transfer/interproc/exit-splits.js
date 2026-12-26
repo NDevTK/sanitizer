@@ -322,6 +322,14 @@ function computeFreshExitSplits(args) {
       if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD) return 'function';
       if (v.kind === D.V.INTERVAL) return 'number';
       if (v.kind === D.V.ONE_OF && v.typeName) return v.typeName;
+      if (v.kind === D.V.OPAQUE && v.typeName && !(v.typeNames && v.typeNames.size > 1)) {
+        if (v.typeName === 'Boolean') return 'boolean';
+        if (v.typeName === 'Number') return 'number';
+        if (v.typeName === 'String') return 'string';
+        if (v.typeName === 'BigInt') return 'bigint';
+        if (v.typeName === 'Symbol') return 'symbol';
+        if (v.typeName === 'Function') return 'function';
+      }
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
         let uniform = null;
         for (let i = 0; i < v.variants.length; i++) {
@@ -339,6 +347,7 @@ function computeFreshExitSplits(args) {
       if (!v) return null;
       if (v.kind === D.V.CONCRETE) return [v.value];
       if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) return v.values;
+      if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)) return [false, true];
       return null;
     };
     const setsDisjoint = (a, b) => {
