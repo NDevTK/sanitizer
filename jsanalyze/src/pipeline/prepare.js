@@ -297,6 +297,116 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
   return null;
 }
 
+// Iterative CSS `@import` scanner (skips comments and string literals) so
+// opt-in external fetching can transitively load imported stylesheets without
+// recursion or hidden caps.
+function extractCssImports(cssText) {
+  const s = String(cssText || '');
+  const n = s.length;
+  const imports = [];
+  if (s.indexOf('@') < 0) return imports;
+  let i = 0;
+
+  const isIdentCode = (c) =>
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
+
+  const skipWsAndComments = () => {
+    while (i < n) {
+      const ch = s[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+        i++;
+        continue;
+      }
+      if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+        const end = s.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      break;
+    }
+  };
+
+  const readCssString = () => {
+    const quote = s[i++];
+    let out = '';
+    while (i < n) {
+      const ch = s[i++];
+      if (ch === '\\') {
+        if (i < n) out += s[i++];
+        continue;
+      }
+      if (ch === quote) break;
+      out += ch;
+    }
+    return out;
+  };
+
+  const readUrlArg = () => {
+    skipWsAndComments();
+    if (i >= n) return null;
+    let raw = '';
+    if (s[i] === '"' || s[i] === "'") {
+      raw = readCssString();
+      skipWsAndComments();
+      if (i < n && s[i] === ')') i++;
+      else {
+        const closeIdx = s.indexOf(')', i);
+        i = closeIdx < 0 ? n : closeIdx + 1;
+      }
+    } else {
+      while (i < n) {
+        const ch = s[i];
+        if (ch === ')') { i++; break; }
+        if (ch === '\\' && i + 1 < n) { raw += s[i + 1]; i += 2; continue; }
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+          skipWsAndComments();
+          if (i < n && s[i] === ')') i++;
+          break;
+        }
+        raw += ch;
+        i++;
+      }
+    }
+    const trimmed = raw.trim();
+    return trimmed || null;
+  };
+
+  while (i < n) {
+    const ch = s[i];
+    if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      readCssString();
+      continue;
+    }
+    if (ch === '@') {
+      const start = i + 1;
+      let j = start;
+      while (j < n && isIdentCode(s.charCodeAt(j))) j++;
+      const atName = s.slice(start, j).toLowerCase();
+      i = j;
+      if (atName === 'import') {
+        skipWsAndComments();
+        if (i < n && (s[i] === '"' || s[i] === "'")) {
+          const imp = readCssString().trim();
+          if (imp) imports.push(imp);
+        } else if (i + 4 <= n && s.slice(i, i + 4).toLowerCase() === 'url(') {
+          i += 4;
+          const imp = readUrlArg();
+          if (imp) imports.push(imp);
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return imports;
+}
+
 // Scan top-level static ES `import` / `export ... from` specifiers using the
 // parser's own token stream (`createTokenStream`) so minified forms
 // (`import{a}from"..."`, `import*as x from"..."`, `export{a}from"..."`),
@@ -1252,6 +1362,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
   const htmlModuleGroups = Object.create(null);
   const htmlImportMapsByFile = Object.create(null);
   const pendingExternalScripts = [];
+  const pendingExternalStylesheets = [];
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
   let hasImportMap = false;
@@ -1385,6 +1496,48 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       if (t.tagName === 'base' && !t.ns && doc.baseHref === null) {
         const hrefAttr = t.attrs.find(a => a.name === 'href');
         if (hrefAttr) doc.baseHref = String(hrefAttr.value);
+      }
+      if (t.tagName === 'link' && !t.ns && htmlResources) {
+        const relAttr = t.attrs.find(a => a.name === 'rel');
+        const hrefAttr = t.attrs.find(a => a.name === 'href');
+        if (relAttr && hrefAttr && hrefAttr.value) {
+          const relTokens = String(relAttr.value || '').toLowerCase().trim().split(/\s+/);
+          if (relTokens.includes('stylesheet')) {
+            const cssSite = {
+              file: filename,
+              pos: siteTok.start || 0,
+              endPos: siteTok.end || siteTok.start || 0,
+              line: linesBeforeTag + 1,
+              col: 0,
+            };
+            const target = scriptUrlWithBase(filename, doc.baseHref, hrefAttr.value);
+            const resolved = target.file !== null
+              ? resolveLocalScriptPath(target.file, hrefAttr.value, files)
+              : null;
+            if (resolved) {
+              htmlResources.stylesheets.push({
+                url: hrefAttr.value,
+                resolvedUrl: null,
+                resolvedPath: resolved,
+                fromFile: filename,
+                kind: 'html-stylesheet',
+                status: 'local',
+                error: null,
+                site: cssSite,
+              });
+            } else {
+              const cssRecordIdx = htmlResources.stylesheets.length;
+              htmlResources.stylesheets.push(null);
+              pendingExternalStylesheets.push({
+                filename,
+                targetUrl: target.url,
+                hrefValue: hrefAttr.value,
+                cssSite,
+                cssRecordIdx,
+              });
+            }
+          }
+        }
       }
       if (t.tagName === 'script' && t.ns !== 'mathml') {
         // An SVG <script> names its external file with (xlink:)href;
@@ -1592,6 +1745,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
     htmlImportMapsByFile,
     importMap,
     pendingExternalScripts,
+    pendingExternalStylesheets,
   };
 }
 
@@ -1704,6 +1858,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     htmlImportMapsByFile,
     importMap,
     pendingExternalScripts,
+    pendingExternalStylesheets,
   } = local;
 
   const resolvedByPendingIdx = new Map();
@@ -1769,6 +1924,138 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   }
   finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx);
   finalizeHtmlScriptGroups(htmlModuleGroups, resolvedByPendingIdx);
+
+  // Fetch opt-in external `<link rel="stylesheet">` resources and transitive
+  // CSS `@import` rules so CSP derivation sees `data:` images, `@font-face`
+  // font origins, background `url(...)` origins, and imported stylesheets with
+  // exact stylesheet-relative URL resolution. Missing stylesheets never raise
+  // JS `EXTERNAL_MODULE` soundness assumptions.
+  if (trace.htmlResources) {
+    const seenCssUrls = new Set();
+    const cssImportQueue = [];
+    for (let ci = 0; ci < trace.htmlResources.cssTexts.length; ci++) {
+      const entry = trace.htmlResources.cssTexts[ci];
+      if (!entry || entry.source === 'html-inline-style' || !entry.css) continue;
+      cssImportQueue.push({
+        css: entry.css,
+        fromFile: (entry.site && entry.site.file) || '',
+        site: entry.site || null,
+      });
+    }
+    if (pendingExternalStylesheets.length > 0) {
+      const outcomes = await Promise.all(pendingExternalStylesheets.map((p) =>
+        externalLoader.resolveAndLoad(p.targetUrl, {
+          fromFile: p.filename,
+          kind: 'html-stylesheet',
+          isModule: false,
+        })
+      ));
+      for (let pi = 0; pi < pendingExternalStylesheets.length; pi++) {
+        const p = pendingExternalStylesheets[pi];
+        const outcome = outcomes[pi];
+        const resolvedUrl = (outcome && outcome.resolvedUrl) || null;
+        if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
+          const cssKey = resolvedUrl || p.targetUrl || p.hrefValue;
+          trace.htmlResources.stylesheets[p.cssRecordIdx] = {
+            url: p.hrefValue,
+            resolvedUrl,
+            resolvedPath: null,
+            fromFile: p.filename,
+            kind: 'html-stylesheet',
+            status: 'fetched',
+            error: null,
+            site: p.cssSite,
+          };
+          if (!seenCssUrls.has(cssKey)) {
+            seenCssUrls.add(cssKey);
+            trace.htmlResources.cssTexts.push({
+              css: outcome.source,
+              site: p.cssSite,
+              source: 'external-css',
+              baseUrl: resolvedUrl || p.targetUrl,
+            });
+            cssImportQueue.push({
+              css: outcome.source,
+              fromFile: resolvedUrl || p.targetUrl || p.filename,
+              site: p.cssSite,
+            });
+          }
+        } else {
+          trace.htmlResources.stylesheets[p.cssRecordIdx] = {
+            url: p.hrefValue,
+            resolvedUrl,
+            resolvedPath: null,
+            fromFile: p.filename,
+            kind: 'html-stylesheet',
+            status: (outcome && outcome.status) || 'external',
+            error: (outcome && outcome.error) || null,
+            site: p.cssSite,
+          };
+        }
+      }
+    }
+    if (externalLoader.enabled) {
+      for (let qi = 0; qi < cssImportQueue.length; qi++) {
+        const cur = cssImportQueue[qi];
+        const imports = extractCssImports(cur.css);
+        for (let ii = 0; ii < imports.length; ii++) {
+          const impUrl = imports[ii];
+          if (!impUrl) continue;
+          if (cur.fromFile && !/^https?:\/\//i.test(cur.fromFile) &&
+              resolveLocalScriptPath(cur.fromFile, impUrl, files)) {
+            continue;
+          }
+          const preKey = cur.fromFile + '\0' + impUrl;
+          if (seenCssUrls.has(preKey)) continue;
+          seenCssUrls.add(preKey);
+          const outcome = await externalLoader.resolveAndLoad(impUrl, {
+            fromFile: cur.fromFile,
+            kind: 'css-import',
+            isModule: false,
+          });
+          const resolvedUrl = (outcome && outcome.resolvedUrl) || null;
+          if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
+            const cssKey = resolvedUrl || impUrl;
+            trace.htmlResources.stylesheets.push({
+              url: impUrl,
+              resolvedUrl,
+              resolvedPath: null,
+              fromFile: cur.fromFile,
+              kind: 'css-import',
+              status: 'fetched',
+              error: null,
+              site: cur.site,
+            });
+            if (!seenCssUrls.has(cssKey)) {
+              seenCssUrls.add(cssKey);
+              trace.htmlResources.cssTexts.push({
+                css: outcome.source,
+                site: cur.site,
+                source: 'css-import',
+                baseUrl: resolvedUrl || impUrl,
+              });
+              cssImportQueue.push({
+                css: outcome.source,
+                fromFile: resolvedUrl || impUrl,
+                site: cur.site,
+              });
+            }
+          } else if (outcome && outcome.status !== 'external') {
+            trace.htmlResources.stylesheets.push({
+              url: impUrl,
+              resolvedUrl,
+              resolvedPath: null,
+              fromFile: cur.fromFile,
+              kind: 'css-import',
+              status: outcome.status,
+              error: outcome.error || null,
+              site: cur.site,
+            });
+          }
+        }
+      }
+    }
+  }
 
   // Resolve static ES `import` / `export ... from` and (in `platform: 'node'`)
   // CommonJS `require('...')` specifiers that are not in `workingFiles` or

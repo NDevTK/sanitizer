@@ -119,6 +119,86 @@ const tests = [
       assert(!(pClean.warnings || []).some(w => w.code === 'tainted-csp-directive'), 'clean static script-src must not emit tainted-csp-directive warning');
     },
   },
+  {
+    name: 'csp: opt-in fetchExternal fetches external stylesheets and transitive @import with stylesheet-relative URL resolution',
+    fn: async () => {
+      const { analyze, REASONS } = require('../src/index.js');
+      const routes = {
+        'https://app.example/assets/app.css':
+          '@import "https://cdn.fonts.example/css/theme.css";\n' +
+          '.check { background-image: url("data:image/svg+xml,%3Csvg%3E%3C/svg%3E"); }',
+        'https://cdn.fonts.example/css/theme.css':
+          '@import "./extra.css";\n' +
+          '@font-face { font-family: Inter; src: url("../files/inter.woff2"); }',
+        'https://cdn.fonts.example/css/extra.css':
+          '@import "./theme.css";\n' +
+          '.hero { background: url("images/hero.png"); }',
+      };
+      const fetched = [];
+      const mockFetch = async (url) => {
+        fetched.push(url);
+        if (Object.prototype.hasOwnProperty.call(routes, url)) {
+          return {
+            ok: true,
+            status: 200,
+            url,
+            headers: { get: (h) => (String(h).toLowerCase() === 'content-type' ? 'text/css; charset=utf-8' : null) },
+            text: async () => routes[url],
+          };
+        }
+        return { ok: false, status: 404, url, headers: { get: () => 'text/plain' }, text: async () => 'Not Found' };
+      };
+      const html = '<!doctype html><html><head>' +
+        '<link rel="stylesheet" href="/assets/app.css">' +
+        '</head><body><p>ok</p></body></html>';
+
+      // 1. Offline by default: zero fetches, stylesheets recorded as external, zero EXTERNAL_MODULE assumptions.
+      const offlineTrace = await analyze({ 'index.html': html }, { contextUrl: 'https://app.example/' });
+      assertEqual(fetched.length, 0, 'offline mode must not fetch external stylesheets');
+      assertEqual(offlineTrace.htmlResources.stylesheets.length, 1);
+      assertEqual(offlineTrace.htmlResources.stylesheets[0].status, 'external');
+      assertEqual(offlineTrace.assumptions.filter(a => a.reason === REASONS.EXTERNAL_MODULE).length, 0,
+        'missing external stylesheet must not raise JS EXTERNAL_MODULE assumption');
+
+      // 2. Opt-in fetchExternal: loads app.css -> theme.css -> extra.css (terminating on cycle).
+      const onlineTrace = await analyze({ 'index.html': html }, {
+        contextUrl: 'https://app.example/',
+        fetchExternal: { fetch: mockFetch },
+      });
+      assertEqual(fetched.length, 3, 'fetched app.css, theme.css, and extra.css once each: ' + JSON.stringify(fetched));
+      const policy = csp.fromTrace(onlineTrace, { contextUrl: 'https://app.example/' });
+      assert(policy['img-src'].includes('data:'),
+        'data: SVG from fetched app.css must appear in img-src: ' + JSON.stringify(policy['img-src']));
+      assert(policy['style-src'].includes('https://cdn.fonts.example'),
+        '@import origin from fetched CSS must appear in style-src: ' + JSON.stringify(policy['style-src']));
+      assert(policy['font-src'].includes('https://cdn.fonts.example'),
+        'relative @font-face url(../files/inter.woff2) must resolve against stylesheet URL: ' + JSON.stringify(policy['font-src']));
+      assert(policy['img-src'].includes('https://cdn.fonts.example'),
+        'relative url(images/hero.png) in imported CDN CSS must resolve against stylesheet URL: ' + JSON.stringify(policy['img-src']));
+    },
+  },
+  {
+    name: 'csp: mixed same-origin and cross-origin frame-src/worker-src/object-src preserve self',
+    fn: async () => {
+      const policy = await csp.derive({
+        'index.html':
+          '<iframe src="/embed/local.html"></iframe>' +
+          '<iframe src="https://player.example.com/v/1"></iframe>' +
+          '<object data="/docs/spec.pdf"></object>' +
+          '<object data="https://cdn.example.com/a.swf"></object>' +
+          '<script src="app.js"></script>',
+        'app.js':
+          'new Worker("/sw.js");\n' +
+          'new Worker("https://workers.example.com/bg.js");\n',
+      }, { contextUrl: 'https://app.example.com/' });
+      assert(policy['frame-src'].includes("'self'") && policy['frame-src'].includes('https://player.example.com'),
+        'mixed frame-src must keep self and cross-origin: ' + JSON.stringify(policy['frame-src']));
+      assert(policy['worker-src'].includes("'self'") && policy['worker-src'].includes('https://workers.example.com'),
+        'mixed worker-src must keep self and cross-origin: ' + JSON.stringify(policy['worker-src']));
+      assert(policy['object-src'].includes("'self'") && policy['object-src'].includes('https://cdn.example.com'),
+        'mixed object-src must keep self and cross-origin: ' + JSON.stringify(policy['object-src']));
+    },
+  },
 ];
 
 module.exports = { tests };

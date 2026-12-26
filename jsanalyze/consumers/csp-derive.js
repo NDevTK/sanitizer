@@ -341,6 +341,42 @@ function normalizeOriginOpts(baseOrOpts) {
   };
 }
 
+function isSameOriginRelativeUrl(rawUrl, opts) {
+  if (typeof rawUrl !== 'string') return false;
+  const cleaned = rawUrl
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      lower.startsWith('about:') ||
+      lower.startsWith('mailto:') ||
+      lower.startsWith('tel:') ||
+      lower.startsWith('file:') ||
+      lower.startsWith('data:') ||
+      lower.startsWith('blob:') ||
+      lower.startsWith('filesystem:') ||
+      lower.startsWith('mediastream:')) {
+    return false;
+  }
+  if (cleaned.startsWith('//')) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    const o = normalizeOriginOpts(opts);
+    if (!o.contextUrl) return false;
+    const pc = tryParseUrl(o.contextUrl);
+    const pu = tryParseUrl(cleaned);
+    return !!(pc && pu && pc.origin && pc.origin !== 'null' && pc.origin === pu.origin);
+  }
+  const o = normalizeOriginOpts(opts);
+  if (o.baseHref) {
+    const pb = tryParseUrl(o.baseHref);
+    const pc = o.contextUrl ? tryParseUrl(o.contextUrl) : null;
+    if (pb && pc && pb.origin && pc.origin && pb.origin !== pc.origin) return false;
+  }
+  return true;
+}
+
 async function derive(inputOrTrace, options) {
   const trace = await resolveTrace(inputOrTrace, options, 'csp-derive.derive');
   return fromTrace(trace, options);
@@ -414,11 +450,17 @@ function fromTrace(trace, options) {
     'form-action': formAction,
   }, directiveSets);
 
-  function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel) {
-    const origin = originOf(rawUrl, optsOverride || originOpts);
+  const sameOriginDirectives = new Set();
+  const SAME_ORIGIN_TRACKED = new Set(['frame-src', 'worker-src', 'object-src', 'manifest-src']);
+
+  function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel, directiveName) {
+    const useOpts = optsOverride || originOpts;
+    const origin = originOf(rawUrl, useOpts);
     if (origin) {
       set.add(origin);
       list.push({ origin, site, source: sourceLabel || 'html' });
+    } else if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName) && isSameOriginRelativeUrl(rawUrl, useOpts)) {
+      sameOriginDirectives.add(directiveName);
     }
   }
 
@@ -471,18 +513,19 @@ function fromTrace(trace, options) {
     }
   }
 
-  function addCssTextOrigins(cssText, site, sourceLabel, forceFont) {
+  function addCssTextOrigins(cssText, site, sourceLabel, forceFont, cssOriginOpts) {
     const srcTag = sourceLabel || 'css';
+    const useOpts = cssOriginOpts || originOpts;
     const { imports, urls } = extractCssResources(cssText);
     for (const imp of imports) {
-      const origin = originOf(imp, originOpts);
+      const origin = originOf(imp, useOpts);
       if (origin) {
         styleSrc.add(origin);
         sources['style-src'].push({ origin, site, source: srcTag });
       }
     }
     for (const item of urls) {
-      const origin = originOf(item.url, originOpts);
+      const origin = originOf(item.url, useOpts);
       if (!origin) continue;
       if (forceFont || item.inFontFace || /\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(item.url)) {
         fontSrc.add(origin);
@@ -655,7 +698,8 @@ function fromTrace(trace, options) {
       const targetSet = directiveSets[dir];
       const targetList = sources[dir];
       if (targetSet && targetList) {
-        addOrigins(val, targetSet, targetList, site, originOpts);
+        const onSame = SAME_ORIGIN_TRACKED.has(dir) ? () => sameOriginDirectives.add(dir) : null;
+        addOrigins(val, targetSet, targetList, site, originOpts, onSame);
       }
     }
   }
@@ -696,10 +740,10 @@ function fromTrace(trace, options) {
 
     if (attr === 'src') {
       if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts);
+      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts, () => sameOriginDirectives.add('frame-src'));
       else if (/Img|Image|Input/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site, originOpts);
-      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
+      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
     if (attr === 'srcset') {
@@ -718,7 +762,7 @@ function fromTrace(trace, options) {
       return;
     }
     if (attr === 'data' && /Object/i.test(t)) {
-      addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
+      addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
     if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
@@ -765,10 +809,11 @@ function fromTrace(trace, options) {
       const targetSet = dir ? directiveSets[dir] : null;
       const targetSources = dir ? sources[dir] : null;
       if (targetSet && targetSources) {
+        const onSame = SAME_ORIGIN_TRACKED.has(dir) ? () => sameOriginDirectives.add(dir) : null;
         if (eff.allArgs) {
-          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site, originOpts);
+          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site, originOpts, onSame);
         } else if (typeof eff.urlArg === 'number') {
-          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site, originOpts);
+          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site, originOpts, onSame);
         }
       }
       continue;
@@ -916,7 +961,7 @@ function fromTrace(trace, options) {
       const targetList = sources[d.directive];
       if (targetSet && targetList) {
         const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
-        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html');
+        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
       }
     }
     for (const s of hr.scripts || []) {
@@ -932,7 +977,10 @@ function fromTrace(trace, options) {
           addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
         }
       } else {
-        addCssTextOrigins(c.css, c.site, c.source || 'css', false);
+        // Per CSS Values §4.5 / CSP3, relative URLs inside an external
+        // stylesheet resolve against the stylesheet's URL, not the document.
+        const cssOpts = c.baseUrl ? { contextUrl, baseHref: c.baseUrl } : originOpts;
+        addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
       }
     }
   }
@@ -944,6 +992,9 @@ function fromTrace(trace, options) {
   styleSrc.add("'self'");
   mediaSrc.add("'self'");
   fontSrc.add("'self'");
+  if (frameSrc.size > 0 && sameOriginDirectives.has('frame-src')) frameSrc.add("'self'");
+  if (workerSrc.size > 0 && sameOriginDirectives.has('worker-src')) workerSrc.add("'self'");
+  if (objectSrc.size > 0 && sameOriginDirectives.has('object-src')) objectSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
   const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;
@@ -1022,7 +1073,7 @@ function fromTrace(trace, options) {
   return policy;
 }
 
-function addOrigins(rootValue, set, sources, site, originOpts) {
+function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
   if (!rootValue) return;
   const worklist = [rootValue];
   const seenObjs = new Set();
@@ -1037,6 +1088,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
           if (origin) {
             set.add(origin);
             sources.push({ origin, site, source: 'concrete' });
+          } else if (onSameOrigin && isSameOriginRelativeUrl(x.value, originOpts)) {
+            onSameOrigin();
           }
         },
         oneOf: (x) => {
@@ -1045,6 +1098,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (origin) {
               set.add(origin);
               sources.push({ origin, site, source: 'oneOf' });
+            } else if (onSameOrigin && isSameOriginRelativeUrl(s, originOpts)) {
+              onSameOrigin();
             }
           }
         },
@@ -1060,6 +1115,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
                 sources.push(lbls.length > 0
                   ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
                   : { origin: locked, site, source: 'strPattern.prefix' });
+              } else if (onSameOrigin) {
+                onSameOrigin();
               }
               return;
             }
@@ -1082,6 +1139,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
                 sources.push(lbls.length > 0
                   ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
                   : { origin: locked, site, source: 'strPattern.prefix' });
+              } else if (onSameOrigin) {
+                onSameOrigin();
               }
               return;
             }
@@ -1096,6 +1155,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
                 sources.push(lbls.length > 0
                   ? { origin: locked, site, source: 'formula.prefix', labels: lbls }
                   : { origin: locked, site, source: 'formula.prefix' });
+              } else if (onSameOrigin) {
+                onSameOrigin();
               }
               return;
             }

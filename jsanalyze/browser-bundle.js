@@ -10394,6 +10394,7 @@ function createInitialTrace(files, activeSolver) {
       directives: [],
       cssTexts: [],
       scripts: [],
+      stylesheets: [],
       hasInlineScript: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
@@ -67262,6 +67263,116 @@ function resolveLocalScriptPath(htmlFilename, srcAttr, files) {
   return null;
 }
 
+// Iterative CSS `@import` scanner (skips comments and string literals) so
+// opt-in external fetching can transitively load imported stylesheets without
+// recursion or hidden caps.
+function extractCssImports(cssText) {
+  const s = String(cssText || '');
+  const n = s.length;
+  const imports = [];
+  if (s.indexOf('@') < 0) return imports;
+  let i = 0;
+
+  const isIdentCode = (c) =>
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
+
+  const skipWsAndComments = () => {
+    while (i < n) {
+      const ch = s[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+        i++;
+        continue;
+      }
+      if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+        const end = s.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      break;
+    }
+  };
+
+  const readCssString = () => {
+    const quote = s[i++];
+    let out = '';
+    while (i < n) {
+      const ch = s[i++];
+      if (ch === '\\') {
+        if (i < n) out += s[i++];
+        continue;
+      }
+      if (ch === quote) break;
+      out += ch;
+    }
+    return out;
+  };
+
+  const readUrlArg = () => {
+    skipWsAndComments();
+    if (i >= n) return null;
+    let raw = '';
+    if (s[i] === '"' || s[i] === "'") {
+      raw = readCssString();
+      skipWsAndComments();
+      if (i < n && s[i] === ')') i++;
+      else {
+        const closeIdx = s.indexOf(')', i);
+        i = closeIdx < 0 ? n : closeIdx + 1;
+      }
+    } else {
+      while (i < n) {
+        const ch = s[i];
+        if (ch === ')') { i++; break; }
+        if (ch === '\\' && i + 1 < n) { raw += s[i + 1]; i += 2; continue; }
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+          skipWsAndComments();
+          if (i < n && s[i] === ')') i++;
+          break;
+        }
+        raw += ch;
+        i++;
+      }
+    }
+    const trimmed = raw.trim();
+    return trimmed || null;
+  };
+
+  while (i < n) {
+    const ch = s[i];
+    if (ch === '/' && i + 1 < n && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      readCssString();
+      continue;
+    }
+    if (ch === '@') {
+      const start = i + 1;
+      let j = start;
+      while (j < n && isIdentCode(s.charCodeAt(j))) j++;
+      const atName = s.slice(start, j).toLowerCase();
+      i = j;
+      if (atName === 'import') {
+        skipWsAndComments();
+        if (i < n && (s[i] === '"' || s[i] === "'")) {
+          const imp = readCssString().trim();
+          if (imp) imports.push(imp);
+        } else if (i + 4 <= n && s.slice(i, i + 4).toLowerCase() === 'url(') {
+          i += 4;
+          const imp = readUrlArg();
+          if (imp) imports.push(imp);
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return imports;
+}
+
 // Scan top-level static ES `import` / `export ... from` specifiers using the
 // parser's own token stream (`createTokenStream`) so minified forms
 // (`import{a}from"..."`, `import*as x from"..."`, `export{a}from"..."`),
@@ -68217,6 +68328,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
   const htmlModuleGroups = Object.create(null);
   const htmlImportMapsByFile = Object.create(null);
   const pendingExternalScripts = [];
+  const pendingExternalStylesheets = [];
   const importMapImports = Object.create(null);
   const importMapScopes = Object.create(null);
   let hasImportMap = false;
@@ -68350,6 +68462,48 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       if (t.tagName === 'base' && !t.ns && doc.baseHref === null) {
         const hrefAttr = t.attrs.find(a => a.name === 'href');
         if (hrefAttr) doc.baseHref = String(hrefAttr.value);
+      }
+      if (t.tagName === 'link' && !t.ns && htmlResources) {
+        const relAttr = t.attrs.find(a => a.name === 'rel');
+        const hrefAttr = t.attrs.find(a => a.name === 'href');
+        if (relAttr && hrefAttr && hrefAttr.value) {
+          const relTokens = String(relAttr.value || '').toLowerCase().trim().split(/\s+/);
+          if (relTokens.includes('stylesheet')) {
+            const cssSite = {
+              file: filename,
+              pos: siteTok.start || 0,
+              endPos: siteTok.end || siteTok.start || 0,
+              line: linesBeforeTag + 1,
+              col: 0,
+            };
+            const target = scriptUrlWithBase(filename, doc.baseHref, hrefAttr.value);
+            const resolved = target.file !== null
+              ? resolveLocalScriptPath(target.file, hrefAttr.value, files)
+              : null;
+            if (resolved) {
+              htmlResources.stylesheets.push({
+                url: hrefAttr.value,
+                resolvedUrl: null,
+                resolvedPath: resolved,
+                fromFile: filename,
+                kind: 'html-stylesheet',
+                status: 'local',
+                error: null,
+                site: cssSite,
+              });
+            } else {
+              const cssRecordIdx = htmlResources.stylesheets.length;
+              htmlResources.stylesheets.push(null);
+              pendingExternalStylesheets.push({
+                filename,
+                targetUrl: target.url,
+                hrefValue: hrefAttr.value,
+                cssSite,
+                cssRecordIdx,
+              });
+            }
+          }
+        }
       }
       if (t.tagName === 'script' && t.ns !== 'mathml') {
         // An SVG <script> names its external file with (xlink:)href;
@@ -68557,6 +68711,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
     htmlImportMapsByFile,
     importMap,
     pendingExternalScripts,
+    pendingExternalStylesheets,
   };
 }
 
@@ -68669,6 +68824,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     htmlImportMapsByFile,
     importMap,
     pendingExternalScripts,
+    pendingExternalStylesheets,
   } = local;
 
   const resolvedByPendingIdx = new Map();
@@ -68734,6 +68890,138 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   }
   finalizeHtmlScriptGroups(htmlScriptGroups, resolvedByPendingIdx);
   finalizeHtmlScriptGroups(htmlModuleGroups, resolvedByPendingIdx);
+
+  // Fetch opt-in external `<link rel="stylesheet">` resources and transitive
+  // CSS `@import` rules so CSP derivation sees `data:` images, `@font-face`
+  // font origins, background `url(...)` origins, and imported stylesheets with
+  // exact stylesheet-relative URL resolution. Missing stylesheets never raise
+  // JS `EXTERNAL_MODULE` soundness assumptions.
+  if (trace.htmlResources) {
+    const seenCssUrls = new Set();
+    const cssImportQueue = [];
+    for (let ci = 0; ci < trace.htmlResources.cssTexts.length; ci++) {
+      const entry = trace.htmlResources.cssTexts[ci];
+      if (!entry || entry.source === 'html-inline-style' || !entry.css) continue;
+      cssImportQueue.push({
+        css: entry.css,
+        fromFile: (entry.site && entry.site.file) || '',
+        site: entry.site || null,
+      });
+    }
+    if (pendingExternalStylesheets.length > 0) {
+      const outcomes = await Promise.all(pendingExternalStylesheets.map((p) =>
+        externalLoader.resolveAndLoad(p.targetUrl, {
+          fromFile: p.filename,
+          kind: 'html-stylesheet',
+          isModule: false,
+        })
+      ));
+      for (let pi = 0; pi < pendingExternalStylesheets.length; pi++) {
+        const p = pendingExternalStylesheets[pi];
+        const outcome = outcomes[pi];
+        const resolvedUrl = (outcome && outcome.resolvedUrl) || null;
+        if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
+          const cssKey = resolvedUrl || p.targetUrl || p.hrefValue;
+          trace.htmlResources.stylesheets[p.cssRecordIdx] = {
+            url: p.hrefValue,
+            resolvedUrl,
+            resolvedPath: null,
+            fromFile: p.filename,
+            kind: 'html-stylesheet',
+            status: 'fetched',
+            error: null,
+            site: p.cssSite,
+          };
+          if (!seenCssUrls.has(cssKey)) {
+            seenCssUrls.add(cssKey);
+            trace.htmlResources.cssTexts.push({
+              css: outcome.source,
+              site: p.cssSite,
+              source: 'external-css',
+              baseUrl: resolvedUrl || p.targetUrl,
+            });
+            cssImportQueue.push({
+              css: outcome.source,
+              fromFile: resolvedUrl || p.targetUrl || p.filename,
+              site: p.cssSite,
+            });
+          }
+        } else {
+          trace.htmlResources.stylesheets[p.cssRecordIdx] = {
+            url: p.hrefValue,
+            resolvedUrl,
+            resolvedPath: null,
+            fromFile: p.filename,
+            kind: 'html-stylesheet',
+            status: (outcome && outcome.status) || 'external',
+            error: (outcome && outcome.error) || null,
+            site: p.cssSite,
+          };
+        }
+      }
+    }
+    if (externalLoader.enabled) {
+      for (let qi = 0; qi < cssImportQueue.length; qi++) {
+        const cur = cssImportQueue[qi];
+        const imports = extractCssImports(cur.css);
+        for (let ii = 0; ii < imports.length; ii++) {
+          const impUrl = imports[ii];
+          if (!impUrl) continue;
+          if (cur.fromFile && !/^https?:\/\//i.test(cur.fromFile) &&
+              resolveLocalScriptPath(cur.fromFile, impUrl, files)) {
+            continue;
+          }
+          const preKey = cur.fromFile + '\0' + impUrl;
+          if (seenCssUrls.has(preKey)) continue;
+          seenCssUrls.add(preKey);
+          const outcome = await externalLoader.resolveAndLoad(impUrl, {
+            fromFile: cur.fromFile,
+            kind: 'css-import',
+            isModule: false,
+          });
+          const resolvedUrl = (outcome && outcome.resolvedUrl) || null;
+          if (outcome && outcome.status === 'fetched' && typeof outcome.source === 'string') {
+            const cssKey = resolvedUrl || impUrl;
+            trace.htmlResources.stylesheets.push({
+              url: impUrl,
+              resolvedUrl,
+              resolvedPath: null,
+              fromFile: cur.fromFile,
+              kind: 'css-import',
+              status: 'fetched',
+              error: null,
+              site: cur.site,
+            });
+            if (!seenCssUrls.has(cssKey)) {
+              seenCssUrls.add(cssKey);
+              trace.htmlResources.cssTexts.push({
+                css: outcome.source,
+                site: cur.site,
+                source: 'css-import',
+                baseUrl: resolvedUrl || impUrl,
+              });
+              cssImportQueue.push({
+                css: outcome.source,
+                fromFile: resolvedUrl || impUrl,
+                site: cur.site,
+              });
+            }
+          } else if (outcome && outcome.status !== 'external') {
+            trace.htmlResources.stylesheets.push({
+              url: impUrl,
+              resolvedUrl,
+              resolvedPath: null,
+              fromFile: cur.fromFile,
+              kind: 'css-import',
+              status: outcome.status,
+              error: outcome.error || null,
+              site: cur.site,
+            });
+          }
+        }
+      }
+    }
+  }
 
   // Resolve static ES `import` / `export ... from` and (in `platform: 'node'`)
   // CommonJS `require('...')` specifiers that are not in `workingFiles` or
@@ -170891,6 +171179,42 @@ function normalizeOriginOpts(baseOrOpts) {
   };
 }
 
+function isSameOriginRelativeUrl(rawUrl, opts) {
+  if (typeof rawUrl !== 'string') return false;
+  const cleaned = rawUrl
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith('javascript:') ||
+      lower.startsWith('vbscript:') ||
+      lower.startsWith('about:') ||
+      lower.startsWith('mailto:') ||
+      lower.startsWith('tel:') ||
+      lower.startsWith('file:') ||
+      lower.startsWith('data:') ||
+      lower.startsWith('blob:') ||
+      lower.startsWith('filesystem:') ||
+      lower.startsWith('mediastream:')) {
+    return false;
+  }
+  if (cleaned.startsWith('//')) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    const o = normalizeOriginOpts(opts);
+    if (!o.contextUrl) return false;
+    const pc = tryParseUrl(o.contextUrl);
+    const pu = tryParseUrl(cleaned);
+    return !!(pc && pu && pc.origin && pc.origin !== 'null' && pc.origin === pu.origin);
+  }
+  const o = normalizeOriginOpts(opts);
+  if (o.baseHref) {
+    const pb = tryParseUrl(o.baseHref);
+    const pc = o.contextUrl ? tryParseUrl(o.contextUrl) : null;
+    if (pb && pc && pb.origin && pc.origin && pb.origin !== pc.origin) return false;
+  }
+  return true;
+}
+
 async function derive(inputOrTrace, options) {
   const trace = await resolveTrace(inputOrTrace, options, 'csp-derive.derive');
   return fromTrace(trace, options);
@@ -170964,11 +171288,17 @@ function fromTrace(trace, options) {
     'form-action': formAction,
   }, directiveSets);
 
-  function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel) {
-    const origin = originOf(rawUrl, optsOverride || originOpts);
+  const sameOriginDirectives = new Set();
+  const SAME_ORIGIN_TRACKED = new Set(['frame-src', 'worker-src', 'object-src', 'manifest-src']);
+
+  function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel, directiveName) {
+    const useOpts = optsOverride || originOpts;
+    const origin = originOf(rawUrl, useOpts);
     if (origin) {
       set.add(origin);
       list.push({ origin, site, source: sourceLabel || 'html' });
+    } else if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName) && isSameOriginRelativeUrl(rawUrl, useOpts)) {
+      sameOriginDirectives.add(directiveName);
     }
   }
 
@@ -171021,18 +171351,19 @@ function fromTrace(trace, options) {
     }
   }
 
-  function addCssTextOrigins(cssText, site, sourceLabel, forceFont) {
+  function addCssTextOrigins(cssText, site, sourceLabel, forceFont, cssOriginOpts) {
     const srcTag = sourceLabel || 'css';
+    const useOpts = cssOriginOpts || originOpts;
     const { imports, urls } = extractCssResources(cssText);
     for (const imp of imports) {
-      const origin = originOf(imp, originOpts);
+      const origin = originOf(imp, useOpts);
       if (origin) {
         styleSrc.add(origin);
         sources['style-src'].push({ origin, site, source: srcTag });
       }
     }
     for (const item of urls) {
-      const origin = originOf(item.url, originOpts);
+      const origin = originOf(item.url, useOpts);
       if (!origin) continue;
       if (forceFont || item.inFontFace || /\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(item.url)) {
         fontSrc.add(origin);
@@ -171205,7 +171536,8 @@ function fromTrace(trace, options) {
       const targetSet = directiveSets[dir];
       const targetList = sources[dir];
       if (targetSet && targetList) {
-        addOrigins(val, targetSet, targetList, site, originOpts);
+        const onSame = SAME_ORIGIN_TRACKED.has(dir) ? () => sameOriginDirectives.add(dir) : null;
+        addOrigins(val, targetSet, targetList, site, originOpts, onSame);
       }
     }
   }
@@ -171246,10 +171578,10 @@ function fromTrace(trace, options) {
 
     if (attr === 'src') {
       if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts);
+      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts, () => sameOriginDirectives.add('frame-src'));
       else if (/Img|Image|Input/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site, originOpts);
-      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
+      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
     if (attr === 'srcset') {
@@ -171268,7 +171600,7 @@ function fromTrace(trace, options) {
       return;
     }
     if (attr === 'data' && /Object/i.test(t)) {
-      addOrigins(val, objectSrc, sources['object-src'], site, originOpts);
+      addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
     if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
@@ -171315,10 +171647,11 @@ function fromTrace(trace, options) {
       const targetSet = dir ? directiveSets[dir] : null;
       const targetSources = dir ? sources[dir] : null;
       if (targetSet && targetSources) {
+        const onSame = SAME_ORIGIN_TRACKED.has(dir) ? () => sameOriginDirectives.add(dir) : null;
         if (eff.allArgs) {
-          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site, originOpts);
+          for (const sArg of c.args || []) addOrigins(sArg, targetSet, targetSources, c.site, originOpts, onSame);
         } else if (typeof eff.urlArg === 'number') {
-          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site, originOpts);
+          addOrigins(c.args && c.args[eff.urlArg], targetSet, targetSources, c.site, originOpts, onSame);
         }
       }
       continue;
@@ -171466,7 +171799,7 @@ function fromTrace(trace, options) {
       const targetList = sources[d.directive];
       if (targetSet && targetList) {
         const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
-        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html');
+        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
       }
     }
     for (const s of hr.scripts || []) {
@@ -171482,7 +171815,10 @@ function fromTrace(trace, options) {
           addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
         }
       } else {
-        addCssTextOrigins(c.css, c.site, c.source || 'css', false);
+        // Per CSS Values §4.5 / CSP3, relative URLs inside an external
+        // stylesheet resolve against the stylesheet's URL, not the document.
+        const cssOpts = c.baseUrl ? { contextUrl, baseHref: c.baseUrl } : originOpts;
+        addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
       }
     }
   }
@@ -171494,6 +171830,9 @@ function fromTrace(trace, options) {
   styleSrc.add("'self'");
   mediaSrc.add("'self'");
   fontSrc.add("'self'");
+  if (frameSrc.size > 0 && sameOriginDirectives.has('frame-src')) frameSrc.add("'self'");
+  if (workerSrc.size > 0 && sameOriginDirectives.has('worker-src')) workerSrc.add("'self'");
+  if (objectSrc.size > 0 && sameOriginDirectives.has('object-src')) objectSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
   const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;
@@ -171572,7 +171911,7 @@ function fromTrace(trace, options) {
   return policy;
 }
 
-function addOrigins(rootValue, set, sources, site, originOpts) {
+function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
   if (!rootValue) return;
   const worklist = [rootValue];
   const seenObjs = new Set();
@@ -171587,6 +171926,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
           if (origin) {
             set.add(origin);
             sources.push({ origin, site, source: 'concrete' });
+          } else if (onSameOrigin && isSameOriginRelativeUrl(x.value, originOpts)) {
+            onSameOrigin();
           }
         },
         oneOf: (x) => {
@@ -171595,6 +171936,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
             if (origin) {
               set.add(origin);
               sources.push({ origin, site, source: 'oneOf' });
+            } else if (onSameOrigin && isSameOriginRelativeUrl(s, originOpts)) {
+              onSameOrigin();
             }
           }
         },
@@ -171610,6 +171953,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
                 sources.push(lbls.length > 0
                   ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
                   : { origin: locked, site, source: 'strPattern.prefix' });
+              } else if (onSameOrigin) {
+                onSameOrigin();
               }
               return;
             }
@@ -171632,6 +171977,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
                 sources.push(lbls.length > 0
                   ? { origin: locked, site, source: 'strPattern.prefix', labels: lbls }
                   : { origin: locked, site, source: 'strPattern.prefix' });
+              } else if (onSameOrigin) {
+                onSameOrigin();
               }
               return;
             }
@@ -171646,6 +171993,8 @@ function addOrigins(rootValue, set, sources, site, originOpts) {
                 sources.push(lbls.length > 0
                   ? { origin: locked, site, source: 'formula.prefix', labels: lbls }
                   : { origin: locked, site, source: 'formula.prefix' });
+              } else if (onSameOrigin) {
+                onSameOrigin();
               }
               return;
             }

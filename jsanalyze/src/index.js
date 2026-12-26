@@ -293,6 +293,7 @@ function createInitialTrace(files, activeSolver) {
       directives: [],
       cssTexts: [],
       scripts: [],
+      stylesheets: [],
       hasInlineScript: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
