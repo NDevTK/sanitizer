@@ -113,11 +113,32 @@ function createCoercionIter(deps) {
         sufParts.push(new URLSearchParams([[entries[i].key, String(entries[i].val.value)]]).toString());
       }
       const suffix = sufParts.length > 0 ? '&' + sufParts.join('&') : '';
+      let contains = null;
+      if (lastDyn > firstDyn) {
+        const segs = [];
+        let run = '';
+        for (let i = firstDyn + 1; i <= lastDyn; i++) {
+          const ev = entries[i].val;
+          const isConc = !!(ev && ev.kind === D.V.CONCRETE &&
+            (typeof ev.value === 'string' || typeof ev.value === 'number' || typeof ev.value === 'boolean'));
+          if (isConc) {
+            run += '&' + new URLSearchParams([[entries[i].key, String(ev.value)]]).toString();
+          } else {
+            run += '&' + encKey(entries[i].key);
+            segs.push(run);
+            run = '';
+          }
+        }
+        if (run) segs.push(run);
+        if (segs.length > 0) contains = Object.freeze(segs);
+      }
       let out = D.opaque(ids, 'String', loc, allLabels);
       if (allLabels.size > 0) out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
-      if (prefix || suffix) {
+      if (prefix || suffix || contains) {
+        const sp = { prefix, suffix };
+        if (contains) sp.contains = contains;
         out = Object.freeze(Object.assign({}, out, {
-          strPattern: Object.freeze({ prefix, suffix }),
+          strPattern: Object.freeze(sp),
         }));
       }
       return out;

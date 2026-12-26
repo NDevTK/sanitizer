@@ -244,16 +244,22 @@ function concatPattern(v) {
   const pat = (v.kind === KINDS.STR_PATTERN)
     ? (v.pattern && typeof v.pattern === 'object' ? v.pattern : v)
     : (v.strPattern && typeof v.strPattern === 'object' ? v.strPattern : null);
-  if (pat && (typeof pat.prefix === 'string' && pat.prefix || typeof pat.suffix === 'string' && pat.suffix)) {
+  const patContains = (pat && pat.contains)
+    ? (Array.isArray(pat.contains) ? pat.contains : Array.from(pat.contains)).filter(s => typeof s === 'string' && s.length > 0)
+    : [];
+  if (pat && ((typeof pat.prefix === 'string' && pat.prefix) || (typeof pat.suffix === 'string' && pat.suffix) || patContains.length > 0)) {
     const prefix = typeof pat.prefix === 'string' ? pat.prefix : '';
     const suffix = typeof pat.suffix === 'string' ? pat.suffix : '';
     const parts = [];
-    if (prefix) parts.push(prefix);
-    parts.push(null);
-    if (suffix) parts.push(suffix);
     const literals = [];
-    if (prefix) literals.push(prefix);
-    if (suffix) literals.push(suffix);
+    if (prefix) { parts.push(prefix); literals.push(prefix); }
+    parts.push(null);
+    for (let i = 0; i < patContains.length; i++) {
+      parts.push(patContains[i]);
+      literals.push(patContains[i]);
+      parts.push(null);
+    }
+    if (suffix) { parts.push(suffix); literals.push(suffix); }
     return { parts, literals, prefix, suffix, complete: false };
   }
   return null;

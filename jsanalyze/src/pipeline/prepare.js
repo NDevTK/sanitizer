@@ -1530,7 +1530,10 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
         const hrefAttr = t.attrs.find(a => a.name === 'href');
         if (relAttr && hrefAttr && hrefAttr.value) {
           const relTokens = String(relAttr.value || '').toLowerCase().trim().split(/\s+/);
-          if (relTokens.includes('stylesheet')) {
+          const asAttr = t.attrs.find(a => a.name === 'as');
+          const isPreloadStyle = relTokens.includes('preload') && asAttr &&
+            String(asAttr.value || '').toLowerCase().trim() === 'style';
+          if (relTokens.includes('stylesheet') || isPreloadStyle) {
             const cssSite = {
               file: filename,
               pos: siteTok.start || 0,
@@ -1890,15 +1893,20 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   } = local;
 
   const resolvedByPendingIdx = new Map();
+  const scriptOutcomes = pendingExternalScripts.length > 0
+    ? await Promise.all(pendingExternalScripts.map((p) =>
+      externalLoader.resolveAndLoad(p.targetUrl, {
+        fromFile: p.filename,
+        kind: 'html-script',
+        isModule: p.isMod,
+        integrity: p.integrity,
+        crossorigin: p.crossorigin,
+      })
+    ))
+    : [];
   for (let pi = 0; pi < pendingExternalScripts.length; pi++) {
     const p = pendingExternalScripts[pi];
-    const outcome = await externalLoader.resolveAndLoad(p.targetUrl, {
-      fromFile: p.filename,
-      kind: 'html-script',
-      isModule: p.isMod,
-      integrity: p.integrity,
-      crossorigin: p.crossorigin,
-    });
+    const outcome = scriptOutcomes[pi];
     if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
       const fetchedKey = outcome.resolvedUrl || p.srcValue;
       workingFiles[fetchedKey] = outcome.source;

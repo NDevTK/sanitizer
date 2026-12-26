@@ -430,8 +430,8 @@ function extractUrlPatternVariant(target) {
     if (fPat) return fPat;
   }
   const pat = V.concatPattern(target);
-  if (pat && (pat.prefix || pat.suffix)) {
-    return pat.prefix + '<*>' + pat.suffix;
+  if (pat && Array.isArray(pat.parts) && pat.parts.length > 0 && pat.literals && pat.literals.length > 0) {
+    return pat.parts.map(p => (p === null ? '<*>' : p)).join('');
   }
   return null;
 }
@@ -505,8 +505,9 @@ function extractQueryKeysForValue(url, urlValue) {
       }
     }
     const pat = V.concatPattern(v);
-    if (pat && (pat.prefix || pat.suffix)) {
-      for (const k of extractQueryKeys(pat.prefix + '<*>' + pat.suffix)) all.add(k);
+    if (pat && Array.isArray(pat.parts) && pat.parts.length > 0 && pat.literals && pat.literals.length > 0) {
+      const rendered = pat.parts.map(p => (p === null ? '<*>' : p)).join('');
+      for (const k of extractQueryKeys(rendered)) all.add(k);
     }
   }
   return Array.from(all).sort();

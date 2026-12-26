@@ -1302,14 +1302,59 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       return acc || '';
     };
+    const commonContains = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vars = D.disjunctVariants(v);
+      if (vars.length === 0) return null;
+      let acc = null;
+      for (let i = 0; i < vars.length; i++) {
+        const vv = vars[i];
+        const sp = vv && (vv.strPattern || (vv.kind === D.V.STR_PATTERN ? vv.pattern : null));
+        if (!sp || !sp.contains || sp.contains.length === 0) return null;
+        const list = Array.isArray(sp.contains) ? sp.contains : Array.from(sp.contains);
+        if (acc === null) {
+          acc = list;
+        } else {
+          const setB = new Set(list);
+          const next = [];
+          for (let j = 0; j < acc.length; j++) {
+            if (setB.has(acc[j])) next.push(acc[j]);
+          }
+          acc = next;
+          if (acc.length === 0) return null;
+        }
+      }
+      return (acc && acc.length > 0) ? acc : null;
+    };
     const aConc = primStr(a);
     const bConc = primStr(b);
     const aPre = commonAffix(a, true);
     const aSuf = commonAffix(a, false);
     const bPre = commonAffix(b, true);
     const bSuf = commonAffix(b, false);
+    const aCont = aConc === null ? commonContains(a) : null;
+    const bCont = bConc === null ? commonContains(b) : null;
     const pre = aConc !== null ? (aConc + bPre) : aPre;
     const suf = bConc !== null ? (aSuf + bConc) : bSuf;
+    let contains = null;
+    if (aConc !== null) {
+      contains = bCont ? Object.freeze(bCont.slice()) : null;
+    } else if (bConc !== null) {
+      contains = aCont ? Object.freeze(aCont.slice()) : null;
+    } else {
+      const mid = aSuf + bPre;
+      if (aCont || mid || bCont) {
+        const merged = [];
+        const seen = new Set();
+        const pushSeg = (s) => {
+          if (s && !seen.has(s)) { seen.add(s); merged.push(s); }
+        };
+        if (aCont) for (let i = 0; i < aCont.length; i++) pushSeg(aCont[i]);
+        if (mid) pushSeg(mid);
+        if (bCont) for (let i = 0; i < bCont.length; i++) pushSeg(bCont[i]);
+        if (merged.length > 0) contains = Object.freeze(merged);
+      }
+    }
     const isSingleHoleOperand = (v) => {
       if (!v || v.kind !== D.V.OPAQUE) return false;
       if (v.strPattern && v.strPattern.exactWrap) return true;
@@ -1329,7 +1374,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       return !v.strPattern;
     };
-    const exactWrap = !!((pre || suf) && (
+    const exactWrap = !!(!contains && (pre || suf) && (
       (aConc !== null && bConc === null && isSingleHoleOperand(b)) ||
       (bConc !== null && aConc === null && isSingleHoleOperand(a))
     ));
@@ -1436,12 +1481,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
     }
     let outVal = val;
-    if (pre || suf || isFresh || nextKeyDerive) {
+    if (pre || suf || contains || isFresh || nextKeyDerive) {
       const patch = {};
-      if (pre || suf) {
-        patch.strPattern = exactWrap
-          ? Object.freeze({ prefix: pre, suffix: suf, exactWrap: true })
-          : Object.freeze({ prefix: pre, suffix: suf });
+      if (pre || suf || contains) {
+        const sp = { prefix: pre, suffix: suf };
+        if (exactWrap) sp.exactWrap = true;
+        if (contains) sp.contains = contains;
+        patch.strPattern = Object.freeze(sp);
       }
       if (isFresh) patch.freshExpando = true;
       if (nextKeyDerive) patch.keyDerive = nextKeyDerive;

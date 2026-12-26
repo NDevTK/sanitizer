@@ -281,6 +281,41 @@ const tests = [
         'fetch-trace extracts exact urlPattern from strPattern: ' + JSON.stringify(fetches.map(f => f.url || f.urlPattern)));
     },
   },
+  {
+    name: 'external scripts: parallel fetches preserve document order and link rel="preload" as="style" feeds CSP',
+    fn: async () => {
+      const files = {
+        'index.html': `<!DOCTYPE html><html><head>
+          <link rel="preload" as="style" href="https://fonts.example/app.css">
+          <script src="https://cdn.example/first.js"></script>
+          <script src="https://cdn.example/second.js"></script>
+        </head><body><div id="out"></div></body></html>`,
+      };
+      const fakeFetch = async (url) => {
+        if (url === 'https://cdn.example/first.js') {
+          await new Promise(r => setTimeout(r, 25));
+          return { ok: true, status: 200, text: async () => 'window.ORDER = "first";' };
+        }
+        if (url === 'https://cdn.example/second.js') {
+          return { ok: true, status: 200, text: async () => 'if (window.ORDER === "first") { document.getElementById("out").innerHTML = location.hash.slice(1); }' };
+        }
+        if (url === 'https://fonts.example/app.css') {
+          return { ok: true, status: 200, text: async () => '@font-face { src: url("https://font-files.example/f.woff2"); }' };
+        }
+        return { ok: false, status: 404, text: async () => '' };
+      };
+      const tr = await analyze(files, {
+        contextUrl: 'https://app.example/',
+        fetchExternal: { fetch: fakeFetch },
+        z3: false,
+      });
+      const rep = await taintReport.analyze(files, { trace: tr });
+      const csp = await cspDerive.derive(files, { trace: tr });
+      assertEqual(rep.flows.length, 1, 'slower first.js must still execute before faster second.js in document order');
+      assert(csp['font-src'] && csp['font-src'].indexOf('https://font-files.example') >= 0,
+        'CSP font-src must include @font-face origin from <link rel="preload" as="style">: ' + JSON.stringify(csp['font-src']));
+    },
+  },
 ];
 
 module.exports = { tests };

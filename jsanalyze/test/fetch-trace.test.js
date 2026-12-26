@@ -108,6 +108,38 @@ const tests = [
       assertEqual(urls[2], 'https://x.com/c');
     },
   },
+  {
+    name: 'fetch-trace: multi-segment concat and URLSearchParams preserve middle query keys via strPattern.contains',
+    fn: async () => {
+      const code = [
+        'function vote(id, how, auth, go) {',
+        '  var xhr = new XMLHttpRequest();',
+        '  xhr.open("GET", "vote?id=" + id + "&how=" + how + "&auth=" + auth + "&goto=" + encodeURIComponent(go) + "&js=t");',
+        '  xhr.send();',
+        '}',
+        'window.vote = vote;',
+        'function search(q, page, tag) {',
+        '  var p = new URLSearchParams();',
+        '  p.set("q", q);',
+        '  p.set("mode", "fast");',
+        '  p.set("page", page);',
+        '  p.set("tag", tag);',
+        '  p.set("fmt", "json");',
+        '  fetch("/api/search?" + p.toString());',
+        '}',
+        'window.search = search;',
+      ].join('\n');
+      const sites = await ft.trace(code, { z3: false });
+      const xhrSite = sites.find(s => s.api === 'XMLHttpRequest');
+      assert(xhrSite, 'XMLHttpRequest site discovered');
+      assertEqual(xhrSite.urlPattern, 'vote?id=<*>&how=<*>&auth=<*>&goto=<*>&js=t');
+      assertEqual(xhrSite.queryKeys.join(','), 'auth,goto,how,id,js');
+      const fetchSite = sites.find(s => s.api === 'fetch');
+      assert(fetchSite, 'fetch site discovered');
+      assertEqual(fetchSite.urlPattern, '/api/search?q=<*>&mode=fast&page=<*>&tag=<*>&fmt=json');
+      assertEqual(fetchSite.queryKeys.join(','), 'fmt,mode,page,q,tag');
+    },
+  },
 ];
 
 module.exports = { tests };

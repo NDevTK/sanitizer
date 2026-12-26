@@ -488,6 +488,9 @@ function forInKeyListEqual(a, b) {
 function strPatternKey(sp) {
   if (!sp) return '';
   let k = (sp.prefix || '') + '\0' + (sp.suffix || '');
+  if (sp.contains && sp.contains.length > 0) {
+    k += '\x01' + (Array.isArray(sp.contains) ? sp.contains.join('\x1f') : Array.from(sp.contains).join('\x1f'));
+  }
   if (sp.exactLength !== undefined) k += '\x02=' + sp.exactLength;
   else {
     if (sp.minLength !== undefined) k += '\x02>' + sp.minLength;

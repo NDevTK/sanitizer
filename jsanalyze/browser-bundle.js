@@ -26005,16 +26005,22 @@ function concatPattern(v) {
   const pat = (v.kind === KINDS.STR_PATTERN)
     ? (v.pattern && typeof v.pattern === 'object' ? v.pattern : v)
     : (v.strPattern && typeof v.strPattern === 'object' ? v.strPattern : null);
-  if (pat && (typeof pat.prefix === 'string' && pat.prefix || typeof pat.suffix === 'string' && pat.suffix)) {
+  const patContains = (pat && pat.contains)
+    ? (Array.isArray(pat.contains) ? pat.contains : Array.from(pat.contains)).filter(s => typeof s === 'string' && s.length > 0)
+    : [];
+  if (pat && ((typeof pat.prefix === 'string' && pat.prefix) || (typeof pat.suffix === 'string' && pat.suffix) || patContains.length > 0)) {
     const prefix = typeof pat.prefix === 'string' ? pat.prefix : '';
     const suffix = typeof pat.suffix === 'string' ? pat.suffix : '';
     const parts = [];
-    if (prefix) parts.push(prefix);
-    parts.push(null);
-    if (suffix) parts.push(suffix);
     const literals = [];
-    if (prefix) literals.push(prefix);
-    if (suffix) literals.push(suffix);
+    if (prefix) { parts.push(prefix); literals.push(prefix); }
+    parts.push(null);
+    for (let i = 0; i < patContains.length; i++) {
+      parts.push(patContains[i]);
+      literals.push(patContains[i]);
+      parts.push(null);
+    }
+    if (suffix) { parts.push(suffix); literals.push(suffix); }
     return { parts, literals, prefix, suffix, complete: false };
   }
   return null;
@@ -45966,6 +45972,9 @@ function forInKeyListEqual(a, b) {
 function strPatternKey(sp) {
   if (!sp) return '';
   let k = (sp.prefix || '') + '\0' + (sp.suffix || '');
+  if (sp.contains && sp.contains.length > 0) {
+    k += '\x01' + (Array.isArray(sp.contains) ? sp.contains.join('\x1f') : Array.from(sp.contains).join('\x1f'));
+  }
   if (sp.exactLength !== undefined) k += '\x02=' + sp.exactLength;
   else {
     if (sp.minLength !== undefined) k += '\x02>' + sp.minLength;
@@ -69008,7 +69017,10 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
         const hrefAttr = t.attrs.find(a => a.name === 'href');
         if (relAttr && hrefAttr && hrefAttr.value) {
           const relTokens = String(relAttr.value || '').toLowerCase().trim().split(/\s+/);
-          if (relTokens.includes('stylesheet')) {
+          const asAttr = t.attrs.find(a => a.name === 'as');
+          const isPreloadStyle = relTokens.includes('preload') && asAttr &&
+            String(asAttr.value || '').toLowerCase().trim() === 'style';
+          if (relTokens.includes('stylesheet') || isPreloadStyle) {
             const cssSite = {
               file: filename,
               pos: siteTok.start || 0,
@@ -69368,15 +69380,20 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   } = local;
 
   const resolvedByPendingIdx = new Map();
+  const scriptOutcomes = pendingExternalScripts.length > 0
+    ? await Promise.all(pendingExternalScripts.map((p) =>
+      externalLoader.resolveAndLoad(p.targetUrl, {
+        fromFile: p.filename,
+        kind: 'html-script',
+        isModule: p.isMod,
+        integrity: p.integrity,
+        crossorigin: p.crossorigin,
+      })
+    ))
+    : [];
   for (let pi = 0; pi < pendingExternalScripts.length; pi++) {
     const p = pendingExternalScripts[pi];
-    const outcome = await externalLoader.resolveAndLoad(p.targetUrl, {
-      fromFile: p.filename,
-      kind: 'html-script',
-      isModule: p.isMod,
-      integrity: p.integrity,
-      crossorigin: p.crossorigin,
-    });
+    const outcome = scriptOutcomes[pi];
     if (outcome.status === 'fetched' && typeof outcome.source === 'string') {
       const fetchedKey = outcome.resolvedUrl || p.srcValue;
       workingFiles[fetchedKey] = outcome.source;
@@ -90611,14 +90628,59 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       return acc || '';
     };
+    const commonContains = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vars = D.disjunctVariants(v);
+      if (vars.length === 0) return null;
+      let acc = null;
+      for (let i = 0; i < vars.length; i++) {
+        const vv = vars[i];
+        const sp = vv && (vv.strPattern || (vv.kind === D.V.STR_PATTERN ? vv.pattern : null));
+        if (!sp || !sp.contains || sp.contains.length === 0) return null;
+        const list = Array.isArray(sp.contains) ? sp.contains : Array.from(sp.contains);
+        if (acc === null) {
+          acc = list;
+        } else {
+          const setB = new Set(list);
+          const next = [];
+          for (let j = 0; j < acc.length; j++) {
+            if (setB.has(acc[j])) next.push(acc[j]);
+          }
+          acc = next;
+          if (acc.length === 0) return null;
+        }
+      }
+      return (acc && acc.length > 0) ? acc : null;
+    };
     const aConc = primStr(a);
     const bConc = primStr(b);
     const aPre = commonAffix(a, true);
     const aSuf = commonAffix(a, false);
     const bPre = commonAffix(b, true);
     const bSuf = commonAffix(b, false);
+    const aCont = aConc === null ? commonContains(a) : null;
+    const bCont = bConc === null ? commonContains(b) : null;
     const pre = aConc !== null ? (aConc + bPre) : aPre;
     const suf = bConc !== null ? (aSuf + bConc) : bSuf;
+    let contains = null;
+    if (aConc !== null) {
+      contains = bCont ? Object.freeze(bCont.slice()) : null;
+    } else if (bConc !== null) {
+      contains = aCont ? Object.freeze(aCont.slice()) : null;
+    } else {
+      const mid = aSuf + bPre;
+      if (aCont || mid || bCont) {
+        const merged = [];
+        const seen = new Set();
+        const pushSeg = (s) => {
+          if (s && !seen.has(s)) { seen.add(s); merged.push(s); }
+        };
+        if (aCont) for (let i = 0; i < aCont.length; i++) pushSeg(aCont[i]);
+        if (mid) pushSeg(mid);
+        if (bCont) for (let i = 0; i < bCont.length; i++) pushSeg(bCont[i]);
+        if (merged.length > 0) contains = Object.freeze(merged);
+      }
+    }
     const isSingleHoleOperand = (v) => {
       if (!v || v.kind !== D.V.OPAQUE) return false;
       if (v.strPattern && v.strPattern.exactWrap) return true;
@@ -90638,7 +90700,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       return !v.strPattern;
     };
-    const exactWrap = !!((pre || suf) && (
+    const exactWrap = !!(!contains && (pre || suf) && (
       (aConc !== null && bConc === null && isSingleHoleOperand(b)) ||
       (bConc !== null && aConc === null && isSingleHoleOperand(a))
     ));
@@ -90745,12 +90807,13 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
     }
     let outVal = val;
-    if (pre || suf || isFresh || nextKeyDerive) {
+    if (pre || suf || contains || isFresh || nextKeyDerive) {
       const patch = {};
-      if (pre || suf) {
-        patch.strPattern = exactWrap
-          ? Object.freeze({ prefix: pre, suffix: suf, exactWrap: true })
-          : Object.freeze({ prefix: pre, suffix: suf });
+      if (pre || suf || contains) {
+        const sp = { prefix: pre, suffix: suf };
+        if (exactWrap) sp.exactWrap = true;
+        if (contains) sp.contains = contains;
+        patch.strPattern = Object.freeze(sp);
       }
       if (isFresh) patch.freshExpando = true;
       if (nextKeyDerive) patch.keyDerive = nextKeyDerive;
@@ -121109,11 +121172,32 @@ function createCoercionIter(deps) {
         sufParts.push(new URLSearchParams([[entries[i].key, String(entries[i].val.value)]]).toString());
       }
       const suffix = sufParts.length > 0 ? '&' + sufParts.join('&') : '';
+      let contains = null;
+      if (lastDyn > firstDyn) {
+        const segs = [];
+        let run = '';
+        for (let i = firstDyn + 1; i <= lastDyn; i++) {
+          const ev = entries[i].val;
+          const isConc = !!(ev && ev.kind === D.V.CONCRETE &&
+            (typeof ev.value === 'string' || typeof ev.value === 'number' || typeof ev.value === 'boolean'));
+          if (isConc) {
+            run += '&' + new URLSearchParams([[entries[i].key, String(ev.value)]]).toString();
+          } else {
+            run += '&' + encKey(entries[i].key);
+            segs.push(run);
+            run = '';
+          }
+        }
+        if (run) segs.push(run);
+        if (segs.length > 0) contains = Object.freeze(segs);
+      }
       let out = D.opaque(ids, 'String', loc, allLabels);
       if (allLabels.size > 0) out = D.withSanitizedFor(out, TF.NAMED_FACTS.urlSearchParams);
-      if (prefix || suffix) {
+      if (prefix || suffix || contains) {
+        const sp = { prefix, suffix };
+        if (contains) sp.contains = contains;
         out = Object.freeze(Object.assign({}, out, {
-          strPattern: Object.freeze({ prefix, suffix }),
+          strPattern: Object.freeze(sp),
         }));
       }
       return out;
@@ -174846,8 +174930,8 @@ function extractUrlPatternVariant(target) {
     if (fPat) return fPat;
   }
   const pat = V.concatPattern(target);
-  if (pat && (pat.prefix || pat.suffix)) {
-    return pat.prefix + '<*>' + pat.suffix;
+  if (pat && Array.isArray(pat.parts) && pat.parts.length > 0 && pat.literals && pat.literals.length > 0) {
+    return pat.parts.map(p => (p === null ? '<*>' : p)).join('');
   }
   return null;
 }
@@ -174921,8 +175005,9 @@ function extractQueryKeysForValue(url, urlValue) {
       }
     }
     const pat = V.concatPattern(v);
-    if (pat && (pat.prefix || pat.suffix)) {
-      for (const k of extractQueryKeys(pat.prefix + '<*>' + pat.suffix)) all.add(k);
+    if (pat && Array.isArray(pat.parts) && pat.parts.length > 0 && pat.literals && pat.literals.length > 0) {
+      const rendered = pat.parts.map(p => (p === null ? '<*>' : p)).join('');
+      for (const k of extractQueryKeys(rendered)) all.add(k);
     }
   }
   return Array.from(all).sort();
