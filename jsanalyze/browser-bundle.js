@@ -10831,7 +10831,7 @@ function validateAnalyzeOptions(options) {
  * @param {object} activeSolver
  * @returns {object}
  */
-function createInitialTrace(files, activeSolver) {
+function createInitialTrace(files, activeSolver, contextUrl) {
   const trace = {
     schemaVersion: '2',
     files,
@@ -10884,6 +10884,7 @@ function createInitialTrace(files, activeSolver) {
     probes: null,
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
+    contextUrl: typeof contextUrl === 'string' && contextUrl ? contextUrl : null,
     solveWitness: null,
   };
   trace.solveWitness = (formula, opts) =>
@@ -11177,7 +11178,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const budgetState = createBudgetState(effectiveBudget, profiler);
 
   const files = normalizeInputFiles(input, effectiveOptions);
-  const trace = createInitialTrace(files, activeSolver);
+  const trace = createInitialTrace(files, activeSolver, effectiveOptions.contextUrl);
   const assumptions = new AssumptionTracker();
 
   if (watchers && typeof watchers.onAssumption === 'function') {
@@ -174069,7 +174070,9 @@ function fromTrace(trace, options) {
   }
   options = options || {};
 
-  const contextUrl = typeof options.contextUrl === 'string' ? options.contextUrl : null;
+  const contextUrl = (typeof options.contextUrl === 'string' && options.contextUrl)
+    ? options.contextUrl
+    : (typeof trace.contextUrl === 'string' && trace.contextUrl ? trace.contextUrl : null);
   const parsedContextUrl = contextUrl ? tryParseUrl(contextUrl) : null;
   const contextOrigin = (parsedContextUrl && ALLOWED_NETWORK_SCHEMES.has(parsedContextUrl.protocol) &&
     parsedContextUrl.origin && parsedContextUrl.origin !== 'null') ? parsedContextUrl.origin : null;
@@ -174161,7 +174164,7 @@ function fromTrace(trace, options) {
         for (const s of strs.values) {
           for (const u of HTML.parseSrcsetUrls(s)) {
             const origin = originOf(u, originOpts);
-            if (origin) {
+            if (origin && !(contextOrigin && origin === contextOrigin)) {
               imgSrc.add(origin);
               sources['img-src'].push({ origin, site, source: 'srcset' });
             }
@@ -174181,7 +174184,7 @@ function fromTrace(trace, options) {
         const cands = HTML.parseSrcsetUrls(prefix);
         for (let ci = 0; ci < cands.length - 1; ci++) {
           const origin = originOf(cands[ci], originOpts);
-          if (origin) {
+          if (origin && !(contextOrigin && origin === contextOrigin)) {
             imgSrc.add(origin);
             sources['img-src'].push({ origin, site, source: 'srcset' });
           }
@@ -174189,7 +174192,7 @@ function fromTrace(trace, options) {
         if (!/[,\s]/.test(prefix)) {
           const locked = extractLockedOriginFromPrefix(prefix, originOpts);
           if (locked) {
-            if (locked !== "'self'") {
+            if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
               imgSrc.add(locked);
               sources['img-src'].push({ origin: locked, site, source: 'srcset.prefix' });
             }
@@ -174208,14 +174211,14 @@ function fromTrace(trace, options) {
     const { imports, urls } = extractCssResources(cssText);
     for (const imp of imports) {
       const origin = originOf(imp, useOpts);
-      if (origin) {
+      if (origin && !(contextOrigin && origin === contextOrigin)) {
         styleSrc.add(origin);
         sources['style-src'].push({ origin, site, source: srcTag });
       }
     }
     for (const item of urls) {
       const origin = originOf(item.url, useOpts);
-      if (!origin) continue;
+      if (!origin || (contextOrigin && origin === contextOrigin)) continue;
       if (forceFont || item.inFontFace || /\.(woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(item.url)) {
         fontSrc.add(origin);
         sources['font-src'].push({ origin, site, source: srcTag });
@@ -174260,7 +174263,7 @@ function fromTrace(trace, options) {
       if (unclosedImport) {
         const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
         if (locked) {
-          if (locked !== "'self'") {
+          if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
             styleSrc.add(locked);
             sources['style-src'].push({ origin: locked, site, source: srcTag + '.prefix' });
           }
@@ -174277,7 +174280,7 @@ function fromTrace(trace, options) {
         const targetKey = inFontFace ? 'font-src' : 'img-src';
         const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
         if (locked) {
-          if (locked !== "'self'") {
+          if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
             targetSet.add(locked);
             sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix' });
           }
@@ -174668,7 +174671,7 @@ function fromTrace(trace, options) {
       } else {
         // Per CSS Values §4.5 / CSP3, relative URLs inside an external
         // stylesheet resolve against the stylesheet's URL, not the document.
-        const cssOpts = c.baseUrl ? { contextUrl, baseHref: c.baseUrl } : originOpts;
+        const cssOpts = c.baseUrl ? { contextUrl, baseHref: c.baseUrl, contextOrigin } : originOpts;
         addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
       }
     }
@@ -175337,7 +175340,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const externalEnabled = externalLoader.enabled || prefetchedByUrl.size > 0;
   const externalBaseUrl = (options.fetchExternal && typeof options.fetchExternal === 'object' && options.fetchExternal.baseUrl)
     ? options.fetchExternal.baseUrl
-    : (options.contextUrl || null);
+    : (options.contextUrl || (options.trace && typeof options.trace.contextUrl === 'string' ? options.trace.contextUrl : null));
 
   async function loadExternalForConvert(specifier, fromFile, kind, isModule) {
     const resolvedUrl = external.resolveExternalUrl(specifier, fromFile, externalBaseUrl, kind);
@@ -180590,7 +180593,10 @@ async function synthesisePocs(trace, options) {
     let poc;
     try {
       const rec = await synthesisePocForFlow(flow, db, options, schema, symbolTable);
-      rec.reproducer = buildReproducer(flow, rec, db, options);
+      const reproOpts = (!options.contextUrl && trace && typeof trace.contextUrl === 'string' && trace.contextUrl)
+        ? Object.assign({}, options, { contextUrl: trace.contextUrl })
+        : options;
+      rec.reproducer = buildReproducer(flow, rec, db, reproOpts);
       poc = Object.freeze(rec);
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;

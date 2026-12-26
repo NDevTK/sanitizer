@@ -258,6 +258,42 @@ const tests = [
       }
     },
   },
+  {
+    name: 'csp & taintReport: trace.contextUrl is inherited automatically by fromTrace() and reproducers',
+    fn: async () => {
+      const rootApi = require('../index.js');
+      const html = [
+        '<!doctype html>',
+        '<link rel="stylesheet" href="https://app.example/styles.css">',
+        '<img src="https://app.example/logo.png" srcset="https://app.example/logo@2x.png 2x, https://cdn.example/hi.png 3x">',
+        '<style>@font-face { font-family: A; src: url("https://app.example/f.woff2"); }</style>',
+        '<script>document.body.innerHTML = location.hash.slice(1);</script>',
+      ].join('\n');
+      const trace = await rootApi.analyze({ 'index.html': html }, {
+        contextUrl: 'https://app.example/home',
+      });
+      assertEqual(trace.contextUrl, 'https://app.example/home', 'trace preserves contextUrl');
+
+      // Calling fromTrace(trace) WITHOUT repeating { contextUrl } must still
+      // collapse same-origin HTML, CSS, and srcset URLs into `'self'`.
+      const pol = csp.fromTrace(trace);
+      assertEqual(JSON.stringify(pol['style-src']), JSON.stringify(["'self'"]),
+        'same-origin stylesheet collapses to self: ' + JSON.stringify(pol['style-src']));
+      assertEqual(JSON.stringify(pol['font-src']), JSON.stringify(["'self'"]),
+        'same-origin @font-face url collapses to self: ' + JSON.stringify(pol['font-src']));
+      assertEqual(JSON.stringify(pol['img-src']), JSON.stringify(["'self'", 'https://cdn.example']),
+        'same-origin img/srcset collapses to self while preserving cross-origin: ' + JSON.stringify(pol['img-src']));
+
+      // taintReport.analyze(trace) inherits trace.contextUrl for PoC exploitUrl & reproducer.
+      const report = await rootApi.security.taintReport.analyze(trace, { z3: false });
+      assert(report.flows.length >= 1, 'finds innerHTML taint flow');
+      const poc = report.flows[0].poc;
+      assert(poc && poc.exploitUrl && poc.exploitUrl.startsWith('https://app.example/home#'),
+        'exploitUrl inherits trace.contextUrl: ' + JSON.stringify(poc && poc.exploitUrl));
+      assert(typeof poc.reproducer === 'string' && poc.reproducer.includes('https://app.example/home#'),
+        'reproducer script inherits trace.contextUrl');
+    },
+  },
 ];
 
 module.exports = { tests };

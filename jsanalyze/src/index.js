@@ -267,7 +267,7 @@ function validateAnalyzeOptions(options) {
  * @param {object} activeSolver
  * @returns {object}
  */
-function createInitialTrace(files, activeSolver) {
+function createInitialTrace(files, activeSolver, contextUrl) {
   const trace = {
     schemaVersion: '2',
     files,
@@ -320,6 +320,7 @@ function createInitialTrace(files, activeSolver) {
     probes: null,
     sourceSchema: Object.create(null),
     symbolTable: Object.create(null),
+    contextUrl: typeof contextUrl === 'string' && contextUrl ? contextUrl : null,
     solveWitness: null,
   };
   trace.solveWitness = (formula, opts) =>
@@ -613,7 +614,7 @@ async function analyzeInternal(input, options, moduleCache) {
   const budgetState = createBudgetState(effectiveBudget, profiler);
 
   const files = normalizeInputFiles(input, effectiveOptions);
-  const trace = createInitialTrace(files, activeSolver);
+  const trace = createInitialTrace(files, activeSolver, effectiveOptions.contextUrl);
   const assumptions = new AssumptionTracker();
 
   if (watchers && typeof watchers.onAssumption === 'function') {

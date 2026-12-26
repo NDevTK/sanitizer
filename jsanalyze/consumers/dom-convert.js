@@ -310,7 +310,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const externalEnabled = externalLoader.enabled || prefetchedByUrl.size > 0;
   const externalBaseUrl = (options.fetchExternal && typeof options.fetchExternal === 'object' && options.fetchExternal.baseUrl)
     ? options.fetchExternal.baseUrl
-    : (options.contextUrl || null);
+    : (options.contextUrl || (options.trace && typeof options.trace.contextUrl === 'string' ? options.trace.contextUrl : null));
 
   async function loadExternalForConvert(specifier, fromFile, kind, isModule) {
     const resolvedUrl = external.resolveExternalUrl(specifier, fromFile, externalBaseUrl, kind);

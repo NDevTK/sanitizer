@@ -1723,7 +1723,10 @@ async function synthesisePocs(trace, options) {
     let poc;
     try {
       const rec = await synthesisePocForFlow(flow, db, options, schema, symbolTable);
-      rec.reproducer = buildReproducer(flow, rec, db, options);
+      const reproOpts = (!options.contextUrl && trace && typeof trace.contextUrl === 'string' && trace.contextUrl)
+        ? Object.assign({}, options, { contextUrl: trace.contextUrl })
+        : options;
+      rec.reproducer = buildReproducer(flow, rec, db, reproOpts);
       poc = Object.freeze(rec);
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
