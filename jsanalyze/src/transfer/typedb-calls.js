@@ -804,7 +804,13 @@ function createTypedbCalls(deps) {
         );
         const variants = nonNullDomVariants.length > 0 ? nonNullDomVariants : rawDomVariants;
         for (const variant of variants) {
-          let tracked = domCellRead(state, variant.domCell, field);
+          let vDomCell = variant.domCell || null;
+          if (!vDomCell && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          let tracked = domCellRead(state, vDomCell, field);
           // The same state through its other face (the reflecting
           // property, `dataset`) or through another access path.
           if (!tracked && field.startsWith('attr:')) {
@@ -1522,12 +1528,18 @@ function createTypedbCalls(deps) {
         const variants = D.disjunctVariants(thisValue);
         const weak = variants.length > 1;
         for (const variant of variants) {
-          if (variant.domCell) {
-            const prev = weak ? domCellRead(state, variant.domCell, field) : null;
+          let vDomCell = variant.domCell || null;
+          if (!vDomCell && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          if (vDomCell) {
+            const prev = weak ? domCellRead(state, vDomCell, field) : null;
             const nextVal = prev ? D.join(prev, written, db) : written;
-            state = writeHeapField(state, variant.domCell, field, nextVal);
+            state = writeHeapField(state, vDomCell, field, nextVal);
             if (field.startsWith('attr:')) {
-              state = domCellSyncAttrWrite(state, variant.domCell, field.slice(5), written, weak, db);
+              state = domCellSyncAttrWrite(state, vDomCell, field.slice(5), written, weak, db);
             }
           }
         }
@@ -1545,8 +1557,14 @@ function createTypedbCalls(deps) {
         const variants = D.disjunctVariants(thisValue);
         const weak = variants.length > 1;
         for (const variant of variants) {
-          if (variant && variant.domCell) {
-            state = domCellDeleteAttr(state, variant.domCell, attrName, weak, loc, db);
+          let vDomCell = (variant && variant.domCell) || null;
+          if (!vDomCell && variant && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          if (vDomCell) {
+            state = domCellDeleteAttr(state, vDomCell, attrName, weak, loc, db);
           }
         }
       }
@@ -1568,7 +1586,14 @@ function createTypedbCalls(deps) {
         v && v.kind === D.V.OPAQUE && typeof v.domCell === 'string' &&
         (isDetachedCelCell(state, v.domCell) || v.domCell.startsWith('celdoc:')));
       if (!allDetachedCel) {
-        state = markDomAttrsDirty(state, thisValue, 'innerHTML', true, null, ctx);
+        const dirtyHtmlVal = callName === 'insertAdjacentHTML'
+          ? (argValues.length >= 2 ? argValues[1] : null)
+          : (callName === 'setHTMLUnsafe' ? (argValues.length >= 1 ? argValues[0] : null) : null);
+        state = markDomAttrsDirty(
+          state, thisValue,
+          callName === 'insertAdjacentHTML' ? 'insertAdjacentHTML' : 'innerHTML',
+          true, dirtyHtmlVal, ctx
+        );
       }
     }
     if (!desc.writes || desc.writes.length === 0) return state;

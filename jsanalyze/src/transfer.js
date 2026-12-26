@@ -738,15 +738,18 @@ function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   }
   if (!cbDoneSync) {
     return (async () => {
+      let resolvedCb;
       try {
-        await cbRes;
+        resolvedCb = await cbRes;
       } finally {
         ctx.step.currentCallInstr = savedCallInstr;
       }
-      return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+      const nextSt = (resolvedCb && resolvedCb.state) ? resolvedCb.state : state;
+      return applyCallPostCallbacks(ctx, nextSt, instr, callee, thisValue, effectiveArgs, loc);
     })();
   }
-  return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+  const nextSt = (cbRes && cbRes.state) ? cbRes.state : state;
+  return applyCallPostCallbacks(ctx, nextSt, instr, callee, thisValue, effectiveArgs, loc);
 }
 
 function applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {

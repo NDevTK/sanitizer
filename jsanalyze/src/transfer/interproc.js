@@ -1529,7 +1529,8 @@ function createInterproc(deps) {
       // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
       // invokes / registers its callback arguments just as a direct call does.
       if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
-        await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+        const cbRes = await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+        if (cbRes && cbRes.state) state = cbRes.state;
       }
       let nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
       if (tdbRes.mayThrow) {

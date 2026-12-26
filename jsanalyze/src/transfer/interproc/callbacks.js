@@ -22,7 +22,7 @@ function createCallbackHelpers(deps, hooks) {
     getAnalyseFunction, iteratedElementTypeForValue, getCapturedSlotKeySet,
     currentEnvCellId, markEscapedArgsValue, applyConstructValue,
     recordSourceDelivery, sourceLabelToReason, resolveCallDescriptor,
-    isDomMutationType, propLookupForVariant,
+    isDomMutationType, propLookupForVariant, writeHeapMeta,
   } = deps;
   const {
     buildArgsFingerprint, unwrapBoundCall, wrapPromiseValue,
@@ -240,13 +240,139 @@ function createCallbackHelpers(deps, hooks) {
 
 
 
+  // WHATWG HTML §4.13.4: `customElements.define(name, constructor, options)`
+  // upgrades elements matching `name` by constructing an instance of
+  // `constructor` (with `domCell = dom:customElement(<tag>)` so static HTML
+  // `dataset` / `getAttribute` reflection works cleanly) and scheduling any
+  // defined lifecycle reaction callbacks (`connectedCallback`,
+  // `disconnectedCallback`, `adoptedCallback`, `attributeChangedCallback`).
+  async function registerCustomElementDefinition(ctx, state, instr, argValues, loc, db) {
+    const nameVal = argValues && argValues.length >= 1 ? argValues[0] : null;
+    const ctorVal = argValues && argValues.length >= 2 ? argValues[1] : null;
+    if (!ctorVal || ctorVal.kind === D.V.BOTTOM) return state;
+    const tagLower = (nameVal && nameVal.kind === D.V.CONCRETE &&
+      typeof nameVal.value === 'string' && nameVal.value.length > 0)
+      ? nameVal.value.toLowerCase()
+      : null;
+    const domCellId = tagLower ? ('dom:customElement(' + tagLower + ')') : null;
+    let curState = state;
+    let instVal = null;
+    const ctorInstr = {
+      op: OP.NEW,
+      dest: null,
+      args: [],
+      calleeName: tagLower || 'CustomElement',
+      loc: loc || (instr && instr.loc) || null,
+      pos: (instr && instr.pos != null) ? instr.pos : null,
+      endPos: (instr && instr.endPos != null) ? instr.endPos : null,
+      liveBindings: (instr && instr.liveBindings) || null,
+    };
+    let cRes = applyConstructValue(ctx, curState, ctorInstr, ctorVal, [], loc);
+    if (cRes && typeof cRes.then === 'function') cRes = await cRes;
+    if (cRes && cRes.state) curState = cRes.state;
+    const cVal = (cRes && cRes.value !== undefined) ? cRes.value : null;
+    if (cVal && cVal.kind !== D.V.BOTTOM) {
+      instVal = cVal;
+    } else {
+      instVal = D.opaque([], 'HTMLElement', loc);
+    }
+    if (domCellId && instVal) {
+      const ivs = D.disjunctVariants(instVal);
+      let rebuilt = null;
+      let changedInst = false;
+      for (let i = 0; i < ivs.length; i++) {
+        let v = ivs[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          curState = writeHeapMeta(curState, v.objId, 'domCell', D.concrete(domCellId, 'string', loc));
+        } else if (v.kind === D.V.OPAQUE && !v.domCell) {
+          v = D.withDomCell(v, domCellId);
+          changedInst = true;
+        }
+        rebuilt = rebuilt ? D.join(rebuilt, v, db) : v;
+      }
+      if (changedInst && rebuilt) instVal = rebuilt;
+    }
+
+    // Read static `ctor.observedAttributes` array (if concretely populated)
+    // to supply precise attribute names to `attributeChangedCallback`.
+    let obsAttrVal = null;
+    if (ctorVal.kind === D.V.OBJECT || ctorVal.kind === D.V.CLOSURE || ctorVal.kind === D.V.DISJUNCT) {
+      const obsProp = propLookupForVariant(ctx, curState, ctorVal, { propName: 'observedAttributes' }, loc);
+      if (obsProp && obsProp.kind === D.V.OBJECT && obsProp.objId && curState.heap) {
+        const oc = D.overlayGet(curState.heap, obsProp.objId);
+        if (oc && oc.fields && !D.cellMeta(oc, 'any') && !D.cellMeta(oc, 'widened')) {
+          const lenV = oc.fields.length;
+          if (lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' && lenV.value >= 0) {
+            for (let oi = 0; oi < lenV.value; oi++) {
+              const ev = oc.fields[String(oi)];
+              if (ev && ev.kind !== D.V.BOTTOM) {
+                obsAttrVal = obsAttrVal ? D.join(obsAttrVal, ev, db) : ev;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const reactions = ['connectedCallback', 'disconnectedCallback', 'adoptedCallback', 'attributeChangedCallback'];
+    for (let ri = 0; ri < reactions.length; ri++) {
+      const cbName = reactions[ri];
+      let cbVal = null;
+      const ivs = D.disjunctVariants(instVal);
+      for (let vi = 0; vi < ivs.length; vi++) {
+        const iv = ivs[vi];
+        if (!iv || iv.kind === D.V.BOTTOM ||
+            (iv.kind === D.V.CONCRETE && (iv.value === null || iv.value === undefined))) continue;
+        const looked = propLookupForVariant(ctx, curState, iv, { propName: cbName }, loc);
+        if (!looked || looked.kind === D.V.BOTTOM ||
+            (looked.kind === D.V.CONCRETE && looked.value === undefined)) continue;
+        cbVal = cbVal ? D.join(cbVal, looked, db) : looked;
+      }
+      if (!cbVal) continue;
+      const resolvedCb = resolveCallableTargets(ctx, curState, cbVal, loc, { listenerObject: false });
+      if (!resolvedCb || !resolvedCb.targets || resolvedCb.targets.length === 0) continue;
+      let firstParamType = null;
+      let firstParamVal = null;
+      let extraArgs = null;
+      if (cbName === 'attributeChangedCallback') {
+        firstParamType = 'String';
+        firstParamVal = obsAttrVal || D.opaque([], 'String', loc);
+        const nullableStr = D.disjunct([D.opaque([], 'String', loc), D.concrete(null, 'null', loc)], loc, db);
+        extraArgs = [nullableStr, nullableStr];
+      }
+      const handlerContext = {
+        event: 'customElement:' + cbName,
+        target: tagLower,
+        registrationSite: loc,
+        calleeName: 'define',
+      };
+      for (let ti = 0; ti < resolvedCb.targets.length; ti++) {
+        const target = resolvedCb.targets[ti];
+        if (!target || !target.closure) continue;
+        await walkCallback(
+          ctx, curState, target.closure, loc,
+          firstParamType, handlerContext, firstParamVal, extraArgs, false,
+          {
+            native: target.native,
+            thisValue: target.hasBoundThis ? target.thisValue : instVal,
+            boundArgs: target.boundArgs,
+            calleeName: cbName,
+          }
+        );
+      }
+    }
+    return curState;
+  }
+
   // walkCallbackArgs — interprocedural walk of callback
   // arguments to registration APIs (addEventListener, setTimeout,
-  // setInterval, requestAnimationFrame, queueMicrotask, etc.).
+  // setInterval, requestAnimationFrame, queueMicrotask, customElements.define, etc.).
   //
   // The TypeDB's method descriptor declares `callbackArgs: [N, ...]`
   // listing argument indices that receive a function value the
-  // runtime will invoke later.
+  // runtime will invoke later, or `customElementDefine: true` for
+  // CustomElementRegistry.prototype.define.
   function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
     const db = ctx.typeDB;
     if (!db) return;
@@ -256,7 +382,9 @@ function createCallbackHelpers(deps, hooks) {
       const tv = thisVariants[vi];
       const resolved = resolveCallDescriptor(db, instr, callee, tv, false);
       const desc = resolved && resolved.desc;
-      if (!desc || !Array.isArray(desc.callbackArgs) || desc.callbackArgs.length === 0) continue;
+      if (!desc) continue;
+      const hasCbArgs = Array.isArray(desc.callbackArgs) && desc.callbackArgs.length > 0;
+      if (!hasCbArgs && !desc.customElementDefine) continue;
       if (!matched) matched = [];
       matched.push({ tv, resolved, desc });
     }
@@ -265,8 +393,17 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   async function walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched) {
+    let curState = state;
     for (let mi = 0; mi < matched.length; mi++) {
       const { tv, resolved, desc } = matched[mi];
+      if (desc.customElementDefine) {
+        curState = await registerCustomElementDefinition(ctx, curState, instr, argValues, loc, db);
+        continue;
+      }
+      if (tv && tv.kind === D.V.OPAQUE && tv.domEmpty === true &&
+          (resolved.prop === 'forEach' || instr.methodName === 'forEach')) {
+        continue;
+      }
 
       // Infer the typeName of the callback's first parameter
       // when the descriptor declares `callbackEventNameArg`.
@@ -514,6 +651,7 @@ function createCallbackHelpers(deps, hooks) {
         }
       }
     }
+    if (curState !== state) return { state: curState };
   }
 
   // Event type a target delivers for an event name the global

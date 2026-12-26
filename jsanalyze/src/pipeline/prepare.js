@@ -707,11 +707,36 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
     const tok = toks[ti];
     if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName) continue;
     const tagLower = tok.tagName.toLowerCase();
-    if (tagLower === 'frameset' && !tok.ignored && !tok.inert) {
+    const isLiveHtmlElem = !tok.ignored && !tok.inert;
+    if (tagLower === 'frameset' && isLiveHtmlElem) {
       htmlDomIndex.hasFrameset = true;
     }
+    if (isLiveHtmlElem && htmlDomIndex.attrsByTag &&
+        (tagLower.indexOf('-') > 0 || tagLower === 'html' || tagLower === 'head' || tagLower === 'body')) {
+      let tagEntry = htmlDomIndex.attrsByTag.get(tagLower);
+      if (!tagEntry) {
+        tagEntry = { count: 0, attrs: new Map() };
+        htmlDomIndex.attrsByTag.set(tagLower, tagEntry);
+      }
+      tagEntry.count++;
+      if (tok.attrs && tok.attrs.length > 0) {
+        const seenTagAttr = new Set();
+        for (const attr of tok.attrs) {
+          if (!attr || !attr.name) continue;
+          const an = attr.name.toLowerCase();
+          if (seenTagAttr.has(an)) continue;
+          seenTagAttr.add(an);
+          let ae = tagEntry.attrs.get(an);
+          if (!ae) {
+            ae = { values: new Set(), presentCount: 0 };
+            tagEntry.attrs.set(an, ae);
+          }
+          ae.presentCount++;
+          ae.values.add(attr.value != null ? String(attr.value) : '');
+        }
+      }
+    }
     if (!tok.attrs || tok.attrs.length === 0) continue;
-    const isLiveHtmlElem = !tok.ignored && !tok.inert;
     let rawStaticId = null;
     for (const attr of tok.attrs) {
       if (!attr || !attr.name) continue;
@@ -1329,6 +1354,7 @@ function createEmptyHtmlDomIndex() {
   return {
     byId: new Map(),
     attrsById: new Map(),
+    attrsByTag: new Map(),
     byClass: new Map(),
     byName: new Map(),
     allAttrNames: new Set(),

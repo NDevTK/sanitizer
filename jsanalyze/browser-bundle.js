@@ -4463,6 +4463,21 @@ const BROWSER_PATCH = {
       builtinName: 'MutationObserver',
       construct: { returnType: 'MutationObserver', callbackArgs: [0] },
     },
+    // WHATWG HTML §4.13.4 CustomElementRegistry (`window.customElements`).
+    CustomElementRegistry: {
+      extends: 'Object',
+      methods: {
+        define:      { returnType: null, customElementDefine: true },
+        get:         { returnType: 'Function' },
+        getName:     { returnType: 'String', nullable: true },
+        whenDefined: { returnType: 'Promise', innerType: 'Function' },
+        upgrade:     { returnType: null },
+      },
+    },
+    GlobalCustomElementRegistryCtor: {
+      builtinName: 'CustomElementRegistry',
+      prototypeName: 'CustomElementRegistry',
+    },
     DOMParser: {
       methods: {
         parseFromString: { args: [{ sink: 'html', exploit: 'html-innerHTML' }, {}], returnType: 'Document' },
@@ -4567,6 +4582,8 @@ const BROWSER_PATCH = {
         Audio:          { readType: 'GlobalAudioCtor' },
         AudioContext:   { readType: 'GlobalAudioContextCtor' },
         MutationObserver:    { readType: 'GlobalMutationObserverCtor' },
+        customElements:      { readType: 'CustomElementRegistry', domIdentity: 'singleton' },
+        CustomElementRegistry: { readType: 'GlobalCustomElementRegistryCtor' },
         Window:              { readType: 'GlobalWindowCtor' },
         Document:            { readType: 'GlobalDocumentCtor' },
         DocumentFragment:    { readType: 'GlobalDocumentFragmentCtor' },
@@ -5716,16 +5733,16 @@ const BROWSER_PATCH = {
     GlobalTextCtor:                { builtinName: 'Text',                prototypeName: 'Text',             construct: { returnType: 'Text' } },
     GlobalCommentCtor:             { builtinName: 'Comment',             prototypeName: 'Comment',          construct: { returnType: 'Comment' } },
     GlobalElementCtor:             { builtinName: 'Element',             prototypeName: 'Element' },
-    GlobalHTMLElementCtor:         { builtinName: 'HTMLElement',         prototypeName: 'HTMLElement' },
-    GlobalHTMLIFrameElementCtor:   { builtinName: 'HTMLIFrameElement',   prototypeName: 'HTMLIFrameElement' },
-    GlobalHTMLCanvasElementCtor:   { builtinName: 'HTMLCanvasElement',   prototypeName: 'HTMLCanvasElement' },
-    GlobalHTMLScriptElementCtor:   { builtinName: 'HTMLScriptElement',   prototypeName: 'HTMLScriptElement' },
-    GlobalHTMLAnchorElementCtor:   { builtinName: 'HTMLAnchorElement',   prototypeName: 'HTMLAnchorElement' },
-    GlobalHTMLImageElementCtor:    { builtinName: 'HTMLImageElement',    prototypeName: 'HTMLImageElement' },
-    GlobalHTMLInputElementCtor:    { builtinName: 'HTMLInputElement',    prototypeName: 'HTMLInputElement' },
-    GlobalHTMLTextAreaElementCtor: { builtinName: 'HTMLTextAreaElement', prototypeName: 'HTMLTextAreaElement' },
-    GlobalHTMLSelectElementCtor:   { builtinName: 'HTMLSelectElement',   prototypeName: 'HTMLSelectElement' },
-    GlobalHTMLOptionElementCtor:   { builtinName: 'HTMLOptionElement',   prototypeName: 'HTMLOptionElement' },
+    GlobalHTMLElementCtor:         { builtinName: 'HTMLElement',         prototypeName: 'HTMLElement',         construct: { returnType: 'HTMLElement' } },
+    GlobalHTMLIFrameElementCtor:   { builtinName: 'HTMLIFrameElement',   prototypeName: 'HTMLIFrameElement',   construct: { returnType: 'HTMLIFrameElement' } },
+    GlobalHTMLCanvasElementCtor:   { builtinName: 'HTMLCanvasElement',   prototypeName: 'HTMLCanvasElement',   construct: { returnType: 'HTMLCanvasElement' } },
+    GlobalHTMLScriptElementCtor:   { builtinName: 'HTMLScriptElement',   prototypeName: 'HTMLScriptElement',   construct: { returnType: 'HTMLScriptElement' } },
+    GlobalHTMLAnchorElementCtor:   { builtinName: 'HTMLAnchorElement',   prototypeName: 'HTMLAnchorElement',   construct: { returnType: 'HTMLAnchorElement' } },
+    GlobalHTMLImageElementCtor:    { builtinName: 'HTMLImageElement',    prototypeName: 'HTMLImageElement',    construct: { returnType: 'HTMLImageElement' } },
+    GlobalHTMLInputElementCtor:    { builtinName: 'HTMLInputElement',    prototypeName: 'HTMLInputElement',    construct: { returnType: 'HTMLInputElement' } },
+    GlobalHTMLTextAreaElementCtor: { builtinName: 'HTMLTextAreaElement', prototypeName: 'HTMLTextAreaElement', construct: { returnType: 'HTMLTextAreaElement' } },
+    GlobalHTMLSelectElementCtor:   { builtinName: 'HTMLSelectElement',   prototypeName: 'HTMLSelectElement',   construct: { returnType: 'HTMLSelectElement' } },
+    GlobalHTMLOptionElementCtor:   { builtinName: 'HTMLOptionElement',   prototypeName: 'HTMLOptionElement',   construct: { returnType: 'HTMLOptionElement' } },
     FontFace: {
       extends: 'Object',
       props: {
@@ -5842,6 +5859,8 @@ const BROWSER_PATCH = {
     matchMedia:       'GlobalMatchMedia',
     reportError:      'GlobalReportError',
     MutationObserver: 'GlobalMutationObserverCtor',
+    customElements:   'CustomElementRegistry',
+    CustomElementRegistry: 'GlobalCustomElementRegistryCtor',
     Request:          'GlobalRequestCtor',
     Response:         'GlobalResponseCtor',
     Image:            'GlobalImageCtor',
@@ -23330,15 +23349,18 @@ function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   }
   if (!cbDoneSync) {
     return (async () => {
+      let resolvedCb;
       try {
-        await cbRes;
+        resolvedCb = await cbRes;
       } finally {
         ctx.step.currentCallInstr = savedCallInstr;
       }
-      return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+      const nextSt = (resolvedCb && resolvedCb.state) ? resolvedCb.state : state;
+      return applyCallPostCallbacks(ctx, nextSt, instr, callee, thisValue, effectiveArgs, loc);
     })();
   }
-  return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+  const nextSt = (cbRes && cbRes.state) ? cbRes.state : state;
+  return applyCallPostCallbacks(ctx, nextSt, instr, callee, thisValue, effectiveArgs, loc);
 }
 
 function applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
@@ -67946,11 +67968,36 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
     const tok = toks[ti];
     if ((tok.type !== 'start' && tok.type !== 'self') || !tok.tagName) continue;
     const tagLower = tok.tagName.toLowerCase();
-    if (tagLower === 'frameset' && !tok.ignored && !tok.inert) {
+    const isLiveHtmlElem = !tok.ignored && !tok.inert;
+    if (tagLower === 'frameset' && isLiveHtmlElem) {
       htmlDomIndex.hasFrameset = true;
     }
+    if (isLiveHtmlElem && htmlDomIndex.attrsByTag &&
+        (tagLower.indexOf('-') > 0 || tagLower === 'html' || tagLower === 'head' || tagLower === 'body')) {
+      let tagEntry = htmlDomIndex.attrsByTag.get(tagLower);
+      if (!tagEntry) {
+        tagEntry = { count: 0, attrs: new Map() };
+        htmlDomIndex.attrsByTag.set(tagLower, tagEntry);
+      }
+      tagEntry.count++;
+      if (tok.attrs && tok.attrs.length > 0) {
+        const seenTagAttr = new Set();
+        for (const attr of tok.attrs) {
+          if (!attr || !attr.name) continue;
+          const an = attr.name.toLowerCase();
+          if (seenTagAttr.has(an)) continue;
+          seenTagAttr.add(an);
+          let ae = tagEntry.attrs.get(an);
+          if (!ae) {
+            ae = { values: new Set(), presentCount: 0 };
+            tagEntry.attrs.set(an, ae);
+          }
+          ae.presentCount++;
+          ae.values.add(attr.value != null ? String(attr.value) : '');
+        }
+      }
+    }
     if (!tok.attrs || tok.attrs.length === 0) continue;
-    const isLiveHtmlElem = !tok.ignored && !tok.inert;
     let rawStaticId = null;
     for (const attr of tok.attrs) {
       if (!attr || !attr.name) continue;
@@ -68568,6 +68615,7 @@ function createEmptyHtmlDomIndex() {
   return {
     byId: new Map(),
     attrsById: new Map(),
+    attrsByTag: new Map(),
     byClass: new Map(),
     byName: new Map(),
     allAttrNames: new Set(),
@@ -80825,19 +80873,37 @@ function createCells(deps) {
     return D.opaque(ids, 'String', loc, pooled.labels);
   }
 
+  function cellDomCellId(state, obj) {
+    if (!obj) return null;
+    if (typeof obj.domCell === 'string') return obj.domCell;
+    if (obj.kind === D.V.OBJECT && obj.objId && state && state.heap) {
+      const c = D.overlayGetStruct(state.heap, obj.objId);
+      const dm = c ? D.cellMeta(c, 'domCell') : null;
+      if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') return dm.value;
+    }
+    return null;
+  }
+
   // A property read on a DOM object that missed its own cell: the other
-  // face of the same state, then the pool.
+  // face of the same state, then the pool, then static HTML attribute reflection.
   function domStateFallbackRead(ctx, state, obj, propName, loc) {
     if (!isDomStateHolder(ctx, obj) || typeof propName !== 'string') return null;
     if (obj.domCell) {
       if (obj.typeName === 'DOMStringMap' && obj.domCell.endsWith('.dataset')) {
-        const viaAttr = domCellRead(state, obj.domCell.slice(0, -'.dataset'.length), 'attr:' + attrOfDatasetKey(propName));
+        const baseCell = obj.domCell.slice(0, -'.dataset'.length);
+        const attrName = attrOfDatasetKey(propName);
+        const viaAttr = domCellRead(state, baseCell, 'attr:' + attrName);
         if (viaAttr) {
           if (viaAttr.kind === D.V.CONCRETE && viaAttr.value === null) {
             return D.concrete(undefined, undefined, loc);
           }
           return viaAttr;
         }
+        const poolVal = domPoolRead(ctx, state, obj, 'attr:' + attrName, loc);
+        if (poolVal) return poolVal;
+        const staticDs = staticDomAttrForCell(ctx, state, baseCell, attrName, loc, D.concrete(undefined, undefined, loc));
+        if (staticDs) return staticDs;
+        return null;
       } else if (!DOM_TEXT_WRITE_PROPS.has(propName)) {
         const viaAttr = domCellRead(state, obj.domCell, 'attr:' + domAttrOfProp(propName));
         if (viaAttr) return viaAttr;
@@ -80847,15 +80913,17 @@ function createCells(deps) {
   }
 
   // `getAttribute(name)` that missed `attr:name`: the reflecting
-  // property / `dataset` entry on the same element, then the pool.
+  // property / `dataset` entry on the same element, then the pool,
+  // then static HTML attribute reflection.
   function domAttrFallbackRead(ctx, state, obj, attrName, loc) {
     if (!obj || typeof attrName !== 'string') return null;
-    if (obj.domCell) {
-      const viaProp = domCellRead(state, obj.domCell, domPropOfAttr(attrName));
+    const domCell = cellDomCellId(state, obj);
+    if (domCell) {
+      const viaProp = domCellRead(state, domCell, domPropOfAttr(attrName));
       if (viaProp) return viaProp;
       const dsKey = datasetKeyOfAttr(attrName);
       if (dsKey) {
-        const viaDataset = domCellRead(state, obj.domCell + '.dataset', dsKey);
+        const viaDataset = domCellRead(state, domCell + '.dataset', dsKey);
         if (viaDataset) {
           if (viaDataset.kind === D.V.CONCRETE && viaDataset.value === undefined) {
             return D.concrete(null, 'null', loc);
@@ -80864,15 +80932,13 @@ function createCells(deps) {
         }
       }
     }
-    if (!isDomStateHolder(ctx, obj)) return null;
-    const poolVal = domPoolRead(ctx, state, obj, 'attr:' + attrName.toLowerCase(), loc);
+    if (!isDomStateHolder(ctx, obj) && !domCell) return null;
+    const poolTarget = (domCell && !obj.domCell) ? { domCell } : obj;
+    const poolVal = domPoolRead(ctx, state, poolTarget, 'attr:' + attrName.toLowerCase(), loc);
     if (poolVal) return poolVal;
-    if (obj.domCell) {
-      const m = /^dom:getElementById\(([^()]+)\)$/.exec(obj.domCell);
-      if (m) {
-        const staticVal = staticDomAttrForId(ctx, state, m[1], attrName, loc);
-        if (staticVal) return staticVal;
-      }
+    if (domCell) {
+      const staticVal = staticDomAttrForCell(ctx, state, domCell, attrName, loc);
+      if (staticVal) return staticVal;
     }
     return null;
   }
@@ -81443,6 +81509,12 @@ function createCells(deps) {
     if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'onAttr:*')) {
       cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'onAttr:*', D.concrete(true, 'boolean'));
     }
+    if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'tag:*')) {
+      cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'tag:*', D.concrete(true, 'boolean'));
+    }
+    if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'tagAttr:*')) {
+      cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'tagAttr:*', D.concrete(true, 'boolean'));
+    }
     return cur;
   }
 
@@ -81623,6 +81695,65 @@ function createCells(deps) {
     return D.concrete(null, 'null', loc);
   }
 
+  function staticDomAttrForTag(ctx, state, tagLower, attrName, loc, missingVal) {
+    if (!tagLower || typeof attrName !== 'string' || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.attrsByTag) {
+      return null;
+    }
+    const entry = domIdx.attrsByTag.get(tagLower);
+    if (!entry || entry.count <= 0) return null;
+    const lower = attrName.toLowerCase();
+    if (state && state.heap && (
+      isDomAttrDirtyKey(state.heap, 'tagAttr:*') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:' + lower) ||
+      isDomAttrDirtyKey(state.heap, 'tag:*') ||
+      isDomAttrDirtyKey(state.heap, 'tag:' + tagLower)
+    )) {
+      return null;
+    }
+    const absent = missingVal !== undefined ? missingVal : D.concrete(null, 'null', loc);
+    const ae = entry.attrs.get(lower);
+    if (!ae) return absent;
+    let acc = null;
+    for (const val of ae.values) {
+      const cv = D.concrete(val, 'string', loc);
+      acc = acc ? D.join(acc, cv, ctx.typeDB) : cv;
+    }
+    if (!acc) return absent;
+    if (ae.presentCount < entry.count) {
+      acc = D.join(acc, absent, ctx.typeDB);
+    }
+    return acc;
+  }
+
+  function staticDomAttrForCell(ctx, state, baseCell, attrName, loc, missingVal) {
+    if (typeof baseCell !== 'string' || !attrName) return null;
+    const idMatch = /^dom:getElementById\(([^()]+)\)$/.exec(baseCell);
+    if (idMatch) {
+      const v = staticDomAttrForId(ctx, state, idMatch[1], attrName, loc);
+      if (v && missingVal !== undefined && v.kind === D.V.CONCRETE && v.value === null) {
+        return missingVal;
+      }
+      return v;
+    }
+    const ceMatch = /^dom:customElement\(([^()]+)\)$/.exec(baseCell);
+    if (ceMatch) {
+      return staticDomAttrForTag(ctx, state, ceMatch[1], attrName, loc, missingVal);
+    }
+    if (baseCell === 'dom:Document.documentElement') {
+      return staticDomAttrForTag(ctx, state, 'html', attrName, loc, missingVal);
+    }
+    if (baseCell === 'dom:Document.head') {
+      return staticDomAttrForTag(ctx, state, 'head', attrName, loc, missingVal);
+    }
+    if (baseCell === 'dom:Document.body' &&
+        ctx && ctx.htmlDomIndex && !ctx.htmlDomIndex.hasFrameset) {
+      return staticDomAttrForTag(ctx, state, 'body', attrName, loc, missingVal);
+    }
+    return null;
+  }
+
   function isStaticDocQueryEmpty(ctx, state, thisValue, requiredBranchesList) {
     if (!ctx || ctx.closedWorld === false || !state || !state.heap) return false;
     const domIdx = ctx.htmlDomIndex;
@@ -81701,9 +81832,43 @@ function createCells(deps) {
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
     if (isDomAttrDirtyKey(state.heap, '*') && isDomAttrDirtyKey(state.heap, 'doc:*') &&
-        isDomAttrDirtyKey(state.heap, 'named:*') && isDomAttrDirtyKey(state.heap, 'onAttr:*')) {
+        isDomAttrDirtyKey(state.heap, 'named:*') && isDomAttrDirtyKey(state.heap, 'onAttr:*') &&
+        isDomAttrDirtyKey(state.heap, 'tag:*') && isDomAttrDirtyKey(state.heap, 'tagAttr:*')) {
       return state;
     }
+    const markTagDirtyForHtml = (st, htmlVal) => {
+      if (isDomAttrDirtyKey(st.heap, 'tag:*')) return st;
+      const dh = htmlVal ? D.domHtmlFromValue(htmlVal) : null;
+      if (dh && dh.tags) {
+        for (const tn of dh.tags) {
+          const tk = 'tag:' + tn;
+          if (!isDomAttrDirtyKey(st.heap, tk)) {
+            st = writeHeapField(st, DOM_ATTRS_DIRTY_CELL, tk, D.concrete(true, 'boolean'));
+          }
+        }
+        return st;
+      }
+      return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'tag:*', D.concrete(true, 'boolean'));
+    };
+    const markTagAttrDirty = (st, propLower, docKey, htmlVal) => {
+      if (propLower === 'innerhtml' || propLower === 'outerhtml' ||
+          propLower === 'insertadjacenthtml' || propLower === 'sethtmlunsafe') {
+        return markTagDirtyForHtml(st, htmlVal);
+      }
+      if (docKey === 'doc:*') {
+        if (!isDomAttrDirtyKey(st.heap, 'tagAttr:*')) {
+          st = writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'tagAttr:*', D.concrete(true, 'boolean'));
+        }
+        return st;
+      }
+      if (docKey && docKey.startsWith('docAttr:')) {
+        const tk = 'tagAttr:' + docKey.slice('docAttr:'.length);
+        if (!isDomAttrDirtyKey(st.heap, 'tagAttr:*') && !isDomAttrDirtyKey(st.heap, tk)) {
+          st = writeHeapField(st, DOM_ATTRS_DIRTY_CELL, tk, D.concrete(true, 'boolean'));
+        }
+      }
+      return st;
+    };
     const markOnAttrDirty = (st, docKey, propLower) => {
       if (isDomAttrDirtyKey(st.heap, 'onAttr:*')) return st;
       if (docKey.startsWith('docAttr:on')) {
@@ -81800,19 +81965,32 @@ function createCells(deps) {
       }
       return st;
     };
-    const markAll = (st, includeNamed) => {
+    const markAll = (st, includeNamed, htmlVal, isInsertOnly) => {
       let cur = st;
-      if (!isDomAttrDirtyKey(cur.heap, '*')) {
+      const db = ctx ? ctx.typeDB : null;
+      const noIdOrName = !!(isInsertOnly && htmlVal && htmlValueHasNoIdOrName(htmlVal, db));
+      const noOnAttrs = !!(isInsertOnly && htmlVal && htmlValueHasNoOnAttrs(htmlVal, db));
+      if (!noIdOrName && !isDomAttrDirtyKey(cur.heap, '*')) {
         cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
       }
       if (!isDomAttrDirtyKey(cur.heap, 'doc:*')) {
         cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'doc:*', D.concrete(true, 'boolean'));
       }
-      if (includeNamed && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
+      if (includeNamed && !noIdOrName && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
         cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
       }
-      if (includeNamed && !isDomAttrDirtyKey(cur.heap, 'onAttr:*')) {
+      if (includeNamed && !noOnAttrs && !isDomAttrDirtyKey(cur.heap, 'onAttr:*')) {
         cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'onAttr:*', D.concrete(true, 'boolean'));
+      }
+      if (htmlVal) {
+        cur = markTagDirtyForHtml(cur, htmlVal);
+      } else {
+        if (!isDomAttrDirtyKey(cur.heap, 'tag:*')) {
+          cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'tag:*', D.concrete(true, 'boolean'));
+        }
+        if (!isDomAttrDirtyKey(cur.heap, 'tagAttr:*')) {
+          cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'tagAttr:*', D.concrete(true, 'boolean'));
+        }
       }
       return cur;
     };
@@ -81820,9 +81998,9 @@ function createCells(deps) {
       if (isDomAttrDirtyKey(st.heap, 'doc:*') || isDomAttrDirtyKey(st.heap, key)) return st;
       return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
     };
-    if (forceAll) return markAll(state, true);
-    if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
     const propLower = typeof attrOrPropName === 'string' ? attrOrPropName.toLowerCase() : null;
+    if (forceAll) return markAll(state, true, writtenVal || null, propLower === 'insertadjacenthtml');
+    if (!targetVal || targetVal.kind === D.V.BOTTOM) return state;
     const isHtmlOrId = propLower === 'id' || propLower === 'innerhtml' ||
       propLower === 'outerhtml' || propLower === 'insertadjacenthtml';
     const vars = D.disjunctVariants(targetVal);
@@ -81839,6 +82017,7 @@ function createCells(deps) {
         if (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) {
           if (!isDetachedCelCell(state, v.domCell)) {
             state = markDocKey(state, docKey);
+            state = markTagAttrDirty(state, propLower, docKey, writtenVal);
           }
           if (propLower === 'id') {
             const pat = writtenVal ? strPatternOfKey(writtenVal) : null;
@@ -81856,9 +82035,10 @@ function createCells(deps) {
           }
           continue;
         }
+        state = markTagAttrDirty(state, propLower, docKey, writtenVal);
         const m = /^dom:getElementById\(([^()]+)\)(?:\.(?:dataset|style|classList|attributes))?$/.exec(v.domCell);
         if (m) {
-          if (propLower === 'id' || propLower === 'outerhtml') return markAll(state, false);
+          if (propLower === 'id' || propLower === 'outerhtml') return markAll(state, false, propLower === 'outerhtml' ? writtenVal : null);
           state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + m[1], D.concrete(true, 'boolean'));
           if (docKey === 'doc:*') {
             state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:*:' + m[1], D.concrete(true, 'boolean'));
@@ -81869,22 +82049,27 @@ function createCells(deps) {
           continue;
         }
         if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
-          if (isHtmlOrId) return markAll(state, false);
+          if (isHtmlOrId) return markAll(state, false, propLower !== 'id' ? writtenVal : null);
           state = markDocKey(state, docKey);
           continue;
         }
         if (v.domCell === 'dom:global:document' || v.domCell === 'dom:global:window') {
-          if (isHtmlOrId) return markAll(state, false);
+          if (isHtmlOrId) return markAll(state, false, propLower !== 'id' ? writtenVal : null);
           state = markDocKey(state, docKey);
           continue;
         }
-        if (!isDomAttrDirtyKey(state.heap, '*')) {
+        const noIdOrNameInsert = !!(propLower === 'insertadjacenthtml' &&
+          writtenVal && htmlValueHasNoIdOrName(writtenVal, ctx ? ctx.typeDB : null));
+        if (!noIdOrNameInsert && !isDomAttrDirtyKey(state.heap, '*')) {
           state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
         }
         state = markDocKey(state, docKey);
         continue;
       }
-      if (!isDomAttrDirtyKey(state.heap, '*')) {
+      state = markTagAttrDirty(state, propLower, docKey, writtenVal);
+      const noIdOrNameInsert2 = !!(propLower === 'insertadjacenthtml' &&
+        writtenVal && htmlValueHasNoIdOrName(writtenVal, ctx ? ctx.typeDB : null));
+      if (!noIdOrNameInsert2 && !isDomAttrDirtyKey(state.heap, '*')) {
         state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, '*', D.concrete(true, 'boolean'));
       }
       state = markDocKey(state, docKey);
@@ -88699,7 +88884,8 @@ function createInterproc(deps) {
       // (`[].forEach.call(nodeList, fn)`, `el.addEventListener.call(el, …)`)
       // invokes / registers its callback arguments just as a direct call does.
       if (effCallee && effCallee.kind === D.V.BOUND_METHOD && syntheticInstr.methodName) {
-        await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+        const cbRes = await walkCallbackArgs(ctx, state, syntheticInstr, effThis, effArgs, loc, effCallee);
+        if (cbRes && cbRes.state) state = cbRes.state;
       }
       let nextState = applyCallWrites(ctx, state, effThis, effArgs, tdbRes.desc, loc, tdbRes.callName, tdbRes.value);
       if (tdbRes.mayThrow) {
@@ -96071,7 +96257,13 @@ function createTypedbCalls(deps) {
         );
         const variants = nonNullDomVariants.length > 0 ? nonNullDomVariants : rawDomVariants;
         for (const variant of variants) {
-          let tracked = domCellRead(state, variant.domCell, field);
+          let vDomCell = variant.domCell || null;
+          if (!vDomCell && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          let tracked = domCellRead(state, vDomCell, field);
           // The same state through its other face (the reflecting
           // property, `dataset`) or through another access path.
           if (!tracked && field.startsWith('attr:')) {
@@ -96789,12 +96981,18 @@ function createTypedbCalls(deps) {
         const variants = D.disjunctVariants(thisValue);
         const weak = variants.length > 1;
         for (const variant of variants) {
-          if (variant.domCell) {
-            const prev = weak ? domCellRead(state, variant.domCell, field) : null;
+          let vDomCell = variant.domCell || null;
+          if (!vDomCell && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          if (vDomCell) {
+            const prev = weak ? domCellRead(state, vDomCell, field) : null;
             const nextVal = prev ? D.join(prev, written, db) : written;
-            state = writeHeapField(state, variant.domCell, field, nextVal);
+            state = writeHeapField(state, vDomCell, field, nextVal);
             if (field.startsWith('attr:')) {
-              state = domCellSyncAttrWrite(state, variant.domCell, field.slice(5), written, weak, db);
+              state = domCellSyncAttrWrite(state, vDomCell, field.slice(5), written, weak, db);
             }
           }
         }
@@ -96812,8 +97010,14 @@ function createTypedbCalls(deps) {
         const variants = D.disjunctVariants(thisValue);
         const weak = variants.length > 1;
         for (const variant of variants) {
-          if (variant && variant.domCell) {
-            state = domCellDeleteAttr(state, variant.domCell, attrName, weak, loc, db);
+          let vDomCell = (variant && variant.domCell) || null;
+          if (!vDomCell && variant && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          if (vDomCell) {
+            state = domCellDeleteAttr(state, vDomCell, attrName, weak, loc, db);
           }
         }
       }
@@ -96835,7 +97039,14 @@ function createTypedbCalls(deps) {
         v && v.kind === D.V.OPAQUE && typeof v.domCell === 'string' &&
         (isDetachedCelCell(state, v.domCell) || v.domCell.startsWith('celdoc:')));
       if (!allDetachedCel) {
-        state = markDomAttrsDirty(state, thisValue, 'innerHTML', true, null, ctx);
+        const dirtyHtmlVal = callName === 'insertAdjacentHTML'
+          ? (argValues.length >= 2 ? argValues[1] : null)
+          : (callName === 'setHTMLUnsafe' ? (argValues.length >= 1 ? argValues[0] : null) : null);
+        state = markDomAttrsDirty(
+          state, thisValue,
+          callName === 'insertAdjacentHTML' ? 'insertAdjacentHTML' : 'innerHTML',
+          true, dirtyHtmlVal, ctx
+        );
       }
     }
     if (!desc.writes || desc.writes.length === 0) return state;
@@ -125363,7 +125574,7 @@ function createCallbackHelpers(deps, hooks) {
     getAnalyseFunction, iteratedElementTypeForValue, getCapturedSlotKeySet,
     currentEnvCellId, markEscapedArgsValue, applyConstructValue,
     recordSourceDelivery, sourceLabelToReason, resolveCallDescriptor,
-    isDomMutationType, propLookupForVariant,
+    isDomMutationType, propLookupForVariant, writeHeapMeta,
   } = deps;
   const {
     buildArgsFingerprint, unwrapBoundCall, wrapPromiseValue,
@@ -125581,13 +125792,139 @@ function createCallbackHelpers(deps, hooks) {
 
 
 
+  // WHATWG HTML §4.13.4: `customElements.define(name, constructor, options)`
+  // upgrades elements matching `name` by constructing an instance of
+  // `constructor` (with `domCell = dom:customElement(<tag>)` so static HTML
+  // `dataset` / `getAttribute` reflection works cleanly) and scheduling any
+  // defined lifecycle reaction callbacks (`connectedCallback`,
+  // `disconnectedCallback`, `adoptedCallback`, `attributeChangedCallback`).
+  async function registerCustomElementDefinition(ctx, state, instr, argValues, loc, db) {
+    const nameVal = argValues && argValues.length >= 1 ? argValues[0] : null;
+    const ctorVal = argValues && argValues.length >= 2 ? argValues[1] : null;
+    if (!ctorVal || ctorVal.kind === D.V.BOTTOM) return state;
+    const tagLower = (nameVal && nameVal.kind === D.V.CONCRETE &&
+      typeof nameVal.value === 'string' && nameVal.value.length > 0)
+      ? nameVal.value.toLowerCase()
+      : null;
+    const domCellId = tagLower ? ('dom:customElement(' + tagLower + ')') : null;
+    let curState = state;
+    let instVal = null;
+    const ctorInstr = {
+      op: OP.NEW,
+      dest: null,
+      args: [],
+      calleeName: tagLower || 'CustomElement',
+      loc: loc || (instr && instr.loc) || null,
+      pos: (instr && instr.pos != null) ? instr.pos : null,
+      endPos: (instr && instr.endPos != null) ? instr.endPos : null,
+      liveBindings: (instr && instr.liveBindings) || null,
+    };
+    let cRes = applyConstructValue(ctx, curState, ctorInstr, ctorVal, [], loc);
+    if (cRes && typeof cRes.then === 'function') cRes = await cRes;
+    if (cRes && cRes.state) curState = cRes.state;
+    const cVal = (cRes && cRes.value !== undefined) ? cRes.value : null;
+    if (cVal && cVal.kind !== D.V.BOTTOM) {
+      instVal = cVal;
+    } else {
+      instVal = D.opaque([], 'HTMLElement', loc);
+    }
+    if (domCellId && instVal) {
+      const ivs = D.disjunctVariants(instVal);
+      let rebuilt = null;
+      let changedInst = false;
+      for (let i = 0; i < ivs.length; i++) {
+        let v = ivs[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          curState = writeHeapMeta(curState, v.objId, 'domCell', D.concrete(domCellId, 'string', loc));
+        } else if (v.kind === D.V.OPAQUE && !v.domCell) {
+          v = D.withDomCell(v, domCellId);
+          changedInst = true;
+        }
+        rebuilt = rebuilt ? D.join(rebuilt, v, db) : v;
+      }
+      if (changedInst && rebuilt) instVal = rebuilt;
+    }
+
+    // Read static `ctor.observedAttributes` array (if concretely populated)
+    // to supply precise attribute names to `attributeChangedCallback`.
+    let obsAttrVal = null;
+    if (ctorVal.kind === D.V.OBJECT || ctorVal.kind === D.V.CLOSURE || ctorVal.kind === D.V.DISJUNCT) {
+      const obsProp = propLookupForVariant(ctx, curState, ctorVal, { propName: 'observedAttributes' }, loc);
+      if (obsProp && obsProp.kind === D.V.OBJECT && obsProp.objId && curState.heap) {
+        const oc = D.overlayGet(curState.heap, obsProp.objId);
+        if (oc && oc.fields && !D.cellMeta(oc, 'any') && !D.cellMeta(oc, 'widened')) {
+          const lenV = oc.fields.length;
+          if (lenV && lenV.kind === D.V.CONCRETE && typeof lenV.value === 'number' && lenV.value >= 0) {
+            for (let oi = 0; oi < lenV.value; oi++) {
+              const ev = oc.fields[String(oi)];
+              if (ev && ev.kind !== D.V.BOTTOM) {
+                obsAttrVal = obsAttrVal ? D.join(obsAttrVal, ev, db) : ev;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const reactions = ['connectedCallback', 'disconnectedCallback', 'adoptedCallback', 'attributeChangedCallback'];
+    for (let ri = 0; ri < reactions.length; ri++) {
+      const cbName = reactions[ri];
+      let cbVal = null;
+      const ivs = D.disjunctVariants(instVal);
+      for (let vi = 0; vi < ivs.length; vi++) {
+        const iv = ivs[vi];
+        if (!iv || iv.kind === D.V.BOTTOM ||
+            (iv.kind === D.V.CONCRETE && (iv.value === null || iv.value === undefined))) continue;
+        const looked = propLookupForVariant(ctx, curState, iv, { propName: cbName }, loc);
+        if (!looked || looked.kind === D.V.BOTTOM ||
+            (looked.kind === D.V.CONCRETE && looked.value === undefined)) continue;
+        cbVal = cbVal ? D.join(cbVal, looked, db) : looked;
+      }
+      if (!cbVal) continue;
+      const resolvedCb = resolveCallableTargets(ctx, curState, cbVal, loc, { listenerObject: false });
+      if (!resolvedCb || !resolvedCb.targets || resolvedCb.targets.length === 0) continue;
+      let firstParamType = null;
+      let firstParamVal = null;
+      let extraArgs = null;
+      if (cbName === 'attributeChangedCallback') {
+        firstParamType = 'String';
+        firstParamVal = obsAttrVal || D.opaque([], 'String', loc);
+        const nullableStr = D.disjunct([D.opaque([], 'String', loc), D.concrete(null, 'null', loc)], loc, db);
+        extraArgs = [nullableStr, nullableStr];
+      }
+      const handlerContext = {
+        event: 'customElement:' + cbName,
+        target: tagLower,
+        registrationSite: loc,
+        calleeName: 'define',
+      };
+      for (let ti = 0; ti < resolvedCb.targets.length; ti++) {
+        const target = resolvedCb.targets[ti];
+        if (!target || !target.closure) continue;
+        await walkCallback(
+          ctx, curState, target.closure, loc,
+          firstParamType, handlerContext, firstParamVal, extraArgs, false,
+          {
+            native: target.native,
+            thisValue: target.hasBoundThis ? target.thisValue : instVal,
+            boundArgs: target.boundArgs,
+            calleeName: cbName,
+          }
+        );
+      }
+    }
+    return curState;
+  }
+
   // walkCallbackArgs — interprocedural walk of callback
   // arguments to registration APIs (addEventListener, setTimeout,
-  // setInterval, requestAnimationFrame, queueMicrotask, etc.).
+  // setInterval, requestAnimationFrame, queueMicrotask, customElements.define, etc.).
   //
   // The TypeDB's method descriptor declares `callbackArgs: [N, ...]`
   // listing argument indices that receive a function value the
-  // runtime will invoke later.
+  // runtime will invoke later, or `customElementDefine: true` for
+  // CustomElementRegistry.prototype.define.
   function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
     const db = ctx.typeDB;
     if (!db) return;
@@ -125597,7 +125934,9 @@ function createCallbackHelpers(deps, hooks) {
       const tv = thisVariants[vi];
       const resolved = resolveCallDescriptor(db, instr, callee, tv, false);
       const desc = resolved && resolved.desc;
-      if (!desc || !Array.isArray(desc.callbackArgs) || desc.callbackArgs.length === 0) continue;
+      if (!desc) continue;
+      const hasCbArgs = Array.isArray(desc.callbackArgs) && desc.callbackArgs.length > 0;
+      if (!hasCbArgs && !desc.customElementDefine) continue;
       if (!matched) matched = [];
       matched.push({ tv, resolved, desc });
     }
@@ -125606,8 +125945,17 @@ function createCallbackHelpers(deps, hooks) {
   }
 
   async function walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched) {
+    let curState = state;
     for (let mi = 0; mi < matched.length; mi++) {
       const { tv, resolved, desc } = matched[mi];
+      if (desc.customElementDefine) {
+        curState = await registerCustomElementDefinition(ctx, curState, instr, argValues, loc, db);
+        continue;
+      }
+      if (tv && tv.kind === D.V.OPAQUE && tv.domEmpty === true &&
+          (resolved.prop === 'forEach' || instr.methodName === 'forEach')) {
+        continue;
+      }
 
       // Infer the typeName of the callback's first parameter
       // when the descriptor declares `callbackEventNameArg`.
@@ -125855,6 +126203,7 @@ function createCallbackHelpers(deps, hooks) {
         }
       }
     }
+    if (curState !== state) return { state: curState };
   }
 
   // Event type a target delivers for an event name the global
@@ -148802,8 +149151,12 @@ function createGetProp(deps, hooks) {
             dbType(db, obj.typeName)) {
           const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
           if (desc) {
-            return propLookupForVariant(ctx, state,
-              D.opaque(obj.assumptionIds || [], obj.typeName, loc, obj.labels), instr, loc);
+            const cellDom = cell ? D.cellMeta(cell, 'domCell') : null;
+            const cellDomId = (cellDom && cellDom.kind === D.V.CONCRETE && typeof cellDom.value === 'string')
+              ? cellDom.value : (obj.domCell || null);
+            let hostProxy = D.opaque(obj.assumptionIds || [], obj.typeName, loc, obj.labels);
+            if (cellDomId) hostProxy = D.withDomCell(hostProxy, cellDomId);
+            return propLookupForVariant(ctx, state, hostProxy, instr, loc);
           }
           const mdesc = TDB.lookupMethod(db, obj.typeName, instr.propName);
           if (mdesc) {
@@ -148877,12 +149230,23 @@ function createGetProp(deps, hooks) {
             return D.boundMethod('Object', instr.propName, loc, obj.labels, obj.assumptionIds);
           }
           // Members of the built-in base the object inherits from
-          // (`class Q extends Array`, class constructors → Function).
+          // (`class Q extends Array`, class constructors → Function,
+          // `class MyEl extends HTMLElement`).
           if (builtinType !== 'Object' && builtinType !== 'Array' && builtinType !== obj.typeName &&
               !(obj.objId === 'builtin:String.prototype' && instr.propName === 'length') &&
               !(obj.objId === 'builtin:Function.prototype' && (instr.propName === 'length' || instr.propName === 'name'))) {
             const bdesc = TDB.lookupProp(db, builtinType, instr.propName);
             if (bdesc) {
+              const cellDom = cell ? D.cellMeta(cell, 'domCell') : null;
+              const cellDomId = (cellDom && cellDom.kind === D.V.CONCRETE && typeof cellDom.value === 'string')
+                ? cellDom.value : (obj.domCell || null);
+              if (cellDomId) {
+                const hostProxy = D.withDomCell(
+                  D.opaque(obj.assumptionIds || [], builtinType, loc, obj.labels),
+                  cellDomId
+                );
+                return propLookupForVariant(ctx, state, hostProxy, instr, loc);
+              }
               return D.opaque(obj.assumptionIds || [], bdesc.readType || null, loc, obj.labels);
             }
             if (TDB.lookupMethod(db, builtinType, instr.propName)) {

@@ -992,6 +992,107 @@ const tests = [
         'mutating document.getElementById("x").innerHTML must invalidate attached cel: domSubtreeHtml');
     },
   },
+  {
+    name: 'html-dom-schema: CustomElementRegistry.define lifecycle callbacks, static HTML dataset reflection, and domEmpty forEach',
+    fn: async () => {
+      const fetchTrace = require('../consumers/fetch-trace.js');
+      const cspDerive = require('../consumers/csp-derive.js');
+
+      // 1. Custom element with static HTML `data-*` attributes + safe static SVG insertAdjacentHTML
+      //    + empty fallback `querySelectorAll('.missing').forEach(...)`.
+      const tCe = await analyze({
+        'index.html': `<!doctype html><html><body data-env="prod">
+          <search-box data-origin="https://api.example.test" data-collection="docs">
+            <form><input type="search"></form>
+          </search-box>
+          <script type="module">
+            function init(form, ds) {
+              form.insertAdjacentHTML('beforeend', '<svg><path d="M0 0"/></svg>');
+              fetch(ds.origin + '/collections/' + ds.collection + '/search?env=' + document.body.dataset.env);
+            }
+            window.customElements.define('search-box', class extends HTMLElement {
+              static observedAttributes = ['data-origin', 'data-theme'];
+              connectedCallback() {
+                const form = this.querySelector('form');
+                if (form && this.dataset.origin && this.getAttribute('data-collection') === 'docs') {
+                  init(form, this.dataset);
+                }
+              }
+              attributeChangedCallback(name, oldVal, newVal) {
+                if (name === 'data-theme') {
+                  document.body.setAttribute('data-active-theme', newVal || '');
+                }
+              }
+            });
+            document.querySelectorAll('.nonexistent-form[data-origin]').forEach(f => init(f, f.dataset));
+          </script>
+        </body></html>`,
+      }, { z3: false });
+      assertEqual(tCe.warnings.length, 0, 'customElements.define must produce zero warnings');
+      const opaqueAssumptions = tCe.assumptions.filter(a => a.reason === 'opaque-call');
+      assertEqual(opaqueAssumptions.length, 0, 'super() in HTMLElement subclass must not raise opaque-call');
+      const ft = fetchTrace.fromTrace(tCe);
+      const urls = ft.map(r => r.url || r.urlPattern);
+      assert(urls.includes('https://api.example.test/collections/docs/search?env=prod'),
+        'customElement dataset + body.dataset must resolve exact fetch URL, got: ' + JSON.stringify(urls));
+      const csp = cspDerive.fromTrace(tCe, { baseOrigin: 'https://app.example.test' });
+      assert(csp['connect-src'].includes('https://api.example.test'), 'CSP connect-src must include custom element API origin');
+      assert(!csp['connect-src'].includes('*'), 'domEmpty querySelectorAll().forEach() must not widen connect-src to *');
+
+      // 1b. Static HTML `getElementById().dataset` camelCase reflection across non-id HTML insertAdjacentHTML.
+      const tIdDs = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <div id="cfg" data-base-url="https://cfg.example.test"></div>
+          <div id="out"></div>
+          <script type="module">
+            document.getElementById('out').insertAdjacentHTML('beforeend', '<span class="ok">hi</span>');
+            fetch(document.getElementById('cfg').dataset.baseUrl + '/health');
+          </script>
+        </body></html>`,
+      }, { z3: false });
+      const idUrls = fetchTrace.fromTrace(tIdDs).map(r => r.url || r.urlPattern);
+      assert(idUrls.includes('https://cfg.example.test/health'),
+        'getElementById().dataset camelCase reflection must resolve exact fetch URL, got: ' + JSON.stringify(idUrls));
+      const cspId = cspDerive.fromTrace(tIdDs, { baseOrigin: 'https://app.example.test' });
+      assert(cspId['connect-src'].includes('https://cfg.example.test'), 'CSP connect-src must include id dataset origin');
+
+      // 2. Multiple static custom-element instances join all static attribute values soundly.
+      const tMulti = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <api-card data-endpoint="https://a.example.test/v1"></api-card>
+          <api-card data-endpoint="https://b.example.test/v2"></api-card>
+          <script type="module">
+            customElements.define('api-card', class extends HTMLElement {
+              connectedCallback() { fetch(this.dataset.endpoint); }
+            });
+          </script>
+        </body></html>`,
+      }, { z3: false });
+      const cspMulti = cspDerive.fromTrace(tMulti, { baseOrigin: 'https://app.example.test' });
+      assert(cspMulti['connect-src'].includes('https://a.example.test'), 'multi-instance custom element must include first origin');
+      assert(cspMulti['connect-src'].includes('https://b.example.test'), 'multi-instance custom element must include second origin');
+
+      // 3. Soundness: dynamic attacker HTML injection or dataset mutation MUST invalidate static custom-element attributes.
+      const tDyn = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <nav-el data-url="https://safe.example.test"></nav-el>
+          <script>
+            document.body.innerHTML = location.hash;
+            customElements.define('nav-el', class extends HTMLElement {
+              connectedCallback() {
+                if (this.dataset.url !== 'https://safe.example.test') {
+                  eval(location.search);
+                }
+              }
+            });
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      const evalHits = tDyn.taintFlows.filter(f => f.sink && f.sink.kind === 'code');
+      assertEqual(evalHits.length, 1,
+        'dynamic document.body.innerHTML must invalidate static custom-element attributes soundly');
+    },
+  },
 ];
 
 module.exports = { tests };

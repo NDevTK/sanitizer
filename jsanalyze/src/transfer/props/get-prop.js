@@ -1242,8 +1242,12 @@ function createGetProp(deps, hooks) {
             dbType(db, obj.typeName)) {
           const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
           if (desc) {
-            return propLookupForVariant(ctx, state,
-              D.opaque(obj.assumptionIds || [], obj.typeName, loc, obj.labels), instr, loc);
+            const cellDom = cell ? D.cellMeta(cell, 'domCell') : null;
+            const cellDomId = (cellDom && cellDom.kind === D.V.CONCRETE && typeof cellDom.value === 'string')
+              ? cellDom.value : (obj.domCell || null);
+            let hostProxy = D.opaque(obj.assumptionIds || [], obj.typeName, loc, obj.labels);
+            if (cellDomId) hostProxy = D.withDomCell(hostProxy, cellDomId);
+            return propLookupForVariant(ctx, state, hostProxy, instr, loc);
           }
           const mdesc = TDB.lookupMethod(db, obj.typeName, instr.propName);
           if (mdesc) {
@@ -1317,12 +1321,23 @@ function createGetProp(deps, hooks) {
             return D.boundMethod('Object', instr.propName, loc, obj.labels, obj.assumptionIds);
           }
           // Members of the built-in base the object inherits from
-          // (`class Q extends Array`, class constructors → Function).
+          // (`class Q extends Array`, class constructors → Function,
+          // `class MyEl extends HTMLElement`).
           if (builtinType !== 'Object' && builtinType !== 'Array' && builtinType !== obj.typeName &&
               !(obj.objId === 'builtin:String.prototype' && instr.propName === 'length') &&
               !(obj.objId === 'builtin:Function.prototype' && (instr.propName === 'length' || instr.propName === 'name'))) {
             const bdesc = TDB.lookupProp(db, builtinType, instr.propName);
             if (bdesc) {
+              const cellDom = cell ? D.cellMeta(cell, 'domCell') : null;
+              const cellDomId = (cellDom && cellDom.kind === D.V.CONCRETE && typeof cellDom.value === 'string')
+                ? cellDom.value : (obj.domCell || null);
+              if (cellDomId) {
+                const hostProxy = D.withDomCell(
+                  D.opaque(obj.assumptionIds || [], builtinType, loc, obj.labels),
+                  cellDomId
+                );
+                return propLookupForVariant(ctx, state, hostProxy, instr, loc);
+              }
               return D.opaque(obj.assumptionIds || [], bdesc.readType || null, loc, obj.labels);
             }
             if (TDB.lookupMethod(db, builtinType, instr.propName)) {
