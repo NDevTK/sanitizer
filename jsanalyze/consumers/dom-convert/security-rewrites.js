@@ -1421,6 +1421,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       try { tmpl = site.accumulator(); } catch (_) { tmpl = null; }
       const multi = tmpl && (tmpl.kind === 'loop' || tmpl.kind === 'switch' ||
         (tmpl.kind === 'branch' && !tmpl.singleSite) ||
+        (tmpl.kind === 'child' && tmpl.multiStmt) ||
         (tmpl.kind === 'map-loop' && (tmpl.multiStmt || tmpl.accName)));
       if (multi && tmpl.rangeStart != null) site.tmpl = tmpl;
     }
@@ -1493,8 +1494,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (!bad) {
       let alts = twin.skels;
       if (chk.loop) {
+        const sep = chk.sepSkel || '';
         alts = alts.slice();
-        for (const a of twin.skels) { alts.push(a + a); for (const b of twin.skels) if (a !== b) alts.push(a + b); }
+        for (const a of twin.skels) {
+          alts.push(a + sep + a);
+          for (const b of twin.skels) if (a !== b) alts.push(a + sep + b);
+        }
       }
       bad = composeCheck(chk.K, chk.skel, chk.index, alts, chk.chain) !== null;
     }

@@ -645,6 +645,30 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     }
   }
   if (loopStmtIdx < 0) {
+    if (assignIdx - 1 >= 0) {
+      const prev = stmts[assignIdx - 1];
+      if (prev && prev.type === 'VariableDeclaration' && prev.declarations.length === 1) {
+        const d = prev.declarations[0];
+        if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+            d.init && !referencesIdentifier(d.init, varName) &&
+            (d.init.type === 'TemplateLiteral' ||
+             (d.init.type === 'BinaryExpression' && d.init.operator === '+') ||
+             d.init.type === 'LogicalExpression' ||
+             d.init.type === 'ConditionalExpression' ||
+             (d.init.type === 'CallExpression' && d.init.callee && d.init.callee.type === 'MemberExpression' &&
+              !d.init.callee.computed && d.init.callee.property && d.init.callee.property.name === 'join'))) {
+          return {
+            kind: 'child',
+            multiStmt: true,
+            targetProp: prop,
+            receiver: { start: receiverNode.start, end: receiverNode.end },
+            exprNode: d.init,
+            rangeStart: prev.start,
+            rangeEnd: stmts[assignIdx].end,
+          };
+        }
+      }
+    }
     return { kind: 'opaque', targetProp: prop, reason: 'no loop before innerHTML assignment' };
   }
 

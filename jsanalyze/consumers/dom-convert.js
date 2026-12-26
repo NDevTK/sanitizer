@@ -146,7 +146,6 @@ const {
   dirOf,
   resolveRelativePath,
   convertHtmlMarkup,
-  collectPageElements,
 } = require('./dom-convert/html-markup.js');
 const { emitDomCalls } = require('./dom-convert/js-emit.js');
 const {
@@ -353,6 +352,31 @@ async function convertProjectDetailed(filesOrTrace, options) {
     if (entry) parsedJsByPath.set(filePath, entry);
     return entry;
   };
+  // Pre-tokenize each HTML page once and record `<script type="module">` kinds
+  // BEFORE parsing local `.js` files so ES modules are never double-parsed.
+  const htmlTokensByPage = new Map();
+  for (const page of htmlPaths) {
+    const pageDir = dirOf(page);
+    const toks = html.tokenize(files[page]);
+    htmlTokensByPage.set(page, toks);
+    for (let ti = 0; ti < toks.length; ti++) {
+      const tok = toks[ti];
+      if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
+      if (tok.inert || tok.ignored) continue;
+      if (!html.isExecutableScriptAttrs(tok.attrs)) continue;
+      const srcAttr = tok.ns === 'svg'
+        ? (tok.attrs || []).find(a => a.name === 'href' || a.name === 'xlink:href' || a.name === 'src')
+        : (tok.attrs || []).find(a => a.name === 'src');
+      if (!srcAttr) continue;
+      const resolved = resolveRelativePath(pageDir, srcAttr.value);
+      if (resolved) {
+        noteScriptKind(resolved, html.isModuleScriptAttrs(tok.attrs) ? 'module'
+          : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
+            : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
+      }
+    }
+  }
+
   const initialReservedNames = new Set();
   for (const p of jsPaths) {
     if (externalEnabled && /^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
@@ -366,9 +390,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
 
   for (const page of htmlPaths) {
     const pageDir = dirOf(page);
-    const result = convertHtmlMarkup(files[page], page, initialReservedNames, usedPaths);
+    const result = convertHtmlMarkup(files[page], page, initialReservedNames, usedPaths, htmlTokensByPage.get(page));
     for (const d of result.diagnostics || []) report(d);
-    pageIds[page] = collectPageElements(files[page], Object.create(null));
+    pageIds[page] = result.pageIds;
     let anyChange = false;
     if (result.handlers) {
       output[result.handlers.name] = result.handlers.content;
@@ -398,7 +422,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
 
     const pageScriptList = [];
-    const orderedTokens = html.tokenize(result.html);
+    const orderedTokens = result.tokens;
     let htmlRewrittenForExternal = false;
     for (const tok of orderedTokens) {
       if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
@@ -683,7 +707,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     const byOriginFile = Object.create(null);
     for (let i = 0; i < projectExtracted.length; i++) {
       const item = projectExtracted[i];
-      const f = item.origin.file;
+      const f = item.traceFile || item.origin.file;
       if (!byOriginFile[f]) byOriginFile[f] = [];
       byOriginFile[f].push(item);
     }
@@ -854,6 +878,23 @@ async function convertProjectDetailed(filesOrTrace, options) {
       }
       if (changed) nextInner = out;
     }
+    let nextWalkedHtml = srcTrace.walkedHtmlSites;
+    if (Array.isArray(srcTrace.walkedHtmlSites) && srcTrace.walkedHtmlSites.length > 0) {
+      let changed = false;
+      const out = new Array(srcTrace.walkedHtmlSites.length);
+      for (let i = 0; i < srcTrace.walkedHtmlSites.length; i++) {
+        const w = srcTrace.walkedHtmlSites[i];
+        if (!w) { out[i] = w; continue; }
+        const nw = remapLoc(w);
+        if (nw !== w) {
+          out[i] = nw;
+          changed = true;
+        } else {
+          out[i] = w;
+        }
+      }
+      if (changed) nextWalkedHtml = out;
+    }
     return {
       files: projectFiles,
       mayBe: srcTrace.mayBe,
@@ -861,7 +902,19 @@ async function convertProjectDetailed(filesOrTrace, options) {
       domMutations: remapEntrySite(srcTrace.domMutations, 'site'),
       taintFlows: nextFlows,
       innerHtmlAssignments: nextInner,
+      walkedHtmlSites: nextWalkedHtml,
     };
+  }
+
+  let traceFileByContent = null;
+  if (options.trace != null && options.trace.files != null) {
+    traceFileByContent = new Map();
+    for (const tfKey of Object.keys(options.trace.files)) {
+      const tfSrc = options.trace.files[tfKey];
+      if (typeof tfSrc !== 'string') continue;
+      if (traceFileByContent.has(tfSrc)) traceFileByContent.set(tfSrc, null);
+      else traceFileByContent.set(tfSrc, tfKey);
+    }
   }
 
   for (const project of projects) {
@@ -870,10 +923,10 @@ async function convertProjectDetailed(filesOrTrace, options) {
     // user-JS file in this project is already represented unmodified in
     // `options.trace.files` — including multi-page HTML projects, same-line
     // extracted inline `<script>` blocks (matched by exact byte span when no
-    // `<iframe srcdoc>` is present), and vendored external scripts (including
-    // ones whose ES import specifiers were rewritten in Stage 1) — remapping
-    // trace coordinates in O(trace) instead of running a redundant second
-    // whole-program `analyze()`.
+    // `<iframe srcdoc>` is present), single-string `analyze(html)` traces keyed
+    // under `<input>`, and vendored external scripts (including ones whose ES
+    // import specifiers were rewritten in Stage 1) — remapping trace coordinates
+    // in O(trace) instead of running a redundant second whole-program `analyze()`.
     const projectExtracted = [];
     const vendorUrlToLocal = new Map();
     const hasSrcdoc = !!(project.page && files[project.page] && /srcdoc\s*=/i.test(files[project.page]));
@@ -898,9 +951,16 @@ async function convertProjectDetailed(filesOrTrace, options) {
           break;
         }
         const orig = extractedScriptOrigins[p];
-        if (orig && orig.file && options.trace.files[orig.file] === files[orig.file]) {
-          projectExtracted.push({ name: p, origin: orig });
-          continue;
+        if (orig && orig.file && typeof files[orig.file] === 'string') {
+          if (options.trace.files[orig.file] === files[orig.file]) {
+            projectExtracted.push({ name: p, origin: orig, traceFile: orig.file });
+            continue;
+          }
+          const aliasKey = traceFileByContent ? traceFileByContent.get(files[orig.file]) : null;
+          if (aliasKey) {
+            projectExtracted.push({ name: p, origin: orig, traceFile: aliasKey });
+            continue;
+          }
         }
         const origLocalSrc = preRewriteSourceByPath[p] != null ? preRewriteSourceByPath[p] : currentJs[p];
         if (!generatedJs.has(p) && options.trace.files[p] === origLocalSrc) {

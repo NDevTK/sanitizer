@@ -177841,7 +177841,6 @@ const {
   dirOf,
   resolveRelativePath,
   convertHtmlMarkup,
-  collectPageElements,
 } = require('./dom-convert/html-markup.js');
 const { emitDomCalls } = require('./dom-convert/js-emit.js');
 const {
@@ -178048,6 +178047,31 @@ async function convertProjectDetailed(filesOrTrace, options) {
     if (entry) parsedJsByPath.set(filePath, entry);
     return entry;
   };
+  // Pre-tokenize each HTML page once and record `<script type="module">` kinds
+  // BEFORE parsing local `.js` files so ES modules are never double-parsed.
+  const htmlTokensByPage = new Map();
+  for (const page of htmlPaths) {
+    const pageDir = dirOf(page);
+    const toks = html.tokenize(files[page]);
+    htmlTokensByPage.set(page, toks);
+    for (let ti = 0; ti < toks.length; ti++) {
+      const tok = toks[ti];
+      if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
+      if (tok.inert || tok.ignored) continue;
+      if (!html.isExecutableScriptAttrs(tok.attrs)) continue;
+      const srcAttr = tok.ns === 'svg'
+        ? (tok.attrs || []).find(a => a.name === 'href' || a.name === 'xlink:href' || a.name === 'src')
+        : (tok.attrs || []).find(a => a.name === 'src');
+      if (!srcAttr) continue;
+      const resolved = resolveRelativePath(pageDir, srcAttr.value);
+      if (resolved) {
+        noteScriptKind(resolved, html.isModuleScriptAttrs(tok.attrs) ? 'module'
+          : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
+            : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
+      }
+    }
+  }
+
   const initialReservedNames = new Set();
   for (const p of jsPaths) {
     if (externalEnabled && /^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
@@ -178061,9 +178085,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
 
   for (const page of htmlPaths) {
     const pageDir = dirOf(page);
-    const result = convertHtmlMarkup(files[page], page, initialReservedNames, usedPaths);
+    const result = convertHtmlMarkup(files[page], page, initialReservedNames, usedPaths, htmlTokensByPage.get(page));
     for (const d of result.diagnostics || []) report(d);
-    pageIds[page] = collectPageElements(files[page], Object.create(null));
+    pageIds[page] = result.pageIds;
     let anyChange = false;
     if (result.handlers) {
       output[result.handlers.name] = result.handlers.content;
@@ -178093,7 +178117,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
 
     const pageScriptList = [];
-    const orderedTokens = html.tokenize(result.html);
+    const orderedTokens = result.tokens;
     let htmlRewrittenForExternal = false;
     for (const tok of orderedTokens) {
       if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
@@ -178378,7 +178402,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     const byOriginFile = Object.create(null);
     for (let i = 0; i < projectExtracted.length; i++) {
       const item = projectExtracted[i];
-      const f = item.origin.file;
+      const f = item.traceFile || item.origin.file;
       if (!byOriginFile[f]) byOriginFile[f] = [];
       byOriginFile[f].push(item);
     }
@@ -178549,6 +178573,23 @@ async function convertProjectDetailed(filesOrTrace, options) {
       }
       if (changed) nextInner = out;
     }
+    let nextWalkedHtml = srcTrace.walkedHtmlSites;
+    if (Array.isArray(srcTrace.walkedHtmlSites) && srcTrace.walkedHtmlSites.length > 0) {
+      let changed = false;
+      const out = new Array(srcTrace.walkedHtmlSites.length);
+      for (let i = 0; i < srcTrace.walkedHtmlSites.length; i++) {
+        const w = srcTrace.walkedHtmlSites[i];
+        if (!w) { out[i] = w; continue; }
+        const nw = remapLoc(w);
+        if (nw !== w) {
+          out[i] = nw;
+          changed = true;
+        } else {
+          out[i] = w;
+        }
+      }
+      if (changed) nextWalkedHtml = out;
+    }
     return {
       files: projectFiles,
       mayBe: srcTrace.mayBe,
@@ -178556,7 +178597,19 @@ async function convertProjectDetailed(filesOrTrace, options) {
       domMutations: remapEntrySite(srcTrace.domMutations, 'site'),
       taintFlows: nextFlows,
       innerHtmlAssignments: nextInner,
+      walkedHtmlSites: nextWalkedHtml,
     };
+  }
+
+  let traceFileByContent = null;
+  if (options.trace != null && options.trace.files != null) {
+    traceFileByContent = new Map();
+    for (const tfKey of Object.keys(options.trace.files)) {
+      const tfSrc = options.trace.files[tfKey];
+      if (typeof tfSrc !== 'string') continue;
+      if (traceFileByContent.has(tfSrc)) traceFileByContent.set(tfSrc, null);
+      else traceFileByContent.set(tfSrc, tfKey);
+    }
   }
 
   for (const project of projects) {
@@ -178565,10 +178618,10 @@ async function convertProjectDetailed(filesOrTrace, options) {
     // user-JS file in this project is already represented unmodified in
     // `options.trace.files` — including multi-page HTML projects, same-line
     // extracted inline `<script>` blocks (matched by exact byte span when no
-    // `<iframe srcdoc>` is present), and vendored external scripts (including
-    // ones whose ES import specifiers were rewritten in Stage 1) — remapping
-    // trace coordinates in O(trace) instead of running a redundant second
-    // whole-program `analyze()`.
+    // `<iframe srcdoc>` is present), single-string `analyze(html)` traces keyed
+    // under `<input>`, and vendored external scripts (including ones whose ES
+    // import specifiers were rewritten in Stage 1) — remapping trace coordinates
+    // in O(trace) instead of running a redundant second whole-program `analyze()`.
     const projectExtracted = [];
     const vendorUrlToLocal = new Map();
     const hasSrcdoc = !!(project.page && files[project.page] && /srcdoc\s*=/i.test(files[project.page]));
@@ -178593,9 +178646,16 @@ async function convertProjectDetailed(filesOrTrace, options) {
           break;
         }
         const orig = extractedScriptOrigins[p];
-        if (orig && orig.file && options.trace.files[orig.file] === files[orig.file]) {
-          projectExtracted.push({ name: p, origin: orig });
-          continue;
+        if (orig && orig.file && typeof files[orig.file] === 'string') {
+          if (options.trace.files[orig.file] === files[orig.file]) {
+            projectExtracted.push({ name: p, origin: orig, traceFile: orig.file });
+            continue;
+          }
+          const aliasKey = traceFileByContent ? traceFileByContent.get(files[orig.file]) : null;
+          if (aliasKey) {
+            projectExtracted.push({ name: p, origin: orig, traceFile: aliasKey });
+            continue;
+          }
         }
         const origLocalSrc = preRewriteSourceByPath[p] != null ? preRewriteSourceByPath[p] : currentJs[p];
         if (!generatedJs.has(p) && options.trace.files[p] === origLocalSrc) {
@@ -183958,7 +184018,7 @@ function resolveRelativePath(baseDir, ref) {
 // Escapes all interpolated identifiers/properties so generated handler JS
 // is immune to string-breakout code injection, and scopes generated output
 // filenames to `pagePath`'s directory to avoid subdirectory collisions.
-function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
+function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, preTokens) {
   const pageDir = dirOf(pagePath || 'page.html');
   const baseName = baseNameOf(pagePath || 'page.html');
 
@@ -183981,7 +184041,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     }
   };
 
-  const tokens = html.tokenize(htmlContent);
+  const tokens = Array.isArray(preTokens) ? preTokens : html.tokenize(htmlContent);
+  const pageIds = collectPageElementsFromTokens(tokens, Object.create(null));
   const diagnostics = [];
   let lineStarts = null;
   const report = (kind, code, tok, message, detail) => {
@@ -184733,6 +184794,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     extractedScripts,
     extractedStyles,
     diagnostics,
+    pageIds,
+    tokens,
   };
 }
 
@@ -184864,9 +184927,9 @@ function jsUrlListenerLines(ref, eventName, code) {
 // integration points, and MathML `<annotation-xml>` encoding rules are exact),
 // and skips declarative shadow-root `<template>` contents (which are not
 // matched by `document.getElementById`).
-function collectPageElements(htmlSource, into) {
+function collectPageElementsFromTokens(tokens, into) {
   let shadowTplDepth = 0;
-  for (const tok of html.tokenize(htmlSource)) {
+  for (const tok of tokens) {
     if (tok.type === 'end') {
       if (tok.tagName === 'template' && shadowTplDepth > 0) shadowTplDepth--;
       continue;
@@ -184897,7 +184960,6 @@ module.exports = {
   resolveRelativePath,
   convertHtmlMarkup,
   inlineHandlerLines,
-  collectPageElements,
 };
 
   };
@@ -185364,7 +185426,13 @@ function scanMarkup(src, chain, opts) {
         name !== 'option' && name !== 'optgroup' && name !== 'hr' && !TABLE_PASSTHROUGH_TAGS.has(name)) {
       fail('<' + name + '> inside <select>');
     }
-    if (cur && !cur.ns && (cur.tag === 'option' || cur.tag === 'optgroup') && !HTML_CAPS.select) {
+    if (cur && !cur.ns && cur.tag === 'option' && !HTML_CAPS.select) {
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].tag === 'select') { fail('<' + name + '> inside <select>'); break; }
+      }
+    }
+    if (cur && !cur.ns && cur.tag === 'optgroup' && !HTML_CAPS.select &&
+        name !== 'option' && !TABLE_PASSTHROUGH_TAGS.has(name)) {
       for (let k = stack.length - 1; k >= 0; k--) {
         if (stack[k].tag === 'select') { fail('<' + name + '> inside <select>'); break; }
       }
@@ -185686,8 +185754,20 @@ function matchMapJoin(fc, node) {
   if (!node || node.type !== 'CallExpression' || node.optional) return null;
   const jc = node.callee;
   if (!jc || jc.type !== 'MemberExpression' || jc.optional || AST.memberName(jc) !== 'join') return null;
-  if (!Array.isArray(node.arguments) || node.arguments.length !== 1) return null;
-  if (HtmlTemplates.isPureStringLiteral(node.arguments[0]) !== '') return null;
+  const jArgs = node.arguments || [];
+  if (jArgs.length > 1) return null;
+  let sep = ',';
+  if (jArgs.length === 1) {
+    const a0 = jArgs[0];
+    if (!a0 || a0.type === 'SpreadElement') return null;
+    if (a0.type === 'Identifier' && a0.name === 'undefined' && fc.scopes && fc.scopes.resolve(a0) === null) {
+      sep = ',';
+    } else {
+      const lit = HtmlTemplates.isPureStringLiteral(a0);
+      if (lit === null) return null;
+      sep = lit;
+    }
+  }
   const mapCall = jc.object;
   if (!mapCall || mapCall.type !== 'CallExpression' || mapCall.optional) return null;
   const mc = mapCall.callee;
@@ -185699,12 +185779,12 @@ function matchMapJoin(fc, node) {
   const cb = args[0];
   if (AST.isFunctionNode(cb)) {
     if (cb.async || cb.generator) return null;
-    return { k: 'loop', node, array: mc.object, cb, helper: null, thisArg: args[1] || null };
+    return { k: 'loop', node, array: mc.object, cb, helper: null, thisArg: args[1] || null, sep };
   }
   if (cb.type === 'Identifier' && args.length === 1) {
     const b = fc.scopes.resolve(cb);
     if (b && AST.isSingleAssignment(b) && b.fnNode && !fc.blacklist.has(b.fnNode)) {
-      return { k: 'loop', node, array: mc.object, cb: null, helper: b, thisArg: null };
+      return { k: 'loop', node, array: mc.object, cb: null, helper: b, thisArg: null, sep };
     }
   }
   return null;
@@ -185970,6 +186050,8 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
   const isConcatShape =
     (init.type === 'BinaryExpression' && init.operator === '+' && isStringExpr(fc, init)) ||
     init.type === 'TemplateLiteral' ||
+    init.type === 'ConditionalExpression' ||
+    (init.type === 'LogicalExpression' && (init.operator === '||' || init.operator === '&&' || init.operator === '??')) ||
     (init.type === 'CallExpression' && !!matchArrayLiteralJoin(fc, init));
   if (!isConcatShape) return false;
   let hasHtmlLit = false;
@@ -185989,6 +186071,21 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
       if (n.operator !== '+') return false;
       stack.push(n.right, n.left);
       continue;
+    }
+    if (n.type === 'ConditionalExpression') {
+      stack.push(n.alternate, n.consequent, n.test);
+      continue;
+    }
+    if (n.type === 'LogicalExpression') {
+      stack.push(n.right, n.left);
+      continue;
+    }
+    if (n.type === 'UnaryExpression') {
+      if (n.operator === '!' || n.operator === 'typeof' || n.operator === '+' || n.operator === '-') {
+        stack.push(n.argument);
+        continue;
+      }
+      return false;
     }
     if (n.type === 'TemplateLiteral') {
       const qs = n.quasis || [];
@@ -186120,6 +186217,27 @@ function flattenHtmlExpr(fc, root, opt) {
     }
     if (structure && node.type === 'LogicalExpression' &&
         (node.operator === '||' || node.operator === '&&' || node.operator === '??')) {
+      if (node.operator === '||' && node.left && node.left.type !== 'Identifier' &&
+          isStringExpr(fc, node.left)) {
+        const leftOut = [];
+        const rightOut = [];
+        out.push({
+          k: 'cond', node, mode: '||-tpl', test: node.left, hint, coerce: sub,
+          cons: leftOut,
+          alt: rightOut,
+        });
+        tasks.push({
+          mode: sub,
+          out: rightOut,
+          stack: [{ node: node.right, hint: sub === 'arg' ? 'tostring' : 'default', top: true }],
+        });
+        tasks.push({
+          mode: sub,
+          out: leftOut,
+          stack: [{ node: node.left, hint: sub === 'arg' ? 'tostring' : 'default', top: true }],
+        });
+        continue;
+      }
       const self = {
         k: 'dyn', node: node.left, hint, coerce: sub, tempOf: null,
         falsy: node.operator === '&&', nullish: node.operator === '??' ? false : undefined,
@@ -186257,12 +186375,70 @@ function staticMayBeEmpty(sv) {
   return sv.type === 'string' || !sv.type;
 }
 
+const COND_ATTR_FORBIDDEN_TAGS = new Set([
+  'script', 'style', 'base', 'meta', 'animate', 'set', 'animatetransform', 'annotation-xml',
+]);
+
+function parseStaticAttrBranch(rawStr, needLeadWs, needTrailSep) {
+  const s = normalizeNewlines(rawStr);
+  if (isWhitespaceOnly(s)) return [];
+  if (needLeadWs && !/^[\t\n\f\r ]/.test(s)) return null;
+  if (needTrailSep && !/[\t\n\f\r "']$/.test(s)) return null;
+  const probeSrc = '<x ' + s + '>';
+  const ptoks = html.tokenize(probeSrc);
+  if (ptoks.length !== 1 || ptoks[0].type !== 'start' || ptoks[0].tagName !== 'x' ||
+      ptoks[0].end !== probeSrc.length) {
+    return null;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const a of ptoks[0].attrs || []) {
+    if (!a || !a.name || !SETTABLE_ATTR_NAME_RE.test(a.name)) return null;
+    if (seen.has(a.name)) continue;
+    seen.add(a.name);
+    out.push({ name: a.name, quoted: a.quoted, parts: a.value === '' ? [] : [{ lit: a.value }] });
+  }
+  return out;
+}
+
+function tplHasStyleElement(rootTpl) {
+  if (!rootTpl) return false;
+  const seen = new Set();
+  const stack = [rootTpl];
+  while (stack.length > 0) {
+    const t = stack.pop();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    const nodes = [t.plan || []];
+    while (nodes.length > 0) {
+      for (const n of nodes.pop()) {
+        if (!n || n.t !== 'el') continue;
+        if (n.raw === 'style' || String(n.tag || '').toLowerCase() === 'style') return true;
+        if (n.kids && n.kids.length) nodes.push(n.kids);
+      }
+    }
+    for (const sub of t.subs || []) {
+      if (!sub) continue;
+      if (sub.cons) stack.push(sub.cons);
+      if (sub.alt) stack.push(sub.alt);
+      if (sub.sepTpl) stack.push(sub.sepTpl);
+      const inner = sub.body || sub.twin;
+      if (inner && Array.isArray(inner.templates)) {
+        for (const it of inner.templates) stack.push(it);
+      }
+    }
+  }
+  return false;
+}
+
 function buildTemplateCore(fc, parts, K) {
   const fail = (why, code) => ({ fail: why, code: code || 'unsupported-markup' });
   const dyn = [];
+  const phStart = [];
   let s1 = '';
   for (const p of parts) {
     if (p.k === 'lit') { s1 += normalizeNewlines(p.value); continue; }
+    phStart.push(s1.length);
     s1 += phText(dyn.length);
     dyn.push(p);
   }
@@ -186299,7 +186475,9 @@ function buildTemplateCore(fc, parts, K) {
         note(tok.tagName, { w: 'tag' });
         const seen = new Set();
         for (const a of tok.attrs || []) {
-          note(a.name, { w: 'attrname' });
+          const standalone = a.value === '' && a.quoted == null && !seen.has(a.name) &&
+            /^\uE000\d+\uE001$/.test(a.name);
+          note(a.name, { w: 'attrname', standalone, tag: tok.tagName });
           const dup = seen.has(a.name);
           seen.add(a.name);
           note(a.value, { w: dup ? 'dupattr' : 'attr', quoted: a.quoted, name: a.name, tag: tok.tagName });
@@ -186320,7 +186498,28 @@ function buildTemplateCore(fc, parts, K) {
       const w = where[i];
       if (!w || w.w === 'lost') return fail('a dynamic piece falls in a position the HTML tokenizer discards');
       if (w.w === 'tag') return fail('dynamic tag name', 'dynamic-tag-name');
-      if (w.w === 'attrname') return fail('dynamic attribute name', 'dynamic-attribute-name');
+      if (w.w === 'attrname') {
+        if (w.standalone && p.k === 'cond' && p.mode === '?:' &&
+            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase()) &&
+            partsAreStatic(p.cons) && partsAreStatic(p.alt)) {
+          const prevCh = phStart[i] > 0 ? s1[phStart[i] - 1] : '';
+          const afterIdx = phStart[i] + phText(i).length;
+          const nextCh = afterIdx < s1.length ? s1[afterIdx] : '';
+          const needLeadWs = prevCh !== '' && !/[\t\n\f\r "']/.test(prevCh);
+          const needTrailSep = nextCh !== '' && !/[\t\n\f\r >/]/.test(nextCh);
+          const consAttrs = parseStaticAttrBranch(partsLiteral(p.cons), needLeadWs, needTrailSep);
+          const altAttrs = parseStaticAttrBranch(partsLiteral(p.alt), needLeadWs, needTrailSep);
+          if (consAttrs && altAttrs) {
+            p.where = w;
+            p.form = 'cond-attr';
+            p.consAttrs = consAttrs;
+            p.altAttrs = altAttrs;
+            s2 += phText(i);
+            continue;
+          }
+        }
+        return fail('dynamic attribute name', 'dynamic-attribute-name');
+      }
       p.where = w;
       if (w.w === 'data') {
         if (p.k === 'dyn' && p.forceSlot) {
@@ -186442,10 +186641,37 @@ function buildTemplateCore(fc, parts, K) {
       const ns = elementNsFor(child.tag, fr.ns);
       const el = { t: 'el', tag: child.tag, ns, attrs: [], kids: [], raw: null };
       const seen = new Set();
+      const condAttrNames = new Set();
       for (const a of child.attrList || []) {
-        if (PH_ANY_RE.test(a.name)) { bad = fail('dynamic attribute name', 'dynamic-attribute-name'); break; }
+        if (PH_ANY_RE.test(a.name)) {
+          PH_RE.lastIndex = 0;
+          const m = PH_RE.exec(a.name);
+          const idx = (m && m[0].length === a.name.length) ? +m[1] : -1;
+          const dp = idx >= 0 ? dyn[idx] : null;
+          if (dp && dp.form === 'cond-attr' && a.value === '') {
+            const consF = dp.consAttrs.filter(ca => !seen.has(ca.name) && !condAttrNames.has(ca.name));
+            const altF = dp.altAttrs.filter(aa => !seen.has(aa.name) && !condAttrNames.has(aa.name));
+            if (consF.length !== dp.consAttrs.filter(ca => !seen.has(ca.name)).length ||
+                altF.length !== dp.altAttrs.filter(aa => !seen.has(aa.name)).length) {
+              bad = fail('overlapping conditional attributes', 'dynamic-attribute-name');
+              break;
+            }
+            for (const ca of consF) condAttrNames.add(ca.name);
+            for (const aa of altF) condAttrNames.add(aa.name);
+            placed[idx]++;
+            order.push(idx);
+            el.attrs.push({ condAttr: true, index: idx, test: dp.test, consAttrs: consF, altAttrs: altF });
+            continue;
+          }
+          bad = fail('dynamic attribute name', 'dynamic-attribute-name');
+          break;
+        }
         if (!SETTABLE_ATTR_NAME_RE.test(a.name)) {
           bad = fail('attribute name ' + JSON.stringify(a.name) + ' cannot be set through setAttribute');
+          break;
+        }
+        if (condAttrNames.has(a.name)) {
+          bad = fail('static attribute after conditional attribute with same name', 'dynamic-attribute-name');
           break;
         }
         if (seen.has(a.name)) {
@@ -186534,6 +186760,9 @@ function buildTemplate(fc, rootParts, rootK) {
     }
     if (fr.kind === 'cond_finish') {
       const { tpl, s2, K, i, chain, cons, alt } = fr;
+      if (tpl.dyn[i] && tpl.dyn[i].mode === '||-tpl' && tplHasStyleElement(cons)) {
+        return fail('left side of || contains a <style> element', 'tree-construction');
+      }
       const exC = expandSkeletons(cons);
       const exA = expandSkeletons(alt);
       if (!exC || !exA) return fail('too many markup variants in a conditional', 'tree-construction');
@@ -186600,15 +186829,22 @@ function buildTemplate(fc, rootParts, rootK) {
             if (body && body.needs) f.needs = body.needs;
             return f;
           }
+          const sep = p.sep || '';
+          let sepTpl = null;
+          if (sep !== '') {
+            sepTpl = buildTemplate(fc, [{ k: 'lit', value: sep }], subK);
+            if (sepTpl.fail) return fail(sepTpl.fail, sepTpl.code || 'tree-construction');
+          }
+          const sepSkel = sepTpl ? sepTpl.skel : '';
           const skels = body.skels;
           const combos = [];
           for (const a of skels) {
-            combos.push(a + a);
-            combos.push(a + a + a);
-            for (const b of skels) if (a !== b) combos.push(a + b);
+            combos.push(a + sepSkel + a);
+            combos.push(a + sepSkel + a + sepSkel + a);
+            for (const b of skels) if (a !== b) combos.push(a + sepSkel + b);
           }
           if (body.pending) {
-            fc.deferredChecks.push({ twin: body, K, skel: s2, index: i, chain, loop: true });
+            fc.deferredChecks.push({ twin: body, K, skel: s2, index: i, chain, loop: true, sepSkel });
           } else {
             const bad2 = composeCheck(K, s2, i, skels.concat(combos), chain);
             if (bad2) return fail(bad2, 'tree-construction');
@@ -186616,7 +186852,7 @@ function buildTemplate(fc, rootParts, rootK) {
           if (body.rootRuntime && chainNeedsContext(chain)) {
             return fail('helper output is parsed at run time and needs its parent as context', 'tree-construction');
           }
-          tpl.subs[i] = { body };
+          tpl.subs[i] = { body, sepTpl };
           fr.i++;
           continue;
         }
@@ -186804,6 +187040,7 @@ function expandSkeletons(rootTpl, guard) {
             tplFrame: fr,
             slotIndex: i,
             isLoop: false,
+            sepSkel: '',
             leaveBody: null,
             collected: [''],
             failed: false,
@@ -186817,6 +187054,7 @@ function expandSkeletons(rootTpl, guard) {
           tplFrame: fr,
           slotIndex: i,
           isLoop: p.k === 'loop',
+          sepSkel: (p.k === 'loop' && sub.sepTpl) ? sub.sepTpl.skel : '',
           leaveBody: body,
           collected: [],
           failed: false,
@@ -186851,7 +187089,10 @@ function expandSkeletons(rootTpl, guard) {
         return null;
       }
       let alts = fr.collected;
-      if (fr.isLoop) alts = [''].concat(alts, alts.map(a => a + a));
+      if (fr.isLoop) {
+        const sep = fr.sepSkel || '';
+        alts = [''].concat(alts, alts.map(a => a + sep + a));
+      }
       const slotIdx = fr.slotIndex;
       alts = Array.from(new Set(alts)).map(a =>
         a.replace(PH_RE, (m0, d) => PH_OPEN + ((slotIdx + 1) * 1000 + (+d % 1000)) + PH_CLOSE));
@@ -187233,7 +187474,13 @@ function evalNodeTreeForEffect(E, tpl, node) {
     if (cur.t === 'text' || cur.t === 'comment') {
       evalForEffect(E, tpl, cur.parts || []);
     } else if (cur.t === 'el') {
-      for (const a of cur.attrs || []) evalForEffect(E, tpl, a.parts || []);
+      for (const a of cur.attrs || []) {
+        if (a.condAttr) {
+          if (!AST.isPureExpr(a.test)) E.push('void (' + E.fc.text(a.test) + ');');
+        } else {
+          evalForEffect(E, tpl, a.parts || []);
+        }
+      }
       for (let i = (cur.kids || []).length - 1; i >= 0; i--) stack.push(cur.kids[i]);
     }
   }
@@ -187241,6 +187488,26 @@ function evalNodeTreeForEffect(E, tpl, node) {
 
 function emitAttr(E, tpl, v, el, attr) {
   const fc = E.fc;
+  if (attr.condAttr) {
+    const hasCons = attr.consAttrs.length > 0;
+    const hasAlt = attr.altAttrs.length > 0;
+    if (!hasCons && !hasAlt) {
+      if (!AST.isPureExpr(attr.test)) E.push('void (' + fc.text(attr.test) + ');');
+      return;
+    }
+    E.push('if (' + fc.text(attr.test) + ') {');
+    E.depth++;
+    for (const ca of attr.consAttrs) emitAttr(E, tpl, v, el, ca);
+    E.depth--;
+    if (hasAlt) {
+      E.push('} else {');
+      E.depth++;
+      for (const aa of attr.altAttrs) emitAttr(E, tpl, v, el, aa);
+      E.depth--;
+    }
+    E.push('}');
+    return;
+  }
   const ns = el.ns;
   const isStatic = attr.parts.every(p => p.lit !== undefined);
   if (attr.dropped) { evalForEffect(E, tpl, attr.parts); return; }
@@ -187346,9 +187613,9 @@ function nonNullProven(part) {
 
 // Emit the statements that build `tpl` under `parentVar`. `isRoot` is true
 // while `parentVar` is the detached fragment of the conversion site.
-function emitTemplate(E, tpl, parentVar, isRoot) {
+function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
   const fc = E.fc;
-  const ctxFor = (parent, root) => (root ? (E.rootCtx || 'null') : parent);
+  const ctxFor = (parent, root) => (root ? (rootCtxOverride || E.rootCtx || 'null') : parent);
   const stack = [{ nodes: tpl.plan, i: 0, parent: parentVar, root: isRoot }];
   while (stack.length > 0) {
     const fr = stack[stack.length - 1];
@@ -187407,7 +187674,7 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
         continue;
       }
       if (tagLower === 'meta') {
-        const heAttr = (n.attrs || []).find(a => !a.dropped && String(a.name || '').toLowerCase() === 'http-equiv');
+        const heAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'http-equiv');
         if (heAttr) {
           const heStatic = heAttr.parts.every(p => p.lit !== undefined);
           const heVal = heStatic ? heAttr.parts.map(p => p.lit).join('') : null;
@@ -187423,7 +187690,7 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
         }
       }
       if (tagLower === 'animate' || tagLower === 'set' || tagLower === 'animatetransform') {
-        const anAttr = (n.attrs || []).find(a => !a.dropped && String(a.name || '').toLowerCase() === 'attributename');
+        const anAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'attributename');
         if (anAttr) {
           const anStatic = anAttr.parts.every(p => p.lit !== undefined);
           const anVal = anStatic ? anAttr.parts.map(p => p.lit).join('') : null;
@@ -187463,9 +187730,11 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
             { sink: E.sinkName });
           continue;
         }
-        for (const a of n.attrs) evalForEffect(E, tpl, a.parts);
+        for (const a of n.attrs) {
+          if (!a.condAttr) evalForEffect(E, tpl, a.parts);
+        }
         if (css.length > 0) {
-          E.push(emitAdoptedStyleSheetCall(css.join(' + '), E.rootCtx || P, fc.fixed ? fc : null));
+          E.push(emitAdoptedStyleSheetCall(css.join(' + '), rootCtxOverride || E.rootCtx || P, fc.fixed ? fc : null));
           fc.diag('converted', 'style-element', E.siteNode || { start: 0, end: 0 },
             '<style> inside an HTML string is applied through adoptedStyleSheets instead of a style element',
             { sink: E.sinkName });
@@ -187531,6 +187800,24 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
     return;
   }
   if (part.k === 'cond') {
+    if (part.mode === '||-tpl') {
+      const fSub = E.temp('__f');
+      E.push('const ' + fSub + ' = document.createDocumentFragment();');
+      emitTemplate(E, sub.cons, fSub, true, ctxExpr);
+      E.push(fSub + '.normalize();');
+      E.push('if (' + fSub + '.childNodes.length > 0) {');
+      E.depth++;
+      E.push(P + '.appendChild(' + fSub + ');');
+      E.depth--;
+      if (sub.alt.plan.length > 0) {
+        E.push('} else {');
+        E.depth++;
+        emitTemplate(E, sub.alt, P, isRoot, isRoot ? ctxExpr : null);
+        E.depth--;
+      }
+      E.push('}');
+      return;
+    }
     let test;
     if (part.mode === '?:') {
       test = fc.text(part.test);
@@ -187541,7 +187828,7 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
     }
     const branch = (t) => {
       E.depth++;
-      emitTemplate(E, t, P, isRoot);
+      emitTemplate(E, t, P, isRoot, isRoot ? ctxExpr : null);
       E.depth--;
     };
     E.push('if (' + test + ') {');
@@ -187562,15 +187849,36 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
     const arr = fc.text(part.array);
     const recv = parenthesizeForSlot(part.array, arr, 'member');
     const body = sub.body;
+    const sepTpl = sub.sepTpl || null;
+    const sepFlag = sepTpl ? E.temp('__s') : null;
+    if (sepFlag) E.push('let ' + sepFlag + ' = false;');
+    const emitSepGuard = (targetE) => {
+      if (!sepFlag) return;
+      targetE.push('if (' + sepFlag + ') {');
+      targetE.depth++;
+      emitTemplate(targetE, sepTpl, P, isRoot, isRoot ? ctxExpr : null);
+      targetE.depth--;
+      targetE.push('} else { ' + sepFlag + ' = true; }');
+    };
     if (part.helper) {
       const a = E.temp('__a');
-      E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+      if (!sepFlag) {
+        E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+      } else {
+        E.push(recv + '.forEach((...' + a + ') => {');
+        E.depth++;
+        emitSepGuard(E);
+        E.push(P + '.appendChild(' + body.name + '(...' + a + '));');
+        E.depth--;
+        E.push('});');
+      }
       return;
     }
     const cb = part.cb;
     const lines = functionWithBuiltReturns(E, cb, body, (inner, t) => {
-      inner.rootCtx = E.rootCtx;
-      emitTemplate(inner, t, P, isRoot);
+      inner.rootCtx = ctxExpr;
+      emitSepGuard(inner);
+      emitTemplate(inner, t, P, isRoot, isRoot ? ctxExpr : null);
     }, null);
     const tail = part.thisArg ? ', ' + fc.text(part.thisArg) : '';
     E.push(recv + '.forEach(' + lines[0]);
@@ -188317,7 +188625,19 @@ function escapedStringExpr(fc, rootParts) {
     if (fr.kind === 'cond_finish') {
       stack.pop();
       if (!fr.a || !fr.b) return null;
-      fr.deliver('(' + fc.text(fr.test) + ' ? ' + fr.a + ' : ' + fr.b + ')');
+      if (fr.mode === '?:') {
+        fr.deliver('(' + fc.text(fr.test) + ' ? ' + fr.a + ' : ' + fr.b + ')');
+      } else if (fr.mode === '||-tpl') {
+        fr.deliver('((__t) => __t ? __t : (' + fr.b + '))(' + fr.a + ')');
+      } else if (fr.mode === '&&') {
+        fr.deliver('((__t) => __t ? (' + fr.a + ') : ' + fr.b + ')(' + fc.text(fr.test) + ')');
+      } else if (fr.mode === '||') {
+        fr.deliver('((__t) => __t ? ' + fr.a + ' : (' + fr.b + '))(' + fc.text(fr.test) + ')');
+      } else if (fr.mode === '??') {
+        fr.deliver('((__t) => __t != null ? ' + fr.a + ' : (' + fr.b + '))(' + fc.text(fr.test) + ')');
+      } else {
+        return null;
+      }
       continue;
     }
     if (fr.idx >= fr.parts.length) {
@@ -188333,20 +188653,21 @@ function escapedStringExpr(fc, rootParts) {
       if (w.w === 'attr' && (isEventAttr(w.name) || w.name === 'srcdoc' || w.name === 'style' || isUrlAttr(w.name))) {
         return null;
       }
-      const src = '(' + fc.text(p.node) + ')';
+      const src = p.tempOf ? '(__t)' : '(' + fc.text(p.node) + ')';
       const sv = HtmlTemplates.staticValue(p.node, fc.staticEnv);
       if (p.coerce === 'join' && !nonNullProven(p)) {
         const inner = HtmlTemplates.isPlainStatic(sv) ? '__v' : (fc.helper('esc') + '(__v)');
         fr.out.push('((__v) => __v == null ? "" : ' + inner + ')' + src);
         continue;
       }
-      if (HtmlTemplates.isPlainStatic(sv)) { fr.out.push(src); continue; }
+      if (p.falsy || HtmlTemplates.isPlainStatic(sv)) { fr.out.push(src); continue; }
       fr.out.push(fc.helper('esc') + src);
       continue;
     }
-    if (p.k === 'cond' && p.mode === '?:') {
+    if (p.k === 'cond' && (p.mode === '?:' || p.mode === '&&' || p.mode === '||' || p.mode === '??' || p.mode === '||-tpl')) {
       const finishFrame = {
         kind: 'cond_finish',
+        mode: p.mode,
         test: p.test,
         a: null,
         b: null,
@@ -188614,6 +188935,12 @@ function emitAccumTemplate(E, tmpl, target, ctx) {
   if (tmpl.kind === 'loop') return emitAccumLoop(E, tmpl, target, ctx);
   if (tmpl.kind === 'map-loop') return emitAccumMapLoop(E, tmpl, target, ctx);
   if (tmpl.kind === 'branch') return emitAccumArm(E, tmpl, target, ctx);
+  if (tmpl.kind === 'child') {
+    if (!tmpl.exprNode) return false;
+    const probe = flattenHtmlExpr(fc, tmpl.exprNode, { mode: 'value' });
+    if (probe.length === 0 || (probe.length === 1 && probe[0].k === 'dyn')) return false;
+    return emitAccumArm(E, tmpl, target, ctx);
+  }
   if (tmpl.kind === 'switch') {
     E.push('switch (' + fc.slice(tmpl.discriminant.start, tmpl.discriminant.end) + ') {');
     for (const c of tmpl.cases) {
@@ -190727,6 +191054,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       try { tmpl = site.accumulator(); } catch (_) { tmpl = null; }
       const multi = tmpl && (tmpl.kind === 'loop' || tmpl.kind === 'switch' ||
         (tmpl.kind === 'branch' && !tmpl.singleSite) ||
+        (tmpl.kind === 'child' && tmpl.multiStmt) ||
         (tmpl.kind === 'map-loop' && (tmpl.multiStmt || tmpl.accName)));
       if (multi && tmpl.rangeStart != null) site.tmpl = tmpl;
     }
@@ -190799,8 +191127,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (!bad) {
       let alts = twin.skels;
       if (chk.loop) {
+        const sep = chk.sepSkel || '';
         alts = alts.slice();
-        for (const a of twin.skels) { alts.push(a + a); for (const b of twin.skels) if (a !== b) alts.push(a + b); }
+        for (const a of twin.skels) {
+          alts.push(a + sep + a);
+          for (const b of twin.skels) if (a !== b) alts.push(a + sep + b);
+        }
       }
       bad = composeCheck(chk.K, chk.skel, chk.index, alts, chk.chain) !== null;
     }
@@ -191546,6 +191878,30 @@ function extractFromAccumulator(jsSource, stmts, assignIdx, varName, receiverNod
     }
   }
   if (loopStmtIdx < 0) {
+    if (assignIdx - 1 >= 0) {
+      const prev = stmts[assignIdx - 1];
+      if (prev && prev.type === 'VariableDeclaration' && prev.declarations.length === 1) {
+        const d = prev.declarations[0];
+        if (d && d.id && d.id.type === 'Identifier' && d.id.name === varName &&
+            d.init && !referencesIdentifier(d.init, varName) &&
+            (d.init.type === 'TemplateLiteral' ||
+             (d.init.type === 'BinaryExpression' && d.init.operator === '+') ||
+             d.init.type === 'LogicalExpression' ||
+             d.init.type === 'ConditionalExpression' ||
+             (d.init.type === 'CallExpression' && d.init.callee && d.init.callee.type === 'MemberExpression' &&
+              !d.init.callee.computed && d.init.callee.property && d.init.callee.property.name === 'join'))) {
+          return {
+            kind: 'child',
+            multiStmt: true,
+            targetProp: prop,
+            receiver: { start: receiverNode.start, end: receiverNode.end },
+            exprNode: d.init,
+            rangeStart: prev.start,
+            rangeEnd: stmts[assignIdx].end,
+          };
+        }
+      }
+    }
     return { kind: 'opaque', targetProp: prop, reason: 'no loop before innerHTML assignment' };
   }
 

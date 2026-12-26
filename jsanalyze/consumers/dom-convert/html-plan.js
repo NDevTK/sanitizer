@@ -459,7 +459,13 @@ function scanMarkup(src, chain, opts) {
         name !== 'option' && name !== 'optgroup' && name !== 'hr' && !TABLE_PASSTHROUGH_TAGS.has(name)) {
       fail('<' + name + '> inside <select>');
     }
-    if (cur && !cur.ns && (cur.tag === 'option' || cur.tag === 'optgroup') && !HTML_CAPS.select) {
+    if (cur && !cur.ns && cur.tag === 'option' && !HTML_CAPS.select) {
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].tag === 'select') { fail('<' + name + '> inside <select>'); break; }
+      }
+    }
+    if (cur && !cur.ns && cur.tag === 'optgroup' && !HTML_CAPS.select &&
+        name !== 'option' && !TABLE_PASSTHROUGH_TAGS.has(name)) {
       for (let k = stack.length - 1; k >= 0; k--) {
         if (stack[k].tag === 'select') { fail('<' + name + '> inside <select>'); break; }
       }
@@ -781,8 +787,20 @@ function matchMapJoin(fc, node) {
   if (!node || node.type !== 'CallExpression' || node.optional) return null;
   const jc = node.callee;
   if (!jc || jc.type !== 'MemberExpression' || jc.optional || AST.memberName(jc) !== 'join') return null;
-  if (!Array.isArray(node.arguments) || node.arguments.length !== 1) return null;
-  if (HtmlTemplates.isPureStringLiteral(node.arguments[0]) !== '') return null;
+  const jArgs = node.arguments || [];
+  if (jArgs.length > 1) return null;
+  let sep = ',';
+  if (jArgs.length === 1) {
+    const a0 = jArgs[0];
+    if (!a0 || a0.type === 'SpreadElement') return null;
+    if (a0.type === 'Identifier' && a0.name === 'undefined' && fc.scopes && fc.scopes.resolve(a0) === null) {
+      sep = ',';
+    } else {
+      const lit = HtmlTemplates.isPureStringLiteral(a0);
+      if (lit === null) return null;
+      sep = lit;
+    }
+  }
   const mapCall = jc.object;
   if (!mapCall || mapCall.type !== 'CallExpression' || mapCall.optional) return null;
   const mc = mapCall.callee;
@@ -794,12 +812,12 @@ function matchMapJoin(fc, node) {
   const cb = args[0];
   if (AST.isFunctionNode(cb)) {
     if (cb.async || cb.generator) return null;
-    return { k: 'loop', node, array: mc.object, cb, helper: null, thisArg: args[1] || null };
+    return { k: 'loop', node, array: mc.object, cb, helper: null, thisArg: args[1] || null, sep };
   }
   if (cb.type === 'Identifier' && args.length === 1) {
     const b = fc.scopes.resolve(cb);
     if (b && AST.isSingleAssignment(b) && b.fnNode && !fc.blacklist.has(b.fnNode)) {
-      return { k: 'loop', node, array: mc.object, cb: null, helper: b, thisArg: null };
+      return { k: 'loop', node, array: mc.object, cb: null, helper: b, thisArg: null, sep };
     }
   }
   return null;
@@ -1065,6 +1083,8 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
   const isConcatShape =
     (init.type === 'BinaryExpression' && init.operator === '+' && isStringExpr(fc, init)) ||
     init.type === 'TemplateLiteral' ||
+    init.type === 'ConditionalExpression' ||
+    (init.type === 'LogicalExpression' && (init.operator === '||' || init.operator === '&&' || init.operator === '??')) ||
     (init.type === 'CallExpression' && !!matchArrayLiteralJoin(fc, init));
   if (!isConcatShape) return false;
   let hasHtmlLit = false;
@@ -1084,6 +1104,21 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
       if (n.operator !== '+') return false;
       stack.push(n.right, n.left);
       continue;
+    }
+    if (n.type === 'ConditionalExpression') {
+      stack.push(n.alternate, n.consequent, n.test);
+      continue;
+    }
+    if (n.type === 'LogicalExpression') {
+      stack.push(n.right, n.left);
+      continue;
+    }
+    if (n.type === 'UnaryExpression') {
+      if (n.operator === '!' || n.operator === 'typeof' || n.operator === '+' || n.operator === '-') {
+        stack.push(n.argument);
+        continue;
+      }
+      return false;
     }
     if (n.type === 'TemplateLiteral') {
       const qs = n.quasis || [];
@@ -1215,6 +1250,27 @@ function flattenHtmlExpr(fc, root, opt) {
     }
     if (structure && node.type === 'LogicalExpression' &&
         (node.operator === '||' || node.operator === '&&' || node.operator === '??')) {
+      if (node.operator === '||' && node.left && node.left.type !== 'Identifier' &&
+          isStringExpr(fc, node.left)) {
+        const leftOut = [];
+        const rightOut = [];
+        out.push({
+          k: 'cond', node, mode: '||-tpl', test: node.left, hint, coerce: sub,
+          cons: leftOut,
+          alt: rightOut,
+        });
+        tasks.push({
+          mode: sub,
+          out: rightOut,
+          stack: [{ node: node.right, hint: sub === 'arg' ? 'tostring' : 'default', top: true }],
+        });
+        tasks.push({
+          mode: sub,
+          out: leftOut,
+          stack: [{ node: node.left, hint: sub === 'arg' ? 'tostring' : 'default', top: true }],
+        });
+        continue;
+      }
       const self = {
         k: 'dyn', node: node.left, hint, coerce: sub, tempOf: null,
         falsy: node.operator === '&&', nullish: node.operator === '??' ? false : undefined,
@@ -1352,12 +1408,70 @@ function staticMayBeEmpty(sv) {
   return sv.type === 'string' || !sv.type;
 }
 
+const COND_ATTR_FORBIDDEN_TAGS = new Set([
+  'script', 'style', 'base', 'meta', 'animate', 'set', 'animatetransform', 'annotation-xml',
+]);
+
+function parseStaticAttrBranch(rawStr, needLeadWs, needTrailSep) {
+  const s = normalizeNewlines(rawStr);
+  if (isWhitespaceOnly(s)) return [];
+  if (needLeadWs && !/^[\t\n\f\r ]/.test(s)) return null;
+  if (needTrailSep && !/[\t\n\f\r "']$/.test(s)) return null;
+  const probeSrc = '<x ' + s + '>';
+  const ptoks = html.tokenize(probeSrc);
+  if (ptoks.length !== 1 || ptoks[0].type !== 'start' || ptoks[0].tagName !== 'x' ||
+      ptoks[0].end !== probeSrc.length) {
+    return null;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const a of ptoks[0].attrs || []) {
+    if (!a || !a.name || !SETTABLE_ATTR_NAME_RE.test(a.name)) return null;
+    if (seen.has(a.name)) continue;
+    seen.add(a.name);
+    out.push({ name: a.name, quoted: a.quoted, parts: a.value === '' ? [] : [{ lit: a.value }] });
+  }
+  return out;
+}
+
+function tplHasStyleElement(rootTpl) {
+  if (!rootTpl) return false;
+  const seen = new Set();
+  const stack = [rootTpl];
+  while (stack.length > 0) {
+    const t = stack.pop();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    const nodes = [t.plan || []];
+    while (nodes.length > 0) {
+      for (const n of nodes.pop()) {
+        if (!n || n.t !== 'el') continue;
+        if (n.raw === 'style' || String(n.tag || '').toLowerCase() === 'style') return true;
+        if (n.kids && n.kids.length) nodes.push(n.kids);
+      }
+    }
+    for (const sub of t.subs || []) {
+      if (!sub) continue;
+      if (sub.cons) stack.push(sub.cons);
+      if (sub.alt) stack.push(sub.alt);
+      if (sub.sepTpl) stack.push(sub.sepTpl);
+      const inner = sub.body || sub.twin;
+      if (inner && Array.isArray(inner.templates)) {
+        for (const it of inner.templates) stack.push(it);
+      }
+    }
+  }
+  return false;
+}
+
 function buildTemplateCore(fc, parts, K) {
   const fail = (why, code) => ({ fail: why, code: code || 'unsupported-markup' });
   const dyn = [];
+  const phStart = [];
   let s1 = '';
   for (const p of parts) {
     if (p.k === 'lit') { s1 += normalizeNewlines(p.value); continue; }
+    phStart.push(s1.length);
     s1 += phText(dyn.length);
     dyn.push(p);
   }
@@ -1394,7 +1508,9 @@ function buildTemplateCore(fc, parts, K) {
         note(tok.tagName, { w: 'tag' });
         const seen = new Set();
         for (const a of tok.attrs || []) {
-          note(a.name, { w: 'attrname' });
+          const standalone = a.value === '' && a.quoted == null && !seen.has(a.name) &&
+            /^\uE000\d+\uE001$/.test(a.name);
+          note(a.name, { w: 'attrname', standalone, tag: tok.tagName });
           const dup = seen.has(a.name);
           seen.add(a.name);
           note(a.value, { w: dup ? 'dupattr' : 'attr', quoted: a.quoted, name: a.name, tag: tok.tagName });
@@ -1415,7 +1531,28 @@ function buildTemplateCore(fc, parts, K) {
       const w = where[i];
       if (!w || w.w === 'lost') return fail('a dynamic piece falls in a position the HTML tokenizer discards');
       if (w.w === 'tag') return fail('dynamic tag name', 'dynamic-tag-name');
-      if (w.w === 'attrname') return fail('dynamic attribute name', 'dynamic-attribute-name');
+      if (w.w === 'attrname') {
+        if (w.standalone && p.k === 'cond' && p.mode === '?:' &&
+            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase()) &&
+            partsAreStatic(p.cons) && partsAreStatic(p.alt)) {
+          const prevCh = phStart[i] > 0 ? s1[phStart[i] - 1] : '';
+          const afterIdx = phStart[i] + phText(i).length;
+          const nextCh = afterIdx < s1.length ? s1[afterIdx] : '';
+          const needLeadWs = prevCh !== '' && !/[\t\n\f\r "']/.test(prevCh);
+          const needTrailSep = nextCh !== '' && !/[\t\n\f\r >/]/.test(nextCh);
+          const consAttrs = parseStaticAttrBranch(partsLiteral(p.cons), needLeadWs, needTrailSep);
+          const altAttrs = parseStaticAttrBranch(partsLiteral(p.alt), needLeadWs, needTrailSep);
+          if (consAttrs && altAttrs) {
+            p.where = w;
+            p.form = 'cond-attr';
+            p.consAttrs = consAttrs;
+            p.altAttrs = altAttrs;
+            s2 += phText(i);
+            continue;
+          }
+        }
+        return fail('dynamic attribute name', 'dynamic-attribute-name');
+      }
       p.where = w;
       if (w.w === 'data') {
         if (p.k === 'dyn' && p.forceSlot) {
@@ -1537,10 +1674,37 @@ function buildTemplateCore(fc, parts, K) {
       const ns = elementNsFor(child.tag, fr.ns);
       const el = { t: 'el', tag: child.tag, ns, attrs: [], kids: [], raw: null };
       const seen = new Set();
+      const condAttrNames = new Set();
       for (const a of child.attrList || []) {
-        if (PH_ANY_RE.test(a.name)) { bad = fail('dynamic attribute name', 'dynamic-attribute-name'); break; }
+        if (PH_ANY_RE.test(a.name)) {
+          PH_RE.lastIndex = 0;
+          const m = PH_RE.exec(a.name);
+          const idx = (m && m[0].length === a.name.length) ? +m[1] : -1;
+          const dp = idx >= 0 ? dyn[idx] : null;
+          if (dp && dp.form === 'cond-attr' && a.value === '') {
+            const consF = dp.consAttrs.filter(ca => !seen.has(ca.name) && !condAttrNames.has(ca.name));
+            const altF = dp.altAttrs.filter(aa => !seen.has(aa.name) && !condAttrNames.has(aa.name));
+            if (consF.length !== dp.consAttrs.filter(ca => !seen.has(ca.name)).length ||
+                altF.length !== dp.altAttrs.filter(aa => !seen.has(aa.name)).length) {
+              bad = fail('overlapping conditional attributes', 'dynamic-attribute-name');
+              break;
+            }
+            for (const ca of consF) condAttrNames.add(ca.name);
+            for (const aa of altF) condAttrNames.add(aa.name);
+            placed[idx]++;
+            order.push(idx);
+            el.attrs.push({ condAttr: true, index: idx, test: dp.test, consAttrs: consF, altAttrs: altF });
+            continue;
+          }
+          bad = fail('dynamic attribute name', 'dynamic-attribute-name');
+          break;
+        }
         if (!SETTABLE_ATTR_NAME_RE.test(a.name)) {
           bad = fail('attribute name ' + JSON.stringify(a.name) + ' cannot be set through setAttribute');
+          break;
+        }
+        if (condAttrNames.has(a.name)) {
+          bad = fail('static attribute after conditional attribute with same name', 'dynamic-attribute-name');
           break;
         }
         if (seen.has(a.name)) {
@@ -1629,6 +1793,9 @@ function buildTemplate(fc, rootParts, rootK) {
     }
     if (fr.kind === 'cond_finish') {
       const { tpl, s2, K, i, chain, cons, alt } = fr;
+      if (tpl.dyn[i] && tpl.dyn[i].mode === '||-tpl' && tplHasStyleElement(cons)) {
+        return fail('left side of || contains a <style> element', 'tree-construction');
+      }
       const exC = expandSkeletons(cons);
       const exA = expandSkeletons(alt);
       if (!exC || !exA) return fail('too many markup variants in a conditional', 'tree-construction');
@@ -1695,15 +1862,22 @@ function buildTemplate(fc, rootParts, rootK) {
             if (body && body.needs) f.needs = body.needs;
             return f;
           }
+          const sep = p.sep || '';
+          let sepTpl = null;
+          if (sep !== '') {
+            sepTpl = buildTemplate(fc, [{ k: 'lit', value: sep }], subK);
+            if (sepTpl.fail) return fail(sepTpl.fail, sepTpl.code || 'tree-construction');
+          }
+          const sepSkel = sepTpl ? sepTpl.skel : '';
           const skels = body.skels;
           const combos = [];
           for (const a of skels) {
-            combos.push(a + a);
-            combos.push(a + a + a);
-            for (const b of skels) if (a !== b) combos.push(a + b);
+            combos.push(a + sepSkel + a);
+            combos.push(a + sepSkel + a + sepSkel + a);
+            for (const b of skels) if (a !== b) combos.push(a + sepSkel + b);
           }
           if (body.pending) {
-            fc.deferredChecks.push({ twin: body, K, skel: s2, index: i, chain, loop: true });
+            fc.deferredChecks.push({ twin: body, K, skel: s2, index: i, chain, loop: true, sepSkel });
           } else {
             const bad2 = composeCheck(K, s2, i, skels.concat(combos), chain);
             if (bad2) return fail(bad2, 'tree-construction');
@@ -1711,7 +1885,7 @@ function buildTemplate(fc, rootParts, rootK) {
           if (body.rootRuntime && chainNeedsContext(chain)) {
             return fail('helper output is parsed at run time and needs its parent as context', 'tree-construction');
           }
-          tpl.subs[i] = { body };
+          tpl.subs[i] = { body, sepTpl };
           fr.i++;
           continue;
         }
@@ -1899,6 +2073,7 @@ function expandSkeletons(rootTpl, guard) {
             tplFrame: fr,
             slotIndex: i,
             isLoop: false,
+            sepSkel: '',
             leaveBody: null,
             collected: [''],
             failed: false,
@@ -1912,6 +2087,7 @@ function expandSkeletons(rootTpl, guard) {
           tplFrame: fr,
           slotIndex: i,
           isLoop: p.k === 'loop',
+          sepSkel: (p.k === 'loop' && sub.sepTpl) ? sub.sepTpl.skel : '',
           leaveBody: body,
           collected: [],
           failed: false,
@@ -1946,7 +2122,10 @@ function expandSkeletons(rootTpl, guard) {
         return null;
       }
       let alts = fr.collected;
-      if (fr.isLoop) alts = [''].concat(alts, alts.map(a => a + a));
+      if (fr.isLoop) {
+        const sep = fr.sepSkel || '';
+        alts = [''].concat(alts, alts.map(a => a + sep + a));
+      }
       const slotIdx = fr.slotIndex;
       alts = Array.from(new Set(alts)).map(a =>
         a.replace(PH_RE, (m0, d) => PH_OPEN + ((slotIdx + 1) * 1000 + (+d % 1000)) + PH_CLOSE));

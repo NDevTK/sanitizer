@@ -136,7 +136,13 @@ function evalNodeTreeForEffect(E, tpl, node) {
     if (cur.t === 'text' || cur.t === 'comment') {
       evalForEffect(E, tpl, cur.parts || []);
     } else if (cur.t === 'el') {
-      for (const a of cur.attrs || []) evalForEffect(E, tpl, a.parts || []);
+      for (const a of cur.attrs || []) {
+        if (a.condAttr) {
+          if (!AST.isPureExpr(a.test)) E.push('void (' + E.fc.text(a.test) + ');');
+        } else {
+          evalForEffect(E, tpl, a.parts || []);
+        }
+      }
       for (let i = (cur.kids || []).length - 1; i >= 0; i--) stack.push(cur.kids[i]);
     }
   }
@@ -144,6 +150,26 @@ function evalNodeTreeForEffect(E, tpl, node) {
 
 function emitAttr(E, tpl, v, el, attr) {
   const fc = E.fc;
+  if (attr.condAttr) {
+    const hasCons = attr.consAttrs.length > 0;
+    const hasAlt = attr.altAttrs.length > 0;
+    if (!hasCons && !hasAlt) {
+      if (!AST.isPureExpr(attr.test)) E.push('void (' + fc.text(attr.test) + ');');
+      return;
+    }
+    E.push('if (' + fc.text(attr.test) + ') {');
+    E.depth++;
+    for (const ca of attr.consAttrs) emitAttr(E, tpl, v, el, ca);
+    E.depth--;
+    if (hasAlt) {
+      E.push('} else {');
+      E.depth++;
+      for (const aa of attr.altAttrs) emitAttr(E, tpl, v, el, aa);
+      E.depth--;
+    }
+    E.push('}');
+    return;
+  }
   const ns = el.ns;
   const isStatic = attr.parts.every(p => p.lit !== undefined);
   if (attr.dropped) { evalForEffect(E, tpl, attr.parts); return; }
@@ -249,9 +275,9 @@ function nonNullProven(part) {
 
 // Emit the statements that build `tpl` under `parentVar`. `isRoot` is true
 // while `parentVar` is the detached fragment of the conversion site.
-function emitTemplate(E, tpl, parentVar, isRoot) {
+function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
   const fc = E.fc;
-  const ctxFor = (parent, root) => (root ? (E.rootCtx || 'null') : parent);
+  const ctxFor = (parent, root) => (root ? (rootCtxOverride || E.rootCtx || 'null') : parent);
   const stack = [{ nodes: tpl.plan, i: 0, parent: parentVar, root: isRoot }];
   while (stack.length > 0) {
     const fr = stack[stack.length - 1];
@@ -310,7 +336,7 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
         continue;
       }
       if (tagLower === 'meta') {
-        const heAttr = (n.attrs || []).find(a => !a.dropped && String(a.name || '').toLowerCase() === 'http-equiv');
+        const heAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'http-equiv');
         if (heAttr) {
           const heStatic = heAttr.parts.every(p => p.lit !== undefined);
           const heVal = heStatic ? heAttr.parts.map(p => p.lit).join('') : null;
@@ -326,7 +352,7 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
         }
       }
       if (tagLower === 'animate' || tagLower === 'set' || tagLower === 'animatetransform') {
-        const anAttr = (n.attrs || []).find(a => !a.dropped && String(a.name || '').toLowerCase() === 'attributename');
+        const anAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'attributename');
         if (anAttr) {
           const anStatic = anAttr.parts.every(p => p.lit !== undefined);
           const anVal = anStatic ? anAttr.parts.map(p => p.lit).join('') : null;
@@ -366,9 +392,11 @@ function emitTemplate(E, tpl, parentVar, isRoot) {
             { sink: E.sinkName });
           continue;
         }
-        for (const a of n.attrs) evalForEffect(E, tpl, a.parts);
+        for (const a of n.attrs) {
+          if (!a.condAttr) evalForEffect(E, tpl, a.parts);
+        }
         if (css.length > 0) {
-          E.push(emitAdoptedStyleSheetCall(css.join(' + '), E.rootCtx || P, fc.fixed ? fc : null));
+          E.push(emitAdoptedStyleSheetCall(css.join(' + '), rootCtxOverride || E.rootCtx || P, fc.fixed ? fc : null));
           fc.diag('converted', 'style-element', E.siteNode || { start: 0, end: 0 },
             '<style> inside an HTML string is applied through adoptedStyleSheets instead of a style element',
             { sink: E.sinkName });
@@ -434,6 +462,24 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
     return;
   }
   if (part.k === 'cond') {
+    if (part.mode === '||-tpl') {
+      const fSub = E.temp('__f');
+      E.push('const ' + fSub + ' = document.createDocumentFragment();');
+      emitTemplate(E, sub.cons, fSub, true, ctxExpr);
+      E.push(fSub + '.normalize();');
+      E.push('if (' + fSub + '.childNodes.length > 0) {');
+      E.depth++;
+      E.push(P + '.appendChild(' + fSub + ');');
+      E.depth--;
+      if (sub.alt.plan.length > 0) {
+        E.push('} else {');
+        E.depth++;
+        emitTemplate(E, sub.alt, P, isRoot, isRoot ? ctxExpr : null);
+        E.depth--;
+      }
+      E.push('}');
+      return;
+    }
     let test;
     if (part.mode === '?:') {
       test = fc.text(part.test);
@@ -444,7 +490,7 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
     }
     const branch = (t) => {
       E.depth++;
-      emitTemplate(E, t, P, isRoot);
+      emitTemplate(E, t, P, isRoot, isRoot ? ctxExpr : null);
       E.depth--;
     };
     E.push('if (' + test + ') {');
@@ -465,15 +511,36 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
     const arr = fc.text(part.array);
     const recv = parenthesizeForSlot(part.array, arr, 'member');
     const body = sub.body;
+    const sepTpl = sub.sepTpl || null;
+    const sepFlag = sepTpl ? E.temp('__s') : null;
+    if (sepFlag) E.push('let ' + sepFlag + ' = false;');
+    const emitSepGuard = (targetE) => {
+      if (!sepFlag) return;
+      targetE.push('if (' + sepFlag + ') {');
+      targetE.depth++;
+      emitTemplate(targetE, sepTpl, P, isRoot, isRoot ? ctxExpr : null);
+      targetE.depth--;
+      targetE.push('} else { ' + sepFlag + ' = true; }');
+    };
     if (part.helper) {
       const a = E.temp('__a');
-      E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+      if (!sepFlag) {
+        E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+      } else {
+        E.push(recv + '.forEach((...' + a + ') => {');
+        E.depth++;
+        emitSepGuard(E);
+        E.push(P + '.appendChild(' + body.name + '(...' + a + '));');
+        E.depth--;
+        E.push('});');
+      }
       return;
     }
     const cb = part.cb;
     const lines = functionWithBuiltReturns(E, cb, body, (inner, t) => {
-      inner.rootCtx = E.rootCtx;
-      emitTemplate(inner, t, P, isRoot);
+      inner.rootCtx = ctxExpr;
+      emitSepGuard(inner);
+      emitTemplate(inner, t, P, isRoot, isRoot ? ctxExpr : null);
     }, null);
     const tail = part.thisArg ? ', ' + fc.text(part.thisArg) : '';
     E.push(recv + '.forEach(' + lines[0]);
@@ -1220,7 +1287,19 @@ function escapedStringExpr(fc, rootParts) {
     if (fr.kind === 'cond_finish') {
       stack.pop();
       if (!fr.a || !fr.b) return null;
-      fr.deliver('(' + fc.text(fr.test) + ' ? ' + fr.a + ' : ' + fr.b + ')');
+      if (fr.mode === '?:') {
+        fr.deliver('(' + fc.text(fr.test) + ' ? ' + fr.a + ' : ' + fr.b + ')');
+      } else if (fr.mode === '||-tpl') {
+        fr.deliver('((__t) => __t ? __t : (' + fr.b + '))(' + fr.a + ')');
+      } else if (fr.mode === '&&') {
+        fr.deliver('((__t) => __t ? (' + fr.a + ') : ' + fr.b + ')(' + fc.text(fr.test) + ')');
+      } else if (fr.mode === '||') {
+        fr.deliver('((__t) => __t ? ' + fr.a + ' : (' + fr.b + '))(' + fc.text(fr.test) + ')');
+      } else if (fr.mode === '??') {
+        fr.deliver('((__t) => __t != null ? ' + fr.a + ' : (' + fr.b + '))(' + fc.text(fr.test) + ')');
+      } else {
+        return null;
+      }
       continue;
     }
     if (fr.idx >= fr.parts.length) {
@@ -1236,20 +1315,21 @@ function escapedStringExpr(fc, rootParts) {
       if (w.w === 'attr' && (isEventAttr(w.name) || w.name === 'srcdoc' || w.name === 'style' || isUrlAttr(w.name))) {
         return null;
       }
-      const src = '(' + fc.text(p.node) + ')';
+      const src = p.tempOf ? '(__t)' : '(' + fc.text(p.node) + ')';
       const sv = HtmlTemplates.staticValue(p.node, fc.staticEnv);
       if (p.coerce === 'join' && !nonNullProven(p)) {
         const inner = HtmlTemplates.isPlainStatic(sv) ? '__v' : (fc.helper('esc') + '(__v)');
         fr.out.push('((__v) => __v == null ? "" : ' + inner + ')' + src);
         continue;
       }
-      if (HtmlTemplates.isPlainStatic(sv)) { fr.out.push(src); continue; }
+      if (p.falsy || HtmlTemplates.isPlainStatic(sv)) { fr.out.push(src); continue; }
       fr.out.push(fc.helper('esc') + src);
       continue;
     }
-    if (p.k === 'cond' && p.mode === '?:') {
+    if (p.k === 'cond' && (p.mode === '?:' || p.mode === '&&' || p.mode === '||' || p.mode === '??' || p.mode === '||-tpl')) {
       const finishFrame = {
         kind: 'cond_finish',
+        mode: p.mode,
         test: p.test,
         a: null,
         b: null,
@@ -1517,6 +1597,12 @@ function emitAccumTemplate(E, tmpl, target, ctx) {
   if (tmpl.kind === 'loop') return emitAccumLoop(E, tmpl, target, ctx);
   if (tmpl.kind === 'map-loop') return emitAccumMapLoop(E, tmpl, target, ctx);
   if (tmpl.kind === 'branch') return emitAccumArm(E, tmpl, target, ctx);
+  if (tmpl.kind === 'child') {
+    if (!tmpl.exprNode) return false;
+    const probe = flattenHtmlExpr(fc, tmpl.exprNode, { mode: 'value' });
+    if (probe.length === 0 || (probe.length === 1 && probe[0].k === 'dyn')) return false;
+    return emitAccumArm(E, tmpl, target, ctx);
+  }
   if (tmpl.kind === 'switch') {
     E.push('switch (' + fc.slice(tmpl.discriminant.start, tmpl.discriminant.end) + ') {');
     for (const c of tmpl.cases) {

@@ -1359,6 +1359,112 @@ const tests = [
         'transitive leaf module innerHTML rewritten: ' + res.files['external/cdn.example/assets/leaf.js']);
     },
   },
+  {
+    name: 'dom-convert Wave 6U: remaps walkedHtmlSites on reused trace and aliases single-string analyze(html) traces',
+    fn: async () => {
+      const api = require('../index.js');
+      const html = '<!doctype html><html><body><div id="out"></div>' +
+        '<script>var plain = {}; plain.innerHTML = "<b>not dom</b>"; document.getElementById("out").innerHTML = "<i>dom</i>";</script>' +
+        '</body></html>';
+      // Single-string analyze(html) stores the page under `<input>`, not `index.html`.
+      const trace = await api.analyze(html, { z3: false });
+      assert(Array.isArray(trace.walkedHtmlSites) && trace.walkedHtmlSites.length >= 2,
+        'walkedHtmlSites records both plain and DOM writes');
+      const conv = await dc.convertProjectDetailed({ 'index.html': html }, { trace, z3: false });
+      const js = conv.files['index.js'];
+      assert(typeof js === 'string', 'inline script extracted to index.js');
+      assert(js.includes('plain.innerHTML = "<b>not dom</b>"'),
+        'non-DOM plain.innerHTML must stay untouched via remapped walkedHtmlSites: ' + js);
+      assert(js.includes('document.createElement("i")'),
+        'real DOM innerHTML converted to DOM calls: ' + js);
+    },
+  },
+  {
+    name: 'dom-convert Wave 6U: <select><optgroup><option> converts directly without runtime fallback',
+    fn: async () => {
+      const src = 'const el = document.getElementById("box");\n' +
+        'el.innerHTML = `<select name="s"><optgroup label="A"><option value="1">One</option><option value="2">Two</option></optgroup></select>`;\n';
+      const trace = await analyze({ 'app.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'app.js');
+      assert(!res.code.includes('.innerHTML'), 'innerHTML rewritten: ' + res.code);
+      assert(!res.code.includes('__jsaHtml'), 'must not fall back to __jsaHtml: ' + res.code);
+      assert(res.code.includes('document.createElement("select")'), 'creates <select>');
+      assert(res.code.includes('document.createElement("optgroup")'), 'creates <optgroup>');
+      assert(res.code.includes('document.createElement("option")'), 'creates <option>');
+    },
+  },
+  {
+    name: 'dom-convert Wave 6U: static-branch conditional attributes in start tags with full security sanitization',
+    fn: async () => {
+      const src = 'function render(el, sel, active, bad) {\n' +
+        '  el.innerHTML = `<div role="option"${sel ? \' aria-selected="true"\' : \'\'}><input type="checkbox" ${active ? "checked" : "disabled"}><a ${bad ? \'href="javascript:alert(1)"\' : \'href="https://example.com"\'}>go</a></div>`;\n' +
+        '}\n';
+      const trace = await analyze({ 'app.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'app.js');
+      assert(!res.code.includes('.innerHTML'), 'innerHTML rewritten: ' + res.code);
+      assert(!res.code.includes('__jsaHtml'), 'no runtime fallback: ' + res.code);
+      assert(res.code.includes('setAttribute("aria-selected", "true")'), 'emits conditional aria-selected: ' + res.code);
+      assert(res.code.includes('setAttribute("checked", "")'), 'emits conditional checked: ' + res.code);
+      assert(res.code.includes('setAttribute("disabled", "")'), 'emits alternate disabled: ' + res.code);
+      assert(res.code.includes('/* [blocked: unsafe URL attribute "href"] */'),
+        'blocks javascript: href inside conditional attribute: ' + res.code);
+      assert(res.code.includes('setAttribute("href", "https://example.com")'),
+        'preserves safe https: href in alternate branch: ' + res.code);
+    },
+  },
+  {
+    name: 'dom-convert Wave 6U: arr.map(...).join("") || fallback and non-empty map().join(sep) build DOM directly',
+    fn: async () => {
+      const src = 'const q = location.hash.slice(1);\n' +
+        'const hits = [{ url: q, title: q }];\n' +
+        'const box = document.getElementById("box");\n' +
+        'box.innerHTML = (hits.map((h, i) => `<div role="option"${i === 0 ? \' aria-selected="true"\' : \'\'}><a href="${h.url}">${h.title}</a></div>`).join("") || `<div class="empty">${q}</div>`);\n' +
+        'const tags = document.getElementById("tags");\n' +
+        'tags.innerHTML = hits.map(h => `<span>${h.title}</span>`).join("<br>");\n';
+      const trace = await analyze({ 'app.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'app.js');
+      assert(!res.code.includes('.innerHTML'), 'both innerHTML sinks rewritten: ' + res.code);
+      assert(!res.code.includes('__jsaHtml'), 'neither sink needs runtime fallback: ' + res.code);
+      assert(res.code.includes('hits.forEach('), 'map().join() converted to forEach: ' + res.code);
+      assert(res.code.includes('__safeNav(h.url)'), 'tainted href guarded with __safeNav: ' + res.code);
+      assert(res.code.includes('childNodes.length > 0'), 'string-typed || checks fragment non-emptiness: ' + res.code);
+      assert(res.code.includes('document.createElement("br")'), 'non-empty <br> join separator emitted as DOM: ' + res.code);
+      const postTrace = await analyze({ 'app.js': res.code }, { z3: false });
+      assertEqual(postTrace.taintFlows.length, 0, 'converted code must have 0 taint flows');
+    },
+  },
+  {
+    name: 'dom-convert Wave 6U: adjacent single-use local HTML binding is converted without double-evaluating calls',
+    fn: async () => {
+      const src = 'function render(el, user) {\n' +
+        '  const card = `<div class="card"><h2>${user.getName()}</h2></div>`;\n' +
+        '  el.innerHTML = card;\n' +
+        '}\n' +
+        'render(document.getElementById("out"), { getName: () => location.hash });\n';
+      const trace = await analyze({ 'app.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'app.js');
+      assert(!res.code.includes('.innerHTML'), 'innerHTML rewritten: ' + res.code);
+      assert(!res.code.includes('const card'), 'single-use local binding eliminated so init runs once: ' + res.code);
+      const getNameMatches = res.code.match(/user\.getName\(\)/g) || [];
+      assertEqual(getNameMatches.length, 1, 'user.getName() evaluated exactly once: ' + res.code);
+      assert(res.code.includes('document.createElement("h2")'), 'builds <h2> structurally: ' + res.code);
+      assert(res.code.includes('document.createTextNode(user.getName())'), 'tainted value coerced to text node: ' + res.code);
+    },
+  },
+  {
+    name: 'dom-convert Wave 6U: escapedStringExpr fallback supports &&, ||, and ?? logical operators',
+    fn: async () => {
+      // Unbalanced open tag forces runtime-fragment-escaped fallback on a tainted expression with `&&` / `??`.
+      const src = 'const u = location.hash.slice(1);\n' +
+        'const flag = Boolean(u);\n' +
+        'document.getElementById("out").innerHTML = `<${"div"}><b><i>${flag && u}</b>${u ?? "none"}</i></div>`;\n';
+      const trace = await analyze({ 'app.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'app.js');
+      assert(!res.code.includes('.innerHTML'), 'tainted fallback with && / ?? must convert via escaped runtime fragment: ' + res.code);
+      assert(res.code.includes('__jsaEsc('), 'escapes untrusted operands with __jsaEsc: ' + res.code);
+      assert(res.code.includes('__jsaHtml('), 'parses escaped fallback through allowlisted __jsaHtml: ' + res.code);
+    },
+  },
 ];
 
 module.exports = { tests };

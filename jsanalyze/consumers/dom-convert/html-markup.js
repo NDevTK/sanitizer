@@ -134,7 +134,7 @@ function resolveRelativePath(baseDir, ref) {
 // Escapes all interpolated identifiers/properties so generated handler JS
 // is immune to string-breakout code injection, and scopes generated output
 // filenames to `pagePath`'s directory to avoid subdirectory collisions.
-function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
+function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, preTokens) {
   const pageDir = dirOf(pagePath || 'page.html');
   const baseName = baseNameOf(pagePath || 'page.html');
 
@@ -157,7 +157,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     }
   };
 
-  const tokens = html.tokenize(htmlContent);
+  const tokens = Array.isArray(preTokens) ? preTokens : html.tokenize(htmlContent);
+  const pageIds = collectPageElementsFromTokens(tokens, Object.create(null));
   const diagnostics = [];
   let lineStarts = null;
   const report = (kind, code, tok, message, detail) => {
@@ -909,6 +910,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths) {
     extractedScripts,
     extractedStyles,
     diagnostics,
+    pageIds,
+    tokens,
   };
 }
 
@@ -1040,9 +1043,9 @@ function jsUrlListenerLines(ref, eventName, code) {
 // integration points, and MathML `<annotation-xml>` encoding rules are exact),
 // and skips declarative shadow-root `<template>` contents (which are not
 // matched by `document.getElementById`).
-function collectPageElements(htmlSource, into) {
+function collectPageElementsFromTokens(tokens, into) {
   let shadowTplDepth = 0;
-  for (const tok of html.tokenize(htmlSource)) {
+  for (const tok of tokens) {
     if (tok.type === 'end') {
       if (tok.tagName === 'template' && shadowTplDepth > 0) shadowTplDepth--;
       continue;
@@ -1073,5 +1076,4 @@ module.exports = {
   resolveRelativePath,
   convertHtmlMarkup,
   inlineHandlerLines,
-  collectPageElements,
 };
