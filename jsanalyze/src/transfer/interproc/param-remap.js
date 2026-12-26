@@ -349,12 +349,17 @@ function getValValIds(root) {
   return ids;
 }
 
-function getCellValIds(cell) {
+const VAL_ID_CELL_MAPS = Object.freeze([
+  'fields', 'meta', 'symbols', 'entries', 'getters', 'setters', 'symbolGetters', 'symbolSetters',
+]);
+
+function getCellValIdInfo(cell) {
   if (!cell || typeof cell !== 'object') return null;
   const cached = _cellValIdsCache.get(cell);
   if (cached !== undefined) return cached;
   let ids = null;
   let idSet = null;
+  let slots = null;
   const addId = (id) => {
     if (!ids) { ids = [id]; return; }
     if (ids.length === 1) {
@@ -364,49 +369,44 @@ function getCellValIds(cell) {
     if (!idSet) idSet = new Set(ids);
     if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
   };
-  const addFromVal = (v) => {
-    if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return;
-    if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
-      if (typeof v.valId === 'string' && v.valId) addId(v.valId);
-      return;
+  const scanMap = (mapName, obj) => {
+    if (!obj) return;
+    for (const k in obj) {
+      if (mapName === 'meta' && !Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      const v = obj[k];
+      if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+        if (typeof v.valId === 'string' && v.valId) {
+          addId(v.valId);
+          if (!slots) slots = [mapName, k];
+          else slots.push(mapName, k);
+        }
+        continue;
+      }
+      if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) continue;
+      const sub = getValValIds(v);
+      if (!sub) continue;
+      for (let j = 0; j < sub.length; j++) addId(sub[j]);
+      if (!slots) slots = [mapName, k];
+      else slots.push(mapName, k);
     }
-    if (v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE) return;
-    const sub = getValValIds(v);
-    if (!sub) return;
-    for (let j = 0; j < sub.length; j++) addId(sub[j]);
   };
-  if (cell.fields) {
-    for (const k in cell.fields) addFromVal(cell.fields[k]);
+  for (let mi = 0; mi < VAL_ID_CELL_MAPS.length; mi++) {
+    const mn = VAL_ID_CELL_MAPS[mi];
+    if (cell[mn]) scanMap(mn, cell[mn]);
   }
-  if (cell.meta) {
-    for (const mk in cell.meta) {
-      if (Object.prototype.hasOwnProperty.call(cell.meta, mk)) addFromVal(cell.meta[mk]);
-    }
-  }
-  if (cell.symbols) {
-    for (const sk in cell.symbols) addFromVal(cell.symbols[sk]);
-  }
-  if (cell.entries) {
-    for (const ek in cell.entries) addFromVal(cell.entries[ek]);
-  }
-  if (cell.getters) {
-    for (const gk in cell.getters) addFromVal(cell.getters[gk]);
-  }
-  if (cell.setters) {
-    for (const sk in cell.setters) addFromVal(cell.setters[sk]);
-  }
-  if (cell.symbolGetters) {
-    for (const gk in cell.symbolGetters) addFromVal(cell.symbolGetters[gk]);
-  }
-  if (cell.symbolSetters) {
-    for (const sk in cell.symbolSetters) addFromVal(cell.symbolSetters[sk]);
-  }
-  _cellValIdsCache.set(cell, ids);
-  return ids;
+  const info = ids ? { ids, slots } : null;
+  _cellValIdsCache.set(cell, info);
+  return info;
+}
+
+function getCellValIds(cell) {
+  const info = getCellValIdInfo(cell);
+  return info ? info.ids : null;
 }
 
 function cellHasValId(cell) {
-  return getCellValIds(cell) !== null;
+  return getCellValIdInfo(cell) !== null;
 }
 
 function findValIdDiffKeys(baseHeap, curHeap) {
@@ -534,43 +534,63 @@ function remapValIdInVal(v, vidMap, stripPrefix) {
 
 function remapValIdInCell(cell, vidMap, stripPrefix) {
   if (!cell) return cell;
-  if (!valIdsNeedRemap(getCellValIds(cell), vidMap, stripPrefix)) return cell;
-  const remapMapObj = (obj) => {
-    if (!obj) return null;
-    let out = null;
-    for (const k in obj) {
-      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
-      const v = obj[k];
-      const nv = remapValIdInVal(v, vidMap, stripPrefix);
-      if (nv !== v) {
-        if (!out) out = Object.assign(Object.create(null), obj);
-        out[k] = nv;
+  const info = getCellValIdInfo(cell);
+  if (!info || !valIdsNeedRemap(info.ids, vidMap, stripPrefix)) return cell;
+  const slots = info.slots;
+  let copyMaps = null;
+  let nextIds = null;
+  let nextIdSet = null;
+  let nextSlots = null;
+  const addNextId = (id) => {
+    if (!nextIds) { nextIds = [id]; return; }
+    if (nextIds.length === 1) {
+      if (nextIds[0] !== id) nextIds.push(id);
+      return;
+    }
+    if (!nextIdSet) nextIdSet = new Set(nextIds);
+    if (!nextIdSet.has(id)) { nextIdSet.add(id); nextIds.push(id); }
+  };
+  for (let si = 0; si < slots.length; si += 2) {
+    const mapName = slots[si];
+    const k = slots[si + 1];
+    const srcMap = cell[mapName];
+    if (!srcMap) continue;
+    const v = srcMap[k];
+    const nv = remapValIdInVal(v, vidMap, stripPrefix);
+    if (nv !== v) {
+      if (!copyMaps) copyMaps = Object.create(null);
+      let dst = copyMaps[mapName];
+      if (!dst) {
+        dst = Object.assign(Object.create(null), srcMap);
+        copyMaps[mapName] = dst;
+      }
+      dst[k] = nv;
+    }
+    if (nv && typeof nv === 'object' && nv.kind !== D.V.BOTTOM) {
+      if (nv.kind === D.V.OPAQUE || nv.kind === D.V.OBJECT) {
+        if (typeof nv.valId === 'string' && nv.valId) {
+          addNextId(nv.valId);
+          if (!nextSlots) nextSlots = [mapName, k];
+          else nextSlots.push(mapName, k);
+        }
+      } else if (nv.kind === D.V.DISJUNCT || nv.kind === D.V.CLOSURE) {
+        const sub = getValValIds(nv);
+        if (sub) {
+          for (let j = 0; j < sub.length; j++) addNextId(sub[j]);
+          if (!nextSlots) nextSlots = [mapName, k];
+          else nextSlots.push(mapName, k);
+        }
       }
     }
-    return out;
-  };
-  const newFields = remapMapObj(cell.fields);
-  const newMeta = remapMapObj(cell.meta);
-  const newSymbols = remapMapObj(cell.symbols);
-  const newEntries = remapMapObj(cell.entries);
-  const newGetters = remapMapObj(cell.getters);
-  const newSetters = remapMapObj(cell.setters);
-  const newSymGetters = remapMapObj(cell.symbolGetters);
-  const newSymSetters = remapMapObj(cell.symbolSetters);
-  if (!newFields && !newMeta && !newSymbols && !newEntries &&
-      !newGetters && !newSetters && !newSymGetters && !newSymSetters) {
-    return cell;
   }
+  if (!copyMaps) return cell;
   const copy = Object.assign({}, cell);
-  if (newFields) copy.fields = Object.freeze(newFields);
-  if (newMeta) copy.meta = Object.freeze(newMeta);
-  if (newSymbols) copy.symbols = Object.freeze(newSymbols);
-  if (newEntries) copy.entries = Object.freeze(newEntries);
-  if (newGetters) copy.getters = Object.freeze(newGetters);
-  if (newSetters) copy.setters = Object.freeze(newSetters);
-  if (newSymGetters) copy.symbolGetters = Object.freeze(newSymGetters);
-  if (newSymSetters) copy.symbolSetters = Object.freeze(newSymSetters);
-  return Object.freeze(copy);
+  for (const mapName in copyMaps) {
+    copy[mapName] = Object.freeze(copyMaps[mapName]);
+  }
+  const frozenCopy = Object.freeze(copy);
+  _cellValIdsCache.set(frozenCopy, nextIds ? { ids: nextIds, slots: nextSlots } : null);
+  return frozenCopy;
 }
 
 function remapValIdInFieldDelta(delta, vidMap, stripPrefix) {
