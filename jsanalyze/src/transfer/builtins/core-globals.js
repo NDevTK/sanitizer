@@ -8,6 +8,22 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 
+const GLOBAL_BUILTIN_NAMES = D.freezeSet([
+  'Function', 'AsyncFunction', 'GeneratorFunction', 'AsyncGeneratorFunction',
+  'import', 'Object', 'Boolean', 'String', 'Number',
+  'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+  'structuredClone', 'atob', 'btoa',
+  'decodeURI', 'decodeURIComponent', 'encodeURI', 'encodeURIComponent',
+  'RegExp', 'Array', 'fetch',
+]);
+
+const GLOBAL_CALLEE_TYPES = D.freezeSet([
+  'GlobalAtob', 'GlobalBtoa',
+  'GlobalDecodeURIComponent', 'GlobalDecodeURI',
+  'GlobalEncodeURIComponent', 'GlobalEncodeURI',
+  'GlobalFetch',
+]);
+
 function createCoreGlobals(deps, hooks) {
   const {
     hasOwn, unwrapPromiseValue, wrapPromiseValue, collectReachableHeapTaint,
@@ -20,7 +36,7 @@ function createCoreGlobals(deps, hooks) {
     concretePrimOrRegexToString, coerceToStringArg, wrapNumResult, deepCloneValue,
   } = hooks;
 
-  async function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
+  function applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
     if (callee && callee.kind === D.V.CLOSURE) return null;
     const isWinThis = !thisValue ||
       (thisValue.kind === D.V.CONCRETE && thisValue.value === undefined) ||
@@ -31,10 +47,18 @@ function createCoreGlobals(deps, hooks) {
       thisValue.globalName === 'global' ||
       thisValue.globalName === 'globalThis';
     const directBuiltinName = TDB.builtinNameOf(ctx.typeDB, callee);
-    const isDirectOrWin = isWinThis || !!directBuiltinName;
     const gName = directBuiltinName || (!thisValue ? instr.calleeName : null);
     const mName = thisValue && isWinThis ? instr.methodName : null;
     const effectiveName = gName || mName;
+    if (!(effectiveName && GLOBAL_BUILTIN_NAMES.has(effectiveName)) &&
+        !(callee && callee.typeName && GLOBAL_CALLEE_TYPES.has(callee.typeName))) {
+      return null;
+    }
+    return applyBuiltinGlobalCallAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc, isWinThis, directBuiltinName, effectiveName);
+  }
+
+  async function applyBuiltinGlobalCallAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc, isWinThis, directBuiltinName, effectiveName) {
+    const isDirectOrWin = isWinThis || !!directBuiltinName;
 
     if (effectiveName === 'Function' || effectiveName === 'AsyncFunction' ||
         effectiveName === 'GeneratorFunction' || effectiveName === 'AsyncGeneratorFunction') {

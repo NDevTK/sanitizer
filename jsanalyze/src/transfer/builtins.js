@@ -30,8 +30,19 @@ function decodeBase64Strict(raw) { return SMT.decodeBase64Latin1(raw); }
 function encodeBase64Latin1(raw) { return SMT.encodeBase64Latin1(raw); }
 function decodeUriSafe(raw, isComponent) { return SMT.decodePercentUtf8(raw, !isComponent); }
 
+const BINARY_CELL_KINDS = D.freezeSet([
+  'Blob', 'ArrayBuffer', 'TypedArray', 'DataView', 'WeakRef',
+]);
+
+const OBJECT_REFLECT_METHODS = D.freezeSet([
+  '__getProto__', '__setProto__', 'hasOwnProperty', 'propertyIsEnumerable',
+  'isPrototypeOf', '__defineGetter__', '__defineSetter__',
+  '__lookupGetter__', '__lookupSetter__',
+]);
+
 function createBuiltins(deps) {
   const {
+    DEFAULT_ITERATOR_METHOD, PROMISE_METHODS,
     hasOwn, resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
     propLookupForVariant, isDefinitelyNotCallable, isArrayCell, inspectArrayCell,
     replaceHeapCell,
@@ -59,11 +70,11 @@ function createBuiltins(deps) {
   const _stringMatch = createStringMatchBuiltins(baseDeps, _stringRegexpHelpers);
   const _stringRegexp = createStringRegexpBuiltins(baseDeps, _stringRegexpHelpers, _stringReplace, _stringMatch);
 
-  async function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
-    if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
-    const binRes = await _arrayBinary.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
-    if (binRes !== null) return binRes;
-    const cell = D.overlayGet(state.heap, tv.objId);
+  async function handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, checkBinary) {
+    if (checkBinary) {
+      const binRes = await _arrayBinary.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      if (binRes !== null) return binRes;
+    }
     if (cell && cell.kind === 'Proxy') {
       const proxyRes = await _arrayHelpers.handleProxyArray(
         ctx, state, instr, tv, effectiveArgs, loc, weak, m, handleArrayInstances
@@ -95,8 +106,18 @@ function createBuiltins(deps) {
     return await _arrayIter.handleArray(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
   }
 
-  async function handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
-    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+  function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
+    const cell = D.overlayGet(state.heap, tv.objId);
+    const isBin = !!(cell && BINARY_CELL_KINDS.has(cell.kind));
+    if (!isBin && !(cell && cell.kind === 'Proxy') &&
+        tv.objId !== 'builtin:Array.prototype' && !isArrayCell(tv, cell)) {
+      return null;
+    }
+    return handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, isBin);
+  }
+
+  async function handleObjectReflectAndProtoAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
     if (tvBuiltin === 'Object') {
       const r1 = await _objKeys.handle(ctx, state, instr, effectiveArgs, loc, m);
       if (r1 !== null) return r1;
@@ -106,31 +127,104 @@ function createBuiltins(deps) {
     return await _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
   }
 
-  const handlers = [
-    _core.handleFunctionAndPromise,
-    handleArrayInstances,
-    handleObjectReflectAndProto,
-    _collections.handleDefaultIterators,
-    _collections.handleGroupBy,
-    _web.handleMessaging,
-    _collections.handleInstances,
-    _web.handleInstances,
-    _core.handleStatics,
-    _arrayStatics.handle,
-    _web.handleStatics,
-    _core.handlePrimitives,
-    _stringRegexp.handle,
-    _arrayIter.handleOpaque,
-  ];
+  function runVariantHandler(idx, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+    switch (idx) {
+      case 0:
+        if (m === 'call' || m === 'apply' || m === 'bind' || PROMISE_METHODS.has(m)) {
+          return _core.handleFunctionAndPromise(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 1:
+        return handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      case 2:
+        if (tvBuiltin === 'Object' || tvBuiltin === 'Reflect' ||
+            (tvBuiltin === 'Proxy' && m === 'revocable') || OBJECT_REFLECT_METHODS.has(m)) {
+          return handleObjectReflectAndProtoAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+        }
+        return null;
+      case 3:
+        if (m === DEFAULT_ITERATOR_METHOD || m === 'values' || m === 'keys' || m === 'entries') {
+          return _collections.handleDefaultIterators(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 4:
+        if ((tvBuiltin === 'Iterator' && m === 'from') || (tvBuiltin === 'Map' && m === 'groupBy')) {
+          return _collections.handleGroupBy(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 5:
+        if (m === 'dispatchEvent' || (m === 'postMessage' && tv.kind === D.V.OBJECT && tv.objId)) {
+          return _web.handleMessaging(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 6:
+        if (tv.kind === D.V.OBJECT && tv.objId) {
+          return _collections.handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 7:
+        if ((tv.kind === D.V.OBJECT && tv.objId) || m === 'forEach' ||
+            tv.typeName === 'Request' || tv.typeName === 'Response' ||
+            tv.typeName === 'TextEncoder' || tv.typeName === 'URLSearchParams') {
+          return _web.handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 8:
+        if (tvBuiltin !== null || tv.typeName === 'GlobalRegExp' ||
+            tv.typeName === 'GlobalMath' || tv.typeName === 'GlobalNumber') {
+          return _core.handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 9:
+        if (tvBuiltin !== null || (tv.kind === D.V.OPAQUE && tv.typeName === 'NodeProcess' && m === 'binding')) {
+          return _arrayStatics.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 10:
+        if (tv.typeName === 'TrustedTypePolicyFactory' || tv.globalName === 'trustedTypes' ||
+            tv.typeName === 'GlobalURLCtor' || tv.globalName === 'URL' ||
+            tv.typeName === 'GlobalAbortSignalCtor' || tv.globalName === 'AbortSignal' ||
+            ((tv.typeName === 'GlobalResponseCtor' || tv.typeName === 'Response') && m === 'json')) {
+          return _web.handleStatics(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      case 11:
+        return _core.handlePrimitives(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      case 12:
+        return _stringRegexp.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      case 13:
+        if (tv.kind === D.V.OPAQUE || tv.kind === D.V.TOP) {
+          return _arrayIter.handleOpaque(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
+      default:
+        return null;
+    }
+  }
 
-  async function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak) {
-    const m = instr.methodName;
-    if (!m || !tv || tv.kind === D.V.BOTTOM) return null;
-    for (let i = 0; i < handlers.length; i++) {
-      const raw = handlers[i](ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+  async function resumeBuiltinHandlers(startIdx, firstPromise, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+    const firstRes = await firstPromise;
+    if (firstRes) return firstRes;
+    for (let i = startIdx + 1; i < 14; i++) {
+      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
       if (!raw) continue;
       const res = typeof raw.then === 'function' ? await raw : raw;
       if (res) return res;
+    }
+    return null;
+  }
+
+  function applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, weak) {
+    const m = instr.methodName;
+    if (!m || !tv || tv.kind === D.V.BOTTOM) return null;
+    const tvBuiltin = TDB.builtinNameOf(ctx.typeDB, tv);
+    for (let i = 0; i < 14; i++) {
+      const raw = runVariantHandler(i, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+      if (!raw) continue;
+      if (typeof raw.then === 'function') {
+        return resumeBuiltinHandlers(i, raw, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+      }
+      return raw;
     }
     return null;
   }
@@ -255,9 +349,25 @@ function createBuiltins(deps) {
     return Object.assign({}, res, { value: nextVal });
   }
 
-  async function applyBuiltinMethodCall(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
-    const globalRes = await applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+  function applyBuiltinMethodCall(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
+    const globalRaw = applyBuiltinGlobalCall(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    if (globalRaw) {
+      if (typeof globalRaw.then === 'function') {
+        return finishBuiltinAfterGlobal(globalRaw, ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+      }
+      return propagateBuiltinVia(ctx, globalRaw, thisValue, effectiveArgs, state, loc);
+    }
+    return applyBuiltinMethodCallBody(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+  }
+
+  async function finishBuiltinAfterGlobal(globalPromise, ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
+    const globalRes = await globalPromise;
     if (globalRes) return propagateBuiltinVia(ctx, globalRes, thisValue, effectiveArgs, state, loc);
+    const bodyRes = applyBuiltinMethodCallBody(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+    return (bodyRes && typeof bodyRes.then === 'function') ? await bodyRes : bodyRes;
+  }
+
+  function applyBuiltinMethodCallBody(ctx, state, instr, thisValue, effectiveArgs, loc, callee) {
     if (!instr.methodName || !thisValue) return null;
     // User-assigned closure property overrides builtin prototype methods,
     // including when joined with a builtin method in a Disjunct callee.
@@ -277,70 +387,91 @@ function createBuiltins(deps) {
       if (isFunctionProtoInvoke && isDefinitelyNotCallable(ctx, state, { methodName: null }, variants[0], null)) {
         return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
       }
-      const singleRes = await applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
-      if (singleRes) return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
-      const v0 = variants[0];
-      if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
-          v0 && v0.kind === D.V.OBJECT && v0.objId && callee && callee.kind !== D.V.BOTTOM) {
-        const tvCell = D.overlayGet(state.heap, v0.objId);
-        if (tvCell && !tvCell.isDomCell && (tvCell.kind === 'Object' || tvCell.kind === 'object')) {
-          const cVars = D.disjunctVariants(callee);
-          let hasArrayBm = false;
-          let hasOtherCallable = false;
-          let hasNonCallable = false;
-          for (let ci = 0; ci < cVars.length; ci++) {
-            const cv = cVars[ci];
-            if (!cv || cv.kind === D.V.BOTTOM) continue;
-            if (cv.kind === D.V.BOUND_METHOD && cv.ownerType === 'Array' && cv.methodName === instr.methodName) {
-              hasArrayBm = true;
-            } else if (isDefinitelyNotCallable(ctx, state, { methodName: null }, cv, null)) {
-              hasNonCallable = true;
-            } else {
-              hasOtherCallable = true;
-              break;
-            }
-          }
-          if (hasArrayBm && !hasOtherCallable) {
-            const kArgs = effectiveArgs.length;
-            const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
-            let nextStateObj = state;
-            if (!tvCell.frozen) {
-              const nf = Object.assign(Object.create(null), tvCell.fields);
-              if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
-                nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
-              }
-              const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
-              if (kArgs > 0) {
-                const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
-                if (argAcc && argAcc.kind !== D.V.BOTTOM) {
-                  nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
-                  nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
-                  delete nextMeta.computedWriteKey;
-                  delete nextMeta.cwSpecialTracked;
-                  delete nextMeta.cwCopiedFrom;
-                }
-              }
-              const updatedCell = Object.freeze(Object.assign({}, tvCell, {
-                fields: Object.freeze(nf),
-                meta: Object.freeze(nextMeta),
-              }));
-              nextStateObj = replaceHeapCell(state, v0.objId, updatedCell, false);
-            }
-            const mayThrow = hasNonCallable || !!(tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable);
-            if (mayThrow) nextStateObj = D.setMayThrow(nextStateObj, true);
-            return propagateBuiltinVia(ctx, { state: nextStateObj, value: retLen, mayThrow }, thisValue, effectiveArgs, state, loc);
+      const singleRaw = applyBuiltinOnVariant(ctx, state, instr, variants[0], effectiveArgs, loc, false);
+      if (singleRaw) {
+        if (typeof singleRaw.then === 'function') {
+          return finishSingleVariantBuiltin(singleRaw, ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
+        }
+        return propagateBuiltinVia(ctx, singleRaw, thisValue, effectiveArgs, state, loc);
+      }
+      return finishSingleVariantFallback(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
+    }
+    return applyBuiltinMultiVariantAsync(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
+  }
+
+  async function finishSingleVariantBuiltin(singlePromise, ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke) {
+    const singleRes = await singlePromise;
+    if (singleRes) return propagateBuiltinVia(ctx, singleRes, thisValue, effectiveArgs, state, loc);
+    const fb = finishSingleVariantFallback(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
+    return (fb && typeof fb.then === 'function') ? await fb : fb;
+  }
+
+  function finishSingleVariantFallback(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke) {
+    const v0 = variants[0];
+    if ((instr.methodName === 'push' || instr.methodName === 'unshift') &&
+        v0 && v0.kind === D.V.OBJECT && v0.objId && callee && callee.kind !== D.V.BOTTOM) {
+      const tvCell = D.overlayGet(state.heap, v0.objId);
+      if (tvCell && !tvCell.isDomCell && (tvCell.kind === 'Object' || tvCell.kind === 'object')) {
+        const cVars = D.disjunctVariants(callee);
+        let hasArrayBm = false;
+        let hasOtherCallable = false;
+        let hasNonCallable = false;
+        for (let ci = 0; ci < cVars.length; ci++) {
+          const cv = cVars[ci];
+          if (!cv || cv.kind === D.V.BOTTOM) continue;
+          if (cv.kind === D.V.BOUND_METHOD && cv.ownerType === 'Array' && cv.methodName === instr.methodName) {
+            hasArrayBm = true;
+          } else if (isDefinitelyNotCallable(ctx, state, { methodName: null }, cv, null)) {
+            hasNonCallable = true;
+          } else {
+            hasOtherCallable = true;
+            break;
           }
         }
+        if (hasArrayBm && !hasOtherCallable) {
+          const kArgs = effectiveArgs.length;
+          const retLen = D.interval(kArgs, Infinity, loc, undefined, true);
+          let nextStateObj = state;
+          if (!tvCell.frozen) {
+            const nf = Object.assign(Object.create(null), tvCell.fields);
+            if (!tvCell.nonWritable && !(tvCell.nonWritableFields && tvCell.nonWritableFields.has('length'))) {
+              nf.length = nf.length ? D.join(nf.length, retLen, ctx.typeDB) : retLen;
+            }
+            const nextMeta = tvCell.meta ? Object.assign(Object.create(null), tvCell.meta) : Object.create(null);
+            if (kArgs > 0) {
+              const argAcc = kArgs === 1 ? effectiveArgs[0] : D.joinMany(effectiveArgs, ctx.typeDB);
+              if (argAcc && argAcc.kind !== D.V.BOTTOM) {
+                nextMeta.computedWrite = nextMeta.computedWrite ? D.join(nextMeta.computedWrite, argAcc, ctx.typeDB) : argAcc;
+                nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
+                delete nextMeta.computedWriteKey;
+                delete nextMeta.cwSpecialTracked;
+                delete nextMeta.cwCopiedFrom;
+              }
+            }
+            const updatedCell = Object.freeze(Object.assign({}, tvCell, {
+              fields: Object.freeze(nf),
+              meta: Object.freeze(nextMeta),
+            }));
+            nextStateObj = replaceHeapCell(state, v0.objId, updatedCell, false);
+          }
+          const mayThrow = hasNonCallable || !!(tvCell.frozen || tvCell.sealed || tvCell.nonExtensible || tvCell.nonWritable);
+          if (mayThrow) nextStateObj = D.setMayThrow(nextStateObj, true);
+          return propagateBuiltinVia(ctx, { state: nextStateObj, value: retLen, mayThrow }, thisValue, effectiveArgs, state, loc);
+        }
       }
-      const canExpandV0 = !!(v0 && v0.kind === D.V.OPAQUE && !v0.domCell && (
-        (v0.typeNames && v0.typeNames.size > 1) ||
-        ((!v0.typeName || (v0.typeName === 'Object' && !v0.notArray)) && (
-          (v0.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) ||
-          (v0.jsonOrProto && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
-        ))
-      ));
-      if (!canExpandV0) return null;
     }
+    const canExpandV0 = !!(v0 && v0.kind === D.V.OPAQUE && !v0.domCell && (
+      (v0.typeNames && v0.typeNames.size > 1) ||
+      ((!v0.typeName || (v0.typeName === 'Object' && !v0.notArray)) && (
+        (v0.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) ||
+        (v0.jsonOrProto && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
+      ))
+    ));
+    if (!canExpandV0) return null;
+    return applyBuiltinMultiVariantAsync(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke);
+  }
+
+  async function applyBuiltinMultiVariantAsync(ctx, state, instr, thisValue, effectiveArgs, loc, callee, variants, isDirectMemberCall, isFunctionProtoInvoke) {
     state = D.freezeState(state);
     const savedInstrThrew = ctx.step.instrThrew;
     let anyHandled = false;
