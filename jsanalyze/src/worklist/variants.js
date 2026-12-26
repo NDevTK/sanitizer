@@ -199,35 +199,61 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   if (exactShrinkSpec) {
     const { cand, len } = exactShrinkSpec;
     const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
-    for (let i = 0; i < list.length; i++) {
-      const existing = list[i];
-      if (!existing || existing._fromBlock !== newState._fromBlock) continue;
-      if (readShrinkMeasure(existing, cand) !== len) continue;
-      let outerIdxMatches = true;
-      if (noMergeRegs) {
-        for (const nmr of noMergeRegs) {
-          const va = D.getReg(existing, nmr);
-          const vb = D.getReg(newState, nmr);
-          if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
-        }
+    if (!list._exactShrinkBuckets || list._exactShrinkCand !== cand || list._exactShrinkLen !== list.length) {
+      const sb = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const ex = list[i];
+        if (!ex) continue;
+        const m = readShrinkMeasure(ex, cand);
+        if (m === null) continue;
+        const k = String(ex._fromBlock) + '\0' + m;
+        let arr = sb.get(k);
+        if (!arr) { arr = []; sb.set(k, arr); }
+        arr.push(i);
       }
-      if (!outerIdxMatches) continue;
-      const joined = D.widenStates(existing, newState, widenOpts);
-      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
-        const mergedPath = D.widenPaths(existing.path, newState.path);
-        const pcChanged = existing.path !== mergedPath &&
-          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-        list[i] = D.deriveState(joined, {
-          _fromBlock: existing._fromBlock,
-          path: mergedPath,
-        });
-        return { added: pcChanged, variantIdx: i };
-      }
-      list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-      return { added: true, variantIdx: i };
+      list._exactShrinkBuckets = sb;
+      list._exactShrinkCand = cand;
+      list._exactShrinkLen = list.length;
     }
+    const sk = String(newState._fromBlock) + '\0' + len;
+    const sbArr = list._exactShrinkBuckets.get(sk);
+    if (sbArr) {
+      for (let bi = 0; bi < sbArr.length; bi++) {
+        const i = sbArr[bi];
+        const existing = list[i];
+        if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+        if (readShrinkMeasure(existing, cand) !== len) continue;
+        let outerIdxMatches = true;
+        if (noMergeRegs) {
+          for (const nmr of noMergeRegs) {
+            const va = D.getReg(existing, nmr);
+            const vb = D.getReg(newState, nmr);
+            if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
+          }
+        }
+        if (!outerIdxMatches) continue;
+        const joined = D.widenStates(existing, newState, widenOpts);
+        if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+          const mergedPath = D.widenPaths(existing.path, newState.path);
+          const pcChanged = existing.path !== mergedPath &&
+            !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+          list[i] = D.deriveState(joined, {
+            _fromBlock: existing._fromBlock,
+            path: mergedPath,
+          });
+          return { added: pcChanged, variantIdx: i };
+        }
+        list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        return { added: true, variantIdx: i };
+      }
+    }
+    const newIdx = list.length;
     list.push(newState);
-    return { added: true, variantIdx: list.length - 1 };
+    let arr = list._exactShrinkBuckets.get(sk);
+    if (!arr) { arr = []; list._exactShrinkBuckets.set(sk, arr); }
+    arr.push(newIdx);
+    list._exactShrinkLen = list.length;
+    return { added: true, variantIdx: newIdx };
   }
   // Bounded deterministic concrete loop stepping (at most
   // BOUNDS.MAX_EXACT_LOOP_ITERATIONS distinct concrete steps on a
@@ -281,33 +307,53 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     const widenOpts = (liveRegs || typeDB || thresholdsByReg)
       ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
       : undefined;
-    for (let i = 0; i < list.length; i++) {
-      const existing = list[i];
-      if (!existing) continue;
-      if (existing._fromBlock !== newState._fromBlock) continue;
-      if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
-      const joined = D.widenStates(existing, newState, widenOpts);
-      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
-        // Widening is a no-op on every semantic facet of (liveRegs, heap):
-        // retain merged assumptionIds and widened path in place, and only
-        // re-enqueue if the path condition itself actually weakened.
-        const mergedPath = D.widenPaths(existing.path, newState.path);
-        const pcChanged = existing.path !== mergedPath &&
-          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-        list[i] = D.deriveState(joined, {
-          _fromBlock: existing._fromBlock,
-          path: mergedPath,
-        });
-        return { added: pcChanged, variantIdx: i };
+    if (!list._widenFromBuckets) {
+      list._widenFromBuckets = new Map();
+      list._widenIndexedLen = 0;
+    }
+    while (list._widenIndexedLen < list.length) {
+      const idx = list._widenIndexedLen++;
+      const ex = list[idx];
+      if (!ex) continue;
+      let wb = list._widenFromBuckets.get(ex._fromBlock);
+      if (!wb) { wb = []; list._widenFromBuckets.set(ex._fromBlock, wb); }
+      wb.push(idx);
+    }
+    const wbArr = list._widenFromBuckets.get(newState._fromBlock);
+    if (wbArr) {
+      for (let bi = 0; bi < wbArr.length; bi++) {
+        const i = wbArr[bi];
+        const existing = list[i];
+        if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+        if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+        const joined = D.widenStates(existing, newState, widenOpts);
+        if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+          // Widening is a no-op on every semantic facet of (liveRegs, heap):
+          // retain merged assumptionIds and widened path in place, and only
+          // re-enqueue if the path condition itself actually weakened.
+          const mergedPath = D.widenPaths(existing.path, newState.path);
+          const pcChanged = existing.path !== mergedPath &&
+            !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+          list[i] = D.deriveState(joined, {
+            _fromBlock: existing._fromBlock,
+            path: mergedPath,
+          });
+          return { added: pcChanged, variantIdx: i };
+        }
+        // Widening grew the variant — replace in place and
+        // re-process. Preserve _fromBlock tag.
+        list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        return { added: true, variantIdx: i };
       }
-      // Widening grew the variant — replace in place and
-      // re-process. Preserve _fromBlock tag.
-      list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-      return { added: true, variantIdx: i };
     }
     // First back-edge arrival at this header: append as-is.
+    const newIdx = list.length;
     list.push(newState);
-    return { added: true, variantIdx: list.length - 1 };
+    let wb = list._widenFromBuckets.get(newState._fromBlock);
+    if (!wb) { wb = []; list._widenFromBuckets.set(newState._fromBlock, wb); }
+    wb.push(newIdx);
+    list._widenIndexedLen = list.length;
+    return { added: true, variantIdx: newIdx };
   }
   // Forward / normal arrival: PHIs at `blockId` were ALREADY baked at
   // edge-enqueue time (`bakePhis`).
@@ -383,6 +429,30 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       }
     }
   }
+  const pruneNmTombstones = () => {
+    if (!useNmIndex) return;
+    const compact = (arr) => {
+      if (!arr || arr.length === 0) return;
+      let w = 0;
+      for (let r = 0; r < arr.length; r++) {
+        if (list[arr[r]]) arr[w++] = arr[r];
+      }
+      arr.length = w;
+    };
+    compact(list._nmWild);
+    if (nmKey !== null) {
+      const b = list._nmBuckets.get(nmKey);
+      if (b) {
+        compact(b);
+        if (b.length === 0) list._nmBuckets.delete(nmKey);
+      }
+    } else {
+      for (const [k, b] of list._nmBuckets) {
+        compact(b);
+        if (b.length === 0) list._nmBuckets.delete(k);
+      }
+    }
+  };
   const candLen = candIndices ? candIndices.length : list.length;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
@@ -422,6 +492,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedIds = null;
   let subsumedFrom = newState._fromBlock;
   let subsumedHasRefProps = !!newState._hasRefProps;
+  let anySubsumedTombstoned = false;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
@@ -441,6 +512,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         subsumedIdx = i;
       } else {
         list[i] = null;
+        anySubsumedTombstoned = true;
       }
     }
   }
@@ -451,6 +523,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       _fromBlock: subsumedFrom,
       _hasRefProps: subsumedHasRefProps,
     });
+    if (anySubsumedTombstoned) pruneNmTombstones();
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
     }
@@ -507,6 +580,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     let activeIdx = i;
     const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
     let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
+    let anyCascaded = false;
     if (pcChanged) {
       let cascaded = true;
       while (cascaded) {
@@ -541,11 +615,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           list[activeIdx] = null;
           activeIdx = j;
           anyChanged = true;
+          anyCascaded = true;
           cascaded = true;
           break;
         }
       }
     }
+    if (anyCascaded) pruneNmTombstones();
     // Never re-enqueue a block solely because a DEAD register or audit
     // assumptionId list changed without changing any semantic value.
     return { added: anyChanged, variantIdx: activeIdx };

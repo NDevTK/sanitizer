@@ -490,11 +490,19 @@ function trieForEachDiff(rootA, rootB, visitor) {
       continue;
     }
     if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
-      let mask = (a.bitmap | b.bitmap) | 0;
       const bmA = a.bitmap;
       const bmB = b.bitmap;
       const ca = a.children;
       const cb = b.children;
+      if (bmA === bmB) {
+        for (let i = 0; i < ca.length; i++) {
+          const childA = ca[i];
+          const childB = cb[i];
+          if (childA !== childB) stack.push(childA, childB);
+        }
+        continue;
+      }
+      let mask = (bmA | bmB) | 0;
       let ia = 0;
       let ib = 0;
       while (mask !== 0) {

@@ -33087,11 +33087,19 @@ function trieForEachDiff(rootA, rootB, visitor) {
       continue;
     }
     if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
-      let mask = (a.bitmap | b.bitmap) | 0;
       const bmA = a.bitmap;
       const bmB = b.bitmap;
       const ca = a.children;
       const cb = b.children;
+      if (bmA === bmB) {
+        for (let i = 0; i < ca.length; i++) {
+          const childA = ca[i];
+          const childB = cb[i];
+          if (childA !== childB) stack.push(childA, childB);
+        }
+        continue;
+      }
+      let mask = (bmA | bmB) | 0;
       let ia = 0;
       let ib = 0;
       while (mask !== 0) {
@@ -37881,8 +37889,9 @@ function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
 }
 
 function sanitizedForLeq(a, b, db) {
-  if (!leqPositional(a, b, db)) return false;
   const sb = b && b.sanitizedFor;
+  if ((!sb || sb.size === 0) && b && b.kind !== V.OPAQUE && b.kind !== V.TOP) return true;
+  if (!leqPositional(a, b, db)) return false;
   if (!sb || sb.size === 0) return true;
   const sa = a && a.sanitizedFor;
   if (sa === sb) return true;
@@ -40186,12 +40195,15 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     return true;
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn) &&
-      SEMANTIC_FACETS.implicitProtoKey.leq(a, b, db, leqValFn) &&
-      SEMANTIC_FACETS.valId.leq(a, b, db, leqValFn);
+    if (b.implicitProtoKey && a.implicitProtoKey !== b.implicitProtoKey) return false;
+    if (b.valId && a.valId !== b.valId) return false;
+    return (!a.typeNames || a.typeNames.size === 0 || a.typeNames === b.typeNames)
+      ? true
+      : typeNamesLeq(a, b, db);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
-    return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
+    if (ignoreAssumptions || a.assumptionIds === b.assumptionIds) return true;
+    return idsSubsetSorted(a.assumptionIds, b.assumptionIds);
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
       b.kind === V.OPAQUE) {
@@ -45131,11 +45143,62 @@ function _leqCacheSet(db, ignoreAssumptions, a, b, val) {
 
 const _LEQ_IN_PROGRESS = Object.freeze({});
 
+function numFacetsLeq(a, b) {
+  if (!b.inBoundsOf && !b.inBoundsNextOf && !b.execMatchPrefix &&
+      !b.ownKeyOf && !b.forInOf && !b.keyFresh) {
+    return true;
+  }
+  return (!b.inBoundsOf || SEMANTIC_FACETS.inBoundsOf.leq(a, b)) &&
+    (!b.inBoundsNextOf || SEMANTIC_FACETS.inBoundsNextOf.leq(a, b)) &&
+    (!b.execMatchPrefix || SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) &&
+    (!b.ownKeyOf || SEMANTIC_FACETS.ownKeyOf.leq(a, b)) &&
+    (!b.forInOf || SEMANTIC_FACETS.forInOf.leq(a, b)) &&
+    (!b.keyFresh || SEMANTIC_FACETS.keyFresh.leq(a, b));
+}
+
+function formulaCompatibleForLeq(sub, sup) {
+  return !sup.formula || !!(sub && sub.formula && sub.formula.expr === sup.formula.expr);
+}
+
+function isUntypedSubsumingOpaque(v, sub) {
+  return !!(
+    v && v.kind === V.OPAQUE &&
+    !v.typeName && (!v.typeNames || v.typeNames.size === 0) &&
+    !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
+    formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
+    !v.objectOrNull
+  );
+}
+
+function isPrimSubsumingOpaque(v, primType, allowStrPattern, sub) {
+  return !!(
+    v && v.kind === V.OPAQUE &&
+    (v.typeName === primType || (v.typeNames && v.typeNames.has(primType)) || isUntypedSubsumingOpaque(v, sub)) &&
+    !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
+    (allowStrPattern || !v.strPattern) &&
+    formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom
+  );
+}
+
+function primOpaqueTypeOfVal(x) {
+  if (x === null) return 'null';
+  if (x === undefined) return 'undefined';
+  const tx = typeof x;
+  if (tx === 'string') return 'String';
+  if (tx === 'number') return 'Number';
+  if (tx === 'boolean') return 'Boolean';
+  if (tx === 'bigint') return 'BigInt';
+  if (tx === 'symbol') return 'Symbol';
+  return null;
+}
+
 function leq(a, b, db, _memo, ignoreAssumptions) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b || b.kind === V.BOTTOM) return a.kind === V.BOTTOM;
-  if (!labelsLeq(a, b)) return false;
+  if (a.labels !== b.labels && !labelsLeq(a, b)) return false;
   if (b.kind === V.TOP) return sanitizedForLeq(a, b, db);
   if (a.kind === V.TOP) return false;
 
@@ -45205,23 +45268,22 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       if (a.kind === V.BOUND_METHOD || a.kind === V.STR_PATTERN) {
         return _memo ? _pairSet(_memo, a, b, false) : false;
       }
-      const oneOfCoveredByDisjunct = () => {
-        if (a.kind !== V.ONE_OF || !Array.isArray(a.values) || a.values.length === 0) return false;
-        for (let vi = 0; vi < a.values.length; vi++) {
-          const x = a.values[vi];
-          const elem = Object.assign({}, a, { kind: V.CONCRETE, value: x, typeName: inferTypeName(x) });
-          delete elem.values;
-          if (!leq(elem, b, db, _memo, ignoreAssumptions)) return false;
-        }
-        return true;
-      };
       const broad = idx.broad;
       for (let i = 0; i < broad.length; i++) {
         if (broad[i] !== exact && leq(a, broad[i], db, _memo, ignoreAssumptions)) {
           return _memo ? _pairSet(_memo, a, b, true) : true;
         }
       }
-      const multiOk = oneOfCoveredByDisjunct();
+      let multiOk = false;
+      if (a.kind === V.ONE_OF && Array.isArray(a.values) && a.values.length > 0) {
+        multiOk = true;
+        for (let vi = 0; vi < a.values.length; vi++) {
+          const x = a.values[vi];
+          const elem = Object.assign({}, a, { kind: V.CONCRETE, value: x, typeName: inferTypeName(x) });
+          delete elem.values;
+          if (!leq(elem, b, db, _memo, ignoreAssumptions)) { multiOk = false; break; }
+        }
+      }
       return _memo ? _pairSet(_memo, a, b, multiOk) : multiOk;
     }
     for (let i = 0; i < bvs.length; i++) {
@@ -45240,21 +45302,14 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return _memo ? _pairSet(_memo, a, b, false) : false;
   }
 
-  const numFacetsLeq = () =>
-    SEMANTIC_FACETS.inBoundsOf.leq(a, b) &&
-    SEMANTIC_FACETS.inBoundsNextOf.leq(a, b) &&
-    SEMANTIC_FACETS.execMatchPrefix.leq(a, b) &&
-    SEMANTIC_FACETS.ownKeyOf.leq(a, b) &&
-    SEMANTIC_FACETS.forInOf.leq(a, b) &&
-    SEMANTIC_FACETS.keyFresh.leq(a, b);
   if (a.kind === V.CONCRETE && b.kind === V.CONCRETE) {
     const av = a.value;
     const bv = b.value;
     if (typeof av !== 'object' || av === null) {
-      if (typeof bv !== 'object' || bv === null) return Object.is(av, bv) && sanitizedForLeq(a, b, db) && numFacetsLeq();
+      if (typeof bv !== 'object' || bv === null) return Object.is(av, bv) && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
       return false;
     }
-    return canonKey(av) === canonKey(bv) && sanitizedForLeq(a, b, db) && numFacetsLeq();
+    return canonKey(av) === canonKey(bv) && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.CONCRETE && b.kind === V.ONE_OF) {
     const av = a.value;
@@ -45272,7 +45327,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         if (canonKey(bvs[i]) === key) { matched = true; break; }
       }
     }
-    return matched && sanitizedForLeq(a, b, db) && numFacetsLeq();
+    return matched && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
     if (a.values !== b.values) {
@@ -45290,15 +45345,15 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         }
       }
     }
-    return sanitizedForLeq(a, b, db) && numFacetsLeq();
+    return sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     if (b.isInt !== false && a.isInt === false) return false;
-    return a.lo >= b.lo && a.hi <= b.hi && sanitizedForLeq(a, b, db) && numFacetsLeq();
+    return a.lo >= b.lo && a.hi <= b.hi && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value) && b.kind === V.INTERVAL) {
     if (b.isInt !== false && !Number.isInteger(a.value)) return false;
-    return a.value >= b.lo && a.value <= b.hi && sanitizedForLeq(a, b, db) && numFacetsLeq();
+    return a.value >= b.lo && a.value <= b.hi && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.ONE_OF && b.kind === V.INTERVAL) {
     if (!(a.values.length > 0 && a.values.every(v =>
@@ -45306,15 +45361,10 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       (b.isInt === false || Number.isInteger(v)) &&
       v >= b.lo && v <= b.hi
     ))) return false;
-    return sanitizedForLeq(a, b, db) && numFacetsLeq();
+    return sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.STR_PATTERN && b.kind === V.STR_PATTERN) {
-    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern) && sanitizedForLeq(a, b, db) && numFacetsLeq();
-  }
-  const leqChild = (_memo || ignoreAssumptions) ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions) : leq;
-  if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    if (a.objId !== b.objId) return false;
-    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
+    return JSON.stringify(a.pattern) === JSON.stringify(b.pattern) && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.CLOSURE && b.kind === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
@@ -45336,12 +45386,6 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (!_memo || !memo._hitCycle) _leqCacheSet(db, ignoreAssumptions, a, b, ok);
     return ok;
   }
-  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
-    if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
-      return false;
-    }
-    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
-  }
   if (a.kind === V.KEY_LIST) {
     if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys) && sanitizedForLeq(a, b, db);
     if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
@@ -45351,35 +45395,21 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }
-  const formulaCompatibleForLeq = (sub, sup) =>
-    !sup.formula || !!(sub && sub.formula && sub.formula.expr === sup.formula.expr);
-  const isUntypedSubsumingOpaque = (v, sub) => !!(
-    v && v.kind === V.OPAQUE &&
-    !v.typeName && (!v.typeNames || v.typeNames.size === 0) &&
-    !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
-    formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.objectOrNull
-  );
-  const isPrimSubsumingOpaque = (v, primType, allowStrPattern, sub) => !!(
-    v && v.kind === V.OPAQUE &&
-    (v.typeName === primType || (v.typeNames && v.typeNames.has(primType)) || isUntypedSubsumingOpaque(v, sub)) &&
-    !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
-    (allowStrPattern || !v.strPattern) &&
-    formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom
-  );
-  const primOpaqueTypeOfVal = (x) => {
-    if (x === null) return 'null';
-    if (x === undefined) return 'undefined';
-    const tx = typeof x;
-    if (tx === 'string') return 'String';
-    if (tx === 'number') return 'Number';
-    if (tx === 'boolean') return 'Boolean';
-    if (tx === 'bigint') return 'BigInt';
-    if (tx === 'symbol') return 'Symbol';
-    return null;
-  };
+  const leqChild = (_memo || ignoreAssumptions) ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions) : leq;
+  if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
+    if (a.objId !== b.objId) return false;
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
+  }
+  if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
+    if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
+      return false;
+    }
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
+  }
+  if (b.kind !== V.OPAQUE) return false;
+  if (a.kind === V.OPAQUE) {
+    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
+  }
   if (a.kind === V.CONCRETE && (a.value === null || a.value === undefined) &&
       !(a.value === null && b.notNull) &&
       (isUntypedSubsumingOpaque(b, a) ||
@@ -45397,11 +45427,11 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.CONCRETE && typeof a.value === 'bigint' &&
-      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || isPrimSubsumingOpaque(b, 'BigInt', false, a))) {
+      (b.typeName === 'BigInt' || isPrimSubsumingOpaque(b, 'BigInt', false, a))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (a.kind === V.ONE_OF && a.typeName === 'bigint' &&
-      b.kind === V.OPAQUE && (b.typeName === 'BigInt' || isPrimSubsumingOpaque(b, 'BigInt', false, a))) {
+      (b.typeName === 'BigInt' || isPrimSubsumingOpaque(b, 'BigInt', false, a))) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
   if (((a.kind === V.CONCRETE && typeof a.value === 'string') ||
@@ -45420,13 +45450,47 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       isPrimSubsumingOpaque(b, 'Number', false, a)) {
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
   }
-  if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
-    return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
-  }
   return false;
 }
 
 function equals(a, b) {
+  if (a === b) return true;
+  if (!a || a.kind === V.BOTTOM) return !b || b.kind === V.BOTTOM;
+  if (!b || b.kind === V.BOTTOM) return false;
+  const ak = a.kind;
+  const bk = b.kind;
+  if (ak !== bk && ak !== V.DISJUNCT && bk !== V.DISJUNCT) return false;
+  if (ak === V.CONCRETE && bk === V.CONCRETE) {
+    const av = a.value;
+    const bv = b.value;
+    if (typeof av !== 'object' || av === null) {
+      if (typeof bv === 'object' && bv !== null) return false;
+      if (!Object.is(av, bv)) return false;
+    } else if (typeof bv !== 'object' || bv === null || canonKey(av) !== canonKey(bv)) {
+      return false;
+    }
+    if (a.labels === b.labels && !a.sanitizedFor && !b.sanitizedFor &&
+        !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+        !a.execMatchPrefix && !b.execMatchPrefix && !a.ownKeyOf && !b.ownKeyOf &&
+        !a.forInOf && !b.forInOf && !a.keyFresh && !b.keyFresh) {
+      return true;
+    }
+  } else if (ak === V.OBJECT && bk === V.OBJECT) {
+    if (a.objId !== b.objId) return false;
+    if (a.labels === b.labels && !a.sanitizedFor && !b.sanitizedFor &&
+        a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
+        a.implicitProtoKey === b.implicitProtoKey && a.valId === b.valId) {
+      return true;
+    }
+  } else if (ak === V.CLOSURE && bk === V.CLOSURE) {
+    if (a.functionId !== b.functionId) return false;
+  } else if (ak === V.INTERVAL && bk === V.INTERVAL) {
+    if (a.lo !== b.lo || a.hi !== b.hi || (a.isInt === false) !== (b.isInt === false)) return false;
+  } else if (ak === V.BOUND_METHOD && bk === V.BOUND_METHOD) {
+    if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
+      return false;
+    }
+  }
   return leq(a, b) && leq(b, a);
 }
 
@@ -157922,35 +157986,61 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   if (exactShrinkSpec) {
     const { cand, len } = exactShrinkSpec;
     const widenOpts = (liveRegs || typeDB) ? { liveRegs: liveRegs || null, typeDB: typeDB || null } : undefined;
-    for (let i = 0; i < list.length; i++) {
-      const existing = list[i];
-      if (!existing || existing._fromBlock !== newState._fromBlock) continue;
-      if (readShrinkMeasure(existing, cand) !== len) continue;
-      let outerIdxMatches = true;
-      if (noMergeRegs) {
-        for (const nmr of noMergeRegs) {
-          const va = D.getReg(existing, nmr);
-          const vb = D.getReg(newState, nmr);
-          if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
-        }
+    if (!list._exactShrinkBuckets || list._exactShrinkCand !== cand || list._exactShrinkLen !== list.length) {
+      const sb = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const ex = list[i];
+        if (!ex) continue;
+        const m = readShrinkMeasure(ex, cand);
+        if (m === null) continue;
+        const k = String(ex._fromBlock) + '\0' + m;
+        let arr = sb.get(k);
+        if (!arr) { arr = []; sb.set(k, arr); }
+        arr.push(i);
       }
-      if (!outerIdxMatches) continue;
-      const joined = D.widenStates(existing, newState, widenOpts);
-      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
-        const mergedPath = D.widenPaths(existing.path, newState.path);
-        const pcChanged = existing.path !== mergedPath &&
-          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-        list[i] = D.deriveState(joined, {
-          _fromBlock: existing._fromBlock,
-          path: mergedPath,
-        });
-        return { added: pcChanged, variantIdx: i };
-      }
-      list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-      return { added: true, variantIdx: i };
+      list._exactShrinkBuckets = sb;
+      list._exactShrinkCand = cand;
+      list._exactShrinkLen = list.length;
     }
+    const sk = String(newState._fromBlock) + '\0' + len;
+    const sbArr = list._exactShrinkBuckets.get(sk);
+    if (sbArr) {
+      for (let bi = 0; bi < sbArr.length; bi++) {
+        const i = sbArr[bi];
+        const existing = list[i];
+        if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+        if (readShrinkMeasure(existing, cand) !== len) continue;
+        let outerIdxMatches = true;
+        if (noMergeRegs) {
+          for (const nmr of noMergeRegs) {
+            const va = D.getReg(existing, nmr);
+            const vb = D.getReg(newState, nmr);
+            if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
+          }
+        }
+        if (!outerIdxMatches) continue;
+        const joined = D.widenStates(existing, newState, widenOpts);
+        if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+          const mergedPath = D.widenPaths(existing.path, newState.path);
+          const pcChanged = existing.path !== mergedPath &&
+            !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+          list[i] = D.deriveState(joined, {
+            _fromBlock: existing._fromBlock,
+            path: mergedPath,
+          });
+          return { added: pcChanged, variantIdx: i };
+        }
+        list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        return { added: true, variantIdx: i };
+      }
+    }
+    const newIdx = list.length;
     list.push(newState);
-    return { added: true, variantIdx: list.length - 1 };
+    let arr = list._exactShrinkBuckets.get(sk);
+    if (!arr) { arr = []; list._exactShrinkBuckets.set(sk, arr); }
+    arr.push(newIdx);
+    list._exactShrinkLen = list.length;
+    return { added: true, variantIdx: newIdx };
   }
   // Bounded deterministic concrete loop stepping (at most
   // BOUNDS.MAX_EXACT_LOOP_ITERATIONS distinct concrete steps on a
@@ -158004,33 +158094,53 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     const widenOpts = (liveRegs || typeDB || thresholdsByReg)
       ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
       : undefined;
-    for (let i = 0; i < list.length; i++) {
-      const existing = list[i];
-      if (!existing) continue;
-      if (existing._fromBlock !== newState._fromBlock) continue;
-      if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
-      const joined = D.widenStates(existing, newState, widenOpts);
-      if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
-        // Widening is a no-op on every semantic facet of (liveRegs, heap):
-        // retain merged assumptionIds and widened path in place, and only
-        // re-enqueue if the path condition itself actually weakened.
-        const mergedPath = D.widenPaths(existing.path, newState.path);
-        const pcChanged = existing.path !== mergedPath &&
-          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-        list[i] = D.deriveState(joined, {
-          _fromBlock: existing._fromBlock,
-          path: mergedPath,
-        });
-        return { added: pcChanged, variantIdx: i };
+    if (!list._widenFromBuckets) {
+      list._widenFromBuckets = new Map();
+      list._widenIndexedLen = 0;
+    }
+    while (list._widenIndexedLen < list.length) {
+      const idx = list._widenIndexedLen++;
+      const ex = list[idx];
+      if (!ex) continue;
+      let wb = list._widenFromBuckets.get(ex._fromBlock);
+      if (!wb) { wb = []; list._widenFromBuckets.set(ex._fromBlock, wb); }
+      wb.push(idx);
+    }
+    const wbArr = list._widenFromBuckets.get(newState._fromBlock);
+    if (wbArr) {
+      for (let bi = 0; bi < wbArr.length; bi++) {
+        const i = wbArr[bi];
+        const existing = list[i];
+        if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+        if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+        const joined = D.widenStates(existing, newState, widenOpts);
+        if (D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+          // Widening is a no-op on every semantic facet of (liveRegs, heap):
+          // retain merged assumptionIds and widened path in place, and only
+          // re-enqueue if the path condition itself actually weakened.
+          const mergedPath = D.widenPaths(existing.path, newState.path);
+          const pcChanged = existing.path !== mergedPath &&
+            !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+          list[i] = D.deriveState(joined, {
+            _fromBlock: existing._fromBlock,
+            path: mergedPath,
+          });
+          return { added: pcChanged, variantIdx: i };
+        }
+        // Widening grew the variant — replace in place and
+        // re-process. Preserve _fromBlock tag.
+        list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        return { added: true, variantIdx: i };
       }
-      // Widening grew the variant — replace in place and
-      // re-process. Preserve _fromBlock tag.
-      list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-      return { added: true, variantIdx: i };
     }
     // First back-edge arrival at this header: append as-is.
+    const newIdx = list.length;
     list.push(newState);
-    return { added: true, variantIdx: list.length - 1 };
+    let wb = list._widenFromBuckets.get(newState._fromBlock);
+    if (!wb) { wb = []; list._widenFromBuckets.set(newState._fromBlock, wb); }
+    wb.push(newIdx);
+    list._widenIndexedLen = list.length;
+    return { added: true, variantIdx: newIdx };
   }
   // Forward / normal arrival: PHIs at `blockId` were ALREADY baked at
   // edge-enqueue time (`bakePhis`).
@@ -158106,6 +158216,30 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       }
     }
   }
+  const pruneNmTombstones = () => {
+    if (!useNmIndex) return;
+    const compact = (arr) => {
+      if (!arr || arr.length === 0) return;
+      let w = 0;
+      for (let r = 0; r < arr.length; r++) {
+        if (list[arr[r]]) arr[w++] = arr[r];
+      }
+      arr.length = w;
+    };
+    compact(list._nmWild);
+    if (nmKey !== null) {
+      const b = list._nmBuckets.get(nmKey);
+      if (b) {
+        compact(b);
+        if (b.length === 0) list._nmBuckets.delete(nmKey);
+      }
+    } else {
+      for (const [k, b] of list._nmBuckets) {
+        compact(b);
+        if (b.length === 0) list._nmBuckets.delete(k);
+      }
+    }
+  };
   const candLen = candIndices ? candIndices.length : list.length;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
@@ -158145,6 +158279,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedIds = null;
   let subsumedFrom = newState._fromBlock;
   let subsumedHasRefProps = !!newState._hasRefProps;
+  let anySubsumedTombstoned = false;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
@@ -158164,6 +158299,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         subsumedIdx = i;
       } else {
         list[i] = null;
+        anySubsumedTombstoned = true;
       }
     }
   }
@@ -158174,6 +158310,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       _fromBlock: subsumedFrom,
       _hasRefProps: subsumedHasRefProps,
     });
+    if (anySubsumedTombstoned) pruneNmTombstones();
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
     }
@@ -158230,6 +158367,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     let activeIdx = i;
     const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
     let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
+    let anyCascaded = false;
     if (pcChanged) {
       let cascaded = true;
       while (cascaded) {
@@ -158264,11 +158402,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           list[activeIdx] = null;
           activeIdx = j;
           anyChanged = true;
+          anyCascaded = true;
           cascaded = true;
           break;
         }
       }
     }
+    if (anyCascaded) pruneNmTombstones();
     // Never re-enqueue a block solely because a DEAD register or audit
     // assumptionId list changed without changing any semantic value.
     return { added: anyChanged, variantIdx: activeIdx };

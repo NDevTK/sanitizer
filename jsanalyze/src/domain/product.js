@@ -563,8 +563,9 @@ function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
 }
 
 function sanitizedForLeq(a, b, db) {
-  if (!leqPositional(a, b, db)) return false;
   const sb = b && b.sanitizedFor;
+  if ((!sb || sb.size === 0) && b && b.kind !== V.OPAQUE && b.kind !== V.TOP) return true;
+  if (!leqPositional(a, b, db)) return false;
   if (!sb || sb.size === 0) return true;
   const sa = a && a.sanitizedFor;
   if (sa === sb) return true;
@@ -2868,12 +2869,15 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     return true;
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
-    return SEMANTIC_FACETS.typeNames.leq(a, b, db, leqValFn) &&
-      SEMANTIC_FACETS.implicitProtoKey.leq(a, b, db, leqValFn) &&
-      SEMANTIC_FACETS.valId.leq(a, b, db, leqValFn);
+    if (b.implicitProtoKey && a.implicitProtoKey !== b.implicitProtoKey) return false;
+    if (b.valId && a.valId !== b.valId) return false;
+    return (!a.typeNames || a.typeNames.size === 0 || a.typeNames === b.typeNames)
+      ? true
+      : typeNamesLeq(a, b, db);
   }
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
-    return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
+    if (ignoreAssumptions || a.assumptionIds === b.assumptionIds) return true;
+    return idsSubsetSorted(a.assumptionIds, b.assumptionIds);
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
       b.kind === V.OPAQUE) {
