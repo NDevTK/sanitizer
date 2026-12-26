@@ -427,7 +427,76 @@ function createGetProp(deps, hooks) {
       const v = propLookupForVariant(ctx, state, variant, instr, loc);
       return (variant && variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
     });
-    return D.setReg(state, instr.dest, result);
+    let outState = D.setReg(state, instr.dest, result);
+    if (instr.propName === 'length' && !instr.propKind && !instr.superProp &&
+        obj && obj.kind === D.V.OBJECT && obj.objId && state.heap &&
+        result && result.kind !== D.V.BOTTOM) {
+      const cell = D.overlayGetRaw(state.heap, obj.objId);
+      if (cell && !cell.isDomCell && cell.kind !== 'Proxy' &&
+          (cell.kind === 'Array' || cell.kind === 'Object' || cell.kind === 'object') &&
+          !(cell.getters && hasOwn(cell.getters, 'length')) && !D.cellMeta(cell, 'hasAccessor')) {
+        const hasOwnLen = !!(cell.fields && hasOwn(cell.fields, 'length'));
+        const ownLenMaybeAbsent = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has('length'));
+        if (hasOwnLen && !ownLenMaybeAbsent) {
+          if (cell.denseUpToLength === true) {
+            outState = D.setDenseLenReg(outState, instr.dest, obj.objId, 0);
+            if (D.isNonNegativeIntVal(result)) {
+              outState = D.setDensePrefix(outState, obj.objId, instr.dest);
+            }
+          }
+        } else if (result.kind === D.V.CONCRETE && result.value === 0) {
+          outState = D.setDensePrefix(outState, obj.objId, instr.dest);
+          if (cell.denseUpToLength === true) {
+            outState = D.setDenseLenReg(outState, instr.dest, obj.objId, 0);
+          }
+        } else if (cell.denseUpToLength === true && !cell.protoUnknown && !D.cellMeta(cell, 'opaqueSource')) {
+          const rawProtos = D.cellProtos(cell);
+          const startProtos = rawProtos.length > 0
+            ? rawProtos
+            : (cell.nullProto ? [] : ['builtin:Object.prototype']);
+          let protoOk = false;
+          if (startProtos.length === 0) {
+            protoOk = true;
+          } else {
+            const pgRes = lookupInProtoChain(state, startProtos, 'length', 'getters', ctx, loc);
+            if (!pgRes.found) {
+              const pfRes = lookupInProtoChain(state, startProtos, 'length', 'fields', ctx, loc);
+              if (pfRes.found) {
+                protoOk = D.cannotBePositiveNumber(pfRes.value) && !pfRes.anyMissedBuiltin;
+              } else {
+                const opCell = D.overlayGetRaw(state.heap, 'builtin:Object.prototype');
+                const opHasLen = !!(opCell && (
+                  (opCell.fields && hasOwn(opCell.fields, 'length')) ||
+                  (opCell.getters && hasOwn(opCell.getters, 'length')) ||
+                  D.cellMeta(opCell, 'computedWrite')
+                ));
+                if (!opHasLen) {
+                  protoOk = true;
+                  for (let pi = 0; pi < startProtos.length; pi++) {
+                    const pid = startProtos[pi];
+                    if (pid === null || pid === 'builtin:Object.prototype') continue;
+                    const pc = typeof pid === 'string' ? D.overlayGetRaw(state.heap, pid) : null;
+                    if (!pc || pc.isDomCell || pc.protoUnknown ||
+                        (pc.kind !== 'Object' && pc.kind !== 'object') ||
+                        D.cellProtos(pc).length > 0) {
+                      protoOk = false;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (protoOk) {
+            outState = D.setDenseLenReg(outState, instr.dest, obj.objId, 0);
+            if (D.isNonNegativeIntVal(result)) {
+              outState = D.setDensePrefix(outState, obj.objId, instr.dest);
+            }
+          }
+        }
+      }
+    }
+    return outState;
   }
 
   // Resolve a single (non-disjunct) receiver variant against a

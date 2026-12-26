@@ -126,11 +126,11 @@ function createEvalOps(deps) {
             }
             curRight = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
             if (trapOut) {
-              const res = evalObjectHasKey(curSt, curRight, left, false, loc, ctx.typeDB, ctx);
+              const res = evalObjectHasKey(curSt, curRight, left, false, loc, ctx.typeDB, ctx, instr.left);
               const combined = res ? D.join(trapOut, res, ctx.typeDB) : D.opaque([], 'Boolean', loc);
               return D.setReg(curSt, instr.dest, combined);
             }
-            const inRes = evalObjectHasKey(curSt, curRight, left, true, loc, ctx.typeDB, ctx);
+            const inRes = evalObjectHasKey(curSt, curRight, left, true, loc, ctx.typeDB, ctx, instr.left);
             if (inRes) return D.setReg(curSt, instr.dest, inRes);
             return applyBinOpPostCoerce(ctx, curSt, instr, left, curRight, loc, op);
           })();
@@ -159,7 +159,7 @@ function createEvalOps(deps) {
         }
         if (allKnown && acc) return D.setReg(state, instr.dest, acc);
       }
-      const inRes = evalObjectHasKey(state, right, left, !instr.isPrivateIn, loc, ctx.typeDB, ctx);
+      const inRes = evalObjectHasKey(state, right, left, !instr.isPrivateIn, loc, ctx.typeDB, ctx, instr.left);
       if (inRes) return D.setReg(state, instr.dest, inRes);
       return applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op);
     }
@@ -378,7 +378,25 @@ function createEvalOps(deps) {
         result = Object.freeze(Object.assign({}, result, { singletonKeyId: skId }));
       }
     }
-    return D.setReg(state, instr.dest, result);
+    const preDr = state.denseRel;
+    let outState = D.setReg(state, instr.dest, result);
+    if (result && result.kind !== D.V.BOTTOM) {
+      if (op === '+' && D.isDefinitelyNumberVal(result)) {
+        const baseReg = (right && right.kind === D.V.CONCRETE && right.value === 1)
+          ? instr.left
+          : ((left && left.kind === D.V.CONCRETE && left.value === 1) ? instr.right : null);
+        if (baseReg != null && baseReg !== instr.dest) {
+          outState = D.setDenseInc(outState, baseReg, instr.dest);
+        }
+      } else if (op === '-' && right && right.kind === D.V.CONCRETE && right.value === 1 &&
+          preDr && preDr.lenReg && instr.left != null && preDr.lenReg[instr.left]) {
+        const lr = preDr.lenReg[instr.left];
+        if (lr && lr.delta === 0 && D.isPositiveNumVal(left) && D.isNonNegativeIntVal(result)) {
+          outState = D.setDenseLenReg(outState, instr.dest, lr.objId, -1);
+        }
+      }
+    }
+    return outState;
   }
 
   function applyUnOp(ctx, state, instr) {
@@ -400,6 +418,16 @@ function createEvalOps(deps) {
   }
 
   function applyUnOpPostCoerce(ctx, state, instr, operand, loc, op) {
+    const preUnDr = (op === '+' && instr.operand != null && D.isDefinitelyNumberVal(operand))
+      ? state.denseRel
+      : null;
+    const setNumericPlusAlias = (st, val) => {
+      let out = D.setReg(st, instr.dest, val);
+      if (preUnDr && val && val.kind !== D.V.BOTTOM) {
+        out = D.aliasDenseRelReg(out, instr.operand, instr.dest, preUnDr);
+      }
+      return out;
+    };
     if ((op === '+' || op === '-' || op === '~') && operand && operand.kind === D.V.DISJUNCT) {
       const vars = D.disjunctVariants(operand);
       let anyThrow = false;
@@ -442,7 +470,7 @@ function createEvalOps(deps) {
     }
     if (operand && operand.kind === D.V.INTERVAL) {
       if (op === '+') {
-        return D.setReg(state, instr.dest, operand);
+        return setNumericPlusAlias(state, operand);
       }
       if (op === '-') {
         if (opLabels.size > 0) {
@@ -456,7 +484,7 @@ function createEvalOps(deps) {
     if (operand && operand.kind === D.V.ONE_OF && Array.isArray(operand.values) && operand.values.length > 0 &&
         (op === '+' || op === '-' || op === '~' || op === '!')) {
       if (op === '+' && operand.values.every(x => typeof x === 'number')) {
-        return D.setReg(state, instr.dest, operand);
+        return setNumericPlusAlias(state, operand);
       }
       const outVals = [];
       let mayBigIntThrow = false;
@@ -493,7 +521,7 @@ function createEvalOps(deps) {
     if (operand && operand.kind === D.V.CONCRETE) {
       const v = operand.value;
       if (op === '+' && typeof v === 'number') {
-        return D.setReg(state, instr.dest, operand);
+        return setNumericPlusAlias(state, operand);
       }
       let r;
       switch (op) {
@@ -713,8 +741,9 @@ function createEvalOps(deps) {
       if (preserveTaint && opSan && v.labels && v.labels.size > 0) {
         v = D.withSanitizedFor(v, opSan);
       }
-      return D.setReg(state, instr.dest,
-        resultFormula ? D.withFormula(v, resultFormula) : v);
+      const outVal = resultFormula ? D.withFormula(v, resultFormula) : v;
+      if (op === '+' && preUnDr) return setNumericPlusAlias(state, outVal);
+      return D.setReg(state, instr.dest, outVal);
     }
     if (op === '!') {
       return D.setReg(state, instr.dest,

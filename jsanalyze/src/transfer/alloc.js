@@ -1152,6 +1152,29 @@ function createAlloc(deps) {
       typeName: cellTypeName,
       origin: loc,
     };
+    if (!meta.opaqueSource && !meta.hasHoles) {
+      if (cellObj.kind === 'Array') {
+        if (fields.length && fields.length.kind === D.V.CONCRETE &&
+            typeof fields.length.value === 'number' && Number.isInteger(fields.length.value) &&
+            fields.length.value >= 0) {
+          cellObj.denseUpToLength = true;
+        }
+      } else if (cellObj.kind === 'Object' || cellObj.kind === 'object') {
+        if (!(hasGetters && hasOwn(getters, 'length'))) {
+          if (!hasOwn(fields, 'length')) {
+            cellObj.denseUpToLength = true;
+          } else if (fields.length && fields.length.kind === D.V.CONCRETE &&
+              typeof fields.length.value === 'number' && Number.isInteger(fields.length.value) &&
+              fields.length.value >= 0 && fields.length.value <= 64) {
+            let allOwn = true;
+            for (let li = 0; li < fields.length.value; li++) {
+              if (!hasOwn(fields, String(li))) { allOwn = false; break; }
+            }
+            if (allOwn) cellObj.denseUpToLength = true;
+          }
+        }
+      }
+    }
     if (hasMeta && Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
     if (hasGetters && Object.keys(getters).length > 0) {
       cellObj.getters = Object.freeze(getters);

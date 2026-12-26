@@ -120,9 +120,10 @@ function createDeleteProp(deps, hooks) {
         nextCell = D.cellWithMeta(nextCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc));
       }
     }
-    if (nextCell.denseBounded) {
+    if (nextCell.denseBounded || nextCell.denseUpToLength) {
       const stripped = Object.assign({}, nextCell);
       delete stripped.denseBounded;
+      delete stripped.denseUpToLength;
       nextCell = Object.freeze(stripped);
     }
     return { state: replaceHeapCell(state, objVal.objId, nextCell, false), result: D.concrete(true, 'boolean', loc), failed: false };

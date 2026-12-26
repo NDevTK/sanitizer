@@ -42,6 +42,7 @@ const { bottom, disjunctVariants, truthiness } = require('./value-core.js');
 const { leq } = require('./value-order.js');
 const { join } = require('./value.js');
 const { joinDynIdx, dynIdxLeq, sameDynIdxKeys } = require('./dyn-idx.js');
+const { joinDenseRel, denseRelLeq } = require('./dense-rel.js');
 const {
   EMPTY_THROWS,
   collectTopConjunctsAst,
@@ -1972,12 +1973,19 @@ function tryMergeVariantStates(existing, incoming, opts) {
     liveChanged = true;
   }
 
+  const mergedDenseRel = joinDenseRel(existing.denseRel, incoming.denseRel, existing, incoming);
+  if (mergedDenseRel !== (existing.denseRel || null) &&
+      !denseRelLeq(mergedDenseRel, existing.denseRel || null, existing)) {
+    liveChanged = true;
+  }
+
   return {
     regs: mergedRegs,
     heap: mergedHeap,
     throws: mergedThrows,
     mutationEpoch: mergedEpoch,
     dynIdx: mergedDynIdx,
+    denseRel: mergedDenseRel,
     changed: liveChanged,
     deadChanged: deadMerge.changed,
   };
@@ -2277,6 +2285,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   if (!throwsSubsume(bigger.throws, smaller.throws, db, ignoreAssumptions)) return false;
   if (!epochLeq(smaller.mutationEpoch, bigger.mutationEpoch)) return false;
   if (!dynIdxLeq(smaller.dynIdx, bigger.dynIdx, db, ignoreAssumptions)) return false;
+  if (!denseRelLeq(smaller.denseRel, bigger.denseRel, smaller)) return false;
   let alphaCtx = null;
   const getAlphaCtx = () => {
     if (!alphaCtx) {

@@ -215,6 +215,10 @@ function cellWithMap(cell, mapName, key, value, weak) {
   const out = Object.assign({}, cell);
   out[mapName] = frozenNext;
   if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
+  if (((mapName === 'fields' && key === 'length') ||
+      (mapName === 'meta' && key === 'hasHoles')) && out.denseUpToLength) {
+    delete out.denseUpToLength;
+  }
   const preservesCopiedFromField = !!(mapName === 'fields' && out.copiedFrom && out.copiedFrom.fields &&
     Object.prototype.hasOwnProperty.call(out.copiedFrom.fields, key) &&
     out.copiedFrom.fields[key] === value);
@@ -300,6 +304,7 @@ function cellDeleteMap(cell, mapName) {
   const out = Object.assign({}, cell, patch);
   if (patch[mapName] === undefined) delete out[mapName];
   if (mapName === 'fields' && out.denseBounded) delete out.denseBounded;
+  if (mapName === 'fields' && out.denseUpToLength) delete out.denseUpToLength;
   if (absentProp && out[absentProp]) {
     const cleaned = removeKeysFromSet(out[absentProp], delKeys);
     if (cleaned) out[absentProp] = cleaned;
@@ -337,6 +342,14 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
   const out = Object.assign({}, cell, extraCellProps || null);
   if (mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') && out.denseBounded) {
     delete out.denseBounded;
+  }
+  if (mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') &&
+      out.denseUpToLength &&
+      !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'denseUpToLength'))) {
+    delete out.denseUpToLength;
+  } else if (extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'denseUpToLength') &&
+      !out.denseUpToLength) {
+    delete out.denseUpToLength;
   }
   if (mapUpdates && out.copiedFrom && !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'copiedFrom'))) {
     const mu = mapUpdates.meta;
@@ -1161,6 +1174,8 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
   if (sameAsA && !!cell.isDomCell !== !!a.isDomCell) sameAsA = false;
   if (a.denseBounded && b.denseBounded) cell.denseBounded = true;
   if (sameAsA && !!cell.denseBounded !== !!a.denseBounded) sameAsA = false;
+  if (a.denseUpToLength && b.denseUpToLength) cell.denseUpToLength = true;
+  if (sameAsA && !!cell.denseUpToLength !== !!a.denseUpToLength) sameAsA = false;
   const trackEntries = MAYBE_ABSENT_ENTRY_KINDS.has(cell.kind) ||
     MAYBE_ABSENT_ENTRY_KINDS.has(a.kind) || MAYBE_ABSENT_ENTRY_KINDS.has(b.kind);
   if (trackEntries && cell.entries) {
@@ -1388,6 +1403,7 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
   if (cb.frozen && !ca.frozen) return false;
   if (cb.sealed && !ca.sealed) return false;
   if (cb.nonExtensible && !ca.nonExtensible) return false;
+  if (cb.denseUpToLength && !ca.denseUpToLength) return false;
   const fa = ca.fields;
   if (cb.nonWritable) {
     for (const k of cb.nonWritable) {
@@ -1646,7 +1662,8 @@ function cellFlagsTag(c, skipIsSummary) {
     (c.copiedFromBroken ? 256 : 0) |
     (c.copiedFrom ? 512 : 0) |
     (c.cwCopiedFrom ? (c.cwCopiedFrom.keyOwnOnly ? 1024 : 2048) : 0) |
-    (c.cwCopiedFrom && c.cwCopiedFrom.nullProto ? 4096 : 0);
+    (c.cwCopiedFrom && c.cwCopiedFrom.nullProto ? 4096 : 0) |
+    (c.denseUpToLength ? 8192 : 0);
 }
 
 function cwCopiedFromCacheTag(cf) {

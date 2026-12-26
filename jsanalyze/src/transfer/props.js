@@ -1300,7 +1300,7 @@ function createProps(deps) {
   });
 
   const {
-    applySetGlobal, applySetProp, coerceForStringSink, coerceSinkArgs, propCouldMutateDomAttrs, recordOpaqueWriteSummary, writePropCore
+    applySetGlobal, applySetProp, coerceForStringSink, coerceSinkArgs, maybeStampDenseOnLengthWrite, propCouldMutateDomAttrs, recordOpaqueWriteSummary, writePropCore
   } = createSetProp(deps, {
     closureDefaultProtoId, isIntrinsicGetterOnlyProp
   });
@@ -1308,7 +1308,7 @@ function createProps(deps) {
   const {
     applySetIndex, recordDynamicOpaqueWrite
   } = createSetIndex(deps, {
-    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, propCouldMutateDomAttrs, recordOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey, writePropCore
+    closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp, isKeyInBoundsForDenseArray, keyCouldBeSpecial, maybeStampDenseOnLengthWrite, propCouldMutateDomAttrs, recordOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey, writePropCore
   });
 
 

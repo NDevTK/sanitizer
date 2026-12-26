@@ -675,6 +675,7 @@ function widenRecSummary(prev, obs, typeDB, widenState) {
           });
           if (foldedCw) delete copy.cwCopiedFrom;
           if (isArrLike && foldedAny) delete copy.denseBounded;
+          if ((isArrLike && foldedAny) || foldedCw) delete copy.denseUpToLength;
           nextCell = Object.freeze(copy);
         } else {
           widenState.keyGrownOids.add(oid);

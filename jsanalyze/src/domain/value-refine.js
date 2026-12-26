@@ -212,6 +212,20 @@ function refineNeq(value, literal) {
     }
     return preserveValueMeta(value, oneOf(remaining, value.typeName, value.provenance, value.labels));
   }
+  if (value.kind === V.INTERVAL && value.isInt === true &&
+      typeof literal === 'number' && Number.isInteger(literal)) {
+    let lo = value.lo;
+    let hi = value.hi;
+    if (literal === lo) lo = lo + 1;
+    if (literal === hi) hi = hi - 1;
+    if (lo > hi) return BOTTOM_VALUE;
+    if (lo !== value.lo || hi !== value.hi) {
+      if (lo === hi && Number.isFinite(lo)) {
+        return preserveValueMeta(value, concrete(lo, value.typeName, value.provenance, value.labels));
+      }
+      return preserveValueMeta(value, interval(lo, hi, value.provenance, value.labels, true));
+    }
+  }
   if (typeof literal === 'boolean' && value.kind === V.OPAQUE && value.typeName === 'Boolean' &&
       !(value.typeNames && value.typeNames.size > 1)) {
     return preserveValueMeta(value, concrete(!literal, 'boolean', value.provenance, value.labels));

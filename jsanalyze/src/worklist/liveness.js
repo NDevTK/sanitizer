@@ -1394,7 +1394,8 @@ function bakePhis(targetBlock, predState, fromBlock) {
     }
     if (selected != null) {
       state = D.setReg(state, instr.dest, selected);
-      if (srcCount === 1 && selectedSrc != null && selectedSrc !== instr.dest && predState && predState.dynIdx) {
+      if (srcCount === 1 && selectedSrc != null && selectedSrc !== instr.dest &&
+          predState && (predState.dynIdx || predState.denseRel)) {
         if (!phiAliases) phiAliases = [];
         phiAliases.push([selectedSrc, instr.dest]);
       }
@@ -1414,6 +1415,9 @@ function bakePhis(targetBlock, predState, fromBlock) {
         }
       }
     }
+  }
+  if (phiAliases && predState && predState.denseRel) {
+    state = D.aliasDenseRelPhis(state, predState.denseRel, phiAliases);
   }
   return state;
 }

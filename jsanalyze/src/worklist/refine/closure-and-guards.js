@@ -1618,7 +1618,10 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         const nf = Object.assign(Object.create(null), cell.fields);
         nf[propKey] = refinedVal;
         const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-        outState = D.withHeap(outState, D.overlaySet(outState.heap, objVal.objId, nextCell));
+        outState = D.deriveState(outState, {
+          heap: D.overlaySet(outState.heap, objVal.objId, nextCell),
+          denseRel: outState.denseRel,
+        });
       }
     }
     if (refinedVal && refinedVal.kind === D.V.CONCRETE && refinedVal.value === undefined) {
@@ -1733,7 +1736,10 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       const nf = Object.assign(Object.create(null), cell.fields);
       nf[d.propName] = refinedVal;
       const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-      return D.withHeap(state, D.overlaySet(state.heap, recvVal.objId, nextCell));
+      return D.deriveState(state, {
+        heap: D.overlaySet(state.heap, recvVal.objId, nextCell),
+        denseRel: state.denseRel,
+      });
     }
     const nextRecv = attachRefinedProp(defs._ctx || null, recvVal, d.propName, refinedVal);
     return nextRecv !== recvVal ? D.refineReg(state, d.object, nextRecv) : state;

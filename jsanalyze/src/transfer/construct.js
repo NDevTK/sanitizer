@@ -441,8 +441,12 @@ function createConstruct(deps) {
         fields: Object.freeze(Object.create(null)),
         typeName: typeName || null,
         origin: null,
+        denseUpToLength: true,
       };
-      if (D.isDomCellKey(objId)) emptyBase.isDomCell = true;
+      if (D.isDomCellKey(objId)) {
+        emptyBase.isDomCell = true;
+        delete emptyBase.denseUpToLength;
+      }
       newState = replaceHeapCell(state, objId, Object.freeze(emptyBase), false);
     } else {
       newState = initHeapCell(state, workObjId, typeName);

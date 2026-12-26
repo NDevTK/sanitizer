@@ -466,7 +466,13 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
           }
         }
       }
-      return D.withHeap(curState, D.overlaySet(curState.heap, objVal.objId, nextCell));
+      if (cell.denseUpToLength && !nextCell.denseUpToLength) {
+        nextCell = Object.freeze(Object.assign({}, nextCell, { denseUpToLength: true }));
+      }
+      return D.deriveState(curState, {
+        heap: D.overlaySet(curState.heap, objVal.objId, nextCell),
+        denseRel: curState.denseRel,
+      });
     }
     if (D.truthiness(fv) === true) {
       const nextCell = D.cellDeleteMap(cell, 'fields', propName);

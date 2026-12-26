@@ -1135,6 +1135,58 @@ const tests = [
         'Disjunct("div", Symbol.for("v-cmt")) === Symbol.for("v-cmt") must remain reachable');
     },
   },
+
+  {
+    name: 'ECMA-262 dense array-like invariant (denseUpToLength + denseRel): sequential fill, conditional length, and sparse counterexamples',
+    async fn() {
+      const common = [
+        'function Q() {}',
+        'Q.prototype = { length: 0, push: Array.prototype.push };',
+        'function isArrayLike(e) {',
+        '  var t = !!e && "length" in e && e.length;',
+        '  return 0 === t || typeof t === "number" && 0 < t && (t - 1) in e;',
+        '}',
+        'function merge(e, t) {',
+        '  var n = +t.length, r = 0, i = e.length;',
+        '  for (; r < n; r++) e[i++] = t[r];',
+        '  e.length = i;',
+        '  return e;',
+        '}',
+      ].join('\n');
+
+      // 1. Positive dense cases: isArrayLike must fold to true (0 eval flows).
+      const denseSnippets = [
+        'var q = new Q(); merge(q, document.querySelectorAll("div")); if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); if (window.cond) { q[0] = document.body; q.length = 1; } if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); Array.prototype.push.apply(q, document.querySelectorAll("div")); if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); if (window.cond) { q[0] = 1; q.length = 1; } else { q[0] = 1; q[1] = 2; q.length = 2; } if (!isArrayLike(q)) eval(location.hash);',
+        'var q = {}; var src = document.querySelectorAll("div"); var i = 0; for (var r = 0; r < src.length; r++) q[i++] = src[r]; q.length = i; if (!isArrayLike(q)) eval(location.hash);',
+        'var a = []; merge(a, document.querySelectorAll("div")); if (!isArrayLike(a)) eval(location.hash);',
+      ];
+      for (let i = 0; i < denseSnippets.length; i++) {
+        const res = await analyze(common + '\n' + denseSnippets[i], { z3: false });
+        assertEqual(res.partial, false, 'dense case #' + i + ' must converge');
+        assertEqual(res.taintFlows.length, 0, 'dense case #' + i + ' must fold isArrayLike to true');
+      }
+
+      // 2. Adversarial sparse counterexamples: !isArrayLike must stay reachable (1 flow each).
+      const sparseSnippets = [
+        'var q = new Q(); q.length = 5; if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); q[0] = 1; q[1] = 2; q.length = 2; delete q[1]; if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); var src = document.querySelectorAll("div"); var i = 0; for (var r = 0; r < src.length; r++) { q[i] = src[r]; i += 2; } q.length = i; if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); var src = document.querySelectorAll("div"); var i = 0; for (var r = 0; r < src.length; r++) { if (window.flag) q[i] = src[r]; i++; } q.length = i; if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); q[0] = 1; q.length = 1; var t = q.length; q.length = 0; delete q[0]; if (t > 0 && !((t - 1) in q)) eval(location.hash);',
+        'function Bad() {} Bad.prototype = { length: 5 }; var q = new Bad(); if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); q[window.unknownKey] = 100; if (!isArrayLike(q)) eval(location.hash);',
+        'var q = new Q(); var src = document.querySelectorAll("div"); var i = 0; for (var r = 0; r < src.length; r++) { q[++i] = src[r]; } q.length = i; if (!isArrayLike(q)) eval(location.hash);',
+      ];
+      for (let i = 0; i < sparseSnippets.length; i++) {
+        const res = await analyze(common + '\n' + sparseSnippets[i], { z3: false });
+        assertEqual(res.partial, false, 'sparse case #' + i + ' must converge');
+        assertEqual(res.taintFlows.length, 1, 'sparse case #' + i + ' must NOT falsely fold isArrayLike');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

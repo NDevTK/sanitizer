@@ -1124,6 +1124,16 @@ function createSetProp(deps, hooks) {
               const nextLen = D.concrete(idx + 1, 'number', loc);
               newState = writeHeapField(newState, variant.objId, 'length',
                 cellWeak ? D.join(oldLen, nextLen) : nextLen);
+              if (cell.denseUpToLength && denseAtIdx && !cellWeak) {
+                const updatedArr = D.overlayGetRaw(newState.heap, variant.objId);
+                if (updatedArr && !updatedArr.denseUpToLength && !D.cellMeta(updatedArr, 'hasHoles')) {
+                  newState = replaceHeapCell(
+                    newState, variant.objId,
+                    Object.freeze(Object.assign({}, updatedArr, { denseUpToLength: true })),
+                    false
+                  );
+                }
+              }
             }
           }
         }
@@ -1546,6 +1556,76 @@ function createSetProp(deps, hooks) {
     }
   }
 
+  function maybeStampDenseOnLengthWrite(prePrefix, postState, obj, valReg, val, preCell) {
+    if (!postState || !postState.heap || !obj || obj.kind !== D.V.OBJECT || !obj.objId) {
+      return postState;
+    }
+    const postCell = D.overlayGetRaw(postState.heap, obj.objId);
+    if (!postCell || postCell.denseUpToLength || postCell.isDomCell || postCell.frozen ||
+        (postCell.kind !== 'Array' && postCell.kind !== 'Object' && postCell.kind !== 'object') ||
+        (postCell.getters && hasOwn(postCell.getters, 'length')) ||
+        (postCell.setters && hasOwn(postCell.setters, 'length')) ||
+        D.cellMeta(postCell, 'hasAccessor')) {
+      return postState;
+    }
+    if (!postCell.fields || !hasOwn(postCell.fields, 'length') ||
+        (postCell.maybeAbsentFields && postCell.maybeAbsentFields.has('length'))) {
+      return postState;
+    }
+    let shouldBeDense = false;
+    let dependedOnPreDense = false;
+    const allOwnUpTo = (limit) => {
+      if (limit === 0) return true;
+      if (limit < 0 || limit > 64) return false;
+      for (let k = 0; k < limit; k++) {
+        const ks = String(k);
+        if (!hasOwn(postCell.fields, ks) ||
+            (postCell.maybeAbsentFields && postCell.maybeAbsentFields.has(ks))) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (prePrefix && valReg != null && prePrefix[obj.objId] === valReg && D.isNonNegativeIntVal(val)) {
+      shouldBeDense = true;
+      dependedOnPreDense = true;
+    } else if (val && val.kind === D.V.CONCRETE && typeof val.value === 'number' &&
+        Number.isInteger(val.value) && val.value >= 0 && val.value < 4294967295) {
+      if (allOwnUpTo(val.value)) {
+        shouldBeDense = true;
+      } else if (preCell && preCell.denseUpToLength && preCell.kind === 'Array' &&
+          preCell.fields && preCell.fields.length && preCell.fields.length.kind === D.V.CONCRETE &&
+          typeof preCell.fields.length.value === 'number' && val.value <= preCell.fields.length.value) {
+        shouldBeDense = true;
+        dependedOnPreDense = true;
+      }
+    } else if (val && val.kind === D.V.ONE_OF && Array.isArray(val.values) && val.values.length > 0) {
+      let maxL = 0;
+      let allNonNegInt = true;
+      for (let vi = 0; vi < val.values.length; vi++) {
+        const lv = val.values[vi];
+        if (typeof lv !== 'number' || !Number.isInteger(lv) || lv < 0 || lv > 64) {
+          allNonNegInt = false;
+          break;
+        }
+        if (lv > maxL) maxL = lv;
+      }
+      if (allNonNegInt && allOwnUpTo(maxL)) {
+        shouldBeDense = true;
+      }
+    }
+    if (!shouldBeDense) return postState;
+    if (dependedOnPreDense) D.overlayGet(postState.heap, obj.objId);
+    let nextCell = Object.freeze(Object.assign({}, postCell, { denseUpToLength: true }));
+    if (D.cellMeta(postCell, 'hasHoles') && prePrefix && valReg != null && prePrefix[obj.objId] === valReg) {
+      nextCell = D.cellDeleteMeta(nextCell, 'hasHoles');
+      if (!nextCell.denseUpToLength) {
+        nextCell = Object.freeze(Object.assign({}, nextCell, { denseUpToLength: true }));
+      }
+    }
+    return replaceHeapCell(postState, obj.objId, nextCell, false);
+  }
+
   function applySetProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
@@ -1558,7 +1638,16 @@ function createSetProp(deps, hooks) {
     if (!instr.propKind) {
       for (const ov of D.disjunctVariants(obj)) globalVarAliasGap(ctx, ov, instr.propName, loc, true);
     }
-    return writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
+    const isLengthWrite = instr.propName === 'length' && !instr.propKind &&
+      obj && obj.kind === D.V.OBJECT && obj.objId;
+    const prePrefix = isLengthWrite && state.denseRel ? state.denseRel.prefix : null;
+    const preCell = isLengthWrite && state.heap ? D.overlayGetRaw(state.heap, obj.objId) : null;
+    const res = writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
+    if (!isLengthWrite) return res;
+    if (res && typeof res.then === 'function') {
+      return res.then((st) => maybeStampDenseOnLengthWrite(prePrefix, st, obj, instr.value, val, preCell));
+    }
+    return maybeStampDenseOnLengthWrite(prePrefix, res, obj, instr.value, val, preCell);
   }
 
   function isPurelyNumericKeyMeta(keyMetaVal) {
@@ -1691,6 +1780,7 @@ function createSetProp(deps, hooks) {
     applySetProp,
     coerceForStringSink,
     coerceSinkArgs,
+    maybeStampDenseOnLengthWrite,
     propCouldMutateDomAttrs,
     recordOpaqueWriteSummary,
     writePropCore,

@@ -1244,6 +1244,12 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         baked = D.deriveState(baked, { dynIdx: prunedDyn });
       }
     }
+    if (baked.denseRel) {
+      const prunedDense = D.pruneDeadDenseRel(baked.denseRel, dynLiveAfterPhis.get(blockId));
+      if (prunedDense !== baked.denseRel) {
+        baked = D.deriveState(baked, { denseRel: prunedDense });
+      }
+    }
     // PHIs for `fromBlock` are already baked into `baked` above. Tag all
     // back-edge arrivals at a loop header with a single sentinel `'__backedge__'`
     // so loops with multiple `continue` statements widen into ONE back-edge

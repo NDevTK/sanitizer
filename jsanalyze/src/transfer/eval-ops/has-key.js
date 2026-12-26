@@ -511,7 +511,7 @@ function createHasKey(deps) {
     return 'no';
   }
 
-  function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db, ctx) {
+  function evalObjectHasKey(state, objVal, keyVal, includeProto, loc, db, ctx, keyReg) {
     // ECMA-262 §13.10.1 (`in`) and §20.1.3.2 (`hasOwnProperty`) inspect the
     // Promise object itself (inheriting `Promise.prototype`), never its
     // fulfilled value; do not unwrap Promises here.
@@ -526,7 +526,7 @@ function createHasKey(deps) {
         // null/undefined receivers throw TypeError on both `in` and `hasOwnProperty`;
         // only non-nullish variants reach a normal boolean result.
         if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
-        const vr = evalObjectHasKey(state, v, kv0, includeProto, loc, db, ctx);
+        const vr = evalObjectHasKey(state, v, kv0, includeProto, loc, db, ctx, keyReg);
         if (!vr || vr.kind !== D.V.CONCRETE || typeof vr.value !== 'boolean') {
           return null;
         }
@@ -1049,6 +1049,54 @@ function createHasKey(deps) {
                 return D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false));
               }
             }
+          }
+        }
+      }
+    }
+    if (obj0 && obj0.kind === D.V.OBJECT && obj0.objId && state && state.heap &&
+        kv0 && D.isNonNegativeIntVal(kv0)) {
+      const cellD = D.overlayGetRaw(state.heap, obj0.objId);
+      if (cellD && cellD.denseUpToLength === true) {
+        const lr = (keyReg != null && state.denseRel && state.denseRel.lenReg)
+          ? state.denseRel.lenReg[keyReg]
+          : null;
+        if (lr && lr.objId === obj0.objId && lr.delta === -1) {
+          D.overlayGet(state.heap, obj0.objId);
+          return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
+        }
+        const lf = cellD.fields && hasOwn(cellD.fields, 'length') &&
+          !(cellD.maybeAbsentFields && cellD.maybeAbsentFields.has('length'))
+          ? cellD.fields.length : null;
+        let minLen = -1;
+        if (lf) {
+          if (lf.kind === D.V.CONCRETE && typeof lf.value === 'number' && Number.isInteger(lf.value) && lf.value >= 1) {
+            minLen = lf.value;
+          } else if (lf.kind === D.V.INTERVAL && typeof lf.lo === 'number' && lf.lo >= 1) {
+            minLen = lf.lo;
+          } else if (lf.kind === D.V.ONE_OF && Array.isArray(lf.values) && lf.values.length > 0) {
+            let m = Infinity;
+            for (let li = 0; li < lf.values.length; li++) {
+              const lv = lf.values[li];
+              if (typeof lv !== 'number' || !Number.isInteger(lv) || lv < 1) { m = -1; break; }
+              if (lv < m) m = lv;
+            }
+            if (Number.isFinite(m) && m >= 1) minLen = m;
+          }
+        }
+        if (minLen >= 1) {
+          let maxKey = Infinity;
+          if (kv0.kind === D.V.CONCRETE) maxKey = kv0.value;
+          else if (kv0.kind === D.V.INTERVAL && typeof kv0.hi === 'number') maxKey = kv0.hi;
+          else if (kv0.kind === D.V.ONE_OF && Array.isArray(kv0.values) && kv0.values.length > 0) {
+            let mk = -1;
+            for (let ki = 0; ki < kv0.values.length; ki++) {
+              if (kv0.values[ki] > mk) mk = kv0.values[ki];
+            }
+            maxKey = mk;
+          }
+          if (maxKey >= 0 && maxKey < minLen) {
+            D.overlayGet(state.heap, obj0.objId);
+            return D.withFormula(D.concrete(true, 'boolean', loc), SMT.mkConst(true));
           }
         }
       }

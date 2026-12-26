@@ -27,6 +27,7 @@ const value = require('./domain/value.js');
 const valueRefine = require('./domain/value-refine.js');
 const heapMod = require('./domain/heap.js');
 const dynIdxMod = require('./domain/dyn-idx.js');
+const denseRelMod = require('./domain/dense-rel.js');
 const stateMod = require('./domain/state.js');
 const stateMergeMod = require('./domain/state-merge.js');
 const domHtmlMod = require('./domain/dom-html.js');
@@ -128,6 +129,17 @@ module.exports = {
   invalidateDynIdxForHeap: dynIdxMod.invalidateDynIdxForHeap,
   pruneDeadDynIdx: dynIdxMod.pruneDeadDynIdx,
   dropOpaqueDynIdx: stateMod.dropOpaqueDynIdx,
+  setDensePrefix: stateMod.setDensePrefix,
+  setDenseInc: stateMod.setDenseInc,
+  setDenseLenReg: stateMod.setDenseLenReg,
+  aliasDenseRelReg: stateMod.aliasDenseRelReg,
+  aliasDenseRelPhis: stateMod.aliasDenseRelPhis,
+  invalidateDenseRelForObj: denseRelMod.invalidateDenseRelForObj,
+  pruneDeadDenseRel: denseRelMod.pruneDeadDenseRel,
+  isNonNegativeIntVal: denseRelMod.isNonNegativeIntVal,
+  isPositiveNumVal: denseRelMod.isPositiveNumVal,
+  isDefinitelyNumberVal: denseRelMod.isDefinitelyNumberVal,
+  cannotBePositiveNumber: denseRelMod.cannotBePositiveNumber,
   stripKeyFreshFromState: stateMod.stripKeyFreshFromState,
   OPAQUE_JSON_COV_ID: dynIdxMod.OPAQUE_JSON_COV_ID,
   OPAQUE_JSON_OR_PROTO_COV_ID: dynIdxMod.OPAQUE_JSON_OR_PROTO_COV_ID,

@@ -40,9 +40,9 @@ function createSetIndex(deps, hooks) {
   } = deps;
   const {
     closureDefaultProtoId, indexKeyCouldBeSymbol, isIntrinsicGetterOnlyProp,
-    isKeyInBoundsForDenseArray, keyCouldBeSpecial, propCouldMutateDomAttrs,
-    recordOpaqueWriteSummary, resolveDynRef, resolveOwnKeyRefToken, toProxyTrapKey,
-    writePropCore,
+    isKeyInBoundsForDenseArray, keyCouldBeSpecial, maybeStampDenseOnLengthWrite,
+    propCouldMutateDomAttrs, recordOpaqueWriteSummary, resolveDynRef,
+    resolveOwnKeyRefToken, toProxyTrapKey, writePropCore,
   } = hooks;
 
   // Record a dynamic-key write onto an `OPAQUE` (DOM/host) target so expando
@@ -341,6 +341,39 @@ function createSetIndex(deps, hooks) {
       if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
       ctx.walk.entryDynIdxHitKeys.add(preDynKey);
     }
+    const preDr = state.denseRel;
+    const preObjCell = (obj && obj.kind === D.V.OBJECT && obj.objId && state.heap)
+      ? D.overlayGetRaw(state.heap, obj.objId)
+      : null;
+    const applyDenseIndexPost = (curSt, isLengthKey) => {
+      if (!curSt || !curSt.heap || !obj || obj.kind !== D.V.OBJECT || !obj.objId) return curSt;
+      if (isLengthKey) {
+        return maybeStampDenseOnLengthWrite(preDr ? preDr.prefix : null, curSt, obj, instr.value, val, preObjCell);
+      }
+      if (instr.key == null || !D.isNonNegativeIntVal(key)) return curSt;
+      const postCell = D.overlayGetRaw(curSt.heap, obj.objId);
+      if (!postCell || postCell.isDomCell || postCell.frozen || postCell.nonExtensible ||
+          postCell.kind === 'Proxy' || postCell.kind === 'TypedArray' ||
+          (postCell.kind !== 'Array' && postCell.kind !== 'Object' && postCell.kind !== 'object') ||
+          D.cellMeta(postCell, 'hasAccessor') ||
+          (postCell.setters && Object.keys(postCell.setters).length > 0)) {
+        return curSt;
+      }
+      const curPref = preDr && preDr.prefix ? preDr.prefix[obj.objId] : null;
+      const advancesPrefix = (curPref === instr.key) ||
+        (!curPref && key.kind === D.V.CONCRETE && key.value === 0);
+      if (!advancesPrefix) return curSt;
+      const nextTok = (preDr && preDr.inc && preDr.inc[instr.key])
+        ? preDr.inc[instr.key]
+        : (instr.key + '+1');
+      return D.setDensePrefix(curSt, obj.objId, nextTok);
+    };
+    const finishDenseIndexWrite = (res, isLengthKey) => {
+      if (res && typeof res.then === 'function') {
+        return res.then((st) => applyDenseIndexPost(st, isLengthKey));
+      }
+      return applyDenseIndexPost(res, isLengthKey);
+    };
     const nullThrow = receiverNullishThrowKind(obj);
     if (nullThrow === 'definite') {
       return markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
@@ -692,12 +725,15 @@ function createSetIndex(deps, hooks) {
     };
     const exactKStr = exactStrKey(key);
     if (exactKStr !== null) {
-      return writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly);
+      return finishDenseIndexWrite(
+        writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly),
+        exactKStr === 'length'
+      );
     }
     if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
       const names = new Array(key.values.length);
       for (let ki = 0; ki < key.values.length; ki++) names[ki] = String(key.values[ki]);
-      return writeFiniteStrKeys(state, key, names, true);
+      return finishDenseIndexWrite(writeFiniteStrKeys(state, key, names, true), false);
     }
     // Symbol property writes (`obj[Symbol.iterator] = fn`, `obj[Symbol.toStringTag] = "Tag"`):
     // per ECMA-262, Symbol keys occupy a disjoint key space and can NEVER
@@ -804,10 +840,10 @@ function createSetIndex(deps, hooks) {
       }
       const finiteNames = extractFiniteStrKeys(nonSymVars);
       if (finiteNames) {
-        return writeFiniteStrKeys(state, key, finiteNames, finiteNames.length > 1);
+        return finishDenseIndexWrite(writeFiniteStrKeys(state, key, finiteNames, finiteNames.length > 1), false);
       }
     }
-    return finishUnresolvedSetIndex(state, key);
+    return finishDenseIndexWrite(finishUnresolvedSetIndex(state, key), false);
 
     function finishUnresolvedSetIndex(cur, key) {
     // Unresolved / interval / opaque key: raise assumption and
@@ -1002,7 +1038,11 @@ function createSetIndex(deps, hooks) {
           wroteAny = true;
         }
         if (nf) {
-          cell = D.cellPatchMaps(cell, { fields: nf });
+          cell = D.cellPatchMaps(
+            cell,
+            { fields: nf },
+            (!isArr || keyProvenInBounds) && cell.denseUpToLength ? { denseUpToLength: true } : undefined
+          );
           cur = replaceHeapCell(cur, targetId, cell, false);
         }
         if (cell.nonExtensible) {
@@ -1256,13 +1296,17 @@ function createSetIndex(deps, hooks) {
               if (ctx && ctx.profiler) {
                 profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
               }
-              const extraCp = (subsetCopyMeta || nextCwCopiedFrom) ? {} : null;
+              const clearsDense = !!(curObjCell.denseUpToLength && cwKeyCouldMatchProp(keyMetaVal, 'length'));
+              const extraCp = (subsetCopyMeta || nextCwCopiedFrom || clearsDense) ? {} : null;
               if (subsetCopyMeta) {
                 extraCp.copiedFrom = subsetCopyMeta;
                 extraCp.copiedFromBroken = false;
               }
               if (nextCwCopiedFrom) {
                 extraCp.cwCopiedFrom = nextCwCopiedFrom;
+              }
+              if (clearsDense) {
+                extraCp.denseUpToLength = false;
               }
               const cwCell = D.cellPatchMaps(curObjCell, { meta: cwMetaPatch }, extraCp);
               cur = replaceHeapCell(cur, targetId, cwCell, false);

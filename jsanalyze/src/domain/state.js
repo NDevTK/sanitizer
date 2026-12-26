@@ -36,6 +36,17 @@ const {
   joinDynIdx,
   dynIdxLeq,
 } = require('./dyn-idx.js');
+const {
+  invalidateDenseRelForHeap,
+  invalidateDenseRelForReg,
+  setDensePrefixInRel,
+  setDenseIncInRel,
+  setDenseLenRegInRel,
+  aliasDenseRelRegInRel,
+  aliasDenseRelPhisInRel,
+  joinDenseRel,
+  denseRelLeq,
+} = require('./dense-rel.js');
 
 const EMPTY_EFFECTS = Object.freeze([]);
 const EMPTY_ASSUMPTION_IDS = Object.freeze([]);
@@ -48,6 +59,40 @@ const EMPTY_THROWS = Object.freeze({
 const { MAX_EPOCH_SET } = require('../bounds.js');
 const EPOCH_TOP = '*';
 const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
+
+function withDenseRelValue(state, nextDr) {
+  if ((state.denseRel || null) === (nextDr || null)) return state;
+  if (!state._frozen) {
+    state.denseRel = nextDr || null;
+    return state;
+  }
+  return deriveState(state, { denseRel: nextDr || null });
+}
+
+function setDensePrefix(state, objId, reg) {
+  if (!state || !objId || !reg) return state;
+  return withDenseRelValue(state, setDensePrefixInRel(state.denseRel || null, objId, reg));
+}
+
+function setDenseInc(state, baseReg, incReg) {
+  if (!state || !baseReg || !incReg) return state;
+  return withDenseRelValue(state, setDenseIncInRel(state.denseRel || null, baseReg, incReg));
+}
+
+function setDenseLenReg(state, reg, objId, delta) {
+  if (!state || !reg || !objId) return state;
+  return withDenseRelValue(state, setDenseLenRegInRel(state.denseRel || null, reg, objId, delta));
+}
+
+function aliasDenseRelReg(state, srcReg, dstReg, preDr) {
+  if (!state || !srcReg || !dstReg || srcReg === dstReg) return state;
+  return withDenseRelValue(state, aliasDenseRelRegInRel(state.denseRel || null, srcReg, dstReg, preDr));
+}
+
+function aliasDenseRelPhis(state, preDr, pairs) {
+  if (!state || !preDr || !pairs || pairs.length === 0) return state;
+  return withDenseRelValue(state, aliasDenseRelPhisInRel(state.denseRel || null, preDr, pairs));
+}
 
 function dropOpaqueDynIdx(state, keepKey) {
   const di = state ? state.dynIdx : null;
@@ -111,6 +156,7 @@ function setDynIdx(state, dynKey, entry) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: frozenMap,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -154,6 +200,7 @@ function createState() {
     throws: EMPTY_THROWS,
     mutationEpoch: null,
     dynIdx: null,
+    denseRel: null,
     _hasRefProps: false,
     _frozen: true,
   });
@@ -171,6 +218,7 @@ function withHeap(state, newHeap) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap),
+    denseRel: invalidateDenseRelForHeap(state.denseRel, state.heap, nextHeap),
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -187,6 +235,7 @@ function withPath(state, newPath) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -204,6 +253,7 @@ function pushCallStack(state, frame) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -672,6 +722,7 @@ function createStateSharingHeap(callerState) {
     throws: EMPTY_THROWS,
     mutationEpoch: null,
     dynIdx: null,
+    denseRel: null,
     _hasRefProps: false,
     _frozen: true,
   });
@@ -683,6 +734,7 @@ function setReg(state, register, value) {
     state.regs.own.set(register, value);
     if (value && value.refinedProps) state._hasRefProps = true;
     if (state.dynIdx) state.dynIdx = invalidateDynIdxForReg(state.dynIdx, register);
+    if (state.denseRel) state.denseRel = invalidateDenseRelForReg(state.denseRel, register);
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
@@ -696,6 +748,7 @@ function setReg(state, register, value) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: invalidateDynIdxForReg(state.dynIdx, register),
+    denseRel: invalidateDenseRelForReg(state.denseRel, register),
     _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
     _frozen: true,
   });
@@ -723,6 +776,7 @@ function refineReg(state, register, value) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
     _frozen: true,
   });
@@ -769,6 +823,7 @@ function withThrows(state, nextThrows) {
     throws: t,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -831,6 +886,7 @@ function withMutationEpoch(state, epoch) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: next,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -849,6 +905,7 @@ function unfreezeState(state) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: false,
   };
@@ -866,6 +923,7 @@ function freezeState(state) {
     throws: state.throws || EMPTY_THROWS,
     mutationEpoch: state.mutationEpoch || null,
     dynIdx: state.dynIdx || null,
+    denseRel: state.denseRel || null,
     _hasRefProps: !!state._hasRefProps,
     _frozen: true,
   });
@@ -880,6 +938,11 @@ function deriveState(state, patch) {
     : (patch && patch.heap !== undefined
       ? invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap)
       : (state.dynIdx || null));
+  const nextDenseRel = patch && patch.denseRel !== undefined
+    ? (patch.denseRel || null)
+    : (patch && patch.heap !== undefined
+      ? invalidateDenseRelForHeap(state.denseRel, state.heap, nextHeap)
+      : (state.denseRel || null));
   const nextHasRefProps = (patch && Object.prototype.hasOwnProperty.call(patch, '_hasRefProps'))
     ? !!patch._hasRefProps
     : (patch && patch.regs !== undefined ? true : !!state._hasRefProps);
@@ -893,6 +956,7 @@ function deriveState(state, patch) {
     throws: patch && patch.throws !== undefined ? (patch.throws || EMPTY_THROWS) : (state.throws || EMPTY_THROWS),
     mutationEpoch: patch && patch.mutationEpoch !== undefined ? (patch.mutationEpoch || null) : (state.mutationEpoch || null),
     dynIdx: nextDynIdx,
+    denseRel: nextDenseRel,
     _hasRefProps: nextHasRefProps,
     _frozen: true,
   };
@@ -1260,6 +1324,7 @@ function joinStatesCore(a, b, combine, opts) {
   const joinedThrows = joinThrows(a.throws, b.throws, combine, db);
   const joinedEpoch = joinEpochs(a.mutationEpoch, b.mutationEpoch);
   const joinedDynIdx = joinDynIdx(a.dynIdx, b.dynIdx, combine, db);
+  const joinedDenseRel = joinDenseRel(a.denseRel, b.denseRel, a, b);
   return Object.freeze({
     regs: newRegs,
     heap: newHeap,
@@ -1270,6 +1335,7 @@ function joinStatesCore(a, b, combine, opts) {
     throws: joinedThrows,
     mutationEpoch: joinedEpoch,
     dynIdx: joinedDynIdx,
+    denseRel: joinedDenseRel,
     _hasRefProps: !!(a._hasRefProps || b._hasRefProps),
     _frozen: true,
   });
@@ -1325,6 +1391,7 @@ function stateLeq(a, b, db) {
   if (!throwsLeq(a.throws, b.throws, db)) return false;
   if (!epochLeq(a.mutationEpoch, b.mutationEpoch)) return false;
   if (!dynIdxLeq(a.dynIdx, b.dynIdx, db)) return false;
+  if (!denseRelLeq(a.denseRel, b.denseRel, a)) return false;
   if (a.regs === b.regs && a.heap === b.heap) return true;
   if (a.regs !== b.regs) {
     const ta = overlayToTrie(a.regs);
@@ -1504,6 +1571,11 @@ module.exports = {
   addDynIdxSameValReg,
   propagateDynIdxSameVal,
   dropOpaqueDynIdx,
+  setDensePrefix,
+  setDenseInc,
+  setDenseLenReg,
+  aliasDenseRelReg,
+  aliasDenseRelPhis,
   stripKeyFreshFromState,
   unfreezeState,
   freezeState,
