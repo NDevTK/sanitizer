@@ -145,28 +145,48 @@ function createCallbackHelpers(deps, hooks) {
     return { targets, unknown };
   }
 
-  async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue) {
+  async function registerChannelListener(ctx, state, chanInfo, cb, loc, instr, thisValue, eventTarget) {
     if (!chanInfo || !cb || cb.kind !== D.V.CLOSURE || !cb.functionId) return state;
     const evs = ctx.events;
     let list = evs.channelListeners.get(chanInfo.key);
     if (!list) { list = []; evs.channelListeners.set(chanInfo.key, list); }
     if (!list.some(item => item.cb.functionId === cb.functionId && item.ownerObjId === chanInfo.ownerObjId)) {
-      list.push({ cb, loc, instr: instr || null, thisValue: thisValue || null, ownerObjId: chanInfo.ownerObjId });
+      list.push({
+        cb,
+        loc,
+        instr: instr || null,
+        thisValue: thisValue || null,
+        eventTarget: eventTarget || null,
+        ownerObjId: chanInfo.ownerObjId,
+      });
     }
     if (evs.channelMessages.has(chanInfo.key)) {
       const msgs = evs.channelMessages.get(chanInfo.key);
+      const calleeName = chanInfo.isBroadcast ? 'BroadcastChannel.onmessage' : 'MessagePort.onmessage';
+      const handlerContext = {
+        event: 'message',
+        registrationSite: loc,
+        calleeName,
+      };
       for (let mi = 0; mi < msgs.length; mi++) {
         const msg = msgs[mi];
         if (chanInfo.isBroadcast && msg.senderObjId === chanInfo.ownerObjId) continue;
         const fireKey = chanInfo.key + ':' + cb.functionId + ':' + msg.fp;
         if (evs.channelFired.has(fireKey)) continue;
         evs.channelFired.add(fireKey);
-        const r = await invokeCalleeValue(
-          ctx, state, instr || { _id: 'ch_ev' }, cb,
-          thisValue || D.concrete(undefined, undefined, loc),
-          [msg.evRef], loc
+        // WHATWG HTML §9.5.3 / §9.4: queued channel messages are delivered
+        // asynchronously as event-loop tasks, never synchronously inside
+        // listener registration or the onmessage setter.
+        await walkCallback(
+          ctx, state, cb, loc, 'MessageEvent', handlerContext,
+          msg.evRef, null, false,
+          {
+            thisValue: thisValue || null,
+            eventTarget: eventTarget || null,
+            calleeName,
+            channelDelivery: true,
+          }
         );
-        state = r.state;
       }
     }
     return state;
@@ -221,7 +241,7 @@ function createCallbackHelpers(deps, hooks) {
           eventTarget: targetVal || null,
         };
         if (chanInfo && target.closure) {
-          await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
+          await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal, targetVal || null);
         }
         await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
       }
@@ -607,7 +627,7 @@ function createCallbackHelpers(deps, hooks) {
           }
           {
             if (msgChanInfo) {
-              await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv);
+              await registerChannelListener(ctx, state, msgChanInfo, v, loc, instr, callOpts.thisValue || tv, tv || null);
             }
             if (eventName) {
               const evs = ctx.events;
@@ -1121,6 +1141,19 @@ function createCallbackHelpers(deps, hooks) {
     const promiseBox = (callOpts && callOpts.promiseBox) || null;
     const promiseReject = !!(callOpts && callOpts.promiseReject);
     const derivedBox = (callOpts && callOpts.derivedBox) || null;
+    const channelDelivery = !!(callOpts && callOpts.channelDelivery);
+    const isZeroParamCallee = !!(
+      calleeFn &&
+      (!calleeFn.params || calleeFn.params.length === 0) &&
+      !calleeFn.restParam &&
+      !fnUsesArguments(calleeFn)
+    );
+    // If a MessagePort/BroadcastChannel listener takes zero parameters and
+    // does not touch `arguments`, delivering `evRef` cannot change its inputs;
+    // coalesce with the existing listener registration.
+    if (channelDelivery && isZeroParamCallee) {
+      firstParamValue = null;
+    }
 
     // Snapshot captures (preferring live slot value at registration
     // time, falling back to the closure's applyFunc-time snapshot).
@@ -1159,10 +1192,7 @@ function createCallbackHelpers(deps, hooks) {
       ? (calleeFn.id || 0)
       : ('native:' + (nativeCallee._promiseResolveToken || nativeCallee._promiseRejectToken || ''));
     const isZeroParamIgnorableEvent = !!(
-      calleeFn &&
-      (!calleeFn.params || calleeFn.params.length === 0) &&
-      !calleeFn.restParam &&
-      !fnUsesArguments(calleeFn) &&
+      isZeroParamCallee &&
       !firstParamValue &&
       (!extraArgs || extraArgs.length === 0) &&
       !promiseBox
@@ -1227,6 +1257,7 @@ function createCallbackHelpers(deps, hooks) {
       (loc && loc.pos != null ? loc.pos : 0) +
       (evKey ? '|ev' : '') + '|t=' + (firstParamType || '') + tgKey +
       '|bn=' + (boundArgs ? boundArgs.length : 0) +
+      (channelDelivery && firstParamValue ? '|ch' : '') +
       (promiseBox ? '|pb=' + (promiseReject ? 'R:' : 'F:') + promiseBox.key : '');
     const siteKey = baseSiteKey + '|ts=' + (cbThis || boundArgs ? taintSig2 : taintSig);
     const prev = evs.registeredCallbackBySite.get(siteKey) ||

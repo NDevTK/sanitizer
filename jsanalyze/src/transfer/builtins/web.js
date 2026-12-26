@@ -14,7 +14,7 @@ function createWebBuiltins(deps) {
     collectReachableHeapTaint, allocSourceSym, recordSourceDelivery,
     formulaForValue, classifyBlobMime,
     writeHeapField, replaceHeapCell, writeHeapCell,
-    collectWebPairEntries, invokeCalleeValue, siteObjId,
+    collectWebPairEntries, invokeCalleeValue, walkCallback, siteObjId,
     serializeUrlSearchParamsValue, allocArrayFromValues, isCallableValue,
     resolveProxyChain, markMayThrow, markDefiniteThrow,
   } = deps;
@@ -324,18 +324,31 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         if (evs.channelListeners.has(targetChanKey)) {
           const listeners = evs.channelListeners.get(targetChanKey);
+          const calleeName = isBroadcast ? 'BroadcastChannel.onmessage' : 'MessagePort.onmessage';
           for (let li = 0; li < listeners.length; li++) {
             const item = listeners[li];
             if (isBroadcast && item.ownerObjId === tv.objId) continue;
             const fireKey = targetChanKey + ':' + item.cb.functionId + ':' + fp;
             if (evs.channelFired.has(fireKey)) continue;
             evs.channelFired.add(fireKey);
-            const r = await invokeCalleeValue(
-              ctx, state, item.instr || instr, item.cb,
-              item.thisValue || D.concrete(undefined, undefined, loc),
-              [evRef], item.loc || loc
+            // WHATWG HTML §9.5.3 / §9.4: posting a message on a MessagePort
+            // or BroadcastChannel queues a task on the event loop; it never
+            // invokes peer listeners synchronously inside postMessage().
+            const handlerContext = {
+              event: 'message',
+              registrationSite: item.loc || loc,
+              calleeName,
+            };
+            await walkCallback(
+              ctx, state, item.cb, item.loc || loc, 'MessageEvent', handlerContext,
+              evRef, null, false,
+              {
+                thisValue: item.thisValue || null,
+                eventTarget: item.eventTarget || null,
+                calleeName,
+                channelDelivery: true,
+              }
             );
-            state = r.state;
           }
         }
         return { state, value: D.concrete(undefined, undefined, loc) };

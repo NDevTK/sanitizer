@@ -201,6 +201,39 @@ const tests = [
         JSON.stringify(bcRep.flows.map(f => f.poc)));
     },
   },
+
+  {
+    name: 'WHATWG HTML §9.5.3 / §9.4: MessagePort and BroadcastChannel postMessage deliver asynchronously on the event loop',
+    async fn() {
+      const code = [
+        'const mc = new MessageChannel();',
+        'let ranPortSync = false;',
+        'mc.port2.onmessage = (ev) => {',
+        '  ranPortSync = true;',
+        '  document.getElementById("out").innerHTML = ev.data;',
+        '};',
+        'mc.port1.postMessage(location.hash.slice(1));',
+        'if (ranPortSync) eval(location.search);',
+        'const tx = new BroadcastChannel("async-bus");',
+        'const rx = new BroadcastChannel("async-bus");',
+        'let ranBcSync = false;',
+        'rx.onmessage = (ev) => {',
+        '  ranBcSync = true;',
+        '  document.getElementById("out2").innerHTML = ev.data;',
+        '};',
+        'tx.postMessage(location.hash.slice(1));',
+        'if (ranBcSync) eval(location.pathname);',
+      ].join('\n');
+      const trace = await analyze(code, { z3: false });
+      const sinks = trace.taintFlows.map(f => f.sink && f.sink.prop);
+      assert(sinks.includes('innerHTML'),
+        'queued MessagePort/BroadcastChannel postMessage must still deliver payload in callback fixpoint: ' + JSON.stringify(sinks));
+      assert(trace.taintFlows.some(f => f.source && f.source.some(s => s.label === 'url')),
+        'queued MessagePort/BroadcastChannel postMessage must propagate url taint');
+      assert(!sinks.includes('eval'),
+        'MessagePort/BroadcastChannel postMessage must not execute peer listeners synchronously: ' + JSON.stringify(sinks));
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -840,6 +840,14 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         }
       }
       if (callbacks.length !== nCallbacks) iterChanged = true;
+      if (!iterChanged) {
+        for (let ci = 0; ci < callbacks.length; ci++) {
+          if (callbacks[ci]._dirty || !walkedOnce.has(callbacks[ci])) {
+            iterChanged = true;
+            break;
+          }
+        }
+      }
       dirtyForPass = nextAllDirty ? null : nextDirty;
       if (!iterChanged) break;
     }

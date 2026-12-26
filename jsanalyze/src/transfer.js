@@ -1757,7 +1757,7 @@ const {
   'resolveDynRef', 'resolveOwnKeyRefToken',
   'raiseGeneratorThrow', 'recordDynamicOpaqueWrite', 'noteOpaquePropWrite', 'recordProtoPollutionWrite', 'recordSourceDelivery', 'replaceHeapCell',
   'resolveCallReturnViaDB', 'resolveProxyChain', 'serializeUrlSearchParamsValue',
-  'siteObjId', 'unwrapPromiseValue', 'valueStaysInJsonClosure', 'withPromiseBox', 'withSpreadTail',
+  'siteObjId', 'unwrapPromiseValue', 'valueStaysInJsonClosure', 'walkCallback', 'withPromiseBox', 'withSpreadTail',
   'wrapPromiseValue', 'writeHeapCell', 'writeHeapField', 'writePropCore',
 ])));
 

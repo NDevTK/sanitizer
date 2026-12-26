@@ -340,6 +340,13 @@ function createPromiseHelpers(deps, hooks) {
       for (const w of box.onFulfilled) if (w.cb) out.push(w.cb);
       for (const w of box.onRejected) if (w.cb) out.push(w.cb);
     }
+    if (ctx.events.channelMessages && ctx.events.channelMessages.size > 0) {
+      for (const msgList of ctx.events.channelMessages.values()) {
+        for (let mi = 0; mi < msgList.length; mi++) {
+          if (msgList[mi] && msgList[mi].evRef) out.push(msgList[mi].evRef);
+        }
+      }
+    }
     return out;
   }
 
