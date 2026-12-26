@@ -75031,7 +75031,7 @@ function createAlloc(deps) {
     return { kind, entries, hasTainted, fallbackLabel, chainIds, taintedLabels };
   }
 
-  async function applyAlloc(ctx, state, instr) {
+  function applyAlloc(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const allocTag = instr.kind === 'ClosureCell' ? 'cc' : (instr.kind === 'Class' ? 'cls' : 'a');
     const objId = siteObjId(ctx, state, instr, allocTag);
@@ -75078,6 +75078,60 @@ function createAlloc(deps) {
       }
     };
 
+    const applyNonSpreadObjEntry = (entry) => {
+      if (entry.kind === 'prop') {
+        const vv = D.getReg(state, entry.valReg);
+        markEscapedArgsValue(ctx, vv);
+        if (!entry.accessorKind && entry.key === '__proto__' && entry.isProtoSetter !== false) {
+          const pv = unwrapPromiseValue(vv);
+          const pSet = new Set();
+          let pUnknown = false;
+          let anyProto = false;
+          for (const v of D.disjunctVariants(pv)) {
+            if (v && v.kind === D.V.CONCRETE && v.value === null) {
+              pSet.add(null);
+              anyProto = true;
+            } else if (v && v.kind === D.V.OBJECT && v.objId) {
+              pSet.add(v.objId);
+              anyProto = true;
+            } else if (v && v.kind !== D.V.BOTTOM &&
+                !(v.kind === D.V.CONCRETE && (v.value === undefined || typeof v.value !== 'object'))) {
+              pUnknown = true;
+            }
+          }
+          if (anyProto) {
+            allocMeta.protoSet = pSet;
+            allocMeta.protoUnknown = pUnknown;
+          } else if (pUnknown) {
+            allocMeta.protoUnknown = true;
+          }
+          // Per ECMA-262 Annex B.3.1, `{ __proto__: primitive }` is a no-op
+          // and never creates an own `'__proto__'` property.
+          return;
+        }
+        setFieldOrAccessor(entry.key, vv, entry.accessorKind || null, false);
+      } else if (entry.kind === 'computed') {
+        const keyVal = D.getReg(state, entry.keyReg);
+        const valVal = D.getReg(state, entry.valReg);
+        markEscapedArgsValue(ctx, valVal);
+        if (keyVal && keyVal.kind === D.V.CONCRETE) {
+          setFieldOrAccessor(String(keyVal.value), valVal, entry.accessorKind || null, false);
+        } else if (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol') {
+          setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, entry.accessorKind || null);
+        } else if (keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
+          for (let ki = 0; ki < keyVal.values.length; ki++) {
+            setFieldOrAccessor(String(keyVal.values[ki]), valVal, entry.accessorKind || null, true);
+          }
+        } else {
+          meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
+          if (keyVal && keyVal.kind !== D.V.BOTTOM) {
+            meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, keyVal) : keyVal;
+          }
+          hasMeta = true;
+        }
+      }
+    };
+
     if (instr.meta) {
       for (const [k, reg] of instr.meta) {
         const mv = D.getReg(state, reg);
@@ -75087,68 +75141,15 @@ function createAlloc(deps) {
       }
     }
 
-    if (instr.entries && instr.kind === 'Object') {
-      // Exact source-order evaluation of `{ a: "safe", ...evil, [k]: v }`:
-      // later spreads overwrite earlier static keys, and later static/
-      // computed keys overwrite earlier spreads, matching JS semantics.
-      for (const entry of instr.entries) {
-        if (entry.kind === 'prop') {
-          const vv = D.getReg(state, entry.valReg);
-          markEscapedArgsValue(ctx, vv);
-          if (!entry.accessorKind && entry.key === '__proto__' && entry.isProtoSetter !== false) {
-            const pv = unwrapPromiseValue(vv);
-            const pSet = new Set();
-            let pUnknown = false;
-            let anyProto = false;
-            for (const v of D.disjunctVariants(pv)) {
-              if (v && v.kind === D.V.CONCRETE && v.value === null) {
-                pSet.add(null);
-                anyProto = true;
-              } else if (v && v.kind === D.V.OBJECT && v.objId) {
-                pSet.add(v.objId);
-                anyProto = true;
-              } else if (v && v.kind !== D.V.BOTTOM &&
-                  !(v.kind === D.V.CONCRETE && (v.value === undefined || typeof v.value !== 'object'))) {
-                pUnknown = true;
-              }
-            }
-            if (anyProto) {
-              allocMeta.protoSet = pSet;
-              allocMeta.protoUnknown = pUnknown;
-            } else if (pUnknown) {
-              allocMeta.protoUnknown = true;
-            }
-            // Per ECMA-262 Annex B.3.1, `{ __proto__: primitive }` is a no-op
-            // and never creates an own `'__proto__'` property.
-            continue;
-          }
-          setFieldOrAccessor(entry.key, vv, entry.accessorKind || null, false);
-        } else if (entry.kind === 'computed') {
-          const keyVal = D.getReg(state, entry.keyReg);
-          const valVal = D.getReg(state, entry.valReg);
-          markEscapedArgsValue(ctx, valVal);
-          if (keyVal && keyVal.kind === D.V.CONCRETE) {
-            setFieldOrAccessor(String(keyVal.value), valVal, entry.accessorKind || null, false);
-          } else if (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol') {
-            setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, entry.accessorKind || null);
-          } else if (keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
-            for (let ki = 0; ki < keyVal.values.length; ki++) {
-              setFieldOrAccessor(String(keyVal.values[ki]), valVal, entry.accessorKind || null, true);
-            }
-          } else {
-            meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
-            if (keyVal && keyVal.kind !== D.V.BOTTOM) {
-              meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, keyVal) : keyVal;
-            }
-            hasMeta = true;
-          }
-        } else if (entry.kind === 'spread') {
-          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
-          if (allocMeta.hasSymbols) hasSymbols = true;
-          if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
-        }
-      }
-    } else {
+    const hasEntrySpread = !!(instr.entries && instr.kind === 'Object' &&
+      instr.entries.some(e => e && e.kind === 'spread'));
+    const hasAsyncSpread = !!(
+      hasEntrySpread ||
+      (instr.kind === 'Object' && ((instr.spreads && instr.spreads.length > 0) || instr.restSource)) ||
+      (instr.kind === 'Array' && instr.spreads && instr.spreads.length > 0)
+    );
+
+    const applyStaticFieldsAndComputed = () => {
       if (instr.fields) {
         for (const [key, reg] of instr.fields) {
           const fv = D.getReg(state, reg);
@@ -75172,22 +75173,9 @@ function createAlloc(deps) {
           hasSetters = true;
         }
       }
-      // Object spread fallback (for manually constructed IR without `entries`):
-      // apply spreads and conservatively join any overlapping static keys.
-      if (instr.spreads && instr.kind === 'Object') {
-        const staticFields = Object.create(null);
-        for (const k in fields) staticFields[k] = fields[k];
-        for (const k in fields) delete fields[k];
-        for (const srcReg of instr.spreads) {
-          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
-        }
-        if (allocMeta.hasSymbols) hasSymbols = true;
-        if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
-        for (const k in staticFields) {
-          fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
-        }
-      }
-      // Computed keys fallback (when `entries` is absent).
+    };
+
+    const applyComputedFallback = () => {
       if (instr.computed && instr.kind === 'Object') {
         for (let ci = 0; ci < instr.computed.length; ci++) {
           const pair = instr.computed[ci];
@@ -75206,7 +75194,52 @@ function createAlloc(deps) {
           }
         }
       }
+    };
+
+    if (hasAsyncSpread) {
+      return (async () => {
+        if (instr.entries && instr.kind === 'Object') {
+          for (const entry of instr.entries) {
+            if (entry.kind === 'spread') {
+              state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
+              if (allocMeta.hasSymbols) hasSymbols = true;
+              if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
+            } else {
+              applyNonSpreadObjEntry(entry);
+            }
+          }
+        } else {
+          applyStaticFieldsAndComputed();
+          if (instr.spreads && instr.kind === 'Object') {
+            const staticFields = Object.create(null);
+            for (const k in fields) staticFields[k] = fields[k];
+            for (const k in fields) delete fields[k];
+            for (const srcReg of instr.spreads) {
+              state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
+            }
+            if (allocMeta.hasSymbols) hasSymbols = true;
+            if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
+            for (const k in staticFields) {
+              fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
+            }
+          }
+          applyComputedFallback();
+        }
+        return await finishAllocWithRestAndArraySpreadAsync();
+      })();
     }
+
+    if (instr.entries && instr.kind === 'Object') {
+      for (const entry of instr.entries) {
+        applyNonSpreadObjEntry(entry);
+      }
+    } else {
+      applyStaticFieldsAndComputed();
+      applyComputedFallback();
+    }
+    return finishAllocCell();
+
+    async function finishAllocWithRestAndArraySpreadAsync() {
 
     // Object rest destructuring: copy all own fields from the
     // source that are NOT in the restOmit set, and preserve any
@@ -75600,6 +75633,10 @@ function createAlloc(deps) {
         hasMeta = true;
       }
     }
+    return finishAllocCell();
+    }
+
+    function finishAllocCell() {
     // For class objects (kind='Class'), the typeName is the class
     // name so instances created via `new ClassName(...)` can
     // resolve their method lookups through the TypeDB (when the
@@ -75784,6 +75821,7 @@ function createAlloc(deps) {
     const newHeap = D.overlaySet(state.heap, targetObjId, finalCell);
     const newState = D.deriveState(state, { heap: newHeap, dynIdx: nextDynAfterAlloc(state.dynIdx) });
     return D.setReg(newState, instr.dest, ref);
+    }
   }
 
   function applyFunc(ctx, state, instr) {
@@ -83913,11 +83951,11 @@ function createEvalOps(deps) {
     materializeCustomIterable,
   } = createCoercionIter(deps);
 
-  async function applyBinOp(ctx, state, instr) {
-    let left = D.getReg(state, instr.left);
+  function applyBinOp(ctx, state, instr) {
+    const left = D.getReg(state, instr.left);
     const rawLeft = instr.left ? D.overlayGet(state.regs, instr.left) : undefined;
     const rawRight = instr.right ? D.overlayGet(state.regs, instr.right) : undefined;
-    let right = D.getReg(state, instr.right);
+    const right = D.getReg(state, instr.right);
     const loc = instrLoc(ctx, instr);
     const op = instr.operator;
     if ((rawLeft && rawLeft.kind === D.V.BOTTOM) ||
@@ -83939,55 +83977,62 @@ function createEvalOps(deps) {
       if (!instr.isPrivateIn && right && right.kind === D.V.OBJECT && right.objId) {
         const rCell = D.overlayGet(state.heap, right.objId);
         if (rCell && rCell.kind === 'Proxy') {
-          const chain = resolveProxyChain(state, right, 'has');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-            return D.setReg(state, instr.dest, D.bottom());
-          }
-          if (chain.revoked) state = markMayThrow(state);
-          let trapOut = null;
-          let trapKey = left || D.concrete(undefined, undefined, loc);
-          if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string' && typeof trapKey.value !== 'symbol') {
-            let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
-            if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
-              sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+          return (async () => {
+            let curSt = state;
+            let curRight = right;
+            const chain = resolveProxyChain(curSt, curRight, 'has');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              curSt = markDefiniteThrow(ctx, curSt, D.opaque([], 'TypeError', loc), loc);
+              return D.setReg(curSt, instr.dest, D.bottom());
             }
-            trapKey = sk;
-          } else if (trapKey.kind === D.V.ONE_OF && Array.isArray(trapKey.values) &&
-              trapKey.values.length > 0 && trapKey.values.every(x => typeof x !== 'symbol') &&
-              !trapKey.values.every(x => typeof x === 'string')) {
-            let sk = D.oneOf(trapKey.values.map(x => String(x)), 'string', loc, trapKey.labels);
-            if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
-              sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+            if (chain.revoked) curSt = markMayThrow(curSt);
+            let trapOut = null;
+            let trapKey = left || D.concrete(undefined, undefined, loc);
+            if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string' && typeof trapKey.value !== 'symbol') {
+              let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
+              if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
+                sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+              }
+              trapKey = sk;
+            } else if (trapKey.kind === D.V.ONE_OF && Array.isArray(trapKey.values) &&
+                trapKey.values.length > 0 && trapKey.values.every(x => typeof x !== 'symbol') &&
+                !trapKey.values.every(x => typeof x === 'string')) {
+              let sk = D.oneOf(trapKey.values.map(x => String(x)), 'string', loc, trapKey.labels);
+              if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
+                sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+              }
+              trapKey = sk;
+            } else if (trapKey.kind === D.V.INTERVAL) {
+              trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
+            } else if (trapKey.kind === D.V.OPAQUE && trapKey.typeName !== 'String' && trapKey.typeName !== 'Symbol' &&
+                (trapKey.jsonDecoded || trapKey.typeName === 'Number' || trapKey.typeName === 'Boolean' ||
+                 trapKey.typeName === 'BigInt')) {
+              trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
             }
-            trapKey = sk;
-          } else if (trapKey.kind === D.V.INTERVAL) {
-            trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
-          } else if (trapKey.kind === D.V.OPAQUE && trapKey.typeName !== 'String' && trapKey.typeName !== 'Symbol' &&
-              (trapKey.jsonDecoded || trapKey.typeName === 'Number' || trapKey.typeName === 'Boolean' ||
-               trapKey.typeName === 'BigInt')) {
-            trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
-          }
-          let anyTrapBottom = false;
-          for (const trEntry of chain.traps) {
-            const r = await invokeCalleeValue(ctx, state, instr, trEntry.trap, trEntry.handler, [trEntry.target, trapKey], loc);
-            state = r.state;
-            if (!r.value || r.value.kind === D.V.BOTTOM) { anyTrapBottom = true; continue; }
-            const tr = D.truthiness(r.value);
-            const outB = tr !== null
-              ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
-              : D.opaque(r.value && r.value.assumptionIds ? r.value.assumptionIds : [], 'Boolean', loc, r.value && r.value.labels);
-            trapOut = trapOut ? D.join(trapOut, outB, ctx.typeDB) : outB;
-          }
-          if (chain.targets.length === 0) {
-            return D.setReg(state, instr.dest, trapOut || (anyTrapBottom ? D.bottom() : D.opaque([], 'Boolean', loc)));
-          }
-          right = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
-          if (trapOut) {
-            const res = evalObjectHasKey(state, right, left, false, loc, ctx.typeDB, ctx);
-            const combined = res ? D.join(trapOut, res, ctx.typeDB) : D.opaque([], 'Boolean', loc);
-            return D.setReg(state, instr.dest, combined);
-          }
+            let anyTrapBottom = false;
+            for (const trEntry of chain.traps) {
+              const r = await invokeCalleeValue(ctx, curSt, instr, trEntry.trap, trEntry.handler, [trEntry.target, trapKey], loc);
+              curSt = r.state;
+              if (!r.value || r.value.kind === D.V.BOTTOM) { anyTrapBottom = true; continue; }
+              const tr = D.truthiness(r.value);
+              const outB = tr !== null
+                ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
+                : D.opaque(r.value && r.value.assumptionIds ? r.value.assumptionIds : [], 'Boolean', loc, r.value && r.value.labels);
+              trapOut = trapOut ? D.join(trapOut, outB, ctx.typeDB) : outB;
+            }
+            if (chain.targets.length === 0) {
+              return D.setReg(curSt, instr.dest, trapOut || (anyTrapBottom ? D.bottom() : D.opaque([], 'Boolean', loc)));
+            }
+            curRight = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
+            if (trapOut) {
+              const res = evalObjectHasKey(curSt, curRight, left, false, loc, ctx.typeDB, ctx);
+              const combined = res ? D.join(trapOut, res, ctx.typeDB) : D.opaque([], 'Boolean', loc);
+              return D.setReg(curSt, instr.dest, combined);
+            }
+            const inRes = evalObjectHasKey(curSt, curRight, left, true, loc, ctx.typeDB, ctx);
+            if (inRes) return D.setReg(curSt, instr.dest, inRes);
+            return applyBinOpPostCoerce(ctx, curSt, instr, left, curRight, loc, op);
+          })();
         }
       }
       if (instr.isPrivateIn && left && left.kind === D.V.CONCRETE && typeof left.value === 'string') {
@@ -84015,71 +84060,96 @@ function createEvalOps(deps) {
       }
       const inRes = evalObjectHasKey(state, right, left, !instr.isPrivateIn, loc, ctx.typeDB, ctx);
       if (inRes) return D.setReg(state, instr.dest, inRes);
+      return applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op);
     }
     if (op === 'instanceof') {
-      const rVars = D.disjunctVariants(unwrapPromiseValue(right));
-      let hasCustomHook = false;
-      let allCustomHook = rVars.length > 0;
-      let hookResult = null;
-      let anyHookBottom = false;
-      for (let ri = 0; ri < rVars.length; ri++) {
-        const rv = rVars[ri];
-        const symFn = rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.CLOSURE || rv.boundCall)
-          ? propLookupForVariant(ctx, state, rv, { propName: 'hasInstance', propKind: 'symbol' }, loc)
-          : null;
-        const callables = symFn
-          ? D.disjunctVariants(symFn).filter(v => v && (v.kind === D.V.CLOSURE || v.boundCall))
-          : [];
-        if (callables.length > 0) {
-          hasCustomHook = true;
-          for (let ci = 0; ci < callables.length; ci++) {
-            const hr = await invokeCalleeValue(ctx, state, instr, callables[ci], rv, [left], loc);
-            state = hr.state;
-            if (!hr.value || hr.value.kind === D.V.BOTTOM) { anyHookBottom = true; continue; }
-            const tr = D.truthiness(hr.value);
-            const bv = tr !== null
-              ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
-              : D.opaque([], 'Boolean', loc);
-            hookResult = hookResult ? D.join(hookResult, bv, ctx.typeDB) : bv;
+      return (async () => {
+        let curSt = state;
+        const rVars = D.disjunctVariants(unwrapPromiseValue(right));
+        let hasCustomHook = false;
+        let allCustomHook = rVars.length > 0;
+        let hookResult = null;
+        let anyHookBottom = false;
+        for (let ri = 0; ri < rVars.length; ri++) {
+          const rv = rVars[ri];
+          const symFn = rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.CLOSURE || rv.boundCall)
+            ? propLookupForVariant(ctx, curSt, rv, { propName: 'hasInstance', propKind: 'symbol' }, loc)
+            : null;
+          const callables = symFn
+            ? D.disjunctVariants(symFn).filter(v => v && (v.kind === D.V.CLOSURE || v.boundCall))
+            : [];
+          if (callables.length > 0) {
+            hasCustomHook = true;
+            for (let ci = 0; ci < callables.length; ci++) {
+              const hr = await invokeCalleeValue(ctx, curSt, instr, callables[ci], rv, [left], loc);
+              curSt = hr.state;
+              if (!hr.value || hr.value.kind === D.V.BOTTOM) { anyHookBottom = true; continue; }
+              const tr = D.truthiness(hr.value);
+              const bv = tr !== null
+                ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
+                : D.opaque([], 'Boolean', loc);
+              hookResult = hookResult ? D.join(hookResult, bv, ctx.typeDB) : bv;
+            }
+          } else {
+            allCustomHook = false;
           }
-        } else {
-          allCustomHook = false;
         }
-      }
-      if (hasCustomHook) {
-        if (allCustomHook && (hookResult || anyHookBottom)) return D.setReg(state, instr.dest, hookResult || D.bottom());
-        const io = await evalProtoInstanceof(ctx, state, left, right, loc, instr);
-        state = io.state;
-        if (io.threw && !hookResult) return D.setReg(state, instr.dest, D.bottom());
-        const combined = (io.value && hookResult) ? D.join(hookResult, io.value, ctx.typeDB) : (hookResult || io.value);
-        if (combined) return D.setReg(state, instr.dest, combined);
-      }
-      const io = await evalProtoInstanceof(ctx, state, left, right, loc, instr);
-      state = io.state;
-      if (io.threw) return D.setReg(state, instr.dest, D.bottom());
-      if (io.value) return D.setReg(state, instr.dest, io.value);
+        if (hasCustomHook) {
+          if (allCustomHook && (hookResult || anyHookBottom)) return D.setReg(curSt, instr.dest, hookResult || D.bottom());
+          const io = await evalProtoInstanceof(ctx, curSt, left, right, loc, instr);
+          curSt = io.state;
+          if (io.threw && !hookResult) return D.setReg(curSt, instr.dest, D.bottom());
+          const combined = (io.value && hookResult) ? D.join(hookResult, io.value, ctx.typeDB) : (hookResult || io.value);
+          if (combined) return D.setReg(curSt, instr.dest, combined);
+        }
+        const io = await evalProtoInstanceof(ctx, curSt, left, right, loc, instr);
+        curSt = io.state;
+        if (io.threw) return D.setReg(curSt, instr.dest, D.bottom());
+        if (io.value) return D.setReg(curSt, instr.dest, io.value);
+        return applyBinOpPostCoerce(ctx, curSt, instr, left, right, loc, op);
+      })();
     }
     // ECMA-262 implicit ToPrimitive coercions on Object operands:
     if (op === '+') {
-      const hint = instr.isTemplateConcat ? 'string' : 'default';
-      if (left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT)) {
-        const lr = await coerceObjectToPrimitive(ctx, state, instr, left, hint, loc);
-        state = lr.state; left = lr.value;
-      }
-      if (right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT)) {
-        const rr = await coerceObjectToPrimitive(ctx, state, instr, right, hint, loc);
-        state = rr.state; right = rr.value;
+      const needL = !!(left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT));
+      const needR = !!(right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT));
+      if (needL || needR) {
+        const hint = instr.isTemplateConcat ? 'string' : 'default';
+        return (async () => {
+          let curSt = state;
+          let l = left;
+          let r = right;
+          if (needL) {
+            const lr = await coerceObjectToPrimitive(ctx, curSt, instr, l, hint, loc);
+            curSt = lr.state; l = lr.value;
+          }
+          if (needR) {
+            const rr = await coerceObjectToPrimitive(ctx, curSt, instr, r, hint, loc);
+            curSt = rr.state; r = rr.value;
+          }
+          return applyBinOpPostCoerce(ctx, curSt, instr, l, r, loc, op);
+        })();
       }
     } else if (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
                op === '&' || op === '|' || op === '^' || op === '<<' || op === '>>' || op === '>>>' ||
                op === '<' || op === '<=' || op === '>' || op === '>=') {
-      if (left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT)) {
-        const lr = await coerceObjectToPrimitive(ctx, state, instr, left, 'number', loc);
-        state = lr.state; left = lr.value;
-      }
-      if (right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT)) {
-        const rr = await coerceObjectToPrimitive(ctx, state, instr, right, 'number', loc);
-        state = rr.state; right = rr.value;
+      const needL = !!(left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT));
+      const needR = !!(right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT));
+      if (needL || needR) {
+        return (async () => {
+          let curSt = state;
+          let l = left;
+          let r = right;
+          if (needL) {
+            const lr = await coerceObjectToPrimitive(ctx, curSt, instr, l, 'number', loc);
+            curSt = lr.state; l = lr.value;
+          }
+          if (needR) {
+            const rr = await coerceObjectToPrimitive(ctx, curSt, instr, r, 'number', loc);
+            curSt = rr.state; r = rr.value;
+          }
+          return applyBinOpPostCoerce(ctx, curSt, instr, l, r, loc, op);
+        })();
       }
     } else if ((op === '==' || op === '!=') &&
                !D.areSameValueRegs(ctx, state, instr.left, instr.right)) {
@@ -84114,15 +84184,24 @@ function createEvalOps(deps) {
       const lIsObj = hasCoercibleObj(left);
       const rIsObj = hasCoercibleObj(right);
       if (lIsObj && !rIsObj && isNonNullishPrim(right)) {
-        const lr = await coerceObjectToPrimitive(ctx, state, instr, left, 'default', loc);
-        state = lr.state; left = lr.value;
-        if (D.isDefiniteThrow(state)) return D.setReg(state, instr.dest, D.bottom());
-      } else if (rIsObj && !lIsObj && isNonNullishPrim(left)) {
-        const rr = await coerceObjectToPrimitive(ctx, state, instr, right, 'default', loc);
-        state = rr.state; right = rr.value;
-        if (D.isDefiniteThrow(state)) return D.setReg(state, instr.dest, D.bottom());
+        return (async () => {
+          const lr = await coerceObjectToPrimitive(ctx, state, instr, left, 'default', loc);
+          if (D.isDefiniteThrow(lr.state)) return D.setReg(lr.state, instr.dest, D.bottom());
+          return applyBinOpPostCoerce(ctx, lr.state, instr, lr.value, right, loc, op);
+        })();
+      }
+      if (rIsObj && !lIsObj && isNonNullishPrim(left)) {
+        return (async () => {
+          const rr = await coerceObjectToPrimitive(ctx, state, instr, right, 'default', loc);
+          if (D.isDefiniteThrow(rr.state)) return D.setReg(rr.state, instr.dest, D.bottom());
+          return applyBinOpPostCoerce(ctx, rr.state, instr, left, rr.value, loc, op);
+        })();
       }
     }
+    return applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op);
+  }
+
+  function applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op) {
     if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
         left && left.kind !== D.V.BOTTOM && right && right.kind !== D.V.BOTTOM &&
         D.areSameValueRegs(ctx, state, instr.left, instr.right)) {
@@ -84201,20 +84280,25 @@ function createEvalOps(deps) {
     return D.setReg(state, instr.dest, result);
   }
 
-  async function applyUnOp(ctx, state, instr) {
+  function applyUnOp(ctx, state, instr) {
     const rawOperand = instr.operand ? D.overlayGet(state.regs, instr.operand) : undefined;
     if (rawOperand && rawOperand.kind === D.V.BOTTOM) {
       return D.setReg(state, instr.dest, D.bottom());
     }
-    let operand = D.getReg(state, instr.operand);
+    const operand = D.getReg(state, instr.operand);
     const loc = instrLoc(ctx, instr);
     const op = instr.operator;
     if ((op === '+' || op === '-' || op === '~') &&
         operand && (operand.kind === D.V.OBJECT || operand.kind === D.V.DISJUNCT)) {
-      const cr = await coerceObjectToPrimitive(ctx, state, instr, operand, 'number', loc);
-      state = cr.state;
-      operand = cr.value;
+      return (async () => {
+        const cr = await coerceObjectToPrimitive(ctx, state, instr, operand, 'number', loc);
+        return applyUnOpPostCoerce(ctx, cr.state, instr, cr.value, loc, op);
+      })();
     }
+    return applyUnOpPostCoerce(ctx, state, instr, operand, loc, op);
+  }
+
+  function applyUnOpPostCoerce(ctx, state, instr, operand, loc, op) {
     if ((op === '+' || op === '-' || op === '~') && operand && operand.kind === D.V.DISJUNCT) {
       const vars = D.disjunctVariants(operand);
       let anyThrow = false;
@@ -122821,7 +122905,7 @@ function createCallbackHelpers(deps, hooks) {
   // Register `on*` event handler assignments (e.g. `window.onmessage = fn`,
   // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
   // Returns true if at least one closure handler was registered.
-  async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
+  function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
     if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
       return false;
     }
@@ -122858,19 +122942,21 @@ function createCallbackHelpers(deps, hooks) {
     // `onmessage = f`) run with `this` = window, which is the default.
     const targetIsGlobal = !!(targetVal && targetVal.domCell === 'dom:global:window');
     const platformThis = (targetVal && !targetIsGlobal) ? targetVal : null;
-    for (const target of resolvedCb.targets) {
-      const callOpts = {
-        native: target.native,
-        thisValue: target.hasBoundThis ? target.thisValue : platformThis,
-        boundArgs: target.boundArgs,
-        eventTarget: targetVal || null,
-      };
-      if (chanInfo && target.closure) {
-        await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
+    return (async () => {
+      for (const target of resolvedCb.targets) {
+        const callOpts = {
+          native: target.native,
+          thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+          boundArgs: target.boundArgs,
+          eventTarget: targetVal || null,
+        };
+        if (chanInfo && target.closure) {
+          await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
+        }
+        await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
       }
-      await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
-    }
-    return true;
+      return true;
+    })();
   }
 
 
@@ -138826,45 +138912,47 @@ function createDeleteProp(deps, hooks) {
     return deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind).state;
   }
 
-  async function deletePropWithProxy(ctx, state, instr, objVal, propName, weak, loc, propKind, keyVal) {
+  function deletePropWithProxy(ctx, state, instr, objVal, propName, weak, loc, propKind, keyVal) {
     if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId) {
       return { state, result: D.opaque([], 'Boolean', loc) };
     }
     const cell = D.overlayGet(state.heap, objVal.objId);
     if (cell && cell.kind === 'Proxy') {
-      const chain = resolveProxyChain(state, objVal, 'deleteProperty');
-      if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-        if (!weak) {
-          return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+      return (async () => {
+        const chain = resolveProxyChain(state, objVal, 'deleteProperty');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          if (!weak) {
+            return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+          }
+          return { state: markMayThrow(state), result: D.bottom() };
         }
-        return { state: markMayThrow(state), result: D.bottom() };
-      }
-      if (chain.revoked) state = markMayThrow(state);
-      const multi = weak || (chain.traps.length + chain.targets.length > 1);
-      let accRes = null;
-      for (const tr of chain.traps) {
-        const trapKey = propKind === 'symbol'
-          ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
-          : D.concrete(propName, 'string', loc);
-        const r = await invokeCalleeValue(
-          ctx, state, instr, tr.trap, tr.handler,
-          [tr.target, trapKey], loc
-        );
-        state = r.state;
-        const trBool = D.truthiness(r.value);
-        const resV = trBool === null
-          ? D.opaque([], 'Boolean', loc)
-          : D.concrete(trBool, 'boolean', loc);
-        if (trBool !== true) state = markMayThrow(state);
-        accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
-      }
-      for (const tgt of chain.targets) {
-        const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
-        state = dr.state;
-        if (dr.failed) state = markMayThrow(state);
-        accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
-      }
-      return { state, result: accRes || D.opaque([], 'Boolean', loc) };
+        if (chain.revoked) state = markMayThrow(state);
+        const multi = weak || (chain.traps.length + chain.targets.length > 1);
+        let accRes = null;
+        for (const tr of chain.traps) {
+          const trapKey = propKind === 'symbol'
+            ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
+            : D.concrete(propName, 'string', loc);
+          const r = await invokeCalleeValue(
+            ctx, state, instr, tr.trap, tr.handler,
+            [tr.target, trapKey], loc
+          );
+          state = r.state;
+          const trBool = D.truthiness(r.value);
+          const resV = trBool === null
+            ? D.opaque([], 'Boolean', loc)
+            : D.concrete(trBool, 'boolean', loc);
+          if (trBool !== true) state = markMayThrow(state);
+          accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+        }
+        for (const tgt of chain.targets) {
+          const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
+          state = dr.state;
+          if (dr.failed) state = markMayThrow(state);
+          accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
+        }
+        return { state, result: accRes || D.opaque([], 'Boolean', loc) };
+      })();
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
       if (ctx) {
@@ -138900,7 +138988,18 @@ function createDeleteProp(deps, hooks) {
     return replaceHeapCell(state, domCell, D.cellDeleteMeta(dcell, ...delKeys), false);
   }
 
-  async function applyDeleteProp(ctx, state, instr) {
+  function hasProxyVariant(state, variants) {
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (v && v.kind === D.V.OBJECT && v.objId) {
+        const vc = D.overlayGetRaw(state.heap, v.objId);
+        if (vc && vc.kind === 'Proxy') return true;
+      }
+    }
+    return false;
+  }
+
+  function applyDeleteProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
     if (!obj) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
@@ -138912,14 +139011,8 @@ function createDeleteProp(deps, hooks) {
     if (nullThrow === 'may') state = markMayThrow(state);
     const variants = D.disjunctVariants(obj);
     const weak = variants.length > 1;
-    let nextState = state;
-    let accRes = null;
-    for (const v of variants) {
-      if (v && v.kind === D.V.OBJECT) {
-        const r = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
-        nextState = r.state;
-        accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
-      } else if (v && v.kind === D.V.OPAQUE && v.domCell && instr.propKind !== 'symbol') {
+    const runVariantSync = (v, nextState, accRes) => {
+      if (v && v.kind === D.V.OPAQUE && v.domCell && instr.propKind !== 'symbol') {
         if (v.typeName === 'DOMStringMap') {
           nextState = domCellDeleteDatasetKey(nextState, v.domCell, instr.propName, weak, loc, ctx.typeDB);
           nextState = markDomAttrsDirty(nextState, v, instr.propName, false);
@@ -138948,6 +139041,41 @@ function createDeleteProp(deps, hooks) {
         const resV = D.opaque([], 'Boolean', loc);
         accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
+      return { state: nextState, accRes };
+    };
+    if (hasProxyVariant(state, variants)) {
+      return (async () => {
+        let nextState = state;
+        let accRes = null;
+        for (const v of variants) {
+          if (v && v.kind === D.V.OBJECT) {
+            const r = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+            nextState = r.state;
+            accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+          } else {
+            const sr = runVariantSync(v, nextState, accRes);
+            nextState = sr.state;
+            accRes = sr.accRes;
+          }
+        }
+        if (instr.dest != null) {
+          nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
+        }
+        return nextState;
+      })();
+    }
+    let nextState = state;
+    let accRes = null;
+    for (const v of variants) {
+      if (v && v.kind === D.V.OBJECT) {
+        const r = deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+        nextState = r.state;
+        accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+      } else {
+        const sr = runVariantSync(v, nextState, accRes);
+        nextState = sr.state;
+        accRes = sr.accRes;
+      }
     }
     if (instr.dest != null) {
       nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
@@ -138955,22 +139083,7 @@ function createDeleteProp(deps, hooks) {
     return nextState;
   }
 
-  async function applyDeleteIndex(ctx, state, instr) {
-    const loc = instrLoc(ctx, instr);
-    const obj = D.getReg(state, instr.object);
-    let key = D.getReg(state, instr.key);
-    if (!obj || !key) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
-    const nullThrow = receiverNullishThrowKind(obj);
-    if (nullThrow === 'definite') {
-      const st = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-      return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
-    }
-    if (nullThrow === 'may') state = markMayThrow(state);
-    if (key.kind === D.V.OBJECT && key.objId) {
-      const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-      state = kr.state;
-      if (kr.value) key = kr.value;
-    }
+  function applyDeleteIndexPostCoerce(ctx, state, instr, obj, key, loc) {
     const isSymKey = !!(key.kind === D.V.OPAQUE && key.typeName === 'Symbol');
     let propNames = null;
     if (isSymKey) {
@@ -138981,34 +139094,12 @@ function createDeleteProp(deps, hooks) {
       propNames = key.values.map(v => String(v));
     }
     const variants = D.disjunctVariants(obj);
+    const hasProxy = hasProxyVariant(state, variants);
     if (!propNames) {
-      let nextState = state;
-      let accRes = null;
-      for (const v of variants) {
+      const runNonProxyUnknownKey = (v, nextState) => {
         if (v && v.kind === D.V.OBJECT && v.objId) {
           const vc = D.overlayGet(nextState.heap, v.objId);
-          if (vc && vc.kind === 'Proxy') {
-            const chain = resolveProxyChain(nextState, v, 'deleteProperty');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              if (variants.length === 1) {
-                const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
-                return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
-              }
-              nextState = markMayThrow(nextState);
-              continue;
-            }
-            if (chain.revoked) nextState = markMayThrow(nextState);
-            const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
-            for (const tr of chain.traps) {
-              const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
-              nextState = r.state;
-              if (!r.value || r.value.kind === D.V.BOTTOM) continue;
-              const trBool = D.truthiness(r.value);
-              const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
-              if (trBool !== true) nextState = markMayThrow(nextState);
-              accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
-            }
-          } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
+          if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
           } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
             if (ctx) {
@@ -139062,23 +139153,59 @@ function createDeleteProp(deps, hooks) {
             ctx.opaque.arraySparseMutated = true;
           }
         }
+        return nextState;
+      };
+      if (hasProxy) {
+        return (async () => {
+          let nextState = state;
+          let accRes = null;
+          for (const v of variants) {
+            if (v && v.kind === D.V.OBJECT && v.objId) {
+              const vc = D.overlayGet(nextState.heap, v.objId);
+              if (vc && vc.kind === 'Proxy') {
+                const chain = resolveProxyChain(nextState, v, 'deleteProperty');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  if (variants.length === 1) {
+                    const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
+                    return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+                  }
+                  nextState = markMayThrow(nextState);
+                  continue;
+                }
+                if (chain.revoked) nextState = markMayThrow(nextState);
+                const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+                  nextState = r.state;
+                  if (!r.value || r.value.kind === D.V.BOTTOM) continue;
+                  const trBool = D.truthiness(r.value);
+                  const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
+                  if (trBool !== true) nextState = markMayThrow(nextState);
+                  accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+                }
+                continue;
+              }
+            }
+            nextState = runNonProxyUnknownKey(v, nextState);
+          }
+          if (instr.dest != null) {
+            nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
+          }
+          return nextState;
+        })();
+      }
+      let nextState = state;
+      for (const v of variants) {
+        nextState = runNonProxyUnknownKey(v, nextState);
       }
       if (instr.dest != null) {
-        nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
+        nextState = D.setReg(nextState, instr.dest, D.opaque([], 'Boolean', loc));
       }
       return nextState;
     }
     const weak = variants.length > 1 || propNames.length > 1 || (isSymKey && !key.symbolName);
-    let nextState = state;
-    let accRes = null;
-    for (const v of variants) {
-      if (v && v.kind === D.V.OBJECT) {
-        for (const pn of propNames) {
-          const r = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
-          nextState = r.state;
-          accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
-        }
-      } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
+    const runKnownNonObj = (v, nextState, accRes) => {
+      if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
         if (v.typeName === 'DOMStringMap') {
           for (const pn of propNames) {
             nextState = domCellDeleteDatasetKey(nextState, v.domCell, pn, weak, loc, ctx.typeDB);
@@ -139111,11 +139238,70 @@ function createDeleteProp(deps, hooks) {
         const resV = D.opaque([], 'Boolean', loc);
         accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
+      return { state: nextState, accRes };
+    };
+    if (hasProxy) {
+      return (async () => {
+        let nextState = state;
+        let accRes = null;
+        for (const v of variants) {
+          if (v && v.kind === D.V.OBJECT) {
+            for (const pn of propNames) {
+              const r = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+              nextState = r.state;
+              accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+            }
+          } else {
+            const sr = runKnownNonObj(v, nextState, accRes);
+            nextState = sr.state;
+            accRes = sr.accRes;
+          }
+        }
+        if (instr.dest != null) {
+          nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
+        }
+        return nextState;
+      })();
+    }
+    let nextState = state;
+    let accRes = null;
+    for (const v of variants) {
+      if (v && v.kind === D.V.OBJECT) {
+        for (const pn of propNames) {
+          const r = deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+          nextState = r.state;
+          accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+        }
+      } else {
+        const sr = runKnownNonObj(v, nextState, accRes);
+        nextState = sr.state;
+        accRes = sr.accRes;
+      }
     }
     if (instr.dest != null) {
       nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
     }
     return nextState;
+  }
+
+  function applyDeleteIndex(ctx, state, instr) {
+    const loc = instrLoc(ctx, instr);
+    const obj = D.getReg(state, instr.object);
+    const key = D.getReg(state, instr.key);
+    if (!obj || !key) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
+    const nullThrow = receiverNullishThrowKind(obj);
+    if (nullThrow === 'definite') {
+      const st = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+    }
+    if (nullThrow === 'may') state = markMayThrow(state);
+    if (key.kind === D.V.OBJECT && key.objId) {
+      return (async () => {
+        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+        return applyDeleteIndexPostCoerce(ctx, kr.state, instr, obj, kr.value || key, loc);
+      })();
+    }
+    return applyDeleteIndexPostCoerce(ctx, state, instr, obj, key, loc);
   }
 
   return {
@@ -144003,7 +144189,7 @@ function createGetProp(deps, hooks) {
     return effCw;
   }
 
-  async function applyGetProp(ctx, state, instr) {
+  function applyGetProp(ctx, state, instr) {
     if (ctx && instr && instr.propName === 'length' && instr.dest != null && !instr.propKind) {
       if (!ctx.frame.lenReadShrinkEpoch) ctx.frame.lenReadShrinkEpoch = new Map();
       ctx.frame.lenReadShrinkEpoch.set(instr.dest, ctx.epochs.arrShrink || 0);
@@ -144030,14 +144216,16 @@ function createGetProp(deps, hooks) {
         const thisVal = instr.superFallbackThis != null ? D.getReg(state, instr.superFallbackThis) : obj;
         const gClosures = accessorClosures(state, obj, 'get', instr.propName, propNs);
         if (gClosures.length > 0) {
-          let joined = null;
-          let curSt = state;
-          for (const fnVal of gClosures) {
-            const r = await invokeAccessor(ctx, curSt, fnVal, thisVal, [], loc);
-            curSt = r.state;
-            joined = joined ? D.join(joined, r.value) : r.value;
-          }
-          return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          return (async () => {
+            let joined = null;
+            let curSt = state;
+            for (const fnVal of gClosures) {
+              const r = await invokeAccessor(ctx, curSt, fnVal, thisVal, [], loc);
+              curSt = r.state;
+              joined = joined ? D.join(joined, r.value) : r.value;
+            }
+            return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          })();
         }
         const v = propLookupForVariant(ctx, state, obj, instr, loc);
         return D.setReg(state, instr.dest, v);
@@ -144056,8 +144244,10 @@ function createGetProp(deps, hooks) {
         if (matProto) {
           const matGetter = D.cellMapGet(matProto, instGetMap, instr.propName);
           if (matGetter !== undefined) {
-            const r = await invokeAccessor(ctx, state, matGetter, thisValForSuper, [], loc);
-            return D.setReg(r.state, instr.dest, r.value);
+            return (async () => {
+              const r = await invokeAccessor(ctx, state, matGetter, thisValForSuper, [], loc);
+              return D.setReg(r.state, instr.dest, r.value);
+            })();
           }
           const matMember = D.cellMapGet(matProto, instValMap, instr.propName);
           if (matMember !== undefined) {
@@ -144067,8 +144257,10 @@ function createGetProp(deps, hooks) {
         if (cell) {
           const protoGetter = D.cellMapGet(cell, protoGetMap, instr.propName);
           if (protoGetter !== undefined) {
-            const r = await invokeAccessor(ctx, state, protoGetter, thisValForSuper, [], loc);
-            return D.setReg(r.state, instr.dest, r.value);
+            return (async () => {
+              const r = await invokeAccessor(ctx, state, protoGetter, thisValForSuper, [], loc);
+              return D.setReg(r.state, instr.dest, r.value);
+            })();
           }
           const protoMember = D.cellMapGet(cell, protoValMap, instr.propName);
           if (protoMember !== undefined) {
@@ -144086,14 +144278,16 @@ function createGetProp(deps, hooks) {
         const fnProtoRef = D.objectRef(fnProtoId, 'Object', loc);
         const gClosures = accessorClosures(state, fnProtoRef, 'get', instr.propName, propNs);
         if (gClosures.length > 0) {
-          let joined = null;
-          let curSt = state;
-          for (const fnVal of gClosures) {
-            const r = await invokeAccessor(ctx, curSt, fnVal, thisValForSuper, [], loc);
-            curSt = r.state;
-            joined = joined ? D.join(joined, r.value) : r.value;
-          }
-          return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          return (async () => {
+            let joined = null;
+            let curSt = state;
+            for (const fnVal of gClosures) {
+              const r = await invokeAccessor(ctx, curSt, fnVal, thisValForSuper, [], loc);
+              curSt = r.state;
+              joined = joined ? D.join(joined, r.value) : r.value;
+            }
+            return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          })();
         }
         const fnProtoVal = propLookupForVariant(ctx, state, fnProtoRef, instr, loc);
         return D.setReg(state, instr.dest, fnProtoVal);
@@ -144235,101 +144429,103 @@ function createGetProp(deps, hooks) {
       }
     }
     if (hasSpecial) {
-      let joined = null;
-      let newState = state;
-      let anyRevokedDefThrow = false;
-      let anyVariantSucceeded = false;
-      for (const variant of variants) {
-        const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
-          ? D.overlayGet(newState.heap, variant.objId)
-          : null;
-        if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
-          const chain = resolveProxyChain(newState, variant, 'get');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            if (variants.length === 1) {
-              newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-              return D.setReg(newState, instr.dest, D.bottom());
-            }
-            anyRevokedDefThrow = true;
-            newState = markMayThrow(newState);
-            continue;
-          }
-          anyVariantSucceeded = true;
-          if (chain.revoked) newState = markMayThrow(newState);
-          for (const tr of chain.traps) {
-            const trapKey = propNs === 'symbol'
-              ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: instr.propName }))
-              : D.concrete(instr.propName, 'string', loc);
-            const r = await invokeCalleeValue(
-              ctx, newState, instr, tr.trap, tr.handler,
-              [tr.target, trapKey, tr.proxy], loc
-            );
-            newState = r.state;
-            if (r.value && r.value.kind !== D.V.BOTTOM) {
-              joined = joined ? D.join(joined, r.value) : r.value;
-            }
-          }
-          for (const tv of chain.targets) {
-            const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
-            if (tGetters.length > 0) {
-              for (const g of tGetters) {
-                const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
-                newState = r.state;
-                const v = r.value || D.concrete(undefined, undefined, loc);
-                if (v && v.kind !== D.V.BOTTOM) {
-                  const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-                  joined = joined ? D.join(joined, rv) : rv;
-                }
+      return (async () => {
+        let joined = null;
+        let newState = state;
+        let anyRevokedDefThrow = false;
+        let anyVariantSucceeded = false;
+        for (const variant of variants) {
+          const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
+            ? D.overlayGet(newState.heap, variant.objId)
+            : null;
+          if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
+            const chain = resolveProxyChain(newState, variant, 'get');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              if (variants.length === 1) {
+                newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                return D.setReg(newState, instr.dest, D.bottom());
               }
-              if (tGetters.mayMiss) {
+              anyRevokedDefThrow = true;
+              newState = markMayThrow(newState);
+              continue;
+            }
+            anyVariantSucceeded = true;
+            if (chain.revoked) newState = markMayThrow(newState);
+            for (const tr of chain.traps) {
+              const trapKey = propNs === 'symbol'
+                ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: instr.propName }))
+                : D.concrete(instr.propName, 'string', loc);
+              const r = await invokeCalleeValue(
+                ctx, newState, instr, tr.trap, tr.handler,
+                [tr.target, trapKey, tr.proxy], loc
+              );
+              newState = r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) {
+                joined = joined ? D.join(joined, r.value) : r.value;
+              }
+            }
+            for (const tv of chain.targets) {
+              const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
+              if (tGetters.length > 0) {
+                for (const g of tGetters) {
+                  const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
+                  newState = r.state;
+                  const v = r.value || D.concrete(undefined, undefined, loc);
+                  if (v && v.kind !== D.V.BOTTOM) {
+                    const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                    joined = joined ? D.join(joined, rv) : rv;
+                  }
+                }
+                if (tGetters.mayMiss) {
+                  const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+                  if (v && v.kind !== D.V.BOTTOM) {
+                    const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                    joined = joined ? D.join(joined, rv) : rv;
+                  }
+                }
+              } else {
                 const v = propLookupForVariant(ctx, newState, tv, instr, loc);
                 if (v && v.kind !== D.V.BOTTOM) {
                   const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                   joined = joined ? D.join(joined, rv) : rv;
                 }
               }
-            } else {
-              const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+            }
+            continue;
+          }
+          anyVariantSucceeded = true;
+          const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
+          if (getters.length > 0) {
+            for (const getter of getters) {
+              const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
+              newState = r.state;
+              const v = r.value || D.concrete(undefined, undefined, loc);
               if (v && v.kind !== D.V.BOTTOM) {
                 const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                 joined = joined ? D.join(joined, rv) : rv;
               }
             }
-          }
-          continue;
-        }
-        anyVariantSucceeded = true;
-        const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
-        if (getters.length > 0) {
-          for (const getter of getters) {
-            const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
-            newState = r.state;
-            const v = r.value || D.concrete(undefined, undefined, loc);
-            if (v && v.kind !== D.V.BOTTOM) {
-              const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-              joined = joined ? D.join(joined, rv) : rv;
+            if (getters.mayMiss) {
+              const v = propLookupForVariant(ctx, newState, variant, instr, loc);
+              if (v && v.kind !== D.V.BOTTOM) {
+                const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                joined = joined ? D.join(joined, rv) : rv;
+              }
             }
-          }
-          if (getters.mayMiss) {
+          } else {
             const v = propLookupForVariant(ctx, newState, variant, instr, loc);
             if (v && v.kind !== D.V.BOTTOM) {
               const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
               joined = joined ? D.join(joined, rv) : rv;
             }
           }
-        } else {
-          const v = propLookupForVariant(ctx, newState, variant, instr, loc);
-          if (v && v.kind !== D.V.BOTTOM) {
-            const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-            joined = joined ? D.join(joined, rv) : rv;
-          }
         }
-      }
-      if (!anyVariantSucceeded && anyRevokedDefThrow) {
-        newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-        return D.setReg(newState, instr.dest, D.bottom());
-      }
-      return D.setReg(newState, instr.dest, joined || D.bottom());
+        if (!anyVariantSucceeded && anyRevokedDefThrow) {
+          newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(newState, instr.dest, D.bottom());
+        }
+        return D.setReg(newState, instr.dest, joined || D.bottom());
+      })();
     }
     if (obj && obj.kind === D.V.DISJUNCT && variants.length !== rawVariants.length) {
       const vals = [];
@@ -148733,12 +148929,14 @@ function createSetProp(deps, hooks) {
     return false;
   }
 
-  async function coerceForStringSink(ctx, state, val, loc) {
+  function coerceForStringSink(ctx, state, val, loc) {
     if (!val || !D.disjunctVariants(val).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
       return { state, value: val };
     }
-    const r = await coerceObjectToPrimitive(ctx, state, implicitCallInstr(ctx, 'tostr'), val, 'string', loc);
-    return { state: r.state, value: (r.value && r.value.kind !== D.V.BOTTOM) ? r.value : val };
+    return (async () => {
+      const r = await coerceObjectToPrimitive(ctx, state, implicitCallInstr(ctx, 'tostr'), val, 'string', loc);
+      return { state: r.state, value: (r.value && r.value.kind !== D.V.BOTTOM) ? r.value : val };
+    })();
   }
 
   // Arguments of a call that the callee's TypeDB descriptor marks as
@@ -148870,7 +149068,7 @@ function createSetProp(deps, hooks) {
     return cur;
   }
 
-  async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
+  function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
     markEscapedArgsValue(ctx, val);
     obj = unwrapPromiseValue(obj);
     const effReceiver = receiverVal !== undefined ? unwrapPromiseValue(receiverVal) : null;
@@ -148962,81 +149160,66 @@ function createSetProp(deps, hooks) {
 
     // 3. Private field / accessor write (`obj.#x = val`):
     if (propKind === 'private') {
-      const handledBySetter = new Set();
+      let hasPrivSetter = false;
       for (const variant of variants) {
-        const setters = accessorClosures(state, variant, 'set', propName, 'private');
-        if (setters.length === 0) continue;
-        handledBySetter.add(variant);
-        for (const setter of setters) {
-          const r = await invokeAccessor(ctx, state, setter, variant, [val], loc);
-          state = r.state;
+        if (accessorClosures(state, variant, 'set', propName, 'private').length > 0) {
+          hasPrivSetter = true;
+          break;
         }
       }
-      let newState = state;
-      for (const variant of variants) {
-        if (handledBySetter.has(variant)) continue;
-        if (variant && variant.kind === D.V.OBJECT && variant.objId) {
-          const cell = D.overlayGet(newState.heap, variant.objId);
-          const oldVal = D.cellMapGet(cell, 'privates', propName);
-          const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapMap(newState, variant.objId, 'privates', propName, writeVal);
+      const writePrivFieldsSync = (st, handled) => {
+        let newState = st;
+        for (const variant of variants) {
+          if (handled && handled.has(variant)) continue;
+          if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+            const cell = D.overlayGet(newState.heap, variant.objId);
+            const oldVal = D.cellMapGet(cell, 'privates', propName);
+            const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+            newState = writeHeapMap(newState, variant.objId, 'privates', propName, writeVal);
+          }
         }
-      }
-      return newState;
+        return newState;
+      };
+      if (!hasPrivSetter) return writePrivFieldsSync(state, null);
+      return (async () => {
+        let curSt = state;
+        const handledBySetter = new Set();
+        for (const variant of variants) {
+          const setters = accessorClosures(curSt, variant, 'set', propName, 'private');
+          if (setters.length === 0) continue;
+          handledBySetter.add(variant);
+          for (const setter of setters) {
+            const r = await invokeAccessor(ctx, curSt, setter, variant, [val], loc);
+            curSt = r.state;
+          }
+        }
+        return writePrivFieldsSync(curSt, handledBySetter);
+      })();
     }
 
     // 4. Symbol-keyed property write (`obj[sym] = val`):
     if (propKind === 'symbol') {
-      const handledBySetter = new Set();
+      let symNeedsAsync = false;
       if (!defineOwnOnly) {
         for (const variant of variants) {
-          const setters = accessorClosures(state, variant, 'set', propName, 'symbol');
-          if (setters.length === 0) continue;
-          handledBySetter.add(variant);
-          for (const setter of setters) {
-            const r = await invokeAccessor(ctx, state, setter, effReceiver || variant, [val], loc);
-            state = r.state;
+          if (accessorClosures(state, variant, 'set', propName, 'symbol').length > 0) {
+            symNeedsAsync = true;
+            break;
+          }
+          if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+            if (effReceiver && effReceiver !== variant) { symNeedsAsync = true; break; }
+            const c = D.overlayGetRaw(state.heap, variant.objId);
+            if (c && c.kind === 'Proxy') { symNeedsAsync = true; break; }
           }
         }
       }
-      let newState = state;
-      for (const variant of variants) {
-        if (handledBySetter.has(variant)) continue;
+      const writeSymNonSpecialVariant = (newState, variant) => {
         if (variant && variant.kind === D.V.OBJECT && variant.objId) {
           const cell = D.overlayGet(newState.heap, variant.objId);
-          if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-            const chain = resolveProxyChain(newState, variant, 'set');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              if (variants.length === 1) {
-                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-              }
-              newState = markMayThrow(newState);
-              continue;
-            }
-            if (chain.revoked) newState = markMayThrow(newState);
-            const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-            for (const tr of chain.traps) {
-              const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
-              const r = await invokeCalleeValue(
-                ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                [tr.target, trapKey, val, effReceiver || tr.proxy], loc
-              );
-              newState = r.state;
-            }
-            for (const tgt of chain.targets) {
-              newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant);
-            }
-            continue;
-          }
-          if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-            newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true);
-            continue;
-          }
           if (cell) {
             const isExistingOwn = !!(cell.symbols && hasOwn(cell.symbols, propName));
             if (cell.frozen || (cell.nonExtensible && !isExistingOwn)) {
-              newState = markMayThrow(newState);
-              continue;
+              return markMayThrow(newState);
             }
           }
           if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:') && ctx) {
@@ -149044,25 +149227,27 @@ function createSetProp(deps, hooks) {
           }
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapMap(newState, variant.objId, 'symbols', propName, writeVal);
-        } else if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
+          return writeHeapMap(newState, variant.objId, 'symbols', propName, writeVal);
+        }
+        if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
           const cell = D.overlayGet(newState.heap, variant.fnCell);
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
-        } else if (variant && variant.kind === D.V.BOUND_METHOD) {
+          return writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
+        }
+        if (variant && variant.kind === D.V.BOUND_METHOD) {
           if (ctx) ctx.tamper.builtinProtoTouched = true;
           const bKey = boundMethodCellKey(variant);
           const cell = D.overlayGet(newState.heap, bKey);
           if (propName === 'any') {
             const prevAny = cell ? D.cellMeta(cell, 'anySymbol') : null;
-            newState = writeHeapMeta(newState, bKey, 'anySymbol', prevAny ? D.join(prevAny, val) : val);
-          } else {
-            const oldVal = D.cellMapGet(cell, 'symbols', propName);
-            const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-            newState = writeHeapMap(newState, bKey, 'symbols', propName, writeVal);
+            return writeHeapMeta(newState, bKey, 'anySymbol', prevAny ? D.join(prevAny, val) : val);
           }
-        } else if (variant && variant.kind === D.V.OPAQUE && ctx) {
+          const oldVal = D.cellMapGet(cell, 'symbols', propName);
+          const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+          return writeHeapMap(newState, bKey, 'symbols', propName, writeVal);
+        }
+        if (variant && variant.kind === D.V.OPAQUE && ctx) {
           let globalBuiltinCell = null;
           if (variant.typeName && variant.typeName.startsWith('Global')) {
             ctx.tamper.builtinProtoTouched = true;
@@ -149101,96 +149286,70 @@ function createSetProp(deps, hooks) {
             }
           }
         }
+        return newState;
+      };
+      if (symNeedsAsync) {
+        return (async () => {
+          let curSt = state;
+          const handledBySetter = new Set();
+          if (!defineOwnOnly) {
+            for (const variant of variants) {
+              const setters = accessorClosures(curSt, variant, 'set', propName, 'symbol');
+              if (setters.length === 0) continue;
+              handledBySetter.add(variant);
+              for (const setter of setters) {
+                const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [val], loc);
+                curSt = r.state;
+              }
+            }
+          }
+          let newState = curSt;
+          for (const variant of variants) {
+            if (handledBySetter.has(variant)) continue;
+            if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+              const cell = D.overlayGet(newState.heap, variant.objId);
+              if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+                const chain = resolveProxyChain(newState, variant, 'set');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  if (variants.length === 1) {
+                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                  }
+                  newState = markMayThrow(newState);
+                  continue;
+                }
+                if (chain.revoked) newState = markMayThrow(newState);
+                const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+                for (const tr of chain.traps) {
+                  const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
+                  const r = await invokeCalleeValue(
+                    ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                    [tr.target, trapKey, val, effReceiver || tr.proxy], loc
+                  );
+                  newState = r.state;
+                }
+                for (const tgt of chain.targets) {
+                  newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant);
+                }
+                continue;
+              }
+              if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+                newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true);
+                continue;
+              }
+            }
+            newState = writeSymNonSpecialVariant(newState, variant);
+          }
+          return newState;
+        })();
+      }
+      let newState = state;
+      for (const variant of variants) {
+        newState = writeSymNonSpecialVariant(newState, variant);
       }
       return newState;
     }
 
     // 5. Ordinary string property write:
-    // A host object's sink property receives the string form of the value.
-    if (typeof propName === 'string' && ctx.typeDB && TDB.propIsEverASink(ctx.typeDB, propName) &&
-        variants.some(v => v && v.kind === D.V.OPAQUE && v.typeName)) {
-      const coerced = await coerceForStringSink(ctx, state, val, loc);
-      state = coerced.state;
-      val = coerced.value;
-    }
-
-    // Setter path: `o.v = x` where `v` is an accessor runs the
-    // setter body with `x` bound to its parameter, so a sink
-    // inside the setter fires and any `this.…` the setter writes
-    // lands in the heap. Track which variants ran a setter so we
-    // do NOT fall through to `writeHeapField` and shadow the setter
-    // with a fake data property on subsequent writes.
-    const handledBySetter = new Set();
-    if (!defineOwnOnly) {
-      for (const variant of variants) {
-        const setters = accessorClosures(state, variant, 'set', propName, 'field');
-        if (setters.length === 0) continue;
-        if (!setters.mayMiss) handledBySetter.add(variant);
-        for (const setter of setters) {
-          const r = await invokeAccessor(ctx, state, setter, effReceiver || variant, [val], loc);
-          state = r.state;
-        }
-      }
-    }
-    // D11.1 completeness gate: any syntactic innerHTML /
-    // outerHTML / insertAdjacentHTML write the walker actually
-    // executed — regardless of whether the receiver resolved
-    // to a DOM type — lands in `ctx.walkedHtmlSites`.
-    if (ctx.walkedHtmlSites &&
-        (propName === 'innerHTML' ||
-         propName === 'outerHTML')) {
-      ctx.walkedHtmlSites.push({
-        kind:    propName,
-        pos:     loc.pos,
-        endPos:  loc.endPos,
-        file:    loc.file,
-      });
-    }
-    // Sink classification & trace observations: iterate over every
-    // receiver variant so a Disjunct of element types fires once
-    // per variant that has a sink descriptor for this property name.
-    let registeredOnHandler = false;
-    for (const variant of variants) {
-      maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc);
-      maybeRecordInnerHtmlAssignment(ctx, variant, propName, val, loc);
-      recordDomMutationForWrite(ctx, variant, propName, val, loc);
-      recordStringLiteralSetProp(ctx, variant, propName, val, loc);
-      if (variant) {
-        if (variant.typeNames && variant.typeNames.size > 0) {
-          for (const tn of D.allTypeNames(variant)) {
-            if (variant.kind === D.V.OPAQUE || isDomMutationType(ctx, tn)) {
-              if (await maybeRegisterOnEventHandler(ctx, state, tn, propName, val, loc, variant)) {
-                registeredOnHandler = true;
-              }
-            }
-          }
-        } else if (variant.kind === D.V.OPAQUE ||
-            (variant.typeName && isDomMutationType(ctx, variant.typeName))) {
-          if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc, variant)) {
-            registeredOnHandler = true;
-          }
-        }
-      }
-    }
-    // Tainted DOM state is also pooled, for reads that reach it by
-    // another route (see "DOM state reached by another route").
-    for (const variant of variants) {
-      if (isDomStateHolder(ctx, variant)) {
-        state = domPoolWrite(ctx, state, domPoolKindOfProp(variant, propName, false), val);
-        if (propCouldMutateDomAttrs(ctx.typeDB, variant, propName, false)) {
-          state = markDomAttrsDirty(state, variant, propName, false, val, ctx);
-        }
-      } else if (variant && variant.kind === D.V.OPAQUE &&
-          (variant.typeName === 'CSSStyleDeclaration' || variant.typeName === 'DOMTokenList' ||
-           variant.typeName === 'NamedNodeMap' || variant.typeName === 'Attr')) {
-        state = markDomAttrsDirty(state, variant, propName, false, val, ctx);
-      }
-    }
-    // Heap write: fan out over object-ref / domCell variants.
-    // Single variant uses strong update; multi-variant Disjuncts
-    // (or OneOf index keys) use weak update (`D.join(old, val)`)
-    // so writing `"safe"` through an aliased pointer never wipes
-    // existing taint on the other aliases.
     const inheritsObjectPrototype = (heap, startCell) => {
       if (!startCell) return true;
       if (startCell.nullProto) return false;
@@ -149220,76 +149379,199 @@ function createSetProp(deps, hooks) {
       return false;
     };
 
-    let newState = state;
-    for (const variant of variants) {
-      if (handledBySetter.has(variant)) continue;
-      if (variant && variant.kind === D.V.OBJECT) {
-        const cell = typeof propName === 'string'
-          ? D.overlayGetField(newState.heap, variant.objId, propName)
-          : D.overlayGet(newState.heap, variant.objId);
-        if (cell && typeof propName === 'string' &&
-            (cell.kind === 'Array' || variant.typeName === 'Array') &&
-            /^\d+$/.test(propName)) {
-          D.overlayGetField(newState.heap, variant.objId, 'length');
+    const runDomPoolWrites = (curSt, curVal) => {
+      for (const variant of variants) {
+        if (isDomStateHolder(ctx, variant)) {
+          curSt = domPoolWrite(ctx, curSt, domPoolKindOfProp(variant, propName, false), curVal);
+          if (propCouldMutateDomAttrs(ctx.typeDB, variant, propName, false)) {
+            curSt = markDomAttrsDirty(curSt, variant, propName, false, curVal, ctx);
+          }
+        } else if (variant && variant.kind === D.V.OPAQUE &&
+            (variant.typeName === 'CSSStyleDeclaration' || variant.typeName === 'DOMTokenList' ||
+             variant.typeName === 'NamedNodeMap' || variant.typeName === 'Attr')) {
+          curSt = markDomAttrsDirty(curSt, variant, propName, false, curVal, ctx);
         }
-        if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-          const chain = resolveProxyChain(newState, variant, 'set');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            if (variants.length === 1) {
-              return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+      }
+      return curSt;
+    };
+
+    const needSinkCoerce = !!(typeof propName === 'string' && ctx.typeDB &&
+      TDB.propIsEverASink(ctx.typeDB, propName) &&
+      variants.some(v => v && v.kind === D.V.OPAQUE && v.typeName) &&
+      val && D.disjunctVariants(val).some(v => v && v.kind === D.V.OBJECT && v.objId));
+    let hasFieldSetter = false;
+    if (!defineOwnOnly) {
+      for (const variant of variants) {
+        if (accessorClosures(state, variant, 'set', propName, 'field').length > 0) {
+          hasFieldSetter = true;
+          break;
+        }
+      }
+    }
+    const isOnPropName = typeof propName === 'string' && propName.length > 2 && propName.startsWith('on');
+    let mayRegisterOn = false;
+    if (isOnPropName) {
+      for (const variant of variants) {
+        if (variant && (variant.kind === D.V.OPAQUE ||
+            (variant.typeNames && variant.typeNames.size > 0) ||
+            (variant.typeName && isDomMutationType(ctx, variant.typeName)))) {
+          mayRegisterOn = true;
+          break;
+        }
+      }
+    }
+    let hasProxyOrEffRecv = false;
+    if (!defineOwnOnly) {
+      for (const variant of variants) {
+        if (variant && variant.kind === D.V.OBJECT) {
+          if (effReceiver && effReceiver !== variant) { hasProxyOrEffRecv = true; break; }
+          const c = D.overlayGetRaw(state.heap, variant.objId);
+          if (c && c.kind === 'Proxy') { hasProxyOrEffRecv = true; break; }
+        }
+      }
+    }
+
+    if (needSinkCoerce || hasFieldSetter || mayRegisterOn || hasProxyOrEffRecv) {
+      return (async () => {
+        let curSt = state;
+        let curVal = val;
+        if (needSinkCoerce) {
+          const coerced = await coerceForStringSink(ctx, curSt, curVal, loc);
+          curSt = coerced.state;
+          curVal = coerced.value;
+        }
+        const handledBySetter = new Set();
+        if (!defineOwnOnly && hasFieldSetter) {
+          for (const variant of variants) {
+            const setters = accessorClosures(curSt, variant, 'set', propName, 'field');
+            if (setters.length === 0) continue;
+            if (!setters.mayMiss) handledBySetter.add(variant);
+            for (const setter of setters) {
+              const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [curVal], loc);
+              curSt = r.state;
             }
-            newState = markMayThrow(newState);
-            continue;
           }
-          if (chain.revoked) newState = markMayThrow(newState);
-          const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-          for (const tr of chain.traps) {
-            const r = await invokeCalleeValue(
-              ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-              [tr.target, D.concrete(propName, 'string', loc), val, effReceiver || tr.proxy], loc
-            );
-            newState = r.state;
-          }
-          if (propName === '__proto__' && chain.traps.length === 0) {
-            const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
-            if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
-              if (variants.length === 1) {
-                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+        }
+        if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
+          ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+        }
+        let registeredOnHandler = false;
+        for (const variant of variants) {
+          maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
+          maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
+          recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
+          recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
+          if (isOnPropName && variant) {
+            if (variant.typeNames && variant.typeNames.size > 0) {
+              for (const tn of D.allTypeNames(variant)) {
+                if (variant.kind === D.V.OPAQUE || isDomMutationType(ctx, tn)) {
+                  if (await maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
+                    registeredOnHandler = true;
+                  }
+                }
               }
-              newState = markMayThrow(newState);
+            } else if (variant.kind === D.V.OPAQUE ||
+                (variant.typeName && isDomMutationType(ctx, variant.typeName))) {
+              if (await maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
+                registeredOnHandler = true;
+              }
+            }
+          }
+        }
+        curSt = runDomPoolWrites(curSt, curVal);
+        let newState = curSt;
+        for (const variant of variants) {
+          if (handledBySetter.has(variant)) continue;
+          if (variant && variant.kind === D.V.OBJECT) {
+            const cell = typeof propName === 'string'
+              ? D.overlayGetField(newState.heap, variant.objId, propName)
+              : D.overlayGet(newState.heap, variant.objId);
+            if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+              const chain = resolveProxyChain(newState, variant, 'set');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                if (variants.length === 1) {
+                  return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                }
+                newState = markMayThrow(newState);
+                continue;
+              }
+              if (chain.revoked) newState = markMayThrow(newState);
+              const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(
+                  ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                  [tr.target, D.concrete(propName, 'string', loc), curVal, effReceiver || tr.proxy], loc
+                );
+                newState = r.state;
+              }
+              if (propName === '__proto__' && chain.traps.length === 0) {
+                const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
+                if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
+                  if (variants.length === 1) {
+                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                  }
+                  newState = markMayThrow(newState);
+                  continue;
+                }
+                if (protoChain.revoked) newState = markMayThrow(newState);
+                const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
+                for (const tr of protoChain.traps) {
+                  const r = await invokeCalleeValue(
+                    ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
+                    [tr.target, curVal], loc
+                  );
+                  newState = r.state;
+                }
+                for (const tgt of protoChain.targets) {
+                  newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, pMulti, undefined, effReceiver || undefined);
+                }
+                continue;
+              }
+              for (const tgt of chain.targets) {
+                newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, multi, undefined, effReceiver || variant);
+              }
               continue;
             }
-            if (protoChain.revoked) newState = markMayThrow(newState);
-            const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
-            for (const tr of protoChain.traps) {
-              const r = await invokeCalleeValue(
-                ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
-                [tr.target, val], loc
-              );
-              newState = r.state;
+            if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+              newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, curVal, loc, useWeak, false);
+              continue;
             }
-            for (const tgt of protoChain.targets) {
-              newState = await writePropCore(ctx, newState, tgt, propName, val, loc, pMulti, undefined, effReceiver || undefined);
-            }
-            continue;
           }
-          for (const tgt of chain.targets) {
-            newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, undefined, effReceiver || variant);
+          newState = writeOrdinaryVariantsSync(newState, curVal, null, registeredOnHandler, [variant]);
+        }
+        return newState;
+      })();
+    }
+
+    if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
+      ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+    }
+    for (const variant of variants) {
+      maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc);
+      maybeRecordInnerHtmlAssignment(ctx, variant, propName, val, loc);
+      recordDomMutationForWrite(ctx, variant, propName, val, loc);
+      recordStringLiteralSetProp(ctx, variant, propName, val, loc);
+    }
+    state = runDomPoolWrites(state, val);
+    return writeOrdinaryVariantsSync(state, val, null, false, variants);
+
+    function writeOrdinaryVariantsSync(newState, val, handledBySetter, registeredOnHandler, varList) {
+      for (const variant of varList) {
+        if (handledBySetter && handledBySetter.has(variant)) continue;
+        if (variant && variant.kind === D.V.OBJECT) {
+          const cell = typeof propName === 'string'
+            ? D.overlayGetField(newState.heap, variant.objId, propName)
+            : D.overlayGet(newState.heap, variant.objId);
+          if (cell && typeof propName === 'string' &&
+              (cell.kind === 'Array' || variant.typeName === 'Array') &&
+              /^\d+$/.test(propName)) {
+            D.overlayGetField(newState.heap, variant.objId, 'length');
           }
-          continue;
-        }
-        // Per ECMA-262 §10.1.9.2, when `Reflect.set(target, k, v, receiver)` finds
-        // no setter on `target`, the own data property write lands on `receiver`
-        // via `Receiver.[[DefineOwnProperty]]` (not `Receiver.[[Set]]`).
-        if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-          newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, false);
-          continue;
-        }
-        // `o.__proto__ = p` invokes `Object.prototype.__proto__` setter when `o`
-        // inherits from `Object.prototype` (updating `[[Prototype]]` for Object/null
-        // values and ignoring primitives), while creating a regular own data
-        // property on `Object.create(null)` or when shadowed by an own `__proto__`.
-        if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
+          // `o.__proto__ = p` invokes `Object.prototype.__proto__` setter when `o`
+          // inherits from `Object.prototype` (updating `[[Prototype]]` for Object/null
+          // values and ignoring primitives), while creating a regular own data
+          // property on `Object.create(null)` or when shadowed by an own `__proto__`.
+          if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
           if (cell && (cell.frozen || cell.nonExtensible)) {
             newState = markMayThrow(newState);
             continue;
@@ -150067,10 +150349,11 @@ function createSetProp(deps, hooks) {
         }
       }
     }
-    return newState;
+      return newState;
+    }
   }
 
-  async function applySetProp(ctx, state, instr) {
+  function applySetProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
     const val = D.getReg(state, instr.value);
@@ -150082,7 +150365,7 @@ function createSetProp(deps, hooks) {
     if (!instr.propKind) {
       for (const ov of D.disjunctVariants(obj)) globalVarAliasGap(ctx, ov, instr.propName, loc, true);
     }
-    return await writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
+    return writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
   }
 
   function isPurelyNumericKeyMeta(keyMetaVal) {
@@ -150183,7 +150466,7 @@ function createSetProp(deps, hooks) {
     return cur;
   }
 
-  async function applySetGlobal(ctx, state, instr) {
+  function applySetGlobal(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const val = D.getReg(state, instr.value);
     const db = ctx.typeDB;
@@ -150194,11 +150477,17 @@ function createSetProp(deps, hooks) {
       }
       recordStringLiteralSetProp(ctx, { typeName: 'Window' }, instr.name, val, loc);
     }
-    await maybeRegisterOnEventHandler(ctx, state, 'Window', instr.name, val, loc);
-    markEscapedObjIds(ctx, val);
-    state = markMayThrow(state);
-    state = writeHeapField(state, 'dom:global:window', instr.name, val);
-    return state;
+    const finishSetGlobal = () => {
+      markEscapedObjIds(ctx, val);
+      state = markMayThrow(state);
+      state = writeHeapField(state, 'dom:global:window', instr.name, val);
+      return state;
+    };
+    const regRes = maybeRegisterOnEventHandler(ctx, state, 'Window', instr.name, val, loc);
+    if (regRes && typeof regRes.then === 'function') {
+      return regRes.then(finishSetGlobal);
+    }
+    return finishSetGlobal();
   }
 
   return {

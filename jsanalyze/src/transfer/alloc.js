@@ -515,7 +515,7 @@ function createAlloc(deps) {
     return { kind, entries, hasTainted, fallbackLabel, chainIds, taintedLabels };
   }
 
-  async function applyAlloc(ctx, state, instr) {
+  function applyAlloc(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const allocTag = instr.kind === 'ClosureCell' ? 'cc' : (instr.kind === 'Class' ? 'cls' : 'a');
     const objId = siteObjId(ctx, state, instr, allocTag);
@@ -562,6 +562,60 @@ function createAlloc(deps) {
       }
     };
 
+    const applyNonSpreadObjEntry = (entry) => {
+      if (entry.kind === 'prop') {
+        const vv = D.getReg(state, entry.valReg);
+        markEscapedArgsValue(ctx, vv);
+        if (!entry.accessorKind && entry.key === '__proto__' && entry.isProtoSetter !== false) {
+          const pv = unwrapPromiseValue(vv);
+          const pSet = new Set();
+          let pUnknown = false;
+          let anyProto = false;
+          for (const v of D.disjunctVariants(pv)) {
+            if (v && v.kind === D.V.CONCRETE && v.value === null) {
+              pSet.add(null);
+              anyProto = true;
+            } else if (v && v.kind === D.V.OBJECT && v.objId) {
+              pSet.add(v.objId);
+              anyProto = true;
+            } else if (v && v.kind !== D.V.BOTTOM &&
+                !(v.kind === D.V.CONCRETE && (v.value === undefined || typeof v.value !== 'object'))) {
+              pUnknown = true;
+            }
+          }
+          if (anyProto) {
+            allocMeta.protoSet = pSet;
+            allocMeta.protoUnknown = pUnknown;
+          } else if (pUnknown) {
+            allocMeta.protoUnknown = true;
+          }
+          // Per ECMA-262 Annex B.3.1, `{ __proto__: primitive }` is a no-op
+          // and never creates an own `'__proto__'` property.
+          return;
+        }
+        setFieldOrAccessor(entry.key, vv, entry.accessorKind || null, false);
+      } else if (entry.kind === 'computed') {
+        const keyVal = D.getReg(state, entry.keyReg);
+        const valVal = D.getReg(state, entry.valReg);
+        markEscapedArgsValue(ctx, valVal);
+        if (keyVal && keyVal.kind === D.V.CONCRETE) {
+          setFieldOrAccessor(String(keyVal.value), valVal, entry.accessorKind || null, false);
+        } else if (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol') {
+          setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, entry.accessorKind || null);
+        } else if (keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
+          for (let ki = 0; ki < keyVal.values.length; ki++) {
+            setFieldOrAccessor(String(keyVal.values[ki]), valVal, entry.accessorKind || null, true);
+          }
+        } else {
+          meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
+          if (keyVal && keyVal.kind !== D.V.BOTTOM) {
+            meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, keyVal) : keyVal;
+          }
+          hasMeta = true;
+        }
+      }
+    };
+
     if (instr.meta) {
       for (const [k, reg] of instr.meta) {
         const mv = D.getReg(state, reg);
@@ -571,68 +625,15 @@ function createAlloc(deps) {
       }
     }
 
-    if (instr.entries && instr.kind === 'Object') {
-      // Exact source-order evaluation of `{ a: "safe", ...evil, [k]: v }`:
-      // later spreads overwrite earlier static keys, and later static/
-      // computed keys overwrite earlier spreads, matching JS semantics.
-      for (const entry of instr.entries) {
-        if (entry.kind === 'prop') {
-          const vv = D.getReg(state, entry.valReg);
-          markEscapedArgsValue(ctx, vv);
-          if (!entry.accessorKind && entry.key === '__proto__' && entry.isProtoSetter !== false) {
-            const pv = unwrapPromiseValue(vv);
-            const pSet = new Set();
-            let pUnknown = false;
-            let anyProto = false;
-            for (const v of D.disjunctVariants(pv)) {
-              if (v && v.kind === D.V.CONCRETE && v.value === null) {
-                pSet.add(null);
-                anyProto = true;
-              } else if (v && v.kind === D.V.OBJECT && v.objId) {
-                pSet.add(v.objId);
-                anyProto = true;
-              } else if (v && v.kind !== D.V.BOTTOM &&
-                  !(v.kind === D.V.CONCRETE && (v.value === undefined || typeof v.value !== 'object'))) {
-                pUnknown = true;
-              }
-            }
-            if (anyProto) {
-              allocMeta.protoSet = pSet;
-              allocMeta.protoUnknown = pUnknown;
-            } else if (pUnknown) {
-              allocMeta.protoUnknown = true;
-            }
-            // Per ECMA-262 Annex B.3.1, `{ __proto__: primitive }` is a no-op
-            // and never creates an own `'__proto__'` property.
-            continue;
-          }
-          setFieldOrAccessor(entry.key, vv, entry.accessorKind || null, false);
-        } else if (entry.kind === 'computed') {
-          const keyVal = D.getReg(state, entry.keyReg);
-          const valVal = D.getReg(state, entry.valReg);
-          markEscapedArgsValue(ctx, valVal);
-          if (keyVal && keyVal.kind === D.V.CONCRETE) {
-            setFieldOrAccessor(String(keyVal.value), valVal, entry.accessorKind || null, false);
-          } else if (keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol') {
-            setSymbolOrAccessor(keyVal.symbolName || 'any', valVal, entry.accessorKind || null);
-          } else if (keyVal && keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values)) {
-            for (let ki = 0; ki < keyVal.values.length; ki++) {
-              setFieldOrAccessor(String(keyVal.values[ki]), valVal, entry.accessorKind || null, true);
-            }
-          } else {
-            meta.computedWrite = meta.computedWrite ? D.join(meta.computedWrite, valVal) : valVal;
-            if (keyVal && keyVal.kind !== D.V.BOTTOM) {
-              meta.computedWriteKey = meta.computedWriteKey ? D.join(meta.computedWriteKey, keyVal) : keyVal;
-            }
-            hasMeta = true;
-          }
-        } else if (entry.kind === 'spread') {
-          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
-          if (allocMeta.hasSymbols) hasSymbols = true;
-          if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
-        }
-      }
-    } else {
+    const hasEntrySpread = !!(instr.entries && instr.kind === 'Object' &&
+      instr.entries.some(e => e && e.kind === 'spread'));
+    const hasAsyncSpread = !!(
+      hasEntrySpread ||
+      (instr.kind === 'Object' && ((instr.spreads && instr.spreads.length > 0) || instr.restSource)) ||
+      (instr.kind === 'Array' && instr.spreads && instr.spreads.length > 0)
+    );
+
+    const applyStaticFieldsAndComputed = () => {
       if (instr.fields) {
         for (const [key, reg] of instr.fields) {
           const fv = D.getReg(state, reg);
@@ -656,22 +657,9 @@ function createAlloc(deps) {
           hasSetters = true;
         }
       }
-      // Object spread fallback (for manually constructed IR without `entries`):
-      // apply spreads and conservatively join any overlapping static keys.
-      if (instr.spreads && instr.kind === 'Object') {
-        const staticFields = Object.create(null);
-        for (const k in fields) staticFields[k] = fields[k];
-        for (const k in fields) delete fields[k];
-        for (const srcReg of instr.spreads) {
-          state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
-        }
-        if (allocMeta.hasSymbols) hasSymbols = true;
-        if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
-        for (const k in staticFields) {
-          fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
-        }
-      }
-      // Computed keys fallback (when `entries` is absent).
+    };
+
+    const applyComputedFallback = () => {
       if (instr.computed && instr.kind === 'Object') {
         for (let ci = 0; ci < instr.computed.length; ci++) {
           const pair = instr.computed[ci];
@@ -690,7 +678,52 @@ function createAlloc(deps) {
           }
         }
       }
+    };
+
+    if (hasAsyncSpread) {
+      return (async () => {
+        if (instr.entries && instr.kind === 'Object') {
+          for (const entry of instr.entries) {
+            if (entry.kind === 'spread') {
+              state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, entry.reg), allocMeta, loc, symbols);
+              if (allocMeta.hasSymbols) hasSymbols = true;
+              if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
+            } else {
+              applyNonSpreadObjEntry(entry);
+            }
+          }
+        } else {
+          applyStaticFieldsAndComputed();
+          if (instr.spreads && instr.kind === 'Object') {
+            const staticFields = Object.create(null);
+            for (const k in fields) staticFields[k] = fields[k];
+            for (const k in fields) delete fields[k];
+            for (const srcReg of instr.spreads) {
+              state = await applyObjectSpreadIntoFields(ctx, state, fields, meta, D.getReg(state, srcReg), allocMeta, loc, symbols);
+            }
+            if (allocMeta.hasSymbols) hasSymbols = true;
+            if (meta.opaqueSource || meta.any || meta.computedWrite || meta.computedWriteKey || meta.restOmit) hasMeta = true;
+            for (const k in staticFields) {
+              fields[k] = fields[k] !== undefined ? D.join(fields[k], staticFields[k]) : staticFields[k];
+            }
+          }
+          applyComputedFallback();
+        }
+        return await finishAllocWithRestAndArraySpreadAsync();
+      })();
     }
+
+    if (instr.entries && instr.kind === 'Object') {
+      for (const entry of instr.entries) {
+        applyNonSpreadObjEntry(entry);
+      }
+    } else {
+      applyStaticFieldsAndComputed();
+      applyComputedFallback();
+    }
+    return finishAllocCell();
+
+    async function finishAllocWithRestAndArraySpreadAsync() {
 
     // Object rest destructuring: copy all own fields from the
     // source that are NOT in the restOmit set, and preserve any
@@ -1084,6 +1117,10 @@ function createAlloc(deps) {
         hasMeta = true;
       }
     }
+    return finishAllocCell();
+    }
+
+    function finishAllocCell() {
     // For class objects (kind='Class'), the typeName is the class
     // name so instances created via `new ClassName(...)` can
     // resolve their method lookups through the TypeDB (when the
@@ -1268,6 +1305,7 @@ function createAlloc(deps) {
     const newHeap = D.overlaySet(state.heap, targetObjId, finalCell);
     const newState = D.deriveState(state, { heap: newHeap, dynIdx: nextDynAfterAlloc(state.dynIdx) });
     return D.setReg(newState, instr.dest, ref);
+    }
   }
 
   function applyFunc(ctx, state, instr) {

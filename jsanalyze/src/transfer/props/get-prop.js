@@ -73,7 +73,7 @@ function createGetProp(deps, hooks) {
     return effCw;
   }
 
-  async function applyGetProp(ctx, state, instr) {
+  function applyGetProp(ctx, state, instr) {
     if (ctx && instr && instr.propName === 'length' && instr.dest != null && !instr.propKind) {
       if (!ctx.frame.lenReadShrinkEpoch) ctx.frame.lenReadShrinkEpoch = new Map();
       ctx.frame.lenReadShrinkEpoch.set(instr.dest, ctx.epochs.arrShrink || 0);
@@ -100,14 +100,16 @@ function createGetProp(deps, hooks) {
         const thisVal = instr.superFallbackThis != null ? D.getReg(state, instr.superFallbackThis) : obj;
         const gClosures = accessorClosures(state, obj, 'get', instr.propName, propNs);
         if (gClosures.length > 0) {
-          let joined = null;
-          let curSt = state;
-          for (const fnVal of gClosures) {
-            const r = await invokeAccessor(ctx, curSt, fnVal, thisVal, [], loc);
-            curSt = r.state;
-            joined = joined ? D.join(joined, r.value) : r.value;
-          }
-          return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          return (async () => {
+            let joined = null;
+            let curSt = state;
+            for (const fnVal of gClosures) {
+              const r = await invokeAccessor(ctx, curSt, fnVal, thisVal, [], loc);
+              curSt = r.state;
+              joined = joined ? D.join(joined, r.value) : r.value;
+            }
+            return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          })();
         }
         const v = propLookupForVariant(ctx, state, obj, instr, loc);
         return D.setReg(state, instr.dest, v);
@@ -126,8 +128,10 @@ function createGetProp(deps, hooks) {
         if (matProto) {
           const matGetter = D.cellMapGet(matProto, instGetMap, instr.propName);
           if (matGetter !== undefined) {
-            const r = await invokeAccessor(ctx, state, matGetter, thisValForSuper, [], loc);
-            return D.setReg(r.state, instr.dest, r.value);
+            return (async () => {
+              const r = await invokeAccessor(ctx, state, matGetter, thisValForSuper, [], loc);
+              return D.setReg(r.state, instr.dest, r.value);
+            })();
           }
           const matMember = D.cellMapGet(matProto, instValMap, instr.propName);
           if (matMember !== undefined) {
@@ -137,8 +141,10 @@ function createGetProp(deps, hooks) {
         if (cell) {
           const protoGetter = D.cellMapGet(cell, protoGetMap, instr.propName);
           if (protoGetter !== undefined) {
-            const r = await invokeAccessor(ctx, state, protoGetter, thisValForSuper, [], loc);
-            return D.setReg(r.state, instr.dest, r.value);
+            return (async () => {
+              const r = await invokeAccessor(ctx, state, protoGetter, thisValForSuper, [], loc);
+              return D.setReg(r.state, instr.dest, r.value);
+            })();
           }
           const protoMember = D.cellMapGet(cell, protoValMap, instr.propName);
           if (protoMember !== undefined) {
@@ -156,14 +162,16 @@ function createGetProp(deps, hooks) {
         const fnProtoRef = D.objectRef(fnProtoId, 'Object', loc);
         const gClosures = accessorClosures(state, fnProtoRef, 'get', instr.propName, propNs);
         if (gClosures.length > 0) {
-          let joined = null;
-          let curSt = state;
-          for (const fnVal of gClosures) {
-            const r = await invokeAccessor(ctx, curSt, fnVal, thisValForSuper, [], loc);
-            curSt = r.state;
-            joined = joined ? D.join(joined, r.value) : r.value;
-          }
-          return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          return (async () => {
+            let joined = null;
+            let curSt = state;
+            for (const fnVal of gClosures) {
+              const r = await invokeAccessor(ctx, curSt, fnVal, thisValForSuper, [], loc);
+              curSt = r.state;
+              joined = joined ? D.join(joined, r.value) : r.value;
+            }
+            return D.setReg(curSt, instr.dest, joined || D.concrete(undefined, undefined, loc));
+          })();
         }
         const fnProtoVal = propLookupForVariant(ctx, state, fnProtoRef, instr, loc);
         return D.setReg(state, instr.dest, fnProtoVal);
@@ -305,101 +313,103 @@ function createGetProp(deps, hooks) {
       }
     }
     if (hasSpecial) {
-      let joined = null;
-      let newState = state;
-      let anyRevokedDefThrow = false;
-      let anyVariantSucceeded = false;
-      for (const variant of variants) {
-        const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
-          ? D.overlayGet(newState.heap, variant.objId)
-          : null;
-        if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
-          const chain = resolveProxyChain(newState, variant, 'get');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            if (variants.length === 1) {
-              newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-              return D.setReg(newState, instr.dest, D.bottom());
-            }
-            anyRevokedDefThrow = true;
-            newState = markMayThrow(newState);
-            continue;
-          }
-          anyVariantSucceeded = true;
-          if (chain.revoked) newState = markMayThrow(newState);
-          for (const tr of chain.traps) {
-            const trapKey = propNs === 'symbol'
-              ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: instr.propName }))
-              : D.concrete(instr.propName, 'string', loc);
-            const r = await invokeCalleeValue(
-              ctx, newState, instr, tr.trap, tr.handler,
-              [tr.target, trapKey, tr.proxy], loc
-            );
-            newState = r.state;
-            if (r.value && r.value.kind !== D.V.BOTTOM) {
-              joined = joined ? D.join(joined, r.value) : r.value;
-            }
-          }
-          for (const tv of chain.targets) {
-            const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
-            if (tGetters.length > 0) {
-              for (const g of tGetters) {
-                const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
-                newState = r.state;
-                const v = r.value || D.concrete(undefined, undefined, loc);
-                if (v && v.kind !== D.V.BOTTOM) {
-                  const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-                  joined = joined ? D.join(joined, rv) : rv;
-                }
+      return (async () => {
+        let joined = null;
+        let newState = state;
+        let anyRevokedDefThrow = false;
+        let anyVariantSucceeded = false;
+        for (const variant of variants) {
+          const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
+            ? D.overlayGet(newState.heap, variant.objId)
+            : null;
+          if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
+            const chain = resolveProxyChain(newState, variant, 'get');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              if (variants.length === 1) {
+                newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                return D.setReg(newState, instr.dest, D.bottom());
               }
-              if (tGetters.mayMiss) {
+              anyRevokedDefThrow = true;
+              newState = markMayThrow(newState);
+              continue;
+            }
+            anyVariantSucceeded = true;
+            if (chain.revoked) newState = markMayThrow(newState);
+            for (const tr of chain.traps) {
+              const trapKey = propNs === 'symbol'
+                ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: instr.propName }))
+                : D.concrete(instr.propName, 'string', loc);
+              const r = await invokeCalleeValue(
+                ctx, newState, instr, tr.trap, tr.handler,
+                [tr.target, trapKey, tr.proxy], loc
+              );
+              newState = r.state;
+              if (r.value && r.value.kind !== D.V.BOTTOM) {
+                joined = joined ? D.join(joined, r.value) : r.value;
+              }
+            }
+            for (const tv of chain.targets) {
+              const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
+              if (tGetters.length > 0) {
+                for (const g of tGetters) {
+                  const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
+                  newState = r.state;
+                  const v = r.value || D.concrete(undefined, undefined, loc);
+                  if (v && v.kind !== D.V.BOTTOM) {
+                    const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                    joined = joined ? D.join(joined, rv) : rv;
+                  }
+                }
+                if (tGetters.mayMiss) {
+                  const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+                  if (v && v.kind !== D.V.BOTTOM) {
+                    const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                    joined = joined ? D.join(joined, rv) : rv;
+                  }
+                }
+              } else {
                 const v = propLookupForVariant(ctx, newState, tv, instr, loc);
                 if (v && v.kind !== D.V.BOTTOM) {
                   const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                   joined = joined ? D.join(joined, rv) : rv;
                 }
               }
-            } else {
-              const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+            }
+            continue;
+          }
+          anyVariantSucceeded = true;
+          const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
+          if (getters.length > 0) {
+            for (const getter of getters) {
+              const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
+              newState = r.state;
+              const v = r.value || D.concrete(undefined, undefined, loc);
               if (v && v.kind !== D.V.BOTTOM) {
                 const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                 joined = joined ? D.join(joined, rv) : rv;
               }
             }
-          }
-          continue;
-        }
-        anyVariantSucceeded = true;
-        const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
-        if (getters.length > 0) {
-          for (const getter of getters) {
-            const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
-            newState = r.state;
-            const v = r.value || D.concrete(undefined, undefined, loc);
-            if (v && v.kind !== D.V.BOTTOM) {
-              const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-              joined = joined ? D.join(joined, rv) : rv;
+            if (getters.mayMiss) {
+              const v = propLookupForVariant(ctx, newState, variant, instr, loc);
+              if (v && v.kind !== D.V.BOTTOM) {
+                const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                joined = joined ? D.join(joined, rv) : rv;
+              }
             }
-          }
-          if (getters.mayMiss) {
+          } else {
             const v = propLookupForVariant(ctx, newState, variant, instr, loc);
             if (v && v.kind !== D.V.BOTTOM) {
               const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
               joined = joined ? D.join(joined, rv) : rv;
             }
           }
-        } else {
-          const v = propLookupForVariant(ctx, newState, variant, instr, loc);
-          if (v && v.kind !== D.V.BOTTOM) {
-            const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-            joined = joined ? D.join(joined, rv) : rv;
-          }
         }
-      }
-      if (!anyVariantSucceeded && anyRevokedDefThrow) {
-        newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-        return D.setReg(newState, instr.dest, D.bottom());
-      }
-      return D.setReg(newState, instr.dest, joined || D.bottom());
+        if (!anyVariantSucceeded && anyRevokedDefThrow) {
+          newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(newState, instr.dest, D.bottom());
+        }
+        return D.setReg(newState, instr.dest, joined || D.bottom());
+      })();
     }
     if (obj && obj.kind === D.V.DISJUNCT && variants.length !== rawVariants.length) {
       const vals = [];

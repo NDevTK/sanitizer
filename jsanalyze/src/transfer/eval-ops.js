@@ -52,11 +52,11 @@ function createEvalOps(deps) {
     materializeCustomIterable,
   } = createCoercionIter(deps);
 
-  async function applyBinOp(ctx, state, instr) {
-    let left = D.getReg(state, instr.left);
+  function applyBinOp(ctx, state, instr) {
+    const left = D.getReg(state, instr.left);
     const rawLeft = instr.left ? D.overlayGet(state.regs, instr.left) : undefined;
     const rawRight = instr.right ? D.overlayGet(state.regs, instr.right) : undefined;
-    let right = D.getReg(state, instr.right);
+    const right = D.getReg(state, instr.right);
     const loc = instrLoc(ctx, instr);
     const op = instr.operator;
     if ((rawLeft && rawLeft.kind === D.V.BOTTOM) ||
@@ -78,55 +78,62 @@ function createEvalOps(deps) {
       if (!instr.isPrivateIn && right && right.kind === D.V.OBJECT && right.objId) {
         const rCell = D.overlayGet(state.heap, right.objId);
         if (rCell && rCell.kind === 'Proxy') {
-          const chain = resolveProxyChain(state, right, 'has');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-            return D.setReg(state, instr.dest, D.bottom());
-          }
-          if (chain.revoked) state = markMayThrow(state);
-          let trapOut = null;
-          let trapKey = left || D.concrete(undefined, undefined, loc);
-          if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string' && typeof trapKey.value !== 'symbol') {
-            let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
-            if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
-              sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+          return (async () => {
+            let curSt = state;
+            let curRight = right;
+            const chain = resolveProxyChain(curSt, curRight, 'has');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              curSt = markDefiniteThrow(ctx, curSt, D.opaque([], 'TypeError', loc), loc);
+              return D.setReg(curSt, instr.dest, D.bottom());
             }
-            trapKey = sk;
-          } else if (trapKey.kind === D.V.ONE_OF && Array.isArray(trapKey.values) &&
-              trapKey.values.length > 0 && trapKey.values.every(x => typeof x !== 'symbol') &&
-              !trapKey.values.every(x => typeof x === 'string')) {
-            let sk = D.oneOf(trapKey.values.map(x => String(x)), 'string', loc, trapKey.labels);
-            if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
-              sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+            if (chain.revoked) curSt = markMayThrow(curSt);
+            let trapOut = null;
+            let trapKey = left || D.concrete(undefined, undefined, loc);
+            if (trapKey.kind === D.V.CONCRETE && typeof trapKey.value !== 'string' && typeof trapKey.value !== 'symbol') {
+              let sk = D.concrete(String(trapKey.value), 'string', loc, trapKey.labels);
+              if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
+                sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+              }
+              trapKey = sk;
+            } else if (trapKey.kind === D.V.ONE_OF && Array.isArray(trapKey.values) &&
+                trapKey.values.length > 0 && trapKey.values.every(x => typeof x !== 'symbol') &&
+                !trapKey.values.every(x => typeof x === 'string')) {
+              let sk = D.oneOf(trapKey.values.map(x => String(x)), 'string', loc, trapKey.labels);
+              if (trapKey.assumptionIds && trapKey.assumptionIds.length > 0) {
+                sk = D.withAssumptionIds(sk, trapKey.assumptionIds);
+              }
+              trapKey = sk;
+            } else if (trapKey.kind === D.V.INTERVAL) {
+              trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
+            } else if (trapKey.kind === D.V.OPAQUE && trapKey.typeName !== 'String' && trapKey.typeName !== 'Symbol' &&
+                (trapKey.jsonDecoded || trapKey.typeName === 'Number' || trapKey.typeName === 'Boolean' ||
+                 trapKey.typeName === 'BigInt')) {
+              trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
             }
-            trapKey = sk;
-          } else if (trapKey.kind === D.V.INTERVAL) {
-            trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
-          } else if (trapKey.kind === D.V.OPAQUE && trapKey.typeName !== 'String' && trapKey.typeName !== 'Symbol' &&
-              (trapKey.jsonDecoded || trapKey.typeName === 'Number' || trapKey.typeName === 'Boolean' ||
-               trapKey.typeName === 'BigInt')) {
-            trapKey = D.opaque(trapKey.assumptionIds || [], 'String', loc, trapKey.labels);
-          }
-          let anyTrapBottom = false;
-          for (const trEntry of chain.traps) {
-            const r = await invokeCalleeValue(ctx, state, instr, trEntry.trap, trEntry.handler, [trEntry.target, trapKey], loc);
-            state = r.state;
-            if (!r.value || r.value.kind === D.V.BOTTOM) { anyTrapBottom = true; continue; }
-            const tr = D.truthiness(r.value);
-            const outB = tr !== null
-              ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
-              : D.opaque(r.value && r.value.assumptionIds ? r.value.assumptionIds : [], 'Boolean', loc, r.value && r.value.labels);
-            trapOut = trapOut ? D.join(trapOut, outB, ctx.typeDB) : outB;
-          }
-          if (chain.targets.length === 0) {
-            return D.setReg(state, instr.dest, trapOut || (anyTrapBottom ? D.bottom() : D.opaque([], 'Boolean', loc)));
-          }
-          right = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
-          if (trapOut) {
-            const res = evalObjectHasKey(state, right, left, false, loc, ctx.typeDB, ctx);
-            const combined = res ? D.join(trapOut, res, ctx.typeDB) : D.opaque([], 'Boolean', loc);
-            return D.setReg(state, instr.dest, combined);
-          }
+            let anyTrapBottom = false;
+            for (const trEntry of chain.traps) {
+              const r = await invokeCalleeValue(ctx, curSt, instr, trEntry.trap, trEntry.handler, [trEntry.target, trapKey], loc);
+              curSt = r.state;
+              if (!r.value || r.value.kind === D.V.BOTTOM) { anyTrapBottom = true; continue; }
+              const tr = D.truthiness(r.value);
+              const outB = tr !== null
+                ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
+                : D.opaque(r.value && r.value.assumptionIds ? r.value.assumptionIds : [], 'Boolean', loc, r.value && r.value.labels);
+              trapOut = trapOut ? D.join(trapOut, outB, ctx.typeDB) : outB;
+            }
+            if (chain.targets.length === 0) {
+              return D.setReg(curSt, instr.dest, trapOut || (anyTrapBottom ? D.bottom() : D.opaque([], 'Boolean', loc)));
+            }
+            curRight = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
+            if (trapOut) {
+              const res = evalObjectHasKey(curSt, curRight, left, false, loc, ctx.typeDB, ctx);
+              const combined = res ? D.join(trapOut, res, ctx.typeDB) : D.opaque([], 'Boolean', loc);
+              return D.setReg(curSt, instr.dest, combined);
+            }
+            const inRes = evalObjectHasKey(curSt, curRight, left, true, loc, ctx.typeDB, ctx);
+            if (inRes) return D.setReg(curSt, instr.dest, inRes);
+            return applyBinOpPostCoerce(ctx, curSt, instr, left, curRight, loc, op);
+          })();
         }
       }
       if (instr.isPrivateIn && left && left.kind === D.V.CONCRETE && typeof left.value === 'string') {
@@ -154,71 +161,96 @@ function createEvalOps(deps) {
       }
       const inRes = evalObjectHasKey(state, right, left, !instr.isPrivateIn, loc, ctx.typeDB, ctx);
       if (inRes) return D.setReg(state, instr.dest, inRes);
+      return applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op);
     }
     if (op === 'instanceof') {
-      const rVars = D.disjunctVariants(unwrapPromiseValue(right));
-      let hasCustomHook = false;
-      let allCustomHook = rVars.length > 0;
-      let hookResult = null;
-      let anyHookBottom = false;
-      for (let ri = 0; ri < rVars.length; ri++) {
-        const rv = rVars[ri];
-        const symFn = rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.CLOSURE || rv.boundCall)
-          ? propLookupForVariant(ctx, state, rv, { propName: 'hasInstance', propKind: 'symbol' }, loc)
-          : null;
-        const callables = symFn
-          ? D.disjunctVariants(symFn).filter(v => v && (v.kind === D.V.CLOSURE || v.boundCall))
-          : [];
-        if (callables.length > 0) {
-          hasCustomHook = true;
-          for (let ci = 0; ci < callables.length; ci++) {
-            const hr = await invokeCalleeValue(ctx, state, instr, callables[ci], rv, [left], loc);
-            state = hr.state;
-            if (!hr.value || hr.value.kind === D.V.BOTTOM) { anyHookBottom = true; continue; }
-            const tr = D.truthiness(hr.value);
-            const bv = tr !== null
-              ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
-              : D.opaque([], 'Boolean', loc);
-            hookResult = hookResult ? D.join(hookResult, bv, ctx.typeDB) : bv;
+      return (async () => {
+        let curSt = state;
+        const rVars = D.disjunctVariants(unwrapPromiseValue(right));
+        let hasCustomHook = false;
+        let allCustomHook = rVars.length > 0;
+        let hookResult = null;
+        let anyHookBottom = false;
+        for (let ri = 0; ri < rVars.length; ri++) {
+          const rv = rVars[ri];
+          const symFn = rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.CLOSURE || rv.boundCall)
+            ? propLookupForVariant(ctx, curSt, rv, { propName: 'hasInstance', propKind: 'symbol' }, loc)
+            : null;
+          const callables = symFn
+            ? D.disjunctVariants(symFn).filter(v => v && (v.kind === D.V.CLOSURE || v.boundCall))
+            : [];
+          if (callables.length > 0) {
+            hasCustomHook = true;
+            for (let ci = 0; ci < callables.length; ci++) {
+              const hr = await invokeCalleeValue(ctx, curSt, instr, callables[ci], rv, [left], loc);
+              curSt = hr.state;
+              if (!hr.value || hr.value.kind === D.V.BOTTOM) { anyHookBottom = true; continue; }
+              const tr = D.truthiness(hr.value);
+              const bv = tr !== null
+                ? D.withFormula(D.concrete(tr, 'boolean', loc), SMT.mkConst(tr))
+                : D.opaque([], 'Boolean', loc);
+              hookResult = hookResult ? D.join(hookResult, bv, ctx.typeDB) : bv;
+            }
+          } else {
+            allCustomHook = false;
           }
-        } else {
-          allCustomHook = false;
         }
-      }
-      if (hasCustomHook) {
-        if (allCustomHook && (hookResult || anyHookBottom)) return D.setReg(state, instr.dest, hookResult || D.bottom());
-        const io = await evalProtoInstanceof(ctx, state, left, right, loc, instr);
-        state = io.state;
-        if (io.threw && !hookResult) return D.setReg(state, instr.dest, D.bottom());
-        const combined = (io.value && hookResult) ? D.join(hookResult, io.value, ctx.typeDB) : (hookResult || io.value);
-        if (combined) return D.setReg(state, instr.dest, combined);
-      }
-      const io = await evalProtoInstanceof(ctx, state, left, right, loc, instr);
-      state = io.state;
-      if (io.threw) return D.setReg(state, instr.dest, D.bottom());
-      if (io.value) return D.setReg(state, instr.dest, io.value);
+        if (hasCustomHook) {
+          if (allCustomHook && (hookResult || anyHookBottom)) return D.setReg(curSt, instr.dest, hookResult || D.bottom());
+          const io = await evalProtoInstanceof(ctx, curSt, left, right, loc, instr);
+          curSt = io.state;
+          if (io.threw && !hookResult) return D.setReg(curSt, instr.dest, D.bottom());
+          const combined = (io.value && hookResult) ? D.join(hookResult, io.value, ctx.typeDB) : (hookResult || io.value);
+          if (combined) return D.setReg(curSt, instr.dest, combined);
+        }
+        const io = await evalProtoInstanceof(ctx, curSt, left, right, loc, instr);
+        curSt = io.state;
+        if (io.threw) return D.setReg(curSt, instr.dest, D.bottom());
+        if (io.value) return D.setReg(curSt, instr.dest, io.value);
+        return applyBinOpPostCoerce(ctx, curSt, instr, left, right, loc, op);
+      })();
     }
     // ECMA-262 implicit ToPrimitive coercions on Object operands:
     if (op === '+') {
-      const hint = instr.isTemplateConcat ? 'string' : 'default';
-      if (left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT)) {
-        const lr = await coerceObjectToPrimitive(ctx, state, instr, left, hint, loc);
-        state = lr.state; left = lr.value;
-      }
-      if (right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT)) {
-        const rr = await coerceObjectToPrimitive(ctx, state, instr, right, hint, loc);
-        state = rr.state; right = rr.value;
+      const needL = !!(left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT));
+      const needR = !!(right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT));
+      if (needL || needR) {
+        const hint = instr.isTemplateConcat ? 'string' : 'default';
+        return (async () => {
+          let curSt = state;
+          let l = left;
+          let r = right;
+          if (needL) {
+            const lr = await coerceObjectToPrimitive(ctx, curSt, instr, l, hint, loc);
+            curSt = lr.state; l = lr.value;
+          }
+          if (needR) {
+            const rr = await coerceObjectToPrimitive(ctx, curSt, instr, r, hint, loc);
+            curSt = rr.state; r = rr.value;
+          }
+          return applyBinOpPostCoerce(ctx, curSt, instr, l, r, loc, op);
+        })();
       }
     } else if (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
                op === '&' || op === '|' || op === '^' || op === '<<' || op === '>>' || op === '>>>' ||
                op === '<' || op === '<=' || op === '>' || op === '>=') {
-      if (left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT)) {
-        const lr = await coerceObjectToPrimitive(ctx, state, instr, left, 'number', loc);
-        state = lr.state; left = lr.value;
-      }
-      if (right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT)) {
-        const rr = await coerceObjectToPrimitive(ctx, state, instr, right, 'number', loc);
-        state = rr.state; right = rr.value;
+      const needL = !!(left && (left.kind === D.V.OBJECT || left.kind === D.V.DISJUNCT));
+      const needR = !!(right && (right.kind === D.V.OBJECT || right.kind === D.V.DISJUNCT));
+      if (needL || needR) {
+        return (async () => {
+          let curSt = state;
+          let l = left;
+          let r = right;
+          if (needL) {
+            const lr = await coerceObjectToPrimitive(ctx, curSt, instr, l, 'number', loc);
+            curSt = lr.state; l = lr.value;
+          }
+          if (needR) {
+            const rr = await coerceObjectToPrimitive(ctx, curSt, instr, r, 'number', loc);
+            curSt = rr.state; r = rr.value;
+          }
+          return applyBinOpPostCoerce(ctx, curSt, instr, l, r, loc, op);
+        })();
       }
     } else if ((op === '==' || op === '!=') &&
                !D.areSameValueRegs(ctx, state, instr.left, instr.right)) {
@@ -253,15 +285,24 @@ function createEvalOps(deps) {
       const lIsObj = hasCoercibleObj(left);
       const rIsObj = hasCoercibleObj(right);
       if (lIsObj && !rIsObj && isNonNullishPrim(right)) {
-        const lr = await coerceObjectToPrimitive(ctx, state, instr, left, 'default', loc);
-        state = lr.state; left = lr.value;
-        if (D.isDefiniteThrow(state)) return D.setReg(state, instr.dest, D.bottom());
-      } else if (rIsObj && !lIsObj && isNonNullishPrim(left)) {
-        const rr = await coerceObjectToPrimitive(ctx, state, instr, right, 'default', loc);
-        state = rr.state; right = rr.value;
-        if (D.isDefiniteThrow(state)) return D.setReg(state, instr.dest, D.bottom());
+        return (async () => {
+          const lr = await coerceObjectToPrimitive(ctx, state, instr, left, 'default', loc);
+          if (D.isDefiniteThrow(lr.state)) return D.setReg(lr.state, instr.dest, D.bottom());
+          return applyBinOpPostCoerce(ctx, lr.state, instr, lr.value, right, loc, op);
+        })();
+      }
+      if (rIsObj && !lIsObj && isNonNullishPrim(left)) {
+        return (async () => {
+          const rr = await coerceObjectToPrimitive(ctx, state, instr, right, 'default', loc);
+          if (D.isDefiniteThrow(rr.state)) return D.setReg(rr.state, instr.dest, D.bottom());
+          return applyBinOpPostCoerce(ctx, rr.state, instr, left, rr.value, loc, op);
+        })();
       }
     }
+    return applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op);
+  }
+
+  function applyBinOpPostCoerce(ctx, state, instr, left, right, loc, op) {
     if ((op === '===' || op === '!==' || op === '==' || op === '!=') &&
         left && left.kind !== D.V.BOTTOM && right && right.kind !== D.V.BOTTOM &&
         D.areSameValueRegs(ctx, state, instr.left, instr.right)) {
@@ -340,20 +381,25 @@ function createEvalOps(deps) {
     return D.setReg(state, instr.dest, result);
   }
 
-  async function applyUnOp(ctx, state, instr) {
+  function applyUnOp(ctx, state, instr) {
     const rawOperand = instr.operand ? D.overlayGet(state.regs, instr.operand) : undefined;
     if (rawOperand && rawOperand.kind === D.V.BOTTOM) {
       return D.setReg(state, instr.dest, D.bottom());
     }
-    let operand = D.getReg(state, instr.operand);
+    const operand = D.getReg(state, instr.operand);
     const loc = instrLoc(ctx, instr);
     const op = instr.operator;
     if ((op === '+' || op === '-' || op === '~') &&
         operand && (operand.kind === D.V.OBJECT || operand.kind === D.V.DISJUNCT)) {
-      const cr = await coerceObjectToPrimitive(ctx, state, instr, operand, 'number', loc);
-      state = cr.state;
-      operand = cr.value;
+      return (async () => {
+        const cr = await coerceObjectToPrimitive(ctx, state, instr, operand, 'number', loc);
+        return applyUnOpPostCoerce(ctx, cr.state, instr, cr.value, loc, op);
+      })();
     }
+    return applyUnOpPostCoerce(ctx, state, instr, operand, loc, op);
+  }
+
+  function applyUnOpPostCoerce(ctx, state, instr, operand, loc, op) {
     if ((op === '+' || op === '-' || op === '~') && operand && operand.kind === D.V.DISJUNCT) {
       const vars = D.disjunctVariants(operand);
       let anyThrow = false;

@@ -130,45 +130,47 @@ function createDeleteProp(deps, hooks) {
     return deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind).state;
   }
 
-  async function deletePropWithProxy(ctx, state, instr, objVal, propName, weak, loc, propKind, keyVal) {
+  function deletePropWithProxy(ctx, state, instr, objVal, propName, weak, loc, propKind, keyVal) {
     if (!objVal || objVal.kind !== D.V.OBJECT || !objVal.objId) {
       return { state, result: D.opaque([], 'Boolean', loc) };
     }
     const cell = D.overlayGet(state.heap, objVal.objId);
     if (cell && cell.kind === 'Proxy') {
-      const chain = resolveProxyChain(state, objVal, 'deleteProperty');
-      if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-        if (!weak) {
-          return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+      return (async () => {
+        const chain = resolveProxyChain(state, objVal, 'deleteProperty');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          if (!weak) {
+            return { state: markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+          }
+          return { state: markMayThrow(state), result: D.bottom() };
         }
-        return { state: markMayThrow(state), result: D.bottom() };
-      }
-      if (chain.revoked) state = markMayThrow(state);
-      const multi = weak || (chain.traps.length + chain.targets.length > 1);
-      let accRes = null;
-      for (const tr of chain.traps) {
-        const trapKey = propKind === 'symbol'
-          ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
-          : D.concrete(propName, 'string', loc);
-        const r = await invokeCalleeValue(
-          ctx, state, instr, tr.trap, tr.handler,
-          [tr.target, trapKey], loc
-        );
-        state = r.state;
-        const trBool = D.truthiness(r.value);
-        const resV = trBool === null
-          ? D.opaque([], 'Boolean', loc)
-          : D.concrete(trBool, 'boolean', loc);
-        if (trBool !== true) state = markMayThrow(state);
-        accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
-      }
-      for (const tgt of chain.targets) {
-        const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
-        state = dr.state;
-        if (dr.failed) state = markMayThrow(state);
-        accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
-      }
-      return { state, result: accRes || D.opaque([], 'Boolean', loc) };
+        if (chain.revoked) state = markMayThrow(state);
+        const multi = weak || (chain.traps.length + chain.targets.length > 1);
+        let accRes = null;
+        for (const tr of chain.traps) {
+          const trapKey = propKind === 'symbol'
+            ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
+            : D.concrete(propName, 'string', loc);
+          const r = await invokeCalleeValue(
+            ctx, state, instr, tr.trap, tr.handler,
+            [tr.target, trapKey], loc
+          );
+          state = r.state;
+          const trBool = D.truthiness(r.value);
+          const resV = trBool === null
+            ? D.opaque([], 'Boolean', loc)
+            : D.concrete(trBool, 'boolean', loc);
+          if (trBool !== true) state = markMayThrow(state);
+          accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+        }
+        for (const tgt of chain.targets) {
+          const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
+          state = dr.state;
+          if (dr.failed) state = markMayThrow(state);
+          accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
+        }
+        return { state, result: accRes || D.opaque([], 'Boolean', loc) };
+      })();
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
       if (ctx) {
@@ -204,7 +206,18 @@ function createDeleteProp(deps, hooks) {
     return replaceHeapCell(state, domCell, D.cellDeleteMeta(dcell, ...delKeys), false);
   }
 
-  async function applyDeleteProp(ctx, state, instr) {
+  function hasProxyVariant(state, variants) {
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (v && v.kind === D.V.OBJECT && v.objId) {
+        const vc = D.overlayGetRaw(state.heap, v.objId);
+        if (vc && vc.kind === 'Proxy') return true;
+      }
+    }
+    return false;
+  }
+
+  function applyDeleteProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
     if (!obj) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
@@ -216,14 +229,8 @@ function createDeleteProp(deps, hooks) {
     if (nullThrow === 'may') state = markMayThrow(state);
     const variants = D.disjunctVariants(obj);
     const weak = variants.length > 1;
-    let nextState = state;
-    let accRes = null;
-    for (const v of variants) {
-      if (v && v.kind === D.V.OBJECT) {
-        const r = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
-        nextState = r.state;
-        accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
-      } else if (v && v.kind === D.V.OPAQUE && v.domCell && instr.propKind !== 'symbol') {
+    const runVariantSync = (v, nextState, accRes) => {
+      if (v && v.kind === D.V.OPAQUE && v.domCell && instr.propKind !== 'symbol') {
         if (v.typeName === 'DOMStringMap') {
           nextState = domCellDeleteDatasetKey(nextState, v.domCell, instr.propName, weak, loc, ctx.typeDB);
           nextState = markDomAttrsDirty(nextState, v, instr.propName, false);
@@ -252,6 +259,41 @@ function createDeleteProp(deps, hooks) {
         const resV = D.opaque([], 'Boolean', loc);
         accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
+      return { state: nextState, accRes };
+    };
+    if (hasProxyVariant(state, variants)) {
+      return (async () => {
+        let nextState = state;
+        let accRes = null;
+        for (const v of variants) {
+          if (v && v.kind === D.V.OBJECT) {
+            const r = await deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+            nextState = r.state;
+            accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+          } else {
+            const sr = runVariantSync(v, nextState, accRes);
+            nextState = sr.state;
+            accRes = sr.accRes;
+          }
+        }
+        if (instr.dest != null) {
+          nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
+        }
+        return nextState;
+      })();
+    }
+    let nextState = state;
+    let accRes = null;
+    for (const v of variants) {
+      if (v && v.kind === D.V.OBJECT) {
+        const r = deletePropWithProxy(ctx, nextState, instr, v, instr.propName, weak, loc, instr.propKind);
+        nextState = r.state;
+        accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+      } else {
+        const sr = runVariantSync(v, nextState, accRes);
+        nextState = sr.state;
+        accRes = sr.accRes;
+      }
     }
     if (instr.dest != null) {
       nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
@@ -259,22 +301,7 @@ function createDeleteProp(deps, hooks) {
     return nextState;
   }
 
-  async function applyDeleteIndex(ctx, state, instr) {
-    const loc = instrLoc(ctx, instr);
-    const obj = D.getReg(state, instr.object);
-    let key = D.getReg(state, instr.key);
-    if (!obj || !key) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
-    const nullThrow = receiverNullishThrowKind(obj);
-    if (nullThrow === 'definite') {
-      const st = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-      return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
-    }
-    if (nullThrow === 'may') state = markMayThrow(state);
-    if (key.kind === D.V.OBJECT && key.objId) {
-      const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-      state = kr.state;
-      if (kr.value) key = kr.value;
-    }
+  function applyDeleteIndexPostCoerce(ctx, state, instr, obj, key, loc) {
     const isSymKey = !!(key.kind === D.V.OPAQUE && key.typeName === 'Symbol');
     let propNames = null;
     if (isSymKey) {
@@ -285,34 +312,12 @@ function createDeleteProp(deps, hooks) {
       propNames = key.values.map(v => String(v));
     }
     const variants = D.disjunctVariants(obj);
+    const hasProxy = hasProxyVariant(state, variants);
     if (!propNames) {
-      let nextState = state;
-      let accRes = null;
-      for (const v of variants) {
+      const runNonProxyUnknownKey = (v, nextState) => {
         if (v && v.kind === D.V.OBJECT && v.objId) {
           const vc = D.overlayGet(nextState.heap, v.objId);
-          if (vc && vc.kind === 'Proxy') {
-            const chain = resolveProxyChain(nextState, v, 'deleteProperty');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              if (variants.length === 1) {
-                const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
-                return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
-              }
-              nextState = markMayThrow(nextState);
-              continue;
-            }
-            if (chain.revoked) nextState = markMayThrow(nextState);
-            const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
-            for (const tr of chain.traps) {
-              const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
-              nextState = r.state;
-              if (!r.value || r.value.kind === D.V.BOTTOM) continue;
-              const trBool = D.truthiness(r.value);
-              const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
-              if (trBool !== true) nextState = markMayThrow(nextState);
-              accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
-            }
-          } else if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
+          if (vc && (vc.frozen || vc.sealed || vc.nonConfig)) {
             nextState = markMayThrow(nextState);
           } else if (!isSymKey && typeof v.objId === 'string' && v.objId.startsWith('builtin:')) {
             if (ctx) {
@@ -366,23 +371,59 @@ function createDeleteProp(deps, hooks) {
             ctx.opaque.arraySparseMutated = true;
           }
         }
+        return nextState;
+      };
+      if (hasProxy) {
+        return (async () => {
+          let nextState = state;
+          let accRes = null;
+          for (const v of variants) {
+            if (v && v.kind === D.V.OBJECT && v.objId) {
+              const vc = D.overlayGet(nextState.heap, v.objId);
+              if (vc && vc.kind === 'Proxy') {
+                const chain = resolveProxyChain(nextState, v, 'deleteProperty');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  if (variants.length === 1) {
+                    const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
+                    return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+                  }
+                  nextState = markMayThrow(nextState);
+                  continue;
+                }
+                if (chain.revoked) nextState = markMayThrow(nextState);
+                const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+                  nextState = r.state;
+                  if (!r.value || r.value.kind === D.V.BOTTOM) continue;
+                  const trBool = D.truthiness(r.value);
+                  const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
+                  if (trBool !== true) nextState = markMayThrow(nextState);
+                  accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+                }
+                continue;
+              }
+            }
+            nextState = runNonProxyUnknownKey(v, nextState);
+          }
+          if (instr.dest != null) {
+            nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
+          }
+          return nextState;
+        })();
+      }
+      let nextState = state;
+      for (const v of variants) {
+        nextState = runNonProxyUnknownKey(v, nextState);
       }
       if (instr.dest != null) {
-        nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
+        nextState = D.setReg(nextState, instr.dest, D.opaque([], 'Boolean', loc));
       }
       return nextState;
     }
     const weak = variants.length > 1 || propNames.length > 1 || (isSymKey && !key.symbolName);
-    let nextState = state;
-    let accRes = null;
-    for (const v of variants) {
-      if (v && v.kind === D.V.OBJECT) {
-        for (const pn of propNames) {
-          const r = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
-          nextState = r.state;
-          accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
-        }
-      } else if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
+    const runKnownNonObj = (v, nextState, accRes) => {
+      if (!isSymKey && v && v.kind === D.V.OPAQUE && v.domCell) {
         if (v.typeName === 'DOMStringMap') {
           for (const pn of propNames) {
             nextState = domCellDeleteDatasetKey(nextState, v.domCell, pn, weak, loc, ctx.typeDB);
@@ -415,11 +456,70 @@ function createDeleteProp(deps, hooks) {
         const resV = D.opaque([], 'Boolean', loc);
         accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
       }
+      return { state: nextState, accRes };
+    };
+    if (hasProxy) {
+      return (async () => {
+        let nextState = state;
+        let accRes = null;
+        for (const v of variants) {
+          if (v && v.kind === D.V.OBJECT) {
+            for (const pn of propNames) {
+              const r = await deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+              nextState = r.state;
+              accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+            }
+          } else {
+            const sr = runKnownNonObj(v, nextState, accRes);
+            nextState = sr.state;
+            accRes = sr.accRes;
+          }
+        }
+        if (instr.dest != null) {
+          nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
+        }
+        return nextState;
+      })();
+    }
+    let nextState = state;
+    let accRes = null;
+    for (const v of variants) {
+      if (v && v.kind === D.V.OBJECT) {
+        for (const pn of propNames) {
+          const r = deletePropWithProxy(ctx, nextState, instr, v, pn, weak, loc, isSymKey ? 'symbol' : undefined, isSymKey ? key : undefined);
+          nextState = r.state;
+          accRes = accRes ? D.join(accRes, r.result, ctx.typeDB) : r.result;
+        }
+      } else {
+        const sr = runKnownNonObj(v, nextState, accRes);
+        nextState = sr.state;
+        accRes = sr.accRes;
+      }
     }
     if (instr.dest != null) {
       nextState = D.setReg(nextState, instr.dest, accRes || D.concrete(true, 'boolean', loc));
     }
     return nextState;
+  }
+
+  function applyDeleteIndex(ctx, state, instr) {
+    const loc = instrLoc(ctx, instr);
+    const obj = D.getReg(state, instr.object);
+    const key = D.getReg(state, instr.key);
+    if (!obj || !key) return instr.dest != null ? D.setReg(state, instr.dest, D.opaque([], 'Boolean', loc)) : state;
+    const nullThrow = receiverNullishThrowKind(obj);
+    if (nullThrow === 'definite') {
+      const st = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+      return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+    }
+    if (nullThrow === 'may') state = markMayThrow(state);
+    if (key.kind === D.V.OBJECT && key.objId) {
+      return (async () => {
+        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+        return applyDeleteIndexPostCoerce(ctx, kr.state, instr, obj, kr.value || key, loc);
+      })();
+    }
+    return applyDeleteIndexPostCoerce(ctx, state, instr, obj, key, loc);
   }
 
   return {

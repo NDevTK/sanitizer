@@ -174,7 +174,7 @@ function createCallbackHelpers(deps, hooks) {
   // Register `on*` event handler assignments (e.g. `window.onmessage = fn`,
   // `el.onclick = fn`, `onmessage = fn`) on the callback fixpoint queue.
   // Returns true if at least one closure handler was registered.
-  async function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
+  function maybeRegisterOnEventHandler(ctx, state, targetTypeName, propName, val, loc, targetVal) {
     if (typeof propName !== 'string' || propName.length <= 2 || !propName.startsWith('on')) {
       return false;
     }
@@ -211,19 +211,21 @@ function createCallbackHelpers(deps, hooks) {
     // `onmessage = f`) run with `this` = window, which is the default.
     const targetIsGlobal = !!(targetVal && targetVal.domCell === 'dom:global:window');
     const platformThis = (targetVal && !targetIsGlobal) ? targetVal : null;
-    for (const target of resolvedCb.targets) {
-      const callOpts = {
-        native: target.native,
-        thisValue: target.hasBoundThis ? target.thisValue : platformThis,
-        boundArgs: target.boundArgs,
-        eventTarget: targetVal || null,
-      };
-      if (chanInfo && target.closure) {
-        await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
+    return (async () => {
+      for (const target of resolvedCb.targets) {
+        const callOpts = {
+          native: target.native,
+          thisValue: target.hasBoundThis ? target.thisValue : platformThis,
+          boundArgs: target.boundArgs,
+          eventTarget: targetVal || null,
+        };
+        if (chanInfo && target.closure) {
+          await registerChannelListener(ctx, state, chanInfo, target.closure, loc, null, callOpts.thisValue || targetVal);
+        }
+        await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
       }
-      await walkCallback(ctx, state, target.closure, loc, firstParamType, handlerContext, null, null, false, callOpts);
-    }
-    return true;
+      return true;
+    })();
   }
 
 

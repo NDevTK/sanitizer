@@ -77,12 +77,14 @@ function createSetProp(deps, hooks) {
     return false;
   }
 
-  async function coerceForStringSink(ctx, state, val, loc) {
+  function coerceForStringSink(ctx, state, val, loc) {
     if (!val || !D.disjunctVariants(val).some(v => v && v.kind === D.V.OBJECT && v.objId)) {
       return { state, value: val };
     }
-    const r = await coerceObjectToPrimitive(ctx, state, implicitCallInstr(ctx, 'tostr'), val, 'string', loc);
-    return { state: r.state, value: (r.value && r.value.kind !== D.V.BOTTOM) ? r.value : val };
+    return (async () => {
+      const r = await coerceObjectToPrimitive(ctx, state, implicitCallInstr(ctx, 'tostr'), val, 'string', loc);
+      return { state: r.state, value: (r.value && r.value.kind !== D.V.BOTTOM) ? r.value : val };
+    })();
   }
 
   // Arguments of a call that the callee's TypeDB descriptor marks as
@@ -214,7 +216,7 @@ function createSetProp(deps, hooks) {
     return cur;
   }
 
-  async function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
+  function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
     markEscapedArgsValue(ctx, val);
     obj = unwrapPromiseValue(obj);
     const effReceiver = receiverVal !== undefined ? unwrapPromiseValue(receiverVal) : null;
@@ -306,81 +308,66 @@ function createSetProp(deps, hooks) {
 
     // 3. Private field / accessor write (`obj.#x = val`):
     if (propKind === 'private') {
-      const handledBySetter = new Set();
+      let hasPrivSetter = false;
       for (const variant of variants) {
-        const setters = accessorClosures(state, variant, 'set', propName, 'private');
-        if (setters.length === 0) continue;
-        handledBySetter.add(variant);
-        for (const setter of setters) {
-          const r = await invokeAccessor(ctx, state, setter, variant, [val], loc);
-          state = r.state;
+        if (accessorClosures(state, variant, 'set', propName, 'private').length > 0) {
+          hasPrivSetter = true;
+          break;
         }
       }
-      let newState = state;
-      for (const variant of variants) {
-        if (handledBySetter.has(variant)) continue;
-        if (variant && variant.kind === D.V.OBJECT && variant.objId) {
-          const cell = D.overlayGet(newState.heap, variant.objId);
-          const oldVal = D.cellMapGet(cell, 'privates', propName);
-          const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapMap(newState, variant.objId, 'privates', propName, writeVal);
+      const writePrivFieldsSync = (st, handled) => {
+        let newState = st;
+        for (const variant of variants) {
+          if (handled && handled.has(variant)) continue;
+          if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+            const cell = D.overlayGet(newState.heap, variant.objId);
+            const oldVal = D.cellMapGet(cell, 'privates', propName);
+            const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+            newState = writeHeapMap(newState, variant.objId, 'privates', propName, writeVal);
+          }
         }
-      }
-      return newState;
+        return newState;
+      };
+      if (!hasPrivSetter) return writePrivFieldsSync(state, null);
+      return (async () => {
+        let curSt = state;
+        const handledBySetter = new Set();
+        for (const variant of variants) {
+          const setters = accessorClosures(curSt, variant, 'set', propName, 'private');
+          if (setters.length === 0) continue;
+          handledBySetter.add(variant);
+          for (const setter of setters) {
+            const r = await invokeAccessor(ctx, curSt, setter, variant, [val], loc);
+            curSt = r.state;
+          }
+        }
+        return writePrivFieldsSync(curSt, handledBySetter);
+      })();
     }
 
     // 4. Symbol-keyed property write (`obj[sym] = val`):
     if (propKind === 'symbol') {
-      const handledBySetter = new Set();
+      let symNeedsAsync = false;
       if (!defineOwnOnly) {
         for (const variant of variants) {
-          const setters = accessorClosures(state, variant, 'set', propName, 'symbol');
-          if (setters.length === 0) continue;
-          handledBySetter.add(variant);
-          for (const setter of setters) {
-            const r = await invokeAccessor(ctx, state, setter, effReceiver || variant, [val], loc);
-            state = r.state;
+          if (accessorClosures(state, variant, 'set', propName, 'symbol').length > 0) {
+            symNeedsAsync = true;
+            break;
+          }
+          if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+            if (effReceiver && effReceiver !== variant) { symNeedsAsync = true; break; }
+            const c = D.overlayGetRaw(state.heap, variant.objId);
+            if (c && c.kind === 'Proxy') { symNeedsAsync = true; break; }
           }
         }
       }
-      let newState = state;
-      for (const variant of variants) {
-        if (handledBySetter.has(variant)) continue;
+      const writeSymNonSpecialVariant = (newState, variant) => {
         if (variant && variant.kind === D.V.OBJECT && variant.objId) {
           const cell = D.overlayGet(newState.heap, variant.objId);
-          if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-            const chain = resolveProxyChain(newState, variant, 'set');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              if (variants.length === 1) {
-                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-              }
-              newState = markMayThrow(newState);
-              continue;
-            }
-            if (chain.revoked) newState = markMayThrow(newState);
-            const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-            for (const tr of chain.traps) {
-              const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
-              const r = await invokeCalleeValue(
-                ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                [tr.target, trapKey, val, effReceiver || tr.proxy], loc
-              );
-              newState = r.state;
-            }
-            for (const tgt of chain.targets) {
-              newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant);
-            }
-            continue;
-          }
-          if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-            newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true);
-            continue;
-          }
           if (cell) {
             const isExistingOwn = !!(cell.symbols && hasOwn(cell.symbols, propName));
             if (cell.frozen || (cell.nonExtensible && !isExistingOwn)) {
-              newState = markMayThrow(newState);
-              continue;
+              return markMayThrow(newState);
             }
           }
           if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:') && ctx) {
@@ -388,25 +375,27 @@ function createSetProp(deps, hooks) {
           }
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapMap(newState, variant.objId, 'symbols', propName, writeVal);
-        } else if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
+          return writeHeapMap(newState, variant.objId, 'symbols', propName, writeVal);
+        }
+        if (variant && (variant.kind === D.V.CLOSURE || variant.boundCall) && variant.fnCell) {
           const cell = D.overlayGet(newState.heap, variant.fnCell);
           const oldVal = D.cellMapGet(cell, 'symbols', propName);
           const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-          newState = writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
-        } else if (variant && variant.kind === D.V.BOUND_METHOD) {
+          return writeHeapMap(newState, variant.fnCell, 'symbols', propName, writeVal);
+        }
+        if (variant && variant.kind === D.V.BOUND_METHOD) {
           if (ctx) ctx.tamper.builtinProtoTouched = true;
           const bKey = boundMethodCellKey(variant);
           const cell = D.overlayGet(newState.heap, bKey);
           if (propName === 'any') {
             const prevAny = cell ? D.cellMeta(cell, 'anySymbol') : null;
-            newState = writeHeapMeta(newState, bKey, 'anySymbol', prevAny ? D.join(prevAny, val) : val);
-          } else {
-            const oldVal = D.cellMapGet(cell, 'symbols', propName);
-            const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
-            newState = writeHeapMap(newState, bKey, 'symbols', propName, writeVal);
+            return writeHeapMeta(newState, bKey, 'anySymbol', prevAny ? D.join(prevAny, val) : val);
           }
-        } else if (variant && variant.kind === D.V.OPAQUE && ctx) {
+          const oldVal = D.cellMapGet(cell, 'symbols', propName);
+          const writeVal = (useWeak && oldVal !== undefined) ? D.join(oldVal, val) : val;
+          return writeHeapMap(newState, bKey, 'symbols', propName, writeVal);
+        }
+        if (variant && variant.kind === D.V.OPAQUE && ctx) {
           let globalBuiltinCell = null;
           if (variant.typeName && variant.typeName.startsWith('Global')) {
             ctx.tamper.builtinProtoTouched = true;
@@ -445,96 +434,70 @@ function createSetProp(deps, hooks) {
             }
           }
         }
+        return newState;
+      };
+      if (symNeedsAsync) {
+        return (async () => {
+          let curSt = state;
+          const handledBySetter = new Set();
+          if (!defineOwnOnly) {
+            for (const variant of variants) {
+              const setters = accessorClosures(curSt, variant, 'set', propName, 'symbol');
+              if (setters.length === 0) continue;
+              handledBySetter.add(variant);
+              for (const setter of setters) {
+                const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [val], loc);
+                curSt = r.state;
+              }
+            }
+          }
+          let newState = curSt;
+          for (const variant of variants) {
+            if (handledBySetter.has(variant)) continue;
+            if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+              const cell = D.overlayGet(newState.heap, variant.objId);
+              if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+                const chain = resolveProxyChain(newState, variant, 'set');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  if (variants.length === 1) {
+                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                  }
+                  newState = markMayThrow(newState);
+                  continue;
+                }
+                if (chain.revoked) newState = markMayThrow(newState);
+                const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+                for (const tr of chain.traps) {
+                  const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
+                  const r = await invokeCalleeValue(
+                    ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                    [tr.target, trapKey, val, effReceiver || tr.proxy], loc
+                  );
+                  newState = r.state;
+                }
+                for (const tgt of chain.targets) {
+                  newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant);
+                }
+                continue;
+              }
+              if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+                newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true);
+                continue;
+              }
+            }
+            newState = writeSymNonSpecialVariant(newState, variant);
+          }
+          return newState;
+        })();
+      }
+      let newState = state;
+      for (const variant of variants) {
+        newState = writeSymNonSpecialVariant(newState, variant);
       }
       return newState;
     }
 
     // 5. Ordinary string property write:
-    // A host object's sink property receives the string form of the value.
-    if (typeof propName === 'string' && ctx.typeDB && TDB.propIsEverASink(ctx.typeDB, propName) &&
-        variants.some(v => v && v.kind === D.V.OPAQUE && v.typeName)) {
-      const coerced = await coerceForStringSink(ctx, state, val, loc);
-      state = coerced.state;
-      val = coerced.value;
-    }
-
-    // Setter path: `o.v = x` where `v` is an accessor runs the
-    // setter body with `x` bound to its parameter, so a sink
-    // inside the setter fires and any `this.…` the setter writes
-    // lands in the heap. Track which variants ran a setter so we
-    // do NOT fall through to `writeHeapField` and shadow the setter
-    // with a fake data property on subsequent writes.
-    const handledBySetter = new Set();
-    if (!defineOwnOnly) {
-      for (const variant of variants) {
-        const setters = accessorClosures(state, variant, 'set', propName, 'field');
-        if (setters.length === 0) continue;
-        if (!setters.mayMiss) handledBySetter.add(variant);
-        for (const setter of setters) {
-          const r = await invokeAccessor(ctx, state, setter, effReceiver || variant, [val], loc);
-          state = r.state;
-        }
-      }
-    }
-    // D11.1 completeness gate: any syntactic innerHTML /
-    // outerHTML / insertAdjacentHTML write the walker actually
-    // executed — regardless of whether the receiver resolved
-    // to a DOM type — lands in `ctx.walkedHtmlSites`.
-    if (ctx.walkedHtmlSites &&
-        (propName === 'innerHTML' ||
-         propName === 'outerHTML')) {
-      ctx.walkedHtmlSites.push({
-        kind:    propName,
-        pos:     loc.pos,
-        endPos:  loc.endPos,
-        file:    loc.file,
-      });
-    }
-    // Sink classification & trace observations: iterate over every
-    // receiver variant so a Disjunct of element types fires once
-    // per variant that has a sink descriptor for this property name.
-    let registeredOnHandler = false;
-    for (const variant of variants) {
-      maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc);
-      maybeRecordInnerHtmlAssignment(ctx, variant, propName, val, loc);
-      recordDomMutationForWrite(ctx, variant, propName, val, loc);
-      recordStringLiteralSetProp(ctx, variant, propName, val, loc);
-      if (variant) {
-        if (variant.typeNames && variant.typeNames.size > 0) {
-          for (const tn of D.allTypeNames(variant)) {
-            if (variant.kind === D.V.OPAQUE || isDomMutationType(ctx, tn)) {
-              if (await maybeRegisterOnEventHandler(ctx, state, tn, propName, val, loc, variant)) {
-                registeredOnHandler = true;
-              }
-            }
-          }
-        } else if (variant.kind === D.V.OPAQUE ||
-            (variant.typeName && isDomMutationType(ctx, variant.typeName))) {
-          if (await maybeRegisterOnEventHandler(ctx, state, variant.typeName, propName, val, loc, variant)) {
-            registeredOnHandler = true;
-          }
-        }
-      }
-    }
-    // Tainted DOM state is also pooled, for reads that reach it by
-    // another route (see "DOM state reached by another route").
-    for (const variant of variants) {
-      if (isDomStateHolder(ctx, variant)) {
-        state = domPoolWrite(ctx, state, domPoolKindOfProp(variant, propName, false), val);
-        if (propCouldMutateDomAttrs(ctx.typeDB, variant, propName, false)) {
-          state = markDomAttrsDirty(state, variant, propName, false, val, ctx);
-        }
-      } else if (variant && variant.kind === D.V.OPAQUE &&
-          (variant.typeName === 'CSSStyleDeclaration' || variant.typeName === 'DOMTokenList' ||
-           variant.typeName === 'NamedNodeMap' || variant.typeName === 'Attr')) {
-        state = markDomAttrsDirty(state, variant, propName, false, val, ctx);
-      }
-    }
-    // Heap write: fan out over object-ref / domCell variants.
-    // Single variant uses strong update; multi-variant Disjuncts
-    // (or OneOf index keys) use weak update (`D.join(old, val)`)
-    // so writing `"safe"` through an aliased pointer never wipes
-    // existing taint on the other aliases.
     const inheritsObjectPrototype = (heap, startCell) => {
       if (!startCell) return true;
       if (startCell.nullProto) return false;
@@ -564,76 +527,199 @@ function createSetProp(deps, hooks) {
       return false;
     };
 
-    let newState = state;
-    for (const variant of variants) {
-      if (handledBySetter.has(variant)) continue;
-      if (variant && variant.kind === D.V.OBJECT) {
-        const cell = typeof propName === 'string'
-          ? D.overlayGetField(newState.heap, variant.objId, propName)
-          : D.overlayGet(newState.heap, variant.objId);
-        if (cell && typeof propName === 'string' &&
-            (cell.kind === 'Array' || variant.typeName === 'Array') &&
-            /^\d+$/.test(propName)) {
-          D.overlayGetField(newState.heap, variant.objId, 'length');
+    const runDomPoolWrites = (curSt, curVal) => {
+      for (const variant of variants) {
+        if (isDomStateHolder(ctx, variant)) {
+          curSt = domPoolWrite(ctx, curSt, domPoolKindOfProp(variant, propName, false), curVal);
+          if (propCouldMutateDomAttrs(ctx.typeDB, variant, propName, false)) {
+            curSt = markDomAttrsDirty(curSt, variant, propName, false, curVal, ctx);
+          }
+        } else if (variant && variant.kind === D.V.OPAQUE &&
+            (variant.typeName === 'CSSStyleDeclaration' || variant.typeName === 'DOMTokenList' ||
+             variant.typeName === 'NamedNodeMap' || variant.typeName === 'Attr')) {
+          curSt = markDomAttrsDirty(curSt, variant, propName, false, curVal, ctx);
         }
-        if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-          const chain = resolveProxyChain(newState, variant, 'set');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            if (variants.length === 1) {
-              return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+      }
+      return curSt;
+    };
+
+    const needSinkCoerce = !!(typeof propName === 'string' && ctx.typeDB &&
+      TDB.propIsEverASink(ctx.typeDB, propName) &&
+      variants.some(v => v && v.kind === D.V.OPAQUE && v.typeName) &&
+      val && D.disjunctVariants(val).some(v => v && v.kind === D.V.OBJECT && v.objId));
+    let hasFieldSetter = false;
+    if (!defineOwnOnly) {
+      for (const variant of variants) {
+        if (accessorClosures(state, variant, 'set', propName, 'field').length > 0) {
+          hasFieldSetter = true;
+          break;
+        }
+      }
+    }
+    const isOnPropName = typeof propName === 'string' && propName.length > 2 && propName.startsWith('on');
+    let mayRegisterOn = false;
+    if (isOnPropName) {
+      for (const variant of variants) {
+        if (variant && (variant.kind === D.V.OPAQUE ||
+            (variant.typeNames && variant.typeNames.size > 0) ||
+            (variant.typeName && isDomMutationType(ctx, variant.typeName)))) {
+          mayRegisterOn = true;
+          break;
+        }
+      }
+    }
+    let hasProxyOrEffRecv = false;
+    if (!defineOwnOnly) {
+      for (const variant of variants) {
+        if (variant && variant.kind === D.V.OBJECT) {
+          if (effReceiver && effReceiver !== variant) { hasProxyOrEffRecv = true; break; }
+          const c = D.overlayGetRaw(state.heap, variant.objId);
+          if (c && c.kind === 'Proxy') { hasProxyOrEffRecv = true; break; }
+        }
+      }
+    }
+
+    if (needSinkCoerce || hasFieldSetter || mayRegisterOn || hasProxyOrEffRecv) {
+      return (async () => {
+        let curSt = state;
+        let curVal = val;
+        if (needSinkCoerce) {
+          const coerced = await coerceForStringSink(ctx, curSt, curVal, loc);
+          curSt = coerced.state;
+          curVal = coerced.value;
+        }
+        const handledBySetter = new Set();
+        if (!defineOwnOnly && hasFieldSetter) {
+          for (const variant of variants) {
+            const setters = accessorClosures(curSt, variant, 'set', propName, 'field');
+            if (setters.length === 0) continue;
+            if (!setters.mayMiss) handledBySetter.add(variant);
+            for (const setter of setters) {
+              const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [curVal], loc);
+              curSt = r.state;
             }
-            newState = markMayThrow(newState);
-            continue;
           }
-          if (chain.revoked) newState = markMayThrow(newState);
-          const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-          for (const tr of chain.traps) {
-            const r = await invokeCalleeValue(
-              ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-              [tr.target, D.concrete(propName, 'string', loc), val, effReceiver || tr.proxy], loc
-            );
-            newState = r.state;
-          }
-          if (propName === '__proto__' && chain.traps.length === 0) {
-            const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
-            if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
-              if (variants.length === 1) {
-                return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+        }
+        if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
+          ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+        }
+        let registeredOnHandler = false;
+        for (const variant of variants) {
+          maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
+          maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
+          recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
+          recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
+          if (isOnPropName && variant) {
+            if (variant.typeNames && variant.typeNames.size > 0) {
+              for (const tn of D.allTypeNames(variant)) {
+                if (variant.kind === D.V.OPAQUE || isDomMutationType(ctx, tn)) {
+                  if (await maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
+                    registeredOnHandler = true;
+                  }
+                }
               }
-              newState = markMayThrow(newState);
+            } else if (variant.kind === D.V.OPAQUE ||
+                (variant.typeName && isDomMutationType(ctx, variant.typeName))) {
+              if (await maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
+                registeredOnHandler = true;
+              }
+            }
+          }
+        }
+        curSt = runDomPoolWrites(curSt, curVal);
+        let newState = curSt;
+        for (const variant of variants) {
+          if (handledBySetter.has(variant)) continue;
+          if (variant && variant.kind === D.V.OBJECT) {
+            const cell = typeof propName === 'string'
+              ? D.overlayGetField(newState.heap, variant.objId, propName)
+              : D.overlayGet(newState.heap, variant.objId);
+            if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+              const chain = resolveProxyChain(newState, variant, 'set');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                if (variants.length === 1) {
+                  return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                }
+                newState = markMayThrow(newState);
+                continue;
+              }
+              if (chain.revoked) newState = markMayThrow(newState);
+              const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+              for (const tr of chain.traps) {
+                const r = await invokeCalleeValue(
+                  ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                  [tr.target, D.concrete(propName, 'string', loc), curVal, effReceiver || tr.proxy], loc
+                );
+                newState = r.state;
+              }
+              if (propName === '__proto__' && chain.traps.length === 0) {
+                const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
+                if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
+                  if (variants.length === 1) {
+                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+                  }
+                  newState = markMayThrow(newState);
+                  continue;
+                }
+                if (protoChain.revoked) newState = markMayThrow(newState);
+                const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
+                for (const tr of protoChain.traps) {
+                  const r = await invokeCalleeValue(
+                    ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
+                    [tr.target, curVal], loc
+                  );
+                  newState = r.state;
+                }
+                for (const tgt of protoChain.targets) {
+                  newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, pMulti, undefined, effReceiver || undefined);
+                }
+                continue;
+              }
+              for (const tgt of chain.targets) {
+                newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, multi, undefined, effReceiver || variant);
+              }
               continue;
             }
-            if (protoChain.revoked) newState = markMayThrow(newState);
-            const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
-            for (const tr of protoChain.traps) {
-              const r = await invokeCalleeValue(
-                ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
-                [tr.target, val], loc
-              );
-              newState = r.state;
+            if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+              newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, curVal, loc, useWeak, false);
+              continue;
             }
-            for (const tgt of protoChain.targets) {
-              newState = await writePropCore(ctx, newState, tgt, propName, val, loc, pMulti, undefined, effReceiver || undefined);
-            }
-            continue;
           }
-          for (const tgt of chain.targets) {
-            newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, undefined, effReceiver || variant);
+          newState = writeOrdinaryVariantsSync(newState, curVal, null, registeredOnHandler, [variant]);
+        }
+        return newState;
+      })();
+    }
+
+    if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
+      ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+    }
+    for (const variant of variants) {
+      maybeEmitSinkFlowForWrite(ctx, variant, propName, val, loc);
+      maybeRecordInnerHtmlAssignment(ctx, variant, propName, val, loc);
+      recordDomMutationForWrite(ctx, variant, propName, val, loc);
+      recordStringLiteralSetProp(ctx, variant, propName, val, loc);
+    }
+    state = runDomPoolWrites(state, val);
+    return writeOrdinaryVariantsSync(state, val, null, false, variants);
+
+    function writeOrdinaryVariantsSync(newState, val, handledBySetter, registeredOnHandler, varList) {
+      for (const variant of varList) {
+        if (handledBySetter && handledBySetter.has(variant)) continue;
+        if (variant && variant.kind === D.V.OBJECT) {
+          const cell = typeof propName === 'string'
+            ? D.overlayGetField(newState.heap, variant.objId, propName)
+            : D.overlayGet(newState.heap, variant.objId);
+          if (cell && typeof propName === 'string' &&
+              (cell.kind === 'Array' || variant.typeName === 'Array') &&
+              /^\d+$/.test(propName)) {
+            D.overlayGetField(newState.heap, variant.objId, 'length');
           }
-          continue;
-        }
-        // Per ECMA-262 §10.1.9.2, when `Reflect.set(target, k, v, receiver)` finds
-        // no setter on `target`, the own data property write lands on `receiver`
-        // via `Receiver.[[DefineOwnProperty]]` (not `Receiver.[[Set]]`).
-        if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-          newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, false);
-          continue;
-        }
-        // `o.__proto__ = p` invokes `Object.prototype.__proto__` setter when `o`
-        // inherits from `Object.prototype` (updating `[[Prototype]]` for Object/null
-        // values and ignoring primitives), while creating a regular own data
-        // property on `Object.create(null)` or when shadowed by an own `__proto__`.
-        if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
+          // `o.__proto__ = p` invokes `Object.prototype.__proto__` setter when `o`
+          // inherits from `Object.prototype` (updating `[[Prototype]]` for Object/null
+          // values and ignoring primitives), while creating a regular own data
+          // property on `Object.create(null)` or when shadowed by an own `__proto__`.
+          if (!defineOwnOnly && propName === '__proto__' && inheritsObjectPrototype(newState.heap, cell)) {
           if (cell && (cell.frozen || cell.nonExtensible)) {
             newState = markMayThrow(newState);
             continue;
@@ -1411,10 +1497,11 @@ function createSetProp(deps, hooks) {
         }
       }
     }
-    return newState;
+      return newState;
+    }
   }
 
-  async function applySetProp(ctx, state, instr) {
+  function applySetProp(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const obj = D.getReg(state, instr.object);
     const val = D.getReg(state, instr.value);
@@ -1426,7 +1513,7 @@ function createSetProp(deps, hooks) {
     if (!instr.propKind) {
       for (const ov of D.disjunctVariants(obj)) globalVarAliasGap(ctx, ov, instr.propName, loc, true);
     }
-    return await writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
+    return writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
   }
 
   function isPurelyNumericKeyMeta(keyMetaVal) {
@@ -1527,7 +1614,7 @@ function createSetProp(deps, hooks) {
     return cur;
   }
 
-  async function applySetGlobal(ctx, state, instr) {
+  function applySetGlobal(ctx, state, instr) {
     const loc = instrLoc(ctx, instr);
     const val = D.getReg(state, instr.value);
     const db = ctx.typeDB;
@@ -1538,11 +1625,17 @@ function createSetProp(deps, hooks) {
       }
       recordStringLiteralSetProp(ctx, { typeName: 'Window' }, instr.name, val, loc);
     }
-    await maybeRegisterOnEventHandler(ctx, state, 'Window', instr.name, val, loc);
-    markEscapedObjIds(ctx, val);
-    state = markMayThrow(state);
-    state = writeHeapField(state, 'dom:global:window', instr.name, val);
-    return state;
+    const finishSetGlobal = () => {
+      markEscapedObjIds(ctx, val);
+      state = markMayThrow(state);
+      state = writeHeapField(state, 'dom:global:window', instr.name, val);
+      return state;
+    };
+    const regRes = maybeRegisterOnEventHandler(ctx, state, 'Window', instr.name, val, loc);
+    if (regRes && typeof regRes.then === 'function') {
+      return regRes.then(finishSetGlobal);
+    }
+    return finishSetGlobal();
   }
 
   return {
