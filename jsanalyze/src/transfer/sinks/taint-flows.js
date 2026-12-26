@@ -472,6 +472,25 @@ function createTaintFlows(deps, hooks) {
       deliveriesByLabel,
     } = attributed;
     const sinkValueSummary = summarizeSinkValue(value);
+    const symTable = (ctx && ctx.symbols && ctx.symbols.table) || null;
+    const ppSymInfo = (sym) => {
+      if (!sym) return { root: '', depth: 1e9 };
+      if (!symTable || !symTable[sym]) {
+        return { root: String(sym), depth: String(sym).split('.').length };
+      }
+      let cur = sym;
+      let depth = 0;
+      const seen = new Set();
+      while (cur && symTable[cur] && !seen.has(cur)) {
+        seen.add(cur);
+        const meta = symTable[cur];
+        const parent = meta.parent || meta.splitRoot || null;
+        if (!parent || parent === cur) break;
+        cur = parent;
+        depth++;
+      }
+      return { root: String(cur), depth };
+    };
     const cleanFlowVia = (raw) => {
       if (!Array.isArray(raw) || raw.length === 0) return [];
       const concreteTargets = new Set();
@@ -479,8 +498,30 @@ function createTaintFlows(deps, hooks) {
         const s = raw[i];
         if (s && s.kind === 'prototype-pollution' && s.property) concreteTargets.add(s.target);
       }
-      if (concreteTargets.size === 0) return raw.slice();
-      return raw.filter(s => !(s && s.kind === 'prototype-pollution' && !s.property && concreteTargets.has(s.target)));
+      const out = [];
+      const ppBestIdx = new Map();
+      const ppBestDepth = new Map();
+      for (let i = 0; i < raw.length; i++) {
+        const s = raw[i];
+        if (s && s.kind === 'prototype-pollution') {
+          if (!s.property && concreteTargets.has(s.target)) continue;
+          const kp = Array.isArray(s.keyPath) ? s.keyPath.join('.') : '';
+          const wl = s.writeLoc ? (s.writeLoc.file + ':' + s.writeLoc.pos) : '';
+          const info = ppSymInfo(s.writeKeySymbol);
+          const dk = (s.target || '') + '|' + (s.property || '') + '|' + kp + '|' + wl + '|' + info.root;
+          if (ppBestIdx.has(dk)) {
+            if (info.depth < ppBestDepth.get(dk)) {
+              out[ppBestIdx.get(dk)] = s;
+              ppBestDepth.set(dk, info.depth);
+            }
+            continue;
+          }
+          ppBestIdx.set(dk, out.length);
+          ppBestDepth.set(dk, info.depth);
+        }
+        out.push(s);
+      }
+      return out;
     };
     const valVia = D.collectTaintedVia(value);
 

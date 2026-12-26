@@ -13,6 +13,7 @@ function createRecPassObs() {
     ret: null,
     argWrites: new Map(),
     argWriteKeys: new Map(),
+    argWriteTargetOids: new Map(),
     argProtoMutated: new Map(),
     argSymMutated: new Map(),
     seenArgKinds: new Map(),
@@ -41,10 +42,15 @@ function cloneRecPassObs(obs) {
   }
   const seenArgKinds = new Map();
   for (const [pi, sk] of obs.seenArgKinds) seenArgKinds.set(pi, new Set(sk));
+  const argWriteTargetOids = new Map();
+  if (obs.argWriteTargetOids) {
+    for (const [pi, s] of obs.argWriteTargetOids) argWriteTargetOids.set(pi, new Set(s));
+  }
   return {
     ret: obs.ret,
     argWrites: new Map(obs.argWrites),
     argWriteKeys: new Map(obs.argWriteKeys),
+    argWriteTargetOids,
     argProtoMutated,
     argSymMutated,
     seenArgKinds,
@@ -68,6 +74,14 @@ function mergeRecPassObs(dst, src, typeDB) {
   for (const [pi, kv] of src.argWriteKeys) {
     const pk = dst.argWriteKeys.get(pi);
     dst.argWriteKeys.set(pi, pk ? D.join(pk, kv, typeDB) : kv);
+  }
+  if (src.argWriteTargetOids) {
+    if (!dst.argWriteTargetOids) dst.argWriteTargetOids = new Map();
+    for (const [pi, s] of src.argWriteTargetOids) {
+      let ds = dst.argWriteTargetOids.get(pi);
+      if (!ds) { ds = new Set(); dst.argWriteTargetOids.set(pi, ds); }
+      for (const oid of s) ds.add(oid);
+    }
   }
   for (const [pi, pm] of src.argProtoMutated) {
     let dm = dst.argProtoMutated.get(pi);
@@ -259,6 +273,11 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
       if (written) {
         const prevW = obs.argWrites.get(pi);
         obs.argWrites.set(pi, prevW ? D.join(prevW, written, typeDB) : written);
+        if (obs.argWriteTargetOids && typeof oid === 'string' && !oid.startsWith('builtin:')) {
+          let ts = obs.argWriteTargetOids.get(pi);
+          if (!ts) { ts = new Set(); obs.argWriteTargetOids.set(pi, ts); }
+          ts.add(oid);
+        }
         if (obs.argWriteKeys) {
           if (wroteDynKeyUnknown) {
             obs.argWriteKeys.set(pi, null);
@@ -666,10 +685,84 @@ function widenRecSummary(prev, obs, typeDB, widenState) {
       cells.set(oid, pc);
     }
   }
+  const argWriteTargetOids = new Map();
+  const mergeTargets = (src) => {
+    if (!src) return;
+    for (const [pi, s] of src) {
+      let ds = argWriteTargetOids.get(pi);
+      if (!ds) { ds = new Set(); argWriteTargetOids.set(pi, ds); }
+      for (const oid of s) ds.add(oid);
+    }
+  };
+  mergeTargets(prev.argWriteTargetOids);
+  mergeTargets(obs.argWriteTargetOids);
+
+  // Close dynamic-key `argWrites` directly into non-builtin recipient cells
+  // that already carry dynamic-write summaries (`computedWrite`/`any`) and
+  // were observed as mutated targets of parameter `pi`, avoiding multi-pass
+  // hop-by-hop propagation through recursive cutoff summaries.
+  for (const [pi, targets] of argWriteTargetOids) {
+    if (argWriteKeys.get(pi) !== null) continue;
+    const awVal = argWrites.get(pi);
+    if (!awVal || awVal.kind === D.V.BOTTOM) continue;
+    for (const targetOid of targets) {
+      if (typeof targetOid !== 'string' || targetOid.startsWith('builtin:')) continue;
+      const peerOid = targetOid.endsWith('~1') ? targetOid.slice(0, -2) : (targetOid + '~1');
+      for (let ti = 0; ti < 2; ti++) {
+        const curOid = ti === 0 ? targetOid : peerOid;
+        const c = cells.get(curOid);
+        if (!c || !c.meta) continue;
+        const k = normRecCellKind(c.kind);
+        const isArrLike = k === 'Array' || k === 'TypedArray' || k === 'Arguments';
+        const curCw = c.meta.computedWrite || null;
+        const curAny = isArrLike ? (c.meta.any || null) : null;
+        if (!curCw && !curAny) continue;
+        const needCw = !!(curCw && !D.leq(awVal, curCw, typeDB, null, true));
+        const needAny = !!(curAny && !D.leq(awVal, curAny, typeDB, null, true));
+        if (!needCw && !needAny) continue;
+        const nextMeta = Object.assign(Object.create(null), c.meta);
+        if (needCw) {
+          nextMeta.computedWrite = combineVal(curCw, awVal);
+          delete nextMeta.computedWriteKey;
+          delete nextMeta.cwSpecialTracked;
+          delete nextMeta.cwProto;
+          delete nextMeta.cwCtor;
+          delete nextMeta.cwPrototype;
+        }
+        if (needAny) {
+          nextMeta.any = combineVal(curAny, awVal);
+        }
+        const copy = Object.assign({}, c, { meta: Object.freeze(nextMeta) });
+        if (needCw) delete copy.cwCopiedFrom;
+        cells.set(curOid, Object.freeze(copy));
+      }
+    }
+  }
+
+  // Unify recency `~1` peer cells with their base allocation site cell when
+  // both are present with the same cell kind so base and summary peers reach
+  // fixpoint in the same Tarski pass instead of lagging by one full pass.
+  for (const [oid, peerCell] of cells) {
+    if (typeof oid !== 'string' || !oid.endsWith('~1') || !peerCell) continue;
+    const baseId = oid.slice(0, -2);
+    const baseCell = cells.get(baseId);
+    if (!baseCell || baseCell === peerCell) continue;
+    if (normRecCellKind(baseCell.kind) !== normRecCellKind(peerCell.kind)) continue;
+    const baseSubPeer = recCellSubsumes(baseCell, peerCell, typeDB);
+    const peerSubBase = recCellSubsumes(peerCell, baseCell, typeDB);
+    if (baseSubPeer && peerSubBase) continue;
+    const unified = baseSubPeer
+      ? peerCell
+      : (peerSubBase ? baseCell : D.joinObject(baseCell, peerCell, null, null, { typeDB }, D.widen));
+    cells.set(baseId, unified);
+    cells.set(oid, unified);
+  }
+
   return {
     ret,
     argWrites,
     argWriteKeys,
+    argWriteTargetOids,
     argProtoMutated,
     argSymMutated,
     seenArgKinds,

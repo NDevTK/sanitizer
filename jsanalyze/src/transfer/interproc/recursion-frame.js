@@ -636,7 +636,7 @@ function buildRecursionFrame(args) {
         const roCleanObjCtor = !!(calleeReadOnlyOnInputs &&
           (activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) &&
           isCleanBuiltinCell('builtin:Object.prototype') && isCleanBuiltinCell('dom:global:Object'));
-        if (!roCleanObjCtor && !(objProtoDone && (inObjProtoDisj || intrinsicAtFixpoint('dom:global:Object')))) {
+        if (!roCleanObjCtor && !(objProtoDone && (inObjProtoDisj || isCleanBuiltinCell('dom:global:Object') || intrinsicAtFixpoint('dom:global:Object')))) {
           argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
         }
       } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
