@@ -1672,6 +1672,37 @@ const CORPUS_CASES = [
       return hit ? null : 'app script did not invoke $.extend (vacuous)';
     },
   },
+  // 3b. jQuery 3.4.1 vs 3.5.0 — CVE-2020-11022 ($.htmlPrefilter self-closing rawtext breakout)
+  {
+    id: 'cve-jquery-3.4.1-htmlPrefilter-vuln',
+    bundle: 'cve-ab/jquery-3.4.1.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var safe = location.hash.replace(/\\//g, ""); var markup = "<textarea><textarea />" + safe + "</textarea>"; document.getElementById("out").innerHTML = $.htmlPrefilter(markup);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.prop === 'innerHTML' && f.sink.location && f.sink.location.file === 'index.html'
+      );
+      return hit ? null : 'expected innerHTML flow via $.htmlPrefilter <textarea /> expansion (CVE-2020-11022)';
+    },
+  },
+  {
+    id: 'cve-jquery-3.5.0-htmlPrefilter-patch',
+    bundle: 'cve-ab/jquery-3.5.0.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var safe = location.hash.replace(/\\//g, ""); var markup = "<textarea><textarea />" + safe + "</textarea>"; document.getElementById("out").innerHTML = $.htmlPrefilter(markup);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'index.html' && c.callee && c.callee.methodName === 'htmlPrefilter');
+      return hit ? null : 'app script did not invoke $.htmlPrefilter (vacuous)';
+    },
+  },
   // 4. qs 6.10.1 vs 6.10.3 — CVE-2022-24999 + safe/tainted query parsing
   {
     id: 'cve-qs-6.10.1-proto-override-vuln',
@@ -2268,6 +2299,116 @@ const CORPUS_CASES = [
       return hit ? null : 'app.js did not invoke qs.parse (vacuous)';
     },
   },
+  // 18. Node CJS dot-prop 5.1.0 vs 5.1.1 — CVE-2020-8116 (prototype pollution via dotProp.set)
+  {
+    id: 'cve-node-dot-prop-5.1.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'dot-prop',
+    bundle: 'cve-ab/dot-prop-5.1.0.js',
+    deps: { 'is-obj': 'cve-ab/is-obj-2.0.0.js' },
+    appJs: 'const dotProp = require("dot-prop"); const cp = require("node:child_process"); dotProp.set({}, process.argv[2], process.argv[3]); const o = {}; if (o.cmd) cp.execSync(o.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via dot-prop 5.1.0 prototype pollution (CVE-2020-8116)';
+    },
+  },
+  {
+    id: 'cve-node-dot-prop-5.1.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'dot-prop',
+    bundle: 'cve-ab/dot-prop-5.1.1.js',
+    deps: { 'is-obj': 'cve-ab/is-obj-2.0.0.js' },
+    appJs: 'const dotProp = require("dot-prop"); const cp = require("node:child_process"); dotProp.set({}, process.argv[2], process.argv[3]); const o = {}; if (o.cmd) cp.execSync(o.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'set');
+      return hit ? null : 'app.js did not invoke dotProp.set (vacuous)';
+    },
+  },
+  // 19. Node CJS set-value 3.0.0 vs 3.0.1 — CVE-2019-10747 (prototype pollution via constructor.prototype)
+  {
+    id: 'cve-node-set-value-3.0.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'set-value',
+    bundle: 'cve-ab/set-value-3.0.0.js',
+    deps: {
+      'is-plain-object': 'cve-ab/is-plain-object-2.0.4.js',
+      'isobject': 'cve-ab/isobject-3.0.1.js',
+    },
+    appJs: 'const set = require("set-value"); const cp = require("node:child_process"); set({}, process.argv[2], process.argv[3]); const o = {}; if (o.cmd) cp.execSync(o.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via set-value 3.0.0 prototype pollution (CVE-2019-10747)';
+    },
+  },
+  {
+    id: 'cve-node-set-value-3.0.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'set-value',
+    bundle: 'cve-ab/set-value-3.0.1.js',
+    deps: {
+      'is-plain-object': 'cve-ab/is-plain-object-2.0.4.js',
+      'isobject': 'cve-ab/isobject-3.0.1.js',
+    },
+    appJs: 'const set = require("set-value"); const cp = require("node:child_process"); set({}, process.argv[2], process.argv[3]); const o = {}; if (o.cmd) cp.execSync(o.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'set');
+      const filtered = trace.calls.some(c => c.site && c.site.file === 'node_modules/set-value/index.js' && c.callee && c.callee.methodName === 'filter');
+      return (hit && filtered) ? null : 'app.js did not invoke set-value with isValidKey filter (vacuous)';
+    },
+  },
+  // 20. Node CJS ini 1.3.5 vs 1.3.7 — CVE-2020-7788 (prototype pollution via [__proto__] section)
+  {
+    id: 'cve-node-ini-1.3.5-vuln',
+    mode: 'node-cjs',
+    pkgName: 'ini',
+    bundle: 'cve-ab/ini-1.3.5.js',
+    appJs: 'const ini = require("ini"); const cp = require("node:child_process"); ini.parse(process.env.USER_INI); const opts = {}; if (opts.cmd) cp.execSync(opts.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via ini 1.3.5 prototype pollution (CVE-2020-7788)';
+    },
+  },
+  {
+    id: 'cve-node-ini-1.3.7-patch',
+    mode: 'node-cjs',
+    pkgName: 'ini',
+    bundle: 'cve-ab/ini-1.3.7.js',
+    appJs: 'const ini = require("ini"); const cp = require("node:child_process"); ini.parse(process.env.USER_INI); const opts = {}; if (opts.cmd) cp.execSync(opts.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'parse');
+      return hit ? null : 'app.js did not invoke ini.parse (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2626,6 +2767,97 @@ const CORPUS_ORACLE_PAIRS = [
       return null;
     },
   },
+  {
+    id: 'oracle-cve-dot-prop',
+    bundles: ['cve-ab/dot-prop-5.1.0.js', 'cve-ab/dot-prop-5.1.1.js', 'cve-ab/is-obj-2.0.0.js'],
+    run(cacheDir) {
+      const runPair = (bundlePath) => {
+        const files = {
+          'dot-prop': fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8'),
+          'is-obj': fs.readFileSync(path.join(cacheDir, 'cve-ab/is-obj-2.0.0.js'), 'utf8'),
+        };
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const __files = ${JSON.stringify(files)};
+          const __cache = Object.create(null);
+          function require(id) {
+            if (__cache[id]) return __cache[id].exports;
+            const m = { exports: {} };
+            __cache[id] = m;
+            new Function('require', 'module', 'exports', __files[id])(require, m, m.exports);
+            return m.exports;
+          }
+          const dotProp = require('dot-prop');
+          dotProp.set({}, 'a.__proto__.polluted', 'PWNED');
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0]);
+      const p = runPair(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'dot-prop 5.1.0 did not trigger CVE-2020-8116 in V8';
+      if (p.polluted !== null) return 'dot-prop 5.1.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-set-value',
+    bundles: [
+      'cve-ab/set-value-3.0.0.js',
+      'cve-ab/set-value-3.0.1.js',
+      'cve-ab/is-plain-object-2.0.4.js',
+      'cve-ab/isobject-3.0.1.js',
+    ],
+    run(cacheDir) {
+      const runPair = (bundlePath) => {
+        const files = {
+          'set-value': fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8'),
+          'is-plain-object': fs.readFileSync(path.join(cacheDir, 'cve-ab/is-plain-object-2.0.4.js'), 'utf8'),
+          'isobject': fs.readFileSync(path.join(cacheDir, 'cve-ab/isobject-3.0.1.js'), 'utf8'),
+        };
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const __files = ${JSON.stringify(files)};
+          const __cache = Object.create(null);
+          function require(id) {
+            if (__cache[id]) return __cache[id].exports;
+            const m = { exports: {} };
+            __cache[id] = m;
+            new Function('require', 'module', 'exports', __files[id])(require, m, m.exports);
+            return m.exports;
+          }
+          const set = require('set-value');
+          set({}, 'a.constructor.prototype.polluted', 'PWNED');
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0]);
+      const p = runPair(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'set-value 3.0.0 did not trigger CVE-2019-10747 in V8';
+      if (p.polluted !== null) return 'set-value 3.0.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-ini',
+    bundles: ['cve-ab/ini-1.3.5.js', 'cve-ab/ini-1.3.7.js'],
+    run(cacheDir) {
+      const runPair = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports.parse('[__proto__]\\npolluted=PWNED\\n');
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0]);
+      const p = runPair(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'ini 1.3.5 did not trigger CVE-2020-7788 in V8';
+      if (p.polluted !== null) return 'ini 1.3.7 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2781,11 +3013,20 @@ async function main() {
       if (corpusFilter && !corpusFilter.some(f => c.id.includes(f))) continue;
       const classification = c.classification || (c.expectedMinFlows != null ? 'vuln' : 'safe');
       const bundleList = Array.isArray(c.bundles) ? c.bundles : [c.bundle];
+      const depEntries = c.deps ? Object.entries(c.deps) : [];
       let missing = false;
       for (const b of bundleList) {
         if (!fs.existsSync(path.join(cacheDir, b))) {
           missing = true;
           break;
+        }
+      }
+      if (!missing) {
+        for (const [, depPath] of depEntries) {
+          if (!fs.existsSync(path.join(cacheDir, depPath))) {
+            missing = true;
+            break;
+          }
         }
       }
       if (missing) {
@@ -2806,6 +3047,9 @@ async function main() {
           ? ('node_modules/' + c.pkgName + '/index.js')
           : base;
         files[mountPath] = fs.readFileSync(path.join(cacheDir, b), 'utf8');
+      }
+      for (const [depPkg, depPath] of depEntries) {
+        files['node_modules/' + depPkg + '/index.js'] = fs.readFileSync(path.join(cacheDir, depPath), 'utf8');
       }
       let analyzeOpts;
       if (c.mode === 'node-cjs') {

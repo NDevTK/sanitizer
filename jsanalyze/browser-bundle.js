@@ -15001,10 +15001,10 @@ const NODE_PATCH = {
     NodeProcess: {
       extends: 'NodeEventEmitter',
       props: {
-        argv:                        { source: 'argv',  readType: 'Array',              delivery: 'node-argv'  },
-        argv0:                       { source: 'argv',  readType: 'String',             delivery: 'node-argv'  },
-        env:                         { source: 'env',   readType: 'Object',             delivery: 'node-env'   },
-        stdin:                       { source: 'stdin', readType: 'NodeReadableStream', delivery: 'node-stdin' },
+        argv:                        { source: 'argv',  readType: 'Array',  innerType: 'String', delivery: 'node-argv'  },
+        argv0:                       { source: 'argv',  readType: 'String',                      delivery: 'node-argv'  },
+        env:                         { source: 'env',   readType: 'Object', innerType: 'String', delivery: 'node-env'   },
+        stdin:                       { source: 'stdin', readType: 'NodeReadableStream',          delivery: 'node-stdin' },
         stdout:                      { readType: 'NodeWritableStream' },
         stderr:                      { readType: 'NodeWritableStream' },
         platform:                    { readType: 'String' },
@@ -15012,7 +15012,7 @@ const NODE_PATCH = {
         version:                     { readType: 'String' },
         versions:                    { readType: 'Object' },
         execPath:                    { readType: 'String' },
-        execArgv:                    { readType: 'Array' },
+        execArgv:                    { readType: 'Array', innerType: 'String' },
         title:                       { readType: 'String' },
         release:                     { readType: 'Object' },
         config:                      { readType: 'Object' },
@@ -21804,12 +21804,18 @@ function concatPair(db, da, dbb) {
           if (dbb.wrap.prefix) hState = htmlRun(db, hState, dbb.wrap.prefix, sink);
           if (sink.bad) htmlOk = false;
           else {
+            const wasRawPendingLt = hState.k === 'raw' && hState.m === '<?';
             hState = htmlTrusted(db, hState, TRUSTED_ATOM);
-            if (dbb.wrap.suffix) hState = htmlRun(db, hState, dbb.wrap.suffix, sink);
-            if (sink.bad) htmlOk = false;
+            if (wasRawPendingLt && hState.k === 'unknown') htmlOk = false;
+            else if (dbb.wrap.suffix) {
+              hState = htmlRun(db, hState, dbb.wrap.suffix, sink);
+              if (sink.bad) htmlOk = false;
+            }
           }
         } else {
+          const wasRawPendingLt = hState.k === 'raw' && hState.m === '<?';
           hState = htmlTrusted(db, hState, dbb);
+          if (wasRawPendingLt && hState.k === 'unknown') htmlOk = false;
         }
       }
     } else if (dbb.k === 'tainted') {
@@ -39392,6 +39398,17 @@ function htmlRun(db, state, text, sink) {
         // Looking for `</tag` followed by whitespace, `/` or `>`.
         const m = s.m || '';
         const want = '</' + s.tag;
+        if (m === '<?') {
+          // A preceding tainted hole lacked `/` (so it could not form `</`
+          // itself) but MAY have ended with `<`. If the next literal char is
+          // `/`, the attacker could form `</` across the boundary; otherwise
+          // HTML5 §13.2.5.13/15 resets or starts a fresh `<`.
+          if (c === 0x2F) { if (sink) sink.bad = true; s = { k: 'unknown' }; i = n; break; }
+          if (c === 0x3C) { s.m = '<'; i++; break; }
+          s.m = '';
+          i++;
+          break;
+        }
         if (m.length === want.length) {
           if (isWsCode(c)) { s = { k: 'battr', tag: s.tag, end: true, fo: s.fo }; if (!s.fo) delete s.fo; i++; }
           else if (c === 0x2F) { s = { k: 'selfclose', tag: s.tag, end: true, fo: s.fo }; if (!s.fo) delete s.fo; i++; }
@@ -39458,8 +39475,19 @@ function htmlHole(db, st, facts) {
     case 'plaintext':
       return { ok: true, state: s };
     case 'raw':
-      if ((s.rk === 'rcdata' || s.rk === 'rawtext') && !s.m && inertAsText(facts)) {
-        return { ok: true, state: s };
+      if (s.rk === 'rcdata' || s.rk === 'rawtext') {
+        if (!s.m && inertAsText(facts)) {
+          return { ok: true, state: s };
+        }
+        // HTML5 §13.2.5.12–15: exiting RCDATA (`<textarea>`, `<title>`) or
+        // RAWTEXT (`<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`) requires
+        // `</tag`. A tainted hole lacking `/` (`!/`) can never emit `</` or
+        // combine with a preceding `<` to start `</`, though if empty or
+        // ending with `<` it can leave a trailing `<` (`m: '<?'`).
+        if ((!s.m || s.m === '<' || s.m === '<?') && has(charToken('/'))) {
+          const nextM = (!s.m && has(charToken('<'))) ? '' : '<?';
+          return { ok: true, state: Object.assign({}, s, { m: nextM }) };
+        }
       }
       return { ok: false, state: s };
     case 'val': {
@@ -147048,7 +147076,8 @@ function createGetIndexOpaque(deps, hooks) {
           }
         }
       }
-      if (elemType && /^\d+$/.test(keyStr)) {
+      if (elemType && /^\d+$/.test(keyStr) &&
+          !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
         return D.setReg(state, instr.dest,
           attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels)));
       }
@@ -150844,6 +150873,8 @@ function createGetPropOpaque(deps, hooks) {
           protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))
       );
       const isOwnOrNonProto = !!(ownOnly || instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName));
+      const typedElemType = ((isArrNumProp || (obj.typeName === 'Object' && isOwnOrNonProto && instr.propKind !== 'symbol')) &&
+        obj.innerType && dbType(db, obj.innerType)) ? obj.innerType : null;
       if (obj.formula && obj.formula.symName &&
           obj.labels && obj.labels.size > 0) {
         const parentName = obj.formula.symName;
@@ -150855,7 +150886,7 @@ function createGetPropOpaque(deps, hooks) {
           const etv = buildElemTypesValue(chainIds, childSym);
           if (etv) return etv;
         }
-        let v = D.opaque(chainIds, null, loc, obj.labels);
+        let v = D.opaque(chainIds, typedElemType, loc, obj.labels);
         if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
             isOwnOrNonProto) {
           const nextJd = nextJsonDepthForRead(ctx, state, obj, !!(ownOnly || instr.isOwnKey));
@@ -150880,8 +150911,8 @@ function createGetPropOpaque(deps, hooks) {
         );
         chainIds.push(a.id);
       }
-      if (isArrNumProp && obj.innerType) {
-        return D.opaque(chainIds, obj.innerType, loc, obj.labels);
+      if (typedElemType) {
+        return D.opaque(chainIds, typedElemType, loc, obj.labels);
       }
       let out = D.opaque(chainIds, null, loc, obj.labels);
       if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&

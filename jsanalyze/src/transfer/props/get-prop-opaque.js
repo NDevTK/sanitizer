@@ -153,6 +153,8 @@ function createGetPropOpaque(deps, hooks) {
           protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))
       );
       const isOwnOrNonProto = !!(ownOnly || instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName));
+      const typedElemType = ((isArrNumProp || (obj.typeName === 'Object' && isOwnOrNonProto && instr.propKind !== 'symbol')) &&
+        obj.innerType && dbType(db, obj.innerType)) ? obj.innerType : null;
       if (obj.formula && obj.formula.symName &&
           obj.labels && obj.labels.size > 0) {
         const parentName = obj.formula.symName;
@@ -164,7 +166,7 @@ function createGetPropOpaque(deps, hooks) {
           const etv = buildElemTypesValue(chainIds, childSym);
           if (etv) return etv;
         }
-        let v = D.opaque(chainIds, null, loc, obj.labels);
+        let v = D.opaque(chainIds, typedElemType, loc, obj.labels);
         if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
             isOwnOrNonProto) {
           const nextJd = nextJsonDepthForRead(ctx, state, obj, !!(ownOnly || instr.isOwnKey));
@@ -189,8 +191,8 @@ function createGetPropOpaque(deps, hooks) {
         );
         chainIds.push(a.id);
       }
-      if (isArrNumProp && obj.innerType) {
-        return D.opaque(chainIds, obj.innerType, loc, obj.labels);
+      if (typedElemType) {
+        return D.opaque(chainIds, typedElemType, loc, obj.labels);
       }
       let out = D.opaque(chainIds, null, loc, obj.labels);
       if (obj.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&

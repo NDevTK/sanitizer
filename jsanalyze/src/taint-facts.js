@@ -881,12 +881,18 @@ function concatPair(db, da, dbb) {
           if (dbb.wrap.prefix) hState = htmlRun(db, hState, dbb.wrap.prefix, sink);
           if (sink.bad) htmlOk = false;
           else {
+            const wasRawPendingLt = hState.k === 'raw' && hState.m === '<?';
             hState = htmlTrusted(db, hState, TRUSTED_ATOM);
-            if (dbb.wrap.suffix) hState = htmlRun(db, hState, dbb.wrap.suffix, sink);
-            if (sink.bad) htmlOk = false;
+            if (wasRawPendingLt && hState.k === 'unknown') htmlOk = false;
+            else if (dbb.wrap.suffix) {
+              hState = htmlRun(db, hState, dbb.wrap.suffix, sink);
+              if (sink.bad) htmlOk = false;
+            }
           }
         } else {
+          const wasRawPendingLt = hState.k === 'raw' && hState.m === '<?';
           hState = htmlTrusted(db, hState, dbb);
+          if (wasRawPendingLt && hState.k === 'unknown') htmlOk = false;
         }
       }
     } else if (dbb.k === 'tainted') {

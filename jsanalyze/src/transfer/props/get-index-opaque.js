@@ -180,7 +180,8 @@ function createGetIndexOpaque(deps, hooks) {
           }
         }
       }
-      if (elemType && /^\d+$/.test(keyStr)) {
+      if (elemType && /^\d+$/.test(keyStr) &&
+          !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
         return D.setReg(state, instr.dest,
           attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels)));
       }

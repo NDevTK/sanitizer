@@ -796,6 +796,35 @@ const tests = [
         'NodeGlobal roots, Buffer.isBuffer, and util.types must emit zero opaque-call assumptions');
     },
   },
+  {
+    name: 'node platform: process.argv and process.env elements are typed String so !== __proto__ guards exclude coerced-array FP while preserving child formula',
+    async fn() {
+      const safeCode = `
+        const cp = require('node:child_process');
+        function setKey(obj, k, v) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+          if (!obj[k]) obj[k] = {};
+          obj[k].cmd = v;
+        }
+        setKey({}, process.argv[2], process.env.VAL);
+        const probe = {};
+        if (probe.cmd) cp.execSync(probe.cmd);
+      `;
+      const trSafe = await api.analyze({ 'app.js': safeCode }, { platform: 'node', z3: false });
+      assertEqual(trSafe.taintFlows.length, 0,
+        'String-typed process.argv[2] guarded against __proto__/constructor/prototype must not pollute Object.prototype');
+
+      const vulnCode = `
+        const cp = require('node:child_process');
+        const arg = process.argv[2];
+        if (arg.startsWith('run:')) cp.execSync(arg);
+      `;
+      const trVuln = await api.analyze({ 'app.js': vulnCode }, { platform: 'node', z3: false });
+      assertEqual(trVuln.taintFlows.length, 1, 'tainted process.argv[2] flow preserved');
+      assert(trVuln.taintFlows[0].valueFormula && /NodeProcess\.argv/.test(trVuln.taintFlows[0].valueFormula.expr),
+        'process.argv[2] preserves child symbol formula: ' + JSON.stringify(trVuln.taintFlows[0].valueFormula));
+    },
+  },
 ];
 
 module.exports = { tests };

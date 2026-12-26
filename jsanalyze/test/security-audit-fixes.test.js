@@ -660,6 +660,30 @@ const tests = [
       assertEqual(reloaded, false, 'coi-register must not reload when sessionStorage is blocked');
     },
   },
+  {
+    name: 'HTML5 RCDATA/RAWTEXT !/ escaper: suppresses provably-inert textarea/xmp text while catching all boundary, empty-hole, script, and style breakouts',
+    async fn() {
+      const safe = await analyze(
+        'var s = location.hash.replace(/\\//g, ""); document.body.innerHTML = "<textarea><textarea />" + s + "</textarea>";',
+        { z3: false }
+      );
+      assertEqual(safe.taintFlows.length, 0, '!/ inside <textarea> closed by </textarea> is inert per HTML5 §13.2.5.12');
+
+      const mustFlag = [
+        ['boundary /textarea>', 'var s = location.hash.replace(/\\//g, ""); document.body.innerHTML = "<textarea>" + s + "/textarea><img src=x onerror=alert(1)>";'],
+        ['empty-hole < + s + /textarea>', 'var s = location.hash.replace(/[\\/<]/g, ""); document.body.innerHTML = "<textarea><" + s + "/textarea><img src=x onerror=alert(1)>";'],
+        ['partial </ + s + >', 'var s = location.hash.replace(/\\//g, ""); document.body.innerHTML = "<textarea></" + s + "><img src=x onerror=alert(1)>";'],
+        ['<script> body', 'var s = location.hash.replace(/\\//g, ""); document.body.innerHTML = "<script>" + s + "</script>";'],
+        ['<style> body', 'var s = location.hash.replace(/\\//g, ""); document.body.innerHTML = "<style>" + s + "</style>";'],
+        ['!/ followed by !< hole', 'var s1 = location.hash.replace(/\\//g, ""); var s2 = location.search.replace(/</g, ""); document.body.innerHTML = "<textarea>" + s1 + s2 + "</textarea>";'],
+        ['!/ followed by unknown trusted', 'var s = location.hash.replace(/\\//g, ""); document.body.innerHTML = "<textarea>" + s + document.title + "</textarea>";'],
+      ];
+      for (const [label, code] of mustFlag) {
+        const tr = await analyze(code, { z3: false });
+        assertEqual(tr.taintFlows.length, 1, 'must flag breakout case: ' + label);
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

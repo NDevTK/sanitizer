@@ -667,6 +667,17 @@ function htmlRun(db, state, text, sink) {
         // Looking for `</tag` followed by whitespace, `/` or `>`.
         const m = s.m || '';
         const want = '</' + s.tag;
+        if (m === '<?') {
+          // A preceding tainted hole lacked `/` (so it could not form `</`
+          // itself) but MAY have ended with `<`. If the next literal char is
+          // `/`, the attacker could form `</` across the boundary; otherwise
+          // HTML5 §13.2.5.13/15 resets or starts a fresh `<`.
+          if (c === 0x2F) { if (sink) sink.bad = true; s = { k: 'unknown' }; i = n; break; }
+          if (c === 0x3C) { s.m = '<'; i++; break; }
+          s.m = '';
+          i++;
+          break;
+        }
         if (m.length === want.length) {
           if (isWsCode(c)) { s = { k: 'battr', tag: s.tag, end: true, fo: s.fo }; if (!s.fo) delete s.fo; i++; }
           else if (c === 0x2F) { s = { k: 'selfclose', tag: s.tag, end: true, fo: s.fo }; if (!s.fo) delete s.fo; i++; }
@@ -733,8 +744,19 @@ function htmlHole(db, st, facts) {
     case 'plaintext':
       return { ok: true, state: s };
     case 'raw':
-      if ((s.rk === 'rcdata' || s.rk === 'rawtext') && !s.m && inertAsText(facts)) {
-        return { ok: true, state: s };
+      if (s.rk === 'rcdata' || s.rk === 'rawtext') {
+        if (!s.m && inertAsText(facts)) {
+          return { ok: true, state: s };
+        }
+        // HTML5 §13.2.5.12–15: exiting RCDATA (`<textarea>`, `<title>`) or
+        // RAWTEXT (`<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`) requires
+        // `</tag`. A tainted hole lacking `/` (`!/`) can never emit `</` or
+        // combine with a preceding `<` to start `</`, though if empty or
+        // ending with `<` it can leave a trailing `<` (`m: '<?'`).
+        if ((!s.m || s.m === '<' || s.m === '<?') && has(charToken('/'))) {
+          const nextM = (!s.m && has(charToken('<'))) ? '' : '<?';
+          return { ok: true, state: Object.assign({}, s, { m: nextM }) };
+        }
       }
       return { ok: false, state: s };
     case 'val': {

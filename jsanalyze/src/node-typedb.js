@@ -228,10 +228,10 @@ const NODE_PATCH = {
     NodeProcess: {
       extends: 'NodeEventEmitter',
       props: {
-        argv:                        { source: 'argv',  readType: 'Array',              delivery: 'node-argv'  },
-        argv0:                       { source: 'argv',  readType: 'String',             delivery: 'node-argv'  },
-        env:                         { source: 'env',   readType: 'Object',             delivery: 'node-env'   },
-        stdin:                       { source: 'stdin', readType: 'NodeReadableStream', delivery: 'node-stdin' },
+        argv:                        { source: 'argv',  readType: 'Array',  innerType: 'String', delivery: 'node-argv'  },
+        argv0:                       { source: 'argv',  readType: 'String',                      delivery: 'node-argv'  },
+        env:                         { source: 'env',   readType: 'Object', innerType: 'String', delivery: 'node-env'   },
+        stdin:                       { source: 'stdin', readType: 'NodeReadableStream',          delivery: 'node-stdin' },
         stdout:                      { readType: 'NodeWritableStream' },
         stderr:                      { readType: 'NodeWritableStream' },
         platform:                    { readType: 'String' },
@@ -239,7 +239,7 @@ const NODE_PATCH = {
         version:                     { readType: 'String' },
         versions:                    { readType: 'Object' },
         execPath:                    { readType: 'String' },
-        execArgv:                    { readType: 'Array' },
+        execArgv:                    { readType: 'Array', innerType: 'String' },
         title:                       { readType: 'String' },
         release:                     { readType: 'Object' },
         config:                      { readType: 'Object' },
