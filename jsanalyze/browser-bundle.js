@@ -22810,14 +22810,44 @@ function applyGetArgs(ctx, state, instr) {
 
 // (Taint-escape and code-from-data helpers live in `src/transfer/typedb-calls.js`.)
 
-async function applyCall(ctx, state, instr) {
+function finishUserCallResult(ctx, state, instr, calleeFn, effectiveArgs, r) {
+  if (ctx.step.instrSliced || (r && r.sliced)) {
+    ctx.step.instrSliced = true;
+    return state;
+  }
+  const idPi = (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+    Array.isArray(instr.args) && instr.dest != null) ? fnReturnsParamIndex(calleeFn) : -1;
+  const idArgReg = (idPi >= 0 && idPi < instr.args.length && instr.args[idPi] != null &&
+    D.getReg(state, instr.args[idPi]) === effectiveArgs[idPi]) ? instr.args[idPi] : null;
+  const finishUser = (st, val) => {
+    let out = D.setReg(st, instr.dest, val);
+    if (idArgReg != null && !D.isDefiniteThrow(out)) {
+      out = D.propagateDynIdxSameVal(out, idArgReg, instr.dest);
+    }
+    return out;
+  };
+  if (r.splitOutputs && r.splitOutputs.length >= 2) {
+    ctx.step.callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
+  }
+  return finishUser(r.state, r.value);
+}
+
+function applyCall(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  let callee = unwrapPromiseValue(D.getReg(state, instr.callee));
+  const callee = unwrapPromiseValue(D.getReg(state, instr.callee));
   const rawArgValues = instr.args.map(r => D.getReg(state, r));
-  const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
-  state = spreadRes.state;
-  if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
-  let effectiveArgs = spreadRes.args;
+  if (instr.spreadAt && instr.spreadAt.length > 0) {
+    return (async () => {
+      const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
+      state = spreadRes.state;
+      if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
+      return applyCallWithArgs(ctx, state, instr, callee, spreadRes.args, loc);
+    })();
+  }
+  return applyCallWithArgs(ctx, state, instr, callee, rawArgValues, loc);
+}
+
+function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   const isPromiseMethod = !!(instr.methodName && PROMISE_METHODS.has(instr.methodName));
   let thisValue = instr.thisArg ? D.getReg(state, instr.thisArg) : null;
   if (thisValue && !isPromiseMethod) {
@@ -22857,39 +22887,43 @@ async function applyCall(ctx, state, instr) {
   // initialises `this` with exactly these arguments.
   if (instr.isSuperCtorCall && callee && callee.kind !== D.V.CLOSURE && callee.kind !== D.V.OBJECT &&
       thisValue && thisValue.kind === D.V.OBJECT && TDB.builtinNameOf(ctx.typeDB, callee)) {
-    state = await adoptBuiltinInstance(ctx, state, instr, thisValue, callee, effectiveArgs, loc);
-    return D.setReg(state, instr.dest, thisValue);
+    return (async () => {
+      state = await adoptBuiltinInstance(ctx, state, instr, thisValue, callee, effectiveArgs, loc);
+      return D.setReg(state, instr.dest, thisValue);
+    })();
   }
   if (callee && callee.kind === D.V.OBJECT && callee.objId) {
     const pCell = D.overlayGet(state.heap, callee.objId);
     if (pCell && pCell.kind === 'Proxy') {
-      const chain = resolveProxyChain(state, callee, 'apply');
-      if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-        return D.setReg(state, instr.dest, D.bottom());
-      }
-      if (chain.revoked) state = markMayThrow(state);
-      let outState = null;
-      let outVal = null;
-      for (const tr of chain.traps) {
-        const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effectiveArgs, effectiveArgs.length, loc);
-        const r = await invokeCalleeValue(
-          ctx, argArr.state, instr, tr.trap, tr.handler,
-          [tr.target, thisValue || D.concrete(undefined, undefined, loc), argArr.ref], loc
-        );
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-      }
-      for (const tgt of chain.targets) {
-        const r = await invokeCalleeValue(ctx, state, instr, tgt, thisValue, effectiveArgs, loc);
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-      }
-      if (outState) {
-        return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
-      }
-      const reached = collectReachableHeapTaint(state, effectiveArgs);
-      return D.setReg(state, instr.dest, D.opaque(reached.chainIds, null, loc, reached.labels));
+      return (async () => {
+        const chain = resolveProxyChain(state, callee, 'apply');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(state, instr.dest, D.bottom());
+        }
+        if (chain.revoked) state = markMayThrow(state);
+        let outState = null;
+        let outVal = null;
+        for (const tr of chain.traps) {
+          const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effectiveArgs, effectiveArgs.length, loc);
+          const r = await invokeCalleeValue(
+            ctx, argArr.state, instr, tr.trap, tr.handler,
+            [tr.target, thisValue || D.concrete(undefined, undefined, loc), argArr.ref], loc
+          );
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        for (const tgt of chain.targets) {
+          const r = await invokeCalleeValue(ctx, state, instr, tgt, thisValue, effectiveArgs, loc);
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        if (outState) {
+          return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
+        }
+        const reached = collectReachableHeapTaint(state, effectiveArgs);
+        return D.setReg(state, instr.dest, D.opaque(reached.chainIds, null, loc, reached.labels));
+      })();
     }
   }
 
@@ -22899,8 +22933,11 @@ async function applyCall(ctx, state, instr) {
     const isReject = !callee._promiseResolveToken;
     const box = ctx.events.promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
     if (box) {
-      state = await settlePromiseBox(ctx, state, instr, box, isReject,
-        effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);
+      return (async () => {
+        state = await settlePromiseBox(ctx, state, instr, box, isReject,
+          effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);
+        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      })();
     }
     return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
   }
@@ -22962,21 +22999,40 @@ async function applyCall(ctx, state, instr) {
   // like any other walked function.
   const savedCallInstr = ctx.step.currentCallInstr;
   ctx.step.currentCallInstr = instr;
+  let cbRes;
+  let cbDoneSync = false;
   try {
-    await walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+    cbRes = walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+    if (!cbRes || typeof cbRes.then !== 'function') cbDoneSync = true;
   } finally {
-    ctx.step.currentCallInstr = savedCallInstr;
+    if (cbDoneSync) ctx.step.currentCallInstr = savedCallInstr;
   }
+  if (!cbDoneSync) {
+    return (async () => {
+      try {
+        await cbRes;
+      } finally {
+        ctx.step.currentCallInstr = savedCallInstr;
+      }
+      return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    })();
+  }
+  return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+}
 
+function applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   // --- Sink classification for the call site ---
   //
   // Fans out across both Disjunct receivers (`(anchor|iframe).method()`)
   // and Disjunct callees (`[eval, safeFn][i](x)`).
-  {
-    const coercedArgs = await coerceSinkArgs(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    state = coercedArgs.state;
-    effectiveArgs = coercedArgs.args;
+  const coerced = coerceSinkArgs(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+  if (coerced && typeof coerced.then === 'function') {
+    return coerced.then((c) => applyCallPostCoerce(ctx, c.state, instr, callee, thisValue, c.args, loc));
   }
+  return applyCallPostCoerce(ctx, coerced.state, instr, callee, thisValue, coerced.args, loc);
+}
+
+function applyCallPostCoerce(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     for (const thisVariant of thisValue.variants) {
       maybeEmitSinkFlowForCall(ctx, instr, thisVariant, effectiveArgs, loc, callee, false);
@@ -22996,6 +23052,23 @@ async function applyCall(ctx, state, instr) {
     if (result) return D.setReg(result.state || state, instr.dest, result.value);
   }
 
+  // Sync fast-path for direct user closure calls: neither builtin globals/methods
+  // nor Disjunct/BoundMethod dispatch apply to a single V.CLOSURE callee.
+  if (callee && callee.kind === D.V.CLOSURE && callee.functionId) {
+    const directFn = PRIM.getFunctionById(ctx.module, callee.functionId);
+    if (directFn && directFn.cfg) {
+      const r = invokeUserFunction(ctx, state, instr, callee, directFn, thisValue, effectiveArgs, loc);
+      if (r && typeof r.then === 'function') {
+        return r.then((res) => finishUserCallResult(ctx, state, instr, directFn, effectiveArgs, res));
+      }
+      return finishUserCallResult(ctx, state, instr, directFn, effectiveArgs, r);
+    }
+  }
+
+  return applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+}
+
+async function applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   // --- Builtin JS methods & statics ---
   const builtinRes = await applyBuiltinMethodCall(
     ctx, state, instr, thisValue, effectiveArgs, loc, callee
@@ -23300,25 +23373,7 @@ async function applyCall(ctx, state, instr) {
   }
   if (calleeFn && calleeFn.cfg) {
     const r = await invokeUserFunction(ctx, state, instr, callee, calleeFn, thisValue, effectiveArgs, loc);
-    if (ctx.step.instrSliced || (r && r.sliced)) {
-      ctx.step.instrSliced = true;
-      return state;
-    }
-    const idPi = (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
-      Array.isArray(instr.args) && instr.dest != null) ? fnReturnsParamIndex(calleeFn) : -1;
-    const idArgReg = (idPi >= 0 && idPi < instr.args.length && instr.args[idPi] != null &&
-      D.getReg(state, instr.args[idPi]) === effectiveArgs[idPi]) ? instr.args[idPi] : null;
-    const finishUser = (st, val) => {
-      let out = D.setReg(st, instr.dest, val);
-      if (idArgReg != null && !D.isDefiniteThrow(out)) {
-        out = D.propagateDynIdxSameVal(out, idArgReg, instr.dest);
-      }
-      return out;
-    };
-    if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx.step.callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
-    }
-    return finishUser(r.state, r.value);
+    return finishUserCallResult(ctx, state, instr, calleeFn, effectiveArgs, r);
   }
 
   // --- TypeDB return-type resolution (G3) ---
@@ -85003,7 +85058,7 @@ function createInterproc(deps) {
 
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
-  async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
+  function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
     recordFnCallEdge(ctx, ctx.step.currentFnId, calleeFn.id);
     if (ctx.step.activeCtrlTaintLabels) {
@@ -85463,73 +85518,77 @@ function createInterproc(deps) {
           });
           const preNonObjSt = arg0Reg != null ? D.refineReg(baseSt, arg0Reg, nonObjPart) : baseSt;
           const subOpts = callOpts ? Object.assign({}, callOpts, { _splitRecCutoff: true }) : { _splitRecCutoff: true };
-          const rNonObj = await invokeUserFunction(
+          const finishSplitRec = (rNonObj) => {
+            const cutVal = rCut && rCut.value ? rCut.value : D.bottom();
+            const cutSt = rCut && rCut.state ? rCut.state : baseSt;
+            const nonObjVal = rNonObj && rNonObj.value ? rNonObj.value : D.bottom();
+            const nonObjSt = rNonObj && rNonObj.state ? rNonObj.state : baseSt;
+            const joinedVal = (cutVal.kind === D.V.BOTTOM) ? nonObjVal
+              : (nonObjVal.kind === D.V.BOTTOM ? cutVal : D.join(cutVal, nonObjVal, ctx.typeDB));
+            let joinedSt = (cutVal.kind === D.V.BOTTOM) ? nonObjSt
+              : (nonObjVal.kind === D.V.BOTTOM ? cutSt : D.joinStates(cutSt, nonObjSt, ctx.typeDB));
+            if (arg0Reg != null && joinedSt !== baseSt) {
+              const curA0 = D.getReg(joinedSt, arg0Reg);
+              if (curA0 && curA0.kind !== D.V.BOTTOM && curA0 !== effArgsForCall[0]) {
+                joinedSt = D.refineReg(joinedSt, arg0Reg, effArgsForCall[0]);
+              }
+            }
+            if (rNonObj && Array.isArray(rNonObj.splitOutputs) && rNonObj.splitOutputs.length >= 2) {
+              if (cutVal.kind === D.V.BOTTOM) {
+                return { state: joinedSt, value: joinedVal, splitOutputs: rNonObj.splitOutputs };
+              }
+              const isBoolOnly = (v) => {
+                if (!v || v.kind === D.V.BOTTOM) return false;
+                const vs = D.disjunctVariants(v);
+                return vs.length > 0 && vs.every(x =>
+                  (x.kind === D.V.CONCRETE && typeof x.value === 'boolean') ||
+                  (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(b => typeof b === 'boolean')) ||
+                  (x.kind === D.V.OPAQUE && !(x.typeNames && x.typeNames.size > 1) && x.typeName === 'Boolean')
+                );
+              };
+              const cutHeapClean = isEmptyOverlayOver(
+                D.overlayWithoutReadLog(cutSt.heap),
+                D.overlayWithoutReadLog(baseSt.heap)
+              );
+              const cutTruth = D.truthiness(cutVal);
+              let hasDefT = false;
+              let hasDefF = false;
+              for (let si = 0; si < rNonObj.splitOutputs.length; si++) {
+                const sv = rNonObj.splitOutputs[si].value;
+                const st = D.truthiness(sv);
+                if (st === true) hasDefT = true;
+                else if (st === false) hasDefF = true;
+              }
+              if (cutHeapClean && isBoolOnly(cutVal) && !D.isDefiniteThrow(cutSt) &&
+                  ((cutTruth === true && hasDefT) || (cutTruth === false && hasDefF) || (cutTruth === null && hasDefT && hasDefF))) {
+                const cutMayThrow = D.mayThrow(cutSt);
+                const cutPending = cutSt.throws && cutSt.throws.pending;
+                const mergedSplits = rNonObj.splitOutputs.map((sp) => {
+                  const spTruth = D.truthiness(sp.value);
+                  if (cutTruth !== null && spTruth !== cutTruth) return sp;
+                  let st = sp.state;
+                  if (arg0Reg != null) {
+                    const prevA0 = D.getReg(st, arg0Reg);
+                    st = D.refineReg(st, arg0Reg, prevA0 && prevA0.kind !== D.V.BOTTOM ? D.join(prevA0, objPart, ctx.typeDB) : objPart);
+                  }
+                  if (cutMayThrow) st = markMayThrow(st);
+                  if (cutPending && cutPending.kind !== D.V.BOTTOM) st = D.addPendingThrown(st, cutPending, ctx.typeDB);
+                  const nextP0 = sp.param0 ? D.join(sp.param0, objPart, ctx.typeDB) : null;
+                  return { state: st, value: sp.value, param0: nextP0 };
+                });
+                return { state: joinedSt, value: joinedVal, splitOutputs: mergedSplits };
+              }
+              const cutArmSt = arg0Reg != null ? D.refineReg(cutSt, arg0Reg, objPart) : cutSt;
+              const combinedSplits = rNonObj.splitOutputs.concat([{ state: cutArmSt, value: cutVal, param0: objPart }]);
+              return { state: joinedSt, value: joinedVal, splitOutputs: combinedSplits };
+            }
+            return { state: joinedSt, value: joinedVal };
+          };
+          const rNonObjRes = invokeUserFunction(
             ctx, preNonObjSt, instr, calleeVariant, calleeFn, thisValue, [nonObjPart], loc, subOpts
           );
-          const cutVal = rCut && rCut.value ? rCut.value : D.bottom();
-          const cutSt = rCut && rCut.state ? rCut.state : baseSt;
-          const nonObjVal = rNonObj && rNonObj.value ? rNonObj.value : D.bottom();
-          const nonObjSt = rNonObj && rNonObj.state ? rNonObj.state : baseSt;
-          const joinedVal = (cutVal.kind === D.V.BOTTOM) ? nonObjVal
-            : (nonObjVal.kind === D.V.BOTTOM ? cutVal : D.join(cutVal, nonObjVal, ctx.typeDB));
-          let joinedSt = (cutVal.kind === D.V.BOTTOM) ? nonObjSt
-            : (nonObjVal.kind === D.V.BOTTOM ? cutSt : D.joinStates(cutSt, nonObjSt, ctx.typeDB));
-          if (arg0Reg != null && joinedSt !== baseSt) {
-            const curA0 = D.getReg(joinedSt, arg0Reg);
-            if (curA0 && curA0.kind !== D.V.BOTTOM && curA0 !== effArgsForCall[0]) {
-              joinedSt = D.refineReg(joinedSt, arg0Reg, effArgsForCall[0]);
-            }
-          }
-          if (rNonObj && Array.isArray(rNonObj.splitOutputs) && rNonObj.splitOutputs.length >= 2) {
-            if (cutVal.kind === D.V.BOTTOM) {
-              return { state: joinedSt, value: joinedVal, splitOutputs: rNonObj.splitOutputs };
-            }
-            const isBoolOnly = (v) => {
-              if (!v || v.kind === D.V.BOTTOM) return false;
-              const vs = D.disjunctVariants(v);
-              return vs.length > 0 && vs.every(x =>
-                (x.kind === D.V.CONCRETE && typeof x.value === 'boolean') ||
-                (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(b => typeof b === 'boolean')) ||
-                (x.kind === D.V.OPAQUE && !(x.typeNames && x.typeNames.size > 1) && x.typeName === 'Boolean')
-              );
-            };
-            const cutHeapClean = isEmptyOverlayOver(
-              D.overlayWithoutReadLog(cutSt.heap),
-              D.overlayWithoutReadLog(baseSt.heap)
-            );
-            const cutTruth = D.truthiness(cutVal);
-            let hasDefT = false;
-            let hasDefF = false;
-            for (let si = 0; si < rNonObj.splitOutputs.length; si++) {
-              const sv = rNonObj.splitOutputs[si].value;
-              const st = D.truthiness(sv);
-              if (st === true) hasDefT = true;
-              else if (st === false) hasDefF = true;
-            }
-            if (cutHeapClean && isBoolOnly(cutVal) && !D.isDefiniteThrow(cutSt) &&
-                ((cutTruth === true && hasDefT) || (cutTruth === false && hasDefF) || (cutTruth === null && hasDefT && hasDefF))) {
-              const cutMayThrow = D.mayThrow(cutSt);
-              const cutPending = cutSt.throws && cutSt.throws.pending;
-              const mergedSplits = rNonObj.splitOutputs.map((sp) => {
-                const spTruth = D.truthiness(sp.value);
-                if (cutTruth !== null && spTruth !== cutTruth) return sp;
-                let st = sp.state;
-                if (arg0Reg != null) {
-                  const prevA0 = D.getReg(st, arg0Reg);
-                  st = D.refineReg(st, arg0Reg, prevA0 && prevA0.kind !== D.V.BOTTOM ? D.join(prevA0, objPart, ctx.typeDB) : objPart);
-                }
-                if (cutMayThrow) st = markMayThrow(st);
-                if (cutPending && cutPending.kind !== D.V.BOTTOM) st = D.addPendingThrown(st, cutPending, ctx.typeDB);
-                const nextP0 = sp.param0 ? D.join(sp.param0, objPart, ctx.typeDB) : null;
-                return { state: st, value: sp.value, param0: nextP0 };
-              });
-              return { state: joinedSt, value: joinedVal, splitOutputs: mergedSplits };
-            }
-            const cutArmSt = arg0Reg != null ? D.refineReg(cutSt, arg0Reg, objPart) : cutSt;
-            const combinedSplits = rNonObj.splitOutputs.concat([{ state: cutArmSt, value: cutVal, param0: objPart }]);
-            return { state: joinedSt, value: joinedVal, splitOutputs: combinedSplits };
-          }
-          return { state: joinedSt, value: joinedVal };
+          if (rNonObjRes && typeof rNonObjRes.then === 'function') return rNonObjRes.then(finishSplitRec);
+          return finishSplitRec(rNonObjRes);
         }
       }
       return handleRecursionCutoff({
@@ -85608,15 +85667,21 @@ function createInterproc(deps) {
         profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
       }
       const discardReturn = !!(callOpts && callOpts.discardReturn);
-      ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
-        ...summaryMeta,
-        activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
-      }));
-      if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
-        ctx.step.instrSliced = true;
-        return { state, value: D.bottom(), sliced: true };
-      }
+      return (async () => {
+        ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
+          ...summaryMeta,
+          activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
+        }));
+        if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
+          ctx.step.instrSliced = true;
+          return { state, value: D.bottom(), sliced: true };
+        }
+        return finishPostWalk();
+      })();
     }
+    return finishPostWalk();
+
+    function finishPostWalk() {
     const calleeExitPath = (calleeResult && calleeResult.exitPath) ||
       (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
     const calleeThrownPath = (calleeResult && calleeResult.thrownPathDelta)
@@ -85879,16 +85944,32 @@ function createInterproc(deps) {
     // the body returned and `rejectionValue` carries any uncaught `throw`.
     // A synchronous function propagates its uncaught `thrownValue` into
     // `state.throws.pending` so an enclosing try/catch handler binds it.
-    if (calleeFn.isAsync && (returnValue || thrownValue)) {
-      const adopted = (!alwaysThrows && !thrownValue)
-        ? await promiseResolvedWith(ctx, state, instr, returnValue, loc, 'athn')
-        : null;
-      if (adopted) {
-        state = adopted.state;
-        returnValue = adopted.value;
-      } else {
-        returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
+    const finishReturn = () => {
+      if (!returnValue) {
+        returnValue = D.concrete(undefined, undefined, loc);
       }
+      markEscapedArgsValue(ctx, returnValue, true);
+      if (thrownValue) markEscapedArgsValue(ctx, thrownValue, true);
+      return buildCallReturn({
+        getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+      });
+    };
+    if (calleeFn.isAsync && (returnValue || thrownValue)) {
+      if (!alwaysThrows && !thrownValue) {
+        const adoptedRes = promiseResolvedWith(ctx, state, instr, returnValue, loc, 'athn');
+        const applyAdopted = (adopted) => {
+          if (adopted) {
+            state = adopted.state;
+            returnValue = adopted.value;
+          } else {
+            returnValue = wrapPromiseValue(returnValue, loc, thrownValue);
+          }
+          return finishReturn();
+        };
+        if (adoptedRes && typeof adoptedRes.then === 'function') return adoptedRes.then(applyAdopted);
+        return applyAdopted(adoptedRes);
+      }
+      returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
     } else if (!calleeFn.isAsync && alwaysThrows && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
       state = markDefiniteThrow(ctx, state, thrownValue, loc);
     } else if (!calleeFn.isAsync && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
@@ -85896,14 +85977,8 @@ function createInterproc(deps) {
     } else if (!calleeFn.isAsync && calleeMayThrow) {
       state = markMayThrow(state);
     }
-    if (!returnValue) {
-      returnValue = D.concrete(undefined, undefined, loc);
+    return finishReturn();
     }
-    markEscapedArgsValue(ctx, returnValue, true);
-    if (thrownValue) markEscapedArgsValue(ctx, thrownValue, true);
-    return await buildCallReturn({
-      getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
-    });
   }
 
   // Invoke a dynamic callee Value (used by Function.prototype.call/apply,
@@ -121927,14 +122002,16 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 
-async function buildCallReturn(args) {
+function buildCallReturn(args) {
   let {
     getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
   } = args;
+  const finishNonCachedReturn = () => {
+    return buildCallReturnNonCached(args);
+  };
   if (cacheHit && callerWantsExitSplits && preCallState &&
       calleeResult && Array.isArray(calleeResult.splitSummaries) &&
       calleeResult.splitSummaries.length >= 2) {
-    const replayedSplits = [];
     const canBindArgs = !!(instr && Array.isArray(instr.args) &&
       !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
       effectiveArgs && calleeFn.params && calleeFn.params.length > 0);
@@ -121967,7 +122044,12 @@ async function buildCallReturn(args) {
       }
       return add.length > 0 ? D.withAssumptionIds(v, (v.assumptionIds || []).concat(add)) : v;
     };
-    for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
+    const splitCount = calleeResult.splitSummaries.length;
+    const splitBPaths = new Array(splitCount);
+    const splitDead = new Array(splitCount);
+    let anyNeedSmt = false;
+    const splitNeedSmt = ctx.solverCheckPathSat ? new Array(splitCount) : null;
+    for (let bi = 0; bi < splitCount; bi++) {
       const sb = calleeResult.splitSummaries[bi];
       let bPath;
       if (sb.hasCleanDelta) {
@@ -121989,24 +122071,26 @@ async function buildCallReturn(args) {
               ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
+          splitDead[bi] = true;
           continue;
         }
         if (bPath.value.val === true) bPath = null;
       }
-      if (bPath && bPath !== callerPath && ctx.solverCheckPathSat &&
+      splitDead[bi] = false;
+      splitBPaths[bi] = bPath;
+      if (splitNeedSmt && bPath && bPath !== callerPath &&
           SMT.hasSym(bPath) && !bPath.incompatible && !SMT.tryWitnessSat(bPath)) {
-        const verdict = await ctx.solverCheckPathSat(bPath);
-        if (verdict === 'unsat') {
-          if (callerPath !== null) {
-            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
-            if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
-              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
-            }
-          }
-          continue;
-        }
+        splitNeedSmt[bi] = true;
+        anyNeedSmt = true;
       }
-      let vs = preCallState;
+    }
+    const buildReplayedSplits = () => {
+      const replayedSplits = [];
+      for (let bi = 0; bi < splitCount; bi++) {
+        if (splitDead[bi]) continue;
+        const sb = calleeResult.splitSummaries[bi];
+        const bPath = splitBPaths[bi];
+        let vs = preCallState;
       const hasThrownPatch = !!((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
         (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0));
       const hasDistinctThrownPath = !!(calleeThrownPath && calleeThrownPath !== callerPath);
@@ -122156,7 +122240,36 @@ async function buildCallReturn(args) {
     if (finalReplayed.length === 1) {
       return { state: finalReplayed[0].state, value: finalReplayed[0].value };
     }
+    return finishNonCachedReturn();
+    };
+    if (anyNeedSmt) {
+      return (async () => {
+        for (let bi = 0; bi < splitCount; bi++) {
+          if (!splitNeedSmt[bi]) continue;
+          const sb = calleeResult.splitSummaries[bi];
+          const verdict = await ctx.solverCheckPathSat(splitBPaths[bi]);
+          if (verdict === 'unsat') {
+            if (callerPath !== null) {
+              ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+              if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
+                ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+              }
+            }
+            splitDead[bi] = true;
+          }
+        }
+        return buildReplayedSplits();
+      })();
+    }
+    return buildReplayedSplits();
   }
+  return finishNonCachedReturn();
+}
+
+function buildCallReturnNonCached(args) {
+  let {
+    getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+  } = args;
   if (callerWantsExitSplits && preCallState &&
       calleeResult && Array.isArray(calleeResult.exitVariants) &&
       Array.isArray(calleeResult.exitVariantReturns) &&
@@ -122753,14 +122866,26 @@ function createCallbackHelpers(deps, hooks) {
   // The TypeDB's method descriptor declares `callbackArgs: [N, ...]`
   // listing argument indices that receive a function value the
   // runtime will invoke later.
-  async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
+  function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
     const db = ctx.typeDB;
     if (!db) return;
     const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
-    for (const tv of thisVariants) {
+    let matched = null;
+    for (let vi = 0; vi < thisVariants.length; vi++) {
+      const tv = thisVariants[vi];
       const resolved = resolveCallDescriptor(db, instr, callee, tv, false);
       const desc = resolved && resolved.desc;
       if (!desc || !Array.isArray(desc.callbackArgs) || desc.callbackArgs.length === 0) continue;
+      if (!matched) matched = [];
+      matched.push({ tv, resolved, desc });
+    }
+    if (!matched) return;
+    return walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched);
+  }
+
+  async function walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched) {
+    for (let mi = 0; mi < matched.length; mi++) {
+      const { tv, resolved, desc } = matched[mi];
 
       // Infer the typeName of the callback's first parameter
       // when the descriptor declares `callbackEventNameArg`.
@@ -148231,14 +148356,26 @@ function createSetProp(deps, hooks) {
 
   // Arguments of a call that the callee's TypeDB descriptor marks as
   // sinks, converted as the callee will convert them.
-  async function coerceSinkArgs(ctx, state, instr, callee, thisValue, args, loc) {
+  function coerceSinkArgs(ctx, state, instr, callee, thisValue, args, loc) {
     if (!ctx.typeDB || !args || args.length === 0) return { state, args };
-    if (!args.some(a => a && D.disjunctVariants(a).some(v => v && v.kind === D.V.OBJECT && v.objId))) {
-      return { state, args };
+    let hasObjArg = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!a) continue;
+      if (a.kind === D.V.OBJECT && a.objId) { hasObjArg = true; break; }
+      if (a.kind === D.V.DISJUNCT && Array.isArray(a.variants)) {
+        for (let vi = 0; vi < a.variants.length; vi++) {
+          const v = a.variants[vi];
+          if (v && v.kind === D.V.OBJECT && v.objId) { hasObjArg = true; break; }
+        }
+        if (hasObjArg) break;
+      }
     }
-    let out = null;
-    for (const tv of (thisValue ? D.disjunctVariants(thisValue) : [null])) {
-      const resolved = resolveCallDescriptor(ctx.typeDB, instr, callee, tv, false);
+    if (!hasObjArg) return { state, args };
+    const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+    let sinkIndices = null;
+    for (let ti = 0; ti < thisVariants.length; ti++) {
+      const resolved = resolveCallDescriptor(ctx.typeDB, instr, callee, thisVariants[ti], false);
       const desc = resolved && resolved.desc;
       if (!desc || (desc.effect && desc.effect.kind === 'code-eval' && desc.effect.form === 'eval')) continue;
       // `setAttribute(name, value)`-style writers stringify the value too
@@ -148247,6 +148384,15 @@ function createSetProp(deps, hooks) {
       for (let i = 0; i < args.length; i++) {
         const ad = (Array.isArray(desc.args) && desc.args[i]) ? desc.args[i] : (desc.restSink || null);
         if (i !== stateValueArg && (!ad || !ad.sink)) continue;
+        if (!sinkIndices) sinkIndices = [];
+        sinkIndices.push(i);
+      }
+    }
+    if (!sinkIndices) return { state, args };
+    return (async () => {
+      let out = null;
+      for (let si = 0; si < sinkIndices.length; si++) {
+        const i = sinkIndices[si];
         const r = await coerceForStringSink(ctx, state, (out || args)[i], loc);
         state = r.state;
         if (r.value !== (out || args)[i]) {
@@ -148254,8 +148400,8 @@ function createSetProp(deps, hooks) {
           out[i] = r.value;
         }
       }
-    }
-    return { state, args: out || args };
+      return { state, args: out || args };
+    })();
   }
 
   const DIRECT_MAP_BY_PROP_KIND = Object.freeze({

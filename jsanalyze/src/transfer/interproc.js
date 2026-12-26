@@ -283,7 +283,7 @@ function createInterproc(deps) {
 
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
-  async function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
+  function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
     recordFnCallEdge(ctx, ctx.step.currentFnId, calleeFn.id);
     if (ctx.step.activeCtrlTaintLabels) {
@@ -743,73 +743,77 @@ function createInterproc(deps) {
           });
           const preNonObjSt = arg0Reg != null ? D.refineReg(baseSt, arg0Reg, nonObjPart) : baseSt;
           const subOpts = callOpts ? Object.assign({}, callOpts, { _splitRecCutoff: true }) : { _splitRecCutoff: true };
-          const rNonObj = await invokeUserFunction(
+          const finishSplitRec = (rNonObj) => {
+            const cutVal = rCut && rCut.value ? rCut.value : D.bottom();
+            const cutSt = rCut && rCut.state ? rCut.state : baseSt;
+            const nonObjVal = rNonObj && rNonObj.value ? rNonObj.value : D.bottom();
+            const nonObjSt = rNonObj && rNonObj.state ? rNonObj.state : baseSt;
+            const joinedVal = (cutVal.kind === D.V.BOTTOM) ? nonObjVal
+              : (nonObjVal.kind === D.V.BOTTOM ? cutVal : D.join(cutVal, nonObjVal, ctx.typeDB));
+            let joinedSt = (cutVal.kind === D.V.BOTTOM) ? nonObjSt
+              : (nonObjVal.kind === D.V.BOTTOM ? cutSt : D.joinStates(cutSt, nonObjSt, ctx.typeDB));
+            if (arg0Reg != null && joinedSt !== baseSt) {
+              const curA0 = D.getReg(joinedSt, arg0Reg);
+              if (curA0 && curA0.kind !== D.V.BOTTOM && curA0 !== effArgsForCall[0]) {
+                joinedSt = D.refineReg(joinedSt, arg0Reg, effArgsForCall[0]);
+              }
+            }
+            if (rNonObj && Array.isArray(rNonObj.splitOutputs) && rNonObj.splitOutputs.length >= 2) {
+              if (cutVal.kind === D.V.BOTTOM) {
+                return { state: joinedSt, value: joinedVal, splitOutputs: rNonObj.splitOutputs };
+              }
+              const isBoolOnly = (v) => {
+                if (!v || v.kind === D.V.BOTTOM) return false;
+                const vs = D.disjunctVariants(v);
+                return vs.length > 0 && vs.every(x =>
+                  (x.kind === D.V.CONCRETE && typeof x.value === 'boolean') ||
+                  (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(b => typeof b === 'boolean')) ||
+                  (x.kind === D.V.OPAQUE && !(x.typeNames && x.typeNames.size > 1) && x.typeName === 'Boolean')
+                );
+              };
+              const cutHeapClean = isEmptyOverlayOver(
+                D.overlayWithoutReadLog(cutSt.heap),
+                D.overlayWithoutReadLog(baseSt.heap)
+              );
+              const cutTruth = D.truthiness(cutVal);
+              let hasDefT = false;
+              let hasDefF = false;
+              for (let si = 0; si < rNonObj.splitOutputs.length; si++) {
+                const sv = rNonObj.splitOutputs[si].value;
+                const st = D.truthiness(sv);
+                if (st === true) hasDefT = true;
+                else if (st === false) hasDefF = true;
+              }
+              if (cutHeapClean && isBoolOnly(cutVal) && !D.isDefiniteThrow(cutSt) &&
+                  ((cutTruth === true && hasDefT) || (cutTruth === false && hasDefF) || (cutTruth === null && hasDefT && hasDefF))) {
+                const cutMayThrow = D.mayThrow(cutSt);
+                const cutPending = cutSt.throws && cutSt.throws.pending;
+                const mergedSplits = rNonObj.splitOutputs.map((sp) => {
+                  const spTruth = D.truthiness(sp.value);
+                  if (cutTruth !== null && spTruth !== cutTruth) return sp;
+                  let st = sp.state;
+                  if (arg0Reg != null) {
+                    const prevA0 = D.getReg(st, arg0Reg);
+                    st = D.refineReg(st, arg0Reg, prevA0 && prevA0.kind !== D.V.BOTTOM ? D.join(prevA0, objPart, ctx.typeDB) : objPart);
+                  }
+                  if (cutMayThrow) st = markMayThrow(st);
+                  if (cutPending && cutPending.kind !== D.V.BOTTOM) st = D.addPendingThrown(st, cutPending, ctx.typeDB);
+                  const nextP0 = sp.param0 ? D.join(sp.param0, objPart, ctx.typeDB) : null;
+                  return { state: st, value: sp.value, param0: nextP0 };
+                });
+                return { state: joinedSt, value: joinedVal, splitOutputs: mergedSplits };
+              }
+              const cutArmSt = arg0Reg != null ? D.refineReg(cutSt, arg0Reg, objPart) : cutSt;
+              const combinedSplits = rNonObj.splitOutputs.concat([{ state: cutArmSt, value: cutVal, param0: objPart }]);
+              return { state: joinedSt, value: joinedVal, splitOutputs: combinedSplits };
+            }
+            return { state: joinedSt, value: joinedVal };
+          };
+          const rNonObjRes = invokeUserFunction(
             ctx, preNonObjSt, instr, calleeVariant, calleeFn, thisValue, [nonObjPart], loc, subOpts
           );
-          const cutVal = rCut && rCut.value ? rCut.value : D.bottom();
-          const cutSt = rCut && rCut.state ? rCut.state : baseSt;
-          const nonObjVal = rNonObj && rNonObj.value ? rNonObj.value : D.bottom();
-          const nonObjSt = rNonObj && rNonObj.state ? rNonObj.state : baseSt;
-          const joinedVal = (cutVal.kind === D.V.BOTTOM) ? nonObjVal
-            : (nonObjVal.kind === D.V.BOTTOM ? cutVal : D.join(cutVal, nonObjVal, ctx.typeDB));
-          let joinedSt = (cutVal.kind === D.V.BOTTOM) ? nonObjSt
-            : (nonObjVal.kind === D.V.BOTTOM ? cutSt : D.joinStates(cutSt, nonObjSt, ctx.typeDB));
-          if (arg0Reg != null && joinedSt !== baseSt) {
-            const curA0 = D.getReg(joinedSt, arg0Reg);
-            if (curA0 && curA0.kind !== D.V.BOTTOM && curA0 !== effArgsForCall[0]) {
-              joinedSt = D.refineReg(joinedSt, arg0Reg, effArgsForCall[0]);
-            }
-          }
-          if (rNonObj && Array.isArray(rNonObj.splitOutputs) && rNonObj.splitOutputs.length >= 2) {
-            if (cutVal.kind === D.V.BOTTOM) {
-              return { state: joinedSt, value: joinedVal, splitOutputs: rNonObj.splitOutputs };
-            }
-            const isBoolOnly = (v) => {
-              if (!v || v.kind === D.V.BOTTOM) return false;
-              const vs = D.disjunctVariants(v);
-              return vs.length > 0 && vs.every(x =>
-                (x.kind === D.V.CONCRETE && typeof x.value === 'boolean') ||
-                (x.kind === D.V.ONE_OF && Array.isArray(x.values) && x.values.length > 0 && x.values.every(b => typeof b === 'boolean')) ||
-                (x.kind === D.V.OPAQUE && !(x.typeNames && x.typeNames.size > 1) && x.typeName === 'Boolean')
-              );
-            };
-            const cutHeapClean = isEmptyOverlayOver(
-              D.overlayWithoutReadLog(cutSt.heap),
-              D.overlayWithoutReadLog(baseSt.heap)
-            );
-            const cutTruth = D.truthiness(cutVal);
-            let hasDefT = false;
-            let hasDefF = false;
-            for (let si = 0; si < rNonObj.splitOutputs.length; si++) {
-              const sv = rNonObj.splitOutputs[si].value;
-              const st = D.truthiness(sv);
-              if (st === true) hasDefT = true;
-              else if (st === false) hasDefF = true;
-            }
-            if (cutHeapClean && isBoolOnly(cutVal) && !D.isDefiniteThrow(cutSt) &&
-                ((cutTruth === true && hasDefT) || (cutTruth === false && hasDefF) || (cutTruth === null && hasDefT && hasDefF))) {
-              const cutMayThrow = D.mayThrow(cutSt);
-              const cutPending = cutSt.throws && cutSt.throws.pending;
-              const mergedSplits = rNonObj.splitOutputs.map((sp) => {
-                const spTruth = D.truthiness(sp.value);
-                if (cutTruth !== null && spTruth !== cutTruth) return sp;
-                let st = sp.state;
-                if (arg0Reg != null) {
-                  const prevA0 = D.getReg(st, arg0Reg);
-                  st = D.refineReg(st, arg0Reg, prevA0 && prevA0.kind !== D.V.BOTTOM ? D.join(prevA0, objPart, ctx.typeDB) : objPart);
-                }
-                if (cutMayThrow) st = markMayThrow(st);
-                if (cutPending && cutPending.kind !== D.V.BOTTOM) st = D.addPendingThrown(st, cutPending, ctx.typeDB);
-                const nextP0 = sp.param0 ? D.join(sp.param0, objPart, ctx.typeDB) : null;
-                return { state: st, value: sp.value, param0: nextP0 };
-              });
-              return { state: joinedSt, value: joinedVal, splitOutputs: mergedSplits };
-            }
-            const cutArmSt = arg0Reg != null ? D.refineReg(cutSt, arg0Reg, objPart) : cutSt;
-            const combinedSplits = rNonObj.splitOutputs.concat([{ state: cutArmSt, value: cutVal, param0: objPart }]);
-            return { state: joinedSt, value: joinedVal, splitOutputs: combinedSplits };
-          }
-          return { state: joinedSt, value: joinedVal };
+          if (rNonObjRes && typeof rNonObjRes.then === 'function') return rNonObjRes.then(finishSplitRec);
+          return finishSplitRec(rNonObjRes);
         }
       }
       return handleRecursionCutoff({
@@ -888,15 +892,21 @@ function createInterproc(deps) {
         profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
       }
       const discardReturn = !!(callOpts && callOpts.discardReturn);
-      ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
-        ...summaryMeta,
-        activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
-      }));
-      if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
-        ctx.step.instrSliced = true;
-        return { state, value: D.bottom(), sliced: true };
-      }
+      return (async () => {
+        ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
+          ...summaryMeta,
+          activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
+        }));
+        if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
+          ctx.step.instrSliced = true;
+          return { state, value: D.bottom(), sliced: true };
+        }
+        return finishPostWalk();
+      })();
     }
+    return finishPostWalk();
+
+    function finishPostWalk() {
     const calleeExitPath = (calleeResult && calleeResult.exitPath) ||
       (calleeResult && calleeResult.exitState && calleeResult.exitState.path) || null;
     const calleeThrownPath = (calleeResult && calleeResult.thrownPathDelta)
@@ -1159,16 +1169,32 @@ function createInterproc(deps) {
     // the body returned and `rejectionValue` carries any uncaught `throw`.
     // A synchronous function propagates its uncaught `thrownValue` into
     // `state.throws.pending` so an enclosing try/catch handler binds it.
-    if (calleeFn.isAsync && (returnValue || thrownValue)) {
-      const adopted = (!alwaysThrows && !thrownValue)
-        ? await promiseResolvedWith(ctx, state, instr, returnValue, loc, 'athn')
-        : null;
-      if (adopted) {
-        state = adopted.state;
-        returnValue = adopted.value;
-      } else {
-        returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
+    const finishReturn = () => {
+      if (!returnValue) {
+        returnValue = D.concrete(undefined, undefined, loc);
       }
+      markEscapedArgsValue(ctx, returnValue, true);
+      if (thrownValue) markEscapedArgsValue(ctx, thrownValue, true);
+      return buildCallReturn({
+        getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+      });
+    };
+    if (calleeFn.isAsync && (returnValue || thrownValue)) {
+      if (!alwaysThrows && !thrownValue) {
+        const adoptedRes = promiseResolvedWith(ctx, state, instr, returnValue, loc, 'athn');
+        const applyAdopted = (adopted) => {
+          if (adopted) {
+            state = adopted.state;
+            returnValue = adopted.value;
+          } else {
+            returnValue = wrapPromiseValue(returnValue, loc, thrownValue);
+          }
+          return finishReturn();
+        };
+        if (adoptedRes && typeof adoptedRes.then === 'function') return adoptedRes.then(applyAdopted);
+        return applyAdopted(adoptedRes);
+      }
+      returnValue = wrapPromiseValue(alwaysThrows ? null : returnValue, loc, thrownValue);
     } else if (!calleeFn.isAsync && alwaysThrows && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
       state = markDefiniteThrow(ctx, state, thrownValue, loc);
     } else if (!calleeFn.isAsync && thrownValue && thrownValue.kind !== D.V.BOTTOM) {
@@ -1176,14 +1202,8 @@ function createInterproc(deps) {
     } else if (!calleeFn.isAsync && calleeMayThrow) {
       state = markMayThrow(state);
     }
-    if (!returnValue) {
-      returnValue = D.concrete(undefined, undefined, loc);
+    return finishReturn();
     }
-    markEscapedArgsValue(ctx, returnValue, true);
-    if (thrownValue) markEscapedArgsValue(ctx, thrownValue, true);
-    return await buildCallReturn({
-      getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
-    });
   }
 
   // Invoke a dynamic callee Value (used by Function.prototype.call/apply,

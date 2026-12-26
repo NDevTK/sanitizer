@@ -17,14 +17,16 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 
-async function buildCallReturn(args) {
+function buildCallReturn(args) {
   let {
     getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
   } = args;
+  const finishNonCachedReturn = () => {
+    return buildCallReturnNonCached(args);
+  };
   if (cacheHit && callerWantsExitSplits && preCallState &&
       calleeResult && Array.isArray(calleeResult.splitSummaries) &&
       calleeResult.splitSummaries.length >= 2) {
-    const replayedSplits = [];
     const canBindArgs = !!(instr && Array.isArray(instr.args) &&
       !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
       effectiveArgs && calleeFn.params && calleeFn.params.length > 0);
@@ -57,7 +59,12 @@ async function buildCallReturn(args) {
       }
       return add.length > 0 ? D.withAssumptionIds(v, (v.assumptionIds || []).concat(add)) : v;
     };
-    for (let bi = 0; bi < calleeResult.splitSummaries.length; bi++) {
+    const splitCount = calleeResult.splitSummaries.length;
+    const splitBPaths = new Array(splitCount);
+    const splitDead = new Array(splitCount);
+    let anyNeedSmt = false;
+    const splitNeedSmt = ctx.solverCheckPathSat ? new Array(splitCount) : null;
+    for (let bi = 0; bi < splitCount; bi++) {
       const sb = calleeResult.splitSummaries[bi];
       let bPath;
       if (sb.hasCleanDelta) {
@@ -79,24 +86,26 @@ async function buildCallReturn(args) {
               ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
             }
           }
+          splitDead[bi] = true;
           continue;
         }
         if (bPath.value.val === true) bPath = null;
       }
-      if (bPath && bPath !== callerPath && ctx.solverCheckPathSat &&
+      splitDead[bi] = false;
+      splitBPaths[bi] = bPath;
+      if (splitNeedSmt && bPath && bPath !== callerPath &&
           SMT.hasSym(bPath) && !bPath.incompatible && !SMT.tryWitnessSat(bPath)) {
-        const verdict = await ctx.solverCheckPathSat(bPath);
-        if (verdict === 'unsat') {
-          if (callerPath !== null) {
-            ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
-            if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
-              ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
-            }
-          }
-          continue;
-        }
+        splitNeedSmt[bi] = true;
+        anyNeedSmt = true;
       }
-      let vs = preCallState;
+    }
+    const buildReplayedSplits = () => {
+      const replayedSplits = [];
+      for (let bi = 0; bi < splitCount; bi++) {
+        if (splitDead[bi]) continue;
+        const sb = calleeResult.splitSummaries[bi];
+        const bPath = splitBPaths[bi];
+        let vs = preCallState;
       const hasThrownPatch = !!((calleeResult.thrownPatch && calleeResult.thrownPatch.size > 0) ||
         (calleeResult.thrownFieldPatch && calleeResult.thrownFieldPatch.size > 0));
       const hasDistinctThrownPath = !!(calleeThrownPath && calleeThrownPath !== callerPath);
@@ -246,7 +255,36 @@ async function buildCallReturn(args) {
     if (finalReplayed.length === 1) {
       return { state: finalReplayed[0].state, value: finalReplayed[0].value };
     }
+    return finishNonCachedReturn();
+    };
+    if (anyNeedSmt) {
+      return (async () => {
+        for (let bi = 0; bi < splitCount; bi++) {
+          if (!splitNeedSmt[bi]) continue;
+          const sb = calleeResult.splitSummaries[bi];
+          const verdict = await ctx.solverCheckPathSat(splitBPaths[bi]);
+          if (verdict === 'unsat') {
+            if (callerPath !== null) {
+              ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+              if (callerPath.incompatible || (sb.pathDelta && sb.pathDelta.incompatible)) {
+                ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+              }
+            }
+            splitDead[bi] = true;
+          }
+        }
+        return buildReplayedSplits();
+      })();
+    }
+    return buildReplayedSplits();
   }
+  return finishNonCachedReturn();
+}
+
+function buildCallReturnNonCached(args) {
+  let {
+    getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+  } = args;
   if (callerWantsExitSplits && preCallState &&
       calleeResult && Array.isArray(calleeResult.exitVariants) &&
       Array.isArray(calleeResult.exitVariantReturns) &&

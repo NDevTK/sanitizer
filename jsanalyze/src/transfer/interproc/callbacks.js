@@ -244,14 +244,26 @@ function createCallbackHelpers(deps, hooks) {
   // The TypeDB's method descriptor declares `callbackArgs: [N, ...]`
   // listing argument indices that receive a function value the
   // runtime will invoke later.
-  async function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
+  function walkCallbackArgs(ctx, state, instr, thisValue, argValues, loc, callee) {
     const db = ctx.typeDB;
     if (!db) return;
     const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
-    for (const tv of thisVariants) {
+    let matched = null;
+    for (let vi = 0; vi < thisVariants.length; vi++) {
+      const tv = thisVariants[vi];
       const resolved = resolveCallDescriptor(db, instr, callee, tv, false);
       const desc = resolved && resolved.desc;
       if (!desc || !Array.isArray(desc.callbackArgs) || desc.callbackArgs.length === 0) continue;
+      if (!matched) matched = [];
+      matched.push({ tv, resolved, desc });
+    }
+    if (!matched) return;
+    return walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched);
+  }
+
+  async function walkCallbackArgsMatched(ctx, state, instr, argValues, loc, db, matched) {
+    for (let mi = 0; mi < matched.length; mi++) {
+      const { tv, resolved, desc } = matched[mi];
 
       // Infer the typeName of the callback's first parameter
       // when the descriptor declares `callbackEventNameArg`.

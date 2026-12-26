@@ -538,14 +538,44 @@ function applyGetArgs(ctx, state, instr) {
 
 // (Taint-escape and code-from-data helpers live in `src/transfer/typedb-calls.js`.)
 
-async function applyCall(ctx, state, instr) {
+function finishUserCallResult(ctx, state, instr, calleeFn, effectiveArgs, r) {
+  if (ctx.step.instrSliced || (r && r.sliced)) {
+    ctx.step.instrSliced = true;
+    return state;
+  }
+  const idPi = (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+    Array.isArray(instr.args) && instr.dest != null) ? fnReturnsParamIndex(calleeFn) : -1;
+  const idArgReg = (idPi >= 0 && idPi < instr.args.length && instr.args[idPi] != null &&
+    D.getReg(state, instr.args[idPi]) === effectiveArgs[idPi]) ? instr.args[idPi] : null;
+  const finishUser = (st, val) => {
+    let out = D.setReg(st, instr.dest, val);
+    if (idArgReg != null && !D.isDefiniteThrow(out)) {
+      out = D.propagateDynIdxSameVal(out, idArgReg, instr.dest);
+    }
+    return out;
+  };
+  if (r.splitOutputs && r.splitOutputs.length >= 2) {
+    ctx.step.callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
+  }
+  return finishUser(r.state, r.value);
+}
+
+function applyCall(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
-  let callee = unwrapPromiseValue(D.getReg(state, instr.callee));
+  const callee = unwrapPromiseValue(D.getReg(state, instr.callee));
   const rawArgValues = instr.args.map(r => D.getReg(state, r));
-  const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
-  state = spreadRes.state;
-  if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
-  let effectiveArgs = spreadRes.args;
+  if (instr.spreadAt && instr.spreadAt.length > 0) {
+    return (async () => {
+      const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
+      state = spreadRes.state;
+      if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
+      return applyCallWithArgs(ctx, state, instr, callee, spreadRes.args, loc);
+    })();
+  }
+  return applyCallWithArgs(ctx, state, instr, callee, rawArgValues, loc);
+}
+
+function applyCallWithArgs(ctx, state, instr, callee, effectiveArgs, loc) {
   const isPromiseMethod = !!(instr.methodName && PROMISE_METHODS.has(instr.methodName));
   let thisValue = instr.thisArg ? D.getReg(state, instr.thisArg) : null;
   if (thisValue && !isPromiseMethod) {
@@ -585,39 +615,43 @@ async function applyCall(ctx, state, instr) {
   // initialises `this` with exactly these arguments.
   if (instr.isSuperCtorCall && callee && callee.kind !== D.V.CLOSURE && callee.kind !== D.V.OBJECT &&
       thisValue && thisValue.kind === D.V.OBJECT && TDB.builtinNameOf(ctx.typeDB, callee)) {
-    state = await adoptBuiltinInstance(ctx, state, instr, thisValue, callee, effectiveArgs, loc);
-    return D.setReg(state, instr.dest, thisValue);
+    return (async () => {
+      state = await adoptBuiltinInstance(ctx, state, instr, thisValue, callee, effectiveArgs, loc);
+      return D.setReg(state, instr.dest, thisValue);
+    })();
   }
   if (callee && callee.kind === D.V.OBJECT && callee.objId) {
     const pCell = D.overlayGet(state.heap, callee.objId);
     if (pCell && pCell.kind === 'Proxy') {
-      const chain = resolveProxyChain(state, callee, 'apply');
-      if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-        return D.setReg(state, instr.dest, D.bottom());
-      }
-      if (chain.revoked) state = markMayThrow(state);
-      let outState = null;
-      let outVal = null;
-      for (const tr of chain.traps) {
-        const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effectiveArgs, effectiveArgs.length, loc);
-        const r = await invokeCalleeValue(
-          ctx, argArr.state, instr, tr.trap, tr.handler,
-          [tr.target, thisValue || D.concrete(undefined, undefined, loc), argArr.ref], loc
-        );
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-      }
-      for (const tgt of chain.targets) {
-        const r = await invokeCalleeValue(ctx, state, instr, tgt, thisValue, effectiveArgs, loc);
-        outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-        outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-      }
-      if (outState) {
-        return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
-      }
-      const reached = collectReachableHeapTaint(state, effectiveArgs);
-      return D.setReg(state, instr.dest, D.opaque(reached.chainIds, null, loc, reached.labels));
+      return (async () => {
+        const chain = resolveProxyChain(state, callee, 'apply');
+        if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+          state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(state, instr.dest, D.bottom());
+        }
+        if (chain.revoked) state = markMayThrow(state);
+        let outState = null;
+        let outVal = null;
+        for (const tr of chain.traps) {
+          const argArr = allocArrayFromValues(ctx, state, instr, 'pa', effectiveArgs, effectiveArgs.length, loc);
+          const r = await invokeCalleeValue(
+            ctx, argArr.state, instr, tr.trap, tr.handler,
+            [tr.target, thisValue || D.concrete(undefined, undefined, loc), argArr.ref], loc
+          );
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        for (const tgt of chain.targets) {
+          const r = await invokeCalleeValue(ctx, state, instr, tgt, thisValue, effectiveArgs, loc);
+          outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+          outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        }
+        if (outState) {
+          return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
+        }
+        const reached = collectReachableHeapTaint(state, effectiveArgs);
+        return D.setReg(state, instr.dest, D.opaque(reached.chainIds, null, loc, reached.labels));
+      })();
     }
   }
 
@@ -627,8 +661,11 @@ async function applyCall(ctx, state, instr) {
     const isReject = !callee._promiseResolveToken;
     const box = ctx.events.promiseResolveBoxes.get(callee._promiseResolveToken || callee._promiseRejectToken);
     if (box) {
-      state = await settlePromiseBox(ctx, state, instr, box, isReject,
-        effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);
+      return (async () => {
+        state = await settlePromiseBox(ctx, state, instr, box, isReject,
+          effectiveArgs[0] || D.concrete(undefined, undefined, loc), loc);
+        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      })();
     }
     return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
   }
@@ -690,21 +727,40 @@ async function applyCall(ctx, state, instr) {
   // like any other walked function.
   const savedCallInstr = ctx.step.currentCallInstr;
   ctx.step.currentCallInstr = instr;
+  let cbRes;
+  let cbDoneSync = false;
   try {
-    await walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+    cbRes = walkCallbackArgs(ctx, state, instr, thisValue, effectiveArgs, loc, callee);
+    if (!cbRes || typeof cbRes.then !== 'function') cbDoneSync = true;
   } finally {
-    ctx.step.currentCallInstr = savedCallInstr;
+    if (cbDoneSync) ctx.step.currentCallInstr = savedCallInstr;
   }
+  if (!cbDoneSync) {
+    return (async () => {
+      try {
+        await cbRes;
+      } finally {
+        ctx.step.currentCallInstr = savedCallInstr;
+      }
+      return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    })();
+  }
+  return applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+}
 
+function applyCallPostCallbacks(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   // --- Sink classification for the call site ---
   //
   // Fans out across both Disjunct receivers (`(anchor|iframe).method()`)
   // and Disjunct callees (`[eval, safeFn][i](x)`).
-  {
-    const coercedArgs = await coerceSinkArgs(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    state = coercedArgs.state;
-    effectiveArgs = coercedArgs.args;
+  const coerced = coerceSinkArgs(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+  if (coerced && typeof coerced.then === 'function') {
+    return coerced.then((c) => applyCallPostCoerce(ctx, c.state, instr, callee, thisValue, c.args, loc));
   }
+  return applyCallPostCoerce(ctx, coerced.state, instr, callee, thisValue, coerced.args, loc);
+}
+
+function applyCallPostCoerce(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   if (thisValue && thisValue.kind === D.V.DISJUNCT) {
     for (const thisVariant of thisValue.variants) {
       maybeEmitSinkFlowForCall(ctx, instr, thisVariant, effectiveArgs, loc, callee, false);
@@ -724,6 +780,23 @@ async function applyCall(ctx, state, instr) {
     if (result) return D.setReg(result.state || state, instr.dest, result.value);
   }
 
+  // Sync fast-path for direct user closure calls: neither builtin globals/methods
+  // nor Disjunct/BoundMethod dispatch apply to a single V.CLOSURE callee.
+  if (callee && callee.kind === D.V.CLOSURE && callee.functionId) {
+    const directFn = PRIM.getFunctionById(ctx.module, callee.functionId);
+    if (directFn && directFn.cfg) {
+      const r = invokeUserFunction(ctx, state, instr, callee, directFn, thisValue, effectiveArgs, loc);
+      if (r && typeof r.then === 'function') {
+        return r.then((res) => finishUserCallResult(ctx, state, instr, directFn, effectiveArgs, res));
+      }
+      return finishUserCallResult(ctx, state, instr, directFn, effectiveArgs, r);
+    }
+  }
+
+  return applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+}
+
+async function applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   // --- Builtin JS methods & statics ---
   const builtinRes = await applyBuiltinMethodCall(
     ctx, state, instr, thisValue, effectiveArgs, loc, callee
@@ -1028,25 +1101,7 @@ async function applyCall(ctx, state, instr) {
   }
   if (calleeFn && calleeFn.cfg) {
     const r = await invokeUserFunction(ctx, state, instr, callee, calleeFn, thisValue, effectiveArgs, loc);
-    if (ctx.step.instrSliced || (r && r.sliced)) {
-      ctx.step.instrSliced = true;
-      return state;
-    }
-    const idPi = (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
-      Array.isArray(instr.args) && instr.dest != null) ? fnReturnsParamIndex(calleeFn) : -1;
-    const idArgReg = (idPi >= 0 && idPi < instr.args.length && instr.args[idPi] != null &&
-      D.getReg(state, instr.args[idPi]) === effectiveArgs[idPi]) ? instr.args[idPi] : null;
-    const finishUser = (st, val) => {
-      let out = D.setReg(st, instr.dest, val);
-      if (idArgReg != null && !D.isDefiniteThrow(out)) {
-        out = D.propagateDynIdxSameVal(out, idArgReg, instr.dest);
-      }
-      return out;
-    };
-    if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx.step.callSplitStates = r.splitOutputs.map(o => finishUser(o.state, o.value));
-    }
-    return finishUser(r.state, r.value);
+    return finishUserCallResult(ctx, state, instr, calleeFn, effectiveArgs, r);
   }
 
   // --- TypeDB return-type resolution (G3) ---

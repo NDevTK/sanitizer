@@ -87,14 +87,26 @@ function createSetProp(deps, hooks) {
 
   // Arguments of a call that the callee's TypeDB descriptor marks as
   // sinks, converted as the callee will convert them.
-  async function coerceSinkArgs(ctx, state, instr, callee, thisValue, args, loc) {
+  function coerceSinkArgs(ctx, state, instr, callee, thisValue, args, loc) {
     if (!ctx.typeDB || !args || args.length === 0) return { state, args };
-    if (!args.some(a => a && D.disjunctVariants(a).some(v => v && v.kind === D.V.OBJECT && v.objId))) {
-      return { state, args };
+    let hasObjArg = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!a) continue;
+      if (a.kind === D.V.OBJECT && a.objId) { hasObjArg = true; break; }
+      if (a.kind === D.V.DISJUNCT && Array.isArray(a.variants)) {
+        for (let vi = 0; vi < a.variants.length; vi++) {
+          const v = a.variants[vi];
+          if (v && v.kind === D.V.OBJECT && v.objId) { hasObjArg = true; break; }
+        }
+        if (hasObjArg) break;
+      }
     }
-    let out = null;
-    for (const tv of (thisValue ? D.disjunctVariants(thisValue) : [null])) {
-      const resolved = resolveCallDescriptor(ctx.typeDB, instr, callee, tv, false);
+    if (!hasObjArg) return { state, args };
+    const thisVariants = thisValue ? D.disjunctVariants(thisValue) : [null];
+    let sinkIndices = null;
+    for (let ti = 0; ti < thisVariants.length; ti++) {
+      const resolved = resolveCallDescriptor(ctx.typeDB, instr, callee, thisVariants[ti], false);
       const desc = resolved && resolved.desc;
       if (!desc || (desc.effect && desc.effect.kind === 'code-eval' && desc.effect.form === 'eval')) continue;
       // `setAttribute(name, value)`-style writers stringify the value too
@@ -103,6 +115,15 @@ function createSetProp(deps, hooks) {
       for (let i = 0; i < args.length; i++) {
         const ad = (Array.isArray(desc.args) && desc.args[i]) ? desc.args[i] : (desc.restSink || null);
         if (i !== stateValueArg && (!ad || !ad.sink)) continue;
+        if (!sinkIndices) sinkIndices = [];
+        sinkIndices.push(i);
+      }
+    }
+    if (!sinkIndices) return { state, args };
+    return (async () => {
+      let out = null;
+      for (let si = 0; si < sinkIndices.length; si++) {
+        const i = sinkIndices[si];
         const r = await coerceForStringSink(ctx, state, (out || args)[i], loc);
         state = r.state;
         if (r.value !== (out || args)[i]) {
@@ -110,8 +131,8 @@ function createSetProp(deps, hooks) {
           out[i] = r.value;
         }
       }
-    }
-    return { state, args: out || args };
+      return { state, args: out || args };
+    })();
   }
 
   const DIRECT_MAP_BY_PROP_KIND = Object.freeze({
