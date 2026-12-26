@@ -1030,18 +1030,53 @@ function createGetIndex(deps, hooks) {
       }
     }
 
-    if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0 &&
-        key.variants.every(kv => kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' && kv.symbolName)) {
-      return (async () => {
-        let accState = state;
+    if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0) {
+      let allFiniteKeyVars = true;
+      let hasActiveKeyVar = false;
+      for (let ki = 0; ki < key.variants.length; ki++) {
+        const kv = key.variants[ki];
+        if (!kv || kv.kind === D.V.BOTTOM) continue;
+        hasActiveKeyVar = true;
+        const isSym = kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' && kv.symbolName;
+        const isOneOf = kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0;
+        const isExact = !(kv.kind === D.V.CONCRETE && kv.value !== null &&
+          (typeof kv.value === 'object' || typeof kv.value === 'function' || typeof kv.value === 'symbol')) &&
+          exactStrKey(kv) !== null;
+        if (!isSym && !isOneOf && !isExact) {
+          allFiniteKeyVars = false;
+          break;
+        }
+      }
+      if (hasActiveKeyVar && allFiniteKeyVars) {
+        let accState = null;
         const vals = [];
         for (let ki = 0; ki < key.variants.length; ki++) {
-          accState = await indexLookupForVariant(ctx, accState, obj, instr, loc, key.variants[ki]);
-          const v = D.getReg(accState, instr.dest);
+          const kv = key.variants[ki];
+          if (!kv || kv.kind === D.V.BOTTOM) continue;
+          const stepRes = indexLookupForVariant(ctx, state, obj, instr, loc, kv);
+          if (stepRes && typeof stepRes.then === 'function') {
+            return (async () => {
+              const st0 = await stepRes;
+              accState = accState ? D.joinStates(accState, st0, ctx.typeDB) : st0;
+              const v0 = D.getReg(st0, instr.dest);
+              if (v0 && v0.kind !== D.V.BOTTOM) vals.push(v0);
+              for (let kj = ki + 1; kj < key.variants.length; kj++) {
+                const kv2 = key.variants[kj];
+                if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
+                const stJ = await indexLookupForVariant(ctx, state, obj, instr, loc, kv2);
+                accState = accState ? D.joinStates(accState, stJ, ctx.typeDB) : stJ;
+                const vJ = D.getReg(stJ, instr.dest);
+                if (vJ && vJ.kind !== D.V.BOTTOM) vals.push(vJ);
+              }
+              return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+            })();
+          }
+          accState = accState ? D.joinStates(accState, stepRes, ctx.typeDB) : stepRes;
+          const v = D.getReg(stepRes, instr.dest);
           if (v && v.kind !== D.V.BOTTOM) vals.push(v);
         }
-        return D.setReg(accState, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
-      })();
+        return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+      }
     }
 
     const exactKStr = exactStrKey(key);

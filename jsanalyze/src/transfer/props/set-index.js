@@ -598,6 +598,31 @@ function createSetIndex(deps, hooks) {
       return writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
     }
     if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants)) {
+      const extractFiniteStrKeys = (vars) => {
+        const names = [];
+        const seen = new Set();
+        for (let vi = 0; vi < vars.length; vi++) {
+          const kv = vars[vi];
+          if (!kv || kv.kind === D.V.BOTTOM) continue;
+          const ex = (kv.kind === D.V.CONCRETE && kv.value !== null &&
+              (typeof kv.value === 'object' || typeof kv.value === 'function' || typeof kv.value === 'symbol'))
+            ? null
+            : exactStrKey(kv);
+          if (ex !== null) {
+            if (!seen.has(ex)) { seen.add(ex); names.push(ex); }
+          } else if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+            for (let wi = 0; wi < kv.values.length; wi++) {
+              const x = kv.values[wi];
+              if (x !== null && (typeof x === 'object' || typeof x === 'function' || typeof x === 'symbol')) return null;
+              const xs = String(x);
+              if (!seen.has(xs)) { seen.add(xs); names.push(xs); }
+            }
+          } else {
+            return null;
+          }
+        }
+        return names.length > 0 ? names : null;
+      };
       const symVars = [];
       const nonSymVars = [];
       for (let ki = 0; ki < key.variants.length; ki++) {
@@ -615,20 +640,36 @@ function createSetIndex(deps, hooks) {
             curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
           }
           if (nonSymVars.length === 0) return curSt;
-          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
-          const restExact = exactStrKey(restKey);
-          if (restExact !== null) {
-            return await writePropCore(ctx, curSt, obj, restExact, val, loc, true, undefined, undefined, defineOwnOnly);
-          }
-          if (restKey && restKey.kind === D.V.ONE_OF && Array.isArray(restKey.values) && restKey.values.length > 0) {
+          const finiteRest = extractFiniteStrKeys(nonSymVars);
+          if (finiteRest) {
             let curD = curSt;
-            for (const kv of restKey.values) {
-              curD = await writePropCore(ctx, curD, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+            for (let fi = 0; fi < finiteRest.length; fi++) {
+              curD = await writePropCore(ctx, curD, obj, finiteRest[fi], val, loc, true, undefined, undefined, defineOwnOnly);
             }
             return curD;
           }
+          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
           return await finishUnresolvedSetIndex(curSt, restKey);
         })();
+      }
+      const finiteNames = extractFiniteStrKeys(nonSymVars);
+      if (finiteNames) {
+        let cur = state;
+        const weak = finiteNames.length > 1;
+        for (let fi = 0; fi < finiteNames.length; fi++) {
+          const wRes = writePropCore(ctx, cur, obj, finiteNames[fi], val, loc, weak, undefined, undefined, defineOwnOnly);
+          if (wRes && typeof wRes.then === 'function') {
+            return (async () => {
+              let curSt = await wRes;
+              for (let fj = fi + 1; fj < finiteNames.length; fj++) {
+                curSt = await writePropCore(ctx, curSt, obj, finiteNames[fj], val, loc, weak, undefined, undefined, defineOwnOnly);
+              }
+              return curSt;
+            })();
+          }
+          cur = wRes;
+        }
+        return cur;
       }
     }
     return finishUnresolvedSetIndex(state, key);

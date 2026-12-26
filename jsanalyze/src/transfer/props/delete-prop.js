@@ -313,6 +313,29 @@ function createDeleteProp(deps, hooks) {
       propNames = [String(key.value)];
     } else if (key.kind === D.V.ONE_OF && key.values && key.values.length > 0) {
       propNames = key.values.map(v => String(v));
+    } else if (key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0) {
+      const names = [];
+      const seen = new Set();
+      let allFinite = true;
+      for (let ki = 0; ki < key.variants.length; ki++) {
+        const kv = key.variants[ki];
+        if (!kv || kv.kind === D.V.BOTTOM) continue;
+        if (kv.kind === D.V.CONCRETE && typeof kv.value !== 'symbol' &&
+            (kv.value === null || (typeof kv.value !== 'object' && typeof kv.value !== 'function'))) {
+          const s = String(kv.value);
+          if (!seen.has(s)) { seen.add(s); names.push(s); }
+        } else if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0 &&
+            kv.values.every(x => typeof x !== 'symbol' && (x === null || (typeof x !== 'object' && typeof x !== 'function')))) {
+          for (let vi = 0; vi < kv.values.length; vi++) {
+            const s = String(kv.values[vi]);
+            if (!seen.has(s)) { seen.add(s); names.push(s); }
+          }
+        } else {
+          allFinite = false;
+          break;
+        }
+      }
+      if (allFinite && names.length > 0) propNames = names;
     }
     const variants = D.disjunctVariants(obj);
     const hasProxy = hasProxyVariant(state, variants);

@@ -141026,6 +141026,29 @@ function createDeleteProp(deps, hooks) {
       propNames = [String(key.value)];
     } else if (key.kind === D.V.ONE_OF && key.values && key.values.length > 0) {
       propNames = key.values.map(v => String(v));
+    } else if (key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0) {
+      const names = [];
+      const seen = new Set();
+      let allFinite = true;
+      for (let ki = 0; ki < key.variants.length; ki++) {
+        const kv = key.variants[ki];
+        if (!kv || kv.kind === D.V.BOTTOM) continue;
+        if (kv.kind === D.V.CONCRETE && typeof kv.value !== 'symbol' &&
+            (kv.value === null || (typeof kv.value !== 'object' && typeof kv.value !== 'function'))) {
+          const s = String(kv.value);
+          if (!seen.has(s)) { seen.add(s); names.push(s); }
+        } else if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0 &&
+            kv.values.every(x => typeof x !== 'symbol' && (x === null || (typeof x !== 'object' && typeof x !== 'function')))) {
+          for (let vi = 0; vi < kv.values.length; vi++) {
+            const s = String(kv.values[vi]);
+            if (!seen.has(s)) { seen.add(s); names.push(s); }
+          }
+        } else {
+          allFinite = false;
+          break;
+        }
+      }
+      if (allFinite && names.length > 0) propNames = names;
     }
     const variants = D.disjunctVariants(obj);
     const hasProxy = hasProxyVariant(state, variants);
@@ -143531,18 +143554,53 @@ function createGetIndex(deps, hooks) {
       }
     }
 
-    if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0 &&
-        key.variants.every(kv => kv && kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' && kv.symbolName)) {
-      return (async () => {
-        let accState = state;
+    if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants) && key.variants.length > 0) {
+      let allFiniteKeyVars = true;
+      let hasActiveKeyVar = false;
+      for (let ki = 0; ki < key.variants.length; ki++) {
+        const kv = key.variants[ki];
+        if (!kv || kv.kind === D.V.BOTTOM) continue;
+        hasActiveKeyVar = true;
+        const isSym = kv.kind === D.V.OPAQUE && kv.typeName === 'Symbol' && kv.symbolName;
+        const isOneOf = kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0;
+        const isExact = !(kv.kind === D.V.CONCRETE && kv.value !== null &&
+          (typeof kv.value === 'object' || typeof kv.value === 'function' || typeof kv.value === 'symbol')) &&
+          exactStrKey(kv) !== null;
+        if (!isSym && !isOneOf && !isExact) {
+          allFiniteKeyVars = false;
+          break;
+        }
+      }
+      if (hasActiveKeyVar && allFiniteKeyVars) {
+        let accState = null;
         const vals = [];
         for (let ki = 0; ki < key.variants.length; ki++) {
-          accState = await indexLookupForVariant(ctx, accState, obj, instr, loc, key.variants[ki]);
-          const v = D.getReg(accState, instr.dest);
+          const kv = key.variants[ki];
+          if (!kv || kv.kind === D.V.BOTTOM) continue;
+          const stepRes = indexLookupForVariant(ctx, state, obj, instr, loc, kv);
+          if (stepRes && typeof stepRes.then === 'function') {
+            return (async () => {
+              const st0 = await stepRes;
+              accState = accState ? D.joinStates(accState, st0, ctx.typeDB) : st0;
+              const v0 = D.getReg(st0, instr.dest);
+              if (v0 && v0.kind !== D.V.BOTTOM) vals.push(v0);
+              for (let kj = ki + 1; kj < key.variants.length; kj++) {
+                const kv2 = key.variants[kj];
+                if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
+                const stJ = await indexLookupForVariant(ctx, state, obj, instr, loc, kv2);
+                accState = accState ? D.joinStates(accState, stJ, ctx.typeDB) : stJ;
+                const vJ = D.getReg(stJ, instr.dest);
+                if (vJ && vJ.kind !== D.V.BOTTOM) vals.push(vJ);
+              }
+              return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+            })();
+          }
+          accState = accState ? D.joinStates(accState, stepRes, ctx.typeDB) : stepRes;
+          const v = D.getReg(stepRes, instr.dest);
           if (v && v.kind !== D.V.BOTTOM) vals.push(v);
         }
-        return D.setReg(accState, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
-      })();
+        return D.setReg(accState || state, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+      }
     }
 
     const exactKStr = exactStrKey(key);
@@ -148849,23 +148907,45 @@ function globalVarAliasGap(ctx, obj, propName, loc, isWrite) {
   );
 }
 
+function keyVariantDisjointFromPattern(kv, cwPat) {
+  if (!kv || kv.kind === D.V.BOTTOM) return true;
+  if (kv.kind === D.V.CONCRETE) {
+    if (typeof kv.value === 'symbol') return true;
+    if (kv.value !== null && (typeof kv.value === 'object' || typeof kv.value === 'function')) return false;
+    return !strPatternMatches(cwPat, String(kv.value));
+  }
+  if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+    for (let i = 0; i < kv.values.length; i++) {
+      const x = kv.values[i];
+      if (typeof x === 'symbol') continue;
+      if (x !== null && (typeof x === 'object' || typeof x === 'function')) return false;
+      if (strPatternMatches(cwPat, String(x))) return false;
+    }
+    return true;
+  }
+  if (kv.kind === D.V.OPAQUE && (kv.typeName === 'Symbol' || kv.typeName === 'symbol')) {
+    return true;
+  }
+  if (kv.kind === D.V.INTERVAL || (kv.kind === D.V.OPAQUE && kv.typeName === 'Number')) {
+    return !!(
+      (cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
+      (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))
+    );
+  }
+  const vPat = strPatternOfKey(kv);
+  return !!(vPat && !strPatternsCouldOverlap(cwPat, vPat));
+}
+
 function keyDisjointFromPattern(key, readPat, cwPat) {
   if (!cwPat) return false;
   if (readPat && !strPatternsCouldOverlap(cwPat, readPat)) return true;
-  // A purely numeric key (`Interval`, `Opaque('Number')`, numeric `OneOf` or
-  // `Concrete(number)`) stringifies only to characters in `[0-9.+-eEInfinityNaN]`,
-  // so it can never match a write pattern whose fixed prefix/suffix contains
-  // a non-numeric character (such as a jQuery expando `"jQuery..."`).
-  if (key && (key.kind === D.V.INTERVAL ||
-      (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
-      (key.kind === D.V.CONCRETE && typeof key.value === 'number') ||
-      (key.kind === D.V.ONE_OF && key.typeName === 'number'))) {
-    if ((cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
-        (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))) {
-      return true;
-    }
+  if (!key || key.kind === D.V.BOTTOM) return false;
+  const kvs = D.disjunctVariants(key);
+  if (kvs.length === 0) return false;
+  for (let i = 0; i < kvs.length; i++) {
+    if (!keyVariantDisjointFromPattern(kvs[i], cwPat)) return false;
   }
-  return false;
+  return true;
 }
 
 function keyDeriveDisjoint(ctx, a, b) {
@@ -148898,9 +148978,37 @@ function opaqueWriteKeysDisjoint(ctx, key, readPat, cwKey) {
   if (exactReadName !== null) {
     return !cwKeyCouldMatchProp(cwKey, exactReadName);
   }
+  const readVars = key ? D.disjunctVariants(key) : null;
+  if (readVars && readVars.length > 0) {
+    let allFiniteReadDisjoint = true;
+    let sawFiniteRead = false;
+    for (let ri = 0; ri < readVars.length; ri++) {
+      const rk = readVars[ri];
+      if (!rk || rk.kind === D.V.BOTTOM) continue;
+      const rkExact = (rk.kind === D.V.CONCRETE &&
+          rk.value !== null && (typeof rk.value === 'object' || typeof rk.value === 'function'))
+        ? null
+        : exactStrKey(rk);
+      if (rkExact !== null) {
+        sawFiniteRead = true;
+        if (cwKeyCouldMatchProp(cwKey, rkExact)) { allFiniteReadDisjoint = false; break; }
+      } else if (rk.kind === D.V.ONE_OF && Array.isArray(rk.values) && rk.values.length > 0) {
+        sawFiniteRead = true;
+        for (let vi = 0; vi < rk.values.length; vi++) {
+          const x = rk.values[vi];
+          if (x !== null && (typeof x === 'object' || typeof x === 'function')) { allFiniteReadDisjoint = false; break; }
+          if (cwKeyCouldMatchProp(cwKey, String(x))) { allFiniteReadDisjoint = false; break; }
+        }
+        if (!allFiniteReadDisjoint) break;
+      } else {
+        allFiniteReadDisjoint = false;
+        break;
+      }
+    }
+    if (sawFiniteRead && allFiniteReadDisjoint) return true;
+  }
   const cwVars = D.disjunctVariants(cwKey);
   if (cwVars.length === 0) return false;
-  const readVars = key ? D.disjunctVariants(key) : null;
   for (let i = 0; i < cwVars.length; i++) {
     const kv = cwVars[i];
     if (!kv || kv.kind === D.V.BOTTOM) continue;
@@ -150661,6 +150769,31 @@ function createSetIndex(deps, hooks) {
       return writePropCore(ctx, state, obj, key.symbolName || 'any', val, loc, !key.symbolName, 'symbol', undefined, defineOwnOnly, isSelfTagRestore);
     }
     if (key && key.kind === D.V.DISJUNCT && Array.isArray(key.variants)) {
+      const extractFiniteStrKeys = (vars) => {
+        const names = [];
+        const seen = new Set();
+        for (let vi = 0; vi < vars.length; vi++) {
+          const kv = vars[vi];
+          if (!kv || kv.kind === D.V.BOTTOM) continue;
+          const ex = (kv.kind === D.V.CONCRETE && kv.value !== null &&
+              (typeof kv.value === 'object' || typeof kv.value === 'function' || typeof kv.value === 'symbol'))
+            ? null
+            : exactStrKey(kv);
+          if (ex !== null) {
+            if (!seen.has(ex)) { seen.add(ex); names.push(ex); }
+          } else if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+            for (let wi = 0; wi < kv.values.length; wi++) {
+              const x = kv.values[wi];
+              if (x !== null && (typeof x === 'object' || typeof x === 'function' || typeof x === 'symbol')) return null;
+              const xs = String(x);
+              if (!seen.has(xs)) { seen.add(xs); names.push(xs); }
+            }
+          } else {
+            return null;
+          }
+        }
+        return names.length > 0 ? names : null;
+      };
       const symVars = [];
       const nonSymVars = [];
       for (let ki = 0; ki < key.variants.length; ki++) {
@@ -150678,20 +150811,36 @@ function createSetIndex(deps, hooks) {
             curSt = await writePropCore(ctx, curSt, obj, sv.symbolName || 'any', val, loc, symWeak || !sv.symbolName, 'symbol', undefined, defineOwnOnly);
           }
           if (nonSymVars.length === 0) return curSt;
-          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
-          const restExact = exactStrKey(restKey);
-          if (restExact !== null) {
-            return await writePropCore(ctx, curSt, obj, restExact, val, loc, true, undefined, undefined, defineOwnOnly);
-          }
-          if (restKey && restKey.kind === D.V.ONE_OF && Array.isArray(restKey.values) && restKey.values.length > 0) {
+          const finiteRest = extractFiniteStrKeys(nonSymVars);
+          if (finiteRest) {
             let curD = curSt;
-            for (const kv of restKey.values) {
-              curD = await writePropCore(ctx, curD, obj, String(kv), val, loc, true, undefined, undefined, defineOwnOnly);
+            for (let fi = 0; fi < finiteRest.length; fi++) {
+              curD = await writePropCore(ctx, curD, obj, finiteRest[fi], val, loc, true, undefined, undefined, defineOwnOnly);
             }
             return curD;
           }
+          const restKey = nonSymVars.length === 1 ? nonSymVars[0] : D.disjunct(nonSymVars, key.provenance);
           return await finishUnresolvedSetIndex(curSt, restKey);
         })();
+      }
+      const finiteNames = extractFiniteStrKeys(nonSymVars);
+      if (finiteNames) {
+        let cur = state;
+        const weak = finiteNames.length > 1;
+        for (let fi = 0; fi < finiteNames.length; fi++) {
+          const wRes = writePropCore(ctx, cur, obj, finiteNames[fi], val, loc, weak, undefined, undefined, defineOwnOnly);
+          if (wRes && typeof wRes.then === 'function') {
+            return (async () => {
+              let curSt = await wRes;
+              for (let fj = fi + 1; fj < finiteNames.length; fj++) {
+                curSt = await writePropCore(ctx, curSt, obj, finiteNames[fj], val, loc, weak, undefined, undefined, defineOwnOnly);
+              }
+              return curSt;
+            })();
+          }
+          cur = wRes;
+        }
+        return cur;
       }
     }
     return finishUnresolvedSetIndex(state, key);

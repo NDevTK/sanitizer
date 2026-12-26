@@ -1371,6 +1371,60 @@ const tests = [
       );
     },
   },
+  {
+    name: 'E21: finite Disjunct computed keys dispatch accurately on DOM/object get, set, delete and stay disjoint from fresh-expando writes',
+    fn: async () => {
+      // 1. Disjunct of concrete DOM navigation keys (`"parentNode" | "previousSibling"`)
+      //    must resolve via WebIDL property lookup and NEVER read back an unrelated
+      //    fresh-expando object written to `dom:__untracked_writes__`.
+      await expectNoFlow(
+        'var exp = "app" + ("1.0" + Math.random()).replace(/\\D/g, "");\n' +
+        'function makeDir(flag) {\n' +
+        '  var dir = flag ? "parentNode" : "previousSibling";\n' +
+        '  return function(el) {\n' +
+        '    el[exp] = { sentinel: ' + T + ' };\n' +
+        '    var p = el[dir];\n' +
+        '    if (p) { document.body.innerHTML = p.sentinel; }\n' +
+        '  };\n' +
+        '}\n' +
+        'var fns = [makeDir(true), makeDir(false)];\n' +
+        'var fn = location.search.length > 0 ? fns[0] : fns[1];\n' +
+        'fn(document.querySelector("a"));'
+      );
+      await expectFlow(
+        'var exp = "app" + ("1.0" + Math.random()).replace(/\\D/g, "");\n' +
+        'var el = document.querySelector("a");\n' +
+        'el[exp] = { sentinel: ' + T + ' };\n' +
+        'document.body.innerHTML = el[exp].sentinel;'
+      );
+      // 2. Finite Disjunct key write on a plain object must weak-write ONLY the
+      //    named keys (preserving untouched fields and avoiding wildcard computedWrite).
+      await expectNoFlow(
+        'var o = { safe: "ok", parentNode: "a", previousSibling: "b" };\n' +
+        'var k = location.search.length > 0 ? "parentNode" : "previousSibling";\n' +
+        'o[k] = ' + T + ';\n' +
+        'document.body.innerHTML = o.safe;'
+      );
+      // 3. Finite Disjunct key write on a DOM element reaching a sink key must still flag.
+      await expectFlow(
+        'var k = location.search.length > 0 ? "innerHTML" : "textContent";\n' +
+        'document.body[k] = ' + T + ';'
+      );
+      // 4. Finite Disjunct key read on a plain object must read ONLY the named keys.
+      await expectNoFlow(
+        'var o = { a: "safe1", b: "safe2", secret: ' + T + ' };\n' +
+        'var k = location.search.length > 0 ? "a" : "b";\n' +
+        'document.body.innerHTML = o[k];'
+      );
+      // 5. Finite Disjunct key delete must only affect the named keys.
+      await expectNoFlow(
+        'var o = { a: 1, b: 2, keep: "ok" };\n' +
+        'var k = location.search.length > 0 ? "a" : "b";\n' +
+        'delete o[k];\n' +
+        'if (o.keep === undefined) { ' + SINK + ' }'
+      );
+    },
+  },
 ];
 
 module.exports = { tests };

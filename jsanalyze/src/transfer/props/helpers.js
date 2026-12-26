@@ -449,23 +449,45 @@ function globalVarAliasGap(ctx, obj, propName, loc, isWrite) {
   );
 }
 
+function keyVariantDisjointFromPattern(kv, cwPat) {
+  if (!kv || kv.kind === D.V.BOTTOM) return true;
+  if (kv.kind === D.V.CONCRETE) {
+    if (typeof kv.value === 'symbol') return true;
+    if (kv.value !== null && (typeof kv.value === 'object' || typeof kv.value === 'function')) return false;
+    return !strPatternMatches(cwPat, String(kv.value));
+  }
+  if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0) {
+    for (let i = 0; i < kv.values.length; i++) {
+      const x = kv.values[i];
+      if (typeof x === 'symbol') continue;
+      if (x !== null && (typeof x === 'object' || typeof x === 'function')) return false;
+      if (strPatternMatches(cwPat, String(x))) return false;
+    }
+    return true;
+  }
+  if (kv.kind === D.V.OPAQUE && (kv.typeName === 'Symbol' || kv.typeName === 'symbol')) {
+    return true;
+  }
+  if (kv.kind === D.V.INTERVAL || (kv.kind === D.V.OPAQUE && kv.typeName === 'Number')) {
+    return !!(
+      (cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
+      (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))
+    );
+  }
+  const vPat = strPatternOfKey(kv);
+  return !!(vPat && !strPatternsCouldOverlap(cwPat, vPat));
+}
+
 function keyDisjointFromPattern(key, readPat, cwPat) {
   if (!cwPat) return false;
   if (readPat && !strPatternsCouldOverlap(cwPat, readPat)) return true;
-  // A purely numeric key (`Interval`, `Opaque('Number')`, numeric `OneOf` or
-  // `Concrete(number)`) stringifies only to characters in `[0-9.+-eEInfinityNaN]`,
-  // so it can never match a write pattern whose fixed prefix/suffix contains
-  // a non-numeric character (such as a jQuery expando `"jQuery..."`).
-  if (key && (key.kind === D.V.INTERVAL ||
-      (key.kind === D.V.OPAQUE && key.typeName === 'Number') ||
-      (key.kind === D.V.CONCRETE && typeof key.value === 'number') ||
-      (key.kind === D.V.ONE_OF && key.typeName === 'number'))) {
-    if ((cwPat.prefix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.prefix)) ||
-        (cwPat.suffix && /[^0-9.+\-eEInfinityNaN]/.test(cwPat.suffix))) {
-      return true;
-    }
+  if (!key || key.kind === D.V.BOTTOM) return false;
+  const kvs = D.disjunctVariants(key);
+  if (kvs.length === 0) return false;
+  for (let i = 0; i < kvs.length; i++) {
+    if (!keyVariantDisjointFromPattern(kvs[i], cwPat)) return false;
   }
-  return false;
+  return true;
 }
 
 function keyDeriveDisjoint(ctx, a, b) {
@@ -498,9 +520,37 @@ function opaqueWriteKeysDisjoint(ctx, key, readPat, cwKey) {
   if (exactReadName !== null) {
     return !cwKeyCouldMatchProp(cwKey, exactReadName);
   }
+  const readVars = key ? D.disjunctVariants(key) : null;
+  if (readVars && readVars.length > 0) {
+    let allFiniteReadDisjoint = true;
+    let sawFiniteRead = false;
+    for (let ri = 0; ri < readVars.length; ri++) {
+      const rk = readVars[ri];
+      if (!rk || rk.kind === D.V.BOTTOM) continue;
+      const rkExact = (rk.kind === D.V.CONCRETE &&
+          rk.value !== null && (typeof rk.value === 'object' || typeof rk.value === 'function'))
+        ? null
+        : exactStrKey(rk);
+      if (rkExact !== null) {
+        sawFiniteRead = true;
+        if (cwKeyCouldMatchProp(cwKey, rkExact)) { allFiniteReadDisjoint = false; break; }
+      } else if (rk.kind === D.V.ONE_OF && Array.isArray(rk.values) && rk.values.length > 0) {
+        sawFiniteRead = true;
+        for (let vi = 0; vi < rk.values.length; vi++) {
+          const x = rk.values[vi];
+          if (x !== null && (typeof x === 'object' || typeof x === 'function')) { allFiniteReadDisjoint = false; break; }
+          if (cwKeyCouldMatchProp(cwKey, String(x))) { allFiniteReadDisjoint = false; break; }
+        }
+        if (!allFiniteReadDisjoint) break;
+      } else {
+        allFiniteReadDisjoint = false;
+        break;
+      }
+    }
+    if (sawFiniteRead && allFiniteReadDisjoint) return true;
+  }
   const cwVars = D.disjunctVariants(cwKey);
   if (cwVars.length === 0) return false;
-  const readVars = key ? D.disjunctVariants(key) : null;
   for (let i = 0; i < cwVars.length; i++) {
     const kv = cwVars[i];
     if (!kv || kv.kind === D.V.BOTTOM) continue;
