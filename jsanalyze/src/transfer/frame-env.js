@@ -29,6 +29,8 @@ const FRAME_ENV_KEYS = Object.freeze([
   'branchTestSyms',
   'calleeCalledFns',
   'ancRootHeapUsedFns',
+  'ancRecFpUsedFns',
+  'ancNonCutoffStructFps',
   'envCells',
   'effectiveArgs',
   'argsIds',
@@ -61,6 +63,8 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Set<string> | null | undefined} branchTestSyms
  * @property {Set<string> | null | undefined} calleeCalledFns
  * @property {Set<string> | null | undefined} ancRootHeapUsedFns
+ * @property {Set<string> | null | undefined} ancRecFpUsedFns
+ * @property {Map<string, Set<string>> | null | undefined} ancNonCutoffStructFps
  * @property {object | null | undefined} envCells
  * @property {Array<object> | null | undefined} effectiveArgs
  * @property {Array<string> | null | undefined} argsIds
@@ -109,6 +113,8 @@ function pushFrameEnv(ctx, patch) {
     branchTestSyms: frame.branchTestSyms,
     calleeCalledFns: frame.calleeCalledFns,
     ancRootHeapUsedFns: frame.ancRootHeapUsedFns,
+    ancRecFpUsedFns: frame.ancRecFpUsedFns,
+    ancNonCutoffStructFps: frame.ancNonCutoffStructFps,
     envCells: frame.envCells,
     effectiveArgs: frame.effectiveArgs,
     argsIds: frame.argsIds,

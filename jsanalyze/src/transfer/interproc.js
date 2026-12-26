@@ -296,6 +296,8 @@ function createInterproc(deps) {
     }
     const parentCalledFns = ctx.frame.calleeCalledFns || null;
     const parentRootHeapUsedFns = ctx.frame.ancRootHeapUsedFns || null;
+    const parentRecFpUsedFns = ctx.frame.ancRecFpUsedFns || null;
+    const parentNonCutoffStructFps = ctx.frame.ancNonCutoffStructFps || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
     let calleeInit = D.createStateSharingHeap(state);
     // Interprocedural path-sensitivity (Phase D / Wave 11):
@@ -724,11 +726,18 @@ function createInterproc(deps) {
         }
       }
       if (isRecursive) {
-        csFlags = (parentRootHeapUsedFns || (ctx && ctx.profiler))
-          ? { usedRootHeap: false, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
+        csFlags = (parentRootHeapUsedFns || parentRecFpUsedFns || parentNonCutoffStructFps || (ctx && ctx.profiler))
+          ? { usedRootHeap: false, usedRecFp: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
           : null;
         isStackCutoff = D.callStackContains(state, recursionFrame, csFlags);
         if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+        if (csFlags && csFlags.usedRecFp && parentRecFpUsedFns) parentRecFpUsedFns.add(calleeFn.id);
+        if (csFlags && csFlags.nonCutoffStructFull != null && parentNonCutoffStructFps) {
+          let ncSet = parentNonCutoffStructFps.get(calleeFn.id);
+          if (!ncSet) { ncSet = new Set(); parentNonCutoffStructFps.set(calleeFn.id, ncSet); }
+          ncSet.add('f:' + csFlags.nonCutoffStructFull);
+          if (csFlags.nonCutoffStructNoCaps != null) ncSet.add('p:' + csFlags.nonCutoffStructNoCaps);
+        }
       }
     } else {
       recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
@@ -880,7 +889,7 @@ function createInterproc(deps) {
       ...summaryMeta,
       activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
       enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentRootHeapUsedFns, parentScopeFromSym, state,
+      loc, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, state,
     });
 
     if ((!calleeFn.params || calleeFn.params.length === 0) &&
@@ -944,7 +953,7 @@ function createInterproc(deps) {
       return (async () => {
         ({ calleeDeadGcObjIds, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerWantsExitSplits, hasDiscriminatedExitSplits, hasParamCallabilitySplit, splitChangedParamIndices, splitDiscPropPairs } = await runCalleeWalkAndFixpoint({
           ...summaryMeta,
-          activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
+          activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
         }));
         if ((calleeResult && calleeResult.sliced) || ctx.step.instrSliced) {
           ctx.step.instrSliced = true;

@@ -27,7 +27,7 @@ const {
 const { V, unionAssumptionIdArrays } = require('./product.js');
 const { cellMeta, joinObject, objectCellLeq } = require('./heap.js');
 const SMT = require('../smt.js');
-const { bottom } = require('./value-core.js');
+const { bottom, valueFingerprint } = require('./value-core.js');
 const { leq } = require('./value-order.js');
 const { join, widen } = require('./value.js');
 const {
@@ -365,6 +365,57 @@ function extractFrameFieldTags(frame, heap) {
   return res;
 }
 
+const _frameStructFpsCache = new WeakMap();
+
+// WeakMap-cached formula-free structural fingerprints `{ full, noCaps }` of a
+// recursion frame (`sf.recFp` and `sf.recParamsFp` with SMT formula symbols
+// erased). Used for sound demand-driven ancestor frame signatures in `passCache`
+// so unconstrained JSON child symbol names do not defeat cache reuse unless
+// `callStackContains` actually depended on exact formula-level `recFp` equality.
+function frameStructFps(sf) {
+  if (!sf) return { full: '', noCaps: '' };
+  const cached = _frameStructFpsCache.get(sf);
+  if (cached) return cached;
+  const rawFull = sf.recFp || sf.argsFp || '';
+  const rawNoCaps = sf.recParamsFp || '';
+  if (!sf._structFpInputs ||
+      (rawFull.indexOf(':F[') < 0 && rawFull.indexOf(':WF[') < 0 && rawFull.indexOf('#H:') < 0 &&
+       rawNoCaps.indexOf(':F[') < 0 && rawNoCaps.indexOf(':WF[') < 0 && rawNoCaps.indexOf('#H:') < 0)) {
+    const res = { full: rawFull, noCaps: rawNoCaps };
+    _frameStructFpsCache.set(sf, res);
+    return res;
+  }
+  const { paramVals, extraArgs, capVals, thisVal } = sf._structFpInputs;
+  let base = '';
+  if (paramVals) {
+    const p = ['p='];
+    for (let i = 0; i < paramVals.length; i++) {
+      const pv = paramVals[i];
+      p.push(pv === false ? '*' : valueFingerprint(pv, true, true), ',');
+    }
+    base = p.join('');
+  }
+  if (extraArgs && extraArgs.length > 0) {
+    const ea = ['|ea='];
+    for (let i = 0; i < extraArgs.length; i++) {
+      ea.push(valueFingerprint(extraArgs[i], true, true), ',');
+    }
+    base += ea.join('');
+  }
+  let caps = '';
+  if (capVals && capVals.length > 0) {
+    const cp = ['|c='];
+    for (let i = 0; i < capVals.length; i++) {
+      cp.push(valueFingerprint(capVals[i], true, true), ',');
+    }
+    caps = cp.join('');
+  }
+  const thisPart = thisVal ? ('|t=' + valueFingerprint(thisVal, true, true)) : '';
+  const res = { full: base + caps + thisPart, noCaps: base + thisPart };
+  _frameStructFpsCache.set(sf, res);
+  return res;
+}
+
 // D7 recursion guard: true iff any frame on the call stack cycles on
 // `(funcId, recFp/argsFp)`, widened recursive params, opaque call-site, or
 // heap-graph allocation-site cycle.
@@ -462,6 +513,7 @@ function callStackContains(state, frame, outFlags) {
     const frameFieldTags = extractFrameFieldTags(frame, state.heap);
     if (frameFieldTags) {
       for (let ai = 0; ai < sameFnAncestors.length; ai++) {
+        if (outFlags && sameFnAncestors[ai].rootHeap) outFlags.usedRootHeap = true;
         const fTags = extractFrameFieldTags(sameFnAncestors[ai], sameFnAncestors[ai].rootHeap);
         if (fTags) {
           if (!ancestorFieldTags) ancestorFieldTags = new Set();
@@ -500,7 +552,10 @@ function callStackContains(state, frame, outFlags) {
   }
   const hasFreshCapScalar = !!frame.hasFreshCapScalar;
   const hasFreshThisProgress = !!frame.hasFreshThisProgress;
-  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshThisProgress) {
+    if (outFlags) outFlags.usedRecFp = true;
+    return true;
+  }
   let hasScalarToArrayNorm = false;
   if (seenSameFn && !seenRecursiveSameFn && ancestorPrimSlots && Array.isArray(frame.argPrimArrRoles)) {
     for (let ri = 0; ri < frame.argPrimArrRoles.length; ri++) {
@@ -514,7 +569,10 @@ function callStackContains(state, frame, outFlags) {
   const hasObjToNonObjDrop = !!(seenSameFn && !ancestorHadZeroObjIds &&
     ancestorObjIds && ancestorObjIds.size > 0 &&
     (!frame.argObjIds || frame.argObjIds.size === 0));
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) return true;
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+    if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
+    return true;
+  }
   let hasFreshCapFn = false;
   let freshCapFnId = null;
   if (frame.capFnIds && frame.capFnIds.size > 0) {
@@ -526,7 +584,10 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) return true;
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) {
+    if (outFlags) outFlags.usedRecFp = true;
+    return true;
+  }
   if (seenSameFn && ((frame.hasOpaqueArg && ancestorHasOpaqueArg) ||
       (ancestorHasOpaqueArg && (!frame.argObjIds || frame.argObjIds.size === 0)) ||
       (frame.argObjIds && frame.argObjIds.size > 0 && ancestorObjIds))) {
@@ -681,7 +742,10 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) return true;
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+        if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
+        return true;
+      }
       if (outFlags && outFlags.recordReason) {
         outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
           : hasFreshScalar ? ('freshScalar:' + freshScalarVal)
@@ -703,6 +767,29 @@ function callStackContains(state, frame, outFlags) {
       : hasObjToNonObjDrop ? 'objToNonObjDrop'
       : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
       : 'distinctConcreteArgs';
+  }
+  if (outFlags && seenSameFn) {
+    if (sameRecFp || widenedParamsMatch) {
+      outFlags.usedRecFp = true;
+    } else {
+      const curStruct = frameStructFps(frame);
+      outFlags.nonCutoffStructFull = curStruct.full;
+      if (frame.widenedRec && frame.recParamsFp != null) {
+        outFlags.nonCutoffStructNoCaps = curStruct.noCaps;
+      }
+      if (!outFlags.usedRecFp && sameFnAncestors) {
+        for (let ai = 0; ai < sameFnAncestors.length; ai++) {
+          const af = sameFnAncestors[ai];
+          const ancStruct = frameStructFps(af);
+          if (ancStruct.full === curStruct.full ||
+              (frame.widenedRec && af.widenedRec && frame.recParamsFp != null &&
+               ancStruct.noCaps === curStruct.noCaps)) {
+            outFlags.usedRecFp = true;
+            break;
+          }
+        }
+      }
+    }
   }
   return false;
 }
@@ -1555,6 +1642,7 @@ module.exports = {
   withPath,
   pushCallStack,
   callStackContains,
+  frameStructFps,
   setReg,
   refineReg,
   getReg,

@@ -1512,6 +1512,31 @@ const tests = [
         JSON.stringify(bSpot && { calls: bSpot.calls, hits: bSpot.summaryHits, hk: bSpot.hitKinds, mr: bSpot.missReasons }));
     },
   },
+  {
+    name: 'interproc passMeta ancestor signatures: preserves recursive scalar-widening taint soundness while reusing passCache across formula-distinct ancestors',
+    fn: async () => {
+      const t = await analyze(`
+        function walk(tag, payload, depth) {
+          if (depth <= 0) return tag + ":" + payload;
+          return step(tag, payload, depth);
+        }
+        function step(tag, payload, depth) {
+          if (depth === 1) return walk(tag, payload, 0);
+          return walk(tag + "_next", payload, depth - 1);
+        }
+        var j1 = JSON.parse(location.hash.slice(1));
+        var safeOut = walk("clean", "ok", 2);
+        var dirtyTagOut = walk(location.hash, "ok", 2);
+        var dirtyJsonOut = walk("json", j1.a, 2);
+        document.getElementById("safe").innerHTML = safeOut;
+        document.getElementById("dirtyTag").innerHTML = dirtyTagOut;
+        document.getElementById("dirtyJson").innerHTML = dirtyJsonOut;
+      `, { typeDB: TDB, z3: false });
+      assertEqual(t.partial, false, 'recursive scalar-widening passCache test must converge');
+      assertEqual(t.taintFlows.length, 2,
+        'dirtyTagOut and dirtyJsonOut must taint #dirtyTag/#dirtyJson while safeOut stays clean, got ' + t.taintFlows.length);
+    },
+  },
 ];
 
 module.exports = { tests };

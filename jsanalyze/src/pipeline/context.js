@@ -1348,6 +1348,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     branchTestSyms: null,
     calleeCalledFns: null,
     ancRootHeapUsedFns: null,
+    ancRecFpUsedFns: null,
+    ancNonCutoffStructFps: null,
     envCells: null,
     effectiveArgs: null,
     argsIds: null,

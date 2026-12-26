@@ -36,7 +36,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, siteCacheKeyNoFk, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, siteCacheKeyNoFk, state
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -874,10 +874,37 @@ function lookupCallSummary(args) {
             const liveRf = findLiveRf(h);
             if (!liveRf || liveRf.pass !== h.pass || !!liveRf.topFallback !== !!h.topFallback ||
                 liveRf.summary !== h.summary ||
-                (liveRf.sccSummaries || null) !== (h.sccSummaries || null) ||
-                (liveRf.sccMembers ? liveRf.sccMembers.size : 0) !== (h.sccMemberCount || 0)) {
+                (liveRf.sccSummaries || null) !== (h.sccSummaries || null)) {
               if (needPassDetail) lastPassFailDetail = 'hitList:' + h.funcId + '(p' + h.pass + ')';
               return false;
+            }
+            const liveCount = liveRf.sccMembers ? liveRf.sccMembers.size : 0;
+            const cachedCount = h.sccMemberCount || 0;
+            if (liveCount !== cachedCount) {
+              let sccConflict = (liveCount === 0) !== (cachedCount === 0) || !h.sccMembers || !pm.calledFns;
+              if (!sccConflict) {
+                const liveMembers = liveRf.sccMembers;
+                const cachedMembers = h.sccMembers;
+                const memberAffectsCalled = (mk) => {
+                  const bar = mk.indexOf('|');
+                  const mFid = bar >= 0 ? mk.slice(0, bar) : mk;
+                  return pm.calledFns.has(mFid);
+                };
+                if (liveMembers) {
+                  for (const mk of liveMembers) {
+                    if (!cachedMembers.has(mk) && memberAffectsCalled(mk)) { sccConflict = true; break; }
+                  }
+                }
+                if (!sccConflict && cachedMembers) {
+                  for (const mk of cachedMembers) {
+                    if ((!liveMembers || !liveMembers.has(mk)) && memberAffectsCalled(mk)) { sccConflict = true; break; }
+                  }
+                }
+              }
+              if (sccConflict) {
+                if (needPassDetail) lastPassFailDetail = 'hitList:' + h.funcId + '(p' + h.pass + ')';
+                return false;
+              }
             }
           }
           if (pm.siteCtxSuffix !== null) {
@@ -893,13 +920,15 @@ function lookupCallSummary(args) {
           }
           if (pm.calledFns && pm.calledFns.size > 0) {
             const rhSet = entry.rootHeapUsedFns;
+            const rfSet = entry.recFpUsedFns;
             for (const [fid, reqSigs] of pm.ancFrameSigs) {
               const incRh = !!(rhSet && rhSet.has(fid));
+              const incRf = !!(rfSet && rfSet.has(fid));
               let idx = 0;
               for (let si = 0; si < state.callStack.length; si++) {
                 const sf = state.callStack[si];
                 if (sf && sf.funcId === fid) {
-                  if (idx >= reqSigs.length || recFrameSig(ctx, sf, incRh) !== reqSigs[idx]) {
+                  if (idx >= reqSigs.length || recFrameSig(ctx, sf, incRh, incRf) !== reqSigs[idx]) {
                     if (needPassDetail) lastPassFailDetail = 'ancFrameSig:' + fid;
                     return false;
                   }
@@ -909,6 +938,21 @@ function lookupCallSummary(args) {
               if (idx !== reqSigs.length) {
                 if (needPassDetail) lastPassFailDetail = 'ancFrameCount:' + fid;
                 return false;
+              }
+            }
+            const ncMap = entry.nonCutoffStructFps;
+            if (ncMap && ncMap.size > 0) {
+              for (const [fid, ncSet] of ncMap) {
+                if (rfSet && rfSet.has(fid)) continue;
+                for (let si = 0; si < state.callStack.length; si++) {
+                  const sf = state.callStack[si];
+                  if (!sf || sf.funcId !== fid) continue;
+                  const sfps = D.frameStructFps(sf);
+                  if (ncSet.has('f:' + sfps.full) || (sf.widenedRec && ncSet.has('p:' + sfps.noCaps))) {
+                    if (needPassDetail) lastPassFailDetail = 'nonCutoffStructFp:' + fid;
+                    return false;
+                  }
+                }
               }
             }
             for (let si = 0; si < state.callStack.length; si++) {
@@ -1151,6 +1195,16 @@ function lookupCallSummary(args) {
     }
     if (parentRootHeapUsedFns && calleeResult && calleeResult.rootHeapUsedFns) {
       for (const fid of calleeResult.rootHeapUsedFns) parentRootHeapUsedFns.add(fid);
+    }
+    if (parentRecFpUsedFns && calleeResult && calleeResult.recFpUsedFns) {
+      for (const fid of calleeResult.recFpUsedFns) parentRecFpUsedFns.add(fid);
+    }
+    if (parentNonCutoffStructFps && calleeResult && calleeResult.nonCutoffStructFps) {
+      for (const [fid, ncSet] of calleeResult.nonCutoffStructFps) {
+        let pSet = parentNonCutoffStructFps.get(fid);
+        if (!pSet) { pSet = new Set(); parentNonCutoffStructFps.set(fid, pSet); }
+        for (const fp of ncSet) pSet.add(fp);
+      }
     }
     if (calleeResult && calleeResult.mutatedRefinements && ctx.gens.hasRefinements) {
       ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;

@@ -29,6 +29,8 @@ const BOTTOM_VALUE = Object.freeze({ kind: V.BOTTOM, labels: EMPTY_LABELS });
 const EMPTY_CAPS = Object.freeze([]);
 const _fpCache = new WeakMap();
 const _fpCacheNoAsm = new WeakMap();
+const _fpCacheNoForm = new WeakMap();
+const _fpCacheNoAsmNoForm = new WeakMap();
 const _vkCache = new WeakMap();
 
 function _pairGet(memo, a, b) {
@@ -616,6 +618,8 @@ function canonKey(v) {
 
 const _fpRootCache = new WeakMap();
 const _fpRootCacheNoAsm = new WeakMap();
+const _fpRootCacheNoForm = new WeakMap();
+const _fpRootCacheNoAsmNoForm = new WeakMap();
 
 // Pure-JS FIPS 180-4 SHA-256 (base64url) over an injective UTF-16 encoding
 // (`c < 0x80` -> 1 byte; `c >= 0x80` -> 3 bytes with high-bit tag `0x80..0x8F`)
@@ -722,12 +726,16 @@ function sha256B64(str) {
 // so output is bit-for-bit identical to a fresh traversal from `root`.
 // Any node whose raw descriptor exceeds 96 characters is Merkle-compressed with
 // SHA-256 (`#H:<base64url>`) so fingerprint size stays O(1) at arbitrary depth.
-function valueFingerprint(root, ignoreAssumptions) {
+function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
   if (!root) return 'none';
-  const cache = ignoreAssumptions ? _fpCacheNoAsm : _fpCache;
+  const cache = ignoreFormulas
+    ? (ignoreAssumptions ? _fpCacheNoAsmNoForm : _fpCacheNoForm)
+    : (ignoreAssumptions ? _fpCacheNoAsm : _fpCache);
   const rootHit = cache.get(root);
   if (rootHit !== undefined) return rootHit;
-  const rootCache = ignoreAssumptions ? _fpRootCacheNoAsm : _fpRootCache;
+  const rootCache = ignoreFormulas
+    ? (ignoreAssumptions ? _fpRootCacheNoAsmNoForm : _fpRootCacheNoForm)
+    : (ignoreAssumptions ? _fpRootCacheNoAsm : _fpRootCache);
   const cycHit = rootCache.get(root);
   if (cycHit !== undefined) return cycHit;
   const memo = new Map();
@@ -781,7 +789,7 @@ function valueFingerprint(root, ignoreAssumptions) {
     const sanPart = (v.sanitizedFor && v.sanitizedFor.size > 0)
       ? ':S[' + Array.from(v.sanitizedFor).sort().join(',') + ']'
       : '';
-    const formPart = (v.formula && v.formula.expr)
+    const formPart = (!ignoreFormulas && v.formula && v.formula.expr)
       ? (v.formula.witnessOnly ? ':WF[' : ':F[') + v.formula.expr + ']'
       : '';
     const metaPart = labelPart + sanPart;

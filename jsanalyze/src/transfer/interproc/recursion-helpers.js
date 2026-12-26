@@ -436,18 +436,68 @@ function capScalarMapSig(m) {
 
 const _recFrameBaseSigCache = new WeakMap();
 
+function slotCoverValSig(v) {
+  if (!v || v.kind === D.V.BOTTOM) return '';
+  const vs = D.disjunctVariants(v);
+  if (vs.length === 0) return '';
+  const parts = [];
+  for (let i = 0; i < vs.length; i++) {
+    const u = vs[i];
+    if (!u || u.kind === D.V.BOTTOM) continue;
+    const lblPart = (u.labels && u.labels.size > 0) ? ':L[' + Array.from(u.labels).sort().join(',') + ']' : '';
+    const asmPart = (u.assumptionIds && u.assumptionIds.length > 0) ? ':A[' + u.assumptionIds.join(',') + ']' : '';
+    const metaSuf = lblPart + asmPart;
+    if (u.kind === D.V.TOP) {
+      parts.push('T' + metaSuf);
+    } else if (u.kind === D.V.CONCRETE) {
+      parts.push('C:' + D.canonKey(u.value) + metaSuf);
+    } else if (u.kind === D.V.OBJECT && u.objId) {
+      parts.push('R:' + u.objId + metaSuf);
+    } else if (u.kind === D.V.OPAQUE) {
+      let s = 'O:' + (u.typeName || '?');
+      if (u.typeNames && u.typeNames.size > 0) s += ':TN[' + Array.from(u.typeNames).sort().join(',') + ']';
+      if (u.symbolName) s += ':SYM[' + u.symbolName + ']';
+      if (u.sanitizedFor && u.sanitizedFor.size > 0) s += ':S[' + Array.from(u.sanitizedFor).sort().join(',') + ']';
+      if (u.strPattern) s += ':SP[' + JSON.stringify(u.strPattern.prefix || '') + ':' + JSON.stringify(u.strPattern.suffix || '') + ']';
+      parts.push(s + metaSuf);
+    } else if (u.kind === D.V.INTERVAL) {
+      parts.push('I:' + u.lo + ':' + u.hi + (u.isInt === false ? ':f' : '') + metaSuf);
+    } else if (u.kind === D.V.ONE_OF && Array.isArray(u.values)) {
+      parts.push('1:' + u.values.map(D.canonKey).sort().join(',') + metaSuf);
+    } else if (u.kind === D.V.STR_PATTERN) {
+      const p = u.pattern || {};
+      let s = 'SP:' + JSON.stringify(p.prefix || '') + ':' + JSON.stringify(p.suffix || '');
+      if (u.sanitizedFor && u.sanitizedFor.size > 0) s += ':S[' + Array.from(u.sanitizedFor).sort().join(',') + ']';
+      parts.push(s + metaSuf);
+    }
+  }
+  if (parts.length <= 1) return parts[0] || '';
+  parts.sort();
+  return parts.join('\x1e');
+}
+
+function recFrameSlotCoverageSig(sf) {
+  const parts = [];
+  if (sf.usesThis && sf.thisVal) parts.push('t=' + slotCoverValSig(sf.thisVal));
+  if (Array.isArray(sf.argVals) && sf.argVals.length > 0) {
+    for (let i = 0; i < sf.argVals.length; i++) {
+      const s = slotCoverValSig(sf.argVals[i]);
+      if (s) parts.push(i + '=' + s);
+    }
+  }
+  return parts.join(';');
+}
+
 function recFrameBaseSig(sf) {
   const cached = _recFrameBaseSigCache.get(sf);
   if (cached !== undefined) return cached;
   const sig =
     (sf.isRecursive ? '1' : '0') + '|' +
-    (sf.widenedRec ? '1' : '0') + '|' +
     (sf.hasOpaqueArg ? '1' : '0') + '|' +
     (sf.callSiteId != null ? String(sf.callSiteId) : '') + '|' +
     (sf.finiteTableKey || '') + '|' +
     (sf.concreteArgsKey || '') + '|' +
-    (sf.recFp || sf.argsFp || '') + '|' +
-    (sf.recParamsFp || '') + '|' +
+    recFrameSlotCoverageSig(sf) + '|' +
     (sf.argFnKey || '') + '|' +
     (Array.isArray(sf.argPrimArrRoles) ? sf.argPrimArrRoles.join(',') : '') + '|' +
     sortedSetSig(sf.argObjIds) + '|' +
@@ -464,9 +514,15 @@ function recFrameBaseSig(sf) {
   return sig;
 }
 
-function recFrameSig(ctx, sf, includeRootHeap) {
-  const base = recFrameBaseSig(sf);
-  return (includeRootHeap && sf.rootHeap) ? (base + '|rh=' + getRootHeapId(ctx, sf.rootHeap)) : base;
+function recFrameSig(ctx, sf, includeRootHeap, includeRecFp) {
+  let sig = recFrameBaseSig(sf);
+  if (includeRecFp) {
+    sig += '|w=' + (sf.widenedRec ? '1' : '0') + '|rf=' + (sf.recFp || sf.argsFp || '') + '|rp=' + (sf.recParamsFp || '');
+  }
+  if (includeRootHeap && sf.rootHeap) {
+    sig += '|rh=' + getRootHeapId(ctx, sf.rootHeap);
+  }
+  return sig;
 }
 
 function snapshotAncestorRecCutoffs(callStack) {
@@ -491,16 +547,17 @@ function snapshotAncestorRecCutoffs(callStack) {
   return list;
 }
 
-function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns) {
+function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns, recFpUsedFns) {
   const map = new Map();
   if (!callStack || callStack.length === 0 || !calledFns || calledFns.size === 0) return map;
   for (let i = 0; i < callStack.length; i++) {
     const f = callStack[i];
     if (!f || !calledFns.has(f.funcId)) continue;
     const incRh = !!(rootHeapUsedFns && rootHeapUsedFns.has(f.funcId));
+    const incRf = !!(recFpUsedFns && recFpUsedFns.has(f.funcId));
     let arr = map.get(f.funcId);
     if (!arr) { arr = []; map.set(f.funcId, arr); }
-    arr.push(recFrameSig(ctx, f, incRh));
+    arr.push(recFrameSig(ctx, f, incRh, incRf));
   }
   return map;
 }

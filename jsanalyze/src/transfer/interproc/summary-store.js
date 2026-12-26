@@ -368,6 +368,23 @@ function mergeHeadIntoPromotedEntry(entry, headEntry) {
     for (const fid of headEntry.rootHeapUsedFns) rfs.add(fid);
     entry.rootHeapUsedFns = rfs;
   }
+  if (headEntry.recFpUsedFns && headEntry.recFpUsedFns.size > 0) {
+    const ffs = entry.recFpUsedFns ? new Set(entry.recFpUsedFns) : new Set();
+    for (const fid of headEntry.recFpUsedFns) ffs.add(fid);
+    entry.recFpUsedFns = ffs;
+  }
+  if (headEntry.nonCutoffStructFps && headEntry.nonCutoffStructFps.size > 0) {
+    const nMap = new Map();
+    if (entry.nonCutoffStructFps) {
+      for (const [fid, s] of entry.nonCutoffStructFps) nMap.set(fid, new Set(s));
+    }
+    for (const [fid, s] of headEntry.nonCutoffStructFps) {
+      let dst = nMap.get(fid);
+      if (!dst) { dst = new Set(); nMap.set(fid, dst); }
+      for (const fp of s) dst.add(fp);
+    }
+    entry.nonCutoffStructFps = nMap;
+  }
   if (headEntry.ctxSideEffects) {
     entry.ctxSideEffects = mergeCtxSideEffects(entry.ctxSideEffects, headEntry.ctxSideEffects);
   }
@@ -527,8 +544,8 @@ function storeCallSummary(args) {
     ancestorCutoffsClean,
     baseCacheKey, baseEpochKey, cacheAllowed, cacheArgsFp, cachedExitDynIdx,
     calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn,
-    calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeReadLog,
-    calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
+    calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog,
+    calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength,
     calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
     closureCaptures, ctx, deferredOwnRecFixpoint,
     effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
@@ -852,6 +869,14 @@ function storeCallSummary(args) {
         projPathKey: projPathKeyForEntry,
         calledFns: calleeCalledFns.size > 0 ? new Set(calleeCalledFns) : null,
         rootHeapUsedFns: calleeRootHeapUsedFns.size > 0 ? new Set(calleeRootHeapUsedFns) : null,
+        recFpUsedFns: calleeRecFpUsedFns.size > 0 ? new Set(calleeRecFpUsedFns) : null,
+        nonCutoffStructFps: calleeNonCutoffStructFps.size > 0
+          ? (() => {
+              const m = new Map();
+              for (const [fid, s] of calleeNonCutoffStructFps) m.set(fid, new Set(s));
+              return m;
+            })()
+          : null,
         alwaysThrows: !!calleeResult.alwaysThrows,
         mayThrow: !!calleeResult.mayThrow,
         heapClean: effHeapClean,
@@ -892,7 +917,7 @@ function storeCallSummary(args) {
           state.callStack[state.callStack.length - 1].inLoop);
         cacheEntry.passMeta = {
           hitList: passCacheHitList,
-          ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
+          ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns, calleeRecFpUsedFns),
           calledFns: cacheEntry.calledFns,
           siteCtxSuffix: siteFreeCtx ? null : siteContextSuffix(state, true),
           forInKey: forInKeyFree ? undefined : activeForInKey,

@@ -518,6 +518,66 @@ const tests = [
       assertEqual(D.overlaySize(prunedEmpty), 0, 'empty keepSet must produce size 0 overlay');
     },
   },
+  {
+    name: 'frameStructFps & callStackContains outFlags: strips formulas while tracking nonCutoffStructFps and usedRecFp soundly',
+    fn: () => {
+      const f1 = Object.freeze({ expr: '|sym_a|', symName: 'sym_a', syms: D.freezeSet(['sym_a']) });
+      const f2 = Object.freeze({ expr: '|sym_b|', symName: 'sym_b', syms: D.freezeSet(['sym_b']) });
+      const v1 = Object.freeze(Object.assign({}, D.opaque([], 'String'), { formula: f1 }));
+      const v2 = Object.freeze(Object.assign({}, D.opaque([], 'String'), { formula: f2 }));
+      assert(D.valueFingerprint(v1, true, false) !== D.valueFingerprint(v2, true, false),
+        'default valueFingerprint must distinguish distinct SMT formulas');
+      assertEqual(D.valueFingerprint(v1, true, true), D.valueFingerprint(v2, true, true),
+        'ignoreFormulas=true must equate structurally identical values differing only in SMT formulas');
+      const sf1 = {
+        funcId: 'F1',
+        recFp: 'p=' + D.valueFingerprint(v1, true) + ',',
+        recParamsFp: 'p=' + D.valueFingerprint(v1, true) + ',',
+        _structFpInputs: { paramVals: [v1], extraArgs: null, capVals: null, thisVal: null },
+        argObjIds: new Set(),
+        argScalars: new Set(['string:a']),
+        isRecursive: false,
+        widenedRec: false,
+      };
+      const sf2 = {
+        funcId: 'F1',
+        recFp: 'p=' + D.valueFingerprint(v2, true) + ',',
+        recParamsFp: 'p=' + D.valueFingerprint(v2, true) + ',',
+        _structFpInputs: { paramVals: [v2], extraArgs: null, capVals: null, thisVal: null },
+        argObjIds: new Set(),
+        argScalars: new Set(['string:b']),
+        isRecursive: true,
+        widenedRec: false,
+      };
+      assertEqual(D.frameStructFps(sf1).full, D.frameStructFps(sf2).full,
+        'frameStructFps must strip formula differences from recFp');
+      // When sf2 differs only in formula from ancestor sf1 and does NOT cut off,
+      // callStackContains must set outFlags.usedRecFp = true so exact recFp stays checked.
+      const st = D.pushCallStack(D.createState(), sf1);
+      const flagsSameStruct = { usedRootHeap: false, usedRecFp: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null };
+      assertEqual(D.callStackContains(st, sf2, flagsSameStruct), false);
+      assertEqual(flagsSameStruct.usedRecFp, true,
+        'non-cutoff frame sharing ancestor structural fingerprint must flag usedRecFp');
+      // When frame has a distinct structural fingerprint and does NOT cut off,
+      // callStackContains must record nonCutoffStructFull and leave usedRecFp false.
+      const vNum = D.concrete(42, 'number');
+      const sf3 = {
+        funcId: 'F1',
+        recFp: 'p=' + D.valueFingerprint(vNum, true) + ',',
+        recParamsFp: 'p=' + D.valueFingerprint(vNum, true) + ',',
+        _structFpInputs: null,
+        argObjIds: new Set(),
+        argScalars: new Set(['number:42']),
+        isRecursive: true,
+        widenedRec: true,
+      };
+      const flagsDiffStruct = { usedRootHeap: false, usedRecFp: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null };
+      assertEqual(D.callStackContains(st, sf3, flagsDiffStruct), false);
+      assertEqual(flagsDiffStruct.usedRecFp, false);
+      assertEqual(flagsDiffStruct.nonCutoffStructFull, D.frameStructFps(sf3).full);
+      assertEqual(flagsDiffStruct.nonCutoffStructNoCaps, D.frameStructFps(sf3).noCaps);
+    },
+  },
 ];
 
 module.exports = { tests };

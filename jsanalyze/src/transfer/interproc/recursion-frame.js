@@ -950,12 +950,46 @@ function buildRecursionFrame(args) {
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
   const entryHeapSnap = (!isRecursive && state && state.heap) ? D.overlayFreeze(state.heap) : null;
   const hasLazyIntrinsicInputs = !isRecursive && !!(lazyIntrinsicThis || lazyIntrinsicArgs || lazyIntrinsicCaps);
+  let structFpInputs = null;
+  if ((recFp && (recFp.indexOf(':F[') >= 0 || recFp.indexOf(':WF[') >= 0 || recFp.indexOf('#H:') >= 0)) ||
+      (recParamsFp && (recParamsFp.indexOf(':F[') >= 0 || recParamsFp.indexOf(':WF[') >= 0 || recParamsFp.indexOf('#H:') >= 0))) {
+    const paramCount = calleeFn.params ? calleeFn.params.length : 0;
+    let sfParamVals = null;
+    if (calleeFn.params) {
+      sfParamVals = new Array(paramCount);
+      for (let i = 0; i < paramCount; i++) {
+        sfParamVals[i] = (staticUsedParams && i < staticUsedParams.length && !staticUsedParams[i])
+          ? false
+          : D.getReg(calleeInit, calleeFn.params[i]);
+      }
+    }
+    const usesExtraArgs = !!(calleeFn && (calleeFn.usesArguments || calleeFn.hasDirectEval || calleeFn.restParamIndex != null));
+    const sfExtraArgs = (usesExtraArgs && effArgsForCall && effArgsForCall.length > paramCount)
+      ? effArgsForCall.slice(paramCount)
+      : null;
+    let sfCapVals = null;
+    if (closureCaptures && closureCaptures.length > 0) {
+      sfCapVals = [];
+      for (let ci = 0; ci < closureCaptures.length; ci++) {
+        const c = closureCaptures[ci];
+        if (!c) continue;
+        sfCapVals.push(c.innerReg != null ? D.getReg(calleeInit, c.innerReg) : null);
+      }
+    }
+    structFpInputs = {
+      paramVals: sfParamVals,
+      extraArgs: sfExtraArgs,
+      capVals: sfCapVals,
+      thisVal: thisValue || null,
+    };
+  }
   const recursionFrame = {
     _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
     argsFp: recFp,
     recFp,
     recParamsFp,
+    _structFpInputs: structFpInputs,
     isRecursive,
     inLoop: !!(ctx && ctx.step.inLoopBlock) ||
       (state.callStack.length > 0 && !!state.callStack[state.callStack.length - 1].inLoop),
