@@ -173625,21 +173625,23 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const line = loc.line;
       const pos = loc.pos;
       let match = null;
-      // Match by exact byte-offset span first so multiple inline `<script>`
-      // tags on the same HTML line (e.g. minified HTML) map unambiguously.
-      if (typeof pos === 'number') {
+      // Match by disjoint HTML line range first: `prepare.js` pads each inline
+      // `<script>` independently with `linesBeforeBody` newlines, so scripts on
+      // different lines have disjoint `[startLine, endLine]` ranges even when
+      // their padded `pos` intervals overlap.
+      if (typeof line === 'number' && line >= 1) {
         for (let i = 0; i < list.length; i++) {
           const o = list[i].origin;
-          if (pos >= o.posOffset && pos <= o.posOffset + o.bodyLen) {
+          if (line >= o.startLine && line <= o.endLine) {
             match = list[i];
             break;
           }
         }
       }
-      if (!match && typeof line === 'number') {
+      if (!match && typeof pos === 'number') {
         for (let i = 0; i < list.length; i++) {
           const o = list[i].origin;
-          if (line >= o.startLine && line <= o.endLine) {
+          if (pos >= o.posOffset && pos <= o.posOffset + o.bodyLen) {
             match = list[i];
             break;
           }
@@ -173798,12 +173800,12 @@ async function convertProjectDetailed(filesOrTrace, options) {
       }
       if (canReuseProjectTrace && projectExtracted.length > 1) {
         const sorted = projectExtracted.slice().sort((a, b) =>
-          (a.origin.file < b.origin.file ? -1 : (a.origin.file > b.origin.file ? 1 : a.origin.posOffset - b.origin.posOffset))
+          (a.origin.file < b.origin.file ? -1 : (a.origin.file > b.origin.file ? 1 : a.origin.startLine - b.origin.startLine))
         );
         for (let si = 1; si < sorted.length; si++) {
           const prev = sorted[si - 1].origin;
           const cur = sorted[si].origin;
-          if (cur.file === prev.file && cur.posOffset < prev.posOffset + prev.bodyLen) {
+          if (cur.file === prev.file && cur.startLine <= prev.endLine) {
             canReuseProjectTrace = false;
             break;
           }

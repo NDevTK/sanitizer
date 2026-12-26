@@ -1232,6 +1232,38 @@ const tests = [
         'must not emit sanitized-fallback diagnostic: ' + JSON.stringify(res.diagnostics));
     },
   },
+  {
+    name: 'dom-convert project: reuses precomputed trace across multiple inline scripts on distinct lines',
+    fn: async () => {
+      const api = require('../index.js');
+      const pad = ' '.repeat(120);
+      const html = [
+        '<!DOCTYPE html>',
+        '<html><body>',
+        '<div id="a"></div><div id="b"></div>',
+        '<script>',
+        '  var filler = "' + pad + '";',
+        '  document.getElementById("a").innerHTML = "<b>" + filler + "</b>";',
+        '</script>',
+        '<script>',
+        '  document.getElementById("b").innerHTML = "<i>" + location.hash + "</i>";',
+        '</script>',
+        '</body></html>',
+      ].join('\n');
+      const trace = await api.analyze({ 'index.html': html }, { z3: false });
+      const conv = await dc.convertProjectDetailed(trace, { z3: false });
+      assert(conv.files['index.js'] && conv.files['index.1.js'],
+        'both inline scripts must be extracted: ' + JSON.stringify(Object.keys(conv.files)));
+      assert(!conv.files['index.js'].includes('.innerHTML'),
+        'first script innerHTML converted: ' + conv.files['index.js']);
+      assert(!conv.files['index.1.js'].includes('.innerHTML'),
+        'second script innerHTML converted: ' + conv.files['index.1.js']);
+      assert(conv.diagnostics.some(d => d.file === 'index.1.js' && d.kind === 'text-coerced'),
+        'taint on second inline script must map to index.1.js via remapped trace: ' + JSON.stringify(conv.diagnostics));
+      assert(!conv.diagnostics.some(d => d.file === 'index.js' && d.kind === 'text-coerced'),
+        'first inline script must not inherit taint from second script: ' + JSON.stringify(conv.diagnostics));
+    },
+  },
 ];
 
 module.exports = { tests };
