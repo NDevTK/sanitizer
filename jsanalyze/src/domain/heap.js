@@ -165,17 +165,23 @@ function sameAssumptionIds(a, b) {
   return true;
 }
 
-function cellWithMap(cell, mapName, key, value) {
+function cellWithMap(cell, mapName, key, value, weak) {
   if (!cell) return cell;
   const prev = cell[mapName];
   const absentProp = mapName === 'fields' ? 'maybeAbsentFields'
     : (mapName === 'entries' ? 'maybeAbsentEntries' : null);
+  const trackAbsent = !!(absentProp && !cell.isDomCell && (
+    mapName === 'fields'
+      ? (MAYBE_ABSENT_FIELD_KINDS.has(cell.kind) && !(cell.kind === 'Array' && key === 'length'))
+      : MAYBE_ABSENT_ENTRY_KINDS.has(cell.kind)
+  ));
   const hadAbsent = !!(absentProp && cell[absentProp] && cell[absentProp].has(key));
   const hadPrevKey = !!(prev && Object.prototype.hasOwnProperty.call(prev, key));
   const prevVal = hadPrevKey ? prev[key] : undefined;
+  const shouldBeAbsent = !!(trackAbsent && (weak || cell.isSummary) && (!hadPrevKey || hadAbsent));
   const droppingCwSpecial = !!(mapName === 'meta' && key === 'computedWrite' &&
     prev && Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked'));
-  if (!hadAbsent && hadPrevKey && !droppingCwSpecial) {
+  if (shouldBeAbsent === hadAbsent && hadPrevKey && !droppingCwSpecial) {
     if (prevVal === value || (valueEquivalentForMerge(prevVal, value) && sameAssumptionIds(prevVal, value))) {
       return cell;
     }
@@ -233,7 +239,13 @@ function cellWithMap(cell, mapName, key, value) {
       delete out.absentOwn;
     }
   }
-  if (hadAbsent) {
+  if (shouldBeAbsent) {
+    if (!hadAbsent) {
+      const nextSet = cell[absentProp] ? new Set(cell[absentProp]) : new Set();
+      nextSet.add(key);
+      out[absentProp] = freezeSet(nextSet);
+    }
+  } else if (hadAbsent) {
     const cleaned = removeKeyFromSet(cell[absentProp], key);
     if (cleaned) out[absentProp] = cleaned;
     else delete out[absentProp];

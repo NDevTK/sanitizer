@@ -848,7 +848,7 @@ function createSetIndex(deps, hooks) {
           if (!wroteAny) {
             const slot = Number.isFinite(key.lo) && key.lo >= 0 ? String(Math.floor(key.lo)) : '0';
             const prev = cell.fields[slot];
-            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, ivWriteVal) : ivWriteVal);
+            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, ivWriteVal) : ivWriteVal, true);
           }
           if (isTypedArr) {
             const prevTaAny = D.cellMeta(cell, 'any');

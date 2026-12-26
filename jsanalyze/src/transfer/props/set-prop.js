@@ -1009,7 +1009,7 @@ function createSetProp(deps, hooks) {
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
-        newState = writeHeapField(newState, variant.objId, propName, writeVal);
+        newState = writeHeapField(newState, variant.objId, propName, writeVal, cellWeak);
         if (cell && cell.meta && effVal && effVal.kind !== D.V.BOTTOM) {
           for (const mk in cell.meta) {
             if (!mk.startsWith('sk:')) continue;

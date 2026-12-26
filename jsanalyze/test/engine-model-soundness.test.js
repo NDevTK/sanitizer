@@ -1288,6 +1288,53 @@ const tests = [
         'textContent->innerHTML escaping facts on real element preserved: ' + JSON.stringify(san));
     },
   },
+  {
+    name: 'E19: weak disjunct and summary-cell property writes preserve maybeAbsentFields soundly',
+    fn: async () => {
+      // 1. Summary cell created by repeated Object.create(null) calls at the same
+      //    site: writing keys `r..v` onto the summary cell for `cfg.k` must NOT
+      //    mark those keys as definitely present on `c1.d` (which lacks `v`), nor
+      //    exclude `Object.keys(c1.d).length === 2`.
+      await expectFlow(
+        'function isArr(v) { return Array.isArray(v); }\n' +
+        'function isObj(v) { return v !== null && Object.prototype.toString.call(v) === "[object Object]"; }\n' +
+        'function clone(t) {\n' +
+        '  if (isArr(t)) return t.map(clone);\n' +
+        '  if (isObj(t)) {\n' +
+        '    var e = Object.create(null), ks = Object.keys(t);\n' +
+        '    for (var n = 0; n < ks.length; ++n) e[ks[n]] = clone(t[ks[n]]);\n' +
+        '    return e;\n' +
+        '  }\n' +
+        '  return t;\n' +
+        '}\n' +
+        'var c1 = clone({ d: { x: 10, y: 20 }, e: { m: 1, n: 2 }, k: { r: 1, s: 2, v: 5 } });\n' +
+        'if (c1.d.v === undefined) { ' + SINK + ' }'
+      );
+      await expectFlow(
+        'function isArr(v) { return Array.isArray(v); }\n' +
+        'function isObj(v) { return v !== null && Object.prototype.toString.call(v) === "[object Object]"; }\n' +
+        'function clone(t) {\n' +
+        '  if (isArr(t)) return t.map(clone);\n' +
+        '  if (isObj(t)) {\n' +
+        '    var e = Object.create(null), ks = Object.keys(t);\n' +
+        '    for (var n = 0; n < ks.length; ++n) e[ks[n]] = clone(t[ks[n]]);\n' +
+        '    return e;\n' +
+        '  }\n' +
+        '  return t;\n' +
+        '}\n' +
+        'var c1 = clone({ d: { x: 10, y: 20 }, e: { m: 1, n: 2 }, k: { r: 1, s: 2, v: 5 } });\n' +
+        'if (Object.keys(c1.d).length === 2) { ' + SINK + ' }'
+      );
+      // 2. Weak disjunct write: `(cond ? o1 : o2).c = 3` only writes to one target;
+      //    `o1.c === undefined` remains reachable when `cond` is false.
+      await expectFlow(
+        'var o1 = { a: 1 }, o2 = { b: 2 };\n' +
+        'var target = location.search.length > 0 ? o1 : o2;\n' +
+        'target.c = 3;\n' +
+        'if (o1.c === undefined) { ' + SINK + ' }'
+      );
+    },
+  },
 ];
 
 module.exports = { tests };

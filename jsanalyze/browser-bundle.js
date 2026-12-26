@@ -34177,17 +34177,23 @@ function sameAssumptionIds(a, b) {
   return true;
 }
 
-function cellWithMap(cell, mapName, key, value) {
+function cellWithMap(cell, mapName, key, value, weak) {
   if (!cell) return cell;
   const prev = cell[mapName];
   const absentProp = mapName === 'fields' ? 'maybeAbsentFields'
     : (mapName === 'entries' ? 'maybeAbsentEntries' : null);
+  const trackAbsent = !!(absentProp && !cell.isDomCell && (
+    mapName === 'fields'
+      ? (MAYBE_ABSENT_FIELD_KINDS.has(cell.kind) && !(cell.kind === 'Array' && key === 'length'))
+      : MAYBE_ABSENT_ENTRY_KINDS.has(cell.kind)
+  ));
   const hadAbsent = !!(absentProp && cell[absentProp] && cell[absentProp].has(key));
   const hadPrevKey = !!(prev && Object.prototype.hasOwnProperty.call(prev, key));
   const prevVal = hadPrevKey ? prev[key] : undefined;
+  const shouldBeAbsent = !!(trackAbsent && (weak || cell.isSummary) && (!hadPrevKey || hadAbsent));
   const droppingCwSpecial = !!(mapName === 'meta' && key === 'computedWrite' &&
     prev && Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked'));
-  if (!hadAbsent && hadPrevKey && !droppingCwSpecial) {
+  if (shouldBeAbsent === hadAbsent && hadPrevKey && !droppingCwSpecial) {
     if (prevVal === value || (valueEquivalentForMerge(prevVal, value) && sameAssumptionIds(prevVal, value))) {
       return cell;
     }
@@ -34245,7 +34251,13 @@ function cellWithMap(cell, mapName, key, value) {
       delete out.absentOwn;
     }
   }
-  if (hadAbsent) {
+  if (shouldBeAbsent) {
+    if (!hadAbsent) {
+      const nextSet = cell[absentProp] ? new Set(cell[absentProp]) : new Set();
+      nextSet.add(key);
+      out[absentProp] = freezeSet(nextSet);
+    }
+  } else if (hadAbsent) {
     const cleaned = removeKeyFromSet(cell[absentProp], key);
     if (cleaned) out[absentProp] = cleaned;
     else delete out[absentProp];
@@ -79018,7 +79030,7 @@ function createCells(deps) {
     return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn });
   }
 
-  function writeHeapMap(state, objId, mapName, key, value) {
+  function writeHeapMap(state, objId, mapName, key, value, weak) {
     const prevCell = (mapName === 'fields' && typeof key === 'string')
       ? D.overlayGetField(state.heap, objId, key)
       : D.overlayGet(state.heap, objId);
@@ -79033,7 +79045,7 @@ function createCells(deps) {
       if (D.isDomCellKey(objId)) base.isDomCell = true;
       cell = Object.freeze(base);
     }
-    const newCell = D.cellWithMap(cell, mapName, key, value);
+    const newCell = D.cellWithMap(cell, mapName, key, value, weak);
     if (!state._frozen) {
       state.heap.own.set(objId, newCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
@@ -79045,8 +79057,8 @@ function createCells(deps) {
     return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn });
   }
 
-  function writeHeapField(state, objId, field, value) {
-    return writeHeapMap(state, objId, 'fields', field, value);
+  function writeHeapField(state, objId, field, value, weak) {
+    return writeHeapMap(state, objId, 'fields', field, value, weak);
   }
 
   function writeHeapMeta(state, objId, key, value) {
@@ -150503,7 +150515,7 @@ function createSetIndex(deps, hooks) {
           if (!wroteAny) {
             const slot = Number.isFinite(key.lo) && key.lo >= 0 ? String(Math.floor(key.lo)) : '0';
             const prev = cell.fields[slot];
-            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, ivWriteVal) : ivWriteVal);
+            cur = writeHeapField(cur, targetId, slot, prev ? D.join(prev, ivWriteVal) : ivWriteVal, true);
           }
           if (isTypedArr) {
             const prevTaAny = D.cellMeta(cell, 'any');
@@ -151832,7 +151844,7 @@ function createSetProp(deps, hooks) {
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
-        newState = writeHeapField(newState, variant.objId, propName, writeVal);
+        newState = writeHeapField(newState, variant.objId, propName, writeVal, cellWeak);
         if (cell && cell.meta && effVal && effVal.kind !== D.V.BOTTOM) {
           for (const mk in cell.meta) {
             if (!mk.startsWith('sk:')) continue;
