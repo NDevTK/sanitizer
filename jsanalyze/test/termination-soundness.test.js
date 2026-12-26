@@ -1876,6 +1876,37 @@ const tests = [
       assertEqual(tTerm.taintFlows.length, 1, 'taint flow must still be reported soundly');
     },
   },
+  {
+    name: 'recursion D7 summary/meta.any cutoff: repeated Object.create(null)+Array.map deep clones converge and preserve nested taint',
+    fn: async () => {
+      const t = await analyze(`
+        function isArray(v) { return Array.isArray(v); }
+        function isObject(v) { return v !== null && Object.prototype.toString.call(v) === '[object Object]'; }
+        function clone(t) {
+          if (isArray(t)) return t.map(clone);
+          if (isObject(t)) {
+            const e = Object.create(null), ks = Object.keys(t), s = ks.length;
+            let n = 0;
+            for (; n < s; ++n) e[ks[n]] = clone(t[ks[n]]);
+            return e;
+          }
+          return t;
+        }
+        const cfg = {
+          a: 1, b: 'two',
+          d: { x: 10, y: [1, 2, { z: location.hash.slice(1) }] },
+          e: { m: { p: 'a', q: 'b' }, n: [4, 5] },
+          k: { r: 1, s: 2, t: 3, u: 4, v: 5 }
+        };
+        const c1 = clone(cfg);
+        const c2 = clone(c1);
+        const c3 = clone(c2);
+        document.body.innerHTML = c3.d.y[2].z;
+      `, { z3: false, closedWorld: true, budget: { timeoutMs: 10000 } });
+      assertEqual(t.partial, false, 'repeated deep clones over summary/meta.any cells must converge cleanly');
+      assert(t.taintFlows.length >= 1, 'nested taint must survive three recursive deep clones');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -133212,8 +133212,117 @@ function handleRecursionCutoff(args) {
       }
     }
   }
-  const cutoffNeedsUnderApprox = !!(rf && !rf.topFallback && (rf.pass === 1 || !cutoffSummary));
   const hasRetSpec = !!(retSpec && retSpec.length > 0);
+  // Soundness check for Tarski pass-1/pass-2+ substitution: replacing a cut-off
+  // recursive call `f(cutArgs)` with `⊥` (Pass 1) and then `cutoffSummary.ret`
+  // (Pass 2+, computed from walked frames of `f`) is only sound when every
+  // non-empty object argument passed to the cut-off call has its structural
+  // shape (own keys, dynamic `computedWrite`/`any`/`opaqueSource`, and nested
+  // object/closure fields) covered by at least one walked ancestor frame of `f`
+  // on `state.callStack`. When a cut-off call passes an object with unvisited
+  // fields or dynamic maps (e.g. a cloned child summary cell `c2.d` containing
+  // `{ y: [..., { z: taint }] }` cut off beneath `c2 = { a, b, d }`), `f`'s
+  // walked frames never read those fields, so returning a closed Tarski object
+  // drops `.y` to `undefined`; fall back directly to sound `recTaint`.
+  let hasUncoveredCutInput = false;
+  if (rf && !rf.topFallback && !hasRetSpec && state && state.heap && Array.isArray(state.callStack)) {
+    const cutHeapRaw = D.overlayWithoutReadLog(state.heap);
+    const sameFnAncs = [];
+    for (let si = 0; si < state.callStack.length; si++) {
+      const af = state.callStack[si];
+      if (af && af.funcId === calleeFn.id) sameFnAncs.push(af);
+    }
+    const isEmptyInputCell = (c) => {
+      if (!c) return true;
+      if (c.meta && (c.meta.computedWrite || c.meta.any || c.meta.opaqueSource)) return false;
+      if (c.getters && Object.keys(c.getters).length > 0) return false;
+      if (c.setters && Object.keys(c.setters).length > 0) return false;
+      if (c.fields) {
+        const isArr = c.kind === 'Array' || c.kind === 'TypedArray' || c.kind === 'Arguments';
+        for (const k in c.fields) {
+          if (isArr && k === 'length') continue;
+          return false;
+        }
+      }
+      return true;
+    };
+    const hasNonPrimVariant = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      const vs = D.disjunctVariants(v);
+      for (let i = 0; i < vs.length; i++) {
+        const x = vs[i];
+        if (!x) continue;
+        if (x.kind === D.V.OBJECT || x.kind === D.V.CLOSURE || x.kind === D.V.BOUND_METHOD ||
+            x.kind === D.V.OPAQUE || x.kind === D.V.TOP) return true;
+      }
+      return false;
+    };
+    const cellStructCoveredBy = (cc, ac) => {
+      if (!ac) return false;
+      if (cc === ac) return true;
+      const acMeta = ac.meta || null;
+      const acHasDyn = !!(acMeta && (acMeta.computedWrite || acMeta.any || acMeta.opaqueSource));
+      const ccMeta = cc.meta || null;
+      if (ccMeta) {
+        if (ccMeta.opaqueSource && !(acMeta && acMeta.opaqueSource)) return false;
+        if (ccMeta.computedWrite && !acHasDyn) return false;
+        if (ccMeta.any && !(acMeta && (acMeta.any || acMeta.computedWrite || acMeta.opaqueSource))) return false;
+      }
+      if (cc.fields && !acHasDyn) {
+        const isArr = cc.kind === 'Array' || cc.kind === 'TypedArray' || cc.kind === 'Arguments';
+        for (const fk in cc.fields) {
+          if (isArr && fk === 'length') continue;
+          const cv = cc.fields[fk];
+          if (!cv || cv.kind === D.V.BOTTOM) continue;
+          if (!ac.fields || !Object.prototype.hasOwnProperty.call(ac.fields, fk)) return false;
+          if (hasNonPrimVariant(cv) && !hasNonPrimVariant(ac.fields[fk])) return false;
+        }
+      }
+      return true;
+    };
+    const isSlotObjCovered = (slotIdx, cc) => {
+      for (let ai = 0; ai < sameFnAncs.length; ai++) {
+        const af = sameFnAncs[ai];
+        const av = slotIdx === -1 ? (af.usesThis ? af.thisVal : null)
+          : (af.argVals && slotIdx < af.argVals.length ? af.argVals[slotIdx] : null);
+        if (!av || av.kind === D.V.BOTTOM) continue;
+        const afHeap = af.rootHeap ? D.overlayWithoutReadLog(af.rootHeap) : cutHeapRaw;
+        const avs = D.disjunctVariants(av);
+        for (let vi = 0; vi < avs.length; vi++) {
+          const avv = avs[vi];
+          if (!avv) continue;
+          if (avv.kind === D.V.OPAQUE || avv.kind === D.V.TOP) return true;
+          if (avv.kind === D.V.OBJECT && avv.objId) {
+            const ac = afHeap ? D.overlayGetRaw(afHeap, avv.objId) : null;
+            if (cellStructCoveredBy(cc, ac)) return true;
+          }
+        }
+      }
+      return false;
+    };
+    const checkCutSlot = (slotIdx, val) => {
+      if (!val || val.kind === D.V.BOTTOM) return;
+      const vs = D.disjunctVariants(val);
+      for (let vi = 0; vi < vs.length; vi++) {
+        const vv = vs[vi];
+        if (!vv || vv.kind !== D.V.OBJECT || !vv.objId) continue;
+        if (typeof vv.objId === 'string' && (vv.objId.startsWith('builtin:') || vv.objId.startsWith('dom:'))) continue;
+        const cc = D.overlayGetRaw(cutHeapRaw, vv.objId);
+        if (isEmptyInputCell(cc)) continue;
+        if (!isSlotObjCovered(slotIdx, cc)) {
+          hasUncoveredCutInput = true;
+          return;
+        }
+      }
+    };
+    if (thisValue && sameFnAncs.some(af => af.usesThis)) checkCutSlot(-1, thisValue);
+    if (!hasUncoveredCutInput && effArgsForCall) {
+      for (let ai = 0; ai < effArgsForCall.length && !hasUncoveredCutInput; ai++) {
+        checkCutSlot(ai, effArgsForCall[ai]);
+      }
+    }
+  }
+  const cutoffNeedsUnderApprox = !!(rf && !rf.topFallback && !hasUncoveredCutInput && (rf.pass === 1 || !cutoffSummary));
   let recRet = recTaint;
   if (hasRetSpec) {
     const retParts = [];
@@ -133232,7 +133341,7 @@ function handleRecursionCutoff(args) {
   } else if (cutoffNeedsUnderApprox) {
     rf.cutoffUsedRet = true;
     recRet = D.bottom();
-  } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
+  } else if (rf && !rf.topFallback && !hasUncoveredCutInput && rf.pass >= 2 && cutoffSummary) {
     if (cutoffSummary.ret && cutoffSummary.ret.kind !== D.V.BOTTOM) {
       const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, recChain, reached.labels);
       state = mat.state;
