@@ -274,7 +274,7 @@ function collectSlotFieldTags(v, slotIdx, heap, out) {
     const vv = vs[vi];
     if (!vv || vv.kind !== V.OBJECT || !vv.objId) continue;
     const c = overlayGetRaw(heap, vv.objId);
-    if (!c || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
+    if (!c || c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
         cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
       continue;
@@ -545,8 +545,9 @@ function callStackContains(state, frame, outFlags) {
               (rcLen.kind === V.INTERVAL && !Number.isFinite(rcLen.hi)) ||
               rcLen.kind === V.OPAQUE || rcLen.kind === V.TOP
             ));
-            if (rc && rc.kind !== 'TypedArray' && !rcUnboundedArr && !cellMeta(rc, 'widened') &&
-                !cellMeta(rc, 'computedWrite') && rc.fields && Object.keys(rc.fields).length > 0) {
+            if (rc && !rc.isSummary && rc.kind !== 'TypedArray' && !rcUnboundedArr && !cellMeta(rc, 'widened') &&
+                !cellMeta(rc, 'computedWrite') && !cellMeta(rc, 'any') && !cellMeta(rc, 'opaqueSource') &&
+                rc.fields && Object.keys(rc.fields).length > 0) {
               hasFreshPreExistingObj = true;
               if (!freshPreObjId) freshPreObjId = id;
             }
