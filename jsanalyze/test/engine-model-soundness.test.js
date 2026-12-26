@@ -1335,6 +1335,42 @@ const tests = [
       );
     },
   },
+  {
+    name: 'E20: disjoint fresh-expando DOM computed writes keep singleton key slots isolated while overlapping writes join soundly',
+    fn: async () => {
+      // Disjoint suffixes (`"1"` vs `"2"`) on the same DOM element: writing `el[k2]`
+      // must not clobber `el[k1]`, so `el[k1]` stays a single object and property
+      // writes onto `el[k1]` remain strong (no false `undefined`).
+      await expectNoFlow(
+        'var base = "app" + ("1.0" + Math.random()).replace(/\\D/g, "");\n' +
+        'var k1 = base + "1", k2 = base + "2";\n' +
+        'var el = document.body;\n' +
+        'el[k1] = Object.create(null);\n' +
+        'el[k2] = Object.create(null);\n' +
+        'el[k1].item = { ok: 1 };\n' +
+        'if (el[k1].item === undefined) { ' + SINK + ' }'
+      );
+      await expectNoFlow(
+        'var base = "app" + ("1.0" + Math.random()).replace(/\\D/g, "");\n' +
+        'var k1 = base + "1", k2 = base + "2";\n' +
+        'var el = document.body;\n' +
+        'el[k1] = { who: "first" };\n' +
+        'el[k2] = { who: "second" };\n' +
+        'if (el[k1].who === "second") { ' + SINK + ' }'
+      );
+      // Soundness control: an unconstrained dynamic string write MAY alias `k1`
+      // and must join into `el[k1]`.
+      await expectFlow(
+        'var base = "app" + ("1.0" + Math.random()).replace(/\\D/g, "");\n' +
+        'var k1 = base + "1";\n' +
+        'var el = document.body;\n' +
+        'el[k1] = { who: "first" };\n' +
+        'var dyn = location.search.slice(1);\n' +
+        'el[dyn] = { who: "second" };\n' +
+        'if (el[k1].who === "second") { ' + SINK + ' }'
+      );
+    },
+  },
 ];
 
 module.exports = { tests };

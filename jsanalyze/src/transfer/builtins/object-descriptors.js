@@ -1074,7 +1074,7 @@ function createObjectDescriptors(deps) {
           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, keyVal, tgtDefVal, loc);
         }
         const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
-        const metaPatch = buildComputedWriteMetaPatch(tc, tgtDefVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+        const metaPatch = buildComputedWriteMetaPatch(tc, tgtDefVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
         if (ctx && ctx.profiler) {
           profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
         }

@@ -19,7 +19,6 @@ const {
   exactStrKey,
   strPatternMatches,
   strPatternOfKey,
-  strPatternsCouldOverlap,
 } = require('./helpers.js');
 const {
   noteOpaquePropWrite,
@@ -61,7 +60,7 @@ function createSetIndex(deps, hooks) {
       let cur = state;
       const dcell = D.overlayGet(cur.heap, bKey);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
       if (ctx && ctx.profiler) {
         profilerRecordComputedWrite(ctx.profiler, 'computedWrite', bKey, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
       }
@@ -176,29 +175,17 @@ function createSetIndex(deps, hooks) {
       const writeSkId = (key && key.singletonKeyId &&
         !(ctx && ctx.alloc && ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId)))
         ? key.singletonKeyId : null;
-      const domWritePat = strPatternOfKey(key);
       const dcell = D.overlayGet(cur.heap, writeDomCell);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
       if (ctx && ctx.profiler) {
         profilerRecordComputedWrite(ctx.profiler, 'computedWrite', writeDomCell, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
       }
+      if (writeSkId && isSingleDomTarget) {
+        cwMetaPatch['sk:' + writeSkId] = val;
+      }
       const baseDomCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: variant.typeName || 'Object', isDomCell: true, origin: loc });
       cur = replaceHeapCell(cur, writeDomCell, D.cellPatchMaps(baseDomCell, { meta: cwMetaPatch }), false);
-      if (dcell && dcell.meta) {
-        for (const mk in dcell.meta) {
-          if (!mk.startsWith('sk:')) continue;
-          const existingSid = mk.slice(3);
-          if (writeSkId && isSingleDomTarget && existingSid === writeSkId) continue;
-          const existingPat = ctx && ctx.alloc ? ctx.alloc.singletonKeyPatterns.get(existingSid) : null;
-          if (strPatternsCouldOverlap(existingPat, domWritePat)) {
-            cur = writeHeapMeta(cur, writeDomCell, mk, D.join(dcell.meta[mk], val));
-          }
-        }
-      }
-      if (writeSkId && isSingleDomTarget) {
-        cur = writeHeapMeta(cur, writeDomCell, 'sk:' + writeSkId, val);
-      }
       if (isTrackedDomSubtreeCell(writeDomCell) &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         cur = domSubtreeClearChild(cur, writeDomCell, loc, ctx);
@@ -995,7 +982,7 @@ function createSetIndex(deps, hooks) {
             if (keyMayBeNonIdx) {
               const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
               const keyMetaVal = getKeyMetaVal();
-              const cwMetaPatch = buildComputedWriteMetaPatch(curArrCell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              const cwMetaPatch = buildComputedWriteMetaPatch(curArrCell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
               if (ctx && ctx.profiler) {
                 profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
               }

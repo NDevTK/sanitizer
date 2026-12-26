@@ -188,7 +188,7 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               const tc = D.overlayGet(state.heap, tgt.objId);
               if (tc && !tc.frozen) {
                 const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
-                const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+                const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
                 if (ctx && ctx.profiler) {
                   profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
                 }
