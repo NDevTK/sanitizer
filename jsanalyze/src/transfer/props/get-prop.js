@@ -182,6 +182,66 @@ function createGetProp(deps, hooks) {
       return D.setReg(state, instr.dest, D.bottom());
     }
     if (nullThrow === 'may') state = markMayThrow(state);
+    // ECMA-262 §7.3.2 (GetV) + §13.3.2 (MemberExpression):
+    // Reaching a property read on `r` proves `r` is non-nullish. If `r` was
+    // produced by `GetProp(parent, prevProp)` where `prevProp` is not an index
+    // and is absent from untouched Object/String/Number/Boolean prototypes,
+    // then `parent` could not have been nullish or a JS primitive (which yields
+    // `undefined`, throwing TypeError here). Hence an untyped `jsonDecoded`
+    // `parent` is provably a non-null JSON Object/Array.
+    // Gated on `!ctx.tamper.builtinProtoTouched` so even a transient write +
+    // delete on `Object.prototype` / primitive prototypes disables narrowing.
+    if (!instr.superProp && propNs === 'field' && ctx && ctx.module && ctx.step.currentFnId != null &&
+        !(ctx.opaque && ctx.opaque.metaMutated) &&
+        !(ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      const curFnForNarrow = getFunctionById(ctx.module, ctx.step.currentFnId);
+      const defsForNarrow = curFnForNarrow && curFnForNarrow._defs;
+      if (defsForNarrow) {
+        const isCleanPrimPropAbsent = (pName) => (
+          typeof pName === 'string' && pName.length > 0 &&
+          !/^\d+$/.test(pName) &&
+          !KNOWN_PRIM_PROTO_PROPS.String.has(pName) &&
+          !KNOWN_PRIM_PROTO_PROPS.Number.has(pName) &&
+          !KNOWN_PRIM_PROTO_PROPS.Boolean.has(pName)
+        );
+        const narrowUntypedJsonParent = (val) => {
+          if (!val || val.kind === D.V.BOTTOM) return val;
+          if (val.kind === D.V.OPAQUE) {
+            if (val.jsonDecoded && !val.typeName && !val.typeNames) {
+              return Object.freeze(Object.assign({}, val, { typeName: 'Object', notNull: true }));
+            }
+            return val;
+          }
+          if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+            let changed = false;
+            let next = null;
+            for (let vi = 0; vi < val.variants.length; vi++) {
+              const vv = val.variants[vi];
+              if (vv && vv.kind === D.V.OPAQUE && vv.jsonDecoded && !vv.typeName && !vv.typeNames) {
+                if (!changed) { changed = true; next = val.variants.slice(); }
+                next[vi] = Object.freeze(Object.assign({}, vv, { typeName: 'Object', notNull: true }));
+              }
+            }
+            return changed ? D.disjunct(next, val.provenance, ctx.typeDB) : val;
+          }
+          return val;
+        };
+        let walkReg = instr.object;
+        const seenRegs = new Set();
+        while (walkReg != null && !seenRegs.has(walkReg)) {
+          seenRegs.add(walkReg);
+          const defIns = defsForNarrow.get(walkReg);
+          if (!defIns || defIns.op !== OP.GET_PROP || defIns.superProp ||
+              defIns.propKind != null || defIns.object == null) break;
+          if (!isCleanPrimPropAbsent(defIns.propName)) break;
+          const pReg = defIns.object;
+          const pVal = D.getReg(state, pReg);
+          const nVal = narrowUntypedJsonParent(pVal);
+          if (nVal !== pVal) state = D.setReg(state, pReg, nVal);
+          walkReg = pReg;
+        }
+      }
+    }
     if (!instr.superProp && propNs === 'field' && state.dynIdx && typeof instr.propName === 'string') {
       const oRef = resolveDynRef(ctx, state, instr.object);
       let dynHitKey = null;

@@ -20651,6 +20651,9 @@ function isInertScalar(v) {
     return v.values.length > 0 && v.values.every(x =>
       (typeof x === 'number' && Number.isFinite(x)) || typeof x === 'boolean' || typeof x === 'bigint');
   }
+  if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)) {
+    return true;
+  }
   // A value whose symbolic denotation is a string LENGTH is a
   // non-negative integer whatever the string was.
   if (v.formula && v.formula.ast && v.formula.ast.op === 'str.len') return true;
@@ -20673,6 +20676,54 @@ function storedFacts(set) {
   return out;
 }
 
+// A value has one URL / HTML end state; when both sides name one, the
+// more decided URL state is kept ('O' > 'S' > 'Wo' > 'W' > others).
+const URL_STATE_RANK = Object.freeze({ O: 4, S: 3, Wo: 2, W: 1 });
+
+// Merge exact whole-string literal facts with any whole-value facts (sink-class
+// facts like `path`/`html`/`url`/`code`/`css`/`command`, HTML/URL end states,
+// and prototype-key exclusions) recorded in `stored`. Never import sub-piece
+// content tokens (`!<`, `num`, `!ws`, `path-seg`, etc.) from a composite
+// `stored` (`!stored.has(T_ATOM)`), because on a compound string like
+// `"<" + Boolean(taint)` those describe only the inner tainted operand, not
+// the whole folded string `"<false"` / `"<true"`.
+function mergeLiteralFactsWithStored(litFacts, stored) {
+  if (!stored || stored.size === 0) return litFacts;
+  if (!litFacts || litFacts.size === 0) return stored;
+  const storedIsAtom = stored.has(T_ATOM);
+  let out = null;
+  let upgradedUrl = false;
+  for (const t of stored) {
+    if (isContentToken(t) && !(storedIsAtom && t === T_ENT)) continue;
+    if (t === T_ATOM) continue;
+    if (t.startsWith(U_PREFIX)) {
+      const base = out || litFacts;
+      const mine = findPrefixed(base, U_PREFIX);
+      if (mine !== null) {
+        const theirs = t.slice(U_PREFIX.length);
+        if ((URL_STATE_RANK[theirs] || 0) > (URL_STATE_RANK[mine] || 0)) {
+          if (!out) out = new Set(litFacts);
+          out.delete(U_PREFIX + mine);
+          out.add(t);
+          upgradedUrl = true;
+        }
+        continue;
+      }
+    }
+    if (t.startsWith(H_PREFIX) && findPrefixed(out || litFacts, H_PREFIX) !== null) continue;
+    if (litFacts.has(t)) continue;
+    if (!out) out = new Set(litFacts);
+    out.add(t);
+  }
+  if (!out) return litFacts;
+  if (upgradedUrl && !stored.has(U_ASCII)) out.delete(U_ASCII);
+  // A composite string proved HTML-safe by `concatFacts` (e.g. `"<b>" + bool +
+  // "</b>"`) is a built HTML fragment, not a plain text atom; drop `T_ATOM` so
+  // outer concatenations (`"<div>" + s`) treat it as a built fragment.
+  if (!storedIsAtom && stored.has(C_HTML) && !litFacts.has(C_HTML)) out.delete(T_ATOM);
+  return freeze(out);
+}
+
 // The fact tokens of a tainted value: its `sanitizedFor`, or facts
 // derived from what the abstract value pins down (a finite set of known
 // strings; a number / boolean).
@@ -20681,19 +20732,16 @@ function factsOfValue(v) {
   if (isInertScalar(v)) return NUM_ATOM;
   const stored = storedFacts(v.sanitizedFor);
   if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-    return unionFacts(factsFromLiterals([v.value]), stored);
+    return mergeLiteralFactsWithStored(factsFromLiterals([v.value]), stored);
   }
   if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
       v.values.every(x => typeof x === 'string')) {
-    return unionFacts(factsFromLiterals(v.values), stored);
+    return mergeLiteralFactsWithStored(factsFromLiterals(v.values), stored);
   }
   return stored;
 }
 
 // Both token sets describe the SAME string: every token of either holds.
-// A value has one URL / HTML end state; when both sides name one, the
-// more decided URL state is kept ('O' > 'S' > 'Wo' > 'W' > others).
-const URL_STATE_RANK = Object.freeze({ O: 4, S: 3, Wo: 2, W: 1 });
 function unionFacts(a, b) {
   a = storedFacts(a);
   b = storedFacts(b);
@@ -102090,7 +102138,7 @@ function createCoreJson(deps, hooks) {
         // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
         // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
         const rootJd = D.mkJsonDepth(0, 0);
-        let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
+        let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, null, loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
         if (v && v.formula && v.labels && v.labels.size > 0) {
           const argSymMeta = v.formula.symName
             ? ctx.symbols.table[v.formula.symName]
@@ -102146,7 +102194,7 @@ function createCoreJson(deps, hooks) {
           curState = D.addPendingThrown(curState, lastThrown);
         }
         const combined = outVariants.length === 1 ? outVariants[0]
-          : (outVariants.length > 1 ? D.disjunct(outVariants, ctx.typeDB) : D.opaque([], 'Object', loc));
+          : (outVariants.length > 1 ? D.disjunct(outVariants, null, ctx.typeDB) : D.opaque([], null, loc));
         return { state: curState, value: combined, mayThrow: anyMayThrow || anyThrew };
       }
       return await parseSingleJsonVariant(state, arg, 0);
@@ -143023,6 +143071,66 @@ function createGetProp(deps, hooks) {
       return D.setReg(state, instr.dest, D.bottom());
     }
     if (nullThrow === 'may') state = markMayThrow(state);
+    // ECMA-262 §7.3.2 (GetV) + §13.3.2 (MemberExpression):
+    // Reaching a property read on `r` proves `r` is non-nullish. If `r` was
+    // produced by `GetProp(parent, prevProp)` where `prevProp` is not an index
+    // and is absent from untouched Object/String/Number/Boolean prototypes,
+    // then `parent` could not have been nullish or a JS primitive (which yields
+    // `undefined`, throwing TypeError here). Hence an untyped `jsonDecoded`
+    // `parent` is provably a non-null JSON Object/Array.
+    // Gated on `!ctx.tamper.builtinProtoTouched` so even a transient write +
+    // delete on `Object.prototype` / primitive prototypes disables narrowing.
+    if (!instr.superProp && propNs === 'field' && ctx && ctx.module && ctx.step.currentFnId != null &&
+        !(ctx.opaque && ctx.opaque.metaMutated) &&
+        !(ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      const curFnForNarrow = getFunctionById(ctx.module, ctx.step.currentFnId);
+      const defsForNarrow = curFnForNarrow && curFnForNarrow._defs;
+      if (defsForNarrow) {
+        const isCleanPrimPropAbsent = (pName) => (
+          typeof pName === 'string' && pName.length > 0 &&
+          !/^\d+$/.test(pName) &&
+          !KNOWN_PRIM_PROTO_PROPS.String.has(pName) &&
+          !KNOWN_PRIM_PROTO_PROPS.Number.has(pName) &&
+          !KNOWN_PRIM_PROTO_PROPS.Boolean.has(pName)
+        );
+        const narrowUntypedJsonParent = (val) => {
+          if (!val || val.kind === D.V.BOTTOM) return val;
+          if (val.kind === D.V.OPAQUE) {
+            if (val.jsonDecoded && !val.typeName && !val.typeNames) {
+              return Object.freeze(Object.assign({}, val, { typeName: 'Object', notNull: true }));
+            }
+            return val;
+          }
+          if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+            let changed = false;
+            let next = null;
+            for (let vi = 0; vi < val.variants.length; vi++) {
+              const vv = val.variants[vi];
+              if (vv && vv.kind === D.V.OPAQUE && vv.jsonDecoded && !vv.typeName && !vv.typeNames) {
+                if (!changed) { changed = true; next = val.variants.slice(); }
+                next[vi] = Object.freeze(Object.assign({}, vv, { typeName: 'Object', notNull: true }));
+              }
+            }
+            return changed ? D.disjunct(next, val.provenance, ctx.typeDB) : val;
+          }
+          return val;
+        };
+        let walkReg = instr.object;
+        const seenRegs = new Set();
+        while (walkReg != null && !seenRegs.has(walkReg)) {
+          seenRegs.add(walkReg);
+          const defIns = defsForNarrow.get(walkReg);
+          if (!defIns || defIns.op !== OP.GET_PROP || defIns.superProp ||
+              defIns.propKind != null || defIns.object == null) break;
+          if (!isCleanPrimPropAbsent(defIns.propName)) break;
+          const pReg = defIns.object;
+          const pVal = D.getReg(state, pReg);
+          const nVal = narrowUntypedJsonParent(pVal);
+          if (nVal !== pVal) state = D.setReg(state, pReg, nVal);
+          walkReg = pReg;
+        }
+      }
+    }
     if (!instr.superProp && propNs === 'field' && state.dynIdx && typeof instr.propName === 'string') {
       const oRef = resolveDynRef(ctx, state, instr.object);
       let dynHitKey = null;

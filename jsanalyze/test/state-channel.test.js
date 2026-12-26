@@ -89,12 +89,15 @@ const tests = [
       assert.ok(!D.overlayGet(plain.heap, 1).fields.ready.formula,
         'a plain join drops the guard (the behaviour that lost the link)');
 
+      const plainCell = D.overlayGet(plain.heap, 1).fields.ready;
       const gathered = D.gatherStates(persisted, exit);
       const cell = D.overlayGet(gathered.heap, 1).fields.ready;
       assert.ok(cell.formula, 'the gather keeps a formula on the merged cell');
       assertEqual(cell.formula.expr, guard.expr, 'and it is the callback guard');
-      assertEqual(cell.kind, D.V.ONE_OF,
+      assertEqual(cell.kind, plainCell.kind,
         'the lattice element is still the plain join — precision only');
+      assertEqual(cell.typeName, 'Boolean',
+        'join(false, true) canonicalizes to Boolean top');
     },
   },
   {

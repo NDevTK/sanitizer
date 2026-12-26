@@ -877,7 +877,7 @@ function createCoreJson(deps, hooks) {
         // `__json_<id>` root recording `jsonSourceExpr` so taint-report solves
         // field constraints first and then solves `(= jsonSourceExpr jsonStr)`.
         const rootJd = D.mkJsonDepth(0, 0);
-        let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, 'Object', loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
+        let out = Object.freeze(Object.assign({}, D.opaque(reached.chainIds, null, loc, reached.labels), { jsonDecoded: true, jsonDepth: rootJd }));
         if (v && v.formula && v.labels && v.labels.size > 0) {
           const argSymMeta = v.formula.symName
             ? ctx.symbols.table[v.formula.symName]
@@ -933,7 +933,7 @@ function createCoreJson(deps, hooks) {
           curState = D.addPendingThrown(curState, lastThrown);
         }
         const combined = outVariants.length === 1 ? outVariants[0]
-          : (outVariants.length > 1 ? D.disjunct(outVariants, ctx.typeDB) : D.opaque([], 'Object', loc));
+          : (outVariants.length > 1 ? D.disjunct(outVariants, null, ctx.typeDB) : D.opaque([], null, loc));
         return { state: curState, value: combined, mayThrow: anyMayThrow || anyThrew };
       }
       return await parseSingleJsonVariant(state, arg, 0);

@@ -1223,6 +1223,29 @@ const tests = [
       assert(soundnessReasons(t).includes('unimplemented'));
     },
   },
+  {
+    name: 'E16: JSON.parse(unknown) may return null/primitives; nested non-index GetProp narrows to Object only when prototypes are untouched',
+    fn: async () => {
+      // ECMA-262 §25.5.1: JSON.parse can return null, boolean, number, or string.
+      await expectFlow('var j = JSON.parse(' + T + '); if (j === null) { ' + SINK + ' }');
+      await expectFlow('var j = JSON.parse(' + T + '); if (j === 1) { ' + SINK + ' }');
+      await expectFlow('var j = JSON.parse(' + T + '); if (typeof j === "string") { ' + SINK + ' }');
+      // Nested non-index, non-prototype property reads prove `j` is an Object/Array
+      // (a primitive or nullish `j` would yield undefined on `j.a` and throw at `.b`),
+      // and finite JSON trees are acyclic (`j.a.b !== j`).
+      await expectNoFlow('var j = JSON.parse(' + T + '); var v = j.a.b; if (v === j) { ' + SINK + ' }');
+      // Adversarial controls that MUST stay reachable:
+      // 1. Numeric index on a 1-char JSON string `"a"[0][0] === "a"`.
+      await expectFlow('var j = JSON.parse(' + T + '); var v = j[0][0]; if (v === j) { ' + SINK + ' }');
+      // 2. Two independent JSON.parse calls can yield equal primitive values.
+      await expectFlow('var j = JSON.parse(' + T + '); var v = j.a.b; if (v === JSON.parse(location.search)) { ' + SINK + ' }');
+      // 3. Transient Object.prototype mutation before delete makes `(1).a.b` succeed.
+      await expectFlow(
+        'Object.prototype.a = { b: 1 }; var j = JSON.parse(' + T + '); ' +
+        'var r = j.a; delete Object.prototype.a; var x = r.b; if (j === 1) { ' + SINK + ' }'
+      );
+    },
+  },
 ];
 
 module.exports = { tests };

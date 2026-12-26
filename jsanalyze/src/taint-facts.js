@@ -473,6 +473,9 @@ function isInertScalar(v) {
     return v.values.length > 0 && v.values.every(x =>
       (typeof x === 'number' && Number.isFinite(x)) || typeof x === 'boolean' || typeof x === 'bigint');
   }
+  if (v.kind === D.V.OPAQUE && v.typeName === 'Boolean' && !(v.typeNames && v.typeNames.size > 1)) {
+    return true;
+  }
   // A value whose symbolic denotation is a string LENGTH is a
   // non-negative integer whatever the string was.
   if (v.formula && v.formula.ast && v.formula.ast.op === 'str.len') return true;
@@ -495,6 +498,54 @@ function storedFacts(set) {
   return out;
 }
 
+// A value has one URL / HTML end state; when both sides name one, the
+// more decided URL state is kept ('O' > 'S' > 'Wo' > 'W' > others).
+const URL_STATE_RANK = Object.freeze({ O: 4, S: 3, Wo: 2, W: 1 });
+
+// Merge exact whole-string literal facts with any whole-value facts (sink-class
+// facts like `path`/`html`/`url`/`code`/`css`/`command`, HTML/URL end states,
+// and prototype-key exclusions) recorded in `stored`. Never import sub-piece
+// content tokens (`!<`, `num`, `!ws`, `path-seg`, etc.) from a composite
+// `stored` (`!stored.has(T_ATOM)`), because on a compound string like
+// `"<" + Boolean(taint)` those describe only the inner tainted operand, not
+// the whole folded string `"<false"` / `"<true"`.
+function mergeLiteralFactsWithStored(litFacts, stored) {
+  if (!stored || stored.size === 0) return litFacts;
+  if (!litFacts || litFacts.size === 0) return stored;
+  const storedIsAtom = stored.has(T_ATOM);
+  let out = null;
+  let upgradedUrl = false;
+  for (const t of stored) {
+    if (isContentToken(t) && !(storedIsAtom && t === T_ENT)) continue;
+    if (t === T_ATOM) continue;
+    if (t.startsWith(U_PREFIX)) {
+      const base = out || litFacts;
+      const mine = findPrefixed(base, U_PREFIX);
+      if (mine !== null) {
+        const theirs = t.slice(U_PREFIX.length);
+        if ((URL_STATE_RANK[theirs] || 0) > (URL_STATE_RANK[mine] || 0)) {
+          if (!out) out = new Set(litFacts);
+          out.delete(U_PREFIX + mine);
+          out.add(t);
+          upgradedUrl = true;
+        }
+        continue;
+      }
+    }
+    if (t.startsWith(H_PREFIX) && findPrefixed(out || litFacts, H_PREFIX) !== null) continue;
+    if (litFacts.has(t)) continue;
+    if (!out) out = new Set(litFacts);
+    out.add(t);
+  }
+  if (!out) return litFacts;
+  if (upgradedUrl && !stored.has(U_ASCII)) out.delete(U_ASCII);
+  // A composite string proved HTML-safe by `concatFacts` (e.g. `"<b>" + bool +
+  // "</b>"`) is a built HTML fragment, not a plain text atom; drop `T_ATOM` so
+  // outer concatenations (`"<div>" + s`) treat it as a built fragment.
+  if (!storedIsAtom && stored.has(C_HTML) && !litFacts.has(C_HTML)) out.delete(T_ATOM);
+  return freeze(out);
+}
+
 // The fact tokens of a tainted value: its `sanitizedFor`, or facts
 // derived from what the abstract value pins down (a finite set of known
 // strings; a number / boolean).
@@ -503,19 +554,16 @@ function factsOfValue(v) {
   if (isInertScalar(v)) return NUM_ATOM;
   const stored = storedFacts(v.sanitizedFor);
   if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-    return unionFacts(factsFromLiterals([v.value]), stored);
+    return mergeLiteralFactsWithStored(factsFromLiterals([v.value]), stored);
   }
   if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
       v.values.every(x => typeof x === 'string')) {
-    return unionFacts(factsFromLiterals(v.values), stored);
+    return mergeLiteralFactsWithStored(factsFromLiterals(v.values), stored);
   }
   return stored;
 }
 
 // Both token sets describe the SAME string: every token of either holds.
-// A value has one URL / HTML end state; when both sides name one, the
-// more decided URL state is kept ('O' > 'S' > 'Wo' > 'W' > others).
-const URL_STATE_RANK = Object.freeze({ O: 4, S: 3, Wo: 2, W: 1 });
 function unionFacts(a, b) {
   a = storedFacts(a);
   b = storedFacts(b);

@@ -1118,6 +1118,24 @@ const tests = [
       ]);
     },
   },
+  // =========================================================================
+  // G11 — folded composite strings keep whole-value facts, not sub-piece tokens
+  // =========================================================================
+  {
+    name: 'G11: folded composite strings do not promote sub-piece content tokens into whole-string atom facts',
+    fn: async () => {
+      const ESC = "function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;'); } ";
+      await mustFlow([
+        // `"<" + Boolean(taint)` folds to `OneOf(['<false', '<true'])`: sub-piece
+        // `!<`/`num` from the Boolean operand must NOT mark the whole string HTML-safe.
+        ESC + 'var open = "<" + Boolean(location.search); document.body.innerHTML = open + " " + esc(location.hash.slice(1)) + ">";',
+      ]);
+      await mustNotFlow([
+        'document.body.innerHTML = "<div>" + Boolean(location.search) + "</div>";',
+        'var inner = "<b>" + Boolean(location.search) + "</b>"; document.body.innerHTML = "<span>" + inner + "</span>";',
+      ]);
+    },
+  },
 ];
 
 module.exports = { tests };
