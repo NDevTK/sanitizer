@@ -807,11 +807,38 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
   }
 }
 
+function buildHtmlLineStarts(src) {
+  const starts = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function htmlPosToLineCol(starts, pos) {
+  if (!starts || typeof pos !== 'number' || pos < 0) return { line: 0, col: 0 };
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= pos) lo = mid;
+    else hi = mid - 1;
+  }
+  return { line: lo + 1, col: pos - starts[lo] };
+}
+
 function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
   const isInitialFragment = !!(opts && opts.isFragment);
   const siteOverride = (opts && opts.siteOverride) || null;
   const srcLabel = (opts && opts.sourceLabel) || 'html';
-  const htmlQueue = [{ file: initialFile, tokens: initialTokens, isFragment: isInitialFragment }];
+  const initialSource = (opts && typeof opts.htmlSource === 'string') ? opts.htmlSource : null;
+  const htmlQueue = [{
+    file: initialFile,
+    tokens: initialTokens,
+    isFragment: isInitialFragment,
+    source: initialSource,
+    siteOverride,
+  }];
   // Nested srcdoc documents are walked however deep they go: each is
   // strictly smaller than the attribute that holds it, and a document
   // already queued is not queued again.
@@ -819,13 +846,18 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
   for (let qi = 0; qi < htmlQueue.length; qi++) {
     const hf = htmlQueue[qi];
     const tokens = hf.tokens || HTML.tokenize(hf.content, { context: hf.isFragment ? 'div' : '#document' });
+    const lineStarts = (!hf.siteOverride && typeof hf.source === 'string') ? buildHtmlLineStarts(hf.source) : null;
     for (let ti = 0; ti < tokens.length; ti++) {
       const tok = tokens[ti];
       if (tok.type !== 'start' && tok.type !== 'self') continue;
       // Dropped tags and inert `<template>` contents (without valid
       // `shadowrootmode`) never execute or load resources in browsers.
       if (tok.ignored || tok.inert) continue;
-      const site = siteOverride || { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
+      let site = hf.siteOverride;
+      if (!site) {
+        const lc = lineStarts ? htmlPosToLineCol(lineStarts, tok.start) : { line: 0, col: 0 };
+        site = { file: hf.file, pos: tok.start, endPos: tok.end, line: lc.line, col: lc.col };
+      }
       const attrs = Object.create(null);
       for (const a of tok.attrs || []) {
         const aname = a.name ? a.name.toLowerCase() : '';
@@ -936,7 +968,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           htmlResources.hasSrcdoc = true;
           if (attrs.srcdoc && !queuedSrcdocs.has(String(attrs.srcdoc))) {
             queuedSrcdocs.add(String(attrs.srcdoc));
-            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false });
+            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false, siteOverride: site });
           }
         }
       } else if (tag === 'object' && attrs.data) {
@@ -1512,7 +1544,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       indexHtmlDomTokens(toks, docDomIndex);
       htmlDomIndicesByFile[filename] = docDomIndex;
     }
-    if (htmlResources) collectHtmlResources(filename, toks, htmlResources);
+    if (htmlResources) collectHtmlResources(filename, toks, htmlResources, { htmlSource });
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');

@@ -335,6 +335,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const styleOnlyJs = new Set();              // generated *.handlers.js containing only style.setProperty
   const extractedScriptOrigins = Object.create(null); // extractedScriptPath → { file, posOffset, ... }
   const vendoredPaths = new Set();            // external scripts vendored locally
+  const vendoredRemoteUrls = new Set();       // remote URL keys replaced by local vendorPath
   const vendorUrlByPath = Object.create(null);// local vendorPath → original remote URL
   const urlToVendorPath = new Map();          // original remote URL → local vendorPath
   const usedPaths = new Set(keys);
@@ -425,6 +426,13 @@ async function convertProjectDetailed(filesOrTrace, options) {
           noteScriptKind(vendorPath, isMod ? 'module'
             : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
               : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
+          vendoredRemoteUrls.add(remoteKey);
+          if (srcAttr.value) vendoredRemoteUrls.add(srcAttr.value);
+          if (parsedJsByPath.has(remoteKey) && !parsedJsByPath.has(vendorPath)) {
+            parsedJsByPath.set(vendorPath, parsedJsByPath.get(remoteKey));
+          }
+          delete pendingJs[remoteKey];
+          if (srcAttr.value && srcAttr.value !== remoteKey) delete pendingJs[srcAttr.value];
           if (!vendoredPaths.has(vendorPath)) {
             vendoredPaths.add(vendorPath);
             vendorUrlByPath[vendorPath] = remoteKey;
@@ -519,6 +527,13 @@ async function convertProjectDetailed(filesOrTrace, options) {
           const remoteKey = outcome.resolvedUrl || spec;
           const depVendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
           noteScriptKind(depVendorPath, 'module');
+          vendoredRemoteUrls.add(remoteKey);
+          if (spec) vendoredRemoteUrls.add(spec);
+          if (parsedJsByPath.has(remoteKey) && !parsedJsByPath.has(depVendorPath)) {
+            parsedJsByPath.set(depVendorPath, parsedJsByPath.get(remoteKey));
+          }
+          delete pendingJs[remoteKey];
+          if (spec && spec !== remoteKey) delete pendingJs[spec];
           if (!vendoredPaths.has(depVendorPath)) {
             vendoredPaths.add(depVendorPath);
             vendorUrlByPath[depVendorPath] = remoteKey;
@@ -616,7 +631,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
   }
   for (const p of Object.keys(pendingJs)) {
-    if (seenInProject.has(p)) continue;
+    if (seenInProject.has(p) || vendoredRemoteUrls.has(p)) continue;
     const projFiles = Object.create(null);
     const projOrder = [];
     addWithVendoredDeps(p, projFiles, projOrder);

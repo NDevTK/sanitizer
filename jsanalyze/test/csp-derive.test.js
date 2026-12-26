@@ -294,6 +294,47 @@ const tests = [
         'reproducer script inherits trace.contextUrl');
     },
   },
+  {
+    name: 'csp: dynamic innerHTML concat templates extract static and origin-locked iframe/img origins without bogus slot URLs',
+    fn: async () => {
+      const src = [
+        'var msg = encodeURI("hello world").replace("%20", "+");',
+        'var html = "<iframe src=https://gh.example/btn?t=star></iframe>" +',
+        '  "<iframe src=https://tw.example/share?url=" + location.origin + "&text=" + msg + "></iframe>" +',
+        '  "<img src=\\"" + location.hash.slice(1) + "\\">";',
+        'document.body.innerHTML = html;',
+      ].join('\n');
+      const pol = await csp.derive({ 'app.js': src }, { contextUrl: 'https://app.example/' });
+      assert(pol['frame-src'].includes('https://gh.example'),
+        'static iframe origin inside dynamic innerHTML must be extracted: ' + JSON.stringify(pol['frame-src']));
+      assert(pol['frame-src'].includes('https://tw.example'),
+        'origin-locked dynamic iframe URL inside dynamic innerHTML must be extracted: ' + JSON.stringify(pol['frame-src']));
+      assert(!pol['img-src'].some(o => o.includes('JSA_DYN_SLOT')),
+        'unlocked dynamic slot must never leak sentinel into img-src: ' + JSON.stringify(pol['img-src']));
+    },
+  },
+  {
+    name: 'csp: static HTML resource directives report 1-based line and 0-based col (including srcdoc host iframe)',
+    fn: async () => {
+      const html = [
+        '<!doctype html>',
+        '<html><head>',
+        '  <script src="https://cdn.example/app.js"></script>',
+        '</head><body>',
+        '  <iframe srcdoc="<img src=\'https://img.example/pic.png\'>"></iframe>',
+        '</body></html>',
+      ].join('\n');
+      const pol = await csp.derive({ 'index.html': html }, { contextUrl: 'https://app.example/' });
+      const sc = pol.meta.sources['script-src'].find(s => s.origin === 'https://cdn.example');
+      assert(sc && sc.site, 'script-src site recorded');
+      assertEqual(sc.site.line, 3, 'script tag is on line 3');
+      assertEqual(sc.site.col, 2, 'script tag starts at col 2');
+      const im = pol.meta.sources['img-src'].find(s => s.origin === 'https://img.example');
+      assert(im && im.site, 'srcdoc img-src site recorded');
+      assertEqual(im.site.line, 5, 'srcdoc resource points to host iframe line 5');
+      assertEqual(im.site.col, 2, 'srcdoc resource points to host iframe col 2');
+    },
+  },
 ];
 
 module.exports = { tests };

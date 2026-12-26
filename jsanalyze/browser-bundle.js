@@ -68588,6 +68588,7 @@ const { REASONS } = require('../assumptions.js');
 const { deepFreeze } = require('../immutable.js');
 const D = require('../domain.js');
 const { overlayEntries } = D;
+const SMT = require('../smt.js');
 const HTML = require('../html/tree-builder.js');
 const ValueView = require('../value-view.js');
 const {
@@ -69118,31 +69119,138 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   }
 }
 
+const DYN_HTML_SLOT = '\u0007JSA_DYN_SLOT\u0007';
+const LOCKED_DYN_HTML_ORIGIN_RE = /^(?:(?:data|blob|filesystem|mediastream):|(?:(?:https?|wss?|ftp):)?\/\/[^/?#\\@\u0000-\u0020]+[/?#])/i;
+
+function lockedOriginPrefixBeforeSlot(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const idx = rawUrl.indexOf(DYN_HTML_SLOT);
+  if (idx < 0) return rawUrl;
+  const cleaned = rawUrl.slice(0, idx)
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+/, '');
+  return LOCKED_DYN_HTML_ORIGIN_RE.test(cleaned) ? cleaned : null;
+}
+
 function collectDynamicHtmlWriteResources(trace) {
   const hr = trace && trace.htmlResources;
   if (!hr) return;
+  const seenDirKeys = new Set();
+  for (let i = 0; i < hr.directives.length; i++) {
+    const d = hr.directives[i];
+    if (d) seenDirKeys.add(d.directive + '|' + d.url + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : ''));
+  }
+  const ingestDynamicTemplate = (parts, isFragment, site, sourceLabel) => {
+    if (!Array.isArray(parts) || parts.length === 0) return;
+    let hasHtmlTag = false;
+    let synthetic = '';
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (typeof part === 'string') {
+        if (part.indexOf('<') >= 0) hasHtmlTag = true;
+        synthetic += part;
+      } else {
+        synthetic += DYN_HTML_SLOT;
+      }
+    }
+    if (!hasHtmlTag) return;
+    const file = (site && site.file) || '<dynamic>';
+    const tokens = HTML.tokenize(synthetic, { context: isFragment ? 'div' : '#document' });
+    const tmpHr = {
+      directives: [],
+      cssTexts: [],
+      hasInlineScript: false,
+      hasInlineStyle: false,
+      hasInlineHandler: false,
+      hasJavascriptUrl: false,
+      hasSrcdoc: false,
+    };
+    collectHtmlResources(file, tokens, tmpHr, {
+      isFragment,
+      siteOverride: site || null,
+      sourceLabel,
+    });
+    if (tmpHr.hasInlineScript) hr.hasInlineScript = true;
+    if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
+    if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
+    if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
+    if (tmpHr.hasSrcdoc) hr.hasSrcdoc = true;
+    for (let i = 0; i < tmpHr.directives.length; i++) {
+      const d = tmpHr.directives[i];
+      if (!d || typeof d.url !== 'string') continue;
+      const safeUrl = lockedOriginPrefixBeforeSlot(d.url);
+      if (!safeUrl) continue;
+      const dk = d.directive + '|' + safeUrl + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
+      if (seenDirKeys.has(dk)) continue;
+      seenDirKeys.add(dk);
+      hr.directives.push(safeUrl === d.url ? d : {
+        directive: d.directive,
+        url: safeUrl,
+        site: d.site,
+        source: d.source,
+      });
+    }
+    for (let i = 0; i < tmpHr.cssTexts.length; i++) {
+      const c = tmpHr.cssTexts[i];
+      if (c && typeof c.css === 'string' && c.css.indexOf(DYN_HTML_SLOT) < 0) {
+        hr.cssTexts.push(c);
+      }
+    }
+  };
   const ingestHtmlValue = (val, isFragment, site, sourceLabel, preTokenizedStr, preTokens) => {
     if (!val) {
       hr.hasDynamicHtmlWrite = true;
       return;
     }
     const prims = ValueView.concretePrimitives(val);
-    if (!prims.complete) {
-      hr.hasDynamicHtmlWrite = true;
+    if (prims.complete) {
+      const file = (site && site.file) || '<dynamic>';
+      for (let i = 0; i < prims.values.length; i++) {
+        const x = prims.values[i];
+        if (typeof x !== 'string' || !x) continue;
+        const tokens = (preTokens && preTokenizedStr === x && isFragment)
+          ? preTokens
+          : HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
+        collectHtmlResources(file, tokens, hr, {
+          isFragment,
+          siteOverride: site || null,
+          sourceLabel,
+        });
+      }
       return;
     }
+    hr.hasDynamicHtmlWrite = true;
+    const vars = D.disjunctVariants(val);
     const file = (site && site.file) || '<dynamic>';
-    for (let i = 0; i < prims.values.length; i++) {
-      const x = prims.values[i];
-      if (typeof x !== 'string' || !x) continue;
-      const tokens = (preTokens && preTokenizedStr === x && isFragment)
-        ? preTokens
-        : HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
-      collectHtmlResources(file, tokens, hr, {
-        isFragment,
-        siteOverride: site || null,
-        sourceLabel,
-      });
+    for (let vi = 0; vi < vars.length; vi++) {
+      const vr = vars[vi];
+      if (!vr) continue;
+      const vPrims = ValueView.concretePrimitives(vr);
+      if (vPrims.complete) {
+        for (let i = 0; i < vPrims.values.length; i++) {
+          const x = vPrims.values[i];
+          if (typeof x !== 'string' || !x) continue;
+          const tokens = HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
+          collectHtmlResources(file, tokens, hr, {
+            isFragment,
+            siteOverride: site || null,
+            sourceLabel,
+          });
+        }
+        continue;
+      }
+      const pat = ValueView.concatPattern(vr);
+      if (pat && Array.isArray(pat.parts) && pat.parts.length > 0) {
+        ingestDynamicTemplate(pat.parts, isFragment, site, sourceLabel);
+        continue;
+      }
+      const fExpr = ValueView.formulaExpr(vr);
+      if (fExpr) {
+        const prefix = SMT.extractStaticPrefix(fExpr);
+        if (prefix && prefix.indexOf('<') >= 0) {
+          ingestDynamicTemplate([prefix, null], isFragment, site, sourceLabel);
+        }
+      }
     }
   };
 
@@ -70112,11 +70220,38 @@ function indexHtmlDomTokens(toks, htmlDomIndex) {
   }
 }
 
+function buildHtmlLineStarts(src) {
+  const starts = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function htmlPosToLineCol(starts, pos) {
+  if (!starts || typeof pos !== 'number' || pos < 0) return { line: 0, col: 0 };
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= pos) lo = mid;
+    else hi = mid - 1;
+  }
+  return { line: lo + 1, col: pos - starts[lo] };
+}
+
 function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
   const isInitialFragment = !!(opts && opts.isFragment);
   const siteOverride = (opts && opts.siteOverride) || null;
   const srcLabel = (opts && opts.sourceLabel) || 'html';
-  const htmlQueue = [{ file: initialFile, tokens: initialTokens, isFragment: isInitialFragment }];
+  const initialSource = (opts && typeof opts.htmlSource === 'string') ? opts.htmlSource : null;
+  const htmlQueue = [{
+    file: initialFile,
+    tokens: initialTokens,
+    isFragment: isInitialFragment,
+    source: initialSource,
+    siteOverride,
+  }];
   // Nested srcdoc documents are walked however deep they go: each is
   // strictly smaller than the attribute that holds it, and a document
   // already queued is not queued again.
@@ -70124,13 +70259,18 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
   for (let qi = 0; qi < htmlQueue.length; qi++) {
     const hf = htmlQueue[qi];
     const tokens = hf.tokens || HTML.tokenize(hf.content, { context: hf.isFragment ? 'div' : '#document' });
+    const lineStarts = (!hf.siteOverride && typeof hf.source === 'string') ? buildHtmlLineStarts(hf.source) : null;
     for (let ti = 0; ti < tokens.length; ti++) {
       const tok = tokens[ti];
       if (tok.type !== 'start' && tok.type !== 'self') continue;
       // Dropped tags and inert `<template>` contents (without valid
       // `shadowrootmode`) never execute or load resources in browsers.
       if (tok.ignored || tok.inert) continue;
-      const site = siteOverride || { file: hf.file, pos: tok.start, endPos: tok.end, line: 0, col: 0 };
+      let site = hf.siteOverride;
+      if (!site) {
+        const lc = lineStarts ? htmlPosToLineCol(lineStarts, tok.start) : { line: 0, col: 0 };
+        site = { file: hf.file, pos: tok.start, endPos: tok.end, line: lc.line, col: lc.col };
+      }
       const attrs = Object.create(null);
       for (const a of tok.attrs || []) {
         const aname = a.name ? a.name.toLowerCase() : '';
@@ -70241,7 +70381,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           htmlResources.hasSrcdoc = true;
           if (attrs.srcdoc && !queuedSrcdocs.has(String(attrs.srcdoc))) {
             queuedSrcdocs.add(String(attrs.srcdoc));
-            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false });
+            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false, siteOverride: site });
           }
         }
       } else if (tag === 'object' && attrs.data) {
@@ -70817,7 +70957,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       indexHtmlDomTokens(toks, docDomIndex);
       htmlDomIndicesByFile[filename] = docDomIndex;
     }
-    if (htmlResources) collectHtmlResources(filename, toks, htmlResources);
+    if (htmlResources) collectHtmlResources(filename, toks, htmlResources, { htmlSource });
     let idx = 0;
     let hIdx = 0;
     const base = filename.replace(/\.html?$/i, '');
@@ -176663,6 +176803,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const styleOnlyJs = new Set();              // generated *.handlers.js containing only style.setProperty
   const extractedScriptOrigins = Object.create(null); // extractedScriptPath → { file, posOffset, ... }
   const vendoredPaths = new Set();            // external scripts vendored locally
+  const vendoredRemoteUrls = new Set();       // remote URL keys replaced by local vendorPath
   const vendorUrlByPath = Object.create(null);// local vendorPath → original remote URL
   const urlToVendorPath = new Map();          // original remote URL → local vendorPath
   const usedPaths = new Set(keys);
@@ -176753,6 +176894,13 @@ async function convertProjectDetailed(filesOrTrace, options) {
           noteScriptKind(vendorPath, isMod ? 'module'
             : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
               : ((tok.attrs || []).some(a => a.name === 'defer') ? 'defer' : 'classic')));
+          vendoredRemoteUrls.add(remoteKey);
+          if (srcAttr.value) vendoredRemoteUrls.add(srcAttr.value);
+          if (parsedJsByPath.has(remoteKey) && !parsedJsByPath.has(vendorPath)) {
+            parsedJsByPath.set(vendorPath, parsedJsByPath.get(remoteKey));
+          }
+          delete pendingJs[remoteKey];
+          if (srcAttr.value && srcAttr.value !== remoteKey) delete pendingJs[srcAttr.value];
           if (!vendoredPaths.has(vendorPath)) {
             vendoredPaths.add(vendorPath);
             vendorUrlByPath[vendorPath] = remoteKey;
@@ -176847,6 +176995,13 @@ async function convertProjectDetailed(filesOrTrace, options) {
           const remoteKey = outcome.resolvedUrl || spec;
           const depVendorPath = vendorPathForUrl(remoteKey, usedPaths, urlToVendorPath);
           noteScriptKind(depVendorPath, 'module');
+          vendoredRemoteUrls.add(remoteKey);
+          if (spec) vendoredRemoteUrls.add(spec);
+          if (parsedJsByPath.has(remoteKey) && !parsedJsByPath.has(depVendorPath)) {
+            parsedJsByPath.set(depVendorPath, parsedJsByPath.get(remoteKey));
+          }
+          delete pendingJs[remoteKey];
+          if (spec && spec !== remoteKey) delete pendingJs[spec];
           if (!vendoredPaths.has(depVendorPath)) {
             vendoredPaths.add(depVendorPath);
             vendorUrlByPath[depVendorPath] = remoteKey;
@@ -176944,7 +177099,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
   }
   for (const p of Object.keys(pendingJs)) {
-    if (seenInProject.has(p)) continue;
+    if (seenInProject.has(p) || vendoredRemoteUrls.has(p)) continue;
     const projFiles = Object.create(null);
     const projOrder = [];
     addWithVendoredDeps(p, projFiles, projOrder);
@@ -184515,6 +184670,108 @@ function isStringExpr(fc, rootNode) {
 // opt.mode says how the consumer of the whole expression converts a
 // non-string value: 'value' (an `innerHTML` setter: null → ""), 'join'
 // (`Array.prototype.join`: null and undefined → ""), 'concat' (the value is
+const LOCATION_READONLY_PROPS = new Set([
+  'origin', 'href', 'pathname', 'search', 'hash', 'host', 'hostname', 'protocol', 'port',
+]);
+
+function isUnconditionalDeclBefore(binding, useNode) {
+  if (!binding || !binding.declarator || !binding.initNode || !binding.scope || !binding.scope.node) return false;
+  if (binding.kind !== 'const' && binding.kind !== 'let' && binding.kind !== 'var') return false;
+  if (!AST.isSingleAssignment(binding)) return false;
+  if (typeof binding.declarator.end !== 'number' || typeof useNode.start !== 'number') return false;
+  if (binding.declarator.end >= useNode.start) return false;
+  const sn = binding.scope.node;
+  if (useNode.start < sn.start || useNode.end > sn.end) return false;
+  const body = (sn.type === 'Program' || sn.type === 'BlockStatement')
+    ? sn.body
+    : (sn.body && sn.body.type === 'BlockStatement' ? sn.body.body : null);
+  if (!Array.isArray(body)) return false;
+  for (let i = 0; i < body.length; i++) {
+    const st = body[i];
+    if (!st || st.type !== 'VariableDeclaration') continue;
+    const decls = st.declarations || [];
+    for (let di = 0; di < decls.length; di++) {
+      if (decls[di] === binding.declarator) return true;
+    }
+  }
+  return false;
+}
+
+function canInlineHtmlTemplateBinding(fc, binding, useNode) {
+  if (!isUnconditionalDeclBefore(binding, useNode)) return false;
+  const init = binding.initNode;
+  const isConcatShape =
+    (init.type === 'BinaryExpression' && init.operator === '+' && isStringExpr(fc, init)) ||
+    init.type === 'TemplateLiteral' ||
+    (init.type === 'CallExpression' && !!matchArrayLiteralJoin(fc, init));
+  if (!isConcatShape) return false;
+  let hasHtmlLit = false;
+  const stack = [init];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    if (n.type === 'Literal') {
+      if (n.regex) return false;
+      if (typeof n.value === 'string' && n.value.indexOf('<') >= 0) hasHtmlLit = true;
+      continue;
+    }
+    if (n.type === 'BinaryExpression') {
+      if (n.operator !== '+') return false;
+      stack.push(n.right, n.left);
+      continue;
+    }
+    if (n.type === 'TemplateLiteral') {
+      const qs = n.quasis || [];
+      for (let i = 0; i < qs.length; i++) {
+        const ck = qs[i] && qs[i].value ? qs[i].value.cooked : '';
+        if (typeof ck === 'string' && ck.indexOf('<') >= 0) hasHtmlLit = true;
+      }
+      const ex = n.expressions || [];
+      for (let i = 0; i < ex.length; i++) stack.push(ex[i]);
+      continue;
+    }
+    if (n.type === 'CallExpression') {
+      const aj = matchArrayLiteralJoin(fc, n);
+      if (!aj) return false;
+      if (aj.sep && aj.sep.indexOf('<') >= 0) hasHtmlLit = true;
+      for (let i = 0; i < aj.elements.length; i++) {
+        if (aj.elements[i] != null) stack.push(aj.elements[i]);
+      }
+      continue;
+    }
+    if (n.type === 'Identifier') {
+      const rb = fc.scopes.resolve(n);
+      if (!rb) {
+        if (n.name === 'undefined') continue;
+        return false;
+      }
+      if (!AST.isSingleAssignment(rb)) return false;
+      if (rb.kind !== 'param' && !isUnconditionalDeclBefore(rb, binding.declarator)) return false;
+      const sv = HtmlTemplates.staticValue(n, fc.staticEnv);
+      if (sv && sv.values && sv.values.length === 1 && typeof sv.values[0] === 'string' &&
+          sv.values[0].indexOf('<') >= 0) {
+        hasHtmlLit = true;
+      }
+      continue;
+    }
+    if (n.type === 'MemberExpression') {
+      if (n.computed || n.optional) return false;
+      if (n.object && n.object.type === 'Identifier' && n.object.name === 'location' &&
+          fc.scopes.resolve(n.object) === null &&
+          n.property && n.property.type === 'Identifier' &&
+          LOCATION_READONLY_PROPS.has(n.property.name)) {
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return hasHtmlLit;
+}
+
 // concatenated) or 'arg' (a DOMString argument: ToString).
 // Pieces below the top level are always in a concatenation.
 function flattenHtmlExpr(fc, root, opt) {
@@ -184646,18 +184903,27 @@ function flattenHtmlExpr(fc, root, opt) {
         }
       }
     }
-    // A name bound once to a constant is part of the static template.
+    // A name bound once to a constant (or a pure single-assignment local
+    // HTML template concatenation) is part of the static template.
     if (node.type === 'Identifier') {
       const sv = HtmlTemplates.staticValue(node, fc.staticEnv);
       if (sv && sv.values && sv.values.length === 1) {
         const v = sv.values[0];
         // Only when the constant carries characters that mean something to
-        // the HTML tokenizer; a plain word stays an ordinary text piece.
-        if (typeof v === 'string' && /[<&"'`]/.test(v)) {
+        // the HTML tokenizer (tags, entities, quotes, or attribute `=`);
+        // a plain word stays an ordinary text/attribute expression.
+        if (typeof v === 'string' && /[<>&"'`=]/.test(v)) {
           pushLit(v);
           continue;
         }
         if ((v === null || v === undefined) && top && mode !== 'concat' && mode !== 'arg') { pushLit(nullText(top, v)); continue; }
+      }
+      if (fc.scopes) {
+        const b = fc.scopes.resolve(node);
+        if (b && canInlineHtmlTemplateBinding(fc, b, node)) {
+          stack.push({ node: b.initNode, hint, top });
+          continue;
+        }
       }
     }
     out.push({ k: 'dyn', node, hint, coerce: sub });
@@ -184811,9 +185077,13 @@ function buildTemplateCore(fc, parts, K) {
         }
         if (w.w === 'attr' && w.quoted == null) {
           const sv = p.sv;
-          const ok = sv && (sv.values
+          const isOrigin = !!(p.node && p.node.type === 'MemberExpression' && !p.node.computed && !p.node.optional &&
+            p.node.object && p.node.object.type === 'Identifier' && p.node.object.name === 'location' &&
+            fc.scopes && fc.scopes.resolve(p.node.object) === null &&
+            p.node.property && p.node.property.type === 'Identifier' && p.node.property.name === 'origin');
+          const ok = isOrigin || (sv && (sv.values
             ? sv.values.every(v => UNQUOTED_ATTR_SAFE_RE.test(String(v)))
-            : (sv.type === 'number' || sv.type === 'boolean' || sv.type === 'bigint'));
+            : (sv.type === 'number' || sv.type === 'boolean' || sv.type === 'bigint')));
           if (!ok) return fail('dynamic piece in an unquoted attribute value', 'dynamic-unquoted-attribute');
         }
         if (w.w === 'comment') {
@@ -192993,6 +193263,9 @@ function staticValue(rootNode, env) {
                   popFrame({ plain: true, type: 'number' });
                 } else if (PLAIN_STRING_CALLS.has(callee.name)) {
                   popFrame({ plain: true, type: 'string' });
+                } else if ((callee.name === 'encodeURI' || callee.name === 'encodeURIComponent') && node.arguments.length === 1) {
+                  replaceTop({ kind: 'CALL_URI_ENCODE', fnName: callee.name });
+                  stack.push({ kind: 'EVAL', node: node.arguments[0] });
                 } else if (callee.name === 'String' && node.arguments.length === 1) {
                   replaceTop({ kind: 'CALL_STRING' });
                   stack.push({ kind: 'EVAL', node: node.arguments[0] });
@@ -193097,6 +193370,11 @@ function staticValue(rootNode, env) {
               }
               if (m && PLAIN_RESULT_NUMBER_METHODS.has(m)) {
                 replaceTop({ kind: 'CALL_NUM_METHOD' });
+                stack.push({ kind: 'EVAL', node: obj });
+                break;
+              }
+              if (m === 'replace' && node.arguments.length === 2) {
+                replaceTop({ kind: 'CALL_STR_REPLACE', phase: 'recv', arg0: node.arguments[0], arg1: node.arguments[1] });
                 stack.push({ kind: 'EVAL', node: obj });
                 break;
               }
@@ -193217,6 +193495,65 @@ function staticValue(rootNode, env) {
           } else {
             popFrame(null);
           }
+        }
+        break;
+      }
+
+      case 'CALL_URI_ENCODE': {
+        const r = result;
+        if (r && r.values && r.values.length <= MAX_STATIC_VALUES &&
+            r.values.every(v => typeof v !== 'symbol')) {
+          const fn = frame.fnName === 'encodeURI' ? encodeURI : encodeURIComponent;
+          const out = [];
+          let ok = true;
+          for (let i = 0; i < r.values.length; i++) {
+            try {
+              const enc = fn(String(r.values[i]));
+              if (out.indexOf(enc) < 0) out.push(enc);
+            } catch (_) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) { popFrame({ values: out }); break; }
+        }
+        popFrame(frame.fnName === 'encodeURIComponent' ? { plain: true, type: 'string' } : null);
+        break;
+      }
+
+      case 'CALL_STR_REPLACE': {
+        if (frame.phase === 'recv') {
+          if (!result || !result.values || !result.values.every(v => typeof v === 'string')) {
+            popFrame(null);
+            break;
+          }
+          frame.recvVals = result.values;
+          frame.phase = 'arg0';
+          stack.push({ kind: 'EVAL', node: frame.arg0 });
+        } else if (frame.phase === 'arg0') {
+          if (!result || !result.values || !result.values.every(v => typeof v === 'string')) {
+            popFrame(null);
+            break;
+          }
+          frame.searchVals = result.values;
+          frame.phase = 'arg1';
+          stack.push({ kind: 'EVAL', node: frame.arg1 });
+        } else {
+          if (!result || !result.values || !result.values.every(v => typeof v === 'string') ||
+              frame.recvVals.length * frame.searchVals.length * result.values.length > MAX_STATIC_VALUES) {
+            popFrame(null);
+            break;
+          }
+          const out = [];
+          for (const rv of frame.recvVals) {
+            for (const sv of frame.searchVals) {
+              for (const rep of result.values) {
+                const next = rv.replace(sv, rep);
+                if (out.indexOf(next) < 0) out.push(next);
+              }
+            }
+          }
+          popFrame({ values: out });
         }
         break;
       }

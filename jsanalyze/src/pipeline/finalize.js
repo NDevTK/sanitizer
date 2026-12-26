@@ -12,6 +12,7 @@ const { REASONS } = require('../assumptions.js');
 const { deepFreeze } = require('../immutable.js');
 const D = require('../domain.js');
 const { overlayEntries } = D;
+const SMT = require('../smt.js');
 const HTML = require('../html/tree-builder.js');
 const ValueView = require('../value-view.js');
 const {
@@ -542,31 +543,138 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   }
 }
 
+const DYN_HTML_SLOT = '\u0007JSA_DYN_SLOT\u0007';
+const LOCKED_DYN_HTML_ORIGIN_RE = /^(?:(?:data|blob|filesystem|mediastream):|(?:(?:https?|wss?|ftp):)?\/\/[^/?#\\@\u0000-\u0020]+[/?#])/i;
+
+function lockedOriginPrefixBeforeSlot(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const idx = rawUrl.indexOf(DYN_HTML_SLOT);
+  if (idx < 0) return rawUrl;
+  const cleaned = rawUrl.slice(0, idx)
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+/, '');
+  return LOCKED_DYN_HTML_ORIGIN_RE.test(cleaned) ? cleaned : null;
+}
+
 function collectDynamicHtmlWriteResources(trace) {
   const hr = trace && trace.htmlResources;
   if (!hr) return;
+  const seenDirKeys = new Set();
+  for (let i = 0; i < hr.directives.length; i++) {
+    const d = hr.directives[i];
+    if (d) seenDirKeys.add(d.directive + '|' + d.url + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : ''));
+  }
+  const ingestDynamicTemplate = (parts, isFragment, site, sourceLabel) => {
+    if (!Array.isArray(parts) || parts.length === 0) return;
+    let hasHtmlTag = false;
+    let synthetic = '';
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (typeof part === 'string') {
+        if (part.indexOf('<') >= 0) hasHtmlTag = true;
+        synthetic += part;
+      } else {
+        synthetic += DYN_HTML_SLOT;
+      }
+    }
+    if (!hasHtmlTag) return;
+    const file = (site && site.file) || '<dynamic>';
+    const tokens = HTML.tokenize(synthetic, { context: isFragment ? 'div' : '#document' });
+    const tmpHr = {
+      directives: [],
+      cssTexts: [],
+      hasInlineScript: false,
+      hasInlineStyle: false,
+      hasInlineHandler: false,
+      hasJavascriptUrl: false,
+      hasSrcdoc: false,
+    };
+    collectHtmlResources(file, tokens, tmpHr, {
+      isFragment,
+      siteOverride: site || null,
+      sourceLabel,
+    });
+    if (tmpHr.hasInlineScript) hr.hasInlineScript = true;
+    if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
+    if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
+    if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
+    if (tmpHr.hasSrcdoc) hr.hasSrcdoc = true;
+    for (let i = 0; i < tmpHr.directives.length; i++) {
+      const d = tmpHr.directives[i];
+      if (!d || typeof d.url !== 'string') continue;
+      const safeUrl = lockedOriginPrefixBeforeSlot(d.url);
+      if (!safeUrl) continue;
+      const dk = d.directive + '|' + safeUrl + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
+      if (seenDirKeys.has(dk)) continue;
+      seenDirKeys.add(dk);
+      hr.directives.push(safeUrl === d.url ? d : {
+        directive: d.directive,
+        url: safeUrl,
+        site: d.site,
+        source: d.source,
+      });
+    }
+    for (let i = 0; i < tmpHr.cssTexts.length; i++) {
+      const c = tmpHr.cssTexts[i];
+      if (c && typeof c.css === 'string' && c.css.indexOf(DYN_HTML_SLOT) < 0) {
+        hr.cssTexts.push(c);
+      }
+    }
+  };
   const ingestHtmlValue = (val, isFragment, site, sourceLabel, preTokenizedStr, preTokens) => {
     if (!val) {
       hr.hasDynamicHtmlWrite = true;
       return;
     }
     const prims = ValueView.concretePrimitives(val);
-    if (!prims.complete) {
-      hr.hasDynamicHtmlWrite = true;
+    if (prims.complete) {
+      const file = (site && site.file) || '<dynamic>';
+      for (let i = 0; i < prims.values.length; i++) {
+        const x = prims.values[i];
+        if (typeof x !== 'string' || !x) continue;
+        const tokens = (preTokens && preTokenizedStr === x && isFragment)
+          ? preTokens
+          : HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
+        collectHtmlResources(file, tokens, hr, {
+          isFragment,
+          siteOverride: site || null,
+          sourceLabel,
+        });
+      }
       return;
     }
+    hr.hasDynamicHtmlWrite = true;
+    const vars = D.disjunctVariants(val);
     const file = (site && site.file) || '<dynamic>';
-    for (let i = 0; i < prims.values.length; i++) {
-      const x = prims.values[i];
-      if (typeof x !== 'string' || !x) continue;
-      const tokens = (preTokens && preTokenizedStr === x && isFragment)
-        ? preTokens
-        : HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
-      collectHtmlResources(file, tokens, hr, {
-        isFragment,
-        siteOverride: site || null,
-        sourceLabel,
-      });
+    for (let vi = 0; vi < vars.length; vi++) {
+      const vr = vars[vi];
+      if (!vr) continue;
+      const vPrims = ValueView.concretePrimitives(vr);
+      if (vPrims.complete) {
+        for (let i = 0; i < vPrims.values.length; i++) {
+          const x = vPrims.values[i];
+          if (typeof x !== 'string' || !x) continue;
+          const tokens = HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
+          collectHtmlResources(file, tokens, hr, {
+            isFragment,
+            siteOverride: site || null,
+            sourceLabel,
+          });
+        }
+        continue;
+      }
+      const pat = ValueView.concatPattern(vr);
+      if (pat && Array.isArray(pat.parts) && pat.parts.length > 0) {
+        ingestDynamicTemplate(pat.parts, isFragment, site, sourceLabel);
+        continue;
+      }
+      const fExpr = ValueView.formulaExpr(vr);
+      if (fExpr) {
+        const prefix = SMT.extractStaticPrefix(fExpr);
+        if (prefix && prefix.indexOf('<') >= 0) {
+          ingestDynamicTemplate([prefix, null], isFragment, site, sourceLabel);
+        }
+      }
     }
   };
 

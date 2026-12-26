@@ -1264,6 +1264,50 @@ const tests = [
         'first inline script must not inherit taint from second script: ' + JSON.stringify(conv.diagnostics));
     },
   },
+  {
+    name: 'dom-convert project: passing trace.files with fetched remote URLs deduplicates vendored scripts without leaking https:// keys',
+    fn: async () => {
+      const api = require('../index.js');
+      const html = '<!doctype html><html><head><script src="https://cdn.example/lib.js"></script></head><body><div id="out"></div></body></html>';
+      const libSrc = 'window.paint = function(el){ el.innerHTML = "<span>ok</span>"; };';
+      const loadExternal = async (u) => u === 'https://cdn.example/lib.js' ? libSrc : null;
+      const trace = await api.analyze({ 'index.html': html }, { z3: false, loadExternal });
+      assert(typeof trace.files['https://cdn.example/lib.js'] === 'string', 'trace.files contains fetched remote key');
+      const res = await dc.convertProjectDetailed(trace.files, { z3: false, trace });
+      const remoteKeys = Object.keys(res.files).filter(k => /^https?:\/\//i.test(k));
+      assertEqual(remoteKeys.length, 0, 'must not emit duplicate remote URL keys: ' + JSON.stringify(remoteKeys));
+      assert(res.files['external/cdn.example/lib.js'], 'external script vendored to local external/ path');
+      assert(!res.files['external/cdn.example/lib.js'].includes('.innerHTML'),
+        'vendored script innerHTML rewritten: ' + res.files['external/cdn.example/lib.js']);
+    },
+  },
+  {
+    name: 'dom-convert js: single-assignment local HTML concat binding with encodeURI/replace and unquoted location.origin converts to safe DOM',
+    fn: async () => {
+      const src = [
+        'addEventListener("load", function() {',
+        '  var t = encodeURI("Check out app %26 more").replace("%25", "%"),',
+        '      e = "<iframe frameborder=0 ",',
+        '      a = "></iframe>",',
+        '      r = "class=btn ",',
+        '      n = "src=https://gh.example/btn?type=",',
+        '      l = "src=https://tw.example/share?url=",',
+        '      c = e + r + n + "star" + a + e + r + l + location.origin + "/&amp;text=" + t + a,',
+        '      m = document.getElementById("social");',
+        '  if (m) m.innerHTML = c;',
+        '});',
+      ].join('\n');
+      const trace = await analyze({ 'home.js': src }, { z3: false });
+      const res = dc.convertJsFileDetailed(src, trace, 'home.js');
+      assert(!res.code.includes('.innerHTML'), 'innerHTML must be rewritten: ' + res.code);
+      assert(res.code.includes('document.createElement("iframe")'), 'iframe elements created via DOM API');
+      assert(res.code.includes('__safeNav('), 'untrusted location.origin iframe src guarded with __safeNav');
+      assert(!res.diagnostics.some(d => d.kind === 'unconverted'),
+        'no unconverted diagnostics expected: ' + JSON.stringify(res.diagnostics));
+      const postTrace = await analyze({ 'home.js': res.code }, { z3: false });
+      assertEqual(postTrace.taintFlows.length, 0, 'converted code must have 0 taint flows');
+    },
+  },
 ];
 
 module.exports = { tests };

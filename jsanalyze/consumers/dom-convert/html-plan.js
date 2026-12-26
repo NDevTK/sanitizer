@@ -1032,6 +1032,108 @@ function isStringExpr(fc, rootNode) {
 // opt.mode says how the consumer of the whole expression converts a
 // non-string value: 'value' (an `innerHTML` setter: null → ""), 'join'
 // (`Array.prototype.join`: null and undefined → ""), 'concat' (the value is
+const LOCATION_READONLY_PROPS = new Set([
+  'origin', 'href', 'pathname', 'search', 'hash', 'host', 'hostname', 'protocol', 'port',
+]);
+
+function isUnconditionalDeclBefore(binding, useNode) {
+  if (!binding || !binding.declarator || !binding.initNode || !binding.scope || !binding.scope.node) return false;
+  if (binding.kind !== 'const' && binding.kind !== 'let' && binding.kind !== 'var') return false;
+  if (!AST.isSingleAssignment(binding)) return false;
+  if (typeof binding.declarator.end !== 'number' || typeof useNode.start !== 'number') return false;
+  if (binding.declarator.end >= useNode.start) return false;
+  const sn = binding.scope.node;
+  if (useNode.start < sn.start || useNode.end > sn.end) return false;
+  const body = (sn.type === 'Program' || sn.type === 'BlockStatement')
+    ? sn.body
+    : (sn.body && sn.body.type === 'BlockStatement' ? sn.body.body : null);
+  if (!Array.isArray(body)) return false;
+  for (let i = 0; i < body.length; i++) {
+    const st = body[i];
+    if (!st || st.type !== 'VariableDeclaration') continue;
+    const decls = st.declarations || [];
+    for (let di = 0; di < decls.length; di++) {
+      if (decls[di] === binding.declarator) return true;
+    }
+  }
+  return false;
+}
+
+function canInlineHtmlTemplateBinding(fc, binding, useNode) {
+  if (!isUnconditionalDeclBefore(binding, useNode)) return false;
+  const init = binding.initNode;
+  const isConcatShape =
+    (init.type === 'BinaryExpression' && init.operator === '+' && isStringExpr(fc, init)) ||
+    init.type === 'TemplateLiteral' ||
+    (init.type === 'CallExpression' && !!matchArrayLiteralJoin(fc, init));
+  if (!isConcatShape) return false;
+  let hasHtmlLit = false;
+  const stack = [init];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    if (n.type === 'Literal') {
+      if (n.regex) return false;
+      if (typeof n.value === 'string' && n.value.indexOf('<') >= 0) hasHtmlLit = true;
+      continue;
+    }
+    if (n.type === 'BinaryExpression') {
+      if (n.operator !== '+') return false;
+      stack.push(n.right, n.left);
+      continue;
+    }
+    if (n.type === 'TemplateLiteral') {
+      const qs = n.quasis || [];
+      for (let i = 0; i < qs.length; i++) {
+        const ck = qs[i] && qs[i].value ? qs[i].value.cooked : '';
+        if (typeof ck === 'string' && ck.indexOf('<') >= 0) hasHtmlLit = true;
+      }
+      const ex = n.expressions || [];
+      for (let i = 0; i < ex.length; i++) stack.push(ex[i]);
+      continue;
+    }
+    if (n.type === 'CallExpression') {
+      const aj = matchArrayLiteralJoin(fc, n);
+      if (!aj) return false;
+      if (aj.sep && aj.sep.indexOf('<') >= 0) hasHtmlLit = true;
+      for (let i = 0; i < aj.elements.length; i++) {
+        if (aj.elements[i] != null) stack.push(aj.elements[i]);
+      }
+      continue;
+    }
+    if (n.type === 'Identifier') {
+      const rb = fc.scopes.resolve(n);
+      if (!rb) {
+        if (n.name === 'undefined') continue;
+        return false;
+      }
+      if (!AST.isSingleAssignment(rb)) return false;
+      if (rb.kind !== 'param' && !isUnconditionalDeclBefore(rb, binding.declarator)) return false;
+      const sv = HtmlTemplates.staticValue(n, fc.staticEnv);
+      if (sv && sv.values && sv.values.length === 1 && typeof sv.values[0] === 'string' &&
+          sv.values[0].indexOf('<') >= 0) {
+        hasHtmlLit = true;
+      }
+      continue;
+    }
+    if (n.type === 'MemberExpression') {
+      if (n.computed || n.optional) return false;
+      if (n.object && n.object.type === 'Identifier' && n.object.name === 'location' &&
+          fc.scopes.resolve(n.object) === null &&
+          n.property && n.property.type === 'Identifier' &&
+          LOCATION_READONLY_PROPS.has(n.property.name)) {
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return hasHtmlLit;
+}
+
 // concatenated) or 'arg' (a DOMString argument: ToString).
 // Pieces below the top level are always in a concatenation.
 function flattenHtmlExpr(fc, root, opt) {
@@ -1163,18 +1265,27 @@ function flattenHtmlExpr(fc, root, opt) {
         }
       }
     }
-    // A name bound once to a constant is part of the static template.
+    // A name bound once to a constant (or a pure single-assignment local
+    // HTML template concatenation) is part of the static template.
     if (node.type === 'Identifier') {
       const sv = HtmlTemplates.staticValue(node, fc.staticEnv);
       if (sv && sv.values && sv.values.length === 1) {
         const v = sv.values[0];
         // Only when the constant carries characters that mean something to
-        // the HTML tokenizer; a plain word stays an ordinary text piece.
-        if (typeof v === 'string' && /[<&"'`]/.test(v)) {
+        // the HTML tokenizer (tags, entities, quotes, or attribute `=`);
+        // a plain word stays an ordinary text/attribute expression.
+        if (typeof v === 'string' && /[<>&"'`=]/.test(v)) {
           pushLit(v);
           continue;
         }
         if ((v === null || v === undefined) && top && mode !== 'concat' && mode !== 'arg') { pushLit(nullText(top, v)); continue; }
+      }
+      if (fc.scopes) {
+        const b = fc.scopes.resolve(node);
+        if (b && canInlineHtmlTemplateBinding(fc, b, node)) {
+          stack.push({ node: b.initNode, hint, top });
+          continue;
+        }
       }
     }
     out.push({ k: 'dyn', node, hint, coerce: sub });
@@ -1328,9 +1439,13 @@ function buildTemplateCore(fc, parts, K) {
         }
         if (w.w === 'attr' && w.quoted == null) {
           const sv = p.sv;
-          const ok = sv && (sv.values
+          const isOrigin = !!(p.node && p.node.type === 'MemberExpression' && !p.node.computed && !p.node.optional &&
+            p.node.object && p.node.object.type === 'Identifier' && p.node.object.name === 'location' &&
+            fc.scopes && fc.scopes.resolve(p.node.object) === null &&
+            p.node.property && p.node.property.type === 'Identifier' && p.node.property.name === 'origin');
+          const ok = isOrigin || (sv && (sv.values
             ? sv.values.every(v => UNQUOTED_ATTR_SAFE_RE.test(String(v)))
-            : (sv.type === 'number' || sv.type === 'boolean' || sv.type === 'bigint'));
+            : (sv.type === 'number' || sv.type === 'boolean' || sv.type === 'bigint')));
           if (!ok) return fail('dynamic piece in an unquoted attribute value', 'dynamic-unquoted-attribute');
         }
         if (w.w === 'comment') {

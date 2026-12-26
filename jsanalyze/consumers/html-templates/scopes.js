@@ -591,6 +591,9 @@ function staticValue(rootNode, env) {
                   popFrame({ plain: true, type: 'number' });
                 } else if (PLAIN_STRING_CALLS.has(callee.name)) {
                   popFrame({ plain: true, type: 'string' });
+                } else if ((callee.name === 'encodeURI' || callee.name === 'encodeURIComponent') && node.arguments.length === 1) {
+                  replaceTop({ kind: 'CALL_URI_ENCODE', fnName: callee.name });
+                  stack.push({ kind: 'EVAL', node: node.arguments[0] });
                 } else if (callee.name === 'String' && node.arguments.length === 1) {
                   replaceTop({ kind: 'CALL_STRING' });
                   stack.push({ kind: 'EVAL', node: node.arguments[0] });
@@ -695,6 +698,11 @@ function staticValue(rootNode, env) {
               }
               if (m && PLAIN_RESULT_NUMBER_METHODS.has(m)) {
                 replaceTop({ kind: 'CALL_NUM_METHOD' });
+                stack.push({ kind: 'EVAL', node: obj });
+                break;
+              }
+              if (m === 'replace' && node.arguments.length === 2) {
+                replaceTop({ kind: 'CALL_STR_REPLACE', phase: 'recv', arg0: node.arguments[0], arg1: node.arguments[1] });
                 stack.push({ kind: 'EVAL', node: obj });
                 break;
               }
@@ -815,6 +823,65 @@ function staticValue(rootNode, env) {
           } else {
             popFrame(null);
           }
+        }
+        break;
+      }
+
+      case 'CALL_URI_ENCODE': {
+        const r = result;
+        if (r && r.values && r.values.length <= MAX_STATIC_VALUES &&
+            r.values.every(v => typeof v !== 'symbol')) {
+          const fn = frame.fnName === 'encodeURI' ? encodeURI : encodeURIComponent;
+          const out = [];
+          let ok = true;
+          for (let i = 0; i < r.values.length; i++) {
+            try {
+              const enc = fn(String(r.values[i]));
+              if (out.indexOf(enc) < 0) out.push(enc);
+            } catch (_) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) { popFrame({ values: out }); break; }
+        }
+        popFrame(frame.fnName === 'encodeURIComponent' ? { plain: true, type: 'string' } : null);
+        break;
+      }
+
+      case 'CALL_STR_REPLACE': {
+        if (frame.phase === 'recv') {
+          if (!result || !result.values || !result.values.every(v => typeof v === 'string')) {
+            popFrame(null);
+            break;
+          }
+          frame.recvVals = result.values;
+          frame.phase = 'arg0';
+          stack.push({ kind: 'EVAL', node: frame.arg0 });
+        } else if (frame.phase === 'arg0') {
+          if (!result || !result.values || !result.values.every(v => typeof v === 'string')) {
+            popFrame(null);
+            break;
+          }
+          frame.searchVals = result.values;
+          frame.phase = 'arg1';
+          stack.push({ kind: 'EVAL', node: frame.arg1 });
+        } else {
+          if (!result || !result.values || !result.values.every(v => typeof v === 'string') ||
+              frame.recvVals.length * frame.searchVals.length * result.values.length > MAX_STATIC_VALUES) {
+            popFrame(null);
+            break;
+          }
+          const out = [];
+          for (const rv of frame.recvVals) {
+            for (const sv of frame.searchVals) {
+              for (const rep of result.values) {
+                const next = rv.replace(sv, rep);
+                if (out.indexOf(next) < 0) out.push(next);
+              }
+            }
+          }
+          popFrame({ values: out });
         }
         break;
       }
