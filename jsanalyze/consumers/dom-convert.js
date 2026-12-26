@@ -472,7 +472,39 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const fromRef = vendorUrlByPath[curPath] || curPath;
       const curDir = dirOf(curPath);
       const specEdits = [];
-      for (const imp of AST.scanModuleSpecifiers(src, curPath)) {
+      let specs = null;
+      const parsedMod = parseFileOnce(src, curPath);
+      if (parsedMod && parsedMod.ast && Array.isArray(parsedMod.ast.body)) {
+        specs = [];
+        const pushLitSpec = (lit) => {
+          if (lit && lit.type === 'Literal' && typeof lit.value === 'string' &&
+              typeof lit.start === 'number' && typeof lit.end === 'number') {
+            specs.push({
+              spec: lit.value,
+              specStart: lit.start,
+              specEnd: lit.end,
+              quote: src[lit.start] === "'" ? "'" : '"',
+            });
+          }
+        };
+        const body = parsedMod.ast.body;
+        for (let bi = 0; bi < body.length; bi++) {
+          const st = body[bi];
+          if (!st) continue;
+          if ((st.type === 'ImportDeclaration' || st.type === 'ExportNamedDeclaration' ||
+               st.type === 'ExportAllDeclaration') && st.source) {
+            pushLitSpec(st.source);
+          }
+        }
+        if (/\bimport\s*\(/.test(src)) {
+          AST.traverse(parsedMod.ast, (nd) => {
+            if (nd.type === 'ImportExpression' && nd.source) pushLitSpec(nd.source);
+          });
+        }
+      } else {
+        specs = AST.scanModuleSpecifiers(src, curPath);
+      }
+      for (const imp of specs) {
         const spec = imp.spec;
         if (!spec) continue;
         // Skip already-present local relative imports when `curPath` is local.
@@ -499,11 +531,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
             vendoredDepsByFile[curPath].push(depVendorPath);
           }
           const relSpec = relativePathBetween(curDir, depVendorPath, true);
-          specEdits.push({
-            start: imp.specStart,
-            end: imp.specEnd,
-            replacement: imp.quote === "'" ? jsSingleQuote(relSpec) : JSON.stringify(relSpec),
-          });
+          const replacement = imp.quote === "'" ? jsSingleQuote(relSpec) : JSON.stringify(relSpec);
+          if (src.slice(imp.specStart, imp.specEnd) !== replacement) {
+            specEdits.push({
+              start: imp.specStart,
+              end: imp.specEnd,
+              replacement,
+            });
+          }
         }
       }
       if (specEdits.length > 0) {

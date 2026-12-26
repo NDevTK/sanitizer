@@ -674,12 +674,12 @@ function handlerListenerLines(fc, elVar, attrName, code, E) {
 // --- Conversion sites -----------------------------------------------------------
 
 function detectLineIndent(source, pos) {
-  let lineStart = pos;
-  while (lineStart > 0 && source[lineStart - 1] !== '\n') lineStart--;
+  const nl = pos > 0 ? source.lastIndexOf('\n', pos - 1) : -1;
+  const lineStart = nl < 0 ? 0 : nl + 1;
   let end = lineStart;
   while (end < source.length) {
-    const ch = source[end];
-    if (ch === ' ' || ch === '\t') end++;
+    const ch = source.charCodeAt(end);
+    if (ch === 32 || ch === 9) end++;
     else break;
   }
   return source.slice(lineStart, end);

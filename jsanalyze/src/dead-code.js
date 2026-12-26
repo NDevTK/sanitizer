@@ -22,20 +22,40 @@ const {
   resolveUnitsFromTrace,
 } = require('./unit-ast-helpers.js');
 
+const STATEMENT_TYPES = new Set([
+  'BlockStatement', 'ExpressionStatement', 'IfStatement', 'ReturnStatement',
+  'VariableDeclaration', 'ForStatement', 'ForInStatement', 'ForOfStatement',
+  'WhileStatement', 'DoWhileStatement', 'SwitchStatement', 'SwitchCase',
+  'TryStatement', 'CatchClause', 'ThrowStatement', 'BreakStatement',
+  'ContinueStatement', 'LabeledStatement', 'WithStatement',
+  'DebuggerStatement', 'EmptyStatement', 'ClassDeclaration',
+  'FunctionDeclaration', 'ImportDeclaration', 'ExportNamedDeclaration',
+  'ExportDefaultDeclaration', 'ExportAllDeclaration',
+]);
+
+const REACHABILITY_INDEX_CACHE = new WeakMap();
+
 // Group `trace.reachability` by file, coalescing duplicate entries at the same
-// `(line, col)` so any `'reachable'` observation wins over `'unreachable'`.
+// `(line, col)` so any `'reachable'` observation wins over `'unreachable'`,
+// and pre-sort each file's point array once per Trace.
 function indexTraceReachability(trace) {
-  const byFile = new Map();
-  if (!trace || !(trace.reachability instanceof Map)) return byFile;
+  if (!trace || !(trace.reachability instanceof Map)) {
+    return { byFile: new Map(), countsByUnit: new Map() };
+  }
+  const reachSize = trace.reachability.size;
+  const cached = REACHABILITY_INDEX_CACHE.get(trace);
+  if (cached && cached.size === reachSize) return cached;
+
+  const byFileMaps = new Map();
   for (const [loc, status] of trace.reachability) {
     if (!loc || !loc.file || typeof loc.line !== 'number') continue;
-    let fileMap = byFile.get(loc.file);
+    let fileMap = byFileMaps.get(loc.file);
     if (!fileMap) {
       fileMap = new Map();
-      byFile.set(loc.file, fileMap);
+      byFileMaps.set(loc.file, fileMap);
     }
     const col = typeof loc.col === 'number' ? loc.col : 0;
-    const key = loc.line + ':' + col;
+    const key = (col >= 0 && col < 4194304) ? (loc.line * 4194304 + col) : (loc.line + ':' + col);
     const prev = fileMap.get(key);
     const isReach = status === 'reachable';
     if (!prev) {
@@ -44,10 +64,174 @@ function indexTraceReachability(trace) {
       prev.reachable = true;
     }
   }
-  return byFile;
+  const byFile = new Map();
+  for (const [file, fileMap] of byFileMaps) {
+    const pts = Array.from(fileMap.values());
+    pts.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
+    byFile.set(file, pts);
+  }
+  const entry = { size: reachSize, byFile, countsByUnit: new Map() };
+  REACHABILITY_INDEX_CACHE.set(trace, entry);
+  return entry;
 }
 
-function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
+function computeUnitNodeCounts(tree, points) {
+  const nodeCounts = new Map();
+  if (!points || points.length === 0 || !tree.loc || !tree.loc.start || !tree.loc.end) {
+    return nodeCounts;
+  }
+  const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
+  const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
+  if (rootLo >= rootHi) return nodeCounts;
+
+  const claimed = new Uint8Array(points.length);
+  const dfsNode = [tree];
+  const dfsParentFrame = [-1];
+  const dfsStop = [1];
+  const dfsLo = [rootLo];
+  const dfsHi = [rootHi];
+  const dfsPhase = [0];
+  const dfsReach = [0];
+  const dfsUnreach = [0];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = dfsNode[sp];
+    const pFrame = dfsParentFrame[sp];
+    const stop = dfsStop[sp];
+    const lo = dfsLo[sp];
+    const hi = dfsHi[sp];
+    const phase = dfsPhase[sp];
+    if (phase === 1) {
+      if (node !== tree) {
+        let totR = dfsReach[sp];
+        let totU = dfsUnreach[sp];
+        for (let pi = lo; pi < hi; pi++) {
+          if (claimed[pi]) continue;
+          claimed[pi] = 1;
+          if (points[pi].reachable) totR++;
+          else totU++;
+        }
+        if (totR > 0 || totU > 0) {
+          if (stop === 1 || STATEMENT_TYPES.has(node.type)) {
+            let c = nodeCounts.get(node);
+            if (!c) { c = { reach: totR, unreach: totU }; nodeCounts.set(node, c); }
+            else { c.reach += totR; c.unreach += totU; }
+          }
+          if (!stop && pFrame >= 0) {
+            dfsReach[pFrame] += totR;
+            dfsUnreach[pFrame] += totU;
+          }
+        }
+      }
+      continue;
+    }
+    const curFrame = sp;
+    dfsNode[sp] = node;
+    dfsParentFrame[sp] = pFrame;
+    dfsStop[sp] = stop;
+    dfsLo[sp] = lo;
+    dfsHi[sp] = hi;
+    dfsPhase[sp] = 1;
+    dfsReach[sp] = 0;
+    dfsUnreach[sp] = 0;
+    sp++;
+    const isFn = AST.isFunctionNode(node);
+    const keys = AST.childKeys(node);
+    const pFirst = points[lo];
+    const pLast = points[hi - 1];
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const k = keys[ki];
+      const child = node[k];
+      if (!child || typeof child !== 'object') continue;
+      const stopChild = (isFn && k === 'body') ? 1 : 0;
+      if (Array.isArray(child)) {
+        let arrHi = hi;
+        let prevSLine = 0x7fffffff;
+        let prevSCol = 0x7fffffff;
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const cn = child[ci];
+          if (!cn || typeof cn !== 'object' || typeof cn.type !== 'string' || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+          const s = cn.loc.start;
+          const e = cn.loc.end;
+          const effHi = (e.line < prevSLine || (e.line === prevSLine && e.column < prevSCol)) ? arrHi : hi;
+          if (effHi <= lo) {
+            prevSLine = s.line;
+            prevSCol = s.column;
+            arrHi = lo;
+            continue;
+          }
+          if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+          const pHi = points[effHi - 1];
+          if (s.line > pHi.line || (s.line === pHi.line && s.column > pHi.col)) {
+            prevSLine = s.line;
+            prevSCol = s.column;
+            arrHi = effHi;
+            continue;
+          }
+          const cHi = (e.line > pHi.line || (e.line === pHi.line && e.column >= pHi.col))
+            ? effHi
+            : upperBoundPoint(points, lo, effHi, e.line, e.column);
+          let cLo = cHi;
+          if (cHi > lo) {
+            if (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col)) {
+              cLo = lo;
+            } else {
+              let probe = cHi - 1;
+              let lim = cHi - 5;
+              if (lim < lo) lim = lo;
+              while (probe >= lim) {
+                const pt = points[probe];
+                if (pt.line < s.line || (pt.line === s.line && pt.col < s.column)) break;
+                probe--;
+              }
+              cLo = (probe >= lim) ? (probe + 1) : lowerBoundPoint(points, lo, probe + 1, s.line, s.column);
+            }
+          }
+          prevSLine = s.line;
+          prevSCol = s.column;
+          arrHi = cLo;
+          if (cLo < cHi) {
+            dfsNode[sp] = cn;
+            dfsParentFrame[sp] = curFrame;
+            dfsStop[sp] = stopChild;
+            dfsLo[sp] = cLo;
+            dfsHi[sp] = cHi;
+            dfsPhase[sp] = 0;
+            dfsReach[sp] = 0;
+            dfsUnreach[sp] = 0;
+            sp++;
+          }
+        }
+      } else if (typeof child.type === 'string' && child.loc && child.loc.start && child.loc.end) {
+        const s = child.loc.start;
+        const e = child.loc.end;
+        if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+        if (s.line > pLast.line || (s.line === pLast.line && s.column > pLast.col)) continue;
+        const cLo = (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col))
+          ? lo
+          : lowerBoundPoint(points, lo, hi, s.line, s.column);
+        const cHi = (e.line > pLast.line || (e.line === pLast.line && e.column >= pLast.col))
+          ? hi
+          : upperBoundPoint(points, cLo, hi, e.line, e.column);
+        if (cLo < cHi) {
+          dfsNode[sp] = child;
+          dfsParentFrame[sp] = curFrame;
+          dfsStop[sp] = stopChild;
+          dfsLo[sp] = cLo;
+          dfsHi[sp] = cHi;
+          dfsPhase[sp] = 0;
+          dfsReach[sp] = 0;
+          dfsUnreach[sp] = 0;
+          sp++;
+        }
+      }
+    }
+  }
+  return nodeCounts;
+}
+
+function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
   const findings = [];
   if (!unit.source || unit.source.trim().length === 0) return findings;
   const parsed = AST.parseAndAnalyze(unit.source, unit.file, {
@@ -61,72 +245,26 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
   const reachConfidence = soundness.provablyComplete ? 'provably-dead' : 'assumed-dead';
   const reachBlockingIds = soundness.provablyComplete ? Object.freeze([]) : soundness.blockingIds;
   const isExternal = !!unit.isExternal;
+  const needReach = !!(opts.includeUnreachableFunctions || opts.includeUnreachableBranches);
 
-  const nodeCounts = new Map();
-  const addCount = (node, isReach) => {
-    let c = nodeCounts.get(node);
-    if (!c) { c = { reach: 0, unreach: 0 }; nodeCounts.set(node, c); }
-    if (isReach) c.reach++;
-    else c.unreach++;
-  };
-
-  // Iterative interval-sliced DFS claiming each reachability point by its
-  // exact innermost AST node in O(N log P + P * depth) time.
-  const points = fileReachPoints ? Array.from(fileReachPoints.values()) : [];
-  if (points.length > 0 && tree.loc && tree.loc.start && tree.loc.end) {
-    points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
-    const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
-    const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
-    if (rootLo < rootHi) {
-      const claimed = new Uint8Array(points.length);
-      const dfs = [{ node: tree, lo: rootLo, hi: rootHi, phase: 0 }];
-      while (dfs.length > 0) {
-        const fr = dfs.pop();
-        const node = fr.node;
-        if (fr.phase === 1) {
-          if (node !== tree) {
-            for (let pi = fr.lo; pi < fr.hi; pi++) {
-              if (claimed[pi]) continue;
-              claimed[pi] = 1;
-              const isReach = points[pi].reachable;
-              for (let cur = node; cur; ) {
-                addCount(cur, isReach);
-                const link = scopeInfo.link(cur);
-                if (!link || !link.parent) break;
-                if (AST.isFunctionNode(link.parent) && link.key === 'body') break;
-                cur = link.parent;
-              }
-            }
-          }
-          continue;
-        }
-        dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
-        const keys = AST.childKeys(node);
-        for (let ki = keys.length - 1; ki >= 0; ki--) {
-          const child = node[keys[ki]];
-          if (!child || typeof child !== 'object') continue;
-          if (Array.isArray(child)) {
-            for (let ci = child.length - 1; ci >= 0; ci--) {
-              const cn = child[ci];
-              if (!AST.isAstNode(cn) || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
-              const cLo = lowerBoundPoint(points, fr.lo, fr.hi, cn.loc.start.line, cn.loc.start.column);
-              const cHi = upperBoundPoint(points, cLo, fr.hi, cn.loc.end.line, cn.loc.end.column);
-              if (cLo < cHi) dfs.push({ node: cn, lo: cLo, hi: cHi, phase: 0 });
-            }
-          } else if (AST.isAstNode(child) && child.loc && child.loc.start && child.loc.end) {
-            const cLo = lowerBoundPoint(points, fr.lo, fr.hi, child.loc.start.line, child.loc.start.column);
-            const cHi = upperBoundPoint(points, cLo, fr.hi, child.loc.end.line, child.loc.end.column);
-            if (cLo < cHi) dfs.push({ node: child, lo: cLo, hi: cHi, phase: 0 });
-          }
-        }
-      }
+  let nodeCounts = null;
+  if (needReach && reachIndex) {
+    const cacheKey = unit.file + '\0' + (unit.isModule ? 'm' : 's') + '\0' + unit.source.length;
+    const cachedCounts = reachIndex.countsByUnit.get(cacheKey);
+    if (cachedCounts && cachedCounts.tree === tree) {
+      nodeCounts = cachedCounts.counts;
+    } else {
+      nodeCounts = computeUnitNodeCounts(tree, reachIndex.byFile.get(unit.file));
+      reachIndex.countsByUnit.set(cacheKey, { tree, counts: nodeCounts });
     }
   }
 
-  const getCounts = (n) => nodeCounts.get(n) || { reach: 0, unreach: 0 };
+  const ZERO_COUNTS = { reach: 0, unreach: 0 };
+  const getCounts = (n) => (nodeCounts ? nodeCounts.get(n) : null) || ZERO_COUNTS;
   const isDeadNode = (n) => {
-    const c = getCounts(n);
-    return c.unreach > 0 && c.reach === 0;
+    if (!nodeCounts) return false;
+    const c = nodeCounts.get(n);
+    return !!c && c.unreach > 0 && c.reach === 0;
   };
 
   const coveredNodeSet = new Set();
@@ -156,76 +294,30 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
   };
 
   // Pass 1: Top-down iterative walk for maximal unreachable functions, branches, and statements.
-  const stack = [{ node: tree, parent: null }];
-  while (stack.length > 0) {
-    const fr = stack.pop();
-    const node = fr.node;
-    const parent = fr.parent;
-    if (!AST.isAstNode(node)) continue;
+  if (needReach && nodeCounts && nodeCounts.size > 0) {
+    const stNode = [tree];
+    const stParent = [null];
+    let stSp = 1;
+    while (stSp > 0) {
+      stSp--;
+      const node = stNode[stSp];
+      const parent = stParent[stSp];
+      if (!AST.isAstNode(node)) continue;
 
-    if (AST.isFunctionNode(node) && node.body) {
-      if (opts.includeUnreachableFunctions && isDeadNode(node.body)) {
-        const fnName = inferFunctionName(node, parent);
-        if (node.id) {
-          const b = scopeInfo.resolve(node.id);
-          if (b) deadFnBindings.add(b);
-        } else if (parent && parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
-          const b = scopeInfo.resolve(parent.id);
-          if (b) deadFnBindings.add(b);
-        }
-        pushFinding(
-          'unreachable-function',
-          fnName,
-          fnName ? 'function `' + fnName + '` is never called' : 'anonymous function is never called',
-          reachConfidence,
-          reachBlockingIds,
-          node
-        );
-        coveredNodeSet.add(node);
-        continue;
-      }
-      stack.push({ node: node.body, parent: node });
-      continue;
-    }
-
-    if (opts.includeUnreachableBranches) {
-      if (node.type === 'IfStatement') {
-        const consDead = node.consequent && isDeadNode(node.consequent);
-        const altDead = node.alternate && isDeadNode(node.alternate);
-        if (node.alternate) {
-          if (altDead) {
-            pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
-            coveredNodeSet.add(node.alternate);
-          } else {
-            stack.push({ node: node.alternate, parent: node });
+      if (AST.isFunctionNode(node) && node.body) {
+        if (opts.includeUnreachableFunctions && isDeadNode(node.body)) {
+          const fnName = inferFunctionName(node, parent);
+          if (node.id) {
+            const b = scopeInfo.resolve(node.id);
+            if (b) deadFnBindings.add(b);
+          } else if (parent && parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
+            const b = scopeInfo.resolve(parent.id);
+            if (b) deadFnBindings.add(b);
           }
-        }
-        if (node.consequent) {
-          if (consDead) {
-            pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
-            coveredNodeSet.add(node.consequent);
-          } else {
-            stack.push({ node: node.consequent, parent: node });
-          }
-        }
-        if (node.test) stack.push({ node: node.test, parent: node });
-        continue;
-      }
-
-      if (node.type === 'SwitchCase') {
-        const cons = node.consequent || [];
-        let caseReach = 0;
-        let caseUnreach = 0;
-        for (let ci = 0; ci < cons.length; ci++) {
-          const c = getCounts(cons[ci]);
-          caseReach += c.reach;
-          caseUnreach += c.unreach;
-        }
-        if (cons.length > 0 && caseUnreach > 0 && caseReach === 0) {
           pushFinding(
-            'unreachable-branch',
-            null,
-            node.test ? '`switch` case branch is never reached' : '`switch` default branch is never reached',
+            'unreachable-function',
+            fnName,
+            fnName ? 'function `' + fnName + '` is never called' : 'anonymous function is never called',
             reachConfidence,
             reachBlockingIds,
             node
@@ -233,52 +325,121 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
           coveredNodeSet.add(node);
           continue;
         }
-      }
-
-      if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
-        pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
-        coveredNodeSet.add(node);
+        stNode[stSp] = node.body;
+        stParent[stSp] = node;
+        stSp++;
         continue;
       }
 
-      if ((node.type === 'WhileStatement' || node.type === 'ForStatement' ||
-           node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
-          node.body && isDeadNode(node.body)) {
-        pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
-        coveredNodeSet.add(node.body);
-        if (node.init) stack.push({ node: node.init, parent: node });
-        if (node.test) stack.push({ node: node.test, parent: node });
-        if (node.right) stack.push({ node: node.right, parent: node });
-        continue;
-      }
-    }
-
-    if (opts.includeUnreachableBranches &&
-        (node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase')) {
-      const list = node.type === 'SwitchCase' ? (node.consequent || []) : (node.body || []);
-      for (let i = list.length - 1; i >= 0; i--) {
-        const stmt = list[i];
-        if (!AST.isAstNode(stmt)) continue;
-        if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
-          pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
-          coveredNodeSet.add(stmt);
+      if (opts.includeUnreachableBranches) {
+        if (node.type === 'IfStatement') {
+          const consDead = node.consequent && isDeadNode(node.consequent);
+          const altDead = node.alternate && isDeadNode(node.alternate);
+          if (node.alternate) {
+            if (altDead) {
+              pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
+              coveredNodeSet.add(node.alternate);
+            } else {
+              stNode[stSp] = node.alternate;
+              stParent[stSp] = node;
+              stSp++;
+            }
+          }
+          if (node.consequent) {
+            if (consDead) {
+              pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
+              coveredNodeSet.add(node.consequent);
+            } else {
+              stNode[stSp] = node.consequent;
+              stParent[stSp] = node;
+              stSp++;
+            }
+          }
+          if (node.test) {
+            stNode[stSp] = node.test;
+            stParent[stSp] = node;
+            stSp++;
+          }
           continue;
         }
-        stack.push({ node: stmt, parent: node });
-      }
-      continue;
-    }
 
-    const keys = AST.childKeys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const child = node[keys[ki]];
-      if (!child || typeof child !== 'object') continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          if (AST.isAstNode(child[ci])) stack.push({ node: child[ci], parent: node });
+        if (node.type === 'SwitchCase') {
+          const cons = node.consequent || [];
+          let caseReach = 0;
+          let caseUnreach = 0;
+          for (let ci = 0; ci < cons.length; ci++) {
+            const c = getCounts(cons[ci]);
+            caseReach += c.reach;
+            caseUnreach += c.unreach;
+          }
+          if (cons.length > 0 && caseUnreach > 0 && caseReach === 0) {
+            pushFinding(
+              'unreachable-branch',
+              null,
+              node.test ? '`switch` case branch is never reached' : '`switch` default branch is never reached',
+              reachConfidence,
+              reachBlockingIds,
+              node
+            );
+            coveredNodeSet.add(node);
+            continue;
+          }
         }
-      } else if (AST.isAstNode(child)) {
-        stack.push({ node: child, parent: node });
+
+        if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
+          pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
+          coveredNodeSet.add(node);
+          continue;
+        }
+
+        if ((node.type === 'WhileStatement' || node.type === 'ForStatement' ||
+             node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
+            node.body && isDeadNode(node.body)) {
+          pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
+          coveredNodeSet.add(node.body);
+          if (node.init) { stNode[stSp] = node.init; stParent[stSp] = node; stSp++; }
+          if (node.test) { stNode[stSp] = node.test; stParent[stSp] = node; stSp++; }
+          if (node.right) { stNode[stSp] = node.right; stParent[stSp] = node; stSp++; }
+          continue;
+        }
+      }
+
+      if (opts.includeUnreachableBranches &&
+          (node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase')) {
+        const list = node.type === 'SwitchCase' ? (node.consequent || []) : (node.body || []);
+        for (let i = list.length - 1; i >= 0; i--) {
+          const stmt = list[i];
+          if (!AST.isAstNode(stmt)) continue;
+          if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
+            pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
+            coveredNodeSet.add(stmt);
+            continue;
+          }
+          stNode[stSp] = stmt;
+          stParent[stSp] = node;
+          stSp++;
+        }
+        continue;
+      }
+
+      const keys = AST.childKeys(node);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const child = node[keys[ki]];
+        if (!child || typeof child !== 'object') continue;
+        if (Array.isArray(child)) {
+          for (let ci = child.length - 1; ci >= 0; ci--) {
+            const c = child[ci];
+            if (c && typeof c === 'object' && typeof c.type === 'string') {
+              stNode[stSp] = c;
+              stParent[stSp] = node;
+              stSp++;
+            }
+          }
+        } else if (typeof child.type === 'string') {
+          stNode[stSp] = child;
+          stParent[stSp] = node;
+          stSp++;
+        }
       }
     }
   }
@@ -378,13 +539,14 @@ function deadCode(trace, options) {
   }
   const opts = normalizeOptions(options);
   const soundness = computeSoundness(trace);
-  const byFile = indexTraceReachability(trace);
+  const needReach = !!(opts.includeUnreachableFunctions || opts.includeUnreachableBranches);
+  const reachIndex = needReach ? indexTraceReachability(trace) : null;
   const units = resolveUnitsFromTrace(trace, opts);
 
   const findings = [];
   for (let i = 0; i < units.length; i++) {
     const unit = units[i];
-    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts, trace);
+    const unitFindings = analyzeUnit(unit, reachIndex, soundness, opts, trace);
     for (let j = 0; j < unitFindings.length; j++) findings.push(unitFindings[j]);
   }
 

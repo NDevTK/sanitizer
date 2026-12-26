@@ -119,24 +119,28 @@ function isAstNode(v) {
   return !!v && typeof v === 'object' && typeof v.type === 'string';
 }
 
-// traverse(root, enter, leave?) — iterative pre/post-order walk using flat
-// parallel stacks and static ESTree child-key lookup (zero per-node frame
-// objects or `Object.keys` allocations). `enter` may return false to skip a
-// node's children.
+// traverse(root, enter, leave?) — iterative pre/post-order walk using cursor-
+// indexed flat parallel stacks and direct static ESTree child-key lookup (zero
+// per-node frame objects, zero `.push()`/`.pop()` length churn, and immediate
+// post-order `leave` on leaf / skipped nodes). `enter` may return false to
+// skip a node's children.
 function traverse(root, enter, leave) {
   if (!isAstNode(root)) return;
   const nodeStack = [root];
   const parentStack = [null];
   const keyStack = [null];
   const idxStack = [-1];
+  let sp = 1;
   if (!leave) {
-    while (nodeStack.length > 0) {
-      const node = nodeStack.pop();
-      const parent = parentStack.pop();
-      const key = keyStack.pop();
-      const index = idxStack.pop();
+    while (sp > 0) {
+      sp--;
+      const node = nodeStack[sp];
+      const parent = parentStack[sp];
+      const key = keyStack[sp];
+      const index = idxStack[sp];
       if (enter(node, parent, key, index) === false) continue;
-      const keys = childKeys(node);
+      let keys = ESTREE_CHILD_KEYS[node.type];
+      if (keys === undefined) keys = childKeys(node);
       for (let ki = keys.length - 1; ki >= 0; ki--) {
         const k = keys[ki];
         const child = node[k];
@@ -144,64 +148,85 @@ function traverse(root, enter, leave) {
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
             const elem = child[ci];
-            if (isAstNode(elem)) {
-              nodeStack.push(elem);
-              parentStack.push(node);
-              keyStack.push(k);
-              idxStack.push(ci);
+            if (elem && typeof elem === 'object' && typeof elem.type === 'string') {
+              nodeStack[sp] = elem;
+              parentStack[sp] = node;
+              keyStack[sp] = k;
+              idxStack[sp] = ci;
+              sp++;
             }
           }
-        } else if (isAstNode(child)) {
-          nodeStack.push(child);
-          parentStack.push(node);
-          keyStack.push(k);
-          idxStack.push(-1);
+        } else if (typeof child.type === 'string') {
+          nodeStack[sp] = child;
+          parentStack[sp] = node;
+          keyStack[sp] = k;
+          idxStack[sp] = -1;
+          sp++;
         }
       }
     }
     return;
   }
   const phaseStack = [0];
-  while (nodeStack.length > 0) {
-    const node = nodeStack.pop();
-    const parent = parentStack.pop();
-    const key = keyStack.pop();
-    const index = idxStack.pop();
-    const phase = phaseStack.pop();
+  while (sp > 0) {
+    sp--;
+    const node = nodeStack[sp];
+    const parent = parentStack[sp];
+    const key = keyStack[sp];
+    const index = idxStack[sp];
+    const phase = phaseStack[sp];
     if (phase === 1) {
       leave(node, parent, key, index);
       continue;
     }
     const descend = enter(node, parent, key, index);
-    nodeStack.push(node);
-    parentStack.push(parent);
-    keyStack.push(key);
-    idxStack.push(index);
-    phaseStack.push(1);
-    if (descend === false) continue;
-    const keys = childKeys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
+    if (descend === false) {
+      leave(node, parent, key, index);
+      continue;
+    }
+    let keys = ESTREE_CHILD_KEYS[node.type];
+    if (keys === undefined) keys = childKeys(node);
+    const klen = keys.length;
+    if (klen === 0) {
+      leave(node, parent, key, index);
+      continue;
+    }
+    const leaveSlot = sp;
+    nodeStack[sp] = node;
+    parentStack[sp] = parent;
+    keyStack[sp] = key;
+    idxStack[sp] = index;
+    phaseStack[sp] = 1;
+    sp++;
+    const afterLeave = sp;
+    for (let ki = klen - 1; ki >= 0; ki--) {
       const k = keys[ki];
       const child = node[k];
       if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const elem = child[ci];
-          if (isAstNode(elem)) {
-            nodeStack.push(elem);
-            parentStack.push(node);
-            keyStack.push(k);
-            idxStack.push(ci);
-            phaseStack.push(0);
+          if (elem && typeof elem === 'object' && typeof elem.type === 'string') {
+            nodeStack[sp] = elem;
+            parentStack[sp] = node;
+            keyStack[sp] = k;
+            idxStack[sp] = ci;
+            phaseStack[sp] = 0;
+            sp++;
           }
         }
-      } else if (isAstNode(child)) {
-        nodeStack.push(child);
-        parentStack.push(node);
-        keyStack.push(k);
-        idxStack.push(-1);
-        phaseStack.push(0);
+      } else if (typeof child.type === 'string') {
+        nodeStack[sp] = child;
+        parentStack[sp] = node;
+        keyStack[sp] = k;
+        idxStack[sp] = -1;
+        phaseStack[sp] = 0;
+        sp++;
       }
+    }
+    if (sp === afterLeave) {
+      sp = leaveSlot;
+      leave(node, parent, key, index);
     }
   }
 }
@@ -238,11 +263,27 @@ function hasUseStrictDirective(body) {
 
 const SCOPE_INFO_CACHE = new WeakMap();
 const TRACE_PARSED_UNIT_CACHE = new WeakMap();
+const TRACE_RAW_AST_CACHE = new WeakMap();
 
-// Parse `source` (via non-throwing `tryParse`) and compute its lexical
-// `analyzeScopes(ast)`, memoizing per `(trace, sourceType, source)` in a
-// Trace-scoped `WeakMap` so `deadCode`, `attackerSlice`, and `domConvert`
-// sharing the same Trace parse and scope-analyze each file at most once.
+// Register an unmodified AST already parsed by `analyze()` for `trace` so
+// `parseAndAnalyze` skips reparsing the exact same JS source.
+function registerTraceAst(trace, source, sourceType, ast) {
+  if (!trace || typeof trace !== 'object' || typeof source !== 'string' || !ast) return;
+  const st = sourceType === 'module' ? 'module' : 'script';
+  let perTrace = TRACE_RAW_AST_CACHE.get(trace);
+  if (!perTrace) {
+    perTrace = { script: new Map(), module: new Map() };
+    TRACE_RAW_AST_CACHE.set(trace, perTrace);
+  }
+  const bucket = st === 'module' ? perTrace.module : perTrace.script;
+  if (!bucket.has(source)) bucket.set(source, ast);
+}
+
+// Parse `source` (via non-throwing `tryParse`, or reuse the unmodified AST
+// already parsed during `analyze()`) and compute its lexical `analyzeScopes(ast)`,
+// memoizing per `(trace, sourceType, source)` in a Trace-scoped `WeakMap` so
+// `deadCode`, `attackerSlice`, and `domConvert` sharing the same Trace parse
+// and scope-analyze each file at most once.
 function parseAndAnalyze(source, filename, options) {
   if (typeof source !== 'string') return null;
   const opts = options || {};
@@ -258,7 +299,17 @@ function parseAndAnalyze(source, filename, options) {
     bucket = sourceType === 'module' ? perTrace.module : perTrace.script;
     if (bucket.has(source)) return bucket.get(source);
   }
-  const ast = tryParse(source, filename || '<input>.js', sourceType === 'module' ? { sourceType: 'module' } : undefined);
+  let ast = null;
+  if (trace) {
+    const rawPerTrace = TRACE_RAW_AST_CACHE.get(trace);
+    if (rawPerTrace) {
+      const rawBucket = sourceType === 'module' ? rawPerTrace.module : rawPerTrace.script;
+      if (rawBucket.has(source)) ast = rawBucket.get(source);
+    }
+  }
+  if (!ast) {
+    ast = tryParse(source, filename || '<input>.js', sourceType === 'module' ? { sourceType: 'module' } : undefined);
+  }
   const res = ast ? { ast, scopes: analyzeScopes(ast) } : null;
   if (bucket) bucket.set(source, res);
   return res;
@@ -309,66 +360,113 @@ function analyzeScopes(ast) {
     return s;
   }
 
-  // Pass 1: scopes + declarations (so hoisted names resolve), parent links.
+  // Pass 1: single AST traversal collecting scopes, declarations (so hoisted
+  // names resolve), parent links, and candidate identifier references.
   const root = mkScope(null, 'function', ast);
   root.strict = ast.sourceType === 'module' || hasUseStrictDirective(ast.body);
-  let stack = [root];
+  const stack = [root];
+  const pendingIds = [];
+  let withDepth = 0;
   traverse(ast, (node, parent, key, index) => {
     parents.set(node, { parent, key, index });
-    if (node.type === 'Identifier') allNames.add(node.name);
-    else if (node.type === 'PrivateIdentifier' && node.name) allNames.add(node.name);
+    const t = node.type;
+    if (t === 'Identifier') {
+      allNames.add(node.name);
+      if (!declIds.has(node)) {
+        let isRef = true;
+        if (parent) {
+          const pt = parent.type;
+          if ((pt === 'MemberExpression' && key === 'property' && !parent.computed) ||
+              ((pt === 'Property' || pt === 'MethodDefinition' || pt === 'PropertyDefinition') &&
+                key === 'key' && !parent.computed &&
+                !(pt === 'Property' && parent.shorthand && parent.value === node)) ||
+              (pt === 'LabeledStatement' && key === 'label') ||
+              pt === 'BreakStatement' || pt === 'ContinueStatement' ||
+              pt === 'ImportSpecifier' || pt === 'ImportDefaultSpecifier' ||
+              pt === 'ImportNamespaceSpecifier' || pt === 'MetaProperty' ||
+              (pt === 'ExportSpecifier' && key === 'exported') ||
+              (isFunctionNode(parent) && key === 'id') ||
+              ((pt === 'ClassDeclaration' || pt === 'ClassExpression') && key === 'id')) {
+            isRef = false;
+          }
+        }
+        if (isRef) {
+          pendingIds.push(node, parent, key, stack[stack.length - 1], withDepth);
+        }
+      }
+      return;
+    }
+    if (t === 'Literal' || t === 'TemplateElement' || t === 'ThisExpression') return;
+    if (t === 'PrivateIdentifier') {
+      if (node.name) allNames.add(node.name);
+      return;
+    }
     const cur = stack[stack.length - 1];
-    if (node.type === 'WithStatement') hasWith = true;
-    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Identifier' &&
-        node.callee.name === 'eval') hasDirectEval = true;
+    if (t === 'WithStatement') {
+      hasWith = true;
+      withDepth++;
+      return;
+    }
+    if (t === 'CallExpression') {
+      if (node.callee && node.callee.type === 'Identifier' && node.callee.name === 'eval') {
+        hasDirectEval = true;
+      }
+      return;
+    }
 
-    if (isFunctionNode(node)) {
-      if (node.type === 'FunctionDeclaration' && node.id) {
+    if (t === 'FunctionDeclaration' || t === 'FunctionExpression' || t === 'ArrowFunctionExpression') {
+      if (t === 'FunctionDeclaration' && node.id) {
         declare(cur, node.id, 'function', { fnNode: node });
       }
       const fs = mkScope(cur, 'function', node);
       fs.strict = cur.strict || (node.body && node.body.type === 'BlockStatement' &&
         hasUseStrictDirective(node.body.body));
-      if (node.type === 'FunctionExpression' && node.id) {
+      if (t === 'FunctionExpression' && node.id) {
         declare(fs, node.id, 'fn-name', { fnNode: node });
       }
-      (node.params || []).forEach((p, pi) => {
-        const simple = p.type === 'Identifier' ? p
-          : (p.type === 'AssignmentPattern' && p.left && p.left.type === 'Identifier' ? p.left : null);
-        for (const id of collectPatternIdentifiers(p, [])) {
-          declare(fs, id, 'param', {
-            paramOf: node,
-            paramIndex: (id === simple && p.type === 'Identifier') ? pi : -1,
-          });
+      const params = node.params;
+      if (params) {
+        for (let pi = 0; pi < params.length; pi++) {
+          const p = params[pi];
+          const simple = p.type === 'Identifier' ? p
+            : (p.type === 'AssignmentPattern' && p.left && p.left.type === 'Identifier' ? p.left : null);
+          const ids = p.type === 'Identifier' ? [p] : collectPatternIdentifiers(p, []);
+          for (let ii = 0; ii < ids.length; ii++) {
+            const id = ids[ii];
+            declare(fs, id, 'param', {
+              paramOf: node,
+              paramIndex: (id === simple && p.type === 'Identifier') ? pi : -1,
+            });
+          }
         }
-      });
+      }
       stack.push(fs);
       return;
     }
-    if (node.type === 'ClassDeclaration' && node.id) declare(cur, node.id, 'class');
-    if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
+    if (t === 'ClassDeclaration' && node.id) declare(cur, node.id, 'class');
+    if (t === 'ClassDeclaration' || t === 'ClassExpression') {
       const cs = mkScope(cur, 'block', node);
       cs.strict = true;
-      if (node.type === 'ClassExpression' && node.id) declare(cs, node.id, 'class');
+      if (t === 'ClassExpression' && node.id) declare(cs, node.id, 'class');
       stack.push(cs);
       return;
     }
-    if (node.type === 'StaticBlock') {
+    if (t === 'StaticBlock') {
       stack.push(mkScope(cur, 'function', node));
       return;
     }
-    if (node.type === 'BlockStatement') {
+    if (t === 'BlockStatement') {
       // A function body block shares the function's scope.
       if (parent && isFunctionNode(parent) && key === 'body') return;
       stack.push(mkScope(cur, 'block', node));
       return;
     }
-    if (node.type === 'ForStatement' || node.type === 'ForInStatement' ||
-        node.type === 'ForOfStatement' || node.type === 'SwitchStatement') {
+    if (t === 'ForStatement' || t === 'ForInStatement' ||
+        t === 'ForOfStatement' || t === 'SwitchStatement') {
       stack.push(mkScope(cur, 'block', node));
       return;
     }
-    if (node.type === 'CatchClause') {
+    if (t === 'CatchClause') {
       const cs = mkScope(cur, 'block', node);
       if (node.param) {
         for (const id of collectPatternIdentifiers(node.param, [])) declare(cs, id, 'catch');
@@ -376,13 +474,16 @@ function analyzeScopes(ast) {
       stack.push(cs);
       return;
     }
-    if (node.type === 'VariableDeclaration') {
+    if (t === 'VariableDeclaration') {
       const target = node.kind === 'var' ? functionScopeOf(cur) : cur;
       const loopStmt = (parent && (parent.type === 'ForInStatement' || parent.type === 'ForOfStatement') &&
         key === 'left') ? parent : null;
-      for (const d of node.declarations || []) {
-        const ids = collectPatternIdentifiers(d.id, []);
-        for (const id of ids) {
+      const decls = node.declarations || [];
+      for (let di = 0; di < decls.length; di++) {
+        const d = decls[di];
+        const ids = d.id && d.id.type === 'Identifier' ? [d.id] : collectPatternIdentifiers(d.id, []);
+        for (let ii = 0; ii < ids.length; ii++) {
+          const id = ids[ii];
           const simple = d.id === id;
           const b = declare(target, id, node.kind || 'var');
           if (simple && b.declCount === 1) {
@@ -402,12 +503,15 @@ function analyzeScopes(ast) {
       }
       return;
     }
-    if (node.type === 'ImportDeclaration') {
+    if (t === 'ImportDeclaration') {
       for (const sp of node.specifiers || []) {
         if (sp.local && sp.local.type === 'Identifier') declare(root, sp.local, 'import');
       }
     }
-  }, (node, parent, key) => {
+  }, (node) => {
+    const t = node.type;
+    if (t === 'Identifier' || t === 'Literal' || t === 'TemplateElement' || t === 'ThisExpression') return;
+    if (t === 'WithStatement') withDepth--;
     if (scopeOfNode.has(node) && node !== ast) stack.pop();
   });
 
@@ -447,32 +551,14 @@ function analyzeScopes(ast) {
     }
   }
 
-  // Pass 2: resolve references.
-  stack = [root];
-  let withDepth = 0;
-  traverse(ast, (node, parent, key) => {
-    if (scopeOfNode.has(node) && node !== ast) stack.push(scopeOfNode.get(node));
-    if (node.type === 'WithStatement') withDepth++;
-    if (node.type !== 'Identifier' || declIds.has(node)) return;
-    if (parent) {
-      const pt = parent.type;
-      if (pt === 'MemberExpression' && key === 'property' && !parent.computed) return;
-      if ((pt === 'Property' || pt === 'MethodDefinition' || pt === 'PropertyDefinition') &&
-          key === 'key' && !parent.computed) {
-        // Shorthand `{ x }` may share one node for key and value.
-        if (!(pt === 'Property' && parent.shorthand && parent.value === node)) return;
-      }
-      if ((pt === 'LabeledStatement' && key === 'label') ||
-          pt === 'BreakStatement' || pt === 'ContinueStatement') return;
-      if (pt === 'ImportSpecifier' || pt === 'ImportDefaultSpecifier' ||
-          pt === 'ImportNamespaceSpecifier' || pt === 'MetaProperty') return;
-      if (pt === 'ExportSpecifier' && key === 'exported') return;
-      if (isFunctionNode(parent) && key === 'id') return;
-      if ((pt === 'ClassDeclaration' || pt === 'ClassExpression') && key === 'id') return;
-    }
-    // A function declaration's own name is declared in the enclosing scope;
-    // references inside resolve normally through the scope chain.
-    const scope = stack[stack.length - 1];
+  // Pass 2: resolve collected identifier references without re-walking the AST.
+  for (let i = 0; i < pendingIds.length; i += 5) {
+    const node = pendingIds[i];
+    if (declIds.has(node)) continue;
+    const parent = pendingIds[i + 1];
+    const key = pendingIds[i + 2];
+    const scope = pendingIds[i + 3];
+    const wDepth = pendingIds[i + 4];
     const b = lookup(scope, node.name);
     const w = isWriteTarget(node);
     const ref = { node, parent, key, write: !!w, read: !w || w.compound, scope };
@@ -481,16 +567,13 @@ function analyzeScopes(ast) {
       let list = unresolved.get(node.name);
       if (!list) { list = []; unresolved.set(node.name, list); }
       list.push(ref);
-      return;
+      continue;
     }
     resolved.set(node, b);
     b.refs.push(ref);
     if (w) b.writes++;
-    if (withDepth > 0) b.dynamic = true;
-  }, (node) => {
-    if (node.type === 'WithStatement') withDepth--;
-    if (scopeOfNode.has(node) && node !== ast) stack.pop();
-  });
+    if (wDepth > 0) b.dynamic = true;
+  }
 
   if (hasDirectEval) {
     for (const b of bindings) b.dynamic = true;
@@ -1800,6 +1883,7 @@ module.exports = Object.freeze({
   isFunctionNode,
   collectPatternIdentifiers,
   hasUseStrictDirective,
+  registerTraceAst,
   parseAndAnalyze,
   analyzeScopes,
   isSingleAssignment,

@@ -121,6 +121,11 @@ function buildModule(source, filename, opts) {
   });
   // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
   module._globalVarNames = aliasGlobalObjectVars([ast]);
+  const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
+  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
+  if (!(inlinedMut && inlinedMut.has(ast)) && !(globalMut && globalMut.has(ast))) {
+    module._cleanParsedAsts = [{ source, sourceType: isEsMod ? 'module' : 'script', ast }];
+  }
 
   // Top-level program = an implicit function with no params.
   const topFn = createFunction(module, '<top>', []);
@@ -260,9 +265,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
     if (fileIsCjs) {
       const wrapped = wrapCjsAst(ast);
-      parsedFiles.push({ fname, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });
+      parsedFiles.push({ fname, src, isEsMod: false, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });
     } else {
-      parsedFiles.push({ fname, ast, isCjs: false });
+      parsedFiles.push({ fname, src, isEsMod, ast, isCjs: false });
     }
   }
   const analysisAsts = parsedFiles.map(pf => (pf.isCjs ? pf.syntheticProg : pf.ast));
@@ -276,6 +281,17 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   if (!opts.isEsModuleGroup && !isCjsGroup) {
     module._globalVarNames = aliasGlobalObjectVars(analysisAsts);
   }
+  const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
+  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
+  const cleanAsts = [];
+  for (let i = 0; i < parsedFiles.length; i++) {
+    const pf = parsedFiles[i];
+    const checkedAst = pf.isCjs ? pf.syntheticProg : pf.ast;
+    if (!(inlinedMut && inlinedMut.has(checkedAst)) && !(globalMut && globalMut.has(checkedAst))) {
+      cleanAsts.push({ source: pf.src, sourceType: pf.isEsMod ? 'module' : 'script', ast: pf.ast });
+    }
+  }
+  if (cleanAsts.length > 0) module._cleanParsedAsts = cleanAsts;
   const scopeFacts = analyzeScopes(
     analysisAsts, topScopeKey, !!opts.isEsModuleGroup
   );

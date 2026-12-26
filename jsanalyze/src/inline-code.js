@@ -714,6 +714,8 @@ function siteKey(file, node) {
 // nothing (empty set) when `opts.enabled === false`.
 function inlineLiteralCode(asts, opts) {
   const sites = new Set();
+  const mutatedAsts = new Set();
+  sites.mutatedAsts = mutatedAsts;
   if (opts && opts.enabled === false) return sites;
   const stats = (opts && opts.stats && typeof opts.stats === 'object') ? opts.stats : null;
 
@@ -738,7 +740,7 @@ function inlineLiteralCode(asts, opts) {
       astMeta.set(ast, {
         isMod: false,
         topScope: { names: sharedScriptTopNames, parent: null },
-        varHost: { host: ast, existing: sharedScriptVars, pendingDecls: [], hostsToFlush },
+        varHost: { host: ast, rootAst: ast, existing: sharedScriptVars, pendingDecls: [], hostsToFlush },
         inStrict: hasUseStrictDirective(ast.body),
       });
     } else {
@@ -750,7 +752,7 @@ function inlineLiteralCode(asts, opts) {
       astMeta.set(ast, {
         isMod: true,
         topScope: { names: modNames, parent: null },
-        varHost: { host: ast, existing: modVars, pendingDecls: [], hostsToFlush },
+        varHost: { host: ast, rootAst: ast, existing: modVars, pendingDecls: [], hostsToFlush },
         inStrict: true,
       });
     }
@@ -763,11 +765,12 @@ function inlineLiteralCode(asts, opts) {
     const m = astMeta.get(ast) || {
       isMod: false,
       topScope: { names: new Set(), parent: null },
-      varHost: { host: ast, existing: new Set(), pendingDecls: [], hostsToFlush },
+      varHost: { host: ast, rootAst: ast, existing: new Set(), pendingDecls: [], hostsToFlush },
       inStrict: false,
     };
     stack.push({
       node: ast,
+      rootAst: ast,
       file: ast._jsanalyzeFilename || null,
       scope: m.topScope,
       topScope: m.topScope,
@@ -783,7 +786,7 @@ function inlineLiteralCode(asts, opts) {
   while (stack.length > 0) {
     const frame = stack.pop();
     const {
-      node, file, scope, topScope, localScope,
+      node, rootAst, file, scope, topScope, localScope,
       varHost, inFunction, inNonArrow, inStrict, isModule,
     } = frame;
 
@@ -818,6 +821,7 @@ function inlineLiteralCode(asts, opts) {
         bodyLocalScope = { names: info.bodyNames, parent: localScope };
         bodyVarHost = {
           host: isNode(node.body) && node.body.type === 'BlockStatement' ? node.body : node,
+          rootAst,
           existing: info.existingVars,
           pendingDecls: [],
           hostsToFlush,
@@ -847,7 +851,7 @@ function inlineLiteralCode(asts, opts) {
         bodyScope = { names, parent: scope };
         bodyLocalScope = { names, parent: localScope };
       }
-      bodyVarHost = { host: node, existing: sbVars, pendingDecls: [], hostsToFlush };
+      bodyVarHost = { host: node, rootAst, existing: sbVars, pendingDecls: [], hostsToFlush };
       bodyInFunction = true;
       bodyInNonArrow = true;
       bodyInStrict = true;
@@ -950,14 +954,19 @@ function inlineLiteralCode(asts, opts) {
       for (let i = count - 1; i >= 0; i--) {
         let child = list ? list[i] : v;
         if (!isNode(child)) continue;
+        const beforeSites = sites.size;
         const replacement = inlineSite(child, ctx, sites);
         if (replacement) {
           child = replacement;
           if (list) list[i] = child; else node[k] = child;
+          mutatedAsts.add(rootAst);
+        } else if (sites.size !== beforeSites) {
+          mutatedAsts.add(rootAst);
         }
         // Inlined code is walked too: a string may evaluate a string.
         stack.push({
           node: child,
+          rootAst,
           file,
           scope: cScope,
           topScope,
@@ -974,6 +983,7 @@ function inlineLiteralCode(asts, opts) {
 
   for (const vh of hostsToFlush) {
     if (vh.pendingDecls.length === 0) continue;
+    if (vh.rootAst) mutatedAsts.add(vh.rootAst);
     if (vh.host.type === 'ArrowFunctionExpression' &&
         vh.host.body && vh.host.body.type !== 'BlockStatement') {
       vh.host.body = located({

@@ -298,6 +298,65 @@ const tests = [
         'domConvert.convertProjectDetailed(trace) converts directly from Trace');
     },
   },
+  {
+    name: 'deadCode: Trace AST reuse isolates mutated global-alias/eval ASTs and caches reachability cleanly',
+    async fn() {
+      // 1. Classic script mutated by aliasGlobalObjectVars (`window.g`) and
+      //    inlineLiteralCode (`eval("...")`) must NOT leak rewritten AST nodes
+      //    into `ast.parseAndAnalyze(..., { trace })`.
+      const mutatedSrc = [
+        'var g = 1;',
+        'var a = window.g;',
+        'eval("var _inlined = 2;");',
+        'function live() { const unusedLocal = a; return 1; }',
+        'function neverCalled() { return 2; }',
+        'live();',
+      ].join('\n');
+      const cleanSrc = [
+        'export function liveMod() { const deadVar = 42; return 1; }',
+        'function deadMod() { return 2; }',
+        'liveMod();',
+      ].join('\n');
+
+      const tMut = await api.analyze(mutatedSrc, { z3: false });
+      const pMut = api.ast.parseAndAnalyze(mutatedSrc, '<input>.js', { trace: tMut, sourceType: 'script' });
+      assert(pMut && pMut.ast, 'parseAndAnalyze succeeds on mutated script');
+      let sawWindowMember = false;
+      let sawGlobalAliasFlag = false;
+      let sawEvalInlinedFlag = false;
+      api.ast.traverse(pMut.ast, (node) => {
+        if (node.type === 'MemberExpression' && node.object && node.object.name === 'window' &&
+            node.property && node.property.name === 'g') {
+          sawWindowMember = true;
+        }
+        if (node.globalObjectAlias) sawGlobalAliasFlag = true;
+        if (node.codeInlined) sawEvalInlinedFlag = true;
+      });
+      assert(sawWindowMember, 'unmutated window.g MemberExpression preserved');
+      assert(!sawGlobalAliasFlag, 'globalObjectAlias mutation must not leak to parseAndAnalyze');
+      assert(!sawEvalInlinedFlag, 'codeInlined mutation must not leak to parseAndAnalyze');
+
+      // 2. Clean ES module reuses unmodified AST and caches deadCode reachability cleanly.
+      const tMod = await api.analyze({ 'app.mjs': cleanSrc }, { z3: false });
+      const dc1 = api.query.deadCode(tMod);
+      const dc2 = api.query.deadCode(tMod);
+      assertEqual(dc1.summary.total, dc2.summary.total, 'repeated deadCode call matches cached total');
+      assertEqual(dc1.unreachableFunctions.length, 1, 'finds 1 unreachable function');
+      assertEqual(dc1.unusedBindings.length, 1, 'finds 1 unused binding');
+      assertEqual(dc1.unusedBindings[0].name, 'deadVar', 'finds unused local binding');
+
+      // 3. Unused-only mode skips reachability while reporting both unused local and unexported fn bindings.
+      const dcUnused = api.query.deadCode(tMod, {
+        includeUnreachableFunctions: false,
+        includeUnreachableBranches: false,
+      });
+      assertEqual(dcUnused.unreachableFunctions.length, 0, 'skips unreachable functions');
+      assertEqual(dcUnused.unreachableStatements.length, 0, 'skips unreachable branches');
+      assertEqual(dcUnused.unusedBindings.length, 2, 'reports deadVar and unexported deadMod as unused bindings');
+      const unusedNames = dcUnused.unusedBindings.map(f => f.name).sort();
+      assertEqual(unusedNames.join(','), 'deadMod,deadVar', 'exact unused binding names');
+    },
+  },
 ];
 
 module.exports = { tests };

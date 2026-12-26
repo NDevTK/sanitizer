@@ -193,10 +193,10 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const docWriteNodes = [];
   const libHtmlNodes = [];
   const computedHtmlAssigns = [];
-  let hasSetAttrCall = false;
+  const htmlPropAssignNodes = [];
+  const htmlSinkCallNodes = [];
+  const styleSetAttrCallNodes = [];
   let hasStyleCreateCall = false;
-  let hasHtmlPropAssign = false;
-  let hasHtmlSinkCall = false;
   AST.traverse(fc.ast, (node) => {
     const t = node.type;
     if (t === 'AssignmentExpression') {
@@ -205,8 +205,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       if (lhs && lhs.type === 'MemberExpression') {
         const m = AST.memberName(lhs);
         if (m === 'innerHTML' || m === 'outerHTML') {
-          hasHtmlPropAssign = true;
           if (lhs.computed) computedHtmlAssigns.push({ node, name: m });
+          else if (node.operator === '=' || node.operator === '+=') htmlPropAssignNodes.push(node);
         }
       }
       return;
@@ -218,10 +218,27 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         evalFuncNodes.push(node);
       } else if (t === 'CallExpression' && cal && cal.type === 'MemberExpression') {
         const m = AST.memberName(cal);
-        if (m === 'setAttribute' || m === 'setAttributeNS') hasSetAttrCall = true;
-        else if (m === 'createElement' || m === 'createElementNS') hasStyleCreateCall = true;
-        else if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'createContextualFragment') hasHtmlSinkCall = true;
-        else if (m === 'write' || m === 'writeln') docWriteNodes.push({ node, name: m });
+        if (m === 'setAttribute' || m === 'setAttributeNS') {
+          if (!cal.computed && Array.isArray(node.arguments)) {
+            const attrIdx = m === 'setAttributeNS' ? 1 : 0;
+            if (node.arguments.length > attrIdx + 1) {
+              const attrLit = HtmlTemplates.isPureStringLiteral(node.arguments[attrIdx]);
+              if (attrLit !== null) {
+                const lo = attrLit.toLowerCase();
+                if (lo === 'style' || (m === 'setAttributeNS' && lo.endsWith(':style'))) {
+                  styleSetAttrCallNodes.push(node);
+                }
+              }
+            }
+          }
+        } else if (m === 'createElement' || m === 'createElementNS') {
+          if (!hasStyleCreateCall && !cal.computed && Array.isArray(node.arguments) && node.arguments.length >= 1) {
+            const tagLit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
+            if (tagLit !== null && tagLit.toLowerCase() === 'style') hasStyleCreateCall = true;
+          }
+        } else if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'createContextualFragment') {
+          if (!cal.computed) htmlSinkCallNodes.push(node);
+        } else if (m === 'write' || m === 'writeln') docWriteNodes.push({ node, name: m });
         else if (!cal.computed && cal.property && cal.property.name === 'html' && node.arguments.length === 1 &&
             !AST.isFunctionNode(node.arguments[0])) {
           libHtmlNodes.push(node);
@@ -332,7 +349,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (!(eff && eff.kind === 'dom-attr-write')) walkedNonDomAttrSites.add(key);
   }
   const syntaxBySpan = wantedSpans.size > 0
-    ? HtmlTemplates.extractSyntaxSpans(jsSource, fileTag, astCache, wantedSpans)
+    ? HtmlTemplates.extractSyntaxSpans(jsSource, fileTag, astCache, wantedSpans, nodeBySpan)
     : Object.create(null);
 
   const U = fc.fixed('__u');
@@ -1109,7 +1126,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Priority 3: Uncalled/exported `el.setAttribute('style', ...)` fallback.
-  const astStyleAttrs = hasSetAttrCall ? HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache) : [];
+  const astStyleAttrs = styleSetAttrCallNodes.length > 0
+    ? HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache, styleSetAttrCallNodes)
+    : [];
   for (const sc of astStyleAttrs) {
     if (inHelper(sc.pos)) continue;
     secOps.push({
@@ -1270,7 +1289,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // --- Stage C: HTML sinks → DOM construction ------------------------------
   const sites = [];
   const siteKeys = new Set();
-  const astAssignments = hasHtmlPropAssign ? HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache) : [];
+  const astAssignments = htmlPropAssignNodes.length > 0
+    ? HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache, htmlPropAssignNodes)
+    : [];
   for (const s of astAssignments) {
     if (s.kind !== 'innerHTML' && s.kind !== 'outerHTML') continue;
     if (inHelper(s.pos)) continue;
@@ -1307,7 +1328,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
-  const astHtmlSinkCalls = hasHtmlSinkCall ? HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache) : [];
+  const astHtmlSinkCalls = htmlSinkCallNodes.length > 0
+    ? HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache, htmlSinkCallNodes)
+    : [];
   for (const ac of astHtmlSinkCalls) {
     const key = ac.pos + ':' + ac.endPos;
     if (htmlCallKinds.has(key) || inHelper(ac.pos)) continue;

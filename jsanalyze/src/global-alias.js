@@ -193,7 +193,9 @@ function aliasGlobalObjectVars(asts) {
   }
   for (const n of topLexical) globalVars.delete(n);
   const published = new Set();
+  const mutatedAsts = new Set();
   globalVars.published = published;
+  globalVars.mutatedAsts = mutatedAsts;
   if (globalVars.size === 0) return globalVars;
 
   // Walk every script; `scope` is the chain of enclosing function and
@@ -202,10 +204,10 @@ function aliasGlobalObjectVars(asts) {
   const topScope = { names: topLexical, parent: null };
   const stack = [];
   for (let i = scripts.length - 1; i >= 0; i--) {
-    stack.push({ node: scripts[i], scope: topScope, thisIsGlobal: true });
+    stack.push({ node: scripts[i], rootAst: scripts[i], scope: topScope, thisIsGlobal: true });
   }
   while (stack.length > 0) {
-    const { node, scope, thisIsGlobal } = stack.pop();
+    const { node, rootAst, scope, thisIsGlobal } = stack.pop();
     let childScope = scope;
     let childThis = thisIsGlobal;
     let scopeKeys = null;
@@ -286,13 +288,14 @@ function aliasGlobalObjectVars(asts) {
           const alias = aliasFor(child, cScope, cThis, globalVars);
           if (alias) {
             if (list) list[i] = alias; else node[k] = alias;
+            mutatedAsts.add(rootAst);
             // `window.api = …` is how a script publishes something for
             // other scripts; remember that it was spelled that way.
             if (node.type === 'AssignmentExpression' && k === 'left') published.add(alias.name);
             continue;
           }
         }
-        stack.push({ node: child, scope: cScope, thisIsGlobal: cThis });
+        stack.push({ node: child, rootAst, scope: cScope, thisIsGlobal: cThis });
       }
     }
   }

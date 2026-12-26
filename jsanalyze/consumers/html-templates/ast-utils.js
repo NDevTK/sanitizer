@@ -5,8 +5,9 @@
 
 'use strict';
 
-const { parse: parseModule } = require('../../src/index.js');
+const { parse: parseModule, ast: AST } = require('../../src/index.js');
 const { traverse, analyzeScopes, isSingleAssignment } = require('./scopes.js');
+const childKeys = AST.childKeys;
 
 // --- AST source resolution ---
 //
@@ -95,30 +96,73 @@ function isKnownNonDomReceiver(recvNode, scopes) {
   return isPlainNonDomInit(b.initNode);
 }
 
-function findAllAssignments(jsSource, filename, astCache) {
+function makeSiteContext(node, parent, grandparent) {
+  if (parent && parent.type === 'ExpressionStatement') {
+    return {
+      parentType: 'ExpressionStatement',
+      enclosingStmtType: grandparent ? grandparent.type : null,
+      stmtStart: parent.start,
+      stmtEnd: parent.end,
+    };
+  }
+  return {
+    parentType: parent ? parent.type : null,
+    enclosingStmtType: null,
+    stmtStart: node.start,
+    stmtEnd: node.end,
+  };
+}
+
+function findAllAssignments(jsSource, filename, astCache, candidateNodes) {
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return [];
   const scopes = getScopes(ast, astCache);
   const sites = [];
-  const stack = [{ node: ast, parent: null, grandparent: null }];
-  while (stack.length > 0) {
-    const { node, parent, grandparent } = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-
-    const context = (parent && parent.type === 'ExpressionStatement')
-      ? {
-          parentType: 'ExpressionStatement',
-          enclosingStmtType: grandparent ? grandparent.type : null,
-          stmtStart: parent.start,
-          stmtEnd: parent.end,
+  if (Array.isArray(candidateNodes)) {
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const node = candidateNodes[i];
+      if (!node || typeof node.type !== 'string') continue;
+      const pLink = scopes ? scopes.link(node) : null;
+      const parent = pLink ? pLink.parent : null;
+      const gpLink = (parent && scopes) ? scopes.link(parent) : null;
+      const grandparent = gpLink ? gpLink.parent : null;
+      const t = node.type;
+      if (t === 'AssignmentExpression' && (node.operator === '=' || node.operator === '+=')) {
+        const lhs = node.left;
+        if (lhs && lhs.type === 'MemberExpression' &&
+            !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
+          const name = lhs.property.name;
+          if ((name === 'innerHTML' || name === 'outerHTML') && !isKnownNonDomReceiver(lhs.object, scopes)) {
+            sites.push(Object.assign(locOf(node, name, filename), makeSiteContext(node, parent, grandparent), {
+              receiver: { start: lhs.object.start, end: lhs.object.end },
+            }));
+          }
         }
-      : {
-          parentType: parent ? parent.type : null,
-          enclosingStmtType: null,
-          stmtStart: node.start,
-          stmtEnd: node.end,
-        };
-    if (node.type === 'AssignmentExpression' &&
+      } else if (t === 'CallExpression') {
+        const callee = node.callee;
+        if (callee && callee.type === 'MemberExpression' &&
+            !callee.computed && callee.property && callee.property.type === 'Identifier') {
+          const m = callee.property.name;
+          if ((m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') &&
+              !isKnownNonDomReceiver(callee.object, scopes)) {
+            sites.push(Object.assign(locOf(node, m, filename), makeSiteContext(node, parent, grandparent)));
+          }
+        }
+      }
+    }
+    return sites;
+  }
+  const nodeStack = [ast];
+  const parentStack = [null];
+  const gpStack = [null];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = nodeStack[sp];
+    const parent = parentStack[sp];
+    const grandparent = gpStack[sp];
+    const t = node.type;
+    if (t === 'AssignmentExpression' &&
         (node.operator === '=' || node.operator === '+=')) {
       const lhs = node.left;
       if (lhs && lhs.type === 'MemberExpression' &&
@@ -126,14 +170,13 @@ function findAllAssignments(jsSource, filename, astCache) {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
           if (!isKnownNonDomReceiver(lhs.object, scopes)) {
-            sites.push(Object.assign(locOf(node, name, filename), context, {
+            sites.push(Object.assign(locOf(node, name, filename), makeSiteContext(node, parent, grandparent), {
               receiver: { start: lhs.object.start, end: lhs.object.end },
             }));
           }
         }
       }
-    }
-    if (node.type === 'CallExpression') {
+    } else if (t === 'CallExpression') {
       const callee = node.callee;
       if (callee && callee.type === 'MemberExpression' &&
           !callee.computed && callee.property &&
@@ -141,28 +184,31 @@ function findAllAssignments(jsSource, filename, astCache) {
         const m = callee.property.name;
         if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') {
           if (!isKnownNonDomReceiver(callee.object, scopes)) {
-            sites.push(Object.assign(locOf(node, m, filename), context));
+            sites.push(Object.assign(locOf(node, m, filename), makeSiteContext(node, parent, grandparent)));
           }
         }
       }
     }
 
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
           if (c && typeof c === 'object' && typeof c.type === 'string') {
-            stack.push({ node: c, parent: node, grandparent: parent });
+            nodeStack[sp] = c;
+            parentStack[sp] = node;
+            gpStack[sp] = parent;
+            sp++;
           }
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push({ node: child, parent: node, grandparent: parent });
+      } else if (typeof child.type === 'string') {
+        nodeStack[sp] = child;
+        parentStack[sp] = node;
+        gpStack[sp] = parent;
+        sp++;
       }
     }
   }
@@ -173,27 +219,35 @@ function findAllAssignments(jsSource, filename, astCache) {
 // covering every child node kind the template extractor cares about.
 function walkAll(root, visitor) {
   if (!root || typeof root.type !== 'string') return;
-  const stack = [{ node: root, parent: null, grandparent: null }];
-  while (stack.length > 0) {
-    const { node, parent, grandparent } = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
+  const nodeStack = [root];
+  const parentStack = [null];
+  const gpStack = [null];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = nodeStack[sp];
+    const parent = parentStack[sp];
+    const grandparent = gpStack[sp];
     visitor(node, parent, grandparent);
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
           if (c && typeof c === 'object' && typeof c.type === 'string') {
-            stack.push({ node: c, parent: node, grandparent: parent });
+            nodeStack[sp] = c;
+            parentStack[sp] = node;
+            gpStack[sp] = parent;
+            sp++;
           }
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push({ node: child, parent: node, grandparent: parent });
+      } else if (typeof child.type === 'string') {
+        nodeStack[sp] = child;
+        parentStack[sp] = node;
+        gpStack[sp] = parent;
+        sp++;
       }
     }
   }
@@ -205,47 +259,49 @@ function walkAll(root, visitor) {
 function referencesIdentifier(root, name) {
   if (!root || !name) return false;
   const stack = Array.isArray(root) ? root.slice() : [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
+  let sp = stack.length;
+  while (sp > 0) {
+    sp--;
+    const node = stack[sp];
     if (!node || typeof node.type !== 'string') continue;
-    if (node.type === 'Identifier') {
+    const t = node.type;
+    if (t === 'Identifier') {
       if (node.name === name) return true;
       continue;
     }
-    if (node.type === 'MemberExpression') {
-      if (node.object) stack.push(node.object);
-      if (node.computed && node.property) stack.push(node.property);
+    if (t === 'MemberExpression') {
+      if (node.object) stack[sp++] = node.object;
+      if (node.computed && node.property) stack[sp++] = node.property;
       continue;
     }
-    if (node.type === 'Property') {
-      if (node.computed && node.key) stack.push(node.key);
-      if (node.value) stack.push(node.value);
+    if (t === 'Property') {
+      if (node.computed && node.key) stack[sp++] = node.key;
+      if (node.value) stack[sp++] = node.value;
       continue;
     }
-    if (node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') {
-      if (node.computed && node.key) stack.push(node.key);
-      if (node.value) stack.push(node.value);
+    if (t === 'MethodDefinition' || t === 'PropertyDefinition') {
+      if (node.computed && node.key) stack[sp++] = node.key;
+      if (node.value) stack[sp++] = node.value;
       continue;
     }
-    if (node.type === 'LabeledStatement') {
-      if (node.body) stack.push(node.body);
+    if (t === 'LabeledStatement') {
+      if (node.body) stack[sp++] = node.body;
       continue;
     }
-    if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
+    if (t === 'BreakStatement' || t === 'ContinueStatement') {
       continue;
     }
-    for (const key in node) {
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+    const keys = childKeys(node);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let i = 0; i < child.length; i++) {
           const c = child[i];
-          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push(child);
+      } else if (typeof child.type === 'string') {
+        stack[sp++] = child;
       }
     }
   }
@@ -287,26 +343,31 @@ function locOf(node, kind, filename) {
 function findEnclosingStmtList(root, pos) {
   if (!root || typeof root.type !== 'string') return null;
   let bestMatch = null;
-  const stack = [{ n: root, currentStmts: Array.isArray(root.body) ? root.body : null }];
-  while (stack.length > 0) {
-    const { n, currentStmts } = stack.pop();
+  const nodeStack = [root];
+  const stmtStack = [Array.isArray(root.body) ? root.body : null];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const n = nodeStack[sp];
+    const currentStmts = stmtStack[sp];
     if (!n || typeof n.type !== 'string') continue;
     if (n.start > pos || n.end <= pos) continue;
 
     let listHere = currentStmts;
-    if ((n.type === 'Program' || n.type === 'BlockStatement' ||
-         n.type === 'StaticBlock') && Array.isArray(n.body)) {
+    const t = n.type;
+    if ((t === 'Program' || t === 'BlockStatement' ||
+         t === 'StaticBlock') && Array.isArray(n.body)) {
       listHere = n.body;
-    } else if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+    } else if (t === 'SwitchCase' && Array.isArray(n.consequent)) {
       listHere = n.consequent;
-    } else if ((n.type === 'FunctionDeclaration' ||
-                n.type === 'FunctionExpression' ||
-                n.type === 'ArrowFunctionExpression') &&
+    } else if ((t === 'FunctionDeclaration' ||
+                t === 'FunctionExpression' ||
+                t === 'ArrowFunctionExpression') &&
                n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
       listHere = n.body.body;
     }
 
-    if (n.type === 'ExpressionStatement') {
+    if (t === 'ExpressionStatement') {
       if (n.start <= pos && n.end > pos) {
         const idx = currentStmts ? currentStmts.indexOf(n) : -1;
         if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
@@ -314,24 +375,25 @@ function findEnclosingStmtList(root, pos) {
       }
     }
 
-    const keys = Object.keys(n);
+    const keys = childKeys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = n[key];
-      if (!child) continue;
+      const child = n[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
           if (c && typeof c === 'object' && typeof c.type === 'string' &&
               c.start <= pos && c.end > pos) {
-            stack.push({ n: c, currentStmts: listHere });
+            nodeStack[sp] = c;
+            stmtStack[sp] = listHere;
+            sp++;
           }
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string' &&
+      } else if (typeof child.type === 'string' &&
                  child.start <= pos && child.end > pos) {
-        stack.push({ n: child, currentStmts: listHere });
+        nodeStack[sp] = child;
+        stmtStack[sp] = listHere;
+        sp++;
       }
     }
   }
@@ -346,78 +408,132 @@ function getAst(jsSource, filename, astCache) {
 // `*.insertAdjacentHTML(...)`, `*.setHTMLUnsafe(...)`, and
 // `*.createContextualFragment(...)` call expression in `jsSource` (including
 // inside uncalled/exported helper functions that `trace.calls` did not execute).
-function findAllHtmlSinkCalls(jsSource, filename, cache) {
+function matchHtmlSinkCallNode(n, filename, scopes) {
+  if (!n || n.type !== 'CallExpression' || !n.callee || n.callee.type !== 'MemberExpression' ||
+      n.callee.computed || !n.callee.property || n.callee.property.type !== 'Identifier') return null;
+  const mName = n.callee.property.name;
+  if ((mName !== 'insertAdjacentHTML' && mName !== 'setHTMLUnsafe' && mName !== 'createContextualFragment') ||
+      isKnownNonDomReceiver(n.callee.object, scopes)) return null;
+  const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
+    ? isPureStringLiteral(n.arguments[0])
+    : null;
+  return {
+    file: filename || '<input>.js',
+    methodName: mName,
+    pos: n.start,
+    endPos: n.end,
+    posLit,
+    syntax: {
+      kind: 'call',
+      start: n.start,
+      end: n.end,
+      callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
+      receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
+      method: mName,
+      args: Array.isArray(n.arguments)
+        ? n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
+        : [],
+    },
+  };
+}
+
+function findAllHtmlSinkCalls(jsSource, filename, cache, candidateNodes) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
   const scopes = getScopes(ast, cache);
   const out = [];
-  const stack = [ast];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
-        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
-      const mName = n.callee.property.name;
-      if ((mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') &&
-          !isKnownNonDomReceiver(n.callee.object, scopes)) {
-        const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
-          ? isPureStringLiteral(n.arguments[0])
-          : null;
-        out.push({
-          file: filename || '<input>.js',
-          methodName: mName,
-          pos: n.start,
-          endPos: n.end,
-          posLit,
-          syntax: {
-            kind: 'call',
-            start: n.start,
-            end: n.end,
-            callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
-            receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
-            method: mName,
-            args: Array.isArray(n.arguments)
-              ? n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
-              : [],
-          },
-        });
-      }
+  if (Array.isArray(candidateNodes)) {
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const rec = matchHtmlSinkCallNode(candidateNodes[i], filename, scopes);
+      if (rec) out.push(rec);
     }
-    const keys = Object.keys(n);
+    return out;
+  }
+  const stack = [ast];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const n = stack[sp];
+    const rec = matchHtmlSinkCallNode(n, filename, scopes);
+    if (rec) out.push(rec);
+    const keys = childKeys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
-      const v = n[key];
+      const v = n[keys[ki]];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          const c = v[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (v.type) {
-        stack.push(v);
+      } else if (typeof v.type === 'string') {
+        stack[sp++] = v;
       }
     }
   }
   return out;
 }
 
-// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) —
+function buildSyntaxSpanRecord(node) {
+  if (node.type === 'CallExpression') {
+    const callee = node.callee;
+    const isMember = !!(callee && callee.type === 'MemberExpression' &&
+      !callee.computed && callee.property && callee.property.type === 'Identifier');
+    return {
+      kind: 'call',
+      start: node.start,
+      end: node.end,
+      callee: callee ? { start: callee.start, end: callee.end, isSeq: callee.type === 'SequenceExpression' } : null,
+      receiver: isMember ? { start: callee.object.start, end: callee.object.end, isSeq: callee.object.type === 'SequenceExpression' } : null,
+      method: isMember ? callee.property.name : null,
+      args: Array.isArray(node.arguments)
+        ? node.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
+        : [],
+    };
+  }
+  const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
+  return {
+    kind: 'assign',
+    start: node.start,
+    end: node.end,
+    operator: node.operator,
+    left: node.left ? { start: node.left.start, end: node.left.end, isSeq: node.left.type === 'SequenceExpression' } : null,
+    right: node.right ? { start: node.right.start, end: node.right.end, isSeq: node.right.type === 'SequenceExpression' } : null,
+    rightIsStringLiteral: isStrLit,
+    rightStringValue: isStrLit ? node.right.value : null,
+  };
+}
+
+// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan?) —
 // Iterative AST lookup returning exact `{ start, end }` spans for
 // `CallExpression` and `AssignmentExpression` nodes matching the requested
 // `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
-// Consumers (dom-convert.js) read these pre-extracted AST spans off the Trace
-// instead of re-parsing JS source with string scanners.
-function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
+// When the caller already indexed nodes into `nodeBySpan` (`Map<"start:end", Node>`),
+// resolves in O(|wantedSpans|) without walking the AST again.
+function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan) {
   const bySpan = Object.create(null);
   if (!wantedSpans || wantedSpans.size === 0) return bySpan;
+  if (nodeBySpan && typeof nodeBySpan.get === 'function') {
+    for (const [reqStart, endSet] of wantedSpans) {
+      for (const reqEnd of endSet) {
+        let node = nodeBySpan.get(reqStart + ':' + reqEnd);
+        if (!node && reqEnd > reqStart && jsSource[reqEnd - 1] === ';' && !endSet.has(reqEnd - 1)) {
+          node = nodeBySpan.get(reqStart + ':' + (reqEnd - 1));
+        }
+        if (node && (node.type === 'CallExpression' || node.type === 'AssignmentExpression')) {
+          bySpan[reqStart + ':' + reqEnd] = buildSyntaxSpanRecord(node);
+        }
+      }
+    }
+    return bySpan;
+  }
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return bySpan;
 
   const stack = [ast];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = stack[sp];
     if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
         wantedSpans.has(node.start)) {
       const endSet = wantedSpans.get(node.start);
@@ -433,121 +549,98 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
         }
       }
       if (matchedEnd !== null) {
-        const key = node.start + ':' + matchedEnd;
-        if (node.type === 'CallExpression') {
-          const callee = node.callee;
-          const isMember = !!(callee && callee.type === 'MemberExpression' &&
-            !callee.computed && callee.property && callee.property.type === 'Identifier');
-          bySpan[key] = {
-            kind: 'call',
-            start: node.start,
-            end: node.end,
-            callee: callee ? { start: callee.start, end: callee.end, isSeq: callee.type === 'SequenceExpression' } : null,
-            receiver: isMember ? { start: callee.object.start, end: callee.object.end, isSeq: callee.object.type === 'SequenceExpression' } : null,
-            method: isMember ? callee.property.name : null,
-            args: Array.isArray(node.arguments)
-              ? node.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
-              : [],
-          };
-        } else {
-          const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
-          bySpan[key] = {
-            kind: 'assign',
-            start: node.start,
-            end: node.end,
-            operator: node.operator,
-            left: node.left ? { start: node.left.start, end: node.left.end, isSeq: node.left.type === 'SequenceExpression' } : null,
-            right: node.right ? { start: node.right.start, end: node.right.end, isSeq: node.right.type === 'SequenceExpression' } : null,
-            rightIsStringLiteral: isStrLit,
-            rightStringValue: isStrLit ? node.right.value : null,
-          };
-        }
+        bySpan[node.start + ':' + matchedEnd] = buildSyntaxSpanRecord(node);
       }
     }
 
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
-          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push(child);
+      } else if (typeof child.type === 'string') {
+        stack[sp++] = child;
       }
     }
   }
   return bySpan;
 }
 
-// findAllStyleSetAttrCalls(jsSource, filename, cache) — iterative AST walker
-// locating `el.setAttribute('style', ...)` and `el.setAttributeNS(ns, 'style', ...)`
-// calls across the file (including uncalled/exported helper functions) so
-// dom-convert can rewrite them to CSP-safe `style.setProperty` / `style.cssText`.
-function findAllStyleSetAttrCalls(jsSource, filename, cache) {
+function matchStyleSetAttrCallNode(n, filename, scopes) {
+  if (!n || n.type !== 'CallExpression' || !n.callee || n.callee.type !== 'MemberExpression' ||
+      n.callee.computed || !n.callee.property || n.callee.property.type !== 'Identifier') return null;
+  const mName = n.callee.property.name;
+  if ((mName !== 'setAttribute' && mName !== 'setAttributeNS') ||
+      isKnownNonDomReceiver(n.callee.object, scopes)) return null;
+  const isNS = mName === 'setAttributeNS';
+  const attrIdx = isNS ? 1 : 0;
+  const valIdx = isNS ? 2 : 1;
+  if (!Array.isArray(n.arguments) || n.arguments.length <= valIdx) return null;
+  const attrLit = isPureStringLiteral(n.arguments[attrIdx]);
+  if (attrLit === null) return null;
+  const lowerAttr = attrLit.toLowerCase();
+  const normAttr = isNS && lowerAttr.indexOf(':') >= 0
+    ? lowerAttr.slice(lowerAttr.indexOf(':') + 1)
+    : lowerAttr;
+  if (normAttr !== 'style') return null;
+  return {
+    file: filename || '<input>.js',
+    methodName: mName,
+    pos: n.start,
+    endPos: n.end,
+    valIdx,
+    valLit: isPureStringLiteral(n.arguments[valIdx]),
+    syntax: {
+      kind: 'call',
+      start: n.start,
+      end: n.end,
+      callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
+      receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
+      method: mName,
+      args: n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' })),
+    },
+  };
+}
+
+// findAllStyleSetAttrCalls(jsSource, filename, cache, candidateNodes?) —
+// iterative AST walker locating `el.setAttribute('style', ...)` and
+// `el.setAttributeNS(ns, 'style', ...)` calls across the file (including
+// uncalled/exported helper functions) so dom-convert can rewrite them to
+// CSP-safe `style.setProperty` / `style.cssText`.
+function findAllStyleSetAttrCalls(jsSource, filename, cache, candidateNodes) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
   const scopes = getScopes(ast, cache);
   const out = [];
-  const stack = [ast];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
-        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
-      const mName = n.callee.property.name;
-      if ((mName === 'setAttribute' || mName === 'setAttributeNS') &&
-          !isKnownNonDomReceiver(n.callee.object, scopes)) {
-        const isNS = mName === 'setAttributeNS';
-        const attrIdx = isNS ? 1 : 0;
-        const valIdx = isNS ? 2 : 1;
-        if (Array.isArray(n.arguments) && n.arguments.length > valIdx) {
-          const attrLit = isPureStringLiteral(n.arguments[attrIdx]);
-          if (attrLit !== null) {
-            const lowerAttr = attrLit.toLowerCase();
-            const normAttr = isNS && lowerAttr.indexOf(':') >= 0
-              ? lowerAttr.slice(lowerAttr.indexOf(':') + 1)
-              : lowerAttr;
-            if (normAttr === 'style') {
-              out.push({
-                file: filename || '<input>.js',
-                methodName: mName,
-                pos: n.start,
-                endPos: n.end,
-                valIdx,
-                valLit: isPureStringLiteral(n.arguments[valIdx]),
-                syntax: {
-                  kind: 'call',
-                  start: n.start,
-                  end: n.end,
-                  callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
-                  receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
-                  method: mName,
-                  args: n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' })),
-                },
-              });
-            }
-          }
-        }
-      }
+  if (Array.isArray(candidateNodes)) {
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const rec = matchStyleSetAttrCallNode(candidateNodes[i], filename, scopes);
+      if (rec) out.push(rec);
     }
-    const keys = Object.keys(n);
+    return out;
+  }
+  const stack = [ast];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const n = stack[sp];
+    const rec = matchStyleSetAttrCallNode(n, filename, scopes);
+    if (rec) out.push(rec);
+    const keys = childKeys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
-      const v = n[key];
+      const v = n[keys[ki]];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          const c = v[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (v.type) {
-        stack.push(v);
+      } else if (typeof v.type === 'string') {
+        stack[sp++] = v;
       }
     }
   }

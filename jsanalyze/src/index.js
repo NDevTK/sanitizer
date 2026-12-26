@@ -736,6 +736,12 @@ async function analyzeInternal(input, options, moduleCache) {
       if (cacheEntry) cacheEntry.busy = false;
       continue;
     }
+    if (module._cleanParsedAsts) {
+      for (let ai = 0; ai < module._cleanParsedAsts.length; ai++) {
+        const entry = module._cleanParsedAsts[ai];
+        AST.registerTraceAst(trace, entry.source, entry.sourceType, entry.ast);
+      }
+    }
 
     // Fair per-unit budget allocation across multi-unit HTML documents / projects:
     // blend equal share and source-size share so a large classic script bundle
@@ -1013,7 +1019,14 @@ const publicHtml = Object.freeze({
   NAMED_ENTITIES: HTML_ENTITIES.NAMED_ENTITIES,
 });
 const publicExternal = Object.freeze(Object.assign({}, EXTERNAL));
-const publicAst = Object.freeze(Object.assign({ parse: parseModule, tokenize: tokenizeJs }, AST));
+const publicAst = Object.create(null);
+publicAst.parse = parseModule;
+publicAst.tokenize = tokenizeJs;
+for (const k of Object.keys(AST)) {
+  if (k === 'registerTraceAst') continue;
+  publicAst[k] = AST[k];
+}
+Object.freeze(publicAst);
 
 module.exports = Object.freeze({
   analyze,

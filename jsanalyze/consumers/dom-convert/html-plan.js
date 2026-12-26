@@ -609,17 +609,20 @@ function createFileContext(jsSource, filename, trace, options, carry) {
   let ast = null;
   let scopes = null;
   const pre = options && options.preParsed;
-  if (pre && pre.src === jsSource && pre.ast && pre.scopes) {
+  if (pre && (pre.src == null || pre.src === jsSource) && pre.ast && pre.scopes) {
     ast = pre.ast;
     scopes = pre.scopes;
     astCache.ast = ast;
     astCache.scopes = scopes;
   } else {
-    try {
-      ast = HtmlTemplates.parseAst(jsSource, fileTag, astCache);
-      scopes = AST.analyzeScopes(ast);
+    const isMod = (options && options.scriptKind === 'module') || /\.mjs$/i.test(fileTag);
+    const parsed = AST.parseAndAnalyze(jsSource, fileTag, { trace, sourceType: isMod ? 'module' : 'script' });
+    if (parsed) {
+      ast = parsed.ast;
+      scopes = parsed.scopes;
+      astCache.ast = ast;
       astCache.scopes = scopes;
-    } catch (_) {
+    } else {
       ast = null;
       scopes = null;
     }

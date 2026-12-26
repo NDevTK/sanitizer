@@ -635,24 +635,28 @@ function isAstNode(v) {
   return !!v && typeof v === 'object' && typeof v.type === 'string';
 }
 
-// traverse(root, enter, leave?) — iterative pre/post-order walk using flat
-// parallel stacks and static ESTree child-key lookup (zero per-node frame
-// objects or `Object.keys` allocations). `enter` may return false to skip a
-// node's children.
+// traverse(root, enter, leave?) — iterative pre/post-order walk using cursor-
+// indexed flat parallel stacks and direct static ESTree child-key lookup (zero
+// per-node frame objects, zero `.push()`/`.pop()` length churn, and immediate
+// post-order `leave` on leaf / skipped nodes). `enter` may return false to
+// skip a node's children.
 function traverse(root, enter, leave) {
   if (!isAstNode(root)) return;
   const nodeStack = [root];
   const parentStack = [null];
   const keyStack = [null];
   const idxStack = [-1];
+  let sp = 1;
   if (!leave) {
-    while (nodeStack.length > 0) {
-      const node = nodeStack.pop();
-      const parent = parentStack.pop();
-      const key = keyStack.pop();
-      const index = idxStack.pop();
+    while (sp > 0) {
+      sp--;
+      const node = nodeStack[sp];
+      const parent = parentStack[sp];
+      const key = keyStack[sp];
+      const index = idxStack[sp];
       if (enter(node, parent, key, index) === false) continue;
-      const keys = childKeys(node);
+      let keys = ESTREE_CHILD_KEYS[node.type];
+      if (keys === undefined) keys = childKeys(node);
       for (let ki = keys.length - 1; ki >= 0; ki--) {
         const k = keys[ki];
         const child = node[k];
@@ -660,64 +664,85 @@ function traverse(root, enter, leave) {
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
             const elem = child[ci];
-            if (isAstNode(elem)) {
-              nodeStack.push(elem);
-              parentStack.push(node);
-              keyStack.push(k);
-              idxStack.push(ci);
+            if (elem && typeof elem === 'object' && typeof elem.type === 'string') {
+              nodeStack[sp] = elem;
+              parentStack[sp] = node;
+              keyStack[sp] = k;
+              idxStack[sp] = ci;
+              sp++;
             }
           }
-        } else if (isAstNode(child)) {
-          nodeStack.push(child);
-          parentStack.push(node);
-          keyStack.push(k);
-          idxStack.push(-1);
+        } else if (typeof child.type === 'string') {
+          nodeStack[sp] = child;
+          parentStack[sp] = node;
+          keyStack[sp] = k;
+          idxStack[sp] = -1;
+          sp++;
         }
       }
     }
     return;
   }
   const phaseStack = [0];
-  while (nodeStack.length > 0) {
-    const node = nodeStack.pop();
-    const parent = parentStack.pop();
-    const key = keyStack.pop();
-    const index = idxStack.pop();
-    const phase = phaseStack.pop();
+  while (sp > 0) {
+    sp--;
+    const node = nodeStack[sp];
+    const parent = parentStack[sp];
+    const key = keyStack[sp];
+    const index = idxStack[sp];
+    const phase = phaseStack[sp];
     if (phase === 1) {
       leave(node, parent, key, index);
       continue;
     }
     const descend = enter(node, parent, key, index);
-    nodeStack.push(node);
-    parentStack.push(parent);
-    keyStack.push(key);
-    idxStack.push(index);
-    phaseStack.push(1);
-    if (descend === false) continue;
-    const keys = childKeys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
+    if (descend === false) {
+      leave(node, parent, key, index);
+      continue;
+    }
+    let keys = ESTREE_CHILD_KEYS[node.type];
+    if (keys === undefined) keys = childKeys(node);
+    const klen = keys.length;
+    if (klen === 0) {
+      leave(node, parent, key, index);
+      continue;
+    }
+    const leaveSlot = sp;
+    nodeStack[sp] = node;
+    parentStack[sp] = parent;
+    keyStack[sp] = key;
+    idxStack[sp] = index;
+    phaseStack[sp] = 1;
+    sp++;
+    const afterLeave = sp;
+    for (let ki = klen - 1; ki >= 0; ki--) {
       const k = keys[ki];
       const child = node[k];
       if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const elem = child[ci];
-          if (isAstNode(elem)) {
-            nodeStack.push(elem);
-            parentStack.push(node);
-            keyStack.push(k);
-            idxStack.push(ci);
-            phaseStack.push(0);
+          if (elem && typeof elem === 'object' && typeof elem.type === 'string') {
+            nodeStack[sp] = elem;
+            parentStack[sp] = node;
+            keyStack[sp] = k;
+            idxStack[sp] = ci;
+            phaseStack[sp] = 0;
+            sp++;
           }
         }
-      } else if (isAstNode(child)) {
-        nodeStack.push(child);
-        parentStack.push(node);
-        keyStack.push(k);
-        idxStack.push(-1);
-        phaseStack.push(0);
+      } else if (typeof child.type === 'string') {
+        nodeStack[sp] = child;
+        parentStack[sp] = node;
+        keyStack[sp] = k;
+        idxStack[sp] = -1;
+        phaseStack[sp] = 0;
+        sp++;
       }
+    }
+    if (sp === afterLeave) {
+      sp = leaveSlot;
+      leave(node, parent, key, index);
     }
   }
 }
@@ -754,11 +779,27 @@ function hasUseStrictDirective(body) {
 
 const SCOPE_INFO_CACHE = new WeakMap();
 const TRACE_PARSED_UNIT_CACHE = new WeakMap();
+const TRACE_RAW_AST_CACHE = new WeakMap();
 
-// Parse `source` (via non-throwing `tryParse`) and compute its lexical
-// `analyzeScopes(ast)`, memoizing per `(trace, sourceType, source)` in a
-// Trace-scoped `WeakMap` so `deadCode`, `attackerSlice`, and `domConvert`
-// sharing the same Trace parse and scope-analyze each file at most once.
+// Register an unmodified AST already parsed by `analyze()` for `trace` so
+// `parseAndAnalyze` skips reparsing the exact same JS source.
+function registerTraceAst(trace, source, sourceType, ast) {
+  if (!trace || typeof trace !== 'object' || typeof source !== 'string' || !ast) return;
+  const st = sourceType === 'module' ? 'module' : 'script';
+  let perTrace = TRACE_RAW_AST_CACHE.get(trace);
+  if (!perTrace) {
+    perTrace = { script: new Map(), module: new Map() };
+    TRACE_RAW_AST_CACHE.set(trace, perTrace);
+  }
+  const bucket = st === 'module' ? perTrace.module : perTrace.script;
+  if (!bucket.has(source)) bucket.set(source, ast);
+}
+
+// Parse `source` (via non-throwing `tryParse`, or reuse the unmodified AST
+// already parsed during `analyze()`) and compute its lexical `analyzeScopes(ast)`,
+// memoizing per `(trace, sourceType, source)` in a Trace-scoped `WeakMap` so
+// `deadCode`, `attackerSlice`, and `domConvert` sharing the same Trace parse
+// and scope-analyze each file at most once.
 function parseAndAnalyze(source, filename, options) {
   if (typeof source !== 'string') return null;
   const opts = options || {};
@@ -774,7 +815,17 @@ function parseAndAnalyze(source, filename, options) {
     bucket = sourceType === 'module' ? perTrace.module : perTrace.script;
     if (bucket.has(source)) return bucket.get(source);
   }
-  const ast = tryParse(source, filename || '<input>.js', sourceType === 'module' ? { sourceType: 'module' } : undefined);
+  let ast = null;
+  if (trace) {
+    const rawPerTrace = TRACE_RAW_AST_CACHE.get(trace);
+    if (rawPerTrace) {
+      const rawBucket = sourceType === 'module' ? rawPerTrace.module : rawPerTrace.script;
+      if (rawBucket.has(source)) ast = rawBucket.get(source);
+    }
+  }
+  if (!ast) {
+    ast = tryParse(source, filename || '<input>.js', sourceType === 'module' ? { sourceType: 'module' } : undefined);
+  }
   const res = ast ? { ast, scopes: analyzeScopes(ast) } : null;
   if (bucket) bucket.set(source, res);
   return res;
@@ -825,66 +876,113 @@ function analyzeScopes(ast) {
     return s;
   }
 
-  // Pass 1: scopes + declarations (so hoisted names resolve), parent links.
+  // Pass 1: single AST traversal collecting scopes, declarations (so hoisted
+  // names resolve), parent links, and candidate identifier references.
   const root = mkScope(null, 'function', ast);
   root.strict = ast.sourceType === 'module' || hasUseStrictDirective(ast.body);
-  let stack = [root];
+  const stack = [root];
+  const pendingIds = [];
+  let withDepth = 0;
   traverse(ast, (node, parent, key, index) => {
     parents.set(node, { parent, key, index });
-    if (node.type === 'Identifier') allNames.add(node.name);
-    else if (node.type === 'PrivateIdentifier' && node.name) allNames.add(node.name);
+    const t = node.type;
+    if (t === 'Identifier') {
+      allNames.add(node.name);
+      if (!declIds.has(node)) {
+        let isRef = true;
+        if (parent) {
+          const pt = parent.type;
+          if ((pt === 'MemberExpression' && key === 'property' && !parent.computed) ||
+              ((pt === 'Property' || pt === 'MethodDefinition' || pt === 'PropertyDefinition') &&
+                key === 'key' && !parent.computed &&
+                !(pt === 'Property' && parent.shorthand && parent.value === node)) ||
+              (pt === 'LabeledStatement' && key === 'label') ||
+              pt === 'BreakStatement' || pt === 'ContinueStatement' ||
+              pt === 'ImportSpecifier' || pt === 'ImportDefaultSpecifier' ||
+              pt === 'ImportNamespaceSpecifier' || pt === 'MetaProperty' ||
+              (pt === 'ExportSpecifier' && key === 'exported') ||
+              (isFunctionNode(parent) && key === 'id') ||
+              ((pt === 'ClassDeclaration' || pt === 'ClassExpression') && key === 'id')) {
+            isRef = false;
+          }
+        }
+        if (isRef) {
+          pendingIds.push(node, parent, key, stack[stack.length - 1], withDepth);
+        }
+      }
+      return;
+    }
+    if (t === 'Literal' || t === 'TemplateElement' || t === 'ThisExpression') return;
+    if (t === 'PrivateIdentifier') {
+      if (node.name) allNames.add(node.name);
+      return;
+    }
     const cur = stack[stack.length - 1];
-    if (node.type === 'WithStatement') hasWith = true;
-    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Identifier' &&
-        node.callee.name === 'eval') hasDirectEval = true;
+    if (t === 'WithStatement') {
+      hasWith = true;
+      withDepth++;
+      return;
+    }
+    if (t === 'CallExpression') {
+      if (node.callee && node.callee.type === 'Identifier' && node.callee.name === 'eval') {
+        hasDirectEval = true;
+      }
+      return;
+    }
 
-    if (isFunctionNode(node)) {
-      if (node.type === 'FunctionDeclaration' && node.id) {
+    if (t === 'FunctionDeclaration' || t === 'FunctionExpression' || t === 'ArrowFunctionExpression') {
+      if (t === 'FunctionDeclaration' && node.id) {
         declare(cur, node.id, 'function', { fnNode: node });
       }
       const fs = mkScope(cur, 'function', node);
       fs.strict = cur.strict || (node.body && node.body.type === 'BlockStatement' &&
         hasUseStrictDirective(node.body.body));
-      if (node.type === 'FunctionExpression' && node.id) {
+      if (t === 'FunctionExpression' && node.id) {
         declare(fs, node.id, 'fn-name', { fnNode: node });
       }
-      (node.params || []).forEach((p, pi) => {
-        const simple = p.type === 'Identifier' ? p
-          : (p.type === 'AssignmentPattern' && p.left && p.left.type === 'Identifier' ? p.left : null);
-        for (const id of collectPatternIdentifiers(p, [])) {
-          declare(fs, id, 'param', {
-            paramOf: node,
-            paramIndex: (id === simple && p.type === 'Identifier') ? pi : -1,
-          });
+      const params = node.params;
+      if (params) {
+        for (let pi = 0; pi < params.length; pi++) {
+          const p = params[pi];
+          const simple = p.type === 'Identifier' ? p
+            : (p.type === 'AssignmentPattern' && p.left && p.left.type === 'Identifier' ? p.left : null);
+          const ids = p.type === 'Identifier' ? [p] : collectPatternIdentifiers(p, []);
+          for (let ii = 0; ii < ids.length; ii++) {
+            const id = ids[ii];
+            declare(fs, id, 'param', {
+              paramOf: node,
+              paramIndex: (id === simple && p.type === 'Identifier') ? pi : -1,
+            });
+          }
         }
-      });
+      }
       stack.push(fs);
       return;
     }
-    if (node.type === 'ClassDeclaration' && node.id) declare(cur, node.id, 'class');
-    if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
+    if (t === 'ClassDeclaration' && node.id) declare(cur, node.id, 'class');
+    if (t === 'ClassDeclaration' || t === 'ClassExpression') {
       const cs = mkScope(cur, 'block', node);
       cs.strict = true;
-      if (node.type === 'ClassExpression' && node.id) declare(cs, node.id, 'class');
+      if (t === 'ClassExpression' && node.id) declare(cs, node.id, 'class');
       stack.push(cs);
       return;
     }
-    if (node.type === 'StaticBlock') {
+    if (t === 'StaticBlock') {
       stack.push(mkScope(cur, 'function', node));
       return;
     }
-    if (node.type === 'BlockStatement') {
+    if (t === 'BlockStatement') {
       // A function body block shares the function's scope.
       if (parent && isFunctionNode(parent) && key === 'body') return;
       stack.push(mkScope(cur, 'block', node));
       return;
     }
-    if (node.type === 'ForStatement' || node.type === 'ForInStatement' ||
-        node.type === 'ForOfStatement' || node.type === 'SwitchStatement') {
+    if (t === 'ForStatement' || t === 'ForInStatement' ||
+        t === 'ForOfStatement' || t === 'SwitchStatement') {
       stack.push(mkScope(cur, 'block', node));
       return;
     }
-    if (node.type === 'CatchClause') {
+    if (t === 'CatchClause') {
       const cs = mkScope(cur, 'block', node);
       if (node.param) {
         for (const id of collectPatternIdentifiers(node.param, [])) declare(cs, id, 'catch');
@@ -892,13 +990,16 @@ function analyzeScopes(ast) {
       stack.push(cs);
       return;
     }
-    if (node.type === 'VariableDeclaration') {
+    if (t === 'VariableDeclaration') {
       const target = node.kind === 'var' ? functionScopeOf(cur) : cur;
       const loopStmt = (parent && (parent.type === 'ForInStatement' || parent.type === 'ForOfStatement') &&
         key === 'left') ? parent : null;
-      for (const d of node.declarations || []) {
-        const ids = collectPatternIdentifiers(d.id, []);
-        for (const id of ids) {
+      const decls = node.declarations || [];
+      for (let di = 0; di < decls.length; di++) {
+        const d = decls[di];
+        const ids = d.id && d.id.type === 'Identifier' ? [d.id] : collectPatternIdentifiers(d.id, []);
+        for (let ii = 0; ii < ids.length; ii++) {
+          const id = ids[ii];
           const simple = d.id === id;
           const b = declare(target, id, node.kind || 'var');
           if (simple && b.declCount === 1) {
@@ -918,12 +1019,15 @@ function analyzeScopes(ast) {
       }
       return;
     }
-    if (node.type === 'ImportDeclaration') {
+    if (t === 'ImportDeclaration') {
       for (const sp of node.specifiers || []) {
         if (sp.local && sp.local.type === 'Identifier') declare(root, sp.local, 'import');
       }
     }
-  }, (node, parent, key) => {
+  }, (node) => {
+    const t = node.type;
+    if (t === 'Identifier' || t === 'Literal' || t === 'TemplateElement' || t === 'ThisExpression') return;
+    if (t === 'WithStatement') withDepth--;
     if (scopeOfNode.has(node) && node !== ast) stack.pop();
   });
 
@@ -963,32 +1067,14 @@ function analyzeScopes(ast) {
     }
   }
 
-  // Pass 2: resolve references.
-  stack = [root];
-  let withDepth = 0;
-  traverse(ast, (node, parent, key) => {
-    if (scopeOfNode.has(node) && node !== ast) stack.push(scopeOfNode.get(node));
-    if (node.type === 'WithStatement') withDepth++;
-    if (node.type !== 'Identifier' || declIds.has(node)) return;
-    if (parent) {
-      const pt = parent.type;
-      if (pt === 'MemberExpression' && key === 'property' && !parent.computed) return;
-      if ((pt === 'Property' || pt === 'MethodDefinition' || pt === 'PropertyDefinition') &&
-          key === 'key' && !parent.computed) {
-        // Shorthand `{ x }` may share one node for key and value.
-        if (!(pt === 'Property' && parent.shorthand && parent.value === node)) return;
-      }
-      if ((pt === 'LabeledStatement' && key === 'label') ||
-          pt === 'BreakStatement' || pt === 'ContinueStatement') return;
-      if (pt === 'ImportSpecifier' || pt === 'ImportDefaultSpecifier' ||
-          pt === 'ImportNamespaceSpecifier' || pt === 'MetaProperty') return;
-      if (pt === 'ExportSpecifier' && key === 'exported') return;
-      if (isFunctionNode(parent) && key === 'id') return;
-      if ((pt === 'ClassDeclaration' || pt === 'ClassExpression') && key === 'id') return;
-    }
-    // A function declaration's own name is declared in the enclosing scope;
-    // references inside resolve normally through the scope chain.
-    const scope = stack[stack.length - 1];
+  // Pass 2: resolve collected identifier references without re-walking the AST.
+  for (let i = 0; i < pendingIds.length; i += 5) {
+    const node = pendingIds[i];
+    if (declIds.has(node)) continue;
+    const parent = pendingIds[i + 1];
+    const key = pendingIds[i + 2];
+    const scope = pendingIds[i + 3];
+    const wDepth = pendingIds[i + 4];
     const b = lookup(scope, node.name);
     const w = isWriteTarget(node);
     const ref = { node, parent, key, write: !!w, read: !w || w.compound, scope };
@@ -997,16 +1083,13 @@ function analyzeScopes(ast) {
       let list = unresolved.get(node.name);
       if (!list) { list = []; unresolved.set(node.name, list); }
       list.push(ref);
-      return;
+      continue;
     }
     resolved.set(node, b);
     b.refs.push(ref);
     if (w) b.writes++;
-    if (withDepth > 0) b.dynamic = true;
-  }, (node) => {
-    if (node.type === 'WithStatement') withDepth--;
-    if (scopeOfNode.has(node) && node !== ast) stack.pop();
-  });
+    if (wDepth > 0) b.dynamic = true;
+  }
 
   if (hasDirectEval) {
     for (const b of bindings) b.dynamic = true;
@@ -2316,6 +2399,7 @@ module.exports = Object.freeze({
   isFunctionNode,
   collectPatternIdentifiers,
   hasUseStrictDirective,
+  registerTraceAst,
   parseAndAnalyze,
   analyzeScopes,
   isSingleAssignment,
@@ -3379,20 +3463,40 @@ const {
   resolveUnitsFromTrace,
 } = require('./unit-ast-helpers.js');
 
+const STATEMENT_TYPES = new Set([
+  'BlockStatement', 'ExpressionStatement', 'IfStatement', 'ReturnStatement',
+  'VariableDeclaration', 'ForStatement', 'ForInStatement', 'ForOfStatement',
+  'WhileStatement', 'DoWhileStatement', 'SwitchStatement', 'SwitchCase',
+  'TryStatement', 'CatchClause', 'ThrowStatement', 'BreakStatement',
+  'ContinueStatement', 'LabeledStatement', 'WithStatement',
+  'DebuggerStatement', 'EmptyStatement', 'ClassDeclaration',
+  'FunctionDeclaration', 'ImportDeclaration', 'ExportNamedDeclaration',
+  'ExportDefaultDeclaration', 'ExportAllDeclaration',
+]);
+
+const REACHABILITY_INDEX_CACHE = new WeakMap();
+
 // Group `trace.reachability` by file, coalescing duplicate entries at the same
-// `(line, col)` so any `'reachable'` observation wins over `'unreachable'`.
+// `(line, col)` so any `'reachable'` observation wins over `'unreachable'`,
+// and pre-sort each file's point array once per Trace.
 function indexTraceReachability(trace) {
-  const byFile = new Map();
-  if (!trace || !(trace.reachability instanceof Map)) return byFile;
+  if (!trace || !(trace.reachability instanceof Map)) {
+    return { byFile: new Map(), countsByUnit: new Map() };
+  }
+  const reachSize = trace.reachability.size;
+  const cached = REACHABILITY_INDEX_CACHE.get(trace);
+  if (cached && cached.size === reachSize) return cached;
+
+  const byFileMaps = new Map();
   for (const [loc, status] of trace.reachability) {
     if (!loc || !loc.file || typeof loc.line !== 'number') continue;
-    let fileMap = byFile.get(loc.file);
+    let fileMap = byFileMaps.get(loc.file);
     if (!fileMap) {
       fileMap = new Map();
-      byFile.set(loc.file, fileMap);
+      byFileMaps.set(loc.file, fileMap);
     }
     const col = typeof loc.col === 'number' ? loc.col : 0;
-    const key = loc.line + ':' + col;
+    const key = (col >= 0 && col < 4194304) ? (loc.line * 4194304 + col) : (loc.line + ':' + col);
     const prev = fileMap.get(key);
     const isReach = status === 'reachable';
     if (!prev) {
@@ -3401,10 +3505,174 @@ function indexTraceReachability(trace) {
       prev.reachable = true;
     }
   }
-  return byFile;
+  const byFile = new Map();
+  for (const [file, fileMap] of byFileMaps) {
+    const pts = Array.from(fileMap.values());
+    pts.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
+    byFile.set(file, pts);
+  }
+  const entry = { size: reachSize, byFile, countsByUnit: new Map() };
+  REACHABILITY_INDEX_CACHE.set(trace, entry);
+  return entry;
 }
 
-function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
+function computeUnitNodeCounts(tree, points) {
+  const nodeCounts = new Map();
+  if (!points || points.length === 0 || !tree.loc || !tree.loc.start || !tree.loc.end) {
+    return nodeCounts;
+  }
+  const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
+  const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
+  if (rootLo >= rootHi) return nodeCounts;
+
+  const claimed = new Uint8Array(points.length);
+  const dfsNode = [tree];
+  const dfsParentFrame = [-1];
+  const dfsStop = [1];
+  const dfsLo = [rootLo];
+  const dfsHi = [rootHi];
+  const dfsPhase = [0];
+  const dfsReach = [0];
+  const dfsUnreach = [0];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = dfsNode[sp];
+    const pFrame = dfsParentFrame[sp];
+    const stop = dfsStop[sp];
+    const lo = dfsLo[sp];
+    const hi = dfsHi[sp];
+    const phase = dfsPhase[sp];
+    if (phase === 1) {
+      if (node !== tree) {
+        let totR = dfsReach[sp];
+        let totU = dfsUnreach[sp];
+        for (let pi = lo; pi < hi; pi++) {
+          if (claimed[pi]) continue;
+          claimed[pi] = 1;
+          if (points[pi].reachable) totR++;
+          else totU++;
+        }
+        if (totR > 0 || totU > 0) {
+          if (stop === 1 || STATEMENT_TYPES.has(node.type)) {
+            let c = nodeCounts.get(node);
+            if (!c) { c = { reach: totR, unreach: totU }; nodeCounts.set(node, c); }
+            else { c.reach += totR; c.unreach += totU; }
+          }
+          if (!stop && pFrame >= 0) {
+            dfsReach[pFrame] += totR;
+            dfsUnreach[pFrame] += totU;
+          }
+        }
+      }
+      continue;
+    }
+    const curFrame = sp;
+    dfsNode[sp] = node;
+    dfsParentFrame[sp] = pFrame;
+    dfsStop[sp] = stop;
+    dfsLo[sp] = lo;
+    dfsHi[sp] = hi;
+    dfsPhase[sp] = 1;
+    dfsReach[sp] = 0;
+    dfsUnreach[sp] = 0;
+    sp++;
+    const isFn = AST.isFunctionNode(node);
+    const keys = AST.childKeys(node);
+    const pFirst = points[lo];
+    const pLast = points[hi - 1];
+    for (let ki = keys.length - 1; ki >= 0; ki--) {
+      const k = keys[ki];
+      const child = node[k];
+      if (!child || typeof child !== 'object') continue;
+      const stopChild = (isFn && k === 'body') ? 1 : 0;
+      if (Array.isArray(child)) {
+        let arrHi = hi;
+        let prevSLine = 0x7fffffff;
+        let prevSCol = 0x7fffffff;
+        for (let ci = child.length - 1; ci >= 0; ci--) {
+          const cn = child[ci];
+          if (!cn || typeof cn !== 'object' || typeof cn.type !== 'string' || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+          const s = cn.loc.start;
+          const e = cn.loc.end;
+          const effHi = (e.line < prevSLine || (e.line === prevSLine && e.column < prevSCol)) ? arrHi : hi;
+          if (effHi <= lo) {
+            prevSLine = s.line;
+            prevSCol = s.column;
+            arrHi = lo;
+            continue;
+          }
+          if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+          const pHi = points[effHi - 1];
+          if (s.line > pHi.line || (s.line === pHi.line && s.column > pHi.col)) {
+            prevSLine = s.line;
+            prevSCol = s.column;
+            arrHi = effHi;
+            continue;
+          }
+          const cHi = (e.line > pHi.line || (e.line === pHi.line && e.column >= pHi.col))
+            ? effHi
+            : upperBoundPoint(points, lo, effHi, e.line, e.column);
+          let cLo = cHi;
+          if (cHi > lo) {
+            if (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col)) {
+              cLo = lo;
+            } else {
+              let probe = cHi - 1;
+              let lim = cHi - 5;
+              if (lim < lo) lim = lo;
+              while (probe >= lim) {
+                const pt = points[probe];
+                if (pt.line < s.line || (pt.line === s.line && pt.col < s.column)) break;
+                probe--;
+              }
+              cLo = (probe >= lim) ? (probe + 1) : lowerBoundPoint(points, lo, probe + 1, s.line, s.column);
+            }
+          }
+          prevSLine = s.line;
+          prevSCol = s.column;
+          arrHi = cLo;
+          if (cLo < cHi) {
+            dfsNode[sp] = cn;
+            dfsParentFrame[sp] = curFrame;
+            dfsStop[sp] = stopChild;
+            dfsLo[sp] = cLo;
+            dfsHi[sp] = cHi;
+            dfsPhase[sp] = 0;
+            dfsReach[sp] = 0;
+            dfsUnreach[sp] = 0;
+            sp++;
+          }
+        }
+      } else if (typeof child.type === 'string' && child.loc && child.loc.start && child.loc.end) {
+        const s = child.loc.start;
+        const e = child.loc.end;
+        if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+        if (s.line > pLast.line || (s.line === pLast.line && s.column > pLast.col)) continue;
+        const cLo = (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col))
+          ? lo
+          : lowerBoundPoint(points, lo, hi, s.line, s.column);
+        const cHi = (e.line > pLast.line || (e.line === pLast.line && e.column >= pLast.col))
+          ? hi
+          : upperBoundPoint(points, cLo, hi, e.line, e.column);
+        if (cLo < cHi) {
+          dfsNode[sp] = child;
+          dfsParentFrame[sp] = curFrame;
+          dfsStop[sp] = stopChild;
+          dfsLo[sp] = cLo;
+          dfsHi[sp] = cHi;
+          dfsPhase[sp] = 0;
+          dfsReach[sp] = 0;
+          dfsUnreach[sp] = 0;
+          sp++;
+        }
+      }
+    }
+  }
+  return nodeCounts;
+}
+
+function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
   const findings = [];
   if (!unit.source || unit.source.trim().length === 0) return findings;
   const parsed = AST.parseAndAnalyze(unit.source, unit.file, {
@@ -3418,72 +3686,26 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
   const reachConfidence = soundness.provablyComplete ? 'provably-dead' : 'assumed-dead';
   const reachBlockingIds = soundness.provablyComplete ? Object.freeze([]) : soundness.blockingIds;
   const isExternal = !!unit.isExternal;
+  const needReach = !!(opts.includeUnreachableFunctions || opts.includeUnreachableBranches);
 
-  const nodeCounts = new Map();
-  const addCount = (node, isReach) => {
-    let c = nodeCounts.get(node);
-    if (!c) { c = { reach: 0, unreach: 0 }; nodeCounts.set(node, c); }
-    if (isReach) c.reach++;
-    else c.unreach++;
-  };
-
-  // Iterative interval-sliced DFS claiming each reachability point by its
-  // exact innermost AST node in O(N log P + P * depth) time.
-  const points = fileReachPoints ? Array.from(fileReachPoints.values()) : [];
-  if (points.length > 0 && tree.loc && tree.loc.start && tree.loc.end) {
-    points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
-    const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
-    const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
-    if (rootLo < rootHi) {
-      const claimed = new Uint8Array(points.length);
-      const dfs = [{ node: tree, lo: rootLo, hi: rootHi, phase: 0 }];
-      while (dfs.length > 0) {
-        const fr = dfs.pop();
-        const node = fr.node;
-        if (fr.phase === 1) {
-          if (node !== tree) {
-            for (let pi = fr.lo; pi < fr.hi; pi++) {
-              if (claimed[pi]) continue;
-              claimed[pi] = 1;
-              const isReach = points[pi].reachable;
-              for (let cur = node; cur; ) {
-                addCount(cur, isReach);
-                const link = scopeInfo.link(cur);
-                if (!link || !link.parent) break;
-                if (AST.isFunctionNode(link.parent) && link.key === 'body') break;
-                cur = link.parent;
-              }
-            }
-          }
-          continue;
-        }
-        dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
-        const keys = AST.childKeys(node);
-        for (let ki = keys.length - 1; ki >= 0; ki--) {
-          const child = node[keys[ki]];
-          if (!child || typeof child !== 'object') continue;
-          if (Array.isArray(child)) {
-            for (let ci = child.length - 1; ci >= 0; ci--) {
-              const cn = child[ci];
-              if (!AST.isAstNode(cn) || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
-              const cLo = lowerBoundPoint(points, fr.lo, fr.hi, cn.loc.start.line, cn.loc.start.column);
-              const cHi = upperBoundPoint(points, cLo, fr.hi, cn.loc.end.line, cn.loc.end.column);
-              if (cLo < cHi) dfs.push({ node: cn, lo: cLo, hi: cHi, phase: 0 });
-            }
-          } else if (AST.isAstNode(child) && child.loc && child.loc.start && child.loc.end) {
-            const cLo = lowerBoundPoint(points, fr.lo, fr.hi, child.loc.start.line, child.loc.start.column);
-            const cHi = upperBoundPoint(points, cLo, fr.hi, child.loc.end.line, child.loc.end.column);
-            if (cLo < cHi) dfs.push({ node: child, lo: cLo, hi: cHi, phase: 0 });
-          }
-        }
-      }
+  let nodeCounts = null;
+  if (needReach && reachIndex) {
+    const cacheKey = unit.file + '\0' + (unit.isModule ? 'm' : 's') + '\0' + unit.source.length;
+    const cachedCounts = reachIndex.countsByUnit.get(cacheKey);
+    if (cachedCounts && cachedCounts.tree === tree) {
+      nodeCounts = cachedCounts.counts;
+    } else {
+      nodeCounts = computeUnitNodeCounts(tree, reachIndex.byFile.get(unit.file));
+      reachIndex.countsByUnit.set(cacheKey, { tree, counts: nodeCounts });
     }
   }
 
-  const getCounts = (n) => nodeCounts.get(n) || { reach: 0, unreach: 0 };
+  const ZERO_COUNTS = { reach: 0, unreach: 0 };
+  const getCounts = (n) => (nodeCounts ? nodeCounts.get(n) : null) || ZERO_COUNTS;
   const isDeadNode = (n) => {
-    const c = getCounts(n);
-    return c.unreach > 0 && c.reach === 0;
+    if (!nodeCounts) return false;
+    const c = nodeCounts.get(n);
+    return !!c && c.unreach > 0 && c.reach === 0;
   };
 
   const coveredNodeSet = new Set();
@@ -3513,76 +3735,30 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
   };
 
   // Pass 1: Top-down iterative walk for maximal unreachable functions, branches, and statements.
-  const stack = [{ node: tree, parent: null }];
-  while (stack.length > 0) {
-    const fr = stack.pop();
-    const node = fr.node;
-    const parent = fr.parent;
-    if (!AST.isAstNode(node)) continue;
+  if (needReach && nodeCounts && nodeCounts.size > 0) {
+    const stNode = [tree];
+    const stParent = [null];
+    let stSp = 1;
+    while (stSp > 0) {
+      stSp--;
+      const node = stNode[stSp];
+      const parent = stParent[stSp];
+      if (!AST.isAstNode(node)) continue;
 
-    if (AST.isFunctionNode(node) && node.body) {
-      if (opts.includeUnreachableFunctions && isDeadNode(node.body)) {
-        const fnName = inferFunctionName(node, parent);
-        if (node.id) {
-          const b = scopeInfo.resolve(node.id);
-          if (b) deadFnBindings.add(b);
-        } else if (parent && parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
-          const b = scopeInfo.resolve(parent.id);
-          if (b) deadFnBindings.add(b);
-        }
-        pushFinding(
-          'unreachable-function',
-          fnName,
-          fnName ? 'function `' + fnName + '` is never called' : 'anonymous function is never called',
-          reachConfidence,
-          reachBlockingIds,
-          node
-        );
-        coveredNodeSet.add(node);
-        continue;
-      }
-      stack.push({ node: node.body, parent: node });
-      continue;
-    }
-
-    if (opts.includeUnreachableBranches) {
-      if (node.type === 'IfStatement') {
-        const consDead = node.consequent && isDeadNode(node.consequent);
-        const altDead = node.alternate && isDeadNode(node.alternate);
-        if (node.alternate) {
-          if (altDead) {
-            pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
-            coveredNodeSet.add(node.alternate);
-          } else {
-            stack.push({ node: node.alternate, parent: node });
+      if (AST.isFunctionNode(node) && node.body) {
+        if (opts.includeUnreachableFunctions && isDeadNode(node.body)) {
+          const fnName = inferFunctionName(node, parent);
+          if (node.id) {
+            const b = scopeInfo.resolve(node.id);
+            if (b) deadFnBindings.add(b);
+          } else if (parent && parent.type === 'VariableDeclarator' && parent.id && parent.id.type === 'Identifier') {
+            const b = scopeInfo.resolve(parent.id);
+            if (b) deadFnBindings.add(b);
           }
-        }
-        if (node.consequent) {
-          if (consDead) {
-            pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
-            coveredNodeSet.add(node.consequent);
-          } else {
-            stack.push({ node: node.consequent, parent: node });
-          }
-        }
-        if (node.test) stack.push({ node: node.test, parent: node });
-        continue;
-      }
-
-      if (node.type === 'SwitchCase') {
-        const cons = node.consequent || [];
-        let caseReach = 0;
-        let caseUnreach = 0;
-        for (let ci = 0; ci < cons.length; ci++) {
-          const c = getCounts(cons[ci]);
-          caseReach += c.reach;
-          caseUnreach += c.unreach;
-        }
-        if (cons.length > 0 && caseUnreach > 0 && caseReach === 0) {
           pushFinding(
-            'unreachable-branch',
-            null,
-            node.test ? '`switch` case branch is never reached' : '`switch` default branch is never reached',
+            'unreachable-function',
+            fnName,
+            fnName ? 'function `' + fnName + '` is never called' : 'anonymous function is never called',
             reachConfidence,
             reachBlockingIds,
             node
@@ -3590,52 +3766,121 @@ function analyzeUnit(unit, fileReachPoints, soundness, opts, trace) {
           coveredNodeSet.add(node);
           continue;
         }
-      }
-
-      if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
-        pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
-        coveredNodeSet.add(node);
+        stNode[stSp] = node.body;
+        stParent[stSp] = node;
+        stSp++;
         continue;
       }
 
-      if ((node.type === 'WhileStatement' || node.type === 'ForStatement' ||
-           node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
-          node.body && isDeadNode(node.body)) {
-        pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
-        coveredNodeSet.add(node.body);
-        if (node.init) stack.push({ node: node.init, parent: node });
-        if (node.test) stack.push({ node: node.test, parent: node });
-        if (node.right) stack.push({ node: node.right, parent: node });
-        continue;
-      }
-    }
-
-    if (opts.includeUnreachableBranches &&
-        (node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase')) {
-      const list = node.type === 'SwitchCase' ? (node.consequent || []) : (node.body || []);
-      for (let i = list.length - 1; i >= 0; i--) {
-        const stmt = list[i];
-        if (!AST.isAstNode(stmt)) continue;
-        if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
-          pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
-          coveredNodeSet.add(stmt);
+      if (opts.includeUnreachableBranches) {
+        if (node.type === 'IfStatement') {
+          const consDead = node.consequent && isDeadNode(node.consequent);
+          const altDead = node.alternate && isDeadNode(node.alternate);
+          if (node.alternate) {
+            if (altDead) {
+              pushFinding('unreachable-branch', null, 'else branch of `if` is never reached', reachConfidence, reachBlockingIds, node.alternate);
+              coveredNodeSet.add(node.alternate);
+            } else {
+              stNode[stSp] = node.alternate;
+              stParent[stSp] = node;
+              stSp++;
+            }
+          }
+          if (node.consequent) {
+            if (consDead) {
+              pushFinding('unreachable-branch', null, 'consequent branch of `if` is never reached', reachConfidence, reachBlockingIds, node.consequent);
+              coveredNodeSet.add(node.consequent);
+            } else {
+              stNode[stSp] = node.consequent;
+              stParent[stSp] = node;
+              stSp++;
+            }
+          }
+          if (node.test) {
+            stNode[stSp] = node.test;
+            stParent[stSp] = node;
+            stSp++;
+          }
           continue;
         }
-        stack.push({ node: stmt, parent: node });
-      }
-      continue;
-    }
 
-    const keys = AST.childKeys(node);
-    for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const child = node[keys[ki]];
-      if (!child || typeof child !== 'object') continue;
-      if (Array.isArray(child)) {
-        for (let ci = child.length - 1; ci >= 0; ci--) {
-          if (AST.isAstNode(child[ci])) stack.push({ node: child[ci], parent: node });
+        if (node.type === 'SwitchCase') {
+          const cons = node.consequent || [];
+          let caseReach = 0;
+          let caseUnreach = 0;
+          for (let ci = 0; ci < cons.length; ci++) {
+            const c = getCounts(cons[ci]);
+            caseReach += c.reach;
+            caseUnreach += c.unreach;
+          }
+          if (cons.length > 0 && caseUnreach > 0 && caseReach === 0) {
+            pushFinding(
+              'unreachable-branch',
+              null,
+              node.test ? '`switch` case branch is never reached' : '`switch` default branch is never reached',
+              reachConfidence,
+              reachBlockingIds,
+              node
+            );
+            coveredNodeSet.add(node);
+            continue;
+          }
         }
-      } else if (AST.isAstNode(child)) {
-        stack.push({ node: child, parent: node });
+
+        if (node.type === 'CatchClause' && node.body && isDeadNode(node.body)) {
+          pushFinding('unreachable-branch', null, '`catch` handler is never reached', reachConfidence, reachBlockingIds, node);
+          coveredNodeSet.add(node);
+          continue;
+        }
+
+        if ((node.type === 'WhileStatement' || node.type === 'ForStatement' ||
+             node.type === 'ForInStatement' || node.type === 'ForOfStatement') &&
+            node.body && isDeadNode(node.body)) {
+          pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
+          coveredNodeSet.add(node.body);
+          if (node.init) { stNode[stSp] = node.init; stParent[stSp] = node; stSp++; }
+          if (node.test) { stNode[stSp] = node.test; stParent[stSp] = node; stSp++; }
+          if (node.right) { stNode[stSp] = node.right; stParent[stSp] = node; stSp++; }
+          continue;
+        }
+      }
+
+      if (opts.includeUnreachableBranches &&
+          (node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase')) {
+        const list = node.type === 'SwitchCase' ? (node.consequent || []) : (node.body || []);
+        for (let i = list.length - 1; i >= 0; i--) {
+          const stmt = list[i];
+          if (!AST.isAstNode(stmt)) continue;
+          if (stmt.type !== 'FunctionDeclaration' && isDeadNode(stmt)) {
+            pushFinding('unreachable-statement', null, 'statement is never reached', reachConfidence, reachBlockingIds, stmt);
+            coveredNodeSet.add(stmt);
+            continue;
+          }
+          stNode[stSp] = stmt;
+          stParent[stSp] = node;
+          stSp++;
+        }
+        continue;
+      }
+
+      const keys = AST.childKeys(node);
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const child = node[keys[ki]];
+        if (!child || typeof child !== 'object') continue;
+        if (Array.isArray(child)) {
+          for (let ci = child.length - 1; ci >= 0; ci--) {
+            const c = child[ci];
+            if (c && typeof c === 'object' && typeof c.type === 'string') {
+              stNode[stSp] = c;
+              stParent[stSp] = node;
+              stSp++;
+            }
+          }
+        } else if (typeof child.type === 'string') {
+          stNode[stSp] = child;
+          stParent[stSp] = node;
+          stSp++;
+        }
       }
     }
   }
@@ -3735,13 +3980,14 @@ function deadCode(trace, options) {
   }
   const opts = normalizeOptions(options);
   const soundness = computeSoundness(trace);
-  const byFile = indexTraceReachability(trace);
+  const needReach = !!(opts.includeUnreachableFunctions || opts.includeUnreachableBranches);
+  const reachIndex = needReach ? indexTraceReachability(trace) : null;
   const units = resolveUnitsFromTrace(trace, opts);
 
   const findings = [];
   for (let i = 0; i < units.length; i++) {
     const unit = units[i];
-    const unitFindings = analyzeUnit(unit, byFile.get(unit.file), soundness, opts, trace);
+    const unitFindings = analyzeUnit(unit, reachIndex, soundness, opts, trace);
     for (let j = 0; j < unitFindings.length; j++) findings.push(unitFindings[j]);
   }
 
@@ -9800,7 +10046,9 @@ function aliasGlobalObjectVars(asts) {
   }
   for (const n of topLexical) globalVars.delete(n);
   const published = new Set();
+  const mutatedAsts = new Set();
   globalVars.published = published;
+  globalVars.mutatedAsts = mutatedAsts;
   if (globalVars.size === 0) return globalVars;
 
   // Walk every script; `scope` is the chain of enclosing function and
@@ -9809,10 +10057,10 @@ function aliasGlobalObjectVars(asts) {
   const topScope = { names: topLexical, parent: null };
   const stack = [];
   for (let i = scripts.length - 1; i >= 0; i--) {
-    stack.push({ node: scripts[i], scope: topScope, thisIsGlobal: true });
+    stack.push({ node: scripts[i], rootAst: scripts[i], scope: topScope, thisIsGlobal: true });
   }
   while (stack.length > 0) {
-    const { node, scope, thisIsGlobal } = stack.pop();
+    const { node, rootAst, scope, thisIsGlobal } = stack.pop();
     let childScope = scope;
     let childThis = thisIsGlobal;
     let scopeKeys = null;
@@ -9893,13 +10141,14 @@ function aliasGlobalObjectVars(asts) {
           const alias = aliasFor(child, cScope, cThis, globalVars);
           if (alias) {
             if (list) list[i] = alias; else node[k] = alias;
+            mutatedAsts.add(rootAst);
             // `window.api = …` is how a script publishes something for
             // other scripts; remember that it was spelled that way.
             if (node.type === 'AssignmentExpression' && k === 'left') published.add(alias.name);
             continue;
           }
         }
-        stack.push({ node: child, scope: cScope, thisIsGlobal: cThis });
+        stack.push({ node: child, rootAst, scope: cScope, thisIsGlobal: cThis });
       }
     }
   }
@@ -11051,6 +11300,12 @@ async function analyzeInternal(input, options, moduleCache) {
       if (cacheEntry) cacheEntry.busy = false;
       continue;
     }
+    if (module._cleanParsedAsts) {
+      for (let ai = 0; ai < module._cleanParsedAsts.length; ai++) {
+        const entry = module._cleanParsedAsts[ai];
+        AST.registerTraceAst(trace, entry.source, entry.sourceType, entry.ast);
+      }
+    }
 
     // Fair per-unit budget allocation across multi-unit HTML documents / projects:
     // blend equal share and source-size share so a large classic script bundle
@@ -11328,7 +11583,14 @@ const publicHtml = Object.freeze({
   NAMED_ENTITIES: HTML_ENTITIES.NAMED_ENTITIES,
 });
 const publicExternal = Object.freeze(Object.assign({}, EXTERNAL));
-const publicAst = Object.freeze(Object.assign({ parse: parseModule, tokenize: tokenizeJs }, AST));
+const publicAst = Object.create(null);
+publicAst.parse = parseModule;
+publicAst.tokenize = tokenizeJs;
+for (const k of Object.keys(AST)) {
+  if (k === 'registerTraceAst') continue;
+  publicAst[k] = AST[k];
+}
+Object.freeze(publicAst);
 
 module.exports = Object.freeze({
   analyze,
@@ -12073,6 +12335,8 @@ function siteKey(file, node) {
 // nothing (empty set) when `opts.enabled === false`.
 function inlineLiteralCode(asts, opts) {
   const sites = new Set();
+  const mutatedAsts = new Set();
+  sites.mutatedAsts = mutatedAsts;
   if (opts && opts.enabled === false) return sites;
   const stats = (opts && opts.stats && typeof opts.stats === 'object') ? opts.stats : null;
 
@@ -12097,7 +12361,7 @@ function inlineLiteralCode(asts, opts) {
       astMeta.set(ast, {
         isMod: false,
         topScope: { names: sharedScriptTopNames, parent: null },
-        varHost: { host: ast, existing: sharedScriptVars, pendingDecls: [], hostsToFlush },
+        varHost: { host: ast, rootAst: ast, existing: sharedScriptVars, pendingDecls: [], hostsToFlush },
         inStrict: hasUseStrictDirective(ast.body),
       });
     } else {
@@ -12109,7 +12373,7 @@ function inlineLiteralCode(asts, opts) {
       astMeta.set(ast, {
         isMod: true,
         topScope: { names: modNames, parent: null },
-        varHost: { host: ast, existing: modVars, pendingDecls: [], hostsToFlush },
+        varHost: { host: ast, rootAst: ast, existing: modVars, pendingDecls: [], hostsToFlush },
         inStrict: true,
       });
     }
@@ -12122,11 +12386,12 @@ function inlineLiteralCode(asts, opts) {
     const m = astMeta.get(ast) || {
       isMod: false,
       topScope: { names: new Set(), parent: null },
-      varHost: { host: ast, existing: new Set(), pendingDecls: [], hostsToFlush },
+      varHost: { host: ast, rootAst: ast, existing: new Set(), pendingDecls: [], hostsToFlush },
       inStrict: false,
     };
     stack.push({
       node: ast,
+      rootAst: ast,
       file: ast._jsanalyzeFilename || null,
       scope: m.topScope,
       topScope: m.topScope,
@@ -12142,7 +12407,7 @@ function inlineLiteralCode(asts, opts) {
   while (stack.length > 0) {
     const frame = stack.pop();
     const {
-      node, file, scope, topScope, localScope,
+      node, rootAst, file, scope, topScope, localScope,
       varHost, inFunction, inNonArrow, inStrict, isModule,
     } = frame;
 
@@ -12177,6 +12442,7 @@ function inlineLiteralCode(asts, opts) {
         bodyLocalScope = { names: info.bodyNames, parent: localScope };
         bodyVarHost = {
           host: isNode(node.body) && node.body.type === 'BlockStatement' ? node.body : node,
+          rootAst,
           existing: info.existingVars,
           pendingDecls: [],
           hostsToFlush,
@@ -12206,7 +12472,7 @@ function inlineLiteralCode(asts, opts) {
         bodyScope = { names, parent: scope };
         bodyLocalScope = { names, parent: localScope };
       }
-      bodyVarHost = { host: node, existing: sbVars, pendingDecls: [], hostsToFlush };
+      bodyVarHost = { host: node, rootAst, existing: sbVars, pendingDecls: [], hostsToFlush };
       bodyInFunction = true;
       bodyInNonArrow = true;
       bodyInStrict = true;
@@ -12309,14 +12575,19 @@ function inlineLiteralCode(asts, opts) {
       for (let i = count - 1; i >= 0; i--) {
         let child = list ? list[i] : v;
         if (!isNode(child)) continue;
+        const beforeSites = sites.size;
         const replacement = inlineSite(child, ctx, sites);
         if (replacement) {
           child = replacement;
           if (list) list[i] = child; else node[k] = child;
+          mutatedAsts.add(rootAst);
+        } else if (sites.size !== beforeSites) {
+          mutatedAsts.add(rootAst);
         }
         // Inlined code is walked too: a string may evaluate a string.
         stack.push({
           node: child,
+          rootAst,
           file,
           scope: cScope,
           topScope,
@@ -12333,6 +12604,7 @@ function inlineLiteralCode(asts, opts) {
 
   for (const vh of hostsToFlush) {
     if (vh.pendingDecls.length === 0) continue;
+    if (vh.rootAst) mutatedAsts.add(vh.rootAst);
     if (vh.host.type === 'ArrowFunctionExpression' &&
         vh.host.body && vh.host.body.type !== 'BlockStatement') {
       vh.host.body = located({
@@ -12588,6 +12860,11 @@ function buildModule(source, filename, opts) {
   });
   // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
   module._globalVarNames = aliasGlobalObjectVars([ast]);
+  const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
+  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
+  if (!(inlinedMut && inlinedMut.has(ast)) && !(globalMut && globalMut.has(ast))) {
+    module._cleanParsedAsts = [{ source, sourceType: isEsMod ? 'module' : 'script', ast }];
+  }
 
   // Top-level program = an implicit function with no params.
   const topFn = createFunction(module, '<top>', []);
@@ -12727,9 +13004,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
     if (fileIsCjs) {
       const wrapped = wrapCjsAst(ast);
-      parsedFiles.push({ fname, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });
+      parsedFiles.push({ fname, src, isEsMod: false, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });
     } else {
-      parsedFiles.push({ fname, ast, isCjs: false });
+      parsedFiles.push({ fname, src, isEsMod, ast, isCjs: false });
     }
   }
   const analysisAsts = parsedFiles.map(pf => (pf.isCjs ? pf.syntheticProg : pf.ast));
@@ -12743,6 +13020,17 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   if (!opts.isEsModuleGroup && !isCjsGroup) {
     module._globalVarNames = aliasGlobalObjectVars(analysisAsts);
   }
+  const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
+  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
+  const cleanAsts = [];
+  for (let i = 0; i < parsedFiles.length; i++) {
+    const pf = parsedFiles[i];
+    const checkedAst = pf.isCjs ? pf.syntheticProg : pf.ast;
+    if (!(inlinedMut && inlinedMut.has(checkedAst)) && !(globalMut && globalMut.has(checkedAst))) {
+      cleanAsts.push({ source: pf.src, sourceType: pf.isEsMod ? 'module' : 'script', ast: pf.ast });
+    }
+  }
+  if (cleanAsts.length > 0) module._cleanParsedAsts = cleanAsts;
   const scopeFacts = analyzeScopes(
     analysisAsts, topScopeKey, !!opts.isEsModuleGroup
   );
@@ -175211,7 +175499,39 @@ async function convertProjectDetailed(filesOrTrace, options) {
       const fromRef = vendorUrlByPath[curPath] || curPath;
       const curDir = dirOf(curPath);
       const specEdits = [];
-      for (const imp of AST.scanModuleSpecifiers(src, curPath)) {
+      let specs = null;
+      const parsedMod = parseFileOnce(src, curPath);
+      if (parsedMod && parsedMod.ast && Array.isArray(parsedMod.ast.body)) {
+        specs = [];
+        const pushLitSpec = (lit) => {
+          if (lit && lit.type === 'Literal' && typeof lit.value === 'string' &&
+              typeof lit.start === 'number' && typeof lit.end === 'number') {
+            specs.push({
+              spec: lit.value,
+              specStart: lit.start,
+              specEnd: lit.end,
+              quote: src[lit.start] === "'" ? "'" : '"',
+            });
+          }
+        };
+        const body = parsedMod.ast.body;
+        for (let bi = 0; bi < body.length; bi++) {
+          const st = body[bi];
+          if (!st) continue;
+          if ((st.type === 'ImportDeclaration' || st.type === 'ExportNamedDeclaration' ||
+               st.type === 'ExportAllDeclaration') && st.source) {
+            pushLitSpec(st.source);
+          }
+        }
+        if (/\bimport\s*\(/.test(src)) {
+          AST.traverse(parsedMod.ast, (nd) => {
+            if (nd.type === 'ImportExpression' && nd.source) pushLitSpec(nd.source);
+          });
+        }
+      } else {
+        specs = AST.scanModuleSpecifiers(src, curPath);
+      }
+      for (const imp of specs) {
         const spec = imp.spec;
         if (!spec) continue;
         // Skip already-present local relative imports when `curPath` is local.
@@ -175238,11 +175558,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
             vendoredDepsByFile[curPath].push(depVendorPath);
           }
           const relSpec = relativePathBetween(curDir, depVendorPath, true);
-          specEdits.push({
-            start: imp.specStart,
-            end: imp.specEnd,
-            replacement: imp.quote === "'" ? jsSingleQuote(relSpec) : JSON.stringify(relSpec),
-          });
+          const replacement = imp.quote === "'" ? jsSingleQuote(relSpec) : JSON.stringify(relSpec);
+          if (src.slice(imp.specStart, imp.specEnd) !== replacement) {
+            specEdits.push({
+              start: imp.specStart,
+              end: imp.specEnd,
+              replacement,
+            });
+          }
         }
       }
       if (specEdits.length > 0) {
@@ -182465,17 +182788,20 @@ function createFileContext(jsSource, filename, trace, options, carry) {
   let ast = null;
   let scopes = null;
   const pre = options && options.preParsed;
-  if (pre && pre.src === jsSource && pre.ast && pre.scopes) {
+  if (pre && (pre.src == null || pre.src === jsSource) && pre.ast && pre.scopes) {
     ast = pre.ast;
     scopes = pre.scopes;
     astCache.ast = ast;
     astCache.scopes = scopes;
   } else {
-    try {
-      ast = HtmlTemplates.parseAst(jsSource, fileTag, astCache);
-      scopes = AST.analyzeScopes(ast);
+    const isMod = (options && options.scriptKind === 'module') || /\.mjs$/i.test(fileTag);
+    const parsed = AST.parseAndAnalyze(jsSource, fileTag, { trace, sourceType: isMod ? 'module' : 'script' });
+    if (parsed) {
+      ast = parsed.ast;
+      scopes = parsed.scopes;
+      astCache.ast = ast;
       astCache.scopes = scopes;
-    } catch (_) {
+    } else {
       ast = null;
       scopes = null;
     }
@@ -184557,12 +184883,12 @@ function handlerListenerLines(fc, elVar, attrName, code, E) {
 // --- Conversion sites -----------------------------------------------------------
 
 function detectLineIndent(source, pos) {
-  let lineStart = pos;
-  while (lineStart > 0 && source[lineStart - 1] !== '\n') lineStart--;
+  const nl = pos > 0 ? source.lastIndexOf('\n', pos - 1) : -1;
+  const lineStart = nl < 0 ? 0 : nl + 1;
   let end = lineStart;
   while (end < source.length) {
-    const ch = source[end];
-    if (ch === ' ' || ch === '\t') end++;
+    const ch = source.charCodeAt(end);
+    if (ch === 32 || ch === 9) end++;
     else break;
   }
   return source.slice(lineStart, end);
@@ -186261,10 +186587,10 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const docWriteNodes = [];
   const libHtmlNodes = [];
   const computedHtmlAssigns = [];
-  let hasSetAttrCall = false;
+  const htmlPropAssignNodes = [];
+  const htmlSinkCallNodes = [];
+  const styleSetAttrCallNodes = [];
   let hasStyleCreateCall = false;
-  let hasHtmlPropAssign = false;
-  let hasHtmlSinkCall = false;
   AST.traverse(fc.ast, (node) => {
     const t = node.type;
     if (t === 'AssignmentExpression') {
@@ -186273,8 +186599,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       if (lhs && lhs.type === 'MemberExpression') {
         const m = AST.memberName(lhs);
         if (m === 'innerHTML' || m === 'outerHTML') {
-          hasHtmlPropAssign = true;
           if (lhs.computed) computedHtmlAssigns.push({ node, name: m });
+          else if (node.operator === '=' || node.operator === '+=') htmlPropAssignNodes.push(node);
         }
       }
       return;
@@ -186286,10 +186612,27 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         evalFuncNodes.push(node);
       } else if (t === 'CallExpression' && cal && cal.type === 'MemberExpression') {
         const m = AST.memberName(cal);
-        if (m === 'setAttribute' || m === 'setAttributeNS') hasSetAttrCall = true;
-        else if (m === 'createElement' || m === 'createElementNS') hasStyleCreateCall = true;
-        else if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'createContextualFragment') hasHtmlSinkCall = true;
-        else if (m === 'write' || m === 'writeln') docWriteNodes.push({ node, name: m });
+        if (m === 'setAttribute' || m === 'setAttributeNS') {
+          if (!cal.computed && Array.isArray(node.arguments)) {
+            const attrIdx = m === 'setAttributeNS' ? 1 : 0;
+            if (node.arguments.length > attrIdx + 1) {
+              const attrLit = HtmlTemplates.isPureStringLiteral(node.arguments[attrIdx]);
+              if (attrLit !== null) {
+                const lo = attrLit.toLowerCase();
+                if (lo === 'style' || (m === 'setAttributeNS' && lo.endsWith(':style'))) {
+                  styleSetAttrCallNodes.push(node);
+                }
+              }
+            }
+          }
+        } else if (m === 'createElement' || m === 'createElementNS') {
+          if (!hasStyleCreateCall && !cal.computed && Array.isArray(node.arguments) && node.arguments.length >= 1) {
+            const tagLit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
+            if (tagLit !== null && tagLit.toLowerCase() === 'style') hasStyleCreateCall = true;
+          }
+        } else if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'createContextualFragment') {
+          if (!cal.computed) htmlSinkCallNodes.push(node);
+        } else if (m === 'write' || m === 'writeln') docWriteNodes.push({ node, name: m });
         else if (!cal.computed && cal.property && cal.property.name === 'html' && node.arguments.length === 1 &&
             !AST.isFunctionNode(node.arguments[0])) {
           libHtmlNodes.push(node);
@@ -186400,7 +186743,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (!(eff && eff.kind === 'dom-attr-write')) walkedNonDomAttrSites.add(key);
   }
   const syntaxBySpan = wantedSpans.size > 0
-    ? HtmlTemplates.extractSyntaxSpans(jsSource, fileTag, astCache, wantedSpans)
+    ? HtmlTemplates.extractSyntaxSpans(jsSource, fileTag, astCache, wantedSpans, nodeBySpan)
     : Object.create(null);
 
   const U = fc.fixed('__u');
@@ -187177,7 +187520,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Priority 3: Uncalled/exported `el.setAttribute('style', ...)` fallback.
-  const astStyleAttrs = hasSetAttrCall ? HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache) : [];
+  const astStyleAttrs = styleSetAttrCallNodes.length > 0
+    ? HtmlTemplates.findAllStyleSetAttrCalls(jsSource, fileTag, astCache, styleSetAttrCallNodes)
+    : [];
   for (const sc of astStyleAttrs) {
     if (inHelper(sc.pos)) continue;
     secOps.push({
@@ -187338,7 +187683,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // --- Stage C: HTML sinks → DOM construction ------------------------------
   const sites = [];
   const siteKeys = new Set();
-  const astAssignments = hasHtmlPropAssign ? HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache) : [];
+  const astAssignments = htmlPropAssignNodes.length > 0
+    ? HtmlTemplates.findAllAssignments(jsSource, fileTag, astCache, htmlPropAssignNodes)
+    : [];
   for (const s of astAssignments) {
     if (s.kind !== 'innerHTML' && s.kind !== 'outerHTML') continue;
     if (inHelper(s.pos)) continue;
@@ -187375,7 +187722,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
-  const astHtmlSinkCalls = hasHtmlSinkCall ? HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache) : [];
+  const astHtmlSinkCalls = htmlSinkCallNodes.length > 0
+    ? HtmlTemplates.findAllHtmlSinkCalls(jsSource, fileTag, astCache, htmlSinkCallNodes)
+    : [];
   for (const ac of astHtmlSinkCalls) {
     const key = ac.pos + ':' + ac.endPos;
     if (htmlCallKinds.has(key) || inHelper(ac.pos)) continue;
@@ -189840,8 +190189,9 @@ module.exports = {
 
 'use strict';
 
-const { parse: parseModule } = require('../../src/index.js');
+const { parse: parseModule, ast: AST } = require('../../src/index.js');
 const { traverse, analyzeScopes, isSingleAssignment } = require('./scopes.js');
+const childKeys = AST.childKeys;
 
 // --- AST source resolution ---
 //
@@ -189930,30 +190280,73 @@ function isKnownNonDomReceiver(recvNode, scopes) {
   return isPlainNonDomInit(b.initNode);
 }
 
-function findAllAssignments(jsSource, filename, astCache) {
+function makeSiteContext(node, parent, grandparent) {
+  if (parent && parent.type === 'ExpressionStatement') {
+    return {
+      parentType: 'ExpressionStatement',
+      enclosingStmtType: grandparent ? grandparent.type : null,
+      stmtStart: parent.start,
+      stmtEnd: parent.end,
+    };
+  }
+  return {
+    parentType: parent ? parent.type : null,
+    enclosingStmtType: null,
+    stmtStart: node.start,
+    stmtEnd: node.end,
+  };
+}
+
+function findAllAssignments(jsSource, filename, astCache, candidateNodes) {
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return [];
   const scopes = getScopes(ast, astCache);
   const sites = [];
-  const stack = [{ node: ast, parent: null, grandparent: null }];
-  while (stack.length > 0) {
-    const { node, parent, grandparent } = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-
-    const context = (parent && parent.type === 'ExpressionStatement')
-      ? {
-          parentType: 'ExpressionStatement',
-          enclosingStmtType: grandparent ? grandparent.type : null,
-          stmtStart: parent.start,
-          stmtEnd: parent.end,
+  if (Array.isArray(candidateNodes)) {
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const node = candidateNodes[i];
+      if (!node || typeof node.type !== 'string') continue;
+      const pLink = scopes ? scopes.link(node) : null;
+      const parent = pLink ? pLink.parent : null;
+      const gpLink = (parent && scopes) ? scopes.link(parent) : null;
+      const grandparent = gpLink ? gpLink.parent : null;
+      const t = node.type;
+      if (t === 'AssignmentExpression' && (node.operator === '=' || node.operator === '+=')) {
+        const lhs = node.left;
+        if (lhs && lhs.type === 'MemberExpression' &&
+            !lhs.computed && lhs.property && lhs.property.type === 'Identifier') {
+          const name = lhs.property.name;
+          if ((name === 'innerHTML' || name === 'outerHTML') && !isKnownNonDomReceiver(lhs.object, scopes)) {
+            sites.push(Object.assign(locOf(node, name, filename), makeSiteContext(node, parent, grandparent), {
+              receiver: { start: lhs.object.start, end: lhs.object.end },
+            }));
+          }
         }
-      : {
-          parentType: parent ? parent.type : null,
-          enclosingStmtType: null,
-          stmtStart: node.start,
-          stmtEnd: node.end,
-        };
-    if (node.type === 'AssignmentExpression' &&
+      } else if (t === 'CallExpression') {
+        const callee = node.callee;
+        if (callee && callee.type === 'MemberExpression' &&
+            !callee.computed && callee.property && callee.property.type === 'Identifier') {
+          const m = callee.property.name;
+          if ((m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') &&
+              !isKnownNonDomReceiver(callee.object, scopes)) {
+            sites.push(Object.assign(locOf(node, m, filename), makeSiteContext(node, parent, grandparent)));
+          }
+        }
+      }
+    }
+    return sites;
+  }
+  const nodeStack = [ast];
+  const parentStack = [null];
+  const gpStack = [null];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = nodeStack[sp];
+    const parent = parentStack[sp];
+    const grandparent = gpStack[sp];
+    const t = node.type;
+    if (t === 'AssignmentExpression' &&
         (node.operator === '=' || node.operator === '+=')) {
       const lhs = node.left;
       if (lhs && lhs.type === 'MemberExpression' &&
@@ -189961,14 +190354,13 @@ function findAllAssignments(jsSource, filename, astCache) {
         const name = lhs.property.name;
         if (name === 'innerHTML' || name === 'outerHTML') {
           if (!isKnownNonDomReceiver(lhs.object, scopes)) {
-            sites.push(Object.assign(locOf(node, name, filename), context, {
+            sites.push(Object.assign(locOf(node, name, filename), makeSiteContext(node, parent, grandparent), {
               receiver: { start: lhs.object.start, end: lhs.object.end },
             }));
           }
         }
       }
-    }
-    if (node.type === 'CallExpression') {
+    } else if (t === 'CallExpression') {
       const callee = node.callee;
       if (callee && callee.type === 'MemberExpression' &&
           !callee.computed && callee.property &&
@@ -189976,28 +190368,31 @@ function findAllAssignments(jsSource, filename, astCache) {
         const m = callee.property.name;
         if (m === 'insertAdjacentHTML' || m === 'setHTMLUnsafe' || m === 'write' || m === 'writeln') {
           if (!isKnownNonDomReceiver(callee.object, scopes)) {
-            sites.push(Object.assign(locOf(node, m, filename), context));
+            sites.push(Object.assign(locOf(node, m, filename), makeSiteContext(node, parent, grandparent)));
           }
         }
       }
     }
 
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
           if (c && typeof c === 'object' && typeof c.type === 'string') {
-            stack.push({ node: c, parent: node, grandparent: parent });
+            nodeStack[sp] = c;
+            parentStack[sp] = node;
+            gpStack[sp] = parent;
+            sp++;
           }
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push({ node: child, parent: node, grandparent: parent });
+      } else if (typeof child.type === 'string') {
+        nodeStack[sp] = child;
+        parentStack[sp] = node;
+        gpStack[sp] = parent;
+        sp++;
       }
     }
   }
@@ -190008,27 +190403,35 @@ function findAllAssignments(jsSource, filename, astCache) {
 // covering every child node kind the template extractor cares about.
 function walkAll(root, visitor) {
   if (!root || typeof root.type !== 'string') return;
-  const stack = [{ node: root, parent: null, grandparent: null }];
-  while (stack.length > 0) {
-    const { node, parent, grandparent } = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
+  const nodeStack = [root];
+  const parentStack = [null];
+  const gpStack = [null];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = nodeStack[sp];
+    const parent = parentStack[sp];
+    const grandparent = gpStack[sp];
     visitor(node, parent, grandparent);
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
           if (c && typeof c === 'object' && typeof c.type === 'string') {
-            stack.push({ node: c, parent: node, grandparent: parent });
+            nodeStack[sp] = c;
+            parentStack[sp] = node;
+            gpStack[sp] = parent;
+            sp++;
           }
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push({ node: child, parent: node, grandparent: parent });
+      } else if (typeof child.type === 'string') {
+        nodeStack[sp] = child;
+        parentStack[sp] = node;
+        gpStack[sp] = parent;
+        sp++;
       }
     }
   }
@@ -190040,47 +190443,49 @@ function walkAll(root, visitor) {
 function referencesIdentifier(root, name) {
   if (!root || !name) return false;
   const stack = Array.isArray(root) ? root.slice() : [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
+  let sp = stack.length;
+  while (sp > 0) {
+    sp--;
+    const node = stack[sp];
     if (!node || typeof node.type !== 'string') continue;
-    if (node.type === 'Identifier') {
+    const t = node.type;
+    if (t === 'Identifier') {
       if (node.name === name) return true;
       continue;
     }
-    if (node.type === 'MemberExpression') {
-      if (node.object) stack.push(node.object);
-      if (node.computed && node.property) stack.push(node.property);
+    if (t === 'MemberExpression') {
+      if (node.object) stack[sp++] = node.object;
+      if (node.computed && node.property) stack[sp++] = node.property;
       continue;
     }
-    if (node.type === 'Property') {
-      if (node.computed && node.key) stack.push(node.key);
-      if (node.value) stack.push(node.value);
+    if (t === 'Property') {
+      if (node.computed && node.key) stack[sp++] = node.key;
+      if (node.value) stack[sp++] = node.value;
       continue;
     }
-    if (node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') {
-      if (node.computed && node.key) stack.push(node.key);
-      if (node.value) stack.push(node.value);
+    if (t === 'MethodDefinition' || t === 'PropertyDefinition') {
+      if (node.computed && node.key) stack[sp++] = node.key;
+      if (node.value) stack[sp++] = node.value;
       continue;
     }
-    if (node.type === 'LabeledStatement') {
-      if (node.body) stack.push(node.body);
+    if (t === 'LabeledStatement') {
+      if (node.body) stack[sp++] = node.body;
       continue;
     }
-    if (node.type === 'BreakStatement' || node.type === 'ContinueStatement') {
+    if (t === 'BreakStatement' || t === 'ContinueStatement') {
       continue;
     }
-    for (const key in node) {
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+    const keys = childKeys(node);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let i = 0; i < child.length; i++) {
           const c = child[i];
-          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push(child);
+      } else if (typeof child.type === 'string') {
+        stack[sp++] = child;
       }
     }
   }
@@ -190122,26 +190527,31 @@ function locOf(node, kind, filename) {
 function findEnclosingStmtList(root, pos) {
   if (!root || typeof root.type !== 'string') return null;
   let bestMatch = null;
-  const stack = [{ n: root, currentStmts: Array.isArray(root.body) ? root.body : null }];
-  while (stack.length > 0) {
-    const { n, currentStmts } = stack.pop();
+  const nodeStack = [root];
+  const stmtStack = [Array.isArray(root.body) ? root.body : null];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const n = nodeStack[sp];
+    const currentStmts = stmtStack[sp];
     if (!n || typeof n.type !== 'string') continue;
     if (n.start > pos || n.end <= pos) continue;
 
     let listHere = currentStmts;
-    if ((n.type === 'Program' || n.type === 'BlockStatement' ||
-         n.type === 'StaticBlock') && Array.isArray(n.body)) {
+    const t = n.type;
+    if ((t === 'Program' || t === 'BlockStatement' ||
+         t === 'StaticBlock') && Array.isArray(n.body)) {
       listHere = n.body;
-    } else if (n.type === 'SwitchCase' && Array.isArray(n.consequent)) {
+    } else if (t === 'SwitchCase' && Array.isArray(n.consequent)) {
       listHere = n.consequent;
-    } else if ((n.type === 'FunctionDeclaration' ||
-                n.type === 'FunctionExpression' ||
-                n.type === 'ArrowFunctionExpression') &&
+    } else if ((t === 'FunctionDeclaration' ||
+                t === 'FunctionExpression' ||
+                t === 'ArrowFunctionExpression') &&
                n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body)) {
       listHere = n.body.body;
     }
 
-    if (n.type === 'ExpressionStatement') {
+    if (t === 'ExpressionStatement') {
       if (n.start <= pos && n.end > pos) {
         const idx = currentStmts ? currentStmts.indexOf(n) : -1;
         if (idx >= 0) bestMatch = { stmts: currentStmts, index: idx };
@@ -190149,24 +190559,25 @@ function findEnclosingStmtList(root, pos) {
       }
     }
 
-    const keys = Object.keys(n);
+    const keys = childKeys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = n[key];
-      if (!child) continue;
+      const child = n[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
           if (c && typeof c === 'object' && typeof c.type === 'string' &&
               c.start <= pos && c.end > pos) {
-            stack.push({ n: c, currentStmts: listHere });
+            nodeStack[sp] = c;
+            stmtStack[sp] = listHere;
+            sp++;
           }
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string' &&
+      } else if (typeof child.type === 'string' &&
                  child.start <= pos && child.end > pos) {
-        stack.push({ n: child, currentStmts: listHere });
+        nodeStack[sp] = child;
+        stmtStack[sp] = listHere;
+        sp++;
       }
     }
   }
@@ -190181,78 +190592,132 @@ function getAst(jsSource, filename, astCache) {
 // `*.insertAdjacentHTML(...)`, `*.setHTMLUnsafe(...)`, and
 // `*.createContextualFragment(...)` call expression in `jsSource` (including
 // inside uncalled/exported helper functions that `trace.calls` did not execute).
-function findAllHtmlSinkCalls(jsSource, filename, cache) {
+function matchHtmlSinkCallNode(n, filename, scopes) {
+  if (!n || n.type !== 'CallExpression' || !n.callee || n.callee.type !== 'MemberExpression' ||
+      n.callee.computed || !n.callee.property || n.callee.property.type !== 'Identifier') return null;
+  const mName = n.callee.property.name;
+  if ((mName !== 'insertAdjacentHTML' && mName !== 'setHTMLUnsafe' && mName !== 'createContextualFragment') ||
+      isKnownNonDomReceiver(n.callee.object, scopes)) return null;
+  const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
+    ? isPureStringLiteral(n.arguments[0])
+    : null;
+  return {
+    file: filename || '<input>.js',
+    methodName: mName,
+    pos: n.start,
+    endPos: n.end,
+    posLit,
+    syntax: {
+      kind: 'call',
+      start: n.start,
+      end: n.end,
+      callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
+      receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
+      method: mName,
+      args: Array.isArray(n.arguments)
+        ? n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
+        : [],
+    },
+  };
+}
+
+function findAllHtmlSinkCalls(jsSource, filename, cache, candidateNodes) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
   const scopes = getScopes(ast, cache);
   const out = [];
-  const stack = [ast];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
-        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
-      const mName = n.callee.property.name;
-      if ((mName === 'insertAdjacentHTML' || mName === 'setHTMLUnsafe' || mName === 'createContextualFragment') &&
-          !isKnownNonDomReceiver(n.callee.object, scopes)) {
-        const posLit = (mName === 'insertAdjacentHTML' && Array.isArray(n.arguments) && n.arguments.length >= 2)
-          ? isPureStringLiteral(n.arguments[0])
-          : null;
-        out.push({
-          file: filename || '<input>.js',
-          methodName: mName,
-          pos: n.start,
-          endPos: n.end,
-          posLit,
-          syntax: {
-            kind: 'call',
-            start: n.start,
-            end: n.end,
-            callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
-            receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
-            method: mName,
-            args: Array.isArray(n.arguments)
-              ? n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
-              : [],
-          },
-        });
-      }
+  if (Array.isArray(candidateNodes)) {
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const rec = matchHtmlSinkCallNode(candidateNodes[i], filename, scopes);
+      if (rec) out.push(rec);
     }
-    const keys = Object.keys(n);
+    return out;
+  }
+  const stack = [ast];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const n = stack[sp];
+    const rec = matchHtmlSinkCallNode(n, filename, scopes);
+    if (rec) out.push(rec);
+    const keys = childKeys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
-      const v = n[key];
+      const v = n[keys[ki]];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          const c = v[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (v.type) {
-        stack.push(v);
+      } else if (typeof v.type === 'string') {
+        stack[sp++] = v;
       }
     }
   }
   return out;
 }
 
-// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) —
+function buildSyntaxSpanRecord(node) {
+  if (node.type === 'CallExpression') {
+    const callee = node.callee;
+    const isMember = !!(callee && callee.type === 'MemberExpression' &&
+      !callee.computed && callee.property && callee.property.type === 'Identifier');
+    return {
+      kind: 'call',
+      start: node.start,
+      end: node.end,
+      callee: callee ? { start: callee.start, end: callee.end, isSeq: callee.type === 'SequenceExpression' } : null,
+      receiver: isMember ? { start: callee.object.start, end: callee.object.end, isSeq: callee.object.type === 'SequenceExpression' } : null,
+      method: isMember ? callee.property.name : null,
+      args: Array.isArray(node.arguments)
+        ? node.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
+        : [],
+    };
+  }
+  const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
+  return {
+    kind: 'assign',
+    start: node.start,
+    end: node.end,
+    operator: node.operator,
+    left: node.left ? { start: node.left.start, end: node.left.end, isSeq: node.left.type === 'SequenceExpression' } : null,
+    right: node.right ? { start: node.right.start, end: node.right.end, isSeq: node.right.type === 'SequenceExpression' } : null,
+    rightIsStringLiteral: isStrLit,
+    rightStringValue: isStrLit ? node.right.value : null,
+  };
+}
+
+// extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan?) —
 // Iterative AST lookup returning exact `{ start, end }` spans for
 // `CallExpression` and `AssignmentExpression` nodes matching the requested
 // `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
-// Consumers (dom-convert.js) read these pre-extracted AST spans off the Trace
-// instead of re-parsing JS source with string scanners.
-function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
+// When the caller already indexed nodes into `nodeBySpan` (`Map<"start:end", Node>`),
+// resolves in O(|wantedSpans|) without walking the AST again.
+function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan) {
   const bySpan = Object.create(null);
   if (!wantedSpans || wantedSpans.size === 0) return bySpan;
+  if (nodeBySpan && typeof nodeBySpan.get === 'function') {
+    for (const [reqStart, endSet] of wantedSpans) {
+      for (const reqEnd of endSet) {
+        let node = nodeBySpan.get(reqStart + ':' + reqEnd);
+        if (!node && reqEnd > reqStart && jsSource[reqEnd - 1] === ';' && !endSet.has(reqEnd - 1)) {
+          node = nodeBySpan.get(reqStart + ':' + (reqEnd - 1));
+        }
+        if (node && (node.type === 'CallExpression' || node.type === 'AssignmentExpression')) {
+          bySpan[reqStart + ':' + reqEnd] = buildSyntaxSpanRecord(node);
+        }
+      }
+    }
+    return bySpan;
+  }
   const ast = getAst(jsSource, filename, astCache);
   if (!ast) return bySpan;
 
   const stack = [ast];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node.type !== 'string') continue;
-
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const node = stack[sp];
     if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
         wantedSpans.has(node.start)) {
       const endSet = wantedSpans.get(node.start);
@@ -190268,121 +190733,98 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans) {
         }
       }
       if (matchedEnd !== null) {
-        const key = node.start + ':' + matchedEnd;
-        if (node.type === 'CallExpression') {
-          const callee = node.callee;
-          const isMember = !!(callee && callee.type === 'MemberExpression' &&
-            !callee.computed && callee.property && callee.property.type === 'Identifier');
-          bySpan[key] = {
-            kind: 'call',
-            start: node.start,
-            end: node.end,
-            callee: callee ? { start: callee.start, end: callee.end, isSeq: callee.type === 'SequenceExpression' } : null,
-            receiver: isMember ? { start: callee.object.start, end: callee.object.end, isSeq: callee.object.type === 'SequenceExpression' } : null,
-            method: isMember ? callee.property.name : null,
-            args: Array.isArray(node.arguments)
-              ? node.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
-              : [],
-          };
-        } else {
-          const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
-          bySpan[key] = {
-            kind: 'assign',
-            start: node.start,
-            end: node.end,
-            operator: node.operator,
-            left: node.left ? { start: node.left.start, end: node.left.end, isSeq: node.left.type === 'SequenceExpression' } : null,
-            right: node.right ? { start: node.right.start, end: node.right.end, isSeq: node.right.type === 'SequenceExpression' } : null,
-            rightIsStringLiteral: isStrLit,
-            rightStringValue: isStrLit ? node.right.value : null,
-          };
-        }
+        bySpan[node.start + ':' + matchedEnd] = buildSyntaxSpanRecord(node);
       }
     }
 
-    const keys = Object.keys(node);
+    const keys = childKeys(node);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'type' || key === 'start' || key === 'end' ||
-          key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (!child) continue;
+      const child = node[keys[ki]];
+      if (!child || typeof child !== 'object') continue;
       if (Array.isArray(child)) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const c = child[ci];
-          if (c && typeof c === 'object' && typeof c.type === 'string') stack.push(c);
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (typeof child === 'object' && typeof child.type === 'string') {
-        stack.push(child);
+      } else if (typeof child.type === 'string') {
+        stack[sp++] = child;
       }
     }
   }
   return bySpan;
 }
 
-// findAllStyleSetAttrCalls(jsSource, filename, cache) — iterative AST walker
-// locating `el.setAttribute('style', ...)` and `el.setAttributeNS(ns, 'style', ...)`
-// calls across the file (including uncalled/exported helper functions) so
-// dom-convert can rewrite them to CSP-safe `style.setProperty` / `style.cssText`.
-function findAllStyleSetAttrCalls(jsSource, filename, cache) {
+function matchStyleSetAttrCallNode(n, filename, scopes) {
+  if (!n || n.type !== 'CallExpression' || !n.callee || n.callee.type !== 'MemberExpression' ||
+      n.callee.computed || !n.callee.property || n.callee.property.type !== 'Identifier') return null;
+  const mName = n.callee.property.name;
+  if ((mName !== 'setAttribute' && mName !== 'setAttributeNS') ||
+      isKnownNonDomReceiver(n.callee.object, scopes)) return null;
+  const isNS = mName === 'setAttributeNS';
+  const attrIdx = isNS ? 1 : 0;
+  const valIdx = isNS ? 2 : 1;
+  if (!Array.isArray(n.arguments) || n.arguments.length <= valIdx) return null;
+  const attrLit = isPureStringLiteral(n.arguments[attrIdx]);
+  if (attrLit === null) return null;
+  const lowerAttr = attrLit.toLowerCase();
+  const normAttr = isNS && lowerAttr.indexOf(':') >= 0
+    ? lowerAttr.slice(lowerAttr.indexOf(':') + 1)
+    : lowerAttr;
+  if (normAttr !== 'style') return null;
+  return {
+    file: filename || '<input>.js',
+    methodName: mName,
+    pos: n.start,
+    endPos: n.end,
+    valIdx,
+    valLit: isPureStringLiteral(n.arguments[valIdx]),
+    syntax: {
+      kind: 'call',
+      start: n.start,
+      end: n.end,
+      callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
+      receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
+      method: mName,
+      args: n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' })),
+    },
+  };
+}
+
+// findAllStyleSetAttrCalls(jsSource, filename, cache, candidateNodes?) —
+// iterative AST walker locating `el.setAttribute('style', ...)` and
+// `el.setAttributeNS(ns, 'style', ...)` calls across the file (including
+// uncalled/exported helper functions) so dom-convert can rewrite them to
+// CSP-safe `style.setProperty` / `style.cssText`.
+function findAllStyleSetAttrCalls(jsSource, filename, cache, candidateNodes) {
   const ast = parseAst(jsSource, filename, cache);
   if (!ast) return [];
   const scopes = getScopes(ast, cache);
   const out = [];
-  const stack = [ast];
-  while (stack.length > 0) {
-    const n = stack.pop();
-    if (!n || typeof n !== 'object') continue;
-    if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
-        !n.callee.computed && n.callee.property && n.callee.property.type === 'Identifier') {
-      const mName = n.callee.property.name;
-      if ((mName === 'setAttribute' || mName === 'setAttributeNS') &&
-          !isKnownNonDomReceiver(n.callee.object, scopes)) {
-        const isNS = mName === 'setAttributeNS';
-        const attrIdx = isNS ? 1 : 0;
-        const valIdx = isNS ? 2 : 1;
-        if (Array.isArray(n.arguments) && n.arguments.length > valIdx) {
-          const attrLit = isPureStringLiteral(n.arguments[attrIdx]);
-          if (attrLit !== null) {
-            const lowerAttr = attrLit.toLowerCase();
-            const normAttr = isNS && lowerAttr.indexOf(':') >= 0
-              ? lowerAttr.slice(lowerAttr.indexOf(':') + 1)
-              : lowerAttr;
-            if (normAttr === 'style') {
-              out.push({
-                file: filename || '<input>.js',
-                methodName: mName,
-                pos: n.start,
-                endPos: n.end,
-                valIdx,
-                valLit: isPureStringLiteral(n.arguments[valIdx]),
-                syntax: {
-                  kind: 'call',
-                  start: n.start,
-                  end: n.end,
-                  callee: { start: n.callee.start, end: n.callee.end, isSeq: n.callee.type === 'SequenceExpression' },
-                  receiver: { start: n.callee.object.start, end: n.callee.object.end, isSeq: n.callee.object.type === 'SequenceExpression' },
-                  method: mName,
-                  args: n.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' })),
-                },
-              });
-            }
-          }
-        }
-      }
+  if (Array.isArray(candidateNodes)) {
+    for (let i = 0; i < candidateNodes.length; i++) {
+      const rec = matchStyleSetAttrCallNode(candidateNodes[i], filename, scopes);
+      if (rec) out.push(rec);
     }
-    const keys = Object.keys(n);
+    return out;
+  }
+  const stack = [ast];
+  let sp = 1;
+  while (sp > 0) {
+    sp--;
+    const n = stack[sp];
+    const rec = matchStyleSetAttrCallNode(n, filename, scopes);
+    if (rec) out.push(rec);
+    const keys = childKeys(n);
     for (let ki = keys.length - 1; ki >= 0; ki--) {
-      const key = keys[ki];
-      if (key === 'loc' || key === 'range' || key === 'type' || key === 'start' || key === 'end') continue;
-      const v = n[key];
+      const v = n[keys[ki]];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
-          if (v[i] && typeof v[i] === 'object') stack.push(v[i]);
+          const c = v[i];
+          if (c && typeof c === 'object' && typeof c.type === 'string') stack[sp++] = c;
         }
-      } else if (v.type) {
-        stack.push(v);
+      } else if (typeof v.type === 'string') {
+        stack[sp++] = v;
       }
     }
   }
