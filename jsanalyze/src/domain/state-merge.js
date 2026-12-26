@@ -1753,9 +1753,9 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let mergedDynIdx = existing.dynIdx || null;
   let dynChanged = false;
   if (existing.dynIdx !== incoming.dynIdx) {
-    const joinedD = joinDynIdx(existing.dynIdx, incoming.dynIdx, join, typeDB);
-    const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, typeDB) ||
-      !dynIdxLeq(existing.dynIdx, incoming.dynIdx, typeDB);
+    const joinedD = joinDynIdx(existing.dynIdx, incoming.dynIdx, join, null);
+    const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, null) ||
+      !dynIdxLeq(existing.dynIdx, incoming.dynIdx, null);
     if (dynDiffers) {
       if (totalDiffs >= 1 || pcA !== pcB) return reject('dynIdxDiff', null);
       mergedDynIdx = joinedD;
@@ -1765,11 +1765,10 @@ function tryMergeVariantStates(existing, incoming, opts) {
 
   let regsOwn = null;
   let liveChanged = dynChanged;
-  const joinOptsWithDb = typeDB ? { typeDB } : null;
   const applyRegMerge = (entry) => {
-    if (leq(entry.vb, entry.va, typeDB)) return;
-    const joined = join(entry.va, entry.vb, typeDB);
-    if (!leq(joined, entry.va, typeDB)) {
+    if (leq(entry.vb, entry.va)) return;
+    const joined = join(entry.va, entry.vb);
+    if (!leq(joined, entry.va)) {
       if (!regsOwn) regsOwn = new Map();
       regsOwn.set(entry.key, joined);
       liveChanged = true;
@@ -1790,17 +1789,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let heapOwn = null;
   const applyFieldMerge = (entry) => {
     if (entry.isWholeCell) {
-      const nextCell = joinObject(entry.ca, entry.cb, existing.path, incoming.path, joinOptsWithDb, join);
-      if (!objectCellLeq(nextCell, entry.ca, typeDB)) {
+      const nextCell = joinObject(entry.ca, entry.cb, existing.path, incoming.path, null, join);
+      if (!objectCellLeq(nextCell, entry.ca)) {
         if (!heapOwn) heapOwn = new Map();
         heapOwn.set(entry.cellKey, nextCell);
         liveChanged = true;
       }
       return;
     }
-    if (leq(entry.vb, entry.va, typeDB)) return;
-    const joined = join(entry.va, entry.vb, typeDB);
-    if (!leq(joined, entry.va, typeDB)) {
+    if (leq(entry.vb, entry.va)) return;
+    const joined = join(entry.va, entry.vb);
+    if (!leq(joined, entry.va)) {
       if (!heapOwn) heapOwn = new Map();
       const baseCell = heapOwn.get(entry.cellKey) || entry.ca;
       const update = Object.create(null);
@@ -1816,8 +1815,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
   if (deadHeapMerges) {
     for (let i = 0; i < deadHeapMerges.length; i++) {
       const dm = deadHeapMerges[i];
-      const nextCell = joinObject(dm.ca, dm.cb, existing.path, incoming.path, joinOptsWithDb, join);
-      if (!objectCellLeq(nextCell, dm.ca, typeDB)) {
+      const nextCell = joinObject(dm.ca, dm.cb, existing.path, incoming.path, null, join);
+      if (!objectCellLeq(nextCell, dm.ca)) {
         if (!heapOwn) heapOwn = new Map();
         heapOwn.set(dm.cellKey, nextCell);
       }
@@ -1835,8 +1834,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
 
   let mergedThrows = exThrows;
   if (exThrows !== inThrows && (diffPending || diffMetaScalar || diffThrowsMay)) {
-    const joinedT = joinThrows(exThrows, inThrows, join, typeDB);
-    if (!throwsLeq(joinedT, exThrows, typeDB)) {
+    const joinedT = joinThrows(exThrows, inThrows, join, null);
+    if (!throwsLeq(joinedT, exThrows, null)) {
       mergedThrows = joinedT;
       liveChanged = true;
     }

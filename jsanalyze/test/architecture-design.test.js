@@ -602,6 +602,7 @@ const tests = [
           lenReadShrinkEpoch: null,
           recencyPreHeap: null,
           recencyAllocs: null,
+          recencyCleanHeaps: null,
           discardReturn: false,
         }),
         walk: Object.seal({ activeArgsCount: new Map([['args:outer', 1]]) }),

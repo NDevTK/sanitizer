@@ -630,7 +630,7 @@ function createAlloc(deps) {
     const hasAsyncSpread = !!(
       hasEntrySpread ||
       (instr.kind === 'Object' && ((instr.spreads && instr.spreads.length > 0) || instr.restSource)) ||
-      (instr.kind === 'Array' && instr.spreads && instr.spreads.length > 0)
+      (instr.kind === 'Array' && ((instr.spreads && instr.spreads.length > 0) || instr.restSource))
     );
 
     const applyStaticFieldsAndComputed = () => {
