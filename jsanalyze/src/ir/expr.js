@@ -7,6 +7,7 @@
 'use strict';
 
 const { locFromNode } = require('../parse.js');
+const { childKeys } = require('../ast-keys.js');
 const { REASONS } = require('../assumptions.js');
 const {
   OP, BIND, isAccessorKind,
@@ -37,9 +38,9 @@ function methodUsesSuper(fnNode) {
         n.type === 'ClassDeclaration' || n.type === 'ClassExpression') {
       continue;
     }
-    for (const k in n) {
-      if (k === 'loc' || k === 'type' || k === 'start' || k === 'end') continue;
-      const v = n[k];
+    const keys = childKeys(n);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const v = n[keys[ki]];
       if (!v || typeof v !== 'object') continue;
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {

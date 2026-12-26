@@ -44,8 +44,8 @@
 'use strict';
 
 const { tryParse } = require('./parse.js');
+const { childKeys } = require('./ast-keys.js');
 
-const SKIP_KEYS = new Set(['type', 'loc', 'start', 'end', 'range', 'raw']);
 const GLOBAL_OBJECT_NAMES = new Set(['window', 'self', 'globalThis']);
 const TIMER_NAMES = new Set(['setTimeout', 'setInterval']);
 const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
@@ -169,14 +169,59 @@ function collectDeclarations(roots, vars, lexical, directFns) {
       }
       continue;
     }
-    for (const k in node) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
-      const v = node[k];
-      if (Array.isArray(v)) {
-        for (let i = v.length - 1; i >= 0; i--) stack.push({ node: v[i], direct: false });
-      } else if (isNode(v)) {
-        stack.push({ node: v, direct: false });
+    switch (node.type) {
+      case 'BlockStatement':
+      case 'Program': {
+        const body = node.body;
+        if (Array.isArray(body)) {
+          for (let i = body.length - 1; i >= 0; i--) stack.push({ node: body[i], direct: false });
+        }
+        break;
       }
+      case 'IfStatement':
+        if (isNode(node.alternate)) stack.push({ node: node.alternate, direct: false });
+        if (isNode(node.consequent)) stack.push({ node: node.consequent, direct: false });
+        break;
+      case 'ForStatement':
+        if (isNode(node.body)) stack.push({ node: node.body, direct: false });
+        if (isNode(node.init)) stack.push({ node: node.init, direct: false });
+        break;
+      case 'ForInStatement':
+      case 'ForOfStatement':
+        if (isNode(node.body)) stack.push({ node: node.body, direct: false });
+        if (isNode(node.left)) stack.push({ node: node.left, direct: false });
+        break;
+      case 'WhileStatement':
+      case 'DoWhileStatement':
+      case 'WithStatement':
+      case 'LabeledStatement':
+      case 'CatchClause':
+        if (isNode(node.body)) stack.push({ node: node.body, direct: false });
+        break;
+      case 'SwitchStatement': {
+        const cases = node.cases;
+        if (Array.isArray(cases)) {
+          for (let i = cases.length - 1; i >= 0; i--) stack.push({ node: cases[i], direct: false });
+        }
+        break;
+      }
+      case 'SwitchCase': {
+        const cons = node.consequent;
+        if (Array.isArray(cons)) {
+          for (let i = cons.length - 1; i >= 0; i--) stack.push({ node: cons[i], direct: false });
+        }
+        break;
+      }
+      case 'TryStatement':
+        if (isNode(node.finalizer)) stack.push({ node: node.finalizer, direct: false });
+        if (isNode(node.handler)) stack.push({ node: node.handler, direct: false });
+        if (isNode(node.block)) stack.push({ node: node.block, direct: false });
+        break;
+      case 'ExportNamedDeclaration':
+        if (isNode(node.declaration)) stack.push({ node: node.declaration, direct: false });
+        break;
+      default:
+        break;
     }
   }
 }
@@ -241,9 +286,9 @@ function relocate(nodes, at) {
     const n = stack.pop();
     if (!isNode(n)) continue;
     located(n, at);
-    for (const k in n) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
-      const v = n[k];
+    const keys = childKeys(n);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const v = n[keys[ki]];
       if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) stack.push(v[i]); }
       else if (isNode(v)) stack.push(v);
     }
@@ -410,9 +455,9 @@ function hasGlobalEvalScopeConflict(roots, localScope, extraBound, opts) {
       continue;
     }
 
-    for (const k in node) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
-      const v = node[k];
+    const keys = childKeys(node);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const v = node[keys[ki]];
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
           if (isNode(v[i])) stack.push({ node: v[i], bound: childBound, inNestedNonArrow: childNonArrow });
@@ -567,8 +612,9 @@ function hoistVarsFromEval(stmts, varHost, at) {
         cur.left = d.id;
       }
     }
-    for (const k in cur) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
+    const keys = childKeys(cur);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const k = keys[ki];
       const v = cur[k];
       if (Array.isArray(v)) {
         for (let i = 0; i < v.length; i++) {
@@ -578,7 +624,7 @@ function hoistVarsFromEval(stmts, varHost, at) {
             ch = varDeclToStmt(ch);
             v[i] = ch;
           }
-          wstack.push(ch);
+          if (childKeys(ch).length > 0) wstack.push(ch);
         }
       } else if (isNode(v)) {
         let ch = v;
@@ -586,7 +632,7 @@ function hoistVarsFromEval(stmts, varHost, at) {
           ch = varDeclToStmt(ch);
           cur[k] = ch;
         }
-        wstack.push(ch);
+        if (childKeys(ch).length > 0) wstack.push(ch);
       }
     }
   }
@@ -709,6 +755,46 @@ function siteKey(file, node) {
   return (file || '') + ':' + (node.start || 0);
 }
 
+const INLINE_CALLEE_NAMES = new Set(['eval', 'Function', 'setTimeout', 'setInterval']);
+
+function astHasInlineCandidate(ast) {
+  if (!isNode(ast)) return false;
+  const stack = [ast];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (n.type === 'CallExpression' || n.type === 'NewExpression') {
+      const args = n.arguments;
+      if (!n.codeInlined && args && args.length >= 1 && stringLiteral(args[0]) !== null) {
+        const c = n.callee;
+        if (isNode(c)) {
+          if (c.type === 'Identifier' && INLINE_CALLEE_NAMES.has(c.name)) return true;
+          if (c.type === 'MemberExpression' && isNode(c.object) &&
+              c.object.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(c.object.name)) {
+            const prop = !c.computed
+              ? (isNode(c.property) && c.property.type === 'Identifier' ? c.property.name : null)
+              : stringLiteral(c.property);
+            if (prop !== null && INLINE_CALLEE_NAMES.has(prop)) return true;
+          }
+        }
+      }
+    }
+    const keys = childKeys(n);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const v = n[keys[ki]];
+      if (!v) continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          const ch = v[i];
+          if (isNode(ch) && childKeys(ch).length > 0) stack.push(ch);
+        }
+      } else if (isNode(v) && childKeys(v).length > 0) {
+        stack.push(v);
+      }
+    }
+  }
+  return false;
+}
+
 // inlineLiteralCode(asts, opts?) → Set of `file:pos` keys, one per call whose
 // literal code was placed beside it. Mutates the ASTs in place. Does
 // nothing (empty set) when `opts.enabled === false`.
@@ -718,6 +804,13 @@ function inlineLiteralCode(asts, opts) {
   sites.mutatedAsts = mutatedAsts;
   if (opts && opts.enabled === false) return sites;
   const stats = (opts && opts.stats && typeof opts.stats === 'object') ? opts.stats : null;
+
+  const candidateAsts = new Set();
+  for (let i = 0; i < asts.length; i++) {
+    const ast = asts[i];
+    if (ast && astHasInlineCandidate(ast)) candidateAsts.add(ast);
+  }
+  if (candidateAsts.size === 0) return sites;
 
   const hostsToFlush = new Set();
 
@@ -729,6 +822,7 @@ function inlineLiteralCode(asts, opts) {
     const ast = asts[i];
     if (!ast || !Array.isArray(ast.body)) continue;
     const isMod = isModuleAst(ast);
+    if (isMod && !candidateAsts.has(ast)) continue;
     const vars = new Set();
     const lex = new Set();
     const fns = new Set();
@@ -761,7 +855,7 @@ function inlineLiteralCode(asts, opts) {
   const stack = [];
   for (let i = asts.length - 1; i >= 0; i--) {
     const ast = asts[i];
-    if (!ast) continue;
+    if (!ast || !candidateAsts.has(ast)) continue;
     const m = astMeta.get(ast) || {
       isMod: false,
       topScope: { names: new Set(), parent: null },
@@ -900,9 +994,11 @@ function inlineLiteralCode(asts, opts) {
       }
     }
 
-    for (const k in node) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
+    const keys = childKeys(node);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const k = keys[ki];
       const v = node[k];
+      if (!v) continue;
       const list = Array.isArray(v) ? v : null;
       const count = list ? list.length : 1;
 
@@ -938,45 +1034,56 @@ function inlineLiteralCode(asts, opts) {
         }
       }
 
-      const ctx = {
-        file,
-        scope: cScope,
-        topScope,
-        localScope: cLocalScope,
-        varHost: cVarHost,
-        inFunction: cInFunction,
-        inNonArrow: cInNonArrow,
-        inStrict: cInStrict,
-        isModule,
-        stats,
-      };
-
+      let ctx = null;
       for (let i = count - 1; i >= 0; i--) {
         let child = list ? list[i] : v;
         if (!isNode(child)) continue;
-        const beforeSites = sites.size;
-        const replacement = inlineSite(child, ctx, sites);
-        if (replacement) {
-          child = replacement;
-          if (list) list[i] = child; else node[k] = child;
-          mutatedAsts.add(rootAst);
-        } else if (sites.size !== beforeSites) {
-          mutatedAsts.add(rootAst);
+        const ct = child.type;
+        const maybeInline = (ct === 'CallExpression' || ct === 'NewExpression')
+          ? !child.codeInlined
+          : (ct === 'ExpressionStatement' && isNode(child.expression) &&
+              child.expression.type === 'CallExpression' && !child.expression.codeInlined);
+        if (maybeInline) {
+          if (!ctx) {
+            ctx = {
+              file,
+              scope: cScope,
+              topScope,
+              localScope: cLocalScope,
+              varHost: cVarHost,
+              inFunction: cInFunction,
+              inNonArrow: cInNonArrow,
+              inStrict: cInStrict,
+              isModule,
+              stats,
+            };
+          }
+          const beforeSites = sites.size;
+          const replacement = inlineSite(child, ctx, sites);
+          if (replacement) {
+            child = replacement;
+            if (list) list[i] = child; else node[k] = child;
+            mutatedAsts.add(rootAst);
+          } else if (sites.size !== beforeSites) {
+            mutatedAsts.add(rootAst);
+          }
         }
         // Inlined code is walked too: a string may evaluate a string.
-        stack.push({
-          node: child,
-          rootAst,
-          file,
-          scope: cScope,
-          topScope,
-          localScope: cLocalScope,
-          varHost: cVarHost,
-          inFunction: cInFunction,
-          inNonArrow: cInNonArrow,
-          inStrict: cInStrict,
-          isModule,
-        });
+        if (childKeys(child).length > 0) {
+          stack.push({
+            node: child,
+            rootAst,
+            file,
+            scope: cScope,
+            topScope,
+            localScope: cLocalScope,
+            varHost: cVarHost,
+            inFunction: cInFunction,
+            inNonArrow: cInNonArrow,
+            inStrict: cInStrict,
+            isModule,
+          });
+        }
       }
     }
   }

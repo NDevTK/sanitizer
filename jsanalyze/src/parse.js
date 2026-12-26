@@ -27,6 +27,7 @@
 'use strict';
 
 const { createTokenizer, PUNCT_TYPES, KEYWORDS } = require('./lex.js');
+const { childKeys } = require('./ast-keys.js');
 
 // --- Span helpers -----------------------------------------------------
 //
@@ -597,9 +598,9 @@ function parse(source, filename, options) {
         if (n.computed) stack.push(n.key);
         continue;
       }
-      for (const k in n) {
-        if (k === 'type' || k === 'loc' || k === 'start' || k === 'end' || k === 'raw') continue;
-        const v = n[k];
+      const keys = childKeys(n);
+      for (let ki = 0; ki < keys.length; ki++) {
+        const v = n[keys[ki]];
         if (Array.isArray(v)) {
           for (let i = 0; i < v.length; i++) stack.push(v[i]);
         } else if (v && typeof v === 'object' && typeof v.type === 'string') {

@@ -34,8 +34,9 @@
 
 'use strict';
 
+const { childKeys } = require('./ast-keys.js');
+
 const GLOBAL_OBJECT_NAMES = new Set(['window', 'self', 'globalThis']);
-const SKIP_KEYS = new Set(['type', 'loc', 'start', 'end', 'range', 'raw']);
 const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const EVENT_HANDLER_NAME = /^on[a-z]+$/;
 
@@ -140,14 +141,59 @@ function collectDeclarations(roots, vars, lexical, directFns) {
       }
       continue;
     }
-    for (const k in node) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
-      const v = node[k];
-      if (Array.isArray(v)) {
-        for (let i = v.length - 1; i >= 0; i--) stack.push({ node: v[i], direct: false });
-      } else if (isNode(v)) {
-        stack.push({ node: v, direct: false });
+    switch (node.type) {
+      case 'BlockStatement':
+      case 'Program': {
+        const body = node.body;
+        if (Array.isArray(body)) {
+          for (let i = body.length - 1; i >= 0; i--) stack.push({ node: body[i], direct: false });
+        }
+        break;
       }
+      case 'IfStatement':
+        if (isNode(node.alternate)) stack.push({ node: node.alternate, direct: false });
+        if (isNode(node.consequent)) stack.push({ node: node.consequent, direct: false });
+        break;
+      case 'ForStatement':
+        if (isNode(node.body)) stack.push({ node: node.body, direct: false });
+        if (isNode(node.init)) stack.push({ node: node.init, direct: false });
+        break;
+      case 'ForInStatement':
+      case 'ForOfStatement':
+        if (isNode(node.body)) stack.push({ node: node.body, direct: false });
+        if (isNode(node.left)) stack.push({ node: node.left, direct: false });
+        break;
+      case 'WhileStatement':
+      case 'DoWhileStatement':
+      case 'WithStatement':
+      case 'LabeledStatement':
+      case 'CatchClause':
+        if (isNode(node.body)) stack.push({ node: node.body, direct: false });
+        break;
+      case 'SwitchStatement': {
+        const cases = node.cases;
+        if (Array.isArray(cases)) {
+          for (let i = cases.length - 1; i >= 0; i--) stack.push({ node: cases[i], direct: false });
+        }
+        break;
+      }
+      case 'SwitchCase': {
+        const cons = node.consequent;
+        if (Array.isArray(cons)) {
+          for (let i = cons.length - 1; i >= 0; i--) stack.push({ node: cons[i], direct: false });
+        }
+        break;
+      }
+      case 'TryStatement':
+        if (isNode(node.finalizer)) stack.push({ node: node.finalizer, direct: false });
+        if (isNode(node.handler)) stack.push({ node: node.handler, direct: false });
+        if (isNode(node.block)) stack.push({ node: node.block, direct: false });
+        break;
+      case 'ExportNamedDeclaration':
+        if (isNode(node.declaration)) stack.push({ node: node.declaration, direct: false });
+        break;
+      default:
+        break;
     }
   }
 }
@@ -263,9 +309,11 @@ function aliasGlobalObjectVars(asts) {
       }
     }
 
-    for (const k in node) {
-      if (SKIP_KEYS.has(k) || k.charCodeAt(0) === 95) continue;
+    const keys = childKeys(node);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const k = keys[ki];
       const v = node[k];
+      if (!v) continue;
       const list = Array.isArray(v) ? v : null;
       const count = list ? list.length : 1;
       for (let i = count - 1; i >= 0; i--) {
@@ -295,7 +343,9 @@ function aliasGlobalObjectVars(asts) {
             continue;
           }
         }
-        stack.push({ node: child, rootAst, scope: cScope, thisIsGlobal: cThis });
+        if (childKeys(child).length > 0) {
+          stack.push({ node: child, rootAst, scope: cScope, thisIsGlobal: cThis });
+        }
       }
     }
   }

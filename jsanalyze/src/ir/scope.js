@@ -7,6 +7,7 @@
 'use strict';
 
 const { locFromNode } = require('../parse.js');
+const { childKeys } = require('../ast-keys.js');
 const {
   OP, BIND, GLOBAL_ORIGIN, NO_WITH_OBJECTS,
   createBlock, newRegister, emit, addEdge, isLiveOpenBlock,
@@ -644,8 +645,6 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
     }
   }
 
-  const SKIP_KEYS = new Set(['type', 'loc', 'start', 'end', 'range', 'raw', 'regex', 'comments', 'tokens']);
-
   while (stack.length > 0) {
     const item = stack.pop();
     if (item.kind === 'pop_scope') {
@@ -998,11 +997,9 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
     }
 
     // Generic AST child traversal.
-    const keys = Object.keys(n);
+    const keys = childKeys(n);
     for (let i = keys.length - 1; i >= 0; i--) {
-      const k = keys[i];
-      if (SKIP_KEYS.has(k)) continue;
-      const v = n[k];
+      const v = n[keys[i]];
       if (!v) continue;
       if (Array.isArray(v)) {
         for (let j = v.length - 1; j >= 0; j--) {
