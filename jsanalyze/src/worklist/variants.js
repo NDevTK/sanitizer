@@ -475,7 +475,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (!sameP) continue;
     if (samePathFlags) samePathFlags[ci] = 1;
     else samePathMask |= (1 << ci);
-    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
+    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true, true)) {
       const seen = new Set(existing.assumptionIds);
       const mergedIds = existing.assumptionIds.slice();
       let idsChanged = false;
@@ -516,7 +516,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const i = candIndices ? candIndices[ci] : ci;
       const existing = list[i];
       if (!existing) continue;
-      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
+      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true)) {
         if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
         if (existing._hasRefProps) subsumedHasRefProps = true;
         if (keepDeadRegs) {

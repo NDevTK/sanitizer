@@ -122,18 +122,24 @@ function hasClosureRec(v) {
   return false;
 }
 
+const _normPathKeyMemo = new WeakMap();
+
 function normPathKeyForMerge(p) {
   if (!p || !p.expr) return '';
+  const hit = _normPathKeyMemo.get(p);
+  if (hit !== undefined) return hit;
+  let res = p.expr;
   const ast = p.ast;
   if (ast && ast.op === 'or' && Array.isArray(ast.args) && ast.args.length === 2) {
     const a = ast.args[0], b = ast.args[1];
     const eq = SMT.astEquals;
     if (eq && ((a && a.op === 'not' && a.args && a.args.length === 1 && eq(a.args[0], b)) ||
                (b && b.op === 'not' && b.args && b.args.length === 1 && eq(b.args[0], a)))) {
-      return '';
+      res = '';
     }
   }
-  return p.expr;
+  if (Object.isFrozen(p)) _normPathKeyMemo.set(p, res);
+  return res;
 }
 
 function pathsCollapseCleanly(a, b) {
@@ -403,15 +409,54 @@ function addReachableVal(root, seenVals, addId) {
   }
 }
 
-function scanReachableCell(c, seenVals, addId) {
-  if (!c) return;
+const _cellDirectRefIdsMemo = new WeakMap();
+
+function getCellDirectRefIds(c) {
+  if (!c) return null;
+  const hit = _cellDirectRefIdsMemo.get(c);
+  if (hit !== undefined) return hit;
+  let refs = null;
+  let refSet = null;
+  const pushRef = (id) => {
+    if (typeof id !== 'string') return;
+    if (!refs) { refs = [id]; return; }
+    if (refs.length === 1) {
+      if (refs[0] === id) return;
+      refs.push(id);
+      return;
+    }
+    if (!refSet) {
+      if (refs.indexOf(id) !== -1) return;
+      if (refs.length >= 8) {
+        refSet = new Set(refs);
+        refSet.add(id);
+      }
+      refs.push(id);
+      return;
+    }
+    if (!refSet.has(id)) {
+      refSet.add(id);
+      refs.push(id);
+    }
+  };
   const ps = cellProtos(c);
-  for (let i = 0; i < ps.length; i++) if (typeof ps[i] === 'string') addId(ps[i]);
+  for (let i = 0; i < ps.length; i++) if (typeof ps[i] === 'string') pushRef(ps[i]);
+  let seenVals = null;
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const m = c[CELL_VALUE_MAPS[mi]];
     if (!m) continue;
-    for (const fk in m) addReachableVal(m[fk], seenVals, addId);
+    if (!seenVals) seenVals = new Set();
+    for (const fk in m) addReachableVal(m[fk], seenVals, pushRef);
   }
+  const out = refs ? Object.freeze(refs) : null;
+  if (Object.isFrozen(c)) _cellDirectRefIdsMemo.set(c, out);
+  return out;
+}
+
+function scanReachableCell(c, addId) {
+  const refs = getCellDirectRefIds(c);
+  if (!refs) return;
+  for (let i = 0; i < refs.length; i++) addId(refs[i]);
 }
 
 function reachHas(r, id) {
@@ -434,7 +479,6 @@ function computeHeapRootReach(enTrie, heapTrie, heapReachCache) {
   const addId = (id) => {
     if (typeof id === 'string' && !reach.has(id)) { reach.add(id); queue.push(id); }
   };
-  const seenVals = new Set();
   trieForEachDiff(enTrie, heapTrie, (hk, enC, stC) => {
     if (stC && typeof hk === 'string' &&
         (enC !== undefined || isDomCellKey(hk) || hk.startsWith('builtin:') || hk.startsWith('env:') || stC.kind === 'ClosureCell')) {
@@ -447,7 +491,7 @@ function computeHeapRootReach(enTrie, heapTrie, heapReachCache) {
     const enC = trieGet(enTrie, id);
     const stC = trieGet(heapTrie, id);
     if (stC === enC) continue;
-    scanReachableCell(stC, seenVals, addId);
+    scanReachableCell(stC, addId);
   }
   const res = reach.size > 0 ? reach : null;
   if (heapReachCache) {
@@ -498,7 +542,7 @@ function computeSingleStateReachable(st, enTrie, liveRegs, keepDeadRegs, reachCa
     const enC = trieGet(enTrie, id);
     const stC = trieGet(heapTrie, id);
     if (stC === enC) continue;
-    scanReachableCell(stC, seenVals, addId);
+    scanReachableCell(stC, addId);
   }
   const reach = { heapReach, regReach };
   if (reachCache) {
@@ -2170,8 +2214,61 @@ function valuePreservesOpaqueTypes(a, b) {
   return true;
 }
 
-function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
-  if (smaller.path !== bigger.path) {
+const _cellHasFormulaMemo = new WeakMap();
+const _cellOpaqueSubMemo = new WeakMap();
+
+function cellHasFormulaRec(c) {
+  if (!c) return false;
+  const hit = _cellHasFormulaMemo.get(c);
+  if (hit !== undefined) return hit;
+  let found = false;
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length && !found; mi++) {
+    const m = c[CELL_VALUE_MAPS[mi]];
+    if (!m) continue;
+    for (const f in m) {
+      if (hasFormulaRec(m[f])) { found = true; break; }
+    }
+  }
+  if (Object.isFrozen(c)) _cellHasFormulaMemo.set(c, found);
+  return found;
+}
+
+function cellPreservesOpaqueTypes(ca, cb) {
+  if (ca === cb) return true;
+  let inner = _cellOpaqueSubMemo.get(ca);
+  if (inner) {
+    const hit = inner.get(cb);
+    if (hit !== undefined) return hit;
+  }
+  let ok = true;
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length && ok; mi++) {
+    const mName = CELL_VALUE_MAPS[mi];
+    const ma = ca[mName];
+    const mb = cb[mName];
+    if (!ma || ma === mb) continue;
+    let lastA = null;
+    let lastB = null;
+    for (const f in ma) {
+      const va = ma[f] || bottom();
+      const vb = (mb && mb[f]) || bottom();
+      if (va === vb || (va === lastA && vb === lastB)) continue;
+      if (!valuePreservesOpaqueTypes(va, vb)) { ok = false; break; }
+      lastA = va;
+      lastB = vb;
+    }
+  }
+  if (Object.isFrozen(ca) && Object.isFrozen(cb)) {
+    if (!inner) {
+      inner = new WeakMap();
+      _cellOpaqueSubMemo.set(ca, inner);
+    }
+    inner.set(cb, ok);
+  }
+  return ok;
+}
+
+function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pathKnownEqual) {
+  if (!pathKnownEqual && smaller.path !== bigger.path) {
     if (!smaller.path || !bigger.path) return false;
     const astA = SMT.astOf(smaller.path);
     const astB = SMT.astOf(bigger.path);
@@ -2229,21 +2326,23 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions) {
         if (ca.kind && cb.kind && ca.kind !== cb.kind) return false;
         if (cb.typeName && ca.typeName !== cb.typeName) return false;
         if (!objectCellLeq(ca, cb, db, ignoreAssumptions)) return false;
-        for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
-          const mName = CELL_VALUE_MAPS[mi];
-          const ma = ca[mName];
-          const mb = cb[mName];
-          if (!ma || ma === mb) continue;
-          let lastA = null;
-          let lastB = null;
-          for (const f in ma) {
-            const va = ma[f] || bottom();
-            const vb = (mb && mb[f]) || bottom();
-            if (va === vb || (va === lastA && vb === lastB)) continue;
-            if (!valuePreservesOpaqueTypes(va, vb)) return false;
-            if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
-            lastA = va;
-            lastB = vb;
+        if (!cellPreservesOpaqueTypes(ca, cb)) return false;
+        if (cellHasFormulaRec(ca)) {
+          for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+            const mName = CELL_VALUE_MAPS[mi];
+            const ma = ca[mName];
+            const mb = cb[mName];
+            if (!ma || ma === mb) continue;
+            let lastA = null;
+            let lastB = null;
+            for (const f in ma) {
+              const va = ma[f] || bottom();
+              const vb = (mb && mb[f]) || bottom();
+              if (va === vb || (va === lastA && vb === lastB)) continue;
+              if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+              lastA = va;
+              lastB = vb;
+            }
           }
         }
         return true;

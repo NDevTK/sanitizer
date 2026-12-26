@@ -634,11 +634,17 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
   let lastHasB = false;
   let lastSameAsA = false;
   let lastMerged = null;
+  const mbNullProto = !!(mb && Object.getPrototypeOf(mb) === null);
+  const maNullProto = !!(ma && Object.getPrototypeOf(ma) === null);
   if (ma) {
     for (const k in ma) {
       keyCount++;
-      const hasB = !!(mb && hasOwnProp(mb, k));
       const rawA = ma[k];
+      if (mbNullProto && rawA && rawA === mb[k]) {
+        if (out) out[k] = rawA;
+        continue;
+      }
+      const hasB = !!(mb && (mbNullProto ? (mb[k] !== undefined || hasOwnProp(mb, k)) : hasOwnProp(mb, k)));
       const fa = rawA || bottom();
       const rawB = hasB ? mb[k] : undefined;
       const fb = hasB ? (rawB || bottom()) : bottom();
@@ -698,7 +704,7 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
   }
   if (mb) {
     for (const k in mb) {
-      if (ma && hasOwnProp(ma, k)) continue;
+      if (ma && (maNullProto ? (ma[k] !== undefined || hasOwnProp(ma, k)) : hasOwnProp(ma, k))) continue;
       keyCount++;
       const rawB = mb[k];
       const merged = rawB || bottom();
