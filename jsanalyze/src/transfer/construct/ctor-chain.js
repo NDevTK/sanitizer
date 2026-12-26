@@ -608,6 +608,7 @@ function createCtorChain(deps, helpers) {
         else profilerRecordSummaryMiss(ctx.profiler, fn, ctorMissReason, curKeyParts, ctorMissDetail);
       }
       if (ctorCacheHit) {
+        if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
         if (ctorCacheHit.mutatedRefinements && ctx.gens.hasRefinements) {
           ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
         }

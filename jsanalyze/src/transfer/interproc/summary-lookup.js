@@ -36,7 +36,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentReadLog, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, siteCacheKey, siteCacheKeyNoFk, state
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -311,7 +311,11 @@ function lookupCallSummary(args) {
         hitKind = 'exactBase';
       } else {
         const sHit = matchMapSlot(calleeFn._summaryCache.get(siteCacheKey),
-          (e) => checkSlotGuards(e, true, false));
+          (e) => checkSlotGuards(e, true, false)) ||
+          (activeForInKey
+            ? matchMapSlot(calleeFn._summaryCache.get(siteCacheKeyNoFk),
+              (e) => !!(e && e.forInKeyFree) && checkSlotGuards(e, true, false))
+            : null);
         if (sHit) {
           calleeResult = sHit;
           cacheHit = true;
@@ -444,7 +448,7 @@ function lookupCallSummary(args) {
         return true;
       };
       let lastPassFailDetail = null;
-      const matchFpBucket = (targetMap, bKey, checkProj, extraOk) => {
+      const matchFpBucket = (targetMap, bKey, checkProj, extraOk, requireFkFree) => {
         const bucket = targetMap.get(bKey);
         if (!bucket) return null;
         if (!heapLookupCache) heapLookupCache = new Map();
@@ -454,22 +458,25 @@ function lookupCallSummary(args) {
             const list = fpMap.get(D.cellCacheFingerprint(curCell));
             if (!list) {
               if (trackMiss && !missReason) {
-                missReason = 'heapCellDiff';
-                if (needHeapDetail && !missDetail) {
-                  const firstBucketList = fpMap.values().next().value;
-                  const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
-                  let cachedFirst = undefined;
-                  if (sampleEntry && sampleEntry.readSnap) {
-                    for (let si = 0; si < sampleEntry.readSnap.length; si += 2) {
-                      if (sampleEntry.readSnap[si] === firstId) { cachedFirst = sampleEntry.readSnap[si + 1]; break; }
+                const firstBucketList = fpMap.values().next().value;
+                const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
+                if (!requireFkFree || (sampleEntry && sampleEntry.forInKeyFree)) {
+                  missReason = 'heapCellDiff';
+                  if (needHeapDetail && !missDetail) {
+                    let cachedFirst = undefined;
+                    if (sampleEntry && sampleEntry.readSnap) {
+                      for (let si = 0; si < sampleEntry.readSnap.length; si += 2) {
+                        if (sampleEntry.readSnap[si] === firstId) { cachedFirst = sampleEntry.readSnap[si + 1]; break; }
+                      }
                     }
+                    missDetail = describeCellDiffForProfile(firstId, curCell, cachedFirst, null);
                   }
-                  missDetail = describeCellDiffForProfile(firstId, curCell, cachedFirst, null);
                 }
               }
               continue;
             }
             for (let bi = list.length - 1; bi >= 0; bi--) {
+              if (requireFkFree && !(list[bi] && list[bi].forInKeyFree)) continue;
               if (extraOk && !extraOk(list[bi])) {
                 if (trackMiss && !missReason) {
                   missReason = 'passMetaDiff';
@@ -487,22 +494,25 @@ function lookupCallSummary(args) {
             const list = aSlot.fpMap.get(D.cellCacheFingerprint(curCell, aSlot.auxMetaMask));
             if (!list) {
               if (trackMiss && !missReason) {
-                missReason = 'heapCellDiff';
-                if (needHeapDetail && !missDetail) {
-                  const firstBucketList = aSlot.fpMap.values().next().value;
-                  const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
-                  let cachedFirst = undefined;
-                  if (sampleEntry && sampleEntry.readSnap) {
-                    for (let si = 0; si < sampleEntry.readSnap.length; si += 2) {
-                      if (sampleEntry.readSnap[si] === aSlot.firstId) { cachedFirst = sampleEntry.readSnap[si + 1]; break; }
+                const firstBucketList = aSlot.fpMap.values().next().value;
+                const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
+                if (!requireFkFree || (sampleEntry && sampleEntry.forInKeyFree)) {
+                  missReason = 'heapCellDiff';
+                  if (needHeapDetail && !missDetail) {
+                    let cachedFirst = undefined;
+                    if (sampleEntry && sampleEntry.readSnap) {
+                      for (let si = 0; si < sampleEntry.readSnap.length; si += 2) {
+                        if (sampleEntry.readSnap[si] === aSlot.firstId) { cachedFirst = sampleEntry.readSnap[si + 1]; break; }
+                      }
                     }
+                    missDetail = describeCellDiffForProfile(aSlot.firstId, curCell, cachedFirst, null);
                   }
-                  missDetail = describeCellDiffForProfile(aSlot.firstId, curCell, cachedFirst, null);
                 }
               }
               continue;
             }
             for (let bi = list.length - 1; bi >= 0; bi--) {
+              if (requireFkFree && !(list[bi] && list[bi].forInKeyFree)) continue;
               if (extraOk && !extraOk(list[bi])) {
                 if (trackMiss && !missReason) {
                   missReason = 'passMetaDiff';
@@ -520,22 +530,25 @@ function lookupCallSummary(args) {
             const list = fSlot.fpMap.get(D.cellFieldsCacheFingerprint(curCell, fSlot.fieldNames, fSlot.auxMetaMask));
             if (!list) {
               if (trackMiss && !missReason) {
-                missReason = 'heapCellDiff';
-                if (needHeapDetail && !missDetail) {
-                  const firstBucketList = fSlot.fpMap.values().next().value;
-                  const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
-                  let cachedFirst = undefined;
-                  if (sampleEntry && sampleEntry.fieldReadSnap) {
-                    for (let fi = 0; fi < sampleEntry.fieldReadSnap.length; fi += 4) {
-                      if (sampleEntry.fieldReadSnap[fi] === fSlot.firstId) { cachedFirst = sampleEntry.fieldReadSnap[fi + 1]; break; }
+                const firstBucketList = fSlot.fpMap.values().next().value;
+                const sampleEntry = Array.isArray(firstBucketList) && firstBucketList.length > 0 ? firstBucketList[firstBucketList.length - 1] : null;
+                if (!requireFkFree || (sampleEntry && sampleEntry.forInKeyFree)) {
+                  missReason = 'heapCellDiff';
+                  if (needHeapDetail && !missDetail) {
+                    let cachedFirst = undefined;
+                    if (sampleEntry && sampleEntry.fieldReadSnap) {
+                      for (let fi = 0; fi < sampleEntry.fieldReadSnap.length; fi += 4) {
+                        if (sampleEntry.fieldReadSnap[fi] === fSlot.firstId) { cachedFirst = sampleEntry.fieldReadSnap[fi + 1]; break; }
+                      }
                     }
+                    missDetail = describeCellDiffForProfile(fSlot.firstId, curCell, cachedFirst, fSlot.fieldNames);
                   }
-                  missDetail = describeCellDiffForProfile(fSlot.firstId, curCell, cachedFirst, fSlot.fieldNames);
                 }
               }
               continue;
             }
             for (let bi = list.length - 1; bi >= 0; bi--) {
+              if (requireFkFree && !(list[bi] && list[bi].forInKeyFree)) continue;
               if (extraOk && !extraOk(list[bi])) {
                 if (trackMiss && !missReason) {
                   missReason = 'passMetaDiff';
@@ -550,6 +563,7 @@ function lookupCallSummary(args) {
         if (bucket.empty) {
           for (let bi = bucket.empty.length - 1; bi >= 0; bi--) {
             const e = bucket.empty[bi];
+            if (requireFkFree && !(e && e.forInKeyFree)) continue;
             if (extraOk && !extraOk(e)) {
               if (trackMiss && !missReason) {
                 missReason = 'passMetaDiff';
@@ -576,8 +590,10 @@ function lookupCallSummary(args) {
       };
       const fpHit = matchFpBucket(calleeFn._summaryCache, fpBaseKey, false) ||
         matchFpBucket(calleeFn._summaryCache, fpSiteKey, false) ||
+        (activeForInKey ? matchFpBucket(calleeFn._summaryCache, fpSiteKeyNoFk, false, null, true) : null) ||
         matchFpBucket(calleeFn._summaryCache, fpAnyPBaseKey, true) ||
-        matchFpBucket(calleeFn._summaryCache, fpAnyPSiteKey, true);
+        matchFpBucket(calleeFn._summaryCache, fpAnyPSiteKey, true) ||
+        (activeForInKey ? matchFpBucket(calleeFn._summaryCache, fpAnyPSiteKeyNoFk, true, null, true) : null);
       if (fpHit) {
         calleeResult = fpHit;
         cacheHit = true;
@@ -751,15 +767,18 @@ function lookupCallSummary(args) {
         if (!hit) {
           const afh = matchFpBucket(map, ac.fpBaseKey, false, extraOk) ||
             matchFpBucket(map, ac.fpSiteKey, false, extraOk) ||
+            (activeForInKey ? matchFpBucket(map, ac.fpSiteKeyNoFk, false, extraOk, true) : null) ||
             matchFpBucket(map, ac.fpAnyPBaseKey, true, extraOk) ||
-            matchFpBucket(map, ac.fpAnyPSiteKey, true, extraOk);
+            matchFpBucket(map, ac.fpAnyPSiteKey, true, extraOk) ||
+            (activeForInKey ? matchFpBucket(map, ac.fpAnyPSiteKeyNoFk, true, extraOk, true) : null);
           if (afh) { hit = afh; fp = true; }
         }
         return hit ? { entry: hit, isFp: fp, ac } : null;
       };
       const tryMaskedLookup = (map, extraOk) => {
         if (!canParamMask || !calleeFn._usedParamMasks || calleeFn._usedParamMasks.size === 0) return null;
-        const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+        const siteSfxNoFk = '|cs=' + instr._id;
+        const siteSfx = activeForInKey ? (siteSfxNoFk + '|fk=' + activeForInKey) : siteSfxNoFk;
         for (const maskStr of calleeFn._usedParamMasks) {
           const mArgsFp = buildMaskedArgsFp(maskStr);
           if (!mArgsFp) continue;
@@ -772,8 +791,10 @@ function lookupCallSummary(args) {
           const mFpAnyP = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
           const mfh = matchFpBucket(map, mFpBase, false, extraOk) ||
             matchFpBucket(map, mFpBase + siteSfx, false, extraOk) ||
+            (activeForInKey ? matchFpBucket(map, mFpBase + siteSfxNoFk, false, extraOk, true) : null) ||
             matchFpBucket(map, mFpAnyP, true, extraOk) ||
-            matchFpBucket(map, mFpAnyP + siteSfx, true, extraOk);
+            matchFpBucket(map, mFpAnyP + siteSfx, true, extraOk) ||
+            (activeForInKey ? matchFpBucket(map, mFpAnyP + siteSfxNoFk, true, extraOk, true) : null);
           if (mfh) return { entry: mfh, isFp: true, isAlpha: false, ac: null };
           if (calleeFn._hasAlphaCache && maskStr.indexOf('|') < 0) {
             const mac = buildAlphaCanonFor(maskStr, !extraArgsTag, mEp);
@@ -950,14 +971,17 @@ function lookupCallSummary(args) {
           }
           if (!pcHit) {
             pcHit = pickPassSlot(pcMap.get(baseCacheKey), false) ||
-              pickPassSlot(pcMap.get(siteCacheKey), false);
+              pickPassSlot(pcMap.get(siteCacheKey), false) ||
+              (activeForInKey ? pickPassSlot(pcMap.get(siteCacheKeyNoFk), false) : null);
             if (pcHit) pcKind = 'passCache:exact';
           }
           if (!pcHit) {
             const fh = matchFpBucket(pcMap, fpBaseKey, false, passMetaOk) ||
               matchFpBucket(pcMap, fpSiteKey, false, passMetaOk) ||
+              (activeForInKey ? matchFpBucket(pcMap, fpSiteKeyNoFk, false, passMetaOk, true) : null) ||
               matchFpBucket(pcMap, fpAnyPBaseKey, true, passMetaOk) ||
-              matchFpBucket(pcMap, fpAnyPSiteKey, true, passMetaOk);
+              matchFpBucket(pcMap, fpAnyPSiteKey, true, passMetaOk) ||
+              (activeForInKey ? matchFpBucket(pcMap, fpAnyPSiteKeyNoFk, true, passMetaOk, true) : null);
             if (fh) { pcHit = fh; pcFp = true; pcKind = 'passCache:fp'; }
           }
           if (!pcHit && calleeFn._hasAlphaCache) {
@@ -1019,6 +1043,9 @@ function lookupCallSummary(args) {
     else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id, forInKey: activeForInKey || null, heapTag }, missDetail);
   }
   if (cacheHit) {
+    if (calleeResult && !calleeResult.forInKeyFree && ctx && ctx.epochs) {
+      ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
+    }
     if (calleeResult && calleeResult.obsReplayList && calleeResult.obsReplayList.length > 0 &&
         state.callStack && state.callStack.length > 0) {
       const obsList = calleeResult.obsReplayList;

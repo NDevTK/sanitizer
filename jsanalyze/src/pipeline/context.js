@@ -1216,6 +1216,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     channelMsg: 0,
     generatorMeta: 0,
     siteAlloc: 0,
+    forInKeyUsed: 0,
     domSubtreeInvalidated: 0,
   });
 

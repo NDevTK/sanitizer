@@ -750,7 +750,8 @@ function createAlphaCanonBuilders(args) {
     const alphaPureFp = allowPure ? alphaCacheArgsFp : null;
     const aFpBase = 'afp=' + calleeFn.id + '|a=' + alphaCacheArgsFp + '|p=' + pathKey + epKeyStr;
     const aFpAnyP = 'afp=' + calleeFn.id + '|a=' + alphaCacheArgsFp + '|p=*' + epKeyStr;
-    const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+    const siteSfxNoFk = '|cs=' + instr._id;
+    const siteSfx = activeForInKey ? (siteSfxNoFk + '|fk=' + activeForInKey) : siteSfxNoFk;
     return {
       symToIdx,
       idxToSym,
@@ -759,8 +760,10 @@ function createAlphaCanonBuilders(args) {
       pureAnyPKey: alphaPureFp ? ('ab=' + calleeFn.id + '|a=' + alphaPureFp + '|p=*' + epKeyStr) : null,
       fpBaseKey: aFpBase,
       fpSiteKey: aFpBase + siteSfx,
+      fpSiteKeyNoFk: aFpBase + siteSfxNoFk,
       fpAnyPBaseKey: aFpAnyP,
       fpAnyPSiteKey: aFpAnyP + siteSfx,
+      fpAnyPSiteKeyNoFk: aFpAnyP + siteSfxNoFk,
     };
   };
   let alphaCanon = undefined;

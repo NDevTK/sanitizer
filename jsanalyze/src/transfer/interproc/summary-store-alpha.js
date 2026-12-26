@@ -24,6 +24,7 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
   const {
     anyPathAllowed,
     siteFreeEntry,
+    forInKeyFree,
     needListSlot,
     storeTargetMap,
     storeMapSlot,
@@ -370,8 +371,8 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
   }
   if (allowFp && readSnap) {
     const afpKey = anyPathAllowed
-      ? (siteFreeEntry ? ac.fpAnyPBaseKey : ac.fpAnyPSiteKey)
-      : (siteFreeEntry ? ac.fpBaseKey : ac.fpSiteKey);
+      ? (siteFreeEntry ? ac.fpAnyPBaseKey : (forInKeyFree ? ac.fpAnyPSiteKeyNoFk : ac.fpAnyPSiteKey))
+      : (siteFreeEntry ? ac.fpBaseKey : (forInKeyFree ? ac.fpSiteKeyNoFk : ac.fpSiteKey));
     storeFpBucket(storeTargetMap, afpKey, alphaEntry, readSnap);
   }
   calleeFn._hasAlphaCache = true;
@@ -413,6 +414,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     splitHasHeapOrSiteRef,
     anyPathAllowed,
     siteFreeEntry,
+    forInKeyFree,
     needListSlot,
     storeTargetMap,
     storeMapSlot,
@@ -424,6 +426,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
   const alphaOpts = {
     anyPathAllowed,
     siteFreeEntry,
+    forInKeyFree,
     needListSlot,
     storeTargetMap,
     storeMapSlot,
@@ -611,7 +614,7 @@ function storeAlphaAndMaskedSummaries(args, opts) {
             : ('mb=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp);
           storeMapSlot(storeTargetMap, mpKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
         } else if (canFpCache && readSnap) {
-          const siteSfx = '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+          const siteSfx = '|cs=' + instr._id + ((!forInKeyFree && activeForInKey) ? '|fk=' + activeForInKey : '');
           const mFpBase = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=' + pathKey + mEp;
           const mFpAnyP = 'mfp=' + calleeFn.id + '|a=' + mArgsFp + '|p=*' + mEp;
           const mFpKey = anyPathAllowed

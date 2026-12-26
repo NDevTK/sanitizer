@@ -692,7 +692,10 @@ function siteContextSuffix(state, includeRoot) {
 }
 
 function currentEnvCellId(state, fnId, ctx) {
-  if (ctx && ctx.epochs) ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
+  if (ctx && ctx.epochs) {
+    ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
+    ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
+  }
   let keySuffix = '';
   if (state && state.callStack && state.callStack.length > 0) {
     const top = state.callStack[state.callStack.length - 1];
@@ -934,6 +937,7 @@ function siteObjId(ctx, state, instr, tag) {
   const includeRoot = (effTag !== 'fn' && effTag !== 'args');
   let keySuffix = '';
   if (effTag === 'a' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
+    if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
     if (fk === null && state && state.callStack && state.callStack.length > 0) {
       const top = state.callStack[state.callStack.length - 1];

@@ -1392,6 +1392,51 @@ const tests = [
         JSON.stringify(hSpot && { hits: hSpot.summaryHits, hk: hSpot.hitKinds, mr: hSpot.missReasons }));
     },
   },
+  {
+    name: 'interproc forInKey-independent summary caching: reuses summaries when forInKey is unobserved and preserves per-key separation when observed',
+    fn: async () => {
+      // 1. Callee allocates via Object.create(null) (`oc` tag does not read
+      //    activeForInKey) and returns a fresh object: repeated calls across
+      //    distinct for..in keys hit the NoFk site summary with 0 forInKeyDiff.
+      const t1 = await analyze(`
+        var cfg = { a: 1, b: 1, c: 1, d: 1, e: 1, f: 1 };
+        function makeNullBox(v) {
+          var o = Object.create(null);
+          o.val = v;
+          return o;
+        }
+        var last = null;
+        for (var k in cfg) {
+          last = makeNullBox(cfg[k]);
+        }
+        if (last.val === 2) document.body.innerHTML = location.hash;
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t1.partial, false);
+      assertEqual(t1.taintFlows.length, 0);
+      const mSpot = t1.stats.hotspots.find(h => h.name === 'makeNullBox');
+      assert(mSpot && mSpot.summaryHits >= 3 && !(mSpot.missReasons && mSpot.missReasons.forInKeyDiff),
+        'makeNullBox must hit across for..in keys with 0 forInKeyDiff, got: ' +
+        JSON.stringify(mSpot && { calls: mSpot.calls, hits: mSpot.summaryHits, mr: mSpot.missReasons, hk: mSpot.hitKinds }));
+
+      // 2. Callee allocates an object literal (`a` tag reads activeForInKey):
+      //    each for..in key gets its own #k: cell so taint on one entry does
+      //    not leak into a clean sibling entry.
+      const t2 = await analyze(`
+        var src = { a: 1, b: 1 };
+        var dst = {};
+        function makeBox() { return { v: "clean" }; }
+        for (var k in src) {
+          dst[k] = makeBox();
+        }
+        dst.a.v = location.hash;
+        document.getElementById("safe").innerHTML = dst.b.v;
+        document.getElementById("vuln").innerHTML = dst.a.v;
+      `, { typeDB: TDB, z3: false });
+      assertEqual(t2.partial, false);
+      assertEqual(t2.taintFlows.length, 1,
+        'for..in-allocated object literals must stay separated per key (only dst.a.v tainted)');
+    },
+  },
 ];
 
 module.exports = { tests };

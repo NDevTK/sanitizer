@@ -668,11 +668,14 @@ function createSummaryKeyBuilder(deps, hooks) {
       ? ('b=' + calleeFn.id + '|a=' + pureArgsFp + '|p=*' + epochKey)
       : null;
     const baseCacheKey = 'b=' + calleeFn.id + '|a=' + cacheArgsFp + '|h=' + heapTag + '|p=' + pathKey + epochKey;
-    const siteCacheKey = baseCacheKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+    const siteCacheKeyNoFk = baseCacheKey + '|cs=' + instr._id;
+    const siteCacheKey = activeForInKey ? (siteCacheKeyNoFk + '|fk=' + activeForInKey) : siteCacheKeyNoFk;
     const fpBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=' + pathKey + epochKey;
-    const fpSiteKey = fpBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+    const fpSiteKeyNoFk = fpBaseKey + '|cs=' + instr._id;
+    const fpSiteKey = activeForInKey ? (fpSiteKeyNoFk + '|fk=' + activeForInKey) : fpSiteKeyNoFk;
     const fpAnyPBaseKey = 'fp=' + calleeFn.id + '|a=' + cacheArgsFp + '|p=*' + epochKey;
-    const fpAnyPSiteKey = fpAnyPBaseKey + '|cs=' + instr._id + (activeForInKey ? '|fk=' + activeForInKey : '');
+    const fpAnyPSiteKeyNoFk = fpAnyPBaseKey + '|cs=' + instr._id;
+    const fpAnyPSiteKey = activeForInKey ? (fpAnyPSiteKeyNoFk + '|fk=' + activeForInKey) : fpAnyPSiteKeyNoFk;
     const parentReadLog = state.heap ? state.heap._readLog : undefined;
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
@@ -747,8 +750,10 @@ function createSummaryKeyBuilder(deps, hooks) {
         extraArgsTag,
         fpAnyPBaseKey,
         fpAnyPSiteKey,
+        fpAnyPSiteKeyNoFk,
         fpBaseKey,
         fpSiteKey,
+        fpSiteKeyNoFk,
         getAlphaCanon,
         getCallerCapturedKeys,
         getFlowInputKey,
@@ -767,6 +772,7 @@ function createSummaryKeyBuilder(deps, hooks) {
         pureCacheKey,
         rawPreCallHeap,
         siteCacheKey,
+        siteCacheKeyNoFk,
         slotFilterKeys,
         thisObjIdForDyn,
         valHasRefinedProps,

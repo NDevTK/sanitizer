@@ -495,14 +495,14 @@ function storeCallSummary(args) {
     calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, callerPath, cbsAfter, cbsBefore,
     closureCaptures, ctx, deferredOwnRecFixpoint,
     effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, flowsAfter, flowsBefore,
-    fpAnyPBaseKey, fpAnyPSiteKey, fpBaseKey, fpSiteKey, freshEnvSnapshot,
+    forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot,
     freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
     freshThrownPath, getDeltaKeys, getFlowInputKey, getStructCanon,
     hasDiscriminatedExitSplits, heapTag, instr, mergedLiveSlots, passCacheHasCutoff,
     passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore,
     pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey,
     pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, recordedIntoHeadRf,
-    sideEffBefore, sinkObsBefore, siteCacheKey, state, thisValue,
+    sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, state, thisValue,
     valHasRefinedProps,
   } = args;
   let requiredEntryDynIdx = null;
@@ -754,9 +754,13 @@ function storeCallSummary(args) {
         (!freshThrownWriteKeys || freshThrownWriteKeys.size === 0)
       );
       const siteFreeCtx = siteFreeEntry || allocFreeMutator;
+      const forInKeyFree = !!(siteFreeCtx || forInKeyFreeWalk);
+      const effSiteCacheKey = forInKeyFree ? siteCacheKeyNoFk : siteCacheKey;
+      const effFpSiteKey = forInKeyFree ? fpSiteKeyNoFk : fpSiteKey;
+      const effFpAnyPSiteKey = forInKeyFree ? fpAnyPSiteKeyNoFk : fpAnyPSiteKey;
       const storeKey = isPureStore
         ? pureCacheKey
-        : (siteFreeCtx ? baseCacheKey : siteCacheKey);
+        : (siteFreeCtx ? baseCacheKey : effSiteCacheKey);
       const ctxSideEffects = collectCtxSideEffects(ctx, sideEffBefore);
       const readLogFullScan = !!(calleeReadLog && calleeReadLog._fullScan);
       let readKeysSet = null;
@@ -796,6 +800,7 @@ function storeCallSummary(args) {
         _hotIdx: 0,
         mutatedRefinements,
         isPureHit: isPureStore,
+        forInKeyFree,
         envSnapshot: freshEnvSnapshot,
         returnValue: calleeResult.returnValue,
         thrownValue: calleeResult.thrownValue || null,
@@ -853,7 +858,7 @@ function storeCallSummary(args) {
           ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns),
           calledFns: cacheEntry.calledFns,
           siteCtxSuffix: siteFreeCtx ? null : siteContextSuffix(state, true),
-          forInKey: siteFreeCtx ? undefined : activeForInKey,
+          forInKey: forInKeyFree ? undefined : activeForInKey,
           topInLoop: allocFreeWalk ? null : curTopInLoop,
           ancPass1Cutoff: deferredOwnRecFixpoint,
         };
@@ -946,8 +951,8 @@ function storeCallSummary(args) {
       }
       if (canFpCache && readSnap) {
         const fpStoreKey = anyPathAllowed
-          ? (siteFreeCtx ? fpAnyPBaseKey : fpAnyPSiteKey)
-          : (siteFreeCtx ? fpBaseKey : fpSiteKey);
+          ? (siteFreeCtx ? fpAnyPBaseKey : effFpAnyPSiteKey)
+          : (siteFreeCtx ? fpBaseKey : effFpSiteKey);
         storeFpBucket(storeTargetMap, fpStoreKey, cacheEntry, readSnap);
         // Store field-granular structural object-arg/receiver summaries (read-only
         // or single-object alloc-free mutators/fluent methods) indexed by the first
@@ -1151,6 +1156,7 @@ function storeCallSummary(args) {
         splitHasHeapOrSiteRef,
         anyPathAllowed,
         siteFreeEntry: siteFreeCtx,
+        forInKeyFree,
         needListSlot,
         storeTargetMap,
         storeMapSlot,
