@@ -133226,8 +133226,9 @@ function handleRecursionCutoff(args) {
   // walked frames never read those fields, so returning a closed Tarski object
   // drops `.y` to `undefined`; fall back directly to sound `recTaint`.
   let hasUncoveredCutInput = false;
-  if (rf && !rf.topFallback && !hasRetSpec && state && state.heap && Array.isArray(state.callStack)) {
-    const cutHeapRaw = D.overlayWithoutReadLog(state.heap);
+  if (rf && !rf.topFallback && !hasRetSpec && rf.headFrame && rf.headFrame.rootHeap &&
+      state && state.heap && Array.isArray(state.callStack)) {
+    const headHeapRaw = D.overlayWithoutReadLog(rf.headFrame.rootHeap);
     const sameFnAncs = [];
     for (let si = 0; si < state.callStack.length; si++) {
       const af = state.callStack[si];
@@ -133287,7 +133288,7 @@ function handleRecursionCutoff(args) {
         const av = slotIdx === -1 ? (af.usesThis ? af.thisVal : null)
           : (af.argVals && slotIdx < af.argVals.length ? af.argVals[slotIdx] : null);
         if (!av || av.kind === D.V.BOTTOM) continue;
-        const afHeap = af.rootHeap ? D.overlayWithoutReadLog(af.rootHeap) : cutHeapRaw;
+        const afHeap = af.rootHeap ? D.overlayWithoutReadLog(af.rootHeap) : headHeapRaw;
         const avs = D.disjunctVariants(av);
         for (let vi = 0; vi < avs.length; vi++) {
           const avv = avs[vi];
@@ -133308,7 +133309,10 @@ function handleRecursionCutoff(args) {
         const vv = vs[vi];
         if (!vv || vv.kind !== D.V.OBJECT || !vv.objId) continue;
         if (typeof vv.objId === 'string' && (vv.objId.startsWith('builtin:') || vv.objId.startsWith('dom:'))) continue;
-        const cc = D.overlayGetRaw(cutHeapRaw, vv.objId);
+        // Inspect the cell's pre-existing state in `headHeapRaw` so objects
+        // allocated or mutated by `rf` itself (e.g. `clone = {}` accumulators
+        // in `jQuery.extend`) are not mistaken for unvisited external inputs.
+        const cc = D.overlayGetRaw(headHeapRaw, vv.objId);
         if (isEmptyInputCell(cc)) continue;
         if (!isSlotObjCovered(slotIdx, cc)) {
           hasUncoveredCutInput = true;
