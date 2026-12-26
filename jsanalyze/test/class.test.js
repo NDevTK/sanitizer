@@ -384,6 +384,48 @@ const tests = [
       assert(itemSpot && itemSpot.summaryHits >= 2,
         'Item must hit ctor cache across unrelated cfg.unrelated mutations via fieldReadSnap, got: ' +
         JSON.stringify(itemSpot && { hits: itemSpot.summaryHits, miss: itemSpot.summaryMisses, mr: itemSpot.missReasons, hcd: itemSpot.sampleHeapCellDiff }));
+
+      // 4. Shape-splitting constructors must cache `shapeSplitCells` (zero
+      //    `ctor:shapeSplit` store skips) and preserve correlated property
+      //    shapes on canonical cache hits across distinct call sites.
+      const t4 = await analyze(`
+        function Result(flag, val) {
+          if (flag) {
+            this.ok = true;
+            this.value = val;
+            return;
+          }
+          this.ok = false;
+          this.err = "fail";
+        }
+        function buildA(f, v) { return new Result(f, v); }
+        function buildB(f, v) { return new Result(f, v); }
+        var r1 = buildA(window.cond1, location.hash);
+        var r2 = buildB(window.cond2, location.hash);
+        var r3 = new Result(window.cond3, "safe");
+        if (r1.ok === false) {
+          document.getElementById("dead1").innerHTML = r1.value;
+        }
+        if (r2.ok === false) {
+          document.getElementById("dead2").innerHTML = r2.value;
+        }
+        if (r2.ok === true) {
+          document.getElementById("live2").innerHTML = r2.value;
+        }
+        if (r3.ok === true) {
+          document.getElementById("clean3").innerHTML = r3.value;
+        }
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t4.partial, false, 'shapeSplit ctor cache test must converge');
+      assertEqual(t4.taintFlows.length, 1,
+        'cached shapeSplit replay must keep r2.ok=true/value correlated and suppress ok===false branches');
+      const resSpot = t4.stats.hotspots.find(h => h.name === 'Result');
+      assert(resSpot && resSpot.summaryHits >= 1,
+        'Result must hit ctor summary cache across buildA/buildB despite shapeSplit, got: ' +
+        JSON.stringify(resSpot && { hits: resSpot.summaryHits, miss: resSpot.summaryMisses, hk: resSpot.hitKinds, mr: resSpot.missReasons }));
+      const skips = t4.stats.cache && t4.stats.cache.summaryStoreSkips;
+      assert(!skips || !skips['ctor:shapeSplit'],
+        'shapeSplit constructors must be cached rather than skipped, got skips: ' + JSON.stringify(skips));
     },
   },
 ];

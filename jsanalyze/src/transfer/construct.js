@@ -700,7 +700,7 @@ function createConstruct(deps) {
       return { state: chainRes.state, value: D.bottom() };
     }
     newState = chainRes.state;
-    const { lastExitState, lastExitVariants, effCtorReturn, anyThrownVal } = chainRes;
+    const { lastExitState, lastExitVariants, lastShapeSplitCells, effCtorReturn, anyThrownVal } = chainRes;
 
     // JS `new` semantics: if the constructor explicitly returns a
     // non-primitive object / closure, that return value replaces `this`.
@@ -749,36 +749,46 @@ function createConstruct(deps) {
         noteObjectAllocation(ctx, newState, workObjId);
       }
     } else if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
-        lastExitState && lastExitVariants && lastExitVariants.length > 1) {
+        ((lastShapeSplitCells && lastShapeSplitCells.length > 1) ||
+         (lastExitState && lastExitVariants && lastExitVariants.length > 1))) {
       // Preserve correlated own-property shapes of freshly constructed, non-escaped
-      // instances across constructor exitVariants (e.g. `{ 0: elem, length: 1 }` vs
-      // `{}` inheriting `length: 0`, or `{ ok: true, value }` vs `{ ok: false, error }`)
-      // by returning a Disjunct of shape-partitioned heap cells rather than smashing
-      // distinct shapes into one cell with `maybeAbsentFields`.
-      const shapeGroups = new Map();
-      let allHaveCell = true;
-      for (let vi = 0; vi < lastExitVariants.length; vi++) {
-        const vs = lastExitVariants[vi];
-        const c = vs && vs.heap ? D.overlayGet(vs.heap, objId) : null;
-        if (!c || !c.fields) { allHaveCell = false; break; }
-        const ownKeys = Object.keys(c.fields).sort().join('\0');
-        const maKeys = c.maybeAbsentFields && c.maybeAbsentFields.size > 0
-          ? Array.from(c.maybeAbsentFields).sort().join('\0')
-          : '';
-        const sig = ownKeys + '\x01' + maKeys;
-        const prev = shapeGroups.get(sig);
-        shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
+      // instances across constructor exitVariants (or cached `shapeSplitCells`)
+      // (e.g. `{ 0: elem, length: 1 }` vs `{}` inheriting `length: 0`, or
+      // `{ ok: true, value }` vs `{ ok: false, error }`) by returning a Disjunct
+      // of shape-partitioned heap cells rather than smashing distinct shapes
+      // into one cell with `maybeAbsentFields`.
+      let splitCells = null;
+      if (lastShapeSplitCells && lastShapeSplitCells.length > 1) {
+        splitCells = lastShapeSplitCells;
+      } else {
+        const shapeGroups = new Map();
+        let allHaveCell = true;
+        for (let vi = 0; vi < lastExitVariants.length; vi++) {
+          const vs = lastExitVariants[vi];
+          const c = vs && vs.heap ? D.overlayGetRaw(vs.heap, objId) : null;
+          if (!c || !c.fields) { allHaveCell = false; break; }
+          const ownKeys = Object.keys(c.fields).sort().join('\0');
+          const maKeys = c.maybeAbsentFields && c.maybeAbsentFields.size > 0
+            ? Array.from(c.maybeAbsentFields).sort().join('\0')
+            : '';
+          const sig = ownKeys + '\x01' + maKeys;
+          const prev = shapeGroups.get(sig);
+          shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
+        }
+        if (allHaveCell && shapeGroups.size > 1) {
+          const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          splitCells = sortedGroups.map(e => e[1]);
+        }
       }
-      if (allHaveCell && shapeGroups.size > 1 && !didWorkObjEscape(newState, anyThrownVal, resultVal)) {
+      if (splitCells && splitCells.length > 1 && !didWorkObjEscape(newState, anyThrownVal, resultVal)) {
         // Remove the unreferenced unsplit cell so subsequent invocations at the
         // same call site see `!existedBefore` and continue partitioning by shape.
         const splitHeap = D.overlayDelete(newState.heap, objId);
         const splitDyn = newState.dynIdx ? D.invalidateDynIdxForObj(newState.dynIdx, objId) : null;
         newState = D.deriveState(newState, { heap: splitHeap, dynIdx: splitDyn });
-        const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
         const splitRefs = [];
-        for (let gi = 0; gi < sortedGroups.length; gi++) {
-          const groupCell = sortedGroups[gi][1];
+        for (let gi = 0; gi < splitCells.length; gi++) {
+          const groupCell = splitCells[gi];
           const splitId = objId + '#s' + gi;
           noteObjectAllocation(ctx, newState, splitId);
           const prevSplit = D.overlayGet(newState.heap, splitId);

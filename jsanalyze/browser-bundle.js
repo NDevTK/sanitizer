@@ -82741,7 +82741,7 @@ function createConstruct(deps) {
       return { state: chainRes.state, value: D.bottom() };
     }
     newState = chainRes.state;
-    const { lastExitState, lastExitVariants, effCtorReturn, anyThrownVal } = chainRes;
+    const { lastExitState, lastExitVariants, lastShapeSplitCells, effCtorReturn, anyThrownVal } = chainRes;
 
     // JS `new` semantics: if the constructor explicitly returns a
     // non-primitive object / closure, that return value replaces `this`.
@@ -82790,36 +82790,46 @@ function createConstruct(deps) {
         noteObjectAllocation(ctx, newState, workObjId);
       }
     } else if (!existedBefore && resultVal && resultVal.kind === D.V.OBJECT && resultVal.objId === objId &&
-        lastExitState && lastExitVariants && lastExitVariants.length > 1) {
+        ((lastShapeSplitCells && lastShapeSplitCells.length > 1) ||
+         (lastExitState && lastExitVariants && lastExitVariants.length > 1))) {
       // Preserve correlated own-property shapes of freshly constructed, non-escaped
-      // instances across constructor exitVariants (e.g. `{ 0: elem, length: 1 }` vs
-      // `{}` inheriting `length: 0`, or `{ ok: true, value }` vs `{ ok: false, error }`)
-      // by returning a Disjunct of shape-partitioned heap cells rather than smashing
-      // distinct shapes into one cell with `maybeAbsentFields`.
-      const shapeGroups = new Map();
-      let allHaveCell = true;
-      for (let vi = 0; vi < lastExitVariants.length; vi++) {
-        const vs = lastExitVariants[vi];
-        const c = vs && vs.heap ? D.overlayGet(vs.heap, objId) : null;
-        if (!c || !c.fields) { allHaveCell = false; break; }
-        const ownKeys = Object.keys(c.fields).sort().join('\0');
-        const maKeys = c.maybeAbsentFields && c.maybeAbsentFields.size > 0
-          ? Array.from(c.maybeAbsentFields).sort().join('\0')
-          : '';
-        const sig = ownKeys + '\x01' + maKeys;
-        const prev = shapeGroups.get(sig);
-        shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
+      // instances across constructor exitVariants (or cached `shapeSplitCells`)
+      // (e.g. `{ 0: elem, length: 1 }` vs `{}` inheriting `length: 0`, or
+      // `{ ok: true, value }` vs `{ ok: false, error }`) by returning a Disjunct
+      // of shape-partitioned heap cells rather than smashing distinct shapes
+      // into one cell with `maybeAbsentFields`.
+      let splitCells = null;
+      if (lastShapeSplitCells && lastShapeSplitCells.length > 1) {
+        splitCells = lastShapeSplitCells;
+      } else {
+        const shapeGroups = new Map();
+        let allHaveCell = true;
+        for (let vi = 0; vi < lastExitVariants.length; vi++) {
+          const vs = lastExitVariants[vi];
+          const c = vs && vs.heap ? D.overlayGetRaw(vs.heap, objId) : null;
+          if (!c || !c.fields) { allHaveCell = false; break; }
+          const ownKeys = Object.keys(c.fields).sort().join('\0');
+          const maKeys = c.maybeAbsentFields && c.maybeAbsentFields.size > 0
+            ? Array.from(c.maybeAbsentFields).sort().join('\0')
+            : '';
+          const sig = ownKeys + '\x01' + maKeys;
+          const prev = shapeGroups.get(sig);
+          shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
+        }
+        if (allHaveCell && shapeGroups.size > 1) {
+          const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          splitCells = sortedGroups.map(e => e[1]);
+        }
       }
-      if (allHaveCell && shapeGroups.size > 1 && !didWorkObjEscape(newState, anyThrownVal, resultVal)) {
+      if (splitCells && splitCells.length > 1 && !didWorkObjEscape(newState, anyThrownVal, resultVal)) {
         // Remove the unreferenced unsplit cell so subsequent invocations at the
         // same call site see `!existedBefore` and continue partitioning by shape.
         const splitHeap = D.overlayDelete(newState.heap, objId);
         const splitDyn = newState.dynIdx ? D.invalidateDynIdxForObj(newState.dynIdx, objId) : null;
         newState = D.deriveState(newState, { heap: splitHeap, dynIdx: splitDyn });
-        const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
         const splitRefs = [];
-        for (let gi = 0; gi < sortedGroups.length; gi++) {
-          const groupCell = sortedGroups[gi][1];
+        for (let gi = 0; gi < splitCells.length; gi++) {
+          const groupCell = splitCells[gi];
           const splitId = objId + '#s' + gi;
           noteObjectAllocation(ctx, newState, splitId);
           const prevSplit = D.overlayGet(newState.heap, splitId);
@@ -115745,6 +115755,7 @@ function createCtorChain(deps, helpers) {
 
     let lastExitState = null;
     let lastExitVariants = null;
+    let lastShapeSplitCells = null;
     let lastFn = null;
     let lastCachedReturn = null;
     let anyThrownVal = null;
@@ -116171,6 +116182,25 @@ function createCtorChain(deps, helpers) {
               }
             }
           }
+          if (bucket.byFirstField) {
+            for (const fSlot of bucket.byFirstField.values()) {
+              const rk = resolveKey(fSlot.firstId);
+              const curCell = readCellCached(rk);
+              const list = fSlot.fpMap.get(D.cellFieldsCacheFingerprint(curCell, fSlot.fieldNames, fSlot.auxMetaMask));
+              if (!list) {
+                if (trackCtorMiss && !ctorMissReason) {
+                  const sampleList = fSlot.fpMap.values().next().value;
+                  const sampleEntry = Array.isArray(sampleList) && sampleList.length > 0 ? sampleList[sampleList.length - 1] : null;
+                  const cachedFirst = sampleEntry && sampleEntry.fieldReadSnap ? sampleEntry.fieldReadSnap[1] : undefined;
+                  recordHeapMiss(rk, curCell, cachedFirst, fSlot.fieldNames);
+                }
+                continue;
+              }
+              for (let bi = list.length - 1; bi >= 0; bi--) {
+                if (matchEntry(list[bi], isCanonBucket)) return list[bi];
+              }
+            }
+          }
           if (bucket.empty) {
             for (let bi = bucket.empty.length - 1; bi >= 0; bi--) {
               if (matchEntry(bucket.empty[bi], isCanonBucket)) return bucket.empty[bi];
@@ -116276,6 +116306,7 @@ function createCtorChain(deps, helpers) {
         let hitThrownFieldPatch = ctorCacheHit.thrownFieldPatch;
         let hitCtorReturn = ctorCacheHit.ctorReturn;
         let hitThrownValue = ctorCacheHit.thrownValue;
+        let hitShapeSplitCells = ctorCacheHit.shapeSplitCells || null;
 
         if (ctorHitIsCanon) {
           hitWrittenKeys = remapObjIdInKeyList(hitWrittenKeys, CTOR_THIS_CANON, workObjId);
@@ -116293,6 +116324,16 @@ function createCtorChain(deps, helpers) {
           if (hitThrownValue) {
             hitThrownValue = remapObjIdInVal(hitThrownValue, CTOR_THIS_CANON, workObjId);
           }
+          if (hitShapeSplitCells) {
+            const remapped = new Array(hitShapeSplitCells.length);
+            let splitOk = true;
+            for (let si = 0; si < hitShapeSplitCells.length; si++) {
+              const mc = remapObjIdInCell(hitShapeSplitCells[si], CTOR_THIS_CANON, workObjId);
+              if (mc === UNMAPPABLE) { splitOk = false; break; }
+              remapped[si] = mc;
+            }
+            hitShapeSplitCells = splitOk ? remapped : null;
+          }
         }
         if (canonBackMap) {
           hitWrittenPatch = remapVidPatchMap(hitWrittenPatch, canonBackMap);
@@ -116307,6 +116348,13 @@ function createCtorChain(deps, helpers) {
           }
           if (hitThrownValue) {
             hitThrownValue = remapValIdInVal(hitThrownValue, canonBackMap, null);
+          }
+          if (hitShapeSplitCells) {
+            const remapped = new Array(hitShapeSplitCells.length);
+            for (let si = 0; si < hitShapeSplitCells.length; si++) {
+              remapped[si] = remapValIdInCell(hitShapeSplitCells[si], canonBackMap, null);
+            }
+            hitShapeSplitCells = remapped;
           }
         }
 
@@ -116349,6 +116397,14 @@ function createCtorChain(deps, helpers) {
               }
             }
           }
+          if (hitShapeSplitCells) {
+            for (let si = 0; si < hitShapeSplitCells.length; si++) {
+              const sc = hitShapeSplitCells[si];
+              if (sc && sc.fields) {
+                for (const fk in sc.fields) dropFnCells(sc.fields[fk]);
+              }
+            }
+          }
         }
 
         let nextHeap = origRawPreCtorHeap;
@@ -116367,6 +116423,7 @@ function createCtorChain(deps, helpers) {
         newState = D.withHeap(newState, nextHeap);
         lastExitState = null;
         lastExitVariants = null;
+        lastShapeSplitCells = hitShapeSplitCells;
         lastFn = fn;
         lastCachedReturn = hitCtorReturn;
         if (hitThrownValue && hitThrownValue.kind !== D.V.BOTTOM) {
@@ -116554,284 +116611,318 @@ function createCtorChain(deps, helpers) {
         epochCacheTag(postEp, inputsHaveRefProps) === epochKey
       );
       if (canStoreSummary) {
-        let hasShapeSplit = false;
-        if (!existedBefore && !useFreshInit && !ctorRet && calleeResult.exitVariants && calleeResult.exitVariants.length > 1) {
-          let firstSig = null;
+        let shapeSplitCells = null;
+        if ((!ctorRet || (ctorRet.nonPrimRet && ctorRet.nonPrimRet.kind === D.V.OBJECT && ctorRet.nonPrimRet.objId === workObjId)) &&
+            calleeResult.exitVariants && calleeResult.exitVariants.length > 1) {
+          const shapeGroups = new Map();
+          let allHaveCell = true;
           for (let vi = 0; vi < calleeResult.exitVariants.length; vi++) {
             const vs = calleeResult.exitVariants[vi];
-            const c = vs && vs.heap ? D.overlayGet(vs.heap, workObjId) : null;
-            if (!c || !c.fields) { firstSig = null; break; }
-            const sig = Object.keys(c.fields).sort().join('\0') + '\x01' +
-              (c.maybeAbsentFields && c.maybeAbsentFields.size > 0 ? Array.from(c.maybeAbsentFields).sort().join('\0') : '');
-            if (firstSig === null) firstSig = sig;
-            else if (firstSig !== sig) { hasShapeSplit = true; break; }
+            const c = vs && vs.heap ? D.overlayGetRaw(vs.heap, workObjId) : null;
+            if (!c || !c.fields) { allHaveCell = false; break; }
+            const ownKeys = Object.keys(c.fields).sort().join('\0');
+            const maKeys = c.maybeAbsentFields && c.maybeAbsentFields.size > 0
+              ? Array.from(c.maybeAbsentFields).sort().join('\0')
+              : '';
+            const sig = ownKeys + '\x01' + maKeys;
+            const prev = shapeGroups.get(sig);
+            shapeGroups.set(sig, prev ? D.joinObject(prev, c, null, null, { typeDB: ctx.typeDB }) : c);
+          }
+          if (allHaveCell && shapeGroups.size > 1) {
+            const sortedGroups = Array.from(shapeGroups.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            shapeSplitCells = sortedGroups.map(e => e[1]);
           }
         }
-        if (!hasShapeSplit) {
-          let readCellHasRefProps = false;
-          let slotReadSnap = null;
-          if (ctorSlotReadLog && ctorSlotReadLog.size > 0) {
-            slotReadSnap = new Array(ctorSlotReadLog.size * 2);
-            let ssi = 0;
-            for (const sk of ctorSlotReadLog) {
-              const sv = readLiveSlotFrame(mergedLiveSlots, sk);
-              if (!inputsHaveRefProps && ctx.gens.hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
-                readCellHasRefProps = true;
-              }
-              slotReadSnap[ssi++] = sk;
-              slotReadSnap[ssi++] = sv;
+        let readCellHasRefProps = false;
+        let slotReadSnap = null;
+        if (ctorSlotReadLog && ctorSlotReadLog.size > 0) {
+          slotReadSnap = new Array(ctorSlotReadLog.size * 2);
+          let ssi = 0;
+          for (const sk of ctorSlotReadLog) {
+            const sv = readLiveSlotFrame(mergedLiveSlots, sk);
+            if (!inputsHaveRefProps && ctx.gens.hasRefinements && sv && valHasRefinedPropsCtor(sv, preEp.mutCount)) {
+              readCellHasRefProps = true;
             }
+            slotReadSnap[ssi++] = sk;
+            slotReadSnap[ssi++] = sv;
           }
-          const fpKeys = new Set(ctorReadLog);
-          let writtenPatch = null;
-          let writtenFieldPatch = null;
-          let deletedKeys = null;
-          if (writtenHeapKeysForStore.length > 0) {
-            writtenPatch = new Map();
-            for (let wi = 0; wi < writtenHeapKeysForStore.length; wi++) {
-              const wk = writtenHeapKeysForStore[wi];
-              fpKeys.add(wk);
-              const nv = D.overlayGetRaw(rawExitHeap, wk);
-              if (nv === undefined) {
-                if (!deletedKeys) deletedKeys = [];
-                deletedKeys.push(wk);
-              } else {
-                writtenPatch.set(wk, nv);
-              }
-            }
-          }
-          let thrownPatch = null;
-          let thrownFieldPatch = null;
-          if (thrownHeapKeysForStore.length > 0) {
-            thrownPatch = new Map();
-            for (let ti = 0; ti < thrownHeapKeysForStore.length; ti++) {
-              const tk = thrownHeapKeysForStore[ti];
-              fpKeys.add(tk);
-              const tv = D.overlayGetRaw(rawThrownHeap, tk);
-              if (tv !== undefined) thrownPatch.set(tk, tv);
-            }
-          }
-
-          const rlFull = ctorReadLog._full;
-          const rlFields = ctorReadLog._fields;
-          const rlAux = ctorReadLog._auxMeta;
-          const fullSnapArr = [];
-          const fullSnapMasks = [];
-          let anyNonAllFullMask = false;
-          const fieldSnapArr = [];
-          for (const rk of fpKeys) {
-            const rc = D.overlayGetRaw(rawPreCtorHeap, rk);
-            let useFieldGranular = false;
-            let fieldNames = null;
-            let wDelta = null;
-            let tDelta = null;
-            if (rlFull && rlFields && !rlFull.has(rk) && rc &&
-                (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
-                 rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
-                 rc.kind === 'Arguments' || rc.kind === 'RegExp') &&
-                !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
-              const rFields = rlFields.get(rk);
-              const hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));
-              let ok = !!(rFields || hasWrite);
-              if (ok && writtenPatch && writtenPatch.has(rk)) {
-                wDelta = D.buildCellFieldDeltaPatch(rc, writtenPatch.get(rk));
-                if (!wDelta) ok = false;
-              }
-              if (ok && thrownPatch && thrownPatch.has(rk)) {
-                tDelta = D.buildCellFieldDeltaPatch(rc, thrownPatch.get(rk));
-                if (!tDelta) ok = false;
-              }
-              if (ok) {
-                const fSet = rFields ? new Set(rFields) : new Set();
-                if (wDelta) for (let di = 0; di < wDelta.keys.length; di++) fSet.add(wDelta.keys[di]);
-                if (tDelta) for (let di = 0; di < tDelta.keys.length; di++) fSet.add(tDelta.keys[di]);
-                fieldNames = Array.from(fSet);
-                if (fieldNames.length > 1) fieldNames.sort();
-                useFieldGranular = true;
-              }
-            }
-            const auxMask = (rlAux && rlAux.get(rk)) || 0;
-            if (useFieldGranular) {
-              if (!inputsHaveRefProps && ctx.gens.hasRefinements && rc && rc.fields) {
-                for (let fi = 0; fi < fieldNames.length; fi++) {
-                  const fv = rc.fields[fieldNames[fi]];
-                  if (fv && valHasRefinedPropsCtor(fv, preEp.mutCount)) {
-                    readCellHasRefProps = true;
-                    break;
-                  }
-                }
-              }
-              fieldSnapArr.push(rk, rc, Object.freeze(fieldNames), auxMask);
-              if (wDelta) {
-                writtenPatch.delete(rk);
-                if (wDelta.entries.length > 0) {
-                  if (!writtenFieldPatch) writtenFieldPatch = new Map();
-                  writtenFieldPatch.set(rk, wDelta);
-                }
-              }
-              if (tDelta) {
-                thrownPatch.delete(rk);
-                if (tDelta.entries.length > 0) {
-                  if (!thrownFieldPatch) thrownFieldPatch = new Map();
-                  thrownFieldPatch.set(rk, tDelta);
-                }
-              }
+        }
+        const fpKeys = new Set(ctorReadLog);
+        let writtenPatch = null;
+        let writtenFieldPatch = null;
+        let deletedKeys = null;
+        if (writtenHeapKeysForStore.length > 0) {
+          writtenPatch = new Map();
+          for (let wi = 0; wi < writtenHeapKeysForStore.length; wi++) {
+            const wk = writtenHeapKeysForStore[wi];
+            fpKeys.add(wk);
+            const nv = D.overlayGetRaw(rawExitHeap, wk);
+            if (nv === undefined) {
+              if (!deletedKeys) deletedKeys = [];
+              deletedKeys.push(wk);
             } else {
-              if (!inputsHaveRefProps && ctx.gens.hasRefinements && rc && rc.fields) {
-                for (const fk in rc.fields) {
-                  if (valHasRefinedPropsCtor(rc.fields[fk], preEp.mutCount)) {
-                    readCellHasRefProps = true;
-                    break;
-                  }
+              writtenPatch.set(wk, nv);
+            }
+          }
+        }
+        let thrownPatch = null;
+        let thrownFieldPatch = null;
+        if (thrownHeapKeysForStore.length > 0) {
+          thrownPatch = new Map();
+          for (let ti = 0; ti < thrownHeapKeysForStore.length; ti++) {
+            const tk = thrownHeapKeysForStore[ti];
+            fpKeys.add(tk);
+            const tv = D.overlayGetRaw(rawThrownHeap, tk);
+            if (tv !== undefined) thrownPatch.set(tk, tv);
+          }
+        }
+
+        const rlFull = ctorReadLog._full;
+        const rlFields = ctorReadLog._fields;
+        const rlAux = ctorReadLog._auxMeta;
+        const fullSnapArr = [];
+        const fullSnapMasks = [];
+        let anyNonAllFullMask = false;
+        const fieldSnapArr = [];
+        for (const rk of fpKeys) {
+          const rc = D.overlayGetRaw(rawPreCtorHeap, rk);
+          let useFieldGranular = false;
+          let fieldNames = null;
+          let wDelta = null;
+          let tDelta = null;
+          if (rlFull && rlFields && !rlFull.has(rk) && rc &&
+              (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
+               rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
+               rc.kind === 'Arguments' || rc.kind === 'RegExp') &&
+              !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+            const rFields = rlFields.get(rk);
+            const hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));
+            let ok = !!(rFields || hasWrite);
+            if (ok && writtenPatch && writtenPatch.has(rk)) {
+              wDelta = D.buildCellFieldDeltaPatch(rc, writtenPatch.get(rk));
+              if (!wDelta) ok = false;
+            }
+            if (ok && thrownPatch && thrownPatch.has(rk)) {
+              tDelta = D.buildCellFieldDeltaPatch(rc, thrownPatch.get(rk));
+              if (!tDelta) ok = false;
+            }
+            if (ok) {
+              const fSet = rFields ? new Set(rFields) : new Set();
+              if (wDelta) for (let di = 0; di < wDelta.keys.length; di++) fSet.add(wDelta.keys[di]);
+              if (tDelta) for (let di = 0; di < tDelta.keys.length; di++) fSet.add(tDelta.keys[di]);
+              fieldNames = Array.from(fSet);
+              if (fieldNames.length > 1) fieldNames.sort();
+              useFieldGranular = true;
+            }
+          }
+          const auxMask = (rlAux && rlAux.get(rk)) || 0;
+          if (useFieldGranular) {
+            if (!inputsHaveRefProps && ctx.gens.hasRefinements && rc && rc.fields) {
+              for (let fi = 0; fi < fieldNames.length; fi++) {
+                const fv = rc.fields[fieldNames[fi]];
+                if (fv && valHasRefinedPropsCtor(fv, preEp.mutCount)) {
+                  readCellHasRefProps = true;
+                  break;
                 }
               }
-              fullSnapArr.push(rk, rc);
-              fullSnapMasks.push(auxMask);
-              if (auxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
             }
-          }
-          if (writtenPatch && writtenPatch.size === 0) writtenPatch = null;
-          if (thrownPatch && thrownPatch.size === 0) thrownPatch = null;
-
-          // Attempt fresh-`this` alpha canonicalization (`workObjId` -> `$CTOR_THIS$`).
-          let storeAsCanon = !!(
-            canCanonThis &&
-            promiseCleanWalk &&
-            !(ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) &&
-            !(ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) &&
-            !(ctorUnaliasedObjIds && ctorUnaliasedObjIds.indexOf(workObjId) !== -1)
-          );
-          let cWrittenKeys = writtenHeapKeysForStore.length > 0 ? writtenHeapKeysForStore : null;
-          let cDeletedKeys = deletedKeys;
-          let cWrittenPatch = writtenPatch;
-          let cWrittenFieldPatch = writtenFieldPatch;
-          let cThrownPatch = thrownPatch;
-          let cThrownFieldPatch = thrownFieldPatch;
-          let cReadSnap = fullSnapArr;
-          let cFieldReadSnap = fieldSnapArr.length > 0 ? fieldSnapArr : null;
-          let cCtorRet = ctorRet;
-          let cThrownVal = calleeResult.thrownValue || null;
-
-          if (storeAsCanon) {
-            const mWP = remapObjIdInPatchMap(writtenPatch, workObjId, CTOR_THIS_CANON);
-            const mWFP = remapObjIdInFieldPatchMap(writtenFieldPatch, workObjId, CTOR_THIS_CANON);
-            const mTP = remapObjIdInPatchMap(thrownPatch, workObjId, CTOR_THIS_CANON);
-            const mTFP = remapObjIdInFieldPatchMap(thrownFieldPatch, workObjId, CTOR_THIS_CANON);
-            const mRet = (ctorRet && ctorRet.nonPrimRet)
-              ? remapObjIdInVal(ctorRet.nonPrimRet, workObjId, CTOR_THIS_CANON)
-              : null;
-            const mThr = cThrownVal
-              ? remapObjIdInVal(cThrownVal, workObjId, CTOR_THIS_CANON)
-              : null;
-            let snapOk = mWP !== UNMAPPABLE && mWFP !== UNMAPPABLE &&
-              mTP !== UNMAPPABLE && mTFP !== UNMAPPABLE &&
-              mRet !== UNMAPPABLE && mThr !== UNMAPPABLE;
-            let mReadSnap = null;
-            if (snapOk && fullSnapArr.length > 0) {
-              mReadSnap = fullSnapArr.slice();
-              for (let si = 0; si < mReadSnap.length; si += 2) {
-                if (mReadSnap[si] === workObjId) mReadSnap[si] = CTOR_THIS_CANON;
-                const mc = remapObjIdInCell(mReadSnap[si + 1], workObjId, CTOR_THIS_CANON);
-                if (mc === UNMAPPABLE) { snapOk = false; break; }
-                mReadSnap[si + 1] = mc;
+            fieldSnapArr.push(rk, rc, Object.freeze(fieldNames), auxMask);
+            if (wDelta) {
+              writtenPatch.delete(rk);
+              if (wDelta.entries.length > 0) {
+                if (!writtenFieldPatch) writtenFieldPatch = new Map();
+                writtenFieldPatch.set(rk, wDelta);
               }
             }
-            let mFieldSnap = null;
-            if (snapOk && fieldSnapArr.length > 0) {
-              mFieldSnap = fieldSnapArr.slice();
-              for (let fi = 0; fi < mFieldSnap.length; fi += 4) {
-                if (mFieldSnap[fi] === workObjId) mFieldSnap[fi] = CTOR_THIS_CANON;
-                const mc = remapObjIdInCell(mFieldSnap[fi + 1], workObjId, CTOR_THIS_CANON);
-                if (mc === UNMAPPABLE) { snapOk = false; break; }
-                mFieldSnap[fi + 1] = mc;
+            if (tDelta) {
+              thrownPatch.delete(rk);
+              if (tDelta.entries.length > 0) {
+                if (!thrownFieldPatch) thrownFieldPatch = new Map();
+                thrownFieldPatch.set(rk, tDelta);
               }
-            }
-            if (snapOk) {
-              cWrittenKeys = remapObjIdInKeyList(cWrittenKeys, workObjId, CTOR_THIS_CANON);
-              cDeletedKeys = remapObjIdInKeyList(cDeletedKeys, workObjId, CTOR_THIS_CANON);
-              cWrittenPatch = mWP;
-              cWrittenFieldPatch = mWFP;
-              cThrownPatch = mTP;
-              cThrownFieldPatch = mTFP;
-              cReadSnap = mReadSnap || fullSnapArr;
-              cFieldReadSnap = mFieldSnap;
-              cCtorRet = ctorRet ? { nonPrimRet: mRet, hasPrimRet: ctorRet.hasPrimRet } : null;
-              cThrownVal = mThr;
-            } else {
-              storeAsCanon = false;
-            }
-          }
-
-          const ctorHasThrown = !!(cThrownVal && cThrownVal.kind !== D.V.BOTTOM);
-          const pathInvariant = (ctx.epochs.pathObs || 0) === pathObsBefore && !ctorHasThrown;
-          const ce = {
-            writtenHeapKeys: cWrittenKeys,
-            writtenPatch: cWrittenPatch,
-            writtenFieldPatch: cWrittenFieldPatch,
-            deletedKeys: cDeletedKeys,
-            thrownPatch: cThrownPatch,
-            thrownFieldPatch: cThrownFieldPatch,
-            readSnap: cReadSnap,
-            readSnapAuxMasks: anyNonAllFullMask ? fullSnapMasks : null,
-            fieldReadSnap: cFieldReadSnap,
-            slotReadSnap,
-            unaliasedObjIds: ctorUnaliasedObjIds,
-            requiredMutCount: readCellHasRefProps ? preEp.mutCount : null,
-            mutatedRefinements: postEp.mutCount !== preEp.mutCount,
-            _hotIdx: 0,
-            ctorReturn: cCtorRet,
-            thrownValue: cThrownVal,
-            alwaysThrows: !!calleeResult.alwaysThrows,
-            mayThrow: !!calleeResult.mayThrow,
-          };
-          if (!fn._ctorSummaryCache) fn._ctorSummaryCache = new Map();
-          const storeKey = storeAsCanon
-            ? (allocFreeWalk
-                ? (pathInvariant ? ctorCanonAnyPBaseKey : ctorCanonBaseKey)
-                : (pathInvariant ? ctorCanonAnyPSiteKey : ctorCanonSiteKey))
-            : (pathInvariant ? ctorFpAnyPKey : ctorFpKey);
-          let bucket = fn._ctorSummaryCache.get(storeKey);
-          if (!bucket) {
-            bucket = { byFirst: null, byFirstAux: null, empty: null };
-            fn._ctorSummaryCache.set(storeKey, bucket);
-          }
-          if (cReadSnap.length >= 2) {
-            const firstId = cReadSnap[0];
-            const firstMask = ce.readSnapAuxMasks ? ce.readSnapAuxMasks[0] : D.AUX_META_ALL;
-            const firstFp = D.cellCacheFingerprint(cReadSnap[1], firstMask);
-            if (firstMask === D.AUX_META_ALL) {
-              if (!bucket.byFirst) bucket.byFirst = new Map();
-              let fpMap = bucket.byFirst.get(firstId);
-              if (!fpMap) { fpMap = new Map(); bucket.byFirst.set(firstId, fpMap); }
-              let list = fpMap.get(firstFp);
-              if (!list) { list = []; fpMap.set(firstFp, list); }
-              list.push(ce);
-            } else {
-              if (!bucket.byFirstAux) bucket.byFirstAux = new Map();
-              const auxKey = firstId + '\0' + firstMask;
-              let aSlot = bucket.byFirstAux.get(auxKey);
-              if (!aSlot) {
-                aSlot = { firstId, auxMetaMask: firstMask, fpMap: new Map() };
-                bucket.byFirstAux.set(auxKey, aSlot);
-              }
-              let list = aSlot.fpMap.get(firstFp);
-              if (!list) { list = []; aSlot.fpMap.set(firstFp, list); }
-              list.push(ce);
             }
           } else {
-            if (!bucket.empty) bucket.empty = [];
-            bucket.empty.push(ce);
+            if (!inputsHaveRefProps && ctx.gens.hasRefinements && rc && rc.fields) {
+              for (const fk in rc.fields) {
+                if (valHasRefinedPropsCtor(rc.fields[fk], preEp.mutCount)) {
+                  readCellHasRefProps = true;
+                  break;
+                }
+              }
+            }
+            fullSnapArr.push(rk, rc);
+            fullSnapMasks.push(auxMask);
+            if (auxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
           }
-          if (ctx && ctx.profiler && curKeyParts) {
-            profilerRecordSummaryStore(ctx.profiler, fn, curKeyParts);
+        }
+        if (writtenPatch && writtenPatch.size === 0) writtenPatch = null;
+        if (thrownPatch && thrownPatch.size === 0) thrownPatch = null;
+
+        // Attempt fresh-`this` alpha canonicalization (`workObjId` -> `$CTOR_THIS$`).
+        let storeAsCanon = !!(
+          canCanonThis &&
+          promiseCleanWalk &&
+          !(ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(workObjId)) &&
+          !(ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(workObjId)) &&
+          !(ctorUnaliasedObjIds && ctorUnaliasedObjIds.indexOf(workObjId) !== -1)
+        );
+        let cWrittenKeys = writtenHeapKeysForStore.length > 0 ? writtenHeapKeysForStore : null;
+        let cDeletedKeys = deletedKeys;
+        let cWrittenPatch = writtenPatch;
+        let cWrittenFieldPatch = writtenFieldPatch;
+        let cThrownPatch = thrownPatch;
+        let cThrownFieldPatch = thrownFieldPatch;
+        let cReadSnap = fullSnapArr;
+        let cFieldReadSnap = fieldSnapArr.length > 0 ? fieldSnapArr : null;
+        let cCtorRet = ctorRet;
+        let cThrownVal = calleeResult.thrownValue || null;
+        let cShapeSplitCells = shapeSplitCells;
+
+        if (storeAsCanon) {
+          const mWP = remapObjIdInPatchMap(writtenPatch, workObjId, CTOR_THIS_CANON);
+          const mWFP = remapObjIdInFieldPatchMap(writtenFieldPatch, workObjId, CTOR_THIS_CANON);
+          const mTP = remapObjIdInPatchMap(thrownPatch, workObjId, CTOR_THIS_CANON);
+          const mTFP = remapObjIdInFieldPatchMap(thrownFieldPatch, workObjId, CTOR_THIS_CANON);
+          const mRet = (ctorRet && ctorRet.nonPrimRet)
+            ? remapObjIdInVal(ctorRet.nonPrimRet, workObjId, CTOR_THIS_CANON)
+            : null;
+          const mThr = cThrownVal
+            ? remapObjIdInVal(cThrownVal, workObjId, CTOR_THIS_CANON)
+            : null;
+          let snapOk = mWP !== UNMAPPABLE && mWFP !== UNMAPPABLE &&
+            mTP !== UNMAPPABLE && mTFP !== UNMAPPABLE &&
+            mRet !== UNMAPPABLE && mThr !== UNMAPPABLE;
+          let mReadSnap = null;
+          if (snapOk && fullSnapArr.length > 0) {
+            mReadSnap = fullSnapArr.slice();
+            for (let si = 0; si < mReadSnap.length; si += 2) {
+              if (mReadSnap[si] === workObjId) mReadSnap[si] = CTOR_THIS_CANON;
+              const mc = remapObjIdInCell(mReadSnap[si + 1], workObjId, CTOR_THIS_CANON);
+              if (mc === UNMAPPABLE) { snapOk = false; break; }
+              mReadSnap[si + 1] = mc;
+            }
           }
-        } else if (ctx && ctx.profiler) {
-          profilerRecordSummaryStoreSkip(ctx.profiler, fn, 'ctor:shapeSplit');
+          let mFieldSnap = null;
+          if (snapOk && fieldSnapArr.length > 0) {
+            mFieldSnap = fieldSnapArr.slice();
+            for (let fi = 0; fi < mFieldSnap.length; fi += 4) {
+              if (mFieldSnap[fi] === workObjId) mFieldSnap[fi] = CTOR_THIS_CANON;
+              const mc = remapObjIdInCell(mFieldSnap[fi + 1], workObjId, CTOR_THIS_CANON);
+              if (mc === UNMAPPABLE) { snapOk = false; break; }
+              mFieldSnap[fi + 1] = mc;
+            }
+          }
+          let mShapeSplitCells = null;
+          if (snapOk && shapeSplitCells) {
+            mShapeSplitCells = new Array(shapeSplitCells.length);
+            for (let si = 0; si < shapeSplitCells.length; si++) {
+              const mc = remapObjIdInCell(shapeSplitCells[si], workObjId, CTOR_THIS_CANON);
+              if (mc === UNMAPPABLE) { snapOk = false; break; }
+              mShapeSplitCells[si] = mc;
+            }
+          }
+          if (snapOk) {
+            cWrittenKeys = remapObjIdInKeyList(cWrittenKeys, workObjId, CTOR_THIS_CANON);
+            cDeletedKeys = remapObjIdInKeyList(cDeletedKeys, workObjId, CTOR_THIS_CANON);
+            cWrittenPatch = mWP;
+            cWrittenFieldPatch = mWFP;
+            cThrownPatch = mTP;
+            cThrownFieldPatch = mTFP;
+            cReadSnap = mReadSnap || fullSnapArr;
+            cFieldReadSnap = mFieldSnap;
+            cCtorRet = ctorRet ? { nonPrimRet: mRet, hasPrimRet: ctorRet.hasPrimRet } : null;
+            cThrownVal = mThr;
+            cShapeSplitCells = mShapeSplitCells;
+          } else {
+            storeAsCanon = false;
+          }
+        }
+
+        const ctorHasThrown = !!(cThrownVal && cThrownVal.kind !== D.V.BOTTOM);
+        const pathInvariant = (ctx.epochs.pathObs || 0) === pathObsBefore && !ctorHasThrown;
+        const ce = {
+          writtenHeapKeys: cWrittenKeys,
+          writtenPatch: cWrittenPatch,
+          writtenFieldPatch: cWrittenFieldPatch,
+          deletedKeys: cDeletedKeys,
+          thrownPatch: cThrownPatch,
+          thrownFieldPatch: cThrownFieldPatch,
+          readSnap: cReadSnap,
+          readSnapAuxMasks: anyNonAllFullMask ? fullSnapMasks : null,
+          fieldReadSnap: cFieldReadSnap,
+          slotReadSnap,
+          unaliasedObjIds: ctorUnaliasedObjIds,
+          requiredMutCount: readCellHasRefProps ? preEp.mutCount : null,
+          mutatedRefinements: postEp.mutCount !== preEp.mutCount,
+          _hotIdx: 0,
+          ctorReturn: cCtorRet,
+          shapeSplitCells: cShapeSplitCells,
+          thrownValue: cThrownVal,
+          alwaysThrows: !!calleeResult.alwaysThrows,
+          mayThrow: !!calleeResult.mayThrow,
+        };
+        if (!fn._ctorSummaryCache) fn._ctorSummaryCache = new Map();
+        const storeKey = storeAsCanon
+          ? (allocFreeWalk
+              ? (pathInvariant ? ctorCanonAnyPBaseKey : ctorCanonBaseKey)
+              : (pathInvariant ? ctorCanonAnyPSiteKey : ctorCanonSiteKey))
+          : (pathInvariant ? ctorFpAnyPKey : ctorFpKey);
+        let bucket = fn._ctorSummaryCache.get(storeKey);
+        if (!bucket) {
+          bucket = { byFirst: null, byFirstAux: null, byFirstField: null, empty: null };
+          fn._ctorSummaryCache.set(storeKey, bucket);
+        }
+        if (cReadSnap.length >= 2) {
+          const firstId = cReadSnap[0];
+          const firstMask = ce.readSnapAuxMasks ? ce.readSnapAuxMasks[0] : D.AUX_META_ALL;
+          const firstFp = D.cellCacheFingerprint(cReadSnap[1], firstMask);
+          if (firstMask === D.AUX_META_ALL) {
+            if (!bucket.byFirst) bucket.byFirst = new Map();
+            let fpMap = bucket.byFirst.get(firstId);
+            if (!fpMap) { fpMap = new Map(); bucket.byFirst.set(firstId, fpMap); }
+            let list = fpMap.get(firstFp);
+            if (!list) { list = []; fpMap.set(firstFp, list); }
+            list.push(ce);
+          } else {
+            if (!bucket.byFirstAux) bucket.byFirstAux = new Map();
+            const auxKey = firstId + '\0' + firstMask;
+            let aSlot = bucket.byFirstAux.get(auxKey);
+            if (!aSlot) {
+              aSlot = { firstId, auxMetaMask: firstMask, fpMap: new Map() };
+              bucket.byFirstAux.set(auxKey, aSlot);
+            }
+            let list = aSlot.fpMap.get(firstFp);
+            if (!list) { list = []; aSlot.fpMap.set(firstFp, list); }
+            list.push(ce);
+          }
+        } else if (cFieldReadSnap && cFieldReadSnap.length >= 4) {
+          const firstId = cFieldReadSnap[0];
+          const firstCell = cFieldReadSnap[1];
+          const firstFields = cFieldReadSnap[2];
+          const firstMask = cFieldReadSnap[3];
+          const firstFp = D.cellFieldsCacheFingerprint(firstCell, firstFields, firstMask);
+          if (!bucket.byFirstField) bucket.byFirstField = new Map();
+          const fKey = firstId + '\0' + firstMask + '\0' + firstFields.join('\x01');
+          let fSlot = bucket.byFirstField.get(fKey);
+          if (!fSlot) {
+            fSlot = { firstId, fieldNames: firstFields, auxMetaMask: firstMask, fpMap: new Map() };
+            bucket.byFirstField.set(fKey, fSlot);
+          }
+          let list = fSlot.fpMap.get(firstFp);
+          if (!list) { list = []; fSlot.fpMap.set(firstFp, list); }
+          list.push(ce);
+        } else {
+          if (!bucket.empty) bucket.empty = [];
+          bucket.empty.push(ce);
+        }
+        if (ctx && ctx.profiler && curKeyParts) {
+          profilerRecordSummaryStore(ctx.profiler, fn, curKeyParts);
         }
       } else if (ctx && ctx.profiler) {
         const skipReason = !ctorCacheAllowed ? 'ineligible'
           : !(calleeResult && calleeResult.exitState) ? 'noExitState'
           : (calleeResult.partial || calleeResult.sliced) ? 'partial'
+          : (ctx.budget && ctx.budget.exceeded) ? 'budgetExceeded'
           : flowsAfter !== flowsBefore ? 'flowsEmitted'
           : cbsAfter !== cbsBefore ? 'callbacks'
           : (ctorReadLog && ctorReadLog._fullScan) ? 'fullScan'
@@ -116892,6 +116983,7 @@ function createCtorChain(deps, helpers) {
         newState = D.withHeap(newState, nextHeap);
         lastExitState = exitStateForCaller;
         lastExitVariants = exitVariantsForCaller;
+        lastShapeSplitCells = null;
         lastFn = fn;
         lastCachedReturn = ctorRet;
       }
@@ -116963,6 +117055,7 @@ function createCtorChain(deps, helpers) {
       state: newState,
       lastExitState,
       lastExitVariants,
+      lastShapeSplitCells,
       effCtorReturn,
       anyThrownVal,
     };
