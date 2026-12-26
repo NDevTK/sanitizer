@@ -1102,7 +1102,22 @@ function analyzeScopes(ast) {
     const scope = pendingIds[i + 3];
     const wDepth = pendingIds[i + 4];
     const b = lookup(scope, node.name);
-    const w = isWriteTarget(node);
+    let w = null;
+    if (parent) {
+      const pt = parent.type;
+      if (pt === 'AssignmentExpression') {
+        if (key === 'left') w = { compound: parent.operator !== '=', node: parent };
+      } else if (pt === 'UpdateExpression') {
+        w = { compound: true, node: parent };
+      } else if (pt === 'ForInStatement' || pt === 'ForOfStatement') {
+        if (key === 'left') w = { compound: false, node: parent };
+      } else if (pt === 'ArrayPattern' || pt === 'ObjectPattern' || pt === 'RestElement' ||
+          pt === 'ArrayExpression' || pt === 'ObjectExpression' || pt === 'SpreadElement' ||
+          (pt === 'AssignmentPattern' && key === 'left') ||
+          (pt === 'Property' && key === 'value')) {
+        w = isWriteTarget(node);
+      }
+    }
     const ref = { node, parent, key, write: !!w, read: !w || w.compound, scope };
     if (!b) {
       resolved.set(node, null);
@@ -2742,18 +2757,6 @@ function effectiveStatementBounds(stmtNode, loc, isCompoundHeader) {
   };
 }
 
-function detectMinifiedFile(source, lines) {
-  if (!source || !lines || lines.length === 0) return false;
-  if (source.length / lines.length > MINIFIED_AVG_LINE_CHARS) return true;
-  let longLineBytes = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].length > MINIFIED_FILE_LINE_CHARS) {
-      longLineBytes += lines[i].length;
-    }
-  }
-  return longLineBytes > 0 && (longLineBytes / source.length) >= 0.4;
-}
-
 function isMinifiedLine(lines, lineNum) {
   if (!lines || lineNum < 1 || lineNum > lines.length) return false;
   return lines[lineNum - 1].length > MINIFIED_LINE_CHARS;
@@ -2881,13 +2884,31 @@ function findEnclosingStatementAndFn(node, scopeInfo) {
   return { stmtNode, stmtIsCompoundHeader, fnNode };
 }
 
-function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
+function measureSourceLines(source) {
+  if (!source || source.length === 0) return { totalLines: 0, isMinified: false };
+  let totalLines = 1;
+  let longLineBytes = 0;
+  let start = 0;
+  const n = source.length;
+  for (;;) {
+    const nl = source.indexOf('\n', start);
+    const end = nl === -1 ? n : nl;
+    let lineLen = end - start;
+    if (lineLen > 0 && source.charCodeAt(end - 1) === 13) lineLen--;
+    if (lineLen > MINIFIED_FILE_LINE_CHARS) longLineBytes += lineLen;
+    if (nl === -1) break;
+    totalLines++;
+    start = nl + 1;
+  }
+  const isMinified = (n / totalLines > MINIFIED_AVG_LINE_CHARS) ||
+    (longLineBytes > 0 && (longLineBytes / n) >= 0.4);
+  return { totalLines, isMinified };
+}
+
+function analyzeUnitForSlice(unit, filePointMap, opts, trace, sharedLines) {
   const source = unit.source || '';
-  const lines = source.length > 0 ? source.split(/\r?\n/) : [];
-  const totalLines = lines.length;
-  if (!filePointMap || filePointMap.size === 0 || source.trim().length === 0) {
+  if (!filePointMap || filePointMap.size === 0 || !/\S/.test(source)) {
     return {
-      totalLines,
       functions: [],
       statements: [],
       lineSpans: [],
@@ -2904,7 +2925,6 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
   const tree = parsed ? parsed.ast : null;
   if (!tree || !tree.loc || !tree.loc.start || !tree.loc.end) {
     return {
-      totalLines,
       functions: [],
       statements: [],
       lineSpans: [],
@@ -2914,6 +2934,7 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
       escapeIds: new Set(),
     };
   }
+  const lines = sharedLines || (source.length > 0 ? source.split(/\r?\n/) : []);
   const scopeInfo = parsed.scopes;
   const points = Array.from(filePointMap.values());
   points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
@@ -2976,18 +2997,26 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
   };
 
   // Iterative interval-sliced DFS claiming each taint point by its exact
-  // innermost AST node in O(N log P + P * depth) time.
+  // innermost AST node in O(N log P + P * depth) time using flat stacks and
+  // pFirst/pLast early-exit pruning.
   const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
   const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
   if (rootLo < rootHi) {
     const claimed = new Uint8Array(points.length);
-    const dfs = [{ node: tree, lo: rootLo, hi: rootHi, phase: 0 }];
-    while (dfs.length > 0) {
-      const fr = dfs.pop();
-      const node = fr.node;
-      if (fr.phase === 1) {
+    const dfsNode = [tree];
+    const dfsLo = [rootLo];
+    const dfsHi = [rootHi];
+    const dfsPhase = [0];
+    let sp = 1;
+    while (sp > 0) {
+      sp--;
+      const node = dfsNode[sp];
+      const lo = dfsLo[sp];
+      const hi = dfsHi[sp];
+      const phase = dfsPhase[sp];
+      if (phase === 1) {
         if (node !== tree) {
-          for (let pi = fr.lo; pi < fr.hi; pi++) {
+          for (let pi = lo; pi < hi; pi++) {
             if (claimed[pi]) continue;
             claimed[pi] = 1;
             recordMatch(node, points[pi]);
@@ -2995,23 +3024,81 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
         }
         continue;
       }
-      dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
+      dfsNode[sp] = node;
+      dfsLo[sp] = lo;
+      dfsHi[sp] = hi;
+      dfsPhase[sp] = 1;
+      sp++;
       const keys = AST.childKeys(node);
+      const pFirst = points[lo];
+      const pLast = points[hi - 1];
       for (let ki = keys.length - 1; ki >= 0; ki--) {
         const child = node[keys[ki]];
         if (!child || typeof child !== 'object') continue;
         if (Array.isArray(child)) {
+          let arrHi = hi;
+          let prevSLine = 0x7fffffff;
+          let prevSCol = 0x7fffffff;
           for (let ci = child.length - 1; ci >= 0; ci--) {
             const cn = child[ci];
-            if (!AST.isAstNode(cn) || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
-            const cLo = lowerBoundPoint(points, fr.lo, fr.hi, cn.loc.start.line, cn.loc.start.column);
-            const cHi = upperBoundPoint(points, cLo, fr.hi, cn.loc.end.line, cn.loc.end.column);
-            if (cLo < cHi) dfs.push({ node: cn, lo: cLo, hi: cHi, phase: 0 });
+            if (!cn || typeof cn !== 'object' || typeof cn.type !== 'string' || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+            const s = cn.loc.start;
+            const e = cn.loc.end;
+            const effHi = (e.line < prevSLine || (e.line === prevSLine && e.column < prevSCol)) ? arrHi : hi;
+            if (effHi <= lo) {
+              prevSLine = s.line;
+              prevSCol = s.column;
+              arrHi = lo;
+              continue;
+            }
+            if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+            const pHi = points[effHi - 1];
+            if (s.line > pHi.line || (s.line === pHi.line && s.column > pHi.col)) {
+              prevSLine = s.line;
+              prevSCol = s.column;
+              arrHi = effHi;
+              continue;
+            }
+            const cHi = (e.line > pHi.line || (e.line === pHi.line && e.column >= pHi.col))
+              ? effHi
+              : upperBoundPoint(points, lo, effHi, e.line, e.column);
+            let cLo = cHi;
+            if (cHi > lo) {
+              if (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col)) {
+                cLo = lo;
+              } else {
+                cLo = lowerBoundPoint(points, lo, cHi, s.line, s.column);
+              }
+            }
+            prevSLine = s.line;
+            prevSCol = s.column;
+            arrHi = cLo;
+            if (cLo < cHi) {
+              dfsNode[sp] = cn;
+              dfsLo[sp] = cLo;
+              dfsHi[sp] = cHi;
+              dfsPhase[sp] = 0;
+              sp++;
+            }
           }
-        } else if (AST.isAstNode(child) && child.loc && child.loc.start && child.loc.end) {
-          const cLo = lowerBoundPoint(points, fr.lo, fr.hi, child.loc.start.line, child.loc.start.column);
-          const cHi = upperBoundPoint(points, cLo, fr.hi, child.loc.end.line, child.loc.end.column);
-          if (cLo < cHi) dfs.push({ node: child, lo: cLo, hi: cHi, phase: 0 });
+        } else if (typeof child.type === 'string' && child.loc && child.loc.start && child.loc.end) {
+          const s = child.loc.start;
+          const e = child.loc.end;
+          if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+          if (s.line > pLast.line || (s.line === pLast.line && s.column > pLast.col)) continue;
+          const cLo = (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col))
+            ? lo
+            : lowerBoundPoint(points, lo, hi, s.line, s.column);
+          const cHi = (e.line > pLast.line || (e.line === pLast.line && e.column >= pLast.col))
+            ? hi
+            : upperBoundPoint(points, cLo, hi, e.line, e.column);
+          if (cLo < cHi) {
+            dfsNode[sp] = child;
+            dfsLo[sp] = cLo;
+            dfsHi[sp] = cHi;
+            dfsPhase[sp] = 0;
+            sp++;
+          }
         }
       }
     }
@@ -3105,7 +3192,6 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
 
   const charRanges = rawCharSpans.length > 0 ? mergeCharSpans(rawCharSpans, source) : [];
   return {
-    totalLines,
     functions,
     statements,
     lineSpans,
@@ -3145,15 +3231,15 @@ function attackerSlice(trace, options) {
       const fullSource = (trace.files && typeof trace.files[unit.file] === 'string')
         ? trace.files[unit.file]
         : (unit.source || '');
-      const fullLines = fullSource.length > 0 ? fullSource.split(/\r?\n/) : [];
-      const fileMinified = detectMinifiedFile(fullSource, fullLines);
-      if (opts.excludeMinified && fileMinified) continue;
+      const measured = measureSourceLines(fullSource);
+      if (opts.excludeMinified && measured.isMinified) continue;
       fAcc = {
         file: unit.file,
         isExternal: !!unit.isExternal,
-        isMinified: fileMinified,
-        lines: fullLines,
-        totalLines: fullLines.length,
+        isMinified: measured.isMinified,
+        fullSource,
+        lines: null,
+        totalLines: measured.totalLines,
         totalChars: fullSource.length,
         lineSpans: [],
         charRanges: [],
@@ -3165,7 +3251,13 @@ function attackerSlice(trace, options) {
       };
       perFileAcc.set(unit.file, fAcc);
     }
-    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts, trace);
+    const unitPoints = byFilePoints.get(unit.file);
+    if (!unitPoints || unitPoints.size === 0) continue;
+    if (fAcc.lines === null) {
+      fAcc.lines = fAcc.fullSource.length > 0 ? fAcc.fullSource.split(/\r?\n/) : [];
+    }
+    const sharedLines = unit.source === fAcc.fullSource ? fAcc.lines : null;
+    const res = analyzeUnitForSlice(unit, unitPoints, opts, trace, sharedLines);
     for (let j = 0; j < res.functions.length; j++) {
       allFunctions.push(res.functions[j]);
       fAcc.functionCount++;
@@ -3541,6 +3633,12 @@ function indexTraceReachability(trace) {
   return entry;
 }
 
+const LEAF_EXPR_TYPES = new Set([
+  'Identifier', 'Literal', 'ThisExpression', 'Super', 'PrivateIdentifier',
+  'TemplateElement', 'MetaProperty', 'ImportSpecifier', 'ImportDefaultSpecifier',
+  'ImportNamespaceSpecifier', 'ExportSpecifier',
+]);
+
 function computeUnitNodeCounts(tree, points) {
   const nodeCounts = new Map();
   if (!points || points.length === 0 || !tree.loc || !tree.loc.start || !tree.loc.end) {
@@ -3618,6 +3716,7 @@ function computeUnitNodeCounts(tree, points) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const cn = child[ci];
           if (!cn || typeof cn !== 'object' || typeof cn.type !== 'string' || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+          if (!stopChild && LEAF_EXPR_TYPES.has(cn.type)) continue;
           const s = cn.loc.start;
           const e = cn.loc.end;
           const effHi = (e.line < prevSLine || (e.line === prevSLine && e.column < prevSCol)) ? arrHi : hi;
@@ -3670,6 +3769,7 @@ function computeUnitNodeCounts(tree, points) {
           }
         }
       } else if (typeof child.type === 'string' && child.loc && child.loc.start && child.loc.end) {
+        if (!stopChild && LEAF_EXPR_TYPES.has(child.type)) continue;
         const s = child.loc.start;
         const e = child.loc.end;
         if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
@@ -3699,7 +3799,7 @@ function computeUnitNodeCounts(tree, points) {
 
 function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
   const findings = [];
-  if (!unit.source || unit.source.trim().length === 0) return findings;
+  if (!unit.source || !/\S/.test(unit.source)) return findings;
   const parsed = AST.parseAndAnalyze(unit.source, unit.file, {
     trace,
     sourceType: unit.isModule ? 'module' : 'script',
@@ -10121,8 +10221,15 @@ function aliasGlobalObjectVars(asts) {
   for (const n of topLexical) globalVars.delete(n);
   const published = new Set();
   const mutatedAsts = new Set();
+  const undoLog = [];
   globalVars.published = published;
   globalVars.mutatedAsts = mutatedAsts;
+  globalVars.restore = () => {
+    for (let ui = undoLog.length - 3; ui >= 0; ui -= 3) {
+      undoLog[ui][undoLog[ui + 1]] = undoLog[ui + 2];
+    }
+    undoLog.length = 0;
+  };
   if (globalVars.size === 0) return globalVars;
 
   // Walk every script; `scope` is the chain of enclosing function and
@@ -10216,7 +10323,13 @@ function aliasGlobalObjectVars(asts) {
             !(node.type === 'UnaryExpression' && node.operator === 'delete')) {
           const alias = aliasFor(child, cScope, cThis, globalVars);
           if (alias) {
-            if (list) list[i] = alias; else node[k] = alias;
+            if (list) {
+              undoLog.push(list, i, child);
+              list[i] = alias;
+            } else {
+              undoLog.push(node, k, child);
+              node[k] = alias;
+            }
             mutatedAsts.add(rootAst);
             // `window.api = …` is how a script publishes something for
             // other scripts; remember that it was spelled that way.
@@ -13047,8 +13160,7 @@ function buildModule(source, filename, opts) {
   // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
   module._globalVarNames = aliasGlobalObjectVars([ast]);
   const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
-  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
-  if (!(inlinedMut && inlinedMut.has(ast)) && !(globalMut && globalMut.has(ast))) {
+  if (!(inlinedMut && inlinedMut.has(ast))) {
     module._cleanParsedAsts = [{ source, sourceType: isEsMod ? 'module' : 'script', ast }];
   }
 
@@ -13072,7 +13184,11 @@ function buildModule(source, filename, opts) {
   module._implicitCallSink = (instr) => recordCallInstr(ctx, instr);   // [engine-model E19]
 
   lowerProgram(ctx, ast);
-  return finalizeModule(module, ctx, entry);
+  const outMod = finalizeModule(module, ctx, entry);
+  if (module._globalVarNames && typeof module._globalVarNames.restore === 'function') {
+    module._globalVarNames.restore();
+  }
+  return outMod;
 }
 
 // buildProjectModule(files, orderedNames, moduleName)
@@ -13207,12 +13323,11 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     module._globalVarNames = aliasGlobalObjectVars(analysisAsts);
   }
   const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
-  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
   const cleanAsts = [];
   for (let i = 0; i < parsedFiles.length; i++) {
     const pf = parsedFiles[i];
     const checkedAst = pf.isCjs ? pf.syntheticProg : pf.ast;
-    if (!(inlinedMut && inlinedMut.has(checkedAst)) && !(globalMut && globalMut.has(checkedAst))) {
+    if (!(inlinedMut && inlinedMut.has(checkedAst))) {
       cleanAsts.push({ source: pf.src, sourceType: pf.isEsMod ? 'module' : 'script', ast: pf.ast });
     }
   }
@@ -13405,6 +13520,9 @@ function finalizeModule(module, ctx, entry) {
   runCaptureFixup(module, ctx);
 
   validateModule(module);
+  if (module._globalVarNames && typeof module._globalVarNames.restore === 'function') {
+    module._globalVarNames.restore();
+  }
   return module;
 }
 
@@ -182610,6 +182728,9 @@ function describeViaStep(step) {
 }
 
 function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, witness) {
+  if (!flow || !Array.isArray(flow.via) || flow.via.length === 0) {
+    return Object.assign({}, split, { viaNote: null });
+  }
   symbolTable = symbolTable || {};
   schema = schema || {};
   const childToParent = buildChildToParentMap(schema, symbolTable);

@@ -297,18 +297,6 @@ function effectiveStatementBounds(stmtNode, loc, isCompoundHeader) {
   };
 }
 
-function detectMinifiedFile(source, lines) {
-  if (!source || !lines || lines.length === 0) return false;
-  if (source.length / lines.length > MINIFIED_AVG_LINE_CHARS) return true;
-  let longLineBytes = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].length > MINIFIED_FILE_LINE_CHARS) {
-      longLineBytes += lines[i].length;
-    }
-  }
-  return longLineBytes > 0 && (longLineBytes / source.length) >= 0.4;
-}
-
 function isMinifiedLine(lines, lineNum) {
   if (!lines || lineNum < 1 || lineNum > lines.length) return false;
   return lines[lineNum - 1].length > MINIFIED_LINE_CHARS;
@@ -436,13 +424,31 @@ function findEnclosingStatementAndFn(node, scopeInfo) {
   return { stmtNode, stmtIsCompoundHeader, fnNode };
 }
 
-function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
+function measureSourceLines(source) {
+  if (!source || source.length === 0) return { totalLines: 0, isMinified: false };
+  let totalLines = 1;
+  let longLineBytes = 0;
+  let start = 0;
+  const n = source.length;
+  for (;;) {
+    const nl = source.indexOf('\n', start);
+    const end = nl === -1 ? n : nl;
+    let lineLen = end - start;
+    if (lineLen > 0 && source.charCodeAt(end - 1) === 13) lineLen--;
+    if (lineLen > MINIFIED_FILE_LINE_CHARS) longLineBytes += lineLen;
+    if (nl === -1) break;
+    totalLines++;
+    start = nl + 1;
+  }
+  const isMinified = (n / totalLines > MINIFIED_AVG_LINE_CHARS) ||
+    (longLineBytes > 0 && (longLineBytes / n) >= 0.4);
+  return { totalLines, isMinified };
+}
+
+function analyzeUnitForSlice(unit, filePointMap, opts, trace, sharedLines) {
   const source = unit.source || '';
-  const lines = source.length > 0 ? source.split(/\r?\n/) : [];
-  const totalLines = lines.length;
-  if (!filePointMap || filePointMap.size === 0 || source.trim().length === 0) {
+  if (!filePointMap || filePointMap.size === 0 || !/\S/.test(source)) {
     return {
-      totalLines,
       functions: [],
       statements: [],
       lineSpans: [],
@@ -459,7 +465,6 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
   const tree = parsed ? parsed.ast : null;
   if (!tree || !tree.loc || !tree.loc.start || !tree.loc.end) {
     return {
-      totalLines,
       functions: [],
       statements: [],
       lineSpans: [],
@@ -469,6 +474,7 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
       escapeIds: new Set(),
     };
   }
+  const lines = sharedLines || (source.length > 0 ? source.split(/\r?\n/) : []);
   const scopeInfo = parsed.scopes;
   const points = Array.from(filePointMap.values());
   points.sort((a, b) => cmpPos(a.line, a.col, b.line, b.col));
@@ -531,18 +537,26 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
   };
 
   // Iterative interval-sliced DFS claiming each taint point by its exact
-  // innermost AST node in O(N log P + P * depth) time.
+  // innermost AST node in O(N log P + P * depth) time using flat stacks and
+  // pFirst/pLast early-exit pruning.
   const rootLo = lowerBoundPoint(points, 0, points.length, tree.loc.start.line, tree.loc.start.column);
   const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
   if (rootLo < rootHi) {
     const claimed = new Uint8Array(points.length);
-    const dfs = [{ node: tree, lo: rootLo, hi: rootHi, phase: 0 }];
-    while (dfs.length > 0) {
-      const fr = dfs.pop();
-      const node = fr.node;
-      if (fr.phase === 1) {
+    const dfsNode = [tree];
+    const dfsLo = [rootLo];
+    const dfsHi = [rootHi];
+    const dfsPhase = [0];
+    let sp = 1;
+    while (sp > 0) {
+      sp--;
+      const node = dfsNode[sp];
+      const lo = dfsLo[sp];
+      const hi = dfsHi[sp];
+      const phase = dfsPhase[sp];
+      if (phase === 1) {
         if (node !== tree) {
-          for (let pi = fr.lo; pi < fr.hi; pi++) {
+          for (let pi = lo; pi < hi; pi++) {
             if (claimed[pi]) continue;
             claimed[pi] = 1;
             recordMatch(node, points[pi]);
@@ -550,23 +564,81 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
         }
         continue;
       }
-      dfs.push({ node, lo: fr.lo, hi: fr.hi, phase: 1 });
+      dfsNode[sp] = node;
+      dfsLo[sp] = lo;
+      dfsHi[sp] = hi;
+      dfsPhase[sp] = 1;
+      sp++;
       const keys = AST.childKeys(node);
+      const pFirst = points[lo];
+      const pLast = points[hi - 1];
       for (let ki = keys.length - 1; ki >= 0; ki--) {
         const child = node[keys[ki]];
         if (!child || typeof child !== 'object') continue;
         if (Array.isArray(child)) {
+          let arrHi = hi;
+          let prevSLine = 0x7fffffff;
+          let prevSCol = 0x7fffffff;
           for (let ci = child.length - 1; ci >= 0; ci--) {
             const cn = child[ci];
-            if (!AST.isAstNode(cn) || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
-            const cLo = lowerBoundPoint(points, fr.lo, fr.hi, cn.loc.start.line, cn.loc.start.column);
-            const cHi = upperBoundPoint(points, cLo, fr.hi, cn.loc.end.line, cn.loc.end.column);
-            if (cLo < cHi) dfs.push({ node: cn, lo: cLo, hi: cHi, phase: 0 });
+            if (!cn || typeof cn !== 'object' || typeof cn.type !== 'string' || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+            const s = cn.loc.start;
+            const e = cn.loc.end;
+            const effHi = (e.line < prevSLine || (e.line === prevSLine && e.column < prevSCol)) ? arrHi : hi;
+            if (effHi <= lo) {
+              prevSLine = s.line;
+              prevSCol = s.column;
+              arrHi = lo;
+              continue;
+            }
+            if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+            const pHi = points[effHi - 1];
+            if (s.line > pHi.line || (s.line === pHi.line && s.column > pHi.col)) {
+              prevSLine = s.line;
+              prevSCol = s.column;
+              arrHi = effHi;
+              continue;
+            }
+            const cHi = (e.line > pHi.line || (e.line === pHi.line && e.column >= pHi.col))
+              ? effHi
+              : upperBoundPoint(points, lo, effHi, e.line, e.column);
+            let cLo = cHi;
+            if (cHi > lo) {
+              if (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col)) {
+                cLo = lo;
+              } else {
+                cLo = lowerBoundPoint(points, lo, cHi, s.line, s.column);
+              }
+            }
+            prevSLine = s.line;
+            prevSCol = s.column;
+            arrHi = cLo;
+            if (cLo < cHi) {
+              dfsNode[sp] = cn;
+              dfsLo[sp] = cLo;
+              dfsHi[sp] = cHi;
+              dfsPhase[sp] = 0;
+              sp++;
+            }
           }
-        } else if (AST.isAstNode(child) && child.loc && child.loc.start && child.loc.end) {
-          const cLo = lowerBoundPoint(points, fr.lo, fr.hi, child.loc.start.line, child.loc.start.column);
-          const cHi = upperBoundPoint(points, cLo, fr.hi, child.loc.end.line, child.loc.end.column);
-          if (cLo < cHi) dfs.push({ node: child, lo: cLo, hi: cHi, phase: 0 });
+        } else if (typeof child.type === 'string' && child.loc && child.loc.start && child.loc.end) {
+          const s = child.loc.start;
+          const e = child.loc.end;
+          if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
+          if (s.line > pLast.line || (s.line === pLast.line && s.column > pLast.col)) continue;
+          const cLo = (s.line < pFirst.line || (s.line === pFirst.line && s.column <= pFirst.col))
+            ? lo
+            : lowerBoundPoint(points, lo, hi, s.line, s.column);
+          const cHi = (e.line > pLast.line || (e.line === pLast.line && e.column >= pLast.col))
+            ? hi
+            : upperBoundPoint(points, cLo, hi, e.line, e.column);
+          if (cLo < cHi) {
+            dfsNode[sp] = child;
+            dfsLo[sp] = cLo;
+            dfsHi[sp] = cHi;
+            dfsPhase[sp] = 0;
+            sp++;
+          }
         }
       }
     }
@@ -660,7 +732,6 @@ function analyzeUnitForSlice(unit, filePointMap, opts, trace) {
 
   const charRanges = rawCharSpans.length > 0 ? mergeCharSpans(rawCharSpans, source) : [];
   return {
-    totalLines,
     functions,
     statements,
     lineSpans,
@@ -700,15 +771,15 @@ function attackerSlice(trace, options) {
       const fullSource = (trace.files && typeof trace.files[unit.file] === 'string')
         ? trace.files[unit.file]
         : (unit.source || '');
-      const fullLines = fullSource.length > 0 ? fullSource.split(/\r?\n/) : [];
-      const fileMinified = detectMinifiedFile(fullSource, fullLines);
-      if (opts.excludeMinified && fileMinified) continue;
+      const measured = measureSourceLines(fullSource);
+      if (opts.excludeMinified && measured.isMinified) continue;
       fAcc = {
         file: unit.file,
         isExternal: !!unit.isExternal,
-        isMinified: fileMinified,
-        lines: fullLines,
-        totalLines: fullLines.length,
+        isMinified: measured.isMinified,
+        fullSource,
+        lines: null,
+        totalLines: measured.totalLines,
         totalChars: fullSource.length,
         lineSpans: [],
         charRanges: [],
@@ -720,7 +791,13 @@ function attackerSlice(trace, options) {
       };
       perFileAcc.set(unit.file, fAcc);
     }
-    const res = analyzeUnitForSlice(unit, byFilePoints.get(unit.file), opts, trace);
+    const unitPoints = byFilePoints.get(unit.file);
+    if (!unitPoints || unitPoints.size === 0) continue;
+    if (fAcc.lines === null) {
+      fAcc.lines = fAcc.fullSource.length > 0 ? fAcc.fullSource.split(/\r?\n/) : [];
+    }
+    const sharedLines = unit.source === fAcc.fullSource ? fAcc.lines : null;
+    const res = analyzeUnitForSlice(unit, unitPoints, opts, trace, sharedLines);
     for (let j = 0; j < res.functions.length; j++) {
       allFunctions.push(res.functions[j]);
       fAcc.functionCount++;

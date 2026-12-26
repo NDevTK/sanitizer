@@ -1223,6 +1223,9 @@ function describeViaStep(step) {
 }
 
 function shapeProtoPollutionBindings(split, flow, payload, symbolTable, schema, witness) {
+  if (!flow || !Array.isArray(flow.via) || flow.via.length === 0) {
+    return Object.assign({}, split, { viaNote: null });
+  }
   symbolTable = symbolTable || {};
   schema = schema || {};
   const childToParent = buildChildToParentMap(schema, symbolTable);

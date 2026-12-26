@@ -240,8 +240,15 @@ function aliasGlobalObjectVars(asts) {
   for (const n of topLexical) globalVars.delete(n);
   const published = new Set();
   const mutatedAsts = new Set();
+  const undoLog = [];
   globalVars.published = published;
   globalVars.mutatedAsts = mutatedAsts;
+  globalVars.restore = () => {
+    for (let ui = undoLog.length - 3; ui >= 0; ui -= 3) {
+      undoLog[ui][undoLog[ui + 1]] = undoLog[ui + 2];
+    }
+    undoLog.length = 0;
+  };
   if (globalVars.size === 0) return globalVars;
 
   // Walk every script; `scope` is the chain of enclosing function and
@@ -335,7 +342,13 @@ function aliasGlobalObjectVars(asts) {
             !(node.type === 'UnaryExpression' && node.operator === 'delete')) {
           const alias = aliasFor(child, cScope, cThis, globalVars);
           if (alias) {
-            if (list) list[i] = alias; else node[k] = alias;
+            if (list) {
+              undoLog.push(list, i, child);
+              list[i] = alias;
+            } else {
+              undoLog.push(node, k, child);
+              node[k] = alias;
+            }
             mutatedAsts.add(rootAst);
             // `window.api = …` is how a script publishes something for
             // other scripts; remember that it was spelled that way.

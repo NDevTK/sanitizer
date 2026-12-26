@@ -76,6 +76,12 @@ function indexTraceReachability(trace) {
   return entry;
 }
 
+const LEAF_EXPR_TYPES = new Set([
+  'Identifier', 'Literal', 'ThisExpression', 'Super', 'PrivateIdentifier',
+  'TemplateElement', 'MetaProperty', 'ImportSpecifier', 'ImportDefaultSpecifier',
+  'ImportNamespaceSpecifier', 'ExportSpecifier',
+]);
+
 function computeUnitNodeCounts(tree, points) {
   const nodeCounts = new Map();
   if (!points || points.length === 0 || !tree.loc || !tree.loc.start || !tree.loc.end) {
@@ -153,6 +159,7 @@ function computeUnitNodeCounts(tree, points) {
         for (let ci = child.length - 1; ci >= 0; ci--) {
           const cn = child[ci];
           if (!cn || typeof cn !== 'object' || typeof cn.type !== 'string' || !cn.loc || !cn.loc.start || !cn.loc.end) continue;
+          if (!stopChild && LEAF_EXPR_TYPES.has(cn.type)) continue;
           const s = cn.loc.start;
           const e = cn.loc.end;
           const effHi = (e.line < prevSLine || (e.line === prevSLine && e.column < prevSCol)) ? arrHi : hi;
@@ -205,6 +212,7 @@ function computeUnitNodeCounts(tree, points) {
           }
         }
       } else if (typeof child.type === 'string' && child.loc && child.loc.start && child.loc.end) {
+        if (!stopChild && LEAF_EXPR_TYPES.has(child.type)) continue;
         const s = child.loc.start;
         const e = child.loc.end;
         if (e.line < pFirst.line || (e.line === pFirst.line && e.column < pFirst.col)) continue;
@@ -234,7 +242,7 @@ function computeUnitNodeCounts(tree, points) {
 
 function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
   const findings = [];
-  if (!unit.source || unit.source.trim().length === 0) return findings;
+  if (!unit.source || !/\S/.test(unit.source)) return findings;
   const parsed = AST.parseAndAnalyze(unit.source, unit.file, {
     trace,
     sourceType: unit.isModule ? 'module' : 'script',

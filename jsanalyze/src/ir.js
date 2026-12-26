@@ -122,8 +122,7 @@ function buildModule(source, filename, opts) {
   // [engine-model E8] `window.g` ≡ `g` for top-level `var` / function declarations.
   module._globalVarNames = aliasGlobalObjectVars([ast]);
   const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
-  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
-  if (!(inlinedMut && inlinedMut.has(ast)) && !(globalMut && globalMut.has(ast))) {
+  if (!(inlinedMut && inlinedMut.has(ast))) {
     module._cleanParsedAsts = [{ source, sourceType: isEsMod ? 'module' : 'script', ast }];
   }
 
@@ -147,7 +146,11 @@ function buildModule(source, filename, opts) {
   module._implicitCallSink = (instr) => recordCallInstr(ctx, instr);   // [engine-model E19]
 
   lowerProgram(ctx, ast);
-  return finalizeModule(module, ctx, entry);
+  const outMod = finalizeModule(module, ctx, entry);
+  if (module._globalVarNames && typeof module._globalVarNames.restore === 'function') {
+    module._globalVarNames.restore();
+  }
+  return outMod;
 }
 
 // buildProjectModule(files, orderedNames, moduleName)
@@ -282,12 +285,11 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     module._globalVarNames = aliasGlobalObjectVars(analysisAsts);
   }
   const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
-  const globalMut = module._globalVarNames && module._globalVarNames.mutatedAsts;
   const cleanAsts = [];
   for (let i = 0; i < parsedFiles.length; i++) {
     const pf = parsedFiles[i];
     const checkedAst = pf.isCjs ? pf.syntheticProg : pf.ast;
-    if (!(inlinedMut && inlinedMut.has(checkedAst)) && !(globalMut && globalMut.has(checkedAst))) {
+    if (!(inlinedMut && inlinedMut.has(checkedAst))) {
       cleanAsts.push({ source: pf.src, sourceType: pf.isEsMod ? 'module' : 'script', ast: pf.ast });
     }
   }
@@ -480,6 +482,9 @@ function finalizeModule(module, ctx, entry) {
   runCaptureFixup(module, ctx);
 
   validateModule(module);
+  if (module._globalVarNames && typeof module._globalVarNames.restore === 'function') {
+    module._globalVarNames.restore();
+  }
   return module;
 }
 

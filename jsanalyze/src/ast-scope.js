@@ -476,7 +476,22 @@ function analyzeScopes(ast) {
     const scope = pendingIds[i + 3];
     const wDepth = pendingIds[i + 4];
     const b = lookup(scope, node.name);
-    const w = isWriteTarget(node);
+    let w = null;
+    if (parent) {
+      const pt = parent.type;
+      if (pt === 'AssignmentExpression') {
+        if (key === 'left') w = { compound: parent.operator !== '=', node: parent };
+      } else if (pt === 'UpdateExpression') {
+        w = { compound: true, node: parent };
+      } else if (pt === 'ForInStatement' || pt === 'ForOfStatement') {
+        if (key === 'left') w = { compound: false, node: parent };
+      } else if (pt === 'ArrayPattern' || pt === 'ObjectPattern' || pt === 'RestElement' ||
+          pt === 'ArrayExpression' || pt === 'ObjectExpression' || pt === 'SpreadElement' ||
+          (pt === 'AssignmentPattern' && key === 'left') ||
+          (pt === 'Property' && key === 'value')) {
+        w = isWriteTarget(node);
+      }
+    }
     const ref = { node, parent, key, write: !!w, read: !w || w.compound, scope };
     if (!b) {
       resolved.set(node, null);
