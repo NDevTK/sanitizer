@@ -793,254 +793,303 @@ function applyCallPostCoerce(ctx, state, instr, callee, thisValue, effectiveArgs
     }
   }
 
-  return applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-}
-
-async function applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
-  // --- Builtin JS methods & statics ---
-  const builtinRes = await applyBuiltinMethodCall(
+  // Sync-first builtin JS methods & statics: `applyBuiltinMethodCall` returns
+  // synchronously on the vast majority of builtin calls; avoid wrapping in an
+  // `async` function / Promise microtask unless a Promise is actually returned.
+  const builtinRes = applyBuiltinMethodCall(
     ctx, state, instr, thisValue, effectiveArgs, loc, callee
   );
-  if (builtinRes) {
-    if (builtinRes.threw) {
-      const nextSt = markDefiniteThrow(
-        ctx, builtinRes.state, builtinRes.thrownValue || D.opaque([], 'TypeError', loc), loc
-      );
-      return D.setReg(nextSt, instr.dest, D.bottom());
-    }
-    let nextSt = builtinRes.state;
-    if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
-    if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
-      ctx.step.callSplitStates = builtinRes.splitOutputs.map(o => {
-        const armBase = D.freezeState(o.state);
-        if (o.threw) {
-          const ev = o.thrownValue || D.opaque([], 'TypeError', loc);
-          let ts = D.addPendingThrown(armBase, ev);
-          ts = D.setDefiniteThrow(ts, true);
-          return D.setReg(ts, instr.dest, D.bottom());
-        }
-        let s = armBase;
-        const mThrow = o.mayThrow !== undefined ? o.mayThrow : builtinRes.mayThrow;
-        if (mThrow) s = markMayThrow(s);
-        return D.setReg(s, instr.dest, o.value);
-      });
-    }
-    return D.setReg(nextSt, instr.dest, builtinRes.value);
+  if (builtinRes && typeof builtinRes.then === 'function') {
+    return builtinRes.then((res) => {
+      if (res) return finishBuiltinCallResult(ctx, state, instr, loc, res);
+      return applyCallPostBuiltin(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    });
   }
+  if (builtinRes) return finishBuiltinCallResult(ctx, state, instr, loc, builtinRes);
+  return applyCallPostBuiltin(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+}
 
+function finishBuiltinCallResult(ctx, state, instr, loc, builtinRes) {
+  if (builtinRes.threw) {
+    const nextSt = markDefiniteThrow(
+      ctx, builtinRes.state, builtinRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+    );
+    return D.setReg(nextSt, instr.dest, D.bottom());
+  }
+  let nextSt = builtinRes.state;
+  if (builtinRes.mayThrow) nextSt = markMayThrow(nextSt);
+  if (builtinRes.splitOutputs && builtinRes.splitOutputs.length >= 2) {
+    ctx.step.callSplitStates = builtinRes.splitOutputs.map(o => {
+      const armBase = D.freezeState(o.state);
+      if (o.threw) {
+        const ev = o.thrownValue || D.opaque([], 'TypeError', loc);
+        let ts = D.addPendingThrown(armBase, ev);
+        ts = D.setDefiniteThrow(ts, true);
+        return D.setReg(ts, instr.dest, D.bottom());
+      }
+      let s = armBase;
+      const mThrow = o.mayThrow !== undefined ? o.mayThrow : builtinRes.mayThrow;
+      if (mThrow) s = markMayThrow(s);
+      return D.setReg(s, instr.dest, o.value);
+    });
+  }
+  return D.setReg(nextSt, instr.dest, builtinRes.value);
+}
+
+function finishBoundMethodResult(ctx, state, instr, loc, bmRes) {
+  if (bmRes.threw) {
+    const nextSt = markDefiniteThrow(
+      ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
+    );
+    return D.setReg(nextSt, instr.dest, D.bottom());
+  }
+  let nextSt = bmRes.state;
+  if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
+  if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
+    ctx.step.callSplitStates = bmRes.splitOutputs.map(o => {
+      let s = o.state;
+      if (bmRes.mayThrow) s = markMayThrow(s);
+      return D.setReg(s, instr.dest, o.value);
+    });
+  }
+  return D.setReg(nextSt, instr.dest, bmRes.value);
+}
+
+function applyCallPostBuiltin(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   // --- Disjunct callee fan-out (`[f1, f2][i](x)`, `(c ? f1 : f2)(x)`, `obj.m(x)`) ---
   if (callee && callee.kind === D.V.DISJUNCT) {
-    // ECMA-262 §13.3.6.1 (EvaluateCall): on a direct member call `obj.m(args)`
-    // where `obj` is a Disjunct of multiple receivers (e.g. `ListCache | MapCache`
-    // or `Map | Hash`), each receiver variant `tv` only invokes its OWN `tv[m]`
-    // method with `this = tv` — never the cross-product `tv1[m].call(tv2, args)`.
-    // Only engage when `instr.callee` comes directly from `GET_PROP(instr.thisArg, instr.methodName)`
-    // in the same basic block with zero side-effecting instructions in between
-    // (preserving §13.3.6.1 left-to-right order if argument evaluation mutates `obj.m`),
-    // and no receiver variant is a Proxy or defines a getter for `instr.methodName`.
-    let correlatedRes = null;
-    if (instr.methodName && instr.thisArg != null && instr.callee != null &&
-        thisValue && thisValue.kind === D.V.DISJUNCT &&
-        Array.isArray(thisValue.variants) && thisValue.variants.length >= 2 &&
-        !(ctx && ctx.step.currentFnId == null)) {
-      const curFn = PRIM.getFunctionById(ctx.module, ctx.step.currentFnId);
-      const calleeDef = curFn && curFn._defs ? curFn._defs.get(instr.callee) : null;
-      const curBlk = curFn && curFn.cfg && ctx.frame.blockId != null
-        ? curFn.cfg.blocks.get(ctx.frame.blockId)
-        : null;
-      if (calleeDef && calleeDef.op === OP.GET_PROP && !calleeDef.superProp &&
-          calleeDef.propName === instr.methodName && calleeDef.object === instr.thisArg &&
-          curBlk && Array.isArray(curBlk.instructions)) {
-        const blkIns = curBlk.instructions;
-        const defIdx = blkIns.indexOf(calleeDef);
-        const callIdx = blkIns.indexOf(instr);
-        let pureBetween = defIdx >= 0 && callIdx > defIdx;
-        for (let bi = defIdx + 1; pureBetween && bi < callIdx; bi++) {
-          const mid = blkIns[bi];
-          if (!mid) { pureBetween = false; break; }
-          if (mid.op === OP.CONST || mid.op === OP.MOVE || mid.op === OP.TYPEOF ||
-              mid.op === OP.ALLOC_CLOSURE || mid.op === OP.PHI) {
-            continue;
-          }
-          if (mid.op === OP.GET_PROP && !mid.superProp && mid.propName === 'v' && mid.object != null) {
-            const mv = D.getReg(state, mid.object);
-            const mc = (mv && mv.kind === D.V.OBJECT && mv.objId && state.heap)
-              ? D.overlayGet(state.heap, mv.objId)
-              : null;
-            if (mc && mc.kind === 'ClosureCell') continue;
-          }
-          pureBetween = false;
-        }
-        if (pureBetween) {
-          let canCorrelate = true;
-          const buckets = [];
-          const throwingThis = [];
-          const sameCaptures = (a, b) => {
-            if (a === b) return true;
-            if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-            for (let i = 0; i < a.length; i++) {
-              if (a[i] !== b[i]) return false;
-            }
-            return true;
-          };
-          const sameCallee = (a, b) => {
-            if (a === b) return true;
-            if (!a || !b || a.kind !== b.kind) return false;
-            if (a.kind === D.V.CLOSURE) {
-              return a.functionId === b.functionId && a.fnCell === b.fnCell &&
-                sameCaptures(a.captures, b.captures);
-            }
-            if (a.kind === D.V.BOUND_METHOD) {
-              return a.ownerType === b.ownerType && a.methodName === b.methodName &&
-                a.namespaceName === b.namespaceName && a.boundThis === b.boundThis;
-            }
-            return false;
-          };
-          const receiverHasGetterOrProxy = (tv) => {
-            if (!tv || tv.kind !== D.V.OBJECT || !tv.objId || !state.heap) return false;
-            const seen = new Set();
-            const work = [tv.objId];
-            while (work.length > 0) {
-              const cid = work.pop();
-              if (typeof cid !== 'string' || seen.has(cid)) continue;
-              seen.add(cid);
-              const c = D.overlayGet(state.heap, cid);
-              if (!c) continue;
-              if (c.kind === 'Proxy') return true;
-              if (c.getters && hasOwn(c.getters, instr.methodName)) return true;
-              const pIds = D.cellProtoIds(c);
-              for (let pi = 0; pi < pIds.length; pi++) {
-                if (typeof pIds[pi] === 'string' && !seen.has(pIds[pi])) work.push(pIds[pi]);
-              }
-            }
-            return false;
-          };
-          for (let vi = 0; vi < thisValue.variants.length; vi++) {
-            const tv = thisValue.variants[vi];
-            if (!tv || tv.kind === D.V.BOTTOM) continue;
-            if (receiverHasGetterOrProxy(tv)) { canCorrelate = false; break; }
-            if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
-              throwingThis.push(tv);
-              continue;
-            }
-            const tvCallee = propLookupForVariant(ctx, state, tv, {
-              object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
-            }, loc);
-            if (!tvCallee || tvCallee.kind === D.V.BOTTOM ||
-                isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
-              throwingThis.push(tv);
-              continue;
-            }
-            let placed = false;
-            for (let bi = 0; bi < buckets.length; bi++) {
-              if (sameCallee(buckets[bi].callee, tvCallee)) {
-                buckets[bi].receivers.push(tv);
-                placed = true;
-                break;
-              }
-            }
-            if (!placed) buckets.push({ callee: tvCallee, receivers: [tv] });
-          }
-          if (canCorrelate && (buckets.length >= 2 || (buckets.length >= 1 && throwingThis.length > 0))) {
-            const baseState = D.freezeState(state);
-            let outState = null;
-            let throwState = null;
-            let outVal = null;
-            let thrownAcc = null;
-            let anyThrew = throwingThis.length > 0;
-            let allThrew = true;
-            let anyMayThrow = false;
-            if (throwingThis.length > 0) {
-              throwState = baseState;
-              thrownAcc = D.opaque([], 'TypeError', loc);
-            }
-            const savedInstrThrew = ctx.step.instrThrew;
-            for (let bi = 0; bi < buckets.length; bi++) {
-              const bk = buckets[bi];
-              const bThis = bk.receivers.length === 1
-                ? bk.receivers[0]
-                : D.joinMany(bk.receivers, ctx.typeDB);
-              ctx.step.instrThrew = false;
-              const br = await invokeCalleeValue(ctx, baseState, instr, bk.callee, bThis, effectiveArgs, loc);
-              if (ctx.step.instrSliced || (br && br.sliced)) {
-                ctx.step.instrSliced = true;
-                ctx.step.instrThrew = savedInstrThrew;
-                return state;
-              }
-              const bDefThrew = !!(br.threw || ctx.step.instrThrew || D.isDefiniteThrow(br.state));
-              if (bDefThrew) {
-                anyThrew = true;
-                throwState = throwState ? D.joinStates(throwState, br.state, ctx.typeDB) : br.state;
-                const bErr = br.thrownValue || D.pendingThrown(br.state) || D.opaque([], 'Error', loc);
-                thrownAcc = thrownAcc ? D.join(thrownAcc, bErr, ctx.typeDB) : bErr;
-              } else {
-                allThrew = false;
-                outState = outState ? D.joinStates(outState, br.state, ctx.typeDB) : br.state;
-                if (br.mayThrow || D.mayThrow(br.state)) anyMayThrow = true;
-                if (br.value && br.value.kind !== D.V.BOTTOM) {
-                  outVal = outVal ? D.join(outVal, br.value, ctx.typeDB) : br.value;
-                }
-              }
-            }
-            ctx.step.instrThrew = savedInstrThrew;
-            if (anyThrew && allThrew) {
-              const nextSt = markDefiniteThrow(
-                ctx, throwState || baseState, thrownAcc || D.opaque([], 'TypeError', loc), loc
-              );
-              return D.setReg(nextSt, instr.dest, D.bottom());
-            }
-            let finalSt = outState || baseState;
-            if (anyThrew) {
-              if (throwState && throwState !== baseState) {
-                finalSt = D.joinStates(finalSt, throwState, ctx.typeDB);
-              }
-              finalSt = D.addPendingThrown(finalSt, thrownAcc || D.opaque([], 'TypeError', loc), ctx.typeDB);
-              finalSt = markMayThrow(finalSt);
-            } else if (anyMayThrow) {
-              finalSt = markMayThrow(finalSt);
-            }
-            correlatedRes = { state: finalSt, value: outVal || D.concrete(undefined, undefined, loc) };
-          }
-        }
-      }
-    }
-    const r = correlatedRes || await invokeCalleeValue(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    if (ctx.step.instrSliced || (r && r.sliced)) {
-      ctx.step.instrSliced = true;
-      return state;
-    }
-    let disjIdArgReg = null;
-    if (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
-        Array.isArray(instr.args) && instr.dest != null &&
-        Array.isArray(callee.variants) && callee.variants.length > 0) {
-      let sharedPi = -2;
-      for (let vi = 0; vi < callee.variants.length; vi++) {
-        const cv = callee.variants[vi];
-        if (!cv || cv.kind !== D.V.CLOSURE || !cv.functionId) { sharedPi = -1; break; }
-        const cfn = PRIM.getFunctionById(ctx.module, cv.functionId);
-        const pi = fnReturnsParamIndex(cfn);
-        if (pi < 0) { sharedPi = -1; break; }
-        if (sharedPi === -2) sharedPi = pi;
-        else if (sharedPi !== pi) { sharedPi = -1; break; }
-      }
-      if (sharedPi >= 0 && sharedPi < instr.args.length && instr.args[sharedPi] != null &&
-          D.getReg(state, instr.args[sharedPi]) === effectiveArgs[sharedPi]) {
-        disjIdArgReg = instr.args[sharedPi];
-      }
-    }
-    const finishDisj = (st, val) => {
-      let out = D.setReg(st, instr.dest, val);
-      if (disjIdArgReg != null && !D.isDefiniteThrow(out)) {
-        out = D.propagateDynIdxSameVal(out, disjIdArgReg, instr.dest);
-      }
-      return out;
-    };
-    if (r.splitOutputs && r.splitOutputs.length >= 2) {
-      ctx.step.callSplitStates = r.splitOutputs.map(o => finishDisj(o.state, o.value));
-    }
-    return finishDisj(r.state, r.value);
+    return applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
   }
 
+  if (callee && callee.kind === D.V.BOUND_METHOD) {
+    const bmRes = dispatchBuiltinBoundMethod(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+    if (bmRes && typeof bmRes.then === 'function') {
+      return bmRes.then((resolved) => {
+        if (ctx.step.instrSliced) return state;
+        if (resolved) return finishBoundMethodResult(ctx, state, instr, loc, resolved);
+        return applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+      });
+    }
+    if (ctx.step.instrSliced) return state;
+    if (bmRes) return finishBoundMethodResult(ctx, state, instr, loc, bmRes);
+  }
+
+  return applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+}
+
+async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
+  // ECMA-262 §13.3.6.1 (EvaluateCall): on a direct member call `obj.m(args)`
+  // where `obj` is a Disjunct of multiple receivers (e.g. `ListCache | MapCache`
+  // or `Map | Hash`), each receiver variant `tv` only invokes its OWN `tv[m]`
+  // method with `this = tv` — never the cross-product `tv1[m].call(tv2, args)`.
+  // Only engage when `instr.callee` comes directly from `GET_PROP(instr.thisArg, instr.methodName)`
+  // in the same basic block with zero side-effecting instructions in between
+  // (preserving §13.3.6.1 left-to-right order if argument evaluation mutates `obj.m`),
+  // and no receiver variant is a Proxy or defines a getter for `instr.methodName`.
+  let correlatedRes = null;
+  if (instr.methodName && instr.thisArg != null && instr.callee != null &&
+      thisValue && thisValue.kind === D.V.DISJUNCT &&
+      Array.isArray(thisValue.variants) && thisValue.variants.length >= 2 &&
+      !(ctx && ctx.step.currentFnId == null)) {
+    const curFn = PRIM.getFunctionById(ctx.module, ctx.step.currentFnId);
+    const calleeDef = curFn && curFn._defs ? curFn._defs.get(instr.callee) : null;
+    const curBlk = curFn && curFn.cfg && ctx.frame.blockId != null
+      ? curFn.cfg.blocks.get(ctx.frame.blockId)
+      : null;
+    if (calleeDef && calleeDef.op === OP.GET_PROP && !calleeDef.superProp &&
+        calleeDef.propName === instr.methodName && calleeDef.object === instr.thisArg &&
+        curBlk && Array.isArray(curBlk.instructions)) {
+      const blkIns = curBlk.instructions;
+      const defIdx = blkIns.indexOf(calleeDef);
+      const callIdx = blkIns.indexOf(instr);
+      let pureBetween = defIdx >= 0 && callIdx > defIdx;
+      for (let bi = defIdx + 1; pureBetween && bi < callIdx; bi++) {
+        const mid = blkIns[bi];
+        if (!mid) { pureBetween = false; break; }
+        if (mid.op === OP.CONST || mid.op === OP.MOVE || mid.op === OP.TYPEOF ||
+            mid.op === OP.ALLOC_CLOSURE || mid.op === OP.PHI) {
+          continue;
+        }
+        if (mid.op === OP.GET_PROP && !mid.superProp && mid.propName === 'v' && mid.object != null) {
+          const mv = D.getReg(state, mid.object);
+          const mc = (mv && mv.kind === D.V.OBJECT && mv.objId && state.heap)
+            ? D.overlayGet(state.heap, mv.objId)
+            : null;
+          if (mc && mc.kind === 'ClosureCell') continue;
+        }
+        pureBetween = false;
+      }
+      if (pureBetween) {
+        let canCorrelate = true;
+        const buckets = [];
+        const throwingThis = [];
+        const sameCaptures = (a, b) => {
+          if (a === b) return true;
+          if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+          for (let i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
+          }
+          return true;
+        };
+        const sameCallee = (a, b) => {
+          if (a === b) return true;
+          if (!a || !b || a.kind !== b.kind) return false;
+          if (a.kind === D.V.CLOSURE) {
+            return a.functionId === b.functionId && a.fnCell === b.fnCell &&
+              sameCaptures(a.captures, b.captures);
+          }
+          if (a.kind === D.V.BOUND_METHOD) {
+            return a.ownerType === b.ownerType && a.methodName === b.methodName &&
+              a.namespaceName === b.namespaceName && a.boundThis === b.boundThis;
+          }
+          return false;
+        };
+        const receiverHasGetterOrProxy = (tv) => {
+          if (!tv || tv.kind !== D.V.OBJECT || !tv.objId || !state.heap) return false;
+          const seen = new Set();
+          const work = [tv.objId];
+          while (work.length > 0) {
+            const cid = work.pop();
+            if (typeof cid !== 'string' || seen.has(cid)) continue;
+            seen.add(cid);
+            const c = D.overlayGet(state.heap, cid);
+            if (!c) continue;
+            if (c.kind === 'Proxy') return true;
+            if (c.getters && hasOwn(c.getters, instr.methodName)) return true;
+            const pIds = D.cellProtoIds(c);
+            for (let pi = 0; pi < pIds.length; pi++) {
+              if (typeof pIds[pi] === 'string' && !seen.has(pIds[pi])) work.push(pIds[pi]);
+            }
+          }
+          return false;
+        };
+        for (let vi = 0; vi < thisValue.variants.length; vi++) {
+          const tv = thisValue.variants[vi];
+          if (!tv || tv.kind === D.V.BOTTOM) continue;
+          if (receiverHasGetterOrProxy(tv)) { canCorrelate = false; break; }
+          if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
+            throwingThis.push(tv);
+            continue;
+          }
+          const tvCallee = propLookupForVariant(ctx, state, tv, {
+            object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
+          }, loc);
+          if (!tvCallee || tvCallee.kind === D.V.BOTTOM ||
+              isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
+            throwingThis.push(tv);
+            continue;
+          }
+          let placed = false;
+          for (let bi = 0; bi < buckets.length; bi++) {
+            if (sameCallee(buckets[bi].callee, tvCallee)) {
+              buckets[bi].receivers.push(tv);
+              placed = true;
+              break;
+            }
+          }
+          if (!placed) buckets.push({ callee: tvCallee, receivers: [tv] });
+        }
+        if (canCorrelate && (buckets.length >= 2 || (buckets.length >= 1 && throwingThis.length > 0))) {
+          const baseState = D.freezeState(state);
+          let outState = null;
+          let throwState = null;
+          let outVal = null;
+          let thrownAcc = null;
+          let anyThrew = throwingThis.length > 0;
+          let allThrew = true;
+          let anyMayThrow = false;
+          if (throwingThis.length > 0) {
+            throwState = baseState;
+            thrownAcc = D.opaque([], 'TypeError', loc);
+          }
+          const savedInstrThrew = ctx.step.instrThrew;
+          for (let bi = 0; bi < buckets.length; bi++) {
+            const bk = buckets[bi];
+            const bThis = bk.receivers.length === 1
+              ? bk.receivers[0]
+              : D.joinMany(bk.receivers, ctx.typeDB);
+            ctx.step.instrThrew = false;
+            const br = await invokeCalleeValue(ctx, baseState, instr, bk.callee, bThis, effectiveArgs, loc);
+            if (ctx.step.instrSliced || (br && br.sliced)) {
+              ctx.step.instrSliced = true;
+              ctx.step.instrThrew = savedInstrThrew;
+              return state;
+            }
+            const bDefThrew = !!(br.threw || ctx.step.instrThrew || D.isDefiniteThrow(br.state));
+            if (bDefThrew) {
+              anyThrew = true;
+              throwState = throwState ? D.joinStates(throwState, br.state, ctx.typeDB) : br.state;
+              const bErr = br.thrownValue || D.pendingThrown(br.state) || D.opaque([], 'Error', loc);
+              thrownAcc = thrownAcc ? D.join(thrownAcc, bErr, ctx.typeDB) : bErr;
+            } else {
+              allThrew = false;
+              outState = outState ? D.joinStates(outState, br.state, ctx.typeDB) : br.state;
+              if (br.mayThrow || D.mayThrow(br.state)) anyMayThrow = true;
+              if (br.value && br.value.kind !== D.V.BOTTOM) {
+                outVal = outVal ? D.join(outVal, br.value, ctx.typeDB) : br.value;
+              }
+            }
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew && allThrew) {
+            const nextSt = markDefiniteThrow(
+              ctx, throwState || baseState, thrownAcc || D.opaque([], 'TypeError', loc), loc
+            );
+            return D.setReg(nextSt, instr.dest, D.bottom());
+          }
+          let finalSt = outState || baseState;
+          if (anyThrew) {
+            if (throwState && throwState !== baseState) {
+              finalSt = D.joinStates(finalSt, throwState, ctx.typeDB);
+            }
+            finalSt = D.addPendingThrown(finalSt, thrownAcc || D.opaque([], 'TypeError', loc), ctx.typeDB);
+            finalSt = markMayThrow(finalSt);
+          } else if (anyMayThrow) {
+            finalSt = markMayThrow(finalSt);
+          }
+          correlatedRes = { state: finalSt, value: outVal || D.concrete(undefined, undefined, loc) };
+        }
+      }
+    }
+  }
+  const r = correlatedRes || await invokeCalleeValue(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
+  if (ctx.step.instrSliced || (r && r.sliced)) {
+    ctx.step.instrSliced = true;
+    return state;
+  }
+  let disjIdArgReg = null;
+  if (!(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+      Array.isArray(instr.args) && instr.dest != null &&
+      Array.isArray(callee.variants) && callee.variants.length > 0) {
+    let sharedPi = -2;
+    for (let vi = 0; vi < callee.variants.length; vi++) {
+      const cv = callee.variants[vi];
+      if (!cv || cv.kind !== D.V.CLOSURE || !cv.functionId) { sharedPi = -1; break; }
+      const cfn = PRIM.getFunctionById(ctx.module, cv.functionId);
+      const pi = fnReturnsParamIndex(cfn);
+      if (pi < 0) { sharedPi = -1; break; }
+      if (sharedPi === -2) sharedPi = pi;
+      else if (sharedPi !== pi) { sharedPi = -1; break; }
+    }
+    if (sharedPi >= 0 && sharedPi < instr.args.length && instr.args[sharedPi] != null &&
+        D.getReg(state, instr.args[sharedPi]) === effectiveArgs[sharedPi]) {
+      disjIdArgReg = instr.args[sharedPi];
+    }
+  }
+  const finishDisj = (st, val) => {
+    let out = D.setReg(st, instr.dest, val);
+    if (disjIdArgReg != null && !D.isDefiniteThrow(out)) {
+      out = D.propagateDynIdxSameVal(out, disjIdArgReg, instr.dest);
+    }
+    return out;
+  };
+  if (r.splitOutputs && r.splitOutputs.length >= 2) {
+    ctx.step.callSplitStates = r.splitOutputs.map(o => finishDisj(o.state, o.value));
+  }
+  return finishDisj(r.state, r.value);
+}
+
+function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiveArgs, loc) {
   // --- Phase C1: walk user function calls ---
   //
   // If the callee resolves to a Closure pointing to a user
@@ -1062,29 +1111,6 @@ async function applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiv
   // to its analysis run; the caller's pathCond at the call
   // site is restored by the worklist's prevPathCond stash
   // when this applyCall returns.
-  if (callee && callee.kind === D.V.BOUND_METHOD) {
-    const bmRes = await dispatchBuiltinBoundMethod(ctx, state, instr, callee, thisValue, effectiveArgs, loc);
-    if (ctx.step.instrSliced) return state;
-    if (bmRes) {
-      if (bmRes.threw) {
-        const nextSt = markDefiniteThrow(
-          ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc
-        );
-        return D.setReg(nextSt, instr.dest, D.bottom());
-      }
-      let nextSt = bmRes.state;
-      if (bmRes.mayThrow) nextSt = markMayThrow(nextSt);
-      if (bmRes.splitOutputs && bmRes.splitOutputs.length >= 2) {
-        ctx.step.callSplitStates = bmRes.splitOutputs.map(o => {
-          let s = o.state;
-          if (bmRes.mayThrow) s = markMayThrow(s);
-          return D.setReg(s, instr.dest, o.value);
-        });
-      }
-      return D.setReg(nextSt, instr.dest, bmRes.value);
-    }
-  }
-
   let calleeFn = null;
   if (callee && callee.kind === D.V.CLOSURE && callee.functionId) {
     calleeFn = PRIM.getFunctionById(ctx.module, callee.functionId);
@@ -1100,7 +1126,10 @@ async function applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiv
     calleeFn = resolveUserFunctionByName(ctx, instr.calleeName);
   }
   if (calleeFn && calleeFn.cfg) {
-    const r = await invokeUserFunction(ctx, state, instr, callee, calleeFn, thisValue, effectiveArgs, loc);
+    const r = invokeUserFunction(ctx, state, instr, callee, calleeFn, thisValue, effectiveArgs, loc);
+    if (r && typeof r.then === 'function') {
+      return r.then((res) => finishUserCallResult(ctx, state, instr, calleeFn, effectiveArgs, res));
+    }
     return finishUserCallResult(ctx, state, instr, calleeFn, effectiveArgs, r);
   }
 
@@ -1258,19 +1287,43 @@ async function applyCallSlowAsync(ctx, state, instr, callee, thisValue, effectiv
   );
   conservativeChain.push(a.id);
   const opaqueCbStart = (instr.methodName === 'call' || instr.methodName === 'apply') ? 1 : 0;
+  let pendingCallbacks = null;
   for (let ai = opaqueCbStart; ai < effectiveArgs.length; ai++) {
     const av = effectiveArgs[ai];
     if (!av) continue;
     const cbTargets = resolveCallableTargets(ctx, state, av, loc, { listenerObject: false }).targets;
-    for (const target of cbTargets) {
-      await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
-        native: target.native,
-        thisValue: target.hasBoundThis ? target.thisValue : null,
-        boundArgs: target.boundArgs,
-        opaqueCallAssumptionId: a.id,
-      });
+    if (cbTargets.length > 0) {
+      if (!pendingCallbacks) pendingCallbacks = [];
+      for (let ti = 0; ti < cbTargets.length; ti++) pendingCallbacks.push(cbTargets[ti]);
     }
   }
+  if (pendingCallbacks) {
+    return (async () => {
+      for (let ti = 0; ti < pendingCallbacks.length; ti++) {
+        const target = pendingCallbacks[ti];
+        await walkCallback(ctx, state, target.closure, loc, null, null, null, null, true, {
+          native: target.native,
+          thisValue: target.hasBoundThis ? target.thisValue : null,
+          boundArgs: target.boundArgs,
+          opaqueCallAssumptionId: a.id,
+        });
+      }
+      return finishOpaqueFallbackPostWalk(
+        ctx, state, instr, callee, thisValue, effectiveArgs, loc,
+        unmodelledOwner, a, conservativeChain, conservativeLabels
+      );
+    })();
+  }
+  return finishOpaqueFallbackPostWalk(
+    ctx, state, instr, callee, thisValue, effectiveArgs, loc,
+    unmodelledOwner, a, conservativeChain, conservativeLabels
+  );
+}
+
+function finishOpaqueFallbackPostWalk(
+  ctx, state, instr, callee, thisValue, effectiveArgs, loc,
+  unmodelledOwner, a, conservativeChain, conservativeLabels
+) {
   // Tainted data handed to code outside the analysis is recorded as a
   // taint escape. A built-in member that merely lacks a model is not
   // "outside": its result keeps the taint and the flow continues.

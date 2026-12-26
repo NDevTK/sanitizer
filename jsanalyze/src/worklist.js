@@ -706,6 +706,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   // distinct shapes stay separate so cross-register correlation
   // survives join points.
   const blockVariants = new Map();       // BlockId → Variant[]
+  const walkHeapReachCache = { enTrie: null, map: new WeakMap() };
   const takenEdges = new Set();          // `${pred}\0${target}` for executed CFG edges
   // Per-(block, variantIdx) out-state: the state produced after
   // running the block's instructions against that variant's
@@ -1613,6 +1614,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       thresholdsByReg,
       exactConcreteStep,
       bodyConcreteStep,
+      heapReachCache: walkHeapReachCache,
     });
 
     if (variantCapped && ctx.assumptions) {

@@ -68,6 +68,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     thresholdsByReg = null,
     exactConcreteStep = null,
     bodyConcreteStep = null,
+    heapReachCache = null,
   } = opts || {};
   let list = blockVariants.get(blockId);
   if (!list) {
@@ -454,10 +455,26 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
   };
   const candLen = candIndices ? candIndices.length : list.length;
+  // Both `liveStateSubsumes(existing, newState)` and `liveStateSubsumes(newState, existing)`
+  // require identical path ASTs; check path equality at most once per candidate.
+  const newPath = newState.path;
+  let newPathAst = undefined;
+  let samePathMask = 0;
+  let samePathFlags = candLen > 30 ? new Uint8Array(candLen) : null;
   for (let ci = 0; ci < candLen; ci++) {
     const i = candIndices ? candIndices[ci] : ci;
     const existing = list[i];
     if (!existing) continue;
+    const exPath = existing.path;
+    let sameP = (exPath === newPath);
+    if (!sameP && exPath && newPath) {
+      if (newPathAst === undefined) newPathAst = SMT.astOf(newPath);
+      const exAst = newPathAst ? SMT.astOf(exPath) : null;
+      sameP = !!(exAst && SMT.astEquals(exAst, newPathAst));
+    }
+    if (!sameP) continue;
+    if (samePathFlags) samePathFlags[ci] = 1;
+    else samePathMask |= (1 << ci);
     if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true)) {
       const seen = new Set(existing.assumptionIds);
       const mergedIds = existing.assumptionIds.slice();
@@ -493,26 +510,29 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedFrom = newState._fromBlock;
   let subsumedHasRefProps = !!newState._hasRefProps;
   let anySubsumedTombstoned = false;
-  for (let ci = 0; ci < candLen; ci++) {
-    const i = candIndices ? candIndices[ci] : ci;
-    const existing = list[i];
-    if (!existing) continue;
-    if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
-      if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
-      if (existing._hasRefProps) subsumedHasRefProps = true;
-      if (keepDeadRegs) {
-        const deadMerge = D.mergeDeadRegs(
-          { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
-        );
-        subsumedRegs = deadMerge.regs;
-      }
-      if (!subsumedIds) subsumedIds = new Set(newState.assumptionIds);
-      for (const id of existing.assumptionIds) subsumedIds.add(id);
-      if (subsumedIdx < 0) {
-        subsumedIdx = i;
-      } else {
-        list[i] = null;
-        anySubsumedTombstoned = true;
+  if (samePathFlags || samePathMask !== 0) {
+    for (let ci = 0; ci < candLen; ci++) {
+      if (samePathFlags ? !samePathFlags[ci] : ((samePathMask & (1 << ci)) === 0)) continue;
+      const i = candIndices ? candIndices[ci] : ci;
+      const existing = list[i];
+      if (!existing) continue;
+      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true)) {
+        if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
+        if (existing._hasRefProps) subsumedHasRefProps = true;
+        if (keepDeadRegs) {
+          const deadMerge = D.mergeDeadRegs(
+            { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
+          );
+          subsumedRegs = deadMerge.regs;
+        }
+        if (!subsumedIds) subsumedIds = new Set(newState.assumptionIds);
+        for (const id of existing.assumptionIds) subsumedIds.add(id);
+        if (subsumedIdx < 0) {
+          subsumedIdx = i;
+        } else {
+          list[i] = null;
+          anySubsumedTombstoned = true;
+        }
       }
     }
   }
@@ -540,6 +560,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
     singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
     reachCache: list._reachCache,
+    heapReachCache,
   };
   const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
   for (let ci = 0; ci < candLen; ci++) {
