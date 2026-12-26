@@ -7,6 +7,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const GEN = require('../../generations.js');
 const {
   applyWrittenPatchMap,
   getOrCreateSccObs,
@@ -84,6 +85,11 @@ function replayAndRemapCalleeResult(args) {
       if (se.skDelta && se.skDelta.length > 0) {
         for (let si = 0; si < se.skDelta.length; si++) {
           ctx.alloc.multiSingletonKeyIds.add(se.skDelta[si]);
+        }
+      }
+      if (se.invDelta && se.invDelta.length > 0) {
+        for (let ii = 0; ii < se.invDelta.length; ii++) {
+          GEN.invalidateSource(ctx, se.invDelta[ii]);
         }
       }
     }

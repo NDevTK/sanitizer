@@ -9416,9 +9416,11 @@ function leaveJobResult(ctx, entryState, result) {
 //                            `history.pushState`, `localStorage.setItem`, an
 //                            opaque call for the labels the TypeDB lists
 // `ctx.walk.fnStack`             functions currently being walked
-// `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source or
-//                            invalidated one: their call summaries are valid
-//                            for the job they were computed in only
+// `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source:
+//                            their call summaries are valid for the job they
+//                            were computed in only. Functions that only
+//                            invalidate a source replay their `invDelta` via
+//                            summary `ctxSideEffects` instead.
 
 // Called by the worklist when a job starts.
 function beginJob(ctx, jobKey) {
@@ -9450,7 +9452,6 @@ function invalidateSource(ctx, label) {
   if (!g.jobInvalidated) g.jobInvalidated = new Set();
   if (!g.jobInvalidated.has(label)) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
   g.jobInvalidated.add(label);
-  markStackJobSensitive(ctx);
 }
 
 // --- Versions of symbolic object fields -------------------------------------
@@ -96759,9 +96760,15 @@ function createTypedbCalls(deps) {
       result = D.withDomCell(result, (isMainDoc ? 'cel:frag:' : 'cel:ext:frag:') + siteObjId(ctx, state, instr, 'cel'));
       result = Object.freeze(Object.assign({}, result, { domSelfTag: '#document-fragment' }));
     } else if (callName === 'createTextNode' && isDocReceiver) {
-      result = Object.freeze(Object.assign({}, result, { domSelfTag: '#text', domHtml: D.EMPTY_DOM_HTML }));
+      const textEx = { domSelfTag: '#text', domHtml: D.EMPTY_DOM_HTML };
+      if (thisValue && thisValue.domCell === 'dom:global:document') textEx.domMainDoc = true;
+      else if (thisValue && typeof thisValue.domCell === 'string' && thisValue.domCell.startsWith('celdoc:')) textEx.domCell = 'celchild:ext:detached';
+      result = Object.freeze(Object.assign({}, result, textEx));
     } else if (callName === 'createComment' && isDocReceiver) {
-      result = Object.freeze(Object.assign({}, result, { domSelfTag: '#comment', domHtml: D.EMPTY_DOM_HTML }));
+      const commentEx = { domSelfTag: '#comment', domHtml: D.EMPTY_DOM_HTML };
+      if (thisValue && thisValue.domCell === 'dom:global:document') commentEx.domMainDoc = true;
+      else if (thisValue && typeof thisValue.domCell === 'string' && thisValue.domCell.startsWith('celdoc:')) commentEx.domCell = 'celchild:ext:detached';
+      result = Object.freeze(Object.assign({}, result, commentEx));
     } else if ((callName === 'createHTMLDocument' || callName === 'createDocument' ||
         callName === 'parseFromString') && returnType === 'Document') {
       result = D.withDomCell(result, 'celdoc:' + siteObjId(ctx, state, instr, 'cel'));
@@ -96793,12 +96800,35 @@ function createTypedbCalls(deps) {
       result = Object.freeze(Object.assign({}, result, { domHtml: thisValue.domHtml }));
     }
 
-    // `cloneNode(deep)`: preserve receiver's type, self tag, and (when shallow,
-    // empty; when deep/unknown, tracked subtree) HTML5 tag-set.
+    // WHATWG DOM §4.4 (`cloneNode(deep)`): preserve receiver's node document,
+    // type, self tag, and (when shallow, empty; when deep/unknown, tracked
+    // subtree) HTML5 tag-set.
     if (callName === 'cloneNode' && thisValue && thisValue.kind === D.V.OPAQUE) {
       const deepArg = argValues.length >= 1 ? argValues[0] : null;
       const isShallow = !deepArg || D.truthiness(deepArg) === false;
-      const cloneEx = { domCell: 'celchild:clone' };
+      const isExtClone = typeof thisValue.domCell === 'string' && (
+        thisValue.domCell.startsWith('celdoc:') ||
+        thisValue.domCell.startsWith('cel:ext:') ||
+        thisValue.domCell.startsWith('celchild:cel:ext:') ||
+        thisValue.domCell === 'celchild:ext:detached' ||
+        thisValue.domCell === 'celchild:ext:clone'
+      );
+      const cloneEx = { domCell: isExtClone ? 'celchild:ext:clone' : 'celchild:clone' };
+      if (!isExtClone && (
+          thisValue.domMainDoc === true ||
+          thisValue.domCell === 'dom:global:document' ||
+          thisValue.domCell === 'dom:Document.body' ||
+          thisValue.domCell === 'dom:Document.head' ||
+          thisValue.domCell === 'dom:Document.documentElement' ||
+          thisValue.domCell === 'celchild:detached' ||
+          (typeof thisValue.domCell === 'string' && (
+            thisValue.domCell.startsWith('dom:getElementById(') ||
+            thisValue.domCell.startsWith('dom:querySelector(') ||
+            (thisValue.domCell.startsWith('cel:') && !thisValue.domCell.startsWith('cel:ext:')) ||
+            (thisValue.domCell.startsWith('celchild:cel:') && !thisValue.domCell.startsWith('celchild:cel:ext:'))
+          )))) {
+        cloneEx.domMainDoc = true;
+      }
       if (thisValue.typeName && returnType === 'Node') cloneEx.typeName = thisValue.typeName;
       if (thisValue.domSelfTag) cloneEx.domSelfTag = thisValue.domSelfTag;
       if (isShallow) {
@@ -97079,11 +97109,19 @@ function createTypedbCalls(deps) {
         if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean') return true;
         if (typeof v.domCell === 'string' && (
             v.domCell.startsWith('celdoc:') || v.domCell.startsWith('cel:ext:') ||
-            v.domCell.startsWith('celchild:cel:ext:') || v.domCell === 'celchild:ext:detached')) {
+            v.domCell.startsWith('celchild:cel:ext:') || v.domCell === 'celchild:ext:detached' ||
+            v.domCell === 'celchild:ext:clone')) {
           return true;
         }
       }
       return false;
+    };
+    const isDomNodeOrDocType = (v) => {
+      if (!v || v.kind !== D.V.OPAQUE || !v.typeName) return false;
+      if (v.typeName === 'Document' || v.typeName === 'HTMLDocument' || v.typeName === 'XMLDocument' ||
+          v.typeName === 'Node' || v.typeName === 'Element' || v.typeName === 'HTMLElement' ||
+          v.typeName === 'DocumentFragment' || v.typeName === 'ShadowRoot') return true;
+      return D.typeChainIncludes(db, v.typeName, 'Node');
     };
     const markExtDocAdoptedIfNeeded = (st, targetV, childVals) => {
       if (!st || !st.heap || !targetV) return st;
@@ -97095,6 +97133,11 @@ function createTypedbCalls(deps) {
         const tv = tvs[ti];
         if (!tv || tv.kind === D.V.BOTTOM ||
             (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined))) continue;
+        // Only a typed DOM Node/Document receiver can adopt a child into an
+        // external document; untyped opaque variants (`O:?` from an opaque
+        // call, which already raised OPAQUE_CALL) or plain JS objects must
+        // not globally poison `ownerDocument === document`.
+        if (!isDomNodeOrDocType(tv)) continue;
         if (!isDefinitelyMainDocNode(tv)) {
           targetMayBeExt = true;
           break;
@@ -127893,6 +127936,8 @@ async function runCalleeWalkAndFixpoint(args) {
       jsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
       skSize: ctx.alloc.seenSingletonKeyIds ? ctx.alloc.seenSingletonKeyIds.size : 0,
       domSubtreeInvalidatedEpoch: ctx.epochs.domSubtreeInvalidated || 0,
+      jobInvSet: (ctx.gens && ctx.gens.jobInvalidated && ctx.gens.jobInvalidated.size > 0)
+        ? new Set(ctx.gens.jobInvalidated) : null,
       pwLens,
     };
   };
@@ -132066,6 +132111,7 @@ module.exports = Object.freeze({
 'use strict';
 
 const D = require('../../domain.js');
+const GEN = require('../../generations.js');
 const {
   applyWrittenPatchMap,
   getOrCreateSccObs,
@@ -132143,6 +132189,11 @@ function replayAndRemapCalleeResult(args) {
       if (se.skDelta && se.skDelta.length > 0) {
         for (let si = 0; si < se.skDelta.length; si++) {
           ctx.alloc.multiSingletonKeyIds.add(se.skDelta[si]);
+        }
+      }
+      if (se.invDelta && se.invDelta.length > 0) {
+        for (let ii = 0; ii < se.invDelta.length; ii++) {
+          GEN.invalidateSource(ctx, se.invDelta[ii]);
         }
       }
     }
@@ -141257,8 +141308,19 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
     }
   }
   const dsiFlipped = (ctx.epochs.domSubtreeInvalidated || 0) > (sideEffBefore.domSubtreeInvalidatedEpoch || 0);
+  let invDelta = null;
+  const curJi = ctx.gens && ctx.gens.jobInvalidated;
+  const prevJi = sideEffBefore.jobInvSet;
+  if (curJi && curJi.size > (prevJi ? prevJi.size : 0)) {
+    for (const lbl of curJi) {
+      if (!prevJi || !prevJi.has(lbl)) {
+        if (!invDelta) invDelta = [];
+        invDelta.push(lbl);
+      }
+    }
+  }
   if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped || dsiFlipped ||
-      pwDelta || jsonEscDelta || jsonProtoEscDelta || skDelta) {
+      pwDelta || jsonEscDelta || jsonProtoEscDelta || skDelta || invDelta) {
     return {
       bpTouched: bpFlipped,
       opaqueMeta: omFlipped,
@@ -141276,6 +141338,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       jsonEscDelta,
       jsonProtoEscDelta,
       skDelta,
+      invDelta,
     };
   }
   return null;
@@ -141537,6 +141600,7 @@ function mergeCtxSideEffects(a, b) {
     jsonEscDelta: concatArr(a.jsonEscDelta, b.jsonEscDelta),
     jsonProtoEscDelta: concatArr(a.jsonProtoEscDelta, b.jsonProtoEscDelta),
     skDelta: concatArr(a.skDelta, b.skDelta),
+    invDelta: concatArr(a.invDelta, b.invDelta),
   };
 }
 
@@ -142314,7 +142378,7 @@ function storeCallSummary(args) {
           !cacheEntry.obsReplayList && !cacheEntry.hoistedRecency &&
           !cacheEntry.hasCanonKeyOwners && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
           (!ctxSideEffects || (!ctxSideEffects.pwDelta && !ctxSideEffects.jsonEscDelta &&
-            !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta))
+            !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta && !ctxSideEffects.invDelta))
         );
         if (!isPassCacheStore && (canStructReadOnly || canStructMutator) &&
             effThrownClean && !splitSummaries && !freshEnvSnapshot &&

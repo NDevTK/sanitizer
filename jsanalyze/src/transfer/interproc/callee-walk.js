@@ -194,6 +194,8 @@ async function runCalleeWalkAndFixpoint(args) {
       jsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
       skSize: ctx.alloc.seenSingletonKeyIds ? ctx.alloc.seenSingletonKeyIds.size : 0,
       domSubtreeInvalidatedEpoch: ctx.epochs.domSubtreeInvalidated || 0,
+      jobInvSet: (ctx.gens && ctx.gens.jobInvalidated && ctx.gens.jobInvalidated.size > 0)
+        ? new Set(ctx.gens.jobInvalidated) : null,
       pwLens,
     };
   };

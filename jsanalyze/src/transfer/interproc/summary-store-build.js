@@ -1056,8 +1056,19 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
     }
   }
   const dsiFlipped = (ctx.epochs.domSubtreeInvalidated || 0) > (sideEffBefore.domSubtreeInvalidatedEpoch || 0);
+  let invDelta = null;
+  const curJi = ctx.gens && ctx.gens.jobInvalidated;
+  const prevJi = sideEffBefore.jobInvSet;
+  if (curJi && curJi.size > (prevJi ? prevJi.size : 0)) {
+    for (const lbl of curJi) {
+      if (!prevJi || !prevJi.has(lbl)) {
+        if (!invDelta) invDelta = [];
+        invDelta.push(lbl);
+      }
+    }
+  }
   if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojtFlipped || ojopFlipped || dsiFlipped ||
-      pwDelta || jsonEscDelta || jsonProtoEscDelta || skDelta) {
+      pwDelta || jsonEscDelta || jsonProtoEscDelta || skDelta || invDelta) {
     return {
       bpTouched: bpFlipped,
       opaqueMeta: omFlipped,
@@ -1075,6 +1086,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       jsonEscDelta,
       jsonProtoEscDelta,
       skDelta,
+      invDelta,
     };
   }
   return null;

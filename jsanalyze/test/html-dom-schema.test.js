@@ -842,6 +842,13 @@ const tests = [
             if (root instanceof ShadowRoot && root.ownerDocument !== document) eval(raw);
             var c = el.closest("div");
             if (c && c.ownerDocument !== document) eval(raw);
+            var cl = el.cloneNode(true);
+            if (cl.ownerDocument !== document) eval(raw);
+            var tn = document.createTextNode("hi");
+            if (tn.ownerDocument !== document) eval(raw);
+            var unk = window.unknownFactory ? window.unknownFactory() : document.createDocumentFragment();
+            unk.appendChild(document.createElement("div"));
+            if (el.ownerDocument !== document) eval(raw);
             var ext = document.implementation.createHTMLDocument("");
             var extBase = ext.createElement("base");
             ext.head.appendChild(extBase);
@@ -850,7 +857,7 @@ const tests = [
         </body></html>`,
       }, { z3: false, closedWorld: true });
       assertEqual(evalFlows(tMainDoc).length, 0,
-        'domMainDoc must preserve ownerDocument === document across getRootNode, closest, and external-only insertions');
+        'domMainDoc must preserve ownerDocument === document across getRootNode, closest, cloneNode, createTextNode, untyped appendChild, and external-only insertions');
 
       const tAdopted = await analyze({
         'index.html': `<!doctype html><html><body>

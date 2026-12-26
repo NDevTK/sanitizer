@@ -511,9 +511,11 @@ function leaveJobResult(ctx, entryState, result) {
 //                            `history.pushState`, `localStorage.setItem`, an
 //                            opaque call for the labels the TypeDB lists
 // `ctx.walk.fnStack`             functions currently being walked
-// `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source or
-//                            invalidated one: their call summaries are valid
-//                            for the job they were computed in only
+// `ctx.gens.jobSensitiveFns` functions whose walk read a mutable source:
+//                            their call summaries are valid for the job they
+//                            were computed in only. Functions that only
+//                            invalidate a source replay their `invDelta` via
+//                            summary `ctxSideEffects` instead.
 
 // Called by the worklist when a job starts.
 function beginJob(ctx, jobKey) {
@@ -545,7 +547,6 @@ function invalidateSource(ctx, label) {
   if (!g.jobInvalidated) g.jobInvalidated = new Set();
   if (!g.jobInvalidated.has(label)) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
   g.jobInvalidated.add(label);
-  markStackJobSensitive(ctx);
 }
 
 // --- Versions of symbolic object fields -------------------------------------

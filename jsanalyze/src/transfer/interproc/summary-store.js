@@ -243,6 +243,7 @@ function mergeCtxSideEffects(a, b) {
     jsonEscDelta: concatArr(a.jsonEscDelta, b.jsonEscDelta),
     jsonProtoEscDelta: concatArr(a.jsonProtoEscDelta, b.jsonProtoEscDelta),
     skDelta: concatArr(a.skDelta, b.skDelta),
+    invDelta: concatArr(a.invDelta, b.invDelta),
   };
 }
 
@@ -1020,7 +1021,7 @@ function storeCallSummary(args) {
           !cacheEntry.obsReplayList && !cacheEntry.hoistedRecency &&
           !cacheEntry.hasCanonKeyOwners && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
           (!ctxSideEffects || (!ctxSideEffects.pwDelta && !ctxSideEffects.jsonEscDelta &&
-            !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta))
+            !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta && !ctxSideEffects.invDelta))
         );
         if (!isPassCacheStore && (canStructReadOnly || canStructMutator) &&
             effThrownClean && !splitSummaries && !freshEnvSnapshot &&
