@@ -223,6 +223,41 @@ const tests = [
         'same-origin absolute fetch URL must collapse into self while keeping cross-origin: ' + JSON.stringify(policy['connect-src']));
     },
   },
+  {
+    name: 'csp: relative path/query prefixes lock to self while scheme-ambiguous prefixes remain wildcard',
+    fn: async () => {
+      const safeRel = await csp.derive({
+        'app.js': [
+          'var id = location.hash.slice(1);',
+          'fetch("vote?id=" + id + "&js=t");',
+          'fetch("api/v1/" + id);',
+          'fetch("./items/" + id);',
+          'fetch("?q=" + id);',
+          'var s = document.createElement("script");',
+          's.src = "chunks/" + id + ".js";',
+          'document.head.appendChild(s);',
+        ].join('\n'),
+      }, { contextUrl: 'https://site.example/page/' });
+      assertEqual(JSON.stringify(safeRel['connect-src']), JSON.stringify(["'self'"]),
+        'relative path/query dynamic fetches must lock to self: ' + JSON.stringify(safeRel['connect-src']));
+      assertEqual(JSON.stringify(safeRel['script-src']), JSON.stringify(["'self'"]),
+        'relative path dynamic script.src must lock to self without wildcard: ' + JSON.stringify(safeRel['script-src']));
+
+      // Adversarial unlocked prefixes that can still become cross-origin URLs MUST stay `*`.
+      const unlockedCases = [
+        'fetch("http" + location.hash.slice(1));',
+        'fetch("http:" + location.hash.slice(1));',
+        'fetch("https://cdn" + location.hash.slice(1));',
+        'fetch("//" + location.hash.slice(1));',
+        'fetch("\\\\" + location.hash.slice(1));',
+      ];
+      for (let i = 0; i < unlockedCases.length; i++) {
+        const pol = await csp.derive({ 'app.js': unlockedCases[i] }, { contextUrl: 'https://site.example/' });
+        assert(pol['connect-src'].includes('*'),
+          'unlocked prefix #' + i + ' must remain wildcard *: ' + JSON.stringify(pol['connect-src']));
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

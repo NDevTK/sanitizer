@@ -1208,6 +1208,27 @@ function extractLockedOriginFromPrefix(prefix, originOpts) {
     }
     return "'self'";
   }
+  // WHATWG URL §4.3 (scheme start / scheme / relative states): once `?`, `#`,
+  // or a non-leading `/`, `?`, `#` appears before any `:` or `\`, the parser
+  // enters relative state and can never change the base URL's origin regardless
+  // of any dynamic suffix (e.g. `vote?id=<*>`, `api/v1/<*>`, `./chunks/<*>`).
+  if (cleaned[0] === '?' || cleaned[0] === '#') {
+    if (originOpts && originOpts.baseHref) {
+      const resolved = originOf(cleaned, originOpts);
+      return resolved || "'self'";
+    }
+    return "'self'";
+  }
+  if (cleaned[0] !== '/' && cleaned[0] !== '\\') {
+    const delimIdx = cleaned.search(/[/?#:\\]/);
+    if (delimIdx > 0 && cleaned[delimIdx] !== ':' && cleaned[delimIdx] !== '\\') {
+      if (originOpts && originOpts.baseHref) {
+        const resolved = originOf(cleaned, originOpts);
+        return resolved || "'self'";
+      }
+      return "'self'";
+    }
+  }
   return null;
 }
 

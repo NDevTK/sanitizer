@@ -399,7 +399,7 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
         (part.escaped
           ? 'markup is parsed at run time with every untrusted piece HTML-escaped; '
           : 'value is not statically known: it is parsed at run time in the context of its parent element; ') +
-        'script elements, on* attributes, script-scheme URLs and srcdoc are removed',
+        'only safe allowlisted elements, attributes, and URL schemes are kept',
         detail);
     }
     if (part.escaped) {
