@@ -444,6 +444,10 @@ function trieForEachDiff(rootA, rootB, visitor) {
     const a = stack.pop();
     if (a === b) continue;
     if (!a) {
+      if (b.tag === TAG_LEAF) {
+        if (visitor(b.key, undefined, b.val) === false) return false;
+        continue;
+      }
       const sub = [b];
       while (sub.length > 0) {
         const n = sub.pop();
@@ -463,6 +467,10 @@ function trieForEachDiff(rootA, rootB, visitor) {
       continue;
     }
     if (!b) {
+      if (a.tag === TAG_LEAF) {
+        if (visitor(a.key, a.val, undefined) === false) return false;
+        continue;
+      }
       const sub = [a];
       while (sub.length > 0) {
         const n = sub.pop();
@@ -509,7 +517,77 @@ function trieForEachDiff(rootA, rootB, visitor) {
       }
       continue;
     }
-    // Mixed branch vs leaf / collision: collect keys of both subtrees and
+    if (a.tag === TAG_LEAF && b.tag === TAG_BRANCH) {
+      const aKey = a.key;
+      const aVal = a.val;
+      let matchedA = false;
+      const sub = [b];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === TAG_LEAF) {
+          if (n.key === aKey) {
+            matchedA = true;
+            if (aVal !== n.val && visitor(aKey, aVal, n.val) === false) return false;
+          } else {
+            if (visitor(n.key, undefined, n.val) === false) return false;
+          }
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            const ek = entries[i][0];
+            const ev = entries[i][1];
+            if (ek === aKey) {
+              matchedA = true;
+              if (aVal !== ev && visitor(aKey, aVal, ev) === false) return false;
+            } else {
+              if (visitor(ek, undefined, ev) === false) return false;
+            }
+          }
+        } else {
+          const ch = n.children;
+          for (let i = 0; i < ch.length; i++) sub.push(ch[i]);
+        }
+      }
+      if (!matchedA && visitor(aKey, aVal, undefined) === false) return false;
+      continue;
+    }
+    if (b.tag === TAG_LEAF && a.tag === TAG_BRANCH) {
+      const bKey = b.key;
+      const bVal = b.val;
+      let matchedB = false;
+      const sub = [a];
+      while (sub.length > 0) {
+        const n = sub.pop();
+        if (!n) continue;
+        if (n.tag === TAG_LEAF) {
+          if (n.key === bKey) {
+            matchedB = true;
+            if (n.val !== bVal && visitor(bKey, n.val, bVal) === false) return false;
+          } else {
+            if (visitor(n.key, n.val, undefined) === false) return false;
+          }
+        } else if (n.tag === TAG_COLLISION) {
+          const entries = n.entries;
+          for (let i = 0; i < entries.length; i++) {
+            const ek = entries[i][0];
+            const ev = entries[i][1];
+            if (ek === bKey) {
+              matchedB = true;
+              if (ev !== bVal && visitor(bKey, ev, bVal) === false) return false;
+            } else {
+              if (visitor(ek, ev, undefined) === false) return false;
+            }
+          }
+        } else {
+          const ch = n.children;
+          for (let i = 0; i < ch.length; i++) sub.push(ch[i]);
+        }
+      }
+      if (!matchedB && visitor(bKey, undefined, bVal) === false) return false;
+      continue;
+    }
+    // Mixed collision vs branch/collision: collect keys of both subtrees and
     // compare exact values in both roots.
     const keys = new Set();
     collectSubtreeKeys(a, keys);

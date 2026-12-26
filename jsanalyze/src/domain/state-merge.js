@@ -71,9 +71,14 @@ function throwsSubsume(bigger, smaller, db, ignoreAssumptions) {
   return true;
 }
 
+const EMPTY_FROZEN_OBJ_MAP = Object.freeze(Object.create(null));
+
 function hasFormulaRec(v) {
   if (!v) return false;
-  const stack = [v];
+  if (v.kind !== V.DISJUNCT) return formulaHasSym(v.formula);
+  if (formulaHasSym(v.formula)) return true;
+  if (!Array.isArray(v.variants)) return false;
+  const stack = v.variants.slice();
   while (stack.length > 0) {
     const cur = stack.pop();
     if (!cur) continue;
@@ -87,7 +92,9 @@ function hasFormulaRec(v) {
 
 function hasObjectRefRec(v) {
   if (!v) return false;
-  const stack = [v];
+  if (v.kind === V.OBJECT) return true;
+  if (v.kind !== V.DISJUNCT || !Array.isArray(v.variants)) return false;
+  const stack = v.variants.slice();
   while (stack.length > 0) {
     const cur = stack.pop();
     if (!cur) continue;
@@ -101,7 +108,9 @@ function hasObjectRefRec(v) {
 
 function hasClosureRec(v) {
   if (!v) return false;
-  const stack = [v];
+  if (v.kind === V.CLOSURE) return true;
+  if (v.kind !== V.DISJUNCT || !Array.isArray(v.variants)) return false;
+  const stack = v.variants.slice();
   while (stack.length > 0) {
     const cur = stack.pop();
     if (!cur) continue;
@@ -379,6 +388,14 @@ function tryMergeVariantStates(existing, incoming, opts) {
   const pcA = normPathKeyForMerge(existing.path);
   const pcB = normPathKeyForMerge(incoming.path);
   const samePath = (pcA === pcB);
+  const exThrows = existing.throws || EMPTY_THROWS;
+  const inThrows = incoming.throws || EMPTY_THROWS;
+  if (existing.dynIdx !== incoming.dynIdx && !sameDynIdxKeys(existing.dynIdx, incoming.dynIdx)) {
+    return reject('dynIdxKeys', null);
+  }
+  if (exThrows !== inThrows && exThrows.definite !== inThrows.definite && !samePath) {
+    return reject('throwsDefinitePath', null);
+  }
   let _compChecked = false;
   let _compResult = false;
   const isCompPaths = () => {
@@ -389,6 +406,9 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     return _compResult;
   };
+  if (!epochEquals(existing.mutationEpoch, incoming.mutationEpoch) && !samePath && !isCompPaths()) {
+    return reject('mutationEpoch', null);
+  }
   const canMultiMerge = () => !!(ctrlRegs && (samePath || isCompPaths()));
   const specialKeyBits = (v) => {
     if (!v || v.kind === V.BOTTOM) return 0;
@@ -682,13 +702,16 @@ function tryMergeVariantStates(existing, incoming, opts) {
         truthiness(va) === null && truthiness(vb) === null) {
       return true;
     }
-    if (va && vb && (leq(va, vb) || leq(vb, va))) {
-      const big = leq(va, vb) ? vb : va;
-      if (big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
-          !big.domCell && !big.boundCall && !big._promiseBox &&
-          !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
-          truthiness(big) === null) {
-        return true;
+    if (va && vb) {
+      const aLeB = leq(va, vb);
+      if (aLeB || leq(vb, va)) {
+        const big = aLeB ? vb : va;
+        if (big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
+            !big.domCell && !big.boundCall && !big._promiseBox &&
+            !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
+            truthiness(big) === null) {
+          return true;
+        }
       }
     }
     return false;
@@ -782,8 +805,6 @@ function tryMergeVariantStates(existing, incoming, opts) {
 
   // Account for differences in first-class `throws` and `mutationEpoch` fields
   // under the exact same relational-diff guard as live registers.
-  const exThrows = existing.throws || EMPTY_THROWS;
-  const inThrows = incoming.throws || EMPTY_THROWS;
   const canJoinPendingThrows = (va, vb) => {
     if (canJoinNonRelational(va, vb)) return true;
     return !!(samePath &&
@@ -837,9 +858,6 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (exThrows.may !== inThrows.may) {
       diffThrowsMay = true;
     }
-  }
-  if (!epochEquals(existing.mutationEpoch, incoming.mutationEpoch)) {
-    if (!samePath && !isCompPaths()) return reject('mutationEpoch', diffReg ? diffReg.key : null);
   }
 
   const sameExactFormula = (va, vb) => {
@@ -1257,8 +1275,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
             protos: present.protos,
             nullProto: present.nullProto,
             protoUnknown: false,
-            fields: Object.freeze(Object.create(null)),
-            meta: Object.freeze(Object.create(null)),
+            fields: EMPTY_FROZEN_OBJ_MAP,
+            meta: EMPTY_FROZEN_OBJ_MAP,
           });
           if (!ca) ca = emptyCell;
           if (!cb) cb = emptyCell;
@@ -1684,12 +1702,26 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
   }
 
+  let mergedDynIdx = existing.dynIdx || null;
+  let dynChanged = false;
+  if (existing.dynIdx !== incoming.dynIdx) {
+    const joinedD = joinDynIdx(existing.dynIdx, incoming.dynIdx, join, typeDB);
+    const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, typeDB) ||
+      !dynIdxLeq(existing.dynIdx, incoming.dynIdx, typeDB);
+    if (dynDiffers) {
+      if (totalDiffs >= 1 || pcA !== pcB) return reject('dynIdxDiff', null);
+      mergedDynIdx = joinedD;
+      dynChanged = true;
+    }
+  }
+
   let regsOwn = null;
-  let liveChanged = false;
+  let liveChanged = dynChanged;
+  const joinOptsWithDb = typeDB ? { typeDB } : null;
   const applyRegMerge = (entry) => {
-    if (leq(entry.vb, entry.va)) return;
-    const joined = join(entry.va, entry.vb);
-    if (!leq(joined, entry.va)) {
+    if (leq(entry.vb, entry.va, typeDB)) return;
+    const joined = join(entry.va, entry.vb, typeDB);
+    if (!leq(joined, entry.va, typeDB)) {
       if (!regsOwn) regsOwn = new Map();
       regsOwn.set(entry.key, joined);
       liveChanged = true;
@@ -1710,17 +1742,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let heapOwn = null;
   const applyFieldMerge = (entry) => {
     if (entry.isWholeCell) {
-      const nextCell = joinObject(entry.ca, entry.cb, existing.path, incoming.path, null, join);
-      if (!objectCellLeq(nextCell, entry.ca)) {
+      const nextCell = joinObject(entry.ca, entry.cb, existing.path, incoming.path, joinOptsWithDb, join);
+      if (!objectCellLeq(nextCell, entry.ca, typeDB)) {
         if (!heapOwn) heapOwn = new Map();
         heapOwn.set(entry.cellKey, nextCell);
         liveChanged = true;
       }
       return;
     }
-    if (leq(entry.vb, entry.va)) return;
-    const joined = join(entry.va, entry.vb);
-    if (!leq(joined, entry.va)) {
+    if (leq(entry.vb, entry.va, typeDB)) return;
+    const joined = join(entry.va, entry.vb, typeDB);
+    if (!leq(joined, entry.va, typeDB)) {
       if (!heapOwn) heapOwn = new Map();
       const baseCell = heapOwn.get(entry.cellKey) || entry.ca;
       const update = Object.create(null);
@@ -1736,8 +1768,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
   if (deadHeapMerges) {
     for (let i = 0; i < deadHeapMerges.length; i++) {
       const dm = deadHeapMerges[i];
-      const nextCell = joinObject(dm.ca, dm.cb, existing.path, incoming.path, null, join);
-      if (!objectCellLeq(nextCell, dm.ca)) {
+      const nextCell = joinObject(dm.ca, dm.cb, existing.path, incoming.path, joinOptsWithDb, join);
+      if (!objectCellLeq(nextCell, dm.ca, typeDB)) {
         if (!heapOwn) heapOwn = new Map();
         heapOwn.set(dm.cellKey, nextCell);
       }
@@ -1755,8 +1787,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
 
   let mergedThrows = exThrows;
   if (exThrows !== inThrows && (diffPending || diffMetaScalar || diffThrowsMay)) {
-    const joinedT = joinThrows(exThrows, inThrows, join, null);
-    if (!throwsLeq(joinedT, exThrows, null)) {
+    const joinedT = joinThrows(exThrows, inThrows, join, typeDB);
+    if (!throwsLeq(joinedT, exThrows, typeDB)) {
       mergedThrows = joinedT;
       liveChanged = true;
     }
@@ -1765,18 +1797,6 @@ function tryMergeVariantStates(existing, incoming, opts) {
   if (!epochLeq(incoming.mutationEpoch, mergedEpoch)) {
     mergedEpoch = joinEpochs(mergedEpoch, incoming.mutationEpoch);
     liveChanged = true;
-  }
-  let mergedDynIdx = existing.dynIdx || null;
-  if (existing.dynIdx !== incoming.dynIdx) {
-    if (!sameDynIdxKeys(existing.dynIdx, incoming.dynIdx)) return reject('dynIdxKeys', null);
-    const joinedD = joinDynIdx(existing.dynIdx, incoming.dynIdx, join, null);
-    const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, null) ||
-      !dynIdxLeq(existing.dynIdx, incoming.dynIdx, null);
-    if (dynDiffers) {
-      if (totalDiffs >= 1 || pcA !== pcB) return reject('dynIdxDiff', null);
-      mergedDynIdx = joinedD;
-      liveChanged = true;
-    }
   }
 
   return {
@@ -1987,7 +2007,8 @@ function valuePreservesSymFormula(a, b, alphaCtx) {
 function valuePreservesOpaqueTypes(a, b) {
   if (!a || a.kind === V.BOTTOM) return true;
   if (!b) return false;
-  if (b.kind === V.TOP) return true;
+  if (a === b || b.kind === V.TOP) return true;
+  if (a.kind !== V.OPAQUE && a.kind !== V.DISJUNCT) return true;
   const aVars = a.kind === V.DISJUNCT ? a.variants : [a];
   const bVars = b.kind === V.DISJUNCT ? b.variants : [b];
   let bOpaqueTypes = null;

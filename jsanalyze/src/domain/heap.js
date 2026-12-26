@@ -189,29 +189,21 @@ function cellWithMap(cell, mapName, key, value) {
     delete next.cwPrototype;
   }
   const frozenNext = Object.freeze(next);
-  if (!droppingCwSpecial) {
-    if (prev) {
-      const ph = _valueMapHashMemo.get(prev);
-      if (ph) {
-        let h1 = ph.h1;
-        let h2 = ph.h2;
-        let count = ph.count;
-        if (hadPrevKey) {
-          h1 = (h1 - mapEntryHash1(key, prevVal)) >>> 0;
-          h2 = (h2 - mapEntryHash2(key, prevVal)) >>> 0;
-        } else {
-          count++;
-        }
-        h1 = (h1 + mapEntryHash1(key, value)) >>> 0;
-        h2 = (h2 + mapEntryHash2(key, value)) >>> 0;
-        _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
+  if (!droppingCwSpecial && prev) {
+    const ph = _valueMapHashMemo.get(prev);
+    if (ph) {
+      let h1 = ph.h1;
+      let h2 = ph.h2;
+      let count = ph.count;
+      if (hadPrevKey) {
+        h1 = (h1 - mapEntryHash1(key, prevVal)) >>> 0;
+        h2 = (h2 - mapEntryHash2(key, prevVal)) >>> 0;
+      } else {
+        count++;
       }
-    } else {
-      _valueMapHashMemo.set(frozenNext, {
-        count: 1,
-        h1: mapEntryHash1(key, value),
-        h2: mapEntryHash2(key, value),
-      });
+      h1 = (h1 + mapEntryHash1(key, value)) >>> 0;
+      h2 = (h2 + mapEntryHash2(key, value)) >>> 0;
+      _valueMapHashMemo.set(frozenNext, { count, h1, h2 });
     }
   }
   const out = Object.assign({}, cell);
@@ -825,6 +817,21 @@ function joinObject(a, b, pathA, pathB, opts, combine) {
   return res;
 }
 
+function defaultBuiltinProtoOfCell(c) {
+  if (!c || c.isDomCell || c.classChain || c.builtinBase) return null;
+  if ((c.kind === 'Object' || c.kind === 'object') &&
+      (!c.typeName || c.typeName === 'Object' || c.typeName === 'object')) {
+    return 'builtin:Object.prototype';
+  }
+  if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
+    return 'builtin:Array.prototype';
+  }
+  if (c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean') {
+    return 'builtin:' + c.kind + '.prototype';
+  }
+  return null;
+}
+
 function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
   let fields = joinValueMap(a.fields, b.fields, pathA, pathB, opts, comb, isWidening, db, true);
   const kind = a.kind || b.kind;
@@ -917,58 +924,55 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
     cell.meta = Object.freeze(nextMeta);
     sameAsA = false;
   }
-  const defaultBuiltinProto = (c) => {
-    if (!c || c.isDomCell || c.classChain || c.builtinBase) return null;
-    if ((c.kind === 'Object' || c.kind === 'object') &&
-        (!c.typeName || c.typeName === 'Object' || c.typeName === 'object')) {
-      return 'builtin:Object.prototype';
+  if (!a.protoUnknown && !b.protoUnknown && !a.protos && !b.protos &&
+      a.proto === b.proto && !!a.nullProto === !!b.nullProto) {
+    if (a.proto !== undefined) {
+      cell.proto = a.proto;
+      if (a.proto === null) cell.nullProto = true;
+    } else if (a.nullProto) {
+      cell.proto = null;
+      cell.nullProto = true;
     }
-    if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
-      return 'builtin:Array.prototype';
+  } else {
+    const pa = cellProtos(a);
+    const pb = cellProtos(b);
+    const protoSet = new Set();
+    for (let i = 0; i < pa.length; i++) protoSet.add(pa[i]);
+    for (let i = 0; i < pb.length; i++) protoSet.add(pb[i]);
+    const aDefault = pa.length === 0 && !a.protoUnknown;
+    const bDefault = pb.length === 0 && !b.protoUnknown;
+    let aDefaultUnknown = false;
+    let bDefaultUnknown = false;
+    if (protoSet.size > 0 || a.protoUnknown || b.protoUnknown) {
+      if (aDefault) {
+        const defA = defaultBuiltinProtoOfCell(a);
+        if (defA) protoSet.add(defA);
+        else aDefaultUnknown = true;
+      }
+      if (bDefault) {
+        const defB = defaultBuiltinProtoOfCell(b);
+        if (defB) protoSet.add(defB);
+        else bDefaultUnknown = true;
+      }
     }
-    if (c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean') {
-      return 'builtin:' + c.kind + '.prototype';
+    const protoUnknown = !!(a.protoUnknown || b.protoUnknown || aDefaultUnknown || bDefaultUnknown);
+    const protoMayHaveAccessors = !!((a.protoUnknown && a.protoMayHaveAccessors !== false) ||
+      (b.protoUnknown && b.protoMayHaveAccessors !== false));
+    applyProtoSet(cell, protoSet, protoUnknown, protoMayHaveAccessors);
+    const hasUnboundedUnknownProto = protoUnknown && (
+      (a.protoUnknown && !(a.meta && a.meta.protoOpaque)) ||
+      (b.protoUnknown && !(b.meta && b.meta.protoOpaque)) ||
+      aDefaultUnknown || bDefaultUnknown
+    );
+    if (hasUnboundedUnknownProto && cell.meta && hasOwnProp(cell.meta, 'protoOpaque')) {
+      const nextMeta = Object.assign(Object.create(null), cell.meta);
+      delete nextMeta.protoOpaque;
+      if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
+      else delete cell.meta;
+      sameAsA = false;
     }
-    return null;
-  };
-  const pa = cellProtos(a);
-  const pb = cellProtos(b);
-  const protoSet = new Set();
-  for (let i = 0; i < pa.length; i++) protoSet.add(pa[i]);
-  for (let i = 0; i < pb.length; i++) protoSet.add(pb[i]);
-  const aDefault = pa.length === 0 && !a.protoUnknown;
-  const bDefault = pb.length === 0 && !b.protoUnknown;
-  let aDefaultUnknown = false;
-  let bDefaultUnknown = false;
-  if (protoSet.size > 0 || a.protoUnknown || b.protoUnknown) {
-    if (aDefault) {
-      const defA = defaultBuiltinProto(a);
-      if (defA) protoSet.add(defA);
-      else aDefaultUnknown = true;
-    }
-    if (bDefault) {
-      const defB = defaultBuiltinProto(b);
-      if (defB) protoSet.add(defB);
-      else bDefaultUnknown = true;
-    }
+    if (sameAsA && !cellProtosEqual(a, cell)) sameAsA = false;
   }
-  const protoUnknown = !!(a.protoUnknown || b.protoUnknown || aDefaultUnknown || bDefaultUnknown);
-  const protoMayHaveAccessors = !!((a.protoUnknown && a.protoMayHaveAccessors !== false) ||
-    (b.protoUnknown && b.protoMayHaveAccessors !== false));
-  applyProtoSet(cell, protoSet, protoUnknown, protoMayHaveAccessors);
-  const hasUnboundedUnknownProto = protoUnknown && (
-    (a.protoUnknown && !(a.meta && a.meta.protoOpaque)) ||
-    (b.protoUnknown && !(b.meta && b.meta.protoOpaque)) ||
-    aDefaultUnknown || bDefaultUnknown
-  );
-  if (hasUnboundedUnknownProto && cell.meta && hasOwnProp(cell.meta, 'protoOpaque')) {
-    const nextMeta = Object.assign(Object.create(null), cell.meta);
-    delete nextMeta.protoOpaque;
-    if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
-    else delete cell.meta;
-    sameAsA = false;
-  }
-  if (sameAsA && !cellProtosEqual(a, cell)) sameAsA = false;
   if (a.classChain && b.classChain && classChainsEqual(a.classChain, b.classChain)) {
     cell.classChain = a.classChain;
   } else if (a.classChain && !b.classChain) {
@@ -1082,7 +1086,8 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
   const trackFields = !cell.isDomCell &&
     (MAYBE_ABSENT_FIELD_KINDS.has(cell.kind) ||
      MAYBE_ABSENT_FIELD_KINDS.has(a.kind) || MAYBE_ABSENT_FIELD_KINDS.has(b.kind));
-  if (trackFields && cell.fields) {
+  if (trackFields && cell.fields &&
+      !(a.fields === b.fields && !a.maybeAbsentFields && !b.maybeAbsentFields)) {
     const mergedMAF = new Set();
     const isArr = cell.kind === 'Array' || a.kind === 'Array' || b.kind === 'Array';
     for (const k in cell.fields) {
@@ -1255,31 +1260,20 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
   if (ca.protoUnknown && !cb.protoUnknown) return false;
   if (ca.protoUnknown && ca.protoMayHaveAccessors !== false && cb.protoMayHaveAccessors === false) return false;
   if (cb.nullProto && !ca.nullProto) return false;
-  const defaultBuiltinProto = (c) => {
-    if (!c || c.isDomCell || c.classChain || c.builtinBase) return null;
-    if ((c.kind === 'Object' || c.kind === 'object') &&
-        (!c.typeName || c.typeName === 'Object' || c.typeName === 'object')) {
-      return 'builtin:Object.prototype';
+  if (!(!ca.protoUnknown && !cb.protoUnknown && !ca.protos && !cb.protos &&
+      ca.proto === cb.proto && !!ca.nullProto === !!cb.nullProto)) {
+    const pa = cellProtos(ca);
+    const pb = cellProtos(cb);
+    const aDefault = pa.length === 0 && !ca.protoUnknown;
+    const bDefault = pb.length === 0 && !cb.protoUnknown;
+    const defB = bDefault ? defaultBuiltinProtoOfCell(cb) : null;
+    if (aDefault && !bDefault && !cb.protoUnknown) {
+      const defA = defaultBuiltinProtoOfCell(ca);
+      if (!defA || !cellHasProto(cb, defA)) return false;
     }
-    if ((c.kind === 'Array' || c.kind === 'array') && (!c.typeName || c.typeName === 'Array')) {
-      return 'builtin:Array.prototype';
+    for (let i = 0; i < pa.length; i++) {
+      if (!cellHasProto(cb, pa[i]) && !(bDefault && defB && pa[i] === defB)) return false;
     }
-    if (c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean') {
-      return 'builtin:' + c.kind + '.prototype';
-    }
-    return null;
-  };
-  const pa = cellProtos(ca);
-  const pb = cellProtos(cb);
-  const aDefault = pa.length === 0 && !ca.protoUnknown;
-  const bDefault = pb.length === 0 && !cb.protoUnknown;
-  const defB = bDefault ? defaultBuiltinProto(cb) : null;
-  if (aDefault && !bDefault && !cb.protoUnknown) {
-    const defA = defaultBuiltinProto(ca);
-    if (!defA || !cellHasProto(cb, defA)) return false;
-  }
-  for (let i = 0; i < pa.length; i++) {
-    if (!cellHasProto(cb, pa[i]) && !(bDefault && defB && pa[i] === defB)) return false;
   }
   if (cb.frozen && !ca.frozen) return false;
   if (cb.sealed && !ca.sealed) return false;
@@ -1341,7 +1335,7 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
   }
   const trackFields = !ca.isDomCell && !cb.isDomCell &&
     (MAYBE_ABSENT_FIELD_KINDS.has(ca.kind) || MAYBE_ABSENT_FIELD_KINDS.has(cb.kind));
-  if (trackFields) {
+  if (trackFields && !(ca.fields === cb.fields && !ca.maybeAbsentFields && !cb.maybeAbsentFields)) {
     const isArr = ca.kind === 'Array' || cb.kind === 'Array';
     if (ca.maybeAbsentFields) {
       for (const k of ca.maybeAbsentFields) {
