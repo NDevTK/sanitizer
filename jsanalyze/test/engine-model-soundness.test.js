@@ -1260,6 +1260,34 @@ const tests = [
       await expectFlow('Object.prototype.p = 1; var x = Number(' + T + '); var out = []; for (var k in Object(x)) out.push(k); if (out.length > 0) { ' + SINK + ' }');
     },
   },
+  {
+    name: 'E18: writing textContent/innerText on non-element globalBuiltinCell targets does not insert undefined heap keys or crash',
+    fn: async () => {
+      // Writing `textContent` on a global/builtin object whose cell comes from
+      // `globalBuiltinCell` (no `variant.domCell`) must not call `writeHeapField(..., undefined, 'innerHTML', ...)`
+      // nor crash `overlaysDelta` / `classifyDelta` at function exit.
+      const code =
+        'function f(cond) {\n' +
+        '  if (cond) {\n' +
+        '    Object.prototype.textContent = "safe";\n' +
+        '    Array.prototype.innerText = "safe";\n' +
+        '  }\n' +
+        '  var d = document.createElement("div");\n' +
+        '  d.textContent = ' + T + ';\n' +
+        '  return d.innerHTML;\n' +
+        '}\n' +
+        'document.body.innerHTML = f(location.search.length > 0);\n';
+      const t = await analyze(code);
+      assertEqual(t.partial, false, 'walk must complete cleanly without worklist error');
+      assertEqual(t.warnings.length, 0, 'zero warnings expected, got: ' + JSON.stringify(t.warnings));
+      // Element `d.textContent = location.hash` still HTML-escapes `&`, `<`, `>` into `d.innerHTML`.
+      const flows = query.taintFlows(t);
+      assertEqual(flows.length, 1, 'escaped innerHTML flow still recorded with text-serialization facts');
+      const san = flows[0].sinkValue && flows[0].sinkValue.sanitizedFor || [];
+      assert(san.includes('!<') && san.includes('!>') && san.includes('&ent'),
+        'textContent->innerHTML escaping facts on real element preserved: ' + JSON.stringify(san));
+    },
+  },
 ];
 
 module.exports = { tests };

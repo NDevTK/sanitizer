@@ -1440,7 +1440,10 @@ function createSetProp(deps, hooks) {
           // escapes `&`, `<`, `>` ONLY on normal elements — does NOT escape `"` or `'`,
           // and does NOT escape AT ALL on raw-text / script-data elements (`style`,
           // `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`, `noscript`).
-          if ((propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
+          // Only DOM elements carrying a `domCell` serialize textContent into innerHTML
+          // (never builtin prototypes or non-element globals via `globalBuiltinCell`).
+          if (typeof variant.domCell === 'string' &&
+              (propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
             if (isTrackedDomSubtreeCell(writeDomCell)) {
               newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc, ctx);
             }
