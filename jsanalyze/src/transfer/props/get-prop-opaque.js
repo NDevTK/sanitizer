@@ -62,8 +62,8 @@ function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
     domStateFallbackRead, formulaForValue, hasOwn, isTrackedDomSubtreeCell,
-    iteratedElementTypeForValue, parentScopeFromSym, readTypeToSort,
-    recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+    iteratedElementTypeForValue, parentScopeFromSym, readTrackedDomSubtreeHtml,
+    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
   } = deps;
   const {
     builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId,
@@ -429,7 +429,8 @@ function createGetPropOpaque(deps, hooks) {
         // A sub-object of a tracked element (`el.dataset`) is
         // itself tracked, keyed by the receiver's cell plus the
         // property name.
-        const isDocSingleton = desc.domIdentity === 'singleton' && obj.typeName === 'Document';
+        const isDocSingleton = desc.domIdentity === 'singleton' &&
+          (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document'));
         const derivedCell = (desc.domIdentity && (!isDocSingleton || obj.domCell === 'dom:global:document'))
           ? domCellKey(desc.domIdentity, obj.typeName, instr.propName,
               null, obj.domCell)
@@ -458,7 +459,7 @@ function createGetPropOpaque(deps, hooks) {
         if (isDocSingleton && typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:')) {
           let dv = D.withDomCell(
             D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels),
-            'celchild:detached'
+            'celchild:ext:detached'
           );
           if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
           return dv;
@@ -590,14 +591,13 @@ function createGetPropOpaque(deps, hooks) {
           let detachedChildCell = null;
           if (obj.domCell) {
             if (isTrackedDomSubtreeCell(obj.domCell)) {
+              subDh = readTrackedDomSubtreeHtml(state, obj);
               const tc = D.overlayGetStruct(state.heap, obj.domCell);
-              D.noteAuxMetaRead(state.heap, obj.domCell, D.AUX_META_DOM_SUBTREE);
-              const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
-              if (sub && sub.domHtml) subDh = sub.domHtml;
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
                 detachedChildCell = 'celchild:' + obj.domCell;
               }
             } else if (obj.domCell.startsWith('celchild:')) {
+              subDh = readTrackedDomSubtreeHtml(state, obj);
               const rootId = obj.domCell.startsWith('celchild:cel:')
                 ? obj.domCell.slice('celchild:'.length)
                 : obj.domCell;
@@ -640,18 +640,65 @@ function createGetPropOpaque(deps, hooks) {
              instr.propName === 'global' || instr.propName === 'globalThis')) {
           return D.withDomCell(v, 'dom:global:window');
         }
+        const isMainDocNode = (o) => !!(o && o.kind === D.V.OPAQUE && (
+          o.domMainDoc === true ||
+          (o.domCell && (
+            o.domCell === 'dom:Document.body' ||
+            o.domCell === 'dom:Document.head' ||
+            o.domCell === 'dom:Document.documentElement' ||
+            o.domCell === 'celchild:detached' ||
+            o.domCell.startsWith('dom:getElementById(') ||
+            o.domCell.startsWith('dom:querySelector(') ||
+            (o.domCell.startsWith('cel:') && !o.domCell.startsWith('cel:ext:')) ||
+            (o.domCell.startsWith('celchild:cel:') && !o.domCell.startsWith('celchild:cel:ext:'))
+          ))
+        ));
+        const extDocAdoptedCell = state && state.heap
+          ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted')
+          : null;
+        const extDocAdopted = !!(extDocAdoptedCell && extDocAdoptedCell.fields && extDocAdoptedCell.fields.extDocAdopted);
         if (instr.propName === 'ownerDocument' && resultType === 'Document') {
           if (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) {
             return D.concrete(null, 'null', loc);
           }
-          if (obj.domCell &&
-              (obj.domCell === 'dom:Document.body' || obj.domCell === 'dom:Document.head' ||
-               obj.domCell === 'dom:Document.documentElement' ||
-               obj.domCell.startsWith('dom:getElementById(') ||
-               obj.domCell.startsWith('dom:querySelector(') ||
-               (obj.domCell.startsWith('cel:') && !obj.domCell.startsWith('cel:ext:')) ||
-               (obj.domCell.startsWith('celchild:cel:') && !obj.domCell.startsWith('celchild:cel:ext:')))) {
+          if (!extDocAdopted && isMainDocNode(obj)) {
             return D.withDomCell(v, 'dom:global:document');
+          }
+        }
+        // WHATWG DOM §4.2.2 / §4.4: every node reachable via tree traversal
+        // from a node in `dom:global:document` shares the same node document
+        // (until a cross-document adoption/insertion marks `extDocAdopted`).
+        if (!extDocAdopted && instr.propName === 'parentNode' && resultType === 'Node') {
+          if (obj.domCell === 'dom:Document.documentElement') {
+            return D.disjunct([
+              D.withDomCell(D.opaque(chainIds, 'Document', loc, resultLabels), 'dom:global:document'),
+              D.concrete(null, 'null', loc),
+            ], loc);
+          }
+          if (isMainDocNode(obj)) {
+            return D.disjunct([
+              Object.freeze(Object.assign({}, v, { domMainDoc: true })),
+              D.withDomCell(D.opaque(chainIds, 'Document', loc, resultLabels), 'dom:global:document'),
+              D.concrete(null, 'null', loc),
+            ], loc);
+          }
+        }
+        if (!extDocAdopted && !v.domCell && (
+            instr.propName === 'parentElement' || instr.propName === 'offsetParent' ||
+            instr.propName === 'host' ||
+            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+            instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
+            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
+            instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+            instr.propName === 'childNodes' || instr.propName === 'children')) {
+          const fromMainDoc = isMainDocNode(obj) ||
+            (obj.domCell === 'dom:global:document' && (
+              instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+              instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
+              instr.propName === 'childNodes' || instr.propName === 'children'
+            ));
+          if (fromMainDoc) {
+            v = Object.freeze(Object.assign({}, v, { domMainDoc: true }));
           }
         }
         if (desc.nullable === true) {
@@ -760,7 +807,15 @@ function createGetPropOpaque(deps, hooks) {
         const elemType = iteratedElementTypeForValue(ctx, obj);
         if (elemType) {
           let ev = D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
-          if (obj.domHtml) ev = Object.freeze(Object.assign({}, ev, { domHtml: obj.domHtml }));
+          const colEx = {};
+          let hasColEx = false;
+          if (obj.domHtml) { colEx.domHtml = obj.domHtml; hasColEx = true; }
+          if (obj.domMainDoc && (elemType === 'Node' || elemType === 'Element' || elemType === 'HTMLElement' ||
+              D.typeChainIncludes(db, elemType, 'Node'))) {
+            colEx.domMainDoc = true;
+            hasColEx = true;
+          }
+          if (hasColEx) ev = Object.freeze(Object.assign({}, ev, colEx));
           return ev;
         }
       }
@@ -844,6 +899,91 @@ function createGetPropOpaque(deps, hooks) {
             }
             if (!clobbered && !hasUntrackedDomWrite()) {
               return D.concrete(undefined, undefined, loc);
+            }
+          }
+        }
+        // WHATWG HTML §8.1.7.2 (`GlobalEventHandlers` / `WindowEventHandlers`):
+        // Event handler IDL attributes (`on*`) on `Node`, `Document`, and `Window`
+        // default to `null` (when declared on the WebIDL interface) or `undefined`
+        // (for non-IDL/custom event names like `onshow`/`onbsTransitionEnd`) unless
+        // assigned via JS (`domCellRead` / prototype / untracked write), backed by
+        // an inline `on*` HTML content attribute, or clobbered by a named element
+        // on a named-property interface (`Window` / `Document` / `HTMLFormElement`).
+        if (!ownCellUnknown &&
+            typeof instr.propName === 'string' && /^on[a-zA-Z][a-zA-Z0-9_-]*$/.test(instr.propName) &&
+            !(obj.labels && obj.labels.size > 0) &&
+            ctx && ctx.closedWorld !== false &&
+            !builtinProtoHasUnknown(state, 'Object')) {
+          const isOnTarget = obj.typeName === 'Window' || obj.typeName === 'Document' ||
+            obj.typeName === 'Node' ||
+            D.typeChainIncludes(db, obj.typeName, 'Node') ||
+            D.typeChainIncludes(db, obj.typeName, 'Document');
+          const domIdx = isOnTarget ? ctx.htmlDomIndex : null;
+          const hasUnloadedExt = !!(isOnTarget && ctx.externalScripts &&
+            ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt &&
+              !(obj.typeName === 'Window' && globalVarAliasGap(ctx, instr.propName))) {
+            const propLower = instr.propName.toLowerCase();
+            const isLowerOn = instr.propName === propLower;
+            const mayHaveNamedProp = obj.typeName === 'Window' || obj.typeName === 'Document' ||
+              obj.typeName === 'HTMLFormElement' || obj.typeName === 'HTMLEmbedElement' ||
+              obj.typeName === 'HTMLObjectElement' || obj.typeName === 'Node' ||
+              obj.typeName === 'Element' || obj.typeName === 'HTMLElement';
+            let clobbered = false;
+            if (mayHaveNamedProp) {
+              const dirtyNamed = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*') : null;
+              if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) clobbered = true;
+              if (!clobbered && state && state.heap) {
+                const dirtyStruct = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+                const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
+                if (namedKey && cwKeyCouldMatchProp(namedKey, instr.propName)) clobbered = true;
+              }
+              if (!clobbered && domIdx.byName && domIdx.byName.has(instr.propName)) {
+                if (obj.typeName === 'Document') {
+                  for (const t of domIdx.byName.get(instr.propName)) {
+                    if (DOC_NAMED_BY_NAME_TAGS.has(t)) { clobbered = true; break; }
+                  }
+                } else {
+                  clobbered = true;
+                }
+              }
+              if (!clobbered && domIdx.byId && domIdx.byId.has(instr.propName)) {
+                if (obj.typeName === 'Document') {
+                  for (const t of domIdx.byId.get(instr.propName)) {
+                    if (DOC_NAMED_BY_ID_TAGS.has(t)) { clobbered = true; break; }
+                  }
+                } else {
+                  clobbered = true;
+                }
+              }
+            }
+            let hasInlineOn = false;
+            if (!clobbered && isLowerOn) {
+              const idMatch = obj.domCell ? /^dom:getElementById\(([^()]+)\)$/.exec(obj.domCell) : null;
+              const staticAttrs = idMatch ? staticDomAttrsForId(ctx, state, idMatch[1]) : null;
+              if (staticAttrs) {
+                for (let ai = 0; ai < staticAttrs.length; ai++) {
+                  if (staticAttrs[ai] && staticAttrs[ai].name === propLower) {
+                    hasInlineOn = true;
+                    break;
+                  }
+                }
+              } else {
+                if (domIdx.allAttrNames && domIdx.allAttrNames.has(propLower)) hasInlineOn = true;
+                if (!hasInlineOn && state && state.heap) {
+                  const dirtyOnAll = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'onAttr:*');
+                  if (dirtyOnAll && dirtyOnAll.fields && dirtyOnAll.fields['onAttr:*']) hasInlineOn = true;
+                }
+                if (!hasInlineOn && state && state.heap) {
+                  const dirtyOnProp = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'onAttr:' + propLower);
+                  if (dirtyOnProp && dirtyOnProp.fields && dirtyOnProp.fields['onAttr:' + propLower]) hasInlineOn = true;
+                }
+              }
+            }
+            if (!clobbered && !hasInlineOn && !hasUntrackedDomWrite()) {
+              return isLowerOn
+                ? D.disjunct([D.concrete(null, 'null', loc), D.concrete(undefined, undefined, loc)], loc)
+                : D.concrete(undefined, undefined, loc);
             }
           }
         }

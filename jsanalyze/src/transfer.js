@@ -1534,8 +1534,10 @@ const {
   'isClosedShapeCell', 'writeHeapField', 'writeHeapMeta', 'domPoolWrite',
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
-  'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
-  'invalidateAllCelDomSubtreeHtml', 'isDetachedCelCell', 'markDomDocDirty',
+  'domSubtreeMutateCell', 'domSubtreeClearChild', 'domSubtreeLinkChild',
+  'readTrackedDomSubtreeHtml', 'domHtmlOfNodeValue',
+  'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
+  'isDetachedCelCell', 'markDomDocDirty',
   'attachDomSubtreeNamedEffects', 'isStaticDocQueryEmpty', 'markDomAttrsDirty',
 ])));
 
@@ -1581,7 +1583,8 @@ const {
   'writeHeapField', 'writeHeapMeta', 'isDomStateHolder',
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
-  'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'invalidateAllCelDomSubtreeHtml',
+  'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'domSubtreeClearChild',
+  'readTrackedDomSubtreeHtml', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
   'staticDomAttrsForId', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',

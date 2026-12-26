@@ -119,6 +119,11 @@ function createObjectKeysEntries(deps, descHelpers) {
                           const prevCw = D.cellMeta(tc, 'computedWrite');
                           const nextCw = prevCw ? D.join(prevCw, srcCw) : srcCw;
                           const cwMeta = { computedWrite: nextCw };
+                          if (tc.meta) {
+                            for (const mk in tc.meta) {
+                              if (mk.startsWith('sk:')) cwMeta[mk] = D.join(tc.meta[mk], srcCw);
+                            }
+                          }
                           if (D.cellMeta(sc, 'definedOwnProto')) {
                             cwMeta.definedOwnProto = D.concrete(true, 'boolean', loc);
                           }

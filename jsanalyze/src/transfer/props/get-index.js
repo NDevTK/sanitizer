@@ -1755,6 +1755,17 @@ function createGetIndex(deps, hooks) {
             return D.setReg(state, instr.dest, D.joinMany(taCollected, ctx.typeDB));
           }
         }
+        if (key && key.singletonKeyId && ctx && ctx.alloc &&
+            !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId) &&
+            (cell.kind === 'Object' || cell.kind === 'object') &&
+            !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'widened') &&
+            !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'hasAccessor') &&
+            !(cell.getters && Object.keys(cell.getters).length > 0)) {
+          const skVal = D.cellMeta(cell, 'sk:' + key.singletonKeyId);
+          if (skVal && skVal.kind !== D.V.BOTTOM) {
+            return D.setReg(state, instr.dest, skVal);
+          }
+        }
         const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         const readKeyPat = strPatternOfKey(key);
         const collected = [];

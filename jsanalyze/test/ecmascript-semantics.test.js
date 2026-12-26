@@ -1085,6 +1085,36 @@ const tests = [
       assertEqual(r6.taintFlows.length, 0);
     },
   },
+
+  {
+    name: 'Plain JS Object singleton dynamic key (sk:*) strong read/write and coherence under concrete write, delete, Object.assign, and opaque call',
+    async fn() {
+      // 1. Precision: expando written to plain object reads back strongly without undefined.
+      const r1 = await analyze(`
+        var exp = "jQuery" + ("" + Math.random()).replace(/\\D/g, "");
+        var ev = { type: "show" };
+        ev[exp] = true;
+        if (!ev[exp]) eval(location.hash.slice(1));
+      `, { z3: false, closedWorld: true });
+      assertEqual(r1.taintFlows.length, 0, 'strong sk:* read on plain JS object must prove ev[exp] === true');
+
+      // 2. Soundness under overlapping concrete write / delete / Object.assign / opaque call.
+      const r2 = await analyze(`
+        var raw = location.hash.slice(1);
+        var exp = "jQuery" + ("" + Math.random()).replace(/\\D/g, "");
+        var o1 = {}; o1[exp] = true; delete o1[exp];
+        if (!o1[exp]) eval(raw);
+        var o2 = {}; o2[exp] = true; unknownMutator(o2);
+        if (!o2[exp]) eval(raw);
+        var o3 = {}; o3[exp] = true;
+        var src = {}; src[window.dynKey] = false;
+        Object.assign(o3, src);
+        if (!o3[exp]) eval(raw);
+      `, { z3: false, closedWorld: true });
+      assertEqual(r2.taintFlows.length, 3,
+        'delete, opaque call, and Object.assign computedWrite must invalidate/join plain-object sk:* soundly');
+    },
+  },
 ];
 
 module.exports = { tests };

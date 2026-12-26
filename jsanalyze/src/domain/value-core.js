@@ -531,6 +531,7 @@ function singleVariantKey(v) {
           : '') +
         (v.domHtml ? ':DH[' + v.domHtml.key + ']' : '') +
         (v.domEmpty ? ':DE' : '') +
+        (v.domMainDoc ? ':DM' : '') +
         (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '');
       if (v.labels && v.labels.size > 0) {
         return base + ':L[' + Array.from(v.labels).sort().join(',') + ']';
@@ -839,8 +840,9 @@ function valueFingerprint(root, ignoreAssumptions) {
           : '';
         const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
         const dePart = v.domEmpty ? ':DE' : '';
+        const dmPart = v.domMainDoc ? ':DM' : '';
         const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {

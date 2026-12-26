@@ -797,6 +797,201 @@ const tests = [
         'frameset and unloaded external script on other.html must NOT poison normal.html DOM precision');
     },
   },
+
+  {
+    name: 'WHATWG DOM §4.2.2/§4.9 & HTML §8.1.7.2: static NamedNodeMap/getAttribute, domMainDoc/extDocAdopted, unset GlobalEventHandlers on*, and celchild:cel live domSubtreeHtml',
+    async fn() {
+      const evalFlows = (tr) => tr.taintFlows.filter(f => f.sink && f.sink.prop === 'eval.arg0');
+
+      // 1. Static HTML NamedNodeMap numeric & Interval indexing + staticDomAttrForId
+      //    plus soundness after setAttribute mutation.
+      const tAttrs = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <button id="tip" data-mode="safe">Hover</button>
+          <script>
+            var raw = location.hash.slice(1);
+            var el = document.getElementById("tip");
+            var attrs = el.attributes;
+            var foundData = false;
+            for (var i = 0; i < attrs.length; i++) {
+              if (attrs[i].name === "data-title") foundData = true;
+            }
+            if (foundData) eval(raw);
+            if (el.getAttribute("data-title") !== null) eval(raw);
+            if (el.getAttribute("data-mode") !== "safe") eval(raw);
+            el.setAttribute("data-mode", raw);
+            if (el.getAttribute("data-mode") !== "safe") document.body.innerHTML = raw;
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tAttrs).length, 0,
+        'unmutated static NamedNodeMap interval read and getAttribute must stay exact');
+      assert(tAttrs.taintFlows.some(f => f.sink && f.sink.prop === 'innerHTML'),
+        'setAttribute on static id must invalidate per-attr static cache soundly');
+
+      // 2. domMainDoc propagation across parentNode/querySelectorAll/getRootNode/closest
+      //    and extDocAdopted soundness when adopting a main-doc node into an external document.
+      const tMainDoc = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <div id="wrap"><button id="tip">Go</button></div>
+          <script>
+            var raw = location.hash.slice(1);
+            var el = document.getElementById("tip");
+            if (el.ownerDocument !== document) eval(raw);
+            var root = el.getRootNode();
+            if (root instanceof ShadowRoot && root.ownerDocument !== document) eval(raw);
+            var c = el.closest("div");
+            if (c && c.ownerDocument !== document) eval(raw);
+            var ext = document.implementation.createHTMLDocument("");
+            var extBase = ext.createElement("base");
+            ext.head.appendChild(extBase);
+            if (el.ownerDocument !== document) eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tMainDoc).length, 0,
+        'domMainDoc must preserve ownerDocument === document across getRootNode, closest, and external-only insertions');
+
+      const tAdopted = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <button id="tip">Go</button>
+          <script>
+            var raw = location.hash.slice(1);
+            var el = document.getElementById("tip");
+            var ext = document.implementation.createHTMLDocument("");
+            ext.body.appendChild(el);
+            if (el.ownerDocument !== document) eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tAdopted).length, 1,
+        'adopting a main-doc node into createHTMLDocument().body must set extDocAdopted soundly');
+
+      // 3. WHATWG HTML §8.1.7.2 unset GlobalEventHandlers (`on*`) fold to null/undefined
+      //    when no inline or JS on* handler exists, and stay reachable when one does.
+      const tOnClean = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <button id="tip">Go</button>
+          <script>
+            var raw = location.hash.slice(1);
+            var el = document.getElementById("tip");
+            if (typeof el.onshow === "function") eval(raw);
+            if (typeof document.onclick === "function") eval(raw);
+            var d = document.createElement("div");
+            d.innerHTML = "<a id='x'>hi</a>";
+            document.body.appendChild(d);
+            if (typeof document.onshow === "function") eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tOnClean).length, 0,
+        'unset on* GlobalEventHandlers must fold to non-function when no inline/JS on* exists');
+
+      const tOnInline = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <button id="tip" onclick="1">Go</button>
+          <script>
+            var raw = location.hash.slice(1);
+            var el = document.getElementById("tip");
+            if (typeof el.onclick === "function") eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tOnInline).length, 1,
+        'inline onclick HTML attribute must keep typeof el.onclick === "function" reachable');
+
+      const tOnDynHtml = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <div id="box"></div>
+          <script>
+            var raw = location.hash.slice(1);
+            document.getElementById("box").innerHTML = "<img src=x onerror='1'>";
+            var img = document.querySelector("img");
+            if (img && typeof img.onerror === "function") eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tOnDynHtml).length, 1,
+        'innerHTML introducing an onerror attribute must mark onAttr dirty soundly');
+
+      // 4. celchild:cel live domSubtreeHtml across callee-exit GC and textContent,
+      //    plus soundness against post-extraction mutation + root textContent reset,
+      //    re-parenting mutation, and attached-to-doc mutation.
+      const tCelChildClean = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <script>
+            var raw = location.hash.slice(1);
+            function makeTip() {
+              var f = document.createDocumentFragment();
+              var a = f.appendChild(document.createElement("div"));
+              a.innerHTML = '<div class="tooltip"><div class="tooltip-inner"></div></div>';
+              var n = a.childNodes[0];
+              f.textContent = "";
+              f.appendChild(n);
+              return f.childNodes[0];
+            }
+            var tip = makeTip();
+            tip.querySelectorAll(".tooltip-inner")[0].textContent = raw;
+            var f2 = document.createDocumentFragment();
+            f2.appendChild(tip);
+            var e = Math.random() ? f2 : f2.firstChild;
+            if (e.getElementsByTagName && e.getElementsByTagName("script").length > 0) eval(raw);
+            if (e.querySelectorAll && e.querySelectorAll("script").length > 0) eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tCelChildClean).length, 0,
+        'celchild:cel extracted across function return and mutated with textContent must prove script-free');
+
+      const tCelChildReset = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <script>
+            var raw = location.hash.slice(1);
+            var a = document.createElement("div");
+            a.innerHTML = "<span>ok</span>";
+            var s = a.firstChild;
+            s.innerHTML = "<script>1<\\/script>";
+            a.textContent = "";
+            if (s.getElementsByTagName("script").length > 0) eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tCelChildReset).length, 1,
+        'root.textContent = "" after child.innerHTML = "<script>" must NOT resurrect child domSubtreeHtml');
+
+      const tCelChildReparent = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <script>
+            var raw = location.hash.slice(1);
+            var a = document.createElement("div");
+            a.innerHTML = "<span>ok</span>";
+            var s = a.firstChild;
+            var b = document.createElement("div");
+            b.appendChild(s);
+            b.firstChild.innerHTML = "<script>1<\\/script>";
+            if (s.getElementsByTagName("script").length > 0) eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tCelChildReparent).length, 1,
+        'mutating b.firstChild after b.appendChild(s) must invalidate s via domSubtreeChildren');
+
+      const tCelAttachedDomMut = await analyze({
+        'index.html': `<!doctype html><html><body>
+          <script>
+            var raw = location.hash.slice(1);
+            var d = document.createElement("div");
+            d.innerHTML = "<span id='x'></span>";
+            document.body.appendChild(d);
+            document.getElementById("x").innerHTML = "<script>1<\\/script>";
+            if (d.getElementsByTagName("script").length > 0) eval(raw);
+          </script>
+        </body></html>`,
+      }, { z3: false, closedWorld: true });
+      assertEqual(evalFlows(tCelAttachedDomMut).length, 1,
+        'mutating document.getElementById("x").innerHTML must invalidate attached cel: domSubtreeHtml');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -20792,7 +20792,7 @@ function trustedOperand(v) {
     : null;
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
   if (s) {
-    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed };
+    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed, noOnAttr: !!s.noOnAttr };
     if (wrap) out.wrap = wrap;
     return out;
   }
@@ -20893,6 +20893,7 @@ function concatTrustedPair(db, da, dbb) {
         content: new Set(['!<', '!>', '!"', "!'", '!ws']),
         simple: false,
         noDocNamed: true,
+        noOnAttr: true,
       };
     }
     return TRUSTED_ATOM;
@@ -20904,6 +20905,9 @@ function concatTrustedPair(db, da, dbb) {
   let noDocNamed = da.k === 'lit'
     ? (da.text === '' || !!(sa && sa.noDocNamed))
     : (!!da.num || !!(da.built && da.noDocNamed));
+  let noOnAttr = da.k === 'lit'
+    ? (da.text === '' || !!(sa && sa.noOnAttr))
+    : (!!da.num || !!(da.built && da.noOnAttr));
   const holeStaysSafe = (st, contentSet) => {
     if (!contentSet || !st || st.k === 'unknown' || st.k === 'plaintext') return false;
     if (st.k === 'data') return contentSet.has('!<');
@@ -20915,34 +20919,52 @@ function concatTrustedPair(db, da, dbb) {
     if (st.k === 'raw') return !st.m && contentSet.has('!<');
     return false;
   };
-  const sink = { bad: false, hasDocNamed: false };
+  const sink = { bad: false, hasDocNamed: false, hasOnAttr: false };
   if (dbb.k === 'lit') {
     h = htmlRun(db, h, dbb.text, sink);
     if (sink.hasDocNamed) noDocNamed = false;
+    if (sink.hasOnAttr) noOnAttr = false;
   } else if (dbb.wrap) {
     if (dbb.wrap.prefix) h = htmlRun(db, h, dbb.wrap.prefix, sink);
     const holeSafe = !!(dbb.built && holeStaysSafe(h, dbb.content));
-    if (!holeSafe) noDocNamed = false;
+    if (!holeSafe) {
+      noDocNamed = false;
+      noOnAttr = false;
+    }
     h = htmlTrusted(db, h, TRUSTED_ATOM);
     if (dbb.wrap.suffix) h = htmlRun(db, h, dbb.wrap.suffix, sink);
     if (sink.hasDocNamed) noDocNamed = false;
+    if (sink.hasOnAttr) noOnAttr = false;
   } else {
     const prevH = h;
     h = htmlTrusted(db, h, dbb);
-    if (noDocNamed) {
+    if (noDocNamed || noOnAttr) {
       if (dbb.num) {
-        if (h.k === 'unknown' || h.k === 'plaintext') noDocNamed = false;
+        if (h.k === 'unknown' || h.k === 'plaintext') {
+          noDocNamed = false;
+          noOnAttr = false;
+        }
       } else if (dbb.built) {
-        const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noDocNamed));
         const okInVal = prevH.k === 'val' && holeStaysSafe(prevH, dbb.content);
         const okInRaw = prevH.k === 'raw' && !prevH.m && dbb.content.has('!<');
-        if (!okInData && !okInVal && !okInRaw) noDocNamed = false;
+        if (noDocNamed) {
+          const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noDocNamed));
+          if (!okInData && !okInVal && !okInRaw) noDocNamed = false;
+        }
+        if (noOnAttr) {
+          const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noOnAttr));
+          if (!okInData && !okInVal && !okInRaw) noOnAttr = false;
+        }
       } else {
         noDocNamed = false;
+        noOnAttr = false;
       }
     }
   }
-  if (h.k === 'unknown' || h.k === 'plaintext') noDocNamed = false;
+  if (h.k === 'unknown' || h.k === 'plaintext') {
+    noDocNamed = false;
+    noOnAttr = false;
+  }
   let u = lead.url;
   let uAscii = !!lead.uAscii;
   if (dbb.k === 'lit') {
@@ -20962,7 +20984,7 @@ function concatTrustedPair(db, da, dbb) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed };
+  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -21190,7 +21212,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -21199,7 +21221,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       }
     } else if (d.k === 'trusted') {
       const k = d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
         : ('T|0|' + (d.num ? 1 : 0));
       if (!seen.has(k)) { seen.add(k); out.push(d); }
     } else {
@@ -21222,7 +21244,7 @@ function prepareRightDescriptors(db, dbs) {
     } else if (d.k === 'trusted') {
       const wrapKey = d.wrap ? ('|W:' + d.wrap.prefix + '\u0000' + d.wrap.suffix) : '';
       const k = (d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
         : ('T|0|' + (d.num ? 1 : 0))) + wrapKey;
       if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
     } else {
@@ -23806,8 +23828,10 @@ const {
   'isClosedShapeCell', 'writeHeapField', 'writeHeapMeta', 'domPoolWrite',
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
-  'domSubtreeMutateCell', 'domSubtreeLinkChild', 'domHtmlOfNodeValue',
-  'invalidateAllCelDomSubtreeHtml', 'isDetachedCelCell', 'markDomDocDirty',
+  'domSubtreeMutateCell', 'domSubtreeClearChild', 'domSubtreeLinkChild',
+  'readTrackedDomSubtreeHtml', 'domHtmlOfNodeValue',
+  'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
+  'isDetachedCelCell', 'markDomDocDirty',
   'attachDomSubtreeNamedEffects', 'isStaticDocQueryEmpty', 'markDomAttrsDirty',
 ])));
 
@@ -23853,7 +23877,8 @@ const {
   'writeHeapField', 'writeHeapMeta', 'isDomStateHolder',
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
-  'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'invalidateAllCelDomSubtreeHtml',
+  'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'domSubtreeClearChild',
+  'readTrackedDomSubtreeHtml', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
   'staticDomAttrsForId', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
@@ -35415,11 +35440,23 @@ function cwCopiedFromEquivForCache(ca, cb) {
   return true;
 }
 
+function isDomSubtreeAuxMetaKey(k) {
+  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+}
+
+function hasAnyDomSubtreeAuxMeta(m) {
+  return !!(m && (
+    Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml') ||
+    Object.prototype.hasOwnProperty.call(m, 'domChildCleared') ||
+    Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')
+  ));
+}
+
 function cellCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
   const metaSkip = effMask !== AUX_META_ALL && c.meta && (
-    (!(effMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(c.meta, 'domSubtreeHtml')) ||
+    (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
     (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
   );
   if (!metaSkip) {
@@ -35509,7 +35546,7 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];
@@ -35535,11 +35572,25 @@ function metaMapHashFiltered(m, auxMetaMask) {
   let h1 = base.h1;
   let h2 = base.h2;
   let changed = false;
-  if (!(auxMetaMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml')) {
-    count--;
-    h1 = (h1 - mapEntryHash1('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
-    h2 = (h2 - mapEntryHash2('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
-    changed = true;
+  if (!(auxMetaMask & AUX_META_DOM_SUBTREE)) {
+    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domChildCleared')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domChildCleared', m.domChildCleared)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domChildCleared', m.domChildCleared)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
+      changed = true;
+    }
   }
   if (!(auxMetaMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(m, 'hasNonWritable')) {
     count--;
@@ -35554,7 +35605,7 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
   const metaSkip = effMask !== AUX_META_ALL && c.meta && (
-    (!(effMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(c.meta, 'domSubtreeHtml')) ||
+    (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
     (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
   );
   if (!metaSkip) {
@@ -35638,7 +35689,7 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];
@@ -36110,6 +36161,7 @@ const U_PREFIX = 'U:st:';
 const U_ASCII = 'U:ascii';
 const H_PREFIX = 'H:end:';
 const H_NO_DOC_NAMED = 'H:no-doc-named';
+const H_NO_ON_ATTR = 'H:no-on-attr';
 // WHATWG HTML §3.1.5 (Document named properties: embed, form, iframe, img,
 // object) plus HTML5 tree-builder alias/quirk/foreign-content tags that can
 // produce one of those elements or switch into opaque parsing states.
@@ -36557,7 +36609,10 @@ function attrSinkIndex(db) {
 // attacker supplied the scheme name, the trusted text the colon).
 function htmlRun(db, state, text, sink) {
   if (state.k === 'unknown' || state.k === 'plaintext') {
-    if (sink) sink.hasDocNamed = true;
+    if (sink) {
+      sink.hasDocNamed = true;
+      sink.hasOnAttr = true;
+    }
     return state;
   }
   if (text.length === 0) return state;
@@ -36566,6 +36621,7 @@ function htmlRun(db, state, text, sink) {
     if (sink && !s.end) {
       if (s.attr === 'form') sink.hasDocNamed = true;
       if (s.attr === 'id' || s.attr === 'name') sink.hasIdOrName = true;
+      if (typeof s.attr === 'string' && s.attr.startsWith('on')) sink.hasOnAttr = true;
     }
   };
   const emitTag = () => {
@@ -36578,6 +36634,7 @@ function htmlRun(db, state, text, sink) {
     if (sink && DOC_NAMED_OR_FORM_TAGS.has(tag)) sink.hasDocNamed = true;
     if (sink && (tag === 'isindex' || tag === 'noscript' || tag === 'plaintext' || tag === 'svg' || tag === 'math')) {
       sink.hasIdOrName = true;
+      sink.hasOnAttr = true;
     }
     if (tag === 'svg' || tag === 'math') { s = { k: 'data', fo: true }; return; }
     if (tag === 'plaintext') { s = { k: 'plaintext' }; return; }
@@ -36762,7 +36819,10 @@ function htmlRun(db, state, text, sink) {
         break;
     }
   }
-  if (sink && (s.k === 'unknown' || s.k === 'plaintext')) sink.hasDocNamed = true;
+  if (sink && (s.k === 'unknown' || s.k === 'plaintext')) {
+    sink.hasDocNamed = true;
+    sink.hasOnAttr = true;
+  }
   return s;
 }
 
@@ -36926,15 +36986,16 @@ function litSummary(db, text) {
   if (s) return s;
   const content = new Set(TRUSTED_CONTENT);
   dropTokensViolatedBy(content, text);
-  const sink = { bad: false, hasDocNamed: false };
+  const sink = { bad: false, hasDocNamed: false, hasOnAttr: false };
   const h = htmlRun(db || null, HTML_DATA, text, sink);
   // Text an unknown well-formed value may equally stand for: no markup,
   // no quote, no scheme delimiter.
   const simple = h.k === 'data' && !h.fo && content.has('!<') && content.has('!>') &&
     content.has('!"') && content.has("!'") && text.indexOf(':') === -1;
   const noDocNamed = !sink.hasDocNamed && h.k !== 'unknown' && h.k !== 'plaintext';
+  const noOnAttr = !sink.hasOnAttr && h.k !== 'unknown' && h.k !== 'plaintext';
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed });
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -36954,6 +37015,7 @@ function summaryFromTokens(set) {
     content,
     simple: false,
     noDocNamed: set.has(H_NO_DOC_NAMED),
+    noOnAttr: set.has(H_NO_ON_ATTR),
   };
 }
 
@@ -37002,13 +37064,15 @@ function mergeSummaries(x, y) {
     simple: false,
     noDocNamed: !!(x.built && x.noDocNamed && y.built && y.noDocNamed &&
       mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
+    noOnAttr: !!(x.built && x.noOnAttr && y.built && y.noOnAttr &&
+      mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
   };
 }
 
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && !s.noDocNamed && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -37050,6 +37114,7 @@ function summaryTokens(s) {
   const out = new Set(s.content);
   out.add(H_PREFIX + htmlSer(s.h));
   if (s.noDocNamed) out.add(H_NO_DOC_NAMED);
+  if (s.noOnAttr) out.add(H_NO_ON_ATTR);
   if (s.u !== 'B') {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
@@ -37149,6 +37214,7 @@ function leqPositional(a, b, dbArg) {
   if (bU !== null && bU !== su) return false;
   if (!isLabelled(b)) {
     if (bs && bs.has(H_NO_DOC_NAMED) && !(s.built && s.noDocNamed)) return false;
+    if (bs && bs.has(H_NO_ON_ATTR) && !(s.built && s.noOnAttr)) return false;
     if (s.built) {
       for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
         if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
@@ -37281,6 +37347,69 @@ function htmlValueHasNoIdOrName(val, db) {
   return true;
 }
 
+// True iff every concrete/primitive string represented by `val` is proven by
+// the HTML5 tokenizer (`htmlRun`) to produce ZERO inline `on*` event handler
+// attributes (WHATWG HTML §8.1.7.2).
+function htmlValueHasNoOnAttrs(val, db) {
+  if (!val || val.kind === V.BOTTOM) return true;
+  const checkStr = (str) => {
+    const sink = { bad: false, hasDocNamed: false, hasOnAttr: false };
+    const endSt = htmlRun(db || null, HTML_DATA, str, sink);
+    if (sink.hasOnAttr || endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+    if (endSt.attr && !endSt.end && typeof endSt.attr === 'string' && endSt.attr.startsWith('on')) return false;
+    return true;
+  };
+  const vars = (val.kind === V.DISJUNCT && Array.isArray(val.variants)) ? val.variants : [val];
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    if (!v || v.kind === V.BOTTOM) continue;
+    if (v.kind === V.CONCRETE) {
+      if (v.value === null || v.value === undefined ||
+          typeof v.value === 'number' || typeof v.value === 'boolean' || typeof v.value === 'bigint') {
+        continue;
+      }
+      if (typeof v.value === 'string') {
+        if (!checkStr(v.value)) return false;
+        continue;
+      }
+      return false;
+    }
+    if (v.kind === V.INTERVAL) continue;
+    if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+      for (let oi = 0; oi < v.values.length; oi++) {
+        const x = v.values[oi];
+        if (x === null || x === undefined ||
+            typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint') continue;
+        if (typeof x === 'string') {
+          if (!checkStr(x)) return false;
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    if (v.kind === V.OPAQUE) {
+      if (v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt' ||
+          v.typeName === 'Null' || v.typeName === 'Undefined') {
+        continue;
+      }
+      if (!isLabelled(v) && v.sanitizedFor && (v.sanitizedFor.has('!<') || v.sanitizedFor.has(H_NO_ON_ATTR))) {
+        if (v.sanitizedFor.has('!<')) continue;
+        const hTok = findPrefixed(v.sanitizedFor, H_PREFIX);
+        if (hTok !== null) {
+          const endSt = htmlDe(hTok);
+          if (endSt.k === 'unknown' || endSt.k === 'plaintext') return false;
+          if (endSt.attr && !endSt.end && typeof endSt.attr === 'string' && endSt.attr.startsWith('on')) return false;
+          continue;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
 // A hole at `battrval` (`<img alt=` + x) starts an unquoted value: enter
 // the value state so the attribute class is resolved from the TypeDB.
 function resolveValueStart(db, s) {
@@ -37314,7 +37443,7 @@ module.exports = Object.freeze({
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
-  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName,
+  HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
   attrClass, valueClassFor, dropTokensViolatedBy,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
@@ -39852,6 +39981,7 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
   domEmpty: makeMustFlagFacet('domEmpty'),
+  domMainDoc: makeMustFlagFacet('domMainDoc'),
   domSelfTag: makeIdentityFacet('domSelfTag', 'opaque', true),
 
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
@@ -40225,6 +40355,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
     if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
     if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
+    if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;
     if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
@@ -40728,7 +40859,10 @@ function addReachableVal(root, seenVals, addId) {
     if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
   } else if (rk === V.OPAQUE) {
     if (root._proxyRevokeTarget) addId(root._proxyRevokeTarget);
-    else if (root.domCell) addId(root.domCell);
+    else if (root.domCell) {
+      addId(root.domCell);
+      if (root.domCell.startsWith('celchild:cel:')) addId(root.domCell.slice('celchild:'.length));
+    }
     if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
   }
   if (seenVals.has(root)) return;
@@ -40753,7 +40887,10 @@ function addReachableVal(root, seenVals, addId) {
           }
         }
       }
-    } else if (cur.kind === V.OPAQUE && cur.domCell) addId(cur.domCell);
+    } else if (cur.kind === V.OPAQUE && cur.domCell) {
+      addId(cur.domCell);
+      if (cur.domCell.startsWith('celchild:cel:')) addId(cur.domCell.slice('celchild:'.length));
+    }
     else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
       for (let i = 0; i < cur.variants.length; i++) {
         const vv = cur.variants[i];
@@ -41574,6 +41711,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
+    mk === 'domChildCleared' || mk === 'domSubtreeChildren' ||
     (isArr && mk === 'writer') ||
     (isSummaryAcc && mk.startsWith('key:'))
   );
@@ -41645,7 +41783,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'domSubtreeHtml' && mk !== 'domParentCell' && !isKeyMeta &&
+          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
+          mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }
@@ -44519,6 +44658,7 @@ function singleVariantKey(v) {
           : '') +
         (v.domHtml ? ':DH[' + v.domHtml.key + ']' : '') +
         (v.domEmpty ? ':DE' : '') +
+        (v.domMainDoc ? ':DM' : '') +
         (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '');
       if (v.labels && v.labels.size > 0) {
         return base + ':L[' + Array.from(v.labels).sort().join(',') + ']';
@@ -44827,8 +44967,9 @@ function valueFingerprint(root, ignoreAssumptions) {
           : '';
         const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
         const dePart = v.domEmpty ? ':DE' : '';
+        const dmPart = v.domMainDoc ? ':DM' : '';
         const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
+        out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
         break;
       }
       case V.OBJECT: {
@@ -46818,7 +46959,7 @@ function disjunct(variants, provenance, db, _memo) {
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-      !v.domHtml && !v.domEmpty && !v.domSelfTag &&
+      !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
     );
     const isPureSubsumableOpaque = (v) => !!(v && !v.formula && isPureSubsumablePrim(v));
@@ -46831,7 +46972,7 @@ function disjunct(variants, provenance, db, _memo) {
       !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
       !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
       !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-      !v.domHtml && !v.domEmpty && !v.domSelfTag &&
+      !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
       !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
     );
     const sameLabelsAndSan = (a, b) => {
@@ -47616,7 +47757,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domSelfTag);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag);
 }
 
 function isStringPatternOpaque(v) {
@@ -47625,7 +47766,7 @@ function isStringPatternOpaque(v) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domSelfTag);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag);
 }
 
 function commonStringPatternOfValues(vals) {
@@ -47729,8 +47870,9 @@ function attachWidenKeyAndVia(val, a, b) {
   const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
   const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
   const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
+  const mDm = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domMainDoc.merge(a, b);
   const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
-  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDst) return val;
+  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDm && !mDst) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -47748,6 +47890,7 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mEmp) ex.execMatchPrefix = mEmp;
   if (mDh) ex.domHtml = mDh;
   if (mDe) ex.domEmpty = true;
+  if (mDm) ex.domMainDoc = true;
   if (mDst) ex.domSelfTag = mDst;
   return Object.freeze(Object.assign({}, val, ex));
 }
@@ -49068,7 +49211,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf && !pv.keyFresh &&
         !pv.singletonKeyId && !pv.keyDerive && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
-        !pv.domHtml && !pv.domEmpty && !pv.domSelfTag) {
+        !pv.domHtml && !pv.domEmpty && !pv.domMainDoc && !pv.domSelfTag) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {
       out.push(pv);
@@ -78005,7 +78148,7 @@ const { REASONS } = require('../assumptions.js');
 const PRIM = require('./primitives.js');
 const { tryRolloverRecencyId } = require('./interproc/recency-fold.js');
 const { strPatternOfKey, strPatternMatches } = require('./props/helpers.js');
-const { htmlValueHasNoDocNamed, htmlValueHasNoIdOrName } = require('../domain/positional-facts.js');
+const { htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs } = require('../domain/positional-facts.js');
 
 // WHATWG HTML §3.1.5: only `<embed>`, `<form>`, `<iframe>`, `<img>`, and
 // `<object>` expose named properties on `Document` (generic supertypes included
@@ -78889,7 +79032,16 @@ function createCells(deps) {
       }
     }
     if (!isDomStateHolder(ctx, obj)) return null;
-    return domPoolRead(ctx, state, obj, 'attr:' + attrName.toLowerCase(), loc);
+    const poolVal = domPoolRead(ctx, state, obj, 'attr:' + attrName.toLowerCase(), loc);
+    if (poolVal) return poolVal;
+    if (obj.domCell) {
+      const m = /^dom:getElementById\(([^()]+)\)$/.exec(obj.domCell);
+      if (m) {
+        const staticVal = staticDomAttrForId(ctx, state, m[1], attrName, loc);
+        if (staticVal) return staticVal;
+      }
+    }
+    return null;
   }
 
   // Keep the `.dataset` face coherent when `setAttribute("data-x", v)` runs.
@@ -79174,7 +79326,7 @@ function createCells(deps) {
     return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
   }
 
-  function invalidateAllCelDomSubtreeHtml(state, ctx) {
+  function invalidateAllCelDomSubtreeHtml(state, ctx, loc) {
     if (!state || !state.heap) return state;
     if (ctx && ctx.epochs) {
       ctx.epochs.domSubtreeInvalidated = (ctx.epochs.domSubtreeInvalidated || 0) + 1;
@@ -79182,12 +79334,83 @@ function createCells(deps) {
     const rawHeap = D.overlayWithoutReadLog(state.heap);
     const toClear = [];
     D.overlayForEach(rawHeap, (cell, key) => {
-      if (isTrackedDomSubtreeCell(key) && cell && cell.meta && hasOwn(cell.meta, 'domSubtreeHtml')) {
+      if (isTrackedDomSubtreeCell(key) && cell && cell.meta &&
+          (hasOwn(cell.meta, 'domSubtreeHtml') || !hasOwn(cell.meta, 'domChildCleared'))) {
         toClear.push(key);
       }
     });
     for (let i = 0; i < toClear.length; i++) {
       state = clearDomSubtreeMeta(state, toClear[i]);
+      const c = D.overlayGetStruct(state.heap, toClear[i]);
+      if (!(c && c.meta && c.meta.domChildCleared)) {
+        state = writeHeapMeta(state, toClear[i], 'domChildCleared', D.concrete(true, 'boolean', loc));
+      }
+    }
+    return state;
+  }
+
+  function invalidateAttachedCelDomSubtreeHtml(state, loc, ctx) {
+    if (!state || !state.heap) return state;
+    const rawHeap = D.overlayWithoutReadLog(state.heap);
+    const toClear = [];
+    D.overlayForEach(rawHeap, (cell, key) => {
+      if (isTrackedDomSubtreeCell(key) && cell && cell.meta && cell.meta.attachedToDoc &&
+          (hasOwn(cell.meta, 'domSubtreeHtml') || !hasOwn(cell.meta, 'domChildCleared'))) {
+        toClear.push(key);
+      }
+    });
+    if (toClear.length === 0) return state;
+    if (ctx && ctx.epochs) {
+      ctx.epochs.domSubtreeInvalidated = (ctx.epochs.domSubtreeInvalidated || 0) + 1;
+    }
+    for (let i = 0; i < toClear.length; i++) {
+      state = domSubtreeClearChild(state, toClear[i], loc, ctx);
+    }
+    return state;
+  }
+
+  function extractCellIdList(val) {
+    if (!val || val.kind === D.V.BOTTOM) return [];
+    if (val.kind === D.V.CONCRETE && typeof val.value === 'string') return [val.value];
+    if (val.kind === D.V.ONE_OF && val.typeName === 'string' && Array.isArray(val.values)) return val.values;
+    return null;
+  }
+
+  function domSubtreeClearChild(state, cellId, loc, ctx) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    const queue = [cellId];
+    const visited = new Set([cellId]);
+    while (queue.length > 0) {
+      const cid = queue.shift();
+      state = clearDomSubtreeMeta(state, cid);
+      const c = D.overlayGet(state.heap, cid);
+      if (!(c && c.meta && c.meta.domChildCleared)) {
+        state = writeHeapMeta(state, cid, 'domChildCleared', D.concrete(true, 'boolean', loc));
+      }
+      const pVal = c && c.meta ? c.meta.domParentCell : null;
+      if (pVal && pVal.kind !== D.V.BOTTOM) {
+        const parentIds = extractCellIdList(pVal);
+        if (!parentIds) return invalidateAllCelDomSubtreeHtml(state, ctx, loc);
+        for (let i = 0; i < parentIds.length; i++) {
+          const pid = parentIds[i];
+          if (isTrackedDomSubtreeCell(pid) && !visited.has(pid)) {
+            visited.add(pid);
+            queue.push(pid);
+          }
+        }
+      }
+      const kVal = c && c.meta ? c.meta.domSubtreeChildren : null;
+      if (kVal && kVal.kind !== D.V.BOTTOM) {
+        const kidIds = extractCellIdList(kVal);
+        if (!kidIds) return invalidateAllCelDomSubtreeHtml(state, ctx, loc);
+        for (let i = 0; i < kidIds.length; i++) {
+          const kid = kidIds[i];
+          if (isTrackedDomSubtreeCell(kid) && !visited.has(kid)) {
+            visited.add(kid);
+            queue.push(kid);
+          }
+        }
+      }
     }
     return state;
   }
@@ -79206,7 +79429,7 @@ function createCells(deps) {
       } else if (pVal.kind === D.V.ONE_OF && pVal.typeName === 'string' && Array.isArray(pVal.values)) {
         parentIds = pVal.values;
       } else {
-        return invalidateAllCelDomSubtreeHtml(state, ctx);
+        return invalidateAllCelDomSubtreeHtml(state, ctx, loc);
       }
       for (let i = 0; i < parentIds.length; i++) {
         const pid = parentIds[i];
@@ -79280,8 +79503,44 @@ function createCells(deps) {
     const prevP = cc && cc.meta ? cc.meta.domParentCell : null;
     const pRef = D.concrete(parentCellId, 'string', loc);
     const nextP = prevP ? D.join(prevP, pRef) : pRef;
-    if (prevP === nextP) return state;
-    return writeHeapMeta(state, childCellId, 'domParentCell', nextP);
+    if (prevP !== nextP) {
+      state = writeHeapMeta(state, childCellId, 'domParentCell', nextP);
+    }
+    const pc = D.overlayGet(state.heap, parentCellId);
+    const prevC = pc && pc.meta ? pc.meta.domSubtreeChildren : null;
+    const cRef = D.concrete(childCellId, 'string', loc);
+    const nextC = prevC ? D.join(prevC, cRef) : cRef;
+    if (prevC !== nextC) {
+      state = writeHeapMeta(state, parentCellId, 'domSubtreeChildren', nextC);
+    }
+    return state;
+  }
+
+  function readTrackedDomSubtreeHtml(state, tv) {
+    if (!tv || tv.kind !== D.V.OPAQUE) return null;
+    if (tv.domCell) {
+      if (isTrackedDomSubtreeCell(tv.domCell)) {
+        const tc = D.overlayGetStruct(state.heap, tv.domCell);
+        D.noteAuxMetaRead(state.heap, tv.domCell, D.AUX_META_DOM_SUBTREE);
+        const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
+        return (sub && sub.domHtml) ? sub.domHtml : null;
+      }
+      if (tv.domCell.startsWith('celchild:cel:')) {
+        if (!tv.domHtml) return null;
+        const rootId = tv.domCell.slice('celchild:'.length);
+        if (!isTrackedDomSubtreeCell(rootId)) return null;
+        const rtc = D.overlayGetStruct(state.heap, rootId);
+        D.noteAuxMetaRead(state.heap, rootId, D.AUX_META_DOM_SUBTREE);
+        if (rtc && rtc.meta && rtc.meta.domChildCleared) return null;
+        const rsub = rtc && rtc.meta ? rtc.meta.domSubtreeHtml : null;
+        if (!rsub || !rsub.domHtml) return null;
+        return D.mergeDomHtml(tv.domHtml, rsub.domHtml);
+      }
+      return null;
+    }
+    if (tv.domHtml) return tv.domHtml;
+    if (tv.domSelfTag === '#text' || tv.domSelfTag === '#comment') return D.EMPTY_DOM_HTML;
+    return null;
   }
 
   function domHtmlOfNodeValue(state, val) {
@@ -79293,14 +79552,9 @@ function createCells(deps) {
       if (!v || v.kind === D.V.BOTTOM) continue;
       if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
       if (v.kind !== D.V.OPAQUE) return null;
-      let vDh = null;
+      let vDh = readTrackedDomSubtreeHtml(state, v);
+      if (!vDh) return null;
       if (v.domCell && !v.domCell.startsWith('celchild:')) {
-        if (!isTrackedDomSubtreeCell(v.domCell)) return null;
-        D.noteAuxMetaRead(state.heap, v.domCell, D.AUX_META_DOM_SUBTREE);
-        const cc = D.overlayGet(state.heap, v.domCell);
-        const subMeta = cc && cc.meta ? cc.meta.domSubtreeHtml : null;
-        if (!subMeta || !subMeta.domHtml) return null;
-        vDh = subMeta.domHtml;
         if (v.domSelfTag) {
           const selfDh = D.domHtmlFromLiteralTag(v.domSelfTag);
           if (!selfDh) return null;
@@ -79309,17 +79563,10 @@ function createCells(deps) {
                    v.typeName !== 'Text' && v.typeName !== 'Comment') {
           return null;
         }
-      } else if (v.domHtml) {
-        vDh = v.domHtml;
-        if (v.domSelfTag) {
-          const selfDh = D.domHtmlFromLiteralTag(v.domSelfTag);
-          if (!selfDh) return null;
-          vDh = D.mergeDomHtml(vDh, selfDh);
-        }
-      } else if (v.domSelfTag === '#text' || v.domSelfTag === '#comment') {
-        vDh = D.EMPTY_DOM_HTML;
-      } else {
-        return null;
+      } else if (v.domSelfTag) {
+        const selfDh = D.domHtmlFromLiteralTag(v.domSelfTag);
+        if (!selfDh) return null;
+        vDh = D.mergeDomHtml(vDh, selfDh);
       }
       if (!vDh) return null;
       acc = D.mergeDomHtml(acc, vDh);
@@ -79358,6 +79605,9 @@ function createCells(deps) {
     }
     if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
       cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
+    }
+    if (includeNamed !== false && !isDomAttrDirtyKey(cur.heap, 'onAttr:*')) {
+      cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'onAttr:*', D.concrete(true, 'boolean'));
     }
     return cur;
   }
@@ -79456,10 +79706,12 @@ function createCells(deps) {
       if (existing) {
         st = flushCelNamedToGlobal(st, existing, childMayBeForm, ctx);
       }
+      D.noteAuxMetaRead(st.heap, cid, D.AUX_META_DOM_SUBTREE);
       const kids = existing && existing.meta ? existing.meta.domSubtreeChildren : null;
-      if (kids && kids.kind === D.V.ONE_OF && Array.isArray(kids.values)) {
-        for (let ki = 0; ki < kids.values.length; ki++) {
-          const kidId = kids.values[ki];
+      const kidList = extractCellIdList(kids);
+      if (kidList && kidList.length > 0) {
+        for (let ki = 0; ki < kidList.length; ki++) {
+          const kidId = kidList[ki];
           if (typeof kidId === 'string' && !seen.has(kidId)) {
             stack.push({ cid: kidId, mayBeForm: childMayBeForm });
           }
@@ -79511,6 +79763,30 @@ function createCells(deps) {
       return null;
     }
     return attrs;
+  }
+
+  function staticDomAttrForId(ctx, state, id, attrName, loc) {
+    if (!id || typeof attrName !== 'string' || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.attrsById) {
+      return null;
+    }
+    const attrs = domIdx.attrsById.get(id);
+    if (!attrs) return null;
+    const lower = attrName.toLowerCase();
+    if (state && state.heap && (
+      isDomAttrDirtyKey(state.heap, '*') ||
+      isDomAttrDirtyKey(state.heap, 'id:*:' + id) ||
+      isDomAttrDirtyKey(state.heap, 'idAttr:' + id + ':' + lower)
+    )) {
+      return null;
+    }
+    for (let i = 0; i < attrs.length; i++) {
+      if (attrs[i] && attrs[i].name === lower) {
+        return D.concrete(attrs[i].value, 'string', loc);
+      }
+    }
+    return D.concrete(null, 'null', loc);
   }
 
   function isStaticDocQueryEmpty(ctx, state, thisValue, requiredBranchesList) {
@@ -79591,9 +79867,29 @@ function createCells(deps) {
   function markDomAttrsDirty(state, targetVal, attrOrPropName, forceAll, writtenVal, ctx) {
     if (!state || !state.heap) return state;
     if (isDomAttrDirtyKey(state.heap, '*') && isDomAttrDirtyKey(state.heap, 'doc:*') &&
-        isDomAttrDirtyKey(state.heap, 'named:*')) {
+        isDomAttrDirtyKey(state.heap, 'named:*') && isDomAttrDirtyKey(state.heap, 'onAttr:*')) {
       return state;
     }
+    const markOnAttrDirty = (st, docKey, propLower) => {
+      if (isDomAttrDirtyKey(st.heap, 'onAttr:*')) return st;
+      if (docKey.startsWith('docAttr:on')) {
+        const key = 'onAttr:' + docKey.slice('docAttr:'.length);
+        return isDomAttrDirtyKey(st.heap, key) ? st : writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
+      }
+      if (propLower && propLower.startsWith('on')) {
+        const key = 'onAttr:' + propLower;
+        return isDomAttrDirtyKey(st.heap, key) ? st : writeHeapField(st, DOM_ATTRS_DIRTY_CELL, key, D.concrete(true, 'boolean'));
+      }
+      if (docKey === 'doc:*') {
+        if ((propLower === 'innerhtml' || propLower === 'outerhtml' ||
+             propLower === 'insertadjacenthtml' || propLower === 'sethtmlunsafe') &&
+            writtenVal && htmlValueHasNoOnAttrs(writtenVal, ctx ? ctx.typeDB : null)) {
+          return st;
+        }
+        return writeHeapField(st, DOM_ATTRS_DIRTY_CELL, 'onAttr:*', D.concrete(true, 'boolean'));
+      }
+      return st;
+    };
     const markNamedDirty = (st, v, docKey, propLower) => {
       if (isDomAttrDirtyKey(st.heap, 'named:*')) return st;
       const isCel = !!(v && typeof v.domCell === 'string' && v.domCell.startsWith('cel:'));
@@ -79681,6 +79977,9 @@ function createCells(deps) {
       if (includeNamed && !isDomAttrDirtyKey(cur.heap, 'named:*')) {
         cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'named:*', D.concrete(true, 'boolean'));
       }
+      if (includeNamed && !isDomAttrDirtyKey(cur.heap, 'onAttr:*')) {
+        cur = writeHeapField(cur, DOM_ATTRS_DIRTY_CELL, 'onAttr:*', D.concrete(true, 'boolean'));
+      }
       return cur;
     };
     const markDocKey = (st, key) => {
@@ -79701,6 +80000,7 @@ function createCells(deps) {
       }
       const docKey = docAttrKeyForWrite(v, attrOrPropName);
       state = markNamedDirty(state, v, docKey, propLower);
+      state = markOnAttrDirty(state, docKey, propLower);
       if (v.domCell) {
         if (v.domCell.startsWith('cel:') || v.domCell.startsWith('celchild:')) {
           if (!isDetachedCelCell(state, v.domCell)) {
@@ -79713,6 +80013,7 @@ function createCells(deps) {
               for (const sid of attrsMap.keys()) {
                 if (strPatternMatches(pat, sid)) {
                   state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + sid, D.concrete(true, 'boolean'));
+                  state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:*:' + sid, D.concrete(true, 'boolean'));
                 }
               }
               continue;
@@ -79725,6 +80026,11 @@ function createCells(deps) {
         if (m) {
           if (propLower === 'id' || propLower === 'outerhtml') return markAll(state, false);
           state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:' + m[1], D.concrete(true, 'boolean'));
+          if (docKey === 'doc:*') {
+            state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'id:*:' + m[1], D.concrete(true, 'boolean'));
+          } else if (docKey.startsWith('docAttr:')) {
+            state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'idAttr:' + m[1] + ':' + docKey.slice('docAttr:'.length), D.concrete(true, 'boolean'));
+          }
           state = markDocKey(state, docKey);
           continue;
         }
@@ -79859,6 +80165,13 @@ function createCells(deps) {
       if (!ac.nonExtensible && !ac.sealed) {
         nm.computedWrite = nm.computedWrite ? D.join(nm.computedWrite, opqVal, ctx.typeDB) : opqVal;
         nm.hasDeletedProp = D.concrete(true, 'boolean', loc);
+        for (const mk in nm) {
+          if (mk.startsWith('sk:')) delete nm[mk];
+        }
+      } else {
+        for (const mk in nm) {
+          if (mk.startsWith('sk:')) nm[mk] = D.join(nm[mk], opqVal, ctx.typeDB);
+        }
       }
       if (ac.kind === 'Array') {
         nf.length = D.interval(0, Infinity, loc, undefined, true);
@@ -79887,8 +80200,11 @@ function createCells(deps) {
       mutatedKeys.add(oid);
     }
     for (let ci = 0; ci < celInvalidate.length; ci++) {
-      nextState = domSubtreeMutateCell(nextState, celInvalidate[ci], null, 'clear', true, loc, ctx);
+      nextState = domSubtreeClearChild(nextState, celInvalidate[ci], loc, ctx);
       nextState = writeHeapMeta(nextState, celInvalidate[ci], 'attachedToDoc', D.concrete(true, 'boolean', loc));
+    }
+    if (domAttrDirty.length > 0) {
+      nextState = invalidateAttachedCelDomSubtreeHtml(nextState, loc, ctx);
     }
     for (let di = 0; di < domAttrDirty.length; di++) {
       const dv = domAttrDirty[di];
@@ -79955,9 +80271,12 @@ function createCells(deps) {
     isTrackedDomSubtreeCell,
     domSubtreeInitCell,
     domSubtreeMutateCell,
+    domSubtreeClearChild,
     domSubtreeLinkChild,
+    readTrackedDomSubtreeHtml,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
+    invalidateAttachedCelDomSubtreeHtml,
     staticDomAttrsForId,
     isDetachedCelCell,
     markDomDocDirty,
@@ -92983,9 +93302,12 @@ function createTypedbCalls(deps) {
     isTrackedDomSubtreeCell,
     domSubtreeInitCell,
     domSubtreeMutateCell,
+    domSubtreeClearChild,
     domSubtreeLinkChild,
+    readTrackedDomSubtreeHtml,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
+    invalidateAttachedCelDomSubtreeHtml,
     extractRequiredTopLevelSelectorPredicates,
     isValidCssSelectorList,
     isDetachedCelCell,
@@ -93993,13 +94315,9 @@ function createTypedbCalls(deps) {
       if (thisValue.domSelfTag) cloneEx.domSelfTag = thisValue.domSelfTag;
       if (isShallow) {
         cloneEx.domHtml = D.EMPTY_DOM_HTML;
-      } else if (thisValue.domCell && isTrackedDomSubtreeCell(thisValue.domCell)) {
-        const tc = D.overlayGetStruct(state.heap, thisValue.domCell);
-        D.noteAuxMetaRead(state.heap, thisValue.domCell, D.AUX_META_DOM_SUBTREE);
-        const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
-        if (sub && sub.domHtml) cloneEx.domHtml = sub.domHtml;
-      } else if (thisValue.domHtml) {
-        cloneEx.domHtml = thisValue.domHtml;
+      } else {
+        const cloneDh = readTrackedDomSubtreeHtml(state, thisValue);
+        if (cloneDh) cloneEx.domHtml = cloneDh;
       }
       result = Object.freeze(Object.assign({}, result, cloneEx));
     }
@@ -94016,6 +94334,7 @@ function createTypedbCalls(deps) {
       );
       if (qVars.length > 0) {
         let commonDetached = null;
+        let querySubDh = D.EMPTY_DOM_HTML;
         for (let qi = 0; qi < qVars.length; qi++) {
           const qv = qVars[qi];
           let dc = null;
@@ -94037,10 +94356,83 @@ function createTypedbCalls(deps) {
           }
           if (!dc) { commonDetached = null; break; }
           if (commonDetached === null) commonDetached = dc;
-          else if (commonDetached !== dc) { commonDetached = 'celchild:detached'; }
+          else if (commonDetached !== dc) {
+            const anyExt = commonDetached.startsWith('celchild:cel:ext:') || commonDetached === 'celchild:ext:detached' ||
+              dc.startsWith('celchild:cel:ext:') || dc === 'celchild:ext:detached';
+            commonDetached = anyExt ? 'celchild:ext:detached' : 'celchild:detached';
+          }
+          if (querySubDh) {
+            const qDh = readTrackedDomSubtreeHtml(state, qv);
+            querySubDh = qDh ? D.mergeDomHtml(querySubDh, qDh) : null;
+          }
         }
         if (commonDetached) {
           result = D.withDomCell(result, commonDetached);
+          if (querySubDh && result && result.kind === D.V.OPAQUE) {
+            result = Object.freeze(Object.assign({}, result, { domHtml: querySubDh }));
+          }
+        } else if (result && result.kind === D.V.OPAQUE && !result.domCell) {
+          const extCell = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted') : null;
+          const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
+          if (!extAdopted && qVars.every(qv => qv && qv.kind === D.V.OPAQUE && (
+              qv.domMainDoc === true ||
+              qv.domCell === 'dom:global:document' ||
+              qv.domCell === 'dom:Document.body' ||
+              qv.domCell === 'dom:Document.head' ||
+              qv.domCell === 'dom:Document.documentElement' ||
+              qv.domCell === 'celchild:detached' ||
+              (typeof qv.domCell === 'string' && (
+                qv.domCell.startsWith('dom:getElementById(') ||
+                qv.domCell.startsWith('dom:querySelector(') ||
+                (qv.domCell.startsWith('cel:') && !qv.domCell.startsWith('cel:ext:')) ||
+                (qv.domCell.startsWith('celchild:cel:') && !qv.domCell.startsWith('celchild:cel:ext:'))
+              ))))) {
+            result = Object.freeze(Object.assign({}, result, { domMainDoc: true }));
+          }
+        }
+      }
+    }
+
+    // WHATWG DOM §4.2.2 / §4.4 / §4.9: `Node.prototype.getRootNode` and
+    // `Element.prototype.closest` always return an inclusive ancestor in the
+    // receiver's node tree, sharing the receiver's node document (`domMainDoc`
+    // or `dom:global:document` when no cross-document adoption has occurred).
+    if ((callName === 'getRootNode' || callName === 'closest') &&
+        result && result.kind === D.V.OPAQUE && !result.domCell && thisValue) {
+      const extCell = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted') : null;
+      const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
+      if (!extAdopted) {
+        const rVars = D.disjunctVariants(thisValue).filter(
+          v => v && v.kind !== D.V.BOTTOM &&
+            !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+        );
+        const allMain = rVars.length > 0 && rVars.every(rv => rv && rv.kind === D.V.OPAQUE && (
+          rv.domMainDoc === true ||
+          rv.domCell === 'dom:global:document' ||
+          rv.domCell === 'dom:Document.body' ||
+          rv.domCell === 'dom:Document.head' ||
+          rv.domCell === 'dom:Document.documentElement' ||
+          rv.domCell === 'celchild:detached' ||
+          (typeof rv.domCell === 'string' && (
+            rv.domCell.startsWith('dom:getElementById(') ||
+            rv.domCell.startsWith('dom:querySelector(') ||
+            (rv.domCell.startsWith('cel:') && !rv.domCell.startsWith('cel:ext:')) ||
+            (rv.domCell.startsWith('celchild:cel:') && !rv.domCell.startsWith('celchild:cel:ext:'))
+          ))
+        ));
+        if (allMain) {
+          if (callName === 'getRootNode') {
+            if (rVars.every(rv => rv.domCell === 'dom:global:document')) {
+              result = D.withDomCell(D.opaque(chainIds, 'Document', loc, resultLabels), 'dom:global:document');
+            } else {
+              result = D.disjunct([
+                D.withDomCell(D.opaque(chainIds, 'Document', loc, resultLabels), 'dom:global:document'),
+                Object.freeze(Object.assign({}, result, { domMainDoc: true })),
+              ], loc, db);
+            }
+          } else {
+            result = Object.freeze(Object.assign({}, result, { domMainDoc: true }));
+          }
         }
       }
     }
@@ -94065,25 +94457,11 @@ function createTypedbCalls(deps) {
         );
         let allEmpty = nonNullVars.length > 0;
         for (let vi = 0; vi < nonNullVars.length && allEmpty; vi++) {
-          const tv = nonNullVars[vi];
-          if (tv.kind !== D.V.OPAQUE) { allEmpty = false; break; }
-          let tvDh = null;
-          if (tv.domCell) {
-            if (!isTrackedDomSubtreeCell(tv.domCell)) { allEmpty = false; break; }
-            const tc = D.overlayGetStruct(state.heap, tv.domCell);
-            D.noteAuxMetaRead(state.heap, tv.domCell, D.AUX_META_DOM_SUBTREE);
-            const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
-            if (!sub || !sub.domHtml) { allEmpty = false; break; }
-            tvDh = sub.domHtml;
-          } else if (tv.domHtml) {
-            tvDh = tv.domHtml;
-          } else if (tv.domSelfTag === '#text' || tv.domSelfTag === '#comment') {
-            tvDh = D.EMPTY_DOM_HTML;
-          } else {
+          const tvDh = readTrackedDomSubtreeHtml(state, nonNullVars[vi]);
+          if (!tvDh || !D.domHtmlCannotContainTag(tvDh, queryTag)) {
             allEmpty = false;
             break;
           }
-          if (!D.domHtmlCannotContainTag(tvDh, queryTag)) allEmpty = false;
         }
         if (allEmpty) {
           result = Object.freeze(Object.assign({}, result, { domEmpty: true }));
@@ -94192,8 +94570,70 @@ function createTypedbCalls(deps) {
       }
       return false;
     };
+    const isDefinitelyMainDocNode = (v) => !!(v && v.kind === D.V.OPAQUE && (
+      v.domMainDoc === true ||
+      v.domCell === 'dom:global:document' ||
+      v.domCell === 'dom:Document.body' ||
+      v.domCell === 'dom:Document.head' ||
+      v.domCell === 'dom:Document.documentElement' ||
+      v.domCell === 'celchild:detached' ||
+      (typeof v.domCell === 'string' && (
+        v.domCell.startsWith('dom:getElementById(') ||
+        v.domCell.startsWith('dom:querySelector(') ||
+        (v.domCell.startsWith('cel:') && !v.domCell.startsWith('cel:ext:')) ||
+        (v.domCell.startsWith('celchild:cel:') && !v.domCell.startsWith('celchild:cel:ext:'))
+      ))
+    ));
+    const isDefinitelyExtOrNonNode = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return true;
+      if (v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF || v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN) return true;
+      if (v.kind === D.V.OPAQUE) {
+        if (v.typeName === 'String' || v.typeName === 'Number' || v.typeName === 'Boolean') return true;
+        if (typeof v.domCell === 'string' && (
+            v.domCell.startsWith('celdoc:') || v.domCell.startsWith('cel:ext:') ||
+            v.domCell.startsWith('celchild:cel:ext:') || v.domCell === 'celchild:ext:detached')) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const markExtDocAdoptedIfNeeded = (st, targetV, childVals) => {
+      if (!st || !st.heap || !targetV) return st;
+      const curFlag = D.overlayGetField(st.heap, 'dom:__attrsDirty', 'extDocAdopted');
+      if (curFlag && curFlag.fields && curFlag.fields.extDocAdopted) return st;
+      let targetMayBeExt = false;
+      const tvs = D.disjunctVariants(targetV);
+      for (let ti = 0; ti < tvs.length; ti++) {
+        const tv = tvs[ti];
+        if (!tv || tv.kind === D.V.BOTTOM ||
+            (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined))) continue;
+        if (!isDefinitelyMainDocNode(tv)) {
+          targetMayBeExt = true;
+          break;
+        }
+      }
+      if (!targetMayBeExt) return st;
+      if (Array.isArray(childVals) && childVals.length > 0) {
+        let childMayBeMain = false;
+        for (let ci = 0; ci < childVals.length && !childMayBeMain; ci++) {
+          const cvs = D.disjunctVariants(childVals[ci]);
+          for (let vi = 0; vi < cvs.length; vi++) {
+            if (!isDefinitelyExtOrNonNode(cvs[vi])) {
+              childMayBeMain = true;
+              break;
+            }
+          }
+        }
+        if (!childMayBeMain) return st;
+      }
+      return writeHeapField(st, 'dom:__attrsDirty', 'extDocAdopted', D.concrete(true, 'boolean', loc));
+    };
+    if (callName === 'adoptNode' && thisValue) {
+      state = markExtDocAdoptedIfNeeded(state, thisValue, argValues.length >= 1 ? [argValues[0]] : null);
+    }
     if ((callName === 'appendChild' || callName === 'insertBefore' || callName === 'replaceChild') &&
         thisValue && argValues.length >= 1) {
+      state = markExtDocAdoptedIfNeeded(state, thisValue, [argValues[0]]);
       const inserted = argValues[0];
       const childDh = domHtmlOfNodeValue(state, inserted);
       const pVars = D.disjunctVariants(thisValue);
@@ -94207,11 +94647,17 @@ function createTypedbCalls(deps) {
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
             state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc, ctx);
+            if (!childDh) {
+              state = domSubtreeClearChild(state, pv.domCell, loc, ctx);
+            }
             const cVars = D.disjunctVariants(inserted);
             for (let ci = 0; ci < cVars.length; ci++) {
               const cv = cVars[ci];
               if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
                 state = domSubtreeLinkChild(state, pv.domCell, cv.domCell, loc);
+              } else if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' &&
+                  cv.domCell.startsWith('celchild:cel:')) {
+                state = domSubtreeLinkChild(state, pv.domCell, cv.domCell.slice('celchild:'.length), loc);
               } else if (cv && cv.kind === D.V.OPAQUE &&
                   cv.typeName !== 'Comment' && cv.typeName !== 'Text' && cv.typeName !== 'CharacterData' &&
                   !(typeof cv.domCell === 'string' && cv.domCell.startsWith('celchild:'))) {
@@ -94220,14 +94666,32 @@ function createTypedbCalls(deps) {
             }
           } else if (pv.domCell.startsWith('celchild:')) {
             if (pv.domCell.startsWith('celchild:cel:')) {
-              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
+              const rootId = pv.domCell.slice('celchild:'.length);
+              if (!childDh || childDh.tags.size > 0) {
+                state = domSubtreeClearChild(state, rootId, loc, ctx);
+              } else {
+                const cVars = D.disjunctVariants(inserted);
+                for (let ci = 0; ci < cVars.length; ci++) {
+                  const cv = cVars[ci];
+                  if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
+                    state = domSubtreeLinkChild(state, rootId, cv.domCell, loc);
+                  } else if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' &&
+                      cv.domCell.startsWith('celchild:cel:')) {
+                    state = domSubtreeLinkChild(state, rootId, cv.domCell.slice('celchild:'.length), loc);
+                  }
+                }
+              }
             } else {
-              state = invalidateAllCelDomSubtreeHtml(state, ctx);
+              state = invalidateAllCelDomSubtreeHtml(state, ctx, loc);
             }
+          } else if (!childDh || childDh.tags.size > 0) {
+            state = invalidateAttachedCelDomSubtreeHtml(state, loc, ctx);
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
-          state = invalidateAllCelDomSubtreeHtml(state, ctx);
+          if (!childDh || childDh.tags.size > 0) {
+            state = invalidateAllCelDomSubtreeHtml(state, ctx, loc);
+          }
         }
       }
     } else if ((callName === 'insertAdjacentHTML' || callName === 'insertAdjacentElement' ||
@@ -94235,6 +94699,10 @@ function createTypedbCalls(deps) {
                 callName === 'replaceChildren' || callName === 'setHTMLUnsafe' ||
                 callName === 'before' || callName === 'after' || callName === 'replaceWith') &&
                thisValue) {
+      if (callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
+        const insArgs = callName === 'insertAdjacentElement' ? argValues.slice(1) : argValues;
+        state = markExtDocAdoptedIfNeeded(state, thisValue, insArgs);
+      }
       const pVars = D.disjunctVariants(thisValue);
       const weak = pVars.length > 1;
       for (let pi = 0; pi < pVars.length; pi++) {
@@ -94266,22 +94734,33 @@ function createTypedbCalls(deps) {
             if (callName === 'insertAdjacentHTML' && argValues.length >= 2) {
               const adjDh = D.domHtmlFromValue(argValues[1]);
               state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc, ctx);
+              if (!adjDh) state = domSubtreeClearChild(state, pv.domCell, loc, ctx);
             } else {
-              state = domSubtreeMutateCell(state, pv.domCell, null, 'clear', weak, loc, ctx);
+              state = domSubtreeClearChild(state, pv.domCell, loc, ctx);
               if (callName !== 'setHTMLUnsafe') {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
               }
             }
           } else if (pv.domCell.startsWith('celchild:')) {
             if (pv.domCell.startsWith('celchild:cel:')) {
-              state = domSubtreeMutateCell(state, pv.domCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
+              const adjDh = (callName === 'insertAdjacentHTML' && argValues.length >= 2)
+                ? D.domHtmlFromValue(argValues[1]) : null;
+              if (!adjDh || adjDh.tags.size > 0) {
+                state = domSubtreeClearChild(state, pv.domCell.slice('celchild:'.length), loc, ctx);
+              }
             } else {
-              state = invalidateAllCelDomSubtreeHtml(state, ctx);
+              state = invalidateAllCelDomSubtreeHtml(state, ctx, loc);
+            }
+          } else {
+            const adjDh = (callName === 'insertAdjacentHTML' && argValues.length >= 2)
+              ? D.domHtmlFromValue(argValues[1]) : null;
+            if (!adjDh || adjDh.tags.size > 0) {
+              state = invalidateAttachedCelDomSubtreeHtml(state, loc, ctx);
             }
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
-          state = invalidateAllCelDomSubtreeHtml(state, ctx);
+          state = invalidateAllCelDomSubtreeHtml(state, ctx, loc);
         }
       }
     }
@@ -105394,6 +105873,11 @@ function createObjectKeysEntries(deps, descHelpers) {
                           const prevCw = D.cellMeta(tc, 'computedWrite');
                           const nextCw = prevCw ? D.join(prevCw, srcCw) : srcCw;
                           const cwMeta = { computedWrite: nextCw };
+                          if (tc.meta) {
+                            for (const mk in tc.meta) {
+                              if (mk.startsWith('sk:')) cwMeta[mk] = D.join(tc.meta[mk], srcCw);
+                            }
+                          }
                           if (D.cellMeta(sc, 'definedOwnProto')) {
                             cwMeta.definedOwnProto = D.concrete(true, 'boolean', loc);
                           }
@@ -125781,7 +126265,12 @@ async function runCalleeWalkAndFixpoint(args) {
           seenVals.add(v);
           if (v.objId) markLiveId(v.objId);
           if (v.fnCell) markLiveId(v.fnCell);
-          if (v.domCell) markLiveId(v.domCell);
+          if (v.domCell) {
+            markLiveId(v.domCell);
+            if (v.domCell.startsWith('celchild:cel:')) {
+              markLiveId(v.domCell.slice('celchild:'.length));
+            }
+          }
           if (v._proxyRevokeTarget) markLiveId(v._proxyRevokeTarget);
           if (v.boundCall) {
             if (v.boundCall.target) stk.push(v.boundCall.target);
@@ -125916,12 +126405,24 @@ async function runCalleeWalkAndFixpoint(args) {
           if (ev) scanLiveDyn(ev.dynIdx);
         }
       }
+      const markCellLinkIds = (linkVal) => {
+        if (!linkVal || linkVal.kind === D.V.BOTTOM) return;
+        if (linkVal.kind === D.V.CONCRETE && typeof linkVal.value === 'string') {
+          markLiveId(linkVal.value);
+        } else if (linkVal.kind === D.V.ONE_OF && linkVal.typeName === 'string' && Array.isArray(linkVal.values)) {
+          for (let li = 0; li < linkVal.values.length; li++) markLiveId(linkVal.values[li]);
+        }
+      };
       const scanCellObj = (c) => {
         if (!c) return;
         const ps = D.cellProtos(c);
         for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') markLiveId(ps[pi]);
         if (Array.isArray(c.classChain)) {
           for (let ci = 0; ci < c.classChain.length; ci++) if (typeof c.classChain[ci] === 'string') markLiveId(c.classChain[ci]);
+        }
+        if (c.meta) {
+          if (c.meta.domParentCell) markCellLinkIds(c.meta.domParentCell);
+          if (c.meta.domSubtreeChildren) markCellLinkIds(c.meta.domSubtreeChildren);
         }
         D.forEachCellValue(c, scanLiveVal);
       };
@@ -130664,8 +131165,13 @@ function createRecencyRewriter(foldMap) {
     if (val.fnCell && foldMap.has(val.fnCell)) {
       setField('fnCell', foldMap.get(val.fnCell));
     }
-    if (val.domCell && foldMap.has(val.domCell)) {
-      setField('domCell', foldMap.get(val.domCell));
+    if (val.domCell) {
+      if (foldMap.has(val.domCell)) {
+        setField('domCell', foldMap.get(val.domCell));
+      } else if (val.domCell.startsWith('celchild:cel:')) {
+        const rootId = val.domCell.slice('celchild:'.length);
+        if (foldMap.has(rootId)) setField('domCell', 'celchild:' + foldMap.get(rootId));
+      }
     }
     if (val._proxyRevokeTarget && foldMap.has(val._proxyRevokeTarget)) {
       const nextRev = foldMap.get(val._proxyRevokeTarget);
@@ -133623,19 +134129,20 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     const mb = cb[mName];
     if (ma === mb) continue;
     const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+    const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
     if (!ma || !mb) {
       if (!isMeta) return false;
       const m = ma || mb;
       for (const k in m) {
         if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
-        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable')) continue;
         return false;
       }
       continue;
     }
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       if (ma[k] === mb[k]) continue;
       if (valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
@@ -133643,7 +134150,7 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     if (isMeta) {
       for (const k in mb) {
         if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
-        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable')) continue;
         return false;
       }
     }
@@ -134937,23 +135444,24 @@ function lookupCallSummary(args) {
           const mb = cb[mName];
           if (ma === mb) continue;
           const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+          const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
           if (!ma || !mb) {
             const m = ma || mb;
             for (const k in m) {
               if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
-              if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+              if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
               if (valueFlowMetaSig(m[k]) !== '') return false;
             }
             continue;
           }
           for (const k in ma) {
             if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-            if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+            if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
             if (ma[k] !== mb[k] && valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
           }
           for (const k in mb) {
             if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
-            if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+            if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
             if (valueFlowMetaSig(mb[k]) !== '') return false;
           }
         }
@@ -137383,7 +137891,7 @@ function checkProjectedPathInvariance(opts) {
                 const m = rc[mName];
                 if (!m) continue;
                 for (const fk in m) {
-                  if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                  if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren')) || (skipNw && fk === 'hasNonWritable'))) {
                     continue;
                   }
                   dropInputValSyms(m[fk]);
@@ -137408,7 +137916,7 @@ function checkProjectedPathInvariance(opts) {
                   for (let k = 0; k < fns.length; k++) dropInputValSyms(m[fns[k]]);
                 } else {
                   for (const fk in m) {
-                    if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                    if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren')) || (skipNw && fk === 'hasNonWritable'))) {
                       continue;
                     }
                     dropInputValSyms(m[fk]);
@@ -139033,6 +139541,9 @@ function createDeleteProp(deps, hooks) {
     }
     const dr = deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind);
     let nextState = dr.state;
+    if (propKind !== 'symbol') {
+      nextState = domCellDeleteSingletonKeys(ctx, nextState, objVal.objId, { prefix: propName, suffix: propName });
+    }
     if (dr.failed) nextState = markMayThrow(nextState);
     return { state: nextState, result: dr.result };
   }
@@ -139188,6 +139699,7 @@ function createDeleteProp(deps, hooks) {
             if (nextVc !== vc) {
               nextState = replaceHeapCell(nextState, v.objId, nextVc, false);
             }
+            nextState = domCellDeleteSingletonKeys(ctx, nextState, v.objId, strPatternOfKey(key));
           } else if (!vc && !isSymKey && typeof v.objId === 'string' &&
               v.objId.endsWith(':proto') && (v.objId.startsWith('O:fn:') || v.objId.startsWith('O:cls:'))) {
             const baseProto = Object.freeze({
@@ -139474,8 +139986,11 @@ function createGetIndexOpaque(deps, hooks) {
       const carryDomHtml = (elemType && obj.domHtml) ? obj.domHtml : null;
       const carryDetachedCell = (elemType && typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:'))
         ? obj.domCell : null;
+      const carryDomMainDoc = !!(elemType && obj.domMainDoc && !carryDetachedCell &&
+        (elemType === 'Node' || elemType === 'Element' || elemType === 'HTMLElement' ||
+         D.typeChainIncludes(ctx.typeDB, elemType, 'Node')));
       if (!forInKeySan && !forInKeyOwners && !forInKeyFresh && !forInKeySourceSym &&
-          !carryDomHtml && !carryDetachedCell) return v;
+          !carryDomHtml && !carryDetachedCell && !carryDomMainDoc) return v;
       const ex = {};
       if (forInKeySan) ex.sanitizedFor = forInKeySan;
       if (forInKeyOwners) ex.forInOf = forInKeyOwners;
@@ -139483,6 +139998,7 @@ function createGetIndexOpaque(deps, hooks) {
       if (forInKeySourceSym) ex._keySourceSym = forInKeySourceSym;
       if (carryDomHtml) ex.domHtml = carryDomHtml;
       if (carryDetachedCell) ex.domCell = carryDetachedCell;
+      if (carryDomMainDoc) ex.domMainDoc = true;
       return Object.freeze(Object.assign({}, v, ex));
     };
     // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
@@ -139636,6 +140152,35 @@ function createGetIndexOpaque(deps, hooks) {
     }
     if (obj.domEmpty && isDefinitelyNumberVal(key)) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    }
+    // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static
+    // HTML element's unmutated `NamedNodeMap` can only produce its own
+    // `Attr` entries in `[lo, hi]` (or `undefined` when out of bounds).
+    if (obj.typeName === 'NamedNodeMap' && obj.domCell && isDefinitelyNumberVal(key)) {
+      const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
+      if (am) {
+        const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+        if (staticAttrs) {
+          let lo = 0;
+          let hi = staticAttrs.length - 1;
+          let mayOob = true;
+          if (key.kind === D.V.INTERVAL) {
+            lo = Number.isFinite(key.lo) ? Math.max(0, Math.ceil(key.lo)) : 0;
+            hi = Number.isFinite(key.hi) ? Math.min(staticAttrs.length - 1, Math.floor(key.hi)) : staticAttrs.length - 1;
+            mayOob = !Number.isFinite(key.lo) || !Number.isFinite(key.hi) ||
+              key.lo < 0 || key.hi >= staticAttrs.length || key.isInt === false;
+          }
+          const out = [];
+          for (let idx = lo; idx <= hi; idx++) {
+            out.push(D.withDomCell(
+              D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+              obj.domCell + '[' + idx + ']'
+            ));
+          }
+          if (mayOob || out.length === 0) out.push(D.concrete(undefined, undefined, loc));
+          return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+        }
+      }
     }
     // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
     // synthesize a 2-element `[key, val]` array carrying the collection's
@@ -142351,6 +142896,17 @@ function createGetIndex(deps, hooks) {
             return D.setReg(state, instr.dest, D.joinMany(taCollected, ctx.typeDB));
           }
         }
+        if (key && key.singletonKeyId && ctx && ctx.alloc &&
+            !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId) &&
+            (cell.kind === 'Object' || cell.kind === 'object') &&
+            !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'widened') &&
+            !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'hasAccessor') &&
+            !(cell.getters && Object.keys(cell.getters).length > 0)) {
+          const skVal = D.cellMeta(cell, 'sk:' + key.singletonKeyId);
+          if (skVal && skVal.kind !== D.V.BOTTOM) {
+            return D.setReg(state, instr.dest, skVal);
+          }
+        }
         const isArrayCell = cell.kind === 'Array' || cell.kind === 'Arguments' || obj.typeName === 'Array';
         const readKeyPat = strPatternOfKey(key);
         const collected = [];
@@ -143161,8 +143717,8 @@ function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
     domStateFallbackRead, formulaForValue, hasOwn, isTrackedDomSubtreeCell,
-    iteratedElementTypeForValue, parentScopeFromSym, readTypeToSort,
-    recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+    iteratedElementTypeForValue, parentScopeFromSym, readTrackedDomSubtreeHtml,
+    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
   } = deps;
   const {
     builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId,
@@ -143528,7 +144084,8 @@ function createGetPropOpaque(deps, hooks) {
         // A sub-object of a tracked element (`el.dataset`) is
         // itself tracked, keyed by the receiver's cell plus the
         // property name.
-        const isDocSingleton = desc.domIdentity === 'singleton' && obj.typeName === 'Document';
+        const isDocSingleton = desc.domIdentity === 'singleton' &&
+          (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document'));
         const derivedCell = (desc.domIdentity && (!isDocSingleton || obj.domCell === 'dom:global:document'))
           ? domCellKey(desc.domIdentity, obj.typeName, instr.propName,
               null, obj.domCell)
@@ -143557,7 +144114,7 @@ function createGetPropOpaque(deps, hooks) {
         if (isDocSingleton && typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:')) {
           let dv = D.withDomCell(
             D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels),
-            'celchild:detached'
+            'celchild:ext:detached'
           );
           if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
           return dv;
@@ -143689,14 +144246,13 @@ function createGetPropOpaque(deps, hooks) {
           let detachedChildCell = null;
           if (obj.domCell) {
             if (isTrackedDomSubtreeCell(obj.domCell)) {
+              subDh = readTrackedDomSubtreeHtml(state, obj);
               const tc = D.overlayGetStruct(state.heap, obj.domCell);
-              D.noteAuxMetaRead(state.heap, obj.domCell, D.AUX_META_DOM_SUBTREE);
-              const sub = tc && tc.meta ? tc.meta.domSubtreeHtml : null;
-              if (sub && sub.domHtml) subDh = sub.domHtml;
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
                 detachedChildCell = 'celchild:' + obj.domCell;
               }
             } else if (obj.domCell.startsWith('celchild:')) {
+              subDh = readTrackedDomSubtreeHtml(state, obj);
               const rootId = obj.domCell.startsWith('celchild:cel:')
                 ? obj.domCell.slice('celchild:'.length)
                 : obj.domCell;
@@ -143739,18 +144295,65 @@ function createGetPropOpaque(deps, hooks) {
              instr.propName === 'global' || instr.propName === 'globalThis')) {
           return D.withDomCell(v, 'dom:global:window');
         }
+        const isMainDocNode = (o) => !!(o && o.kind === D.V.OPAQUE && (
+          o.domMainDoc === true ||
+          (o.domCell && (
+            o.domCell === 'dom:Document.body' ||
+            o.domCell === 'dom:Document.head' ||
+            o.domCell === 'dom:Document.documentElement' ||
+            o.domCell === 'celchild:detached' ||
+            o.domCell.startsWith('dom:getElementById(') ||
+            o.domCell.startsWith('dom:querySelector(') ||
+            (o.domCell.startsWith('cel:') && !o.domCell.startsWith('cel:ext:')) ||
+            (o.domCell.startsWith('celchild:cel:') && !o.domCell.startsWith('celchild:cel:ext:'))
+          ))
+        ));
+        const extDocAdoptedCell = state && state.heap
+          ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted')
+          : null;
+        const extDocAdopted = !!(extDocAdoptedCell && extDocAdoptedCell.fields && extDocAdoptedCell.fields.extDocAdopted);
         if (instr.propName === 'ownerDocument' && resultType === 'Document') {
           if (obj.typeName === 'Document' || D.typeChainIncludes(db, obj.typeName, 'Document')) {
             return D.concrete(null, 'null', loc);
           }
-          if (obj.domCell &&
-              (obj.domCell === 'dom:Document.body' || obj.domCell === 'dom:Document.head' ||
-               obj.domCell === 'dom:Document.documentElement' ||
-               obj.domCell.startsWith('dom:getElementById(') ||
-               obj.domCell.startsWith('dom:querySelector(') ||
-               (obj.domCell.startsWith('cel:') && !obj.domCell.startsWith('cel:ext:')) ||
-               (obj.domCell.startsWith('celchild:cel:') && !obj.domCell.startsWith('celchild:cel:ext:')))) {
+          if (!extDocAdopted && isMainDocNode(obj)) {
             return D.withDomCell(v, 'dom:global:document');
+          }
+        }
+        // WHATWG DOM §4.2.2 / §4.4: every node reachable via tree traversal
+        // from a node in `dom:global:document` shares the same node document
+        // (until a cross-document adoption/insertion marks `extDocAdopted`).
+        if (!extDocAdopted && instr.propName === 'parentNode' && resultType === 'Node') {
+          if (obj.domCell === 'dom:Document.documentElement') {
+            return D.disjunct([
+              D.withDomCell(D.opaque(chainIds, 'Document', loc, resultLabels), 'dom:global:document'),
+              D.concrete(null, 'null', loc),
+            ], loc);
+          }
+          if (isMainDocNode(obj)) {
+            return D.disjunct([
+              Object.freeze(Object.assign({}, v, { domMainDoc: true })),
+              D.withDomCell(D.opaque(chainIds, 'Document', loc, resultLabels), 'dom:global:document'),
+              D.concrete(null, 'null', loc),
+            ], loc);
+          }
+        }
+        if (!extDocAdopted && !v.domCell && (
+            instr.propName === 'parentElement' || instr.propName === 'offsetParent' ||
+            instr.propName === 'host' ||
+            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+            instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
+            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
+            instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
+            instr.propName === 'childNodes' || instr.propName === 'children')) {
+          const fromMainDoc = isMainDocNode(obj) ||
+            (obj.domCell === 'dom:global:document' && (
+              instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+              instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
+              instr.propName === 'childNodes' || instr.propName === 'children'
+            ));
+          if (fromMainDoc) {
+            v = Object.freeze(Object.assign({}, v, { domMainDoc: true }));
           }
         }
         if (desc.nullable === true) {
@@ -143859,7 +144462,15 @@ function createGetPropOpaque(deps, hooks) {
         const elemType = iteratedElementTypeForValue(ctx, obj);
         if (elemType) {
           let ev = D.opaque(obj.assumptionIds || [], elemType, loc, obj.labels);
-          if (obj.domHtml) ev = Object.freeze(Object.assign({}, ev, { domHtml: obj.domHtml }));
+          const colEx = {};
+          let hasColEx = false;
+          if (obj.domHtml) { colEx.domHtml = obj.domHtml; hasColEx = true; }
+          if (obj.domMainDoc && (elemType === 'Node' || elemType === 'Element' || elemType === 'HTMLElement' ||
+              D.typeChainIncludes(db, elemType, 'Node'))) {
+            colEx.domMainDoc = true;
+            hasColEx = true;
+          }
+          if (hasColEx) ev = Object.freeze(Object.assign({}, ev, colEx));
           return ev;
         }
       }
@@ -143943,6 +144554,91 @@ function createGetPropOpaque(deps, hooks) {
             }
             if (!clobbered && !hasUntrackedDomWrite()) {
               return D.concrete(undefined, undefined, loc);
+            }
+          }
+        }
+        // WHATWG HTML §8.1.7.2 (`GlobalEventHandlers` / `WindowEventHandlers`):
+        // Event handler IDL attributes (`on*`) on `Node`, `Document`, and `Window`
+        // default to `null` (when declared on the WebIDL interface) or `undefined`
+        // (for non-IDL/custom event names like `onshow`/`onbsTransitionEnd`) unless
+        // assigned via JS (`domCellRead` / prototype / untracked write), backed by
+        // an inline `on*` HTML content attribute, or clobbered by a named element
+        // on a named-property interface (`Window` / `Document` / `HTMLFormElement`).
+        if (!ownCellUnknown &&
+            typeof instr.propName === 'string' && /^on[a-zA-Z][a-zA-Z0-9_-]*$/.test(instr.propName) &&
+            !(obj.labels && obj.labels.size > 0) &&
+            ctx && ctx.closedWorld !== false &&
+            !builtinProtoHasUnknown(state, 'Object')) {
+          const isOnTarget = obj.typeName === 'Window' || obj.typeName === 'Document' ||
+            obj.typeName === 'Node' ||
+            D.typeChainIncludes(db, obj.typeName, 'Node') ||
+            D.typeChainIncludes(db, obj.typeName, 'Document');
+          const domIdx = isOnTarget ? ctx.htmlDomIndex : null;
+          const hasUnloadedExt = !!(isOnTarget && ctx.externalScripts &&
+            ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt &&
+              !(obj.typeName === 'Window' && globalVarAliasGap(ctx, instr.propName))) {
+            const propLower = instr.propName.toLowerCase();
+            const isLowerOn = instr.propName === propLower;
+            const mayHaveNamedProp = obj.typeName === 'Window' || obj.typeName === 'Document' ||
+              obj.typeName === 'HTMLFormElement' || obj.typeName === 'HTMLEmbedElement' ||
+              obj.typeName === 'HTMLObjectElement' || obj.typeName === 'Node' ||
+              obj.typeName === 'Element' || obj.typeName === 'HTMLElement';
+            let clobbered = false;
+            if (mayHaveNamedProp) {
+              const dirtyNamed = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*') : null;
+              if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) clobbered = true;
+              if (!clobbered && state && state.heap) {
+                const dirtyStruct = D.overlayGetStruct(state.heap, 'dom:__attrsDirty');
+                const namedKey = dirtyStruct ? D.cellMeta(dirtyStruct, 'namedKey') : null;
+                if (namedKey && cwKeyCouldMatchProp(namedKey, instr.propName)) clobbered = true;
+              }
+              if (!clobbered && domIdx.byName && domIdx.byName.has(instr.propName)) {
+                if (obj.typeName === 'Document') {
+                  for (const t of domIdx.byName.get(instr.propName)) {
+                    if (DOC_NAMED_BY_NAME_TAGS.has(t)) { clobbered = true; break; }
+                  }
+                } else {
+                  clobbered = true;
+                }
+              }
+              if (!clobbered && domIdx.byId && domIdx.byId.has(instr.propName)) {
+                if (obj.typeName === 'Document') {
+                  for (const t of domIdx.byId.get(instr.propName)) {
+                    if (DOC_NAMED_BY_ID_TAGS.has(t)) { clobbered = true; break; }
+                  }
+                } else {
+                  clobbered = true;
+                }
+              }
+            }
+            let hasInlineOn = false;
+            if (!clobbered && isLowerOn) {
+              const idMatch = obj.domCell ? /^dom:getElementById\(([^()]+)\)$/.exec(obj.domCell) : null;
+              const staticAttrs = idMatch ? staticDomAttrsForId(ctx, state, idMatch[1]) : null;
+              if (staticAttrs) {
+                for (let ai = 0; ai < staticAttrs.length; ai++) {
+                  if (staticAttrs[ai] && staticAttrs[ai].name === propLower) {
+                    hasInlineOn = true;
+                    break;
+                  }
+                }
+              } else {
+                if (domIdx.allAttrNames && domIdx.allAttrNames.has(propLower)) hasInlineOn = true;
+                if (!hasInlineOn && state && state.heap) {
+                  const dirtyOnAll = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'onAttr:*');
+                  if (dirtyOnAll && dirtyOnAll.fields && dirtyOnAll.fields['onAttr:*']) hasInlineOn = true;
+                }
+                if (!hasInlineOn && state && state.heap) {
+                  const dirtyOnProp = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'onAttr:' + propLower);
+                  if (dirtyOnProp && dirtyOnProp.fields && dirtyOnProp.fields['onAttr:' + propLower]) hasInlineOn = true;
+                }
+              }
+            }
+            if (!clobbered && !hasInlineOn && !hasUntrackedDomWrite()) {
+              return isLowerOn
+                ? D.disjunct([D.concrete(null, 'null', loc), D.concrete(undefined, undefined, loc)], loc)
+                : D.concrete(undefined, undefined, loc);
             }
           }
         }
@@ -146683,7 +147379,7 @@ function cellSpecialCwForProp(cell, propName) {
   return { tracked: true, value: (sv && sv.kind !== D.V.BOTTOM) ? sv : null };
 }
 
-function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB) {
+function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx) {
   const prevCw = cell ? D.cellMeta(cell, 'computedWrite') : null;
   const effKey = (keyMetaVal && keyMetaVal.kind !== D.V.BOTTOM)
     ? keyMetaVal
@@ -146705,6 +147401,16 @@ function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB) {
       const mk = SPECIAL_CW_META[propName];
       const prevSpec = cell ? D.cellMeta(cell, mk) : null;
       patch[mk] = prevSpec ? D.join(prevSpec, writeVal, typeDB) : writeVal;
+    }
+  }
+  if (cell && cell.meta && writeVal && writeVal.kind !== D.V.BOTTOM) {
+    const writePat = ctx ? strPatternOfKey(effKey) : null;
+    for (const mk in cell.meta) {
+      if (!mk.startsWith('sk:')) continue;
+      const existingPat = ctx && ctx.alloc ? ctx.alloc.singletonKeyPatterns.get(mk.slice(3)) : null;
+      if (!ctx || !existingPat || !writePat || strPatternsCouldOverlap(existingPat, writePat)) {
+        patch[mk] = D.join(cell.meta[mk], writeVal, typeDB);
+      }
     }
   }
   return patch;
@@ -148027,8 +148733,8 @@ const { recordProtoPollutionWrite } = require('./proto-provenance.js');
 function createSetIndex(deps, hooks) {
   const {
     classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType,
-    domSubtreeMutateCell, extractStringCandidates, getFunctionById, hasOwn, instrLoc,
-    intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invokeCalleeValue,
+    domSubtreeClearChild, extractStringCandidates, getFunctionById, hasOwn, instrLoc,
+    intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeCalleeValue,
     isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty,
     markEscapedArgsValue, markMayThrow, maybeEmitDynamicDomWriteSink,
     receiverNullishThrowKind, replaceHeapCell, resolveProxyChain, unwrapPromiseValue,
@@ -148198,13 +148904,18 @@ function createSetIndex(deps, hooks) {
       }
       if (isTrackedDomSubtreeCell(writeDomCell) &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
-        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc, ctx);
+        cur = domSubtreeClearChild(cur, writeDomCell, loc, ctx);
       } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         if (writeDomCell.startsWith('celchild:cel:')) {
-          cur = domSubtreeMutateCell(cur, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
+          cur = domSubtreeClearChild(cur, writeDomCell.slice('celchild:'.length), loc, ctx);
         } else {
-          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
+        }
+      } else if (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML')) {
+        const writeDh = D.domHtmlFromValue(val);
+        if (!writeDh || writeDh.tags.size > 0) {
+          cur = invalidateAttachedCelDomSubtreeHtml(cur, loc, ctx);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -148219,7 +148930,7 @@ function createSetIndex(deps, hooks) {
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         const writeDh = D.domHtmlFromValue(val);
         if (!writeDh || writeDh.tags.size > 0) {
-          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -148669,7 +149380,14 @@ function createSetIndex(deps, hooks) {
       }
     }
     const objVariants = D.disjunctVariants(obj).slice();
-    const isSingleDomTarget = objVariants.length === 1;
+    let nonNullishTargetCount = 0;
+    for (let ovi = 0; ovi < objVariants.length; ovi++) {
+      const ov = objVariants[ovi];
+      if (!ov || ov.kind === D.V.BOTTOM) continue;
+      if (ov.kind === D.V.CONCRETE && (ov.value === null || ov.value === undefined)) continue;
+      nonNullishTargetCount++;
+    }
+    const isSingleDomTarget = nonNullishTargetCount === 1;
     let cachedKeyMetaVal = null;
     const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
     let hasProxyUnres = false;
@@ -149061,7 +149779,17 @@ function createSetIndex(deps, hooks) {
                       });
                 }
               }
-              const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              const plainSkId = (key && key.singletonKeyId && ctx && ctx.alloc &&
+                  !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId))
+                ? key.singletonKeyId : null;
+              if (plainSkId && isSingleDomTarget && !curObjCell.isSummary &&
+                  (curObjCell.kind === 'Object' || curObjCell.kind === 'object') &&
+                  !curObjCell.frozen && !curObjCell.nonExtensible &&
+                  !(curObjCell.getters && Object.keys(curObjCell.getters).length > 0) &&
+                  !D.cellMeta(curObjCell, 'hasAccessor')) {
+                cwMetaPatch['sk:' + plainSkId] = cwWriteVal;
+              }
               if (ctx && ctx.profiler) {
                 profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
               }
@@ -149173,7 +149901,7 @@ const { recordProtoPollutionWrite } = require('./proto-provenance.js');
 
 function createSetProp(deps, hooks) {
   const {
-    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
+    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
     closureDefaultProtoId, isIntrinsicGetterOnlyProp
@@ -150153,6 +150881,15 @@ function createSetProp(deps, hooks) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
         newState = writeHeapField(newState, variant.objId, propName, writeVal);
+        if (cell && cell.meta && effVal && effVal.kind !== D.V.BOTTOM) {
+          for (const mk in cell.meta) {
+            if (!mk.startsWith('sk:')) continue;
+            const pat = ctx.alloc.singletonKeyPatterns.get(mk.slice(3)) || null;
+            if (!pat || strPatternMatches(pat, propName)) {
+              newState = writeHeapMeta(newState, variant.objId, mk, D.join(cell.meta[mk], effVal));
+            }
+          }
+        }
         // Propagate numeric index writes on a TypedArray into its backing
         // ArrayBuffer cell (`meta.any` + `meta.writer`) so aliased views and
         // `TextDecoder.decode(buf)` observe the written bytes.
@@ -150548,20 +151285,26 @@ function createSetProp(deps, hooks) {
             if (propName === 'innerHTML') {
               const dh = D.domHtmlFromValue(val);
               newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
+              if (!dh) newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
             } else if (propName === 'outerHTML') {
-              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc, ctx);
+              newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
             }
           } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
               (propName === 'innerHTML' || propName === 'outerHTML')) {
             const writeDh = D.domHtmlFromValue(val);
             if (!writeDh || writeDh.tags.size > 0) {
               if (writeDomCell.startsWith('celchild:cel:')) {
-                newState = domSubtreeMutateCell(
-                  newState, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx
+                newState = domSubtreeClearChild(
+                  newState, writeDomCell.slice('celchild:'.length), loc, ctx
                 );
               } else {
-                newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
+                newState = invalidateAllCelDomSubtreeHtml(newState, ctx, loc);
               }
+            }
+          } else if (propName === 'innerHTML' || propName === 'outerHTML') {
+            const writeDh = D.domHtmlFromValue(val);
+            if (!writeDh || writeDh.tags.size > 0) {
+              newState = invalidateAttachedCelDomSubtreeHtml(newState, loc, ctx);
             }
           }
           // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
@@ -150617,7 +151360,7 @@ function createSetProp(deps, hooks) {
               (!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Node'))) {
             const writeDh = D.domHtmlFromValue(val);
             if (!writeDh || writeDh.tags.size > 0) {
-              newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
+              newState = invalidateAllCelDomSubtreeHtml(newState, ctx, loc);
             }
           }
           if (!registeredOnHandler) {

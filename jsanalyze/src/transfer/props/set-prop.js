@@ -30,7 +30,7 @@ const { recordProtoPollutionWrite } = require('./proto-provenance.js');
 
 function createSetProp(deps, hooks) {
   const {
-    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
+    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
     closureDefaultProtoId, isIntrinsicGetterOnlyProp
@@ -1010,6 +1010,15 @@ function createSetProp(deps, hooks) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
         newState = writeHeapField(newState, variant.objId, propName, writeVal);
+        if (cell && cell.meta && effVal && effVal.kind !== D.V.BOTTOM) {
+          for (const mk in cell.meta) {
+            if (!mk.startsWith('sk:')) continue;
+            const pat = ctx.alloc.singletonKeyPatterns.get(mk.slice(3)) || null;
+            if (!pat || strPatternMatches(pat, propName)) {
+              newState = writeHeapMeta(newState, variant.objId, mk, D.join(cell.meta[mk], effVal));
+            }
+          }
+        }
         // Propagate numeric index writes on a TypedArray into its backing
         // ArrayBuffer cell (`meta.any` + `meta.writer`) so aliased views and
         // `TextDecoder.decode(buf)` observe the written bytes.
@@ -1405,20 +1414,26 @@ function createSetProp(deps, hooks) {
             if (propName === 'innerHTML') {
               const dh = D.domHtmlFromValue(val);
               newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
+              if (!dh) newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
             } else if (propName === 'outerHTML') {
-              newState = domSubtreeMutateCell(newState, writeDomCell, null, 'clear', useWeak, loc, ctx);
+              newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
             }
           } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
               (propName === 'innerHTML' || propName === 'outerHTML')) {
             const writeDh = D.domHtmlFromValue(val);
             if (!writeDh || writeDh.tags.size > 0) {
               if (writeDomCell.startsWith('celchild:cel:')) {
-                newState = domSubtreeMutateCell(
-                  newState, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx
+                newState = domSubtreeClearChild(
+                  newState, writeDomCell.slice('celchild:'.length), loc, ctx
                 );
               } else {
-                newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
+                newState = invalidateAllCelDomSubtreeHtml(newState, ctx, loc);
               }
+            }
+          } else if (propName === 'innerHTML' || propName === 'outerHTML') {
+            const writeDh = D.domHtmlFromValue(val);
+            if (!writeDh || writeDh.tags.size > 0) {
+              newState = invalidateAttachedCelDomSubtreeHtml(newState, loc, ctx);
             }
           }
           // HTML5 text-node serialization (`el.textContent = s; return el.innerHTML`):
@@ -1474,7 +1489,7 @@ function createSetProp(deps, hooks) {
               (!variant.typeName || D.typeChainIncludes(ctx.typeDB, variant.typeName, 'Node'))) {
             const writeDh = D.domHtmlFromValue(val);
             if (!writeDh || writeDh.tags.size > 0) {
-              newState = invalidateAllCelDomSubtreeHtml(newState, ctx);
+              newState = invalidateAllCelDomSubtreeHtml(newState, ctx, loc);
             }
           }
           if (!registeredOnHandler) {

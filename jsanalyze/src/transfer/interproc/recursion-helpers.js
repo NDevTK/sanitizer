@@ -752,19 +752,20 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     const mb = cb[mName];
     if (ma === mb) continue;
     const isMeta = mName === 'meta' && effMask !== D.AUX_META_ALL;
+    const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
     if (!ma || !mb) {
       if (!isMeta) return false;
       const m = ma || mb;
       for (const k in m) {
         if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
-        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable')) continue;
         return false;
       }
       continue;
     }
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       if (ma[k] === mb[k]) continue;
       if (valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
@@ -772,7 +773,7 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     if (isMeta) {
       for (const k in mb) {
         if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
-        if ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable')) continue;
+        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable')) continue;
         return false;
       }
     }

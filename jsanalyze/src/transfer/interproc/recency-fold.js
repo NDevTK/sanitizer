@@ -133,8 +133,13 @@ function createRecencyRewriter(foldMap) {
     if (val.fnCell && foldMap.has(val.fnCell)) {
       setField('fnCell', foldMap.get(val.fnCell));
     }
-    if (val.domCell && foldMap.has(val.domCell)) {
-      setField('domCell', foldMap.get(val.domCell));
+    if (val.domCell) {
+      if (foldMap.has(val.domCell)) {
+        setField('domCell', foldMap.get(val.domCell));
+      } else if (val.domCell.startsWith('celchild:cel:')) {
+        const rootId = val.domCell.slice('celchild:'.length);
+        if (foldMap.has(rootId)) setField('domCell', 'celchild:' + foldMap.get(rootId));
+      }
     }
     if (val._proxyRevokeTarget && foldMap.has(val._proxyRevokeTarget)) {
       const nextRev = foldMap.get(val._proxyRevokeTarget);

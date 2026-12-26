@@ -2526,6 +2526,7 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
   domEmpty: makeMustFlagFacet('domEmpty'),
+  domMainDoc: makeMustFlagFacet('domMainDoc'),
   domSelfTag: makeIdentityFacet('domSelfTag', 'opaque', true),
 
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
@@ -2899,6 +2900,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
     if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
     if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
+    if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;
     if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }

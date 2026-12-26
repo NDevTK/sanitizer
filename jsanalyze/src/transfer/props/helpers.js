@@ -339,7 +339,7 @@ function cellSpecialCwForProp(cell, propName) {
   return { tracked: true, value: (sv && sv.kind !== D.V.BOTTOM) ? sv : null };
 }
 
-function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB) {
+function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx) {
   const prevCw = cell ? D.cellMeta(cell, 'computedWrite') : null;
   const effKey = (keyMetaVal && keyMetaVal.kind !== D.V.BOTTOM)
     ? keyMetaVal
@@ -361,6 +361,16 @@ function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB) {
       const mk = SPECIAL_CW_META[propName];
       const prevSpec = cell ? D.cellMeta(cell, mk) : null;
       patch[mk] = prevSpec ? D.join(prevSpec, writeVal, typeDB) : writeVal;
+    }
+  }
+  if (cell && cell.meta && writeVal && writeVal.kind !== D.V.BOTTOM) {
+    const writePat = ctx ? strPatternOfKey(effKey) : null;
+    for (const mk in cell.meta) {
+      if (!mk.startsWith('sk:')) continue;
+      const existingPat = ctx && ctx.alloc ? ctx.alloc.singletonKeyPatterns.get(mk.slice(3)) : null;
+      if (!ctx || !existingPat || !writePat || strPatternsCouldOverlap(existingPat, writePat)) {
+        patch[mk] = D.join(cell.meta[mk], writeVal, typeDB);
+      }
     }
   }
   return patch;

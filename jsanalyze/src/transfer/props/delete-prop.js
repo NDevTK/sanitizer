@@ -188,6 +188,9 @@ function createDeleteProp(deps, hooks) {
     }
     const dr = deletePropFromObjectCellResult(state, objVal, propName, weak, loc, propKind);
     let nextState = dr.state;
+    if (propKind !== 'symbol') {
+      nextState = domCellDeleteSingletonKeys(ctx, nextState, objVal.objId, { prefix: propName, suffix: propName });
+    }
     if (dr.failed) nextState = markMayThrow(nextState);
     return { state: nextState, result: dr.result };
   }
@@ -343,6 +346,7 @@ function createDeleteProp(deps, hooks) {
             if (nextVc !== vc) {
               nextState = replaceHeapCell(nextState, v.objId, nextVc, false);
             }
+            nextState = domCellDeleteSingletonKeys(ctx, nextState, v.objId, strPatternOfKey(key));
           } else if (!vc && !isSymKey && typeof v.objId === 'string' &&
               v.objId.endsWith(':proto') && (v.objId.startsWith('O:fn:') || v.objId.startsWith('O:cls:'))) {
             const baseProto = Object.freeze({

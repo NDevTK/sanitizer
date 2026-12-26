@@ -1571,11 +1571,23 @@ function cwCopiedFromEquivForCache(ca, cb) {
   return true;
 }
 
+function isDomSubtreeAuxMetaKey(k) {
+  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+}
+
+function hasAnyDomSubtreeAuxMeta(m) {
+  return !!(m && (
+    Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml') ||
+    Object.prototype.hasOwnProperty.call(m, 'domChildCleared') ||
+    Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')
+  ));
+}
+
 function cellCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
   const metaSkip = effMask !== AUX_META_ALL && c.meta && (
-    (!(effMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(c.meta, 'domSubtreeHtml')) ||
+    (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
     (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
   );
   if (!metaSkip) {
@@ -1665,7 +1677,7 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];
@@ -1691,11 +1703,25 @@ function metaMapHashFiltered(m, auxMetaMask) {
   let h1 = base.h1;
   let h2 = base.h2;
   let changed = false;
-  if (!(auxMetaMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml')) {
-    count--;
-    h1 = (h1 - mapEntryHash1('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
-    h2 = (h2 - mapEntryHash2('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
-    changed = true;
+  if (!(auxMetaMask & AUX_META_DOM_SUBTREE)) {
+    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domSubtreeHtml', m.domSubtreeHtml)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domChildCleared')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domChildCleared', m.domChildCleared)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domChildCleared', m.domChildCleared)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
+      changed = true;
+    }
   }
   if (!(auxMetaMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(m, 'hasNonWritable')) {
     count--;
@@ -1710,7 +1736,7 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
   if (!c) return '';
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
   const metaSkip = effMask !== AUX_META_ALL && c.meta && (
-    (!(effMask & AUX_META_DOM_SUBTREE) && Object.prototype.hasOwnProperty.call(c.meta, 'domSubtreeHtml')) ||
+    (!(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta)) ||
     (!(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable'))
   );
   if (!metaSkip) {
@@ -1794,7 +1820,7 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && k === 'domSubtreeHtml') || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];

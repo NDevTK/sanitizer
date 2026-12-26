@@ -1411,7 +1411,12 @@ async function runCalleeWalkAndFixpoint(args) {
           seenVals.add(v);
           if (v.objId) markLiveId(v.objId);
           if (v.fnCell) markLiveId(v.fnCell);
-          if (v.domCell) markLiveId(v.domCell);
+          if (v.domCell) {
+            markLiveId(v.domCell);
+            if (v.domCell.startsWith('celchild:cel:')) {
+              markLiveId(v.domCell.slice('celchild:'.length));
+            }
+          }
           if (v._proxyRevokeTarget) markLiveId(v._proxyRevokeTarget);
           if (v.boundCall) {
             if (v.boundCall.target) stk.push(v.boundCall.target);
@@ -1546,12 +1551,24 @@ async function runCalleeWalkAndFixpoint(args) {
           if (ev) scanLiveDyn(ev.dynIdx);
         }
       }
+      const markCellLinkIds = (linkVal) => {
+        if (!linkVal || linkVal.kind === D.V.BOTTOM) return;
+        if (linkVal.kind === D.V.CONCRETE && typeof linkVal.value === 'string') {
+          markLiveId(linkVal.value);
+        } else if (linkVal.kind === D.V.ONE_OF && linkVal.typeName === 'string' && Array.isArray(linkVal.values)) {
+          for (let li = 0; li < linkVal.values.length; li++) markLiveId(linkVal.values[li]);
+        }
+      };
       const scanCellObj = (c) => {
         if (!c) return;
         const ps = D.cellProtos(c);
         for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') markLiveId(ps[pi]);
         if (Array.isArray(c.classChain)) {
           for (let ci = 0; ci < c.classChain.length; ci++) if (typeof c.classChain[ci] === 'string') markLiveId(c.classChain[ci]);
+        }
+        if (c.meta) {
+          if (c.meta.domParentCell) markCellLinkIds(c.meta.domParentCell);
+          if (c.meta.domSubtreeChildren) markCellLinkIds(c.meta.domSubtreeChildren);
         }
         D.forEachCellValue(c, scanLiveVal);
       };

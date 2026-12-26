@@ -352,7 +352,10 @@ function addReachableVal(root, seenVals, addId) {
     if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
   } else if (rk === V.OPAQUE) {
     if (root._proxyRevokeTarget) addId(root._proxyRevokeTarget);
-    else if (root.domCell) addId(root.domCell);
+    else if (root.domCell) {
+      addId(root.domCell);
+      if (root.domCell.startsWith('celchild:cel:')) addId(root.domCell.slice('celchild:'.length));
+    }
     if (!root.boundCall && !root.resolutionValue && !root.rejectionValue) return;
   }
   if (seenVals.has(root)) return;
@@ -377,7 +380,10 @@ function addReachableVal(root, seenVals, addId) {
           }
         }
       }
-    } else if (cur.kind === V.OPAQUE && cur.domCell) addId(cur.domCell);
+    } else if (cur.kind === V.OPAQUE && cur.domCell) {
+      addId(cur.domCell);
+      if (cur.domCell.startsWith('celchild:cel:')) addId(cur.domCell.slice('celchild:'.length));
+    }
     else if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
       for (let i = 0; i < cur.variants.length; i++) {
         const vv = cur.variants[i];
@@ -1198,6 +1204,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
+    mk === 'domChildCleared' || mk === 'domSubtreeChildren' ||
     (isArr && mk === 'writer') ||
     (isSummaryAcc && mk.startsWith('key:'))
   );
@@ -1269,7 +1276,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'domSubtreeHtml' && mk !== 'domParentCell' && !isKeyMeta &&
+          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
+          mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }

@@ -90,8 +90,11 @@ function createGetIndexOpaque(deps, hooks) {
       const carryDomHtml = (elemType && obj.domHtml) ? obj.domHtml : null;
       const carryDetachedCell = (elemType && typeof obj.domCell === 'string' && obj.domCell.startsWith('celchild:'))
         ? obj.domCell : null;
+      const carryDomMainDoc = !!(elemType && obj.domMainDoc && !carryDetachedCell &&
+        (elemType === 'Node' || elemType === 'Element' || elemType === 'HTMLElement' ||
+         D.typeChainIncludes(ctx.typeDB, elemType, 'Node')));
       if (!forInKeySan && !forInKeyOwners && !forInKeyFresh && !forInKeySourceSym &&
-          !carryDomHtml && !carryDetachedCell) return v;
+          !carryDomHtml && !carryDetachedCell && !carryDomMainDoc) return v;
       const ex = {};
       if (forInKeySan) ex.sanitizedFor = forInKeySan;
       if (forInKeyOwners) ex.forInOf = forInKeyOwners;
@@ -99,6 +102,7 @@ function createGetIndexOpaque(deps, hooks) {
       if (forInKeySourceSym) ex._keySourceSym = forInKeySourceSym;
       if (carryDomHtml) ex.domHtml = carryDomHtml;
       if (carryDetachedCell) ex.domCell = carryDetachedCell;
+      if (carryDomMainDoc) ex.domMainDoc = true;
       return Object.freeze(Object.assign({}, v, ex));
     };
     // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
@@ -252,6 +256,35 @@ function createGetIndexOpaque(deps, hooks) {
     }
     if (obj.domEmpty && isDefinitelyNumberVal(key)) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    }
+    // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static
+    // HTML element's unmutated `NamedNodeMap` can only produce its own
+    // `Attr` entries in `[lo, hi]` (or `undefined` when out of bounds).
+    if (obj.typeName === 'NamedNodeMap' && obj.domCell && isDefinitelyNumberVal(key)) {
+      const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
+      if (am) {
+        const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+        if (staticAttrs) {
+          let lo = 0;
+          let hi = staticAttrs.length - 1;
+          let mayOob = true;
+          if (key.kind === D.V.INTERVAL) {
+            lo = Number.isFinite(key.lo) ? Math.max(0, Math.ceil(key.lo)) : 0;
+            hi = Number.isFinite(key.hi) ? Math.min(staticAttrs.length - 1, Math.floor(key.hi)) : staticAttrs.length - 1;
+            mayOob = !Number.isFinite(key.lo) || !Number.isFinite(key.hi) ||
+              key.lo < 0 || key.hi >= staticAttrs.length || key.isInt === false;
+          }
+          const out = [];
+          for (let idx = lo; idx <= hi; idx++) {
+            out.push(D.withDomCell(
+              D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+              obj.domCell + '[' + idx + ']'
+            ));
+          }
+          if (mayOob || out.length === 0) out.push(D.concrete(undefined, undefined, loc));
+          return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
+        }
+      }
     }
     // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
     // synthesize a 2-element `[key, val]` array carrying the collection's

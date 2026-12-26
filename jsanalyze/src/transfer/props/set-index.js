@@ -30,8 +30,8 @@ const { recordProtoPollutionWrite } = require('./proto-provenance.js');
 function createSetIndex(deps, hooks) {
   const {
     classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType,
-    domSubtreeMutateCell, extractStringCandidates, getFunctionById, hasOwn, instrLoc,
-    intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invokeCalleeValue,
+    domSubtreeClearChild, extractStringCandidates, getFunctionById, hasOwn, instrLoc,
+    intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeCalleeValue,
     isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty,
     markEscapedArgsValue, markMayThrow, maybeEmitDynamicDomWriteSink,
     receiverNullishThrowKind, replaceHeapCell, resolveProxyChain, unwrapPromiseValue,
@@ -201,13 +201,18 @@ function createSetIndex(deps, hooks) {
       }
       if (isTrackedDomSubtreeCell(writeDomCell) &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
-        cur = domSubtreeMutateCell(cur, writeDomCell, null, 'clear', true, loc, ctx);
+        cur = domSubtreeClearChild(cur, writeDomCell, loc, ctx);
       } else if (typeof writeDomCell === 'string' && writeDomCell.startsWith('celchild:') &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         if (writeDomCell.startsWith('celchild:cel:')) {
-          cur = domSubtreeMutateCell(cur, writeDomCell.slice('celchild:'.length), null, 'clear', true, loc, ctx);
+          cur = domSubtreeClearChild(cur, writeDomCell.slice('celchild:'.length), loc, ctx);
         } else {
-          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
+        }
+      } else if (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML')) {
+        const writeDh = D.domHtmlFromValue(val);
+        if (!writeDh || writeDh.tags.size > 0) {
+          cur = invalidateAttachedCelDomSubtreeHtml(cur, loc, ctx);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -222,7 +227,7 @@ function createSetIndex(deps, hooks) {
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         const writeDh = D.domHtmlFromValue(val);
         if (!writeDh || writeDh.tags.size > 0) {
-          cur = invalidateAllCelDomSubtreeHtml(cur, ctx);
+          cur = invalidateAllCelDomSubtreeHtml(cur, ctx, loc);
         }
       }
       if ((isDomStateHolder(ctx, variant) || variant.typeName === 'CSSStyleDeclaration' ||
@@ -672,7 +677,14 @@ function createSetIndex(deps, hooks) {
       }
     }
     const objVariants = D.disjunctVariants(obj).slice();
-    const isSingleDomTarget = objVariants.length === 1;
+    let nonNullishTargetCount = 0;
+    for (let ovi = 0; ovi < objVariants.length; ovi++) {
+      const ov = objVariants[ovi];
+      if (!ov || ov.kind === D.V.BOTTOM) continue;
+      if (ov.kind === D.V.CONCRETE && (ov.value === null || ov.value === undefined)) continue;
+      nonNullishTargetCount++;
+    }
+    const isSingleDomTarget = nonNullishTargetCount === 1;
     let cachedKeyMetaVal = null;
     const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
     let hasProxyUnres = false;
@@ -1064,7 +1076,17 @@ function createSetIndex(deps, hooks) {
                       });
                 }
               }
-              const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null);
+              const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              const plainSkId = (key && key.singletonKeyId && ctx && ctx.alloc &&
+                  !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId))
+                ? key.singletonKeyId : null;
+              if (plainSkId && isSingleDomTarget && !curObjCell.isSummary &&
+                  (curObjCell.kind === 'Object' || curObjCell.kind === 'object') &&
+                  !curObjCell.frozen && !curObjCell.nonExtensible &&
+                  !(curObjCell.getters && Object.keys(curObjCell.getters).length > 0) &&
+                  !D.cellMeta(curObjCell, 'hasAccessor')) {
+                cwMetaPatch['sk:' + plainSkId] = cwWriteVal;
+              }
               if (ctx && ctx.profiler) {
                 profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
               }

@@ -614,7 +614,7 @@ function trustedOperand(v) {
     : null;
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
   if (s) {
-    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed };
+    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed, noOnAttr: !!s.noOnAttr };
     if (wrap) out.wrap = wrap;
     return out;
   }
@@ -715,6 +715,7 @@ function concatTrustedPair(db, da, dbb) {
         content: new Set(['!<', '!>', '!"', "!'", '!ws']),
         simple: false,
         noDocNamed: true,
+        noOnAttr: true,
       };
     }
     return TRUSTED_ATOM;
@@ -726,6 +727,9 @@ function concatTrustedPair(db, da, dbb) {
   let noDocNamed = da.k === 'lit'
     ? (da.text === '' || !!(sa && sa.noDocNamed))
     : (!!da.num || !!(da.built && da.noDocNamed));
+  let noOnAttr = da.k === 'lit'
+    ? (da.text === '' || !!(sa && sa.noOnAttr))
+    : (!!da.num || !!(da.built && da.noOnAttr));
   const holeStaysSafe = (st, contentSet) => {
     if (!contentSet || !st || st.k === 'unknown' || st.k === 'plaintext') return false;
     if (st.k === 'data') return contentSet.has('!<');
@@ -737,34 +741,52 @@ function concatTrustedPair(db, da, dbb) {
     if (st.k === 'raw') return !st.m && contentSet.has('!<');
     return false;
   };
-  const sink = { bad: false, hasDocNamed: false };
+  const sink = { bad: false, hasDocNamed: false, hasOnAttr: false };
   if (dbb.k === 'lit') {
     h = htmlRun(db, h, dbb.text, sink);
     if (sink.hasDocNamed) noDocNamed = false;
+    if (sink.hasOnAttr) noOnAttr = false;
   } else if (dbb.wrap) {
     if (dbb.wrap.prefix) h = htmlRun(db, h, dbb.wrap.prefix, sink);
     const holeSafe = !!(dbb.built && holeStaysSafe(h, dbb.content));
-    if (!holeSafe) noDocNamed = false;
+    if (!holeSafe) {
+      noDocNamed = false;
+      noOnAttr = false;
+    }
     h = htmlTrusted(db, h, TRUSTED_ATOM);
     if (dbb.wrap.suffix) h = htmlRun(db, h, dbb.wrap.suffix, sink);
     if (sink.hasDocNamed) noDocNamed = false;
+    if (sink.hasOnAttr) noOnAttr = false;
   } else {
     const prevH = h;
     h = htmlTrusted(db, h, dbb);
-    if (noDocNamed) {
+    if (noDocNamed || noOnAttr) {
       if (dbb.num) {
-        if (h.k === 'unknown' || h.k === 'plaintext') noDocNamed = false;
+        if (h.k === 'unknown' || h.k === 'plaintext') {
+          noDocNamed = false;
+          noOnAttr = false;
+        }
       } else if (dbb.built) {
-        const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noDocNamed));
         const okInVal = prevH.k === 'val' && holeStaysSafe(prevH, dbb.content);
         const okInRaw = prevH.k === 'raw' && !prevH.m && dbb.content.has('!<');
-        if (!okInData && !okInVal && !okInRaw) noDocNamed = false;
+        if (noDocNamed) {
+          const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noDocNamed));
+          if (!okInData && !okInVal && !okInRaw) noDocNamed = false;
+        }
+        if (noOnAttr) {
+          const okInData = prevH.k === 'data' && (dbb.content.has('!<') || (!prevH.fo && !!dbb.noOnAttr));
+          if (!okInData && !okInVal && !okInRaw) noOnAttr = false;
+        }
       } else {
         noDocNamed = false;
+        noOnAttr = false;
       }
     }
   }
-  if (h.k === 'unknown' || h.k === 'plaintext') noDocNamed = false;
+  if (h.k === 'unknown' || h.k === 'plaintext') {
+    noDocNamed = false;
+    noOnAttr = false;
+  }
   let u = lead.url;
   let uAscii = !!lead.uAscii;
   if (dbb.k === 'lit') {
@@ -784,7 +806,7 @@ function concatTrustedPair(db, da, dbb) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed };
+  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -1012,7 +1034,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -1021,7 +1043,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       }
     } else if (d.k === 'trusted') {
       const k = d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
         : ('T|0|' + (d.num ? 1 : 0));
       if (!seen.has(k)) { seen.add(k); out.push(d); }
     } else {
@@ -1044,7 +1066,7 @@ function prepareRightDescriptors(db, dbs) {
     } else if (d.k === 'trusted') {
       const wrapKey = d.wrap ? ('|W:' + d.wrap.prefix + '\u0000' + d.wrap.suffix) : '';
       const k = (d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
         : ('T|0|' + (d.num ? 1 : 0))) + wrapKey;
       if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
     } else {

@@ -839,7 +839,7 @@ function checkProjectedPathInvariance(opts) {
                 const m = rc[mName];
                 if (!m) continue;
                 for (const fk in m) {
-                  if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                  if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren')) || (skipNw && fk === 'hasNonWritable'))) {
                     continue;
                   }
                   dropInputValSyms(m[fk]);
@@ -864,7 +864,7 @@ function checkProjectedPathInvariance(opts) {
                   for (let k = 0; k < fns.length; k++) dropInputValSyms(m[fns[k]]);
                 } else {
                   for (const fk in m) {
-                    if (mName === 'meta' && ((skipDh && fk === 'domSubtreeHtml') || (skipNw && fk === 'hasNonWritable'))) {
+                    if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren')) || (skipNw && fk === 'hasNonWritable'))) {
                       continue;
                     }
                     dropInputValSyms(m[fk]);
