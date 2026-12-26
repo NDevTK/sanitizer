@@ -32,67 +32,128 @@ function addRegLabels(state, reg, out) {
 // Allocation-free fast path when an instruction touches zero tainted values.
 function collectInstrDataLabels(state, instr) {
   if (!state || !instr) return null;
-  // Function declarations capturing a tainted outer binding do not execute
-  // their body at declaration time; reachable uses inside the body are recorded
-  // when the function actually runs.
-  if (instr.op === OP.FUNC) return null;
   let out = null;
-  if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
-  out = addRegLabels(state, instr.callee, out);
-  out = addRegLabels(state, instr.ctor, out);
-  out = addRegLabels(state, instr.thisArg, out);
-  out = addRegLabels(state, instr.object, out);
-  out = addRegLabels(state, instr.key, out);
-  out = addRegLabels(state, instr.value, out);
-  out = addRegLabels(state, instr.left, out);
-  out = addRegLabels(state, instr.right, out);
-  out = addRegLabels(state, instr.arg, out);
-  out = addRegLabels(state, instr.operand, out);
-  out = addRegLabels(state, instr.target, out);
-  out = addRegLabels(state, instr.src, out);
-  out = addRegLabels(state, instr.source, out);
-  out = addRegLabels(state, instr.iterable, out);
-  out = addRegLabels(state, instr.restSource, out);
-  if (Array.isArray(instr.args)) {
-    for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
-  }
-  if (instr.op === OP.ALLOC) {
-    if (Array.isArray(instr.elements)) {
-      for (let i = 0; i < instr.elements.length; i++) out = addRegLabels(state, instr.elements[i], out);
-    }
-    if (instr.properties) {
-      for (const k in instr.properties) out = addRegLabels(state, instr.properties[k], out);
-    }
-    if (Array.isArray(instr.fields)) {
-      for (let i = 0; i < instr.fields.length; i++) {
-        if (Array.isArray(instr.fields[i])) out = addRegLabels(state, instr.fields[i][1], out);
+  switch (instr.op) {
+    // Function declarations capturing a tainted outer binding do not execute
+    // their body at declaration time; reachable uses inside the body are recorded
+    // when the function actually runs.
+    case OP.FUNC:
+    case OP.PHI:
+      return null;
+    case OP.CONST:
+    case OP.GET_GLOBAL:
+    case OP.GET_THIS:
+    case OP.GET_ARGS:
+    case OP.OPAQUE:
+      return instr.dest != null ? addRegLabels(state, instr.dest, null) : null;
+    case OP.BIN_OP:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.left, out);
+      return addRegLabels(state, instr.right, out);
+    case OP.UN_OP:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      return addRegLabels(state, instr.operand, out);
+    case OP.GET_PROP:
+    case OP.DELETE_PROP:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      return addRegLabels(state, instr.object, out);
+    case OP.GET_INDEX:
+    case OP.DELETE_INDEX:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.object, out);
+      return addRegLabels(state, instr.key, out);
+    case OP.SET_PROP:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.object, out);
+      return addRegLabels(state, instr.value, out);
+    case OP.SET_INDEX:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.object, out);
+      out = addRegLabels(state, instr.key, out);
+      return addRegLabels(state, instr.value, out);
+    case OP.SET_GLOBAL:
+      return addRegLabels(state, instr.value, null);
+    case OP.CALL:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.callee, out);
+      out = addRegLabels(state, instr.thisArg, out);
+      if (Array.isArray(instr.args)) {
+        for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
       }
-    }
-    if (Array.isArray(instr.entries)) {
-      for (let i = 0; i < instr.entries.length; i++) {
-        const e = instr.entries[i];
-        if (e) {
-          out = addRegLabels(state, e.valReg, out);
-          out = addRegLabels(state, e.keyReg, out);
-          out = addRegLabels(state, e.reg, out);
+      return out;
+    case OP.NEW:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.ctor, out);
+      if (Array.isArray(instr.args)) {
+        for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
+      }
+      return out;
+    case OP.CAST:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      return addRegLabels(state, instr.source, out);
+    case OP.YIELD:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      return addRegLabels(state, instr.value, out);
+    case OP.ALLOC:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.restSource, out);
+      if (Array.isArray(instr.elements)) {
+        for (let i = 0; i < instr.elements.length; i++) out = addRegLabels(state, instr.elements[i], out);
+      }
+      if (instr.properties) {
+        for (const k in instr.properties) out = addRegLabels(state, instr.properties[k], out);
+      }
+      if (Array.isArray(instr.fields)) {
+        for (let i = 0; i < instr.fields.length; i++) {
+          if (Array.isArray(instr.fields[i])) out = addRegLabels(state, instr.fields[i][1], out);
         }
       }
-    }
-    if (Array.isArray(instr.computed)) {
-      for (let i = 0; i < instr.computed.length; i++) {
-        out = addRegLabels(state, instr.computed[i].keyReg, out);
-        out = addRegLabels(state, instr.computed[i].valReg, out);
+      if (Array.isArray(instr.entries)) {
+        for (let i = 0; i < instr.entries.length; i++) {
+          const e = instr.entries[i];
+          if (e) {
+            out = addRegLabels(state, e.valReg, out);
+            out = addRegLabels(state, e.keyReg, out);
+            out = addRegLabels(state, e.reg, out);
+          }
+        }
       }
-    }
-    if (Array.isArray(instr.spreads)) {
-      for (let i = 0; i < instr.spreads.length; i++) {
-        const sp = instr.spreads[i];
-        if (typeof sp === 'string') out = addRegLabels(state, sp, out);
-        else if (sp && sp.reg) out = addRegLabels(state, sp.reg, out);
+      if (Array.isArray(instr.computed)) {
+        for (let i = 0; i < instr.computed.length; i++) {
+          out = addRegLabels(state, instr.computed[i].keyReg, out);
+          out = addRegLabels(state, instr.computed[i].valReg, out);
+        }
       }
-    }
+      if (Array.isArray(instr.spreads)) {
+        for (let i = 0; i < instr.spreads.length; i++) {
+          const sp = instr.spreads[i];
+          if (typeof sp === 'string') out = addRegLabels(state, sp, out);
+          else if (sp && sp.reg) out = addRegLabels(state, sp.reg, out);
+        }
+      }
+      return out;
+    default:
+      if (instr.dest != null) out = addRegLabels(state, instr.dest, out);
+      out = addRegLabels(state, instr.callee, out);
+      out = addRegLabels(state, instr.ctor, out);
+      out = addRegLabels(state, instr.thisArg, out);
+      out = addRegLabels(state, instr.object, out);
+      out = addRegLabels(state, instr.key, out);
+      out = addRegLabels(state, instr.value, out);
+      out = addRegLabels(state, instr.left, out);
+      out = addRegLabels(state, instr.right, out);
+      out = addRegLabels(state, instr.arg, out);
+      out = addRegLabels(state, instr.operand, out);
+      out = addRegLabels(state, instr.target, out);
+      out = addRegLabels(state, instr.src, out);
+      out = addRegLabels(state, instr.source, out);
+      out = addRegLabels(state, instr.iterable, out);
+      out = addRegLabels(state, instr.restSource, out);
+      if (Array.isArray(instr.args)) {
+        for (let i = 0; i < instr.args.length; i++) out = addRegLabels(state, instr.args[i], out);
+      }
+      return out;
   }
-  return out;
 }
 
 function recordTaintSite(ctx, module, fnId, blockId, instr, kind, labels) {

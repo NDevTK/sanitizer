@@ -739,59 +739,83 @@ function callStackAllowsDeepPeerSlots(callStack) {
   return true;
 }
 
+const _stackDirectObjIdsCache = new WeakMap();
+const _stackDeepObjIdsCache = new WeakMap();
+
+function getStackDirectObjIds(callStack) {
+  let set = _stackDirectObjIdsCache.get(callStack);
+  if (set !== undefined) return set;
+  set = new Set();
+  const addVal = (v) => {
+    if (!v || typeof v !== 'object') return;
+    if (v.kind === D.V.OBJECT && v.objId) {
+      set.add(v.objId);
+    } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      for (let vi = 0; vi < v.variants.length; vi++) {
+        addVal(v.variants[vi]);
+      }
+    }
+  };
+  for (let i = callStack.length - 1; i >= 0; i--) {
+    const fr = callStack[i];
+    if (!fr) continue;
+    if (fr.thisVal) addVal(fr.thisVal);
+    if (fr.argObjIds && fr.argObjIds.size > 0) {
+      for (const aid of fr.argObjIds) {
+        if (aid) set.add(aid);
+      }
+    }
+  }
+  if (Object.isFrozen(callStack)) _stackDirectObjIdsCache.set(callStack, set);
+  return set;
+}
+
 function stackHasObjId(callStack, id, heap) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
-  for (let i = callStack.length - 1; i >= 0; i--) {
-    if (frameHasObjId(callStack[i], id)) return true;
-  }
-  if (heap && callStackAllowsDeepPeerSlots(callStack) && D.overlayGetRaw(heap, id) !== undefined) {
-    const queue = [];
-    const seen = new Set();
-    const pushVal = (v) => {
-      if (!v || typeof v !== 'object') return false;
-      if (v.kind === D.V.OBJECT && v.objId) {
-        if (v.objId === id) return true;
-        if (!seen.has(v.objId)) {
-          seen.add(v.objId);
-          queue.push(v.objId);
+  const direct = getStackDirectObjIds(callStack);
+  if (direct.has(id)) return true;
+  if (heap && direct.size > 0 && callStackAllowsDeepPeerSlots(callStack) && D.overlayGetRaw(heap, id) !== undefined) {
+    const useTrieKey = !!(heap._trie && !heap._mutable && (!heap.own || heap.own.size === 0));
+    const cacheRoot = useTrieKey ? heap._trie : heap;
+    const trie = heap._trie;
+    const ver = useTrieKey ? 0 : (heap._ver || 0);
+    const ownSize = useTrieKey ? 0 : (heap.own ? heap.own.size : 0);
+    let entry = Object.isFrozen(callStack) ? _stackDeepObjIdsCache.get(callStack) : null;
+    if (!entry || entry.cacheRoot !== cacheRoot || entry.trie !== trie ||
+        entry.ver !== ver || entry.ownSize !== ownSize) {
+      const seen = new Set(direct);
+      const queue = Array.from(direct);
+      const pushVal = (v) => {
+        if (!v || typeof v !== 'object') return;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          if (!seen.has(v.objId)) {
+            seen.add(v.objId);
+            queue.push(v.objId);
+          }
+          return;
         }
-        return false;
-      }
-      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-        for (let vi = 0; vi < v.variants.length; vi++) {
-          if (pushVal(v.variants[vi])) return true;
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) pushVal(v.variants[vi]);
+        }
+      };
+      let head = 0;
+      let levelEnd = queue.length;
+      let depth = 0;
+      while (head < queue.length && depth < 2) {
+        const cid = queue[head++];
+        const cell = D.overlayGetRaw(heap, cid);
+        if (cell && cell.fields) {
+          for (const fk in cell.fields) pushVal(cell.fields[fk]);
+        }
+        if (head === levelEnd) {
+          depth++;
+          levelEnd = queue.length;
         }
       }
-      return false;
-    };
-    for (let i = callStack.length - 1; i >= 0; i--) {
-      const fr = callStack[i];
-      if (!fr) continue;
-      if (fr.thisVal && pushVal(fr.thisVal)) return true;
-      if (fr.argObjIds && fr.argObjIds.size > 0) {
-        for (const aid of fr.argObjIds) {
-          if (!aid || seen.has(aid)) continue;
-          seen.add(aid);
-          queue.push(aid);
-        }
-      }
+      entry = { cacheRoot, trie, ver, ownSize, seen };
+      if (Object.isFrozen(callStack)) _stackDeepObjIdsCache.set(callStack, entry);
     }
-    let head = 0;
-    let levelEnd = queue.length;
-    let depth = 0;
-    while (head < queue.length && depth < 2) {
-      const cid = queue[head++];
-      const cell = D.overlayGetRaw(heap, cid);
-      if (cell && cell.fields) {
-        for (const fk in cell.fields) {
-          if (pushVal(cell.fields[fk])) return true;
-        }
-      }
-      if (head === levelEnd) {
-        depth++;
-        levelEnd = queue.length;
-      }
-    }
+    return entry.seen.has(id);
   }
   return false;
 }

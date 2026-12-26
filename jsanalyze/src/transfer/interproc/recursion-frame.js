@@ -15,6 +15,96 @@ const { getRootFrameReachable } = require('./param-analysis.js');
 const { effectSummaryOf } = require('../effects.js');
 const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 
+const PRIM_WRAPPER_PROTOS = D.freezeSet([
+  'builtin:Boolean.prototype',
+  'builtin:Number.prototype',
+  'builtin:String.prototype',
+  'builtin:BigInt.prototype',
+  'builtin:Symbol.prototype',
+]);
+const EMPTY_INTRINSIC_SET = D.freezeSet([]);
+
+function mayContributeIntrinsicId(v) {
+  if (!v) return false;
+  const k = v.kind;
+  return k === D.V.OBJECT || k === D.V.CLOSURE || k === D.V.DISJUNCT ||
+    (k === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor');
+}
+
+// Compute `argIntrinsicIds` lazily on non-recursive call frames (only when a
+// later recursive re-entry actually inspects ancestor frames' `argIntrinsicIds`).
+// Because `!isRecursive`, `intrinsicAtFixpoint`, `activeRecursiveSameFn`, and
+// `isSynthesizedProtoInDisj` are all identically false, producing bit-for-bit
+// identical output against the frozen call-entry heap snapshot.
+function computeNonRecArgIntrinsicIds(entryHeap, thisVal, liveArgs, capSlots) {
+  const argIntrinsicIds = new Set();
+  const seenIntrinsicVals = new Map();
+  const seenIntrinsicCells = new Set();
+  const walk = (v, allowClosureCell, closureDepth, prefix) => {
+    if (!v) return;
+    const pfx = prefix || '';
+    if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
+      if (v.objId.startsWith('builtin:')) {
+        argIntrinsicIds.add(pfx + v.objId);
+        return;
+      }
+      if (entryHeap) {
+        const cell = D.overlayGetRaw(entryHeap, v.objId);
+        if (cell && !cell.nullProto &&
+            (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array')) {
+          argIntrinsicIds.add('proto:Object.prototype');
+        }
+        if (allowClosureCell && cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v) {
+          const ck = pfx + '\0' + v.objId;
+          if (!seenIntrinsicCells.has(ck)) {
+            seenIntrinsicCells.add(ck);
+            walk(cell.fields.v, true, closureDepth, pfx);
+          }
+        }
+      }
+    } else if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') {
+      argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
+    } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+      const vk = pfx + '\0' + (v.functionId || '') + '\0' + (v.fnCell || '');
+      if (seenIntrinsicCells.has(vk)) return;
+      seenIntrinsicCells.add(vk);
+      for (let ci = 0; ci < v.captures.length; ci++) {
+        const cap = v.captures[ci];
+        if (!cap) continue;
+        let cv = cap.value || null;
+        if (cap.envCellId && cap.slotKey && entryHeap) {
+          const ec = D.overlayGetRaw(entryHeap, cap.envCellId);
+          if (ec && ec.fields && ec.fields[cap.slotKey] && ec.fields[cap.slotKey].kind !== D.V.BOTTOM) {
+            cv = ec.fields[cap.slotKey];
+          }
+        }
+        if (cv) {
+          const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
+          walk(cv, true, closureDepth - 1, pfx + slotTok);
+        }
+      }
+    } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+      let seenSet = seenIntrinsicVals.get(pfx);
+      if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
+      if (seenSet.has(v)) return;
+      seenSet.add(v);
+      for (let vi = 0; vi < v.variants.length; vi++) {
+        walk(v.variants[vi], allowClosureCell, closureDepth, pfx);
+      }
+    }
+  };
+  if (thisVal) walk(thisVal, false, 1, '');
+  if (liveArgs) {
+    for (let i = 0; i < liveArgs.length; i++) walk(liveArgs[i], false, 1, '');
+  }
+  if (capSlots) {
+    for (let i = 0; i < capSlots.length; i += 2) {
+      walk(capSlots[i + 1], true, 1, capSlots[i]);
+    }
+  }
+  return argIntrinsicIds;
+}
+
 function buildRecursionFrame(args) {
   const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue } = args;
   const recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
@@ -388,13 +478,6 @@ function buildRecursionFrame(args) {
     }
     return false;
   };
-  const PRIM_WRAPPER_PROTOS = new Set([
-    'builtin:Boolean.prototype',
-    'builtin:Number.prototype',
-    'builtin:String.prototype',
-    'builtin:BigInt.prototype',
-    'builtin:Symbol.prototype',
-  ]);
   const calleeEff = effectSummaryOf(ctx, calleeFn);
   let calleeReadOnlyOnInputs = !!(calleeEff && !calleeEff.mutatesNonLocalHeap);
   if (calleeReadOnlyOnInputs && calleeEff.checkedReadonlyMethods && calleeEff.checkedReadonlyMethods.size > 0 &&
@@ -513,94 +596,107 @@ function buildRecursionFrame(args) {
       }
     }
   };
-  const argIntrinsicIds = new Set();
-  const seenIntrinsicVals = new Map();
-  const seenIntrinsicCells = new Set();
-  const collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj) => {
-    if (!v) return;
-    const pfx = prefix || '';
-    if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
-      if (v.objId.startsWith('builtin:')) {
-        if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj) && !intrinsicAtFixpoint(v.objId)) {
-          argIntrinsicIds.add(pfx + v.objId);
+  let argIntrinsicIds = null;
+  let lazyIntrinsicThis = null;
+  let lazyIntrinsicArgs = null;
+  let lazyIntrinsicCaps = null;
+  let collectIntrinsicIds = null;
+  if (isRecursive) {
+    argIntrinsicIds = new Set();
+    const seenIntrinsicVals = new Map();
+    const seenIntrinsicCells = new Set();
+    collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj) => {
+      if (!v) return;
+      const pfx = prefix || '';
+      if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
+        if (v.objId.startsWith('builtin:')) {
+          if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj) && !intrinsicAtFixpoint(v.objId)) {
+            argIntrinsicIds.add(pfx + v.objId);
+          }
+          return;
         }
-        return;
-      }
-      if (state && state.heap) {
-        const cell = D.overlayGetRaw(state.heap, v.objId);
-        if (cell && !cell.nullProto &&
-            (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
-            !(calleeReadOnlyOnInputs && (activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) &&
-              isCleanBuiltinCell('builtin:Object.prototype'))) {
-          argIntrinsicIds.add('proto:Object.prototype');
-        }
-        if (allowClosureCell && cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v) {
-          const ck = pfx + '\0' + v.objId;
-          if (!seenIntrinsicCells.has(ck)) {
-            seenIntrinsicCells.add(ck);
-            collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj);
+        if (state && state.heap) {
+          const cell = D.overlayGetRaw(state.heap, v.objId);
+          if (cell && !cell.nullProto &&
+              (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
+              !(calleeReadOnlyOnInputs && (activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) &&
+                isCleanBuiltinCell('builtin:Object.prototype'))) {
+            argIntrinsicIds.add('proto:Object.prototype');
+          }
+          if (allowClosureCell && cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v) {
+            const ck = pfx + '\0' + v.objId;
+            if (!seenIntrinsicCells.has(ck)) {
+              seenIntrinsicCells.add(ck);
+              collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj);
+            }
           }
         }
-      }
-    } else if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') {
-      const objProtoDone = intrinsicAtFixpoint('builtin:Object.prototype');
-      const roCleanObjCtor = !!(calleeReadOnlyOnInputs &&
-        (activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) &&
-        isCleanBuiltinCell('builtin:Object.prototype') && isCleanBuiltinCell('dom:global:Object'));
-      if (!roCleanObjCtor && !(objProtoDone && (inObjProtoDisj || intrinsicAtFixpoint('dom:global:Object')))) {
-        argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
-      }
-    } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-      const vk = pfx + '\0' + (v.functionId || '') + '\0' + (v.fnCell || '');
-      if (seenIntrinsicCells.has(vk)) return;
-      seenIntrinsicCells.add(vk);
-      for (let ci = 0; ci < v.captures.length; ci++) {
-        const cap = v.captures[ci];
-        if (!cap) continue;
-        let cv = cap.value || null;
-        if (cap.envCellId && cap.slotKey && state && state.heap) {
-          const ec = D.overlayGetRaw(state.heap, cap.envCellId);
-          if (ec && ec.fields && ec.fields[cap.slotKey] && ec.fields[cap.slotKey].kind !== D.V.BOTTOM) {
-            cv = ec.fields[cap.slotKey];
+      } else if (v.kind === D.V.OPAQUE && v.typeName === 'GlobalObjectCtor') {
+        const objProtoDone = intrinsicAtFixpoint('builtin:Object.prototype');
+        const roCleanObjCtor = !!(calleeReadOnlyOnInputs &&
+          (activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) &&
+          isCleanBuiltinCell('builtin:Object.prototype') && isCleanBuiltinCell('dom:global:Object'));
+        if (!roCleanObjCtor && !(objProtoDone && (inObjProtoDisj || intrinsicAtFixpoint('dom:global:Object')))) {
+          argIntrinsicIds.add(pfx + 'type:GlobalObjectCtor');
+        }
+      } else if (closureDepth > 0 && v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+        const vk = pfx + '\0' + (v.functionId || '') + '\0' + (v.fnCell || '');
+        if (seenIntrinsicCells.has(vk)) return;
+        seenIntrinsicCells.add(vk);
+        for (let ci = 0; ci < v.captures.length; ci++) {
+          const cap = v.captures[ci];
+          if (!cap) continue;
+          let cv = cap.value || null;
+          if (cap.envCellId && cap.slotKey && state && state.heap) {
+            const ec = D.overlayGetRaw(state.heap, cap.envCellId);
+            if (ec && ec.fields && ec.fields[cap.slotKey] && ec.fields[cap.slotKey].kind !== D.V.BOTTOM) {
+              cv = ec.fields[cap.slotKey];
+            }
+          }
+          if (cv) {
+            const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
+            collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false);
           }
         }
-        if (cv) {
-          const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
-          collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false);
+      } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        let seenSet = seenIntrinsicVals.get(pfx);
+        if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
+        if (seenSet.has(v)) return;
+        seenSet.add(v);
+        let hasOpq = !!inOpaqueDisj;
+        let hasUnt = !!inUntypedDisj;
+        let hasObjProto = !!inObjProtoDisj;
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          const vv = v.variants[vi];
+          if (!vv) continue;
+          if (vv.kind === D.V.TOP || (vv.kind === D.V.OPAQUE && !isFiniteBoolTop(vv))) {
+            hasOpq = true;
+            if (isUntypedOpaque(vv)) hasUnt = true;
+          } else if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Object.prototype') {
+            hasObjProto = true;
+          }
+        }
+        for (let vi = 0; vi < v.variants.length; vi++) {
+          collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto);
         }
       }
-    } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-      let seenSet = seenIntrinsicVals.get(pfx);
-      if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
-      if (seenSet.has(v)) return;
-      seenSet.add(v);
-      let hasOpq = !!inOpaqueDisj;
-      let hasUnt = !!inUntypedDisj;
-      let hasObjProto = !!inObjProtoDisj;
-      for (let vi = 0; vi < v.variants.length; vi++) {
-        const vv = v.variants[vi];
-        if (!vv) continue;
-        if (vv.kind === D.V.TOP || (vv.kind === D.V.OPAQUE && !isFiniteBoolTop(vv))) {
-          hasOpq = true;
-          if (isUntypedOpaque(vv)) hasUnt = true;
-        } else if (vv.kind === D.V.OBJECT && vv.objId === 'builtin:Object.prototype') {
-          hasObjProto = true;
-        }
-      }
-      for (let vi = 0; vi < v.variants.length; vi++) {
-        collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto);
-      }
-    }
-  };
+    };
+  }
   if (calleeUsesThis && thisValue) {
     collectArgIdentity(thisValue, -1);
-    collectIntrinsicIds(thisValue, false, 1, '');
+    if (collectIntrinsicIds) collectIntrinsicIds(thisValue, false, 1, '');
+    else if (mayContributeIntrinsicId(thisValue)) lazyIntrinsicThis = thisValue;
   }
   if (effArgsForCall) {
     for (let ai = 0; ai < effArgsForCall.length; ai++) {
       if (isArgDeadForRec(ai)) continue;
-      collectArgIdentity(effArgsForCall[ai], ai);
-      collectIntrinsicIds(effArgsForCall[ai], false, 1, '');
+      const av = effArgsForCall[ai];
+      collectArgIdentity(av, ai);
+      if (collectIntrinsicIds) collectIntrinsicIds(av, false, 1, '');
+      else if (mayContributeIntrinsicId(av)) {
+        if (!lazyIntrinsicArgs) lazyIntrinsicArgs = [];
+        lazyIntrinsicArgs.push(av);
+      }
     }
   }
   let capVals = null;
@@ -614,8 +710,14 @@ function buildRecursionFrame(args) {
         capVals.push(capVal);
       }
       collectFnIdsFromValue(capVal, capFnIds, true);
-      const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
-      collectIntrinsicIds(capVal, true, 1, slotTok);
+      if (collectIntrinsicIds) {
+        const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
+        collectIntrinsicIds(capVal, true, 1, slotTok);
+      } else if (mayContributeIntrinsicId(capVal)) {
+        if (!lazyIntrinsicCaps) lazyIntrinsicCaps = [];
+        const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
+        lazyIntrinsicCaps.push(slotTok, capVal);
+      }
     }
   }
   let activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
@@ -839,6 +941,8 @@ function buildRecursionFrame(args) {
   const recMemberKey = calleeFn.id + '|' + argFnKey;
   const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds);
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
+  const entryHeapSnap = (!isRecursive && state && state.heap) ? D.overlayFreeze(state.heap) : null;
+  const hasLazyIntrinsicInputs = !isRecursive && !!(lazyIntrinsicThis || lazyIntrinsicArgs || lazyIntrinsicCaps);
   const recursionFrame = {
     _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
@@ -859,7 +963,7 @@ function buildRecursionFrame(args) {
     argObjIds,
     argObjSites,
     nonEmptyArgObjSites,
-    argIntrinsicIds,
+    argIntrinsicIds: isRecursive ? argIntrinsicIds : (hasLazyIntrinsicInputs ? null : EMPTY_INTRINSIC_SET),
     argScalars,
     argFnIds,
     argFnKey,
@@ -873,7 +977,7 @@ function buildRecursionFrame(args) {
     thisVal: thisValue || null,
     capVals,
     usesThis: !!(effectSummaryOf(ctx, calleeFn).usesThis),
-    rootHeap: isRecursive ? null : state.heap,
+    rootHeap: entryHeapSnap,
     recFixpoint: (!existingRecRoot && !enclosingSccHead && !calleeFn.isAsync && !calleeFn.isGenerator) ? {
       pass: 1,
       topFallback: false,
@@ -899,6 +1003,21 @@ function buildRecursionFrame(args) {
       headFrame: null,
     } : null,
   };
+  if (hasLazyIntrinsicInputs) {
+    let cachedIntrinsicIds = null;
+    Object.defineProperty(recursionFrame, 'argIntrinsicIds', {
+      enumerable: true,
+      configurable: false,
+      get() {
+        if (cachedIntrinsicIds === null) {
+          cachedIntrinsicIds = computeNonRecArgIntrinsicIds(
+            entryHeapSnap, lazyIntrinsicThis, lazyIntrinsicArgs, lazyIntrinsicCaps
+          );
+        }
+        return cachedIntrinsicIds;
+      },
+    });
+  }
   if (recursionFrame.recFixpoint) recursionFrame.recFixpoint.headFrame = recursionFrame;
   return { activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame };
 }
