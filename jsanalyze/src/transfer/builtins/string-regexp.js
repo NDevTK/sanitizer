@@ -148,7 +148,7 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
     regexValueOf,
   } = helpers;
 
-  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // ECMA-262 §22.1.3: String.prototype methods unbox String Exotic Objects
     // (`new String(s)`) via ToString(RequireObjectCoercible(this)).
     if (tv.kind === D.V.OBJECT && tv.objId && m !== 'exec' && m !== 'test') {
@@ -175,20 +175,23 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           return false;
         });
         if (reTargets.length > 0) {
-          if (chain.revoked) state = markMayThrow(state);
-          const multiWeak = weak || reTargets.length > 1;
-          let accVal = null;
-          let anyHandled = false;
-          for (let ri = 0; ri < reTargets.length; ri++) {
-            const r = await handle(ctx, state, instr, reTargets[ri], effectiveArgs, loc, multiWeak, m);
-            if (r) {
-              anyHandled = true;
-              state = r.state;
-              if (r.threw) return r;
-              if (r.value) accVal = accVal ? D.join(accVal, r.value, ctx.typeDB) : r.value;
+          return (async () => {
+            if (chain.revoked) state = markMayThrow(state);
+            const multiWeak = weak || reTargets.length > 1;
+            let accVal = null;
+            let anyHandled = false;
+            for (let ri = 0; ri < reTargets.length; ri++) {
+              const r = await handle(ctx, state, instr, reTargets[ri], effectiveArgs, loc, multiWeak, m);
+              if (r) {
+                anyHandled = true;
+                state = r.state;
+                if (r.threw) return r;
+                if (r.value) accVal = accVal ? D.join(accVal, r.value, ctx.typeDB) : r.value;
+              }
             }
-          }
-          if (anyHandled) return { state, value: accVal || D.concrete(null, 'null', loc) };
+            if (anyHandled) return { state, value: accVal || D.concrete(null, 'null', loc) };
+            return handlePostSymbol(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+          })();
         }
       }
     }
@@ -201,85 +204,134 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         effectiveArgs.length >= 1) {
       const arg0 = unwrapPromiseValue(effectiveArgs[0]);
       if (arg0 && arg0.kind !== D.V.BOTTOM) {
-        const symName = m === 'replaceAll' ? 'replace' : m;
         const argVars = D.disjunctVariants(arg0);
-        const symEntries = [];
-        const nonSymVars = [];
+        let hasObjOrClosureArg = false;
         for (let vi = 0; vi < argVars.length; vi++) {
           const av = argVars[vi];
-          let lookupTarget = null;
-          if (av && av.kind === D.V.OBJECT && av.objId) lookupTarget = av;
-          else if (av && (av.kind === D.V.CLOSURE || av.boundCall) && av.fnCell) {
-            lookupTarget = D.objectRef(av.fnCell, 'Object', loc);
-          }
-          if (!lookupTarget) {
-            nonSymVars.push(av);
-            continue;
-          }
-          const ac0 = D.overlayGet(state.heap, lookupTarget.objId);
-          let symFn = null;
-          if (ac0 && ac0.kind === 'Proxy') {
-            const chain = resolveProxyChain(state, lookupTarget, 'get');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              if (argVars.length === 1) {
-                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-              }
-              state = markMayThrow(state);
-              continue;
-            }
-            if (chain.revoked) state = markMayThrow(state);
-            const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: symName }));
-            for (let ti = 0; ti < chain.traps.length; ti++) {
-              const tr = chain.traps[ti];
-              const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, lookupTarget], loc);
-              state = r.state;
-              if (r.value && r.value.kind !== D.V.BOTTOM) {
-                symFn = symFn ? D.join(symFn, r.value, ctx.typeDB) : r.value;
-              }
-            }
-            for (let ti = 0; ti < chain.targets.length; ti++) {
-              const v = propLookupForVariant(ctx, state, chain.targets[ti], { propName: symName, propKind: 'symbol' }, loc);
-              if (v && v.kind !== D.V.BOTTOM) symFn = symFn ? D.join(symFn, v, ctx.typeDB) : v;
-            }
-          } else {
-            symFn = propLookupForVariant(ctx, state, lookupTarget, { propName: symName, propKind: 'symbol' }, loc);
-          }
-          if (symFn && symFn.kind !== D.V.BOTTOM && isCallableValue(ctx, symFn)) {
-            symEntries.push({ recv: av, fn: symFn });
-          } else {
-            nonSymVars.push(av);
+          if (av && ((av.kind === D.V.OBJECT && av.objId) || ((av.kind === D.V.CLOSURE || av.boundCall) && av.fnCell))) {
+            hasObjOrClosureArg = true;
+            break;
           }
         }
-        if (symEntries.length > 0) {
-          const callArgs = [tv].concat(effectiveArgs.slice(1));
-          let outState = null;
-          let outVal = null;
-          for (let si = 0; si < symEntries.length; si++) {
-            const r = await invokeCalleeValue(ctx, state, instr, symEntries[si].fn, symEntries[si].recv, callArgs, loc);
-            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-            if (r.value && r.value.kind !== D.V.BOTTOM) {
-              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+        if (hasObjOrClosureArg) {
+          const symName = m === 'replaceAll' ? 'replace' : m;
+          let needsAsyncSym = false;
+          const symEntries = [];
+          const nonSymVars = [];
+          for (let vi = 0; vi < argVars.length; vi++) {
+            const av = argVars[vi];
+            let lookupTarget = null;
+            if (av && av.kind === D.V.OBJECT && av.objId) lookupTarget = av;
+            else if (av && (av.kind === D.V.CLOSURE || av.boundCall) && av.fnCell) {
+              lookupTarget = D.objectRef(av.fnCell, 'Object', loc);
             }
-          }
-          for (let ni = 0; ni < nonSymVars.length; ni++) {
-            const subArgs = [nonSymVars[ni]].concat(effectiveArgs.slice(1));
-            const r = await handle(ctx, state, instr, tv, subArgs, loc, true, m);
-            if (r) {
-              outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-              if (r.value && r.value.kind !== D.V.BOTTOM) {
-                outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-              }
+            if (!lookupTarget) {
+              nonSymVars.push(av);
+              continue;
+            }
+            const ac0 = D.overlayGet(state.heap, lookupTarget.objId);
+            if (ac0 && ac0.kind === 'Proxy') {
+              needsAsyncSym = true;
+              break;
+            }
+            const symFn = propLookupForVariant(ctx, state, lookupTarget, { propName: symName, propKind: 'symbol' }, loc);
+            if (symFn && symFn.kind !== D.V.BOTTOM && isCallableValue(ctx, symFn)) {
+              symEntries.push({ recv: av, fn: symFn });
             } else {
-              outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
-              const reached = collectReachableHeapTaint(state, [tv].concat(subArgs));
-              const fv = D.opaque(reached.chainIds, null, loc, reached.labels);
-              outVal = outVal ? D.join(outVal, fv, ctx.typeDB) : fv;
+              nonSymVars.push(av);
             }
           }
-          return { state: outState || state, value: outVal || D.opaque([], null, loc) };
+          if (needsAsyncSym || symEntries.length > 0) {
+            return (async () => {
+              let effSymEntries = symEntries;
+              let effNonSymVars = nonSymVars;
+              if (needsAsyncSym) {
+                effSymEntries = [];
+                effNonSymVars = [];
+                for (let vi = 0; vi < argVars.length; vi++) {
+                  const av = argVars[vi];
+                  let lookupTarget = null;
+                  if (av && av.kind === D.V.OBJECT && av.objId) lookupTarget = av;
+                  else if (av && (av.kind === D.V.CLOSURE || av.boundCall) && av.fnCell) {
+                    lookupTarget = D.objectRef(av.fnCell, 'Object', loc);
+                  }
+                  if (!lookupTarget) {
+                    effNonSymVars.push(av);
+                    continue;
+                  }
+                  const ac0 = D.overlayGet(state.heap, lookupTarget.objId);
+                  let symFn = null;
+                  if (ac0 && ac0.kind === 'Proxy') {
+                    const chain = resolveProxyChain(state, lookupTarget, 'get');
+                    if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                      if (argVars.length === 1) {
+                        return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                      }
+                      state = markMayThrow(state);
+                      continue;
+                    }
+                    if (chain.revoked) state = markMayThrow(state);
+                    const symKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: symName }));
+                    for (let ti = 0; ti < chain.traps.length; ti++) {
+                      const tr = chain.traps[ti];
+                      const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, symKey, lookupTarget], loc);
+                      state = r.state;
+                      if (r.value && r.value.kind !== D.V.BOTTOM) {
+                        symFn = symFn ? D.join(symFn, r.value, ctx.typeDB) : r.value;
+                      }
+                    }
+                    for (let ti = 0; ti < chain.targets.length; ti++) {
+                      const v = propLookupForVariant(ctx, state, chain.targets[ti], { propName: symName, propKind: 'symbol' }, loc);
+                      if (v && v.kind !== D.V.BOTTOM) symFn = symFn ? D.join(symFn, v, ctx.typeDB) : v;
+                    }
+                  } else {
+                    symFn = propLookupForVariant(ctx, state, lookupTarget, { propName: symName, propKind: 'symbol' }, loc);
+                  }
+                  if (symFn && symFn.kind !== D.V.BOTTOM && isCallableValue(ctx, symFn)) {
+                    effSymEntries.push({ recv: av, fn: symFn });
+                  } else {
+                    effNonSymVars.push(av);
+                  }
+                }
+              }
+              if (effSymEntries.length > 0) {
+                const callArgs = [tv].concat(effectiveArgs.slice(1));
+                let outState = null;
+                let outVal = null;
+                for (let si = 0; si < effSymEntries.length; si++) {
+                  const r = await invokeCalleeValue(ctx, state, instr, effSymEntries[si].fn, effSymEntries[si].recv, callArgs, loc);
+                  outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+                for (let ni = 0; ni < effNonSymVars.length; ni++) {
+                  const subArgs = [effNonSymVars[ni]].concat(effectiveArgs.slice(1));
+                  const r = await handle(ctx, state, instr, tv, subArgs, loc, true, m);
+                  if (r) {
+                    outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+                    if (r.value && r.value.kind !== D.V.BOTTOM) {
+                      outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+                    }
+                  } else {
+                    outState = outState ? D.joinStates(outState, state, ctx.typeDB) : state;
+                    const reached = collectReachableHeapTaint(state, [tv].concat(subArgs));
+                    const fv = D.opaque(reached.chainIds, null, loc, reached.labels);
+                    outVal = outVal ? D.join(outVal, fv, ctx.typeDB) : fv;
+                  }
+                }
+                return { state: outState || state, value: outVal || D.opaque([], null, loc) };
+              }
+              return handlePostSymbol(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+            })();
+          }
         }
       }
     }
+    return handlePostSymbol(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+  }
+
+  function handlePostSymbol(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 7b. Finite OneOf<string> pointwise dispatch for pure String.prototype methods ---
     if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0 &&
         PURE_CONCRETE_STR_METHODS.has(m) &&
@@ -291,7 +343,25 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         let cv = D.concrete(tv.values[i], 'string', loc, tv.labels);
         if (tv.assumptionIds && tv.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, tv.assumptionIds);
         if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) cv = D.withSanitizedFor(cv, tv.sanitizedFor);
-        const r = await handle(ctx, curState, instr, cv, effectiveArgs, loc, true, m);
+        const r = handle(ctx, curState, instr, cv, effectiveArgs, loc, true, m);
+        if (r && typeof r.then === 'function') {
+          return (async () => {
+            const firstR = await r;
+            if (!firstR || !firstR.value) return handleConcreteAndTail(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+            curState = firstR.state;
+            results.push(firstR.value);
+            for (let j = i + 1; j < tv.values.length; j++) {
+              let cv2 = D.concrete(tv.values[j], 'string', loc, tv.labels);
+              if (tv.assumptionIds && tv.assumptionIds.length > 0) cv2 = D.withAssumptionIds(cv2, tv.assumptionIds);
+              if (tv.sanitizedFor && tv.labels && tv.labels.size > 0) cv2 = D.withSanitizedFor(cv2, tv.sanitizedFor);
+              const r2 = await handle(ctx, curState, instr, cv2, effectiveArgs, loc, true, m);
+              if (!r2 || !r2.value) return handleConcreteAndTail(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+              curState = r2.state;
+              results.push(r2.value);
+            }
+            return { state: curState, value: D.joinMany(results, ctx.typeDB) };
+          })();
+        }
         if (!r || !r.value) { allResolved = false; break; }
         curState = r.state;
         results.push(r.value);
@@ -300,6 +370,10 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         return { state: curState, value: D.joinMany(results, ctx.typeDB) };
       }
     }
+    return handleConcreteAndTail(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+  }
+
+  function handleConcreteAndTail(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 8. Concrete String.prototype methods ---
     if (tv.kind === D.V.CONCRETE && typeof tv.value === 'string') {
       // `mode` is the fact-propagation mode of the operation
@@ -809,9 +883,13 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           (limArg.value >>> 0) === 0) {
         // ECMA-262 §22.1.3.23 Step 5: ToString(separator) runs before returning [] when lim === 0.
         if (sepArg && !(sepArg.kind === D.V.CONCRETE && sepArg.value === undefined)) {
-          const sc = await coerceStringArgForNoOp(ctx, state, instr, sepArg, loc);
-          state = sc.state;
-          if (sc.threw) return { state, threw: true, thrownValue: sc.thrownValue };
+          return (async () => {
+            const sc = await coerceStringArgForNoOp(ctx, state, instr, sepArg, loc);
+            state = sc.state;
+            if (sc.threw) return { state, threw: true, thrownValue: sc.thrownValue };
+            const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
+            return { state: res.state, value: res.ref };
+          })();
         }
         const res = allocArrayFromValues(ctx, state, instr, 'sp0', [], 0, loc);
         return { state: res.state, value: res.ref };
@@ -1074,10 +1152,12 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
       }
     }
 
-    const replaceRes = await stringReplace.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
-    if (replaceRes !== null) return replaceRes;
-    const matchRes = await stringMatch.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
-    if (matchRes !== null) return matchRes;
+    if (m === 'replace' || m === 'replaceAll') {
+      return stringReplace.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+    }
+    if (m === 'exec' || m === 'test' || m === 'match' || m === 'matchAll' || m === 'search' || m === 'raw') {
+      return stringMatch.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+    }
     return null;
   }
 

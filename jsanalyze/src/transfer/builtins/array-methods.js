@@ -20,7 +20,7 @@ function createArrayMethods(deps, helpers) {
     tryConcreteDefaultSort, readProxyProp, materializeProxyArray,
   } = helpers;
 
-  async function handle(ctx, state, instr, tv, cell, info, effectiveArgs, loc, weak, mutWeak, m) {
+  function handle(ctx, state, instr, tv, cell, info, effectiveArgs, loc, weak, mutWeak, m) {
     switch (m) {
       case 'push': {
         const nf = Object.assign(Object.create(null), info.fields);
@@ -523,6 +523,7 @@ function createArrayMethods(deps, helpers) {
       }
       case 'join':
       case 'toString': {
+        return (async () => {
         let sepVal = m === 'toString'
           ? D.concrete(',', 'string', loc)
           : (effectiveArgs[0] !== undefined ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(',', 'string', loc));
@@ -794,8 +795,10 @@ function createArrayMethods(deps, helpers) {
         }
         if (finalSan) out = D.withSanitizedFor(out, finalSan);
         return { state, value: out };
+        })();
       }
       case 'concat': {
+        return (async () => {
         let exact = info.exactLen !== null;
         const outElems = [];
         const readIsConcatSpreadable = async (objVal, objCell) => {
@@ -950,6 +953,7 @@ function createArrayMethods(deps, helpers) {
         }
         const res = allocArrayFromValues(ctx, state, instr, 'ac', outElems, outElems.length, loc);
         return { state: res.state, value: res.ref };
+        })();
       }
       case 'slice': {
         const sArg = effectiveArgs[0];
@@ -1190,35 +1194,41 @@ function createArrayMethods(deps, helpers) {
           return { state: res.state, value: res.ref };
         }
         if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
-          const r = await invokeCalleeValue(
-            ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
-            [info.joinedElems, info.joinedElems], loc
-          );
-          state = r.state;
+          return (async () => {
+            const r = await invokeCalleeValue(
+              ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
+              [info.joinedElems, info.joinedElems], loc
+            );
+            state = r.state;
+            return finishToSorted();
+          })();
         }
-        if (info.exactLen !== null && info.exactLen <= 1) {
-          const single = info.exactLen === 1
-            ? [hasOwn(info.fields, '0') ? info.fields['0'] : D.concrete(undefined, undefined, loc)]
-            : [];
-          const res = allocArrayFromValues(ctx, state, instr, 'ts', single, single.length, loc);
-          return { state: res.state, value: res.ref };
-        }
-        const isSparse = info.exactLen !== null && info.numKeys.length < info.exactLen;
-        const elemVal = isSparse
-          ? (info.joinedElems ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc)) : D.concrete(undefined, undefined, loc))
-          : info.joinedElems;
-        if (info.exactLen !== null && info.exactLen <= 256) {
-          const filled = [];
-          for (let i = 0; i < info.exactLen; i++) {
-            filled.push(elemVal || D.concrete(undefined, undefined, loc));
+        return finishToSorted();
+        function finishToSorted() {
+          if (info.exactLen !== null && info.exactLen <= 1) {
+            const single = info.exactLen === 1
+              ? [hasOwn(info.fields, '0') ? info.fields['0'] : D.concrete(undefined, undefined, loc)]
+              : [];
+            const res = allocArrayFromValues(ctx, state, instr, 'ts', single, single.length, loc);
+            return { state: res.state, value: res.ref };
           }
-          const res = allocArrayFromValues(ctx, state, instr, 'ts', filled, info.exactLen, loc);
+          const isSparse = info.exactLen !== null && info.numKeys.length < info.exactLen;
+          const elemVal = isSparse
+            ? (info.joinedElems ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc)) : D.concrete(undefined, undefined, loc))
+            : info.joinedElems;
+          if (info.exactLen !== null && info.exactLen <= 256) {
+            const filled = [];
+            for (let i = 0; i < info.exactLen; i++) {
+              filled.push(elemVal || D.concrete(undefined, undefined, loc));
+            }
+            const res = allocArrayFromValues(ctx, state, instr, 'ts', filled, info.exactLen, loc);
+            return { state: res.state, value: res.ref };
+          }
+          const res = allocArrayFromValues(
+            ctx, state, instr, 'ts', elemVal ? [elemVal] : [], null, loc
+          );
           return { state: res.state, value: res.ref };
         }
-        const res = allocArrayFromValues(
-          ctx, state, instr, 'ts', elemVal ? [elemVal] : [], null, loc
-        );
-        return { state: res.state, value: res.ref };
       }
       case 'toSpliced': {
         const sArg = unwrapPromiseValue(effectiveArgs[0]);
@@ -1369,6 +1379,7 @@ function createArrayMethods(deps, helpers) {
         return { state: res.state, value: res.ref };
       }
       case 'flat': {
+        return (async () => {
         const depthArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         let depth = 1;
         let dynamicDepth = false;
@@ -1474,6 +1485,7 @@ function createArrayMethods(deps, helpers) {
         }
         const res = allocArrayFromValues(ctx, state, instr, 'af', outElems, outElems.length, loc);
         return { state: res.state, value: res.ref };
+        })();
       }
       case 'fill': {
         const fillVal = effectiveArgs[0] || D.concrete(undefined, undefined, loc);
@@ -1535,61 +1547,67 @@ function createArrayMethods(deps, helpers) {
           return { state, value: tv };
         }
         if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined) && info.joinedElems) {
-          const r = await invokeCalleeValue(
-            ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
-            [info.joinedElems, info.joinedElems], loc
-          );
-          state = r.state;
+          return (async () => {
+            const r = await invokeCalleeValue(
+              ctx, state, instr, cmp, D.concrete(undefined, undefined, loc),
+              [info.joinedElems, info.joinedElems], loc
+            );
+            state = r.state;
+            return finishSort();
+          })();
         }
-        // Re-read the heap cell after invoking comparator so any mutations
-        // performed inside `cmp` are preserved rather than overwritten.
-        const afterCell = D.overlayGet(state.heap, tv.objId) || cell;
-        const afterInfo = inspectArrayCell(afterCell);
-        const joined = afterInfo.joinedElems && info.joinedElems
-          ? D.join(afterInfo.joinedElems, info.joinedElems)
-          : (afterInfo.joinedElems || info.joinedElems);
-        if (joined) {
-          const nf = Object.create(null);
-          let nextAbsent = afterCell.maybeAbsentFields ? new Set(afterCell.maybeAbsentFields) : null;
-          const isSparse = afterInfo.exactLen !== null && afterInfo.numKeys.length < afterInfo.exactLen;
-          const nextMeta = Object.assign(Object.create(null), afterCell.meta || null);
-          delete nextMeta.splitSource;
-          delete nextMeta.splitSep;
-          if (afterInfo.exactLen !== null && afterInfo.exactLen <= 256) {
-            for (const k in afterInfo.fields) nf[k] = afterInfo.fields[k];
-            for (let i = 0; i < afterInfo.exactLen; i++) {
-              nf[String(i)] = joined;
-              if (isSparse) {
-                if (!nextAbsent) nextAbsent = new Set();
-                nextAbsent.add(String(i));
+        return finishSort();
+        function finishSort() {
+          // Re-read the heap cell after invoking comparator so any mutations
+          // performed inside `cmp` are preserved rather than overwritten.
+          const afterCell = D.overlayGet(state.heap, tv.objId) || cell;
+          const afterInfo = inspectArrayCell(afterCell);
+          const joined = afterInfo.joinedElems && info.joinedElems
+            ? D.join(afterInfo.joinedElems, info.joinedElems)
+            : (afterInfo.joinedElems || info.joinedElems);
+          if (joined) {
+            const nf = Object.create(null);
+            let nextAbsent = afterCell.maybeAbsentFields ? new Set(afterCell.maybeAbsentFields) : null;
+            const isSparse = afterInfo.exactLen !== null && afterInfo.numKeys.length < afterInfo.exactLen;
+            const nextMeta = Object.assign(Object.create(null), afterCell.meta || null);
+            delete nextMeta.splitSource;
+            delete nextMeta.splitSep;
+            if (afterInfo.exactLen !== null && afterInfo.exactLen <= 256) {
+              for (const k in afterInfo.fields) nf[k] = afterInfo.fields[k];
+              for (let i = 0; i < afterInfo.exactLen; i++) {
+                nf[String(i)] = joined;
+                if (isSparse) {
+                  if (!nextAbsent) nextAbsent = new Set();
+                  nextAbsent.add(String(i));
+                }
               }
-            }
-          } else {
-            // Keep non-numeric own properties (including `length`) and summarize
-            // all array indices in `meta.any` (matching `toSorted`), avoiding
-            // thousands of identical duplicate slot copies on large arrays.
-            for (const k in afterInfo.fields) {
-              if (!/^(?:0|[1-9]\d*)$/.test(k)) nf[k] = afterInfo.fields[k];
-            }
-            if (nextAbsent) {
-              for (const ak of Array.from(nextAbsent)) {
-                if (/^(?:0|[1-9]\d*)$/.test(ak)) nextAbsent.delete(ak);
+            } else {
+              // Keep non-numeric own properties (including `length`) and summarize
+              // all array indices in `meta.any` (matching `toSorted`), avoiding
+              // thousands of identical duplicate slot copies on large arrays.
+              for (const k in afterInfo.fields) {
+                if (!/^(?:0|[1-9]\d*)$/.test(k)) nf[k] = afterInfo.fields[k];
               }
+              if (nextAbsent) {
+                for (const ak of Array.from(nextAbsent)) {
+                  if (/^(?:0|[1-9]\d*)$/.test(ak)) nextAbsent.delete(ak);
+                }
+              }
+              const elemVal = isSparse
+                ? D.join(joined, D.concrete(undefined, undefined, loc))
+                : joined;
+              nf['0'] = elemVal;
+              nextMeta.any = elemVal;
             }
-            const elemVal = isSparse
-              ? D.join(joined, D.concrete(undefined, undefined, loc))
-              : joined;
-            nf['0'] = elemVal;
-            nextMeta.any = elemVal;
+            const baseObj = Object.assign({}, afterCell, { fields: Object.freeze(nf) });
+            if (Object.keys(nextMeta).length > 0) baseObj.meta = Object.freeze(nextMeta);
+            else delete baseObj.meta;
+            if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
+            else delete baseObj.maybeAbsentFields;
+            state = replaceHeapCell(state, tv.objId, Object.freeze(baseObj), mutWeak);
           }
-          const baseObj = Object.assign({}, afterCell, { fields: Object.freeze(nf) });
-          if (Object.keys(nextMeta).length > 0) baseObj.meta = Object.freeze(nextMeta);
-          else delete baseObj.meta;
-          if (nextAbsent && nextAbsent.size > 0) baseObj.maybeAbsentFields = D.freezeSet(nextAbsent);
-          else delete baseObj.maybeAbsentFields;
-          state = replaceHeapCell(state, tv.objId, Object.freeze(baseObj), mutWeak);
+          return { state, value: tv };
         }
-        return { state, value: tv };
       }
       case 'copyWithin': {
         const nf = Object.create(null);

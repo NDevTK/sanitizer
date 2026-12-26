@@ -34,6 +34,37 @@ const BINARY_CELL_KINDS = D.freezeSet([
   'Blob', 'ArrayBuffer', 'TypedArray', 'DataView', 'WeakRef',
 ]);
 
+const WEB_INSTANCE_KINDS = D.freezeSet([
+  'Proxy', 'URL', 'URLSearchParams', 'Headers', 'FormData',
+  'Request', 'Response', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
+]);
+
+const WEB_INSTANCE_TYPES = D.freezeSet([
+  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData',
+]);
+
+const ARRAY_ITER_METHODS = D.freezeSet([
+  'forEach', 'map', 'flatMap', 'filter', 'find', 'findLast',
+  'findIndex', 'findLastIndex', 'some', 'every', 'reduce', 'reduceRight',
+  'includes', 'indexOf', 'lastIndexOf',
+]);
+
+const STRING_REGEXP_METHODS = D.freezeSet([
+  'at', 'charAt', 'charCodeAt', 'codePointAt', 'concat', 'endsWith',
+  'exec', 'includes', 'indexOf', 'lastIndexOf', 'match', 'matchAll',
+  'normalize', 'padEnd', 'padStart', 'raw', 'repeat', 'replace',
+  'replaceAll', 'search', 'slice', 'split', 'startsWith', 'substr',
+  'substring', 'test', 'toLowerCase', 'toUpperCase', 'trim', 'trimEnd',
+  'trimLeft', 'trimRight', 'trimStart',
+]);
+
+const OPAQUE_ARRAY_METHODS = D.freezeSet([
+  'push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin',
+  'slice', 'concat', 'forEach', 'map', 'flatMap', 'filter',
+  'find', 'findLast', 'findIndex', 'findLastIndex', 'some', 'every',
+  'reduce', 'reduceRight',
+]);
+
 const OBJECT_REFLECT_METHODS = D.freezeSet([
   '__getProto__', '__setProto__', 'hasOwnProperty', 'propertyIsEnumerable',
   'isPrototypeOf', '__defineGetter__', '__defineSetter__',
@@ -45,7 +76,7 @@ function createBuiltins(deps) {
     DEFAULT_ITERATOR_METHOD, PROMISE_METHODS,
     hasOwn, resolveCallReturnViaDB, applyCallWrites, collectReachableHeapTaint,
     propLookupForVariant, isDefinitelyNotCallable, isArrayCell, inspectArrayCell,
-    replaceHeapCell,
+    replaceHeapCell, isMapCell, isSetCell, isWeakSetCell, isGeneratorCell,
   } = deps;
   const baseDeps = Object.assign(Object.create(deps), {
     decodeBase64Strict,
@@ -70,17 +101,7 @@ function createBuiltins(deps) {
   const _stringMatch = createStringMatchBuiltins(baseDeps, _stringRegexpHelpers);
   const _stringRegexp = createStringRegexpBuiltins(baseDeps, _stringRegexpHelpers, _stringReplace, _stringMatch);
 
-  async function handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, checkBinary) {
-    if (checkBinary) {
-      const binRes = await _arrayBinary.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
-      if (binRes !== null) return binRes;
-    }
-    if (cell && cell.kind === 'Proxy') {
-      const proxyRes = await _arrayHelpers.handleProxyArray(
-        ctx, state, instr, tv, effectiveArgs, loc, weak, m, handleArrayInstances
-      );
-      if (proxyRes !== null) return proxyRes;
-    }
+  function finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell) {
     const arrCell = (tv.objId === 'builtin:Array.prototype' && (!cell || (cell.kind !== 'Array' && cell.kind !== 'Proxy')))
       ? Object.freeze(Object.assign(
           cell ? Object.assign({}, cell) : { origin: null },
@@ -104,20 +125,47 @@ function createBuiltins(deps) {
       D.noteAuxMetaRead(state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
     }
     const mutWeak = weak || !!arrCell.isSummary;
-    const r1 = await _arrayMethods.handle(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
-    if (r1 !== null) return r1;
-    return await _arrayIter.handleArray(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
+    const r1 = _arrayMethods.handle(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
+    if (r1 !== null) {
+      if (typeof r1.then === 'function') {
+        return (async () => {
+          const resolved = await r1;
+          if (resolved !== null) return resolved;
+          if (!ARRAY_ITER_METHODS.has(m)) return null;
+          return _arrayIter.handleArray(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
+        })();
+      }
+      return r1;
+    }
+    if (!ARRAY_ITER_METHODS.has(m)) return null;
+    return _arrayIter.handleArray(ctx, state, instr, tv, arrCell, info, effectiveArgs, loc, weak, mutWeak, m);
+  }
+
+  async function handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, checkBinary) {
+    if (checkBinary) {
+      const binRes = await _arrayBinary.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      if (binRes !== null) return binRes;
+    }
+    if (cell && cell.kind === 'Proxy') {
+      const proxyRes = await _arrayHelpers.handleProxyArray(
+        ctx, state, instr, tv, effectiveArgs, loc, weak, m, handleArrayInstances
+      );
+      if (proxyRes !== null) return proxyRes;
+    }
+    return finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell);
   }
 
   function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
     const cell = D.overlayGet(state.heap, tv.objId);
     const isBin = !!(cell && BINARY_CELL_KINDS.has(cell.kind));
-    if (!isBin && !(cell && cell.kind === 'Proxy') &&
-        tv.objId !== 'builtin:Array.prototype' && !isArrayCell(tv, cell)) {
+    if (isBin || (cell && cell.kind === 'Proxy')) {
+      return handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, isBin);
+    }
+    if (tv.objId !== 'builtin:Array.prototype' && !isArrayCell(tv, cell)) {
       return null;
     }
-    return handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, isBin);
+    return finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell);
   }
 
   async function handleObjectReflectAndProtoAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
@@ -162,14 +210,21 @@ function createBuiltins(deps) {
         return null;
       case 6:
         if (tv.kind === D.V.OBJECT && tv.objId) {
-          return _collections.handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+          const cCell = D.overlayGetStruct(state.heap, tv.objId);
+          if (isMapCell(tv, cCell) || isSetCell(tv, cCell) || isWeakSetCell(tv, cCell) || isGeneratorCell(tv, cCell)) {
+            return _collections.handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+          }
         }
         return null;
       case 7:
-        if ((tv.kind === D.V.OBJECT && tv.objId) || m === 'forEach' ||
-            tv.typeName === 'Request' || tv.typeName === 'Response' ||
-            tv.typeName === 'TextEncoder' || tv.typeName === 'URLSearchParams') {
+        if (m === 'forEach' || (tv.typeName && WEB_INSTANCE_TYPES.has(tv.typeName))) {
           return _web.handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        if (tv.kind === D.V.OBJECT && tv.objId) {
+          const wCell = D.overlayGetStruct(state.heap, tv.objId);
+          if (wCell && WEB_INSTANCE_KINDS.has(wCell.kind)) {
+            return _web.handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+          }
         }
         return null;
       case 8:
@@ -194,9 +249,12 @@ function createBuiltins(deps) {
       case 11:
         return _core.handlePrimitives(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
       case 12:
-        return _stringRegexp.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        if (STRING_REGEXP_METHODS.has(m)) {
+          return _stringRegexp.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+        }
+        return null;
       case 13:
-        if (tv.kind === D.V.OPAQUE || tv.kind === D.V.TOP) {
+        if ((tv.kind === D.V.OPAQUE || tv.kind === D.V.TOP) && OPAQUE_ARRAY_METHODS.has(m)) {
           return _arrayIter.handleOpaque(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
         }
         return null;

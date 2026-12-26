@@ -78,7 +78,7 @@ function createStringMatchBuiltins(deps, helpers) {
     return writeHeapField(state, objId, 'lastIndex', finalVal);
   }
 
-  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     // --- 9c. RegExp.prototype.test(str): concrete eval + sound SMT string-theory predicates ---
     const testReTarget = m === 'test' ? resolveRegexTarget(state, tv) : null;
     if (m === 'test' && testReTarget) {
@@ -298,76 +298,78 @@ function createStringMatchBuiltins(deps, helpers) {
         if (rawCell && rawCell.fields) {
           const info = inspectArrayCell(rawCell);
           if (info.exactLen !== null && info.numKeys.length === info.exactLen) {
-            const seq = [];
-            for (let i = 0; i < info.exactLen; i++) {
-              const rawPart = info.fields[String(i)] !== undefined
-                ? info.fields[String(i)]
-                : D.concrete(undefined, undefined, loc);
-              seq.push(rawPart);
-              if (i + 1 < info.exactLen && i + 1 < effectiveArgs.length) {
-                const subPart = unwrapPromiseValue(effectiveArgs[i + 1]);
-                seq.push(subPart !== undefined ? subPart : D.concrete(undefined, undefined, loc));
-              }
-            }
-            const coercedSeq = [];
-            let labels = D.EMPTY_LABELS;
-            const chainIds = [];
-            let allConcrete = true;
-            const concreteParts = [];
-            let curF = null;
-            let allFormulas = true;
-            for (let si = 0; si < seq.length; si++) {
-              let item = seq[si];
-              if (item && (item.kind === D.V.OBJECT || item.kind === D.V.DISJUNCT)) {
-                const cr = await coerceObjectToPrimitive(ctx, state, instr, item, 'string', loc);
-                state = cr.state;
-                if (cr.threw || D.isDefiniteThrow(state)) {
-                  return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+            return (async () => {
+              const seq = [];
+              for (let i = 0; i < info.exactLen; i++) {
+                const rawPart = info.fields[String(i)] !== undefined
+                  ? info.fields[String(i)]
+                  : D.concrete(undefined, undefined, loc);
+                seq.push(rawPart);
+                if (i + 1 < info.exactLen && i + 1 < effectiveArgs.length) {
+                  const subPart = unwrapPromiseValue(effectiveArgs[i + 1]);
+                  seq.push(subPart !== undefined ? subPart : D.concrete(undefined, undefined, loc));
                 }
-                const origReached = collectReachableHeapTaint(state, [item]);
-                if (origReached.labels && origReached.labels.size > 0) labels = mergeLabelSets(labels, origReached.labels);
-                for (const id of origReached.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
-                if (cr.value && cr.value.kind !== D.V.BOTTOM) item = cr.value;
               }
-              const itemReached = collectReachableHeapTaint(state, item ? [item] : []);
-              if (itemReached.labels && itemReached.labels.size > 0) labels = mergeLabelSets(labels, itemReached.labels);
-              for (const id of itemReached.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
-              const cs = concreteToString(item);
-              if (cs) {
-                if (cs.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                concreteParts.push(cs.str);
-                const strItem = D.concrete(cs.str, 'string', loc, item.labels);
-                coercedSeq.push(item.sanitizedFor ? D.withSanitizedFor(strItem, item.sanitizedFor) : strItem);
-                if (allFormulas) {
-                  const sf = SMT.mkConst(cs.str);
-                  curF = curF ? SMT.mkConcat(curF, sf) : sf;
+              const coercedSeq = [];
+              let labels = D.EMPTY_LABELS;
+              const chainIds = [];
+              let allConcrete = true;
+              const concreteParts = [];
+              let curF = null;
+              let allFormulas = true;
+              for (let si = 0; si < seq.length; si++) {
+                let item = seq[si];
+                if (item && (item.kind === D.V.OBJECT || item.kind === D.V.DISJUNCT)) {
+                  const cr = await coerceObjectToPrimitive(ctx, state, instr, item, 'string', loc);
+                  state = cr.state;
+                  if (cr.threw || D.isDefiniteThrow(state)) {
+                    return { state, threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                  }
+                  const origReached = collectReachableHeapTaint(state, [item]);
+                  if (origReached.labels && origReached.labels.size > 0) labels = mergeLabelSets(labels, origReached.labels);
+                  for (const id of origReached.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+                  if (cr.value && cr.value.kind !== D.V.BOTTOM) item = cr.value;
                 }
-              } else {
-                allConcrete = false;
-                coercedSeq.push(item);
-                const ef = extractValueFormula(item);
-                if (ef && ef.stringResult) {
-                  curF = curF ? SMT.mkConcat(curF, ef) : ef;
+                const itemReached = collectReachableHeapTaint(state, item ? [item] : []);
+                if (itemReached.labels && itemReached.labels.size > 0) labels = mergeLabelSets(labels, itemReached.labels);
+                for (const id of itemReached.chainIds) if (chainIds.indexOf(id) < 0) chainIds.push(id);
+                const cs = concreteToString(item);
+                if (cs) {
+                  if (cs.threw) return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  concreteParts.push(cs.str);
+                  const strItem = D.concrete(cs.str, 'string', loc, item.labels);
+                  coercedSeq.push(item.sanitizedFor ? D.withSanitizedFor(strItem, item.sanitizedFor) : strItem);
+                  if (allFormulas) {
+                    const sf = SMT.mkConst(cs.str);
+                    curF = curF ? SMT.mkConcat(curF, sf) : sf;
+                  }
                 } else {
-                  allFormulas = false;
+                  allConcrete = false;
+                  coercedSeq.push(item);
+                  const ef = extractValueFormula(item);
+                  if (ef && ef.stringResult) {
+                    curF = curF ? SMT.mkConcat(curF, ef) : ef;
+                  } else {
+                    allFormulas = false;
+                  }
                 }
               }
-            }
-            // The result is the concatenation of the raw chunks and the
-            // substitutions: its sanitizer facts come from the one
-            // string-building path.
-            const rawFacts = allConcrete && labels.size === 0
-              ? null
-              : TF.concatAllFacts(ctx.typeDB, coercedSeq, null);
-            if (allConcrete) {
-              let out = D.concrete(concreteParts.join(''), 'string', loc, labels);
-              if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
+              // The result is the concatenation of the raw chunks and the
+              // substitutions: its sanitizer facts come from the one
+              // string-building path.
+              const rawFacts = allConcrete && labels.size === 0
+                ? null
+                : TF.concatAllFacts(ctx.typeDB, coercedSeq, null);
+              if (allConcrete) {
+                let out = D.concrete(concreteParts.join(''), 'string', loc, labels);
+                if (chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
+                return { state, value: out };
+              }
+              let out = D.opaque(chainIds, 'String', loc, labels);
+              if (allFormulas && curF) out = D.withFormula(out, curF);
+              if (rawFacts) out = D.withSanitizedFor(out, rawFacts);
               return { state, value: out };
-            }
-            let out = D.opaque(chainIds, 'String', loc, labels);
-            if (allFormulas && curF) out = D.withFormula(out, curF);
-            if (rawFacts) out = D.withSanitizedFor(out, rawFacts);
-            return { state, value: out };
+            })();
           }
         }
       }
