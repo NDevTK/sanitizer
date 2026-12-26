@@ -106,10 +106,11 @@ function computeNonRecArgIntrinsicIds(entryHeap, thisVal, liveArgs, capSlots) {
 }
 
 function buildRecursionFrame(args) {
-  const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue } = args;
-  const recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
+  const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
+  const recFpParts = precomputedRecFpParts || buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
   const recFp = recFpParts.full;
   const recParamsFp = recFpParts.noCaps;
+  const calleeEff = effectSummaryOf(ctx, calleeFn);
   let hasOpaqueArg = false;
   const concParts = [];
   const isKnownSymbolVal = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Symbol' &&
@@ -169,7 +170,7 @@ function buildRecursionFrame(args) {
     const m = /^O:[^:]+:(i\d+|u\d+)/.exec(objId);
     return m ? m[1] : null;
   };
-  const calleeUsesThis = !!(effectSummaryOf(ctx, calleeFn).usesThis ||
+  const calleeUsesThis = !!(calleeEff.usesThis ||
     calleeFn.thisReg != null || calleeFn.hasDirectEval || calleeFn.hasExplicitSuper);
   let objCtx = null;
   if (calleeUsesThis && thisValue && thisValue.kind === D.V.OBJECT && thisValue.objId) {
@@ -478,7 +479,6 @@ function buildRecursionFrame(args) {
     }
     return false;
   };
-  const calleeEff = effectSummaryOf(ctx, calleeFn);
   let calleeReadOnlyOnInputs = !!(calleeEff && !calleeEff.mutatesNonLocalHeap);
   if (calleeReadOnlyOnInputs && calleeEff.checkedReadonlyMethods && calleeEff.checkedReadonlyMethods.size > 0 &&
       ctx && ctx.tamper && ctx.tamper.methodNames && ctx.tamper.methodNames.size > 0) {
@@ -720,10 +720,15 @@ function buildRecursionFrame(args) {
       }
     }
   }
-  let activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
-  if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
-    const topFrame = state.callStack[state.callStack.length - 1];
-    if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
+  let activeForInKey;
+  if (precomputedForInKey !== undefined) {
+    activeForInKey = precomputedForInKey;
+  } else {
+    activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
+    if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
+      const topFrame = state.callStack[state.callStack.length - 1];
+      if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
+    }
   }
   const primOrArrRole = (v) => {
     if (!v || v.kind === D.V.BOTTOM) return 0;
@@ -939,7 +944,9 @@ function buildRecursionFrame(args) {
   const capFnPart = capFnIds.size > 0 ? Array.from(capFnIds).sort().join(',') : '';
   const argFnKey = capFnPart ? (argFnPart + '|c:' + capFnPart) : argFnPart;
   const recMemberKey = calleeFn.id + '|' + argFnKey;
-  const existingRecRoot = findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds);
+  const existingRecRoot = isRecursive
+    ? findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds)
+    : null;
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
   const entryHeapSnap = (!isRecursive && state && state.heap) ? D.overlayFreeze(state.heap) : null;
   const hasLazyIntrinsicInputs = !isRecursive && !!(lazyIntrinsicThis || lazyIntrinsicArgs || lazyIntrinsicCaps);
@@ -976,7 +983,7 @@ function buildRecursionFrame(args) {
     argVals: effArgsForCall ? effArgsForCall.slice() : [],
     thisVal: thisValue || null,
     capVals,
-    usesThis: !!(effectSummaryOf(ctx, calleeFn).usesThis),
+    usesThis: !!(calleeEff.usesThis),
     rootHeap: entryHeapSnap,
     recFixpoint: (!existingRecRoot && !enclosingSccHead && !calleeFn.isAsync && !calleeFn.isGenerator) ? {
       pass: 1,

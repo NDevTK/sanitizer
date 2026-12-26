@@ -658,52 +658,87 @@ function createInterproc(deps) {
       }
     }
 
-    const { activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
-      buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
-    });
-    // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
-    // where receiver `this` did not satisfy well-founded decreasing or finite-table
-    // progress, widen non-subsumed scalar fields on `this` into finite lattice
-    // height so stateful recursion loops (e.g. `this.n++; if (this.n < 1000) return this.go()`)
-    // explore exit branches soundly and still cut off cleanly on the next step.
-    if (isRecursive && prevRecFrame && !recursionFrame.hasFreshThisProgress &&
-        !recursionFrame.hasOpaqueArg && prevRecFrame.thisEntryHeap &&
-        recursionFrame.thisEntryHeap && thisValue && thisValue.kind === D.V.OBJECT &&
-        thisValue.objId && prevRecFrame.thisVal &&
-        prevRecFrame.thisVal.kind === D.V.OBJECT && prevRecFrame.thisVal.objId === thisValue.objId) {
-      const thisOid = thisValue.objId;
-      const prevCell = D.overlayGetRaw(prevRecFrame.thisEntryHeap, thisOid);
-      const curCell = D.overlayGetRaw(calleeInit.heap, thisOid);
-      if (prevCell && curCell && prevCell.fields && curCell.fields && curCell.kind !== 'Proxy') {
-        let nf = null;
-        let widenTag = null;
-        for (const fk in curCell.fields) {
-          const pv = prevCell.fields[fk];
-          const cv = curCell.fields[fk];
-          if (!isScalarWideningCandidate(pv) || !isScalarWideningCandidate(cv)) continue;
-          if (D.leq(cv, pv, ctx.typeDB)) continue;
-          const wv = widenScalarPair(pv, cv);
-          if (!D.leq(wv, pv, ctx.typeDB)) {
-            if (!nf) nf = Object.assign(Object.create(null), curCell.fields);
-            nf[fk] = wv;
-            if (!widenTag) widenTag = 'sw:' + fk + ':' + D.valueFingerprint(wv);
-          }
-        }
-        if (nf) {
-          calleeInit = writeHeapCell(calleeInit, thisOid, Object.freeze(Object.assign({}, curCell, {
-            fields: Object.freeze(nf),
-          })));
-          recursionFrame.thisEntryHeap = D.overlayFreeze(D.overlayWithoutReadLog(calleeInit.heap));
-          recursionFrame.hasFreshThisProgress = true;
-          recursionFrame.thisProgressKey = widenTag;
+    let anyStackSccMembers = false;
+    if (!isRecursive && state && state.callStack && state.callStack.length > 0) {
+      for (let si = 0; si < state.callStack.length; si++) {
+        const sf = state.callStack[si];
+        if (!sf || !sf.recFixpoint) continue;
+        let head = sf.recFixpoint;
+        while (head && head.delegatedTo) head = head.delegatedTo;
+        if (head && head.sccMembers && head.sccMembers.size > 0) {
+          anyStackSccMembers = true;
+          break;
         }
       }
     }
-    const csFlags = (parentRootHeapUsedFns || (ctx && ctx.profiler))
-      ? { usedRootHeap: false, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
-      : null;
-    const isStackCutoff = D.callStackContains(state, recursionFrame, csFlags);
-    if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+    let activeForInKey;
+    let argObjIds = null;
+    let enclosingSccHead = null;
+    let existingRecRoot = null;
+    let recFp;
+    let recFpParts;
+    let recMemberKey = null;
+    let recursionFrame = null;
+    let csFlags = null;
+    let isStackCutoff = false;
+    if (isRecursive || anyStackSccMembers) {
+      ({ activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
+        buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
+      }));
+      // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
+      // where receiver `this` did not satisfy well-founded decreasing or finite-table
+      // progress, widen non-subsumed scalar fields on `this` into finite lattice
+      // height so stateful recursion loops (e.g. `this.n++; if (this.n < 1000) return this.go()`)
+      // explore exit branches soundly and still cut off cleanly on the next step.
+      if (isRecursive && prevRecFrame && !recursionFrame.hasFreshThisProgress &&
+          !recursionFrame.hasOpaqueArg && prevRecFrame.thisEntryHeap &&
+          recursionFrame.thisEntryHeap && thisValue && thisValue.kind === D.V.OBJECT &&
+          thisValue.objId && prevRecFrame.thisVal &&
+          prevRecFrame.thisVal.kind === D.V.OBJECT && prevRecFrame.thisVal.objId === thisValue.objId) {
+        const thisOid = thisValue.objId;
+        const prevCell = D.overlayGetRaw(prevRecFrame.thisEntryHeap, thisOid);
+        const curCell = D.overlayGetRaw(calleeInit.heap, thisOid);
+        if (prevCell && curCell && prevCell.fields && curCell.fields && curCell.kind !== 'Proxy') {
+          let nf = null;
+          let widenTag = null;
+          for (const fk in curCell.fields) {
+            const pv = prevCell.fields[fk];
+            const cv = curCell.fields[fk];
+            if (!isScalarWideningCandidate(pv) || !isScalarWideningCandidate(cv)) continue;
+            if (D.leq(cv, pv, ctx.typeDB)) continue;
+            const wv = widenScalarPair(pv, cv);
+            if (!D.leq(wv, pv, ctx.typeDB)) {
+              if (!nf) nf = Object.assign(Object.create(null), curCell.fields);
+              nf[fk] = wv;
+              if (!widenTag) widenTag = 'sw:' + fk + ':' + D.valueFingerprint(wv);
+            }
+          }
+          if (nf) {
+            calleeInit = writeHeapCell(calleeInit, thisOid, Object.freeze(Object.assign({}, curCell, {
+              fields: Object.freeze(nf),
+            })));
+            recursionFrame.thisEntryHeap = D.overlayFreeze(D.overlayWithoutReadLog(calleeInit.heap));
+            recursionFrame.hasFreshThisProgress = true;
+            recursionFrame.thisProgressKey = widenTag;
+          }
+        }
+      }
+      if (isRecursive) {
+        csFlags = (parentRootHeapUsedFns || (ctx && ctx.profiler))
+          ? { usedRootHeap: false, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
+          : null;
+        isStackCutoff = D.callStackContains(state, recursionFrame, csFlags);
+        if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+      }
+    } else {
+      recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
+      recFp = recFpParts.full;
+      activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
+      if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
+        const topFrame = state.callStack[state.callStack.length - 1];
+        if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
+      }
+    }
     if (isStackCutoff) {
       // Well-founded rank-1 -> rank-0 partition on recursion cutoff: when a
       // single-argument non-async/non-generator call hits recursion cutoff
@@ -858,31 +893,8 @@ function createInterproc(deps) {
     // while nothing analysed calls it).
     if (!ctx.walk.invokedFns) ctx.walk.invokedFns = new Set();
     ctx.walk.invokedFns.add(calleeFn.id);
-    calleeInit = D.pushCallStack(calleeInit, recursionFrame);
-
-    const calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
-    const nextEnvCells = Object.assign(Object.create(null), ctx.frame.envCells || null);
-    if (closureCaptures && closureCaptures.length > 0) {
-      for (let ci = 0; ci < closureCaptures.length; ci++) {
-        const cap = closureCaptures[ci];
-        if (!cap || !cap.slotKey) continue;
-        const colonIdx = cap.slotKey.indexOf(':');
-        if (colonIdx <= 0) continue;
-        const fnKey = cap.slotKey.slice(0, colonIdx);
-        if (cap.envCellId) {
-          nextEnvCells[fnKey] = cap.envCellId;
-        } else if (cap.envCellIds && cap.envCellIds.size > 0) {
-          // Prefer a deterministic representative when a joined closure spans multiple env cells.
-          let firstId = null;
-          for (const eid of cap.envCellIds) {
-            if (firstId === null || eid < firstId) firstId = eid;
-          }
-          if (firstId) nextEnvCells[fnKey] = firstId;
-        }
-      }
-    }
-    nextEnvCells[calleeFn.id] = calleeEnvCellId;
-    const genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
+    let calleeEnvCellId = null;
+    let genYieldBag = null;
     let hasDiscriminatedExitSplits = !!(cacheHit && calleeResult &&
       Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.length >= 2);
     let callerWantsExitSplits = hasDiscriminatedExitSplits;
@@ -892,7 +904,39 @@ function createInterproc(deps) {
     let calleeDeadGcObjIds = null;
     let calleeStackAllocObjIds = null;
     let calleeShrunkArrLength = false;
+    const ensureDeferredRecFrame = () => {
+      if (!recursionFrame) {
+        ({ enclosingSccHead, existingRecRoot, recMemberKey, recursionFrame } = buildRecursionFrame({
+          buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
+        }));
+      }
+      calleeInit = D.pushCallStack(calleeInit, recursionFrame);
+      calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
+    };
     if (!cacheHit) {
+      ensureDeferredRecFrame();
+      const nextEnvCells = Object.assign(Object.create(null), ctx.frame.envCells || null);
+      if (closureCaptures && closureCaptures.length > 0) {
+        for (let ci = 0; ci < closureCaptures.length; ci++) {
+          const cap = closureCaptures[ci];
+          if (!cap || !cap.slotKey) continue;
+          const colonIdx = cap.slotKey.indexOf(':');
+          if (colonIdx <= 0) continue;
+          const fnKey = cap.slotKey.slice(0, colonIdx);
+          if (cap.envCellId) {
+            nextEnvCells[fnKey] = cap.envCellId;
+          } else if (cap.envCellIds && cap.envCellIds.size > 0) {
+            // Prefer a deterministic representative when a joined closure spans multiple env cells.
+            let firstId = null;
+            for (const eid of cap.envCellIds) {
+              if (firstId === null || eid < firstId) firstId = eid;
+            }
+            if (firstId) nextEnvCells[fnKey] = firstId;
+          }
+        }
+      }
+      nextEnvCells[calleeFn.id] = calleeEnvCellId;
+      genYieldBag = calleeFn.isGenerator ? { items: [], exact: true } : null;
       if (csFlags && csFlags.nonCutoffReason && ctx && ctx.profiler) {
         profilerRecordRecNonCutoff(ctx.profiler, calleeFn, csFlags.nonCutoffReason);
       }
@@ -908,6 +952,10 @@ function createInterproc(deps) {
         }
         return finishPostWalk();
       })();
+    }
+    if (calleeResult && (calleeResult.envSnapshot ||
+        (Array.isArray(calleeResult.splitSummaries) && calleeResult.splitSummaries.some(sb => sb && sb.envSnapshot)))) {
+      ensureDeferredRecFrame();
     }
     return finishPostWalk();
 
