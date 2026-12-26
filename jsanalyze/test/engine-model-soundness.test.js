@@ -1485,6 +1485,17 @@ const tests = [
         'Z[r] = e;\n' +
         'document.body.innerHTML = Z.bad();'
       );
+      // 4. Multi-typeName opaque target (`Array | Element` via JSON/DOM join) under finite
+      //    Disjunct key write must not throw `typeNames.some is not a function` and must still
+      //    flag sink keys (`innerHTML`).
+      const tMultiType = await analyze(
+        'var target = location.search.length > 0 ? document.createElement("div") : JSON.parse(location.hash);\n' +
+        'var k = Math.random() > 0.5 ? "innerHTML" : "title";\n' +
+        'target[k] = ' + T + ';'
+      );
+      assertEqual(tMultiType.partial, false, 'multi-typeName opaque finite-key write must not error');
+      assertEqual(tMultiType.warnings.length, 0, 'zero warnings expected: ' + JSON.stringify(tMultiType.warnings));
+      assert(query.taintFlows(tMultiType).length >= 1, 'innerHTML sink key on multi-typeName opaque target must flag');
     },
   },
   {

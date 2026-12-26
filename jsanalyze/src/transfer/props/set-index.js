@@ -637,7 +637,7 @@ function createSetIndex(deps, hooks) {
           }
           const allowOn = canAcceptOnForOpaque(v);
           const typeNames = (v.typeNames && v.typeNames.size > 0)
-            ? D.allTypeNames(v)
+            ? Array.from(D.allTypeNames(v))
             : (v.typeName ? [v.typeName] : null);
           const hasDomType = !!(isDomStateHolder(ctx, v) || (typeNames && typeNames.some(tn => isDomMutationType(ctx, tn))));
           const nodeMayBeEl = v.domSelfTag !== '#text' && v.domSelfTag !== '#comment' && v.domSelfTag !== '#document-fragment';
