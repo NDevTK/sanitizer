@@ -1378,6 +1378,39 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       (aConc !== null && bConc === null && isSingleHoleOperand(b)) ||
       (bConc !== null && aConc === null && isSingleHoleOperand(a))
     ));
+    const exactPartsOf = (v, vConc) => {
+      if (vConc !== null) return vConc.length > 0 ? [vConc] : [];
+      if (!v) return null;
+      if (v.kind === D.V.INTERVAL) return [null];
+      if (v.kind === D.V.OPAQUE) {
+        if (v.strPattern && Array.isArray(v.strPattern.exactParts)) return v.strPattern.exactParts;
+        if (!v.strPattern) return [null];
+      }
+      return null;
+    };
+    let exactParts = null;
+    {
+      const ap = exactPartsOf(a, aConc);
+      const bp = exactPartsOf(b, bConc);
+      if (ap && bp && (pre || suf || contains)) {
+        const comb = [];
+        const pushPart = (p) => {
+          if (p === '') return;
+          if (typeof p === 'string') {
+            if (comb.length > 0 && typeof comb[comb.length - 1] === 'string') {
+              comb[comb.length - 1] += p;
+            } else {
+              comb.push(p);
+            }
+          } else if (comb.length === 0 || comb[comb.length - 1] !== null) {
+            comb.push(null);
+          }
+        };
+        for (let i = 0; i < ap.length; i++) pushPart(ap[i]);
+        for (let i = 0; i < bp.length; i++) pushPart(bp[i]);
+        if (comb.length > 0) exactParts = Object.freeze(comb);
+      }
+    }
     const isFresh = !(val.labels && val.labels.size > 0) &&
       !!((a && (a.freshRandom || a.freshExpando)) || (b && (b.freshRandom || b.freshExpando)));
     const kdOf = (v) => {
@@ -1487,6 +1520,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         const sp = { prefix: pre, suffix: suf };
         if (exactWrap) sp.exactWrap = true;
         if (contains) sp.contains = contains;
+        if (exactParts) sp.exactParts = exactParts;
         patch.strPattern = Object.freeze(sp);
       }
       if (isFresh) patch.freshExpando = true;

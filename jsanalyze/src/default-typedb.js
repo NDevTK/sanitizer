@@ -492,7 +492,7 @@ const BROWSER_PATCH = {
     CSSStyleSheet: {
       methods: {
         insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
-        addRule:     { args: [{}, { sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 1 } },
+        addRule:     { args: [{}, { sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 1, declList: true } },
         replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', effect: { kind: 'css-rule-write', cssTextArg: 0 } },
         replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
       },
@@ -1263,7 +1263,13 @@ const BROWSER_PATCH = {
     },
     HTMLLinkElement: {
       extends: 'HTMLElement',
-      props: { href: { sink: 'url', exploit: 'url-script' } },
+      props: {
+        href:        { sink: 'url', exploit: 'url-script' },
+        rel:         { readType: 'String' },
+        as:          { readType: 'String' },
+        imageSrcset: { readType: 'String' },
+        sheet:       { readType: 'CSSStyleSheet' },
+      },
     },
     HTMLMetaElement: {
       extends: 'HTMLElement',
@@ -1405,6 +1411,7 @@ const BROWSER_PATCH = {
       props: {
         textContent: { sink: 'css', exploit: 'css-injection' },
         innerText:   { sink: 'css', exploit: 'css-injection' },
+        sheet:       { readType: 'CSSStyleSheet' },
       },
       methods: {
         appendChild:     { args: [{ sink: 'css', exploit: 'css-injection' }], returnType: 'Node' },

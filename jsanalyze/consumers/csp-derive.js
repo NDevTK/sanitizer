@@ -596,6 +596,42 @@ function fromTrace(trace, options) {
       // Dynamic srcset: check any leading static candidate, and if the dynamic
       // slot can introduce a new candidate (after comma/whitespace) or unlocked host, widen to `*`.
       const pat = V.concatPattern(vr);
+      // When every dynamic slot is provably free of `,`, whitespace, `(`, `:`,
+      // and `\` (`hasSafeCssHoles` with exact concat parts), no slot can split
+      // into a new srcset candidate or override a locked URL prefix.
+      if (pat && pat.exact && Array.isArray(pat.parts) && pat.parts.length > 0 && V.hasSafeCssHoles(vr)) {
+        const SLOT = '\u0007JSA_SRCSET_SLOT\u0007';
+        const synth = pat.parts.map(p => (p === null ? SLOT : p)).join('');
+        const synthUrls = HTML.parseSrcsetUrls(synth);
+        if (synthUrls.length > 0) {
+          const lockedList = [];
+          let allLocked = true;
+          for (let ci = 0; ci < synthUrls.length; ci++) {
+            const su = synthUrls[ci];
+            const si = su.indexOf(SLOT);
+            if (si < 0) {
+              const origin = cachedOriginOf(su, originOpts);
+              if (origin) lockedList.push(origin);
+            } else {
+              const pref = su.slice(0, si);
+              const locked = extractLockedOriginFromPrefix(pref, originOpts) ||
+                extractLockedBareRelative(pref, vr, pat, originOpts);
+              if (!locked) { allLocked = false; break; }
+              if (locked !== "'self'") lockedList.push(locked);
+            }
+          }
+          if (allLocked) {
+            for (let li = 0; li < lockedList.length; li++) {
+              const origin = lockedList[li];
+              if (origin && !(contextOrigin && origin === contextOrigin)) {
+                imgSrc.add(origin);
+                sources['img-src'].push({ origin, site, source: 'srcset.prefix' });
+              }
+            }
+            continue;
+          }
+        }
+      }
       let prefix = pat ? pat.prefix : '';
       if (!prefix) {
         const fExpr = V.formulaExpr(vr);
@@ -791,6 +827,7 @@ function fromTrace(trace, options) {
         anyHoleOutsideCssFetch = true;
       }
 
+      if (pat && pat.complete) continue;
       if (sawExplicitHole && !anyHoleOutsideCssFetch) continue;
 
       // If the entire string is provably free of `(`, `@`, and `\` (e.g. a
@@ -817,31 +854,65 @@ function fromTrace(trace, options) {
   }
 
   // Pre-scan trace.domMutations to collect `rel` and `as` metadata on each
-  // `HTMLLinkElement` instance (keyed by domCell/objId) so `<link href=...>`
-  // routes accurately instead of unconditionally landing in `style-src`.
+  // `HTMLLinkElement` instance (keyed by domCell/objId across all variants) so
+  // `<link href=...>` routes accurately instead of unconditionally landing in `style-src`.
   const linkMetaByKey = new Map();
-  function targetKeyOf(target) {
-    if (!target || typeof target !== 'object') return null;
-    return target.domCell || target.objId || null;
+  function targetKeysOf(target) {
+    if (!target || typeof target !== 'object') return [];
+    const keys = [];
+    const seen = new Set();
+    for (const tv of V.variants(target)) {
+      const k = tv && (tv.domCell || tv.objId);
+      if (k && !seen.has(k)) { seen.add(k); keys.push(k); }
+    }
+    return keys;
+  }
+  function staticLinkMetaForKey(key) {
+    if (typeof key !== 'string') return null;
+    const idM = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(key);
+    if (idM) {
+      const info = trace.htmlResources && trace.htmlResources.linkById && trace.htmlResources.linkById[idM[1]];
+      if (info) return { rels: info.rels || [], as: info.as || '' };
+    }
+    const qsM = /^dom:(?:[A-Za-z]*\.?)?querySelector\((.*)\)$/.exec(key);
+    if (qsM) {
+      const sel = qsM[1];
+      const rels = [];
+      let asVal = '';
+      const relRe = /\[\s*rel\s*[*~|^$]?=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]"']+))\s*(?:[is])?\]/gi;
+      let rm;
+      while ((rm = relRe.exec(sel)) !== null) {
+        const raw = (rm[1] != null ? rm[1] : (rm[2] != null ? rm[2] : rm[3])).toLowerCase();
+        for (const tok of raw.split(/\s+/)) if (tok) rels.push(tok);
+      }
+      const asRe = /\[\s*as\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]"']+))\s*(?:[is])?\]/i;
+      const am = asRe.exec(sel);
+      if (am) asVal = (am[1] != null ? am[1] : (am[2] != null ? am[2] : am[3])).trim().toLowerCase();
+      if (rels.length > 0 || asVal) return { rels, as: asVal };
+    }
+    return null;
   }
   function recordLinkAttr(target, attrName, val) {
-    const key = targetKeyOf(target);
-    if (!key) return;
+    const keys = targetKeysOf(target);
+    if (keys.length === 0) return;
     const a = String(attrName || '').toLowerCase();
     if (a !== 'rel' && a !== 'as') return;
     const strs = V.concreteStrings(val);
-    let rec = linkMetaByKey.get(key);
-    if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false, hasDynamicRel: false }; linkMetaByKey.set(key, rec); }
-    if (a === 'as' && !strs.complete) rec.hasDynamicAs = true;
-    if (a === 'rel' && !strs.complete) rec.hasDynamicRel = true;
-    for (const s of strs.values) {
-      if (a === 'rel') {
-        for (const tok of s.toLowerCase().split(/\s+/)) {
-          if (tok) rec.rels.add(tok);
+    for (let ki = 0; ki < keys.length; ki++) {
+      const key = keys[ki];
+      let rec = linkMetaByKey.get(key);
+      if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false, hasDynamicRel: false }; linkMetaByKey.set(key, rec); }
+      if (a === 'as' && !strs.complete) rec.hasDynamicAs = true;
+      if (a === 'rel' && !strs.complete) rec.hasDynamicRel = true;
+      for (const s of strs.values) {
+        if (a === 'rel') {
+          for (const tok of s.toLowerCase().split(/\s+/)) {
+            if (tok) rec.rels.add(tok);
+          }
+        } else {
+          const t = s.trim().toLowerCase();
+          if (t) rec.ases.add(t);
         }
-      } else {
-        const t = s.trim().toLowerCase();
-        if (t) rec.ases.add(t);
       }
     }
   }
@@ -861,14 +932,40 @@ function fromTrace(trace, options) {
   }
 
   function routeLinkHref(val, site, target) {
-    const key = targetKeyOf(target);
-    const meta = key ? linkMetaByKey.get(key) : null;
-    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0 && !meta.hasDynamicAs && !meta.hasDynamicRel)) {
+    const keys = targetKeysOf(target);
+    const rels = new Set();
+    const ases = new Set();
+    let hasDynamicAs = false;
+    let hasDynamicRel = false;
+    let anyKnownMeta = false;
+    let anyUnknownVariant = keys.length === 0;
+    for (let ki = 0; ki < keys.length; ki++) {
+      const key = keys[ki];
+      const dyn = linkMetaByKey.get(key);
+      const stat = staticLinkMetaForKey(key);
+      let variantKnown = false;
+      if (dyn && (dyn.rels.size > 0 || dyn.ases.size > 0 || dyn.hasDynamicAs || dyn.hasDynamicRel)) {
+        variantKnown = true;
+        for (const r of dyn.rels) rels.add(r);
+        for (const a of dyn.ases) ases.add(a);
+        if (dyn.hasDynamicAs) hasDynamicAs = true;
+        if (dyn.hasDynamicRel) hasDynamicRel = true;
+      }
+      if (stat && (stat.rels.length > 0 || stat.as)) {
+        variantKnown = true;
+        for (const r of stat.rels) rels.add(r);
+        if (stat.as) ases.add(stat.as);
+      }
+      if (variantKnown) anyKnownMeta = true;
+      else anyUnknownVariant = true;
+    }
+    if (!anyKnownMeta) {
       addOrigins(val, styleSrc, sources['style-src'], site, originOpts);
       return;
     }
     const dirs = new Set();
-    for (const asVal of meta.ases) {
+    if (anyUnknownVariant) dirs.add('style-src');
+    for (const asVal of ases) {
       if (asVal === 'script' || asVal === 'audioworklet' || asVal === 'paintworklet') dirs.add('script-src');
       else if (asVal === 'font') dirs.add('font-src');
       else if (asVal === 'style') dirs.add('style-src');
@@ -882,7 +979,7 @@ function fromTrace(trace, options) {
     }
     let sawPreload = false;
     let sawPrefetch = false;
-    for (const relVal of meta.rels) {
+    for (const relVal of rels) {
       if (relVal === 'stylesheet') dirs.add('style-src');
       else if (relVal === 'modulepreload') dirs.add('script-src');
       else if (relVal.indexOf('icon') >= 0) dirs.add('img-src');
@@ -893,7 +990,7 @@ function fromTrace(trace, options) {
     if (dirs.size === 0 && sawPrefetch) {
       dirs.add('connect-src');
     }
-    if (meta.hasDynamicAs || meta.hasDynamicRel || (sawPreload && meta.ases.size === 0)) {
+    if (hasDynamicAs || hasDynamicRel || (sawPreload && ases.size === 0)) {
       dirs.add('script-src');
       dirs.add('style-src');
       dirs.add('img-src');
@@ -1073,7 +1170,7 @@ function fromTrace(trace, options) {
       // `url(...)` and `@import` rules inside them still govern resource origins.
       if (typeof eff.cssTextArg === 'number') {
         const cssArg = c.args && c.args[eff.cssTextArg];
-        addCssValueOrigins(cssArg, c.site, 'css-api', { fullRule: true });
+        addCssValueOrigins(cssArg, c.site, 'css-api', eff.declList ? { declList: true } : { fullRule: true });
       }
       continue;
     }
@@ -1203,7 +1300,9 @@ function fromTrace(trace, options) {
       if (targetSet && targetList) {
         if (d.dynamicWildcard) {
           targetSet.add('*');
-          targetList.push({ origin: '*', site: d.site, source: d.source || 'html.dynamic' });
+          const entry = { origin: '*', site: d.site, source: d.source || 'html.dynamic' };
+          if (Array.isArray(d.labels) && d.labels.length > 0) entry.labels = d.labels;
+          targetList.push(entry);
         } else {
           const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
           addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
@@ -1249,12 +1348,16 @@ function fromTrace(trace, options) {
         }
         if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
         if (c.dynamic) {
-          imgSrc.add('*');
-          sources['img-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
-          styleSrc.add('*');
-          sources['style-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
-          fontSrc.add('*');
-          sources['font-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+          const dynLabels = Array.isArray(c.labels) && c.labels.length > 0 ? c.labels : null;
+          const pushDyn = (set, key) => {
+            set.add('*');
+            const ent = { origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' };
+            if (dynLabels) ent.labels = dynLabels;
+            sources[key].push(ent);
+          };
+          pushDyn(imgSrc, 'img-src');
+          pushDyn(styleSrc, 'style-src');
+          pushDyn(fontSrc, 'font-src');
         }
       }
     }
@@ -1391,7 +1494,8 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
           const pat = V.concatPattern(x);
           const prefix = pat ? pat.prefix : '';
           if (prefix) {
-            const locked = extractLockedOriginFromPrefix(prefix, originOpts);
+            const locked = extractLockedOriginFromPrefix(prefix, originOpts) ||
+              extractLockedBareRelative(prefix, x, pat, originOpts);
             if (locked) {
               if (locked !== "'self'") {
                 recordOrigin(locked, 'strPattern.prefix', V.labels(x));
@@ -1411,7 +1515,8 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
         opaque: (x) => {
           const pat = V.concatPattern(x);
           if (pat && pat.prefix) {
-            const locked = extractLockedOriginFromPrefix(pat.prefix, originOpts);
+            const locked = extractLockedOriginFromPrefix(pat.prefix, originOpts) ||
+              extractLockedBareRelative(pat.prefix, x, pat, originOpts);
             if (locked) {
               if (locked !== "'self'") {
                 recordOrigin(locked, 'strPattern.prefix', V.labels(x));
@@ -1453,6 +1558,34 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
   }
 }
 
+function resolveSelfOrigin(relSample, originOpts) {
+  if (originOpts && originOpts.baseHref) {
+    const resolved = originOf(relSample, originOpts);
+    return resolved || "'self'";
+  }
+  return "'self'";
+}
+
+// A bare non-slash relative prefix like `"chunk-" + num + ".js"` locks to the
+// document origin when `prefix` contains no `:` or `\` and every dynamic hole
+// is provably free of `:` and `\` (e.g. `hasSafeCssHoles` with exact concat parts,
+// or `!:` whole-string fact).
+function extractLockedBareRelative(prefix, val, pat, originOpts) {
+  const cleaned = String(prefix || '')
+    .replace(/[\t\n\r]+/g, '')
+    .replace(/^[\u0000-\u0020]+/, '');
+  if (!cleaned || cleaned[0] === '/' || cleaned[0] === '\\') return null;
+  if (cleaned.indexOf(':') >= 0 || cleaned.indexOf('\\') >= 0) return null;
+  const san = val && val.sanitizedFor;
+  const hasNoColon = !!(san && (san instanceof Set
+    ? (san.has('W:!') || san.has('W::') || (san.has('atom') && san.has('!:')))
+    : (Array.isArray(san) && (san.indexOf('W::') >= 0 || (san.indexOf('atom') >= 0 && san.indexOf('!:') >= 0)))));
+  if (hasNoColon || (pat && pat.exact && V.hasSafeCssHoles(val))) {
+    return resolveSelfOrigin(cleaned, originOpts);
+  }
+  return null;
+}
+
 function extractLockedOriginFromPrefix(prefix, originOpts) {
   const cleaned = String(prefix || '')
     .replace(/[\t\n\r]+/g, '')
@@ -1468,44 +1601,174 @@ function extractLockedOriginFromPrefix(prefix, originOpts) {
     return originOf(cleaned, originOpts);
   }
   if (cleaned.length >= 2 && cleaned[0] === '/' && cleaned[1] !== '/' && cleaned[1] !== '\\') {
-    if (originOpts && originOpts.baseHref) {
-      const resolved = originOf(cleaned, originOpts);
-      return resolved || "'self'";
-    }
-    return "'self'";
+    return resolveSelfOrigin(cleaned, originOpts);
   }
   // WHATWG URL §4.3 (scheme start / scheme / relative states): once `?`, `#`,
-  // or a non-leading `/`, `?`, `#` appears before any `:` or `\`, the parser
-  // enters relative state and can never change the base URL's origin regardless
-  // of any dynamic suffix (e.g. `vote?id=<*>`, `api/v1/<*>`, `./chunks/<*>`).
+  // or any non-scheme character (anything outside `[A-Za-z0-9+.-]`, including
+  // `/`, `?`, `#`, `_`, etc.) appears before any `:` or `\`, the parser exits
+  // scheme state into relative state and cannot change the base URL's origin
+  // regardless of any dynamic suffix (e.g. `vote?id=<*>`, `api/v1/<*>`,
+  // `./chunks/<*>`, `chunk_<*>.js`).
   if (cleaned[0] === '?' || cleaned[0] === '#') {
-    if (originOpts && originOpts.baseHref) {
-      const resolved = originOf(cleaned, originOpts);
-      return resolved || "'self'";
-    }
-    return "'self'";
+    return resolveSelfOrigin(cleaned, originOpts);
   }
   if (cleaned[0] !== '/' && cleaned[0] !== '\\') {
-    const delimIdx = cleaned.search(/[/?#:\\]/);
-    if (delimIdx > 0 && cleaned[delimIdx] !== ':' && cleaned[delimIdx] !== '\\') {
-      if (originOpts && originOpts.baseHref) {
-        const resolved = originOf(cleaned, originOpts);
-        return resolved || "'self'";
-      }
-      return "'self'";
+    const firstNonScheme = cleaned.search(/[^A-Za-z0-9+.-]/);
+    if (firstNonScheme >= 0 && cleaned[firstNonScheme] !== ':' && cleaned[firstNonScheme] !== '\\') {
+      return resolveSelfOrigin(cleaned, originOpts);
     }
   }
   return null;
 }
 
-// Extract the leading concrete string prefix from an SMT-LIB formula via the
-// engine's canonical `SMT.extractStaticPrefix`. If that static prefix already
-// locks the URL's origin (complete authority followed by `/`, `?`, or `#`,
-// or a non-protocol-relative path starting with `/x` where `x` is neither
-// `/` nor `\`, or `data:`/`blob:`), return the locked origin (`'self'` for
-// same-origin paths); otherwise return null so the caller falls back to `*`.
+function flattenSmtConcatAst(node) {
+  const out = [];
+  const stack = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.op === 'str.++' && Array.isArray(cur.args)) {
+      for (let i = cur.args.length - 1; i >= 0; i--) stack.push(cur.args[i]);
+      continue;
+    }
+    if (cur.lit !== undefined) {
+      if (out.length > 0 && out[out.length - 1].lit !== undefined) {
+        out[out.length - 1] = { lit: out[out.length - 1].lit + cur.lit };
+      } else {
+        out.push(cur);
+      }
+    } else {
+      out.push(cur);
+    }
+  }
+  return out;
+}
+
+function isSameOriginBaseAst(node) {
+  const items = flattenSmtConcatAst(node);
+  if (items.length >= 2 && items[0].lit === 'http' &&
+      items[1].sym && items[1].sym.startsWith('__sameOriginBase_')) {
+    return true;
+  }
+  if (items.length >= 1 && items[0].sym &&
+      /^(?:Location\.origin|Window\.origin|Document\.baseURI|Document\.URL)(?:_\d+)?$/.test(items[0].sym)) {
+    return true;
+  }
+  return false;
+}
+
+function staticPrefixOfAst(node) {
+  const items = flattenSmtConcatAst(node);
+  return (items.length > 0 && items[0].lit !== undefined) ? items[0].lit : '';
+}
+
+function lockedOriginFromBaseAst(baseNode, originOpts) {
+  if (isSameOriginBaseAst(baseNode)) return resolveSelfOrigin('/', originOpts);
+  const pref = staticPrefixOfAst(baseNode);
+  if (pref && /^(?:https?|wss?|ftp):\/\//i.test(pref)) {
+    const fromPref = extractLockedOriginFromPrefix(pref.endsWith('/') ? pref : (pref + '/'), originOpts);
+    if (fromPref) return fromPref;
+  }
+  return null;
+}
+
+// Extract a locked URL origin from an SMT-LIB formula AST. Handles:
+//   * Leading concrete string prefixes (`SMT.extractStaticPrefix`)
+//   * `js.urlHref(...)` and `new URL(rel, base)` conditional resolution `ite`
+//   * Same-origin bases (`location.origin + "/..."`, `window.origin + "/..."`,
+//     `document.baseURI + "assets/..."`)
+//   * Protocol-inheriting URLs (`location.protocol + "//cdn.example/..."`)
 function extractLockedOriginFromFormula(expr, originOpts) {
-  return extractLockedOriginFromPrefix(SMT.extractStaticPrefix(expr), originOpts);
+  const direct = extractLockedOriginFromPrefix(SMT.extractStaticPrefix(expr), originOpts);
+  if (direct) return direct;
+  const root = SMT.astOf(expr);
+  if (!root) return null;
+
+  let cur = root;
+  for (let depth = 0; depth < 8 && cur; depth++) {
+    if (cur.op === 'js.urlHref' && Array.isArray(cur.args) && cur.args.length === 1) {
+      cur = cur.args[0];
+      continue;
+    }
+    // `new URL(raw, base)` resolution `ite(isRootRel, str.++(baseOrigin, raw),
+    //   ite(or(hasScheme, isProtoRel), raw, str.++(baseDir, raw)))`.
+    if (cur.op === 'ite' && Array.isArray(cur.args) && cur.args.length === 3) {
+      const thenItems = flattenSmtConcatAst(cur.args[1]);
+      const elseNode = cur.args[2];
+      if (thenItems.length >= 2 && elseNode && elseNode.op === 'ite' &&
+          Array.isArray(elseNode.args) && elseNode.args.length === 3) {
+        const rawNode = elseNode.args[1];
+        const rawPref = staticPrefixOfAst(rawNode);
+        if (rawPref) {
+          const cleaned = rawPref.replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+/, '');
+          if (cleaned) {
+            if (/^(?:(?:data|blob|filesystem|mediastream):|(?:https?|wss?|ftp):\/\/[^/?#\\@]+[/?#])/i.test(cleaned)) {
+              return originOf(cleaned, originOpts);
+            }
+            const isRootRel = cleaned.length >= 2 && cleaned[0] === '/' && cleaned[1] !== '/' && cleaned[1] !== '\\';
+            const isRelPath = isRootRel || cleaned[0] === '?' || cleaned[0] === '#' ||
+              (cleaned[0] !== '/' && cleaned[0] !== '\\' && (() => {
+                const ns = cleaned.search(/[^A-Za-z0-9+.-]/);
+                return ns >= 0 && cleaned[ns] !== ':' && cleaned[ns] !== '\\';
+              })());
+            if (isRelPath) {
+              const baseParts = cur.args[1].op === 'str.++' && Array.isArray(cur.args[1].args)
+                ? cur.args[1].args[0] : null;
+              if (baseParts) {
+                const lockedBase = lockedOriginFromBaseAst(baseParts, originOpts);
+                if (lockedBase) return lockedBase;
+              }
+            }
+          }
+        }
+      }
+      return null;
+    }
+    break;
+  }
+
+  const items = flattenSmtConcatAst(cur);
+  if (items.length === 0) return null;
+  if (items[0].lit !== undefined) {
+    const fromLit = extractLockedOriginFromPrefix(items[0].lit, originOpts);
+    if (fromLit) return fromLit;
+    // `str.++("http", __sameOriginBase_N, "/path...")`
+    if (items.length >= 3 && items[0].lit === 'http' &&
+        items[1].sym && items[1].sym.startsWith('__sameOriginBase_') &&
+        items[2].lit !== undefined) {
+      const tail = items[2].lit;
+      if ((tail.length >= 1 && tail[0] === '/' && tail[1] !== '/' && tail[1] !== '\\') ||
+          tail[0] === '?' || tail[0] === '#') {
+        return resolveSelfOrigin(tail, originOpts);
+      }
+    }
+    return null;
+  }
+  if (items[0].sym) {
+    const sym = items[0].sym;
+    const nextLit = items.length >= 2 && items[1].lit !== undefined ? items[1].lit : null;
+    if (/^(?:Location\.origin|Window\.origin)(?:_\d+)?$/.test(sym)) {
+      if (nextLit && ((nextLit[0] === '/' && nextLit[1] !== '/' && nextLit[1] !== '\\') ||
+          nextLit[0] === '?' || nextLit[0] === '#')) {
+        return resolveSelfOrigin(nextLit, originOpts);
+      }
+      return null;
+    }
+    if (/^(?:Document\.baseURI|Document\.URL)(?:_\d+)?$/.test(sym)) {
+      if (nextLit && nextLit.length > 0 && nextLit[0] !== '@' &&
+          !(nextLit[0] === '/' && (nextLit[1] === '/' || nextLit[1] === '\\'))) {
+        return resolveSelfOrigin(nextLit, originOpts);
+      }
+      return null;
+    }
+    if (/^Location\.protocol(?:_\d+)?$/.test(sym)) {
+      if (nextLit && /^\/\/[^/?#\\@\u0000-\u0020]+[/?#]/.test(nextLit)) {
+        return originOf(nextLit, originOpts);
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 // originOf(url, baseOrOpts?) → 'https://example.com' | 'data:' | 'blob:' | ... | null.

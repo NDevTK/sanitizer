@@ -960,6 +960,10 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
         const rel = String(attrs.rel || '').toLowerCase();
         const relTokens = rel.trim().split(/\s+/).filter(Boolean);
         const asAttr = String(attrs.as || '').toLowerCase().trim();
+        if (!(opts && opts.isFragment) && attrs.id && (relTokens.length > 0 || asAttr)) {
+          if (!htmlResources.linkById) htmlResources.linkById = Object.create(null);
+          htmlResources.linkById[attrs.id] = { rels: relTokens, as: asAttr };
+        }
         if (attrs.href) {
           const dirs = new Set();
           if (asAttr === 'font') dirs.add('font-src');

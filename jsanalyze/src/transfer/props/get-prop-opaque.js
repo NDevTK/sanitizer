@@ -367,6 +367,12 @@ function createGetPropOpaque(deps, hooks) {
           }
         }
       }
+      if ((obj.typeName === 'Text' || obj.domSelfTag === '#text') &&
+          (instr.propName === 'data' || instr.propName === 'textContent' || instr.propName === 'nodeValue') &&
+          obj.formula && obj.formula.value && obj.formula.value.kind === 'str' &&
+          (!obj.labels || obj.labels.size === 0)) {
+        return D.concrete(obj.formula.value.val, 'string', loc);
+      }
       // Standard DOM Node/Element metadata derivable directly from the TypeDB
       // inheritance chain and `db.tagMap` (e.g. `HTMLButtonElement.nodeType === 1`,
       // `HTMLButtonElement.nodeName === 'BUTTON'`, `Document.nodeType === 9`).

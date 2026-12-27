@@ -37,7 +37,7 @@ const {
   decodeJsonStringInner, evalSmtString, tryWitnessSat,
 } = require('./smt/eval.js');
 const {
-  extractStaticPrefix, extractConcatPattern, renameSymbols,
+  extractStaticPrefix, extractConcatParts, extractConcatPattern, renameSymbols,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
 } = require('./smt/transforms.js');
 
@@ -48,7 +48,7 @@ module.exports = Object.freeze({
   mkArith, mkIte, mkWitnessOnly,
   hasSym, emitDeclarations,
   astOf, astEquals, astHash, parseSmtExpr, serializeSmtAst, rewriteSmtAst, renameSymbols, nodeKey, readSmtSexp, parseSmtStringLit,
-  extractStaticPrefix, extractConcatPattern, evalSmtString, tryWitnessSat,
+  extractStaticPrefix, extractConcatParts, extractConcatPattern, evalSmtString, tryWitnessSat,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
   encodeBase64Latin1, decodeBase64Latin1,
   encodePercentUtf8, decodePercentUtf8, decodeJsonStringInner,

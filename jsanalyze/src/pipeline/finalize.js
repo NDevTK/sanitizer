@@ -546,6 +546,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
 
 const DYN_HTML_SLOT = '\u0007JSA_DYN_SLOT\u0007';
 const LOCKED_DYN_HTML_ORIGIN_RE = /^(?:(?:data|blob|filesystem|mediastream):|(?:(?:https?|wss?|ftp):)?\/\/[^/?#\\@\u0000-\u0020]+[/?#])/i;
+const CSS_UNCLOSED_FETCH_BEFORE_SLOT_RE = /(?:@import\s+(?:url\(\s*)?["']?[^"')\s;]*|(?:url|(?:-webkit-)?image-set|src)\(\s*["']?[^"')\s]*)$/i;
 
 function lockedOriginPrefixBeforeSlot(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
@@ -554,7 +555,24 @@ function lockedOriginPrefixBeforeSlot(rawUrl) {
   const cleaned = rawUrl.slice(0, idx)
     .replace(/[\t\n\r]+/g, '')
     .replace(/^[\u0000-\u0020]+/, '');
-  return LOCKED_DYN_HTML_ORIGIN_RE.test(cleaned) ? cleaned : null;
+  if (!cleaned) return null;
+  if (LOCKED_DYN_HTML_ORIGIN_RE.test(cleaned)) return cleaned;
+  // WHATWG URL §4.3: root-relative `/x` (not `//` or `/\`), query `?`, hash `#`,
+  // or a relative prefix containing `/`, `?`, `#`, or a non-scheme character
+  // before any `:` or `\` cannot override the document origin.
+  if (cleaned.length >= 2 && cleaned[0] === '/' && cleaned[1] !== '/' && cleaned[1] !== '\\') {
+    return cleaned;
+  }
+  if (cleaned[0] === '?' || cleaned[0] === '#') {
+    return cleaned;
+  }
+  if (cleaned[0] !== '/' && cleaned[0] !== '\\') {
+    const firstNonScheme = cleaned.search(/[^A-Za-z0-9+.-]/);
+    if (firstNonScheme >= 0 && cleaned[firstNonScheme] !== ':' && cleaned[firstNonScheme] !== '\\') {
+      return cleaned;
+    }
+  }
+  return null;
 }
 
 function collectDynamicHtmlWriteResources(trace) {
@@ -565,7 +583,7 @@ function collectDynamicHtmlWriteResources(trace) {
     const d = hr.directives[i];
     if (d) seenDirKeys.add(d.directive + '|' + d.url + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : ''));
   }
-  const ingestDynamicTemplate = (parts, isFragment, site, sourceLabel) => {
+  const ingestDynamicTemplate = (parts, isFragment, site, sourceLabel, srcVal, patExact) => {
     if (!Array.isArray(parts) || parts.length === 0) return;
     let hasHtmlTag = false;
     let synthetic = '';
@@ -600,6 +618,8 @@ function collectDynamicHtmlWriteResources(trace) {
     if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
     if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
     if (tmpHr.hasSrcdoc) hr.hasSrcdoc = true;
+    const srcLabels = srcVal ? ValueView.labels(srcVal) : [];
+    const safeCssSlots = !!(patExact && srcVal && ValueView.hasSafeCssHoles(srcVal));
     for (let i = 0; i < tmpHr.directives.length; i++) {
       const d = tmpHr.directives[i];
       if (!d || typeof d.url !== 'string') continue;
@@ -608,13 +628,15 @@ function collectDynamicHtmlWriteResources(trace) {
         const dk = d.directive + '|*|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
         if (seenDirKeys.has(dk)) continue;
         seenDirKeys.add(dk);
-        hr.directives.push({
+        const entry = {
           directive: d.directive,
           url: '*',
           dynamicWildcard: true,
           site: d.site,
           source: (d.source || sourceLabel || 'html') + '.dynamic',
-        });
+        };
+        if (srcLabels.length > 0) entry.labels = srcLabels;
+        hr.directives.push(entry);
         continue;
       }
       const dk = d.directive + '|' + safeUrl + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
@@ -633,14 +655,29 @@ function collectDynamicHtmlWriteResources(trace) {
       if (c.css.indexOf(DYN_HTML_SLOT) < 0) {
         hr.cssTexts.push(c);
       } else {
+        const segs = c.css.split(DYN_HTML_SLOT);
+        let slotInFetch = false;
+        let prefixAcc = '';
+        for (let si = 0; si < segs.length - 1; si++) {
+          prefixAcc += segs[si];
+          if (CSS_UNCLOSED_FETCH_BEFORE_SLOT_RE.test(prefixAcc)) {
+            slotInFetch = true;
+            break;
+          }
+        }
         // Strip dynamic slots while preserving surrounding static CSS url()/import
-        // rules and also flag dynamic CSS so csp-derive widens safely.
-        hr.cssTexts.push({
-          css: c.css.split(DYN_HTML_SLOT).join(' '),
+        // rules; only widen to dynamic wildcard when slots are not provably CSS-safe
+        // or sit inside an unclosed fetch construct.
+        const outCss = {
+          css: segs.join(' '),
           site: c.site,
           source: c.source,
-          dynamic: true,
-        });
+        };
+        if (!safeCssSlots || slotInFetch) {
+          outCss.dynamic = true;
+          if (srcLabels.length > 0) outCss.labels = srcLabels;
+        }
+        hr.cssTexts.push(outCss);
       }
     }
   };
@@ -688,14 +725,14 @@ function collectDynamicHtmlWriteResources(trace) {
       }
       const pat = ValueView.concatPattern(vr);
       if (pat && Array.isArray(pat.parts) && pat.parts.length > 0) {
-        ingestDynamicTemplate(pat.parts, isFragment, site, sourceLabel);
+        ingestDynamicTemplate(pat.parts, isFragment, site, sourceLabel, vr, !!pat.exact);
         continue;
       }
       const fExpr = ValueView.formulaExpr(vr);
       if (fExpr) {
         const prefix = SMT.extractStaticPrefix(fExpr);
         if (prefix && prefix.indexOf('<') >= 0) {
-          ingestDynamicTemplate([prefix, null], isFragment, site, sourceLabel);
+          ingestDynamicTemplate([prefix, null], isFragment, site, sourceLabel, vr, false);
         }
       }
     }

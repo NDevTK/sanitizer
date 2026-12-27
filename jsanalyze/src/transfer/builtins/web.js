@@ -30,7 +30,8 @@ function isSafeBaseUrlArg(ctx, baseArg) {
     if (baseArg.formula && baseArg.formula.symName && ctx && ctx.symbols) {
       const meta = ctx.symbols.table[baseArg.formula.symName];
       if (meta && ((meta.typeName === 'Location' && (meta.prop === 'origin' || meta.prop === 'href')) ||
-          (meta.typeName === 'Window' && meta.prop === 'origin'))) {
+          (meta.typeName === 'Window' && meta.prop === 'origin') ||
+          (meta.typeName === 'Document' && (meta.prop === 'baseURI' || meta.prop === 'URL')))) {
         return true;
       }
     }
@@ -128,7 +129,12 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         ? reached.labels
         : D.freezeSet(['url']);
       const rawF = urlArg ? formulaForValue(ctx, urlArg, loc) : null;
-      const staticPref = rawF ? SMT.extractStaticPrefix(rawF) : '';
+      const rawPat = urlArg
+        ? (urlArg.kind === D.V.STR_PATTERN ? (urlArg.pattern || urlArg) : urlArg.strPattern)
+        : null;
+      const fPref = rawF ? SMT.extractStaticPrefix(rawF) : '';
+      const pPref = (rawPat && typeof rawPat.prefix === 'string') ? rawPat.prefix : '';
+      const staticPref = pPref.length > fPref.length ? pPref : fPref;
       const hasBase = !isBaseUndefined;
       const isProvenAbsolute = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(staticPref);
       let hrefVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
@@ -137,6 +143,22 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       let hostnameVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let hostVal = D.opaque(reached.chainIds, 'String', loc, urlLabels);
       let resolvedF = null;
+      let concreteBaseOrigin = null;
+      let concreteBaseDir = null;
+      let baseIsSameOrigin = false;
+      if (hasBase && baseArg && baseArg.kind === D.V.CONCRETE && typeof baseArg.value === 'string' &&
+          typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(baseArg.value)) {
+        const parsedBase = new URL(baseArg.value);
+        if (parsedBase.origin && parsedBase.origin !== 'null') {
+          concreteBaseOrigin = parsedBase.origin;
+          const basePath = parsedBase.pathname || '/';
+          const slashIdx = basePath.lastIndexOf('/');
+          const dirPath = slashIdx >= 0 ? basePath.slice(0, slashIdx + 1) : '/';
+          concreteBaseDir = parsedBase.origin + dirPath;
+        }
+      } else if (hasBase && isSafeBaseUrlArg(ctx, baseArg)) {
+        baseIsSameOrigin = true;
+      }
       if (rawF && rawF.stringResult) {
         if (!hasBase || isProvenAbsolute) {
           resolvedF = rawF;
@@ -147,23 +169,16 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           // u.href.startsWith("https://...")` UNSAT).
           let baseOriginF = null;
           let baseDirF = null;
-          if (baseArg.kind === D.V.CONCRETE && typeof baseArg.value === 'string' &&
-              typeof URL === 'function' && typeof URL.canParse === 'function' && URL.canParse(baseArg.value)) {
-            const parsedBase = new URL(baseArg.value);
-            if (parsedBase.origin && parsedBase.origin !== 'null') {
-              baseOriginF = SMT.mkConst(parsedBase.origin);
-              const basePath = parsedBase.pathname || '/';
-              const slashIdx = basePath.lastIndexOf('/');
-              const dirPath = slashIdx >= 0 ? basePath.slice(0, slashIdx + 1) : '/';
-              baseDirF = SMT.mkConst(parsedBase.origin + dirPath);
-            }
-          } else if (isSafeBaseUrlArg(ctx, baseArg)) {
-            // Safe page origin (`location.href` / `location.origin`): always
-            // `http:` or `https:`, so prefixing a plain standalone symbol with
-            // `"http"` covers both `http://...` and `https://...` without nesting
-            // a second `js.urlOrigin(...)` UF or attaching child fields to `Location`.
+          if (concreteBaseOrigin && concreteBaseDir) {
+            baseOriginF = SMT.mkConst(concreteBaseOrigin);
+            baseDirF = SMT.mkConst(concreteBaseDir);
+          } else if (baseIsSameOrigin) {
+            // Safe page origin (`location.href` / `location.origin` / `document.baseURI`):
+            // always `http:` or `https:`, so prefixing a dedicated same-origin symbol
+            // with `"http"` covers both `http://...` and `https://...` for Z3 while
+            // letting CSP consumers identify same-origin resolution cleanly.
             const seq = (ctx.epochs.baseUrlSym = (ctx.epochs.baseUrlSym || 0) + 1);
-            const restSym = SMT.mkSym('__urlBaseRest_' + seq, 'String');
+            const restSym = SMT.mkSym('__sameOriginBase_' + seq, 'String');
             baseOriginF = SMT.mkConcat(SMT.mkConst('http'), restSym);
             baseDirF = SMT.mkConcat(baseOriginF, SMT.mkConst('/'));
           }
@@ -191,6 +206,31 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         originVal = D.withFormula(originVal, SMT.mkApp('js.urlOrigin', [resolvedF], { stringResult: true }));
         hostnameVal = D.withFormula(hostnameVal, SMT.mkApp('js.urlHostname', [resolvedF], { stringResult: true }));
         hostVal = D.withFormula(hostVal, SMT.mkApp('js.urlHost', [resolvedF], { stringResult: true }));
+      }
+      // Attach an exact runtime `strPattern` prefix onto `u.href` whenever the
+      // resolved URL's concrete prefix is known (absolute prefix, or relative
+      // prefix resolved against a concrete base URL).
+      let lockedHrefPrefix = null;
+      if (staticPref) {
+        if (/^(?:(?:data|blob|filesystem|mediastream):|(?:https?|wss?|ftp):\/\/[^/?#\\@\u0000-\u0020]+[/?#])/i.test(staticPref)) {
+          lockedHrefPrefix = staticPref;
+        } else if (concreteBaseOrigin && concreteBaseDir) {
+          if (staticPref.length >= 2 && staticPref[0] === '/' && staticPref[1] !== '/' && staticPref[1] !== '\\') {
+            lockedHrefPrefix = concreteBaseOrigin + staticPref;
+          } else if (staticPref[0] === '?' || staticPref[0] === '#') {
+            lockedHrefPrefix = concreteBaseDir;
+          } else if (staticPref[0] !== '/' && staticPref[0] !== '\\') {
+            const ns = staticPref.search(/[^A-Za-z0-9+.-]/);
+            if (ns >= 0 && staticPref[ns] !== ':' && staticPref[ns] !== '\\') {
+              lockedHrefPrefix = concreteBaseOrigin + '/';
+            }
+          }
+        }
+      }
+      if (lockedHrefPrefix) {
+        hrefVal = Object.freeze(Object.assign({}, hrefVal, {
+          strPattern: Object.freeze({ prefix: lockedHrefPrefix, suffix: '' }),
+        }));
       }
       // Relative-path / http(s)-prefix URL scheme soundness:
       //   - `new URL('/items/' + x, location.origin)` (prefix `/[^/\\\x00-\x20]` or `[?#]`

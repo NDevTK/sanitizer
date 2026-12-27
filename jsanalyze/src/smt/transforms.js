@@ -26,13 +26,16 @@ function extractStaticPrefix(formulaOrExpr) {
   return prefix;
 }
 
-// Render an SMT `str.++` tree as a human-readable URL/endpoint pattern with
-// `<*>` placeholders for symbolic segments (used by fetch-trace).
-function extractConcatPattern(formulaOrExpr) {
+// Decompose an SMT `str.++` tree into ordered concrete string segments and
+// `null` placeholders for symbolic holes (avoiding collision with literal
+// `"<*>"` text). Returns `{ parts, complete }` or `null` when no concrete
+// string literal segment exists.
+function extractConcatParts(formulaOrExpr) {
   const root = astOf(formulaOrExpr);
   if (!root) return null;
   const parts = [];
   let hasLit = false;
+  let hasHole = false;
   const stack = [root];
   while (stack.length > 0) {
     const n = stack.pop();
@@ -40,7 +43,11 @@ function extractConcatPattern(formulaOrExpr) {
     if (n.lit !== undefined) {
       if (n.lit.length > 0) {
         hasLit = true;
-        parts.push(n.lit);
+        if (parts.length > 0 && typeof parts[parts.length - 1] === 'string') {
+          parts[parts.length - 1] += n.lit;
+        } else {
+          parts.push(n.lit);
+        }
       }
       continue;
     }
@@ -48,11 +55,27 @@ function extractConcatPattern(formulaOrExpr) {
       for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
       continue;
     }
-    if (parts.length === 0 || parts[parts.length - 1] !== '<*>') {
-      parts.push('<*>');
+    hasHole = true;
+    if (parts.length === 0 || parts[parts.length - 1] !== null) {
+      parts.push(null);
     }
   }
-  return hasLit ? parts.join('') : null;
+  if (!hasLit && !hasHole && root.lit === '') {
+    return { parts: [''], complete: true };
+  }
+  return hasLit ? { parts, complete: !hasHole } : null;
+}
+
+// Render an SMT `str.++` tree as a human-readable URL/endpoint pattern with
+// `<*>` placeholders for symbolic segments (used by fetch-trace).
+function extractConcatPattern(formulaOrExpr) {
+  const res = extractConcatParts(formulaOrExpr);
+  if (!res) return null;
+  let out = '';
+  for (let i = 0; i < res.parts.length; i++) {
+    out += res.parts[i] === null ? '<*>' : res.parts[i];
+  }
+  return out;
 }
 
 // Rename symbols of a Formula. `map` is a Map from symbol name to new
@@ -257,6 +280,6 @@ function pathForbidsPayloadSubstr(basePath, valExpr, payload) {
 }
 
 module.exports = Object.freeze({
-  extractStaticPrefix, extractConcatPattern, renameSymbols,
+  extractStaticPrefix, extractConcatParts, extractConcatPattern, renameSymbols,
   reduceReplaceAllNoOp, replaceAllEliminatesSubstr, pathForbidsPayloadSubstr,
 });

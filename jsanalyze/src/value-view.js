@@ -228,8 +228,8 @@ function concatPattern(v) {
   if (v.kind === KINDS.CONCRETE && typeof v.value === 'string') {
     return { parts: [v.value], literals: [v.value], prefix: v.value, suffix: v.value, complete: true, exact: true };
   }
-  if (v.formula && v.formula.expr && typeof SMT.extractConcatPattern === 'function') {
-    const parsed = SMT.extractConcatPattern(v.formula.expr);
+  if (v.formula && (v.formula.ast || v.formula.expr) && typeof SMT.extractConcatParts === 'function') {
+    const parsed = SMT.extractConcatParts(v.formula);
     if (parsed && Array.isArray(parsed.parts) && parsed.parts.length > 0) {
       const literals = [];
       for (let i = 0; i < parsed.parts.length; i++) {
@@ -238,12 +238,22 @@ function concatPattern(v) {
       const prefix = typeof parsed.parts[0] === 'string' ? parsed.parts[0] : '';
       const last = parsed.parts[parsed.parts.length - 1];
       const suffix = typeof last === 'string' ? last : '';
-      return { parts: parsed.parts, literals, prefix, suffix, complete: false, exact: true };
+      return { parts: parsed.parts, literals, prefix, suffix, complete: !!parsed.complete, exact: true };
     }
   }
   const pat = (v.kind === KINDS.STR_PATTERN)
     ? (v.pattern && typeof v.pattern === 'object' ? v.pattern : v)
     : (v.strPattern && typeof v.strPattern === 'object' ? v.strPattern : null);
+  if (pat && Array.isArray(pat.exactParts) && pat.exactParts.length > 0) {
+    const literals = [];
+    for (let i = 0; i < pat.exactParts.length; i++) {
+      if (typeof pat.exactParts[i] === 'string') literals.push(pat.exactParts[i]);
+    }
+    const prefix = typeof pat.exactParts[0] === 'string' ? pat.exactParts[0] : '';
+    const last = pat.exactParts[pat.exactParts.length - 1];
+    const suffix = typeof last === 'string' ? last : '';
+    return { parts: pat.exactParts, literals, prefix, suffix, complete: false, exact: true };
+  }
   const patContains = (pat && pat.contains)
     ? (Array.isArray(pat.contains) ? pat.contains : Array.from(pat.contains)).filter(s => typeof s === 'string' && s.length > 0)
     : [];
@@ -260,7 +270,7 @@ function concatPattern(v) {
       parts.push(null);
     }
     if (suffix) { parts.push(suffix); literals.push(suffix); }
-    return { parts, literals, prefix, suffix, complete: false, exact: false };
+    return { parts, literals, prefix, suffix, complete: false, exact: !!pat.exactWrap };
   }
   return null;
 }
@@ -298,7 +308,7 @@ function hasSafeCssHoles(v) {
       continue;
     }
     if (hasSanToken(cur, 'C:safe-holes') || hasSanToken(cur, 'C:no-res') ||
-        hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')) {
+        (hasSanToken(cur, 'atom') && (hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')))) {
       continue;
     }
     return false;
@@ -332,7 +342,8 @@ function hasNoCssResources(v) {
     if (cur.kind === KINDS.OPAQUE && cur.typeName && SAFE_SCALAR_OPAQUE_TYPES.has(cur.typeName)) {
       continue;
     }
-    if (hasSanToken(cur, 'C:no-res') || hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')) {
+    if (hasSanToken(cur, 'C:no-res') ||
+        (hasSanToken(cur, 'atom') && (hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')))) {
       continue;
     }
     return false;

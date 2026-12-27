@@ -1057,12 +1057,12 @@ function concatPair(db, da, dbb) {
     out.add(C_CSS);
   }
   const pieceCssSafeHoles = (d, isT, f) => {
-    if (isT) return !!(f && (f.has(T_NUM) || f.has(T_CSS_SAFE) || f.has(C_CSS_SAFE_HOLES)));
+    if (isT) return !!(f && ((f.has(T_ATOM) && (f.has(T_NUM) || f.has(T_CSS_SAFE))) || f.has(C_CSS_SAFE_HOLES)));
     if (d.k === 'lit') return true;
     return !!(d.num || (d.built && d.cssSafeHoles));
   };
   const pieceNoCssRes = (d, isT, f) => {
-    if (isT) return !!(f && (f.has(T_NUM) || f.has(T_CSS_SAFE) || f.has(C_NO_CSS_RES)));
+    if (isT) return !!(f && ((f.has(T_ATOM) && (f.has(T_NUM) || f.has(T_CSS_SAFE))) || f.has(C_NO_CSS_RES)));
     if (d.k === 'lit') return !CSS_NO_RES_CHAR_RE.test(d.text);
     return !!(d.num || (d.built && d.noCssRes));
   };

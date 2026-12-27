@@ -283,6 +283,155 @@ const tests = [
       assertEqual(commonHtmlDiags.length, 1);
     },
   },
+  {
+    name: 'csp-derive: exact concatPattern + safe numeric holes suppress false * on calc/translate3d/static url()',
+    fn: async () => {
+      const code = [
+        'var el = document.getElementById("box");',
+        'var h = el.offsetHeight;',
+        'var w = parseInt(location.hash.slice(1), 10);',
+        'var s = document.createElement("style");',
+        's.textContent = ".a { width: calc(100% - " + w + "px); transform: translate3d(0, " + h + "px, 0); background: url(https://cdn.example/bg.png); }";',
+      ].join('\n');
+      const policy = await cspDerive.derive(code, { contextUrl: 'https://app.example/' });
+      assert(policy['img-src'].includes('https://cdn.example'), 'static url extracted: ' + JSON.stringify(policy['img-src']));
+      assert(!policy['img-src'].includes('*'), 'no false * in img-src: ' + JSON.stringify(policy['img-src']));
+      assert(!policy['style-src'].includes('*'), 'no false * in style-src: ' + JSON.stringify(policy['style-src']));
+      assert(!policy['font-src'].includes('*'), 'no false * in font-src: ' + JSON.stringify(policy['font-src']));
+    },
+  },
+  {
+    name: 'csp-derive soundness: non-atom numeric concat followed by attacker CSS still widens to *',
+    fn: async () => {
+      const code = [
+        'var s = document.createElement("style");',
+        's.textContent = ".a { background: url(https://cdn.example/bg.png); width: " + parseInt(location.hash.slice(1), 10) + "px; " + location.search + " }";',
+      ].join('\n');
+      const policy = await cspDerive.derive(code, { contextUrl: 'https://app.example/' });
+      assert(policy['style-src'].includes('*'), 'attacker CSS must emit style-src *: ' + JSON.stringify(policy['style-src']));
+      assert(policy['img-src'].includes('*'), 'attacker CSS must emit img-src *: ' + JSON.stringify(policy['img-src']));
+      assert(policy['font-src'].includes('*'), 'attacker CSS must emit font-src *: ' + JSON.stringify(policy['font-src']));
+    },
+  },
+  {
+    name: 'csp-derive: style.appendChild(document.createTextNode(...)) extracts exact CSS without false *',
+    fn: async () => {
+      const staticCode = [
+        'var s = document.createElement("style");',
+        's.appendChild(document.createTextNode("body { color: red; background: url(https://tn.example/p.png); }"));',
+      ].join('\n');
+      const p1 = await cspDerive.derive(staticCode, { contextUrl: 'https://app.example/' });
+      assert(p1['img-src'].includes('https://tn.example'), 'static textNode url: ' + JSON.stringify(p1['img-src']));
+      assert(!p1['style-src'].includes('*') && !p1['img-src'].includes('*') && !p1['font-src'].includes('*'),
+        'static textNode must not wildcard: ' + JSON.stringify({ s: p1['style-src'], i: p1['img-src'], f: p1['font-src'] }));
+
+      const taintedCode = [
+        'var s = document.createElement("style");',
+        's.appendChild(document.createTextNode(location.hash));',
+      ].join('\n');
+      const p2 = await cspDerive.derive(taintedCode, { contextUrl: 'https://app.example/' });
+      assert(p2['style-src'].includes('*') && p2['img-src'].includes('*') && p2['font-src'].includes('*'),
+        'tainted textNode must still wildcard: ' + JSON.stringify({ s: p2['style-src'], i: p2['img-src'], f: p2['font-src'] }));
+    },
+  },
+  {
+    name: 'csp-derive: dynamic HTML relative URLs & safe-hole <style> avoid false *, while tainted document.write warns',
+    fn: async () => {
+      const safeCode = [
+        'var el = document.getElementById("a");',
+        'var el2 = document.getElementById("b");',
+        'var h = el.offsetHeight;',
+        'var x = location.hash.slice(1);',
+        'el.innerHTML = "<img src=\\"/assets/" + x + "\\"><svg><use href=\\"#icon-" + x + "\\"></use></svg>";',
+        'el2.innerHTML = "<style>.a { top: " + h + "px; }</style>";',
+      ].join('\n');
+      const p1 = await cspDerive.derive(safeCode, { contextUrl: 'https://app.example/' });
+      assert(!p1['img-src'].includes('*'), 'relative /assets/ and #icon- must not wildcard img-src: ' + JSON.stringify(p1['img-src']));
+      assert(!p1['style-src'].includes('*'), 'safe-hole dynamic <style> must not wildcard style-src: ' + JSON.stringify(p1['style-src']));
+      assert(!p1['font-src'].includes('*'), 'safe-hole dynamic <style> must not wildcard font-src: ' + JSON.stringify(p1['font-src']));
+
+      const taintedWrite = 'document.write("<script src=\\"" + location.hash.slice(1) + "\\"></script>");';
+      const p2 = await cspDerive.derive(taintedWrite, { contextUrl: 'https://app.example/' });
+      assert(p2['script-src'].includes('*'), 'tainted script src widens script-src: ' + JSON.stringify(p2['script-src']));
+      assert(p2.warnings.some(w => w.code === 'tainted-csp-directive' && w.directive === 'script-src'),
+        'tainted dynamicWildcard must emit tainted-csp-directive warning: ' + JSON.stringify(p2.warnings));
+    },
+  },
+  {
+    name: 'csp-derive: <link> routing handles static HTML id, querySelector rel=canonical, and DISJUNCT targets',
+    fn: async () => {
+      const html = [
+        '<!doctype html><html><head><link id="canon" rel="canonical" href="https://app.example/"></head><body><script>',
+        'var x = location.hash.slice(1);',
+        'document.getElementById("canon").href = "https://other.example/" + x;',
+        'var q = document.querySelector("link[rel=\\"canonical\\"]");',
+        'if (q) q.href = "https://other2.example/" + x;',
+        'var c = document.querySelector("link[rel=\\"canonical\\"]") || document.createElement("link");',
+        'c.rel = "canonical";',
+        'c.href = location.href;',
+        '</script></body></html>',
+      ].join('\n');
+      const policy = await cspDerive.derive(html, { contextUrl: 'https://app.example/' });
+      assert(!policy['style-src'].includes('*') && !policy['style-src'].includes('https://other.example') &&
+        !policy['style-src'].includes('https://other2.example'),
+        'canonical link updates must not leak into style-src: ' + JSON.stringify(policy['style-src']));
+    },
+  },
+  {
+    name: 'csp-derive: new URL, location.origin, document.baseURI, location.protocol, and safe bare relative URLs lock origins soundly',
+    fn: async () => {
+      const safeCode = [
+        'var x = location.hash.slice(1);',
+        'var n = document.getElementById("b").offsetHeight;',
+        'var s1 = document.createElement("script"); s1.src = new URL("/app.js", location.origin).href;',
+        'var s2 = document.createElement("script"); s2.src = new URL("/js/" + x, location.href).href;',
+        'var s3 = document.createElement("script"); s3.src = new URL("https://cdn1.example/" + x).href;',
+        'var s4 = document.createElement("script"); s4.src = new URL("./chunk-" + x, "https://cdn2.example/app/main.js").href;',
+        'var s5 = document.createElement("script"); s5.src = location.origin + "/local/" + x;',
+        'var s6 = document.createElement("script"); s6.src = document.baseURI + "assets/" + x;',
+        'var s7 = document.createElement("script"); s7.src = location.protocol + "//cdn3.example/" + x;',
+        'var s8 = document.createElement("script"); s8.src = "chunk_" + x + ".js";',
+        'var s9 = document.createElement("script"); s9.src = "chunk-" + n + ".js";',
+      ].join('\n');
+      const pSafe = await cspDerive.derive(safeCode, { contextUrl: 'https://app.example/' });
+      assert(!pSafe['script-src'].includes('*'), 'locked URLs must not emit script-src *: ' + JSON.stringify(pSafe['script-src']));
+      assert(pSafe['script-src'].includes('https://cdn1.example'), 'cdn1: ' + JSON.stringify(pSafe['script-src']));
+      assert(pSafe['script-src'].includes('https://cdn2.example'), 'cdn2: ' + JSON.stringify(pSafe['script-src']));
+      assert(pSafe['script-src'].includes('https://cdn3.example'), 'cdn3: ' + JSON.stringify(pSafe['script-src']));
+
+      // Soundness: untrusted suffix right after location.origin (`.evil.com`) or full attacker URL to new URL() MUST wildcard.
+      const pUnsafe1 = await cspDerive.derive(
+        'var s = document.createElement("script"); s.src = location.origin + location.hash.slice(1);',
+        { contextUrl: 'https://app.example/' });
+      assert(pUnsafe1['script-src'].includes('*'), 'location.origin + untrusted must wildcard: ' + JSON.stringify(pUnsafe1['script-src']));
+
+      const pUnsafe2 = await cspDerive.derive(
+        'var s = document.createElement("script"); s.src = new URL(location.hash.slice(1), location.origin).href;',
+        { contextUrl: 'https://app.example/' });
+      assert(pUnsafe2['script-src'].includes('*'), 'new URL(untrusted, location.origin) must wildcard: ' + JSON.stringify(pUnsafe2['script-src']));
+    },
+  },
+  {
+    name: 'csp-derive: CSSStyleSheet.addRule uses declList (no spurious style-src/font-src *) and safe-hole srcset locks origins',
+    fn: async () => {
+      const code = [
+        'document.styleSheets[0].addRule(".hero", location.hash.slice(1));',
+        'var h = document.getElementById("b").offsetHeight;',
+        'var img = document.createElement("img");',
+        'img.srcset = "/img/" + h + ".png 1x, https://cdn.example/img/" + h + "@2x.png 2x";',
+      ].join('\n');
+      const policy = await cspDerive.derive(code, { contextUrl: 'https://app.example/' });
+      assert(!policy['style-src'].includes('*'), 'addRule declList must not emit style-src *: ' + JSON.stringify(policy['style-src']));
+      assert(!policy['font-src'].includes('*'), 'addRule declList must not emit font-src *: ' + JSON.stringify(policy['font-src']));
+      assert(policy['img-src'].includes('https://cdn.example'), 'srcset cdn origin: ' + JSON.stringify(policy['img-src']));
+
+      const srcsetOnly = await cspDerive.derive(
+        'var h = document.getElementById("b").offsetHeight; var img = document.createElement("img"); img.srcset = "/img/" + h + ".png 1x, https://cdn.example/img/" + h + "@2x.png 2x";',
+        { contextUrl: 'https://app.example/' });
+      assert(!srcsetOnly['img-src'].includes('*'), 'safe-hole srcset must not emit img-src *: ' + JSON.stringify(srcsetOnly['img-src']));
+      assert(srcsetOnly['img-src'].includes('https://cdn.example'), 'safe-hole srcset extracts cdn origin: ' + JSON.stringify(srcsetOnly['img-src']));
+    },
+  },
 ];
 
 module.exports = { tests };

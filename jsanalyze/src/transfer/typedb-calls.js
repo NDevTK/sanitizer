@@ -8,6 +8,7 @@
 'use strict';
 
 const D = require('../domain.js');
+const SMT = require('../smt.js');
 const TDB = require('../typedb.js');
 const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
@@ -1089,6 +1090,22 @@ function createTypedbCalls(deps) {
       const textEx = { domSelfTag: '#text', domHtml: D.EMPTY_DOM_HTML };
       if (thisValue && thisValue.domCell === 'dom:global:document') textEx.domMainDoc = true;
       else if (thisValue && typeof thisValue.domCell === 'string' && thisValue.domCell.startsWith('celdoc:')) textEx.domCell = 'celchild:ext:detached';
+      const txtArg = argValues[0];
+      if (txtArg) {
+        const sp = txtArg.kind === D.V.STR_PATTERN
+          ? (txtArg.pattern && typeof txtArg.pattern === 'object' ? txtArg.pattern : txtArg)
+          : txtArg.strPattern;
+        if (sp && typeof sp === 'object') textEx.strPattern = sp;
+        if (txtArg.sanitizedFor && txtArg.sanitizedFor.size > 0) {
+          textEx.sanitizedFor = txtArg.sanitizedFor;
+        } else if (txtArg.kind === D.V.INTERVAL ||
+            (txtArg.kind === D.V.OPAQUE && (txtArg.typeName === 'Number' || txtArg.typeName === 'Boolean' || txtArg.typeName === 'BigInt'))) {
+          textEx.sanitizedFor = D.freezeSet(['C:no-res', 'C:safe-holes']);
+        }
+        if (txtArg.kind === D.V.CONCRETE && typeof txtArg.value === 'string' && !result.formula) {
+          result = D.withFormula(result, SMT.mkConst(txtArg.value));
+        }
+      }
       result = Object.freeze(Object.assign({}, result, textEx));
     } else if (callName === 'createComment' && isDocReceiver) {
       const commentEx = { domSelfTag: '#comment', domHtml: D.EMPTY_DOM_HTML };
