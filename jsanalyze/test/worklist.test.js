@@ -259,6 +259,48 @@ const tests = [
       assertEqual(out['r:%deadObj\0r:%deadKey'].sameValRegs[0], '%liveB', 'live sameValReg retained');
     },
   },
+  {
+    name: 'WorklistSession keeps lazy containers null on loop-free functions and preserves split/throw semantics',
+    fn: async () => {
+      const { createWorklistSession } = require('../src/worklist.js');
+
+      const mod = buildModule('var a = 1; var b = a + 2;', 'test.js');
+      const ctx = createAnalysisContext(
+        mod,
+        { typeDB: null },
+        { assumptions: new AssumptionTracker(), accept: null },
+        analyseFunction
+      );
+      const sess = createWorklistSession(mod, mod.top, D.createState(), ctx);
+      const res = await sess.step();
+      assertEqual(sess.isDone(), true);
+      assertEqual(sess.shrinkLoopStates, null, 'loop-free function must not allocate shrinkLoopStates');
+      assertEqual(sess.concreteLoopStates, null, 'loop-free function must not allocate concreteLoopStates');
+      assertEqual(sess.loopQuantum, null, 'loop-free function must not allocate loopQuantum');
+      assertEqual(sess.suspendedBlocks, null, 'unsliced run must not allocate suspendedBlocks');
+      assertEqual(sess.charScannerSkipVals, null, 'non-scanner function must not allocate charScannerSkipVals');
+      assertEqual(res.partial, false);
+
+      // Single-state path transitioning to intra-block splits + try/catch throw routing.
+      const { analyze } = require('../src/index.js');
+      const trace = await analyze(`
+        var src = location.hash.slice(1);
+        function maybeThrow(flag) {
+          if (flag) throw new Error('boom');
+          return src;
+        }
+        var out = 'safe';
+        try {
+          out = maybeThrow(Math.random() > 0.5);
+        } catch (e) {
+          out = 'caught';
+        }
+        document.body.innerHTML = out;
+      `, { z3: false });
+      assertEqual(trace.partial, false);
+      assert(trace.taintFlows.length >= 1, 'non-throwing split branch must still reach innerHTML');
+    },
+  },
 ];
 
 module.exports = { tests };

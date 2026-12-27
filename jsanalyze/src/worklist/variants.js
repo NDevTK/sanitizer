@@ -169,6 +169,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     inWidenGen = null,
     variantGenList = null,
     onTombstone = null,
+    onTombstoneCtx = null,
   } = opts || {};
   let list = blockVariants.get(blockId);
   if (!list) {
@@ -178,7 +179,10 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   const tombstoneSlot = (idx) => {
     list[idx] = null;
     if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
-    if (onTombstone) onTombstone(idx);
+    if (onTombstone) {
+      if (onTombstoneCtx) onTombstone.call(onTombstoneCtx, idx);
+      else onTombstone(idx);
+    }
   };
   const outerExactBucketMatches = (existing, candidate, newOuterLen) => {
     if (outerShrinkCand && newOuterLen !== null) {

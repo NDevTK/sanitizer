@@ -27880,29 +27880,102 @@ function analyseFunction(module, fn, initialState, ctx, opts) {
   return analyseFunctionAsync(module, fn, initialState, ctx, opts);
 }
 
+function makeKey(blockId, variantIdx) {
+  return blockId + ':' + variantIdx;
+}
+
+function heapLess(a, b) {
+  if (a.wave !== b.wave) return a.wave < b.wave;
+  const ka = a.key;
+  const kb = b.key;
+  const len = ka.length < kb.length ? ka.length : kb.length;
+  for (let i = 0; i < len; i++) {
+    if (ka[i] !== kb[i]) return ka[i] < kb[i];
+  }
+  if (ka.length !== kb.length) return ka.length < kb.length;
+  return a.seq < b.seq;
+}
+
+function isBoundedLoopLen(lv) {
+  const maxIters = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  return !!(lv && (
+    (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= maxIters) ||
+    (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
+      lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= maxIters)) ||
+    (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
+      lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= maxIters)
+  ));
+}
+
+function isFormulaFalse(f) {
+  return !!(f && f.value && f.value.kind === 'bool' && f.value.val === false);
+}
+
+function isFormulaTrue(f) {
+  return !!(f && f.value && f.value.kind === 'bool' && f.value.val === true);
+}
+
+function recordBranchProbe(module, fn, blockId, ctx, term, cond, thenTaken, elseTaken) {
+  if (!ctx || !ctx.probes) return;
+  const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
+    { file: module.name, line: 0, col: 0, pos: 0 };
+  const hits = matchProbes(ctx.probes, termLoc, fn, OP.BRANCH);
+  if (!hits) return;
+  recordProbeObservation(ctx.probes, hits, ctx, termLoc, fn, blockId, {
+    kind: 'branch',
+    op: OP.BRANCH,
+    cond: ValueView.projectValue(cond),
+    condSummary: summarizeProfileValue(cond, 12),
+    thenTaken: !!thenTaken,
+    elseTaken: !!elseTaken,
+  });
+}
+
+function finishBranchOutcome(sess, blockId, term, cond, trueState, falseState, trueEdge, falseEdge, trueDead, falseDead, prunedByCallerPath, varPath, condForm) {
+  const ctx = sess.ctx;
+  if (prunedByCallerPath) {
+    ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
+    if (varPath.incompatible || (condForm && condForm.incompatible)) {
+      ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
+    }
+  }
+  if (ctx && ctx.probes) {
+    recordBranchProbe(sess.module, sess.fn, blockId, ctx, term, cond, !trueDead, !falseDead);
+  }
+  if (!trueDead && !falseDead) {
+    sess.disableConcreteLoopsForBlock(blockId);
+    if (hasLabels(cond)) sess.markTaintedCtrlSplit(blockId, cond.labels);
+  }
+  if (!trueDead) {
+    sess.enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
+  }
+  if (!falseDead) {
+    sess.enqueue(term.falseTarget, D.withPath(falseState, falseEdge), blockId);
+  }
+}
+
+function addPathDeltaSyms(bts, varPath, p) {
+  if (!p || p === varPath) return;
+  const dRes = SMT.extractPathDelta(varPath, p);
+  const src = (dRes.ok && dRes.delta) ? dRes.delta : p;
+  if (src && src.sorts) {
+    for (const sn in src.sorts) bts.add(sn);
+  }
+}
+
 // D6: 5-layer reachability cascade for OP.BRANCH terminators. Every check goes
 // through all 5 layers in order, stopping at the first layer that can decide.
-function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, defs, ctx, enqueue, onBranchSplit, onTaintedBranchSplit) {
+function handleBranchTerminator(sess, blockId, inState, state, term) {
+  const module = sess.module;
+  const fn = sess.fn;
+  const cfg = sess.cfg;
+  const defs = sess.defs;
+  const ctx = sess.ctx;
   const varPath = state.path;
   const rawCond = term.cond ? D.overlayGet(state.regs, term.cond) : undefined;
   const cond = rawCond || D.bottom();
-  const recordBranchProbe = (thenTaken, elseTaken) => {
-    if (!ctx || !ctx.probes) return;
-    const termLoc = (module.sourceMap && term._id != null && module.sourceMap.get(term._id)) ||
-      { file: module.name, line: 0, col: 0, pos: 0 };
-    const hits = matchProbes(ctx.probes, termLoc, fn, OP.BRANCH);
-    if (!hits) return;
-    recordProbeObservation(ctx.probes, hits, ctx, termLoc, fn, blockId, {
-      kind: 'branch',
-      op: OP.BRANCH,
-      cond: ValueView.projectValue(cond),
-      condSummary: summarizeProfileValue(cond, 12),
-      thenTaken: !!thenTaken,
-      elseTaken: !!elseTaken,
-    });
-  };
   if (rawCond && rawCond.kind === D.V.BOTTOM) {
-    recordBranchProbe(false, false);
+    if (ctx && ctx.probes) recordBranchProbe(module, fn, blockId, ctx, term, cond, false, false);
     return;
   }
   // Layer 2 (constant fold): concrete truthiness decides
@@ -27924,13 +27997,13 @@ function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, 
       const refT = refineForBranch(state, term.cond, defs, true, ctx.typeDB, effFromT, cfg.blocks, blockId, ctx);
       if (refT && !refinementContradicts(state, refT)) nextState = refT;
     }
-    recordBranchProbe(true, false);
-    enqueue(term.trueTarget, nextState, blockId);
+    if (ctx && ctx.probes) recordBranchProbe(module, fn, blockId, ctx, term, cond, true, false);
+    sess.enqueue(term.trueTarget, nextState, blockId);
     return;
   }
   if (truthy === false) {
-    recordBranchProbe(false, true);
-    enqueue(term.falseTarget, state, blockId);
+    if (ctx && ctx.probes) recordBranchProbe(module, fn, blockId, ctx, term, cond, false, true);
+    sess.enqueue(term.falseTarget, state, blockId);
     return;
   }
 
@@ -27944,8 +28017,6 @@ function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, 
     const negCond = SMT.mkNot(condForm);
     falseEdge = varPath ? SMT.mkAnd(varPath, negCond) : negCond;
   }
-  const isFormulaFalse = (f) => !!(f && f.value && f.value.kind === 'bool' && f.value.val === false);
-  const isFormulaTrue = (f) => !!(f && f.value && f.value.kind === 'bool' && f.value.val === true);
   if (isFormulaTrue(trueEdge)) trueEdge = null;
   if (isFormulaTrue(falseEdge)) falseEdge = null;
 
@@ -27974,16 +28045,8 @@ function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, 
       if (condForm && condForm.sorts) {
         for (const sn in condForm.sorts) bts.add(sn);
       }
-      const addPathDeltaSyms = (p) => {
-        if (!p || p === varPath) return;
-        const dRes = SMT.extractPathDelta(varPath, p);
-        const src = (dRes.ok && dRes.delta) ? dRes.delta : p;
-        if (src && src.sorts) {
-          for (const sn in src.sorts) bts.add(sn);
-        }
-      };
-      addPathDeltaSyms(trueState.path);
-      addPathDeltaSyms(falseState.path);
+      addPathDeltaSyms(bts, varPath, trueState.path);
+      addPathDeltaSyms(bts, varPath, falseState.path);
     }
   }
   const trueFormulaDead = isFormulaFalse(trueEdge);
@@ -27997,26 +28060,6 @@ function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, 
     if (trueFormulaDead && !trueRefDead && !(condForm && isFormulaFalse(condForm))) prunedByCallerPath = true;
     if (falseFormulaDead && !falseRefDead && !(condForm && isFormulaTrue(condForm))) prunedByCallerPath = true;
   }
-
-  const finishBranch = () => {
-    if (prunedByCallerPath) {
-      ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
-      if (varPath.incompatible || (condForm && condForm.incompatible)) {
-        ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
-      }
-    }
-    recordBranchProbe(!trueDead, !falseDead);
-    if (!trueDead && !falseDead) {
-      if (onBranchSplit) onBranchSplit();
-      if (onTaintedBranchSplit && hasLabels(cond)) onTaintedBranchSplit(cond.labels);
-    }
-    if (!trueDead) {
-      enqueue(term.trueTarget, D.withPath(trueState, trueEdge), blockId);
-    }
-    if (!falseDead) {
-      enqueue(term.falseTarget, D.withPath(falseState, falseEdge), blockId);
-    }
-  };
 
   // Layer 5 (SMT): if both sides are still reachable
   // after value-level refinement, ask Z3 whether each
@@ -28063,175 +28106,17 @@ function handleBranchTerminator(module, fn, cfg, blockId, inState, state, term, 
             );
           }
         }
-        finishBranch();
+        finishBranchOutcome(sess, blockId, term, cond, trueState, falseState, trueEdge, falseEdge, trueDead, falseDead, prunedByCallerPath, varPath, condForm);
       })();
     }
   }
 
-  finishBranch();
+  finishBranchOutcome(sess, blockId, term, cond, trueState, falseState, trueEdge, falseEdge, trueDead, falseDead, prunedByCallerPath, varPath, condForm);
 }
 
-function createWorklistSession(module, fn, initialState, ctx, opts) {
-  const cfg = fn.cfg;
-  const typeDB = ctx && ctx.typeDB;
-  const depthAtCreate = ctx.walk.walkDepth || 0;
-  const isCallbackJob = !!(opts && opts.isCallbackJob) || (depthAtCreate === 0 && !!module && fn !== module.top);
-  const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
-  const jobKey = isCallbackJob ? ('cb:' + fn.id) : null;
-  let sessJobStarted = false;
-  let sessJobInvalidated = null;
-  let sessEnqueued = false;
-  let entryState = initialState;
-  let latestState = initialState;
-  let done = false;
-  let finalResult = null;
-  const entryCtrlLabels = (ctx && ctx.step && ctx.step.activeCtrlTaintLabels && ctx.step.activeCtrlTaintLabels.size > 0)
-    ? new Set(ctx.step.activeCtrlTaintLabels)
-    : null;
-  const fnCtrlTaint = new Map();
-  const getBlockCtrlLabels = (bid) => {
-    const local = fnCtrlTaint.get(bid);
-    if (!entryCtrlLabels) return local || null;
-    if (!local) return entryCtrlLabels;
-    const merged = new Set(entryCtrlLabels);
-    for (const l of local) merged.add(l);
-    return merged;
-  };
-  const markTaintedCtrlSplit = (bid, labels) => {
-    if (!labels || labels.size === 0 || (ctx && ctx.taintEnabled === false)) return;
-    const depBlocks = computeControlDependentBlocks(cfg, bid);
-    for (let i = 0; i < depBlocks.length; i++) {
-      const dbid = depBlocks[i];
-      let set = fnCtrlTaint.get(dbid);
-      if (!set) {
-        set = new Set();
-        fnCtrlTaint.set(dbid, set);
-      }
-      let added = false;
-      for (const l of labels) {
-        if (!set.has(l)) { set.add(l); added = true; }
-      }
-      if (added && blockVariants.has(dbid)) {
-        stampBlockControlTaint(ctx, module, fn, dbid, labels);
-      }
-    }
-  };
-
-  // Per-block in-state: each block holds a list of variants
-  // merged from its predecessors. Equivalent shapes collapse;
-  // distinct shapes stay separate so cross-register correlation
-  // survives join points.
-  const blockVariants = new Map();       // BlockId → Variant[]
-  const walkHeapReachCache = { enTrie: null, map: new WeakMap() };
-  const takenEdgesByPred = new Map();    // pred BlockId → Set<target BlockId>
-  const buildTakenEdgesSet = () => {
-    const out = new Set();
-    for (const [pred, tgts] of takenEdgesByPred) {
-      for (const tgt of tgts) out.add(pred + '\0' + tgt);
-    }
-    return out;
-  };
-  // Per-(block, variantIdx) out-state: the state produced after
-  // running the block's instructions against that variant's
-  // in-state. Used to resolve phis for successors and to collect
-  // per-variant exit states for RETURN terminators.
-  const variantOutStates = new Map();    // BlockId → Array<State>
-  const variantOutFrom = new Map();      // BlockId → Array<BlockId | null>
-  const shrinkLoopStates = new Map();    // HeaderBlockId -> { locked, cands }
-  const exactArrInitLens = new Map();    // HeaderBlockId -> Map<objId | '__str__' | '__deferred__', number | true>
-  const recordExactArrEntryLen = (hdrBid, arrVal, heap) => {
-    let m = exactArrInitLens.get(hdrBid);
-    if (!m) { m = new Map(); exactArrInitLens.set(hdrBid, m); }
-    if (!arrVal || arrVal.kind === D.V.BOTTOM) {
-      m.set('__deferred__', true);
-      return;
-    }
-    let recorded = false;
-    const vs = D.disjunctVariants(arrVal);
-    for (let i = 0; i < vs.length; i++) {
-      const v = vs[i];
-      if (!v) continue;
-      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-        const prev = m.get('__str__');
-        if (prev === undefined || v.value.length > prev) m.set('__str__', v.value.length);
-        recorded = true;
-      } else if (v.kind === D.V.OBJECT && v.objId && heap) {
-        const ac = D.overlayGet(heap, v.objId);
-        const lv = ac && ac.fields && ac.fields.length;
-        if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
-            Number.isInteger(lv.value) && lv.value >= 0) {
-          const prev = m.get(v.objId);
-          if (prev === undefined || lv.value > prev) m.set(v.objId, lv.value);
-          recorded = true;
-        }
-      }
-    }
-    if (!recorded) m.set('__deferred__', true);
-  };
-  const checkExactArrInitBound = (hdrBid, key, maxLen) => {
-    const m = exactArrInitLens.get(hdrBid);
-    if (!m) return false;
-    let initLen = m.get(key);
-    if (initLen === undefined) {
-      if (m.get('__deferred__') === true) {
-        m.set(key, maxLen);
-        initLen = maxLen;
-      } else {
-        return false;
-      }
-    }
-    return maxLen <= initLen;
-  };
-  const {
-    defs,
-    liveAfterPhis,
-    ctrlAfterPhis,
-    ctrlProps,
-    ctrlLengthRegs,
-    noMergeRegs,
-    blockOrder,
-    topoLevel,
-    backPreds,
-    exactArrLoops,
-    loopNoMergeRegs,
-    exactForInLoopOfBlock,
-    exactArrLoopOfBlock,
-    shrinkLoopOfBlock,
-    universalArrGuardLoops,
-    universalGuardLoopOfBlock,
-    charScannerLoops,
-    charScannerTailSlices,
-    charScannerEdgeMap,
-    charScannerMatchBlocks,
-    pureBackEdgeLatches,
-    singleUseReadRegs,
-    allLoopBlocks,
-    loopBlocksOfHeader,
-    enclosingLoopHeaders,
-    resolveLoopThresholds,
-    wtoFwdKey,
-    wtoBackKey,
-  } = getFnCfgAnalysis(fn, cfg);
-  const concreteLoopStates = new Map(); // hdrBid -> { entryPath, steps, disabled }
-  const variantConcreteStep = new Map(); // blockId -> Array<string | null>
-  let currentConcreteStep = null;
-  const headerWidenGen = new Map(); // 'hdrBid:vIdx' -> monotonic widening generation
-  const variantWidenGen = new Map(); // blockId -> Array<Record<string, number> | null>
-  let currentWidenGen = null;
-  const disableConcreteLoopsForBlock = (bid) => {
-    const hdrs = enclosingLoopHeaders.get(bid);
-    if (!hdrs) return;
-    for (let hi = 0; hi < hdrs.length; hi++) {
-      const h = hdrs[hi];
-      const cls = concreteLoopStates.get(h);
-      if (cls) cls.disabled = true;
-      if (currentConcreteStep && currentConcreteStep.startsWith(h + ':')) {
-        currentConcreteStep = null;
-      }
-    }
-  };
-  defs._ctx = ctx;
-  const isTopFn = !!(module && fn === module.top);
+function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
+  if (fn._wlMeta && fn._wlMeta.isTopFn === isTopFn) return fn._wlMeta;
+  const { liveAfterPhis, universalArrGuardLoops, universalGuardLoopOfBlock } = cfgInfo;
   let keepDeadRegs = false;
   if (isTopFn) {
     keepDeadRegs = true;
@@ -28417,45 +28302,269 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     blockPerIterSlots = fn._blockPerIterSlots;
   }
+  const meta = { isTopFn, keepDeadRegs, dynParamRegs, dynLiveAfterPhis, dynBlockRel, blockPerIterSlots };
+  fn._wlMeta = meta;
+  return meta;
+}
 
-  // Binary min-heap priority queue of (blockId, variantIdx) pairs keyed by
-  // `(wave, wtoKey, seq)` — Tier 1 Topo-BFS + bounded-quantum WTO wave
-  // demotion keeps sibling branches advancing fairly without letting post-loop
-  // continuations run prematurely ahead of their enclosing loop.
-  const pending = [];
-  const queuedItems = new Map();       // "blockId:variantIdx" -> heap item
-  const loopQuantum = new Map();       // hdrBid -> { wave, passes, steps }
-  const loopPendingCount = new Map();  // hdrBid -> count of items in `pending` inside hdrBid
-  const suspendedBlocks = new Map();   // "blockId:variantIdx" -> { ii, ai, activeStates, nextActive }
-  const blockSliceSteps = new Map();   // "blockId:variantIdx" -> current soft-slice step limit
-  const blockSliceMs = new Map();      // "blockId:variantIdx" -> current soft-slice wall-clock ms limit
-  let enqueueSeq = 0;
+class WorklistSession {
+  constructor(module, fn, initialState, ctx, opts) {
+    const cfg = fn.cfg;
+    const typeDB = ctx && ctx.typeDB;
+    const depthAtCreate = ctx.walk.walkDepth || 0;
+    const isCallbackJob = !!(opts && opts.isCallbackJob) || (depthAtCreate === 0 && !!module && fn !== module.top);
+    const actId = (opts && opts.actId != null) ? opts.actId : (++ctx.epochs.fnAct);
+    const jobKey = isCallbackJob ? ('cb:' + fn.id) : null;
+    const cfgInfo = getFnCfgAnalysis(fn, cfg);
+    cfgInfo.defs._ctx = ctx;
+    const isTopFn = !!(module && fn === module.top);
+    const wlMeta = ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo);
+    const hasUniversalGuards = cfgInfo.universalArrGuardLoops.size > 0;
+    const hasCharScanners = cfgInfo.charScannerLoops.size > 0;
 
-  function makeKey(blockId, variantIdx) {
-    return blockId + ':' + variantIdx;
+    this.module = module;
+    this.fn = fn;
+    this.cfg = cfg;
+    this.ctx = ctx;
+    this.typeDB = typeDB;
+    this.initialState = initialState;
+    this.cfgInfo = cfgInfo;
+    this.defs = cfgInfo.defs;
+    this.isCallbackJob = isCallbackJob;
+    this.actId = actId;
+    this.jobKey = jobKey;
+    this.isTopFn = isTopFn;
+    this.keepDeadRegs = wlMeta.keepDeadRegs;
+    this.dynParamRegs = wlMeta.dynParamRegs;
+    this.dynLiveAfterPhis = wlMeta.dynLiveAfterPhis;
+    this.dynBlockRel = wlMeta.dynBlockRel;
+    this.blockPerIterSlots = wlMeta.blockPerIterSlots;
+
+    this.sessJobStarted = false;
+    this.sessJobInvalidated = null;
+    this.sessEnqueued = false;
+    this.entryState = initialState;
+    this.latestState = initialState;
+    this.done = false;
+    this.finalResult = null;
+    this.entryCtrlLabels = (ctx && ctx.step && ctx.step.activeCtrlTaintLabels && ctx.step.activeCtrlTaintLabels.size > 0)
+      ? new Set(ctx.step.activeCtrlTaintLabels)
+      : null;
+
+    // Hot per-session containers.
+    this.blockVariants = new Map();
+    this.variantOutStates = new Map();
+    this.pending = [];
+    this.queuedItems = new Map();
+    this.enqueueSeq = 0;
+    this.uncaughtThrowStates = [];
+    this.thrownStates = [];
+    this.walkHeapReachCache = { enTrie: null, map: null };
+
+    // Lazy containers — stay null on loop-free / single-block / clean calls.
+    this.fnCtrlTaint = null;
+    this.takenEdgesByPred = null;
+    this.variantOutFrom = null;
+    this.shrinkLoopStates = null;
+    this.exactArrInitLens = null;
+    this.concreteLoopStates = null;
+    this.variantConcreteStep = null;
+    this.headerWidenGen = null;
+    this.variantWidenGen = null;
+    this.loopQuantum = null;
+    this.loopPendingCount = null;
+    this.suspendedBlocks = null;
+    this.blockSliceSteps = null;
+    this.blockSliceMs = null;
+
+    // Loop-narrowing containers — only allocated when the function has those loop shapes.
+    this.loopBackEdgeStates = hasUniversalGuards ? new Map() : null;
+    this.loopEntryArrCells = hasUniversalGuards ? new Map() : null;
+    this.loopHadOpaqueCall = hasUniversalGuards ? new Set() : null;
+    this.charScannerSkipVals = hasCharScanners ? new Map() : null;
+    this.charScannerFlushRepls = hasCharScanners ? new Map() : null;
+    this.charScannerInitAccs = hasCharScanners ? new Map() : null;
+    this.charScannerRegexes = hasCharScanners ? new Map() : null;
+    this.charScannerBackVisited = hasCharScanners ? new Set() : null;
+
+    // Transient per-block / per-enqueue cursors.
+    this.currentConcreteStep = null;
+    this.currentWidenGen = null;
+    this.currentInFromBlock = null;
+    this.activeTombstoneBlockId = null;
+
+    this._insertOpts = {
+      wideningJoin: false,
+      liveRegs: null,
+      keepDeadRegs: null,
+      exactForInIdxReg: null,
+      noMergeRegs: null,
+      typeDB: ctx.typeDB,
+      ctrlRegs: null,
+      ctrlProps: cfgInfo.ctrlProps,
+      singleUseReadRegs: cfgInfo.singleUseReadRegs,
+      latchJoin: false,
+      exactShrinkSpec: null,
+      outerShrinkCand: null,
+      ownLoopPhiRegs: null,
+      entryHeap: initialState.heap,
+      ctrlLengthRegs: cfgInfo.ctrlLengthRegs,
+      diagOut: null,
+      inLoopBlock: false,
+      inExactLoop: false,
+      thresholdsByReg: null,
+      exactConcreteStep: null,
+      bodyConcreteStep: null,
+      heapReachCache: this.walkHeapReachCache,
+      inWidenGen: null,
+      variantGenList: null,
+      onTombstone: WorklistSession.prototype._onTombstone,
+      onTombstoneCtx: this,
+    };
   }
 
-  function heapLess(a, b) {
-    if (a.wave !== b.wave) return a.wave < b.wave;
-    const ka = a.key;
-    const kb = b.key;
-    const len = ka.length < kb.length ? ka.length : kb.length;
-    for (let i = 0; i < len; i++) {
-      if (ka[i] !== kb[i]) return ka[i] < kb[i];
+  getBlockCtrlLabels(bid) {
+    const local = this.fnCtrlTaint ? this.fnCtrlTaint.get(bid) : null;
+    const entryCtrlLabels = this.entryCtrlLabels;
+    if (!entryCtrlLabels) return local || null;
+    if (!local) return entryCtrlLabels;
+    const merged = new Set(entryCtrlLabels);
+    for (const l of local) merged.add(l);
+    return merged;
+  }
+
+  markTaintedCtrlSplit(bid, labels) {
+    const ctx = this.ctx;
+    if (!labels || labels.size === 0 || (ctx && ctx.taintEnabled === false)) return;
+    const depBlocks = computeControlDependentBlocks(this.cfg, bid);
+    if (depBlocks.length === 0) return;
+    let fnCtrlTaint = this.fnCtrlTaint;
+    if (!fnCtrlTaint) {
+      fnCtrlTaint = new Map();
+      this.fnCtrlTaint = fnCtrlTaint;
     }
-    if (ka.length !== kb.length) return ka.length < kb.length;
-    return a.seq < b.seq;
-  }
-
-  function pushHeapItem(item) {
-    queuedItems.set(item.keyStr, item);
-    const hdrs = enclosingLoopHeaders.get(item.blockId);
-    if (hdrs) {
-      for (let hi = 0; hi < hdrs.length; hi++) {
-        const h = hdrs[hi];
-        loopPendingCount.set(h, (loopPendingCount.get(h) || 0) + 1);
+    for (let i = 0; i < depBlocks.length; i++) {
+      const dbid = depBlocks[i];
+      let set = fnCtrlTaint.get(dbid);
+      if (!set) {
+        set = new Set();
+        fnCtrlTaint.set(dbid, set);
+      }
+      let added = false;
+      for (const l of labels) {
+        if (!set.has(l)) { set.add(l); added = true; }
+      }
+      if (added && this.blockVariants.has(dbid)) {
+        stampBlockControlTaint(ctx, this.module, this.fn, dbid, labels);
       }
     }
+  }
+
+  buildTakenEdgesSet() {
+    const out = new Set();
+    const byPred = this.takenEdgesByPred;
+    if (!byPred) return out;
+    for (const [pred, tgts] of byPred) {
+      for (const tgt of tgts) out.add(pred + '\0' + tgt);
+    }
+    return out;
+  }
+
+  recordExactArrEntryLen(hdrBid, arrVal, heap) {
+    let exactArrInitLens = this.exactArrInitLens;
+    if (!exactArrInitLens) {
+      exactArrInitLens = new Map();
+      this.exactArrInitLens = exactArrInitLens;
+    }
+    let m = exactArrInitLens.get(hdrBid);
+    if (!m) { m = new Map(); exactArrInitLens.set(hdrBid, m); }
+    if (!arrVal || arrVal.kind === D.V.BOTTOM) {
+      m.set('__deferred__', true);
+      return;
+    }
+    let recorded = false;
+    const vs = D.disjunctVariants(arrVal);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v) continue;
+      if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+        const prev = m.get('__str__');
+        if (prev === undefined || v.value.length > prev) m.set('__str__', v.value.length);
+        recorded = true;
+      } else if (v.kind === D.V.OBJECT && v.objId && heap) {
+        const ac = D.overlayGet(heap, v.objId);
+        const lv = ac && ac.fields && ac.fields.length;
+        if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+            Number.isInteger(lv.value) && lv.value >= 0) {
+          const prev = m.get(v.objId);
+          if (prev === undefined || lv.value > prev) m.set(v.objId, lv.value);
+          recorded = true;
+        }
+      }
+    }
+    if (!recorded) m.set('__deferred__', true);
+  }
+
+  checkExactArrInitBound(hdrBid, key, maxLen) {
+    const exactArrInitLens = this.exactArrInitLens;
+    if (!exactArrInitLens) return false;
+    const m = exactArrInitLens.get(hdrBid);
+    if (!m) return false;
+    let initLen = m.get(key);
+    if (initLen === undefined) {
+      if (m.get('__deferred__') === true) {
+        m.set(key, maxLen);
+        initLen = maxLen;
+      } else {
+        return false;
+      }
+    }
+    return maxLen <= initLen;
+  }
+
+  disableConcreteLoopsForBlock(bid) {
+    const hdrs = this.cfgInfo.enclosingLoopHeaders.get(bid);
+    if (!hdrs) return;
+    const clsMap = this.concreteLoopStates;
+    for (let hi = 0; hi < hdrs.length; hi++) {
+      const h = hdrs[hi];
+      if (clsMap) {
+        const cls = clsMap.get(h);
+        if (cls) cls.disabled = true;
+      }
+      if (this.currentConcreteStep && this.currentConcreteStep.startsWith(h + ':')) {
+        this.currentConcreteStep = null;
+      }
+    }
+  }
+
+  _onTombstone(idx) {
+    const bid = this.activeTombstoneBlockId;
+    if (this.suspendedBlocks && this.suspendedBlocks.size > 0) this.suspendedBlocks.delete(makeKey(bid, idx));
+    const oList = this.variantOutStates.get(bid);
+    if (oList && idx < oList.length) oList[idx] = null;
+    if (this.variantOutFrom) {
+      const fList = this.variantOutFrom.get(bid);
+      if (fList && idx < fList.length) fList[idx] = null;
+    }
+    if (this.variantConcreteStep) {
+      const sList = this.variantConcreteStep.get(bid);
+      if (sList && idx < sList.length) sList[idx] = null;
+    }
+  }
+
+  pushHeapItem(item) {
+    this.queuedItems.set(item.keyStr, item);
+    const hdrs = this.cfgInfo.enclosingLoopHeaders.get(item.blockId);
+    if (hdrs) {
+      let lpc = this.loopPendingCount;
+      if (!lpc) { lpc = new Map(); this.loopPendingCount = lpc; }
+      for (let hi = 0; hi < hdrs.length; hi++) {
+        const h = hdrs[hi];
+        lpc.set(h, (lpc.get(h) || 0) + 1);
+      }
+    }
+    const pending = this.pending;
     let i = pending.length;
     pending.push(item);
     while (i > 0) {
@@ -28467,7 +28576,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     pending[i] = item;
   }
 
-  function dequeueVariant() {
+  dequeueVariant() {
+    const pending = this.pending;
     const top = pending[0];
     const last = pending.pop();
     if (pending.length > 0) {
@@ -28485,32 +28595,36 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       }
       pending[i] = last;
     }
-    queuedItems.delete(top.keyStr);
-    const hdrs = enclosingLoopHeaders.get(top.blockId);
-    if (hdrs) {
+    this.queuedItems.delete(top.keyStr);
+    const hdrs = this.cfgInfo.enclosingLoopHeaders.get(top.blockId);
+    if (hdrs && this.loopPendingCount) {
+      const lpc = this.loopPendingCount;
       for (let hi = 0; hi < hdrs.length; hi++) {
         const h = hdrs[hi];
-        const nextC = (loopPendingCount.get(h) || 0) - 1;
-        if (nextC > 0) loopPendingCount.set(h, nextC);
-        else loopPendingCount.delete(h);
+        const nextC = (lpc.get(h) || 0) - 1;
+        if (nextC > 0) lpc.set(h, nextC);
+        else lpc.delete(h);
       }
     }
     return top;
   }
 
-  function repushItem(blockId, variantIdx, wave, wtoKey, waitLoopHdr, keepSeq) {
+  repushItem(blockId, variantIdx, wave, wtoKey, waitLoopHdr, keepSeq) {
     const keyStr = makeKey(blockId, variantIdx);
-    const existing = queuedItems.get(keyStr);
+    const existing = this.queuedItems.get(keyStr);
     if (existing) {
       if (waitLoopHdr === null && existing.waitLoopHdr !== null) {
         existing.waitLoopHdr = null;
       }
       return;
     }
-    pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: keepSeq != null ? keepSeq : ++enqueueSeq, waitLoopHdr });
+    this.pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: keepSeq != null ? keepSeq : ++this.enqueueSeq, waitLoopHdr });
   }
 
-  function hasPendingSibling(maxWave, maxTopoLevel, excludeLoopHdr, excludeBlockId) {
+  hasPendingSibling(maxWave, maxTopoLevel, excludeLoopHdr, excludeBlockId) {
+    const pending = this.pending;
+    const topoLevel = this.cfgInfo.topoLevel;
+    const enclosingLoopHeaders = this.cfgInfo.enclosingLoopHeaders;
     for (let pi = 0; pi < pending.length; pi++) {
       const p = pending[pi];
       if (p.waitLoopHdr != null || p.wave > maxWave) continue;
@@ -28525,7 +28639,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     return false;
   }
 
-  function enqueueVariant(blockId, variantIdx, isBackEdge, fromBlock) {
+  enqueueVariant(blockId, variantIdx, isBackEdge, fromBlock) {
+    const cfgInfo = this.cfgInfo;
+    const enclosingLoopHeaders = cfgInfo.enclosingLoopHeaders;
     const keyStr = makeKey(blockId, variantIdx);
     // Outermost enclosing loop exited by `fromBlock -> blockId`, if any.
     let waitLoopHdr = null;
@@ -28542,7 +28658,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     }
-    const existing = queuedItems.get(keyStr);
+    const existing = this.queuedItems.get(keyStr);
     if (existing) {
       if (waitLoopHdr === null && existing.waitLoopHdr !== null) {
         existing.waitLoopHdr = null;
@@ -28551,23 +28667,26 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     let wave = 0;
     if (isBackEdge) {
-      let q = loopQuantum.get(blockId);
-      if (!q) { q = { wave: 0, passes: 0, steps: 0 }; loopQuantum.set(blockId, q); }
+      let lqMap = this.loopQuantum;
+      if (!lqMap) { lqMap = new Map(); this.loopQuantum = lqMap; }
+      let q = lqMap.get(blockId);
+      if (!q) { q = { wave: 0, passes: 0, steps: 0 }; lqMap.set(blockId, q); }
       q.passes++;
       if ((q.passes >= WTO_QUANTUM_PASSES || q.steps >= WTO_QUANTUM_STEPS) &&
-          hasPendingSibling(q.wave, topoLevel.get(blockId) || 0, blockId)) {
+          this.hasPendingSibling(q.wave, cfgInfo.topoLevel.get(blockId) || 0, blockId)) {
         q.wave++;
         q.passes = 0;
         q.steps = 0;
       }
     }
-    if (toHdrs) {
+    const lqMap = this.loopQuantum;
+    if (toHdrs && lqMap) {
       for (let hi = 0; hi < toHdrs.length; hi++) {
         const h = toHdrs[hi];
-        const q = loopQuantum.get(h);
+        const q = lqMap.get(h);
         if (q) {
           if (!isBackEdge && q.steps >= WTO_QUANTUM_STEPS &&
-              hasPendingSibling(q.wave, topoLevel.get(h) || 0, h)) {
+              this.hasPendingSibling(q.wave, cfgInfo.topoLevel.get(h) || 0, h)) {
             q.wave++;
             q.passes = 0;
             q.steps = 0;
@@ -28576,101 +28695,56 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     }
-    if (waitLoopHdr != null) {
-      const lq = loopQuantum.get(waitLoopHdr);
+    if (waitLoopHdr != null && lqMap) {
+      const lq = lqMap.get(waitLoopHdr);
       if (lq && lq.wave > wave) wave = lq.wave;
     }
     const wtoKey = isBackEdge
-      ? (wtoBackKey.get(blockId) || [0, blockOrder.get(blockId) || 0])
-      : (wtoFwdKey.get(blockId) || [0, blockOrder.get(blockId) || 0]);
-    pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: ++enqueueSeq, waitLoopHdr });
+      ? (cfgInfo.wtoBackKey.get(blockId) || [0, cfgInfo.blockOrder.get(blockId) || 0])
+      : (cfgInfo.wtoFwdKey.get(blockId) || [0, cfgInfo.blockOrder.get(blockId) || 0]);
+    this.pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: ++this.enqueueSeq, waitLoopHdr });
   }
 
-  // Add a state to a block's variant list, re-enqueue if it's
-  // a new or grown variant, and update the legacy pathConds
-  // map from the merged block disjunction. `fromBlock`
-  // identifies the predecessor block whose terminator is
-  // enqueueing this edge — we eagerly resolve the target's
-  // phis *here* at enqueue time, using the specific
-  // predecessor's state, so each variant at `blockId` carries
-  // its own correlated phi outputs rather than pulling from a
-  // pooled predecessor out-state list. This is what preserves
-  // cross-register correlation through nested join points.
-  //
-  // Back-edge widening: if the edge is a back edge (fromBlock
-  // is a back-edge predecessor of blockId), the new variant
-  // gets pointwise-joined with any existing variant that also
-  // arrived via a back edge. This ensures loop iterations
-  // converge to a single widening variant rather than producing
-  // a fresh variant per iteration count. Forward edges from the
-  // loop pre-header stay distinct.
-  // Universal array-validation loop invariant state (per function activation):
-  // tracks pre-loop Array cell identity, every reached back-edge state `bs`
-  // (pre-Phi, so `bs.dynIdx[arr, idx]` carries the element guard proved on that
-  // iteration), and whether any opaque/unknown call executed inside the loop.
-  const loopBackEdgeStates = new Map(); // hdrBid -> State[]
-  const loopEntryArrCells = new Map();  // hdrBid -> Map<objId, Set<Cell>>
-  const loopHadOpaqueCall = new Set();  // hdrBid
+  enqueue(blockId, state, fromBlock) {
+    const module = this.module;
+    const fn = this.fn;
+    const cfg = this.cfg;
+    const ctx = this.ctx;
+    const typeDB = this.typeDB;
+    const isTopFn = this.isTopFn;
+    const keepDeadRegs = this.keepDeadRegs;
+    const dynParamRegs = this.dynParamRegs;
+    const dynLiveAfterPhis = this.dynLiveAfterPhis;
+    const dynBlockRel = this.dynBlockRel;
+    const blockVariants = this.blockVariants;
+    const cfgInfo = this.cfgInfo;
+    const {
+      defs,
+      liveAfterPhis,
+      ctrlAfterPhis,
+      noMergeRegs,
+      backPreds,
+      exactArrLoops,
+      loopNoMergeRegs,
+      exactForInLoopOfBlock,
+      exactArrLoopOfBlock,
+      shrinkLoopOfBlock,
+      universalArrGuardLoops,
+      charScannerLoops,
+      charScannerEdgeMap,
+      pureBackEdgeLatches,
+      allLoopBlocks,
+      loopBlocksOfHeader,
+      enclosingLoopHeaders,
+      resolveLoopThresholds,
+    } = cfgInfo;
+    const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
 
-
-  let currentInFromBlock = null;
-  const charScannerSkipVals = new Map();     // hdrBid -> Value[]
-  const charScannerFlushRepls = new Map();   // hdrBid -> Value[]
-  const charScannerInitAccs = new Map();     // hdrBid -> Value[]
-  const charScannerRegexes = new Map();      // hdrBid -> Value[]
-  const charScannerBackVisited = new Set();  // hdrBid
-  const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
-  const isBoundedLoopLen = (lv) => !!(lv && (
-    (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= MAX_EXACT_ITERS) ||
-    (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
-      lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= MAX_EXACT_ITERS)) ||
-    (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
-      lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= MAX_EXACT_ITERS)
-  ));
-  let activeTombstoneBlockId = null;
-  const onTombstone = (idx) => {
-    const bid = activeTombstoneBlockId;
-    if (suspendedBlocks.size > 0) suspendedBlocks.delete(makeKey(bid, idx));
-    const oList = variantOutStates.get(bid);
-    if (oList && idx < oList.length) oList[idx] = null;
-    const fList = variantOutFrom.get(bid);
-    if (fList && idx < fList.length) fList[idx] = null;
-    const sList = variantConcreteStep.get(bid);
-    if (sList && idx < sList.length) sList[idx] = null;
-  };
-  const insertOpts = {
-    wideningJoin: false,
-    liveRegs: null,
-    keepDeadRegs: null,
-    exactForInIdxReg: null,
-    noMergeRegs: null,
-    typeDB: ctx.typeDB,
-    ctrlRegs: null,
-    ctrlProps,
-    singleUseReadRegs,
-    latchJoin: false,
-    exactShrinkSpec: null,
-    outerShrinkCand: null,
-    ownLoopPhiRegs: null,
-    entryHeap: entryState.heap,
-    ctrlLengthRegs,
-    diagOut: null,
-    inLoopBlock: false,
-    inExactLoop: false,
-    thresholdsByReg: null,
-    exactConcreteStep: null,
-    bodyConcreteStep: null,
-    heapReachCache: walkHeapReachCache,
-    inWidenGen: null,
-    variantGenList: null,
-    onTombstone,
-  };
-
-
-  function enqueue(blockId, state, fromBlock) {
     if (fromBlock != null) {
-      let tgts = takenEdgesByPred.get(fromBlock);
-      if (!tgts) { tgts = new Set(); takenEdgesByPred.set(fromBlock, tgts); }
+      let byPred = this.takenEdgesByPred;
+      if (!byPred) { byPred = new Map(); this.takenEdgesByPred = byPred; }
+      let tgts = byPred.get(fromBlock);
+      if (!tgts) { tgts = new Set(); byPred.set(fromBlock, tgts); }
       tgts.add(blockId);
     }
     const target = cfg.blocks.get(blockId);
@@ -28680,11 +28754,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     const isBackEdge = fromBlock != null && backPreds.has(blockId) &&
       backPreds.get(blockId).has(fromBlock);
-    if (universalArrGuardLoops.has(blockId)) {
+    if (universalArrGuardLoops.size > 0 && universalArrGuardLoops.has(blockId)) {
       const gm = universalArrGuardLoops.get(blockId);
       if (isBackEdge) {
-        let bsList = loopBackEdgeStates.get(blockId);
-        if (!bsList) { bsList = []; loopBackEdgeStates.set(blockId, bsList); }
+        let bsList = this.loopBackEdgeStates.get(blockId);
+        if (!bsList) { bsList = []; this.loopBackEdgeStates.set(blockId, bsList); }
         bsList.push(state);
       } else if (baked.heap) {
         const avs = D.disjunctVariants(D.getReg(baked, gm.arrReg));
@@ -28693,8 +28767,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           if (av && av.kind === D.V.OBJECT && av.objId) {
             const ac = D.overlayGet(baked.heap, av.objId);
             if (ac) {
-              let em = loopEntryArrCells.get(blockId);
-              if (!em) { em = new Map(); loopEntryArrCells.set(blockId, em); }
+              let em = this.loopEntryArrCells.get(blockId);
+              if (!em) { em = new Map(); this.loopEntryArrCells.set(blockId, em); }
               let cs = em.get(av.objId);
               if (!cs) { cs = new Set(); em.set(av.objId, cs); }
               cs.add(ac);
@@ -28703,10 +28777,15 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     }
-    if (fromBlock != null && universalArrGuardLoops.has(fromBlock)) {
+    if (fromBlock != null && universalArrGuardLoops.size > 0 && universalArrGuardLoops.has(fromBlock)) {
       const gm = universalArrGuardLoops.get(fromBlock);
       if (blockId === gm.exitBid) {
-        baked = narrowValidatedArrayOnExit(fromBlock, gm, baked, { ctx, typeDB, defs, loopHadOpaqueCall, loopEntryArrCells, loopBackEdgeStates });
+        baked = narrowValidatedArrayOnExit(fromBlock, gm, baked, {
+          ctx, typeDB, defs,
+          loopHadOpaqueCall: this.loopHadOpaqueCall,
+          loopEntryArrCells: this.loopEntryArrCells,
+          loopBackEdgeStates: this.loopBackEdgeStates,
+        });
       }
     }
     if (fromBlock != null && charScannerEdgeMap.size > 0) {
@@ -28719,38 +28798,45 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           if (hk.kind === 'skip') {
             const cv = D.getReg(state, scMeta.charReg);
             if (cv && cv.kind !== D.V.BOTTOM) {
-              let list = charScannerSkipVals.get(hk.hdrBid);
-              if (!list) { list = []; charScannerSkipVals.set(hk.hdrBid, list); }
+              let list = this.charScannerSkipVals.get(hk.hdrBid);
+              if (!list) { list = []; this.charScannerSkipVals.set(hk.hdrBid, list); }
               list.push(cv);
             }
           } else if (hk.kind === 'flush') {
             const rv = D.getReg(state, hk.replReg);
             if (rv && rv.kind !== D.V.BOTTOM) {
-              let list = charScannerFlushRepls.get(hk.hdrBid);
-              if (!list) { list = []; charScannerFlushRepls.set(hk.hdrBid, list); }
+              let list = this.charScannerFlushRepls.get(hk.hdrBid);
+              if (!list) { list = []; this.charScannerFlushRepls.set(hk.hdrBid, list); }
               list.push(rv);
             }
           }
         }
       }
     }
-    if (charScannerLoops.has(blockId)) {
+    if (charScannerLoops.size > 0 && charScannerLoops.has(blockId)) {
       const scMeta = charScannerLoops.get(blockId);
       if (isBackEdge) {
-        charScannerBackVisited.add(blockId);
+        this.charScannerBackVisited.add(blockId);
       } else {
         const initV = D.getReg(state, scMeta.initAccReg);
         if (initV && initV.kind !== D.V.BOTTOM) {
-          let list = charScannerInitAccs.get(blockId);
-          if (!list) { list = []; charScannerInitAccs.set(blockId, list); }
+          let list = this.charScannerInitAccs.get(blockId);
+          if (!list) { list = []; this.charScannerInitAccs.set(blockId, list); }
           list.push(initV);
         }
       }
     }
-    if (fromBlock != null && charScannerLoops.has(fromBlock)) {
+    if (fromBlock != null && charScannerLoops.size > 0 && charScannerLoops.has(fromBlock)) {
       const scMeta = charScannerLoops.get(fromBlock);
       if (blockId === scMeta.exitBid) {
-        baked = narrowCharScannerOnExit(fromBlock, scMeta, baked, currentInFromBlock !== '__backedge__', { typeDB, charScannerRegexes, charScannerBackVisited, charScannerSkipVals, charScannerInitAccs, charScannerFlushRepls });
+        baked = narrowCharScannerOnExit(fromBlock, scMeta, baked, this.currentInFromBlock !== '__backedge__', {
+          typeDB,
+          charScannerRegexes: this.charScannerRegexes,
+          charScannerBackVisited: this.charScannerBackVisited,
+          charScannerSkipVals: this.charScannerSkipVals,
+          charScannerInitAccs: this.charScannerInitAccs,
+          charScannerFlushRepls: this.charScannerFlushRepls,
+        });
       }
     }
     if (baked.dynIdx) {
@@ -28787,10 +28873,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     let exactLoopExceededBound = false;
     if (!isBackEdge) {
       if (target && target._exactForInIdx && target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
-        recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
+        this.recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
       } else if (exactArrLoops.has(blockId)) {
         const meta = exactArrLoops.get(blockId);
-        recordExactArrEntryLen(blockId, D.getReg(baked, meta.arrReg), baked.heap);
+        this.recordExactArrEntryLen(blockId, D.getReg(baked, meta.arrReg), baked.heap);
       }
     }
     if (isBackEdge && target && target._exactForInIdx) {
@@ -28824,7 +28910,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       if (exactOk && target._exactForInIdx.isForOf) {
         exactOk = false;
         if (keysV && keysV.kind === D.V.OBJECT && keysV.objId &&
-            checkExactArrInitBound(blockId, keysV.objId, maxLen)) {
+            this.checkExactArrInitBound(blockId, keysV.objId, maxLen)) {
           const ac = D.overlayGet(baked.heap, keysV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || keysV.typeName === 'Array')) {
@@ -28872,11 +28958,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           maxLen >= 0 && maxLen <= MAX_EXACT_ITERS && idxV.value <= maxLen && arrV) {
         if (arrV.kind === D.V.CONCRETE && typeof arrV.value === 'string' &&
             arrV.value.length >= maxLen &&
-            checkExactArrInitBound(blockId, '__str__', maxLen)) {
+            this.checkExactArrInitBound(blockId, '__str__', maxLen)) {
           isExactFiniteForInStep = true;
           exactLoopIdxReg = meta.idxReg;
         } else if (arrV.kind === D.V.OBJECT && arrV.objId &&
-            checkExactArrInitBound(blockId, arrV.objId, maxLen)) {
+            this.checkExactArrInitBound(blockId, arrV.objId, maxLen)) {
           const ac = D.overlayGet(baked.heap, arrV.objId);
           if (ac && ac.fields && !D.cellMeta(ac, 'widened') && !D.cellMeta(ac, 'any') &&
               (ac.kind === 'Array' || ac.kind === 'Arguments' || arrV.typeName === 'Array')) {
@@ -28907,7 +28993,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     let exactShrinkSpec = null;
     if (!isBackEdge && target && backPreds.has(blockId) && !target._exactForInIdx && !exactArrLoops.has(blockId)) {
-      let sls = shrinkLoopStates.get(blockId);
+      const sls = this.shrinkLoopStates ? this.shrinkLoopStates.get(blockId) : undefined;
       if (!sls) {
         const cands = [];
         const seenField = new Set();
@@ -28943,7 +29029,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
         }
         if (cands.length > 0) {
-          shrinkLoopStates.set(blockId, { locked: null, cands });
+          if (!this.shrinkLoopStates) this.shrinkLoopStates = new Map();
+          this.shrinkLoopStates.set(blockId, { locked: null, cands });
         }
       } else {
         for (let ci = 0; ci < sls.cands.length; ci++) {
@@ -28954,8 +29041,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           else if (curLen > c.initLen) c.initLen = curLen;
         }
       }
-    } else if (isBackEdge && !isExactFiniteForInStep && shrinkLoopStates.has(blockId)) {
-      const sls = shrinkLoopStates.get(blockId);
+    } else if (isBackEdge && !isExactFiniteForInStep && this.shrinkLoopStates && this.shrinkLoopStates.has(blockId)) {
+      const sls = this.shrinkLoopStates.get(blockId);
       if (sls.locked) {
         if (!sls.locked.dead) {
           if (sls.locked.initLen > MAX_EXACT_ITERS) {
@@ -28992,19 +29079,19 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     // branch splits, and unchanged path condition, step concretely up to
     // BOUNDS.MAX_EXACT_LOOP_ITERATIONS before falling back to widening.
     let exactConcreteStep = null;
-    let stepTag = currentConcreteStep;
+    let stepTag = this.currentConcreteStep;
     if (stepTag) {
       const sep = stepTag.indexOf(':');
       const tagHdr = sep >= 0 ? stepTag.slice(0, sep) : stepTag;
       const tagBody = loopBlocksOfHeader.get(tagHdr);
-      const tagCls = concreteLoopStates.get(tagHdr);
+      const tagCls = this.concreteLoopStates ? this.concreteLoopStates.get(tagHdr) : null;
       if (!tagBody || !tagBody.has(blockId) || !tagCls || tagCls.disabled) {
         stepTag = null;
       }
     }
     if (!isBackEdge && backPreds.has(blockId) && target &&
         !target._exactForInIdx && !exactArrLoops.has(blockId)) {
-      const prevCls = concreteLoopStates.get(blockId);
+      const prevCls = this.concreteLoopStates ? this.concreteLoopStates.get(blockId) : null;
       if (!prevCls) {
         let highBound = false;
         const thMap = resolveLoopThresholds(blockId, baked);
@@ -29019,7 +29106,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             if (highBound) break;
           }
         }
-        concreteLoopStates.set(blockId, {
+        if (!this.concreteLoopStates) this.concreteLoopStates = new Map();
+        this.concreteLoopStates.set(blockId, {
           entryPath: baked.path,
           steps: 0,
           disabled: highBound,
@@ -29032,8 +29120,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         if (stepTag && stepTag.startsWith(blockId + ':')) stepTag = null;
       }
     } else if (isBackEdge && !isExactFiniteForInStep && !exactLoopExceededBound &&
-        concreteLoopStates.has(blockId)) {
-      const cls = concreteLoopStates.get(blockId);
+        this.concreteLoopStates && this.concreteLoopStates.has(blockId)) {
+      const cls = this.concreteLoopStates.get(blockId);
       if (cls && !cls.disabled && baked.path === cls.entryPath) {
         if (cls.steps < MAX_EXACT_ITERS) {
           cls.steps++;
@@ -29063,12 +29151,6 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           ' (widening is finite but may over-approximate per-iteration state)',
         headerLoc || { file: module.name || '<input>', line: 0, col: 0, pos: 0 }
       );
-      // Attach the widening assumption id to the incoming
-      // variant's state so every taint flow emitted from this
-      // loop body (via emitTaintFlow's ctx.step.stateAssumptionIds
-      // read) carries it in `flow.assumptionIds`. The finding
-      // chips in the UI then show "loop-widening" next to
-      // sinks whose value depends on the widened fixpoint.
       const existingIds = stamped.assumptionIds || [];
       if (existingIds.indexOf(widenA.id) < 0) {
         stamped = Object.freeze(Object.assign({}, stamped, {
@@ -29127,8 +29209,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' && isBoundedLoopLen(lv)) {
           hdrIsExactNow = true;
         }
-      } else if (shrinkLoopStates.has(hdrBid)) {
-        const sls = shrinkLoopStates.get(hdrBid);
+      } else if (this.shrinkLoopStates && this.shrinkLoopStates.has(hdrBid)) {
+        const sls = this.shrinkLoopStates.get(hdrBid);
         if (sls.locked) {
           if (!sls.locked.dead && sls.locked.initLen <= MAX_EXACT_ITERS) {
             const cl = readShrinkMeasure(baked, sls.locked);
@@ -29143,8 +29225,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
         }
       }
-      if (!hdrIsExactNow && concreteLoopStates.has(hdrBid)) {
-        const hcls = concreteLoopStates.get(hdrBid);
+      if (!hdrIsExactNow && this.concreteLoopStates && this.concreteLoopStates.has(hdrBid)) {
+        const hcls = this.concreteLoopStates.get(hdrBid);
         if (hcls && !hcls.disabled && baked.path === hcls.entryPath) hdrIsExactNow = true;
       }
       if (!hdrIsExactNow) {
@@ -29170,10 +29252,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     const isWideningJoin = isBackEdge && widenAllowed;
     let outerShrinkCand = null;
-    if (exactLoopIdxReg || latchJoin || isWideningJoin) {
+    if ((exactLoopIdxReg || latchJoin || isWideningJoin) && this.shrinkLoopStates) {
       const encHdr = shrinkLoopOfBlock.get(blockId);
       if (encHdr != null && encHdr !== blockId && (!latchJoin || encHdr !== latchHdrBid)) {
-        const encSls = shrinkLoopStates.get(encHdr);
+        const encSls = this.shrinkLoopStates.get(encHdr);
         if (encSls) {
           if (encSls.locked && !encSls.locked.dead) {
             outerShrinkCand = encSls.locked;
@@ -29282,15 +29364,17 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       if (outerShrinkCand && outerShrinkCand.kind === 'reg') {
         addDyn(outerShrinkCand.reg);
       }
-      let shHdr = shrinkLoopOfBlock.get(blockId);
-      if (shHdr == null && shrinkLoopStates.has(blockId)) shHdr = blockId;
-      const shSls = shHdr != null ? shrinkLoopStates.get(shHdr) : null;
-      if (shSls) {
-        if (shSls.locked && shSls.locked.kind === 'reg') addDyn(shSls.locked.reg);
-        else if (!shSls.locked) {
-          for (let ci = 0; ci < shSls.cands.length; ci++) {
-            const c = shSls.cands[ci];
-            if (c && !c.dead && c.kind === 'reg') addDyn(c.reg);
+      if (this.shrinkLoopStates) {
+        let shHdr = shrinkLoopOfBlock.get(blockId);
+        if (shHdr == null && this.shrinkLoopStates.has(blockId)) shHdr = blockId;
+        const shSls = shHdr != null ? this.shrinkLoopStates.get(shHdr) : null;
+        if (shSls) {
+          if (shSls.locked && shSls.locked.kind === 'reg') addDyn(shSls.locked.reg);
+          else if (!shSls.locked) {
+            for (let ci = 0; ci < shSls.cands.length; ci++) {
+              const c = shSls.cands[ci];
+              if (c && !c.dead && c.kind === 'reg') addDyn(c.reg);
+            }
           }
         }
       }
@@ -29311,13 +29395,16 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     }
-    let wgList = variantWidenGen.get(blockId);
-    if (!wgList && (currentWidenGen || isWideningJoin)) {
+    const curWidenGen = this.currentWidenGen;
+    let wgList = this.variantWidenGen ? this.variantWidenGen.get(blockId) : undefined;
+    if (!wgList && (curWidenGen || isWideningJoin)) {
+      if (!this.variantWidenGen) this.variantWidenGen = new Map();
       wgList = [];
-      variantWidenGen.set(blockId, wgList);
+      this.variantWidenGen.set(blockId, wgList);
     }
     const isForwardInsert = !isWideningJoin && !latchJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
-    activeTombstoneBlockId = blockId;
+    this.activeTombstoneBlockId = blockId;
+    const insertOpts = this._insertOpts;
     insertOpts.wideningJoin = isWideningJoin;
     insertOpts.liveRegs = liveAfterPhis.get(blockId);
     insertOpts.keepDeadRegs = blockKeepDead;
@@ -29334,24 +29421,29 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     insertOpts.thresholdsByReg = thresholdsByReg;
     insertOpts.exactConcreteStep = exactConcreteStep;
     insertOpts.bodyConcreteStep = bodyConcreteStep;
-    insertOpts.inWidenGen = isForwardInsert ? currentWidenGen : null;
+    insertOpts.inWidenGen = isForwardInsert ? curWidenGen : null;
     insertOpts.variantGenList = isForwardInsert ? wgList : null;
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, insertOpts);
-    activeTombstoneBlockId = null;
+    this.activeTombstoneBlockId = null;
     if (!isForwardInsert && variantIdx >= 0) {
       if (isWideningJoin) {
-        if (!wgList) { wgList = []; variantWidenGen.set(blockId, wgList); }
+        if (!wgList) {
+          if (!this.variantWidenGen) this.variantWidenGen = new Map();
+          wgList = [];
+          this.variantWidenGen.set(blockId, wgList);
+        }
         const hdrSlotKey = blockId + ':' + variantIdx;
         const prevWg = variantIdx < wgList.length ? wgList[variantIdx] : undefined;
-        const nextG = added
-          ? ((headerWidenGen.get(hdrSlotKey) || 0) + 1)
-          : (headerWidenGen.get(hdrSlotKey) || 0);
-        if (added) headerWidenGen.set(hdrSlotKey, nextG);
+        let hwg = this.headerWidenGen;
+        if (!hwg && added) { hwg = new Map(); this.headerWidenGen = hwg; }
+        const curG = hwg ? (hwg.get(hdrSlotKey) || 0) : 0;
+        const nextG = added ? (curG + 1) : curG;
+        if (added) hwg.set(hdrSlotKey, nextG);
         if (nextG > 0) {
           const encHdrs = enclosingLoopHeaders.get(blockId);
           const nextWg = Object.create(null);
           if (encHdrs && encHdrs.length > 1) {
-            const baseEnc = prevWg === undefined ? currentWidenGen : mergeWidenGen(prevWg, currentWidenGen);
+            const baseEnc = prevWg === undefined ? curWidenGen : mergeWidenGen(prevWg, curWidenGen);
             if (baseEnc) {
               for (const ek in baseEnc) {
                 const colon = ek.indexOf(':');
@@ -29365,7 +29457,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       } else if (wgList) {
         const prevWg = variantIdx < wgList.length ? wgList[variantIdx] : undefined;
-        wgList[variantIdx] = prevWg === undefined ? currentWidenGen : mergeWidenGen(prevWg, currentWidenGen);
+        wgList[variantIdx] = prevWg === undefined ? curWidenGen : mergeWidenGen(prevWg, curWidenGen);
       }
     }
 
@@ -29416,38 +29508,31 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
 
     if (added) {
-      if (suspendedBlocks.size > 0) suspendedBlocks.delete(makeKey(blockId, variantIdx));
+      if (this.suspendedBlocks && this.suspendedBlocks.size > 0) {
+        this.suspendedBlocks.delete(makeKey(blockId, variantIdx));
+      }
       if (stepTag) {
-        let sList = variantConcreteStep.get(blockId);
-        if (!sList) { sList = []; variantConcreteStep.set(blockId, sList); }
+        let vcs = this.variantConcreteStep;
+        if (!vcs) { vcs = new Map(); this.variantConcreteStep = vcs; }
+        let sList = vcs.get(blockId);
+        if (!sList) { sList = []; vcs.set(blockId, sList); }
         sList[variantIdx] = stepTag;
-      } else {
-        const sList = variantConcreteStep.get(blockId);
+      } else if (this.variantConcreteStep) {
+        const sList = this.variantConcreteStep.get(blockId);
         if (sList && variantIdx < sList.length) sList[variantIdx] = null;
       }
-      enqueueVariant(blockId, variantIdx, isBackEdge, fromBlock);
+      this.enqueueVariant(blockId, variantIdx, isBackEdge, fromBlock);
     }
   }
 
-  // Uncaught definite throws that stopped a block mid-execution
-  // outside any enclosing `try/catch` or `try/finally`.
-  const uncaughtThrowStates = [];
-  // Every state in which the function ends by an uncaught throw: the
-  // ones above plus (filled in at exit collection) those that reached
-  // a THROW terminator. Exposed as `thrownStates` so the driver can
-  // keep what a job did before it threw.
-  const thrownStates = [];
-
-  // Entry block is enqueued on the first `step()` right after `GEN.beginJob`
-  // so callback jobs run `GEN.enterJob` under the newly-started job context
-  // and preserve `entryState.path` (interprocedural caller path condition).
-
-  function finalize(budgetHit) {
-    if (finalResult && !budgetHit) return finalResult;
+  finalize(budgetHit) {
+    if (this.finalResult && !budgetHit) return this.finalResult;
+    const ctx = this.ctx;
+    const fn = this.fn;
     // Compact variant lists and record reached blocks in O(|blocks|).
     if (!ctx.walk.reachedBlocks) ctx.walk.reachedBlocks = new Set();
     const outBlockVariants = new Map();
-    for (const [blockId, list] of blockVariants) {
+    for (const [blockId, list] of this.blockVariants) {
       const liveList = list.filter(Boolean);
       outBlockVariants.set(blockId, liveList);
       if (liveList.length > 0) {
@@ -29465,51 +29550,276 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       alwaysThrows,
       mayThrow,
     } = collectFunctionExitSummary(
-      module, fn, cfg, entryState, variantOutStates, variantOutFrom, uncaughtThrowStates, thrownStates, ctx, typeDB, defs
+      this.module, fn, this.cfg, this.entryState, this.variantOutStates, this.variantOutFrom,
+      this.uncaughtThrowStates, this.thrownStates, ctx, this.typeDB, this.defs
     );
     let rawRes = {
       exitState,
       exitVariants,
       exitVariantReturns,
       blockVariants: outBlockVariants,
-      takenEdges: buildTakenEdgesSet(),
+      takenEdges: this.buildTakenEdgesSet(),
       returnValue,
       thrownValue,
       thrownHeap,
       thrownPath,
-      thrownStates,
+      thrownStates: this.thrownStates,
       alwaysThrows,
       mayThrow,
       partial: !!budgetHit,
       sliced: false,
       done: !budgetHit,
     };
-    if (isCallbackJob) {
-      rawRes = GEN.leaveJobResult(ctx, entryState, rawRes);
+    if (this.isCallbackJob) {
+      rawRes = GEN.leaveJobResult(ctx, this.entryState, rawRes);
     }
-    rawRes._actId = actId;
+    rawRes._actId = this.actId;
     if (!budgetHit) {
-      done = true;
-      finalResult = rawRes;
+      this.done = true;
+      this.finalResult = rawRes;
     }
     return rawRes;
   }
 
-  function step(sliceOpts) {
-    if (done && finalResult) return finalResult;
-    const walkDepth = ctx.walk.walkDepth || 0;
-    if (walkDepth && (walkDepth & (SYNC_CALL_DEPTH_STRIDE - 1)) === 0) {
-      return Promise.resolve().then(() => stepInner(sliceOpts));
-    }
-    return stepInner(sliceOpts);
+  isDone() {
+    return this.done;
   }
 
-  function stepInner(sliceOpts) {
-    if (done && finalResult) return finalResult;
-    const _savedFnId = ctx.step.currentFnId;
-    const _savedIdxDedup = ctx.step.idxProtoDedup;
-    const _savedInstrSliced = ctx.step.instrSliced;
-    const _savedActiveSlice = ctx.walk.activeSlice;
+  getLatestState() {
+    return this.latestState;
+  }
+
+  step(sliceOpts) {
+    if (this.done && this.finalResult) return this.finalResult;
+    const walkDepth = this.ctx.walk.walkDepth || 0;
+    if (walkDepth && (walkDepth & (SYNC_CALL_DEPTH_STRIDE - 1)) === 0) {
+      return Promise.resolve().then(() => this.stepInner(sliceOpts));
+    }
+    return this.stepInner(sliceOpts);
+  }
+
+  _cleanupStep(stepCtx) {
+    const ctx = this.ctx;
+    if (stepCtx.prof) {
+      profilerLeaveFn(stepCtx.prof, stepCtx.walkRes && stepCtx.walkRes.exitVariants ? stepCtx.walkRes.exitVariants.length : 0);
+    }
+    ctx.walk.fnStack.pop();
+    ctx.walk.fnActStack.pop();
+    if (stepCtx.depth === 0) {
+      ctx.gens.jobKey = stepCtx.savedJobKey;
+      ctx.gens.jobInvalidated = stepCtx.savedInvalidated;
+    }
+    ctx.walk.walkDepth = stepCtx.depth;
+    ctx.step.currentFnId = stepCtx.savedFnId;
+    ctx.step.idxProtoDedup = stepCtx.savedIdxDedup;
+    ctx.step.instrSliced = stepCtx.savedInstrSliced;
+    ctx.walk.activeSlice = stepCtx.savedActiveSlice;
+  }
+
+  _restoreBlockFrame(prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey, prevCallSplitStates, prevCtrlTaint) {
+    const ctx = this.ctx;
+    ctx.frame.path = prevPath;
+    ctx.frame.blockId = prevBlockId;
+    ctx.frame.fromBlock = prevFromBlock;
+    ctx.step.inLoopBlock = prevInLoopBlock;
+    ctx.step.stateAssumptionIds = prevStateIds;
+    ctx.frame.activeForInKey = prevForInKey;
+    ctx.step.instrThrew = false;
+    ctx.step.callSplitStates = prevCallSplitStates;
+    ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
+  }
+
+  _restoreBlockFrameObj(bc) {
+    this._restoreBlockFrame(
+      bc.prevPath, bc.prevBlockId, bc.prevFromBlock, bc.prevInLoopBlock,
+      bc.prevStateIds, bc.prevForInKey, bc.prevCallSplitStates, bc.prevCtrlTaint
+    );
+  }
+
+  _runSingleTerminator(blockId, inState, term, outState, blockCtrlLabels) {
+    const ctx = this.ctx;
+    if (ctx.taintEnabled !== false) {
+      recordTerminatorTaintSite(ctx, this.module, this.fn.id, blockId, outState, term, blockCtrlLabels);
+    }
+    switch (term.op) {
+      case OP.JUMP: {
+        this.enqueue(term.target, outState, blockId);
+        return null;
+      }
+      case OP.BRANCH: {
+        const brRes = handleBranchTerminator(this, blockId, inState, outState, term);
+        if (brRes && typeof brRes.then === 'function') {
+          return {
+            kind: 'branch',
+            promise: brRes,
+            blockId,
+            inState,
+            term,
+            liveOut: [outState],
+            blockCtrlLabels,
+            nextLi: 1,
+            widenGen: this.currentWidenGen,
+          };
+        }
+        return null;
+      }
+      case OP.RETURN:
+      case OP.THROW:
+      case OP.UNREACHABLE:
+        return null;
+      case OP.SWITCH: {
+        const branchCount = (term.cases ? term.cases.length : 0) + (term.default ? 1 : 0);
+        if (branchCount >= 2) {
+          this.disableConcreteLoopsForBlock(blockId);
+          if (ctx.taintEnabled !== false && term.discriminant != null) {
+            const discVal = D.getReg(outState, term.discriminant);
+            if (hasLabels(discVal)) this.markTaintedCtrlSplit(blockId, discVal.labels);
+          }
+        }
+        for (const c of term.cases) this.enqueue(c.target, outState, blockId);
+        if (term.default) this.enqueue(term.default, outState, blockId);
+        return null;
+      }
+      default:
+        throw new Error('worklist: unknown terminator ' + term.op);
+    }
+  }
+
+  _runTerminators(tBlockId, tInState, tTerm, tLiveOut, tBlockCtrlLabels, startLi) {
+    const ctx = this.ctx;
+    const module = this.module;
+    const fnId = this.fn.id;
+    for (let li = startLi; li < tLiveOut.length; li++) {
+      const outState = tLiveOut[li];
+      if (ctx.taintEnabled !== false) {
+        recordTerminatorTaintSite(ctx, module, fnId, tBlockId, outState, tTerm, tBlockCtrlLabels);
+      }
+      switch (tTerm.op) {
+        case OP.JUMP: {
+          this.enqueue(tTerm.target, outState, tBlockId);
+          break;
+        }
+        case OP.BRANCH: {
+          const brRes = handleBranchTerminator(this, tBlockId, tInState, outState, tTerm);
+          if (brRes && typeof brRes.then === 'function') {
+            return {
+              kind: 'branch',
+              promise: brRes,
+              blockId: tBlockId,
+              inState: tInState,
+              term: tTerm,
+              liveOut: tLiveOut,
+              blockCtrlLabels: tBlockCtrlLabels,
+              nextLi: li + 1,
+              widenGen: this.currentWidenGen,
+            };
+          }
+          break;
+        }
+        case OP.RETURN:
+        case OP.THROW:
+        case OP.UNREACHABLE:
+          break;
+        case OP.SWITCH: {
+          const branchCount = (tTerm.cases ? tTerm.cases.length : 0) + (tTerm.default ? 1 : 0);
+          if (branchCount >= 2) {
+            this.disableConcreteLoopsForBlock(tBlockId);
+            if (ctx.taintEnabled !== false && tTerm.discriminant != null) {
+              const discVal = D.getReg(outState, tTerm.discriminant);
+              if (hasLabels(discVal)) this.markTaintedCtrlSplit(tBlockId, discVal.labels);
+            }
+          }
+          for (const c of tTerm.cases) this.enqueue(c.target, outState, tBlockId);
+          if (tTerm.default) this.enqueue(tTerm.default, outState, tBlockId);
+          break;
+        }
+        default:
+          throw new Error('worklist: unknown terminator ' + tTerm.op);
+      }
+    }
+    return null;
+  }
+
+  _finalizeStep(st, blockId, instr, op, curState, prevHeap, opaqueWriteRisk, userInvokeBefore, preservedOpaqueDynKey, postMutated, mutSeqBefore) {
+    const ctx = this.ctx;
+    const cfgInfo = this.cfgInfo;
+    if (cfgInfo.universalGuardLoopOfBlock.size > 0 && cfgInfo.universalGuardLoopOfBlock.has(blockId) &&
+        st && heapDiffersFromSnapshot(st.heap, prevHeap)) {
+      const hdrs = cfgInfo.universalGuardLoopOfBlock.get(blockId);
+      const loopHadOpaqueCall = this.loopHadOpaqueCall;
+      const loopEntryArrCells = this.loopEntryArrCells;
+      for (let hi = 0; hi < hdrs.length; hi++) {
+        const h = hdrs[hi];
+        if (loopHadOpaqueCall.has(h)) continue;
+        const em = loopEntryArrCells.get(h);
+        if (!em) continue;
+        for (const oid of em.keys()) {
+          if (D.overlayGetRaw(st.heap, oid) !== D.overlayGetRaw(prevHeap, oid)) {
+            loopHadOpaqueCall.add(h);
+            break;
+          }
+        }
+      }
+    }
+    let out = st;
+    if (out && out.dynIdx) {
+      const dynRisk = opaqueWriteRisk ||
+        (ctx.epochs.userInvoke || 0) !== userInvokeBefore ||
+        (!curState.dynIdx && (op === OP.NEW || op === OP.YIELD ||
+          (op === OP.CALL && !isPureZeroTrapCallInstr(curState, instr))));
+      if (dynRisk) out = D.dropOpaqueDynIdx(out, preservedOpaqueDynKey);
+    }
+    if (cfgInfo.charScannerTailSlices.size > 0 && instr.dest != null && cfgInfo.charScannerTailSlices.has(instr._id)) {
+      const tailInfo = cfgInfo.charScannerTailSlices.get(instr._id);
+      const curT = D.getReg(out, tailInfo.cursorReg);
+      if (curT && curT.sanitizedFor && curT.sanitizedFor.size > 0) {
+        const resV = D.getReg(out, instr.dest);
+        if (resV && resV.kind !== D.V.BOTTOM) {
+          const tailFacts = TF.closeAtom(curT.sanitizedFor);
+          const updated = D.disjunctMap(resV, (vv) => {
+            if (!vv || !TF.isLabelled(vv)) return vv;
+            return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+          });
+          if (updated !== resV) out = D.setReg(out, instr.dest, updated);
+        }
+      }
+    }
+    if (postMutated) {
+      if (ctx.gens.hasRefinements) out = stripRefinedProps(out);
+      if ((ctx.epochs.mutSeq || 0) !== mutSeqBefore) {
+        out = D.withMutationEpoch(out, instr._id);
+      }
+    }
+    return out;
+  }
+
+  _recordOpaqueOriginForState(st, blockId, instr) {
+    if (!st) return;
+    const resVal = D.getReg(st, instr.dest);
+    if (!valueHasUntaggedOpaque(resVal)) return;
+    const inEntries = collectInstrInputEntries(st, instr);
+    for (let ei = 0; ei < inEntries.length; ei++) {
+      if (valueHasUntaggedOpaque(inEntries[ei].value)) return;
+    }
+    const module = this.module;
+    const oLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
+      { file: module.name, line: 0, col: 0, pos: 0 };
+    const summaries = summarizeInstrExtras(instr);
+    for (let ei = 0; ei < inEntries.length; ei++) {
+      summaries.push(inEntries[ei].label + '=' + summarizeProfileValue(inEntries[ei].value, 8));
+    }
+    profilerRecordOpaqueOrigin(this.ctx.profiler, oLoc, this.fn, blockId, instr.op, resVal, summaries);
+  }
+
+  stepInner(sliceOpts) {
+    if (this.done && this.finalResult) return this.finalResult;
+    const ctx = this.ctx;
+    const fn = this.fn;
+    const cfg = this.cfg;
+    const savedFnId = ctx.step.currentFnId;
+    const savedIdxDedup = ctx.step.idxProtoDedup;
+    const savedInstrSliced = ctx.step.instrSliced;
+    const savedActiveSlice = ctx.walk.activeSlice;
     ctx.step.currentFnId = fn.id;
     ctx.step.idxProtoDedup = null;
     ctx.step.instrSliced = false;
@@ -29518,28 +29828,28 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     if (!ctx.walk.fnStack) ctx.walk.fnStack = [];
     if (!ctx.walk.fnActStack) ctx.walk.fnActStack = [];
     ctx.walk.fnStack.push(fn);
-    ctx.walk.fnActStack.push(actId);
+    ctx.walk.fnActStack.push(this.actId);
     const prof = (ctx && ctx.profiler) || null;
     const budget = (ctx && ctx.budget) || null;
-    if (prof) profilerEnterFn(prof, fn, depth + 1, initialState);
+    if (prof) profilerEnterFn(prof, fn, depth + 1, this.initialState);
     const savedJobKey = ctx.gens.jobKey;
     const savedInvalidated = ctx.gens.jobInvalidated;
     if (depth === 0) {
-      if (!sessJobStarted) {
-        GEN.beginJob(ctx, jobKey);
-        sessJobInvalidated = ctx.gens.jobInvalidated;
-        sessJobStarted = true;
-      } else if (ctx.gens.jobKey !== jobKey || ctx.gens.jobInvalidated !== sessJobInvalidated) {
+      if (!this.sessJobStarted) {
+        GEN.beginJob(ctx, this.jobKey);
+        this.sessJobInvalidated = ctx.gens.jobInvalidated;
+        this.sessJobStarted = true;
+      } else if (ctx.gens.jobKey !== this.jobKey || ctx.gens.jobInvalidated !== this.sessJobInvalidated) {
         for (const sfn of ctx.gens.jobSensitiveFns) {
           if (sfn._summaryCache && sfn._summaryCache.size > 0) sfn._summaryCache.clear();
         }
-        ctx.gens.jobKey = jobKey;
-        ctx.gens.jobInvalidated = sessJobInvalidated;
+        ctx.gens.jobKey = this.jobKey;
+        ctx.gens.jobInvalidated = this.sessJobInvalidated;
       }
     }
-    if (!sessEnqueued) {
-      entryState = isCallbackJob ? GEN.enterJob(ctx, initialState) : initialState;
-      const entryLive = liveAfterPhis.get(cfg.entry);
+    if (!this.sessEnqueued) {
+      let entryState = this.isCallbackJob ? GEN.enterJob(ctx, this.initialState) : this.initialState;
+      const entryLive = this.cfgInfo.liveAfterPhis.get(cfg.entry);
       if (entryLive && entryLive.has('__this__')) {
         let initThis = (ctx && ctx.frame && ctx.frame.thisValue) ? ctx.frame.thisValue : null;
         if (!initThis) {
@@ -29549,9 +29859,10 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
         entryState = D.setReg(entryState, '__this__', initThis);
       }
-      latestState = entryState;
-      enqueue(cfg.entry, entryState, null);
-      sessEnqueued = true;
+      this.entryState = entryState;
+      this.latestState = entryState;
+      this.enqueue(cfg.entry, entryState, null);
+      this.sessEnqueued = true;
     }
     const ownSlice = sliceOpts
       ? {
@@ -29560,166 +29871,147 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           deadlineMs: sliceOpts.deadlineMs != null ? sliceOpts.deadlineMs : null,
           totalStepLimit: sliceOpts.totalStepLimit != null ? sliceOpts.totalStepLimit : null,
           onlyWhenCallbacks: !!sliceOpts.onlyWhenCallbacks,
-          parent: _savedActiveSlice,
+          parent: savedActiveSlice,
         }
-      : _savedActiveSlice;
+      : savedActiveSlice;
     ctx.walk.activeSlice = ownSlice;
-    let budgetHit = false;
-    let sliceHit = false;
-    let walkRes = null;
-
-    const cleanupStep = () => {
-      if (prof) profilerLeaveFn(prof, walkRes && walkRes.exitVariants ? walkRes.exitVariants.length : 0);
-      ctx.walk.fnStack.pop();
-      ctx.walk.fnActStack.pop();
-      if (depth === 0) {
-        ctx.gens.jobKey = savedJobKey;
-        ctx.gens.jobInvalidated = savedInvalidated;
-      }
-      ctx.walk.walkDepth = depth;
-      ctx.step.currentFnId = _savedFnId;
-      ctx.step.idxProtoDedup = _savedIdxDedup;
-      ctx.step.instrSliced = _savedInstrSliced;
-      ctx.walk.activeSlice = _savedActiveSlice;
+    const stepCtx = {
+      depth,
+      prof,
+      budget,
+      ownSlice,
+      savedFnId,
+      savedIdxDedup,
+      savedInstrSliced,
+      savedActiveSlice,
+      savedJobKey,
+      savedInvalidated,
+      budgetHit: false,
+      sliceHit: false,
+      walkRes: null,
     };
 
-    const runTerminators = (tBlockId, tInState, tTerm, tLiveOut, tBlockCtrlLabels, startLi) => {
-      for (let li = startLi; li < tLiveOut.length; li++) {
-        const outState = tLiveOut[li];
-        if (ctx.taintEnabled !== false) {
-          recordTerminatorTaintSite(ctx, module, fn.id, tBlockId, outState, tTerm, tBlockCtrlLabels);
-        }
-        switch (tTerm.op) {
-          case OP.JUMP: {
-            enqueue(tTerm.target, outState, tBlockId);
-            break;
-          }
-          case OP.BRANCH: {
-            const brRes = handleBranchTerminator(
-              module, fn, cfg, tBlockId, tInState, outState, tTerm, defs, ctx, enqueue,
-              () => disableConcreteLoopsForBlock(tBlockId),
-              (condLabels) => markTaintedCtrlSplit(tBlockId, condLabels)
-            );
-            if (brRes && typeof brRes.then === 'function') {
-              return {
-                done: false,
-                kind: 'branch',
-                promise: brRes,
-                blockId: tBlockId,
-                inState: tInState,
-                term: tTerm,
-                liveOut: tLiveOut,
-                blockCtrlLabels: tBlockCtrlLabels,
-                nextLi: li + 1,
-                widenGen: currentWidenGen,
-              };
-            }
-            break;
-          }
-          case OP.RETURN: {
-            break;
-          }
-          case OP.THROW: {
-            break;
-          }
-          case OP.SWITCH: {
-            const branchCount = (tTerm.cases ? tTerm.cases.length : 0) + (tTerm.default ? 1 : 0);
-            if (branchCount >= 2) {
-              disableConcreteLoopsForBlock(tBlockId);
-              if (ctx.taintEnabled !== false && tTerm.discriminant != null) {
-                const discVal = D.getReg(outState, tTerm.discriminant);
-                if (hasLabels(discVal)) markTaintedCtrlSplit(tBlockId, discVal.labels);
-              }
-            }
-            for (const c of tTerm.cases) enqueue(c.target, outState, tBlockId);
-            if (tTerm.default) enqueue(tTerm.default, outState, tBlockId);
-            break;
-          }
-          case OP.UNREACHABLE: break;
-          default:
-            throw new Error('worklist: unknown terminator ' + tTerm.op);
-        }
-      }
-      return null;
-    };
+    let handedOffAsync = false;
+    try {
+      const pause = this._driveSync(stepCtx, null);
+      if (pause === null) return stepCtx.walkRes;
+      handedOffAsync = true;
+      return this._driveAsync(stepCtx, pause);
+    } finally {
+      if (!handedOffAsync) this._cleanupStep(stepCtx);
+    }
+  }
 
-    const driveSync = (resumePause) => {
-      // No built-in iteration cap (see D14). The value lattice has finite height
-      // and the per-block variant set is bounded structurally; only an opt-in
-      // caller `options.budget` (or fair-scheduling soft slice) pauses the worklist.
-      while (true) {
-        if (resumePause && resumePause.kind === 'branch') {
-          const rp = resumePause;
-          resumePause = null;
-          currentWidenGen = rp.widenGen || null;
-          const brPause = runTerminators(rp.blockId, rp.inState, rp.term, rp.liveOut, rp.blockCtrlLabels, rp.nextLi);
-          if (brPause) return brPause;
-          continue;
-        }
-        let blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState;
-        let prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey;
-        let bKey, maxIntraBlockSplits, resumed, activeStates, resumeIi, resumeAi, resumeNextActive, resumeNestedCall;
-        let prevCallSplitStates, prevCtrlTaint, blockCtrlLabels;
-        let resumingInstr = null;
-        if (resumePause && resumePause.kind === 'instr') {
-          resumingInstr = resumePause;
-          resumePause = null;
-          const bc = resumingInstr.bCtx;
-          blockId = bc.blockId;
-          variantIdx = bc.variantIdx;
-          curWave = bc.curWave;
-          curItemKey = bc.curItemKey;
-          curSeq = bc.curSeq;
-          curWaitLoopHdr = bc.curWaitLoopHdr;
-          blkHdrs = bc.blkHdrs;
-          block = bc.block;
-          inState = bc.inState;
-          prevPath = bc.prevPath;
-          prevBlockId = bc.prevBlockId;
-          prevFromBlock = bc.prevFromBlock;
-          prevInLoopBlock = bc.prevInLoopBlock;
-          prevStateIds = bc.prevStateIds;
-          prevForInKey = bc.prevForInKey;
-          bKey = bc.bKey;
-          maxIntraBlockSplits = bc.maxIntraBlockSplits;
-          resumed = true;
-          activeStates = bc.activeStates;
-          resumeIi = resumingInstr.ii;
-          resumeAi = resumingInstr.ai;
-          resumeNextActive = resumingInstr.nextActive;
-          resumeNestedCall = null;
-          prevCallSplitStates = bc.prevCallSplitStates;
-          prevCtrlTaint = bc.prevCtrlTaint;
-          blockCtrlLabels = bc.blockCtrlLabels;
-          currentWidenGen = bc.widenGen || null;
-        } else {
+  _driveSync(stepCtx, resumePause) {
+    const module = this.module;
+    const fn = this.fn;
+    const cfg = this.cfg;
+    const ctx = this.ctx;
+    const typeDB = this.typeDB;
+    const isTopFn = this.isTopFn;
+    const blockVariants = this.blockVariants;
+    const variantOutStates = this.variantOutStates;
+    const pending = this.pending;
+    const cfgInfo = this.cfgInfo;
+    const defs = cfgInfo.defs;
+    const topoLevel = cfgInfo.topoLevel;
+    const exactForInLoopOfBlock = cfgInfo.exactForInLoopOfBlock;
+    const exactArrLoopOfBlock = cfgInfo.exactArrLoopOfBlock;
+    const shrinkLoopOfBlock = cfgInfo.shrinkLoopOfBlock;
+    const universalGuardLoopOfBlock = cfgInfo.universalGuardLoopOfBlock;
+    const charScannerMatchBlocks = cfgInfo.charScannerMatchBlocks;
+    const allLoopBlocks = cfgInfo.allLoopBlocks;
+    const enclosingLoopHeaders = cfgInfo.enclosingLoopHeaders;
+    const blockPerIterSlots = this.blockPerIterSlots;
+    const prof = stepCtx.prof;
+    const budget = stepCtx.budget;
+    const ownSlice = stepCtx.ownSlice;
+
+    // No built-in iteration cap (see D14). The value lattice has finite height
+    // and the per-block variant set is bounded structurally; only an opt-in
+    // caller `options.budget` (or fair-scheduling soft slice) pauses the worklist.
+    while (true) {
+      if (resumePause && resumePause.kind === 'branch') {
+        const rp = resumePause;
+        resumePause = null;
+        this.currentWidenGen = rp.widenGen || null;
+        const brPause = this._runTerminators(rp.blockId, rp.inState, rp.term, rp.liveOut, rp.blockCtrlLabels, rp.nextLi);
+        if (brPause) return brPause;
+        continue;
+      }
+      let blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState;
+      let prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey;
+      let bKey, maxIntraBlockSplits, resumed, activeStates, singleState, singleThrew, singleRouted;
+      let resumeIi, resumeAi, resumeNextActive, resumeNestedCall;
+      let prevCallSplitStates, prevCtrlTaint, blockCtrlLabels;
+      let resumingInstr = null;
+      if (resumePause && resumePause.kind === 'instr') {
+        resumingInstr = resumePause;
+        resumePause = null;
+        const bc = resumingInstr.bCtx;
+        blockId = bc.blockId;
+        variantIdx = bc.variantIdx;
+        curWave = bc.curWave;
+        curItemKey = bc.curItemKey;
+        curSeq = bc.curSeq;
+        curWaitLoopHdr = bc.curWaitLoopHdr;
+        blkHdrs = bc.blkHdrs;
+        block = bc.block;
+        inState = bc.inState;
+        prevPath = bc.prevPath;
+        prevBlockId = bc.prevBlockId;
+        prevFromBlock = bc.prevFromBlock;
+        prevInLoopBlock = bc.prevInLoopBlock;
+        prevStateIds = bc.prevStateIds;
+        prevForInKey = bc.prevForInKey;
+        bKey = bc.bKey;
+        maxIntraBlockSplits = bc.maxIntraBlockSplits;
+        resumed = true;
+        activeStates = bc.activeStates;
+        singleState = null;
+        singleThrew = false;
+        singleRouted = false;
+        resumeIi = resumingInstr.ii;
+        resumeAi = resumingInstr.ai;
+        resumeNextActive = resumingInstr.nextActive;
+        resumeNestedCall = null;
+        prevCallSplitStates = bc.prevCallSplitStates;
+        prevCtrlTaint = bc.prevCtrlTaint;
+        blockCtrlLabels = bc.blockCtrlLabels;
+        this.currentWidenGen = bc.widenGen || null;
+      } else {
         if (pending.length === 0) break;
         if (ctx && ctx.signal) {
           checkAborted(ctx.signal);
           if (abortYieldDue(ctx)) {
-            return { done: false, kind: 'abort', promise: yieldForAbort(ctx) };
+            return { kind: 'abort', promise: yieldForAbort(ctx) };
           }
         }
         if (ownSlice && isSliceHit(ownSlice)) {
-          sliceHit = true;
+          stepCtx.sliceHit = true;
           break;
         }
-        const item = dequeueVariant();
-        ({ blockId, variantIdx, wave: curWave, key: curItemKey, seq: curSeq, waitLoopHdr: curWaitLoopHdr } = item);
+        const item = this.dequeueVariant();
+        blockId = item.blockId;
+        variantIdx = item.variantIdx;
+        curWave = item.wave;
+        curItemKey = item.key;
+        curSeq = item.seq;
+        curWaitLoopHdr = item.waitLoopHdr;
         // Tier 1 wait-on-exited-loop guard: if this block exited a loop that
         // yielded to a higher wave and still has pending work inside it, defer
         // this post-loop exit behind the loop's new wave so loop-exit invariants
         // never run prematurely ahead of their enclosing loop.
-        if (curWaitLoopHdr != null && (loopPendingCount.get(curWaitLoopHdr) || 0) > 0) {
-          const lq = loopQuantum.get(curWaitLoopHdr);
+        if (curWaitLoopHdr != null && this.loopPendingCount && (this.loopPendingCount.get(curWaitLoopHdr) || 0) > 0) {
+          const lq = this.loopQuantum ? this.loopQuantum.get(curWaitLoopHdr) : null;
           const hw = lq ? lq.wave : 0;
           if (curWave < hw) {
-            repushItem(blockId, variantIdx, hw, curItemKey, curWaitLoopHdr);
+            this.repushItem(blockId, variantIdx, hw, curItemKey, curWaitLoopHdr);
             continue;
           }
         }
         if (budget && checkBudget(budget, fn, blockId, true)) {
-          budgetHit = true;
+          stepCtx.budgetHit = true;
           break;
         }
         ctx.walk.stepSeq = (ctx.walk.stepSeq || 0) + 1;
@@ -29727,10 +30019,12 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         if (prof) profilerRecordStep(prof, fn, blockId);
         blkHdrs = enclosingLoopHeaders.get(blockId);
         if (blkHdrs) {
+          let lqMap = this.loopQuantum;
+          if (!lqMap) { lqMap = new Map(); this.loopQuantum = lqMap; }
           for (let hi = 0; hi < blkHdrs.length; hi++) {
             const h = blkHdrs[hi];
-            let q = loopQuantum.get(h);
-            if (!q) { q = { wave: 0, passes: 0, steps: 0 }; loopQuantum.set(h, q); }
+            let q = lqMap.get(h);
+            if (!q) { q = { wave: 0, passes: 0, steps: 0 }; lqMap.set(h, q); }
             q.steps++;
           }
         }
@@ -29741,42 +30035,38 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         if (!variants || variantIdx >= variants.length) continue;
         inState = variants[variantIdx];
         if (!inState) continue;
-        const wgList = variantWidenGen.get(blockId);
-        currentWidenGen = (wgList && variantIdx < wgList.length) ? (wgList[variantIdx] || null) : null;
-        if (currentWidenGen && blkHdrs && blkHdrs.length > 0) {
+        const wgList = this.variantWidenGen ? this.variantWidenGen.get(blockId) : null;
+        const curWidenGen = (wgList && variantIdx < wgList.length) ? (wgList[variantIdx] || null) : null;
+        this.currentWidenGen = curWidenGen;
+        if (curWidenGen && blkHdrs && blkHdrs.length > 0) {
           const innerHdr = blkHdrs[blkHdrs.length - 1];
           if (innerHdr !== blockId) {
+            const hwg = this.headerWidenGen;
             let staleInLoop = false;
-            for (const hk in currentWidenGen) {
+            for (const hk in curWidenGen) {
               const colon = hk.indexOf(':');
               const hBid = colon >= 0 ? hk.slice(0, colon) : hk;
-              if (hBid === innerHdr && currentWidenGen[hk] < (headerWidenGen.get(hk) || 0)) {
+              if (hBid === innerHdr && curWidenGen[hk] < (hwg ? (hwg.get(hk) || 0) : 0)) {
                 staleInLoop = true;
                 break;
               }
             }
             if (staleInLoop) {
-              suspendedBlocks.delete(makeKey(blockId, variantIdx));
+              if (this.suspendedBlocks && this.suspendedBlocks.size > 0) {
+                this.suspendedBlocks.delete(makeKey(blockId, variantIdx));
+              }
               continue;
             }
           }
         }
-        latestState = inState;
-        currentInFromBlock = inState._fromBlock || null;
-        const stepList = variantConcreteStep.get(blockId);
-        currentConcreteStep = (stepList && variantIdx < stepList.length) ? (stepList[variantIdx] || null) : null;
+        this.latestState = inState;
+        const inFromBlock = inState._fromBlock || null;
+        this.currentInFromBlock = inFromBlock;
+        const stepList = this.variantConcreteStep ? this.variantConcreteStep.get(blockId) : null;
+        const curConcreteStep = (stepList && variantIdx < stepList.length) ? (stepList[variantIdx] || null) : null;
+        this.currentConcreteStep = curConcreteStep;
 
-        // Phis were resolved eagerly at enqueue time (bakePhis).
-        // For variants arriving via the initial-state entry where
-        // fromBlock is null, there are no phis to resolve (the
-        // function entry block has no predecessors in the CFG
-        // sense, so its IR never contains phi instructions).
-        let state = inState;
-
-        // Expose the variant's path to the transfer functions so
-        // sink emission attaches the correct per-variant pathFormula.
-        // `ctx.frame.path` is a read-only side channel; transfer
-        // functions must not mutate it.
+        const state = inState;
         const currentPath = state.path;
         prevPath = ctx.frame.path;
         prevBlockId = ctx.frame.blockId;
@@ -29825,9 +30115,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             }
           }
         }
-        if (activeForInKey === null) {
+        if (activeForInKey === null && this.shrinkLoopStates) {
           const shrinkHdr = shrinkLoopOfBlock.get(blockId);
-          const sls = shrinkHdr != null ? shrinkLoopStates.get(shrinkHdr) : null;
+          const sls = shrinkHdr != null ? this.shrinkLoopStates.get(shrinkHdr) : null;
           if (sls) {
             let picked = null;
             let pickedLen = null;
@@ -29854,90 +30144,93 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             }
           }
         }
-        if (activeForInKey === null && currentConcreteStep) {
-          activeForInKey = 'cs:' + currentConcreteStep;
+        if (activeForInKey === null && curConcreteStep) {
+          activeForInKey = 'cs:' + curConcreteStep;
         }
         ctx.frame.path = currentPath;
         ctx.frame.blockId = blockId;
-        ctx.frame.fromBlock = currentInFromBlock;
+        ctx.frame.fromBlock = inFromBlock;
         ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
         ctx.step.stateAssumptionIds = state.assumptionIds || [];
         ctx.frame.activeForInKey = activeForInKey;
 
         bKey = makeKey(blockId, variantIdx);
-        const curBlkList = blockVariants.get(blockId);
         let curBlkLive = 0;
-        if (curBlkList) {
-          for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
-        }
+        for (let vi = 0; vi < variants.length; vi++) if (variants[vi]) curBlkLive++;
         maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
-        resumed = suspendedBlocks.size > 0 ? (suspendedBlocks.get(bKey) || null) : null;
-        if (resumed) suspendedBlocks.delete(bKey);
-        activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
-        resumeIi = resumed ? resumed.ii : 0;
-        resumeAi = resumed ? resumed.ai : 0;
-        resumeNextActive = resumed ? resumed.nextActive : null;
-        resumeNestedCall = resumed ? (resumed.nestedResume || null) : null;
+        resumed = (this.suspendedBlocks && this.suspendedBlocks.size > 0) ? (this.suspendedBlocks.get(bKey) || null) : null;
+        if (resumed) {
+          this.suspendedBlocks.delete(bKey);
+          activeStates = resumed.activeStates;
+          singleState = null;
+          singleThrew = false;
+          singleRouted = false;
+          resumeIi = resumed.ii;
+          resumeAi = resumed.ai;
+          resumeNextActive = resumed.nextActive;
+          resumeNestedCall = resumed.nestedResume || null;
+        } else {
+          activeStates = null;
+          singleState = D.unfreezeState(state);
+          singleThrew = false;
+          singleRouted = false;
+          resumeIi = 0;
+          resumeAi = 0;
+          resumeNextActive = null;
+          resumeNestedCall = null;
+        }
         prevCallSplitStates = ctx.step.callSplitStates;
         prevCtrlTaint = ctx.step.activeCtrlTaintLabels;
-        blockCtrlLabels = getBlockCtrlLabels(blockId);
+        blockCtrlLabels = this.getBlockCtrlLabels(blockId);
         ctx.step.callSplitStates = null;
         ctx.step.activeCtrlTaintLabels = blockCtrlLabels;
-        }
-        const restoreBlockFrame = () => {
-          ctx.frame.path = prevPath;
-          ctx.frame.blockId = prevBlockId;
-          ctx.frame.fromBlock = prevFromBlock;
-          ctx.step.inLoopBlock = prevInLoopBlock;
-          ctx.step.stateAssumptionIds = prevStateIds;
-          ctx.frame.activeForInKey = prevForInKey;
-          ctx.step.instrThrew = false;
-          ctx.step.callSplitStates = prevCallSplitStates;
-          ctx.step.activeCtrlTaintLabels = prevCtrlTaint;
-        };
-        let blockSuspended = false;
-        let bHandedOff = false;
-        try {
-          if (!resumed) activeStates[0].state = D.unfreezeState(activeStates[0].state);
-          const instrs = block.instructions;
-          const lastInstr = instrs.length > 0 ? instrs[instrs.length - 1] : null;
-          const hasTrailingThrowCheck = !!(lastInstr && lastInstr.op === OP.OPAQUE &&
-            (lastInstr.isTryThrowCheck || lastInstr.isFinallyThrowCheck) &&
-            block.terminator && block.terminator.op === OP.BRANCH);
-          for (let ii = resumeIi; ii < instrs.length; ii++) {
-            const instr = instrs[ii];
-            if (instr.op === OP.PHI) continue;
-            let nextActive = (ii === resumeIi && resumeNextActive) ? resumeNextActive : null;
-            const startAi = (ii === resumeIi) ? resumeAi : 0;
-            for (let ai = startAi; ai < activeStates.length; ai++) {
-              const entry = activeStates[ai];
-              if (!resumingInstr && entry.instrThrew) {
-                if (nextActive) nextActive.push(entry);
-                continue;
-              }
-              let curState, wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements;
-              let outerSliceNow, op, opaqueWriteRisk, userInvokeBefore;
-              let probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap, emittedResume;
-              if (resumingInstr) {
-                const ri = resumingInstr;
-                resumingInstr = null;
-                curState = ri.resolved;
-                wasDefiniteThrow = ri.wasDefiniteThrow;
-                mutSeqBefore = ri.mutSeqBefore;
-                mutCountBefore = ri.mutCountBefore;
-                dropRefinements = ri.dropRefinements;
-                outerSliceNow = ri.outerSliceNow;
-                op = ri.op;
-                opaqueWriteRisk = ri.opaqueWriteRisk;
-                userInvokeBefore = ri.userInvokeBefore;
-                probeHits = ri.probeHits;
-                probePreInputs = ri.probePreInputs;
-                savedPreInstrState = ri.savedPreInstrState;
-                childSlice = ri.childSlice;
-                prevHeap = ri.prevHeap;
-                emittedResume = ri.emittedResume;
-              } else {
-              curState = entry.state._frozen ? D.unfreezeState(entry.state) : entry.state;
+      }
+
+      let blockSuspended = false;
+      let bHandedOff = false;
+      try {
+        const instrs = block.instructions;
+        const lastInstr = instrs.length > 0 ? instrs[instrs.length - 1] : null;
+        const hasTrailingThrowCheck = !!(lastInstr && lastInstr.op === OP.OPAQUE &&
+          (lastInstr.isTryThrowCheck || lastInstr.isFinallyThrowCheck) &&
+          block.terminator && block.terminator.op === OP.BRANCH);
+        for (let ii = resumeIi; ii < instrs.length; ii++) {
+          const instr = instrs[ii];
+          if (instr.op === OP.PHI) continue;
+          let nextActive = (ii === resumeIi && resumeNextActive) ? resumeNextActive : null;
+          const startAi = (ii === resumeIi) ? resumeAi : 0;
+          const nActive = activeStates ? activeStates.length : 1;
+          for (let ai = startAi; ai < nActive; ai++) {
+            const entry = activeStates ? activeStates[ai] : null;
+            if (!resumingInstr && (entry ? entry.instrThrew : singleThrew)) {
+              if (nextActive) nextActive.push(entry);
+              else if (!entry) break;
+              continue;
+            }
+            let curState, wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements;
+            let outerSliceNow, op, opaqueWriteRisk, userInvokeBefore;
+            let probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap, emittedResume;
+            if (resumingInstr) {
+              const ri = resumingInstr;
+              resumingInstr = null;
+              curState = ri.resolved;
+              wasDefiniteThrow = ri.wasDefiniteThrow;
+              mutSeqBefore = ri.mutSeqBefore;
+              mutCountBefore = ri.mutCountBefore;
+              dropRefinements = ri.dropRefinements;
+              outerSliceNow = ri.outerSliceNow;
+              op = ri.op;
+              opaqueWriteRisk = ri.opaqueWriteRisk;
+              userInvokeBefore = ri.userInvokeBefore;
+              probeHits = ri.probeHits;
+              probePreInputs = ri.probePreInputs;
+              savedPreInstrState = ri.savedPreInstrState;
+              childSlice = ri.childSlice;
+              prevHeap = ri.prevHeap;
+              emittedResume = ri.emittedResume;
+            } else {
+              const rawEntryState = entry ? entry.state : singleState;
+              curState = rawEntryState._frozen ? D.unfreezeState(rawEntryState) : rawEntryState;
               wasDefiniteThrow = D.isDefiniteThrow(curState);
               ctx.frame.path = curState.path;
               ctx.step.stateAssumptionIds = curState.assumptionIds || [];
@@ -29953,626 +30246,620 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               mutSeqBefore = ctx.epochs.mutSeq || 0;
               mutCountBefore = ctx.epochs.mutCount || 0;
               dropRefinements = false;
-          if (instr.op === OP.CALL || instr.op === OP.NEW) {
-            const calleeVal = D.getReg(curState, instr.op === OP.CALL ? instr.callee : instr.ctor);
-            const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
-              (calleeVal.kind === D.V.OPAQUE && !calleeVal.typeName && !calleeVal.boundCall);
-            if (opaqueCallee) {
-              if (universalGuardLoopOfBlock.has(blockId)) {
-                const hdrs = universalGuardLoopOfBlock.get(blockId);
-                for (let hi = 0; hi < hdrs.length; hi++) loopHadOpaqueCall.add(hdrs[hi]);
-              }
-              const inv = ctx.typeDB && ctx.typeDB.sourceInvalidation;
-              if (inv && Array.isArray(inv.byOpaqueCall)) {
-                for (let oi = 0; oi < inv.byOpaqueCall.length; oi++) GEN.invalidateSource(ctx, inv.byOpaqueCall[oi]);
-              }
-              if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.thisArg));
-              if (instr.args) for (let argi = 0; argi < instr.args.length; argi++) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.args[argi]));
-            }
-            if (ctx.gens.hasRefinements) {
-              const callMutKind = classifyCallMutation(curState, instr, calleeVal);
-              if (callMutKind !== 1) {
-                if (callMutKind === 0 && instr.args) {
-                  for (let argi = 0; argi < instr.args.length; argi++) {
-                    const av = D.getReg(curState, instr.args[argi]);
-                    if (av && av.refinedProps) { dropRefinements = true; break; }
+              op = instr.op;
+              if (op === OP.CALL || op === OP.NEW) {
+                const calleeVal = D.getReg(curState, op === OP.CALL ? instr.callee : instr.ctor);
+                const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
+                  (calleeVal.kind === D.V.OPAQUE && !calleeVal.typeName && !calleeVal.boundCall);
+                if (opaqueCallee) {
+                  if (universalGuardLoopOfBlock.size > 0 && universalGuardLoopOfBlock.has(blockId)) {
+                    const hdrs = universalGuardLoopOfBlock.get(blockId);
+                    for (let hi = 0; hi < hdrs.length; hi++) this.loopHadOpaqueCall.add(hdrs[hi]);
+                  }
+                  const inv = ctx.typeDB && ctx.typeDB.sourceInvalidation;
+                  if (inv && Array.isArray(inv.byOpaqueCall)) {
+                    for (let oi = 0; oi < inv.byOpaqueCall.length; oi++) GEN.invalidateSource(ctx, inv.byOpaqueCall[oi]);
+                  }
+                  if (instr.thisArg != null) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.thisArg));
+                  if (instr.args) for (let argi = 0; argi < instr.args.length; argi++) GEN.markOpaqueMutated(ctx, D.getReg(curState, instr.args[argi]));
+                }
+                if (ctx.gens.hasRefinements) {
+                  const callMutKind = classifyCallMutation(curState, instr, calleeVal);
+                  if (callMutKind !== 1) {
+                    if (callMutKind === 0 && instr.args) {
+                      for (let argi = 0; argi < instr.args.length; argi++) {
+                        const av = D.getReg(curState, instr.args[argi]);
+                        if (av && av.refinedProps) { dropRefinements = true; break; }
+                      }
+                    }
+                    const tv = instr.thisArg != null ? D.getReg(curState, instr.thisArg) : null;
+                    if (tv && tv.refinedProps) dropRefinements = true;
                   }
                 }
-                const tv = instr.thisArg != null ? D.getReg(curState, instr.thisArg) : null;
-                if (tv && tv.refinedProps) dropRefinements = true;
+              } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
+                         op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+                if (op === OP.SET_PROP) noteMethodTamper(ctx, curState, defs, instr);
+                const recvVal = D.getReg(curState, instr.object);
+                GEN.markOpaqueMutated(ctx, recvVal);
+                if (recvVal && recvVal.refinedProps) dropRefinements = true;
               }
-            }
-          } else if (instr.op === OP.SET_PROP || instr.op === OP.SET_INDEX ||
-                     instr.op === OP.DELETE_PROP || instr.op === OP.DELETE_INDEX) {
-            if (instr.op === OP.SET_PROP) noteMethodTamper(ctx, curState, defs, instr);
-            const recvVal = D.getReg(curState, instr.object);
-            GEN.markOpaqueMutated(ctx, recvVal);
-            if (recvVal && recvVal.refinedProps) dropRefinements = true;
-          }
-          outerSliceNow = ctx.walk.activeSlice;
-          const hasOuterSlice = !!outerSliceNow;
-          const mayHaveSliceBudget = hasOuterSlice || (ctx.walk.inRecPass1 === 0 && budget !== null);
-          // ECMA-262: opaque (JSON-decoded) objects have no heap cell, so a
-          // `dynIdx` entry covering them is only valid until an instruction
-          // may have written to one — any call / construction / resumption,
-          // any analysed-code invocation (accessors, ToPrimitive, traps), or a
-          // [[Set]] / [[Delete]] on a receiver that is not an ordinary heap
-          // object (opaque, TOP, Proxy). Strictly pure zero-trap, zero-coercion
-          // predicates without spread arguments (e.g. `Array.isArray`,
-          // `ArrayBuffer.isView`, `Object.is`, `Number.isNaN/isFinite/isInteger/isSafeInteger`)
-          // cannot observe or mutate any object property per ECMA-262.
-          op = instr.op;
-          let pureZeroTrapChecked = false;
-          let isPureZeroTrapCall = false;
-          opaqueWriteRisk = false;
-          if (curState.dynIdx) {
-            if (op === OP.CALL) {
-              pureZeroTrapChecked = true;
-              isPureZeroTrapCall = isPureZeroTrapCallInstr(curState, instr);
-              opaqueWriteRisk = !isPureZeroTrapCall;
-            } else if (op === OP.NEW || op === OP.YIELD) {
-              opaqueWriteRisk = true;
-            } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
-                       op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
-              opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
-            }
-          }
-          userInvokeBefore = ctx.epochs.userInvoke || 0;
-          probeHits = null;
-          probePreInputs = null;
-          if (ctx.probes) {
-            const pLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
-              { file: module.name, line: 0, col: 0, pos: 0 };
-            probeHits = matchProbes(ctx.probes, pLoc, fn, op);
-            if (probeHits) {
-              probePreInputs = { loc: pLoc, entries: collectInstrInputEntries(curState, instr) };
-            }
-          }
-          ctx.step.preservedOpaqueDynKey = null;
-          let canInvoke = false;
-          if (mayHaveSliceBudget) {
-            if (op === OP.CALL) {
-              if (!pureZeroTrapChecked) {
-                isPureZeroTrapCall = isPureZeroTrapCallInstr(curState, instr);
+              outerSliceNow = ctx.walk.activeSlice;
+              const hasOuterSlice = !!outerSliceNow;
+              const mayHaveSliceBudget = hasOuterSlice || (ctx.walk.inRecPass1 === 0 && budget !== null);
+              let pureZeroTrapChecked = false;
+              let isPureZeroTrapCall = false;
+              opaqueWriteRisk = false;
+              if (curState.dynIdx) {
+                if (op === OP.CALL) {
+                  pureZeroTrapChecked = true;
+                  isPureZeroTrapCall = isPureZeroTrapCallInstr(curState, instr);
+                  opaqueWriteRisk = !isPureZeroTrapCall;
+                } else if (op === OP.NEW || op === OP.YIELD) {
+                  opaqueWriteRisk = true;
+                } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
+                           op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+                  opaqueWriteRisk = receiverMayBeNonOrdinary(curState, D.getReg(curState, instr.object));
+                }
               }
-              canInvoke = !isPureZeroTrapCall;
-            } else if (op === OP.NEW || op === OP.EVAL || op === OP.AWAIT ||
-                op === OP.FOR_OF_INIT || op === OP.FOR_OF_NEXT || op === OP.SPREAD) {
-              canInvoke = true;
-            } else if (op === OP.GET_PROP || op === OP.GET_INDEX) {
-              canInvoke = propOpMayInvokeUserCode(ctx, curState, D.getReg(curState, instr.object), false);
-            } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
-                op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
-              canInvoke = propOpMayInvokeUserCode(ctx, curState, D.getReg(curState, instr.object), true);
-            } else if (op === OP.BIN_OP) {
-              const binOp = instr.operator;
-              if (binOp !== '===' && binOp !== '!==' && binOp !== '&&' && binOp !== '||' && binOp !== '??') {
-                canInvoke = !isPrimitiveWorklistVal(D.getReg(curState, instr.left)) ||
-                  !isPrimitiveWorklistVal(D.getReg(curState, instr.right));
+              userInvokeBefore = ctx.epochs.userInvoke || 0;
+              probeHits = null;
+              probePreInputs = null;
+              if (ctx.probes) {
+                const pLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
+                  { file: module.name, line: 0, col: 0, pos: 0 };
+                probeHits = matchProbes(ctx.probes, pLoc, fn, op);
+                if (probeHits) {
+                  probePreInputs = { loc: pLoc, entries: collectInstrInputEntries(curState, instr) };
+                }
               }
-            } else if (op === OP.UN_OP) {
-              const unOp = instr.operator;
-              if (unOp !== 'typeof' && unOp !== '!' && unOp !== 'void') {
-                canInvoke = !isPrimitiveWorklistVal(D.getReg(curState, instr.operand));
+              ctx.step.preservedOpaqueDynKey = null;
+              let canInvoke = false;
+              if (mayHaveSliceBudget) {
+                if (op === OP.CALL) {
+                  if (!pureZeroTrapChecked) {
+                    isPureZeroTrapCall = isPureZeroTrapCallInstr(curState, instr);
+                  }
+                  canInvoke = !isPureZeroTrapCall;
+                } else if (op === OP.NEW || op === OP.EVAL || op === OP.AWAIT ||
+                    op === OP.FOR_OF_INIT || op === OP.FOR_OF_NEXT || op === OP.SPREAD) {
+                  canInvoke = true;
+                } else if (op === OP.GET_PROP || op === OP.GET_INDEX) {
+                  canInvoke = propOpMayInvokeUserCode(ctx, curState, D.getReg(curState, instr.object), false);
+                } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
+                    op === OP.DELETE_PROP || op === OP.DELETE_INDEX) {
+                  canInvoke = propOpMayInvokeUserCode(ctx, curState, D.getReg(curState, instr.object), true);
+                } else if (op === OP.BIN_OP) {
+                  const binOp = instr.operator;
+                  if (binOp !== '===' && binOp !== '!==' && binOp !== '&&' && binOp !== '||' && binOp !== '??') {
+                    canInvoke = !isPrimitiveWorklistVal(D.getReg(curState, instr.left)) ||
+                      !isPrimitiveWorklistVal(D.getReg(curState, instr.right));
+                  }
+                } else if (op === OP.UN_OP) {
+                  const unOp = instr.operator;
+                  if (unOp !== 'typeof' && unOp !== '!' && unOp !== 'void') {
+                    canInvoke = !isPrimitiveWorklistVal(D.getReg(curState, instr.operand));
+                  }
+                } else if (op === OP.IN || op === OP.INSTANCEOF) {
+                  canInvoke = true;
+                }
               }
-            } else if (op === OP.IN || op === OP.INSTANCEOF) {
-              canInvoke = true;
-            }
-          }
-          let canArmChild = false;
-          if (canInvoke && ctx.walk.inRecPass1 === 0 && pending.length > 0 && !(outerSliceNow && outerSliceNow.isChildSlice)) {
-            let outerSliceActive = false;
-            if (outerSliceNow) {
-              const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
-              for (let sc = outerSliceNow; sc; sc = sc.parent) {
-                if (!sc.onlyWhenCallbacks || hasCbs) { outerSliceActive = true; break; }
+              let canArmChild = false;
+              if (canInvoke && ctx.walk.inRecPass1 === 0 && pending.length > 0 && !(outerSliceNow && outerSliceNow.isChildSlice)) {
+                let outerSliceActive = false;
+                if (outerSliceNow) {
+                  const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
+                  for (let sc = outerSliceNow; sc; sc = sc.parent) {
+                    if (!sc.onlyWhenCallbacks || hasCbs) { outerSliceActive = true; break; }
+                  }
+                }
+                if ((outerSliceActive || budget !== null) &&
+                    this.hasPendingSibling(curWave, topoLevel.get(blockId) || 0, null, blockId)) {
+                  canArmChild = true;
+                }
               }
-            }
-            if ((outerSliceActive || budget !== null) &&
-                hasPendingSibling(curWave, topoLevel.get(blockId) || 0, null, blockId)) {
-              canArmChild = true;
-            }
-          }
-          const shouldArmChild = canInvoke && canArmChild;
-          const needPreSnap = canInvoke && (hasOuterSlice || shouldArmChild);
-          savedPreInstrState = null;
-          childSlice = null;
-          if (needPreSnap) {
-            savedPreInstrState = D.freezeState(curState);
-            curState = D.unfreezeState(savedPreInstrState);
-          }
-          prevHeap = curState.heap;
-          if (shouldArmChild) {
-            let childRemaining = null;
-            let childDeadlineMs = null;
-            let childInitLimit = null;
-            if (outerSliceNow && outerSliceNow.remaining != null) {
-              const initSteps = Math.max(INITIAL_CALL_SLICE_STEPS, Math.floor(outerSliceNow.remaining * 0.25));
-              const baseSteps = blockSliceSteps.get(bKey) || initSteps;
-              childRemaining = Math.min(baseSteps, Math.max(32, outerSliceNow.remaining >> 1));
-              childInitLimit = childRemaining;
-            } else if (budget && budget.stepLimit != null) {
-              const remSteps = Math.max(1, budget.stepLimit - (budget.steps || 0));
-              const initSteps = Math.max(INITIAL_CALL_SLICE_STEPS, Math.floor(remSteps * 0.2));
-              const baseSteps = blockSliceSteps.get(bKey) || initSteps;
-              childRemaining = Math.min(baseSteps, Math.max(32, Math.floor(remSteps * 0.35)));
-              childInitLimit = childRemaining;
-            } else if (budget && budget.deadlineMs != null) {
-              const now = Date.now();
-              const remMs = Math.max(1, budget.deadlineMs - now);
-              const initMs = Math.max(INITIAL_CALL_SLICE_MS, Math.floor(remMs * 0.25));
-              const baseMs = blockSliceMs.get(bKey) || initMs;
-              const sliceMs = Math.min(baseMs, Math.max(INITIAL_CALL_SLICE_MS, Math.floor(remMs * 0.35)));
-              childDeadlineMs = now + sliceMs;
-              childInitLimit = sliceMs;
-            }
-            if (childRemaining != null || childDeadlineMs != null) {
-              childSlice = {
-                remaining: childRemaining,
-                hit: false,
-                deadlineMs: childDeadlineMs,
-                initLimit: childInitLimit,
-                totalStepLimit: null,
-                onlyWhenCallbacks: false,
-                isChildSlice: true,
-                parent: outerSliceNow,
-              };
-              ctx.walk.activeSlice = childSlice;
-            }
-          }
-          const savedResumeIn = ctx.walk.resumeCallIn;
-          const savedResumeOut = ctx.walk.resumeCallOut;
-          ctx.walk.resumeCallIn = (ii === resumeIi && ai === resumeAi && resumeNestedCall) ? resumeNestedCall : null;
-          ctx.walk.resumeCallOut = null;
-          emittedResume = null;
-          let stepRes;
-          let iHandedOff = false;
-          try {
-            stepRes = applyInstruction(ctx, curState, instr);
-            if (stepRes && typeof stepRes.then === 'function') {
-              iHandedOff = true;
-              bHandedOff = true;
-              const pauseObj = {
-                done: false,
-                kind: 'instr',
-                promise: stepRes,
-                resolved: null,
-                emittedResume: null,
-                finishApplyFinally: () => {
-                  pauseObj.emittedResume = ctx.walk.resumeCallOut;
+              const shouldArmChild = canInvoke && canArmChild;
+              const needPreSnap = canInvoke && (hasOuterSlice || shouldArmChild);
+              savedPreInstrState = null;
+              childSlice = null;
+              if (needPreSnap) {
+                savedPreInstrState = D.freezeState(curState);
+                curState = D.unfreezeState(savedPreInstrState);
+              }
+              prevHeap = curState.heap;
+              if (shouldArmChild) {
+                let childRemaining = null;
+                let childDeadlineMs = null;
+                let childInitLimit = null;
+                if (outerSliceNow && outerSliceNow.remaining != null) {
+                  const initSteps = Math.max(INITIAL_CALL_SLICE_STEPS, Math.floor(outerSliceNow.remaining * 0.25));
+                  const baseSteps = (this.blockSliceSteps && this.blockSliceSteps.get(bKey)) || initSteps;
+                  childRemaining = Math.min(baseSteps, Math.max(32, outerSliceNow.remaining >> 1));
+                  childInitLimit = childRemaining;
+                } else if (budget && budget.stepLimit != null) {
+                  const remSteps = Math.max(1, budget.stepLimit - (budget.steps || 0));
+                  const initSteps = Math.max(INITIAL_CALL_SLICE_STEPS, Math.floor(remSteps * 0.2));
+                  const baseSteps = (this.blockSliceSteps && this.blockSliceSteps.get(bKey)) || initSteps;
+                  childRemaining = Math.min(baseSteps, Math.max(32, Math.floor(remSteps * 0.35)));
+                  childInitLimit = childRemaining;
+                } else if (budget && budget.deadlineMs != null) {
+                  const now = Date.now();
+                  const remMs = Math.max(1, budget.deadlineMs - now);
+                  const initMs = Math.max(INITIAL_CALL_SLICE_MS, Math.floor(remMs * 0.25));
+                  const baseMs = (this.blockSliceMs && this.blockSliceMs.get(bKey)) || initMs;
+                  const sliceMs = Math.min(baseMs, Math.max(INITIAL_CALL_SLICE_MS, Math.floor(remMs * 0.35)));
+                  childDeadlineMs = now + sliceMs;
+                  childInitLimit = sliceMs;
+                }
+                if (childRemaining != null || childDeadlineMs != null) {
+                  childSlice = {
+                    remaining: childRemaining,
+                    hit: false,
+                    deadlineMs: childDeadlineMs,
+                    initLimit: childInitLimit,
+                    totalStepLimit: null,
+                    onlyWhenCallbacks: false,
+                    isChildSlice: true,
+                    parent: outerSliceNow,
+                  };
+                  ctx.walk.activeSlice = childSlice;
+                }
+              }
+              const savedResumeIn = ctx.walk.resumeCallIn;
+              const savedResumeOut = ctx.walk.resumeCallOut;
+              ctx.walk.resumeCallIn = (ii === resumeIi && ai === resumeAi && resumeNestedCall) ? resumeNestedCall : null;
+              ctx.walk.resumeCallOut = null;
+              emittedResume = null;
+              let stepRes;
+              let iHandedOff = false;
+              try {
+                stepRes = applyInstruction(ctx, curState, instr);
+                if (stepRes && typeof stepRes.then === 'function') {
+                  iHandedOff = true;
+                  bHandedOff = true;
+                  if (!activeStates) {
+                    activeStates = [{ state: curState, instrThrew: singleThrew, threwRoutedToCheck: singleRouted }];
+                  }
+                  return {
+                    kind: 'instr',
+                    promise: stepRes,
+                    resolved: null,
+                    emittedResume: null,
+                    savedResumeIn,
+                    savedResumeOut,
+                    bCtx: {
+                      blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState,
+                      prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey,
+                      bKey, maxIntraBlockSplits, activeStates, prevCallSplitStates, prevCtrlTaint, blockCtrlLabels,
+                      widenGen: this.currentWidenGen,
+                    },
+                    ii, ai, nextActive,
+                    wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements,
+                    outerSliceNow, op, opaqueWriteRisk, userInvokeBefore,
+                    probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap,
+                  };
+                }
+                curState = stepRes;
+              } finally {
+                if (!iHandedOff) {
+                  emittedResume = ctx.walk.resumeCallOut;
                   ctx.walk.resumeCallIn = savedResumeIn;
                   ctx.walk.resumeCallOut = savedResumeOut;
                   if (childSlice) ctx.walk.activeSlice = outerSliceNow;
-                },
-                restoreBlockFrame,
-                bCtx: {
-                  blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState,
-                  prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey,
-                  bKey, maxIntraBlockSplits, activeStates, prevCallSplitStates, prevCtrlTaint, blockCtrlLabels,
-                  widenGen: currentWidenGen,
-                },
-                ii, ai, nextActive,
-                wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements,
-                outerSliceNow, op, opaqueWriteRisk, userInvokeBefore,
-                probeHits, probePreInputs, savedPreInstrState, childSlice, prevHeap,
-              };
-              return pauseObj;
-            }
-            curState = stepRes;
-          } finally {
-            if (!iHandedOff) {
-              emittedResume = ctx.walk.resumeCallOut;
-              ctx.walk.resumeCallIn = savedResumeIn;
-              ctx.walk.resumeCallOut = savedResumeOut;
-              if (childSlice) ctx.walk.activeSlice = outerSliceNow;
-            }
-          }
-              }
-          if (ctx.step.instrSliced) {
-            ctx.step.instrSliced = false;
-            ctx.step.instrThrew = false;
-            ctx.step.callSplitStates = null;
-            ctx.step.preservedOpaqueDynKey = null;
-            entry.state = savedPreInstrState || D.freezeState(entry.state);
-            for (let fi = 0; fi < activeStates.length; fi++) {
-              if (activeStates[fi] && activeStates[fi].state) {
-                activeStates[fi].state = D.freezeState(activeStates[fi].state);
-              }
-            }
-            if (nextActive) {
-              for (let fi = 0; fi < nextActive.length; fi++) {
-                if (nextActive[fi] && nextActive[fi].state) {
-                  nextActive[fi].state = D.freezeState(nextActive[fi].state);
                 }
               }
             }
-            const outerHit = isSliceHit(outerSliceNow);
-            const bumpedWave = !!(childSlice && childSlice.hit && !outerHit);
-            if (bumpedWave) {
-              if (childSlice.remaining != null) {
-                const prevLim = blockSliceSteps.get(bKey) || childSlice.initLimit || INITIAL_CALL_SLICE_STEPS;
-                blockSliceSteps.set(bKey, Math.min(1 << 24, prevLim * 4));
-              }
-              if (childSlice.deadlineMs != null) {
-                const prevMs = blockSliceMs.get(bKey) || childSlice.initLimit || INITIAL_CALL_SLICE_MS;
-                blockSliceMs.set(bKey, Math.min(1 << 24, prevMs * 4));
-              }
-            }
-            const nextWave = bumpedWave ? (curWave + 1) : curWave;
-            if (bumpedWave && blkHdrs) {
-              for (let hi = 0; hi < blkHdrs.length; hi++) {
-                const h = blkHdrs[hi];
-                let q = loopQuantum.get(h);
-                if (!q) { q = { wave: 0, passes: 0, steps: 0 }; loopQuantum.set(h, q); }
-                if (nextWave > q.wave) q.wave = nextWave;
-              }
-            }
-            const rawPreSnapHeap = savedPreInstrState ? D.overlayWithoutReadLog(savedPreInstrState.heap) : null;
-            const preSnapTrie = rawPreSnapHeap ? D.overlayFreeze(rawPreSnapHeap)._trie : undefined;
-            const expectedResumeTrie = emittedResume
-              ? (emittedResume.outerPreHeapTrie !== undefined ? emittedResume.outerPreHeapTrie : emittedResume.callerPreHeapTrie)
-              : undefined;
-            const canAttachResume = !!(
-              emittedResume &&
-              emittedResume.instrId === instr._id &&
-              emittedResume.userInvokeStart === userInvokeBefore + 1 &&
-              preSnapTrie !== undefined &&
-              expectedResumeTrie === preSnapTrie
-            );
-            suspendedBlocks.set(bKey, {
-              ii, ai, activeStates, nextActive,
-              nestedResume: canAttachResume ? emittedResume : null,
-            });
-            repushItem(blockId, variantIdx, nextWave, curItemKey, curWaitLoopHdr, bumpedWave ? null : curSeq);
-            blockSuspended = true;
-            break;
-          }
-          const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
-            ? ctx.step.preservedOpaqueDynKey
-            : null;
-          ctx.step.preservedOpaqueDynKey = null;
-          const splits = ctx.step.callSplitStates;
-          ctx.step.callSplitStates = null;
-          if (ctx.taintEnabled !== false) {
-            if (splits && splits.length >= 2) {
-              for (let si = 0; si < splits.length; si++) {
-                recordInstrTaintSite(ctx, module, fn.id, blockId, splits[si], instr, blockCtrlLabels);
-              }
-            } else {
-              recordInstrTaintSite(ctx, module, fn.id, blockId, curState, instr, blockCtrlLabels);
-            }
-          }
-          if (ctx.profiler && instr.dest != null) {
-            const checkOriginState = (st) => {
-              if (!st) return;
-              const resVal = D.getReg(st, instr.dest);
-              if (!valueHasUntaggedOpaque(resVal)) return;
-              const inEntries = collectInstrInputEntries(st, instr);
-              for (let ei = 0; ei < inEntries.length; ei++) {
-                if (valueHasUntaggedOpaque(inEntries[ei].value)) return;
-              }
-              const oLoc = (module.sourceMap && instr._id != null && module.sourceMap.get(instr._id)) ||
-                { file: module.name, line: 0, col: 0, pos: 0 };
-              const summaries = summarizeInstrExtras(instr);
-              for (let ei = 0; ei < inEntries.length; ei++) {
-                summaries.push(inEntries[ei].label + '=' + summarizeProfileValue(inEntries[ei].value, 8));
-              }
-              profilerRecordOpaqueOrigin(ctx.profiler, oLoc, fn, blockId, instr.op, resVal, summaries);
-            };
-            if (splits && splits.length >= 2) {
-              for (let si = 0; si < splits.length; si++) checkOriginState(splits[si]);
-            } else {
-              checkOriginState(curState);
-            }
-          }
-          if (probeHits && probePreInputs) {
-            const projInputs = Object.create(null);
-            const inputSummaries = summarizeInstrExtras(instr);
-            for (let ei = 0; ei < probePreInputs.entries.length; ei++) {
-              const e = probePreInputs.entries[ei];
-              projInputs[e.label] = ValueView.projectValue(e.value);
-              inputSummaries.push(e.label + '=' + summarizeProfileValue(e.value, 10));
-            }
-            const resVal = instr.dest != null
-              ? ((splits && splits.length >= 2)
-                ? splits.reduce((acc, sp) => {
-                    const sv = sp ? D.getReg(sp, instr.dest) : null;
-                    return sv ? (acc ? D.join(acc, sv, ctx.typeDB) : sv) : acc;
-                  }, null)
-                : (curState ? D.getReg(curState, instr.dest) : null))
-              : null;
-            recordProbeObservation(ctx.probes, probeHits, ctx, probePreInputs.loc, fn, blockId, {
-              kind: 'instr',
-              op: instr.op,
-              inputs: Object.freeze(projInputs),
-              inputSummaries: Object.freeze(inputSummaries),
-              result: resVal ? ValueView.projectValue(resVal) : null,
-              resultSummary: resVal ? summarizeProfileValue(resVal, 12) : null,
-            });
-          }
-          if (!dropRefinements && ctx.gens.refinedObj &&
-              ((curState && heapDiffersFromSnapshot(curState.heap, prevHeap)) ||
-               (splits && splits.some(s => s && heapDiffersFromSnapshot(s.heap, prevHeap))))) {
-            dropRefinements = true;
-          }
-          if (dropRefinements && (ctx.epochs.mutCount || 0) === mutCountBefore) ctx.epochs.mutCount = mutCountBefore + 1;
-          const postMutated = (ctx.epochs.mutSeq || 0) !== mutSeqBefore || (ctx.epochs.mutCount || 0) !== mutCountBefore;
-          const finalizeStep = (st) => {
-            if (universalGuardLoopOfBlock.has(blockId) && st && heapDiffersFromSnapshot(st.heap, prevHeap)) {
-              const hdrs = universalGuardLoopOfBlock.get(blockId);
-              for (let hi = 0; hi < hdrs.length; hi++) {
-                const h = hdrs[hi];
-                if (loopHadOpaqueCall.has(h)) continue;
-                const em = loopEntryArrCells.get(h);
-                if (!em) continue;
-                for (const oid of em.keys()) {
-                  if (D.overlayGetRaw(st.heap, oid) !== D.overlayGetRaw(prevHeap, oid)) {
-                    loopHadOpaqueCall.add(h);
-                    break;
+
+            if (ctx.step.instrSliced) {
+              ctx.step.instrSliced = false;
+              ctx.step.instrThrew = false;
+              ctx.step.callSplitStates = null;
+              ctx.step.preservedOpaqueDynKey = null;
+              if (!activeStates) {
+                activeStates = [{
+                  state: savedPreInstrState || D.freezeState(singleState),
+                  instrThrew: singleThrew,
+                  threwRoutedToCheck: singleRouted,
+                }];
+              } else {
+                entry.state = savedPreInstrState || D.freezeState(entry.state);
+                for (let fi = 0; fi < activeStates.length; fi++) {
+                  if (activeStates[fi] && activeStates[fi].state) {
+                    activeStates[fi].state = D.freezeState(activeStates[fi].state);
                   }
                 }
               }
+              if (nextActive) {
+                for (let fi = 0; fi < nextActive.length; fi++) {
+                  if (nextActive[fi] && nextActive[fi].state) {
+                    nextActive[fi].state = D.freezeState(nextActive[fi].state);
+                  }
+                }
+              }
+              const outerHit = isSliceHit(outerSliceNow);
+              const bumpedWave = !!(childSlice && childSlice.hit && !outerHit);
+              if (bumpedWave) {
+                if (childSlice.remaining != null) {
+                  if (!this.blockSliceSteps) this.blockSliceSteps = new Map();
+                  const prevLim = this.blockSliceSteps.get(bKey) || childSlice.initLimit || INITIAL_CALL_SLICE_STEPS;
+                  this.blockSliceSteps.set(bKey, Math.min(1 << 24, prevLim * 4));
+                }
+                if (childSlice.deadlineMs != null) {
+                  if (!this.blockSliceMs) this.blockSliceMs = new Map();
+                  const prevMs = this.blockSliceMs.get(bKey) || childSlice.initLimit || INITIAL_CALL_SLICE_MS;
+                  this.blockSliceMs.set(bKey, Math.min(1 << 24, prevMs * 4));
+                }
+              }
+              const nextWave = bumpedWave ? (curWave + 1) : curWave;
+              if (bumpedWave && blkHdrs) {
+                if (!this.loopQuantum) this.loopQuantum = new Map();
+                for (let hi = 0; hi < blkHdrs.length; hi++) {
+                  const h = blkHdrs[hi];
+                  let q = this.loopQuantum.get(h);
+                  if (!q) { q = { wave: 0, passes: 0, steps: 0 }; this.loopQuantum.set(h, q); }
+                  if (nextWave > q.wave) q.wave = nextWave;
+                }
+              }
+              const rawPreSnapHeap = savedPreInstrState ? D.overlayWithoutReadLog(savedPreInstrState.heap) : null;
+              const preSnapTrie = rawPreSnapHeap ? D.overlayFreeze(rawPreSnapHeap)._trie : undefined;
+              const expectedResumeTrie = emittedResume
+                ? (emittedResume.outerPreHeapTrie !== undefined ? emittedResume.outerPreHeapTrie : emittedResume.callerPreHeapTrie)
+                : undefined;
+              const canAttachResume = !!(
+                emittedResume &&
+                emittedResume.instrId === instr._id &&
+                emittedResume.userInvokeStart === userInvokeBefore + 1 &&
+                preSnapTrie !== undefined &&
+                expectedResumeTrie === preSnapTrie
+              );
+              if (!this.suspendedBlocks) this.suspendedBlocks = new Map();
+              this.suspendedBlocks.set(bKey, {
+                ii, ai, activeStates, nextActive,
+                nestedResume: canAttachResume ? emittedResume : null,
+              });
+              this.repushItem(blockId, variantIdx, nextWave, curItemKey, curWaitLoopHdr, bumpedWave ? null : curSeq);
+              blockSuspended = true;
+              break;
             }
-            let out = st;
-            if (out && out.dynIdx) {
-              const dynRisk = opaqueWriteRisk ||
-                (ctx.epochs.userInvoke || 0) !== userInvokeBefore ||
-                (!curState.dynIdx && (op === OP.NEW || op === OP.YIELD ||
-                  (op === OP.CALL && !isPureZeroTrapCallInstr(curState, instr))));
-              if (dynRisk) out = D.dropOpaqueDynIdx(out, preservedOpaqueDynKey);
+
+            const preservedOpaqueDynKey = ((ctx.epochs.userInvoke || 0) === userInvokeBefore)
+              ? ctx.step.preservedOpaqueDynKey
+              : null;
+            ctx.step.preservedOpaqueDynKey = null;
+            const splits = ctx.step.callSplitStates;
+            ctx.step.callSplitStates = null;
+            if (ctx.taintEnabled !== false) {
+              if (splits && splits.length >= 2) {
+                for (let si = 0; si < splits.length; si++) {
+                  recordInstrTaintSite(ctx, module, fn.id, blockId, splits[si], instr, blockCtrlLabels);
+                }
+              } else {
+                recordInstrTaintSite(ctx, module, fn.id, blockId, curState, instr, blockCtrlLabels);
+              }
             }
-            if (charScannerTailSlices.size > 0 && instr.dest != null && charScannerTailSlices.has(instr._id)) {
-              const tailInfo = charScannerTailSlices.get(instr._id);
-              const curT = D.getReg(out, tailInfo.cursorReg);
-              if (curT && curT.sanitizedFor && curT.sanitizedFor.size > 0) {
-                const resV = D.getReg(out, instr.dest);
-                if (resV && resV.kind !== D.V.BOTTOM) {
-                  const tailFacts = TF.closeAtom(curT.sanitizedFor);
-                  const updated = D.disjunctMap(resV, (vv) => {
-                    if (!vv || !TF.isLabelled(vv)) return vv;
-                    return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            if (ctx.profiler && instr.dest != null) {
+              if (splits && splits.length >= 2) {
+                for (let si = 0; si < splits.length; si++) this._recordOpaqueOriginForState(splits[si], blockId, instr);
+              } else {
+                this._recordOpaqueOriginForState(curState, blockId, instr);
+              }
+            }
+            if (probeHits && probePreInputs) {
+              const projInputs = Object.create(null);
+              const inputSummaries = summarizeInstrExtras(instr);
+              for (let ei = 0; ei < probePreInputs.entries.length; ei++) {
+                const e = probePreInputs.entries[ei];
+                projInputs[e.label] = ValueView.projectValue(e.value);
+                inputSummaries.push(e.label + '=' + summarizeProfileValue(e.value, 10));
+              }
+              const resVal = instr.dest != null
+                ? ((splits && splits.length >= 2)
+                  ? splits.reduce((acc, sp) => {
+                      const sv = sp ? D.getReg(sp, instr.dest) : null;
+                      return sv ? (acc ? D.join(acc, sv, ctx.typeDB) : sv) : acc;
+                    }, null)
+                  : (curState ? D.getReg(curState, instr.dest) : null))
+                : null;
+              recordProbeObservation(ctx.probes, probeHits, ctx, probePreInputs.loc, fn, blockId, {
+                kind: 'instr',
+                op: instr.op,
+                inputs: Object.freeze(projInputs),
+                inputSummaries: Object.freeze(inputSummaries),
+                result: resVal ? ValueView.projectValue(resVal) : null,
+                resultSummary: resVal ? summarizeProfileValue(resVal, 12) : null,
+              });
+            }
+            if (!dropRefinements && ctx.gens.refinedObj &&
+                ((curState && heapDiffersFromSnapshot(curState.heap, prevHeap)) ||
+                 (splits && splits.some(s => s && heapDiffersFromSnapshot(s.heap, prevHeap))))) {
+              dropRefinements = true;
+            }
+            if (dropRefinements && (ctx.epochs.mutCount || 0) === mutCountBefore) ctx.epochs.mutCount = mutCountBefore + 1;
+            const postMutated = (ctx.epochs.mutSeq || 0) !== mutSeqBefore || (ctx.epochs.mutCount || 0) !== mutCountBefore;
+
+            if (splits && splits.length >= 2) {
+              ctx.step.instrThrew = false;
+              const curLiveCount = (nextActive ? nextActive.length : ai) + (nActive - ai - 1);
+              if (curLiveCount + splits.length <= maxIntraBlockSplits) {
+                if (!nextActive) nextActive = activeStates ? activeStates.slice(0, ai) : [];
+                for (let si = 0; si < splits.length; si++) {
+                  let sp = this._finalizeStep(splits[si], blockId, instr, op, curState, prevHeap, opaqueWriteRisk, userInvokeBefore, preservedOpaqueDynKey, postMutated, mutSeqBefore);
+                  const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
+                  let routedToCheck = false;
+                  if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
+                    sp = applyInstruction(ctx, sp, lastInstr);
+                    routedToCheck = true;
+                  }
+                  nextActive.push({
+                    state: D.unfreezeState(sp),
+                    instrThrew: splitThrew,
+                    threwRoutedToCheck: routedToCheck,
                   });
-                  if (updated !== resV) out = D.setReg(out, instr.dest, updated);
+                }
+              } else {
+                const classes = [null, null, null];
+                const counts = [0, 0, 0];
+                for (let si = 0; si < splits.length; si++) {
+                  let sp = this._finalizeStep(splits[si], blockId, instr, op, curState, prevHeap, opaqueWriteRisk, userInvokeBefore, preservedOpaqueDynKey, postMutated, mutSeqBefore);
+                  const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
+                  let routedToCheck = false;
+                  if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
+                    sp = applyInstruction(ctx, sp, lastInstr);
+                    routedToCheck = true;
+                  }
+                  const fsp = D.freezeState(sp);
+                  const cls = !splitThrew ? 0 : (routedToCheck ? 1 : 2);
+                  counts[cls]++;
+                  if (!classes[cls]) {
+                    classes[cls] = fsp;
+                  } else {
+                    classes[cls] = ctx.step.inLoopBlock
+                      ? D.widenStates(classes[cls], fsp, { typeDB })
+                      : D.joinStates(classes[cls], fsp, typeDB);
+                  }
+                }
+                let foldAId = null;
+                if ((counts[0] > 1 || counts[1] > 1 || counts[2] > 1) && ctx.assumptions) {
+                  const foldLoc = (instr && module.sourceMap.get(instr._id)) ||
+                    { file: module.name || '<input>', line: 0, col: 0, pos: 0 };
+                  const foldA = ctx.assumptions.raise(
+                    REASONS.LOOP_WIDENING,
+                    'block ' + blockId + ' reached MAX_BLOCK_VARIANTS (' + BOUNDS.MAX_BLOCK_VARIANTS +
+                      '); sequential call splits coalesced conservatively in place',
+                    foldLoc
+                  );
+                  foldAId = foldA.id;
+                }
+                const foldedEntries = [];
+                for (let cls = 0; cls < 3; cls++) {
+                  let st = classes[cls];
+                  if (!st) continue;
+                  if (counts[cls] > 1 && foldAId && (!st.assumptionIds || st.assumptionIds.indexOf(foldAId) < 0)) {
+                    st = D.deriveState(st, {
+                      assumptionIds: Object.freeze((st.assumptionIds || []).concat([foldAId])),
+                    });
+                  }
+                  foldedEntries.push({
+                    state: D.unfreezeState(st),
+                    instrThrew: cls !== 0,
+                    threwRoutedToCheck: cls === 1,
+                  });
+                }
+                if (foldedEntries.length === 1 && !nextActive) {
+                  if (entry) {
+                    entry.state = foldedEntries[0].state;
+                    entry.instrThrew = foldedEntries[0].instrThrew;
+                    entry.threwRoutedToCheck = foldedEntries[0].threwRoutedToCheck;
+                  } else {
+                    singleState = foldedEntries[0].state;
+                    singleThrew = foldedEntries[0].instrThrew;
+                    singleRouted = foldedEntries[0].threwRoutedToCheck;
+                  }
+                } else {
+                  if (!nextActive) nextActive = activeStates ? activeStates.slice(0, ai) : [];
+                  for (let fi = 0; fi < foldedEntries.length; fi++) {
+                    nextActive.push(foldedEntries[fi]);
+                  }
                 }
               }
-            }
-            if (postMutated) {
-              if (ctx.gens.hasRefinements) out = stripRefinedProps(out);
-              if ((ctx.epochs.mutSeq || 0) !== mutSeqBefore) {
-                out = D.withMutationEpoch(out, instr._id);
+            } else if (ctx.step.instrThrew) {
+              ctx.step.instrThrew = false;
+              curState = this._finalizeStep(curState, blockId, instr, op, curState, prevHeap, opaqueWriteRisk, userInvokeBefore, preservedOpaqueDynKey, postMutated, mutSeqBefore);
+              let routed = false;
+              if (hasTrailingThrowCheck && ii < instrs.length - 1) {
+                curState = applyInstruction(ctx, curState, lastInstr);
+                routed = true;
               }
-            }
-            return out;
-          };
-          if (splits && splits.length >= 2) {
-            ctx.step.instrThrew = false;
-            const curLiveCount = (nextActive ? nextActive.length : ai) + (activeStates.length - ai - 1);
-            if (curLiveCount + splits.length <= maxIntraBlockSplits) {
-              if (!nextActive) nextActive = activeStates.slice(0, ai);
-              for (let si = 0; si < splits.length; si++) {
-                let sp = finalizeStep(splits[si]);
-                const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
-                let routedToCheck = false;
-                if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  sp = applyInstruction(ctx, sp, lastInstr);
-                  routedToCheck = true;
-                }
-                nextActive.push({
-                  state: D.unfreezeState(sp),
-                  instrThrew: splitThrew,
-                  threwRoutedToCheck: routedToCheck,
-                });
+              if (entry) {
+                entry.instrThrew = true;
+                if (routed) entry.threwRoutedToCheck = true;
+                entry.state = curState;
+                if (nextActive) nextActive.push(entry);
+              } else {
+                singleThrew = true;
+                singleRouted = routed;
+                singleState = curState;
               }
             } else {
-              // Sequential splitting calls inside one basic block would otherwise
-              // multiply `activeStates` as 2^K. Fold excess splits per throw-class
-              // right at the call site and record the MAX_BLOCK_VARIANTS widening
-              // assumption on the folded state(s).
-              const classes = [null, null, null]; // 0: normal, 1: threwRouted, 2: threwUncaught
-              const counts = [0, 0, 0];
-              for (let si = 0; si < splits.length; si++) {
-                let sp = finalizeStep(splits[si]);
-                const splitThrew = !wasDefiniteThrow && D.isDefiniteThrow(sp);
-                let routedToCheck = false;
-                if (splitThrew && hasTrailingThrowCheck && ii < instrs.length - 1) {
-                  sp = applyInstruction(ctx, sp, lastInstr);
-                  routedToCheck = true;
-                }
-                const fsp = D.freezeState(sp);
-                const cls = !splitThrew ? 0 : (routedToCheck ? 1 : 2);
-                counts[cls]++;
-                if (!classes[cls]) {
-                  classes[cls] = fsp;
-                } else {
-                  classes[cls] = ctx.step.inLoopBlock
-                    ? D.widenStates(classes[cls], fsp, { typeDB })
-                    : D.joinStates(classes[cls], fsp, typeDB);
-                }
-              }
-              let foldAId = null;
-              if ((counts[0] > 1 || counts[1] > 1 || counts[2] > 1) && ctx.assumptions) {
-                const foldLoc = (instr && module.sourceMap.get(instr._id)) ||
-                  { file: module.name || '<input>', line: 0, col: 0, pos: 0 };
-                const foldA = ctx.assumptions.raise(
-                  REASONS.LOOP_WIDENING,
-                  'block ' + blockId + ' reached MAX_BLOCK_VARIANTS (' + BOUNDS.MAX_BLOCK_VARIANTS +
-                    '); sequential call splits coalesced conservatively in place',
-                  foldLoc
-                );
-                foldAId = foldA.id;
-              }
-              const foldedEntries = [];
-              for (let cls = 0; cls < 3; cls++) {
-                let st = classes[cls];
-                if (!st) continue;
-                if (counts[cls] > 1 && foldAId && (!st.assumptionIds || st.assumptionIds.indexOf(foldAId) < 0)) {
-                  st = D.deriveState(st, {
-                    assumptionIds: Object.freeze((st.assumptionIds || []).concat([foldAId])),
-                  });
-                }
-                foldedEntries.push({
-                  state: D.unfreezeState(st),
-                  instrThrew: cls !== 0,
-                  threwRoutedToCheck: cls === 1,
-                });
-              }
-              if (foldedEntries.length === 1 && !nextActive) {
-                entry.state = foldedEntries[0].state;
-                entry.instrThrew = foldedEntries[0].instrThrew;
-                entry.threwRoutedToCheck = foldedEntries[0].threwRoutedToCheck;
+              const finState = this._finalizeStep(curState, blockId, instr, op, curState, prevHeap, opaqueWriteRisk, userInvokeBefore, preservedOpaqueDynKey, postMutated, mutSeqBefore);
+              if (entry) {
+                entry.state = finState;
+                if (nextActive) nextActive.push(entry);
               } else {
-                if (!nextActive) nextActive = activeStates.slice(0, ai);
-                for (let fi = 0; fi < foldedEntries.length; fi++) {
-                  nextActive.push(foldedEntries[fi]);
+                singleState = finState;
+              }
+            }
+          }
+          if (blockSuspended) break;
+          if (nextActive) activeStates = nextActive;
+          else if (!activeStates && singleThrew) break;
+        }
+        if (!blockSuspended) {
+          const matchHooks = charScannerMatchBlocks.size > 0 ? charScannerMatchBlocks.get(blockId) : null;
+          const perIterPairs = blockPerIterSlots ? blockPerIterSlots.get(blockId) : null;
+          if (!activeStates) {
+            if (matchHooks) {
+              for (let mi = 0; mi < matchHooks.length; mi++) {
+                const mh = matchHooks[mi];
+                const rv = D.getReg(singleState, mh.reReg);
+                if (rv && rv.kind !== D.V.BOTTOM) {
+                  let list = this.charScannerRegexes.get(mh.hdrBid);
+                  if (!list) { list = []; this.charScannerRegexes.set(mh.hdrBid, list); }
+                  list.push(rv);
                 }
               }
             }
-          } else if (ctx.step.instrThrew) {
-            ctx.step.instrThrew = false;
-            curState = finalizeStep(curState);
-            entry.instrThrew = true;
-            if (hasTrailingThrowCheck && ii < instrs.length - 1) {
-              curState = applyInstruction(ctx, curState, lastInstr);
-              entry.threwRoutedToCheck = true;
+            if (perIterPairs) {
+              singleState = flushPerIterationSlots(singleState, fn.id, perIterPairs, typeDB, ctx);
             }
-            entry.state = curState;
-            if (nextActive) nextActive.push(entry);
+            singleState = D.freezeState(singleState);
           } else {
-            entry.state = finalizeStep(curState);
-            if (nextActive) nextActive.push(entry);
-          }
-        }
-        if (blockSuspended) break;
-        if (nextActive) activeStates = nextActive;
-      }
-      if (!blockSuspended) {
-        const matchHooks = charScannerMatchBlocks.size > 0 ? charScannerMatchBlocks.get(blockId) : null;
-        const perIterPairs = blockPerIterSlots ? blockPerIterSlots.get(blockId) : null;
-        for (let ai = 0; ai < activeStates.length; ai++) {
-          if (matchHooks) {
-            for (let mi = 0; mi < matchHooks.length; mi++) {
-              const mh = matchHooks[mi];
-              const rv = D.getReg(activeStates[ai].state, mh.reReg);
-              if (rv && rv.kind !== D.V.BOTTOM) {
-                let list = charScannerRegexes.get(mh.hdrBid);
-                if (!list) { list = []; charScannerRegexes.set(mh.hdrBid, list); }
-                list.push(rv);
+            for (let ai = 0; ai < activeStates.length; ai++) {
+              if (matchHooks) {
+                for (let mi = 0; mi < matchHooks.length; mi++) {
+                  const mh = matchHooks[mi];
+                  const rv = D.getReg(activeStates[ai].state, mh.reReg);
+                  if (rv && rv.kind !== D.V.BOTTOM) {
+                    let list = this.charScannerRegexes.get(mh.hdrBid);
+                    if (!list) { list = []; this.charScannerRegexes.set(mh.hdrBid, list); }
+                    list.push(rv);
+                  }
+                }
               }
+              if (perIterPairs) {
+                activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB, ctx);
+              }
+              activeStates[ai].state = D.freezeState(activeStates[ai].state);
             }
           }
-          if (perIterPairs) {
-            activeStates[ai].state = flushPerIterationSlots(activeStates[ai].state, fn.id, perIterPairs, typeDB, ctx);
-          }
-          activeStates[ai].state = D.freezeState(activeStates[ai].state);
         }
-      }
-    } finally {
-      if (!bHandedOff) restoreBlockFrame();
-    }
-
-    if (blockSuspended) continue;
-
-    const liveOut = [];
-    for (let ai = 0; ai < activeStates.length; ai++) {
-      const entry = activeStates[ai];
-      if (entry.instrThrew && !entry.threwRoutedToCheck) {
-        uncaughtThrowStates.push(entry.state);
-        thrownStates.push(entry.state);
-      } else {
-        liveOut.push(entry.state);
-      }
-    }
-    if (liveOut.length === 0) continue;
-    latestState = liveOut[liveOut.length - 1];
-    if (isTopFn) ctx.walk.liveTopState = latestState;
-
-    // Stash the per-variant out-state(s) and entry predecessor tag for exit collection.
-    let outList = variantOutStates.get(blockId);
-    if (!outList) { outList = []; variantOutStates.set(blockId, outList); }
-    outList[variantIdx] = liveOut.length === 1 ? liveOut[0] : liveOut;
-    let fromList = variantOutFrom.get(blockId);
-    if (inState._fromBlock) {
-      if (!fromList) { fromList = []; variantOutFrom.set(blockId, fromList); }
-      fromList[variantIdx] = inState._fromBlock;
-    } else if (fromList) {
-      fromList[variantIdx] = null;
-    }
-
-    // Handle the terminator for each live post-state.
-    const term = block.terminator;
-    if (!term) continue;
-
-    if (liveOut.length >= 2) disableConcreteLoopsForBlock(blockId);
-    const brPause = runTerminators(blockId, inState, term, liveOut, blockCtrlLabels, 0);
-    if (brPause) return brPause;
-      }
-
-      if (sliceHit && !budgetHit && pending.length > 0) {
-        walkRes = {
-          exitState: entryState,
-          exitVariants: [],
-          thrownStates: [],
-          blockVariants,
-          takenEdges: buildTakenEdgesSet(),
-          returnValue: D.bottom(),
-          partial: false,
-          sliced: true,
-          done: false,
-          liveState: latestState,
-          _actId: actId,
-        };
-        return { done: true, result: walkRes };
-      }
-      walkRes = finalize(budgetHit);
-      return { done: true, result: walkRes };
-    };
-
-    const driveAsync = async (pause) => {
-      try {
-        while (!pause.done) {
-          if (pause.kind === 'abort') {
-            await pause.promise;
-            pause = driveSync(null);
-          } else if (pause.kind === 'instr') {
-            let resolved;
-            let settledOk = false;
-            try {
-              resolved = await pause.promise;
-              settledOk = true;
-            } finally {
-              pause.finishApplyFinally();
-              if (!settledOk) pause.restoreBlockFrame();
-            }
-            pause.resolved = resolved;
-            pause = driveSync(pause);
-          } else if (pause.kind === 'branch') {
-            await pause.promise;
-            pause = driveSync(pause);
-          }
-        }
-        return pause.result;
       } finally {
-        cleanupStep();
+        if (!bHandedOff) {
+          this._restoreBlockFrame(prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey, prevCallSplitStates, prevCtrlTaint);
+        }
       }
-    };
 
-    let handedOffAsync = false;
-    try {
-      const syncOut = driveSync(null);
-      if (syncOut.done) return syncOut.result;
-      handedOffAsync = true;
-      return driveAsync(syncOut);
-    } finally {
-      if (!handedOffAsync) cleanupStep();
+      if (blockSuspended) continue;
+
+      if (!activeStates) {
+        if (singleThrew && !singleRouted) {
+          this.uncaughtThrowStates.push(singleState);
+          this.thrownStates.push(singleState);
+          continue;
+        }
+        this.latestState = singleState;
+        if (isTopFn) ctx.walk.liveTopState = singleState;
+        let outList = variantOutStates.get(blockId);
+        if (!outList) { outList = []; variantOutStates.set(blockId, outList); }
+        outList[variantIdx] = singleState;
+        if (inState._fromBlock) {
+          if (!this.variantOutFrom) this.variantOutFrom = new Map();
+          let fromList = this.variantOutFrom.get(blockId);
+          if (!fromList) { fromList = []; this.variantOutFrom.set(blockId, fromList); }
+          fromList[variantIdx] = inState._fromBlock;
+        } else if (this.variantOutFrom) {
+          const fromList = this.variantOutFrom.get(blockId);
+          if (fromList) fromList[variantIdx] = null;
+        }
+        const term = block.terminator;
+        if (!term) continue;
+        const brPause = this._runSingleTerminator(blockId, inState, term, singleState, blockCtrlLabels);
+        if (brPause) return brPause;
+        continue;
+      }
+
+      const liveOut = [];
+      for (let ai = 0; ai < activeStates.length; ai++) {
+        const entry = activeStates[ai];
+        if (entry.instrThrew && !entry.threwRoutedToCheck) {
+          this.uncaughtThrowStates.push(entry.state);
+          this.thrownStates.push(entry.state);
+        } else {
+          liveOut.push(entry.state);
+        }
+      }
+      if (liveOut.length === 0) continue;
+      this.latestState = liveOut[liveOut.length - 1];
+      if (isTopFn) ctx.walk.liveTopState = this.latestState;
+
+      // Stash the per-variant out-state(s) and entry predecessor tag for exit collection.
+      let outList = variantOutStates.get(blockId);
+      if (!outList) { outList = []; variantOutStates.set(blockId, outList); }
+      outList[variantIdx] = liveOut.length === 1 ? liveOut[0] : liveOut;
+      if (inState._fromBlock) {
+        if (!this.variantOutFrom) this.variantOutFrom = new Map();
+        let fromList = this.variantOutFrom.get(blockId);
+        if (!fromList) { fromList = []; this.variantOutFrom.set(blockId, fromList); }
+        fromList[variantIdx] = inState._fromBlock;
+      } else if (this.variantOutFrom) {
+        const fromList = this.variantOutFrom.get(blockId);
+        if (fromList) fromList[variantIdx] = null;
+      }
+
+      // Handle the terminator for each live post-state.
+      const term = block.terminator;
+      if (!term) continue;
+
+      if (liveOut.length >= 2) this.disableConcreteLoopsForBlock(blockId);
+      const brPause = this._runTerminators(blockId, inState, term, liveOut, blockCtrlLabels, 0);
+      if (brPause) return brPause;
     }
+
+    if (stepCtx.sliceHit && !stepCtx.budgetHit && pending.length > 0) {
+      stepCtx.walkRes = {
+        exitState: this.entryState,
+        exitVariants: [],
+        thrownStates: [],
+        blockVariants,
+        takenEdges: this.buildTakenEdgesSet(),
+        returnValue: D.bottom(),
+        partial: false,
+        sliced: true,
+        done: false,
+        liveState: this.latestState,
+        _actId: this.actId,
+      };
+      return null;
+    }
+    stepCtx.walkRes = this.finalize(stepCtx.budgetHit);
+    return null;
   }
 
-  return {
-    step,
-    finalize,
-    isDone: () => done,
-    getLatestState: () => latestState,
-  };
+  async _driveAsync(stepCtx, pause) {
+    const ctx = this.ctx;
+    try {
+      while (pause !== null) {
+        if (pause.kind === 'abort') {
+          await pause.promise;
+          pause = this._driveSync(stepCtx, null);
+        } else if (pause.kind === 'instr') {
+          let resolved;
+          let settledOk = false;
+          try {
+            resolved = await pause.promise;
+            settledOk = true;
+          } finally {
+            pause.emittedResume = ctx.walk.resumeCallOut;
+            ctx.walk.resumeCallIn = pause.savedResumeIn;
+            ctx.walk.resumeCallOut = pause.savedResumeOut;
+            if (pause.childSlice) ctx.walk.activeSlice = pause.outerSliceNow;
+            if (!settledOk) this._restoreBlockFrameObj(pause.bCtx);
+          }
+          pause.resolved = resolved;
+          pause = this._driveSync(stepCtx, pause);
+        } else if (pause.kind === 'branch') {
+          await pause.promise;
+          pause = this._driveSync(stepCtx, pause);
+        }
+      }
+      return stepCtx.walkRes;
+    } finally {
+      this._cleanupStep(stepCtx);
+    }
+  }
+}
+
+function createWorklistSession(module, fn, initialState, ctx, opts) {
+  return new WorklistSession(module, fn, initialState, ctx, opts);
 }
 
 async function stepWorklistSession(session, sliceOpts) {
@@ -173793,6 +174080,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     inWidenGen = null,
     variantGenList = null,
     onTombstone = null,
+    onTombstoneCtx = null,
   } = opts || {};
   let list = blockVariants.get(blockId);
   if (!list) {
@@ -173802,7 +174090,10 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   const tombstoneSlot = (idx) => {
     list[idx] = null;
     if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
-    if (onTombstone) onTombstone(idx);
+    if (onTombstone) {
+      if (onTombstoneCtx) onTombstone.call(onTombstoneCtx, idx);
+      else onTombstone(idx);
+    }
   };
   const outerExactBucketMatches = (existing, candidate, newOuterLen) => {
     if (outerShrinkCand && newOuterLen !== null) {
