@@ -655,7 +655,8 @@ function buildFpSnapshotsAndPatches(opts) {
     if (rlFull && rlFields && !rlFull.has(rk) && rc &&
         (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
          rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
-         rc.kind === 'Arguments' || rc.kind === 'RegExp') &&
+         rc.kind === 'Arguments' || rc.kind === 'RegExp' ||
+         rc.kind === 'ClosureCell' || rc.kind === 'Event') &&
         !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
       const rFields = rlFields.get(rk);
       let hasWrite = !!((writtenPatch && writtenPatch.has(rk)) || (thrownPatch && thrownPatch.has(rk)));

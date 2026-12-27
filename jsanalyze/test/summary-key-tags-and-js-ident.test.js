@@ -239,6 +239,141 @@ const tests = [
       assert(tr.taintFlows.length >= 1, 'tainted opts.data must reach innerHTML across recursive boolean transitions');
     },
   },
+  {
+    name: 'structural summary simultaneous N-object swap and multi-object mutation preserve exact per-site values and taint isolation',
+    async fn() {
+      const code = `
+        function linkAndSwap(a, b) {
+          const tmp = a.val;
+          a.val = b.val;
+          b.val = tmp;
+          a.peer = b;
+          b.peer = a;
+          return b;
+        }
+        const a1 = { val: 'cleanA1' }, b1 = { val: 'cleanB1' };
+        const r1 = linkAndSwap(a1, b1);
+        const a2 = { val: 'cleanA1' }, b2 = { val: 'cleanB1' };
+        const r2 = linkAndSwap(a2, b2);
+        const a3 = { val: location.hash }, b3 = { val: 'safeB3' };
+        const r3 = linkAndSwap(a3, b3);
+        const a4 = { val: location.search }, b4 = { val: 'safeB3' };
+        const r4 = linkAndSwap(a4, b4);
+
+        // Must NOT leak taint into clean calls or wrong swapped slot:
+        document.getElementById('c1').innerHTML = a1.val + '|' + b1.val + '|' + r1.peer.val;
+        document.getElementById('c2').innerHTML = a2.val + '|' + b2.val + '|' + r2.peer.val;
+        document.getElementById('c3').innerHTML = a3.val;
+        document.getElementById('c4').innerHTML = a4.val;
+        // Must preserve exact swapped taint on b3.val, b4.val, and via peer back-pointer:
+        document.getElementById('v1').innerHTML = r3.val;
+        document.getElementById('v2').innerHTML = a3.peer.val;
+        document.getElementById('v3').innerHTML = r4.val;
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'simultaneous N-object swap must complete cleanly');
+      const structHits = (tr.stats && tr.stats.worklist && tr.stats.worklist.summaryHitKinds && tr.stats.worklist.summaryHitKinds.struct) || 0;
+      assert(structHits >= 1, 'expected at least 1 structural summary hit across distinct swap call sites, got ' + structHits);
+      assertEqual(tr.taintFlows.length, 3, 'exactly v1/v2/v3 must flow (clean calls and unswapped a3/a4 must stay clean)');
+    },
+  },
+  {
+    name: 'structural summary reuses multi-instance V.CLOSURE capturing ClosureCell, CustomEvent, and long >96-char capture lists',
+    async fn() {
+      const code = `
+        function applyAll(list, fn) {
+          for (let i = 0; i < list.length; i++) fn(list[i]);
+        }
+        function makeHook(tag, payload) {
+          let acc = '';
+          const evt = new CustomEvent(tag, { detail: payload });
+          const p1 = 'alpha_long_capture_prefix_01', p2 = 'beta_long_capture_prefix_02', p3 = 'gamma_long_capture_prefix_03';
+          const cb = function(item) {
+            acc = acc + item + ':' + evt.type + ':' + evt.detail + ':' + p1 + p2 + p3;
+          };
+          return { cb, read: function() { return acc; } };
+        }
+        const h1 = makeHook('evt', 'ok');
+        const h2 = makeHook('evt', 'ok');
+        const h3 = makeHook('evt', 'ok');
+        const h4 = makeHook('evt', location.hash);
+        applyAll(['x'], h1.cb);
+        applyAll(['x'], h2.cb);
+        applyAll(['x'], h3.cb);
+        applyAll(['x'], h4.cb);
+        document.getElementById('safe').innerHTML = h1.read() + h2.read() + h3.read();
+        document.getElementById('vuln').innerHTML = h4.read();
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'multi-instance closure/ClosureCell/CustomEvent test must complete cleanly');
+      const structHits = (tr.stats && tr.stats.worklist && tr.stats.worklist.summaryHitKinds && tr.stats.worklist.summaryHitKinds.struct) || 0;
+      assert(structHits >= 1, 'expected structural reuse across multi-instance closures with >96-char captures, got ' + structHits);
+      assertEqual(tr.taintFlows.length, 1, 'only tainted makeHook result must flow to innerHTML');
+    },
+  },
+  {
+    name: 'structural summary preserves internal-ref aliasing (a.ref === b vs a.ref !== b) and Map/WeakMap key identity',
+    async fn() {
+      const code = `
+        function checkAlias(a, b) {
+          return a.ref === b ? location.hash : 'clean';
+        }
+        const shared = { tag: 1 };
+        const other = { tag: 1 };
+        const resDiff = checkAlias({ ref: shared }, other);
+        const resSame = checkAlias({ ref: shared }, shared);
+        document.getElementById('s1').innerHTML = resDiff;
+        document.getElementById('v1').innerHTML = resSame;
+
+        const wm = new WeakMap();
+        const kSafe = { id: 1 };
+        const kVuln = { id: 1 };
+        wm.set(kSafe, 'safeVal');
+        wm.set(kVuln, location.search);
+        function lookup(k) { return wm.get(k) || 'none'; }
+        const w1 = lookup(kSafe);
+        const w2 = lookup(kVuln);
+        document.getElementById('s2').innerHTML = w1;
+        document.getElementById('v2').innerHTML = w2;
+      `;
+      const tr = await api.analyze(code, { z3: false });
+      assertEqual(tr.partial, false, 'aliasing and WeakMap soundness test must complete cleanly');
+      assertEqual(tr.taintFlows.length, 2, 'exactly resSame (v1) and kVuln WeakMap lookup (v2) must flow; resDiff/kSafe must stay clean');
+    },
+  },
+  {
+    name: 'structural summary handles V.DISJUNCT object parameters and fnCell/envCellId-storing closures without dropping taint',
+    async fn() {
+      const code = `
+        function readPair(x) {
+          return x.text;
+        }
+        const coin = Math.random() > 0.5;
+        const d1 = coin ? { text: 'a' } : { text: 'b' };
+        const d2 = coin ? { text: 'a' } : { text: 'b' };
+        const d3 = coin ? { text: location.hash } : { text: 'b' };
+        document.getElementById('s1').innerHTML = readPair(d1) + readPair(d2);
+        document.getElementById('v1').innerHTML = readPair(d3);
+
+        function attachHandler(target, handler) {
+          target.cb = handler;
+          return target.cb();
+        }
+        function makeCb(v) { return function() { return v; }; }
+        const h1 = makeCb('ok');
+        const h2 = makeCb('ok');
+        const h3 = makeCb(location.search);
+        const o1 = {}, o2 = {}, o3 = {};
+        document.getElementById('s2').innerHTML = attachHandler(o1, h1) + attachHandler(o2, h2);
+        document.getElementById('v2').innerHTML = attachHandler(o3, h3);
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'V.DISJUNCT and fnCell-storing closure test must complete cleanly');
+      const structHits = (tr.stats && tr.stats.worklist && tr.stats.worklist.summaryHitKinds && tr.stats.worklist.summaryHitKinds.struct) || 0;
+      assert(structHits >= 2, 'expected structural summary hits on both V.DISJUNCT readPair and fnCell/envCellId-storing attachHandler, got ' + structHits);
+      assertEqual(tr.taintFlows.length, 2, 'exactly v1 and v2 must flow while s1/s2 remain clean');
+    },
+  },
 ];
 
 module.exports = { tests };

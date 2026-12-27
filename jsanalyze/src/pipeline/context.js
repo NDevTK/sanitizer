@@ -787,13 +787,14 @@ function profilerRecordSummaryMiss(profiler, fn, reason, curKeyParts, detail) {
     }
   }
   if (detail) {
-    if (effReason === 'heapCellDiff' && !st.sampleHeapCellDiff) {
+    if ((effReason === 'heapCellDiff' || effReason === 'structCellDiff') && !st.sampleHeapCellDiff) {
       st.sampleHeapCellDiff = typeof detail === 'object' ? detail : Object.freeze({ cellId: null, diff: String(detail) });
     } else if (effReason === 'passMetaDiff' && !st.samplePassMetaDiff) {
       st.samplePassMetaDiff = String(detail);
     } else if (effReason === 'dynIdxBypass' && !st.sampleDynIdxBypass) {
       st.sampleDynIdxBypass = String(detail);
-    } else if ((effReason === 'mutCountDiff' || effReason === 'deadGcDiff' || effReason === 'stackAllocDiff') && !st.sampleGuardDiff) {
+    } else if ((effReason === 'mutCountDiff' || effReason === 'deadGcDiff' || effReason === 'stackAllocDiff' ||
+        effReason === 'structFixedOid' || effReason === 'structOtherAlias' || effReason === 'structMutJsonEsc') && !st.sampleGuardDiff) {
       st.sampleGuardDiff = String(detail);
     }
   }
@@ -1209,6 +1210,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     singletonFnCells: new Set(),
     multiAllocFnCells: new Set(),
     fnCellOwnerFrame: new Map(),
+    fnIdOwnerFrame: new Map(),
+    fnIdFirstCell: new Map(),
+    multiInstFnIds: new Set(),
     seenSingletonKeyIds: new Set(),
     multiSingletonKeyIds: new Set(),
     singletonKeyPatterns: new Map(),

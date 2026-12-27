@@ -537,6 +537,8 @@ function resetModuleRunCaches(module) {
     if (fn._ctorSummaryCache) delete fn._ctorSummaryCache;
     if (fn._hasStructCache) delete fn._hasStructCache;
     if (fn._hasSiteStructCache) delete fn._hasSiteStructCache;
+    if (fn._hasPassStructCache) delete fn._hasPassStructCache;
+    if (fn._hasPassSiteStructCache) delete fn._hasPassSiteStructCache;
     if (fn._usedParamMasks) delete fn._usedParamMasks;
     if (fn._hasAlphaCache) delete fn._hasAlphaCache;
     if (fn._defs && fn._defs._ctx) delete fn._defs._ctx;

@@ -1806,7 +1806,8 @@ function cellFlagsTag(c, skipIsSummary) {
     (c.copiedFrom ? 512 : 0) |
     (c.cwCopiedFrom ? (c.cwCopiedFrom.keyOwnOnly ? 1024 : 2048) : 0) |
     (c.cwCopiedFrom && c.cwCopiedFrom.nullProto ? 4096 : 0) |
-    (c.denseUpToLength ? 8192 : 0);
+    (c.denseUpToLength ? 8192 : 0) |
+    (c.denseBounded ? 16384 : 0);
 }
 
 function cwCopiedFromCacheTag(cf) {
@@ -1891,6 +1892,7 @@ function cellCacheFingerprint(c, auxMetaMask) {
   const parts = [
     c.kind || '',
     c.typeName || '',
+    c.builtinBase || '',
     classChainCacheTag(c.classChain),
     cellFlagsTag(c, skipSummary),
     c.copiedFrom ? c.copiedFrom.srcId : '',
@@ -1920,7 +1922,7 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   if (ca === cb) return true;
   if (!ca || !cb) return false;
   const effMask = auxMetaMask === undefined ? AUX_META_ALL : auxMetaMask;
-  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || !classChainsEqual(ca.classChain, cb.classChain)) {
+  if (ca.kind !== cb.kind || ca.typeName !== cb.typeName || ca.builtinBase !== cb.builtinBase || !classChainsEqual(ca.classChain, cb.classChain)) {
     return false;
   }
   const skipSummary = !(effMask & AUX_META_IS_SUMMARY);

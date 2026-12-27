@@ -716,7 +716,7 @@ function createSummaryKeyBuilder(deps, hooks) {
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
     const getStructCanon = createStructCanonGetter({
-      activeForInKey, cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
+      activeForInKey, cacheArgsFp, calleeFn, calleeInit, closureCaptures, ctx, eff, effectiveArgs, elemAliasTag, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, liveRpTag, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
     });
     const { buildAlphaCanonFor, getAlphaCanon } = createAlphaCanonBuilders({
       activeForInKey, calleeFn, calleeInit, callerPath, closureCaptures, ctx, effectiveArgs, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, recFpParts, thisValue,

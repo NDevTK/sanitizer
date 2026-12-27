@@ -1452,6 +1452,21 @@ function createAlloc(deps) {
           ctx.alloc.singletonFnCells.add(fnCell);
         }
       }
+      const fnId = instr.functionId;
+      if (fnId && !ctx.alloc.multiInstFnIds.has(fnId)) {
+        if (inAnyLoop) {
+          ctx.alloc.multiInstFnIds.add(fnId);
+        } else {
+          const prevFnFrame = ctx.alloc.fnIdOwnerFrame.get(fnId);
+          const prevFnCell = ctx.alloc.fnIdFirstCell.get(fnId);
+          if (prevFnFrame !== undefined && (prevFnFrame !== curFrameId || prevFnCell !== fnCell)) {
+            ctx.alloc.multiInstFnIds.add(fnId);
+          } else {
+            ctx.alloc.fnIdOwnerFrame.set(fnId, curFrameId);
+            ctx.alloc.fnIdFirstCell.set(fnId, fnCell);
+          }
+        }
+      }
     }
     return D.setReg(state, instr.dest,
       D.closure(instr.functionId, captureEntries, loc, undefined, fnCell));
