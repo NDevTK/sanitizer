@@ -1192,11 +1192,16 @@ function lookupCallSummary(args) {
           if (calleeResult.alphaSplitRenamed && Array.isArray(sb.paramNarrowings)) {
             nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, revMap, false, ctx.typeDB) }));
           }
+          let nextCn = sb.capNarrowings;
+          if (calleeResult.alphaSplitRenamed && Array.isArray(sb.capNarrowings)) {
+            nextCn = sb.capNarrowings.map(cn => ({ slotKey: cn.slotKey, val: renameValFormulas(cn.val, revMap, false, ctx.typeDB) }));
+          }
           return Object.assign({}, sb, {
             value: calleeResult.alphaSplitRenamed ? renameValFormulas(sb.value, revMap, false, ctx.typeDB) : sb.value,
             param0: (calleeResult.alphaSplitRenamed && sb.param0) ? renameValFormulas(sb.param0, revMap, false, ctx.typeDB) : sb.param0,
             pathDelta: (calleeResult.alphaSplitRenamed && sb.pathDelta) ? SMT.renameSymbols(sb.pathDelta, revMap) : sb.pathDelta,
             paramNarrowings: nextPn,
+            capNarrowings: nextCn,
             writtenPatch: calleeResult.alphaPatchRenamed ? renamePatchFormulas(sb.writtenPatch, revMap, ctx.typeDB) : sb.writtenPatch,
             writtenFieldPatch: calleeResult.alphaPatchRenamed ? renameFieldPatchFormulas(sb.writtenFieldPatch, revMap, ctx.typeDB) : sb.writtenFieldPatch,
           });

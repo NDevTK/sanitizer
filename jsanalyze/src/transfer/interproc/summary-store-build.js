@@ -52,12 +52,14 @@ function buildExitSplitSummaries(args, opts) {
   const {
     isEmptyOverlayOver,
     calleeFn,
+    calleeInit,
     calleeReadLog,
     calleeResult,
     calleeThisDynKey,
     callerPath,
     cbsAfter,
     cbsBefore,
+    closureCaptures,
     ctx,
     effectiveArgs,
     entryDynEntryByKey,
@@ -145,6 +147,7 @@ function buildExitSplitSummaries(args, opts) {
         }
       }
       let pNarrow = null;
+      let cNarrow = null;
       let pKey = '';
       if (calleeFn.params && calleeFn.params.length > 0 && effectiveArgs) {
         for (let pi = 0; pi < calleeFn.params.length; pi++) {
@@ -155,6 +158,19 @@ function buildExitSplitSummaries(args, opts) {
           if (isValidParamNarrowing(evParam, origArg, ev.heap, ctx.typeDB)) {
             if (!pNarrow) pNarrow = new Map();
             pNarrow.set(pi, stripCallerScopedKeyTags(evParam));
+          }
+        }
+      }
+      if (Array.isArray(closureCaptures) && closureCaptures.length > 0 && calleeInit) {
+        for (let ci = 0; ci < closureCaptures.length; ci++) {
+          const cap = closureCaptures[ci];
+          if (!cap || cap.innerReg == null || !cap.slotKey) continue;
+          const origCap = D.getReg(calleeInit, cap.innerReg);
+          if (!origCap) continue;
+          const evCap = D.getReg(ev, cap.innerReg);
+          if (isValidParamNarrowing(evCap, origCap, ev.heap, ctx.typeDB)) {
+            if (!cNarrow) cNarrow = new Map();
+            cNarrow.set(cap.slotKey, stripCallerScopedKeyTags(evCap));
           }
         }
       }
@@ -220,6 +236,11 @@ function buildExitSplitSummaries(args, opts) {
           const pv = D.getReg(ev, calleeFn.params[pi]);
           const ct = paramCallabilityTag(pv, ctx.typeDB);
           if (ct) pKey += '|pt' + pi + '=' + ct;
+        }
+      }
+      if (cNarrow) {
+        for (const [sk, cv] of cNarrow) {
+          pKey += '|c:' + sk + '=' + paramSplitFp(cv);
         }
       }
       let oKey = '';
@@ -294,6 +315,14 @@ function buildExitSplitSummaries(args, opts) {
           }
           if (prev.pNarrow.size === 0) prev.pNarrow = null;
         }
+        if (prev.cNarrow) {
+          for (const [sk, cv] of prev.cNarrow) {
+            const nv = cNarrow ? cNarrow.get(sk) : null;
+            if (!nv) prev.cNarrow.delete(sk);
+            else if (nv !== cv) prev.cNarrow.set(sk, D.join(cv, nv, ctx.typeDB));
+          }
+          if (prev.cNarrow.size === 0) prev.cNarrow = null;
+        }
       } else {
         bMap.set(bk, buckets.length);
         buckets.push({
@@ -301,6 +330,7 @@ function buildExitSplitSummaries(args, opts) {
           path: ev.path || null,
           param0: splitParam0,
           pNarrow,
+          cNarrow,
           heap: evHasHeap ? rawVh : null,
           envSnapshot: vEnvSnap,
           exitDynIdx: evExitDynIdx,
@@ -321,6 +351,11 @@ function buildExitSplitSummaries(args, opts) {
         if (b.pNarrow && b.pNarrow.size > 0) {
           paramNarrowings = [];
           for (const [pi, val] of b.pNarrow) paramNarrowings.push({ pi, val });
+        }
+        let capNarrowings = null;
+        if (b.cNarrow && b.cNarrow.size > 0) {
+          capNarrowings = [];
+          for (const [slotKey, val] of b.cNarrow) capNarrowings.push({ slotKey, val });
         }
         let bWrittenPatch = null;
         let bFreshWriteKeys = null;
@@ -360,6 +395,7 @@ function buildExitSplitSummaries(args, opts) {
           pathDelta: dRes.ok ? dRes.delta : null,
           absPath: dRes.ok ? null : b.path,
           paramNarrowings,
+          capNarrowings,
           writtenPatch: bWrittenPatch,
           freshWriteKeys: bFreshWriteKeys,
           deletedKeys: bDeletedKeys,

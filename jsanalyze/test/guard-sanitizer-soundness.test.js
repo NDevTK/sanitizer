@@ -1136,6 +1136,117 @@ const tests = [
       ]);
     },
   },
+
+  // =========================================================================
+  // G12 — exact-length Array.prototype.every/some split states + capture narrowing
+  // =========================================================================
+  {
+    name: 'G12: exact-length Array.prototype.every/some narrow captured objects across iterations without over-sanitizing',
+    fn: async () => {
+      const HEX = 'var HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i; ';
+      const IS_URL = 'function isUrl(s){ if (typeof s !== "string" || !/^(?:https?:\\/\\/|\\/\\/|\\/(?!\\/))/.test(s)) return false; try { var u = new URL(s, window.location.href); return u.protocol === "https:" || u.protocol === "http:"; } catch { return false; } } ';
+      const IS_HEX = HEX + 'function isHex(o, k){ var v = o[k]; return typeof v === "string" && HEX.test(v); } ';
+      const D0 = 'var d = JSON.parse(decodeURIComponent(location.hash.slice(1))); ';
+      await mustNotFlow([
+        // Multi-key every() narrowing captured object across every iteration (GET_INDEX -> refinedProps)
+        IS_URL + IS_HEX + D0 +
+          'function valid(x){ if (!x || typeof x !== "object") return false; var t = x; ' +
+          'return ["img","link","via"].every(function(k){ return isUrl(t[k]); }) && ' +
+          'Object.keys({ bg: 1, fg: 1 }).every(function(k){ return isHex(t, k); }); } ' +
+          'if (valid(d)) { var a = document.querySelector("a"); a.href = d.link; a.href = d.via; a.style.setProperty("--bg", d.bg); a.style.setProperty("--fg", d.fg); }',
+        // Negated some() proves none of the keys failed validation
+        IS_URL + D0 +
+          'if (!["a","b"].some(function(k){ return !isUrl(d[k]); })) { document.querySelector("a").href = d.a; document.querySelector("a").href = d.b; }',
+      ]);
+      await mustFlow([
+        // Unvalidated key outside the every() key list must still flow
+        IS_URL + D0 +
+          'if (["img","link"].every(function(k){ return isUrl(d[k]); })) { document.querySelector("a").href = d.other; }',
+        // some() proving at least one key is valid does NOT prove a specific key is valid
+        IS_URL + D0 +
+          'if (["a","b"].some(function(k){ return isUrl(d[k]); })) { document.querySelector("a").href = d.a; }',
+        // Validation only holds on the true branch of every(), not after an early-return miss
+        IS_URL + D0 +
+          'if (["a","b"].every(function(k){ return isUrl(d[k]); })) { console.log(1); } document.querySelector("a").href = d.a;',
+      ]);
+    },
+  },
+
+  // =========================================================================
+  // G13 — disjoint alias-domain refinedProps liveness (DOM vs JSON vs heap OBJ)
+  // =========================================================================
+  {
+    name: 'G13: unrelated DOM/heap mutations preserve JSON-decoded refinedProps while aliasing writes invalidate them',
+    fn: async () => {
+      const D0 = 'var d = JSON.parse(decodeURIComponent(location.hash.slice(1))); ';
+      const EL = 'var el = document.getElementById("box"); ';
+      await mustNotFlow([
+        // Mutating an unrelated DOM element (even after testing a DOM property) does NOT invalidate JSON refinedProps
+        D0 + EL +
+          'if (el && el.isConnected && /^#[0-9a-f]{6}$/i.test(d.color)) { ' +
+          'el.removeAttribute("data-pending"); el.inert = false; el.remove(); ' +
+          'el.style.setProperty("--c", d.color); }',
+        // Early-return branch calling el.remove() does not leak across sibling branches to kill d.color
+        D0 + EL +
+          '(function(){ if (!el) return; if (el.isConnected) { console.log(1); } ' +
+          'if (!/^#[0-9a-f]{6}$/i.test(d.color)) { el.remove(); return; } ' +
+          'el.removeAttribute("data-pending"); el.style.setProperty("--c", d.color); })();',
+      ]);
+      await mustFlow([
+        // Direct write to d invalidates d.color
+        D0 + EL +
+          'if (/^#[0-9a-f]{6}$/i.test(d.color)) { d.color = location.hash; el.style.setProperty("--c", d.color); }',
+        // Opaque call receiving d invalidates d.color
+        D0 + EL +
+          'if (/^#[0-9a-f]{6}$/i.test(d.color)) { unknownMutator(d); el.style.setProperty("--c", d.color); }',
+        // Mutating parent JSON object invalidates child JSON object refinement
+        D0 + EL +
+          'var item = d.items[0]; if (/^#[0-9a-f]{6}$/i.test(item.color)) { unknownMutator(d); el.style.setProperty("--c", item.color); }',
+      ]);
+    },
+  },
+
+  // =========================================================================
+  // G14 — anchored start-of-string replace preserves prefix invariants soundly
+  // =========================================================================
+  {
+    name: 'G14: anchored start-of-string replace preserves URL safety only when both matched and unmatched outcomes are safe',
+    fn: async () => {
+      const U = 'var u = location.hash.slice(1); ';
+      const GUARD = 'var p = new URL(u, window.location.href); if (p.protocol === "https:" || p.protocol === "http:") ';
+      await mustNotFlow([
+        U + GUARD + '{ document.querySelector("a").href = u.replace(/^http:\\/\\//, "https://"); }',
+        U + GUARD + '{ document.querySelector("a").href = u.replace(/^http:\\/\\//i, "https://"); }',
+        U + 'if (u.startsWith("http://") || u.startsWith("https://")) { document.querySelector("a").href = u.replace(/^http:\\/\\//, "https://"); }',
+      ]);
+      await mustFlow([
+        // Unvalidated input: non-matching `javascript:alert(1)` passes through unchanged
+        U + 'document.querySelector("a").href = u.replace(/^http:\\/\\//, "https://");',
+        // Replacing a safe prefix with an unsafe scheme
+        U + GUARD + '{ document.querySelector("a").href = u.replace(/^http:\\/\\//, "javascript:"); }',
+        // Stripping the protocol prefix exposes arbitrary scheme in tail (`http://javascript:alert(1)`)
+        U + GUARD + '{ document.querySelector("a").href = u.replace(/^http:\\/\\//, ""); }',
+        // Replacement containing `$` substitution can splice untrusted text
+        U + GUARD + '{ document.querySelector("a").href = u.replace(/^http:\\/\\//, "$`"); }',
+      ]);
+    },
+  },
+
+  // =========================================================================
+  // G15 — recursive closure capNarrowings must not cross activations
+  // =========================================================================
+  {
+    name: 'G15: closure by-value capture narrowing does not leak across distinct recursive activations',
+    fn: async () => {
+      await mustFlow([
+        'function run(x, cb) { ' +
+          'if (cb) { if (cb()) { document.body.innerHTML = x; } return; } ' +
+          'run(location.hash, function(){ return /^[a-z]+$/.test(x); }); ' +
+        '} ' +
+        'run("safe", null);',
+      ]);
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -257,9 +257,18 @@ function mapValueFormulas(root, fmap, ctx) {
         }
         if (rpChanged) {
           const frozenRp = Object.freeze(nrp);
-          const epMap = ctx && ctx.gens && ctx.gens.refinementEpoch;
+          const g = ctx && ctx.gens;
+          const epMap = g && g.refinementEpoch;
           if (epMap && epMap.has(v.refinedProps)) {
             epMap.set(frozenRp, epMap.get(v.refinedProps));
+          }
+          const scopeMap = g && g.refinementScope;
+          if (scopeMap && scopeMap.has(v.refinedProps)) {
+            const sc = scopeMap.get(v.refinedProps);
+            scopeMap.set(frozenRp, sc);
+            if (g.liveMaps && g.liveMaps.has(v.refinedProps)) {
+              g.liveMaps.add(frozenRp);
+            }
           }
           patch.refinedProps = frozenRp;
           changed = true;
@@ -602,20 +611,138 @@ function noteFieldSymbol(ctx, parentName, prop, name) {
   }
 }
 
+// Classify an abstract value into a disjoint runtime alias domain:
+//   'obj'  — heap-allocated concrete JS object (`D.V.OBJECT`, own heap cell)
+//   'dom'  — host DOM / Web / Node platform exotic object (`domCell` or a
+//            non-plain-JS single-type TypeDB interface), which can never alias
+//            a freshly JSON-decoded ordinary Object/Array
+//   'json' — ECMA-262 §25.5.1 JSON-decoded plain Object/Array (`jsonDecoded`
+//            while `ctx.opaque.jsonPropMutated` is false)
+//   'any'  — untyped / generic JS value (conservatively aliases every domain)
+const PLAIN_JS_TYPE_NAMES = new Set([
+  'Object', 'Array', 'Function', 'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Any',
+]);
+
+function valueAliasDomain(ctx, v) {
+  if (!v || v.kind === D.V.TOP) return 'any';
+  if (v.kind === D.V.OBJECT) return 'obj';
+  if (v.domCell) return 'dom';
+  if (v.jsonDecoded && !(ctx && ctx.opaque && ctx.opaque.jsonPropMutated)) return 'json';
+  if (v.typeName && !PLAIN_JS_TYPE_NAMES.has(v.typeName) &&
+      !(v.typeNames && v.typeNames.size > 1) &&
+      ctx && ctx.typeDB && ctx.typeDB.types &&
+      Object.prototype.hasOwnProperty.call(ctx.typeDB.types, v.typeName)) {
+    return 'dom';
+  }
+  return 'any';
+}
+
+// Reconcile any unscoped `ctx.epochs.mutCount` bumps (external callers that
+// mutated `ctx.epochs.mutCount` directly without advancing `scopedMutBumps`).
+// Every live map is stamped with the exact `mutCount` of the first unscoped
+// bump (`curMc - delta + 1`) so historical `refinementLiveAt` queries stay exact.
+function syncUnscopedMutCount(ctx) {
+  const g = ctx && ctx.gens;
+  if (!g) return;
+  const curMc = (ctx.epochs && ctx.epochs.mutCount) || 0;
+  const curGlobal = curMc - (g.scopedMutBumps || 0);
+  if (curGlobal === g.lastGlobalMut) return;
+  const delta = curGlobal - g.lastGlobalMut;
+  g.lastGlobalMut = curGlobal;
+  if (g.liveMaps.size > 0) {
+    const killedAt = delta > 0 ? (curMc - delta + 1) : curMc;
+    for (const m of g.liveMaps) {
+      const sc = g.refinementScope.get(m);
+      if (sc && killedAt < sc.diedAt) sc.diedAt = killedAt;
+    }
+    g.liveMaps.clear();
+  }
+}
+
+// Concrete heap-object mutation (`D.V.OBJECT`): invalidates live refinements on
+// concrete heap objects and untyped `'any'` values, without killing disjoint
+// opaque JSON or DOM refinements.
+function markObjHeapMutated(ctx) {
+  if (!ctx || !ctx.gens || !ctx.gens.refinedObj) return;
+  syncUnscopedMutCount(ctx);
+  const g = ctx.gens;
+  const nextMc = (ctx.epochs.mutCount || 0) + 1;
+  if (g.liveMaps.size > 0) {
+    for (const m of g.liveMaps) {
+      const sc = g.refinementScope.get(m);
+      if (!sc || sc.domain === 'obj' || sc.domain === 'any') {
+        if (sc && nextMc < sc.diedAt) sc.diedAt = nextMc;
+        g.liveMaps.delete(m);
+      }
+    }
+  }
+  g.scopedMutBumps++;
+  ctx.epochs.mutCount = nextMc;
+}
+
 function markOpaqueMutated(ctx, value) {
   if (!value) return false;
+  syncUnscopedMutCount(ctx);
   const g = ctx.gens;
   let any = false;
   let touchesRefinement = false;
+  let bumpedAny = false;
+  let bumpedDom = false;
+  let bumpedJson = false;
+  let bumpedNamedAny = false;
+  let bumpedNamedDom = false;
+  let bumpedNamedJson = false;
+  let bumpedGroups = null;
+  let directDead = null;
   const variants = D.disjunctVariants(value);
   for (let i = 0; i < variants.length; i++) {
     const v = variants[i];
     if (!v || (v.kind !== D.V.OPAQUE && v.kind !== D.V.TOP)) continue;
-    if (v.refinedProps) touchesRefinement = true;
-    if (v.kind === D.V.TOP && g.hasRefinements) touchesRefinement = true;
-    if (!v.formula || !v.formula.sorts) {
-      if (g.refinedUnnamed) touchesRefinement = true;
+    if (v.refinedProps) {
+      if (!directDead) directDead = new Set();
+      directDead.add(v.refinedProps);
+      touchesRefinement = true;
+    }
+    if (v.kind === D.V.TOP) {
+      if (g.hasRefinements) {
+        touchesRefinement = true;
+        bumpedAny = true;
+      }
       continue;
+    }
+    const dom = valueAliasDomain(ctx, v);
+    if (!v.formula || !v.formula.sorts) {
+      if (dom === 'json') {
+        if (g.refinedUnnamed || g.refinedUnnamedJson || g.refinedNamedAny || g.refinedNamedJson) {
+          touchesRefinement = true;
+          bumpedJson = true;
+        }
+      } else if (dom === 'dom') {
+        if (g.refinedUnnamed || g.refinedUnnamedDom || g.refinedNamedAny || g.refinedNamedDom) {
+          touchesRefinement = true;
+          bumpedDom = true;
+        }
+      } else {
+        if (g.hasRefinements) {
+          touchesRefinement = true;
+          bumpedAny = true;
+        }
+      }
+      continue;
+    }
+    if (dom === 'json') {
+      if (g.refinedUnnamed || g.refinedUnnamedJson) {
+        touchesRefinement = true;
+        bumpedNamedJson = true;
+      }
+    } else if (dom === 'dom') {
+      if (g.refinedUnnamed || g.refinedUnnamedDom) {
+        touchesRefinement = true;
+        bumpedNamedDom = true;
+      }
+    } else if (g.refinedUnnamed || g.refinedUnnamedJson || g.refinedUnnamedDom) {
+      touchesRefinement = true;
+      bumpedNamedAny = true;
     }
     for (const s in v.formula.sorts) {
       const group = aliasGroupKey(ctx, s);
@@ -624,9 +751,14 @@ function markOpaqueMutated(ctx, value) {
       if (g.refinedGroups.size > 0) {
         if (g.refinedGroups.has(group)) {
           touchesRefinement = true;
-        } else {
-          for (const rg of g.refinedGroups) {
-            if (rg.startsWith(descPrefix)) { touchesRefinement = true; break; }
+          if (!bumpedGroups) bumpedGroups = new Set();
+          bumpedGroups.add(group);
+        }
+        for (const rg of g.refinedGroups) {
+          if (rg.startsWith(descPrefix)) {
+            touchesRefinement = true;
+            if (!bumpedGroups) bumpedGroups = new Set();
+            bumpedGroups.add(rg);
           }
         }
       }
@@ -645,32 +777,120 @@ function markOpaqueMutated(ctx, value) {
   // Only a NEWLY marked symbol is a re-walk event: afterwards its reads
   // are per-site anyway.
   if (any) ctx.epochs.mutSeq = (ctx.epochs.mutSeq || 0) + 1;
-  if (touchesRefinement) ctx.epochs.mutCount = (ctx.epochs.mutCount || 0) + 1;
+  if (touchesRefinement) {
+    const nextMc = (ctx.epochs.mutCount || 0) + 1;
+    if (g.liveMaps.size > 0) {
+      for (const m of g.liveMaps) {
+        const sc = g.refinementScope.get(m);
+        let kill = !sc || bumpedAny || !!(directDead && directDead.has(m));
+        if (!kill) {
+          const md = sc.domain;
+          if (md === 'json') {
+            if (bumpedJson) kill = true;
+          } else if (md === 'dom') {
+            if (bumpedDom) kill = true;
+          } else if (md === 'any') {
+            if (bumpedDom || bumpedJson) kill = true;
+          }
+        }
+        if (!kill) {
+          if (sc.groups) {
+            if (bumpedGroups) {
+              for (let gi = 0; gi < sc.groups.length; gi++) {
+                if (bumpedGroups.has(sc.groups[gi])) { kill = true; break; }
+              }
+            }
+          } else {
+            const md = sc.domain;
+            if (bumpedNamedAny ||
+                (md === 'json' && bumpedNamedJson) ||
+                (md === 'dom' && bumpedNamedDom) ||
+                (md === 'any' && (bumpedNamedDom || bumpedNamedJson))) {
+              kill = true;
+            }
+          }
+        }
+        if (kill) {
+          if (sc && nextMc < sc.diedAt) sc.diedAt = nextMc;
+          g.liveMaps.delete(m);
+        }
+      }
+    }
+    g.scopedMutBumps++;
+    ctx.epochs.mutCount = nextMc;
+  }
   return any;
 }
 
-// The branch refinement attached the field map `map` to the opaque
-// object value `recv`.
+// The branch refinement attached the field map `map` to the receiver `recv`.
 function noteRefinement(ctx, recv, map) {
   if (!ctx) return;
+  syncUnscopedMutCount(ctx);
   const g = ctx.gens;
-  g.refinementEpoch.set(map, ctx.epochs.mutCount || 0);
+  const mc = ctx.epochs.mutCount || 0;
+  g.refinementEpoch.set(map, mc);
   g.hasRefinements = true;
+  const dom = valueAliasDomain(ctx, recv);
+  let groups = null;
   if (recv && recv.formula && recv.formula.sorts) {
-    for (const s in recv.formula.sorts) g.refinedGroups.add(aliasGroupKey(ctx, s));
-  } else {
-    g.refinedUnnamed = true;
+    const gSet = new Set();
+    for (const s in recv.formula.sorts) {
+      const gk = aliasGroupKey(ctx, s);
+      g.refinedGroups.add(gk);
+      gSet.add(gk);
+    }
+    if (gSet.size > 0) {
+      groups = Array.from(gSet);
+      if (dom === 'json') g.refinedNamedJson = true;
+      else if (dom === 'dom') g.refinedNamedDom = true;
+      else if (dom !== 'obj') g.refinedNamedAny = true;
+    }
   }
+  if (!groups) {
+    if (dom === 'json') g.refinedUnnamedJson = true;
+    else if (dom === 'dom') g.refinedUnnamedDom = true;
+    else if (dom !== 'obj') g.refinedUnnamed = true;
+  }
+  g.refinementScope.set(map, {
+    domain: dom,
+    groups,
+    diedAt: Infinity,
+  });
+  g.liveMaps.add(map);
 }
 
-// A field map is live while no object it may describe has been written
-// since it was made — wherever the value carrying it has travelled
+// A field map is live while no object that may alias its receiver has been
+// mutated since it was made — wherever the value carrying it has travelled
 // (register, callee parameter, heap cell).
 function refinementLive(ctx, map) {
   if (!map) return false;
-  const ep = ctx && ctx.gens && ctx.gens.refinementEpoch;
+  const g = ctx && ctx.gens;
+  if (!g) return true;
+  const ep = g.refinementEpoch;
   if (!ep || !ep.has(map)) return true;
-  return ep.get(map) === (ctx.epochs.mutCount || 0);
+  const curMc = ctx.epochs.mutCount || 0;
+  if (ep.get(map) === curMc) return true;
+  syncUnscopedMutCount(ctx);
+  const sc = g.refinementScope && g.refinementScope.get(map);
+  return !!(sc && sc.diedAt > curMc);
+}
+
+// Exact historical liveness predicate: true iff epoch-bound `map` was stamped
+// at or before `atMutCount` and had not yet been invalidated at `atMutCount`.
+// Permanent maps (absent from `refinementEpoch`) return `false` because they
+// do not depend on `requiredMutCount`.
+function refinementLiveAt(ctx, map, atMutCount) {
+  if (!map) return false;
+  const g = ctx && ctx.gens;
+  if (!g) return false;
+  const ep = g.refinementEpoch;
+  if (!ep) return false;
+  const createdAt = ep.get(map);
+  if (createdAt === undefined || createdAt > atMutCount) return false;
+  if (createdAt === atMutCount) return true;
+  syncUnscopedMutCount(ctx);
+  const sc = g.refinementScope && g.refinementScope.get(map);
+  return !!(sc && sc.diedAt > atMutCount);
 }
 
 function isMutatedSym(ctx, name) {
@@ -679,8 +899,8 @@ function isMutatedSym(ctx, name) {
 
 module.exports = {
   INSTANCE_MARK,
-  beginJob, noteSourceRead, invalidateSource, markOpaqueMutated, isMutatedSym,
-  noteFieldSymbol, noteRefinement, refinementLive,
+  beginJob, noteSourceRead, invalidateSource, markOpaqueMutated, markObjHeapMutated, isMutatedSym,
+  noteFieldSymbol, noteRefinement, refinementLive, refinementLiveAt,
   markCurrent, isCurrent, isInstance, baseOf, locationOf, instanceFor,
   enterJob, leaveJob, leaveJobResult,
 };

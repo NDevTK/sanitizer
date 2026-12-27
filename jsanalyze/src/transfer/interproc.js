@@ -578,6 +578,7 @@ function createInterproc(deps) {
     let entryValIdCellKeys = null;
     const origCallerThisValue = thisValue;
     const origCallerEffectiveArgs = effArgsForCall;
+    const origCallerClosureCaptures = closureCaptures;
     if (ctx && ctx.walk.liveValIdCount > 0) {
       const vidToCanon = new Map();
       const canonToVid = [];
@@ -1093,8 +1094,8 @@ function createInterproc(deps) {
     );
     let preCallState = (callerWantsExitSplits || hasStrongerExitPath || hasParamSanPostCond || hasParamTruthPostCond || mayHaveThrownHeap) ? D.freezeState(state) : null;
     const preCallHeap = state.heap;
-    ({ calleeResult, effectiveArgs, preCallState, state, thisValue } = replayAndRemapCalleeResult({
-      applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeResult, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue,
+    ({ calleeInit, calleeResult, closureCaptures, effectiveArgs, preCallState, state, thisValue } = replayAndRemapCalleeResult({
+      applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeInit, calleeResult, closureCaptures, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerClosureCaptures, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue,
     }));
     let reboundExitDyn = null;
     const rawExitDyn = calleeResult && (
@@ -1253,7 +1254,7 @@ function createInterproc(deps) {
       markEscapedArgsValue(ctx, returnValue, true);
       if (thrownValue) markEscapedArgsValue(ctx, thrownValue, true);
       return buildCallReturn({
-        getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+        getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeInit, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, closureCaptures, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
       });
     };
     if (calleeFn.isAsync && (returnValue || thrownValue)) {

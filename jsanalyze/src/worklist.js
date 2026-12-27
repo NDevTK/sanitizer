@@ -2384,7 +2384,7 @@ class WorklistSession {
       }
     }
     if (postMutated) {
-      if (ctx.gens.hasRefinements) out = stripRefinedProps(out);
+      if (ctx.gens.hasRefinements) out = stripRefinedProps(out, ctx, GEN.refinementLive);
       if ((ctx.epochs.mutSeq || 0) !== mutSeqBefore) {
         out = D.withMutationEpoch(out, instr._id);
       }
@@ -2865,14 +2865,25 @@ class WorklistSession {
                 if (ctx.gens.hasRefinements) {
                   const callMutKind = classifyCallMutation(curState, instr, calleeVal);
                   if (callMutKind !== 1) {
+                    const markRefVal = (val) => {
+                      if (!val || !val.refinedProps) return;
+                      const vs = D.disjunctVariants(val);
+                      let hasNonOpaque = false;
+                      for (let vi = 0; vi < vs.length; vi++) {
+                        if (vs[vi] && vs[vi].kind !== D.V.OPAQUE && vs[vi].kind !== D.V.TOP) {
+                          hasNonOpaque = true;
+                          break;
+                        }
+                      }
+                      if (hasNonOpaque) dropRefinements = true;
+                      else GEN.markOpaqueMutated(ctx, val);
+                    };
                     if (callMutKind === 0 && instr.args) {
                       for (let argi = 0; argi < instr.args.length; argi++) {
-                        const av = D.getReg(curState, instr.args[argi]);
-                        if (av && av.refinedProps) { dropRefinements = true; break; }
+                        markRefVal(D.getReg(curState, instr.args[argi]));
                       }
                     }
-                    const tv = instr.thisArg != null ? D.getReg(curState, instr.thisArg) : null;
-                    if (tv && tv.refinedProps) dropRefinements = true;
+                    if (instr.thisArg != null) markRefVal(D.getReg(curState, instr.thisArg));
                   }
                 }
               } else if (op === OP.SET_PROP || op === OP.SET_INDEX ||
@@ -2880,7 +2891,15 @@ class WorklistSession {
                 if (op === OP.SET_PROP) noteMethodTamper(ctx, curState, defs, instr);
                 const recvVal = D.getReg(curState, instr.object);
                 GEN.markOpaqueMutated(ctx, recvVal);
-                if (recvVal && recvVal.refinedProps) dropRefinements = true;
+                if (recvVal && recvVal.refinedProps) {
+                  const vs = D.disjunctVariants(recvVal);
+                  for (let vi = 0; vi < vs.length; vi++) {
+                    if (vs[vi] && vs[vi].kind !== D.V.OPAQUE && vs[vi].kind !== D.V.TOP) {
+                      dropRefinements = true;
+                      break;
+                    }
+                  }
+                }
               }
               outerSliceNow = ctx.walk.activeSlice;
               const hasOuterSlice = !!outerSliceNow;
@@ -3167,12 +3186,17 @@ class WorklistSession {
                 resultSummary: resVal ? summarizeProfileValue(resVal, 12) : null,
               });
             }
+            let dropObjOnly = false;
             if (!dropRefinements && ctx.gens.refinedObj &&
                 ((curState && heapDiffersFromSnapshot(curState.heap, prevHeap)) ||
                  (splits && splits.some(s => s && heapDiffersFromSnapshot(s.heap, prevHeap))))) {
-              dropRefinements = true;
+              dropObjOnly = true;
             }
-            if (dropRefinements && (ctx.epochs.mutCount || 0) === mutCountBefore) ctx.epochs.mutCount = mutCountBefore + 1;
+            if (dropRefinements && (ctx.epochs.mutCount || 0) === mutCountBefore) {
+              ctx.epochs.mutCount = mutCountBefore + 1;
+            } else if (dropObjOnly && (ctx.epochs.mutCount || 0) === mutCountBefore) {
+              GEN.markObjHeapMutated(ctx);
+            }
             const postMutated = (ctx.epochs.mutSeq || 0) !== mutSeqBefore || (ctx.epochs.mutCount || 0) !== mutCountBefore;
 
             if (splits && splits.length >= 2) {

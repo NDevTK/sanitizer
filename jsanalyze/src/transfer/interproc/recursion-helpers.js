@@ -8,6 +8,7 @@
 
 const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
+const GEN = require('../../generations.js');
 const { stackHasObjId, callStackAllowsDeepPeerSlots, stateRegsMentionObjId } = require('../primitives.js');
 const { createRecPassObs, mergeRecPassObs } = require('./rec-obs-widen.js');
 
@@ -814,66 +815,89 @@ function valueMaxRefinementEpoch(ctx, root) {
   return lastVal;
 }
 
-// Returns true iff `root` carries a `refinedProps` map whose liveness was
-// epoch-bound to `entryMutCount` at call entry. Permanent refinements (absent
-// from `ctx.gens.refinementEpoch`) stay live forever and already-expired ones
-// (`epoch < entryMutCount`) stay dead forever because `ctx.epochs.mutCount` is
-// strictly monotonic, so neither depends on `requiredMutCount === entryMutCount`.
+// Returns true iff `root` carries an epoch-bound `refinedProps` map that was
+// live at call entry (`entryMutCount`). Permanent refinements (absent from
+// `ctx.gens.refinementEpoch`) stay live forever; when scoped mutations have
+// occurred (`ctx.gens.scopedMutBumps > 0`), a map stamped at `ep < wantEp`
+// can still be live across disjoint domain/alias-group bumps.
 function valueHasLiveEpochRefinedProps(ctx, root, entryMutCount) {
   if (!ctx || !ctx.gens || !ctx.gens.hasRefinements || !root || typeof root !== 'object') return false;
-  const wantEp = entryMutCount != null ? entryMutCount : (ctx.epochs.mutCount || 0);
-  const epMap = ctx.gens.refinementEpoch;
+  const curMc = ctx.epochs.mutCount || 0;
+  const wantEp = entryMutCount != null ? entryMutCount : curMc;
+  const g = ctx.gens;
+  if (curMc === wantEp && g.liveMaps && g.liveMaps.size === 0) return false;
+  const hasScoped = (g.scopedMutBumps || 0) > 0;
+  const mapLiveAtWant = (rp) => !!rp && GEN.refinementLiveAt(ctx, rp, wantEp);
   if (root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE) {
-    return !!(root.refinedProps && epMap.get(root.refinedProps) === wantEp);
+    return mapLiveAtWant(root.refinedProps);
   }
   const maxEp = valueMaxRefinementEpoch(ctx, root);
-  if (maxEp < wantEp) return false;
-  if (maxEp === wantEp) return true;
-  // Exact pruned fallback only if a value containing a newer epoch (> wantEp)
-  // is ever queried against an older `wantEp`.
-  const cache = ctx.gens.maxRefinementEpoch;
+  if (maxEp < 0) return false;
+  if (!hasScoped) {
+    if (maxEp < wantEp) return false;
+    if (maxEp === wantEp) return true;
+  } else {
+    if (maxEp === wantEp) return true;
+    if (curMc === wantEp) {
+      if (g.liveRefCacheEpoch !== curMc) {
+        g.liveRefCacheEpoch = curMc;
+        g.liveRefCache = new WeakMap();
+      }
+      const hit = g.liveRefCache.get(root);
+      if (hit !== undefined) return hit;
+    }
+  }
+  const cache = g.maxRefinementEpoch;
   const st = [root];
   const seen = new Set();
+  let found = false;
   while (st.length > 0) {
     const v = st.pop();
     if (!v || seen.has(v)) continue;
     seen.add(v);
-    if (v.refinedProps && epMap.get(v.refinedProps) === wantEp) return true;
+    if (mapLiveAtWant(v.refinedProps)) { found = true; break; }
     if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
       const vs = v.variants;
       for (let i = 0; i < vs.length; i++) {
         const c = vs[i];
         if (!c || typeof c !== 'object') continue;
         if (c.kind !== D.V.DISJUNCT && c.kind !== D.V.CLOSURE) {
-          if (c.refinedProps && epMap.get(c.refinedProps) === wantEp) return true;
+          if (mapLiveAtWant(c.refinedProps)) { found = true; break; }
           continue;
         }
         const ce = cache ? cache.get(c) : undefined;
         if (ce !== undefined) {
-          if (ce < wantEp) continue;
-          if (ce === wantEp) return true;
+          if (ce < 0) continue;
+          if (!hasScoped && ce < wantEp) continue;
+          if (ce === wantEp) { found = true; break; }
         }
         st.push(c);
       }
+      if (found) break;
     } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
       const caps = v.captures;
       for (let i = 0; i < caps.length; i++) {
         const cv = caps[i] && caps[i].value;
         if (!cv || typeof cv !== 'object') continue;
         if (cv.kind !== D.V.DISJUNCT && cv.kind !== D.V.CLOSURE) {
-          if (cv.refinedProps && epMap.get(cv.refinedProps) === wantEp) return true;
+          if (mapLiveAtWant(cv.refinedProps)) { found = true; break; }
           continue;
         }
         const ce = cache ? cache.get(cv) : undefined;
         if (ce !== undefined) {
-          if (ce < wantEp) continue;
-          if (ce === wantEp) return true;
+          if (ce < 0) continue;
+          if (!hasScoped && ce < wantEp) continue;
+          if (ce === wantEp) { found = true; break; }
         }
         st.push(cv);
       }
+      if (found) break;
     }
   }
-  return false;
+  if (hasScoped && curMc === wantEp && g.liveRefCache) {
+    g.liveRefCache.set(root, found);
+  }
+  return found;
 }
 
 // Compact iterative signature of flow-attribution metadata (`provenance`,

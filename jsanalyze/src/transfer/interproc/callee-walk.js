@@ -1924,7 +1924,7 @@ function runCalleeWalkAndFixpoint(args) {
     splitChangedParamIndices, splitDiscPropPairs,
     freshExitPath, freshThrownPath, freshHasThrown, freshParamAddedSan, freshParamTruth,
   } = computeFreshExitSplits({
-    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
+    isEmptyOverlayOver, calleeFn, calleeInit, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, closureCaptures, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
   }));
   let cachedExitDynIdx = null;
   if (!calleeFn.isAsync && !calleeFn.isGenerator &&

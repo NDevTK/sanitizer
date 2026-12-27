@@ -13,7 +13,7 @@ const { paramSplitFp, paramCallabilityTag } = require('./recursion-helpers.js');
 
 function computeFreshExitSplits(args) {
   let {
-    isEmptyOverlayOver, calleeFn, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
+    isEmptyOverlayOver, calleeFn, calleeInit, calleeResult, calleeThisDynKey, callerFn, callerThisArgReg, callerThisDynKey, closureCaptures, ctx, effectiveArgs, callerWantsExitSplits, getDeltaKeys, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isRecursive, origCallerEffectiveArgs, paramToCallerDyn, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, thisObjIdForDyn
   } = args;
   const isCallerArgLiveAfterCall = (pi) => {
     if (!callerFn || !instr || !Array.isArray(instr.args) ||
@@ -29,9 +29,23 @@ function computeFreshExitSplits(args) {
         D.getReg(state, argReg) !== origCallerEffectiveArgs[pi]) {
       return true;
     }
+    const isCallerParamOrCap = (r) => {
+      if (r == null) return false;
+      if (callerFn.params && callerFn.params.indexOf(r) !== -1) return true;
+      if (Array.isArray(callerFn.captures)) {
+        for (let ci = 0; ci < callerFn.captures.length; ci++) {
+          const cap = callerFn.captures[ci];
+          if (cap && cap.innerReg === r) return true;
+        }
+      }
+      return false;
+    };
     const isParamOrDerivedAlias = (r) => {
-      if (!callerFn.params || callerFn.params.length === 0) return false;
-      if (callerFn.params.indexOf(r) !== -1) return true;
+      if ((!callerFn.params || callerFn.params.length === 0) &&
+          (!Array.isArray(callerFn.captures) || callerFn.captures.length === 0)) {
+        return false;
+      }
+      if (isCallerParamOrCap(r)) return true;
       if (!callerFn._defs) return false;
       const seen = new Set();
       const stack = [r];
@@ -40,7 +54,7 @@ function computeFreshExitSplits(args) {
         const cur = stack.pop();
         if (cur == null || seen.has(cur)) continue;
         seen.add(cur);
-        if (callerFn.params.indexOf(cur) !== -1) { reachedParam = true; continue; }
+        if (isCallerParamOrCap(cur)) { reachedParam = true; continue; }
         const def = callerFn._defs.get(cur);
         if (!def) return false;
         if (def.op === OP.PHI && Array.isArray(def.incoming) && def.incoming.length > 0) {
@@ -63,7 +77,7 @@ function computeFreshExitSplits(args) {
     if (isParamOrDerivedAlias(argReg)) return true;
     const isRegLiveInSuccs = (r) => {
       if (r == null) return false;
-      if (callerFn.params && callerFn.params.indexOf(r) !== -1) return true;
+      if (isCallerParamOrCap(r)) return true;
       const rDef = callerFn._defs && callerFn._defs.get(r);
       if (rDef && rDef.op === OP.LOAD_CELL) return true;
       const blkId0 = ctx.frame.blockId;
@@ -310,6 +324,48 @@ function computeFreshExitSplits(args) {
               splitChangedParamIndices.push(pi);
             }
           }
+        }
+      }
+    }
+    if (Array.isArray(closureCaptures) && closureCaptures.length > 0 && calleeInit) {
+      for (let ci = 0; ci < closureCaptures.length; ci++) {
+        const cap = closureCaptures[ci];
+        if (!cap || cap.innerReg == null || !cap.slotKey) continue;
+        const origCap = D.getReg(calleeInit, cap.innerReg);
+        if (!origCap || origCap.kind === D.V.BOTTOM) continue;
+        if (origCap.kind === D.V.OBJECT && origCap.objId && calleeInit.heap) {
+          const cc = D.overlayGetRaw(calleeInit.heap, origCap.objId);
+          if (cc && cc.kind === 'ClosureCell') continue;
+        }
+        const cv0 = evs[0] && D.getReg(evs[0], cap.innerReg);
+        const cSig0 = sanSig(cv0);
+        const cFp0 = cv0 ? paramSplitFp(cv0) : null;
+        let capDiffered = false;
+        let capSanOrNarrow = false;
+        const isNarrowableCap = !!(origCap.kind === D.V.DISJUNCT ||
+          origCap.kind === D.V.TOP || (origCap.kind === D.V.OPAQUE && !origCap.typeName));
+        for (let vi = 1; vi < evs.length; vi++) {
+          const cvi = evs[vi] && D.getReg(evs[vi], cap.innerReg);
+          if (sanSig(cvi) !== cSig0) {
+            hasSanOrTaintSplit = true;
+            capSanOrNarrow = true;
+            capDiffered = true;
+            break;
+          }
+          if (cvi && (cv0 !== origCap || cvi !== origCap) && paramSplitFp(cvi) !== cFp0) {
+            const propOrTypeRefined = !!((origCap.kind === D.V.OPAQUE || origCap.kind === D.V.OBJECT) &&
+              ((cv0 && cv0.refinedProps) !== (cvi && cvi.refinedProps) ||
+               (cv0 && cv0.typeName) !== (cvi && cvi.typeName)));
+            if (isNarrowableCap || propOrTypeRefined) {
+              hasSanOrTaintSplit = true;
+              capSanOrNarrow = true;
+            }
+            capDiffered = true;
+          }
+        }
+        if (capDiffered && instr && instr.liveBindings && instr.liveBindings[cap.slotKey] != null) {
+          hasLiveParamSplit = true;
+          if (capSanOrNarrow) hasCallerSanOrTaintSplit = true;
         }
       }
     }

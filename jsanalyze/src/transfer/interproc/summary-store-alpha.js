@@ -283,6 +283,13 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
           if (spn === 1) splitNeedRename = true;
         }
       }
+      if (Array.isArray(sb.capNarrowings)) {
+        for (let ci = 0; ci < sb.capNarrowings.length; ci++) {
+          const scn = classifyValAlpha(sb.capNarrowings[ci].val);
+          if (scn === -1) return;
+          if (scn === 1) splitNeedRename = true;
+        }
+      }
     }
   }
   let alphaTestedSyms = testedSymsForEntry;
@@ -334,11 +341,16 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
         if (splitNeedRename && Array.isArray(sb.paramNarrowings)) {
           nextPn = sb.paramNarrowings.map(pn => ({ pi: pn.pi, val: renameValFormulas(pn.val, fwdMap, false, ctx.typeDB) }));
         }
+        let nextCn = sb.capNarrowings;
+        if (splitNeedRename && Array.isArray(sb.capNarrowings)) {
+          nextCn = sb.capNarrowings.map(cn => ({ slotKey: cn.slotKey, val: renameValFormulas(cn.val, fwdMap, false, ctx.typeDB) }));
+        }
         return Object.assign({}, sb, {
           value: splitNeedRename ? renameValFormulas(sb.value, fwdMap, false, ctx.typeDB) : sb.value,
           param0: (splitNeedRename && sb.param0) ? renameValFormulas(sb.param0, fwdMap, false, ctx.typeDB) : sb.param0,
           pathDelta: (splitNeedRename && sb.pathDelta) ? SMT.renameSymbols(sb.pathDelta, fwdMap) : sb.pathDelta,
           paramNarrowings: nextPn,
+          capNarrowings: nextCn,
           writtenPatch: patchNeedRename ? renamePatchFormulas(sb.writtenPatch, fwdMap, ctx.typeDB) : sb.writtenPatch,
           writtenFieldPatch: patchNeedRename ? renameFieldPatchFormulas(sb.writtenFieldPatch, fwdMap, ctx.typeDB) : sb.writtenFieldPatch,
         });
@@ -473,11 +485,24 @@ function storeAlphaAndMaskedSummaries(args, opts) {
     const nCaps = closureCaptures ? closureCaptures.length : 0;
     const usedCapBits = nCaps > 0 ? new Uint8Array(nCaps) : null;
     const capRegToIdx = nCaps > 0 ? new Map() : null;
+    const capNarrowSlotKeys = new Set();
+    if (nCaps > 0 && Array.isArray(splitSummaries)) {
+      for (let si = 0; si < splitSummaries.length; si++) {
+        const sb = splitSummaries[si];
+        if (sb && Array.isArray(sb.capNarrowings)) {
+          for (let ni = 0; ni < sb.capNarrowings.length; ni++) {
+            const cn = sb.capNarrowings[ni];
+            if (cn && cn.slotKey) capNarrowSlotKeys.add(cn.slotKey);
+          }
+        }
+      }
+    }
     const readKeys = cacheEntry.readKeysSet;
     const hasEnvLeakRisk = !!(returnsObjRef || !effHeapClean || cacheEntry.readLogFullScan);
     for (let ci = 0; ci < nCaps; ci++) {
       const c = closureCaptures[ci];
-      if (!c || c.innerReg == null || cacheEntry.readLogFullScan) {
+      if (!c || c.innerReg == null || cacheEntry.readLogFullScan ||
+          (c.slotKey && capNarrowSlotKeys.has(c.slotKey))) {
         usedCapBits[ci] = 1;
         continue;
       }

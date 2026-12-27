@@ -8,6 +8,7 @@
 
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
+const GEN = require('../../generations.js');
 const { addGuardFacts, refineForBranch, refineClosureCellIfRead, refineImplicitProtoKeyReads } = require('../../worklist/refine.js');
 const {
   applyWrittenPatchMap,
@@ -17,6 +18,33 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 const { reattachCallerKeyTags } = require('./param-remap.js');
+
+function refreshReplayRefinedProps(ctx, val) {
+  if (!ctx || !val) return val;
+  if (val.refinedProps) {
+    if (GEN.refinementLive(ctx, val.refinedProps)) return val;
+    const cloned = Object.freeze(Object.assign(Object.create(null), val.refinedProps));
+    GEN.noteRefinement(ctx, val, cloned);
+    return Object.freeze(Object.assign({}, val, { refinedProps: cloned }));
+  }
+  if (val.kind === D.V.DISJUNCT && Array.isArray(val.variants)) {
+    let changed = false;
+    const nextVars = new Array(val.variants.length);
+    for (let i = 0; i < val.variants.length; i++) {
+      const v = val.variants[i];
+      if (v && v.refinedProps && !GEN.refinementLive(ctx, v.refinedProps)) {
+        const cloned = Object.freeze(Object.assign(Object.create(null), v.refinedProps));
+        GEN.noteRefinement(ctx, v, cloned);
+        nextVars[i] = Object.freeze(Object.assign({}, v, { refinedProps: cloned }));
+        changed = true;
+      } else {
+        nextVars[i] = v;
+      }
+    }
+    if (changed) return D.joinMany(nextVars, ctx.typeDB);
+  }
+  return val;
+}
 
 function propagateCallerParamKeyExclusions(st, callerDefs, argReg, nv, origArg) {
   if (!callerDefs) return st;
@@ -41,7 +69,7 @@ function propagateCallerParamKeyExclusions(st, callerDefs, argReg, nv, origArg) 
 
 function buildCallReturn(args) {
   let {
-    getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+    getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeInit, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, closureCaptures, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
   } = args;
   const finishNonCachedReturn = () => {
     return buildCallReturnNonCached(args);
@@ -172,10 +200,37 @@ function buildCallReturn(args) {
         }));
       }
       if (bPath !== vs.path) vs = D.withPath(vs, bPath);
+      const preserveKeyFresh = !((sb.writtenPatch && sb.writtenPatch.size > 0) ||
+        (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) ||
+        (sb.deletedKeys && sb.deletedKeys.length > 0));
+      const applyNarrowToCallerReg = (targetReg, val, origVal) => {
+        const candVal = refreshReplayRefinedProps(ctx, reattachCallerKeyTags(val, origVal, preserveKeyFresh));
+        if (!isValidParamNarrowing(candVal, origVal, preCallState.heap, ctx.typeDB)) return;
+        let nv = candVal;
+        const origIds = [];
+        const seenOid = new Set();
+        const collectOrigIds = (v) => {
+          if (!v) return;
+          if (v.assumptionIds) {
+            for (let i = 0; i < v.assumptionIds.length; i++) {
+              const id = v.assumptionIds[i];
+              if (!seenOid.has(id)) { seenOid.add(id); origIds.push(id); }
+            }
+          }
+          if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+            for (let vi = 0; vi < v.variants.length; vi++) collectOrigIds(v.variants[vi]);
+          }
+        };
+        collectOrigIds(origVal);
+        if (origIds.length > 0) {
+          const have = new Set(nv.assumptionIds || []);
+          const add = origIds.filter(id => !have.has(id));
+          if (add.length > 0) nv = D.withAssumptionIds(nv, (nv.assumptionIds || []).concat(add));
+        }
+        vs = D.setReg(vs, targetReg, nv);
+        vs = propagateCallerParamKeyExclusions(vs, callerDefs, targetReg, nv, origVal);
+      };
       if (canBindArgs && sb.paramNarrowings && sb.paramNarrowings.length > 0) {
-        const preserveKeyFresh = !((sb.writtenPatch && sb.writtenPatch.size > 0) ||
-          (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) ||
-          (sb.deletedKeys && sb.deletedKeys.length > 0));
         for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
           const { pi, val } = sb.paramNarrowings[ni];
           if (pi >= instr.args.length) continue;
@@ -183,32 +238,28 @@ function buildCallReturn(args) {
           if (argReg == null) continue;
           const origArg = effectiveArgs[pi];
           if (!origArg || D.getReg(preCallState, argReg) !== origArg) continue;
-          const candVal = reattachCallerKeyTags(val, origArg, preserveKeyFresh);
-          if (isValidParamNarrowing(candVal, origArg, preCallState.heap, ctx.typeDB)) {
-            let nv = candVal;
-            const origIds = [];
-            const seenOid = new Set();
-            const collectOrigIds = (v) => {
-              if (!v) return;
-              if (v.assumptionIds) {
-                for (let i = 0; i < v.assumptionIds.length; i++) {
-                  const id = v.assumptionIds[i];
-                  if (!seenOid.has(id)) { seenOid.add(id); origIds.push(id); }
-                }
-              }
-              if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-                for (let vi = 0; vi < v.variants.length; vi++) collectOrigIds(v.variants[vi]);
-              }
-            };
-            collectOrigIds(origArg);
-            if (origIds.length > 0) {
-              const have = new Set(nv.assumptionIds || []);
-              const add = origIds.filter(id => !have.has(id));
-              if (add.length > 0) nv = D.withAssumptionIds(nv, (nv.assumptionIds || []).concat(add));
+          applyNarrowToCallerReg(argReg, val, origArg);
+        }
+      }
+      if (sb.capNarrowings && sb.capNarrowings.length > 0 && instr && instr.liveBindings &&
+          Array.isArray(closureCaptures) && closureCaptures.length > 0) {
+        for (let ni = 0; ni < sb.capNarrowings.length; ni++) {
+          const { slotKey, val } = sb.capNarrowings[ni];
+          const callerReg = instr.liveBindings[slotKey];
+          if (callerReg == null) continue;
+          const origCap = D.getReg(preCallState, callerReg);
+          if (!origCap) continue;
+          let matchedCap = false;
+          for (let ci = 0; ci < closureCaptures.length; ci++) {
+            const cap = closureCaptures[ci];
+            if (cap && cap.slotKey === slotKey && cap.value &&
+                (cap.value === origCap || D.equals(cap.value, origCap))) {
+              matchedCap = true;
+              break;
             }
-            vs = D.setReg(vs, argReg, nv);
-            vs = propagateCallerParamKeyExclusions(vs, callerDefs, argReg, nv, origArg);
           }
+          if (!matchedCap) continue;
+          applyNarrowToCallerReg(callerReg, val, origCap);
         }
       }
       if (sb.exitDynIdx) {
@@ -304,7 +355,7 @@ function buildCallReturn(args) {
 
 function buildCallReturnNonCached(args) {
   let {
-    getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
+    getCapturedSlotKeySet, isEmptyOverlayOver, markEscapedArgsValue, markMayThrow, writeHeapCell, applyFieldDeltaMapToHeap, cacheHit, calleeEnvCellId, calleeExitPath, calleeFn, calleeInit, calleeMayThrow, calleeResult, calleeThisDynKey, calleeThrownPath, callerFn, callerPath, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, closureCaptures, ctx, effectiveArgs, hasParamCallabilitySplit, hasParamSanPostCond, hasParamTruthPostCond, hasStrongerExitPath, hasThrownHeapWeakening, instr, isFpHit, loc, normalPostState, paramAddedSan, paramToCallerDyn, paramTruth, paramTruthArgMap, parentBranchTestSyms, parentReadLog, preCallHeap, preCallState, rebindDynIdx, reboundExitDyn, returnValue, splitChangedParamIndices, splitDiscPropPairs, state, thisObjIdForDyn, thisValue, thrownValue
   } = args;
   if (callerWantsExitSplits && preCallState &&
       calleeResult && Array.isArray(calleeResult.exitVariants) &&
@@ -376,6 +427,17 @@ function buildCallReturnNonCached(args) {
           const pv = D.getReg(ev, calleeFn.params[pi]);
           const ct = paramCallabilityTag(pv, ctx.typeDB);
           if (ct) pKey += '|pt' + pi + '=' + ct;
+        }
+      }
+      if (Array.isArray(closureCaptures) && closureCaptures.length > 0 && calleeInit) {
+        for (let ci = 0; ci < closureCaptures.length; ci++) {
+          const cap = closureCaptures[ci];
+          if (!cap || cap.innerReg == null || !cap.slotKey) continue;
+          const origCap = D.getReg(calleeInit, cap.innerReg);
+          const evCap = D.getReg(ev, cap.innerReg);
+          if (origCap && evCap && evCap !== origCap && isValidParamNarrowing(evCap, origCap, ev.heap, ctx.typeDB)) {
+            pKey += '|c:' + cap.slotKey + '=' + paramSplitFp(evCap);
+          }
         }
       }
       let oKey = '';
@@ -451,10 +513,10 @@ function buildCallReturnNonCached(args) {
       if (ev.path !== vs.path) {
         vs = D.withPath(vs, ev.path);
       }
+      const callerDefs = callerFn && callerFn._defs;
       if (calleeFn.params && calleeFn.params.length > 0 && effectiveArgs &&
           instr && Array.isArray(instr.args) &&
           !(instr.spreadIndices && instr.spreadIndices.length > 0)) {
-        const callerDefs = callerFn && callerFn._defs;
         for (let pi = 0; pi < calleeFn.params.length && pi < instr.args.length; pi++) {
           if (pi === calleeFn.restParamIndex) continue;
           const argReg = instr.args[pi];
@@ -471,6 +533,29 @@ function buildCallReturnNonCached(args) {
             }
             vs = D.setReg(vs, argReg, nv);
             vs = propagateCallerParamKeyExclusions(vs, callerDefs, argReg, nv, origArg);
+          }
+        }
+      }
+      if (Array.isArray(closureCaptures) && closureCaptures.length > 0 &&
+          instr && instr.liveBindings && calleeInit) {
+        for (let ci = 0; ci < closureCaptures.length; ci++) {
+          const cap = closureCaptures[ci];
+          if (!cap || cap.innerReg == null || !cap.slotKey) continue;
+          const callerReg = instr.liveBindings[cap.slotKey];
+          if (callerReg == null) continue;
+          const origCap = D.getReg(preCallState, callerReg);
+          const initCap = D.getReg(calleeInit, cap.innerReg);
+          if (!origCap || !initCap || (origCap !== initCap && !D.equals(origCap, initCap))) continue;
+          const evCap = D.getReg(ev, cap.innerReg);
+          if (isValidParamNarrowing(evCap, origCap, ev.heap, ctx.typeDB)) {
+            let nv = evCap;
+            if (origCap.assumptionIds && origCap.assumptionIds.length > 0) {
+              const have = new Set(nv.assumptionIds || []);
+              const add = origCap.assumptionIds.filter(id => !have.has(id));
+              if (add.length > 0) nv = D.withAssumptionIds(nv, (nv.assumptionIds || []).concat(add));
+            }
+            vs = D.setReg(vs, callerReg, nv);
+            vs = propagateCallerParamKeyExclusions(vs, callerDefs, callerReg, nv, origCap);
           }
         }
       }

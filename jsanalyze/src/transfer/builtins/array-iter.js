@@ -93,9 +93,69 @@ function createArrayIterBuiltins(deps, helpers) {
           let boolAnyTrue = false;
           let boolUnknown = false;
           let mayHaveExited = false;
+          let everyTrueState = m === 'every' ? state : null;
+          let everyFalseState = null;
+          let someFalseState = m === 'some' ? state : null;
+          let someTrueState = null;
+          const partitionBoolSplits = (resObj) => {
+            let tSt = null;
+            let fSt = null;
+            let throwPending = null;
+            let sawThrow = false;
+            if (Array.isArray(resObj.splitOutputs) && resObj.splitOutputs.length > 0) {
+              for (let si = 0; si < resObj.splitOutputs.length; si++) {
+                const sp = resObj.splitOutputs[si];
+                if (!sp) continue;
+                const spSt = sp.state || resObj.state;
+                if (spSt && D.isDefiniteThrow(spSt)) {
+                  sawThrow = true;
+                  const pt = D.pendingThrown(spSt);
+                  if (pt) throwPending = throwPending ? D.join(throwPending, pt, ctx.typeDB) : pt;
+                  continue;
+                }
+                if (!sp.value || sp.value.kind === D.V.BOTTOM) continue;
+                const spt = D.truthiness(sp.value);
+                if (spt !== false) tSt = tSt ? D.joinStates(tSt, spSt, ctx.typeDB) : spSt;
+                if (spt !== true) fSt = fSt ? D.joinStates(fSt, spSt, ctx.typeDB) : spSt;
+              }
+              if (sawThrow) {
+                const attachThrow = (s) => {
+                  if (!s) return s;
+                  let ns = markMayThrow(s);
+                  if (throwPending) ns = D.addPendingThrown(ns, throwPending, ctx.typeDB);
+                  return ns;
+                };
+                tSt = attachThrow(tSt);
+                fSt = attachThrow(fSt);
+              }
+            }
+            if (!tSt && !fSt) {
+              tSt = resObj.state;
+              fSt = resObj.state;
+            }
+            return { tSt, fSt };
+          };
           const step = isReverseFind ? -1 : 1;
           const iStart = isReverseFind ? info.exactLen - 1 : 0;
           const iEnd = isReverseFind ? -1 : info.exactLen;
+          // Track by-value closure captures bound to live caller registers at
+          // call entry so narrowings applied to `callerReg` on iteration `k`
+          // (e.g. `keys.every(k => validate(obj[k]))`) flow into iteration `k+1`
+          // instead of re-supplying a stale pre-loop capture snapshot.
+          let liveCapBindings = null;
+          if (cb && cb.kind === D.V.CLOSURE && Array.isArray(cb.captures) &&
+              cb.captures.length > 0 && instr && instr.liveBindings) {
+            for (let ci = 0; ci < cb.captures.length; ci++) {
+              const cap = cb.captures[ci];
+              if (!cap || !cap.slotKey) continue;
+              const callerReg = instr.liveBindings[cap.slotKey];
+              if (callerReg == null) continue;
+              if (D.getReg(state, callerReg) === cap.value) {
+                if (!liveCapBindings) liveCapBindings = [];
+                liveCapBindings.push({ ci, callerReg });
+              }
+            }
+          }
           for (let i = iStart; i !== iEnd; i += step) {
             // ECMA-262: find/findLast/findIndex/findLastIndex visit sparse holes as undefined;
             // forEach/map/flatMap/filter/some/every skip sparse holes.
@@ -103,7 +163,22 @@ function createArrayIterBuiltins(deps, helpers) {
             const elem = hasOwn(info.fields, String(i))
               ? info.fields[String(i)]
               : D.concrete(undefined, undefined, loc);
-            const preIterState = state;
+            const preIterState = m === 'every' ? everyTrueState : (m === 'some' ? someFalseState : state);
+            let iterCb = cb;
+            if (liveCapBindings && preIterState && preIterState !== state) {
+              let nextCaps = null;
+              for (let li = 0; li < liveCapBindings.length; li++) {
+                const { ci, callerReg } = liveCapBindings[li];
+                const curVal = D.getReg(preIterState, callerReg);
+                if (curVal && curVal !== cb.captures[ci].value) {
+                  if (!nextCaps) nextCaps = cb.captures.slice();
+                  nextCaps[ci] = Object.freeze(Object.assign({}, cb.captures[ci], { value: curVal }));
+                }
+              }
+              if (nextCaps) {
+                iterCb = Object.freeze(Object.assign({}, cb, { captures: Object.freeze(nextCaps) }));
+              }
+            }
             const prevKey = ctx.frame.activeForInKey;
             if (elem && elem.kind === D.V.CONCRETE && typeof elem.value === 'string') {
               ctx.frame.activeForInKey = elem.value;
@@ -115,11 +190,13 @@ function createArrayIterBuiltins(deps, helpers) {
                 : { arrElemAlias: { arrVal: tv, elemArgIdx: 0, idxArgIdx: 1, arrArgIdx: 2 } })
               : (m === 'forEach' ? { discardReturn: true } : null);
             const r = await invokeCalleeValue(
-              ctx, state, instr, cb, cbThis,
+              ctx, preIterState, instr, iterCb, cbThis,
               [elem, D.concrete(i, 'number', loc), tv], loc, elemAliasOpts
             );
             ctx.frame.activeForInKey = prevKey;
-            state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
+            if (m !== 'every' && m !== 'some') {
+              state = mayHaveExited ? D.joinStates(preIterState, r.state, ctx.typeDB) : r.state;
+            }
             if (m === 'map') {
               mapped[i] = r.value;
             } else if (m === 'flatMap') {
@@ -176,12 +253,50 @@ function createArrayIterBuiltins(deps, helpers) {
               }
             } else if (m === 'some') {
               const t = D.truthiness(r.value);
-              if (t === true) { boolAnyTrue = true; break; }
-              else if (t === null) { boolUnknown = true; mayHaveExited = true; }
+              if (t === true) {
+                someTrueState = someTrueState ? D.joinStates(someTrueState, r.state, ctx.typeDB) : r.state;
+                state = someTrueState;
+                boolAnyTrue = true;
+                break;
+              } else if (t === false) {
+                someFalseState = r.state;
+                state = someTrueState ? D.joinStates(someTrueState, someFalseState, ctx.typeDB) : someFalseState;
+              } else {
+                const { tSt, fSt } = partitionBoolSplits(r);
+                if (tSt) someTrueState = someTrueState ? D.joinStates(someTrueState, tSt, ctx.typeDB) : tSt;
+                if (!fSt) {
+                  state = someTrueState || r.state;
+                  boolAnyTrue = true;
+                  break;
+                }
+                someFalseState = fSt;
+                state = someTrueState ? D.joinStates(someTrueState, someFalseState, ctx.typeDB) : someFalseState;
+                boolUnknown = true;
+                mayHaveExited = true;
+              }
             } else if (m === 'every') {
               const t = D.truthiness(r.value);
-              if (t === false) { boolAllTrue = false; break; }
-              else if (t === null) { boolUnknown = true; mayHaveExited = true; }
+              if (t === false) {
+                everyFalseState = everyFalseState ? D.joinStates(everyFalseState, r.state, ctx.typeDB) : r.state;
+                state = everyFalseState;
+                boolAllTrue = false;
+                break;
+              } else if (t === true) {
+                everyTrueState = r.state;
+                state = everyFalseState ? D.joinStates(everyTrueState, everyFalseState, ctx.typeDB) : everyTrueState;
+              } else {
+                const { tSt, fSt } = partitionBoolSplits(r);
+                if (fSt) everyFalseState = everyFalseState ? D.joinStates(everyFalseState, fSt, ctx.typeDB) : fSt;
+                if (!tSt) {
+                  state = everyFalseState || r.state;
+                  boolAllTrue = false;
+                  break;
+                }
+                everyTrueState = tSt;
+                state = everyFalseState ? D.joinStates(everyTrueState, everyFalseState, ctx.typeDB) : everyTrueState;
+                boolUnknown = true;
+                mayHaveExited = true;
+              }
             }
           }
           if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
@@ -235,14 +350,44 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state, value: out };
           }
           if (m === 'some') {
-            if (boolAnyTrue) return { state, value: D.concrete(true, 'boolean', loc) };
-            if (!boolUnknown) return { state, value: D.concrete(false, 'boolean', loc) };
-            return { state, value: D.opaque([], 'Boolean', loc) };
+            if (boolAnyTrue) return { state: someTrueState || state, value: D.concrete(true, 'boolean', loc) };
+            if (!boolUnknown) return { state: someFalseState || state, value: D.concrete(false, 'boolean', loc) };
+            const joinedSome = (someTrueState && someFalseState)
+              ? D.joinStates(someTrueState, someFalseState, ctx.typeDB)
+              : state;
+            if (someTrueState && someFalseState && someTrueState !== someFalseState &&
+                (someTrueState.regs !== someFalseState.regs || someTrueState.heap !== someFalseState.heap ||
+                 someTrueState.path !== someFalseState.path || someTrueState.dynIdx !== someFalseState.dynIdx)) {
+              return {
+                state: joinedSome,
+                value: D.opaque([], 'Boolean', loc),
+                splitOutputs: [
+                  { state: someTrueState, value: D.concrete(true, 'boolean', loc) },
+                  { state: someFalseState, value: D.concrete(false, 'boolean', loc) },
+                ],
+              };
+            }
+            return { state: joinedSome, value: D.opaque([], 'Boolean', loc) };
           }
           if (m === 'every') {
-            if (!boolAllTrue) return { state, value: D.concrete(false, 'boolean', loc) };
-            if (!boolUnknown) return { state, value: D.concrete(true, 'boolean', loc) };
-            return { state, value: D.opaque([], 'Boolean', loc) };
+            if (!boolAllTrue) return { state: everyFalseState || state, value: D.concrete(false, 'boolean', loc) };
+            if (!boolUnknown) return { state: everyTrueState || state, value: D.concrete(true, 'boolean', loc) };
+            const joinedEvery = (everyTrueState && everyFalseState)
+              ? D.joinStates(everyTrueState, everyFalseState, ctx.typeDB)
+              : state;
+            if (everyTrueState && everyFalseState && everyTrueState !== everyFalseState &&
+                (everyTrueState.regs !== everyFalseState.regs || everyTrueState.heap !== everyFalseState.heap ||
+                 everyTrueState.path !== everyFalseState.path || everyTrueState.dynIdx !== everyFalseState.dynIdx)) {
+              return {
+                state: joinedEvery,
+                value: D.opaque([], 'Boolean', loc),
+                splitOutputs: [
+                  { state: everyTrueState, value: D.concrete(true, 'boolean', loc) },
+                  { state: everyFalseState, value: D.concrete(false, 'boolean', loc) },
+                ],
+              };
+            }
+            return { state: joinedEvery, value: D.opaque([], 'Boolean', loc) };
           }
         }
         // Imprecise-length array: array may have 0, 1, or many elements —

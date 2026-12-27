@@ -1675,29 +1675,107 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     return outState;
   }
+  const cellMayHaveGetterForProp = (st, c, prop) => {
+    const seen = new Set();
+    const stk = [c];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || seen.has(cur)) continue;
+      seen.add(cur);
+      if (cur.kind === 'Proxy' || cur.protoUnknown || D.cellMeta(cur, 'hasAccessor')) return true;
+      if (cur.getters && Object.prototype.hasOwnProperty.call(cur.getters, prop)) return true;
+      const pIds = D.cellProtoIds(cur);
+      if (pIds.length > 0 && st.heap) {
+        for (let pi = 0; pi < pIds.length; pi++) {
+          const pc = D.overlayGet(st.heap, pIds[pi]);
+          if (pc) stk.push(pc);
+        }
+      } else if (!cur.nullProto && st.heap) {
+        const op = D.overlayGet(st.heap, 'builtin:Object.prototype');
+        if (op) stk.push(op);
+      }
+    }
+    return false;
+  };
+  const attachRefinedProp = (st, rctx, v, prop, val) => {
+    if (!v || !rctx) return v;
+    if (v.kind === D.V.OPAQUE) {
+      const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
+      if (prevMap && Object.prototype.hasOwnProperty.call(prevMap, prop) &&
+          (prevMap[prop] === val || D.equals(prevMap[prop], val))) {
+        return v;
+      }
+      const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));
+      GEN.noteRefinement(rctx, v, nextMap);
+      return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
+    }
+    if (v.kind === D.V.OBJECT && v.objId && st.heap) {
+      const c = D.overlayGetField(st.heap, v.objId, prop);
+      if (!c || c.kind === 'ClosureCell' || cellMayHaveGetterForProp(st, c, prop)) return v;
+      const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
+      if (prevMap && Object.prototype.hasOwnProperty.call(prevMap, prop) &&
+          (prevMap[prop] === val || D.equals(prevMap[prop], val))) {
+        return v;
+      }
+      const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));
+      GEN.noteRefinement(rctx, v, nextMap);
+      if (rctx.gens) rctx.gens.refinedObj = true;
+      return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
+    }
+    return v;
+  };
+  const refineReceiverPropFallback = (st, rctx, objReg, recvVal, prop, val, opaqueOnly) => {
+    if (!recvVal || !rctx) return st;
+    if (recvVal.kind === D.V.OPAQUE || (!opaqueOnly && recvVal.kind === D.V.OBJECT)) {
+      const nextRecv = attachRefinedProp(st, rctx, recvVal, prop, val);
+      return nextRecv !== recvVal ? D.refineReg(st, objReg, nextRecv) : st;
+    }
+    if (recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants) && recvVal.variants.length > 0) {
+      let changed = false;
+      const nextVars = new Array(recvVal.variants.length);
+      for (let vi = 0; vi < recvVal.variants.length; vi++) {
+        const vv = recvVal.variants[vi];
+        const nv = (vv && (vv.kind === D.V.OPAQUE || (!opaqueOnly && vv.kind === D.V.OBJECT)))
+          ? attachRefinedProp(st, rctx, vv, prop, val)
+          : vv;
+        if (nv !== vv) changed = true;
+        nextVars[vi] = nv;
+      }
+      if (changed) {
+        return D.refineReg(st, objReg, D.joinMany(nextVars, rctx.typeDB));
+      }
+    }
+    return st;
+  };
   if (d.op === OP.GET_INDEX && !d.superProp && d.object != null && d.key != null) {
     const rctx = defs._ctx || null;
     const objVal = D.getReg(state, d.object);
     const keyVal = D.getReg(state, d.key);
     let outState = state;
-    if (objVal && objVal.kind === D.V.OBJECT && objVal.objId && outState.heap &&
-        keyVal && keyVal.kind === D.V.CONCRETE &&
+    if (objVal && keyVal && keyVal.kind === D.V.CONCRETE &&
         (typeof keyVal.value === 'string' || typeof keyVal.value === 'number')) {
       const propKey = String(keyVal.value);
-      const cell = D.overlayGetField(outState.heap, objVal.objId, propKey);
-      if (cell && cell.fields &&
-          (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
-          Object.prototype.hasOwnProperty.call(cell.fields, propKey) &&
-          !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(propKey)) &&
-          !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propKey)) &&
-          !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'summary')) {
-        const nf = Object.assign(Object.create(null), cell.fields);
-        nf[propKey] = refinedVal;
-        const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-        outState = D.deriveState(outState, {
-          heap: D.overlaySet(outState.heap, objVal.objId, nextCell),
-          denseRel: outState.denseRel,
-        });
+      let updatedOwnCell = false;
+      if (objVal.kind === D.V.OBJECT && objVal.objId && outState.heap) {
+        const cell = D.overlayGetField(outState.heap, objVal.objId, propKey);
+        if (cell && cell.fields &&
+            (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
+            Object.prototype.hasOwnProperty.call(cell.fields, propKey) &&
+            !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(propKey)) &&
+            !(cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propKey)) &&
+            !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'summary')) {
+          const nf = Object.assign(Object.create(null), cell.fields);
+          nf[propKey] = refinedVal;
+          const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+          outState = D.deriveState(outState, {
+            heap: D.overlaySet(outState.heap, objVal.objId, nextCell),
+            denseRel: outState.denseRel,
+          });
+          updatedOwnCell = true;
+        }
+      }
+      if (!updatedOwnCell) {
+        outState = refineReceiverPropFallback(outState, rctx, d.object, objVal, propKey, refinedVal, true);
       }
     }
     if (refinedVal && refinedVal.kind === D.V.CONCRETE && refinedVal.value === undefined) {
@@ -1709,7 +1787,7 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
       outState = refineKeyByExcludedSpecialRead(outState, defs, d.object, d.key, refinedVal, rctx);
     }
     const meta = D.dynIdxKeyAndMeta(
-      rctx, outState, objVal, D.getReg(outState, d.key),
+      rctx, outState, D.getReg(outState, d.object) || objVal, D.getReg(outState, d.key),
       resolveDynRef(outState, defs, d.object),
       resolveDynRef(outState, defs, d.key),
       false, null
@@ -1757,47 +1835,6 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
   if (d.op !== OP.GET_PROP || typeof d.propName !== 'string') return state;
   const recvVal = D.getReg(state, d.object);
   if (!recvVal) return state;
-  const cellMayHaveGetterForProp = (c, prop) => {
-    const seen = new Set();
-    const stk = [c];
-    while (stk.length > 0) {
-      const cur = stk.pop();
-      if (!cur || seen.has(cur)) continue;
-      seen.add(cur);
-      if (cur.kind === 'Proxy' || cur.protoUnknown || D.cellMeta(cur, 'hasAccessor')) return true;
-      if (cur.getters && Object.prototype.hasOwnProperty.call(cur.getters, prop)) return true;
-      const pIds = D.cellProtoIds(cur);
-      if (pIds.length > 0 && state.heap) {
-        for (let pi = 0; pi < pIds.length; pi++) {
-          const pc = D.overlayGet(state.heap, pIds[pi]);
-          if (pc) stk.push(pc);
-        }
-      } else if (!cur.nullProto && state.heap) {
-        const op = D.overlayGet(state.heap, 'builtin:Object.prototype');
-        if (op) stk.push(op);
-      }
-    }
-    return false;
-  };
-  const attachRefinedProp = (rctx, v, prop, val) => {
-    if (!v || !rctx) return v;
-    if (v.kind === D.V.OPAQUE) {
-      const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
-      const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));
-      GEN.noteRefinement(rctx, v, nextMap);
-      return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
-    }
-    if (v.kind === D.V.OBJECT && v.objId && state.heap) {
-      const c = D.overlayGetField(state.heap, v.objId, prop);
-      if (!c || c.kind === 'ClosureCell' || cellMayHaveGetterForProp(c, prop)) return v;
-      const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
-      const nextMap = Object.freeze(Object.assign(Object.create(null), prevMap, { [prop]: val }));
-      GEN.noteRefinement(rctx, v, nextMap);
-      if (rctx.gens) rctx.gens.refinedObj = true;
-      return Object.freeze(Object.assign({}, v, { refinedProps: nextMap }));
-    }
-    return v;
-  };
   if (recvVal.kind === D.V.OBJECT && recvVal.objId && state.heap) {
     const cell = D.overlayGetField(state.heap, recvVal.objId, d.propName);
     if (!cell || !cell.fields) return state;
@@ -1820,30 +1857,9 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         denseRel: state.denseRel,
       });
     }
-    const nextRecv = attachRefinedProp(defs._ctx || null, recvVal, d.propName, refinedVal);
-    return nextRecv !== recvVal ? D.refineReg(state, d.object, nextRecv) : state;
+    return refineReceiverPropFallback(state, defs._ctx || null, d.object, recvVal, d.propName, refinedVal);
   }
-  if (recvVal.kind === D.V.OPAQUE) {
-    const nextRecv = attachRefinedProp(defs._ctx || null, recvVal, d.propName, refinedVal);
-    return nextRecv !== recvVal ? D.refineReg(state, d.object, nextRecv) : state;
-  }
-  if (recvVal.kind === D.V.DISJUNCT && Array.isArray(recvVal.variants) && recvVal.variants.length > 0) {
-    const rctx = defs._ctx || null;
-    if (rctx) {
-      let changed = false;
-      const nextVars = new Array(recvVal.variants.length);
-      for (let vi = 0; vi < recvVal.variants.length; vi++) {
-        const vv = recvVal.variants[vi];
-        const nv = (vv && (vv.kind === D.V.OBJECT || vv.kind === D.V.OPAQUE))
-          ? attachRefinedProp(rctx, vv, d.propName, refinedVal)
-          : vv;
-        if (nv !== vv) changed = true;
-        nextVars[vi] = nv;
-      }
-      if (changed) return D.refineReg(state, d.object, D.joinMany(nextVars, rctx.typeDB));
-    }
-  }
-  return state;
+  return refineReceiverPropFallback(state, defs._ctx || null, d.object, recvVal, d.propName, refinedVal);
 }
 
 // The analysed program replaced a builtin method the guard refinements

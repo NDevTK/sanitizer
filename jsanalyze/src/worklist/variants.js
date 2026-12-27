@@ -1132,13 +1132,21 @@ function withFromBlock(state, fromBlock) {
   return D.deriveState(state, { _fromBlock: fromBlock });
 }
 
-// Drop every value-level refinement of opaque-object fields
-// (`refinedProps`) from the registers of `state`.
-function stripRefinedProps(state) {
+// Drop expired value-level refinements of object fields (`refinedProps`) from
+// the registers of `state`. When `ctx` and `isLiveFn` are supplied, scoped
+// refinements that remain live across the mutation are preserved.
+function stripRefinedProps(state, ctx, isLiveFn) {
   if (!state || state._hasRefProps === false) return state;
   const hits = [];
+  let keptAny = false;
   for (const [reg, value] of D.overlayEntries(state.regs)) {
-    if (value && value.refinedProps) hits.push([reg, value]);
+    if (value && value.refinedProps) {
+      if (ctx && isLiveFn && isLiveFn(ctx, value.refinedProps)) {
+        keptAny = true;
+      } else {
+        hits.push([reg, value]);
+      }
+    }
   }
   let next = state;
   for (let i = 0; i < hits.length; i++) {
@@ -1146,6 +1154,7 @@ function stripRefinedProps(state) {
     delete base.refinedProps;
     next = D.setReg(next, hits[i][0], Object.freeze(base));
   }
+  if (keptAny) return next;
   if (!next._frozen) {
     next._hasRefProps = false;
     return next;

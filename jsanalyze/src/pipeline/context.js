@@ -1151,10 +1151,21 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     mutatedSyms: new Set(),
     refinedGroups: new Set(),
     refinedUnnamed: false,
+    refinedUnnamedJson: false,
+    refinedUnnamedDom: false,
+    refinedNamedAny: false,
+    refinedNamedDom: false,
+    refinedNamedJson: false,
     refinedObj: false,
     hasRefinements: false,
     refinementEpoch: new WeakMap(),
+    refinementScope: new WeakMap(),
+    liveMaps: new Set(),
+    scopedMutBumps: 0,
+    lastGlobalMut: 0,
     maxRefinementEpoch: new WeakMap(),
+    liveRefCacheEpoch: -1,
+    liveRefCache: null,
   });
 
   // Sealed callback, event, channel & promise registries (replaces 13 flat ctx._* fields).

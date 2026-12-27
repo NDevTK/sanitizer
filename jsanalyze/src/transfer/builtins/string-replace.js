@@ -983,6 +983,35 @@ function createStringReplaceBuiltins(deps, helpers) {
         }
       }
 
+      // Anchored start-of-string replacement (`s.replace(/^pat/, repl)` without
+      // `/m` and without `$` substitution in `repl`): either `pat` fails to
+      // match (result === `s`, keeping `tvFacts`) or it matches at index 0
+      // (result === `repl + suffix(s)`). Joining both outcomes soundly
+      // preserves prefix invariants (e.g. URL scheme safety on protocol upgrade)
+      // through the general `TF.concatAllFacts` automaton.
+      let anchoredPrefixSan = null;
+      if (tvTainted && tvFacts && tvFacts.size > 0 && tv.kind !== D.V.CONCRETE &&
+          reOk && !patReTampered && !patParsed.flags.m && !patParsed.flags.y &&
+          replIsCleanString && replArg.value.indexOf('$') === -1) {
+        const alts = RX.topAlternatives(patParsed.ast, patParsed.flags);
+        if (alts && alts.length > 0 && alts.every(a => a && a.start)) {
+          const tailFacts = TF.propagate('substring', tvFacts);
+          let tailVal = D.opaque([], 'String', loc, tv.labels || D.EMPTY_LABELS);
+          if (tailFacts && tailFacts.size > 0) tailVal = D.withSanitizedFor(tailVal, tailFacts);
+          const matchedFacts = TF.concatAllFacts(ctx.typeDB, [
+            D.concrete(replArg.value, 'string', loc),
+            tailVal,
+          ], null);
+          if (matchedFacts && matchedFacts.size > 0) {
+            const shared = new Set();
+            for (const tok of tvFacts) {
+              if (matchedFacts.has(tok)) shared.add(tok);
+            }
+            if (shared.size > 0) anchoredPrefixSan = D.freezeSet(shared);
+          }
+        }
+      }
+
       // Sound prefix preservation for regex/string replace when the pattern's
       // mandatory leading literal character cannot appear anywhere inside
       // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
@@ -1022,6 +1051,7 @@ function createStringReplaceBuiltins(deps, helpers) {
               ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
               : null;
             if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+            if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);
             if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
             return { state, value: outVal };
           }
@@ -1044,13 +1074,14 @@ function createStringReplaceBuiltins(deps, helpers) {
           }
         }
       }
-      if (preservedExactSan || globalCleanRemoved) {
+      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan) {
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
         let outFacts = globalCleanRemoved
           ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], true)
           : null;
         if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+        if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);
         return {
           state,
           value: D.withSanitizedFor(D.opaque(outChain, 'String', loc, tv.labels || D.EMPTY_LABELS), outFacts),
