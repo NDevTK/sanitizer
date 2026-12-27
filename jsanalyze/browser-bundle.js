@@ -33950,8 +33950,14 @@ const EMPTY_DOM_HTML = Object.freeze({
 
 function addSanitizedExclusions(sanSet, outSet) {
   if (!sanSet || typeof sanSet[Symbol.iterator] !== 'function') return;
+  const isAtom = sanSet.has('atom');
   for (const tok of sanSet) {
-    if (typeof tok === 'string' && tok.length === 2 && tok.charCodeAt(0) === 33 /* '!' */) {
+    if (typeof tok !== 'string') continue;
+    if (tok.length === 4 && tok.charCodeAt(0) === 87 /* 'W' */ &&
+        tok.charCodeAt(1) === 58 /* ':' */ && tok.charCodeAt(2) === 33 /* '!' */) {
+      const cp = tok.charCodeAt(3);
+      if (cp < 0xD800 || cp > 0xDFFF) outSet.add(cp);
+    } else if (isAtom && tok.length === 2 && tok.charCodeAt(0) === 33 /* '!' */) {
       const cp = tok.charCodeAt(1);
       if (cp < 0xD800 || cp > 0xDFFF) outSet.add(cp);
     }
@@ -47051,10 +47057,36 @@ function tryMergeVariantStates(existing, incoming, opts) {
         !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
       if (!regUnconstrained) {
-        if (!sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
         const joinedF = join(diffReg.va, diffReg.vb);
-        if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
-          return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+        const preservesExactAtom = (src) => {
+          if (!src) return true;
+          if (src.kind === V.CONCRETE || src.kind === V.ONE_OF) {
+            return !!(joinedF && joinedF.kind === V.DISJUNCT && Array.isArray(joinedF.variants) &&
+              joinedF.variants.some(w => w === src || valueEquivalentForMerge(w, src)));
+          }
+          if (src.kind === V.DISJUNCT && Array.isArray(src.variants)) {
+            if (!joinedF || joinedF.kind !== V.DISJUNCT || !Array.isArray(joinedF.variants)) return false;
+            for (let vi = 0; vi < src.variants.length; vi++) {
+              const sv = src.variants[vi];
+              if ((sv.kind === V.CONCRETE || sv.kind === V.ONE_OF) &&
+                  !joinedF.variants.some(w => w === sv || valueEquivalentForMerge(w, sv))) {
+                return false;
+              }
+            }
+          }
+          return true;
+        };
+        const losslessDisj = !!(samePath &&
+          joinedF && joinedF.kind === V.DISJUNCT &&
+          valuePreservesSymFormula(diffReg.va, joinedF) &&
+          valuePreservesSymFormula(diffReg.vb, joinedF) &&
+          preservesExactAtom(diffReg.va) &&
+          preservesExactAtom(diffReg.vb));
+        if (!losslessDisj) {
+          if (!sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+          if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
+            return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+          }
         }
       }
     }
@@ -108576,7 +108608,17 @@ function createArrayMethods(deps, helpers) {
         // track HTML-metachar escaping just like `replaceAll`.
         const splitSrc = D.cellMeta(cell, 'splitSource');
         const splitSep = D.cellMeta(cell, 'splitSep');
-        if (splitSrc && splitSep && splitSep.kind === D.V.CONCRETE &&
+        const isExactSingleSplit = info.exactLen === 1 && info.numKeys.length === 1 && hasOwn(info.fields, '0');
+        let isAllConcreteExactSplit = false;
+        if (info.exactLen !== null && info.numKeys.length === info.exactLen && sepConcInfo) {
+          isAllConcreteExactSplit = true;
+          for (let ci = 0; ci < info.exactLen; ci++) {
+            const ev = info.fields[String(ci)];
+            if (!ev || ev.kind !== D.V.CONCRETE) { isAllConcreteExactSplit = false; break; }
+          }
+        }
+        if (splitSrc && splitSep && !isAllConcreteExactSplit && !isExactSingleSplit &&
+            splitSep.kind === D.V.CONCRETE &&
             typeof splitSep.value === 'string' && splitSep.value.length > 0 &&
             sepConcInfo && (!sepTaint.labels || sepTaint.labels.size === 0)) {
           const needle = splitSep.value;
@@ -117339,6 +117381,29 @@ function createObjectKeysEntries(deps, descHelpers) {
                   denseBounded: true,
                 };
               }
+            } else if ((dynSrc || hasUnknownDyn || !orderConsistent) && items.length > 0) {
+              // ECMA-262 §10.1.11.1 OrdinaryOwnPropertyKeys orders array-index
+              // keys before string keys and string keys by creation order, so
+              // dynamic writes, opaque sources, or inconsistent variant orders
+              // can place any key at index 0. Summarize into `meta.any` instead
+              // of pinning known keys to fixed indices.
+              const anySummaryCell = resolvedCells.some((c) => c && c.isSummary);
+              let defCount = 0;
+              if (!anySummaryCell) {
+                for (let p = 0; p < keyOrder.length; p++) {
+                  const k = keyOrder[p];
+                  if (!maybeAbsentKeys.has(k) && keyVariantCount.get(k) === totalNormalVariants) defCount++;
+                }
+              }
+              outItems = [];
+              arrOpts = {
+                lengthVal: D.interval(
+                  defCount,
+                  (dynSrc || hasUnknownDyn) ? Infinity : items.length,
+                  loc, undefined, true
+                ),
+                anyElem: D.joinMany(items, ctx.typeDB),
+              };
             } else if (!dynSrc && !hasUnknownDyn && exactLen != null) {
               arrOpts = { denseBounded: true };
             }
@@ -123690,9 +123755,29 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           return { state, value: wrapConcStr(tv.value.normalize(formArg.value), formArg.labels, formArg.assumptionIds, null) };
         }
       }
+      const isEmptyIdxSafeArg = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return true;
+        const vs = D.disjunctVariants(v);
+        for (let i = 0; i < vs.length; i++) {
+          const u = vs[i];
+          if (!u || u.kind === D.V.BOTTOM) continue;
+          if (isCoercionFreeNumericArg(u)) continue;
+          if (u.kind === D.V.OPAQUE && (u.typeName === 'Number' || u.typeName === 'String' ||
+              u.typeName === 'Boolean' || u.typeName === 'Undefined' || u.typeName === 'Null')) continue;
+          if (u.kind === D.V.ONE_OF && (u.typeName === 'number' || u.typeName === 'string' || u.typeName === 'boolean')) continue;
+          return false;
+        }
+        return true;
+      };
       if (m === 'slice' || m === 'substring' || m === 'substr') {
         const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         const a1 = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : null;
+        if (isNumericCoercionThrow(a0) || isNumericCoercionThrow(a1)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (tv.value === '' && isEmptyIdxSafeArg(a0) && isEmptyIdxSafeArg(a1)) {
+          return { state, value: wrapConcStr('', null, null, 'substring') };
+        }
         const ok0 = !a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'));
         const ok1 = !a1 || (a1.kind === D.V.CONCRETE && (a1.value === undefined || typeof a1.value === 'number'));
         if (ok0 && ok1) {
@@ -123704,6 +123789,14 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
       }
       if (m === 'charAt' || m === 'charCodeAt' || m === 'codePointAt') {
         const a0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+        if (isNumericCoercionThrow(a0)) {
+          return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (tv.value === '' && isEmptyIdxSafeArg(a0)) {
+          if (m === 'charAt') return { state, value: wrapConcStr('', null, null, 'substring') };
+          if (m === 'charCodeAt') return { state, value: D.concrete(NaN, 'number', loc) };
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
         if (!a0 || (a0.kind === D.V.CONCRETE && (a0.value === undefined || typeof a0.value === 'number'))) {
           const idx = a0 && typeof a0.value === 'number' ? a0.value : 0;
           const res = tv.value[m](idx);
@@ -123747,6 +123840,9 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         const idxArg = unwrapPromiseValue(effectiveArgs[0]);
         if (isNumericCoercionThrow(idxArg)) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+        }
+        if (tv.value === '' && isEmptyIdxSafeArg(idxArg)) {
+          return { state, value: D.concrete(undefined, undefined, loc) };
         }
         const idx = (idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number')
           ? (Number.isNaN(idxArg.value) ? 0 : Math.trunc(idxArg.value))
@@ -124215,7 +124311,17 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           return cv;
         });
         const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, elems.length, loc);
-        return { state: res.state, value: res.ref };
+        state = res.state;
+        if (!sepRe && sepArg && sepArg.kind === D.V.CONCRETE &&
+            typeof sepArg.value === 'string' && sepArg.value.length > 0 && lim === undefined) {
+          const sc = D.overlayGet(state.heap, res.ref.objId);
+          if (sc) {
+            state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
+              meta: { splitSource: tv, splitSep: sepArg },
+            }), false);
+          }
+        }
+        return { state, value: res.ref };
       }
       if (tv.kind === D.V.ONE_OF && tv.typeName === 'string' && Array.isArray(tv.values) && tv.values.length > 0 &&
           sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
@@ -124246,24 +124352,31 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           const exactLen = lens.length === 1 ? lens[0] : null;
           const res = allocArrayFromValues(ctx, state, instr, 'spl', perIndex, exactLen, loc);
           state = res.state;
-          if (exactLen === null) {
-            const sc = D.overlayGet(state.heap, res.ref.objId);
-            if (sc) {
+          const sc = D.overlayGet(state.heap, res.ref.objId);
+          if (sc) {
+            let nextCell = sc;
+            if (exactLen === null) {
               const nf = Object.assign(Object.create(null), sc.fields);
               nf.length = D.oneOf(lens, 'number', loc);
               const ma = new Set();
               for (let pi = minLen; pi < maxLen; pi++) ma.add(String(pi));
-              const nextCell = Object.assign({}, sc, { fields: Object.freeze(nf) });
-              if (ma.size > 0) nextCell.maybeAbsentFields = D.freezeSet(ma);
-              else delete nextCell.maybeAbsentFields;
-              if (nextCell.meta) {
-                const nm = Object.assign(Object.create(null), nextCell.meta);
+              const cellObj = Object.assign({}, sc, { fields: Object.freeze(nf) });
+              if (ma.size > 0) cellObj.maybeAbsentFields = D.freezeSet(ma);
+              else delete cellObj.maybeAbsentFields;
+              if (cellObj.meta) {
+                const nm = Object.assign(Object.create(null), cellObj.meta);
                 delete nm.widened;
                 delete nm.any;
-                if (Object.keys(nm).length > 0) nextCell.meta = Object.freeze(nm);
-                else delete nextCell.meta;
+                if (Object.keys(nm).length > 0) cellObj.meta = Object.freeze(nm);
+                else delete cellObj.meta;
               }
-              state = replaceHeapCell(state, res.ref.objId, Object.freeze(nextCell), false);
+              nextCell = Object.freeze(cellObj);
+            }
+            if (realSep.length > 0 && lim === undefined) {
+              nextCell = D.cellPatchMaps(nextCell, { meta: { splitSource: tv, splitSep: sepArg } });
+            }
+            if (nextCell !== sc) {
+              state = replaceHeapCell(state, res.ref.objId, nextCell, false);
             }
           }
           return { state, value: res.ref };
@@ -124304,7 +124417,16 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           ((tvMaxLen !== null && tvMaxLen < sepArg.value.length) ||
            (tv.formula && astCannotContainSubstr(SMT.astOf(tv.formula), sepArg.value)))) {
         const res = allocArrayFromValues(ctx, state, instr, 'spl', [tv], 1, loc);
-        return { state: res.state, value: res.ref };
+        state = res.state;
+        if (limUndef) {
+          const sc = D.overlayGet(state.heap, res.ref.objId);
+          if (sc) {
+            state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {
+              meta: { splitSource: tv, splitSep: sepArg },
+            }), false);
+          }
+        }
+        return { state, value: res.ref };
       }
       if (sepNonEmpty && tv.formula && tv.formula.expr &&
           tv.labels && tv.labels.size > 0) {
@@ -177797,24 +177919,48 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         }
         // Widening grew the variant — replace in place and
         // re-process. Preserve _fromBlock tag. Also tombstone any
-        // pre-widening peer variants with the same _fromBlock that are
-        // now strictly subsumed by the widened state (e.g. concrete loop
-        // steps superseded once the header widens).
-        const nextW = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-        list[i] = nextW;
+        // pre-widening peer variants (both back-edge and pre-header forward
+        // entries in the same outer exact-loop bucket) that are now strictly
+        // subsumed by the widened state, folding their assumptions, tracked
+        // dead regs, and outer widenGen so nothing is lost.
+        let nextW = D.deriveState(joined, { _fromBlock: existing._fromBlock });
         let tombstoned = false;
-        for (let pj = 0; pj < wbArr.length; pj++) {
-          const j = wbArr[pj];
+        let foldedIds = null;
+        let foldedRegs = nextW.regs;
+        let foldedDeadChanged = false;
+        let foldedHasRefProps = !!nextW._hasRefProps;
+        for (let j = 0; j < list.length; j++) {
           if (j === i) continue;
           const peer = list[j];
-          if (!peer || peer._fromBlock !== existing._fromBlock) continue;
+          if (!peer) continue;
           if (!outerExactBucketMatches(peer, nextW, newOuterLen)) continue;
           if (!pathImplies(peer.path, nextW.path)) continue;
           if (D.liveStateSubsumes(nextW, peer, liveRegs, typeDB, true, true)) {
+            if (peer.assumptionIds && peer.assumptionIds.length > 0) {
+              if (!foldedIds) foldedIds = new Set(nextW.assumptionIds);
+              for (const id of peer.assumptionIds) foldedIds.add(id);
+            }
+            if (keepDeadRegs) {
+              const dm = D.mergeDeadRegs({ regs: foldedRegs }, peer, liveRegs, keepDeadRegs);
+              if (dm.changed) { foldedRegs = dm.regs; foldedDeadChanged = true; }
+            }
+            if (peer._hasRefProps) foldedHasRefProps = true;
+            if (variantGenList && i < variantGenList.length) {
+              variantGenList[i] = mergeWidenGen(variantGenList[i], j < variantGenList.length ? variantGenList[j] : null);
+            }
             tombstoneSlot(j);
             tombstoned = true;
           }
         }
+        if (foldedIds || foldedDeadChanged || foldedHasRefProps !== !!nextW._hasRefProps) {
+          nextW = D.deriveState(nextW, {
+            regs: foldedRegs,
+            assumptionIds: foldedIds ? Object.freeze(Array.from(foldedIds)) : nextW.assumptionIds,
+            _fromBlock: existing._fromBlock,
+            _hasRefProps: foldedHasRefProps,
+          });
+        }
+        list[i] = nextW;
         if (list._pathBuckets) list._pathBuckets = null;
         if (tombstoned && list._nmSig !== undefined) list._nmSig = undefined;
         return { added: true, variantIdx: i };

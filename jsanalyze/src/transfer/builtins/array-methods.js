@@ -776,7 +776,17 @@ function createArrayMethods(deps, helpers) {
         // track HTML-metachar escaping just like `replaceAll`.
         const splitSrc = D.cellMeta(cell, 'splitSource');
         const splitSep = D.cellMeta(cell, 'splitSep');
-        if (splitSrc && splitSep && splitSep.kind === D.V.CONCRETE &&
+        const isExactSingleSplit = info.exactLen === 1 && info.numKeys.length === 1 && hasOwn(info.fields, '0');
+        let isAllConcreteExactSplit = false;
+        if (info.exactLen !== null && info.numKeys.length === info.exactLen && sepConcInfo) {
+          isAllConcreteExactSplit = true;
+          for (let ci = 0; ci < info.exactLen; ci++) {
+            const ev = info.fields[String(ci)];
+            if (!ev || ev.kind !== D.V.CONCRETE) { isAllConcreteExactSplit = false; break; }
+          }
+        }
+        if (splitSrc && splitSep && !isAllConcreteExactSplit && !isExactSingleSplit &&
+            splitSep.kind === D.V.CONCRETE &&
             typeof splitSep.value === 'string' && splitSep.value.length > 0 &&
             sepConcInfo && (!sepTaint.labels || sepTaint.labels.size === 0)) {
           const needle = splitSep.value;

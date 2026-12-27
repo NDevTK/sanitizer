@@ -43,8 +43,14 @@ const EMPTY_DOM_HTML = Object.freeze({
 
 function addSanitizedExclusions(sanSet, outSet) {
   if (!sanSet || typeof sanSet[Symbol.iterator] !== 'function') return;
+  const isAtom = sanSet.has('atom');
   for (const tok of sanSet) {
-    if (typeof tok === 'string' && tok.length === 2 && tok.charCodeAt(0) === 33 /* '!' */) {
+    if (typeof tok !== 'string') continue;
+    if (tok.length === 4 && tok.charCodeAt(0) === 87 /* 'W' */ &&
+        tok.charCodeAt(1) === 58 /* ':' */ && tok.charCodeAt(2) === 33 /* '!' */) {
+      const cp = tok.charCodeAt(3);
+      if (cp < 0xD800 || cp > 0xDFFF) outSet.add(cp);
+    } else if (isAtom && tok.length === 2 && tok.charCodeAt(0) === 33 /* '!' */) {
       const cp = tok.charCodeAt(1);
       if (cp < 0xD800 || cp > 0xDFFF) outSet.add(cp);
     }

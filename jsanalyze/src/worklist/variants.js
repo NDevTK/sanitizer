@@ -550,24 +550,48 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         }
         // Widening grew the variant — replace in place and
         // re-process. Preserve _fromBlock tag. Also tombstone any
-        // pre-widening peer variants with the same _fromBlock that are
-        // now strictly subsumed by the widened state (e.g. concrete loop
-        // steps superseded once the header widens).
-        const nextW = D.deriveState(joined, { _fromBlock: existing._fromBlock });
-        list[i] = nextW;
+        // pre-widening peer variants (both back-edge and pre-header forward
+        // entries in the same outer exact-loop bucket) that are now strictly
+        // subsumed by the widened state, folding their assumptions, tracked
+        // dead regs, and outer widenGen so nothing is lost.
+        let nextW = D.deriveState(joined, { _fromBlock: existing._fromBlock });
         let tombstoned = false;
-        for (let pj = 0; pj < wbArr.length; pj++) {
-          const j = wbArr[pj];
+        let foldedIds = null;
+        let foldedRegs = nextW.regs;
+        let foldedDeadChanged = false;
+        let foldedHasRefProps = !!nextW._hasRefProps;
+        for (let j = 0; j < list.length; j++) {
           if (j === i) continue;
           const peer = list[j];
-          if (!peer || peer._fromBlock !== existing._fromBlock) continue;
+          if (!peer) continue;
           if (!outerExactBucketMatches(peer, nextW, newOuterLen)) continue;
           if (!pathImplies(peer.path, nextW.path)) continue;
           if (D.liveStateSubsumes(nextW, peer, liveRegs, typeDB, true, true)) {
+            if (peer.assumptionIds && peer.assumptionIds.length > 0) {
+              if (!foldedIds) foldedIds = new Set(nextW.assumptionIds);
+              for (const id of peer.assumptionIds) foldedIds.add(id);
+            }
+            if (keepDeadRegs) {
+              const dm = D.mergeDeadRegs({ regs: foldedRegs }, peer, liveRegs, keepDeadRegs);
+              if (dm.changed) { foldedRegs = dm.regs; foldedDeadChanged = true; }
+            }
+            if (peer._hasRefProps) foldedHasRefProps = true;
+            if (variantGenList && i < variantGenList.length) {
+              variantGenList[i] = mergeWidenGen(variantGenList[i], j < variantGenList.length ? variantGenList[j] : null);
+            }
             tombstoneSlot(j);
             tombstoned = true;
           }
         }
+        if (foldedIds || foldedDeadChanged || foldedHasRefProps !== !!nextW._hasRefProps) {
+          nextW = D.deriveState(nextW, {
+            regs: foldedRegs,
+            assumptionIds: foldedIds ? Object.freeze(Array.from(foldedIds)) : nextW.assumptionIds,
+            _fromBlock: existing._fromBlock,
+            _hasRefProps: foldedHasRefProps,
+          });
+        }
+        list[i] = nextW;
         if (list._pathBuckets) list._pathBuckets = null;
         if (tombstoned && list._nmSig !== undefined) list._nmSig = undefined;
         return { added: true, variantIdx: i };

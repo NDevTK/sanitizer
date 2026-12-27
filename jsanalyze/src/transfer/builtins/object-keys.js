@@ -1014,6 +1014,29 @@ function createObjectKeysEntries(deps, descHelpers) {
                   denseBounded: true,
                 };
               }
+            } else if ((dynSrc || hasUnknownDyn || !orderConsistent) && items.length > 0) {
+              // ECMA-262 §10.1.11.1 OrdinaryOwnPropertyKeys orders array-index
+              // keys before string keys and string keys by creation order, so
+              // dynamic writes, opaque sources, or inconsistent variant orders
+              // can place any key at index 0. Summarize into `meta.any` instead
+              // of pinning known keys to fixed indices.
+              const anySummaryCell = resolvedCells.some((c) => c && c.isSummary);
+              let defCount = 0;
+              if (!anySummaryCell) {
+                for (let p = 0; p < keyOrder.length; p++) {
+                  const k = keyOrder[p];
+                  if (!maybeAbsentKeys.has(k) && keyVariantCount.get(k) === totalNormalVariants) defCount++;
+                }
+              }
+              outItems = [];
+              arrOpts = {
+                lengthVal: D.interval(
+                  defCount,
+                  (dynSrc || hasUnknownDyn) ? Infinity : items.length,
+                  loc, undefined, true
+                ),
+                anyElem: D.joinMany(items, ctx.typeDB),
+              };
             } else if (!dynSrc && !hasUnknownDyn && exactLen != null) {
               arrOpts = { denseBounded: true };
             }

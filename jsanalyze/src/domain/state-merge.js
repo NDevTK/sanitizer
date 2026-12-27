@@ -1266,10 +1266,36 @@ function tryMergeVariantStates(existing, incoming, opts) {
         !hasPathConstrainedFormula(diffReg.va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(diffReg.vb, existing.path, incoming.path));
       if (!regUnconstrained) {
-        if (!sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
         const joinedF = join(diffReg.va, diffReg.vb);
-        if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
-          return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+        const preservesExactAtom = (src) => {
+          if (!src) return true;
+          if (src.kind === V.CONCRETE || src.kind === V.ONE_OF) {
+            return !!(joinedF && joinedF.kind === V.DISJUNCT && Array.isArray(joinedF.variants) &&
+              joinedF.variants.some(w => w === src || valueEquivalentForMerge(w, src)));
+          }
+          if (src.kind === V.DISJUNCT && Array.isArray(src.variants)) {
+            if (!joinedF || joinedF.kind !== V.DISJUNCT || !Array.isArray(joinedF.variants)) return false;
+            for (let vi = 0; vi < src.variants.length; vi++) {
+              const sv = src.variants[vi];
+              if ((sv.kind === V.CONCRETE || sv.kind === V.ONE_OF) &&
+                  !joinedF.variants.some(w => w === sv || valueEquivalentForMerge(w, sv))) {
+                return false;
+              }
+            }
+          }
+          return true;
+        };
+        const losslessDisj = !!(samePath &&
+          joinedF && joinedF.kind === V.DISJUNCT &&
+          valuePreservesSymFormula(diffReg.va, joinedF) &&
+          valuePreservesSymFormula(diffReg.vb, joinedF) &&
+          preservesExactAtom(diffReg.va) &&
+          preservesExactAtom(diffReg.vb));
+        if (!losslessDisj) {
+          if (!sameExactFormula(diffReg.va, diffReg.vb)) return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+          if (!valuePreservesSymFormula(diffReg.va, joinedF) || !valuePreservesSymFormula(diffReg.vb, joinedF)) {
+            return reject('regFormula', diffReg.key, diffReg.va, diffReg.vb);
+          }
         }
       }
     }

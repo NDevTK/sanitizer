@@ -8,6 +8,7 @@
 'use strict';
 
 const api = require('../src/index.js');
+const cspDerive = require('../consumers/csp-derive.js');
 const { assert, assertEqual } = require('./run.js');
 
 const tests = [
@@ -171,6 +172,185 @@ const tests = [
       const trace = await api.analyze(code, { budget: { timeoutMs: 15000 } });
       assertEqual(trace.partial, false);
       assert(trace.taintFlows.length >= 1, 'Function.prototype pollution must propagate to fresh function instances');
+    },
+  },
+  {
+    name: 'lossless Disjunct 1-diff merging collapses consecutive concrete-vs-formula URL extractions without 2^N variant blowup',
+    async fn() {
+      const code = `
+        function getParam(name) {
+          var m = new RegExp('[?&]' + name + '=([^&]+)').exec(location.search);
+          return m ? m[1] : '';
+        }
+        var p1 = getParam('a');
+        var p2 = getParam('b');
+        var p3 = getParam('c');
+        var p4 = getParam('d');
+        var p5 = getParam('e');
+        var url = 'https://api.example.com/item?id=1';
+        if (p1) url += '&a=' + p1;
+        if (p2) url += '&b=' + p2;
+        if (p3) url += '&c=' + p3;
+        if (p4) url += '&d=' + p4;
+        if (p5) url += '&e=' + p5;
+        fetch(url);
+        var clean = 'static';
+        document.getElementById('safe').innerHTML = clean;
+        document.getElementById('vuln').innerHTML = p5;
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true, budget: { timeoutMs: 10000 } });
+      assertEqual(trace.partial, false, '5 consecutive getParam extractions must converge cleanly');
+      const maxV = (trace.stats && trace.stats.worklist && trace.stats.worklist.maxVariantsAtBlock) || 0;
+      assert(maxV <= 12, 'expected lossless Disjunct merge to avoid 2^5=32 blowup, got maxVariantsAtBlock=' + maxV);
+      assertEqual(trace.taintFlows.length, 1, 'only p5 must flow to innerHTML while clean stays untainted');
+    },
+  },
+  {
+    name: 'lossless Disjunct 1-diff merging preserves SMT path guards, valueFormula, and regex sanitizers',
+    async fn() {
+      const code = `
+        var raw = location.hash.slice(1);
+        var coin = Math.random() > 0.5;
+        if (/^[a-z]+$/.test(raw)) {
+          var safe = coin ? raw : 'default';
+          document.getElementById('sanitized').innerHTML = safe;
+        }
+        if (raw === 'ok') {
+          var eqv = coin ? raw : 'default';
+          document.getElementById('eqGuarded').innerHTML = eqv;
+        }
+        var u = coin ? raw : 'default';
+        document.getElementById('unguarded').innerHTML = u;
+      `;
+      const trace = await api.analyze(code, { z3: false, budget: { timeoutMs: 10000 } });
+      assertEqual(trace.partial, false, 'guarded/unguarded Disjunct merge test must complete cleanly');
+      const eqFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 10);
+      const unguardedFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 13);
+      const sanitizedFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 6);
+      assertEqual(sanitizedFlow, undefined, 'regex-sanitized Disjunct branch must stay suppressed');
+      assert(eqFlow && eqFlow.pathFormula && eqFlow.pathFormula.expr.includes('"ok"'), 'equality-guarded Disjunct must preserve pathFormula');
+      assert(eqFlow && eqFlow.valueFormula && eqFlow.valueFormula.expr.includes('Location.hash'), 'equality-guarded Disjunct must preserve valueFormula');
+      assert(unguardedFlow && unguardedFlow.valueFormula && unguardedFlow.valueFormula.expr.includes('Location.hash'), 'unguarded Disjunct must preserve valueFormula');
+    },
+  },
+  {
+    name: 'back-edge widening tombstones subsumed pre-header slots while preserving 0-iteration and post-loop taint',
+    async fn() {
+      const code = `
+        var n = Number(location.search.slice(1));
+        var s = 'init';
+        var i = 0;
+        while (i < n) {
+          if (i === 2) s = location.hash;
+          i = i + 1;
+        }
+        document.getElementById('out').innerHTML = s;
+        var cleanAcc = '';
+        for (var j = 0; j < n; j++) {
+          cleanAcc += 'x';
+        }
+        document.getElementById('clean').innerHTML = cleanAcc;
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true, budget: { timeoutMs: 10000 } });
+      assertEqual(trace.partial, false, 'widened loops must converge cleanly');
+      assertEqual(trace.taintFlows.length, 1, 'only tainted s loop must flow while cleanAcc loop stays untainted');
+    },
+  },
+  {
+    name: 'composite tainted string bare !c excludes only tainted part, never trusted prefix literals',
+    fn: async () => {
+      const code = `
+        const q = location.search.slice(1);
+        const url = ('https://api.example.com/v1/items?q=' + encodeURIComponent(q)).replace(/\\\\/g, '/');
+        const m = url.match(/^([\\w+.-]{2,}:)?\\/\\/([^/@]+@)?(.*)/);
+        if (m) {
+          fetch(url);
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'regex match on composite URL must converge');
+      const csp = await cspDerive.derive(trace);
+      const connectSrc = csp['connect-src'] || [];
+      assert(connectSrc.indexOf('https://api.example.com') >= 0,
+        'composite URL match must not be falsely refuted by tainted-only !/ exclusion; got: ' + JSON.stringify(connectSrc));
+    },
+  },
+  {
+    name: 'Object.keys summarizes dynamic and inconsistently ordered keys so ks[0] never drops __proto__',
+    fn: async () => {
+      const code = `
+        const cond = location.hash.length > 3;
+        const k = cond ? 'a' : (new URLSearchParams(location.search).get('k') || 'a');
+        const o = {};
+        Object.defineProperty(o, k, { value: { polluted: location.hash }, enumerable: true, configurable: true });
+        const ks = Object.keys(o);
+        const target = {};
+        const sub = target[ks[0]];
+        if (sub && typeof sub === 'object') sub.polluted = location.hash;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 1,
+        'Object.keys(o)[0] on dynamic maybe-absent key must include __proto__ (1 flow)');
+
+      const orderCode = `
+        const o = location.hash.length > 2 ? { a: 1, b: 2 } : { b: 2, a: 1 };
+        const first = Object.keys(o)[0];
+        if (first === 'b') {
+          document.getElementById('out').innerHTML = location.hash;
+        }
+      `;
+      const orderTrace = await api.analyze(orderCode, { z3: false });
+      assertEqual(orderTrace.taintFlows.length, 1,
+        'Object.keys(o)[0] on inconsistently ordered object variants must allow both a and b (1 flow)');
+    },
+  },
+  {
+    name: 'empty-string slice/substring with non-concrete numeric indices folds to concrete empty string',
+    fn: async () => {
+      const code = `
+        const idx = location.hash.length;
+        const emptyTail = ''.substring(0, idx) + ''.slice(idx, idx + 2) + ''.charAt(idx);
+        if (emptyTail !== '') {
+          document.getElementById('err').innerHTML = location.hash;
+        }
+        const safe = encodeURIComponent(location.hash) + emptyTail;
+        document.getElementById('out').innerHTML = '<span title="' + safe + '"></span>';
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0,
+        '"".substring/slice/charAt with non-concrete numeric indices must fold to concrete "" and preserve html atom facts');
+    },
+  },
+  {
+    name: 'splitSource survives concrete+opaque split join while concrete split().join() still folds concretely',
+    fn: async () => {
+      const code = `
+        const blocked = ['__proto__', 'prototype', 'constructor'];
+        const p = new URLSearchParams(location.search);
+        const path = p.get('path') || 'a.b';
+        const t = path.split('.');
+        const n = t.filter(seg => blocked.indexOf(seg) === -1);
+        if (n.length !== t.length) throw new Error('blocked');
+        const segs = t.join('.').split('.');
+        const o = {};
+        const sub = o[segs[0]];
+        if (sub && typeof sub === 'object') sub[segs[1]] = location.hash;
+        document.getElementById('out').innerHTML = ({}).polluted || '';
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0,
+        'joined concrete+opaque split array must keep splitSource/splitSep across filter+join+split');
+
+      const concCode = `
+        const s = 'a.b'.split('.').join('-');
+        if (s !== 'a-b') {
+          document.getElementById('out').innerHTML = location.hash;
+        }
+      `;
+      const concTrace = await api.analyze(concCode, { z3: false });
+      assertEqual(concTrace.taintFlows.length, 0,
+        'purely concrete split().join() must still fold to exact concrete string');
     },
   },
 ];
