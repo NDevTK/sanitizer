@@ -1124,9 +1124,18 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
       fields.length.kind === V.INTERVAL && fields.length.hi === Infinity &&
       !(cell.meta && cell.meta.widened)) {
     let elemJoin = (cell.meta && cell.meta.any) || null;
+    const lenLo = typeof fields.length.lo === 'number' ? fields.length.lo : 0;
     for (const fk in fields) {
       if (fk === 'length') continue;
       if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+        const idxNum = Number(fk);
+        const aHas = !!(a.fields && hasOwnProp(a.fields, fk));
+        const bHas = !!(b.fields && hasOwnProp(b.fields, fk));
+        if (aHas && bHas && idxNum < lenLo &&
+            !(a.maybeAbsentFields && a.maybeAbsentFields.has(fk)) &&
+            !(b.maybeAbsentFields && b.maybeAbsentFields.has(fk))) {
+          continue;
+        }
         const fv = fields[fk];
         if (fv && fv.kind !== V.BOTTOM) {
           elemJoin = elemJoin ? widen(elemJoin, fv, db) : fv;

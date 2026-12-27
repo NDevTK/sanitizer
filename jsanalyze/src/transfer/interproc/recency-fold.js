@@ -629,9 +629,9 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
       const nPend = cur.throws.pending ? rewriter.rewriteVal(cur.throws.pending) : cur.throws.pending;
       const nVal = cur.throws.value ? rewriter.rewriteVal(cur.throws.value) : cur.throws.value;
       if (nPend !== cur.throws.pending || nVal !== cur.throws.value) {
-        cur = Object.freeze(Object.assign({}, cur, {
+        cur = D.deriveState(cur, {
           throws: Object.freeze(Object.assign({}, cur.throws, { pending: nPend, value: nVal })),
-        }));
+        });
       }
     }
     if (calleeFn && Array.isArray(calleeFn.params) && calleeFn.params.length > 0) {
@@ -654,7 +654,7 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
     }
     if (origDynIdx) {
       const ndi = foldDynIdxWithMap(origDynIdx, foldMap, rewriter);
-      if (ndi !== cur.dynIdx) cur = Object.freeze(Object.assign({}, cur, { dynIdx: ndi }));
+      if (ndi !== cur.dynIdx) cur = D.deriveState(cur, { dynIdx: ndi });
     }
     return cur;
   };
@@ -902,20 +902,55 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   const foldMap = new Map([[recentId, baseId]]);
   const rewriter = createRecencyRewriter(foldMap);
   let nextState = state;
+  const origDynIdx = nextState.dynIdx;
+  const ndi = origDynIdx ? foldDynIdxWithMap(origDynIdx, foldMap, rewriter) : null;
+  const origDenseRel = nextState.denseRel;
   const diffBaseHeap = (ownerFrame && ownerFrame.recencyCleanHeaps && ownerFrame.recencyCleanHeaps.get(recentId)) || ownerPreHeap;
   const nH = foldHeapWithMap(nextState.heap, diffBaseHeap, foldMap, rewriter, ctx.typeDB);
+  let nextDenseRel = origDenseRel;
+  if (origDenseRel) {
+    nextDenseRel = D.invalidateDenseRelForHeap(origDenseRel, nextState.heap, nH);
+    if (origDenseRel.tail) {
+      for (const tk in origDenseRel.tail) {
+        const te = origDenseRel.tail[tk];
+        if (!te) continue;
+        let hasRecentWatch = false;
+        let hasMutatedOther = false;
+        if (te.watchIds) {
+          for (let wi = 0; wi < te.watchIds.length; wi++) {
+            const wid = te.watchIds[wi];
+            if (wid === recentId) {
+              hasRecentWatch = true;
+            } else if (D.overlayGetRaw(nextState.heap, wid) !== D.overlayGetRaw(nH, wid)) {
+              hasMutatedOther = true;
+              break;
+            }
+          }
+        }
+        if (hasMutatedOther) continue;
+        const nVal = rewriter.rewriteVal(te.val);
+        if (hasRecentWatch || nVal !== te.val) {
+          const nWatchIds = hasRecentWatch
+            ? te.watchIds.map((w) => (w === recentId ? baseId : w))
+            : te.watchIds;
+          nextDenseRel = D.setDenseTailInRel(nextDenseRel, tk, nVal, nWatchIds, te.watchRegs);
+        }
+      }
+    }
+  }
   if (nH !== nextState.heap) {
-    nextState = D.withHeap(nextState, nH);
-  } else if (nextState.heap && nextState.heap._readLog !== undefined) {
-    foldReadLogWithMap(nextState.heap._readLog, foldMap, rewriter);
+    nextState = D.deriveState(nextState, { heap: nH, dynIdx: ndi, denseRel: nextDenseRel });
+  } else {
+    if (nextState.heap && nextState.heap._readLog !== undefined) {
+      foldReadLogWithMap(nextState.heap._readLog, foldMap, rewriter);
+    }
+    if (ndi !== nextState.dynIdx || nextDenseRel !== nextState.denseRel) {
+      nextState = D.deriveState(nextState, { dynIdx: ndi, denseRel: nextDenseRel });
+    }
   }
   if (ownerFrame) {
     if (!ownerFrame.recencyCleanHeaps) ownerFrame.recencyCleanHeaps = new Map();
     ownerFrame.recencyCleanHeaps.set(recentId, D.overlayFreeze(D.overlayWithoutReadLog(nH)));
-  }
-  if (nextState.dynIdx) {
-    const ndi = foldDynIdxWithMap(nextState.dynIdx, foldMap, rewriter);
-    if (ndi !== nextState.dynIdx) nextState = D.deriveState(nextState, { dynIdx: ndi });
   }
   foldRegisteredCallbacks(ctx, foldMap, rewriter);
   if (ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(recentId)) {

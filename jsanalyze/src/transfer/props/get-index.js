@@ -228,6 +228,62 @@ function createGetIndex(deps, hooks) {
         }
       }
     }
+    // ECMA-262 §10.1.8.1 / §23.1.3.23: when reading `arr[arr.length - 1]` (or
+    // correlated `o[k][o[k].length - 1]`) and `state.denseRel.tail` soundly
+    // tracks the exact last element with no intervening mutation, return it
+    // directly while logging heap/prototype reads for summary-cache soundness.
+    let activeTailEntry = null;
+    if (!instr.superProp && state.denseRel && state.denseRel.tail &&
+        typeof instr.object === 'string' && obj && obj.kind !== D.V.BOTTOM &&
+        resolveSelfLengthDelta(ctx, state, instr) === -1) {
+      let tailEntry = null;
+      const rTailKey = 'r:' + instr.object;
+      if (hasOwn(state.denseRel.tail, rTailKey)) {
+        tailEntry = state.denseRel.tail[rTailKey];
+      } else if (state.dynIdx) {
+        for (const dk in state.dynIdx) {
+          const de = state.dynIdx[dk];
+          if (!de || de.partial) continue;
+          if (de.aliasReg !== instr.object &&
+              (!Array.isArray(de.sameValRegs) || de.sameValRegs.indexOf(instr.object) === -1)) {
+            continue;
+          }
+          const dTailKey = 'd:' + dk;
+          if (hasOwn(state.denseRel.tail, dTailKey)) {
+            tailEntry = state.denseRel.tail[dTailKey];
+            break;
+          }
+        }
+      }
+      if (tailEntry && tailEntry.val && tailEntry.val.kind !== D.V.BOTTOM) {
+        activeTailEntry = tailEntry;
+        const oVars = D.disjunctVariants(obj);
+        let allSafeArr = oVars.length > 0;
+        let arrCount = 0;
+        if (allSafeArr && state.heap) {
+          D.overlayGet(state.heap, 'builtin:Array.prototype');
+          D.overlayGet(state.heap, 'builtin:Object.prototype');
+          for (let vi = 0; vi < oVars.length; vi++) {
+            const ov = oVars[vi];
+            if (!ov || ov.kind === D.V.BOTTOM) continue;
+            if (ov.kind === D.V.CONCRETE && (ov.value === null || ov.value === undefined)) continue;
+            if (ov.kind !== D.V.OBJECT || !ov.objId) { allSafeArr = false; break; }
+            if (tailEntry.watchIds.indexOf(ov.objId) === -1) { allSafeArr = false; break; }
+            const oc = D.overlayGet(state.heap, ov.objId);
+            if (!D.isSafeArrayTailCell(state.heap, oc, ov.objId)) {
+              allSafeArr = false;
+              break;
+            }
+            arrCount++;
+          }
+        } else {
+          allSafeArr = false;
+        }
+        if (allSafeArr && arrCount > 0) {
+          return D.setReg(state, instr.dest, tailEntry.val);
+        }
+      }
+    }
     const splitDisjunctSpecialReceiver = (baseSt, spKeyStr) => {
       if (spKeyStr !== 'constructor' && spKeyStr !== '__proto__' && spKeyStr !== 'prototype') return null;
       const curObj = D.getReg(baseSt, instr.object);
@@ -244,8 +300,15 @@ function createGetIndex(deps, hooks) {
         const pc = baseSt.heap ? D.overlayGet(baseSt.heap, protoId) : null;
         if (!pc) return false;
         if (pc.fields && pc.fields[spKeyStr] !== undefined) return true;
-        if (D.cellMeta(pc, 'computedWrite') &&
-            cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), spKeyStr)) return true;
+        if (spKeyStr === '__proto__' && protoId === 'builtin:Object.prototype') {
+          // ECMA-262 §10.4.7.1 / §B.2.2.1.2: ordinary `Object.prototype[k] = v`
+          // invokes the immutable-prototype `__proto__` setter and cannot create
+          // an own `'__proto__'` data property unless `definedOwnProto` or deleted.
+          if (D.cellMeta(pc, 'definedOwnProto')) return true;
+        } else if (D.cellMeta(pc, 'computedWrite') &&
+            cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), spKeyStr)) {
+          return true;
+        }
         if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'hasDeletedProp')) return true;
         return false;
       };
@@ -254,15 +317,20 @@ function createGetIndex(deps, hooks) {
       const fpMut = spKeyStr === 'constructor' ? protoMutatedFor('builtin:Function.prototype') : opMut;
       const buckets = new Map();
       let hasIntact = false;
+      let sawNullish = false;
       for (let vi = 0; vi < curObj.variants.length; vi++) {
         const v = curObj.variants[vi];
         if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) {
+          // Nullish receivers always throw TypeError on property access and
+          // cannot produce a normal value (`mayThrow` is set below / on line 173).
+          sawNullish = true;
+          continue;
+        }
         let bKey = 'other';
         if (v.kind === D.V.OBJECT && v.objId) {
           const cell = D.overlayGet(baseSt.heap, v.objId);
           const hasOwnField = !!(cell && cell.fields && cell.fields[spKeyStr] !== undefined);
-          const hasMatchCw = !!(cell && D.cellMeta(cell, 'computedWrite') &&
-            cwKeyCouldMatchProp(D.cellMeta(cell, 'computedWriteKey'), spKeyStr));
           const hasOpaqueSrc = !!(cell && D.cellMeta(cell, 'opaqueSource'));
           const isArrLike = !!(cell && (cell.kind === 'Array' || cell.kind === 'TypedArray' || cell.kind === 'Arguments'));
           const hasNonIdxAny = !!(cell && !isArrLike && D.cellMeta(cell, 'any'));
@@ -273,6 +341,16 @@ function createGetIndex(deps, hooks) {
             (!isBuiltinId && D.cellProtos(cell).length > 0) ||
             (isBuiltinId && v.objId !== 'builtin:Object.prototype' &&
               D.cellProtos(cell).some(p => p !== 'builtin:Object.prototype'))
+          ));
+          // ECMA-262 §10.1.9.1 / §B.2.2.1.2: ordinary `o[k] = v` (`computedWrite`)
+          // cannot create an own `'__proto__'` data property on an object that
+          // inherits the intact `Object.prototype.__proto__` accessor (it invokes
+          // the setter, which is tracked by `hasCustomProto` above).
+          const hasMatchCw = !!(cell && (
+            (spKeyStr === '__proto__' && !hasCustomProto && !opMut)
+              ? D.cellMeta(cell, 'definedOwnProto')
+              : (D.cellMeta(cell, 'computedWrite') &&
+                  cwKeyCouldMatchProp(D.cellMeta(cell, 'computedWriteKey'), spKeyStr))
           ));
           const bk = (cell && cell.kind === 'Array') || v.typeName === 'Array' ? 'Array'
             : ((cell && cell.kind === 'Function') ? 'Function' : 'Object');
@@ -297,7 +375,7 @@ function createGetIndex(deps, hooks) {
         arr.push(v);
       }
       if (!hasIntact || buckets.size < 2 || buckets.size > 4) return null;
-      const frozenBase = D.freezeState(baseSt);
+      const frozenBase = D.freezeState(sawNullish ? markMayThrow(baseSt) : baseSt);
       const bucketList = Array.from(buckets.values());
       const outSplits = [];
       for (let bi = 0; bi < bucketList.length; bi++) {
@@ -914,7 +992,7 @@ function createGetIndex(deps, hooks) {
       };
       const giDynKey = (dynEntry && !dynEntry.specialOnly) ? dynEntry : null;
       const canUseGetIdxCache = !!(ctx && ctx.caches && !instr.superProp &&
-        !canSymBrandSplit && iterVariants.length >= 2 && state.heap);
+        !canSymBrandSplit && !activeTailEntry && iterVariants.length >= 2 && state.heap);
       let giFrozenHeap = null;
       let giHeapTrie = null;
       let giTamperSig = null;
@@ -1157,6 +1235,18 @@ function createGetIndex(deps, hooks) {
           if (symBrandRows) symBrandRows.push({ variant, val: taggedV });
         }
       };
+      const tryVariantDenseTail = (st, variant, vVia) => {
+        if (!activeTailEntry || !variant || variant.kind !== D.V.OBJECT || !variant.objId || !st.heap) return false;
+        if (activeTailEntry.watchIds.indexOf(variant.objId) === -1) return false;
+        D.overlayGet(st.heap, 'builtin:Array.prototype');
+        D.overlayGet(st.heap, 'builtin:Object.prototype');
+        const vc = D.overlayGet(st.heap, variant.objId);
+        if (!D.isSafeArrayTailCell(st.heap, vc, variant.objId)) return false;
+        const tv = vVia ? attachViaIfFlowCarrier(activeTailEntry.val, vVia) : activeTailEntry.val;
+        collected.push(tv);
+        if (symBrandRows) symBrandRows.push({ variant, val: tv });
+        return true;
+      };
       let handedToAsync = false;
       try {
         for (let vi = 0; vi < iterVariants.length; vi++) {
@@ -1173,6 +1263,7 @@ function createGetIndex(deps, hooks) {
             continue;
           }
           allDynCovered = false;
+          if (tryVariantDenseTail(newState, variant, vVia)) continue;
           if (dedup && newState.heap !== dedup.heap) {
             dedup.heap = newState.heap;
             dedup.seen.clear();
@@ -1201,6 +1292,7 @@ function createGetIndex(deps, hooks) {
                     continue;
                   }
                   allDynCovered = false;
+                  if (tryVariantDenseTail(newState, v2, v2Via)) continue;
                   if (dedup && newState.heap !== dedup.heap) {
                     dedup.heap = newState.heap;
                     dedup.seen.clear();
@@ -1341,14 +1433,144 @@ function createGetIndex(deps, hooks) {
     return matched;
   }
 
+  function resolveSelfLengthDelta(ctx, state, instr) {
+    if (!ctx || !ctx.module || !ctx.step.currentFnId || !ctx.frame || !ctx.frame.blockId ||
+        !instr || typeof instr.object !== 'string' || typeof instr.key !== 'string') {
+      return null;
+    }
+    const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
+    const defs = curFn && curFn._defs;
+    if (!defs) return null;
+    const keyDef = defs.get(instr.key);
+    if (!keyDef || keyDef.op !== OP.BIN_OP) return null;
+    let lenReg = null;
+    let delta = 0;
+    if (keyDef.operator === '-') {
+      const rv = D.getReg(state, keyDef.right);
+      if (!rv || rv.kind !== D.V.CONCRETE || typeof rv.value !== 'number' ||
+          !Number.isInteger(rv.value) || rv.value < 1) {
+        return null;
+      }
+      lenReg = keyDef.left;
+      delta = -rv.value;
+    } else if (keyDef.operator === '+') {
+      const rv = D.getReg(state, keyDef.right);
+      const lv = D.getReg(state, keyDef.left);
+      if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'number' &&
+          Number.isInteger(rv.value) && rv.value <= -1) {
+        lenReg = keyDef.left;
+        delta = rv.value;
+      } else if (lv && lv.kind === D.V.CONCRETE && typeof lv.value === 'number' &&
+          Number.isInteger(lv.value) && lv.value <= -1) {
+        lenReg = keyDef.right;
+        delta = lv.value;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+    const lenDef = defs.get(lenReg);
+    if (!lenDef || lenDef.op !== OP.GET_PROP || lenDef.propName !== 'length' ||
+        typeof lenDef.object !== 'string') {
+      return null;
+    }
+    if (instr.object !== lenDef.object && !D.areSameValueRegs(ctx, state, instr.object, lenDef.object)) {
+      return null;
+    }
+    const curBlk = curFn.cfg && curFn.cfg.blocks && curFn.cfg.blocks.get(ctx.frame.blockId);
+    if (!curBlk || !Array.isArray(curBlk.instructions)) return null;
+    const insList = curBlk.instructions;
+    let lenIdx = -1;
+    let curIdx = -1;
+    for (let i = 0; i < insList.length; i++) {
+      if (insList[i] === lenDef) lenIdx = i;
+      if (insList[i] === instr) { curIdx = i; break; }
+    }
+    if (lenIdx === -1 || curIdx === -1 || lenIdx >= curIdx) return null;
+    for (let i = lenIdx + 1; i < curIdx; i++) {
+      const mid = insList[i];
+      if (!mid) continue;
+      if (mid === keyDef || mid.op === OP.CONST || mid.op === OP.PHI) continue;
+      return null;
+    }
+    return delta;
+  }
+
+  function narrowKeyByArraySelfLength(cell, key, delta, loc) {
+    const fl = cell && cell.fields && cell.fields.length;
+    if (!fl || fl.kind === D.V.BOTTOM) return null;
+    const lVars = D.disjunctVariants(fl);
+    let minL = Infinity;
+    let maxL = -1;
+    for (let vi = 0; vi < lVars.length; vi++) {
+      const lv = lVars[vi];
+      if (!lv || lv.kind === D.V.BOTTOM) continue;
+      if (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isFinite(lv.value) && lv.value >= 0) {
+        if (lv.value < minL) minL = lv.value;
+        if (lv.value > maxL) maxL = lv.value;
+      } else if (lv.kind === D.V.INTERVAL && typeof lv.lo === 'number' && Number.isFinite(lv.lo) && lv.lo >= 0) {
+        if (lv.lo < minL) minL = lv.lo;
+        const vHi = (typeof lv.hi === 'number' && lv.hi >= lv.lo) ? lv.hi : Infinity;
+        if (vHi > maxL) maxL = vHi;
+      } else if (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
+        for (let oi = 0; oi < lv.values.length; oi++) {
+          const ov = lv.values[oi];
+          if (typeof ov !== 'number' || !Number.isFinite(ov) || ov < 0) return null;
+          if (ov < minL) minL = ov;
+          if (ov > maxL) maxL = ov;
+        }
+      } else {
+        return null;
+      }
+    }
+    if (minL === Infinity || maxL < minL) return null;
+    let lo = minL + delta;
+    let hi = maxL + delta;
+    if (key.kind === D.V.INTERVAL) {
+      if (typeof key.lo === 'number' && key.lo > lo) lo = key.lo;
+      if (typeof key.hi === 'number' && key.hi < hi) hi = key.hi;
+    }
+    if (lo > hi) return D.bottom();
+    if (key.kind === D.V.INTERVAL && key.isInt && key.lo === lo && key.hi === hi) return null;
+    let out = lo === hi
+      ? D.concrete(lo, 'number', loc, key.labels)
+      : D.interval(lo, hi, loc, key.labels, true);
+    if (key.assumptionIds && key.assumptionIds.length > 0) out = D.withAssumptionIds(out, key.assumptionIds);
+    if (key._via && key._via.length > 0) out = D.withVia(out, key._via);
+    if (key.inBoundsOf && key.inBoundsOf.size > 0) {
+      out = Object.freeze(Object.assign({}, out, { inBoundsOf: key.inBoundsOf }));
+    }
+    return out;
+  }
+
   function indexLookupForVariant(ctx, state, obj, instr, loc, resolvedKey) {
-    const key = resolvedKey !== undefined ? resolvedKey : D.getReg(state, instr.key);
+    let key = resolvedKey !== undefined ? resolvedKey : D.getReg(state, instr.key);
     if (!obj || obj.kind === D.V.BOTTOM || !key || key.kind === D.V.BOTTOM) {
       return D.setReg(state, instr.dest, D.bottom());
     }
     if (obj.kind === D.V.CONCRETE && (obj.value === null || obj.value === undefined)) {
       state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
       return D.setReg(state, instr.dest, D.bottom());
+    }
+    // ECMA-262 §10.4.2.4: for `arr[arr.length - k]` (including correlated
+    // `o[m][o[m].length - k]` via `areSameValueRegs`), each Array variant's
+    // own `length` determines its index independently instead of taking the
+    // cross-product of one array's length with another array's elements.
+    if (obj && obj.kind === D.V.OBJECT && obj.objId && key.kind !== D.V.CONCRETE &&
+        instr && typeof instr.object === 'string' && typeof instr.key === 'string') {
+      const selfCell = state.heap ? D.overlayGetRaw(state.heap, obj.objId) : null;
+      if (selfCell && selfCell.kind === 'Array' && selfCell.fields && selfCell.fields.length) {
+        const selfDelta = resolveSelfLengthDelta(ctx, state, instr);
+        if (selfDelta !== null) {
+          D.overlayGetField(state.heap, obj.objId, 'length');
+          const narrowedKey = narrowKeyByArraySelfLength(selfCell, key, selfDelta, loc);
+          if (narrowedKey && narrowedKey.kind === D.V.BOTTOM) {
+            return D.setReg(state, instr.dest, D.bottom());
+          }
+          if (narrowedKey) key = narrowedKey;
+        }
+      }
     }
 
     // First-class immutable for-in key list (`CAST('forInKeys', obj)`).

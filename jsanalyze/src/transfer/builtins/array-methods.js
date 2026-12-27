@@ -20,6 +20,44 @@ function createArrayMethods(deps, helpers) {
     tryConcreteDefaultSort, readProxyProp, materializeProxyArray,
   } = helpers;
 
+  function extractArrayLenBounds(fl) {
+    let oldLo = 0;
+    let oldHi = Infinity;
+    if (!fl || fl.kind === D.V.BOTTOM) return { lo: oldLo, hi: oldHi };
+    const lVars = D.disjunctVariants(fl);
+    let minL = Infinity;
+    let maxL = -1;
+    let allBounded = lVars.length > 0;
+    for (let vi = 0; vi < lVars.length; vi++) {
+      const lv = lVars[vi];
+      if (!lv || lv.kind === D.V.BOTTOM) continue;
+      if (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isFinite(lv.value) && lv.value >= 0) {
+        if (lv.value < minL) minL = lv.value;
+        if (lv.value > maxL) maxL = lv.value;
+      } else if (lv.kind === D.V.INTERVAL && typeof lv.lo === 'number' && Number.isFinite(lv.lo) && lv.lo >= 0) {
+        if (lv.lo < minL) minL = lv.lo;
+        const vHi = (typeof lv.hi === 'number' && lv.hi >= lv.lo) ? lv.hi : Infinity;
+        if (vHi > maxL) maxL = vHi;
+      } else if (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
+        for (let oi = 0; oi < lv.values.length; oi++) {
+          const ov = lv.values[oi];
+          if (typeof ov !== 'number' || !Number.isFinite(ov) || ov < 0) { allBounded = false; break; }
+          if (ov < minL) minL = ov;
+          if (ov > maxL) maxL = ov;
+        }
+        if (!allBounded) break;
+      } else {
+        allBounded = false;
+        break;
+      }
+    }
+    if (allBounded && minL !== Infinity && maxL >= minL) {
+      oldLo = minL;
+      oldHi = maxL;
+    }
+    return { lo: oldLo, hi: oldHi };
+  }
+
   function handle(ctx, state, instr, tv, cell, info, effectiveArgs, loc, weak, mutWeak, m) {
     switch (m) {
       case 'push': {
@@ -37,28 +75,36 @@ function createArrayMethods(deps, helpers) {
           }
           retLen = D.concrete(info.exactLen + effectiveArgs.length, 'number', loc);
         } else {
-          const fl = info.fields.length;
           const k = effectiveArgs.length;
-          let oldLo = 0;
-          let oldHi = Infinity;
-          if (fl && fl.kind === D.V.CONCRETE && typeof fl.value === 'number' && Number.isFinite(fl.value) && fl.value >= 0) {
-            oldLo = fl.value;
-            oldHi = fl.value;
-          } else if (fl && fl.kind === D.V.INTERVAL && Number.isFinite(fl.lo) && fl.lo >= 0) {
-            oldLo = fl.lo;
-            oldHi = fl.hi >= oldLo ? fl.hi : Infinity;
-          }
-          let acc = info.joinedElems || nf['0'] || null;
+          // ECMA-262 §23.1.3.23: compute sound [oldLo, oldHi] across Concrete,
+          // Interval, OneOf, and Disjunct non-negative numeric lengths so
+          // `push` only mutates indices in `[oldLo, oldHi + k - 1]`.
+          const { lo: oldLo, hi: oldHi } = extractArrayLenBounds(info.fields.length);
+          // `push(v0, ..., v_{k-1})` writes ONLY to indices `>= oldLo` and never
+          // overwrites or copies lower-index elements (`< oldLo`) into `meta.any`.
+          let pushedVal = null;
           for (let i = 0; i < k; i++) {
-            acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
+            pushedVal = pushedVal ? D.join(pushedVal, effectiveArgs[i], ctx.typeDB) : effectiveArgs[i];
           }
-          if (acc && oldLo === 0) nf['0'] = acc;
+          if (pushedVal) {
+            const maxWritten = oldHi + k - 1;
+            for (const fk in nf) {
+              if (fk === 'length') continue;
+              if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+                const idx = Number(fk);
+                if (idx >= oldLo && idx <= maxWritten && idx < 0xffffffff) {
+                  nf[fk] = D.join(nf[fk], pushedVal, ctx.typeDB);
+                }
+              }
+            }
+            if (oldLo === 0 && !hasOwn(nf, '0')) nf['0'] = pushedVal;
+          }
           const newLo = (oldHi === Infinity && D.cellMeta(cell, 'widened'))
             ? (oldLo >= 1 ? oldLo : (k > 0 ? 1 : 0))
             : (oldLo + k);
           retLen = D.interval(newLo, oldHi + k, loc, undefined, true);
           if (!nextMeta) nextMeta = Object.create(null);
-          if (acc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, acc) : acc;
+          if (pushedVal) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, pushedVal, ctx.typeDB) : pushedVal;
           nextMeta.widened = D.concrete(true, 'boolean', loc);
         }
         nf.length = retLen;
@@ -71,7 +117,125 @@ function createArrayMethods(deps, helpers) {
         if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
         else delete cellBase.meta;
         const newCell = Object.freeze(cellBase);
-        return { state: replaceHeapCell(state, tv.objId, newCell, mutWeak), value: retLen };
+        const preDynIdx = state.dynIdx;
+        let nextSt = replaceHeapCell(state, tv.objId, newCell, mutWeak);
+        // ECMA-262 §23.1.3.23: non-spread `push(v0, ..., v_{k-1})` with `k >= 1`
+        // on an ordinary extensible Array guarantees `arr[arr.length - 1] === v_{k-1}`.
+        const hasSpreadPush = !!getSpreadTail(effectiveArgs) ||
+          !!(instr && instr.spreadIndices && instr.spreadIndices.length > 0);
+        if (!hasSpreadPush && effectiveArgs.length >= 1) {
+          const lastPushed = effectiveArgs[effectiveArgs.length - 1];
+          const storedCell = nextSt.heap ? D.overlayGetRaw(nextSt.heap, tv.objId) : null;
+          if (lastPushed && lastPushed.kind !== D.V.BOTTOM &&
+              D.isSafeArrayTailCell(nextSt.heap, storedCell, tv.objId)) {
+            if (instr && typeof instr.thisArg === 'string') {
+              nextSt = D.setDenseTail(nextSt, 'r:' + instr.thisArg, lastPushed, [tv.objId], [instr.thisArg]);
+              if (preDynIdx) {
+                let protoMayHaveArrIdx = null;
+                const checkProtoArrIdx = () => {
+                  if (protoMayHaveArrIdx !== null) return protoMayHaveArrIdx;
+                  const protos = ['builtin:Array.prototype', 'builtin:Object.prototype'];
+                  for (let pi = 0; pi < protos.length; pi++) {
+                    const pc = nextSt.heap ? D.overlayGet(nextSt.heap, protos[pi]) : null;
+                    if (!pc) continue;
+                    if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'opaqueSource')) {
+                      protoMayHaveArrIdx = true;
+                      return true;
+                    }
+                    if (D.cellMeta(pc, 'computedWrite')) {
+                      const cwk = D.cellMeta(pc, 'computedWriteKey');
+                      if (!cwk || D.disjunctVariants(cwk).some(kv => {
+                        if (!kv || kv.kind === D.V.BOTTOM) return false;
+                        if (kv.kind === D.V.CONCRETE) {
+                          const s = String(kv.value);
+                          return /^(?:0|[1-9]\d*)$/.test(s) && Number(s) < 4294967295;
+                        }
+                        if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+                          return kv.values.some(x => {
+                            const s = String(x);
+                            return /^(?:0|[1-9]\d*)$/.test(s) && Number(s) < 4294967295;
+                          });
+                        }
+                        if (kv.kind === D.V.OPAQUE && (kv.typeName === 'Boolean' || kv.typeName === 'Symbol')) return false;
+                        return true;
+                      })) {
+                        protoMayHaveArrIdx = true;
+                        return true;
+                      }
+                    }
+                    if (pc.fields) {
+                      for (const fk in pc.fields) {
+                        if (/^(?:0|[1-9]\d*)$/.test(fk) && Number(fk) < 4294967295) {
+                          protoMayHaveArrIdx = true;
+                          return true;
+                        }
+                      }
+                    }
+                  }
+                  protoMayHaveArrIdx = false;
+                  return false;
+                };
+                for (const dk in preDynIdx) {
+                  const preDe = preDynIdx[dk];
+                  if (!preDe || preDe.partial) continue;
+                  if (preDe.aliasReg !== instr.thisArg &&
+                      (!Array.isArray(preDe.sameValRegs) || preDe.sameValRegs.indexOf(instr.thisArg) === -1)) {
+                    continue;
+                  }
+                  if (preDe.cells && preDe.cells.indexOf(tv.objId) !== -1) continue;
+                  let de = (nextSt.dynIdx && hasOwn(nextSt.dynIdx, dk) && !nextSt.dynIdx[dk].partial)
+                    ? nextSt.dynIdx[dk]
+                    : null;
+                  if (!de) {
+                    // ECMA-262 §23.1.3.23 + §10.4.2.4: `tv` is a safe ordinary
+                    // Array whose pre-push own indices were strictly `< oldLen`.
+                    // `push(v0..v_{k-1})` only writes `[oldLen..oldLen+k-1]` and
+                    // `length` (a Number, never equal to `tv`). Even when `tv`
+                    // lies on `obj`'s prototype chain, `obj[key]` can only stay
+                    // `preDe.val` or (if `Object.prototype`/`Array.prototype`
+                    // carries an array-index property holding `tv`) become one
+                    // of the pushed arguments.
+                    const mayShadow = checkProtoArrIdx();
+                    const pushedJoin = effectiveArgs.length === 1
+                      ? lastPushed
+                      : D.joinMany(effectiveArgs, ctx.typeDB);
+                    const restoredVal = mayShadow
+                      ? D.join(preDe.val, pushedJoin, ctx.typeDB)
+                      : preDe.val;
+                    const restoredEntry = {
+                      val: restoredVal,
+                      objIds: preDe.objIds,
+                      coveredObjIds: preDe.coveredObjIds,
+                      partial: false,
+                      regs: preDe.regs,
+                      cells: preDe.cells,
+                      aliasReg: mayShadow ? null : preDe.aliasReg,
+                      sameValRegs: mayShadow ? null : preDe.sameValRegs,
+                    };
+                    nextSt = D.setDynIdx(nextSt, dk, restoredEntry);
+                    de = nextSt.dynIdx && nextSt.dynIdx[dk];
+                  }
+                  if (!de || de.partial) continue;
+                  let safeWatch = true;
+                  const wIds = [tv.objId];
+                  if (de.objIds) {
+                    for (let oi = 0; oi < de.objIds.length; oi++) {
+                      const oid = de.objIds[oi];
+                      if (typeof oid !== 'string' || oid.startsWith('@')) { safeWatch = false; break; }
+                      wIds.push(oid);
+                    }
+                  }
+                  if (!safeWatch) continue;
+                  if (de.cells) {
+                    for (let ci = 0; ci < de.cells.length; ci++) wIds.push(de.cells[ci]);
+                  }
+                  nextSt = D.setDenseTail(nextSt, 'd:' + dk, lastPushed, wIds, de.regs || []);
+                }
+              }
+            }
+          }
+        }
+        return { state: nextSt, value: retLen };
       }
       case 'pop': {
         if (info.exactLen !== null) {
@@ -836,77 +1000,130 @@ function createArrayMethods(deps, helpers) {
         if (thisSpread.revoked) {
           return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
         }
+        let thisLo = 0;
+        let thisHi = Infinity;
+        const prefixElems = [];
+        let thisTailAny = null;
         if (thisSpread.defined && thisSpread.truth === false) {
           exact = true;
+          thisLo = 1;
+          thisHi = 1;
           outElems.push(tv);
-        } else {
-          if (thisSpread.defined && thisSpread.truth === null) {
-            exact = false;
-            outElems.push(tv);
-          }
-          if (exact && info.exactLen !== null) {
-            for (let i = 0; i < info.exactLen; i++) {
-              outElems.push(hasOwn(info.fields, String(i)) ? info.fields[String(i)] : undefined);
+          prefixElems.push(tv);
+        } else if (thisSpread.defined && thisSpread.truth === null) {
+          exact = false;
+          thisLo = 0;
+          thisHi = Infinity;
+          outElems.push(tv);
+          if (info.joinedElems) outElems.push(info.joinedElems);
+          thisTailAny = info.joinedElems ? D.join(tv, info.joinedElems, ctx.typeDB) : tv;
+        } else if (exact && info.exactLen !== null) {
+          thisLo = info.exactLen;
+          thisHi = info.exactLen;
+          let prefixOpen = true;
+          for (let i = 0; i < info.exactLen; i++) {
+            const k = String(i);
+            const hasK = hasOwn(info.fields, k);
+            const valK = hasK ? info.fields[k] : undefined;
+            outElems.push(valK);
+            if (prefixOpen && hasK && !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k))) {
+              prefixElems.push(valK);
+            } else {
+              prefixOpen = false;
+              if (valK !== undefined) {
+                thisTailAny = thisTailAny ? D.join(thisTailAny, valK, ctx.typeDB) : valK;
+              }
             }
-          } else {
-            exact = false;
-            if (info.joinedElems) outElems.push(info.joinedElems);
           }
+        } else {
+          exact = false;
+          const tb = extractArrayLenBounds(info.fields.length);
+          thisLo = tb.lo;
+          thisHi = tb.hi;
+          for (let i = 0; i < thisLo; i++) {
+            const k = String(i);
+            if (!hasOwn(info.fields, k) || (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k))) break;
+            prefixElems.push(info.fields[k]);
+          }
+          const baseAny = D.cellMeta(cell, 'any');
+          if (baseAny && baseAny.kind !== D.V.BOTTOM) thisTailAny = baseAny;
+          for (const fk in info.fields) {
+            if (fk === 'length') continue;
+            if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+              const idx = Number(fk);
+              if (idx >= prefixElems.length && idx < 0xffffffff) {
+                const fv = info.fields[fk];
+                if (fv && fv.kind !== D.V.BOTTOM) {
+                  thisTailAny = thisTailAny ? D.join(thisTailAny, fv, ctx.typeDB) : fv;
+                }
+              }
+            }
+          }
+          if (info.joinedElems) outElems.push(info.joinedElems);
         }
+        const argElems = [];
+        let argMinLen = 0;
+        let argMaxLen = 0;
+        const pushArgElem = (v) => {
+          outElems.push(v);
+          if (v !== undefined) argElems.push(v);
+        };
         const appendConcatVariant = async (arg, isMultiVariant) => {
           if (isMultiVariant) exact = false;
           if (arg && arg.kind === D.V.OBJECT && arg.objId) {
             const ac = D.overlayGet(state.heap, arg.objId);
             const sp = await readIsConcatSpreadable(arg, ac);
-            if (sp.revoked) return { revoked: true };
+            if (sp.revoked) return { revoked: true, minL: 0, maxL: Infinity };
             if (sp.defined && sp.truth === false) {
-              outElems.push(arg);
-              return { revoked: false };
+              pushArgElem(arg);
+              return { revoked: false, minL: 1, maxL: 1 };
             }
             const maybeNoSpread = sp.defined && sp.truth === null;
             if (maybeNoSpread) {
               exact = false;
-              outElems.push(arg);
+              pushArgElem(arg);
             }
             if (isArrayCell(arg, ac)) {
               const ai = inspectArrayCell(ac);
               if (exact && ai.exactLen !== null) {
                 for (let i = 0; i < ai.exactLen; i++) {
-                  outElems.push(hasOwn(ai.fields, String(i)) ? ai.fields[String(i)] : undefined);
+                  pushArgElem(hasOwn(ai.fields, String(i)) ? ai.fields[String(i)] : undefined);
                 }
+                return { revoked: false, minL: maybeNoSpread ? Math.min(1, ai.exactLen) : ai.exactLen, maxL: maybeNoSpread ? Math.max(1, ai.exactLen) : ai.exactLen };
               } else {
                 exact = false;
-                if (ai.joinedElems) outElems.push(ai.joinedElems);
+                if (ai.joinedElems) pushArgElem(ai.joinedElems);
+                const ab = ai.exactLen !== null ? { lo: ai.exactLen, hi: ai.exactLen } : extractArrayLenBounds(ai.fields.length);
+                return { revoked: false, minL: maybeNoSpread ? Math.min(1, ab.lo) : ab.lo, maxL: maybeNoSpread ? Math.max(1, ab.hi) : ab.hi };
               }
-              return { revoked: false };
             }
             if (ac && ac.kind === 'Proxy') {
               const mat = await materializeProxyArray(ctx, state, instr, arg, loc);
               if (mat && mat.revoked) {
                 state = mat.state;
-                return { revoked: true };
+                return { revoked: true, minL: 0, maxL: Infinity };
               }
               if (mat) {
                 state = mat.state;
                 if (!mat.exact) exact = false;
-                for (let mi = 0; mi < mat.items.length; mi++) outElems.push(mat.items[mi]);
-                return { revoked: false };
+                for (let mi = 0; mi < mat.items.length; mi++) pushArgElem(mat.items[mi]);
+                return { revoked: false, minL: mat.exact ? mat.items.length : 0, maxL: mat.exact ? mat.items.length : Infinity };
               }
             }
             if (sp.defined && (sp.truth === true || sp.truth === null)) {
               if (ac && ac.kind === 'Proxy') {
                 const lr = await readProxyProp(ctx, state, instr, arg, 'length', loc);
                 state = lr.state;
-                if (lr.revoked) return { revoked: true };
+                if (lr.revoked) return { revoked: true, minL: 0, maxL: Infinity };
                 if (lr.value && lr.value.kind === D.V.CONCRETE && typeof lr.value.value === 'number' &&
                     Number.isInteger(lr.value.value) && lr.value.value >= 0) {
                   for (let i = 0; i < lr.value.value; i++) {
                     const er = await readProxyProp(ctx, state, instr, arg, String(i), loc);
                     state = er.state;
-                    if (er.revoked) return { revoked: true };
-                    outElems.push(er.value);
+                    if (er.revoked) return { revoked: true, minL: 0, maxL: Infinity };
+                    pushArgElem(er.value);
                   }
-                  return { revoked: false };
+                  return { revoked: false, minL: maybeNoSpread ? Math.min(1, lr.value.value) : lr.value.value, maxL: maybeNoSpread ? Math.max(1, lr.value.value) : lr.value.value };
                 }
               } else if (ac && ac.fields) {
                 const lv = ac.fields.length;
@@ -914,35 +1131,61 @@ function createArrayMethods(deps, helpers) {
                     Number.isInteger(lv.value) && lv.value >= 0) {
                   for (let i = 0; i < lv.value; i++) {
                     const k = String(i);
-                    outElems.push(hasOwn(ac.fields, k) ? ac.fields[k] : undefined);
+                    pushArgElem(hasOwn(ac.fields, k) ? ac.fields[k] : undefined);
                   }
-                  return { revoked: false };
+                  return { revoked: false, minL: maybeNoSpread ? Math.min(1, lv.value) : lv.value, maxL: maybeNoSpread ? Math.max(1, lv.value) : lv.value };
                 }
                 exact = false;
                 for (const k in ac.fields) {
-                  if (/^\d+$/.test(k)) outElems.push(ac.fields[k]);
+                  if (/^\d+$/.test(k)) pushArgElem(ac.fields[k]);
                 }
-                return { revoked: false };
+                return { revoked: false, minL: 0, maxL: Infinity };
               }
             }
           }
-          outElems.push(arg);
-          return { revoked: false };
+          pushArgElem(arg);
+          return { revoked: false, minL: 1, maxL: 1 };
         };
         for (const rawArg of effectiveArgs) {
           const argVars = D.disjunctVariants(rawArg);
           if (argVars.length === 0) {
-            outElems.push(rawArg);
+            pushArgElem(rawArg);
+            argMinLen += 1;
+            argMaxLen += 1;
             continue;
           }
+          let vMin = Infinity;
+          let vMax = 0;
           for (let vi = 0; vi < argVars.length; vi++) {
             const ar = await appendConcatVariant(argVars[vi], argVars.length > 1);
             if (ar.revoked) {
               return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
             }
+            if (ar.minL < vMin) vMin = ar.minL;
+            if (ar.maxL > vMax) vMax = ar.maxL;
           }
+          if (vMin !== Infinity) argMinLen += vMin;
+          argMaxLen = (argMaxLen === Infinity || vMax === Infinity) ? Infinity : (argMaxLen + vMax);
         }
         if (!exact) {
+          if (prefixElems.length > 0) {
+            let tailAny = thisTailAny;
+            for (let i = 0; i < argElems.length; i++) {
+              const v = argElems[i];
+              if (v === undefined || v.kind === D.V.BOTTOM) continue;
+              tailAny = tailAny ? D.join(tailAny, v, ctx.typeDB) : v;
+            }
+            const resHi = (thisHi === Infinity || argMaxLen === Infinity) ? Infinity : (thisHi + argMaxLen);
+            const resLo = (thisHi === Infinity && D.cellMeta(cell, 'widened'))
+              ? (thisLo >= prefixElems.length ? thisLo : prefixElems.length)
+              : (thisLo + argMinLen);
+            const res = allocArrayFromValues(ctx, state, instr, 'ac', prefixElems, null, loc, {
+              lengthVal: D.interval(resLo, resHi, loc, undefined, true),
+              anyElem: tailAny || undefined,
+              widened: resHi === Infinity,
+            });
+            return { state: res.state, value: res.ref };
+          }
           let joined = null;
           for (const v of outElems) {
             if (v === undefined) continue;

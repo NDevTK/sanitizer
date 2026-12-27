@@ -43,6 +43,7 @@ const {
   setDensePrefixInRel,
   setDenseIncInRel,
   setDenseLenRegInRel,
+  setDenseTailInRel,
   aliasDenseRelRegInRel,
   aliasDenseRelPhisInRel,
   joinDenseRel,
@@ -118,6 +119,11 @@ function setDenseInc(state, baseReg, incReg) {
 function setDenseLenReg(state, reg, objId, delta) {
   if (!state || !reg || !objId) return state;
   return withDenseRelValue(state, setDenseLenRegInRel(state.denseRel || null, reg, objId, delta));
+}
+
+function setDenseTail(state, tailKey, val, watchIds, watchRegs) {
+  if (!state || !tailKey || !val) return state;
+  return withDenseRelValue(state, setDenseTailInRel(state.denseRel || null, tailKey, val, watchIds, watchRegs));
 }
 
 function aliasDenseRelReg(state, srcReg, dstReg, preDr) {
@@ -1561,7 +1567,7 @@ function joinStatesCore(a, b, combine, opts) {
   const joinedThrows = joinThrows(a.throws, b.throws, combine, db);
   const joinedEpoch = joinEpochs(a.mutationEpoch, b.mutationEpoch);
   const joinedDynIdx = joinDynIdx(a.dynIdx, b.dynIdx, combine, db);
-  const joinedDenseRel = joinDenseRel(a.denseRel, b.denseRel, a, b);
+  const joinedDenseRel = joinDenseRel(a.denseRel, b.denseRel, a, b, combine, db);
   return new State(
     newRegs,
     newHeap,
@@ -1629,7 +1635,7 @@ function stateLeq(a, b, db) {
   if (!throwsLeq(a.throws, b.throws, db)) return false;
   if (!epochLeq(a.mutationEpoch, b.mutationEpoch)) return false;
   if (!dynIdxLeq(a.dynIdx, b.dynIdx, db, false, a)) return false;
-  if (!denseRelLeq(a.denseRel, b.denseRel, a)) return false;
+  if (!denseRelLeq(a.denseRel, b.denseRel, a, db)) return false;
   if (a.regs === b.regs && a.heap === b.heap) return true;
   if (a.regs !== b.regs) {
     const ta = overlayToTrie(a.regs);
@@ -1814,6 +1820,7 @@ module.exports = {
   setDensePrefix,
   setDenseInc,
   setDenseLenReg,
+  setDenseTail,
   aliasDenseRelReg,
   aliasDenseRelPhis,
   stripKeyFreshFromState,

@@ -379,6 +379,10 @@ function createCells(deps) {
         arrMeta.hasHoles = D.concrete(true, 'boolean', loc);
       }
     }
+    if (opts && opts.widened) {
+      if (!arrMeta) arrMeta = Object.create(null);
+      arrMeta.widened = D.concrete(true, 'boolean', loc);
+    }
     if (arrMeta) cellObj.meta = Object.freeze(arrMeta);
     if (opts && opts.maybeAbsentFields && opts.maybeAbsentFields.size > 0) {
       cellObj.maybeAbsentFields = D.freezeSet(opts.maybeAbsentFields);

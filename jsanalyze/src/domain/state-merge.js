@@ -2104,9 +2104,9 @@ function tryMergeVariantStates(existing, incoming, opts) {
     liveChanged = true;
   }
 
-  const mergedDenseRel = joinDenseRel(existing.denseRel, incoming.denseRel, existing, incoming);
+  const mergedDenseRel = joinDenseRel(existing.denseRel, incoming.denseRel, existing, incoming, join, null);
   if (mergedDenseRel !== (existing.denseRel || null) &&
-      !denseRelLeq(mergedDenseRel, existing.denseRel || null, existing)) {
+      !denseRelLeq(mergedDenseRel, existing.denseRel || null, existing, null)) {
     liveChanged = true;
   }
 
@@ -2416,7 +2416,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   if (!throwsSubsume(bigger.throws, smaller.throws, db, ignoreAssumptions)) return false;
   if (!epochLeq(smaller.mutationEpoch, bigger.mutationEpoch)) return false;
   if (!dynIdxLeq(smaller.dynIdx, bigger.dynIdx, db, ignoreAssumptions, smaller)) return false;
-  if (!denseRelLeq(smaller.denseRel, bigger.denseRel, smaller)) return false;
+  if (!denseRelLeq(smaller.denseRel, bigger.denseRel, smaller, db)) return false;
   let alphaCtx = null;
   const getAlphaCtx = () => {
     if (!alphaCtx) {

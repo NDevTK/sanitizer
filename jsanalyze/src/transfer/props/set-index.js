@@ -402,6 +402,54 @@ function createSetIndex(deps, hooks) {
             cells: meta.cells,
           });
           if (ctx) ctx.step.preservedOpaqueDynKey = meta.dynKey;
+          if (!meta.partial) {
+            let safeWatch = true;
+            const baseWatch = [];
+            if (meta.objIds) {
+              for (let oi = 0; oi < meta.objIds.length; oi++) {
+                const oid = meta.objIds[oi];
+                if (typeof oid !== 'string' || oid.startsWith('@')) { safeWatch = false; break; }
+                baseWatch.push(oid);
+              }
+            }
+            if (safeWatch) {
+              const storedVal = meta.storeVal || val;
+              const sVars = D.disjunctVariants(storedVal);
+              let tailAcc = null;
+              let arrCount = 0;
+              let allArrTail = sVars.length > 0;
+              const arrIds = [];
+              for (let vi = 0; vi < sVars.length; vi++) {
+                const sv = sVars[vi];
+                if (!sv || sv.kind === D.V.BOTTOM) continue;
+                if (sv.kind === D.V.CONCRETE && (sv.value === null || sv.value === undefined)) continue;
+                if (sv.kind !== D.V.OBJECT || !sv.objId) { allArrTail = false; break; }
+                const sc = cur.heap ? D.overlayGetRaw(cur.heap, sv.objId) : null;
+                if (!D.isSafeArrayTailCell(cur.heap, sc, sv.objId)) { allArrTail = false; break; }
+                const fl = sc.fields && sc.fields.length;
+                let vTail = null;
+                if (fl && fl.kind === D.V.CONCRETE && typeof fl.value === 'number' &&
+                    Number.isInteger(fl.value) && fl.value >= 1) {
+                  const lastK = String(fl.value - 1);
+                  if (hasOwn(sc.fields, lastK) && !(sc.maybeAbsentFields && sc.maybeAbsentFields.has(lastK))) {
+                    vTail = sc.fields[lastK];
+                  }
+                } else if (typeof instr.value === 'string' && cur.denseRel && cur.denseRel.tail &&
+                    hasOwn(cur.denseRel.tail, 'r:' + instr.value) &&
+                    D.isPositiveNumVal(fl)) {
+                  vTail = cur.denseRel.tail['r:' + instr.value].val;
+                }
+                if (!vTail || vTail.kind === D.V.BOTTOM) { allArrTail = false; break; }
+                arrIds.push(sv.objId);
+                arrCount++;
+                tailAcc = tailAcc ? D.join(tailAcc, vTail, ctx.typeDB) : vTail;
+              }
+              if (allArrTail && arrCount > 0 && tailAcc) {
+                const wIds = arrIds.concat(baseWatch, meta.cells || []);
+                cur = D.setDenseTail(cur, 'd:' + meta.dynKey, tailAcc, wIds, meta.regs || []);
+              }
+            }
+          }
         }
       }
       return cur;

@@ -9,6 +9,7 @@
 
 'use strict';
 
+const { OP } = require('../ir.js');
 const D = require('../domain.js');
 const { isStringLikeValue } = require('./operators.js');
 
@@ -976,9 +977,13 @@ function siteObjId(ctx, state, instr, tag) {
     if (checkRecv) wantBirthHeap = true;
     const baseId = id;
     const excludeReg = (instr && instr.dest) ? instr.dest : null;
+    const liveAfterFilter = (isFreshCopyTag && ctx && ctx.module && ctx.step && ctx.step.currentFnId &&
+      ctx.frame && ctx.frame.blockId && instr)
+      ? getLiveAfterInstrFilter(getFunctionById(ctx.module, ctx.step.currentFnId), ctx.frame.blockId, instr)
+      : null;
     const isSlotLive = (cand) => (top && frameHasObjId(top, cand)) ||
       (top && top.usesThis && top.thisVal && receiverReachableHasObjId(state, top.thisVal, cand)) ||
-      (isFreshCopyTag && stateRegsMentionObjId(state, cand, excludeReg));
+      (isFreshCopyTag && stateRegsMentionObjId(state, cand, excludeReg, liveAfterFilter));
     if (checkRecv && isSlotLive(id)) {
       let picked = id + '~3';
       for (let slot = 1; slot <= 3; slot++) {
@@ -1160,6 +1165,157 @@ function regValMentionsObjId(v, objId) {
     }
   }
   return false;
+}
+
+const _liveAfterInstrCache = new WeakMap();
+
+function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
+  if (!fn || fn.hasDirectEval || !fn._liveAfterPhis || !blockId || !stopInstr) return null;
+  let cached = _liveAfterInstrCache.get(stopInstr);
+  if (cached !== undefined) return cached;
+  const blk = fn.cfg && fn.cfg.blocks && fn.cfg.blocks.get(blockId);
+  if (!blk || !Array.isArray(blk.instructions)) {
+    _liveAfterInstrCache.set(stopInstr, null);
+    return null;
+  }
+  const idx = blk.instructions.indexOf(stopInstr);
+  if (idx < 0) {
+    _liveAfterInstrCache.set(stopInstr, null);
+    return null;
+  }
+  const live = new Set();
+  const addReg = (r) => { if (typeof r === 'string') live.add(r); };
+  if (fn._finalSlotRegs) {
+    for (const sk in fn._finalSlotRegs) addReg(fn._finalSlotRegs[sk]);
+  }
+  if (fn._branchPhiRefRegs) {
+    const refSet = fn._branchPhiRefRegs.get(blockId);
+    if (refSet) for (const r of refSet) live.add(r);
+  }
+  const succs = blk.succs || [];
+  for (let si = 0; si < succs.length; si++) {
+    const sid = succs[si];
+    const sLive = fn._liveAfterPhis.get(sid);
+    if (!sLive) continue;
+    const sBlk = fn.cfg.blocks.get(sid);
+    let sPhiDefs = null;
+    if (sBlk && Array.isArray(sBlk.instructions)) {
+      for (let pi = 0; pi < sBlk.instructions.length; pi++) {
+        const phi = sBlk.instructions[pi];
+        if (!phi || phi.op !== OP.PHI) break;
+        if (phi.dest != null) {
+          if (!sPhiDefs) sPhiDefs = new Set();
+          sPhiDefs.add(phi.dest);
+          if (sLive.has(phi.dest) && Array.isArray(phi.incoming)) {
+            for (let ki = 0; ki < phi.incoming.length; ki++) {
+              const inc = phi.incoming[ki];
+              if (inc && inc.pred === blockId) addReg(inc.value);
+            }
+          }
+        }
+      }
+    }
+    for (const r of sLive) {
+      if (!sPhiDefs || !sPhiDefs.has(r)) live.add(r);
+    }
+  }
+  const term = blk.terminator;
+  if (term) {
+    addReg(term.cond);
+    addReg(term.value);
+    addReg(term.discriminant);
+    if (term.exitSlotCopies) {
+      for (let ci = 0; ci < term.exitSlotCopies.length; ci++) addReg(term.exitSlotCopies[ci][1]);
+    }
+    if (fn._defs && ((term.op === OP.BRANCH && typeof term.cond === 'string') ||
+        (term.op === OP.RETURN && typeof term.value === 'string'))) {
+      const rootR = term.op === OP.BRANCH ? term.cond : term.value;
+      const seen = new Set([rootR]);
+      const stk = [rootR];
+      while (stk.length > 0) {
+        const r = stk.pop();
+        live.add(r);
+        const d = fn._defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.UN_OP) {
+          if (typeof d.operand === 'string' && !seen.has(d.operand)) { seen.add(d.operand); stk.push(d.operand); }
+        } else if (d.op === OP.BIN_OP) {
+          if (typeof d.left === 'string' && !seen.has(d.left)) { seen.add(d.left); stk.push(d.left); }
+          if (typeof d.right === 'string' && !seen.has(d.right)) { seen.add(d.right); stk.push(d.right); }
+        } else if (d.op === OP.GET_PROP) {
+          if (typeof d.object === 'string' && !seen.has(d.object)) { seen.add(d.object); stk.push(d.object); }
+        } else if (d.op === OP.GET_INDEX) {
+          if (typeof d.object === 'string' && !seen.has(d.object)) { seen.add(d.object); stk.push(d.object); }
+          if (typeof d.key === 'string' && !seen.has(d.key)) { seen.add(d.key); stk.push(d.key); }
+        } else if (d.op === OP.CALL) {
+          if (typeof d.callee === 'string' && !seen.has(d.callee)) { seen.add(d.callee); stk.push(d.callee); }
+          if (typeof d.thisArg === 'string' && !seen.has(d.thisArg)) { seen.add(d.thisArg); stk.push(d.thisArg); }
+          if (d.args) {
+            for (let ai = 0; ai < d.args.length; ai++) {
+              const a = d.args[ai];
+              if (typeof a === 'string' && !seen.has(a)) { seen.add(a); stk.push(a); }
+            }
+          }
+        }
+      }
+    }
+  }
+  const ins = blk.instructions;
+  for (let j = idx + 1; j < ins.length; j++) {
+    const ci = ins[j];
+    if (!ci) continue;
+    addReg(ci.operand);
+    addReg(ci.left);
+    addReg(ci.right);
+    addReg(ci.object);
+    addReg(ci.key);
+    addReg(ci.value);
+    addReg(ci.src);
+    addReg(ci.source);
+    addReg(ci.callee);
+    addReg(ci.thisArg);
+    addReg(ci.ctor);
+    addReg(ci.restSource);
+    addReg(ci.catchFallbackReg);
+    addReg(ci.savedThrowReg);
+    addReg(ci.savedDefReg);
+    if (ci.args) for (let k = 0; k < ci.args.length; k++) addReg(ci.args[k]);
+    if (ci.elements) for (let k = 0; k < ci.elements.length; k++) addReg(ci.elements[k]);
+    if (ci.properties) for (const pk in ci.properties) addReg(ci.properties[pk]);
+    if (ci.liveBindings) for (const lk in ci.liveBindings) addReg(ci.liveBindings[lk]);
+    if (ci.captures) {
+      for (let k = 0; k < ci.captures.length; k++) {
+        const cap = ci.captures[k];
+        if (cap) { addReg(cap.outerReg); addReg(cap.finalOuterReg); }
+      }
+    }
+    if (ci.fields) for (let k = 0; k < ci.fields.length; k++) if (Array.isArray(ci.fields[k])) addReg(ci.fields[k][1]);
+    if (ci.getters) for (let k = 0; k < ci.getters.length; k++) if (Array.isArray(ci.getters[k])) addReg(ci.getters[k][1]);
+    if (ci.setters) for (let k = 0; k < ci.setters.length; k++) if (Array.isArray(ci.setters[k])) addReg(ci.setters[k][1]);
+    if (ci.meta) for (let k = 0; k < ci.meta.length; k++) if (Array.isArray(ci.meta[k])) addReg(ci.meta[k][1]);
+    if (ci.entries) {
+      for (let k = 0; k < ci.entries.length; k++) {
+        const e = ci.entries[k];
+        if (e) { addReg(e.valReg); addReg(e.keyReg); addReg(e.reg); }
+      }
+    }
+    if (ci.computed) {
+      for (let k = 0; k < ci.computed.length; k++) {
+        const p = ci.computed[k];
+        if (p) { addReg(p.keyReg); addReg(p.valReg); }
+      }
+    }
+    if (ci.spreads) {
+      for (let k = 0; k < ci.spreads.length; k++) {
+        const sp = ci.spreads[k];
+        if (typeof sp === 'string') live.add(sp);
+        else if (sp) addReg(sp.reg);
+      }
+    }
+  }
+  if (stopInstr.dest != null) live.delete(stopInstr.dest);
+  _liveAfterInstrCache.set(stopInstr, live);
+  return live;
 }
 
 function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {

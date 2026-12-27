@@ -227,20 +227,24 @@ function createEvalOps(deps) {
       const needR = needsObjectCoercion(right);
       if (needL || needR) {
         const hint = instr.isTemplateConcat ? 'string' : 'default';
-        return (async () => {
-          let curSt = state;
-          let l = left;
-          let r = right;
-          if (needL) {
-            const lr = await coerceObjectToPrimitive(ctx, curSt, instr, l, hint, loc);
-            curSt = lr.state; l = lr.value;
+        const finishR = (curSt, l, rr) => {
+          if (rr && typeof rr.then === 'function') {
+            return rr.then((r2) => applyBinOpPostCoerce(ctx, r2.state, instr, l, r2.value, loc, op));
           }
-          if (needR) {
-            const rr = await coerceObjectToPrimitive(ctx, curSt, instr, r, hint, loc);
-            curSt = rr.state; r = rr.value;
+          return applyBinOpPostCoerce(ctx, rr.state, instr, l, rr.value, loc, op);
+        };
+        const afterL = (curSt, l) => {
+          if (!needR) return applyBinOpPostCoerce(ctx, curSt, instr, l, right, loc, op);
+          return finishR(curSt, l, coerceObjectToPrimitive(ctx, curSt, instr, right, hint, loc));
+        };
+        if (needL) {
+          const lr = coerceObjectToPrimitive(ctx, state, instr, left, hint, loc);
+          if (lr && typeof lr.then === 'function') {
+            return lr.then((l2) => afterL(l2.state, l2.value));
           }
-          return applyBinOpPostCoerce(ctx, curSt, instr, l, r, loc, op);
-        })();
+          return afterL(lr.state, lr.value);
+        }
+        return afterL(state, left);
       }
     } else if (op === '-' || op === '*' || op === '/' || op === '%' || op === '**' ||
                op === '&' || op === '|' || op === '^' || op === '<<' || op === '>>' || op === '>>>' ||
@@ -248,20 +252,24 @@ function createEvalOps(deps) {
       const needL = needsObjectCoercion(left);
       const needR = needsObjectCoercion(right);
       if (needL || needR) {
-        return (async () => {
-          let curSt = state;
-          let l = left;
-          let r = right;
-          if (needL) {
-            const lr = await coerceObjectToPrimitive(ctx, curSt, instr, l, 'number', loc);
-            curSt = lr.state; l = lr.value;
+        const finishR = (curSt, l, rr) => {
+          if (rr && typeof rr.then === 'function') {
+            return rr.then((r2) => applyBinOpPostCoerce(ctx, r2.state, instr, l, r2.value, loc, op));
           }
-          if (needR) {
-            const rr = await coerceObjectToPrimitive(ctx, curSt, instr, r, 'number', loc);
-            curSt = rr.state; r = rr.value;
+          return applyBinOpPostCoerce(ctx, rr.state, instr, l, rr.value, loc, op);
+        };
+        const afterL = (curSt, l) => {
+          if (!needR) return applyBinOpPostCoerce(ctx, curSt, instr, l, right, loc, op);
+          return finishR(curSt, l, coerceObjectToPrimitive(ctx, curSt, instr, right, 'number', loc));
+        };
+        if (needL) {
+          const lr = coerceObjectToPrimitive(ctx, state, instr, left, 'number', loc);
+          if (lr && typeof lr.then === 'function') {
+            return lr.then((l2) => afterL(l2.state, l2.value));
           }
-          return applyBinOpPostCoerce(ctx, curSt, instr, l, r, loc, op);
-        })();
+          return afterL(lr.state, lr.value);
+        }
+        return afterL(state, left);
       }
     } else if ((op === '==' || op === '!=') &&
                !D.areSameValueRegs(ctx, state, instr.left, instr.right)) {

@@ -143,33 +143,81 @@ function mayBeCallableForToPrim(heap, val) {
   return false;
 }
 
-// True iff `val` is a plain non-Array Object (either inheriting standard
-// `%Object.prototype%` or `null`-prototype from `Object.create(null)`) with no
-// callable `valueOf` / `toString` / `[Symbol.toPrimitive]` override, so
-// `ToNumber(val)` either returns `NaN` (plain object -> `RangeError` in
-// `ArraySetLength`, ECMA-262 §10.4.2.4) or throws `TypeError` (`null`-proto ->
-// `OrdinaryToPrimitive`, §7.1.1.1). In both cases `arr["length"] = val` cannot
-// succeed normally and diverge from `writeVal`.
+// True iff `val` cannot succeed normally as the RHS of `ArraySetLength`
+// (`arr["length"] = val`, ECMA-262 §10.4.2.4):
+//  - A plain non-Array Object (standard `%Object.prototype%` or `null`-proto)
+//    with no callable `valueOf`/`toString`/`[Symbol.toPrimitive]` override:
+//    `ToNumber(val)` yields `NaN` (`RangeError`) or throws `TypeError`.
+//  - An ordinary Array with proven `length >= 2` inheriting untampered
+//    `%Array.prototype%` (`toString` -> `join(',')`) and `%Object.prototype%`:
+//    `Array.prototype.join` either throws during element `ToString` or produces
+//    a string containing `','`, which `ToNumber` (§7.1.4.1.1) always converts
+//    to `NaN`, so `ArraySetLength` always throws `RangeError`.
 function isPlainNonArrayObject(heap, val) {
   if (!val || val.kind === V.BOTTOM) return false;
   const vs = disjunctVariants(val);
   if (vs.length === 0) return false;
   const opCell = overlayGet(heap, 'builtin:Object.prototype');
   const opTampered = !!(opCell && (
-    (opCell.fields && (Object.prototype.hasOwnProperty.call(opCell.fields, 'valueOf') ||
-      Object.prototype.hasOwnProperty.call(opCell.fields, 'toString'))) ||
-    (opCell.symbols && (Object.prototype.hasOwnProperty.call(opCell.symbols, 'toPrimitive') ||
-      Object.prototype.hasOwnProperty.call(opCell.symbols, 'Symbol.toPrimitive'))) ||
-    cellMeta(opCell, 'computedWrite') || cellMeta(opCell, 'any') || cellMeta(opCell, 'opaqueSource')
+    (opCell.fields && (
+      (Object.prototype.hasOwnProperty.call(opCell.fields, 'valueOf') && mayBeCallableForToPrim(heap, opCell.fields.valueOf)) ||
+      (Object.prototype.hasOwnProperty.call(opCell.fields, 'toString') && mayBeCallableForToPrim(heap, opCell.fields.toString))
+    )) ||
+    (opCell.symbols && (
+      (Object.prototype.hasOwnProperty.call(opCell.symbols, 'toPrimitive') && mayBeCallableForToPrim(heap, opCell.symbols.toPrimitive)) ||
+      (Object.prototype.hasOwnProperty.call(opCell.symbols, 'Symbol.toPrimitive') && mayBeCallableForToPrim(heap, opCell.symbols['Symbol.toPrimitive']))
+    )) ||
+    cellHasAccessors(opCell) ||
+    mayBeCallableForToPrim(heap, cellMeta(opCell, 'computedWrite')) ||
+    mayBeCallableForToPrim(heap, cellMeta(opCell, 'any')) ||
+    cellMeta(opCell, 'opaqueSource')
   ));
+  let apTampered = null;
+  const isArrProtoTampered = () => {
+    if (apTampered !== null) return apTampered;
+    const apCell = overlayGet(heap, 'builtin:Array.prototype');
+    apTampered = !!(opTampered || (apCell && (
+      apCell.protoUnknown ||
+      cellProtos(apCell).some(p => p !== null && p !== 'builtin:Object.prototype') ||
+      (apCell.fields && (
+        (Object.prototype.hasOwnProperty.call(apCell.fields, 'valueOf') && mayBeCallableForToPrim(heap, apCell.fields.valueOf)) ||
+        (Object.prototype.hasOwnProperty.call(apCell.fields, 'toString') && mayBeCallableForToPrim(heap, apCell.fields.toString)) ||
+        (Object.prototype.hasOwnProperty.call(apCell.fields, 'join') && mayBeCallableForToPrim(heap, apCell.fields.join))
+      )) ||
+      (apCell.symbols && (
+        (Object.prototype.hasOwnProperty.call(apCell.symbols, 'toPrimitive') && mayBeCallableForToPrim(heap, apCell.symbols.toPrimitive)) ||
+        (Object.prototype.hasOwnProperty.call(apCell.symbols, 'Symbol.toPrimitive') && mayBeCallableForToPrim(heap, apCell.symbols['Symbol.toPrimitive']))
+      )) ||
+      cellHasAccessors(apCell) ||
+      mayBeCallableForToPrim(heap, cellMeta(apCell, 'computedWrite')) ||
+      cellMeta(apCell, 'opaqueSource')
+    )));
+    return apTampered;
+  };
   for (let i = 0; i < vs.length; i++) {
     const v = vs[i];
     if (!v || v.kind !== V.OBJECT || !v.objId || String(v.objId).startsWith('builtin:')) return false;
     const c = overlayGet(heap, v.objId);
     if (!c) return false;
-    if (c.kind !== 'Object' && c.kind !== 'object') return false;
+    const isArr = c.kind === 'Array' || c.kind === 'array';
+    if (!isArr && c.kind !== 'Object' && c.kind !== 'object') return false;
     if (c.protoUnknown) return false;
-    if (!c.nullProto) {
+    if (isArr) {
+      if (c.nullProto || isArrProtoTampered()) return false;
+      const protos = cellProtos(c);
+      for (let pi = 0; pi < protos.length; pi++) {
+        if (protos[pi] !== 'builtin:Array.prototype') return false;
+      }
+      const fl = c.fields && c.fields.length;
+      const lenAtLeast2 = !!(fl && (
+        (fl.kind === V.CONCRETE && typeof fl.value === 'number' && Number.isInteger(fl.value) &&
+          fl.value >= 2 && fl.value <= 0xFFFFFFFF) ||
+        (fl.kind === V.INTERVAL && fl.isInt && typeof fl.lo === 'number' && fl.lo >= 2)
+      ));
+      if (!lenAtLeast2) return false;
+      if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, 'join') &&
+          mayBeCallableForToPrim(heap, c.fields.join)) return false;
+    } else if (!c.nullProto) {
       if (opTampered) return false;
       const protos = cellProtos(c);
       for (let pi = 0; pi < protos.length; pi++) {
@@ -189,8 +237,8 @@ function isPlainNonArrayObject(heap, val) {
           mayBeCallableForToPrim(heap, c.symbols['Symbol.toPrimitive'])) return false;
     }
     if (cellHasAccessors(c) || cellMeta(c, 'opaqueSource')) return false;
-    if (mayBeCallableForToPrim(heap, cellMeta(c, 'computedWrite')) ||
-        mayBeCallableForToPrim(heap, cellMeta(c, 'any'))) return false;
+    if (mayBeCallableForToPrim(heap, cellMeta(c, 'computedWrite'))) return false;
+    if (!isArr && mayBeCallableForToPrim(heap, cellMeta(c, 'any'))) return false;
   }
   return true;
 }
@@ -454,6 +502,7 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   const extraProtoObjIds = [];
   let hasArray = false;
   let hasStringProto = false;
+  let hasObjProto = false;
   let preservedPrimWrite = false;
   let uncoveredCount = 0;
   for (let i = 0; i < ovs.length; i++) {
@@ -576,25 +625,59 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     if (ov.kind === V.OBJECT && typeof ov.objId === 'string' &&
         STD_INTRINSIC_PROTO_IDS.has(ov.objId) &&
         !(forWrite && defineOwnOnly && keyMayBeLength && ov.objId === 'builtin:Array.prototype') &&
-        !(forWrite && !defineOwnOnly && (
-          ov.objId === 'builtin:Function.prototype' ||
-          (keyMayBeProto && ov.objId === 'builtin:Object.prototype')
-        ))) {
+        !(forWrite && !defineOwnOnly && ov.objId === 'builtin:Function.prototype')) {
       const ipc = overlayGet(state.heap, ov.objId);
       if (forWrite && !defineOwnOnly) {
         noteAuxMetaRead(state.heap, ov.objId, AUX_META_HAS_NON_WRITABLE);
       }
-      const ipcBad = !!(ipc && (
+      let ipcBad = !!(ipc && (
         ipc.kind === 'Proxy' || cellHasAccessors(ipc) || ipc.protoUnknown ||
-        cellProtos(ipc).some(p => p !== null && p !== 'builtin:Object.prototype') ||
         (forWrite && !defineOwnOnly && (cellHasNonWritable(ipc) || ipc.sealed || ipc.nonExtensible))
       ));
+      const ipcExtraProtos = [];
+      if (!ipcBad && ipc) {
+        const initIpcProtos = cellProtos(ipc);
+        if (initIpcProtos.length > 0) {
+          const seenIpc = new Set([ov.objId]);
+          const qIpc = [];
+          for (let pi = 0; pi < initIpcProtos.length; pi++) {
+            const p = initIpcProtos[pi];
+            if (p !== null && p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype' && !seenIpc.has(p)) {
+              seenIpc.add(p);
+              qIpc.push(p);
+            }
+          }
+          for (let qi = 0; qi < qIpc.length; qi++) {
+            const pid = qIpc[qi];
+            const pc = overlayGet(state.heap, pid);
+            if (forWrite && !defineOwnOnly) noteAuxMetaRead(state.heap, pid, AUX_META_HAS_NON_WRITABLE);
+            if (!pc || pc.kind === 'Proxy' || pc.protoUnknown || cellHasAccessors(pc) ||
+                (forWrite && !defineOwnOnly && cellHasNonWritable(pc))) {
+              ipcBad = true;
+              break;
+            }
+            ipcExtraProtos.push(pid);
+            const nextPs = cellProtos(pc);
+            for (let npi = 0; npi < nextPs.length; npi++) {
+              const np = nextPs[npi];
+              if (np !== null && np !== 'builtin:Object.prototype' && np !== 'builtin:Array.prototype' && !seenIpc.has(np)) {
+                seenIpc.add(np);
+                qIpc.push(np);
+              }
+            }
+          }
+        }
+      }
       if (!ipcBad) {
         if (forWrite && !defineOwnOnly) {
           if (ov.objId === 'builtin:Array.prototype') hasArray = true;
           if (ov.objId === 'builtin:String.prototype') hasStringProto = true;
+          if (ov.objId === 'builtin:Object.prototype') hasObjProto = true;
         }
         if (coveredObjIds.indexOf(ov.objId) === -1) coveredObjIds.push(ov.objId);
+        for (let ei = 0; ei < ipcExtraProtos.length; ei++) {
+          if (extraProtoObjIds.indexOf(ipcExtraProtos[ei]) === -1) extraProtoObjIds.push(ipcExtraProtos[ei]);
+        }
         continue;
       }
     }
@@ -954,6 +1037,12 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // ECMA-262 §10.4.3 / §22.1.3: `String.prototype.length` is non-writable 0
       // (strict mode throws TypeError; sloppy mode leaves 0 unchanged).
       storeVal = join(storeVal, concrete(0, 'number', writeVal.provenance, writeVal.labels), ctx ? ctx.typeDB : null);
+    }
+    if (hasObjProto && keyMayBeProto) {
+      // ECMA-262 §10.4.7.1: `%Object.prototype%` is an immutable prototype exotic
+      // object whose `[[Prototype]]` is `null`; assigning `Object.prototype['__proto__'] = v`
+      // either throws TypeError or leaves `null` unchanged in sloppy mode.
+      storeVal = join(storeVal, concrete(null, 'null', writeVal.provenance, writeVal.labels), ctx ? ctx.typeDB : null);
     }
     if (preservedPrimWrite && prevDynVal) {
       storeVal = join(storeVal, prevDynVal, ctx ? ctx.typeDB : null);

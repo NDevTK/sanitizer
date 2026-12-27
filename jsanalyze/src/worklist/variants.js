@@ -154,6 +154,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     ctrlProps = null,
     singleUseReadRegs = null,
     latchJoin = false,
+    exitJoin = false,
     exactShrinkSpec = null,
     outerShrinkCand = null,
     ownLoopPhiRegs = null,
@@ -205,6 +206,44 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     return true;
   };
+  // Pure void-RETURN exit block under `discardReturn: true` (e.g. `forEach`
+  // callbacks whose return value and exit splits are never inspected by the
+  // caller): join all arriving states immediately into slot 0 via exact
+  // `D.joinStates` / `D.joinPaths`, matching the caller's post-call join with
+  // zero precision loss while avoiding N-way exit-variant heap diffing.
+  if (exitJoin) {
+    const existing = list.length > 0 ? list[0] : null;
+    if (!existing) {
+      list.push(newState);
+      return { added: true, variantIdx: 0 };
+    }
+    const joined = D.joinStates(existing, newState, typeDB);
+    const mergedPath = D.joinPaths(existing.path, newState.path);
+    const deadMerge = keepDeadRegs
+      ? D.mergeDeadRegs({ regs: joined.regs }, newState, liveRegs, keepDeadRegs)
+      : { regs: joined.regs, changed: false };
+    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+    const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
+      joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+      joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel &&
+      !deadMerge.changed;
+    const pcChanged = existing.path !== mergedPath &&
+      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+    const metaChanged = joined.assumptionIds !== existing.assumptionIds || joined.effects !== existing.effects;
+    if (sameCore && !pcChanged && !metaChanged && existing._fromBlock === nextFrom) {
+      return { added: false, variantIdx: 0 };
+    }
+    list[0] = D.deriveState(sameCore ? existing : joined, {
+      regs: deadMerge.regs,
+      _fromBlock: nextFrom,
+      path: mergedPath,
+      assumptionIds: joined.assumptionIds,
+      effects: joined.effects,
+      _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
+    });
+    if (pcChanged && list._pathBuckets) list._pathBuckets = null;
+    return { added: !sameCore || pcChanged || metaChanged || existing._fromBlock !== nextFrom, variantIdx: 0 };
+  }
   // Pure back-edge latch join (`continue`-merge block whose outgoing paths
   // all feed directly into a non-exact widening loop back-edge): collapse all
   // intra-iteration `continue` arrivals via widening into one variant before

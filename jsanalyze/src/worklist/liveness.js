@@ -125,6 +125,7 @@ function computeBlockLiveIn(fn, defs) {
   const blockPhis = new Map();   // blockId -> Array<PhiInstr>
   const branchPhiPredUses = new Map(); // predBlockId -> Set<reg> (for BRANCH short-circuit PHI slices)
   const branchPhiRefRegs = new Map();  // blockId -> Set<reg> (dead operand regs preserved across merges for refineForBranch)
+  const blockSliceRoots = new Map();   // blockId -> sliceRoot reg for deferred demand-driven expansion
   const lbRegsCache = new Map();
   const getLbRegs = (lb) => {
     let arr = lbRegsCache.get(lb);
@@ -336,88 +337,7 @@ function computeBlockLiveIn(fn, defs) {
         sliceRoot = term.cond;
       }
       if (sliceRoot !== null) {
-        // Include the backward def-slice of `sliceRoot` so
-        // `refineForBranch` (on BRANCH or boolean RETURN splitting) can
-        // inspect operand registers even when those operands aren't directly
-        // read after the terminator. Route PHI incoming operands to
-        // `branchPhiPredUses[inc.pred]` so registers defined only on one
-        // short-circuit branch never leak backwards into sibling branches.
-        const visited = new Set([sliceRoot]);
-        const stack = [sliceRoot];
-        while (stack.length > 0) {
-          const r = stack.pop();
-          if (!def.has(r)) use.add(r);
-          const d = defs.get(r);
-          if (!d) continue;
-          if (d.op === OP.PHI) {
-            let refSet = branchPhiRefRegs.get(bid);
-            if (!refSet) { refSet = new Set(); branchPhiRefRegs.set(bid, refSet); }
-            const phiVisited = new Set([r]);
-            const phiQueue = [d];
-            while (phiQueue.length > 0) {
-              const curPhi = phiQueue.pop();
-              for (const inc of curPhi.incoming || []) {
-                if (inc && inc.pred != null && typeof inc.value === 'string') {
-                  let ps = branchPhiPredUses.get(inc.pred);
-                  if (!ps) { ps = new Set(); branchPhiPredUses.set(inc.pred, ps); }
-                  const pVisited = new Set([inc.value]);
-                  const pStack = [inc.value];
-                  while (pStack.length > 0) {
-                    const pr = pStack.pop();
-                    ps.add(pr);
-                    refSet.add(pr);
-                    const pd = defs.get(pr);
-                    if (!pd) continue;
-                    if (pd.op === OP.PHI) {
-                      if (!phiVisited.has(pr)) {
-                        phiVisited.add(pr);
-                        phiQueue.push(pd);
-                      }
-                      continue;
-                    }
-                    const pNext = [];
-                    if (pd.op === OP.UN_OP) pNext.push(pd.operand);
-                    else if (pd.op === OP.BIN_OP) pNext.push(pd.left, pd.right);
-                    else if (pd.op === OP.GET_PROP) pNext.push(pd.object);
-                    else if (pd.op === OP.GET_INDEX) pNext.push(pd.object, pd.key);
-                    else if (pd.op === OP.CALL) {
-                      pNext.push(pd.callee, pd.thisArg);
-                      if (pd.args) for (const a of pd.args) pNext.push(a);
-                    }
-                    for (let pi = 0; pi < pNext.length; pi++) {
-                      const nr = pNext[pi];
-                      if (typeof nr === 'string' && !pVisited.has(nr)) {
-                        pVisited.add(nr);
-                        pStack.push(nr);
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            continue;
-          }
-          const next = [];
-          if (d.op === OP.UN_OP) {
-            next.push(d.operand);
-          } else if (d.op === OP.BIN_OP) {
-            next.push(d.left, d.right);
-          } else if (d.op === OP.GET_PROP) {
-            next.push(d.object);
-          } else if (d.op === OP.GET_INDEX) {
-            next.push(d.object, d.key);
-          } else if (d.op === OP.CALL) {
-            next.push(d.callee, d.thisArg);
-            if (d.args) for (const a of d.args) next.push(a);
-          }
-          for (let i = 0; i < next.length; i++) {
-            const nr = next[i];
-            if (typeof nr === 'string' && !visited.has(nr)) {
-              visited.add(nr);
-              stack.push(nr);
-            }
-          }
-        }
+        blockSliceRoots.set(bid, sliceRoot);
       }
     }
 
@@ -450,57 +370,84 @@ function computeBlockLiveIn(fn, defs) {
     lBidToIdx.set(bid, lBSeq++);
   }
 
-  const regToIdx = new Map();
-  const regList = [];
-  const internReg = (r) => {
-    let id = regToIdx.get(r);
-    if (id === undefined) {
-      id = regList.length;
-      regToIdx.set(r, id);
-      regList.push(r);
-    }
-    return id;
-  };
+  const succIndices = new Array(numLiveBlocks);
+  const predIndices = new Array(numLiveBlocks);
   for (let bi = 0; bi < numLiveBlocks; bi++) {
     const bid = lBidList[bi];
-    const u = bodyUse.get(bid);
-    if (u) for (const r of u) internReg(r);
-    const rk = retKeepRegs && retKeepRegs.get(bid);
-    if (rk) for (const r of rk) internReg(r);
-    const bu = branchPhiPredUses.get(bid);
-    if (bu) for (const r of bu) internReg(r);
-    const phis = blockPhis.get(bid);
-    if (phis) {
-      for (let pi = 0; pi < phis.length; pi++) {
-        const phi = phis[pi];
-        if (!phi || phi.dest == null) continue;
-        internReg(phi.dest);
-        const incs = phi.incoming;
-        if (incs) {
-          for (let ii = 0; ii < incs.length; ii++) {
-            const inc = incs[ii];
-            if (inc && typeof inc.value === 'string') internReg(inc.value);
+    const blk = cfg.blocks.get(bid);
+    const sc = blk && blk.succs;
+    if (sc && sc.length > 0) {
+      const sArr = [];
+      for (let si = 0; si < sc.length; si++) {
+        const sIdx = lBidToIdx.get(sc[si]);
+        if (sIdx !== undefined) sArr.push(sIdx);
+      }
+      succIndices[bi] = sArr.length > 0 ? sArr : null;
+    } else {
+      succIndices[bi] = null;
+    }
+    const pr = blk && blk.preds;
+    if (pr && pr.length > 0) {
+      const pArr = [];
+      for (let pi = 0; pi < pr.length; pi++) {
+        const pIdx = lBidToIdx.get(pr[pi]);
+        if (pIdx !== undefined) pArr.push(pIdx);
+      }
+      predIndices[bi] = pArr.length > 0 ? pArr : null;
+    } else {
+      predIndices[bi] = null;
+    }
+  }
+
+  const solveBitsetLiveness = (includeBranchPhiUses) => {
+    const regToIdx = new Map();
+    const regList = [];
+    const internReg = (r) => {
+      let id = regToIdx.get(r);
+      if (id === undefined) {
+        id = regList.length;
+        regToIdx.set(r, id);
+        regList.push(r);
+      }
+      return id;
+    };
+    for (let bi = 0; bi < numLiveBlocks; bi++) {
+      const bid = lBidList[bi];
+      const u = bodyUse.get(bid);
+      if (u) for (const r of u) internReg(r);
+      const rk = retKeepRegs && retKeepRegs.get(bid);
+      if (rk) for (const r of rk) internReg(r);
+      if (includeBranchPhiUses) {
+        const bu = branchPhiPredUses.get(bid);
+        if (bu) for (const r of bu) internReg(r);
+      }
+      const phis = blockPhis.get(bid);
+      if (phis) {
+        for (let pi = 0; pi < phis.length; pi++) {
+          const phi = phis[pi];
+          if (!phi || phi.dest == null) continue;
+          internReg(phi.dest);
+          const incs = phi.incoming;
+          if (incs) {
+            for (let ii = 0; ii < incs.length; ii++) {
+              const inc = incs[ii];
+              if (inc && typeof inc.value === 'string') internReg(inc.value);
+            }
           }
         }
       }
     }
-  }
 
-  const numRegs = regList.length;
-  const words = (numRegs + 31) >>> 5;
-  const liveAfterPhis = new Map();
-  if (words === 0) {
-    for (let bi = 0; bi < numLiveBlocks; bi++) liveAfterPhis.set(lBidList[bi], new Set());
-  } else {
+    const numRegs = regList.length;
+    const words = (numRegs + 31) >>> 5;
+    if (words === 0) return { words: 0, regToIdx, regList, liveBits: null, notPhiDefBits: null, edgePhis: null };
+
     const liveBits = new Int32Array(numLiveBlocks * words);
     const notDefBits = new Int32Array(numLiveBlocks * words);
     const notPhiDefBits = new Int32Array(numLiveBlocks * words);
     notDefBits.fill(-1);
     notPhiDefBits.fill(-1);
-
-    const succIndices = new Array(numLiveBlocks);
-    const predIndices = new Array(numLiveBlocks);
-    const edgePhis = new Array(numLiveBlocks); // bi -> flat Int32 triples [succIdx, destRegIdx, incRegIdx, ...]
+    const edgePhis = new Array(numLiveBlocks);
 
     for (let bi = 0; bi < numLiveBlocks; bi++) {
       const bid = lBidList[bi];
@@ -533,40 +480,18 @@ function computeBlockLiveIn(fn, defs) {
           if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
         }
       }
-      const bu = branchPhiPredUses.get(bid);
-      if (bu) {
-        for (const r of bu) {
-          const rid = regToIdx.get(r);
-          if (rid !== undefined) {
-            const w = rid >>> 5;
-            const mask = 1 << (rid & 31);
-            if ((notDefBits[base + w] & mask) !== 0) liveBits[base + w] |= mask;
+      if (includeBranchPhiUses) {
+        const bu = branchPhiPredUses.get(bid);
+        if (bu) {
+          for (const r of bu) {
+            const rid = regToIdx.get(r);
+            if (rid !== undefined) {
+              const w = rid >>> 5;
+              const mask = 1 << (rid & 31);
+              if ((notDefBits[base + w] & mask) !== 0) liveBits[base + w] |= mask;
+            }
           }
         }
-      }
-
-      const blk = cfg.blocks.get(bid);
-      const sc = blk && blk.succs;
-      if (sc && sc.length > 0) {
-        const sArr = [];
-        for (let si = 0; si < sc.length; si++) {
-          const sIdx = lBidToIdx.get(sc[si]);
-          if (sIdx !== undefined) sArr.push(sIdx);
-        }
-        succIndices[bi] = sArr.length > 0 ? sArr : null;
-      } else {
-        succIndices[bi] = null;
-      }
-      const pr = blk && blk.preds;
-      if (pr && pr.length > 0) {
-        const pArr = [];
-        for (let pi = 0; pi < pr.length; pi++) {
-          const pIdx = lBidToIdx.get(pr[pi]);
-          if (pIdx !== undefined) pArr.push(pIdx);
-        }
-        predIndices[bi] = pArr.length > 0 ? pArr : null;
-      } else {
-        predIndices[bi] = null;
       }
     }
 
@@ -658,6 +583,223 @@ function computeBlockLiveIn(fn, defs) {
       }
     }
 
+    return { words, regToIdx, regList, liveBits, notPhiDefBits, edgePhis };
+  };
+
+  let finalSolved = null;
+  if (blockSliceRoots.size > 0) {
+    // Pass 1: pure direct liveness (real instruction/terminator uses only) so
+    // `sliceRoot` expansion below skips operands of non-predicate `OP.CALL`s
+    // (such as `key = sanitizeKey(rawKey)` inside `o[key]`) whose arguments
+    // are dead after the branch and do not flow from a ClosureCell load.
+    const direct = solveBitsetLiveness(false);
+    const dWords = direct.words;
+    const dLive = direct.liveBits;
+    const dNotPhi = direct.notPhiDefBits;
+    const dEdgePhis = direct.edgePhis;
+    const dRegToIdx = direct.regToIdx;
+    const callCanAffectLiveOrCell = (callInstr, isDirectLiveOut) => {
+      const cSeen = new Set();
+      const cStack = [];
+      if (typeof callInstr.thisArg === 'string') { cSeen.add(callInstr.thisArg); cStack.push(callInstr.thisArg); }
+      if (callInstr.args) {
+        for (let ai = 0; ai < callInstr.args.length; ai++) {
+          const a = callInstr.args[ai];
+          if (typeof a === 'string' && !cSeen.has(a)) { cSeen.add(a); cStack.push(a); }
+        }
+      }
+      while (cStack.length > 0) {
+        const cr = cStack.pop();
+        if (isDirectLiveOut(cr)) return true;
+        const cd = defs.get(cr);
+        if (!cd) continue;
+        if (cd.op === OP.GET_PROP && cd.propName === 'v') return true;
+        if (cd.op === OP.UN_OP) {
+          if (typeof cd.operand === 'string' && !cSeen.has(cd.operand)) { cSeen.add(cd.operand); cStack.push(cd.operand); }
+        } else if (cd.op === OP.BIN_OP) {
+          if (typeof cd.left === 'string' && !cSeen.has(cd.left)) { cSeen.add(cd.left); cStack.push(cd.left); }
+          if (typeof cd.right === 'string' && !cSeen.has(cd.right)) { cSeen.add(cd.right); cStack.push(cd.right); }
+        } else if (cd.op === OP.GET_PROP) {
+          if (typeof cd.object === 'string' && !cSeen.has(cd.object)) { cSeen.add(cd.object); cStack.push(cd.object); }
+        } else if (cd.op === OP.GET_INDEX) {
+          if (typeof cd.object === 'string' && !cSeen.has(cd.object)) { cSeen.add(cd.object); cStack.push(cd.object); }
+          if (typeof cd.key === 'string' && !cSeen.has(cd.key)) { cSeen.add(cd.key); cStack.push(cd.key); }
+        } else if (cd.op === OP.CALL) {
+          if (typeof cd.thisArg === 'string' && !cSeen.has(cd.thisArg)) { cSeen.add(cd.thisArg); cStack.push(cd.thisArg); }
+          if (cd.args) {
+            for (let ai = 0; ai < cd.args.length; ai++) {
+              const a = cd.args[ai];
+              if (typeof a === 'string' && !cSeen.has(a)) { cSeen.add(a); cStack.push(a); }
+            }
+          }
+        } else if (cd.op === OP.PHI && Array.isArray(cd.incoming)) {
+          for (let ii = 0; ii < cd.incoming.length; ii++) {
+            const iv = cd.incoming[ii] && cd.incoming[ii].value;
+            if (typeof iv === 'string' && !cSeen.has(iv)) { cSeen.add(iv); cStack.push(iv); }
+          }
+        }
+      }
+      return false;
+    };
+
+    for (const [bid, sliceRoot] of blockSliceRoots) {
+      const bi = lBidToIdx.get(bid);
+      const use = bodyUse.get(bid);
+      const def = bodyDef.get(bid);
+      const rk = retKeepRegs && retKeepRegs.get(bid);
+      const sc = succIndices[bi];
+      const ep = dEdgePhis ? dEdgePhis[bi] : null;
+      const isDirectLiveOut = (r) => {
+        if (rk && rk.has(r)) return true;
+        if (dWords === 0) return false;
+        const rid = dRegToIdx.get(r);
+        if (rid === undefined) return false;
+        const w = rid >>> 5;
+        const mask = 1 << (rid & 31);
+        if (sc) {
+          for (let i = 0; i < sc.length; i++) {
+            const sBase = sc[i] * dWords;
+            if ((dLive[sBase + w] & dNotPhi[sBase + w] & mask) !== 0) return true;
+          }
+        }
+        if (ep) {
+          for (let i = 0; i < ep.length; i += 3) {
+            if (ep[i + 2] !== rid) continue;
+            const sIdx = ep[i];
+            const destId = ep[i + 1];
+            if ((dLive[sIdx * dWords + (destId >>> 5)] & (1 << (destId & 31))) !== 0) return true;
+          }
+        }
+        return false;
+      };
+
+      // Include the backward def-slice of `sliceRoot` so
+      // `refineForBranch` (on BRANCH or boolean RETURN splitting) can
+      // inspect operand registers even when those operands aren't directly
+      // read after the terminator. Route PHI incoming operands to
+      // `branchPhiPredUses[inc.pred]` so registers defined only on one
+      // short-circuit branch never leak backwards into sibling branches.
+      // Track `inPredExpr` (1 = predicate expression / length|protocol|origin prop,
+      // 0 = value expression under GET_PROP/GET_INDEX/CALL) so dead arguments of
+      // non-predicate user calls (e.g. `key = sanitizeKey(rawKey)` under `o[key]`)
+      // do not inflate live sets across downstream merge blocks.
+      const visited = new Map([[sliceRoot, 1]]);
+      const stack = [sliceRoot, 1];
+      while (stack.length > 0) {
+        const inPred = stack.pop();
+        const r = stack.pop();
+        if (!def.has(r)) use.add(r);
+        const d = defs.get(r);
+        if (!d) continue;
+        if (d.op === OP.PHI) {
+          let refSet = branchPhiRefRegs.get(bid);
+          if (!refSet) { refSet = new Set(); branchPhiRefRegs.set(bid, refSet); }
+          const phiVisited = new Set([r]);
+          const phiQueue = [d];
+          while (phiQueue.length > 0) {
+            const curPhi = phiQueue.pop();
+            for (const inc of curPhi.incoming || []) {
+              if (inc && inc.pred != null && typeof inc.value === 'string') {
+                let ps = branchPhiPredUses.get(inc.pred);
+                if (!ps) { ps = new Set(); branchPhiPredUses.set(inc.pred, ps); }
+                const pVisited = new Map([[inc.value, inPred]]);
+                const pStack = [inc.value, inPred];
+                while (pStack.length > 0) {
+                  const pInPred = pStack.pop();
+                  const pr = pStack.pop();
+                  ps.add(pr);
+                  refSet.add(pr);
+                  const pd = defs.get(pr);
+                  if (!pd) continue;
+                  if (pd.op === OP.PHI) {
+                    if (!phiVisited.has(pr)) {
+                      phiVisited.add(pr);
+                      phiQueue.push(pd);
+                    }
+                    continue;
+                  }
+                  const pNext = [];
+                  let pChildPred = 0;
+                  if (pd.op === OP.UN_OP) {
+                    pNext.push(pd.operand);
+                    pChildPred = pInPred;
+                  } else if (pd.op === OP.BIN_OP) {
+                    pNext.push(pd.left, pd.right);
+                    pChildPred = pInPred;
+                  } else if (pd.op === OP.GET_PROP) {
+                    pNext.push(pd.object);
+                    pChildPred = (pInPred && (pd.propName === 'length' || pd.propName === 'protocol' || pd.propName === 'origin')) ? 1 : 0;
+                  } else if (pd.op === OP.GET_INDEX) {
+                    pNext.push(pd.object, pd.key);
+                    pChildPred = 0;
+                  } else if (pd.op === OP.CALL) {
+                    if (pInPred || callCanAffectLiveOrCell(pd, isDirectLiveOut)) {
+                      pNext.push(pd.callee, pd.thisArg);
+                      if (pd.args) for (const a of pd.args) pNext.push(a);
+                    }
+                    pChildPred = 0;
+                  }
+                  for (let pi = 0; pi < pNext.length; pi++) {
+                    const nr = pNext[pi];
+                    if (typeof nr === 'string') {
+                      const prevMode = pVisited.get(nr);
+                      if (prevMode === undefined || (pChildPred && !prevMode)) {
+                        pVisited.set(nr, pChildPred);
+                        pStack.push(nr, pChildPred);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
+        const next = [];
+        let childPred = 0;
+        if (d.op === OP.UN_OP) {
+          next.push(d.operand);
+          childPred = inPred;
+        } else if (d.op === OP.BIN_OP) {
+          next.push(d.left, d.right);
+          childPred = inPred;
+        } else if (d.op === OP.GET_PROP) {
+          next.push(d.object);
+          childPred = (inPred && (d.propName === 'length' || d.propName === 'protocol' || d.propName === 'origin')) ? 1 : 0;
+        } else if (d.op === OP.GET_INDEX) {
+          next.push(d.object, d.key);
+          childPred = 0;
+        } else if (d.op === OP.CALL) {
+          if (inPred || callCanAffectLiveOrCell(d, isDirectLiveOut)) {
+            next.push(d.callee, d.thisArg);
+            if (d.args) for (const a of d.args) next.push(a);
+          }
+          childPred = 0;
+        }
+        for (let i = 0; i < next.length; i++) {
+          const nr = next[i];
+          if (typeof nr === 'string') {
+            const prevMode = visited.get(nr);
+            if (prevMode === undefined || (childPred && !prevMode)) {
+              visited.set(nr, childPred);
+              stack.push(nr, childPred);
+            }
+          }
+        }
+      }
+    }
+    finalSolved = solveBitsetLiveness(true);
+  } else {
+    finalSolved = solveBitsetLiveness(false);
+  }
+
+  const words = finalSolved.words;
+  const liveAfterPhis = new Map();
+  if (words === 0) {
+    for (let bi = 0; bi < numLiveBlocks; bi++) liveAfterPhis.set(lBidList[bi], new Set());
+  } else {
+    const liveBits = finalSolved.liveBits;
+    const regList = finalSolved.regList;
     for (let bi = 0; bi < numLiveBlocks; bi++) {
       const base = bi * words;
       const set = new Set();

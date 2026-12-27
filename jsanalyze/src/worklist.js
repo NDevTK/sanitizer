@@ -1003,6 +1003,7 @@ class WorklistSession {
       ctrlProps: cfgInfo.ctrlProps,
       singleUseReadRegs: cfgInfo.singleUseReadRegs,
       latchJoin: false,
+      exitJoin: false,
       exactShrinkSpec: null,
       outerShrinkCand: null,
       ownLoopPhiRegs: null,
@@ -1833,6 +1834,37 @@ class WorklistSession {
         latchHdrBid = hdrBid;
       }
     }
+    let exitJoin = false;
+    if (!isBackEdge && !latchJoin && !isTopFn && !fn.isAsync && !fn.isGenerator &&
+        ctx && ctx.frame && ctx.frame.discardReturn &&
+        target && target.terminator && target.terminator.op === OP.RETURN) {
+      if (target._isPureVoidReturn === undefined) {
+        let ok = true;
+        let retIsUndef = target.terminator.value == null;
+        const ins = target.instructions;
+        if (Array.isArray(ins)) {
+          for (let ii = 0; ii < ins.length; ii++) {
+            const it = ins[ii];
+            if (!it) continue;
+            if (it.op === OP.PHI) continue;
+            if (it.op === OP.CONST) {
+              if (!retIsUndef && it.dest === target.terminator.value && it.value === undefined) {
+                retIsUndef = true;
+              }
+              continue;
+            }
+            ok = false;
+            break;
+          }
+        }
+        if (ok && !retIsUndef && fn._defs) {
+          const rd = fn._defs.get(target.terminator.value);
+          if (rd && rd.op === OP.CONST && rd.value === undefined) retIsUndef = true;
+        }
+        target._isPureVoidReturn = ok && retIsUndef;
+      }
+      if (target._isPureVoidReturn) exitJoin = true;
+    }
     let blockKeepDead = keepDeadRegs;
     if (blockKeepDead !== true && fn._branchPhiRefRegs && fn._branchPhiRefRegs.has(blockId)) {
       const refRegs = fn._branchPhiRefRegs.get(blockId);
@@ -2001,7 +2033,7 @@ class WorklistSession {
       wgList = [];
       this.variantWidenGen.set(blockId, wgList);
     }
-    const isForwardInsert = !isWideningJoin && !latchJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
+    const isForwardInsert = !isWideningJoin && !latchJoin && !exitJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
     this.activeTombstoneBlockId = blockId;
     const insertOpts = this._insertOpts;
     insertOpts.wideningJoin = isWideningJoin;
@@ -2011,6 +2043,7 @@ class WorklistSession {
     insertOpts.noMergeRegs = blockNoMerge;
     insertOpts.ctrlRegs = ctrlAfterPhis.get(blockId);
     insertOpts.latchJoin = latchJoin;
+    insertOpts.exitJoin = exitJoin;
     insertOpts.exactShrinkSpec = exactShrinkSpec;
     insertOpts.outerShrinkCand = outerShrinkCand;
     insertOpts.ownLoopPhiRegs = ownLoopPhiRegs;
