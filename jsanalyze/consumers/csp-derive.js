@@ -92,6 +92,8 @@ function isIdentCharCode(c) {
 }
 
 const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|src\s*\(|@import\b)/i;
+const CSS_SCAN_OUTER_RE = /\/\*|["']|@(?:font-face|import)(?![A-Za-z0-9_\-\x80-\uFFFF])|(?:url|src|-webkit-image-set|image-set)\(/gi;
+const CSS_SCAN_FONT_RE = /\/\*|["'{};]|@(?:font-face|import)(?![A-Za-z0-9_\-\x80-\uFFFF])|(?:url|src|-webkit-image-set|image-set)\(/gi;
 
 // Iterative CSS lexer extracting `@import` targets, `url(...)`, and
 // `image-set(...)` / `-webkit-image-set(...)` resources while ignoring CSS
@@ -169,13 +171,6 @@ function extractCssResources(cssText) {
     return (c1 === 114 || c1 === 82) && (c2 === 108 || c2 === 76) && s.charCodeAt(pos + 3) === 40;
   }
 
-  function matchSrcAt(pos) {
-    if (pos + 4 > n) return false;
-    const c1 = s.charCodeAt(pos + 1);
-    const c2 = s.charCodeAt(pos + 2);
-    return (c1 === 114 || c1 === 82) && (c2 === 99 || c2 === 67) && s.charCodeAt(pos + 3) === 40;
-  }
-
   function readSrcStringArg() {
     skipWsAndComments();
     if (i >= n) return null;
@@ -185,22 +180,6 @@ function extractCssResources(cssText) {
     skipWsAndComments();
     if (i < n && s.charCodeAt(i) === 41) i++;
     return raw || null;
-  }
-
-  function matchImageSetAt(pos) {
-    if (pos + 10 > n) return false;
-    const c1 = s.charCodeAt(pos + 1);
-    if (c1 !== 109 && c1 !== 77) return false;
-    if (s.charCodeAt(pos + 9) !== 40) return false;
-    return s.slice(pos, pos + 10).toLowerCase() === 'image-set(';
-  }
-
-  function matchWebkitImageSetAt(pos) {
-    if (pos + 18 > n) return false;
-    const c1 = s.charCodeAt(pos + 1);
-    if (c1 !== 119 && c1 !== 87) return false;
-    if (s.charCodeAt(pos + 17) !== 40) return false;
-    return s.slice(pos, pos + 18).toLowerCase() === '-webkit-image-set(';
   }
 
   function readUrlArg() {
@@ -295,8 +274,13 @@ function extractCssResources(cssText) {
   }
 
   while (i < n) {
+    const re = (pendingFontFace || fontFaceDepth !== null) ? CSS_SCAN_FONT_RE : CSS_SCAN_OUTER_RE;
+    re.lastIndex = i;
+    const m = re.exec(s);
+    if (!m) break;
+    i = m.index;
     const c = s.charCodeAt(i);
-    if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
+    if (c === 47) {
       const end = s.indexOf('*/', i + 2);
       i = end < 0 ? n : end + 2;
       continue;
@@ -330,16 +314,11 @@ function extractCssResources(cssText) {
       continue;
     }
     if (c === 64) {
-      const start = i + 1;
-      let j = start;
-      while (j < n && isIdentCharCode(s.charCodeAt(j))) j++;
-      const atLen = j - start;
-      i = j;
-      if (atLen === 9 && s.slice(start, j).toLowerCase() === 'font-face') {
+      const tokLen = m[0].length;
+      i += tokLen;
+      if (tokLen === 10) {
         pendingFontFace = true;
-        continue;
-      }
-      if (atLen === 6 && s.slice(start, j).toLowerCase() === 'import') {
+      } else {
         skipWsAndComments();
         if (i < n && (s.charCodeAt(i) === 34 || s.charCodeAt(i) === 39)) {
           const imp = readCssString().trim();
@@ -349,37 +328,26 @@ function extractCssResources(cssText) {
           const imp = readUrlArg();
           if (imp) imports.push(imp);
         }
-        continue;
       }
       continue;
     }
-    if ((c === 117 || c === 85) && matchUrlAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 4;
-      const u = readUrlArg();
-      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+    const tokLen = m[0].length;
+    if (i > 0 && isIdentCharCode(s.charCodeAt(i - 1))) {
+      i += tokLen;
       continue;
     }
-    if ((c === 115 || c === 83) && matchSrcAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 4;
-      const u = readSrcStringArg();
-      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
-      continue;
-    }
-    if ((c === 105 || c === 73) && matchImageSetAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 10;
+    i += tokLen;
+    if (tokLen === 4) {
+      if (c === 117 || c === 85) {
+        const u = readUrlArg();
+        if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      } else {
+        const u = readSrcStringArg();
+        if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      }
+    } else {
       readImageSetArgs();
-      continue;
     }
-    if (c === 45 && matchWebkitImageSetAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 18;
-      readImageSetArgs();
-      continue;
-    }
-    i++;
   }
   return { imports, urls };
 }

@@ -252,6 +252,41 @@ const tests = [
         'distinct-base 2-way URL disjunct must remain pipe-separated: ' + s2.urlPattern);
     },
   },
+  {
+    name: 'fetchTrace compacts query groups containing wildcard segments and subsumed value patterns',
+    async fn() {
+      const src = `
+        const p = new URLSearchParams(location.search);
+        const a = p.get('a');
+        const b = p.get('b');
+        const c = p.get('c');
+        const d = p.get('d');
+        const extra = p.get('extra');
+        let u = 'https://srv.example/ads/key.json?segment=placement:site';
+        if (a) u += '&force=' + a;
+        if (b) u += '&ignore=' + b;
+        if (c) u += '&' + extra;
+        if (d) u += '&cap=' + d;
+        fetch(u);
+      `;
+      const trace = await api.analyze(src, { z3: false });
+      const sites = fetchTrace.fromTrace(trace);
+      assertEqual(sites.length, 1, 'expected 1 fetch site');
+      const s = sites[0];
+      assertEqual(s.url, null, 'multi-branch URL has null concrete url');
+      assert(s.urlPattern && s.urlPattern.indexOf(' | ') === -1,
+        'query group with wildcard segment should compact into one pattern: ' + s.urlPattern);
+      assert(s.urlPattern.startsWith('https://srv.example/ads/key.json?segment=placement:site'),
+        'required segment prefix preserved: ' + s.urlPattern);
+      assert(s.urlPattern.includes('[&<*>]'),
+        'standalone wildcard segment preserved as [&<*>]: ' + s.urlPattern);
+      assert(!s.urlPattern.includes('placement:site|placement:site<*>'),
+        'subsumed concrete value must not duplicate prefix-wildcard value: ' + s.urlPattern);
+      for (const key of ['cap', 'force', 'ignore', 'segment']) {
+        assert(s.queryKeys.includes(key), 'queryKeys preserves ' + key + ': ' + JSON.stringify(s.queryKeys));
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -361,6 +361,27 @@ const tests = [
       assertEqual(dataEntries.length, 1, 'duplicate data: origins in same stylesheet deduplicated');
     },
   },
+  {
+    name: 'csp: CSS resource scanner handles @font-face inside @media and ignores identifier-prefixed url/src functions',
+    fn: async () => {
+      const css = [
+        '@media screen {',
+        '  @font-face { font-family: M; src: url(https://mediafont.example/f); }',
+        '  .after { background: url(https://afterfont.example/bg.png); }',
+        '}',
+        '.custom { --x: my-url(https://fake1.example/a.png); --y: data-src("https://fake2.example/b.png"); }',
+        '.ok { background-image: image-set("https://imgset.example/p.avif" type("image/avif") 1x); }',
+      ].join('\n');
+      const html = '<!doctype html><html><head><style>' + css + '</style></head><body></body></html>';
+      const pol = await csp.derive({ 'index.html': html }, { contextUrl: 'https://app.example/' });
+      assert(pol['font-src'].includes('https://mediafont.example'), '@font-face inside @media routes to font-src');
+      assert(!pol['img-src'].includes('https://mediafont.example'), '@font-face font must not leak into img-src');
+      assert(pol['img-src'].includes('https://afterfont.example'), 'rule after @font-face inside @media routes to img-src');
+      assert(pol['img-src'].includes('https://imgset.example'), 'image-set bare string extracted and type() MIME ignored');
+      assert(!pol['img-src'].includes('https://fake1.example'), 'identifier-prefixed my-url() ignored');
+      assert(!pol['img-src'].includes('https://fake2.example'), 'identifier-prefixed data-src() ignored');
+    },
+  },
 ];
 
 module.exports = { tests };

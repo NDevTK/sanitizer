@@ -862,10 +862,10 @@ function analyzeScopes(ast) {
     const cached = SCOPE_INFO_CACHE.get(ast);
     if (cached) return cached;
   }
-  const parents = new Map();
-  const scopeOfNode = new Map();
-  const resolved = new Map();
-  const declIds = new Set();
+  const parents = new WeakMap();
+  const scopeOfNode = new WeakMap();
+  const resolved = new WeakMap();
+  const declIds = new WeakSet();
   const allNames = new Set();
   const unresolved = new Map();
   const bindings = [];
@@ -1054,7 +1054,7 @@ function analyzeScopes(ast) {
     const t = node.type;
     if (t === 'Identifier' || t === 'Literal' || t === 'TemplateElement' || t === 'ThisExpression') return;
     if (t === 'WithStatement') withDepth--;
-    if (scopeOfNode.has(node) && node !== ast) stack.pop();
+    if (stack[stack.length - 1].node === node && node !== ast) stack.pop();
   });
 
   function lookup(scope, name) {
@@ -186502,6 +186502,8 @@ function isIdentCharCode(c) {
 }
 
 const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|src\s*\(|@import\b)/i;
+const CSS_SCAN_OUTER_RE = /\/\*|["']|@(?:font-face|import)(?![A-Za-z0-9_\-\x80-\uFFFF])|(?:url|src|-webkit-image-set|image-set)\(/gi;
+const CSS_SCAN_FONT_RE = /\/\*|["'{};]|@(?:font-face|import)(?![A-Za-z0-9_\-\x80-\uFFFF])|(?:url|src|-webkit-image-set|image-set)\(/gi;
 
 // Iterative CSS lexer extracting `@import` targets, `url(...)`, and
 // `image-set(...)` / `-webkit-image-set(...)` resources while ignoring CSS
@@ -186579,13 +186581,6 @@ function extractCssResources(cssText) {
     return (c1 === 114 || c1 === 82) && (c2 === 108 || c2 === 76) && s.charCodeAt(pos + 3) === 40;
   }
 
-  function matchSrcAt(pos) {
-    if (pos + 4 > n) return false;
-    const c1 = s.charCodeAt(pos + 1);
-    const c2 = s.charCodeAt(pos + 2);
-    return (c1 === 114 || c1 === 82) && (c2 === 99 || c2 === 67) && s.charCodeAt(pos + 3) === 40;
-  }
-
   function readSrcStringArg() {
     skipWsAndComments();
     if (i >= n) return null;
@@ -186595,22 +186590,6 @@ function extractCssResources(cssText) {
     skipWsAndComments();
     if (i < n && s.charCodeAt(i) === 41) i++;
     return raw || null;
-  }
-
-  function matchImageSetAt(pos) {
-    if (pos + 10 > n) return false;
-    const c1 = s.charCodeAt(pos + 1);
-    if (c1 !== 109 && c1 !== 77) return false;
-    if (s.charCodeAt(pos + 9) !== 40) return false;
-    return s.slice(pos, pos + 10).toLowerCase() === 'image-set(';
-  }
-
-  function matchWebkitImageSetAt(pos) {
-    if (pos + 18 > n) return false;
-    const c1 = s.charCodeAt(pos + 1);
-    if (c1 !== 119 && c1 !== 87) return false;
-    if (s.charCodeAt(pos + 17) !== 40) return false;
-    return s.slice(pos, pos + 18).toLowerCase() === '-webkit-image-set(';
   }
 
   function readUrlArg() {
@@ -186705,8 +186684,13 @@ function extractCssResources(cssText) {
   }
 
   while (i < n) {
+    const re = (pendingFontFace || fontFaceDepth !== null) ? CSS_SCAN_FONT_RE : CSS_SCAN_OUTER_RE;
+    re.lastIndex = i;
+    const m = re.exec(s);
+    if (!m) break;
+    i = m.index;
     const c = s.charCodeAt(i);
-    if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) {
+    if (c === 47) {
       const end = s.indexOf('*/', i + 2);
       i = end < 0 ? n : end + 2;
       continue;
@@ -186740,16 +186724,11 @@ function extractCssResources(cssText) {
       continue;
     }
     if (c === 64) {
-      const start = i + 1;
-      let j = start;
-      while (j < n && isIdentCharCode(s.charCodeAt(j))) j++;
-      const atLen = j - start;
-      i = j;
-      if (atLen === 9 && s.slice(start, j).toLowerCase() === 'font-face') {
+      const tokLen = m[0].length;
+      i += tokLen;
+      if (tokLen === 10) {
         pendingFontFace = true;
-        continue;
-      }
-      if (atLen === 6 && s.slice(start, j).toLowerCase() === 'import') {
+      } else {
         skipWsAndComments();
         if (i < n && (s.charCodeAt(i) === 34 || s.charCodeAt(i) === 39)) {
           const imp = readCssString().trim();
@@ -186759,37 +186738,26 @@ function extractCssResources(cssText) {
           const imp = readUrlArg();
           if (imp) imports.push(imp);
         }
-        continue;
       }
       continue;
     }
-    if ((c === 117 || c === 85) && matchUrlAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 4;
-      const u = readUrlArg();
-      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+    const tokLen = m[0].length;
+    if (i > 0 && isIdentCharCode(s.charCodeAt(i - 1))) {
+      i += tokLen;
       continue;
     }
-    if ((c === 115 || c === 83) && matchSrcAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 4;
-      const u = readSrcStringArg();
-      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
-      continue;
-    }
-    if ((c === 105 || c === 73) && matchImageSetAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 10;
+    i += tokLen;
+    if (tokLen === 4) {
+      if (c === 117 || c === 85) {
+        const u = readUrlArg();
+        if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      } else {
+        const u = readSrcStringArg();
+        if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      }
+    } else {
       readImageSetArgs();
-      continue;
     }
-    if (c === 45 && matchWebkitImageSetAt(i) &&
-        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
-      i += 18;
-      readImageSetArgs();
-      continue;
-    }
-    i++;
   }
   return { imports, urls };
 }
@@ -189992,10 +189960,60 @@ function splitUrlBaseQueryHash(p) {
   return { base, query, hashPart };
 }
 
+function patternSubsumes(broader, narrower) {
+  if (broader === narrower) return true;
+  if (broader === '<*>') return true;
+  if (broader.indexOf('<*>') < 0) return false;
+  const bParts = broader.split('<*>');
+  const nParts = narrower.indexOf('<*>') < 0 ? [narrower] : narrower.split('<*>');
+  const bFirst = bParts[0];
+  const bLast = bParts[bParts.length - 1];
+  const nFirst = nParts[0];
+  const nLast = nParts[nParts.length - 1];
+  if (!nFirst.startsWith(bFirst) || !nLast.endsWith(bLast)) return false;
+  if (nParts.length === 1) {
+    if (nFirst.length < bFirst.length + bLast.length) return false;
+    let cursor = bFirst.length;
+    const limit = nFirst.length - bLast.length;
+    for (let i = 1; i < bParts.length - 1; i++) {
+      const mid = bParts[i];
+      if (!mid) continue;
+      const found = nFirst.indexOf(mid, cursor);
+      if (found < 0 || found + mid.length > limit) return false;
+      cursor = found + mid.length;
+    }
+    return true;
+  }
+  // Multi-wildcard narrower: every middle literal segment of `broader` must
+  // appear in order inside the concrete literal pieces of `narrower`.
+  let ni = 0;
+  let offset = bFirst.length;
+  for (let i = 1; i < bParts.length - 1; i++) {
+    const mid = bParts[i];
+    if (!mid) continue;
+    let matched = false;
+    while (ni < nParts.length) {
+      const piece = nParts[ni];
+      const limit = ni === nParts.length - 1 ? piece.length - bLast.length : piece.length;
+      const found = piece.indexOf(mid, offset);
+      if (found >= 0 && found + mid.length <= limit) {
+        offset = found + mid.length;
+        matched = true;
+        break;
+      }
+      ni++;
+      offset = 0;
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 function factorQueryGroup(base, hashPart, entries) {
   const paramOrder = [];
   const paramMap = new Map();
   let anyQuery = false;
+  let hasWildcardParam = false;
   for (let i = 0; i < entries.length; i++) {
     const q = entries[i].query;
     if (q === null) continue;
@@ -190006,6 +190024,10 @@ function factorQueryGroup(base, hashPart, entries) {
     for (let pi = 0; pi < pairs.length; pi++) {
       const pair = pairs[pi];
       if (!pair) continue;
+      if (pair === '<*>' || pair === '<*>=<*>') {
+        hasWildcardParam = true;
+        continue;
+      }
       const eq = pair.indexOf('=');
       const hasEq = eq >= 0;
       const key = hasEq ? pair.slice(0, eq) : pair;
@@ -190025,14 +190047,30 @@ function factorQueryGroup(base, hashPart, entries) {
       }
     }
   }
-  if (!anyQuery || paramOrder.length === 0) return null;
+  if (!anyQuery || (paramOrder.length === 0 && !hasWildcardParam)) return null;
   const renderPair = (rec) => {
     if (!rec.hasEq) return rec.key;
     if (rec.values.size === 1) {
       for (const only of rec.values) return rec.key + '=' + only;
     }
-    if (rec.values.has('<*>') || rec.values.size > 2) return rec.key + '=<*>';
-    return rec.key + '=' + Array.from(rec.values).join('|');
+    if (rec.values.has('<*>')) return rec.key + '=<*>';
+    const vals = Array.from(rec.values);
+    const kept = [];
+    for (let i = 0; i < vals.length; i++) {
+      let subsumed = false;
+      for (let j = 0; j < vals.length; j++) {
+        if (i === j) continue;
+        if (patternSubsumes(vals[j], vals[i]) &&
+            !(patternSubsumes(vals[i], vals[j]) && j > i)) {
+          subsumed = true;
+          break;
+        }
+      }
+      if (!subsumed) kept.push(vals[i]);
+    }
+    if (kept.length === 1) return rec.key + '=' + kept[0];
+    if (kept.length > 2) return rec.key + '=<*>';
+    return rec.key + '=' + kept.join('|');
   };
   const required = [];
   const optional = [];
@@ -190041,6 +190079,7 @@ function factorQueryGroup(base, hashPart, entries) {
     if (rec.count === entries.length) required.push(renderPair(rec));
     else optional.push(renderPair(rec));
   }
+  if (hasWildcardParam) optional.push('<*>');
   let out = base;
   if (required.length > 0) {
     out += '?' + required.join('&');
@@ -197047,6 +197086,8 @@ function isUnconditionalDeclBefore(binding, useNode) {
   return false;
 }
 
+const ATTR_FRAGMENT_LIT_RE = /[A-Za-z_:-]\s*=\s*["']/;
+
 function canInlineHtmlTemplateBinding(fc, binding, useNode) {
   if (!isUnconditionalDeclBefore(binding, useNode)) return false;
   const init = binding.initNode;
@@ -197058,6 +197099,7 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     (init.type === 'CallExpression' && !!matchArrayLiteralJoin(fc, init));
   if (!isConcatShape) return false;
   let hasHtmlLit = false;
+  let hasAttrLit = false;
   const stack = [init];
   const seen = new Set();
   while (stack.length > 0) {
@@ -197067,11 +197109,14 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     seen.add(n);
     if (n.type === 'Literal') {
       if (n.regex) return false;
-      if (typeof n.value === 'string' && n.value.indexOf('<') >= 0) hasHtmlLit = true;
+      if (typeof n.value === 'string') {
+        if (n.value.indexOf('<') >= 0) hasHtmlLit = true;
+        if (init.type === 'ConditionalExpression' && ATTR_FRAGMENT_LIT_RE.test(n.value)) hasAttrLit = true;
+      }
       continue;
     }
     if (n.type === 'BinaryExpression') {
-      if (n.operator !== '+') return false;
+      if (n.operator !== '+' && n.operator !== '===' && n.operator !== '!==') return false;
       stack.push(n.right, n.left);
       continue;
     }
@@ -197094,7 +197139,10 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
       const qs = n.quasis || [];
       for (let i = 0; i < qs.length; i++) {
         const ck = qs[i] && qs[i].value ? qs[i].value.cooked : '';
-        if (typeof ck === 'string' && ck.indexOf('<') >= 0) hasHtmlLit = true;
+        if (typeof ck === 'string') {
+          if (ck.indexOf('<') >= 0) hasHtmlLit = true;
+          if (init.type === 'ConditionalExpression' && ATTR_FRAGMENT_LIT_RE.test(ck)) hasAttrLit = true;
+        }
       }
       const ex = n.expressions || [];
       for (let i = 0; i < ex.length; i++) stack.push(ex[i]);
@@ -197118,9 +197166,9 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
       if (!AST.isSingleAssignment(rb)) return false;
       if (rb.kind !== 'param' && !isUnconditionalDeclBefore(rb, binding.declarator)) return false;
       const sv = HtmlTemplates.staticValue(n, fc.staticEnv);
-      if (sv && sv.values && sv.values.length === 1 && typeof sv.values[0] === 'string' &&
-          sv.values[0].indexOf('<') >= 0) {
-        hasHtmlLit = true;
+      if (sv && sv.values && sv.values.length === 1 && typeof sv.values[0] === 'string') {
+        if (sv.values[0].indexOf('<') >= 0) hasHtmlLit = true;
+        if (init.type === 'ConditionalExpression' && ATTR_FRAGMENT_LIT_RE.test(sv.values[0])) hasAttrLit = true;
       }
       continue;
     }
@@ -197136,7 +197184,7 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     }
     return false;
   }
-  return hasHtmlLit;
+  return hasHtmlLit || hasAttrLit;
 }
 
 // concatenated) or 'arg' (a DOMString argument: ToString).
@@ -197382,9 +197430,29 @@ const COND_ATTR_FORBIDDEN_TAGS = new Set([
   'script', 'style', 'base', 'meta', 'animate', 'set', 'animatetransform', 'annotation-xml',
 ]);
 
-function parseStaticAttrBranch(rawStr, needLeadWs, needTrailSep) {
-  const s = normalizeNewlines(rawStr);
-  if (isWhitespaceOnly(s)) return [];
+function parseCondAttrBranch(fc, branchParts, needLeadWs, needTrailSep, tagName, K) {
+  if (!Array.isArray(branchParts)) return null;
+  const branchDyn = [];
+  let s = '';
+  for (let i = 0; i < branchParts.length; i++) {
+    const bp = branchParts[i];
+    if (!bp) continue;
+    if (bp.k === 'lit') {
+      s += normalizeNewlines(bp.value);
+      continue;
+    }
+    if (bp.k === 'dyn') {
+      s += phText(branchDyn.length);
+      branchDyn.push(bp);
+      continue;
+    }
+    return null;
+  }
+  if (s === '') {
+    if (needLeadWs && needTrailSep) return null;
+    return { attrs: [], dyn: [] };
+  }
+  if (branchDyn.length === 0 && isWhitespaceOnly(s)) return { attrs: [], dyn: [] };
   if (needLeadWs && !/^[\t\n\f\r ]/.test(s)) return null;
   if (needTrailSep && !/[\t\n\f\r "']$/.test(s)) return null;
   const probeSrc = '<x ' + s + '>';
@@ -197393,15 +197461,59 @@ function parseStaticAttrBranch(rawStr, needLeadWs, needTrailSep) {
       ptoks[0].end !== probeSrc.length) {
     return null;
   }
+  const placed = new Array(branchDyn.length).fill(0);
+  const order = [];
   const out = [];
   const seen = new Set();
   for (const a of ptoks[0].attrs || []) {
-    if (!a || !a.name || !SETTABLE_ATTR_NAME_RE.test(a.name)) return null;
-    if (seen.has(a.name)) continue;
+    if (!a || !a.name || PH_ANY_RE.test(a.name) || !SETTABLE_ATTR_NAME_RE.test(a.name)) return null;
+    const dup = seen.has(a.name);
+    const attrParts = [];
+    let last = 0;
+    PH_RE.lastIndex = 0;
+    let m;
+    while ((m = PH_RE.exec(a.value)) !== null) {
+      if (m.index > last) attrParts.push({ lit: a.value.slice(last, m.index) });
+      const bi = +m[1];
+      if (bi >= branchDyn.length) return null;
+      placed[bi]++;
+      order.push(bi);
+      const dp = branchDyn[bi];
+      const w = { w: dup ? 'dupattr' : 'attr', quoted: a.quoted, name: a.name, tag: tagName };
+      dp.where = w;
+      dp.form = 'text';
+      dp.cls = classifyDyn(fc, dp, K);
+      if (a.quoted == null) {
+        const sv = dp.sv;
+        const isOrigin = !!(dp.node && dp.node.type === 'MemberExpression' && !dp.node.computed && !dp.node.optional &&
+          dp.node.object && dp.node.object.type === 'Identifier' && dp.node.object.name === 'location' &&
+          fc.scopes && fc.scopes.resolve(dp.node.object) === null &&
+          dp.node.property && dp.node.property.type === 'Identifier' && dp.node.property.name === 'origin');
+        const ok = isOrigin || (sv && (sv.values
+          ? sv.values.every(v => UNQUOTED_ATTR_SAFE_RE.test(String(v)))
+          : (sv.type === 'number' || sv.type === 'boolean' || sv.type === 'bigint')));
+        if (!ok) return null;
+      }
+      attrParts.push({ dyn: bi });
+      last = m.index + m[0].length;
+    }
+    if (last < a.value.length) attrParts.push({ lit: a.value.slice(last) });
+    if (dup) {
+      for (const ap of attrParts) {
+        if (ap.dyn !== undefined) out.push({ name: null, dropped: true, parts: [ap] });
+      }
+      continue;
+    }
     seen.add(a.name);
-    out.push({ name: a.name, quoted: a.quoted, parts: a.value === '' ? [] : [{ lit: a.value }] });
+    out.push({ name: a.name, quoted: a.quoted, parts: attrParts });
   }
-  return out;
+  for (let i = 0; i < branchDyn.length; i++) {
+    if (placed[i] !== 1) return null;
+  }
+  for (let i = 1; i < order.length; i++) {
+    if (order[i] < order[i - 1]) return null;
+  }
+  return { attrs: out, dyn: branchDyn };
 }
 
 function tplHasStyleElement(rootTpl) {
@@ -197503,20 +197615,21 @@ function buildTemplateCore(fc, parts, K) {
       if (w.w === 'tag') return fail('dynamic tag name', 'dynamic-tag-name');
       if (w.w === 'attrname') {
         if (w.standalone && p.k === 'cond' && p.mode === '?:' &&
-            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase()) &&
-            partsAreStatic(p.cons) && partsAreStatic(p.alt)) {
+            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase())) {
           const prevCh = phStart[i] > 0 ? s1[phStart[i] - 1] : '';
           const afterIdx = phStart[i] + phText(i).length;
           const nextCh = afterIdx < s1.length ? s1[afterIdx] : '';
           const needLeadWs = prevCh !== '' && !/[\t\n\f\r "']/.test(prevCh);
           const needTrailSep = nextCh !== '' && !/[\t\n\f\r >/]/.test(nextCh);
-          const consAttrs = parseStaticAttrBranch(partsLiteral(p.cons), needLeadWs, needTrailSep);
-          const altAttrs = parseStaticAttrBranch(partsLiteral(p.alt), needLeadWs, needTrailSep);
-          if (consAttrs && altAttrs) {
+          const consBr = parseCondAttrBranch(fc, p.cons, needLeadWs, needTrailSep, w.tag, K);
+          const altBr = parseCondAttrBranch(fc, p.alt, needLeadWs, needTrailSep, w.tag, K);
+          if (consBr && altBr) {
             p.where = w;
             p.form = 'cond-attr';
-            p.consAttrs = consAttrs;
-            p.altAttrs = altAttrs;
+            p.consAttrs = consBr.attrs;
+            p.consDyn = consBr.dyn;
+            p.altAttrs = altBr.attrs;
+            p.altDyn = altBr.dyn;
             s2 += phText(i);
             continue;
           }
@@ -197652,18 +197765,40 @@ function buildTemplateCore(fc, parts, K) {
           const idx = (m && m[0].length === a.name.length) ? +m[1] : -1;
           const dp = idx >= 0 ? dyn[idx] : null;
           if (dp && dp.form === 'cond-attr' && a.value === '') {
-            const consF = dp.consAttrs.filter(ca => !seen.has(ca.name) && !condAttrNames.has(ca.name));
-            const altF = dp.altAttrs.filter(aa => !seen.has(aa.name) && !condAttrNames.has(aa.name));
-            if (consF.length !== dp.consAttrs.filter(ca => !seen.has(ca.name)).length ||
-                altF.length !== dp.altAttrs.filter(aa => !seen.has(aa.name)).length) {
+            const filterBranch = (list) => {
+              const res = [];
+              for (const ba of list) {
+                if (ba.dropped) { res.push(ba); continue; }
+                if (condAttrNames.has(ba.name)) return null;
+                if (seen.has(ba.name)) {
+                  for (const bp of ba.parts || []) {
+                    if (bp.dyn !== undefined) res.push({ name: null, dropped: true, parts: [bp] });
+                  }
+                  continue;
+                }
+                res.push(ba);
+              }
+              return res;
+            };
+            const consF = filterBranch(dp.consAttrs);
+            const altF = filterBranch(dp.altAttrs);
+            if (!consF || !altF) {
               bad = fail('overlapping conditional attributes', 'dynamic-attribute-name');
               break;
             }
-            for (const ca of consF) condAttrNames.add(ca.name);
-            for (const aa of altF) condAttrNames.add(aa.name);
+            for (const ca of consF) if (!ca.dropped) condAttrNames.add(ca.name);
+            for (const aa of altF) if (!aa.dropped) condAttrNames.add(aa.name);
             placed[idx]++;
             order.push(idx);
-            el.attrs.push({ condAttr: true, index: idx, test: dp.test, consAttrs: consF, altAttrs: altF });
+            el.attrs.push({
+              condAttr: true,
+              index: idx,
+              test: dp.test,
+              consAttrs: consF,
+              consDyn: dp.consDyn || [],
+              altAttrs: altF,
+              altDyn: dp.altDyn || [],
+            });
             continue;
           }
           bad = fail('dynamic attribute name', 'dynamic-attribute-name');
@@ -198469,6 +198604,19 @@ function evalForEffect(E, tpl, parts) {
   }
 }
 
+function condAttrHasEffects(attrs, dyn) {
+  if (!attrs || !dyn || dyn.length === 0) return false;
+  for (let i = 0; i < attrs.length; i++) {
+    const parts = attrs[i].parts || [];
+    for (let j = 0; j < parts.length; j++) {
+      if (parts[j].dyn === undefined) continue;
+      const part = dyn[parts[j].dyn];
+      if (part && !part.tempOf && !AST.isPureExpr(part.node)) return true;
+    }
+  }
+  return false;
+}
+
 function evalNodeTreeForEffect(E, tpl, node) {
   const stack = [node];
   while (stack.length > 0) {
@@ -198479,7 +198627,27 @@ function evalNodeTreeForEffect(E, tpl, node) {
     } else if (cur.t === 'el') {
       for (const a of cur.attrs || []) {
         if (a.condAttr) {
-          if (!AST.isPureExpr(a.test)) E.push('void (' + E.fc.text(a.test) + ');');
+          const consEff = condAttrHasEffects(a.consAttrs, a.consDyn);
+          const altEff = condAttrHasEffects(a.altAttrs, a.altDyn);
+          if (consEff || altEff) {
+            E.push('if (' + E.fc.text(a.test) + ') {');
+            E.depth++;
+            if (consEff) {
+              const cTpl = { dyn: a.consDyn, K: tpl.K };
+              for (const ca of a.consAttrs) evalForEffect(E, cTpl, ca.parts || []);
+            }
+            E.depth--;
+            if (altEff) {
+              E.push('} else {');
+              E.depth++;
+              const aTpl = { dyn: a.altDyn, K: tpl.K };
+              for (const aa of a.altAttrs) evalForEffect(E, aTpl, aa.parts || []);
+              E.depth--;
+            }
+            E.push('}');
+          } else if (!AST.isPureExpr(a.test)) {
+            E.push('void (' + E.fc.text(a.test) + ');');
+          }
         } else {
           evalForEffect(E, tpl, a.parts || []);
         }
@@ -198498,14 +198666,16 @@ function emitAttr(E, tpl, v, el, attr) {
       if (!AST.isPureExpr(attr.test)) E.push('void (' + fc.text(attr.test) + ');');
       return;
     }
+    const consTpl = (attr.consDyn && attr.consDyn.length > 0) ? { dyn: attr.consDyn, K: tpl.K } : tpl;
+    const altTpl = (attr.altDyn && attr.altDyn.length > 0) ? { dyn: attr.altDyn, K: tpl.K } : tpl;
     E.push('if (' + fc.text(attr.test) + ') {');
     E.depth++;
-    for (const ca of attr.consAttrs) emitAttr(E, tpl, v, el, ca);
+    for (const ca of attr.consAttrs) emitAttr(E, consTpl, v, el, ca);
     E.depth--;
     if (hasAlt) {
       E.push('} else {');
       E.depth++;
-      for (const aa of attr.altAttrs) emitAttr(E, tpl, v, el, aa);
+      for (const aa of attr.altAttrs) emitAttr(E, altTpl, v, el, aa);
       E.depth--;
     }
     E.push('}');

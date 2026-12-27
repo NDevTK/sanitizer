@@ -236,10 +236,10 @@ function analyzeScopes(ast) {
     const cached = SCOPE_INFO_CACHE.get(ast);
     if (cached) return cached;
   }
-  const parents = new Map();
-  const scopeOfNode = new Map();
-  const resolved = new Map();
-  const declIds = new Set();
+  const parents = new WeakMap();
+  const scopeOfNode = new WeakMap();
+  const resolved = new WeakMap();
+  const declIds = new WeakSet();
   const allNames = new Set();
   const unresolved = new Map();
   const bindings = [];
@@ -428,7 +428,7 @@ function analyzeScopes(ast) {
     const t = node.type;
     if (t === 'Identifier' || t === 'Literal' || t === 'TemplateElement' || t === 'ThisExpression') return;
     if (t === 'WithStatement') withDepth--;
-    if (scopeOfNode.has(node) && node !== ast) stack.pop();
+    if (stack[stack.length - 1].node === node && node !== ast) stack.pop();
   });
 
   function lookup(scope, name) {

@@ -531,10 +531,60 @@ function splitUrlBaseQueryHash(p) {
   return { base, query, hashPart };
 }
 
+function patternSubsumes(broader, narrower) {
+  if (broader === narrower) return true;
+  if (broader === '<*>') return true;
+  if (broader.indexOf('<*>') < 0) return false;
+  const bParts = broader.split('<*>');
+  const nParts = narrower.indexOf('<*>') < 0 ? [narrower] : narrower.split('<*>');
+  const bFirst = bParts[0];
+  const bLast = bParts[bParts.length - 1];
+  const nFirst = nParts[0];
+  const nLast = nParts[nParts.length - 1];
+  if (!nFirst.startsWith(bFirst) || !nLast.endsWith(bLast)) return false;
+  if (nParts.length === 1) {
+    if (nFirst.length < bFirst.length + bLast.length) return false;
+    let cursor = bFirst.length;
+    const limit = nFirst.length - bLast.length;
+    for (let i = 1; i < bParts.length - 1; i++) {
+      const mid = bParts[i];
+      if (!mid) continue;
+      const found = nFirst.indexOf(mid, cursor);
+      if (found < 0 || found + mid.length > limit) return false;
+      cursor = found + mid.length;
+    }
+    return true;
+  }
+  // Multi-wildcard narrower: every middle literal segment of `broader` must
+  // appear in order inside the concrete literal pieces of `narrower`.
+  let ni = 0;
+  let offset = bFirst.length;
+  for (let i = 1; i < bParts.length - 1; i++) {
+    const mid = bParts[i];
+    if (!mid) continue;
+    let matched = false;
+    while (ni < nParts.length) {
+      const piece = nParts[ni];
+      const limit = ni === nParts.length - 1 ? piece.length - bLast.length : piece.length;
+      const found = piece.indexOf(mid, offset);
+      if (found >= 0 && found + mid.length <= limit) {
+        offset = found + mid.length;
+        matched = true;
+        break;
+      }
+      ni++;
+      offset = 0;
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 function factorQueryGroup(base, hashPart, entries) {
   const paramOrder = [];
   const paramMap = new Map();
   let anyQuery = false;
+  let hasWildcardParam = false;
   for (let i = 0; i < entries.length; i++) {
     const q = entries[i].query;
     if (q === null) continue;
@@ -545,6 +595,10 @@ function factorQueryGroup(base, hashPart, entries) {
     for (let pi = 0; pi < pairs.length; pi++) {
       const pair = pairs[pi];
       if (!pair) continue;
+      if (pair === '<*>' || pair === '<*>=<*>') {
+        hasWildcardParam = true;
+        continue;
+      }
       const eq = pair.indexOf('=');
       const hasEq = eq >= 0;
       const key = hasEq ? pair.slice(0, eq) : pair;
@@ -564,14 +618,30 @@ function factorQueryGroup(base, hashPart, entries) {
       }
     }
   }
-  if (!anyQuery || paramOrder.length === 0) return null;
+  if (!anyQuery || (paramOrder.length === 0 && !hasWildcardParam)) return null;
   const renderPair = (rec) => {
     if (!rec.hasEq) return rec.key;
     if (rec.values.size === 1) {
       for (const only of rec.values) return rec.key + '=' + only;
     }
-    if (rec.values.has('<*>') || rec.values.size > 2) return rec.key + '=<*>';
-    return rec.key + '=' + Array.from(rec.values).join('|');
+    if (rec.values.has('<*>')) return rec.key + '=<*>';
+    const vals = Array.from(rec.values);
+    const kept = [];
+    for (let i = 0; i < vals.length; i++) {
+      let subsumed = false;
+      for (let j = 0; j < vals.length; j++) {
+        if (i === j) continue;
+        if (patternSubsumes(vals[j], vals[i]) &&
+            !(patternSubsumes(vals[i], vals[j]) && j > i)) {
+          subsumed = true;
+          break;
+        }
+      }
+      if (!subsumed) kept.push(vals[i]);
+    }
+    if (kept.length === 1) return rec.key + '=' + kept[0];
+    if (kept.length > 2) return rec.key + '=<*>';
+    return rec.key + '=' + kept.join('|');
   };
   const required = [];
   const optional = [];
@@ -580,6 +650,7 @@ function factorQueryGroup(base, hashPart, entries) {
     if (rec.count === entries.length) required.push(renderPair(rec));
     else optional.push(renderPair(rec));
   }
+  if (hasWildcardParam) optional.push('<*>');
   let out = base;
   if (required.length > 0) {
     out += '?' + required.join('&');

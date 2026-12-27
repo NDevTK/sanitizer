@@ -128,6 +128,19 @@ function evalForEffect(E, tpl, parts) {
   }
 }
 
+function condAttrHasEffects(attrs, dyn) {
+  if (!attrs || !dyn || dyn.length === 0) return false;
+  for (let i = 0; i < attrs.length; i++) {
+    const parts = attrs[i].parts || [];
+    for (let j = 0; j < parts.length; j++) {
+      if (parts[j].dyn === undefined) continue;
+      const part = dyn[parts[j].dyn];
+      if (part && !part.tempOf && !AST.isPureExpr(part.node)) return true;
+    }
+  }
+  return false;
+}
+
 function evalNodeTreeForEffect(E, tpl, node) {
   const stack = [node];
   while (stack.length > 0) {
@@ -138,7 +151,27 @@ function evalNodeTreeForEffect(E, tpl, node) {
     } else if (cur.t === 'el') {
       for (const a of cur.attrs || []) {
         if (a.condAttr) {
-          if (!AST.isPureExpr(a.test)) E.push('void (' + E.fc.text(a.test) + ');');
+          const consEff = condAttrHasEffects(a.consAttrs, a.consDyn);
+          const altEff = condAttrHasEffects(a.altAttrs, a.altDyn);
+          if (consEff || altEff) {
+            E.push('if (' + E.fc.text(a.test) + ') {');
+            E.depth++;
+            if (consEff) {
+              const cTpl = { dyn: a.consDyn, K: tpl.K };
+              for (const ca of a.consAttrs) evalForEffect(E, cTpl, ca.parts || []);
+            }
+            E.depth--;
+            if (altEff) {
+              E.push('} else {');
+              E.depth++;
+              const aTpl = { dyn: a.altDyn, K: tpl.K };
+              for (const aa of a.altAttrs) evalForEffect(E, aTpl, aa.parts || []);
+              E.depth--;
+            }
+            E.push('}');
+          } else if (!AST.isPureExpr(a.test)) {
+            E.push('void (' + E.fc.text(a.test) + ');');
+          }
         } else {
           evalForEffect(E, tpl, a.parts || []);
         }
@@ -157,14 +190,16 @@ function emitAttr(E, tpl, v, el, attr) {
       if (!AST.isPureExpr(attr.test)) E.push('void (' + fc.text(attr.test) + ');');
       return;
     }
+    const consTpl = (attr.consDyn && attr.consDyn.length > 0) ? { dyn: attr.consDyn, K: tpl.K } : tpl;
+    const altTpl = (attr.altDyn && attr.altDyn.length > 0) ? { dyn: attr.altDyn, K: tpl.K } : tpl;
     E.push('if (' + fc.text(attr.test) + ') {');
     E.depth++;
-    for (const ca of attr.consAttrs) emitAttr(E, tpl, v, el, ca);
+    for (const ca of attr.consAttrs) emitAttr(E, consTpl, v, el, ca);
     E.depth--;
     if (hasAlt) {
       E.push('} else {');
       E.depth++;
-      for (const aa of attr.altAttrs) emitAttr(E, tpl, v, el, aa);
+      for (const aa of attr.altAttrs) emitAttr(E, altTpl, v, el, aa);
       E.depth--;
     }
     E.push('}');

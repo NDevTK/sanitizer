@@ -1077,6 +1077,8 @@ function isUnconditionalDeclBefore(binding, useNode) {
   return false;
 }
 
+const ATTR_FRAGMENT_LIT_RE = /[A-Za-z_:-]\s*=\s*["']/;
+
 function canInlineHtmlTemplateBinding(fc, binding, useNode) {
   if (!isUnconditionalDeclBefore(binding, useNode)) return false;
   const init = binding.initNode;
@@ -1088,6 +1090,7 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     (init.type === 'CallExpression' && !!matchArrayLiteralJoin(fc, init));
   if (!isConcatShape) return false;
   let hasHtmlLit = false;
+  let hasAttrLit = false;
   const stack = [init];
   const seen = new Set();
   while (stack.length > 0) {
@@ -1097,11 +1100,14 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     seen.add(n);
     if (n.type === 'Literal') {
       if (n.regex) return false;
-      if (typeof n.value === 'string' && n.value.indexOf('<') >= 0) hasHtmlLit = true;
+      if (typeof n.value === 'string') {
+        if (n.value.indexOf('<') >= 0) hasHtmlLit = true;
+        if (init.type === 'ConditionalExpression' && ATTR_FRAGMENT_LIT_RE.test(n.value)) hasAttrLit = true;
+      }
       continue;
     }
     if (n.type === 'BinaryExpression') {
-      if (n.operator !== '+') return false;
+      if (n.operator !== '+' && n.operator !== '===' && n.operator !== '!==') return false;
       stack.push(n.right, n.left);
       continue;
     }
@@ -1124,7 +1130,10 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
       const qs = n.quasis || [];
       for (let i = 0; i < qs.length; i++) {
         const ck = qs[i] && qs[i].value ? qs[i].value.cooked : '';
-        if (typeof ck === 'string' && ck.indexOf('<') >= 0) hasHtmlLit = true;
+        if (typeof ck === 'string') {
+          if (ck.indexOf('<') >= 0) hasHtmlLit = true;
+          if (init.type === 'ConditionalExpression' && ATTR_FRAGMENT_LIT_RE.test(ck)) hasAttrLit = true;
+        }
       }
       const ex = n.expressions || [];
       for (let i = 0; i < ex.length; i++) stack.push(ex[i]);
@@ -1148,9 +1157,9 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
       if (!AST.isSingleAssignment(rb)) return false;
       if (rb.kind !== 'param' && !isUnconditionalDeclBefore(rb, binding.declarator)) return false;
       const sv = HtmlTemplates.staticValue(n, fc.staticEnv);
-      if (sv && sv.values && sv.values.length === 1 && typeof sv.values[0] === 'string' &&
-          sv.values[0].indexOf('<') >= 0) {
-        hasHtmlLit = true;
+      if (sv && sv.values && sv.values.length === 1 && typeof sv.values[0] === 'string') {
+        if (sv.values[0].indexOf('<') >= 0) hasHtmlLit = true;
+        if (init.type === 'ConditionalExpression' && ATTR_FRAGMENT_LIT_RE.test(sv.values[0])) hasAttrLit = true;
       }
       continue;
     }
@@ -1166,7 +1175,7 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     }
     return false;
   }
-  return hasHtmlLit;
+  return hasHtmlLit || hasAttrLit;
 }
 
 // concatenated) or 'arg' (a DOMString argument: ToString).
@@ -1412,9 +1421,29 @@ const COND_ATTR_FORBIDDEN_TAGS = new Set([
   'script', 'style', 'base', 'meta', 'animate', 'set', 'animatetransform', 'annotation-xml',
 ]);
 
-function parseStaticAttrBranch(rawStr, needLeadWs, needTrailSep) {
-  const s = normalizeNewlines(rawStr);
-  if (isWhitespaceOnly(s)) return [];
+function parseCondAttrBranch(fc, branchParts, needLeadWs, needTrailSep, tagName, K) {
+  if (!Array.isArray(branchParts)) return null;
+  const branchDyn = [];
+  let s = '';
+  for (let i = 0; i < branchParts.length; i++) {
+    const bp = branchParts[i];
+    if (!bp) continue;
+    if (bp.k === 'lit') {
+      s += normalizeNewlines(bp.value);
+      continue;
+    }
+    if (bp.k === 'dyn') {
+      s += phText(branchDyn.length);
+      branchDyn.push(bp);
+      continue;
+    }
+    return null;
+  }
+  if (s === '') {
+    if (needLeadWs && needTrailSep) return null;
+    return { attrs: [], dyn: [] };
+  }
+  if (branchDyn.length === 0 && isWhitespaceOnly(s)) return { attrs: [], dyn: [] };
   if (needLeadWs && !/^[\t\n\f\r ]/.test(s)) return null;
   if (needTrailSep && !/[\t\n\f\r "']$/.test(s)) return null;
   const probeSrc = '<x ' + s + '>';
@@ -1423,15 +1452,59 @@ function parseStaticAttrBranch(rawStr, needLeadWs, needTrailSep) {
       ptoks[0].end !== probeSrc.length) {
     return null;
   }
+  const placed = new Array(branchDyn.length).fill(0);
+  const order = [];
   const out = [];
   const seen = new Set();
   for (const a of ptoks[0].attrs || []) {
-    if (!a || !a.name || !SETTABLE_ATTR_NAME_RE.test(a.name)) return null;
-    if (seen.has(a.name)) continue;
+    if (!a || !a.name || PH_ANY_RE.test(a.name) || !SETTABLE_ATTR_NAME_RE.test(a.name)) return null;
+    const dup = seen.has(a.name);
+    const attrParts = [];
+    let last = 0;
+    PH_RE.lastIndex = 0;
+    let m;
+    while ((m = PH_RE.exec(a.value)) !== null) {
+      if (m.index > last) attrParts.push({ lit: a.value.slice(last, m.index) });
+      const bi = +m[1];
+      if (bi >= branchDyn.length) return null;
+      placed[bi]++;
+      order.push(bi);
+      const dp = branchDyn[bi];
+      const w = { w: dup ? 'dupattr' : 'attr', quoted: a.quoted, name: a.name, tag: tagName };
+      dp.where = w;
+      dp.form = 'text';
+      dp.cls = classifyDyn(fc, dp, K);
+      if (a.quoted == null) {
+        const sv = dp.sv;
+        const isOrigin = !!(dp.node && dp.node.type === 'MemberExpression' && !dp.node.computed && !dp.node.optional &&
+          dp.node.object && dp.node.object.type === 'Identifier' && dp.node.object.name === 'location' &&
+          fc.scopes && fc.scopes.resolve(dp.node.object) === null &&
+          dp.node.property && dp.node.property.type === 'Identifier' && dp.node.property.name === 'origin');
+        const ok = isOrigin || (sv && (sv.values
+          ? sv.values.every(v => UNQUOTED_ATTR_SAFE_RE.test(String(v)))
+          : (sv.type === 'number' || sv.type === 'boolean' || sv.type === 'bigint')));
+        if (!ok) return null;
+      }
+      attrParts.push({ dyn: bi });
+      last = m.index + m[0].length;
+    }
+    if (last < a.value.length) attrParts.push({ lit: a.value.slice(last) });
+    if (dup) {
+      for (const ap of attrParts) {
+        if (ap.dyn !== undefined) out.push({ name: null, dropped: true, parts: [ap] });
+      }
+      continue;
+    }
     seen.add(a.name);
-    out.push({ name: a.name, quoted: a.quoted, parts: a.value === '' ? [] : [{ lit: a.value }] });
+    out.push({ name: a.name, quoted: a.quoted, parts: attrParts });
   }
-  return out;
+  for (let i = 0; i < branchDyn.length; i++) {
+    if (placed[i] !== 1) return null;
+  }
+  for (let i = 1; i < order.length; i++) {
+    if (order[i] < order[i - 1]) return null;
+  }
+  return { attrs: out, dyn: branchDyn };
 }
 
 function tplHasStyleElement(rootTpl) {
@@ -1533,20 +1606,21 @@ function buildTemplateCore(fc, parts, K) {
       if (w.w === 'tag') return fail('dynamic tag name', 'dynamic-tag-name');
       if (w.w === 'attrname') {
         if (w.standalone && p.k === 'cond' && p.mode === '?:' &&
-            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase()) &&
-            partsAreStatic(p.cons) && partsAreStatic(p.alt)) {
+            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase())) {
           const prevCh = phStart[i] > 0 ? s1[phStart[i] - 1] : '';
           const afterIdx = phStart[i] + phText(i).length;
           const nextCh = afterIdx < s1.length ? s1[afterIdx] : '';
           const needLeadWs = prevCh !== '' && !/[\t\n\f\r "']/.test(prevCh);
           const needTrailSep = nextCh !== '' && !/[\t\n\f\r >/]/.test(nextCh);
-          const consAttrs = parseStaticAttrBranch(partsLiteral(p.cons), needLeadWs, needTrailSep);
-          const altAttrs = parseStaticAttrBranch(partsLiteral(p.alt), needLeadWs, needTrailSep);
-          if (consAttrs && altAttrs) {
+          const consBr = parseCondAttrBranch(fc, p.cons, needLeadWs, needTrailSep, w.tag, K);
+          const altBr = parseCondAttrBranch(fc, p.alt, needLeadWs, needTrailSep, w.tag, K);
+          if (consBr && altBr) {
             p.where = w;
             p.form = 'cond-attr';
-            p.consAttrs = consAttrs;
-            p.altAttrs = altAttrs;
+            p.consAttrs = consBr.attrs;
+            p.consDyn = consBr.dyn;
+            p.altAttrs = altBr.attrs;
+            p.altDyn = altBr.dyn;
             s2 += phText(i);
             continue;
           }
@@ -1682,18 +1756,40 @@ function buildTemplateCore(fc, parts, K) {
           const idx = (m && m[0].length === a.name.length) ? +m[1] : -1;
           const dp = idx >= 0 ? dyn[idx] : null;
           if (dp && dp.form === 'cond-attr' && a.value === '') {
-            const consF = dp.consAttrs.filter(ca => !seen.has(ca.name) && !condAttrNames.has(ca.name));
-            const altF = dp.altAttrs.filter(aa => !seen.has(aa.name) && !condAttrNames.has(aa.name));
-            if (consF.length !== dp.consAttrs.filter(ca => !seen.has(ca.name)).length ||
-                altF.length !== dp.altAttrs.filter(aa => !seen.has(aa.name)).length) {
+            const filterBranch = (list) => {
+              const res = [];
+              for (const ba of list) {
+                if (ba.dropped) { res.push(ba); continue; }
+                if (condAttrNames.has(ba.name)) return null;
+                if (seen.has(ba.name)) {
+                  for (const bp of ba.parts || []) {
+                    if (bp.dyn !== undefined) res.push({ name: null, dropped: true, parts: [bp] });
+                  }
+                  continue;
+                }
+                res.push(ba);
+              }
+              return res;
+            };
+            const consF = filterBranch(dp.consAttrs);
+            const altF = filterBranch(dp.altAttrs);
+            if (!consF || !altF) {
               bad = fail('overlapping conditional attributes', 'dynamic-attribute-name');
               break;
             }
-            for (const ca of consF) condAttrNames.add(ca.name);
-            for (const aa of altF) condAttrNames.add(aa.name);
+            for (const ca of consF) if (!ca.dropped) condAttrNames.add(ca.name);
+            for (const aa of altF) if (!aa.dropped) condAttrNames.add(aa.name);
             placed[idx]++;
             order.push(idx);
-            el.attrs.push({ condAttr: true, index: idx, test: dp.test, consAttrs: consF, altAttrs: altF });
+            el.attrs.push({
+              condAttr: true,
+              index: idx,
+              test: dp.test,
+              consAttrs: consF,
+              consDyn: dp.consDyn || [],
+              altAttrs: altF,
+              altDyn: dp.altDyn || [],
+            });
             continue;
           }
           bad = fail('dynamic attribute name', 'dynamic-attribute-name');

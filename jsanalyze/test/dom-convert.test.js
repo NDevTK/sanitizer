@@ -1465,6 +1465,44 @@ const tests = [
       assert(res.code.includes('__jsaHtml('), 'parses escaped fallback through allowlisted __jsaHtml: ' + res.code);
     },
   },
+  {
+    name: 'dom-convert: conditional attributes with dynamic values and pure const bindings convert with full taint guards',
+    fn: async () => {
+      const taintedSrc = [
+        'const bg = location.hash.slice(1);',
+        'const url = location.search.slice(1);',
+        'const mode = document.body.dataset.mode;',
+        'const attrs = mode === "rich" ? `href="${url}" data-bg="${bg}" style="color:${bg}"` : \'class="plain" data-mode="simple"\';',
+        'document.getElementById("out").innerHTML = `<a ${attrs}>go</a>`;',
+      ].join('\n');
+      const res = await dc.convertProjectDetailed({ 'a.js': taintedSrc }, { z3: false });
+      const out = res.files['a.js'] || '';
+      assert(!out.includes('.innerHTML'), 'tainted cond-attr sink must convert: ' + out);
+      assert(out.includes('__safeNav(url)'), 'untrusted href inside cond-attr branch must use __safeNav: ' + out);
+      assert(out.includes('setAttribute("data-bg", bg)'), 'untrusted data-bg written via setAttribute: ' + out);
+      assert(out.includes('blocked: untrusted style attribute'), 'untrusted style inside cond-attr branch must be blocked: ' + out);
+      assert(out.includes('setAttribute("class", "plain")'), 'alternate static attributes preserved: ' + out);
+
+      // Untainted dynamic style inside cond-attr uses __jsaStyle.
+      const trustedSrc = [
+        'function render(el, rich, bg) {',
+        '  el.innerHTML = `<img src="/a.png" ${rich ? `style="background:${bg};width:100px"` : \'height="100" width="130"\'} />`;',
+        '}',
+        'render(document.getElementById("out"), true, "#fff");',
+      ].join('\n');
+      const res2 = await dc.convertProjectDetailed({ 'b.js': trustedSrc }, { z3: false });
+      const out2 = res2.files['b.js'] || '';
+      assert(!out2.includes('.innerHTML'), 'trusted dynamic cond-attr must convert: ' + out2);
+      assert(out2.includes('__jsaStyle('), 'trusted dynamic style inside cond-attr uses __jsaStyle: ' + out2);
+      assert(out2.includes('setAttribute("height", "100")'), 'alternate branch attributes emitted: ' + out2);
+
+      // Dynamic attribute NAME inside a ternary branch must still fail closed (not emit setAttribute with dynamic name).
+      const dynNameSrc = 'const k = location.hash.slice(1); document.getElementById("out").innerHTML = `<div ${k ? `${k}="1"` : ""}></div>`;';
+      const res3 = await dc.convertProjectDetailed({ 'c.js': dynNameSrc }, { z3: false });
+      assert(res3.diagnostics.some(d => d.kind === 'unconverted' && d.code === 'dynamic-attribute-name'),
+        'dynamic attribute name inside ternary branch must fail closed');
+    },
+  },
 ];
 
 module.exports = { tests };
