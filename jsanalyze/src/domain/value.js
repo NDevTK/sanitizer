@@ -206,12 +206,13 @@ function attachViaIfFlowCarrier(res, viaSteps) {
     }
     return res;
   }
-  if (!Array.isArray(res.variants) || res.variants.length === 0) return res;
+  const vars = res.variants;
+  if (!Array.isArray(vars) || vars.length === 0) return res;
   let changed = false;
   let anyCarrier = false;
-  const mapped = new Array(res.variants.length);
-  for (let i = 0; i < res.variants.length; i++) {
-    const vv = res.variants[i];
+  const mapped = new Array(vars.length);
+  for (let i = 0; i < vars.length; i++) {
+    const vv = vars[i];
     if (vv && ((vv.labels && vv.labels.size > 0) || vv.kind === V.OBJECT ||
         vv.kind === V.CLOSURE || vv.boundCall)) {
       anyCarrier = true;
@@ -223,6 +224,13 @@ function attachViaIfFlowCarrier(res, viaSteps) {
     }
   }
   if (!anyCarrier || !changed) return res;
+  if (isCanonicalDisjunct(res)) {
+    const env = Object.assign({}, res);
+    env.variants = Object.freeze(mapped);
+    const mergedVia = mergeVia(res._via, viaSteps);
+    if (mergedVia && mergedVia.length > 0) env._via = mergedVia;
+    return Object.freeze(env);
+  }
   return disjunct(mapped, res.provenance);
 }
 
@@ -618,7 +626,7 @@ function isPureSubsumablePrim(v) {
     !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
     !v.singletonKeyId && !v.keyDerive &&
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
-    !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
+    !v.notArray && !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
     !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
@@ -637,7 +645,7 @@ function isPureNotArrayUntypedOpaque(v) {
     !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
     !v.singletonKeyId && !v.keyDerive &&
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
-    !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
+    !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
     !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
@@ -649,7 +657,7 @@ function isSubsumableByPureOpaque(v) {
     v && !v.ownKeyOf && !v.forInOf && !v.keyFresh && !v.inBoundsOf && !v.inBoundsNextOf &&
     !v.singletonKeyId && !v.keyDerive &&
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
-    !v.notArray && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
+    !v.notArray && !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -665,6 +673,7 @@ function sameLabelsAndSan(a, b) {
 function sameMeta(a, b) {
   if (!!a.jsonDecoded !== !!b.jsonDecoded) return false;
   if (!!a.jsonOrProto !== !!b.jsonOrProto) return false;
+  if (!!a.noStringProto !== !!b.noStringProto) return false;
   return sameLabelsAndSan(a, b);
 }
 
@@ -687,13 +696,14 @@ function applyPureMeta(base, template, prov, ids, via) {
   const hasPp = !!(template._protoPath && template._protoPath.length > 0);
   const hasKss = !!template._keySourceSym;
   const effFormula = effectiveFormula(template);
-  const needPatch = !!(template.jsonDecoded || template.jsonOrProto ||
+  const needPatch = !!(template.jsonDecoded || template.jsonOrProto || template.noStringProto ||
     (template.sanitizedFor && template.sanitizedFor.size > 0) ||
     (ids && ids.length > 0) || hasVia || hasPp || hasKss || effFormula);
   if (!needPatch) return base;
   const patch = {};
   if (template.jsonDecoded) patch.jsonDecoded = true;
   if (template.jsonOrProto) patch.jsonOrProto = true;
+  if (template.noStringProto) patch.noStringProto = true;
   if (template.sanitizedFor && template.sanitizedFor.size > 0) patch.sanitizedFor = template.sanitizedFor;
   if (ids && ids.length > 0) patch.assumptionIds = normalizeAssumptionIds(ids);
   if (hasVia) patch._via = via;
@@ -843,7 +853,6 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
   // `disjunct([a, b])` case (from `join` / `widen`), plus pre-sorted unique
   // arrays produced by `widen`'s two-pointer canonical merge.
   let unique = null;
-  let uniqueKeys = null;
   let alreadySorted = false;
   if (_preSortedUnique) {
     if (variants.length === 0) return BOTTOM_VALUE;
@@ -1034,29 +1043,37 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     }
     if (flat.length === 0) return BOTTOM_VALUE;
     if (flat.length === 1) return flat[0];
-
-    const seenIdx = new Map();
-    const seenRef = (!seenLeaf && flat.length >= 16) ? new Set() : null;
-    unique = [];
-    uniqueKeys = [];
-    let prevRef = null;
-    for (let i = 0; i < flat.length; i++) {
-      const v = flat[i];
-      if (v === prevRef) continue;
-      prevRef = v;
-      if (seenRef) {
-        if (seenRef.has(v)) continue;
-        seenRef.add(v);
+    if (flat.length === 2) {
+      const f0 = flat[0];
+      const f1 = flat[1];
+      if (f0 === f1) return f0;
+      const c = cmpVariantKeys(f0, f1);
+      if (c === 0) return mergeDuplicateVariant(f0, f1, db, _memo);
+      unique = c < 0 ? [f0, f1] : [f1, f0];
+      alreadySorted = true;
+    } else {
+      flat.sort(cmpVariantKeys);
+      unique = [flat[0]];
+      let runRep = flat[0];
+      let lastMerged = flat[0];
+      let sortedOk = true;
+      for (let i = 1; i < flat.length; i++) {
+        const v = flat[i];
+        if (v === lastMerged || v === runRep) continue;
+        if (cmpVariantKeys(runRep, v) === 0) {
+          const merged = mergeDuplicateVariant(lastMerged, v, db, _memo);
+          if (merged !== lastMerged && merged !== v && cmpVariantKeys(merged, runRep) !== 0) {
+            sortedOk = false;
+          }
+          lastMerged = merged;
+          unique[unique.length - 1] = merged;
+        } else {
+          unique.push(v);
+          runRep = v;
+          lastMerged = v;
+        }
       }
-      const k = variantKey(v);
-      const idx = seenIdx.get(k);
-      if (idx === undefined) {
-        seenIdx.set(k, unique.length);
-        unique.push(v);
-        uniqueKeys.push(k);
-      } else if (unique[idx] !== v) {
-        unique[idx] = mergeDuplicateVariant(unique[idx], v, db, _memo);
-      }
+      alreadySorted = sortedOk;
     }
 
     if (unique.length === 1) return unique[0];
@@ -1209,8 +1226,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
             delete copy.notArray;
             const merged = Object.freeze(copy);
             unique[i] = merged;
-            if (uniqueKeys) uniqueKeys[i] = variantKey(merged);
-            else alreadySorted = false;
+            alreadySorted = false;
             dropped[j] = true;
             pureOpaqueIdx.push(i);
             anyChanged = true;
@@ -1374,13 +1390,11 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           } else if (trimmed.length === 1) {
             const cBase = concrete(trimmed[0], inferTypeName(trimmed[0]), v.provenance, v.labels);
             unique[i] = applyPureMeta(cBase, v, v.provenance, v.assumptionIds, v._via);
-            if (uniqueKeys) uniqueKeys[i] = variantKey(unique[i]);
-            else alreadySorted = false;
+            alreadySorted = false;
           } else {
             const oBase = oneOf(trimmed, null, v.provenance, v.labels);
             unique[i] = applyPureMeta(oBase, v, v.provenance, v.assumptionIds, v._via);
-            if (uniqueKeys) uniqueKeys[i] = variantKey(unique[i]);
-            else alreadySorted = false;
+            alreadySorted = false;
           }
           anyChanged = true;
         }
@@ -1431,8 +1445,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
             ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via)
             : applyPureMeta(oBase, base, prov, ids, via);
           unique[i] = mergedVal;
-          if (uniqueKeys) uniqueKeys[i] = variantKey(mergedVal);
-          else alreadySorted = false;
+          alreadySorted = false;
           anyChanged = true;
         }
       }
@@ -1528,12 +1541,10 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       for (let i = 0; i < unique.length; i++) {
         if (!dropped[i]) {
           unique[wIdx] = unique[i];
-          if (uniqueKeys) uniqueKeys[wIdx] = uniqueKeys[i];
           wIdx++;
         }
       }
       unique.length = wIdx;
-      if (uniqueKeys) uniqueKeys.length = wIdx;
       if (unique.length === 1) return unique[0];
     }
   }
@@ -1562,8 +1573,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         const prevIdx = byIb.get(k);
         if (prevIdx !== undefined) {
           unique[prevIdx] = join(unique[prevIdx], v, db, _memo);
-          if (uniqueKeys) uniqueKeys[prevIdx] = variantKey(unique[prevIdx]);
-          else alreadySorted = false;
+          alreadySorted = false;
           droppedIb[i] = true;
           mergedIb = true;
         } else {
@@ -1575,12 +1585,10 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         for (let i = 0; i < unique.length; i++) {
           if (!droppedIb[i]) {
             unique[wIdx] = unique[i];
-            if (uniqueKeys) uniqueKeys[wIdx] = uniqueKeys[i];
             wIdx++;
           }
         }
         unique.length = wIdx;
-        if (uniqueKeys) uniqueKeys.length = wIdx;
         if (unique.length === 1) return unique[0];
       }
     }
@@ -1753,27 +1761,14 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     : mergeProvenanceMany(unique);
 
   if (!alreadySorted) {
-    if (!uniqueKeys) {
-      uniqueKeys = new Array(unique.length);
-      for (let i = 0; i < unique.length; i++) uniqueKeys[i] = variantKey(unique[i]);
-    }
     if (unique.length === 2) {
-      if (uniqueKeys[0] > uniqueKeys[1]) {
+      if (cmpVariantKeys(unique[0], unique[1]) > 0) {
         const tmp = unique[0];
         unique[0] = unique[1];
         unique[1] = tmp;
       }
     } else {
-      const order = new Array(unique.length);
-      for (let i = 0; i < unique.length; i++) order[i] = i;
-      order.sort((ia, ib) => {
-        const ka = uniqueKeys[ia];
-        const kb = uniqueKeys[ib];
-        return ka < kb ? -1 : ka > kb ? 1 : 0;
-      });
-      const sorted = new Array(unique.length);
-      for (let i = 0; i < order.length; i++) sorted[i] = unique[order[i]];
-      for (let i = 0; i < order.length; i++) unique[i] = sorted[i];
+      unique.sort(cmpVariantKeys);
     }
   }
 
@@ -2211,6 +2206,33 @@ function metaFacetsSubsumedInDisjunct(a, b) {
   }
   const bVars = b.kind === V.DISJUNCT ? b.variants : null;
   const len = bVars ? bVars.length : 1;
+  const aCanon = isCanonicalDisjunct(a);
+  if (aCanon && bVars && isCanonicalDisjunct(b)) {
+    const aVars = a.variants;
+    const al = aVars.length;
+    let ia = 0;
+    for (let i = 0; i < len; i++) {
+      const bv = bVars[i];
+      if (!bv) continue;
+      const hasVia = !!(bv._via && bv._via.length > 0);
+      const hasPp = !!(bv._protoPath && bv._protoPath.length > 0);
+      const hasKss = !!bv._keySourceSym;
+      const isClos = bv.kind === V.CLOSURE;
+      const hasSp = !!(bv.kind === V.OPAQUE && bv.strPattern);
+      if (!hasVia && !hasPp && !hasKss && !isClos && !hasSp) continue;
+      while (ia < al && aVars[ia] !== bv && cmpVariantKeys(aVars[ia], bv) < 0) ia++;
+      if (ia >= al) return false;
+      const av = aVars[ia];
+      if (av === bv) { ia++; continue; }
+      if (cmpVariantKeys(av, bv) !== 0) return false;
+      ia++;
+      if (isClos) return false;
+      if (hasVia && mergeVia(av._via, bv._via) !== av._via) return false;
+      if (hasPp && mergeProtoPath(av._protoPath, bv._protoPath) !== av._protoPath) return false;
+      if (hasKss && av._keySourceSym !== bv._keySourceSym) return false;
+    }
+    return true;
+  }
   let idx = null;
   for (let i = 0; i < len; i++) {
     const bv = bVars ? bVars[i] : b;
@@ -2221,8 +2243,14 @@ function metaFacetsSubsumedInDisjunct(a, b) {
     const isClos = bv.kind === V.CLOSURE;
     const hasSp = !!(bv.kind === V.OPAQUE && bv.strPattern);
     if (!hasVia && !hasPp && !hasKss && !isClos && !hasSp) continue;
-    if (!idx) idx = _getDisjunctIndex(a);
-    const av = idx.byKey.get(variantKey(bv));
+    let av;
+    if (aCanon) {
+      const pos = findKeyIdxSorted(a.variants, bv);
+      av = pos >= 0 ? a.variants[pos] : undefined;
+    } else {
+      if (!idx) idx = _getDisjunctIndex(a);
+      av = idx.byKey.get(variantKey(bv));
+    }
     if (!av) return false;
     if (av === bv) continue;
     if (isClos) return false;
@@ -3110,42 +3138,62 @@ function join(a, b, db, _memo) {
       const bvs = b.variants;
       const al = avs.length;
       const bl = bvs.length;
+      const out = [];
       let ia = 0;
       let ib = 0;
       let allInA = bl <= al;
       let allInB = al <= bl;
-      while (ia < al && ib < bl && (allInA || allInB)) {
+      let sortedOk = true;
+      while (ia < al && ib < bl) {
         const va = avs[ia];
         const vb = bvs[ib];
-        if (va === vb) { ia++; ib++; continue; }
+        if (va === vb) { out.push(va); ia++; ib++; continue; }
         const c = cmpVariantKeys(va, vb);
         if (c === 0) {
-          if (allInA && mergeDuplicateVariant(va, vb, db, _memo) !== va) allInA = false;
-          if (allInB && mergeDuplicateVariant(vb, va, db, _memo) !== vb) allInB = false;
+          const merged = mergeDuplicateVariant(va, vb, db, _memo);
+          if (merged !== va) allInA = false;
+          if (merged !== vb) allInB = false;
+          if (merged !== va && merged !== vb && cmpVariantKeys(merged, va) !== 0) sortedOk = false;
+          out.push(merged);
           ia++;
           ib++;
         } else if (c < 0) {
           allInB = false;
+          out.push(va);
           ia++;
         } else {
           allInA = false;
+          out.push(vb);
           ib++;
         }
       }
-      if (ia < al) allInB = false;
-      if (ib < bl) allInA = false;
+      if (ia < al) {
+        allInB = false;
+        while (ia < al) out.push(avs[ia++]);
+      }
+      if (ib < bl) {
+        allInA = false;
+        while (ib < bl) out.push(bvs[ib++]);
+      }
+      const mergedIds = unionAssumptionIds(a, b);
       if (allInA &&
-          (!b.assumptionIds || b.assumptionIds.length === 0 || unionAssumptionIds(a, b) === a.assumptionIds) &&
+          (!b.assumptionIds || b.assumptionIds.length === 0 || mergedIds === a.assumptionIds) &&
           (provAB = mergeProvenance(a, b)) === a.provenance) {
         if (_memo) return _pairSet(_memo, a, b, a);
         return _joinCacheSet(db, a, b, a);
       }
       if (allInB &&
-          (!a.assumptionIds || a.assumptionIds.length === 0 || unionAssumptionIds(b, a) === b.assumptionIds) &&
+          (!a.assumptionIds || a.assumptionIds.length === 0 || mergedIds === b.assumptionIds) &&
           (provAB || (provAB = mergeProvenance(b, a))) === b.provenance) {
         if (_memo) return _pairSet(_memo, a, b, b);
         return _joinCacheSet(db, a, b, b);
       }
+      let res = disjunct(out, provAB || mergeProvenance(a, b), db, _memo, sortedOk);
+      if (mergedIds && mergedIds.length > (res.assumptionIds ? res.assumptionIds.length : 0)) {
+        res = attachMeta(res, mergedIds, null);
+      }
+      if (_memo) return _pairSet(_memo, a, b, res);
+      return _joinCacheSet(db, a, b, res);
     } else {
       if (b.variants.length <= a.variants.length) {
         const idxA = _getDisjunctIndex(a);

@@ -34,7 +34,7 @@ function createSetProp(deps, hooks) {
     RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
-    closureDefaultProtoId, isIntrinsicGetterOnlyProp
+    builtinInstanceTypeOfCtor, closureDefaultProtoId, isIntrinsicGetterOnlyProp
   } = hooks;
 
   function propCouldMutateDomAttrs(db, variant, propOrKey, isDynamicKey) {
@@ -1429,6 +1429,15 @@ function createSetProp(deps, hooks) {
           // `undefined` have `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`.
           if (writeDomCell === 'dom:global:window' && propKind !== 'symbol' &&
               (propName === 'undefined' || propName === 'NaN' || propName === 'Infinity')) {
+            newState = markMayThrow(newState);
+            continue;
+          }
+          // ECMA-262 §20.1.2.19 et al.: built-in constructor `.prototype`
+          // properties (`Object.prototype`, `Array.prototype`, `String.prototype`,
+          // `Number.prototype`, `Boolean.prototype`, `Function.prototype`, ...)
+          // are `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: false }`.
+          if (globalBuiltinCell && propKind !== 'symbol' && propName === 'prototype' &&
+              builtinInstanceTypeOfCtor(ctx.typeDB, variant)) {
             newState = markMayThrow(newState);
             continue;
           }

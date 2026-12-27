@@ -11,9 +11,10 @@ const D = require('../domain.js');
 const GEN = require('../generations.js');
 const SMT = require('../smt.js');
 const TF = require('../taint-facts.js');
+const { OP } = require('../ir.js');
 const { REASONS } = require('../assumptions.js');
 const { computeBinOp, binOpThrowInfo } = require('./operators.js');
-const { siteObjId } = require('./primitives.js');
+const { getFunctionById, siteObjId } = require('./primitives.js');
 const { createHasKey } = require('./eval-ops/has-key.js');
 const { createInstanceof } = require('./eval-ops/instanceof.js');
 const { createCoercionIter } = require('./eval-ops/coercion-iter.js');
@@ -372,6 +373,111 @@ function createEvalOps(deps) {
           ? D.freezeSet([...result.inBoundsOf, ...nextSet])
           : nextSet;
         result = Object.freeze(Object.assign({}, result, { inBoundsOf: mergedSet }));
+      }
+    }
+    // ECMA-262 §10.4.2: for a dense zero-hole array `a`, `a.length - k` with
+    // integer `k >= 1` and `a.length - k >= 0` is strictly in `[0, a.length)`.
+    if (op === '-' && result &&
+        (result.kind === D.V.CONCRETE || result.kind === D.V.ONE_OF || result.kind === D.V.INTERVAL) &&
+        right && right.kind === D.V.CONCRETE && typeof right.value === 'number' &&
+        Number.isInteger(right.value) && right.value >= 1 &&
+        D.isPositiveNumVal(left) && D.isNonNegativeIntVal(result) &&
+        instr && instr.left != null && state.heap &&
+        ctx && ctx.module && ctx.step.currentFnId != null) {
+      const curFn = getFunctionById(ctx.module, ctx.step.currentFnId);
+      const defs = curFn && curFn._defs;
+      if (defs) {
+        let lenDef = defs.get(instr.left);
+        const seenLen = new Set([instr.left]);
+        while (lenDef) {
+          if (lenDef.op === OP.COPY && lenDef.src != null && !seenLen.has(lenDef.src)) {
+            seenLen.add(lenDef.src);
+            lenDef = defs.get(lenDef.src);
+            continue;
+          }
+          if (lenDef.op === OP.UN_OP && lenDef.operator === '+' &&
+              lenDef.operand != null && !seenLen.has(lenDef.operand)) {
+            seenLen.add(lenDef.operand);
+            lenDef = defs.get(lenDef.operand);
+            continue;
+          }
+          break;
+        }
+        if (lenDef && lenDef.op === OP.GET_PROP && lenDef.propName === 'length' && lenDef.object != null) {
+          const arrReg = lenDef.object;
+          const arrV = D.getReg(state, arrReg);
+          if (arrV && arrV.kind !== D.V.BOTTOM) {
+            const singleObj = arrV.kind === D.V.OBJECT && arrV.objId ? arrV : null;
+            const singleCell = singleObj ? D.overlayGet(state.heap, singleObj.objId) : null;
+            const curShrinkEp = (ctx.epochs && ctx.epochs.arrShrink) || 0;
+            const lenReadEp = (ctx.frame && ctx.frame.lenReadShrinkEpoch && lenDef.dest != null)
+              ? ctx.frame.lenReadShrinkEpoch.get(lenDef.dest)
+              : undefined;
+            const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
+            if (singleCell && singleCell.kind === 'Array') {
+              D.noteAuxMetaRead(state.heap, singleObj.objId, D.AUX_META_IS_SUMMARY);
+            }
+            const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
+              singleCell.fields && singleCell.fields.length &&
+              !D.cellMeta(singleCell, 'hasDeletedProp') && !D.cellMeta(singleCell, 'hasHoles'));
+            const singleShrunk = !!(singleDenseNoHoles && D.cellMeta(singleCell, 'lengthShrunk'));
+            const singleDenseForBounds = (singleDenseNoHoles && !singleShrunk) || (singleDenseNoHoles && lenEpFresh);
+            let boundsTok = singleDenseForBounds ? singleObj.objId : null;
+            let summaryNeedsShrinkEpoch = false;
+            if (!boundsTok && ctx.walk && ctx.walk.fnStack && ctx.walk.fnActStack &&
+                ctx.walk.fnStack.length > 0 && ctx.walk.fnStack.length === ctx.walk.fnActStack.length) {
+              let curR = arrReg;
+              const seenR = new Set();
+              while (curR != null && !seenR.has(curR)) {
+                seenR.add(curR);
+                const rd = defs.get(curR);
+                if (rd && rd.op === OP.COPY && rd.src != null) { curR = rd.src; continue; }
+                break;
+              }
+              const rootDef = defs.get(curR);
+              let invariant = !rootDef || rootDef.op === OP.PARAM;
+              const blocks = curFn.cfg && curFn.cfg.blocks;
+              if (!invariant && rootDef && rootDef.op !== OP.PHI && blocks instanceof Map && blocks.size > 0) {
+                const entryBlk = blocks.values().next().value;
+                const entryHasPred = !!(entryBlk && Array.isArray(entryBlk.preds) && entryBlk.preds.length > 0);
+                if (entryBlk && !entryHasPred && Array.isArray(entryBlk.instructions)) {
+                  for (let ii = 0; ii < entryBlk.instructions.length; ii++) {
+                    if (entryBlk.instructions[ii] && entryBlk.instructions[ii].dest === curR) {
+                      invariant = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (invariant && D.disjunctVariants(arrV).some((av) => {
+                if (!av) return false;
+                if (av.kind === D.V.OPAQUE && av.typeName === 'Array' && av.jsonDecoded && !av.domCell &&
+                    !(ctx.opaque && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated))) {
+                  return true;
+                }
+                if (av.kind !== D.V.OBJECT || !av.objId) return false;
+                const acv = D.overlayGet(state.heap, av.objId);
+                if (!(acv && acv.kind === 'Array' && acv.fields && acv.fields.length &&
+                    !D.cellMeta(acv, 'hasDeletedProp') && !D.cellMeta(acv, 'hasHoles'))) return false;
+                if (D.cellMeta(acv, 'lengthShrunk')) {
+                  if (!lenEpFresh) return false;
+                  summaryNeedsShrinkEpoch = true;
+                }
+                return true;
+              })) {
+                const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
+                if (actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+              }
+            }
+            if (boundsTok) {
+              if (singleShrunk || summaryNeedsShrinkEpoch) boundsTok = boundsTok + '@se:' + curShrinkEp;
+              const mergedSet = (result.inBoundsOf && result.inBoundsOf.size > 0)
+                ? D.freezeSet([...result.inBoundsOf, boundsTok])
+                : D.freezeSet([boundsTok]);
+              result = Object.freeze(Object.assign({}, result, { inBoundsOf: mergedSet }));
+            }
+          }
+        }
       }
     }
     if (op === '+' && result && result.kind === D.V.OPAQUE && result.typeName === 'String' &&

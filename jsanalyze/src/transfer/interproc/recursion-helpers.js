@@ -605,8 +605,10 @@ function snapshotCtxForRecPass(ctx) {
     opaqueJsonPropDeleted: !!ctx.opaque.jsonPropDeleted,
     opaqueJsonPropDeletedEpoch: ctx.opaque.jsonPropDeletedEpoch || 0,
     opaqueJsonPropMutated: !!ctx.opaque.jsonPropMutated,
+    opaqueJsonPropCallableWritten: !!ctx.opaque.jsonPropCallableWritten,
     opaqueJsonTreeMutated: !!ctx.opaque.jsonTreeMutated,
     opaqueJsonOrProtoMutated: !!ctx.opaque.jsonOrProtoMutated,
+    opaqueJsonOrProtoExoticWritten: !!ctx.opaque.jsonOrProtoExoticWritten,
     jsonEscapedSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
     jsonOrProtoEscapedSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
     opaqueCallMetaSize: (ctx.profiler && ctx.profiler.opaqueCallMeta) ? ctx.profiler.opaqueCallMeta.size : 0,
@@ -663,8 +665,10 @@ function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   if (!snap.opaqueJsonPropDeleted) ctx.opaque.jsonPropDeleted = false;
   ctx.opaque.jsonPropDeletedEpoch = snap.opaqueJsonPropDeletedEpoch || 0;
   if (!snap.opaqueJsonPropMutated) ctx.opaque.jsonPropMutated = false;
+  if (!snap.opaqueJsonPropCallableWritten) ctx.opaque.jsonPropCallableWritten = false;
   if (!snap.opaqueJsonTreeMutated) ctx.opaque.jsonTreeMutated = false;
   if (!snap.opaqueJsonOrProtoMutated) ctx.opaque.jsonOrProtoMutated = false;
+  if (!snap.opaqueJsonOrProtoExoticWritten) ctx.opaque.jsonOrProtoExoticWritten = false;
   truncateCollectionToSize(ctx.opaque.jsonEscapedObjIds, snap.jsonEscapedSize);
   if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.clear();
   truncateCollectionToSize(ctx.opaque.jsonOrProtoEscapedObjIds, snap.jsonOrProtoEscapedSize);

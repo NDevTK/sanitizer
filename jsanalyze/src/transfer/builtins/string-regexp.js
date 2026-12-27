@@ -635,7 +635,8 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             san = D.freezeSet(s);
           }
           if (san && san.size > 0) outV = D.withSanitizedFor(outV, san);
-          if (nextSp && (nextSp.prefix || nextSp.suffix)) {
+          if (nextSp && (nextSp.prefix || nextSp.suffix ||
+              nextSp.maxLength !== undefined || nextSp.exactLength !== undefined)) {
             outV = Object.freeze(Object.assign({}, outV, { strPattern: Object.freeze(nextSp) }));
           }
           return outV;
@@ -650,6 +651,26 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             if (!SPECIAL_SL[si].startsWith(pre)) extraExcl.push('!' + SPECIAL_SL[si]);
           }
           return { state, value: buildSliceOpaque({ prefix: pre, suffix: suf }, extraExcl, null) };
+        }
+        // ECMA-262 §22.1.3.22: `s.slice(-k)` (with omitted/undefined end and
+        // finite integer `k >= 1`) returns at most `k` code units, and `s.slice(a, b)`
+        // (with finite `0 <= a <= b`) returns at most `b - a` code units.
+        if (m === 'slice' && a1Undef && a0 && a0.kind === D.V.CONCRETE &&
+            typeof a0.value === 'number' && Number.isInteger(a0.value) && a0.value < 0) {
+          const maxLen = -a0.value;
+          const prevMax = tv.strPattern
+            ? (typeof tv.strPattern.exactLength === 'number' ? tv.strPattern.exactLength
+              : (typeof tv.strPattern.maxLength === 'number' ? tv.strPattern.maxLength : null))
+            : null;
+          const effMax = prevMax !== null ? Math.min(prevMax, maxLen) : maxLen;
+          const extraExcl = [];
+          for (let si = 0; si < SPECIAL_SL.length; si++) {
+            if (effMax < SPECIAL_SL[si].length) extraExcl.push('!' + SPECIAL_SL[si]);
+          }
+          return {
+            state,
+            value: buildSliceOpaque({ prefix: '', suffix: '', maxLength: effMax }, extraExcl, null),
+          };
         }
         // `s.slice(0, m.index)` / `s.substring(0, m.index)` for a stateless,
         // anchor-free, lookahead-free regex `re` provably does not match `re`
@@ -975,18 +996,35 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         joinedMeta.elem && joinedMeta.elem.sanitizedFor && joinedMeta.elem.sanitizedFor.size > 0)
         ? joinedMeta.elem.sanitizedFor
         : null;
+      const tvMaxLen = tv.strPattern
+        ? (typeof tv.strPattern.exactLength === 'number' ? tv.strPattern.exactLength
+          : (typeof tv.strPattern.maxLength === 'number' ? tv.strPattern.maxLength : null))
+        : null;
+      const limUndef = !limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined);
+      const limPosInt = (!limUndef && limArg.kind === D.V.CONCRETE && typeof limArg.value === 'number' && (limArg.value >>> 0) >= 1)
+        ? (limArg.value >>> 0) : null;
+      const sepNonEmpty = !!(sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' && sepArg.value.length > 0);
+      const splitMaxPieces = (sepNonEmpty && tvMaxLen !== null && (limUndef || limPosInt !== null))
+        ? Math.min(Math.floor(tvMaxLen / sepArg.value.length) + 1, limPosInt !== null ? limPosInt : Infinity)
+        : null;
+      const addShortKeyExcl = (san) => {
+        if (tvMaxLen === null || tvMaxLen >= 11) return san;
+        const s = san ? new Set(san) : new Set();
+        if (tvMaxLen < 9) { s.add('!__proto__'); s.add('!prototype'); }
+        if (tvMaxLen < 11) s.add('!constructor');
+        return D.freezeSet(s);
+      };
       // ECMA-262 §22.1.3.23: when concrete non-empty separator provably cannot
-      // occur anywhere in `tv` (e.g. `"k=" + encodeURIComponent(x)` split on `'&'`)
-      // and `limit` is omitted or >= 1, `split` returns the exact 1-element array `[tv]`.
-      if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
-          sepArg.value.length > 0 &&
-          (!limArg || (limArg.kind === D.V.CONCRETE && (limArg.value === undefined || (typeof limArg.value === 'number' && (limArg.value >>> 0) >= 1)))) &&
-          tv.formula && astCannotContainSubstr(SMT.astOf(tv.formula), sepArg.value)) {
+      // occur anywhere in `tv` (e.g. `tv.length < sep.length`, or
+      // `"k=" + encodeURIComponent(x)` split on `'&'`) and `limit` is omitted
+      // or >= 1, `split` returns the exact 1-element array `[tv]`.
+      if (sepNonEmpty && (limUndef || limPosInt !== null) &&
+          ((tvMaxLen !== null && tvMaxLen < sepArg.value.length) ||
+           (tv.formula && astCannotContainSubstr(SMT.astOf(tv.formula), sepArg.value)))) {
         const res = allocArrayFromValues(ctx, state, instr, 'spl', [tv], 1, loc);
         return { state: res.state, value: res.ref };
       }
-      if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
-          sepArg.value.length > 0 && tv.formula && tv.formula.expr &&
+      if (sepNonEmpty && tv.formula && tv.formula.expr &&
           tv.labels && tv.labels.size > 0) {
         const splitRootName = '__split_' + instr._id;
         const firstLabel = Array.from(tv.labels)[0] || 'url';
@@ -1000,9 +1038,12 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           splitSourceSorts: tv.formula.sorts || Object.create(null),
           fnId: ctx.currentFn ? ctx.currentFn.id : null,
         };
+        const pieceCount = splitMaxPieces !== null
+          ? Math.min(BOUNDS.SPLIT_SYMBOLIC_PIECES, splitMaxPieces)
+          : BOUNDS.SPLIT_SYMBOLIC_PIECES;
         const elems = [];
         const maybeAbsent = [];
-        for (let i = 0; i < BOUNDS.SPLIT_SYMBOLIC_PIECES; i++) {
+        for (let i = 0; i < pieceCount; i++) {
           const childSym = allocChildSym(
             ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
             { splitIndex: i, splitSep: sepArg.value }
@@ -1010,19 +1051,27 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
           let evSan = TF.propagate('substring', TF.factsOfValue(tv));
           if (joinedElemSan) evSan = TF.unionFacts(joinedElemSan, evSan);
+          evSan = addShortKeyExcl(evSan);
           ev = D.withSanitizedFor(ev, evSan);
+          if (tvMaxLen !== null) {
+            ev = Object.freeze(Object.assign({}, ev, {
+              strPattern: Object.freeze({ prefix: '', suffix: '', maxLength: tvMaxLen }),
+            }));
+          }
           elems.push(ev);
           if (i >= 1) maybeAbsent.push(String(i));
         }
-        const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, null, loc);
+        const splitOpts = (limUndef || limPosInt !== null)
+          ? { lengthVal: D.interval(1, splitMaxPieces !== null ? splitMaxPieces : Infinity, loc, undefined, true), denseUpToLength: true }
+          : { denseUpToLength: true };
+        const res = allocArrayFromValues(ctx, state, instr, 'spl', elems, null, loc, splitOpts);
         state = res.state;
         // Pieces 1..N-1 may be absent if `sep` occurs fewer than `i` times;
         // record unmutated split provenance (when no `limit` arg is present) so
         // `str.split(needle).join(repl)` folds soundly to `SMT.mkReplaceAll`.
         const sc = D.overlayGet(state.heap, res.ref.objId);
         if (sc) {
-          const noLimit = !limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined);
-          const mapUpd = noLimit ? { meta: { splitSource: tv, splitSep: sepArg } } : null;
+          const mapUpd = limUndef ? { meta: { splitSource: tv, splitSep: sepArg } } : null;
           const extra = maybeAbsent.length > 0 ? { maybeAbsentFields: D.freezeSet(maybeAbsent) } : null;
           state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, mapUpd, extra), false);
         }
@@ -1032,10 +1081,15 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         let elemVal = D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
         let subFacts = TF.propagate('substring', TF.factsOfValue(tv) || tv.sanitizedFor);
         if (joinedElemSan) subFacts = TF.unionFacts(joinedElemSan, subFacts);
+        if (tvMaxLen !== null) subFacts = addShortKeyExcl(subFacts);
         if (subFacts) elemVal = D.withSanitizedFor(elemVal, subFacts);
         if (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value === '') {
           elemVal = Object.freeze(Object.assign({}, elemVal, {
             strPattern: Object.freeze({ prefix: '', suffix: '', exactLength: 1 }),
+          }));
+        } else if (tvMaxLen !== null) {
+          elemVal = Object.freeze(Object.assign({}, elemVal, {
+            strPattern: Object.freeze({ prefix: '', suffix: '', maxLength: tvMaxLen }),
           }));
         }
         if (sepReValue) {
@@ -1044,10 +1098,12 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
           }
         }
-        const res = allocArrayFromValues(ctx, state, instr, 'spl', [elemVal], null, loc);
+        const splitOpts = (sepNonEmpty && (limUndef || limPosInt !== null))
+          ? { lengthVal: D.interval(1, splitMaxPieces !== null ? splitMaxPieces : Infinity, loc, undefined, true), anyElem: elemVal, denseUpToLength: true }
+          : { anyElem: elemVal, denseUpToLength: true };
+        const res = allocArrayFromValues(ctx, state, instr, 'spl', [elemVal], null, loc, splitOpts);
         state = res.state;
-        if (sepArg && sepArg.kind === D.V.CONCRETE && typeof sepArg.value === 'string' &&
-            sepArg.value.length > 0 && (!limArg || (limArg.kind === D.V.CONCRETE && limArg.value === undefined))) {
+        if (sepNonEmpty && limUndef) {
           const sc = D.overlayGet(state.heap, res.ref.objId);
           if (sc) {
             state = replaceHeapCell(state, res.ref.objId, D.cellPatchMaps(sc, {

@@ -372,9 +372,86 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   //    objects retain precise computed-index refinements.
   const ovs = disjunctVariants(objVal);
   if (ovs.length === 0) return null;
+  let hasUncoverableWriteJsonOrProto = false;
+  if (forWrite) {
+    for (let oi = 0; oi < ovs.length; oi++) {
+      const wv = ovs[oi];
+      if (wv && wv.kind === V.OPAQUE && wv.jsonOrProto && !wv.jsonDecoded && !wv.domCell &&
+          !((wv.typeName === 'Object' || wv.typeName === 'Array') && !(wv.typeNames && wv.typeNames.size > 1))) {
+        hasUncoverableWriteJsonOrProto = true;
+        break;
+      }
+    }
+  }
+  const isProtoOpaqueSafe = (cell) => {
+    if (!cell.protoUnknown) return true;
+    const po = cellMeta(cell, 'protoOpaque');
+    if (!po || po.kind === V.BOTTOM) return false;
+    const pvs = disjunctVariants(po);
+    for (let pi = 0; pi < pvs.length; pi++) {
+      const pv = pvs[pi];
+      if (!pv || pv.kind === V.BOTTOM) continue;
+      if (pv.kind === V.CONCRETE && (pv.value === null || typeof pv.value !== 'object' && typeof pv.value !== 'function')) continue;
+      if (pv.kind === V.OPAQUE && (pv.jsonDecoded || pv.noStringProto)) continue;
+      if (pv.kind === V.OBJECT && (pv.objId === 'builtin:Object.prototype' || pv.objId === 'builtin:Array.prototype' ||
+          pv.objId === 'builtin:Number.prototype' || pv.objId === 'builtin:Boolean.prototype')) continue;
+      return false;
+    }
+    return true;
+  };
+  const hasExoticJsonOrProtoCell = () => {
+    const ids = ctx && ctx.opaque && ctx.opaque.jsonOrProtoEscapedObjIds;
+    if (ids && ids.size > 0) {
+      for (const eid of ids) {
+        const ec = overlayGet(state.heap, eid);
+        if (!ec) continue;
+        noteAuxMetaRead(state.heap, eid, AUX_META_HAS_NON_WRITABLE);
+        if (ec.kind === 'String' || ec.frozen || cellHasNonWritable(ec) || ec.sealed || ec.nonExtensible ||
+            !isProtoOpaqueSafe(ec) ||
+            cellProtos(ec).some(p => p === 'builtin:String.prototype' || p === 'builtin:Function.prototype')) {
+          return true;
+        }
+      }
+    }
+    // Also verify no frozen/non-writable/exotic cell escaped via fields written
+    // onto standard prototypes (which bypass `noteOpaquePropWrite`).
+    const stdProtos = [
+      'builtin:Object.prototype', 'builtin:Array.prototype',
+      'builtin:Boolean.prototype', 'builtin:Number.prototype', 'builtin:String.prototype',
+    ];
+    for (let pi = 0; pi < stdProtos.length; pi++) {
+      const pc = overlayGet(state.heap, stdProtos[pi]);
+      if (!pc) continue;
+      const checkValCell = (v) => {
+        if (!v || v.kind === V.BOTTOM) return false;
+        const vs = disjunctVariants(v);
+        for (let vi = 0; vi < vs.length; vi++) {
+          const vv = vs[vi];
+          if (!vv || vv.kind !== V.OBJECT || !vv.objId || vv.objId.startsWith('builtin:')) continue;
+          const fc = overlayGet(state.heap, vv.objId);
+          if (!fc) return true;
+          noteAuxMetaRead(state.heap, vv.objId, AUX_META_HAS_NON_WRITABLE);
+          if (fc.kind === 'String' || fc.kind === 'Proxy' || fc.frozen || cellHasNonWritable(fc) ||
+              fc.sealed || fc.nonExtensible || !isProtoOpaqueSafe(fc) || cellHasAccessors(fc) ||
+              cellProtos(fc).some(p => p === 'builtin:String.prototype' || p === 'builtin:Function.prototype')) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (checkValCell(cellMeta(pc, 'any')) || checkValCell(cellMeta(pc, 'computedWrite'))) return true;
+      if (pc.fields) {
+        for (const fk in pc.fields) {
+          if (checkValCell(pc.fields[fk])) return true;
+        }
+      }
+    }
+    return false;
+  };
   const coveredObjIds = [];
   const extraProtoObjIds = [];
   let hasArray = false;
+  let hasStringProto = false;
   let preservedPrimWrite = false;
   let uncoveredCount = 0;
   for (let i = 0; i < ovs.length; i++) {
@@ -480,24 +557,41 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         continue;
       }
     }
-    // ECMA-262 §10.1.8 OrdinaryGet on a standard intrinsic prototype
-    // (`Function.prototype[k]`, `String.prototype[k]`, ...) with a primitive key
-    // is deterministic while no analysed code installed accessors / a Proxy /
-    // a non-standard [[Prototype]] on it or on %Object.prototype%. The only
-    // intrinsic accessor on these chains (Annex B `__proto__`) returns
-    // [[GetPrototypeOf]] — itself tracked by the cell — so pure reads are
-    // referentially transparent; writes to the cell invalidate via `objIds`.
-    // `Object.defineProperty(proto, k, { value: v })` (`defineOwnOnly`) on these
-    // ordinary objects either throws (non-configurable / non-extensible) or
-    // leaves own data property `k === v` (§10.1.6.3) — except %Array.prototype%
-    // "length", whose ArraySetLength coerces the value (§10.4.2.4).
-    if ((!forWrite || defineOwnOnly) && ov.kind === V.OBJECT && typeof ov.objId === 'string' &&
+    // ECMA-262 §10.1.8 / §10.1.9.1: OrdinaryGet and OrdinarySet on standard
+    // intrinsic prototypes (`Object.prototype`, `Array.prototype`,
+    // `Boolean.prototype`, `Number.prototype`, `String.prototype`,
+    // `Function.prototype`) with a primitive key are deterministic while no
+    // analysed code installed accessors / a Proxy / non-standard [[Prototype]]
+    // (or non-writable/non-extensible flags on write).
+    // - On non-`defineOwnOnly` write, `Function.prototype` is excluded due to
+    //   non-writable `length`/`name`; `Object.prototype` excludes `__proto__`
+    //   (immutable prototype exotic object §10.4.7.1); `Array.prototype` tracks
+    //   `hasArray` (§10.4.2.4); `String.prototype` tracks `hasStringProto`
+    //   (non-writable `length: 0` §10.4.3).
+    // - `Object.defineProperty(proto, k, { value: v })` (`defineOwnOnly`) on these
+    //   ordinary objects either throws or leaves own data property `k === v`
+    //   (§10.1.6.3) — except %Array.prototype% "length".
+    if (ov.kind === V.OBJECT && typeof ov.objId === 'string' &&
         STD_INTRINSIC_PROTO_IDS.has(ov.objId) &&
-        !(forWrite && keyMayBeLength && ov.objId === 'builtin:Array.prototype')) {
+        !(forWrite && defineOwnOnly && keyMayBeLength && ov.objId === 'builtin:Array.prototype') &&
+        !(forWrite && !defineOwnOnly && (
+          ov.objId === 'builtin:Function.prototype' ||
+          (keyMayBeProto && ov.objId === 'builtin:Object.prototype')
+        ))) {
       const ipc = overlayGet(state.heap, ov.objId);
-      const ipcBad = !!(ipc && (ipc.kind === 'Proxy' || cellHasAccessors(ipc) || ipc.protoUnknown ||
-        cellProtos(ipc).some(p => p !== null && p !== 'builtin:Object.prototype')));
+      if (forWrite && !defineOwnOnly) {
+        noteAuxMetaRead(state.heap, ov.objId, AUX_META_HAS_NON_WRITABLE);
+      }
+      const ipcBad = !!(ipc && (
+        ipc.kind === 'Proxy' || cellHasAccessors(ipc) || ipc.protoUnknown ||
+        cellProtos(ipc).some(p => p !== null && p !== 'builtin:Object.prototype') ||
+        (forWrite && !defineOwnOnly && (cellHasNonWritable(ipc) || ipc.sealed || ipc.nonExtensible))
+      ));
       if (!ipcBad) {
+        if (forWrite && !defineOwnOnly) {
+          if (ov.objId === 'builtin:Array.prototype') hasArray = true;
+          if (ov.objId === 'builtin:String.prototype') hasStringProto = true;
+        }
         if (coveredObjIds.indexOf(ov.objId) === -1) coveredObjIds.push(ov.objId);
         continue;
       }
@@ -511,10 +605,12 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     // non-writable properties, or non-standard [[Prototype]] (checked above;
     // both are in `objIds`), (b) no analysed code installed accessors /
     // non-extensibility / non-writable descriptors / custom prototypes on an
-    // opaque object (`ctx.opaque.metaMutated`), and (c) no subsequent opaque
-    // mutation occurred (`dropOpaqueDynIdx`). When `!ov.typeName && !ov.objectOrNull`,
-    // `ov` may also be a JSON primitive (strict-mode throws; sloppy-mode no-op
-    // preserving `prevDynVal`), handled identically to `prim:<Prim>`.
+    // opaque object (`ctx.opaque.metaMutated` / `integrityMutated`), and (c) no
+    // subsequent opaque mutation occurred (`dropOpaqueDynIdx`). Similarly, an
+    // Object/Array-typed `jsonOrProto` receiver on `!keyMayBeProto` write can
+    // only be a plain JSON Object/Array or a standard object-typed intrinsic
+    // prototype (`Object/Array/Boolean/Number/String.prototype`, all writable
+    // except `Array.length` and `String.prototype.length === 0`).
     const isJsonCoveredType = (v, allowFn) => {
       if (v.typeNames && v.typeNames.size > 1) {
         for (const tn of v.typeNames) {
@@ -525,13 +621,46 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       return !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
         (allowFn && v.typeName === 'Function');
     };
-    if (ov.kind === V.OPAQUE && (ov.jsonDecoded || (!forWrite && ov.jsonOrProto)) && !ov.domCell &&
+    const isWriteJsonOrProtoObj = !!(
+      forWrite && !defineOwnOnly && ov.jsonOrProto && !ov.jsonDecoded &&
+      !hasUncoverableWriteJsonOrProto && !keyMayBeProto &&
+      (ov.typeName === 'Object' || ov.typeName === 'Array') &&
+      !(ov.typeNames && ov.typeNames.size > 1) &&
+      !(ctx && (ctx.opaque.jsonOrProtoMutated || ctx.opaque.integrityMutated))
+    );
+    if (ov.kind === V.OPAQUE && (ov.jsonDecoded || (!forWrite && ov.jsonOrProto) || isWriteJsonOrProtoObj) &&
+        !ov.domCell &&
         isJsonCoveredType(ov, !forWrite && !!ov.jsonOrProto) &&
-        !(ctx && ctx.opaque.metaMutated)) {
+        !(ctx && ctx.opaque.metaMutated) &&
+        !(forWrite && !defineOwnOnly && ctx && ctx.opaque.integrityMutated)) {
       const mayBePrimJson = !ov.typeName && !(ov.typeNames && ov.typeNames.size > 0) && !ov.objectOrNull;
       let canCoverJson = !forWrite || !mayBePrimJson ||
         (prevDynVal && Array.isArray(prevCoveredObjIds) && prevCoveredObjIds.indexOf(OPAQUE_JSON_COV_ID) !== -1);
-      if (canCoverJson && (!forWrite && ov.jsonOrProto)) {
+      if (canCoverJson && isWriteJsonOrProtoObj) {
+        if (hasExoticJsonOrProtoCell()) {
+          canCoverJson = false;
+        } else {
+          const jpwProtos = (ov.noStringProto && !(ctx && ctx.opaque.jsonOrProtoExoticWritten))
+            ? ['builtin:Boolean.prototype', 'builtin:Number.prototype']
+            : ['builtin:Boolean.prototype', 'builtin:Number.prototype', 'builtin:String.prototype'];
+          for (let ji = 0; ji < jpwProtos.length; ji++) {
+            const jid = jpwProtos[ji];
+            const jc = overlayGet(state.heap, jid);
+            noteAuxMetaRead(state.heap, jid, AUX_META_HAS_NON_WRITABLE);
+            if (cellHasAccessors(jc) ||
+                (jc && (jc.kind === 'Proxy' || jc.protoUnknown || cellHasNonWritable(jc) ||
+                  jc.sealed || jc.nonExtensible ||
+                  cellProtos(jc).some(p => p !== null && p !== 'builtin:Object.prototype')))) {
+              canCoverJson = false;
+              break;
+            }
+            if (extraProtoObjIds.indexOf(jid) === -1) extraProtoObjIds.push(jid);
+          }
+          if (canCoverJson && extraProtoObjIds.indexOf('dom:__untracked_writes__') === -1) {
+            extraProtoObjIds.push('dom:__untracked_writes__');
+          }
+        }
+      } else if (canCoverJson && (!forWrite && ov.jsonOrProto)) {
         // ECMA-262 §10.1.8: `jsonOrProto` values are either JSON values or
         // intrinsic values reachable from `%Object.prototype%`/`%Array.prototype%`
         // (`Object.prototype`, `Array.prototype`, `Object`, `Array`,
@@ -577,7 +706,14 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         const covId = ov.jsonDecoded ? OPAQUE_JSON_COV_ID : OPAQUE_JSON_OR_PROTO_COV_ID;
         if (coveredObjIds.indexOf(covId) === -1) coveredObjIds.push(covId);
         if (extraProtoObjIds.indexOf('builtin:Array.prototype') === -1) extraProtoObjIds.push('builtin:Array.prototype');
+        if (forWrite && !defineOwnOnly && extraProtoObjIds.indexOf('@opaqueWrite') === -1) {
+          extraProtoObjIds.push('@opaqueWrite');
+        }
         if (!ov.notArray && (!(ov.typeNames && ov.typeNames.size > 1) || ov.typeNames.has('Array'))) hasArray = true;
+        if (isWriteJsonOrProtoObj && ov.typeName === 'Object' &&
+            !(ov.noStringProto && !(ctx && ctx.opaque.jsonOrProtoExoticWritten))) {
+          hasStringProto = true;
+        }
         if (forWrite && mayBePrimJson) preservedPrimWrite = true;
         continue;
       }
@@ -790,10 +926,10 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   let storeVal = writeVal;
   if (forWrite) {
     if (!writeVal || writeVal.kind === V.BOTTOM) return null;
-    if (hasArray && keyMayBeLength && prevDynVal && valueCannotBeNumber(prevDynVal)) {
-      // ECMA-262 §10.4.2.4: `Array.length` is always a number; a prior non-number
-      // refinement on the same `(obj, key)` proves `(obj is Array && key === "length")`
-      // is impossible on this path.
+    if ((hasArray || hasStringProto) && keyMayBeLength && prevDynVal && valueCannotBeNumber(prevDynVal)) {
+      // ECMA-262 §10.4.2.4 / §10.4.3: `Array.length` and `String.prototype.length`
+      // are always numbers; a prior non-number refinement on the same `(obj, key)`
+      // proves `(obj is Array/String.prototype && key === "length")` is impossible.
       keyMayBeLength = false;
     }
     if (!defineOwnOnly && keyMayBeProto) {
@@ -811,6 +947,11 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
       // other keys/receivers it stores `writeVal`. Joining `Interval(0, 0xFFFFFFFF)`
       // soundly bounds the post-write read without dropping `dynIdx`.
       storeVal = join(writeVal, interval(0, 0xFFFFFFFF, writeVal.provenance, writeVal.labels, true), ctx ? ctx.typeDB : null);
+    }
+    if (hasStringProto && keyMayBeLength) {
+      // ECMA-262 §10.4.3 / §22.1.3: `String.prototype.length` is non-writable 0
+      // (strict mode throws TypeError; sloppy mode leaves 0 unchanged).
+      storeVal = join(storeVal, concrete(0, 'number', writeVal.provenance, writeVal.labels), ctx ? ctx.typeDB : null);
     }
     if (preservedPrimWrite && prevDynVal) {
       storeVal = join(storeVal, prevDynVal, ctx ? ctx.typeDB : null);

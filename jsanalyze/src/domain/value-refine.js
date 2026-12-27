@@ -323,6 +323,7 @@ function refineByTypeCore(value, typeStr, db, negated) {
       if (kept.every(isPrimitiveTypeName)) {
         if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
         if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+        if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
         if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
       }
       return kept.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), kept);
@@ -346,6 +347,7 @@ function refineByTypeCore(value, typeStr, db, negated) {
         const copy = Object.assign({}, value, { typeName: names[0] });
         if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
         if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+        if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
         return names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names);
       }
     }
@@ -368,6 +370,7 @@ function refineByTypeCore(value, typeStr, db, negated) {
           const copy = Object.assign({}, value, { typeName: names[0] });
           if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
           if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+          if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
           if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
           parts.push(names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names));
         }
@@ -406,6 +409,7 @@ function refineByTypeCore(value, typeStr, db, negated) {
         const copy = Object.assign({}, value, { typeName: typedName });
         if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
         if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+        if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
         if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
         return Object.freeze(copy);
       }

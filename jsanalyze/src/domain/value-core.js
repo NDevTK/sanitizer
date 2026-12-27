@@ -683,6 +683,12 @@ function cmpVariantKeys(a, b) {
     const fa = a.functionId;
     const fb = b.functionId;
     return fa === fb ? 0 : (fa < fb ? -1 : 1);
+  } else if (ka === V.CONCRETE) {
+    if (Object.is(a.value, b.value) && (a.typeName || '') === (b.typeName || '')) return 0;
+  } else if (ka === V.INTERVAL) {
+    if (a.lo === b.lo && a.hi === b.hi) return 0;
+  } else if (ka === V.BOUND_METHOD) {
+    if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) return 0;
   }
   const sa = variantKey(a);
   const sb = variantKey(b);
@@ -890,7 +896,7 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
         ? (v.jsonDepth
           ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
           : ':JD')
-        : (v.jsonOrProto ? ':JP' : '');
+        : (v.jsonOrProto ? (v.noStringProto ? ':JPN' : ':JP') : '');
       const nnPart = v.notNull ? ':NN' : '';
       const oonPart = v.objectOrNull ? ':OON' : '';
       const naPart = v.notArray ? ':NA' : '';
@@ -1034,7 +1040,7 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
         ? (v.jsonDepth
           ? (v.jsonDepth.lo === v.jsonDepth.hi ? ':JD' + v.jsonDepth.lo : ':JD' + v.jsonDepth.lo + '..' + v.jsonDepth.hi)
           : ':JD')
-        : (v.jsonOrProto ? ':JP' : '');
+        : (v.jsonOrProto ? (v.noStringProto ? ':JPN' : ':JP') : '');
       const nnPart = v.notNull ? ':NN' : '';
       const oonPart = v.objectOrNull ? ':OON' : '';
       const naPart = v.notArray ? ':NA' : '';

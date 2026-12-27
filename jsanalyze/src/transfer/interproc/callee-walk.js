@@ -193,8 +193,10 @@ function runCalleeWalkAndFixpoint(args) {
       opaqueJsonPropDeleted: !!ctx.opaque.jsonPropDeleted,
       opaqueJsonPropDeletedEpoch: ctx.opaque.jsonPropDeletedEpoch || 0,
       opaqueJsonProp: !!ctx.opaque.jsonPropMutated,
+      opaqueJsonPropCallable: !!ctx.opaque.jsonPropCallableWritten,
       opaqueJsonTree: !!ctx.opaque.jsonTreeMutated,
       opaqueJsonOrProto: !!ctx.opaque.jsonOrProtoMutated,
+      opaqueJsonOrProtoExotic: !!ctx.opaque.jsonOrProtoExoticWritten,
       jsonEscSize: ctx.opaque.jsonEscapedObjIds ? ctx.opaque.jsonEscapedObjIds.size : 0,
       jsonProtoEscSize: ctx.opaque.jsonOrProtoEscapedObjIds ? ctx.opaque.jsonOrProtoEscapedObjIds.size : 0,
       skSize: ctx.alloc.seenSingletonKeyIds ? ctx.alloc.seenSingletonKeyIds.size : 0,
@@ -711,6 +713,16 @@ function runCalleeWalkAndFixpoint(args) {
             patched.exitVariantReturns = nEvR;
           }
         }
+        if (calleeReadLog && calleeReadLog._uwWrites && calleeReadLog._uwWrites.size > 0) {
+          for (const [bk, info] of calleeReadLog._uwWrites) {
+            if (!info) continue;
+            const nv = info.val ? remapValIdInVal(info.val, null, mintedVidPrefix) : info.val;
+            const nk = info.keyMeta ? remapValIdInVal(info.keyMeta, null, mintedVidPrefix) : info.keyMeta;
+            if (nv !== info.val || nk !== info.keyMeta) {
+              calleeReadLog._uwWrites.set(bk, { val: nv, keyMeta: nk });
+            }
+          }
+        }
         if (patched) res = patched;
       }
       if (ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.size > 0 && res) {
@@ -731,7 +743,8 @@ function runCalleeWalkAndFixpoint(args) {
             callerRecencyPreHeap: savedCallFrame.recencyPreHeap,
             callerRecencyAllocs: savedCallFrame.recencyAllocs,
             hoistedOut,
-          } : null
+            calleeReadLog,
+          } : { calleeReadLog }
         );
         if (hoistedOut && hoistedOut.size > 0) {
           if (!savedCallFrame.recencyAllocs) savedCallFrame.recencyAllocs = new Map();
@@ -1239,6 +1252,16 @@ function runCalleeWalkAndFixpoint(args) {
         if (nrv !== rv) {
           if (!nextEvRets) nextEvRets = calleeResult.exitVariantReturns.slice();
           nextEvRets[vi] = nrv;
+        }
+      }
+    }
+    if (calleeReadLog && calleeReadLog._uwWrites && calleeReadLog._uwWrites.size > 0) {
+      for (const [bk, info] of calleeReadLog._uwWrites) {
+        if (!info) continue;
+        const nv = info.val ? remapValKeyOwners(info.val, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt) : info.val;
+        const nk = info.keyMeta ? remapValKeyOwners(info.keyMeta, calleeToCanon, calleeActPrefix, canonHit, storeSeOpt) : info.keyMeta;
+        if (nv !== info.val || nk !== info.keyMeta) {
+          calleeReadLog._uwWrites.set(bk, { val: nv, keyMeta: nk });
         }
       }
     }

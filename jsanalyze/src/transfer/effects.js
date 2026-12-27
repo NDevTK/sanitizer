@@ -741,8 +741,7 @@ const _EMPTY_EPOCH_SNAP = Object.freeze({
   hasPromiseBoxes: false,
   flowEmitCount: 0,
   builtinProtoTouched: false,
-  opaqueMetaMutated: false,
-  opaqueNonEnumMutated: false,
+  opaqueBits: 0,
   jobInvalidatedKey: '',
   tamperedMethodsKey: '',
   _tagBase: '',
@@ -758,11 +757,21 @@ function snapshotEpochs(ctx) {
   const promiseEpoch = hasPromiseBoxes ? ((ctx.epochs && ctx.epochs.promise) || 0) : 0;
   const flowEmitCount = (ctx.epochs && ctx.epochs.flowEmit) || 0;
   const builtinProtoTouched = !!(ctx.tamper && ctx.tamper.builtinProtoTouched);
-  const opaqueMetaMutated = !!(ctx.opaque && ctx.opaque.metaMutated);
-  const opaqueNonEnumMutated = !!(ctx.opaque && ctx.opaque.nonEnumMutated);
-  const opaqueArraySparseMutated = !!(ctx.opaque && ctx.opaque.arraySparseMutated);
-  const opaqueJsonPropDeleted = !!(ctx.opaque && ctx.opaque.jsonPropDeleted);
-  const opaqueJsonTreeMutated = !!(ctx.opaque && ctx.opaque.jsonTreeMutated);
+  const op = ctx.opaque;
+  const opaqueBits = op
+    ? ((op.metaMutated ? 1 : 0) |
+       (op.nonEnumMutated ? 2 : 0) |
+       (op.arraySparseMutated ? 4 : 0) |
+       (op.jsonPropDeleted ? 8 : 0) |
+       (op.jsonTreeMutated ? 16 : 0) |
+       (op.integrityMutated ? 32 : 0) |
+       (op.jsonPropMutated ? 64 : 0) |
+       (op.jsonPropCallableWritten ? 128 : 0) |
+       (op.jsonOrProtoMutated ? 256 : 0) |
+       (op.jsonOrProtoExoticWritten ? 512 : 0) |
+       (op.toStringTagMutated ? 1024 : 0) |
+       (op.arrayNonIdxMutated ? 2048 : 0))
+    : 0;
   const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
   const tmRef = (ctx.tamper && ctx.tamper.methodNames) || null;
@@ -776,11 +785,7 @@ function snapshotEpochs(ctx) {
       rec.hasPromiseBoxes === hasPromiseBoxes &&
       rec.flowEmitCount === flowEmitCount &&
       rec.builtinProtoTouched === builtinProtoTouched &&
-      rec.opaqueMetaMutated === opaqueMetaMutated &&
-      rec.opaqueNonEnumMutated === opaqueNonEnumMutated &&
-      rec.opaqueArraySparseMutated === opaqueArraySparseMutated &&
-      rec.opaqueJsonPropDeleted === opaqueJsonPropDeleted &&
-      rec.opaqueJsonTreeMutated === opaqueJsonTreeMutated &&
+      rec.opaqueBits === opaqueBits &&
       rec.jiRef === jiRef &&
       rec.jiSize === jiSize &&
       rec.tmRef === tmRef &&
@@ -798,11 +803,7 @@ function snapshotEpochs(ctx) {
     (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
-    (opaqueMetaMutated ? '|om=1' : '') +
-    (opaqueNonEnumMutated ? '|one=1' : '') +
-    (opaqueArraySparseMutated ? '|oas=1' : '') +
-    (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
-    (opaqueJsonTreeMutated ? '|ojt=1' : '');
+    (opaqueBits ? '|ob=' + opaqueBits : '');
   const tagMc = mutCount
     ? ((hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
         (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
@@ -810,11 +811,7 @@ function snapshotEpochs(ctx) {
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
         (builtinProtoTouched ? '|bp=1' : '') +
-        (opaqueMetaMutated ? '|om=1' : '') +
-        (opaqueNonEnumMutated ? '|one=1' : '') +
-        (opaqueArraySparseMutated ? '|oas=1' : '') +
-        (opaqueJsonPropDeleted ? '|ojpd=1' : '') +
-        (opaqueJsonTreeMutated ? '|ojt=1' : ''))
+        (opaqueBits ? '|ob=' + opaqueBits : ''))
     : tagBase;
   const snap = Object.freeze({
     mutSeq,
@@ -824,11 +821,7 @@ function snapshotEpochs(ctx) {
     hasPromiseBoxes,
     flowEmitCount,
     builtinProtoTouched,
-    opaqueMetaMutated,
-    opaqueNonEnumMutated,
-    opaqueArraySparseMutated,
-    opaqueJsonPropDeleted,
-    opaqueJsonTreeMutated,
+    opaqueBits,
     jobInvalidatedKey,
     tamperedMethodsKey,
     _tagBase: tagBase,
@@ -837,8 +830,7 @@ function snapshotEpochs(ctx) {
   if (!rec) {
     rec = {
       mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
-      flowEmitCount, builtinProtoTouched, opaqueMetaMutated, opaqueNonEnumMutated, opaqueArraySparseMutated,
-      opaqueJsonPropDeleted, opaqueJsonTreeMutated, jiRef, jiSize, tmRef, tmSize, snap,
+      flowEmitCount, builtinProtoTouched, opaqueBits, jiRef, jiSize, tmRef, tmSize, snap,
     };
     _epochSnapCache.set(ctx, rec);
   } else {
@@ -849,11 +841,7 @@ function snapshotEpochs(ctx) {
     rec.hasPromiseBoxes = hasPromiseBoxes;
     rec.flowEmitCount = flowEmitCount;
     rec.builtinProtoTouched = builtinProtoTouched;
-    rec.opaqueMetaMutated = opaqueMetaMutated;
-    rec.opaqueNonEnumMutated = opaqueNonEnumMutated;
-    rec.opaqueArraySparseMutated = opaqueArraySparseMutated;
-    rec.opaqueJsonPropDeleted = opaqueJsonPropDeleted;
-    rec.opaqueJsonTreeMutated = opaqueJsonTreeMutated;
+    rec.opaqueBits = opaqueBits;
     rec.jiRef = jiRef;
     rec.jiSize = jiSize;
     rec.tmRef = tmRef;
@@ -871,11 +859,7 @@ function epochsChanged(before, after, opts) {
   if (before.tamperEpoch !== after.tamperEpoch) return true;
   if (before.promiseEpoch !== after.promiseEpoch) return true;
   if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
-  if (before.opaqueMetaMutated !== after.opaqueMetaMutated) return true;
-  if (before.opaqueNonEnumMutated !== after.opaqueNonEnumMutated) return true;
-  if (before.opaqueArraySparseMutated !== after.opaqueArraySparseMutated) return true;
-  if (before.opaqueJsonPropDeleted !== after.opaqueJsonPropDeleted) return true;
-  if (before.opaqueJsonTreeMutated !== after.opaqueJsonTreeMutated) return true;
+  if (before.opaqueBits !== after.opaqueBits) return true;
   if (before.jobInvalidatedKey !== after.jobInvalidatedKey) return true;
   if (before.tamperedMethodsKey !== after.tamperedMethodsKey) return true;
   if (opts && opts.includeFlows && before.flowEmitCount !== after.flowEmitCount) return true;
@@ -891,11 +875,7 @@ function epochCacheTag(ep, includeMutCount) {
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
     (ep.builtinProtoTouched ? '|bp=1' : '') +
-    (ep.opaqueMetaMutated ? '|om=1' : '') +
-    (ep.opaqueNonEnumMutated ? '|one=1' : '') +
-    (ep.opaqueArraySparseMutated ? '|oas=1' : '') +
-    (ep.opaqueJsonPropDeleted ? '|ojpd=1' : '') +
-    (ep.opaqueJsonTreeMutated ? '|ojt=1' : '');
+    (ep.opaqueBits ? '|ob=' + ep.opaqueBits : '');
 }
 
 module.exports = {

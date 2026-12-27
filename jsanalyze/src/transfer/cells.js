@@ -155,6 +155,15 @@ function createCells(deps) {
     } else {
       finalCell = tagged;
     }
+    if (finalCell === existing) {
+      if (!state.dynIdx) return state;
+      if (!state._frozen) {
+        state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, existing, finalCell, state.heap);
+        return state;
+      }
+      const nextDyn = D.invalidateDynIdxForObj(state.dynIdx, objId, existing, finalCell, state.heap);
+      return nextDyn === state.dynIdx ? state : D.deriveState(state, { dynIdx: nextDyn });
+    }
     if (!state._frozen) {
       state.heap.own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
@@ -192,6 +201,15 @@ function createCells(deps) {
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
+    if (tagged === prevCell) {
+      if (!state.dynIdx) return state;
+      if (!state._frozen) {
+        state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, tagged, state.heap);
+        return state;
+      }
+      const nextDyn = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, tagged, state.heap);
+      return nextDyn === state.dynIdx ? state : D.deriveState(state, { dynIdx: nextDyn });
+    }
     if (!state._frozen) {
       state.heap.own.set(objId, tagged);
       state.heap._ver = (state.heap._ver || 0) + 1;
@@ -221,6 +239,15 @@ function createCells(deps) {
       cell = Object.freeze(base);
     }
     const newCell = D.cellWithMap(cell, mapName, key, value, weak);
+    if (prevCell && newCell === prevCell) {
+      if (!state.dynIdx) return state;
+      if (!state._frozen) {
+        state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, newCell, state.heap);
+        return state;
+      }
+      const nextDyn = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, newCell, state.heap);
+      return nextDyn === state.dynIdx ? state : D.deriveState(state, { dynIdx: nextDyn });
+    }
     if (!state._frozen) {
       state.heap.own.set(objId, newCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
@@ -353,7 +380,7 @@ function createCells(deps) {
     if (opts && opts.denseBounded) {
       cellObj.denseBounded = true;
     }
-    if (!(arrMeta && arrMeta.hasHoles) && ((opts && opts.denseBounded) || exactLen != null)) {
+    if (!(arrMeta && arrMeta.hasHoles) && ((opts && (opts.denseBounded || opts.denseUpToLength)) || exactLen != null)) {
       cellObj.denseUpToLength = true;
     }
     const cell = Object.freeze(cellObj);

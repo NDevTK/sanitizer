@@ -185,13 +185,18 @@ function createGetIndex(deps, hooks) {
             if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
             ctx.walk.entryDynIdxHitKeys.add(dk);
           }
-          // `ctx.opaque.metaMutated` is flow-insensitive and may have been set
-          // after the entry was made: JSON-opaque coverage no longer holds.
-          if (ctx.opaque.metaMutated && dynEntry.coveredObjIds &&
-              (dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
-               dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) {
-            dynEntry = null;
-            dynKeyHit = null;
+          // `ctx.opaque.metaMutated` / `integrityMutated` / `jsonOrProtoMutated`
+          // are flow-insensitive and may have flipped after the entry was made.
+          if (dynEntry.coveredObjIds) {
+            const hasJsonCov = dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1;
+            const hasJpCov = dynEntry.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1;
+            if ((hasJsonCov || hasJpCov) && (
+                ctx.opaque.metaMutated ||
+                (hasJpCov && ctx.opaque.jsonOrProtoMutated) ||
+                (ctx.opaque.integrityMutated && dynEntry.objIds && dynEntry.objIds.indexOf('@opaqueWrite') !== -1))) {
+              dynEntry = null;
+              dynKeyHit = null;
+            }
           }
         }
         if (dynEntry) {
@@ -1124,6 +1129,10 @@ function createGetIndex(deps, hooks) {
   function indexLookupForVariant(ctx, state, obj, instr, loc, resolvedKey) {
     const key = resolvedKey !== undefined ? resolvedKey : D.getReg(state, instr.key);
     if (!obj || obj.kind === D.V.BOTTOM || !key || key.kind === D.V.BOTTOM) {
+      return D.setReg(state, instr.dest, D.bottom());
+    }
+    if (obj.kind === D.V.CONCRETE && (obj.value === null || obj.value === undefined)) {
+      state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
       return D.setReg(state, instr.dest, D.bottom());
     }
 

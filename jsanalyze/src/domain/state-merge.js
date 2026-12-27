@@ -360,7 +360,7 @@ function summarizeMergeVal(v) {
   if (v.kind === V.BOUND_METHOD) return 'BM(' + (v.ownerType || '?') + '.' + (v.methodName || '?') + ')';
   if (v.kind === V.KEY_LIST) return 'KL(' + (v.objId || '?') + ')';
   if (v.kind === V.OPAQUE) {
-    const flags = (v.jsonDecoded ? ':JD' : (v.jsonOrProto ? ':JP' : '')) +
+    const flags = (v.jsonDecoded ? ':JD' : (v.jsonOrProto ? (v.noStringProto ? ':JPN' : ':JP') : '')) +
       (v.objectOrNull ? ':ON' : '') + (v.notArray ? ':NA' : '') +
       (v.labels && v.labels.size > 0 ? ':T' : '');
     return 'O:' + (v.typeName || '?') + flags;
@@ -817,14 +817,14 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let diffPending = false;
   let diffMetaScalar = false;
   let diffThrowsMay = false;
+  if (existing.dynIdx !== incoming.dynIdx && !sameDynIdxKeys(existing.dynIdx, incoming.dynIdx)) {
+    return reject('dynIdxKeys', null);
+  }
   const pcA = normPathKeyForMerge(existing.path);
   const pcB = normPathKeyForMerge(incoming.path);
   const samePath = (pcA === pcB);
   const exThrows = existing.throws || EMPTY_THROWS;
   const inThrows = incoming.throws || EMPTY_THROWS;
-  if (existing.dynIdx !== incoming.dynIdx && !sameDynIdxKeys(existing.dynIdx, incoming.dynIdx)) {
-    return reject('dynIdxKeys', null);
-  }
   if (exThrows !== inThrows && exThrows.definite !== inThrows.definite && !samePath) {
     return reject('throwsDefinitePath', null);
   }

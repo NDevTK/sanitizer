@@ -54,9 +54,11 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
   if (rangeOps[op]) {
     const activeRangeOp = taken ? rangeOps[op].taken : rangeOps[op].notTaken;
     const stampIdxLtLenBounds = (st) => {
-      if ((activeRangeOp !== '<' && activeRangeOp !== '>') || !st.heap) return st;
-      const idxReg = activeRangeOp === '<' ? def.left : def.right;
-      const lenReg = activeRangeOp === '<' ? def.right : def.left;
+      if ((activeRangeOp !== '<' && activeRangeOp !== '<=' &&
+           activeRangeOp !== '>' && activeRangeOp !== '>=') || !st.heap) return st;
+      const isStrict = activeRangeOp === '<' || activeRangeOp === '>';
+      const idxReg = (activeRangeOp === '<' || activeRangeOp === '<=') ? def.left : def.right;
+      const lenReg = (activeRangeOp === '<' || activeRangeOp === '<=') ? def.right : def.left;
       const curIdxVal = D.getReg(st, idxReg);
       const idxRange = extractStrictNumRange(curIdxVal);
       if (!idxRange || !idxRange.isInt || idxRange.lo < 0) return st;
@@ -71,6 +73,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
       };
       let lenDef = defs.get(lenReg);
       const seenLen = new Set([lenReg]);
+      let subOffset = 0;
       while (lenDef) {
         if (lenDef.op === OP.COPY && lenDef.src != null) {
           if (seenLen.has(lenDef.src)) { lenDef = null; break; }
@@ -84,6 +87,16 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           seenLen.add(lenDef.operand);
           lenDef = defs.get(lenDef.operand);
           continue;
+        }
+        if (lenDef.op === OP.BIN_OP && lenDef.operator === '-' &&
+            lenDef.left != null && lenDef.right != null && !seenLen.has(lenDef.left)) {
+          const rhsRange = extractStrictNumRange(D.getReg(st, lenDef.right));
+          if (rhsRange && Number.isFinite(rhsRange.lo) && rhsRange.lo >= 0) {
+            subOffset += rhsRange.lo;
+            seenLen.add(lenDef.left);
+            lenDef = defs.get(lenDef.left);
+            continue;
+          }
         }
         if (lenDef.op === OP.PHI && Array.isArray(lenDef.incoming) && lenDef.incoming.length >= 2) {
           let cand = null;
@@ -103,6 +116,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         }
         break;
       }
+      if (!isStrict && subOffset < 1) return st;
       if (!lenDef || lenDef.op !== OP.GET_PROP || lenDef.propName !== 'length' || lenDef.object == null) return st;
       const arrReg = lenDef.object;
       st = refineObjectKeysArgNonEmpty(st, defs, arrReg, blocks, db, ctx);
@@ -177,7 +191,7 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         st = refineClosureCellIfRead(st, defs, idxReg, stamped);
       }
       if (singleDenseNonSummary) {
-        const effLo = idxRange.lo + 1;
+        const effLo = isStrict ? (Math.floor(idxRange.lo + subOffset) + 1) : Math.ceil(idxRange.lo + subOffset);
         const curLenRange = extractStrictNumRange(singleCell.fields.length);
         if (curLenRange && curLenRange.lo < effLo && effLo <= curLenRange.hi &&
             (singleCell.denseBounded || D.cellMeta(singleCell, 'any'))) {

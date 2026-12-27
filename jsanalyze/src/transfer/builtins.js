@@ -625,7 +625,7 @@ function createBuiltins(deps) {
     const canExpandV0 = !!(v0 && v0.kind === D.V.OPAQUE && !v0.domCell && (
       (v0.typeNames && v0.typeNames.size > 1) ||
       ((!v0.typeName || (v0.typeName === 'Object' && !v0.notArray)) && (
-        (v0.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated))) ||
+        (v0.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated || ctx.opaque.jsonPropCallableWritten))) ||
         (v0.jsonOrProto && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
       ))
     ));
@@ -687,7 +687,7 @@ function createBuiltins(deps) {
       loopVariants = coalesced.remaining;
     }
     const expandedVariants = [];
-    const jsonTypesClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated));
+    const jsonTypesClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated || ctx.opaque.jsonPropCallableWritten));
     const jsonOrProtoClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated));
     for (let li = 0; li < loopVariants.length; li++) {
       const lv = loopVariants[li];

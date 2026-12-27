@@ -12,6 +12,7 @@ const D = require('../../domain.js');
 const {
   KNOWN_BUILTIN_CTOR_PROPS,
   PRIMITIVE_OPAQUE_TYPES,
+  builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknown,
   cwKeyCouldMatchProp,
   keyDisjointFromPattern,
@@ -24,6 +25,7 @@ const {
 } = require('./helpers.js');
 const {
   nextJsonDepthForRead,
+  protoCellHasNoExoticStringProto,
   protoCellStaysInJsonClosure,
 } = require('./json-closure.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
@@ -311,7 +313,7 @@ function createGetIndexOpaque(deps, hooks) {
       return D.setReg(pair.state, instr.dest, pair.ref);
     }
     if (obj.typeName && PRIMITIVE_OPAQUE_TYPES.has(obj.typeName) &&
-        !builtinProtoHasUnknown(state, obj.typeName)) {
+        !builtinProtoHasOpaqueMeta(state, obj.typeName)) {
       const primRes = primIndexLookup(ctx, state, obj, obj.typeName, key, loc, true);
       if (primRes) return D.setReg(state, instr.dest, primRes);
     }
@@ -323,7 +325,7 @@ function createGetIndexOpaque(deps, hooks) {
         obj.typeName !== 'GlobalRegExpCtor' &&
         !(obj.labels && obj.labels.size > 0) &&
         isDefinitelyNumberVal(key) &&
-        !builtinProtoHasUnknown(state, 'Function')) {
+        !builtinProtoHasOpaqueMeta(state, 'Function')) {
       const tdCtor = dbType(ctx.typeDB, obj.typeName);
       const gc = (state.heap && tdCtor && typeof tdCtor.builtinName === 'string')
         ? D.overlayGet(state.heap, 'dom:global:' + tdCtor.builtinName) : null;
@@ -359,7 +361,8 @@ function createGetIndexOpaque(deps, hooks) {
     // (`for (const x of JSON.parse(h))`), and consult `iteratesType`
     // for typed iterables (NodeList, HTMLCollection, FileList).
     if (obj.jsonDecoded && obj.formula && obj.formula.symName &&
-        obj.labels && obj.labels.size > 0) {
+        obj.labels && obj.labels.size > 0 &&
+        !(ctx && (ctx.opaque.jsonPropMutated || ctx.opaque.jsonPropCallableWritten))) {
       const recvRefTok = (instr && instr.object != null)
         ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
         : null;
@@ -568,7 +571,19 @@ function createGetIndexOpaque(deps, hooks) {
         }
       } else if ((keyOwnOrNumShape || keyIsForInPureJson) &&
           !(ctx && ctx.opaque.jsonOrProtoMutated)) {
-        fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { jsonOrProto: true }));
+        const markNspOwn = !!(
+          (obj.jsonDecoded || ((obj.typeName === 'Object' || obj.typeName === 'Array') && obj.noStringProto)) &&
+          ((obj.typeName === 'Object' || obj.typeName === 'Array') || !keyCouldBeSpecial(key, '__proto__', '!__proto__')) &&
+          !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoExoticWritten)) &&
+          protoCellHasNoExoticStringProto(state, 'builtin:Object.prototype') &&
+          protoCellHasNoExoticStringProto(state, 'builtin:Array.prototype') &&
+          ((obj.typeName === 'Object' || obj.typeName === 'Array') && obj.jsonDecoded ? true : (
+            protoCellHasNoExoticStringProto(state, 'builtin:Boolean.prototype') &&
+            protoCellHasNoExoticStringProto(state, 'builtin:Number.prototype') &&
+            (obj.typeName ? true : protoCellHasNoExoticStringProto(state, 'builtin:String.prototype'))
+          ))
+        );
+        fallbackVal = Object.freeze(Object.assign({}, fallbackVal, markNspOwn ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
       } else {
         // ECMA-262 §25.5.1 + §10.1.8: for a clean JSON-decoded receiver with
         // a non-Symbol key and prototype cells without opaque/accessor/custom
@@ -740,7 +755,19 @@ function createGetIndexOpaque(deps, hooks) {
               protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
               protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
               protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))) {
-          fallbackVal = Object.freeze(Object.assign({}, fallbackVal, { jsonOrProto: true }));
+          const markNsp = !!(
+            (obj.jsonDecoded || ((obj.typeName === 'Object' || obj.typeName === 'Array') && obj.noStringProto)) &&
+            ((obj.typeName === 'Object' || obj.typeName === 'Array') || !keyCouldBeSpecial(key, '__proto__', '!__proto__')) &&
+            !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoExoticWritten)) &&
+            protoCellHasNoExoticStringProto(state, 'builtin:Object.prototype') &&
+            protoCellHasNoExoticStringProto(state, 'builtin:Array.prototype') &&
+            ((obj.typeName === 'Object' || obj.typeName === 'Array') && obj.jsonDecoded ? true : (
+              protoCellHasNoExoticStringProto(state, 'builtin:Boolean.prototype') &&
+              protoCellHasNoExoticStringProto(state, 'builtin:Number.prototype') &&
+              (obj.typeName ? true : protoCellHasNoExoticStringProto(state, 'builtin:String.prototype'))
+            ))
+          );
+          fallbackVal = Object.freeze(Object.assign({}, fallbackVal, markNsp ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
         }
       }
     }

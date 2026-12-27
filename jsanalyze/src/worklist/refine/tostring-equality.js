@@ -63,6 +63,32 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
     } else {
       const strFact = SPECIAL_STR_KEY_FACT_SETS.get(lit);
       if (strFact) state = addGuardFacts(state, defs, varReg, strFact);
+      // ECMA-262 §7.2.15 + §7.1.19: inside a Disjunct mixing primitives and
+      // objects, every primitive variant (e.g. Opaque('String')) already
+      // satisfies `v !== lit => ToPropertyKey(v) !== lit`, while non-primitive
+      // variants keep only `!str:<lit>` so coerced `['__proto__']` stays tracked.
+      if (refined.kind === D.V.DISJUNCT && Array.isArray(refined.variants)) {
+        const curVal = D.getReg(state, varReg);
+        if (curVal && curVal.kind === D.V.DISJUNCT) {
+          let changed = false;
+          const nextVal = D.disjunctMap(curVal, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM || !isDefinitelyPrimitiveKey(vv)) return vv;
+            if ((vv.labels && vv.labels.size > 0) ||
+                vv.kind === D.V.OPAQUE || vv.kind === D.V.TOP || vv.kind === D.V.STR_PATTERN) {
+              const merged = TF.unionFacts(specialFact, vv.sanitizedFor);
+              if (merged !== vv.sanitizedFor) {
+                changed = true;
+                return D.withSanitizedFor(vv, merged);
+              }
+            }
+            return vv;
+          });
+          if (changed) {
+            state = D.refineReg(state, varReg, nextVal);
+            state = refineClosureCellIfRead(state, defs, varReg, nextVal);
+          }
+        }
+      }
     }
   } else if (!wantEq && refined && refined.kind !== D.V.BOTTOM && (op === '===' || op === '!==') &&
       ((typeof lit === 'string' && lit.length === 1) || (typeof lit === 'number' && Number.isInteger(lit)))) {

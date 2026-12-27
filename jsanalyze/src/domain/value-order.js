@@ -395,6 +395,23 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     }
     const bvs = b.variants;
     if (bvs.length >= 8) {
+      if (b.provenance !== undefined &&
+          (a.kind === V.OBJECT || a.kind === V.CLOSURE || a.kind === V.BOUND_METHOD || a.kind === V.STR_PATTERN)) {
+        let lo = 0;
+        let hi = bvs.length - 1;
+        let match = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const mv = bvs[mid];
+          if (mv === a) { match = mv; break; }
+          const c = cmpVariantKeys(mv, a);
+          if (c === 0) { match = mv; break; }
+          if (c < 0) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        const ok = match !== null && (match === a || leq(a, match, db, _memo, ignoreAssumptions));
+        return _memo ? _pairSet(_memo, a, b, ok) : ok;
+      }
       if (a.kind === V.OBJECT) {
         const cand = _getDisjunctByObjId(b).get(a.objId);
         let ok = false;
@@ -570,7 +587,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     if (b.kind === V.KEY_LIST) return forInKeyListEqual(a.keys, b.keys) && sanitizedForLeq(a, b, db);
     if (b.kind === V.OPAQUE && (!b.typeName || b.typeName === 'Array') &&
         !b.entityId && !b.domCell && !b.globalName &&
-        !b.jsonDecoded && !b.jsonDepth && !b.notArray &&
+        !b.jsonDecoded && !b.jsonDepth && !b.notArray && !b.noStringProto &&
         !b.freshRandom && !b.freshExpando && !b.keyDerive && !b.staticDataUrl &&
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;

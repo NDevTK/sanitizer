@@ -1741,6 +1741,110 @@ const SEMANTIC_FACETS = Object.freeze({
       return false;
     },
   }),
+  // Proves a `jsonOrProto` (non-`jsonDecoded`) Opaque value cannot be
+  // `%String.prototype%`, `%Function.prototype%`, a boxed `String` exotic
+  // object, or an object inheriting from them (ECMA-262 §10.4.3 / §10.1.9.1).
+  noStringProto: Object.freeze({
+    name: 'noStringProto',
+    kind: 'custom',
+    scope: 'opaque',
+    merge(a, b) {
+      if (!((a && (a.jsonDecoded || a.jsonOrProto)) || (b && (b.jsonDecoded || b.jsonOrProto)))) return false;
+      const isNonExoticType = (tn) =>
+        tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+        tn === 'BigInt' || tn === 'Symbol' || tn === 'Array' ||
+        tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
+        tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
+        tn === 'GlobalNumber' || tn === 'GlobalBoolean' ||
+        tn === 'null' || tn === 'undefined' ||
+        tn === 'RegExp' || tn === 'Date' || tn === 'Map' || tn === 'Set' ||
+        tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Promise' || tn === 'Error';
+      const isPrimOk = (x) => x === null || x === undefined ||
+        typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
+      const ok = (v) => {
+        if (!v || v.kind === V.BOTTOM) return true;
+        if (v.kind === V.TOP || v.kind === V.KEY_LIST) return false;
+        if (v.kind === V.CONCRETE) return isPrimOk(v.value);
+        if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(isPrimOk);
+        if (v.kind === V.INTERVAL || v.kind === V.STR_PATTERN ||
+            v.kind === V.CLOSURE || v.kind === V.BOUND_METHOD) return true;
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === V.OBJECT) {
+          return v.objId === 'builtin:Object.prototype' ||
+            v.objId === 'builtin:Array.prototype' ||
+            v.objId === 'builtin:Number.prototype' ||
+            v.objId === 'builtin:Boolean.prototype';
+        }
+        if (v.kind === V.OPAQUE) {
+          if (v.jsonDecoded || v.noStringProto) return true;
+          if (v.typeName || (v.typeNames && v.typeNames.size > 0)) {
+            const tns = allTypeNames(v);
+            if (tns && tns.size > 0) {
+              for (const tn of tns) if (!isNonExoticType(tn)) return false;
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      return ok(a) && ok(b);
+    },
+    leq(a, b) {
+      if (!b || !b.noStringProto) return true;
+      const isNonExoticType = (tn) =>
+        tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+        tn === 'BigInt' || tn === 'Symbol' || tn === 'Array' ||
+        tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
+        tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
+        tn === 'GlobalNumber' || tn === 'GlobalBoolean' ||
+        tn === 'null' || tn === 'undefined' ||
+        tn === 'RegExp' || tn === 'Date' || tn === 'Map' || tn === 'Set' ||
+        tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Promise' || tn === 'Error';
+      const isPrimOk = (x) => x === null || x === undefined ||
+        typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
+      const ok = (v) => {
+        if (!v || v.kind === V.BOTTOM) return true;
+        if (v.kind === V.TOP || v.kind === V.KEY_LIST) return false;
+        if (v.kind === V.CONCRETE) return isPrimOk(v.value);
+        if (v.kind === V.ONE_OF) return Array.isArray(v.values) && v.values.every(isPrimOk);
+        if (v.kind === V.INTERVAL || v.kind === V.STR_PATTERN ||
+            v.kind === V.CLOSURE || v.kind === V.BOUND_METHOD) return true;
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === V.OBJECT) {
+          return v.objId === 'builtin:Object.prototype' ||
+            v.objId === 'builtin:Array.prototype' ||
+            v.objId === 'builtin:Number.prototype' ||
+            v.objId === 'builtin:Boolean.prototype';
+        }
+        if (v.kind === V.OPAQUE) {
+          if (v.jsonDecoded || v.noStringProto) return true;
+          if (v.typeName || (v.typeNames && v.typeNames.size > 0)) {
+            const tns = allTypeNames(v);
+            if (tns && tns.size > 0) {
+              for (const tn of tns) if (!isNonExoticType(tn)) return false;
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      return ok(a);
+    },
+    attach(out, val) {
+      if (val && out.kind === V.OPAQUE && !out.jsonDecoded &&
+          (!out.typeName || out.typeName === 'Object' || out.typeName === 'Array' ||
+           (out.typeNames && (out.typeNames.has('Object') || out.typeNames.has('Array'))))) {
+        if (out.noStringProto === true) return false;
+        out.noStringProto = true;
+        return true;
+      }
+      if (Object.prototype.hasOwnProperty.call(out, 'noStringProto')) {
+        delete out.noStringProto;
+        return true;
+      }
+      return false;
+    },
+  }),
   // Non-null proof for untyped Opaque values (e.g. from `x !== null`,
   // `x != null`, `if (x)`, or `typeof x !== "object"`). Canonicalized to
   // `V.OPAQUE && !out.typeName` since typed Opaque and other kinds are already
@@ -2893,6 +2997,14 @@ function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
   if (out.jsonDecoded && out.jsonOrProto) {
     out.jsonOrProto = false;
   }
+  if (!Object.prototype.hasOwnProperty.call(out, 'noStringProto') &&
+      out.jsonOrProto && !out.jsonDecoded &&
+      ((a && (a.jsonDecoded || a.noStringProto)) || (b && (b.jsonDecoded || b.noStringProto)))) {
+    out.noStringProto = SEMANTIC_FACETS.noStringProto.merge(a, b, m, db, joinValFn);
+  }
+  if ((out.jsonDecoded || !out.jsonOrProto) && out.noStringProto) {
+    out.noStringProto = false;
+  }
   if (!out.jsonDecoded && Object.prototype.hasOwnProperty.call(out, 'jsonDepth')) {
     out.jsonDepth = null;
   }
@@ -2958,6 +3070,7 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
     if (b.jsonDepth && !SEMANTIC_FACETS.jsonDepth.leq(a, b)) return false;
     if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
+    if (b.noStringProto && !SEMANTIC_FACETS.noStringProto.leq(a, b)) return false;
     if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
     if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
     if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;

@@ -25,7 +25,10 @@ const {
 const {
   cellHasCustomProtoForMeta,
   noteOpaquePropWrite,
+  protoCellHasNoExoticStringProto,
   protoCellStaysInJsonClosure,
+  valueMayBeCallable,
+  valueMayContainExoticStringProto,
   valueStaysInJsonClosure,
   verifyJsonEscapedHeapCells,
 } = require('./props/json-closure.js');
@@ -1038,7 +1041,16 @@ function createProps(deps) {
         protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
         protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
         protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)) {
-      return Object.freeze(Object.assign({}, base, { jsonOrProto: true }));
+      const markNspPo = !!(
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoExoticWritten)) &&
+        !valueMayBeCallable(state, po) &&
+        !valueMayContainExoticStringProto(state, po) &&
+        protoCellHasNoExoticStringProto(state, 'builtin:Object.prototype') &&
+        protoCellHasNoExoticStringProto(state, 'builtin:Array.prototype') &&
+        protoCellHasNoExoticStringProto(state, 'builtin:Boolean.prototype') &&
+        protoCellHasNoExoticStringProto(state, 'builtin:Number.prototype')
+      );
+      return Object.freeze(Object.assign({}, base, markNspPo ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
     }
     return base;
   }
@@ -1302,7 +1314,7 @@ function createProps(deps) {
   const {
     applySetGlobal, applySetProp, coerceForStringSink, coerceSinkArgs, maybeStampDenseOnLengthWrite, propCouldMutateDomAttrs, recordOpaqueWriteSummary, writePropCore
   } = createSetProp(deps, {
-    closureDefaultProtoId, isIntrinsicGetterOnlyProp
+    builtinInstanceTypeOfCtor, closureDefaultProtoId, isIntrinsicGetterOnlyProp
   });
 
   const {

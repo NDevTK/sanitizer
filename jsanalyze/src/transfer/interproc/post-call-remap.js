@@ -44,8 +44,10 @@ function replayAndRemapCalleeResult(args) {
         if (preCallState) preCallState = D.stripKeyFreshFromState(preCallState, true);
       }
       if (se.opaqueJsonProp) ctx.opaque.jsonPropMutated = true;
+      if (se.opaqueJsonPropCallable) ctx.opaque.jsonPropCallableWritten = true;
       if (se.opaqueJsonTree) ctx.opaque.jsonTreeMutated = true;
       if (se.opaqueJsonOrProto) ctx.opaque.jsonOrProtoMutated = true;
+      if (se.opaqueJsonOrProtoExotic) ctx.opaque.jsonOrProtoExoticWritten = true;
       if (se.domSubtreeInvalidated) {
         state = invalidateAllCelDomSubtreeHtml(state, ctx);
         if (preCallState) preCallState = invalidateAllCelDomSubtreeHtml(preCallState, null);

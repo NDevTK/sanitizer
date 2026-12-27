@@ -13,6 +13,7 @@ const TF = require('../taint-facts.js');
 const { REASONS } = require('../assumptions.js');
 const { compileDynamicFunction } = require('../ir.js');
 const { formulaOf, applySmtCallOp } = require('./operators.js');
+const { cwKeyCouldMatchProp } = require('./props/helpers.js');
 
 function createTypedbCalls(deps) {
   const {
@@ -184,7 +185,7 @@ function createTypedbCalls(deps) {
     'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'ArrayBuffer', 'DataView',
     'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
     'URIError', 'EvalError', 'AggregateError', 'URL', 'URLSearchParams',
-    'Headers', 'Request', 'Response', 'FormData',
+    'Headers', 'Request', 'Response', 'FormData', 'null', 'undefined',
   ]);
   const NON_CALLABLE_CELL_KINDS = new Set([
     'Object', 'object', 'Array', 'TypedArray', 'Arguments',
@@ -306,15 +307,25 @@ function createTypedbCalls(deps) {
     const variants = D.disjunctVariants(thisValue);
     if (variants.length === 0) return false;
     const knownMethod = isKnownTypeDBMethod(ctx && ctx.typeDB, instr.methodName);
+    const isCanonArrayIndexProp = (m) =>
+      typeof m === 'string' && /^(?:0|[1-9]\d*)$/.test(m) && Number(m) < 4294967295;
     const cellOwnMaySupplyCallable = (c, m) => {
       if (!c) return false;
       if (c.kind === 'Proxy') return true;
       if (c.getters && hasOwn(c.getters, m)) return true;
       if (c.fields && hasOwn(c.fields, m) && !isNonCallableValue(state, c.fields[m])) return true;
       const cw = D.cellMeta(c, 'computedWrite');
-      if (cw && cw.kind !== D.V.BOTTOM && !isNonCallableValue(state, cw)) return true;
+      if (cw && cw.kind !== D.V.BOTTOM &&
+          cwKeyCouldMatchProp(D.cellMeta(c, 'computedWriteKey'), m) &&
+          !isNonCallableValue(state, cw)) {
+        return true;
+      }
       const anyV = D.cellMeta(c, 'any');
-      if (anyV && anyV.kind !== D.V.BOTTOM && !isNonCallableValue(state, anyV)) return true;
+      if (anyV && anyV.kind !== D.V.BOTTOM &&
+          (c.kind !== 'Array' || isCanonArrayIndexProp(m)) &&
+          !isNonCallableValue(state, anyV)) {
+        return true;
+      }
       const os = D.cellMeta(c, 'opaqueSource');
       if (os && os.kind !== D.V.BOTTOM && !isNonCallableValue(state, os)) return true;
       if (D.cellMeta(c, 'widened') && c.kind !== 'Array' &&
@@ -395,12 +406,12 @@ function createTypedbCalls(deps) {
       if (tv.kind === D.V.CLOSURE || tv.kind === D.V.BOUND_METHOD) continue;
       if (tv.kind === D.V.KEY_LIST) continue;
       const isClosedJsonTv = !!(tv.kind === D.V.OPAQUE && tv.jsonDecoded &&
-        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)));
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated || ctx.opaque.jsonPropCallableWritten)));
       const isClosedJpNonFnTv = !isClosedJsonTv && !!(tv.kind === D.V.OPAQUE && tv.jsonOrProto &&
         !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)) &&
         tv.typeName && tv.typeName !== 'Function' && !(tv.typeNames && tv.typeNames.has('Function')));
       if ((isClosedJsonTv || isClosedJpNonFnTv) && !calleeHasUnknownMember &&
-          (knownMethod || (callee && callee.kind === D.V.OPAQUE && callee.jsonDecoded))) {
+          (knownMethod || (callee && callee.kind === D.V.OPAQUE && (callee.jsonDecoded || (callee.jsonOrProto && isNonCallableValue(state, callee)))))) {
         const jsonProtoSet = new Set(['Object']);
         if (tv.typeNames && tv.typeNames.size > 1) {
           for (const tn of tv.typeNames) {

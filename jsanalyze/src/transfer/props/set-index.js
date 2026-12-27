@@ -15,7 +15,7 @@ const {
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
   buildComputedWriteMetaPatch,
-  builtinProtoHasUnknown,
+  builtinProtoHasWriteOpaqueMeta,
   cwKeyCouldMatchProp,
   exactStrKey,
   isEventHandlerIdlAttr,
@@ -665,7 +665,7 @@ function createSetIndex(deps, hooks) {
           continue;
         }
         if (v.kind === D.V.OPAQUE && !v.domCell && !(v.typeName && v.typeName.startsWith('Global'))) {
-          if (v.typeName && PRIMITIVE_OPAQUE_TYPES.has(v.typeName) && !builtinProtoHasUnknown(cur, v.typeName)) {
+          if (v.typeName && PRIMITIVE_OPAQUE_TYPES.has(v.typeName) && !builtinProtoHasWriteOpaqueMeta(cur, v.typeName)) {
             cur = markMayThrow(cur);
             continue;
           }
@@ -887,6 +887,22 @@ function createSetIndex(deps, hooks) {
     const isSingleDomTarget = nonNullishTargetCount === 1;
     let cachedKeyMetaVal = null;
     const getKeyMetaVal = () => cachedKeyMetaVal || (cachedKeyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null));
+    const keyMayBeNonArrIdx = !key || !D.disjunctVariants(key).every(kv => {
+      if (!kv || kv.kind === D.V.BOTTOM) return true;
+      if (kv.kind === D.V.INTERVAL) return true;
+      if (kv.kind === D.V.CONCRETE) {
+        return typeof kv.value === 'number' ||
+          (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
+      }
+      if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
+        return kv.values.every(x => typeof x === 'number' ||
+          (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
+      }
+      if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
+      if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
+          !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) return true;
+      return false;
+    });
     let hasProxyUnres = false;
     if (!defineOwnOnly && !symPromise) {
       for (let ovi = 0; ovi < objVariants.length; ovi++) {
@@ -933,25 +949,26 @@ function createSetIndex(deps, hooks) {
               continue;
             }
           }
-          cur = writeUnresolvedVariantSync(cur, variant);
+          cur = writeUnresolvedVariantSync(cur, variant, undefined);
         }
         return finishUnresolvedDynIdx(cur);
       })();
     }
+    const baseCorrSrcId = findCorrelatedCopySource(cur);
     for (let ovi = 0; ovi < objVariants.length; ovi++) {
       const variant = objVariants[ovi];
       if (!variant) continue;
-      cur = writeUnresolvedVariantSync(cur, variant);
+      cur = writeUnresolvedVariantSync(cur, variant, baseCorrSrcId);
     }
     return finishUnresolvedDynIdx(cur);
 
-    function writeUnresolvedVariantSync(cur, variant) {
+    function writeUnresolvedVariantSync(cur, variant, cachedCorrSrcId) {
       if (variant.kind === D.V.BOUND_METHOD) {
         return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
       }
       if (variant.kind === D.V.OPAQUE) {
         if (!variant.domCell && variant.typeName && PRIMITIVE_OPAQUE_TYPES.has(variant.typeName) &&
-            !builtinProtoHasUnknown(cur, variant.typeName)) {
+            !builtinProtoHasWriteOpaqueMeta(cur, variant.typeName)) {
           return markMayThrow(cur);
         }
         if (!keyIsNumeric && variant.typeName) {
@@ -1072,7 +1089,9 @@ function createSetIndex(deps, hooks) {
           !cell.getters && !cell.setters && !D.cellMeta(cell, 'hasAccessor') &&
           !cell.nonExtensible && !cell.frozen && !cell.sealed &&
           !(cell.nonWritable && cell.nonWritable.size > 0);
-        const corrSrcId = isOrdinaryCopyTarget ? findCorrelatedCopySource(cur) : null;
+        const corrSrcId = isOrdinaryCopyTarget
+          ? (cachedCorrSrcId !== undefined ? cachedCorrSrcId : findCorrelatedCopySource(cur))
+          : null;
         const corrSrcCell = corrSrcId ? D.overlayGet(cur.heap, corrSrcId) : null;
         const isDirectSelfCopy = !!(corrSrcId && corrSrcId === targetId && corrSrcCell === cell);
         const copiedFromSnap = (corrSrcId && corrSrcId !== targetId && corrSrcCell &&
@@ -1127,10 +1146,10 @@ function createSetIndex(deps, hooks) {
           }
         } else {
           const effWriteVal = (isRoundTripCopy && valMayBeUndef) ? D.concrete(undefined, undefined, loc) : val;
+          let nf = null;
           if (!preserveExistingFields) {
             const writeKeyPat = strPatternOfKey(key);
             const taElemVal = isTypedArr ? coerceTypedArrayWriteVal(cell, effWriteVal, loc) : null;
-            let nf = null;
             let lastPrev = undefined;
             let lastWriteV = undefined;
             let lastJoined = undefined;
@@ -1169,79 +1188,71 @@ function createSetIndex(deps, hooks) {
               }
               wroteAny = true;
             }
+          }
+          if (cell.nonExtensible) {
             if (nf) {
               cell = D.cellPatchMaps(cell, { fields: nf });
               cur = replaceHeapCell(cur, targetId, cell, false);
             }
-          }
-          if (cell.nonExtensible) {
             cur = markMayThrow(cur);
           } else if (isArr) {
-            if (!wroteAny) cur = writeHeapField(cur, targetId, '0', val);
-            const prevAny = D.cellMeta(cell, 'any');
-            cur = writeHeapMeta(cur, targetId, 'any', prevAny ? D.join(prevAny, val) : val);
-            const keyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
-              if (!kv || kv.kind === D.V.BOTTOM) return true;
-              if (kv.kind === D.V.INTERVAL) return true;
-              if (kv.kind === D.V.CONCRETE) {
-                return typeof kv.value === 'number' ||
-                  (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
-              }
-              if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
-                return kv.values.every(x => typeof x === 'number' ||
-                  (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
-              }
-              if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
-              if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
-                  !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) return true;
-              return false;
-            });
-            if (keyMayBeNonIdx) {
-              const curArrCell = D.overlayGet(cur.heap, targetId) || cell;
-              const keyMetaVal = getKeyMetaVal();
-              const cwMetaPatch = buildComputedWriteMetaPatch(curArrCell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
-              if (ctx && ctx.profiler) {
-                profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
-              }
-              const cwCell = D.cellPatchMaps(curArrCell, { meta: cwMetaPatch });
-              cur = replaceHeapCell(cur, targetId, cwCell, false);
+            let arrBase = cell;
+            if (!wroteAny && cell.isSummary && !cell.isDomCell &&
+                (!hasOwn(cell.fields, '0') || (cell.maybeAbsentFields && cell.maybeAbsentFields.has('0')))) {
+              cur = writeHeapField(cur, targetId, '0', val);
+              arrBase = D.overlayGet(cur.heap, targetId) || cell;
             }
-            if (!keyProvenInBounds) {
-              cur = writeHeapMeta(cur, targetId, 'hasHoles', D.concrete(true, 'boolean', loc));
+            let arrFields = nf;
+            if (!wroteAny && arrBase === cell) {
+              if (!arrFields) arrFields = Object.create(null);
+              arrFields['0'] = val;
             }
-            const curLen = cell.fields.length;
+            const curLen = arrBase.fields.length;
             const minLen = (curLen && curLen.kind === D.V.CONCRETE && typeof curLen.value === 'number' && curLen.value >= 0)
               ? curLen.value
               : ((curLen && curLen.kind === D.V.INTERVAL && Number.isFinite(curLen.lo) && curLen.lo >= 0) ? curLen.lo : 0);
-            cur = writeHeapField(cur, targetId, 'length', D.interval(minLen, Infinity, loc, undefined, true));
-            if (!defineOwnOnly && keyMayBeNonIdx) cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc);
+            const lenAlreadySet = !!(curLen && curLen.kind === D.V.INTERVAL &&
+              curLen.lo === minLen && curLen.hi === Infinity && curLen.isInt !== false &&
+              (!curLen.labels || curLen.labels.size === 0) &&
+              (!curLen.assumptionIds || curLen.assumptionIds.length === 0));
+            if (!lenAlreadySet) {
+              if (!arrFields) arrFields = Object.create(null);
+              arrFields.length = D.interval(minLen, Infinity, loc, undefined, true);
+            }
+            const prevAny = D.cellMeta(arrBase, 'any');
+            const nextAny = prevAny ? D.join(prevAny, val) : val;
+            let arrMeta;
+            if (keyMayBeNonArrIdx) {
+              const keyMetaVal = getKeyMetaVal();
+              arrMeta = buildComputedWriteMetaPatch(arrBase, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              arrMeta.any = nextAny;
+              if (ctx && ctx.profiler) {
+                profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, arrMeta.computedWriteKey, arrMeta.computedWrite, loc);
+              }
+            } else {
+              arrMeta = { any: nextAny };
+            }
+            const needHoles = !keyProvenInBounds && !D.cellMeta(arrBase, 'hasHoles');
+            if (needHoles) {
+              arrMeta.hasHoles = D.concrete(true, 'boolean', loc);
+            }
+            const mapPatch = arrFields ? { fields: arrFields, meta: arrMeta } : { meta: arrMeta };
+            const extraArr = (!arrFields && arrBase.denseUpToLength && (!lenAlreadySet || needHoles))
+              ? { denseUpToLength: false } : null;
+            const nextArrCell = D.cellPatchMaps(arrBase, mapPatch, extraArr);
+            cur = replaceHeapCell(cur, targetId, nextArrCell, false);
+            if (!defineOwnOnly && keyMayBeNonArrIdx) cur = applyDynamicProtoSetter(ctx, cur, variant, nextArrCell, key, val, loc);
           } else {
-            let taKeyMayBeNonIdx = true;
+            const taKeyMayBeNonIdx = isTypedArr ? keyMayBeNonArrIdx : true;
+            let taNextAny = null;
+            let taElemValPost = null;
             if (isTypedArr) {
-              const taElemVal = coerceTypedArrayWriteVal(cell, effWriteVal, loc);
+              taElemValPost = coerceTypedArrayWriteVal(cell, effWriteVal, loc);
               const prevTaAny = D.cellMeta(cell, 'any');
-              cur = writeHeapMeta(cur, targetId, 'any', prevTaAny ? D.join(prevTaAny, taElemVal) : taElemVal);
-              cur = propagateTypedArrayBufAny(cur, cell, targetId, taElemVal);
-              taKeyMayBeNonIdx = !key || !D.disjunctVariants(key).every(kv => {
-                if (!kv || kv.kind === D.V.BOTTOM) return true;
-                if (kv.kind === D.V.INTERVAL) return true;
-                if (kv.kind === D.V.CONCRETE) {
-                  return typeof kv.value === 'number' ||
-                    (typeof kv.value === 'string' && /^(?:0|[1-9]\d*)$/.test(kv.value) && Number(kv.value) < 4294967295);
-                }
-                if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values)) {
-                  return kv.values.every(x => typeof x === 'number' ||
-                    (typeof x === 'string' && /^(?:0|[1-9]\d*)$/.test(x) && Number(x) < 4294967295));
-                }
-                if (kv.kind === D.V.OPAQUE && kv.typeName === 'Number') return true;
-                if (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
-                    !(kv.typeNames && kv.typeNames.size > 1) && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx')) return true;
-                return false;
-              });
+              taNextAny = prevTaAny ? D.join(prevTaAny, taElemValPost) : taElemValPost;
             }
             if (!isTypedArr || taKeyMayBeNonIdx) {
-              const curObjCell = D.overlayGet(cur.heap, targetId) || cell;
-              const prevCw = D.cellMeta(curObjCell, 'computedWrite');
+              const prevCw = D.cellMeta(cell, 'computedWrite');
               const keyMetaVal = getKeyMetaVal();
               const cwWriteVal = preserveExistingFields ? val : effWriteVal;
               const cwCorrSrcValid = !!(corrSrcId && corrSrcId !== targetId && corrSrcCell && corrSrcCell.fields &&
@@ -1265,39 +1276,55 @@ function createSetIndex(deps, hooks) {
                     keyOwnOnly: cwKeyOwnOfSrc,
                     nullProto: !!(corrSrcCell.nullProto && !corrSrcCell.protoUnknown),
                   });
-                } else if (curObjCell.cwCopiedFrom &&
-                    curObjCell.cwCopiedFrom.srcId === corrSrcId &&
-                    curObjCell.cwCopiedFrom.fields === corrSrcCell.fields) {
-                  const mergedOwn = !!(curObjCell.cwCopiedFrom.keyOwnOnly && cwKeyOwnOfSrc);
-                  nextCwCopiedFrom = (mergedOwn === !!curObjCell.cwCopiedFrom.keyOwnOnly)
-                    ? curObjCell.cwCopiedFrom
+                } else if (cell.cwCopiedFrom &&
+                    cell.cwCopiedFrom.srcId === corrSrcId &&
+                    cell.cwCopiedFrom.fields === corrSrcCell.fields) {
+                  const mergedOwn = !!(cell.cwCopiedFrom.keyOwnOnly && cwKeyOwnOfSrc);
+                  nextCwCopiedFrom = (mergedOwn === !!cell.cwCopiedFrom.keyOwnOnly)
+                    ? cell.cwCopiedFrom
                     : Object.freeze({
                         srcId: corrSrcId,
                         fields: corrSrcCell.fields,
                         maybeAbsentFields: corrSrcCell.maybeAbsentFields || null,
                         keyOwnOnly: mergedOwn,
-                        nullProto: !!curObjCell.cwCopiedFrom.nullProto,
+                        nullProto: !!cell.cwCopiedFrom.nullProto,
                       });
                 }
               }
-              const cwMetaPatch = buildComputedWriteMetaPatch(curObjCell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              const cwMetaPatch = buildComputedWriteMetaPatch(cell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              if (isTypedArr && taNextAny) {
+                cwMetaPatch.any = taNextAny;
+              }
               const plainSkId = (key && key.singletonKeyId && ctx && ctx.alloc &&
                   !ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId))
                 ? key.singletonKeyId : null;
               if (plainSkId && isSingleDomTarget) {
                 D.noteAuxMetaRead(cur.heap, targetId, D.AUX_META_IS_SUMMARY);
               }
-              if (plainSkId && isSingleDomTarget && !curObjCell.isSummary &&
-                  (curObjCell.kind === 'Object' || curObjCell.kind === 'object') &&
-                  !curObjCell.frozen && !curObjCell.nonExtensible &&
-                  !(curObjCell.getters && Object.keys(curObjCell.getters).length > 0) &&
-                  !D.cellMeta(curObjCell, 'hasAccessor')) {
+              if (plainSkId && isSingleDomTarget && !cell.isSummary &&
+                  (cell.kind === 'Object' || cell.kind === 'object') &&
+                  !cell.frozen && !cell.nonExtensible &&
+                  !(cell.getters && Object.keys(cell.getters).length > 0) &&
+                  !D.cellMeta(cell, 'hasAccessor')) {
                 cwMetaPatch['sk:' + plainSkId] = cwWriteVal;
+              }
+              const prevOmit = D.cellMeta(cell, 'restOmit');
+              if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
+                const parts = prevOmit.value.split('\0').filter(Boolean);
+                const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
+                if (kept.length !== parts.length) {
+                  cwMetaPatch.restOmit = kept.length > 0
+                    ? D.concrete('\0' + kept.join('\0') + '\0', 'string', loc)
+                    : undefined;
+                }
+              }
+              if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
+                cwMetaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
               }
               if (ctx && ctx.profiler) {
                 profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
               }
-              const clearsDense = !!(curObjCell.denseUpToLength && cwKeyCouldMatchProp(keyMetaVal, 'length'));
+              const clearsDense = !nf && !!(cell.denseUpToLength && cwKeyCouldMatchProp(keyMetaVal, 'length'));
               const extraCp = (subsetCopyMeta || nextCwCopiedFrom || clearsDense) ? {} : null;
               if (subsetCopyMeta) {
                 extraCp.copiedFrom = subsetCopyMeta;
@@ -1309,27 +1336,18 @@ function createSetIndex(deps, hooks) {
               if (clearsDense) {
                 extraCp.denseUpToLength = false;
               }
-              const cwCell = D.cellPatchMaps(curObjCell, { meta: cwMetaPatch }, extraCp);
+              const cwCell = D.cellPatchMaps(cell, nf ? { fields: nf, meta: cwMetaPatch } : { meta: cwMetaPatch }, extraCp);
               cur = replaceHeapCell(cur, targetId, cwCell, false);
-              const prevOmit = D.cellMeta(cell, 'restOmit');
-              if (prevOmit && prevOmit.kind === D.V.CONCRETE && typeof prevOmit.value === 'string') {
-                const parts = prevOmit.value.split('\0').filter(Boolean);
-                const kept = parts.filter(ok => !cwKeyCouldMatchProp(keyMetaVal, ok));
-                if (kept.length !== parts.length) {
-                  const curCellO = D.overlayGet(cur.heap, targetId);
-                  if (curCellO) {
-                    const patchedO = kept.length > 0
-                      ? D.cellWithMeta(curCellO, 'restOmit', D.concrete('\0' + kept.join('\0') + '\0', 'string', loc))
-                      : D.cellDeleteMeta(curCellO, 'restOmit');
-                    cur = replaceHeapCell(cur, targetId, patchedO, false);
-                  }
-                }
+              if (isTypedArr && taElemValPost) {
+                cur = propagateTypedArrayBufAny(cur, cwCell, targetId, taElemValPost);
               }
-              if (defineOwnOnly && keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
-                cur = writeHeapMeta(cur, targetId, 'definedOwnProto', D.concrete(true, 'boolean', loc));
-              } else if (!defineOwnOnly) {
-                cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
+              if (!defineOwnOnly) {
+                cur = applyDynamicProtoSetter(ctx, cur, variant, cwCell, key, val, loc, isFnDynTarget ? targetId : null);
               }
+            } else if (isTypedArr) {
+              const taCell = D.cellPatchMaps(cell, nf ? { fields: nf, meta: { any: taNextAny } } : { meta: { any: taNextAny } });
+              cur = replaceHeapCell(cur, targetId, taCell, false);
+              cur = propagateTypedArrayBufAny(cur, taCell, targetId, taElemValPost);
             }
           }
         }

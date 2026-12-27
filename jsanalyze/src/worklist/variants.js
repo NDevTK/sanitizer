@@ -819,13 +819,21 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         _fromBlock: nextFrom,
         _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
       });
-      const subsumed = D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true);
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
+      const sameCore = !pcChanged && !fromCleared && !deadPropagate &&
+        nextState.regs === existing.regs &&
+        nextState.heap === existing.heap &&
+        nextState.throws === existing.throws &&
+        nextState.mutationEpoch === existing.mutationEpoch &&
+        nextState.dynIdx === existing.dynIdx &&
+        nextState.denseRel === existing.denseRel;
+      const added = pcChanged || fromCleared || deadPropagate ||
+        (!sameCore && !D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true, true));
       list[capTargetIdx] = nextState;
       if (pcChanged && list._pathBuckets) list._pathBuckets = null;
       if (capCrossBucket && list._nmSig !== undefined) list._nmSig = undefined;
       return {
-        added: !subsumed || pcChanged || fromCleared || deadPropagate,
+        added,
         variantIdx: capTargetIdx,
         variantCapped: true,
       };

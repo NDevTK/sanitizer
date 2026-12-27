@@ -1187,6 +1187,332 @@ const tests = [
       }
     },
   },
+
+  {
+    name: 'ECMA-262 §20.1.2.19 non-writable builtin Ctor.prototype, split() dense length >= 1, arr.length - k in-bounds, mixed Disjunct !== __proto__, and _uwWrites recency folding',
+    async fn() {
+      // 1. Non-writable `Object['prototype'] = {}` / `Array.prototype = []` is a no-op
+      //    per ECMA-262 §20.1.2.19 et al. (CVE-2021-44906 mechanism).
+      const rCtorProto = await analyze(`
+        var o = {};
+        var p = o['constructor'];
+        if (p['prototype'] === Object.prototype) {
+          p['prototype'] = {};
+        }
+        p['prototype'].pwn = location.hash;
+        var probe = {};
+        document.body.innerHTML = probe.pwn;
+      `, { z3: false });
+      assertEqual(rCtorProto.partial, false);
+      assert(rCtorProto.taintFlows.length >= 1, 'Object.prototype write after non-writable reset must still pollute');
+
+      // Negative control: guarding 'constructor' prevents reaching Object.prototype.
+      const rCtorSafe = await analyze(`
+        function setPath(root, parts, val) {
+          var o = root;
+          for (var i = 0; i < parts.length - 1; i++) {
+            var k = parts[i];
+            if (k === '__proto__' || k === 'constructor') return;
+            if (o[k] === undefined) o[k] = {};
+            o = o[k];
+          }
+          var last = parts[parts.length - 1];
+          if (last === '__proto__' || last === 'constructor') return;
+          o[last] = val;
+        }
+        var target = {};
+        setPath(target, location.hash.slice(1).split('.'), location.hash);
+        var probe = {};
+        if (probe.pwn) document.body.innerHTML = probe.pwn;
+      `, { z3: false });
+      assertEqual(rCtorSafe.partial, false);
+      assertEqual(rCtorSafe.taintFlows.length, 0, 'guarded constructor/__proto__ path with split() length-1 bounds must not report FP');
+
+      // 2. Dense split() array + `i < arr.length - 1` and `arr[arr.length - 1]` stay strictly in-bounds
+      //    even when Object.prototype carries a polluted property; sparse / shrunk counterexamples still see it.
+      const rDenseBounds = await analyze(`
+        Object.prototype[location.search.slice(1)] = location.hash;
+        var parts = ('a.' + location.search.slice(1)).split('.');
+        var ok = true;
+        for (var i = 0; i < parts.length - 1; i++) {
+          if (typeof parts[i] !== 'string') ok = false;
+        }
+        if (typeof parts[parts.length - 1] !== 'string') ok = false;
+        if (!ok) eval(location.hash);
+      `, { z3: false });
+      assertEqual(rDenseBounds.partial, false);
+      assertEqual(rDenseBounds.taintFlows.length, 0, 'split() elements at i < len - 1 and len - 1 must stay in-bounds strings');
+
+      const rSparseBounds = await analyze(`
+        Object.prototype[location.search.slice(1)] = location.hash;
+        var sparse = new Array(3);
+        var last = sparse[sparse.length - 1];
+        if (last) document.body.innerHTML = last;
+      `, { z3: false });
+      assertEqual(rSparseBounds.partial, false);
+      assert(rSparseBounds.taintFlows.length >= 1, 'sparse new Array(3)[len - 1] must still observe Object.prototype');
+
+      const rShrunkBounds = await analyze(`
+        Object.prototype[location.search.slice(1)] = location.hash;
+        var arr = ['safe1', 'safe2'];
+        var n = arr.length;
+        arr.length = 0;
+        var v = arr[n - 1];
+        if (v) document.body.innerHTML = v;
+      `, { z3: false });
+      assertEqual(rShrunkBounds.partial, false);
+      assert(rShrunkBounds.taintFlows.length >= 1, 'shrunk array read via stale len - 1 must still observe Object.prototype');
+
+      // 3. Mixed primitive + object Disjunct under strict `k !== '__proto__'`:
+      //    primitive strings get `!__proto__`, while non-primitive `['__proto__']` stays detected.
+      const rCoercedProto = await analyze(`
+        var k = location.search ? ['__proto__'] : location.hash;
+        if (k !== '__proto__') {
+          var o = {};
+          o[k].polluted = location.hash;
+        }
+        var probe = {};
+        if (probe.polluted) document.body.innerHTML = probe.polluted;
+      `, { z3: false });
+      assertEqual(rCoercedProto.partial, false);
+      assert(rCoercedProto.taintFlows.length >= 1, 'coerced ["__proto__"] inside mixed Disjunct must bypass strict !== "__proto__"');
+
+      const rPrimProtoBlocked = await analyze(`
+        var k = location.search ? ['safe'] : location.hash;
+        if (k !== '__proto__' && k !== 'constructor') {
+          var o = {};
+          if (o[k]) o[k].polluted = location.hash;
+        }
+        var probe = {};
+        if (probe.polluted) document.body.innerHTML = probe.polluted;
+      `, { z3: false });
+      assertEqual(rPrimProtoBlocked.partial, false);
+      assertEqual(rPrimProtoBlocked.taintFlows.length, 0, 'primitive string inside mixed Disjunct with strict !== __proto__ / !== constructor must not pollute Object.prototype');
+
+      // 4. String.prototype.slice(-1) maxLength excludes special keys, primitive
+      //    indexing under non-numeric Object.prototype computedWrite stays string|undefined,
+      //    and null/undefined dynamic indexing throws definitely.
+      const rPrimIdx = await analyze(`
+        Object.prototype['p_' + location.search.slice(1)] = { nested: location.hash };
+        var s = location.hash.slice(-1);
+        if (s === '__proto__' || s === 'constructor' || s === 'prototype') eval(location.hash);
+        var ch = s[0];
+        if (typeof ch === 'object' && ch !== null) eval(location.hash);
+        var u = undefined;
+        try {
+          var boom = u[location.search];
+          eval(location.hash);
+        } catch (e) {}
+      `, { z3: false });
+      assertEqual(rPrimIdx.partial, false);
+      assertEqual(rPrimIdx.taintFlows.length, 0, 'slice(-1) excludes special keys, s[0] stays string|undefined, and undefined[k] definitely throws');
+
+      // Soundness check: empty string ""[0] DOES inherit Object.prototype['0'] in ECMAScript!
+      const rEmptyStrProto = await analyze(`
+        Object.prototype[location.search.slice(1)] = { nested: location.hash };
+        var s = location.hash.slice(-1);
+        var ch = s[0];
+        if (typeof ch === 'object' && ch !== null) document.body.innerHTML = ch.nested;
+      `, { z3: false });
+      assertEqual(rEmptyStrProto.partial, false);
+      assert(rEmptyStrProto.taintFlows.length >= 1, 'empty string ""[0] must soundly observe Object.prototype["0"]');
+
+      // 5. Correlated method dispatch with inline function literal (OP.FUNC) + definite throw when no method matches.
+      const rCorrFn = await analyze(`
+        var a = { run: function(cb) { return cb('safe'); } };
+        var b = { run: function(cb) { return cb(location.hash); } };
+        var picked = location.search ? a : null;
+        var out = '';
+        try {
+          out = picked.run(function(x) { return x; });
+        } catch (e) {}
+        document.body.innerHTML = out;
+      `, { z3: false });
+      assertEqual(rCorrFn.partial, false);
+      assertEqual(rCorrFn.taintFlows.length, 0, 'correlated OP.FUNC call on a|null must only run a.run and never taint out');
+
+      // 6. Recency-folded #r allocations written to dom:__untracked_writes__ across summary replay
+      //    must fold _uwWrites cleanly without leaking dangling #r object IDs or untyped O:?.
+      const rRecUw = await analyze(`
+        function tagFn(fn, key, val) {
+          var box = [val];
+          fn[key] = box;
+          return fn[key];
+        }
+        var k = location.search.slice(1);
+        var f1 = Object.prototype.toString;
+        tagFn(f1, k, 'safe1');
+        var res = tagFn(f1, k, 'safe2');
+        if (typeof res === 'string' && res.indexOf('x') >= 0) {
+          document.body.innerHTML = res;
+        }
+      `, { z3: false, profile: true });
+      assertEqual(rRecUw.partial, false);
+      assertEqual(rRecUw.taintFlows.length, 0, 'safe values written via recency-folded box on built-in method must stay clean');
+      const dangling = (rRecUw.stats && rRecUw.stats.precisionEvents || []).filter(e =>
+        e.detail && String(e.detail).indexOf(':missing') !== -1
+      );
+      assertEqual(dangling.length, 0, 'recency folding must not leave dangling #r references in _uwWrites: ' + JSON.stringify(dangling));
+    },
+  },
+  {
+    name: 'ECMA-262 §10.4.2 / §10.4.3 / §25.5.1: jsonPropCallableWritten, Array.prototype numeric widening, and noStringProto dynIdx soundness',
+    async fn() {
+      // 1. Non-callable nested write `[Object]` on JSON.parse() keeps direct
+      //    `jsonDecoded` method dispatch precise (zero opaque calls), while
+      //    depth-2 reads (`o.x[0]`) remain callable; direct callable write
+      //    soundly flips `jsonPropCallableWritten`.
+      const rNonCallWrite = await analyze(`
+        var o = JSON.parse(location.hash.slice(1));
+        if (o && typeof o === 'object') {
+          o.constructor = [o.constructor];
+          var s = String(o.slice ? o.slice(0, 1) : '');
+          if (typeof s === 'function') eval(location.hash);
+        }
+      `, { z3: false, profile: true });
+      assertEqual(rNonCallWrite.partial, false);
+      assertEqual(rNonCallWrite.taintFlows.length, 0, 'non-callable [Object] write must not make jsonDecoded methods opaque or callable');
+      assertEqual((rNonCallWrite.stats && rNonCallWrite.stats.opaqueCalls || []).length, 0, 'o.slice must resolve cleanly via KNOWN_JSON_PROTO_PROPS');
+
+      const rDirectCallWrite = await analyze(`
+        var o = JSON.parse(location.hash.slice(1));
+        if (o && typeof o === 'object') {
+          o.slice = function() { return location.hash; };
+          document.body.innerHTML = o.slice();
+        }
+      `, { z3: false, profile: true });
+      assertEqual(rDirectCallWrite.partial, false);
+      assert((rDirectCallWrite.stats && rDirectCallWrite.stats.opaqueCalls || []).length >= 1, 'direct callable write to JSON.parse() own prop must disable built-in slice shortcut and raise opaque-call');
+      assert(rDirectCallWrite.taintFlows.length >= 1, 'return value of overwritten o.slice() must remain tainted');
+
+      const rComputedCallWrite = await analyze(`
+        var o = JSON.parse(location.hash.slice(1));
+        if (o && typeof o === 'object') {
+          o[location.search.slice(1)] = function() { document.body.innerHTML = location.hash; };
+          o[location.hash.slice(1)]();
+        }
+      `, { z3: false });
+      assertEqual(rComputedCallWrite.partial, false);
+      assert(rComputedCallWrite.taintFlows.length >= 1, 'computed callable write to JSON.parse() must soundly dispatch on computed read');
+
+      // 2. Array.prototype.push numeric widening must not break non-numeric
+      //    method lookup (`slice`) while still detecting `([])[0]` pollution.
+      const rArrProtoPush = await analyze(`
+        Array.prototype.push(location.hash.slice(1));
+        var o = JSON.parse(location.search.slice(1));
+        var s = (typeof o === 'string') ? o.slice(0, 1) : '';
+        var arr = [];
+        if (arr[0]) document.body.innerHTML = arr[0];
+      `, { z3: false, profile: true });
+      assertEqual(rArrProtoPush.partial, false);
+      assert(rArrProtoPush.taintFlows.length >= 1, 'Array.prototype.push must still taint arr[0]');
+      assertEqual((rArrProtoPush.stats && rArrProtoPush.stats.opaqueCalls || []).length, 0, 'numeric widening on Array.prototype must not make non-numeric slice opaque');
+
+      // 3. noStringProto precision: non-__proto__ read from JSON.parse() after
+      //    non-exotic `[p.constructor]` write cannot be String.prototype, so
+      //    sloppy-mode `v[k] = Object.create(null)` cannot leave `0`.
+      const rNspPrec = await analyze(`
+        var p = JSON.parse(location.hash.slice(1));
+        var k = location.search.slice(1);
+        Array.prototype.push(JSON.parse(location.hash.slice(1)));
+        p.constructor = [p.constructor];
+        if (k !== '__proto__') {
+          var v = p[k];
+          if (v && typeof v === 'object') {
+            v[k] = Object.create(null);
+            if (v[k] === 0) document.body.innerHTML = location.hash;
+          }
+        }
+      `, { z3: false });
+      assertEqual(rNspPrec.partial, false);
+      assertEqual(rNspPrec.taintFlows.length, 0, 'noStringProto must exclude spurious String.prototype.length === 0 on plain jsonOrProto Object writes');
+
+      // 4. Soundness negative controls: every real path to String.prototype /
+      //    Object.create(String.prototype) / frozen objects on Object.prototype
+      //    MUST preserve non-writable `length === 0` / frozen field reads.
+      const negCases = [
+        ['direct String.prototype write', `
+          var o = JSON.parse(location.hash.slice(1));
+          o.sp = String.prototype;
+          var p = o[location.search];
+          if (p && typeof p === 'object') {
+            p[location.pathname] = {};
+            if (p[location.pathname] === 0) document.body.innerHTML = location.hash;
+          }
+        `],
+        ['nested box.sp = String.prototype after escape', `
+          var o = JSON.parse(location.hash.slice(1));
+          var box = {};
+          o.box = box;
+          box.sp = String.prototype;
+          var q = o[location.search];
+          if (q && typeof q === 'object') {
+            var r = q[location.pathname];
+            if (r && typeof r === 'object') {
+              r[location.href] = {};
+              if (r[location.href] === 0) document.body.innerHTML = location.hash;
+            }
+          }
+        `],
+        ['3-hop [String] without typeof object on middle step', `
+          var o = JSON.parse(location.hash.slice(1));
+          o.arr = [String];
+          var q = o[location.search];
+          if (q && typeof q === 'object') {
+            var fn = q[location.pathname];
+            var sp = fn[location.href];
+            if (sp && typeof sp === 'object') {
+              sp[location.host] = {};
+              if (sp[location.host] === 0) document.body.innerHTML = location.hash;
+            }
+          }
+        `],
+        ['Object.create(String.prototype)', `
+          var o = JSON.parse(location.hash.slice(1));
+          o.sub = Object.create(String.prototype);
+          var p = o[location.search];
+          if (p && typeof p === 'object') {
+            p[location.pathname] = {};
+            if (p[location.pathname] === 0) document.body.innerHTML = location.hash;
+          }
+        `],
+        ['Object.prototype.f = Object.freeze({ a: 1 })', `
+          Object.prototype.f = Object.freeze({ a: 1 });
+          var o = JSON.parse(location.hash.slice(1));
+          if (o && typeof o === 'object') {
+            var p = o[location.search];
+            if (p && typeof p === 'object') {
+              p[location.pathname] = {};
+              if (p[location.pathname] === 1) document.body.innerHTML = location.hash;
+            }
+          }
+        `],
+        ['untyped JSON string __proto__ read', `
+          var o = JSON.parse(location.hash.slice(1));
+          o.arr = [Object];
+          var p = o[location.search];
+          if (p && typeof p === 'object') {
+            p[location.pathname] = {};
+            if (p[location.pathname] === 0) document.body.innerHTML = location.hash;
+          }
+        `],
+        ['protoOpaque pointing to String constructor', `
+          var o = {};
+          o.__proto__ = String;
+          var p = o[location.search];
+          if (p && typeof p === 'object') {
+            p[location.pathname] = {};
+            if (p[location.pathname] === 0) document.body.innerHTML = location.hash;
+          }
+        `],
+      ];
+      for (const [label, src] of negCases) {
+        const res = await analyze(src, { z3: false });
+        assertEqual(res.partial, false, label + ' must finish without partial');
+        assert(res.taintFlows.length >= 1, label + ' must soundly preserve non-writable property value');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

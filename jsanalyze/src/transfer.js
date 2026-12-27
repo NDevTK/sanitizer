@@ -919,7 +919,7 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
         const mid = blkIns[bi];
         if (!mid) { pureBetween = false; break; }
         if (mid.op === OP.CONST || mid.op === OP.MOVE || mid.op === OP.TYPEOF ||
-            mid.op === OP.ALLOC_CLOSURE || mid.op === OP.PHI) {
+            mid.op === OP.FUNC || mid.op === OP.PHI) {
           continue;
         }
         if (mid.op === OP.GET_PROP && !mid.superProp && mid.propName === 'v' && mid.object != null) {
@@ -1000,6 +1000,10 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
             }
           }
           if (!placed) buckets.push({ callee: tvCallee, receivers: [tv] });
+        }
+        if (canCorrelate && buckets.length === 0 && throwingThis.length > 0) {
+          const nextSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          return D.setReg(nextSt, instr.dest, D.bottom());
         }
         if (canCorrelate && (buckets.length >= 2 || (buckets.length >= 1 && throwingThis.length > 0))) {
           const baseState = D.freezeState(state);

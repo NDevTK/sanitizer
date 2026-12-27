@@ -279,10 +279,15 @@ function createGetProp(deps, hooks) {
         if (!ctx.walk.entryDynIdxHitKeys) ctx.walk.entryDynIdxHitKeys = new Set();
         ctx.walk.entryDynIdxHitKeys.add(dynHitKey);
       }
-      if (dynHit && ctx.opaque.metaMutated && dynHit.coveredObjIds &&
-          (dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1 ||
-           dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1)) {
-        dynHit = null;
+      if (dynHit && dynHit.coveredObjIds) {
+        const hasJsonCov = dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_COV_ID) !== -1;
+        const hasJpCov = dynHit.coveredObjIds.indexOf(D.OPAQUE_JSON_OR_PROTO_COV_ID) !== -1;
+        if ((hasJsonCov || hasJpCov) && (
+            ctx.opaque.metaMutated ||
+            (hasJpCov && ctx.opaque.jsonOrProtoMutated) ||
+            (ctx.opaque.integrityMutated && dynHit.objIds && dynHit.objIds.indexOf('@opaqueWrite') !== -1))) {
+          dynHit = null;
+        }
       }
       if (dynHit && dynHit.val && dynHit.val.kind !== D.V.BOTTOM) {
         return D.setReg(state, instr.dest, dynHit.val);

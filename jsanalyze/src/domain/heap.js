@@ -339,22 +339,26 @@ function isCellSubsetOfFields(c, srcFields) {
 // Setting a key's value to `undefined` deletes that key from the compartment.
 function cellPatchMaps(cell, mapUpdates, extraCellProps) {
   if (!cell) return cell;
-  const out = Object.assign({}, cell, extraCellProps || null);
-  if (mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') && out.denseBounded) {
-    delete out.denseBounded;
+  let anyMetaChange = false;
+  if (extraCellProps) {
+    for (const ek in extraCellProps) {
+      if (!Object.prototype.hasOwnProperty.call(extraCellProps, ek)) continue;
+      if (ek === 'denseUpToLength' && !extraCellProps[ek]) {
+        if (Object.prototype.hasOwnProperty.call(cell, 'denseUpToLength')) anyMetaChange = true;
+      } else if (!Object.prototype.hasOwnProperty.call(cell, ek) || cell[ek] !== extraCellProps[ek]) {
+        anyMetaChange = true;
+      }
+    }
   }
-  if (mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') &&
-      out.denseUpToLength &&
-      !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'denseUpToLength'))) {
-    delete out.denseUpToLength;
-  } else if (extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'denseUpToLength') &&
-      !out.denseUpToLength) {
-    delete out.denseUpToLength;
-  }
-  if (mapUpdates && out.copiedFrom && !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'copiedFrom'))) {
+  const hasFieldsUpd = !!(mapUpdates && Object.prototype.hasOwnProperty.call(mapUpdates, 'fields'));
+  const clearDenseBounded = !!(hasFieldsUpd && cell.denseBounded);
+  const clearDenseUpToLen = !!(hasFieldsUpd && cell.denseUpToLength &&
+    !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'denseUpToLength')));
+  let breaksCopy = false;
+  if (mapUpdates && cell.copiedFrom && !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'copiedFrom'))) {
     const mu = mapUpdates.meta;
-    const breaksCopy = !!(
-      Object.prototype.hasOwnProperty.call(mapUpdates, 'fields') ||
+    breaksCopy = !!(
+      hasFieldsUpd ||
       Object.prototype.hasOwnProperty.call(mapUpdates, 'getters') ||
       Object.prototype.hasOwnProperty.call(mapUpdates, 'setters') ||
       Object.prototype.hasOwnProperty.call(mapUpdates, 'symbols') ||
@@ -364,75 +368,163 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
               (Object.prototype.hasOwnProperty.call(mu, 'any') && mu.any !== undefined) ||
               (Object.prototype.hasOwnProperty.call(mu, 'opaqueSource') && mu.opaqueSource !== undefined)))
     );
-    if (breaksCopy) {
-      delete out.copiedFrom;
-      out.copiedFromBroken = true;
-    }
   }
-  if (mapUpdates && out.cwCopiedFrom &&
-      !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'cwCopiedFrom'))) {
-    const mu = mapUpdates.meta;
-    if (mu && Object.prototype.hasOwnProperty.call(mu, 'computedWrite')) {
-      delete out.cwCopiedFrom;
-    }
+  const clearCwCopiedFrom = !!(mapUpdates && cell.cwCopiedFrom &&
+    !(extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'cwCopiedFrom')) &&
+    mapUpdates.meta && Object.prototype.hasOwnProperty.call(mapUpdates.meta, 'computedWrite'));
+  if (clearDenseBounded || clearDenseUpToLen || breaksCopy || clearCwCopiedFrom) {
+    anyMetaChange = true;
   }
+  let changedMapsMask = 0;
+  let auxMapsMask = 0;
   if (mapUpdates) {
     for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
       const mName = CELL_VALUE_MAPS[mi];
       if (!Object.prototype.hasOwnProperty.call(mapUpdates, mName)) continue;
       const upd = mapUpdates[mName];
+      const prev = cell[mName];
       const absentProp = mName === 'fields' ? 'maybeAbsentFields'
         : (mName === 'entries' ? 'maybeAbsentEntries' : null);
       if (upd === null) {
-        if (mName === 'fields') out.fields = Object.freeze(Object.create(null));
-        else delete out[mName];
-        if (absentProp) delete out[absentProp];
+        let mapDiff = false;
+        if (mName === 'fields') {
+          if (!prev || Object.keys(prev).length > 0) mapDiff = true;
+        } else if (prev !== undefined) {
+          mapDiff = true;
+        }
+        if (mapDiff) changedMapsMask |= (1 << mi);
+        if (absentProp && cell[absentProp]) auxMapsMask |= (1 << mi);
         continue;
       }
       if (!upd) continue;
-      const next = Object.assign(Object.create(null), cell[mName] || null);
-      const keys = Object.keys(upd);
-      for (let ki = 0; ki < keys.length; ki++) {
-        const k = keys[ki];
-        if (upd[k] === undefined) delete next[k];
-        else next[k] = upd[k];
+      let mapDiff = false;
+      let auxDiff = false;
+      const ao = cell.absentOwn;
+      const checkAoKeys = !!(ao && (mName === 'fields' || mName === 'getters' || mName === 'setters'));
+      const absSet = absentProp ? cell[absentProp] : null;
+      for (const k in upd) {
+        if (!Object.prototype.hasOwnProperty.call(upd, k)) continue;
+        const uv = upd[k];
+        if (!mapDiff) {
+          const hadPrev = !!(prev && Object.prototype.hasOwnProperty.call(prev, k));
+          if (uv === undefined) {
+            if (hadPrev) mapDiff = true;
+          } else if (!hadPrev) {
+            mapDiff = true;
+          } else {
+            const pv = prev[k];
+            if (pv !== uv && !(valueEquivalentForMerge(pv, uv) && sameAssumptionIds(pv, uv))) {
+              mapDiff = true;
+            }
+          }
+        }
+        if (checkAoKeys && uv !== undefined && ao.has(k)) auxDiff = true;
+        if (absSet && absSet.has(k)) auxDiff = true;
       }
-      if (mName === 'meta' &&
+      if (!mapDiff && mName === 'meta' && prev &&
           Object.prototype.hasOwnProperty.call(upd, 'computedWrite') &&
           upd.computedWrite !== undefined &&
-          !Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked')) {
-        delete next.cwSpecialTracked;
-        delete next.cwProto;
-        delete next.cwCtor;
-        delete next.cwPrototype;
+          !Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked') &&
+          (Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked') ||
+           Object.prototype.hasOwnProperty.call(prev, 'cwProto') ||
+           Object.prototype.hasOwnProperty.call(prev, 'cwCtor') ||
+           Object.prototype.hasOwnProperty.call(prev, 'cwPrototype'))) {
+        mapDiff = true;
       }
-      if (mName === 'fields' || Object.keys(next).length > 0) {
-        out[mName] = Object.freeze(next);
-      } else {
-        delete out[mName];
+      if (!auxDiff && ao && mName === 'meta' &&
+          ((Object.prototype.hasOwnProperty.call(upd, 'computedWrite') && upd.computedWrite !== undefined) ||
+           (Object.prototype.hasOwnProperty.call(upd, 'any') && upd.any !== undefined) ||
+           (Object.prototype.hasOwnProperty.call(upd, 'opaqueSource') && upd.opaqueSource !== undefined))) {
+        auxDiff = true;
       }
-      if (out.absentOwn) {
-        if (mName === 'fields' || mName === 'getters' || mName === 'setters') {
-          const addedKeys = [];
-          for (let ki = 0; ki < keys.length; ki++) {
-            if (upd[keys[ki]] !== undefined) addedKeys.push(keys[ki]);
-          }
-          if (addedKeys.length > 0) {
-            const cleanedAo = removeKeysFromSet(out.absentOwn, addedKeys);
-            if (cleanedAo) out.absentOwn = cleanedAo;
-            else delete out.absentOwn;
-          }
-        } else if (mName === 'meta' &&
-            ((Object.prototype.hasOwnProperty.call(upd, 'computedWrite') && upd.computedWrite !== undefined) ||
-             (Object.prototype.hasOwnProperty.call(upd, 'any') && upd.any !== undefined) ||
-             (Object.prototype.hasOwnProperty.call(upd, 'opaqueSource') && upd.opaqueSource !== undefined))) {
-          delete out.absentOwn;
+      if (mapDiff) changedMapsMask |= (1 << mi);
+      if (auxDiff) auxMapsMask |= (1 << mi);
+    }
+  }
+  if (!anyMetaChange && changedMapsMask === 0 && auxMapsMask === 0) {
+    return cell;
+  }
+  const out = Object.assign({}, cell, extraCellProps || null);
+  if (clearDenseBounded) {
+    delete out.denseBounded;
+  }
+  if (clearDenseUpToLen) {
+    delete out.denseUpToLength;
+  } else if (extraCellProps && Object.prototype.hasOwnProperty.call(extraCellProps, 'denseUpToLength') &&
+      !out.denseUpToLength) {
+    delete out.denseUpToLength;
+  }
+  if (breaksCopy) {
+    delete out.copiedFrom;
+    out.copiedFromBroken = true;
+  }
+  if (clearCwCopiedFrom) {
+    delete out.cwCopiedFrom;
+  }
+  const activeMask = changedMapsMask | auxMapsMask;
+  if (activeMask !== 0) {
+    for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+      const bit = 1 << mi;
+      if ((activeMask & bit) === 0) continue;
+      const mName = CELL_VALUE_MAPS[mi];
+      const upd = mapUpdates[mName];
+      const absentProp = mName === 'fields' ? 'maybeAbsentFields'
+        : (mName === 'entries' ? 'maybeAbsentEntries' : null);
+      if (upd === null) {
+        if ((changedMapsMask & bit) !== 0) {
+          if (mName === 'fields') out.fields = Object.freeze(Object.create(null));
+          else delete out[mName];
+        }
+        if (absentProp) delete out[absentProp];
+        continue;
+      }
+      const keys = Object.keys(upd);
+      if ((changedMapsMask & bit) !== 0) {
+        const next = Object.assign(Object.create(null), cell[mName] || null);
+        for (let ki = 0; ki < keys.length; ki++) {
+          const k = keys[ki];
+          if (upd[k] === undefined) delete next[k];
+          else next[k] = upd[k];
+        }
+        if (mName === 'meta' &&
+            Object.prototype.hasOwnProperty.call(upd, 'computedWrite') &&
+            upd.computedWrite !== undefined &&
+            !Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked')) {
+          delete next.cwSpecialTracked;
+          delete next.cwProto;
+          delete next.cwCtor;
+          delete next.cwPrototype;
+        }
+        if (mName === 'fields' || Object.keys(next).length > 0) {
+          out[mName] = Object.freeze(next);
+        } else {
+          delete out[mName];
         }
       }
-      if (absentProp && out[absentProp]) {
-        const cleaned = removeKeysFromSet(out[absentProp], keys);
-        if (cleaned) out[absentProp] = cleaned;
-        else delete out[absentProp];
+      if ((auxMapsMask & bit) !== 0) {
+        if (out.absentOwn) {
+          if (mName === 'fields' || mName === 'getters' || mName === 'setters') {
+            const addedKeys = [];
+            for (let ki = 0; ki < keys.length; ki++) {
+              if (upd[keys[ki]] !== undefined) addedKeys.push(keys[ki]);
+            }
+            if (addedKeys.length > 0) {
+              const cleanedAo = removeKeysFromSet(out.absentOwn, addedKeys);
+              if (cleanedAo) out.absentOwn = cleanedAo;
+              else delete out.absentOwn;
+            }
+          } else if (mName === 'meta' &&
+              ((Object.prototype.hasOwnProperty.call(upd, 'computedWrite') && upd.computedWrite !== undefined) ||
+               (Object.prototype.hasOwnProperty.call(upd, 'any') && upd.any !== undefined) ||
+               (Object.prototype.hasOwnProperty.call(upd, 'opaqueSource') && upd.opaqueSource !== undefined))) {
+            delete out.absentOwn;
+          }
+        }
+        if (absentProp && out[absentProp]) {
+          const cleaned = removeKeysFromSet(out[absentProp], keys);
+          if (cleaned) out[absentProp] = cleaned;
+          else delete out[absentProp];
+        }
       }
     }
   }

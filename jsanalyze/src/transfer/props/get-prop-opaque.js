@@ -31,9 +31,14 @@ const {
 } = require('./helpers.js');
 const {
   nextJsonDepthForRead,
+  protoCellHasNoExoticStringProto,
   protoCellStaysInJsonClosure,
 } = require('./json-closure.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
+
+const NON_CALLABLE_JSON_OR_PROTO_TYPES = D.freezeSet(new Set([
+  'Object', 'Array', 'String', 'Number', 'Boolean', 'null', 'undefined',
+]));
 
 // WHATWG DOM §4.9: members defined exclusively on `Element` / `HTMLElement`
 // and absent from non-Element `Node` interfaces (`Document`, `DocumentFragment`,
@@ -152,6 +157,18 @@ function createGetPropOpaque(deps, hooks) {
           protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
           protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)))
       );
+      const canMarkNoStringProto = () => !!(
+        (obj.jsonDecoded || ((obj.typeName === 'Object' || obj.typeName === 'Array') && obj.noStringProto)) &&
+        ((obj.typeName === 'Object' || obj.typeName === 'Array') || instr.propName !== '__proto__') &&
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoExoticWritten)) &&
+        protoCellHasNoExoticStringProto(state, 'builtin:Object.prototype') &&
+        protoCellHasNoExoticStringProto(state, 'builtin:Array.prototype') &&
+        ((obj.typeName === 'Object' || obj.typeName === 'Array') && obj.jsonDecoded ? true : (
+          protoCellHasNoExoticStringProto(state, 'builtin:Boolean.prototype') &&
+          protoCellHasNoExoticStringProto(state, 'builtin:Number.prototype') &&
+          (obj.typeName ? true : protoCellHasNoExoticStringProto(state, 'builtin:String.prototype'))
+        ))
+      );
       const isOwnOrNonProto = !!(ownOnly || instr.isOwnKey || !KNOWN_JSON_PROTO_PROPS.has(instr.propName));
       const typedElemType = ((isArrNumProp || (obj.typeName === 'Object' && isOwnOrNonProto && instr.propKind !== 'symbol')) &&
         obj.innerType && dbType(db, obj.innerType)) ? obj.innerType : null;
@@ -172,7 +189,7 @@ function createGetPropOpaque(deps, hooks) {
           const nextJd = nextJsonDepthForRead(ctx, state, obj, !!(ownOnly || instr.isOwnKey));
           v = Object.freeze(Object.assign({}, v, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
         } else if (canPropagateJsonOrProto()) {
-          v = Object.freeze(Object.assign({}, v, { jsonOrProto: true }));
+          v = Object.freeze(Object.assign({}, v, canMarkNoStringProto() ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
         }
         return D.withFormula(v, childSym);
       }
@@ -200,7 +217,7 @@ function createGetPropOpaque(deps, hooks) {
         const nextJd = nextJsonDepthForRead(ctx, state, obj, !!(ownOnly || instr.isOwnKey));
         out = Object.freeze(Object.assign({}, out, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true }));
       } else if (canPropagateJsonOrProto()) {
-        out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
+        out = Object.freeze(Object.assign({}, out, canMarkNoStringProto() ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
       }
       return out;
     };
@@ -1206,9 +1223,11 @@ function createGetPropOpaque(deps, hooks) {
     // `e.flat`, `e.hasOwnProperty`), materialize the matching built-in
     // prototype methods alongside the non-callable own JSON property value
     // instead of dropping `jsonDecoded` and falling through to opaque-call.
-    if (db && (obj.jsonDecoded || (obj.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated) &&
-          (obj.typeName === 'Object' || obj.typeName === 'Array' || obj.objectOrNull))) &&
-        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
+    const jsonOwnNonCallableOnly = !!(obj.jsonDecoded &&
+      !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated || ctx.opaque.jsonPropCallableWritten)));
+    if (db && (jsonOwnNonCallableOnly ||
+          (obj.jsonOrProto && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated || ctx.opaque.jsonOrProtoMutated)) &&
+            (obj.typeName === 'Object' || obj.typeName === 'Array' || obj.objectOrNull))) &&
         !instr.isOwnKey && (!obj.typeName || obj.typeName === 'Object' || obj.typeName === 'Array') &&
         KNOWN_JSON_PROTO_PROPS.has(instr.propName) &&
         instr.propName !== 'length') {
@@ -1217,10 +1236,12 @@ function createGetPropOpaque(deps, hooks) {
         : ((obj.typeName === 'Object' || obj.objectOrNull)
           ? (obj.notArray ? ['Object'] : ['Object', 'Array'])
           : (obj.notArray ? ['String', 'Object', 'Number', 'Boolean'] : ['String', 'Array', 'Object', 'Number', 'Boolean']));
+      const isPropCanonArrIdx = /^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) < 4294967295;
       const protoSafeForProp = (pid) => {
         const pc = state && state.heap ? D.overlayGetStruct(state.heap, pid) : null;
         if (!pc) return true;
-        if (D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+        if ((D.cellMeta(pc, 'widened') && (pc.kind !== 'Array' || isPropCanonArrIdx)) ||
+            D.cellMeta(pc, 'opaqueSource') ||
             D.cellMeta(pc, 'hasAccessor')) return false;
         if ((pc.getters && Object.keys(pc.getters).length > 0) ||
             (pc.symbolGetters && Object.keys(pc.symbolGetters).length > 0)) return false;
@@ -1238,7 +1259,7 @@ function createGetPropOpaque(deps, hooks) {
       const collectProtoCwForProp = (pid, pc) => {
         if (!pc) return;
         const anyV = D.cellMeta(pc, 'any');
-        if (anyV && anyV.kind !== D.V.BOTTOM) {
+        if (anyV && anyV.kind !== D.V.BOTTOM && (pc.kind !== 'Array' || isPropCanonArrIdx)) {
           protoMembers.push(tagProtoPollutionRead(ctx, anyV, pid, instr.propName, loc));
         }
         const cw = D.cellMeta(pc, 'computedWrite');
@@ -1358,12 +1379,19 @@ function createGetPropOpaque(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         }
         let ownVal = opaqueOwnFallback();
-        if (ownVal && ownVal.kind === D.V.OPAQUE && !ownVal.jsonDecoded &&
-            !(ctx && ctx.opaque.jsonPropMutated)) {
-          const nextJd = nextJsonDepthForRead(ctx, state, obj, true);
-          const copy = Object.assign({}, ownVal, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true });
-          if (hasOwn(copy, 'jsonOrProto')) delete copy.jsonOrProto;
-          ownVal = Object.freeze(copy);
+        if (ownVal && ownVal.kind === D.V.OPAQUE && !ownVal.jsonDecoded) {
+          if (!(ctx && ctx.opaque.jsonPropMutated)) {
+            const nextJd = nextJsonDepthForRead(ctx, state, obj, true);
+            const copy = Object.assign({}, ownVal, nextJd !== null ? { jsonDecoded: true, jsonDepth: nextJd } : { jsonDecoded: true });
+            if (hasOwn(copy, 'jsonOrProto')) delete copy.jsonOrProto;
+            if (hasOwn(copy, 'noStringProto')) delete copy.noStringProto;
+            ownVal = Object.freeze(copy);
+          } else if (jsonOwnNonCallableOnly && ownVal.jsonOrProto && !ownVal.typeName && !(ownVal.typeNames && ownVal.typeNames.size > 0)) {
+            // No callable value has ever been written directly to an own property
+            // of a jsonDecoded object, so `ownVal` is non-callable while keeping
+            // `jsonOrProto: true` so nested reads (e.g. `ownVal[0]`) remain callable.
+            ownVal = D.withTypeNames(ownVal, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+          }
         }
         return protoMembers.length > 0 ? D.joinMany([ownVal, ...protoMembers], db) : ownVal;
       }

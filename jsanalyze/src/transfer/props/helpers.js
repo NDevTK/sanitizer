@@ -189,6 +189,25 @@ function builtinProtoHasOpaqueMeta(state, primType) {
   return false;
 }
 
+// ECMA-262 §6.2.5.6 PutValue on primitives (`prim[k] = v`) can only observe
+// side effects through an inherited setter on `<Prim>.prototype` or
+// `Object.prototype` (or an unknown/opaque prototype mutation); plain data
+// `computedWrite` entries on built-in prototypes cannot install setters.
+function builtinProtoHasWriteOpaqueMeta(state, primType) {
+  if (!state || !state.heap) return false;
+  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  for (let i = 0; i < ids.length; i++) {
+    const c = D.overlayGetStruct(state.heap, ids[i]);
+    if (!c) continue;
+    if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
+        D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'hasAccessor') ||
+        (c.setters && Object.keys(c.setters).length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ECMA-262 §6.1.7: String-keyed properties and dynamic string writes
 // (`fields`/`any`/`computedWrite`) never collide with Symbol-keyed properties.
 function builtinProtoHasUnknownSymbol(state, primType) {
@@ -340,6 +359,8 @@ function cellSpecialCwForProp(cell, propName) {
   return { tracked: true, value: (sv && sv.kind !== D.V.BOTTOM) ? sv : null };
 }
 
+const CW_SPECIAL_TRACKED_TRUE = D.concrete(true, 'boolean');
+
 function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx) {
   const prevCw = cell ? D.cellMeta(cell, 'computedWrite') : null;
   const effKey = (keyMetaVal && keyMetaVal.kind !== D.V.BOTTOM)
@@ -356,12 +377,12 @@ function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ct
   };
   const canTrackSpecial = !prevCw || !!D.cellMeta(cell, 'cwSpecialTracked');
   if (canTrackSpecial) {
-    patch.cwSpecialTracked = D.concrete(true, 'boolean');
+    patch.cwSpecialTracked = CW_SPECIAL_TRACKED_TRUE;
     for (const propName in SPECIAL_CW_META) {
       if (!cwKeyCouldMatchProp(effKey, propName)) continue;
       const mk = SPECIAL_CW_META[propName];
       const prevSpec = cell ? D.cellMeta(cell, mk) : null;
-      patch[mk] = prevSpec ? D.join(prevSpec, writeVal, typeDB) : writeVal;
+      patch[mk] = prevSpec ? (prevSpec === prevCw ? nextCw : D.join(prevSpec, writeVal, typeDB)) : writeVal;
     }
   }
   if (cell && cell.meta && writeVal && writeVal.kind !== D.V.BOTTOM) {
@@ -787,6 +808,7 @@ module.exports = Object.freeze({
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknown,
   builtinProtoHasUnknownSymbol,
+  builtinProtoHasWriteOpaqueMeta,
   cellSpecialCwForProp,
   cwKeyCouldMatchPat,
   cwKeyCouldMatchProp,

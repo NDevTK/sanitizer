@@ -437,16 +437,47 @@ function foldHeapWithMap(heap, preHeap, foldMap, rewriter, typeDB) {
     nextRaw = D.overlayMergeMap(nextRaw, updates);
   }
   if (rl !== undefined) {
-    for (const [rid, baseId] of foldMap) {
-      rl.delete(rid);
-      if (rl._full) rl._full.delete(rid);
-      if (rl._fields) rl._fields.delete(rid);
-      rl.add(baseId);
-      if (rl._full) rl._full.add(baseId);
-    }
+    foldReadLogWithMap(rl, foldMap, rewriter);
     return D.overlayWithReadLog(nextRaw, rl);
   }
   return nextRaw;
+}
+
+function foldReadLogWithMap(rl, foldMap, rewriter) {
+  if (!rl || !foldMap || foldMap.size === 0) return;
+  for (const [rid, baseId] of foldMap) {
+    rl.delete(rid);
+    if (rl._full) rl._full.delete(rid);
+    if (rl._fields) rl._fields.delete(rid);
+    if (rl._auxMeta) rl._auxMeta.delete(rid);
+    if (rl._freshAllocs) rl._freshAllocs.delete(rid);
+    rl.add(baseId);
+    if (rl._full) rl._full.add(baseId);
+  }
+  if (rl._uwWrites && rl._uwWrites.size > 0) {
+    for (const [bk, info] of rl._uwWrites) {
+      if (!info) continue;
+      const nv = info.val ? rewriter.rewriteVal(info.val) : info.val;
+      const nk = info.keyMeta ? rewriter.rewriteVal(info.keyMeta) : info.keyMeta;
+      if (nv !== info.val || nk !== info.keyMeta) {
+        rl._uwWrites.set(bk, { val: nv, keyMeta: nk });
+      }
+    }
+  }
+}
+
+function rewriteDynKeyPart(part, foldMap) {
+  if (part.startsWith('c:')) {
+    const id = part.slice(2);
+    if (foldMap.has(id)) return 'c:' + foldMap.get(id);
+  } else if (part.startsWith('rp:')) {
+    const colon = part.indexOf(':', 3);
+    if (colon !== -1) {
+      const id = part.slice(3, colon);
+      if (foldMap.has(id)) return 'rp:' + foldMap.get(id) + part.slice(colon);
+    }
+  }
+  return part;
 }
 
 function foldDynIdxWithMap(di, foldMap, rewriter) {
@@ -457,12 +488,24 @@ function foldDynIdxWithMap(di, foldMap, rewriter) {
     if (!e) continue;
     const nv = e.val ? rewriter.rewriteVal(e.val) : e.val;
     const nObjIds = e.objIds ? rewriteArrayMapRecents(e.objIds, foldMap, true) : e.objIds;
+    const nCovered = e.coveredObjIds ? rewriteArrayMapRecents(e.coveredObjIds, foldMap, true) : e.coveredObjIds;
     const nCells = e.cells ? rewriteArrayMapRecents(e.cells, foldMap, true) : e.cells;
-    if (nv !== e.val || nObjIds !== e.objIds || nCells !== e.cells) {
+    const sep = dk.indexOf('\0');
+    const nextDk = sep !== -1
+      ? (rewriteDynKeyPart(dk.slice(0, sep), foldMap) + '\0' + rewriteDynKeyPart(dk.slice(sep + 1), foldMap))
+      : dk;
+    if (nextDk !== dk || nv !== e.val || nObjIds !== e.objIds || nCovered !== e.coveredObjIds || nCells !== e.cells) {
       if (!out) out = Object.assign(Object.create(null), di);
+      if (nextDk !== dk) {
+        delete out[dk];
+        // Dropping on key rewrite avoids unsoundly strong-merging two distinct
+        // folded allocation sites under the same dynKey.
+        continue;
+      }
       out[dk] = Object.freeze(Object.assign({}, e, {
         val: nv,
         objIds: nObjIds,
+        coveredObjIds: nCovered,
         cells: nCells,
       }));
     }
@@ -673,6 +716,9 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
   }
 
   foldRegisteredCallbacks(ctx, foldMap, rewriter);
+  if (hoistOpts && hoistOpts.calleeReadLog) {
+    foldReadLogWithMap(hoistOpts.calleeReadLog, foldMap, rewriter);
+  }
 
   for (const [rid, baseId] of foldMap) {
     if (ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(rid)) {
@@ -856,7 +902,11 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   let nextState = state;
   const diffBaseHeap = (ownerFrame && ownerFrame.recencyCleanHeaps && ownerFrame.recencyCleanHeaps.get(recentId)) || ownerPreHeap;
   const nH = foldHeapWithMap(nextState.heap, diffBaseHeap, foldMap, rewriter, ctx.typeDB);
-  if (nH !== nextState.heap) nextState = D.withHeap(nextState, nH);
+  if (nH !== nextState.heap) {
+    nextState = D.withHeap(nextState, nH);
+  } else if (nextState.heap && nextState.heap._readLog !== undefined) {
+    foldReadLogWithMap(nextState.heap._readLog, foldMap, rewriter);
+  }
   if (ownerFrame) {
     if (!ownerFrame.recencyCleanHeaps) ownerFrame.recencyCleanHeaps = new Map();
     ownerFrame.recencyCleanHeaps.set(recentId, D.overlayFreeze(D.overlayWithoutReadLog(nH)));
