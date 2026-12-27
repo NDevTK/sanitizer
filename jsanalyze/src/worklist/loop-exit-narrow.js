@@ -128,7 +128,7 @@ function narrowValidatedArrayOnExit(hdrBid, guardMeta, state, env) {
       anyChanged = true;
     }
     if (!anyChanged) return state;
-    return D.freezeState(Object.assign({}, state, { heap: nextHeap }));
+    return D.deriveState(state, { heap: nextHeap, dynIdx: state.dynIdx, denseRel: state.denseRel });
   }
   // Case 2: post-loop exit (`i >= arr.length` after >=1 iterations).
   const entryMap = loopEntryArrCells.get(hdrBid);
@@ -280,7 +280,7 @@ function narrowValidatedArrayOnExit(hdrBid, guardMeta, state, env) {
     }
   }
   if (!anyCellChanged) return state;
-  return D.freezeState(Object.assign({}, state, { heap: nextHeap }));
+  return D.deriveState(state, { heap: nextHeap, dynIdx: state.dynIdx, denseRel: state.denseRel });
 }
 
 function isPrimitiveStringValue(v) {

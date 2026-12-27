@@ -1004,9 +1004,10 @@ function createGetIndex(deps, hooks) {
             return finishDisjPostSplit(disjOut);
           }
           giSubLog = D.createReadLog();
-          giEntryState = Object.assign({}, state, {
+          giEntryState = D.deriveState(state, {
             heap: D.overlayWithReadLog(giFrozenHeap, giSubLog),
-            _frozen: true,
+            dynIdx: state.dynIdx,
+            denseRel: state.denseRel,
           });
           newState = giEntryState;
         }

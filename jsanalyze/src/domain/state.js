@@ -61,6 +61,41 @@ const { MAX_EPOCH_SET } = require('../bounds.js');
 const EPOCH_TOP = '*';
 const GATHER_OPTS = Object.freeze({ preferSymbolic: true });
 
+// Monomorphic 13-field State class: gives V8 a single hidden class across
+// mutable (`_frozen: false`), frozen (`_frozen: true`), and worklist-tagged
+// (`_fromBlock`) states, eliminating C++ Object.freeze calls on hot state updates.
+class State {
+  constructor(
+    regs,
+    heap,
+    path,
+    effects,
+    assumptionIds,
+    callStack,
+    throwsObj,
+    mutationEpoch,
+    dynIdx,
+    denseRel,
+    hasRefProps,
+    frozen,
+    fromBlock
+  ) {
+    this.regs = regs;
+    this.heap = heap;
+    this.path = path;
+    this.effects = effects;
+    this.assumptionIds = assumptionIds;
+    this.callStack = callStack;
+    this.throws = throwsObj;
+    this.mutationEpoch = mutationEpoch;
+    this.dynIdx = dynIdx;
+    this.denseRel = denseRel;
+    this._hasRefProps = hasRefProps;
+    this._frozen = frozen;
+    this._fromBlock = fromBlock;
+  }
+}
+
 function withDenseRelValue(state, nextDr) {
   if ((state.denseRel || null) === (nextDr || null)) return state;
   if (!state._frozen) {
@@ -147,20 +182,21 @@ function setDynIdx(state, dynKey, entry) {
     state.dynIdx = frozenMap;
     return state;
   }
-  return Object.freeze({
-    regs: state.regs,
-    heap: state.heap,
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: frozenMap,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    state.regs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    frozenMap,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 function addDynIdxSameValReg(state, dynKey, reg) {
@@ -191,73 +227,77 @@ function propagateDynIdxSameVal(state, fromReg, toReg) {
 // --- State construction & updates -----------------------------------------
 
 function createState() {
-  return Object.freeze({
-    regs: overlayEmpty(),
-    heap: overlayEmpty(),
-    path: null,
-    effects: EMPTY_EFFECTS,
-    assumptionIds: EMPTY_ASSUMPTION_IDS,
-    callStack: EMPTY_CALL_STACK,
-    throws: EMPTY_THROWS,
-    mutationEpoch: null,
-    dynIdx: null,
-    denseRel: null,
-    _hasRefProps: false,
-    _frozen: true,
-  });
+  return new State(
+    overlayEmpty(),
+    overlayEmpty(),
+    null,
+    EMPTY_EFFECTS,
+    EMPTY_ASSUMPTION_IDS,
+    EMPTY_CALL_STACK,
+    EMPTY_THROWS,
+    null,
+    null,
+    null,
+    false,
+    true,
+    undefined
+  );
 }
 
 function withHeap(state, newHeap) {
   const nextHeap = overlayFreeze(newHeap);
-  return Object.freeze({
-    regs: overlayFreeze(state.regs),
-    heap: nextHeap,
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap),
-    denseRel: invalidateDenseRelForHeap(state.denseRel, state.heap, nextHeap),
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    overlayFreeze(state.regs),
+    nextHeap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    invalidateDynIdxForHeap(state.dynIdx, state.heap, nextHeap),
+    invalidateDenseRelForHeap(state.denseRel, state.heap, nextHeap),
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 function withPath(state, newPath) {
-  return Object.freeze({
-    regs: overlayFreeze(state.regs),
-    heap: overlayFreeze(state.heap),
-    path: newPath || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    overlayFreeze(state.regs),
+    overlayFreeze(state.heap),
+    newPath || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 function pushCallStack(state, frame) {
   const next = state.callStack.concat([Object.freeze(frame)]);
-  return Object.freeze({
-    regs: overlayFreeze(state.regs),
-    heap: overlayFreeze(state.heap),
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: Object.freeze(next),
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    overlayFreeze(state.regs),
+    overlayFreeze(state.heap),
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    Object.freeze(next),
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 // Strictly finite 1-hop own-field type/site/closure discriminants for plain
@@ -900,20 +940,21 @@ function createStateSharingHeap(callerState) {
   const sharedHeap = (callerState && callerState.heap)
     ? flushMutableOverlayInPlace(callerState.heap)
     : overlayEmpty();
-  return Object.freeze({
-    regs: overlayEmpty(),
-    heap: sharedHeap,
-    path: null,
-    effects: EMPTY_EFFECTS,
-    assumptionIds: EMPTY_ASSUMPTION_IDS,
-    callStack: (callerState && callerState.callStack) || EMPTY_CALL_STACK,
-    throws: EMPTY_THROWS,
-    mutationEpoch: null,
-    dynIdx: null,
-    denseRel: null,
-    _hasRefProps: false,
-    _frozen: true,
-  });
+  return new State(
+    overlayEmpty(),
+    sharedHeap,
+    null,
+    EMPTY_EFFECTS,
+    EMPTY_ASSUMPTION_IDS,
+    (callerState && callerState.callStack) || EMPTY_CALL_STACK,
+    EMPTY_THROWS,
+    null,
+    null,
+    null,
+    false,
+    true,
+    undefined
+  );
 }
 
 function setReg(state, register, value) {
@@ -928,20 +969,21 @@ function setReg(state, register, value) {
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
-  return Object.freeze({
-    regs: newRegs,
-    heap: state.heap,
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: invalidateDynIdxForReg(state.dynIdx, register),
-    denseRel: invalidateDenseRelForReg(state.denseRel, register),
-    _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
-    _frozen: true,
-  });
+  return new State(
+    newRegs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    invalidateDynIdxForReg(state.dynIdx, register),
+    invalidateDenseRelForReg(state.denseRel, register),
+    !!(state._hasRefProps || (value && value.refinedProps)),
+    true,
+    undefined
+  );
 }
 
 // Narrow an existing register's abstract value on a branch guard (e.g.
@@ -958,20 +1000,21 @@ function refineReg(state, register, value) {
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
-  return Object.freeze({
-    regs: newRegs,
-    heap: state.heap,
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!(state._hasRefProps || (value && value.refinedProps)),
-    _frozen: true,
-  });
+  return new State(
+    newRegs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!(state._hasRefProps || (value && value.refinedProps)),
+    true,
+    undefined
+  );
 }
 
 function getReg(state, register) {
@@ -1005,20 +1048,21 @@ function withThrows(state, nextThrows) {
     state.throws = t;
     return state;
   }
-  return Object.freeze({
-    regs: state.regs,
-    heap: state.heap,
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: t,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    state.regs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    t,
+    state.mutationEpoch || null,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 function clearThrows(state) {
@@ -1068,57 +1112,60 @@ function withMutationEpoch(state, epoch) {
     state.mutationEpoch = next;
     return state;
   }
-  return Object.freeze({
-    regs: state.regs,
-    heap: state.heap,
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: next,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    state.regs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    next,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 // Create a mutable working copy of `state`. Intra-block writes land in small
 // mutable `own` Maps layered over the frozen HAMT roots and flush on `freezeState`.
 function unfreezeState(state) {
-  return {
-    regs: overlayChild(state.regs),
-    heap: overlayChild(state.heap),
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: false,
-  };
+  return new State(
+    overlayChild(state.regs),
+    overlayChild(state.heap),
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    false,
+    undefined
+  );
 }
 
 function freezeState(state) {
   if (state._frozen) return state;
-  return Object.freeze({
-    regs: overlayFreeze(state.regs),
-    heap: overlayFreeze(state.heap),
-    path: state.path || null,
-    effects: state.effects || EMPTY_EFFECTS,
-    assumptionIds: state.assumptionIds,
-    callStack: state.callStack,
-    throws: state.throws || EMPTY_THROWS,
-    mutationEpoch: state.mutationEpoch || null,
-    dynIdx: state.dynIdx || null,
-    denseRel: state.denseRel || null,
-    _hasRefProps: !!state._hasRefProps,
-    _frozen: true,
-  });
+  return new State(
+    overlayFreeze(state.regs),
+    overlayFreeze(state.heap),
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    state.dynIdx || null,
+    state.denseRel || null,
+    !!state._hasRefProps,
+    true,
+    undefined
+  );
 }
 
 // Derive a frozen State preserving all canonical fields with selective overrides
@@ -1138,26 +1185,24 @@ function deriveState(state, patch) {
   const nextHasRefProps = (patch && Object.prototype.hasOwnProperty.call(patch, '_hasRefProps'))
     ? !!patch._hasRefProps
     : (patch && patch.regs !== undefined ? true : !!state._hasRefProps);
-  const out = {
-    regs: patch && patch.regs !== undefined ? overlayFreeze(patch.regs) : overlayFreeze(state.regs),
-    heap: nextHeap,
-    path: patch && patch.path !== undefined ? (patch.path || null) : (state.path || null),
-    effects: patch && patch.effects !== undefined ? patch.effects : (state.effects || EMPTY_EFFECTS),
-    assumptionIds: patch && patch.assumptionIds !== undefined ? patch.assumptionIds : state.assumptionIds,
-    callStack: patch && patch.callStack !== undefined ? patch.callStack : state.callStack,
-    throws: patch && patch.throws !== undefined ? (patch.throws || EMPTY_THROWS) : (state.throws || EMPTY_THROWS),
-    mutationEpoch: patch && patch.mutationEpoch !== undefined ? (patch.mutationEpoch || null) : (state.mutationEpoch || null),
-    dynIdx: nextDynIdx,
-    denseRel: nextDenseRel,
-    _hasRefProps: nextHasRefProps,
-    _frozen: true,
-  };
-  if (patch && Object.prototype.hasOwnProperty.call(patch, '_fromBlock')) {
-    out._fromBlock = patch._fromBlock;
-  } else if (Object.prototype.hasOwnProperty.call(state, '_fromBlock')) {
-    out._fromBlock = state._fromBlock;
-  }
-  return Object.freeze(out);
+  const nextFromBlock = (patch && Object.prototype.hasOwnProperty.call(patch, '_fromBlock'))
+    ? patch._fromBlock
+    : state._fromBlock;
+  return new State(
+    patch && patch.regs !== undefined ? overlayFreeze(patch.regs) : overlayFreeze(state.regs),
+    nextHeap,
+    patch && patch.path !== undefined ? (patch.path || null) : (state.path || null),
+    patch && patch.effects !== undefined ? patch.effects : (state.effects || EMPTY_EFFECTS),
+    patch && patch.assumptionIds !== undefined ? patch.assumptionIds : state.assumptionIds,
+    patch && patch.callStack !== undefined ? patch.callStack : state.callStack,
+    patch && patch.throws !== undefined ? (patch.throws || EMPTY_THROWS) : (state.throws || EMPTY_THROWS),
+    patch && patch.mutationEpoch !== undefined ? (patch.mutationEpoch || null) : (state.mutationEpoch || null),
+    nextDynIdx,
+    nextDenseRel,
+    nextHasRefProps,
+    true,
+    nextFromBlock
+  );
 }
 
 // --- Path-condition SMT algebra -------------------------------------------
@@ -1517,20 +1562,21 @@ function joinStatesCore(a, b, combine, opts) {
   const joinedEpoch = joinEpochs(a.mutationEpoch, b.mutationEpoch);
   const joinedDynIdx = joinDynIdx(a.dynIdx, b.dynIdx, combine, db);
   const joinedDenseRel = joinDenseRel(a.denseRel, b.denseRel, a, b);
-  return Object.freeze({
-    regs: newRegs,
-    heap: newHeap,
-    path: joinedPath,
-    effects: joinedEffects,
-    assumptionIds: ids,
-    callStack: a.callStack,
-    throws: joinedThrows,
-    mutationEpoch: joinedEpoch,
-    dynIdx: joinedDynIdx,
-    denseRel: joinedDenseRel,
-    _hasRefProps: !!(a._hasRefProps || b._hasRefProps),
-    _frozen: true,
-  });
+  return new State(
+    newRegs,
+    newHeap,
+    joinedPath,
+    joinedEffects,
+    ids,
+    a.callStack,
+    joinedThrows,
+    joinedEpoch,
+    joinedDynIdx,
+    joinedDenseRel,
+    !!(a._hasRefProps || b._hasRefProps),
+    true,
+    undefined
+  );
 }
 
 function joinHeaps(heapA, heapB, db) {

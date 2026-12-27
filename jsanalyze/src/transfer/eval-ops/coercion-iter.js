@@ -502,9 +502,10 @@ function createCoercionIter(deps) {
       let dEntryState = state;
       if (isTopDisj && dHeapTrie) {
         dSubLog = D.createReadLog();
-        dEntryState = Object.assign({}, state, {
+        dEntryState = D.deriveState(state, {
           heap: D.overlayWithReadLog(state.heap, dSubLog),
-          _frozen: true,
+          dynIdx: state.dynIdx,
+          denseRel: state.denseRel,
         });
       }
       const memo = _memo || new Map();
@@ -678,9 +679,10 @@ function createCoercionIter(deps) {
     let entryState = state;
     if (heapTrie && isTopLevel) {
       subLog = D.createReadLog();
-      entryState = Object.assign({}, state, {
+      entryState = D.deriveState(state, {
         heap: D.overlayWithReadLog(state.heap, subLog),
-        _frozen: true,
+        dynIdx: state.dynIdx,
+        denseRel: state.denseRel,
       });
       state = entryState;
     }

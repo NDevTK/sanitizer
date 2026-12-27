@@ -792,14 +792,17 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
               );
             }
           }
-          const cbHeapState = Object.freeze({
-            regs: persistedState.regs,
+          const cbHeapState = D.deriveState(persistedState, {
             heap: prunedHeap,
             path: cbEnd.path,
             effects: cbEnd.effects,
             assumptionIds: cbEnd.assumptionIds,
-            callStack: persistedState.callStack,
-            _frozen: true,
+            throws: D.EMPTY_THROWS,
+            mutationEpoch: null,
+            dynIdx: null,
+            denseRel: null,
+            _hasRefProps: false,
+            _fromBlock: undefined,
           });
           // Gather, not plain join: heap cells the callback
           // constrained symbolically keep their formula so a

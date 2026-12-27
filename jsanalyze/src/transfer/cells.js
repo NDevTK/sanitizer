@@ -2488,7 +2488,7 @@ function createCells(deps) {
       if (nextState.dynIdx) {
         const nextDyn = D.invalidateDynIdxForHeap(nextState.dynIdx, prevHeap, nextState.heap, mutatedKeys);
         if (nextDyn !== nextState.dynIdx) {
-          nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: nextDyn }));
+          nextState = D.deriveState(nextState, { dynIdx: nextDyn });
         }
       }
     }

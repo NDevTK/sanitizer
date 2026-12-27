@@ -915,7 +915,7 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   }
   if (nextState.dynIdx) {
     const ndi = foldDynIdxWithMap(nextState.dynIdx, foldMap, rewriter);
-    if (ndi !== nextState.dynIdx) nextState = Object.freeze(Object.assign({}, nextState, { dynIdx: ndi }));
+    if (ndi !== nextState.dynIdx) nextState = D.deriveState(nextState, { dynIdx: ndi });
   }
   foldRegisteredCallbacks(ctx, foldMap, rewriter);
   if (ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(recentId)) {

@@ -478,7 +478,7 @@ function replayAndRemapCalleeResult(args) {
       }
       if (origDynIdx) {
         const ndi = remapVidDynIdx(origDynIdx);
-        if (ndi !== cur.dynIdx) cur = Object.freeze(Object.assign({}, cur, { dynIdx: ndi }));
+        if (ndi !== cur.dynIdx) cur = D.deriveState(cur, { dynIdx: ndi });
       }
       return cur;
     };

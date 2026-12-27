@@ -959,19 +959,22 @@ function* trieEntries(root) {
 
 // --- Overlay facade over persistent HAMT trie ---
 
-const EMPTY_FROZEN_OVERLAY = Object.freeze({
-  own: EMPTY_OVERLAY_MAP,
-  parent: null,
-  _trie: null,
-  _ver: 0,
-  _mutable: false,
-});
+class Overlay {
+  constructor(own, parent, trie, mutable, readLog) {
+    this.own = own;
+    this.parent = parent;
+    this._trie = trie;
+    this._ver = 0;
+    this._mutable = mutable;
+    this._readLog = readLog;
+  }
+}
+
+const EMPTY_FROZEN_OVERLAY = new Overlay(EMPTY_OVERLAY_MAP, null, null, false, undefined);
 
 function makeFrozenOverlay(trie, readLog) {
-  if (!trie && !readLog) return EMPTY_FROZEN_OVERLAY;
-  const ov = { own: EMPTY_OVERLAY_MAP, parent: null, _trie: trie || null, _ver: 0, _mutable: false };
-  if (readLog !== undefined) ov._readLog = readLog;
-  return ov;
+  if (!trie && readLog === undefined) return EMPTY_FROZEN_OVERLAY;
+  return new Overlay(EMPTY_OVERLAY_MAP, null, trie || null, false, readLog);
 }
 
 function overlayWithReadLog(overlay, readLog) {
@@ -981,7 +984,7 @@ function overlayWithReadLog(overlay, readLog) {
 function overlayWithoutReadLog(overlay) {
   if (!overlay) return EMPTY_FROZEN_OVERLAY;
   if (overlay._readLog === undefined) return freezeOverlay(overlay);
-  return makeFrozenOverlay(overlayToTrie(overlay));
+  return makeFrozenOverlay(overlayToTrie(overlay), undefined);
 }
 
 function overlayToTrie(overlay) {
@@ -1007,9 +1010,7 @@ function createEmptyOverlay() {
 
 function overlayChild(parent) {
   const frozen = freezeOverlay(parent);
-  const ov = { own: null, parent: frozen, _trie: frozen._trie, _ver: 0, _mutable: true };
-  if (frozen._readLog !== undefined) ov._readLog = frozen._readLog;
-  return ov;
+  return new Overlay(null, frozen, frozen._trie, true, frozen._readLog);
 }
 
 function flushMutableOverlayInPlace(overlay) {
@@ -1122,19 +1123,22 @@ function overlayPruneKeys(overlay, keepSet) {
 
 function overlayGetRaw(overlay, key) {
   if (!overlay) return undefined;
+  const own = overlay.own;
+  if (own && own.size > 0) {
+    const v = own.get(key);
+    if (v !== undefined || own.has(key)) return v;
+  }
   if (overlay._trie !== undefined) {
-    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
-      return overlay.own.get(key);
-    }
     return trieGet(overlay._trie, key);
   }
-  let o = overlay;
+  let o = overlay.parent;
   while (o) {
-    if (o._trie !== undefined) {
-      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
-      return trieGet(o._trie, key);
+    const oo = o.own;
+    if (oo && oo.size > 0) {
+      const v = oo.get(key);
+      if (v !== undefined || oo.has(key)) return v;
     }
-    if (o.own && o.own.has(key)) return o.own.get(key);
+    if (o._trie !== undefined) return trieGet(o._trie, key);
     o = o.parent;
   }
   return undefined;
@@ -1233,19 +1237,22 @@ function overlayGetField(overlay, key, propName) {
       }
     }
   }
+  const own = overlay.own;
+  if (own && own.size > 0) {
+    const v = own.get(key);
+    if (v !== undefined || own.has(key)) return v;
+  }
   if (overlay._trie !== undefined) {
-    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
-      return overlay.own.get(key);
-    }
     return trieGet(overlay._trie, key);
   }
-  let o = overlay;
+  let o = overlay.parent;
   while (o) {
-    if (o._trie !== undefined) {
-      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
-      return trieGet(o._trie, key);
+    const oo = o.own;
+    if (oo && oo.size > 0) {
+      const v = oo.get(key);
+      if (v !== undefined || oo.has(key)) return v;
     }
-    if (o.own && o.own.has(key)) return o.own.get(key);
+    if (o._trie !== undefined) return trieGet(o._trie, key);
     o = o.parent;
   }
   return undefined;
@@ -1260,19 +1267,22 @@ function overlayGetStruct(overlay, key) {
       rl._fields.set(key, new Set());
     }
   }
+  const own = overlay.own;
+  if (own && own.size > 0) {
+    const v = own.get(key);
+    if (v !== undefined || own.has(key)) return v;
+  }
   if (overlay._trie !== undefined) {
-    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
-      return overlay.own.get(key);
-    }
     return trieGet(overlay._trie, key);
   }
-  let o = overlay;
+  let o = overlay.parent;
   while (o) {
-    if (o._trie !== undefined) {
-      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
-      return trieGet(o._trie, key);
+    const oo = o.own;
+    if (oo && oo.size > 0) {
+      const v = oo.get(key);
+      if (v !== undefined || oo.has(key)) return v;
     }
-    if (o.own && o.own.has(key)) return o.own.get(key);
+    if (o._trie !== undefined) return trieGet(o._trie, key);
     o = o.parent;
   }
   return undefined;
@@ -1284,19 +1294,22 @@ function overlayGet(overlay, key) {
     overlay._readLog.add(key);
     if (overlay._readLog._full) overlay._readLog._full.add(key);
   }
+  const own = overlay.own;
+  if (own && own.size > 0) {
+    const v = own.get(key);
+    if (v !== undefined || own.has(key)) return v;
+  }
   if (overlay._trie !== undefined) {
-    if (overlay.own && overlay.own.size > 0 && overlay.own.has(key)) {
-      return overlay.own.get(key);
-    }
     return trieGet(overlay._trie, key);
   }
-  let o = overlay;
+  let o = overlay.parent;
   while (o) {
-    if (o._trie !== undefined) {
-      if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
-      return trieGet(o._trie, key);
+    const oo = o.own;
+    if (oo && oo.size > 0) {
+      const v = oo.get(key);
+      if (v !== undefined || oo.has(key)) return v;
     }
-    if (o.own && o.own.has(key)) return o.own.get(key);
+    if (o._trie !== undefined) return trieGet(o._trie, key);
     o = o.parent;
   }
   return undefined;
