@@ -916,11 +916,15 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       remaining: (ctx.events.registeredCallbacks || []).length,
     };
     ctx.walk.inTopLevelWalk = true;
+    ctx.walk.activeTopScriptFile = null;
+    let pausedTopScriptFile = null;
     try {
       checkAborted(ctx.signal);
       result = await stepWorklistSession(topSession, reserveSlice);
+      pausedTopScriptFile = ctx.walk.activeTopScriptFile;
     } finally {
       ctx.walk.inTopLevelWalk = false;
+      ctx.walk.activeTopScriptFile = null;
     }
     if (result && result.sliced) {
       const liveTop = D.freezeState(ctx.walk.liveTopState || result.liveState || topSession.getLatestState() || initialState);
@@ -937,11 +941,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         phase: 'top-level',
       });
       ctx.walk.inTopLevelWalk = true;
+      ctx.walk.activeTopScriptFile = pausedTopScriptFile;
       try {
         checkAborted(ctx.signal);
         result = await stepWorklistSession(topSession, null);
       } finally {
         ctx.walk.inTopLevelWalk = false;
+        ctx.walk.activeTopScriptFile = null;
       }
     }
     if (result.thrownStates && result.thrownStates.length > 0) {

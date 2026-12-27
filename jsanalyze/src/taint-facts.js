@@ -89,7 +89,7 @@ const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
   T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
@@ -136,6 +136,8 @@ function closeAtom(tokens) {
     set.add(C_CODE);
     set.add(C_CODE_PARAM);
     set.add(C_CSS);
+    set.add(C_CSS_SAFE_HOLES);
+    set.add(C_NO_CSS_RES);
     set.add(C_PATH);
     set.add(C_COMMAND);
   }
@@ -151,6 +153,8 @@ function closeAtom(tokens) {
   }
   if (set.has(T_CSS_SAFE)) {
     set.add(C_CSS);
+    set.add(C_CSS_SAFE_HOLES);
+    set.add(C_NO_CSS_RES);
   }
   // HTML: an atom in the data state.
   if (inertAsText(set) || set.has(T_MARKUP)) {
@@ -634,7 +638,18 @@ function trustedOperand(v) {
     : null;
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
   if (s) {
-    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed, noOnAttr: !!s.noOnAttr };
+    const out = {
+      k: 'trusted',
+      built: true,
+      h: s.h,
+      u: s.u,
+      uAscii: !!s.uAscii,
+      content: s.content,
+      noDocNamed: !!s.noDocNamed,
+      noOnAttr: !!s.noOnAttr,
+      cssSafeHoles: !!s.cssSafeHoles,
+      noCssRes: !!s.noCssRes,
+    };
     if (wrap) out.wrap = wrap;
     return out;
   }
@@ -736,6 +751,8 @@ function concatTrustedPair(db, da, dbb) {
         simple: false,
         noDocNamed: true,
         noOnAttr: true,
+        cssSafeHoles: true,
+        noCssRes: true,
       };
     }
     return TRUSTED_ATOM;
@@ -750,6 +767,12 @@ function concatTrustedPair(db, da, dbb) {
   let noOnAttr = da.k === 'lit'
     ? (da.text === '' || !!(sa && sa.noOnAttr))
     : (!!da.num || !!(da.built && da.noOnAttr));
+  const cssSafeHoles =
+    (da.k === 'lit' || !!da.num || !!(da.built && da.cssSafeHoles)) &&
+    (dbb.k === 'lit' || !!dbb.num || !!(dbb.built && dbb.cssSafeHoles));
+  const noCssRes =
+    (da.k === 'lit' ? !CSS_NO_RES_CHAR_RE.test(da.text) : (!!da.num || !!(da.built && da.noCssRes))) &&
+    (dbb.k === 'lit' ? !CSS_NO_RES_CHAR_RE.test(dbb.text) : (!!dbb.num || !!(dbb.built && dbb.noCssRes)));
   const holeStaysSafe = (st, contentSet) => {
     if (!contentSet || !st || st.k === 'unknown' || st.k === 'plaintext') return false;
     if (st.k === 'data') return contentSet.has('!<');
@@ -826,7 +849,7 @@ function concatTrustedPair(db, da, dbb) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr };
+  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -1025,6 +1048,22 @@ function concatPair(db, da, dbb) {
   if (attackerNum || ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS))))) {
     out.add(C_CSS);
   }
+  const pieceCssSafeHoles = (d, isT, f) => {
+    if (isT) return !!(f && (f.has(T_NUM) || f.has(T_CSS_SAFE) || f.has(C_CSS_SAFE_HOLES)));
+    if (d.k === 'lit') return true;
+    return !!(d.num || (d.built && d.cssSafeHoles));
+  };
+  const pieceNoCssRes = (d, isT, f) => {
+    if (isT) return !!(f && (f.has(T_NUM) || f.has(T_CSS_SAFE) || f.has(C_NO_CSS_RES)));
+    if (d.k === 'lit') return !CSS_NO_RES_CHAR_RE.test(d.text);
+    return !!(d.num || (d.built && d.noCssRes));
+  };
+  if (pieceCssSafeHoles(da, ta, fa) && pieceCssSafeHoles(dbb, tb, fb)) {
+    out.add(C_CSS_SAFE_HOLES);
+  }
+  if (pieceNoCssRes(da, ta, fa) && pieceNoCssRes(dbb, tb, fb)) {
+    out.add(C_NO_CSS_RES);
+  }
   if (attackerNum || ((!ta || (fa && fa.has(C_PATH))) && (!tb || (fb && fb.has(C_PATH))))) {
     out.add(C_PATH);
   }
@@ -1071,7 +1110,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {

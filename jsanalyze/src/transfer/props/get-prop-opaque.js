@@ -68,7 +68,7 @@ function createGetPropOpaque(deps, hooks) {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
     domStateFallbackRead, formulaForValue, hasOwn, isTrackedDomSubtreeCell,
     iteratedElementTypeForValue, parentScopeFromSym, readTrackedDomSubtreeHtml,
-    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
   const {
     builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId,
@@ -332,30 +332,27 @@ function createGetPropOpaque(deps, hooks) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
       }
-      // WHATWG DOM §4.9: static HTML attributes for unique-id elements whose
-      // attributes have not been dynamically mutated in `state.heap`.
-      if (obj.domCell && obj.typeName === 'NamedNodeMap') {
-        const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-        if (am) {
-          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
-          if (staticAttrs) {
-            if (instr.propName === 'length') return D.concrete(staticAttrs.length, 'number', loc);
-            if (/^(?:0|[1-9]\d*)$/.test(instr.propName)) {
-              const idx = Number(instr.propName);
-              if (idx < staticAttrs.length) {
-                return D.withDomCell(
-                  D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
-                  obj.domCell + '[' + idx + ']'
-                );
-              }
-              return D.concrete(undefined, undefined, loc);
+      // WHATWG DOM §4.9: static HTML attributes for unique-id and currentScript
+      // elements whose attributes have not been dynamically mutated in `state.heap`.
+      if (obj.domCell && obj.typeName === 'NamedNodeMap' && obj.domCell.endsWith('.attributes')) {
+        const staticAttrs = staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length));
+        if (staticAttrs) {
+          if (instr.propName === 'length') return D.concrete(staticAttrs.length, 'number', loc);
+          if (/^(?:0|[1-9]\d*)$/.test(instr.propName)) {
+            const idx = Number(instr.propName);
+            if (idx < staticAttrs.length) {
+              return D.withDomCell(
+                D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+                obj.domCell + '[' + idx + ']'
+              );
             }
+            return D.concrete(undefined, undefined, loc);
           }
         }
       } else if (obj.domCell && obj.typeName === 'Attr') {
-        const am = /^dom:getElementById\(([^()]+)\)\.attributes\[(\d+)\]$/.exec(obj.domCell);
+        const am = /^(.+)\.attributes\[(\d+)\]$/.exec(obj.domCell);
         if (am) {
-          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+          const staticAttrs = staticDomAttrsForDomCell(ctx, state, am[1]);
           const idx = Number(am[2]);
           if (staticAttrs && idx < staticAttrs.length) {
             if (instr.propName === 'name' || instr.propName === 'localName') {
@@ -442,6 +439,34 @@ function createGetPropOpaque(deps, hooks) {
            instr.propName === 'ownerDocument' || instr.propName === 'previousSibling' ||
            instr.propName === 'nextSibling' || instr.propName === 'nodeValue')) {
         return D.concrete(null, 'null', loc);
+      }
+      // HTML Living Standard §3.1.4 & §4.12.1.1 (`Document.prototype.currentScript`):
+      // during synchronous top-level evaluation of a classic `<script>` element
+      // in an HTML document, returns that `<script>` element (preserving its
+      // static attributes, `src`, `id`, and `dataset`); in ES module scripts
+      // and post-top-level async callbacks / event handlers, returns `null`.
+      if (obj.domCell === 'dom:global:document' && instr.propName === 'currentScript' &&
+          ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument) {
+        ctx.walk.currentScriptReads = (ctx.walk.currentScriptReads || 0) + 1;
+        if (ctx.walk.inTopLevelWalk && ctx.walk.activeTopScriptFile && ctx.htmlDomIndex.scriptAttrsByKey) {
+          const sMeta = ctx.htmlDomIndex.scriptAttrsByKey.get(ctx.walk.activeTopScriptFile);
+          if (sMeta) {
+            if (sMeta.isModule) {
+              return D.concrete(null, 'null', loc);
+            }
+            const useIdCell = !!(sMeta.id && ctx.htmlDomIndex.attrsById && ctx.htmlDomIndex.attrsById.get(sMeta.id));
+            const scCell = useIdCell
+              ? ('dom:getElementById(' + sMeta.id + ')')
+              : ('dom:script(' + ctx.walk.activeTopScriptFile + ')');
+            return D.withDomCell(
+              D.opaque(obj.assumptionIds || [], 'HTMLScriptElement', loc, obj.labels),
+              scCell
+            );
+          }
+        } else if (!ctx.walk.inTopLevelWalk && !ctx.htmlDomIndex.hasUnloadedExternalScripts &&
+            ctx.closedWorld !== false) {
+          return D.concrete(null, 'null', loc);
+        }
       }
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
@@ -982,8 +1007,7 @@ function createGetPropOpaque(deps, hooks) {
             }
             let hasInlineOn = false;
             if (!clobbered && isLowerOn) {
-              const idMatch = obj.domCell ? /^dom:getElementById\(([^()]+)\)$/.exec(obj.domCell) : null;
-              const staticAttrs = idMatch ? staticDomAttrsForId(ctx, state, idMatch[1]) : null;
+              const staticAttrs = obj.domCell ? staticDomAttrsForDomCell(ctx, state, obj.domCell) : null;
               if (staticAttrs) {
                 for (let ai = 0; ai < staticAttrs.length; ai++) {
                   if (staticAttrs[ai] && staticAttrs[ai].name === propLower) {

@@ -33,7 +33,7 @@ const { tagProtoPollutionRead } = require('./proto-provenance.js');
 function createGetIndexOpaque(deps, hooks) {
   const {
     allocArrayFromValues, dbType, hasOwn, invokeAccessor, iteratedElementType,
-    mergeLabelSets, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+    mergeLabelSets, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
   const {
     builtinCtorValue, builtinProtoId, ctorGlobalProtoStart, dynamicProtoChainIds,
@@ -167,9 +167,9 @@ function createGetIndexOpaque(deps, hooks) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
       if (obj.typeName === 'NamedNodeMap' && obj.domCell && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
-        const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-        if (am) {
-          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+        const baseCell = obj.domCell.endsWith('.attributes') ? obj.domCell.slice(0, -'.attributes'.length) : null;
+        if (baseCell) {
+          const staticAttrs = staticDomAttrsForDomCell(ctx, state, baseCell);
           if (staticAttrs) {
             const idx = Number(keyStr);
             if (idx < staticAttrs.length) {
@@ -223,11 +223,8 @@ function createGetIndexOpaque(deps, hooks) {
         ? resolveSummaryArrRegToken(ctx, instr.object)
         : null;
       const oneOfInBounds = !!(sTokOneOf && key.inBoundsOf && inBoundsSetMatchesToken(ctx, key.inBoundsOf, sTokOneOf));
-      const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell)
-        ? (() => {
-            const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-            return am ? staticDomAttrsForId(ctx, state, am[1]) : null;
-          })()
+      const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell && obj.domCell.endsWith('.attributes'))
+        ? staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length))
         : null;
       const collected = [];
       for (const kv of key.values) {
@@ -263,11 +260,9 @@ function createGetIndexOpaque(deps, hooks) {
     // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static
     // HTML element's unmutated `NamedNodeMap` can only produce its own
     // `Attr` entries in `[lo, hi]` (or `undefined` when out of bounds).
-    if (obj.typeName === 'NamedNodeMap' && obj.domCell && isDefinitelyNumberVal(key)) {
-      const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-      if (am) {
-        const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
-        if (staticAttrs) {
+    if (obj.typeName === 'NamedNodeMap' && obj.domCell && obj.domCell.endsWith('.attributes') && isDefinitelyNumberVal(key)) {
+      const staticAttrs = staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length));
+      if (staticAttrs) {
           let lo = 0;
           let hi = staticAttrs.length - 1;
           let mayOob = true;
@@ -286,7 +281,6 @@ function createGetIndexOpaque(deps, hooks) {
           }
           if (mayOob || out.length === 0) out.push(D.concrete(undefined, undefined, loc));
           return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
-        }
       }
     }
     // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):

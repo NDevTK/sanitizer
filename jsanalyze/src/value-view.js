@@ -226,7 +226,7 @@ function formulaExpr(v) {
 function concatPattern(v) {
   if (!v || typeof v !== 'object') return null;
   if (v.kind === KINDS.CONCRETE && typeof v.value === 'string') {
-    return { parts: [v.value], literals: [v.value], prefix: v.value, suffix: v.value, complete: true };
+    return { parts: [v.value], literals: [v.value], prefix: v.value, suffix: v.value, complete: true, exact: true };
   }
   if (v.formula && v.formula.expr && typeof SMT.extractConcatPattern === 'function') {
     const parsed = SMT.extractConcatPattern(v.formula.expr);
@@ -238,7 +238,7 @@ function concatPattern(v) {
       const prefix = typeof parsed.parts[0] === 'string' ? parsed.parts[0] : '';
       const last = parsed.parts[parsed.parts.length - 1];
       const suffix = typeof last === 'string' ? last : '';
-      return { parts: parsed.parts, literals, prefix, suffix, complete: false };
+      return { parts: parsed.parts, literals, prefix, suffix, complete: false, exact: true };
     }
   }
   const pat = (v.kind === KINDS.STR_PATTERN)
@@ -260,9 +260,84 @@ function concatPattern(v) {
       parts.push(null);
     }
     if (suffix) { parts.push(suffix); literals.push(suffix); }
-    return { parts, literals, prefix, suffix, complete: false };
+    return { parts, literals, prefix, suffix, complete: false, exact: false };
   }
   return null;
+}
+
+const SAFE_SCALAR_OPAQUE_TYPES = new Set(['Number', 'Boolean', 'BigInt', 'Null', 'Undefined']);
+const CSS_RES_CHAR_RE = /[(@\\]/;
+
+function hasSanToken(v, token) {
+  if (!v || !v.sanitizedFor) return false;
+  if (v.sanitizedFor instanceof Set) return v.sanitizedFor.has(token);
+  if (Array.isArray(v.sanitizedFor)) return v.sanitizedFor.indexOf(token) >= 0;
+  return false;
+}
+
+// True iff every dynamic (non-literal) slot in `v` is provably CSS-token-safe
+// (numeric/boolean/CSS-safe alphabet without `(`, `@`, `\`, `:`, `/`, quotes).
+function hasSafeCssHoles(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind === KINDS.CONCRETE) {
+      if (cur.value !== null && typeof cur.value === 'object') return false;
+      continue;
+    }
+    if (cur.kind === KINDS.ONE_OF) {
+      if (!Array.isArray(cur.values) || cur.values.length === 0) return false;
+      for (let j = 0; j < cur.values.length; j++) {
+        if (cur.values[j] !== null && typeof cur.values[j] === 'object') return false;
+      }
+      continue;
+    }
+    if (cur.kind === KINDS.INTERVAL) continue;
+    if (cur.kind === KINDS.OPAQUE && cur.typeName && SAFE_SCALAR_OPAQUE_TYPES.has(cur.typeName)) {
+      continue;
+    }
+    if (hasSanToken(cur, 'C:safe-holes') || hasSanToken(cur, 'C:no-res') ||
+        hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// True iff the entire string `v` (static text and dynamic slots alike) is
+// provably free of `(`, `@`, and `\`, so it can never contain CSS `url(...)`,
+// `image-set(...)`, `src(...)`, or `@import` resource fetches.
+function hasNoCssResources(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind === KINDS.CONCRETE) {
+      if (cur.value !== null && typeof cur.value === 'object') return false;
+      if (typeof cur.value === 'string' && CSS_RES_CHAR_RE.test(cur.value)) return false;
+      continue;
+    }
+    if (cur.kind === KINDS.ONE_OF) {
+      if (!Array.isArray(cur.values) || cur.values.length === 0) return false;
+      for (let j = 0; j < cur.values.length; j++) {
+        const val = cur.values[j];
+        if (val !== null && typeof val === 'object') return false;
+        if (typeof val === 'string' && CSS_RES_CHAR_RE.test(val)) return false;
+      }
+      continue;
+    }
+    if (cur.kind === KINDS.INTERVAL) continue;
+    if (cur.kind === KINDS.OPAQUE && cur.typeName && SAFE_SCALAR_OPAQUE_TYPES.has(cur.typeName)) {
+      continue;
+    }
+    if (hasSanToken(cur, 'C:no-res') || hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')) {
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -629,6 +704,8 @@ module.exports = Object.freeze({
   hasType,
   formulaExpr,
   concatPattern,
+  hasSafeCssHoles,
+  hasNoCssResources,
   entries,
   blobContent,
   prop,

@@ -21172,7 +21172,7 @@ const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
   T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
@@ -21219,6 +21219,8 @@ function closeAtom(tokens) {
     set.add(C_CODE);
     set.add(C_CODE_PARAM);
     set.add(C_CSS);
+    set.add(C_CSS_SAFE_HOLES);
+    set.add(C_NO_CSS_RES);
     set.add(C_PATH);
     set.add(C_COMMAND);
   }
@@ -21234,6 +21236,8 @@ function closeAtom(tokens) {
   }
   if (set.has(T_CSS_SAFE)) {
     set.add(C_CSS);
+    set.add(C_CSS_SAFE_HOLES);
+    set.add(C_NO_CSS_RES);
   }
   // HTML: an atom in the data state.
   if (inertAsText(set) || set.has(T_MARKUP)) {
@@ -21717,7 +21721,18 @@ function trustedOperand(v) {
     : null;
   const s = v.sanitizedFor ? summaryFromTokens(v.sanitizedFor) : null;
   if (s) {
-    const out = { k: 'trusted', built: true, h: s.h, u: s.u, uAscii: !!s.uAscii, content: s.content, noDocNamed: !!s.noDocNamed, noOnAttr: !!s.noOnAttr };
+    const out = {
+      k: 'trusted',
+      built: true,
+      h: s.h,
+      u: s.u,
+      uAscii: !!s.uAscii,
+      content: s.content,
+      noDocNamed: !!s.noDocNamed,
+      noOnAttr: !!s.noOnAttr,
+      cssSafeHoles: !!s.cssSafeHoles,
+      noCssRes: !!s.noCssRes,
+    };
     if (wrap) out.wrap = wrap;
     return out;
   }
@@ -21819,6 +21834,8 @@ function concatTrustedPair(db, da, dbb) {
         simple: false,
         noDocNamed: true,
         noOnAttr: true,
+        cssSafeHoles: true,
+        noCssRes: true,
       };
     }
     return TRUSTED_ATOM;
@@ -21833,6 +21850,12 @@ function concatTrustedPair(db, da, dbb) {
   let noOnAttr = da.k === 'lit'
     ? (da.text === '' || !!(sa && sa.noOnAttr))
     : (!!da.num || !!(da.built && da.noOnAttr));
+  const cssSafeHoles =
+    (da.k === 'lit' || !!da.num || !!(da.built && da.cssSafeHoles)) &&
+    (dbb.k === 'lit' || !!dbb.num || !!(dbb.built && dbb.cssSafeHoles));
+  const noCssRes =
+    (da.k === 'lit' ? !CSS_NO_RES_CHAR_RE.test(da.text) : (!!da.num || !!(da.built && da.noCssRes))) &&
+    (dbb.k === 'lit' ? !CSS_NO_RES_CHAR_RE.test(dbb.text) : (!!dbb.num || !!(dbb.built && dbb.noCssRes)));
   const holeStaysSafe = (st, contentSet) => {
     if (!contentSet || !st || st.k === 'unknown' || st.k === 'plaintext') return false;
     if (st.k === 'data') return contentSet.has('!<');
@@ -21909,7 +21932,7 @@ function concatTrustedPair(db, da, dbb) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr };
+  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -22108,6 +22131,22 @@ function concatPair(db, da, dbb) {
   if (attackerNum || ((!ta || (fa && fa.has(C_CSS))) && (!tb || (fb && fb.has(C_CSS))))) {
     out.add(C_CSS);
   }
+  const pieceCssSafeHoles = (d, isT, f) => {
+    if (isT) return !!(f && (f.has(T_NUM) || f.has(T_CSS_SAFE) || f.has(C_CSS_SAFE_HOLES)));
+    if (d.k === 'lit') return true;
+    return !!(d.num || (d.built && d.cssSafeHoles));
+  };
+  const pieceNoCssRes = (d, isT, f) => {
+    if (isT) return !!(f && (f.has(T_NUM) || f.has(T_CSS_SAFE) || f.has(C_NO_CSS_RES)));
+    if (d.k === 'lit') return !CSS_NO_RES_CHAR_RE.test(d.text);
+    return !!(d.num || (d.built && d.noCssRes));
+  };
+  if (pieceCssSafeHoles(da, ta, fa) && pieceCssSafeHoles(dbb, tb, fb)) {
+    out.add(C_CSS_SAFE_HOLES);
+  }
+  if (pieceNoCssRes(da, ta, fa) && pieceNoCssRes(dbb, tb, fb)) {
+    out.add(C_NO_CSS_RES);
+  }
   if (attackerNum || ((!ta || (fa && fa.has(C_PATH))) && (!tb || (fb && fb.has(C_PATH))))) {
     out.add(C_PATH);
   }
@@ -22154,7 +22193,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -24983,7 +25022,7 @@ const {
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'domSubtreeClearChild',
   'readTrackedDomSubtreeHtml', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
-  'staticDomAttrsForId', 'markDomAttrsDirty',
+  'staticDomAttrsForDomCell', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
   'coerceTypedArrayWriteVal',
@@ -26715,7 +26754,7 @@ function formulaExpr(v) {
 function concatPattern(v) {
   if (!v || typeof v !== 'object') return null;
   if (v.kind === KINDS.CONCRETE && typeof v.value === 'string') {
-    return { parts: [v.value], literals: [v.value], prefix: v.value, suffix: v.value, complete: true };
+    return { parts: [v.value], literals: [v.value], prefix: v.value, suffix: v.value, complete: true, exact: true };
   }
   if (v.formula && v.formula.expr && typeof SMT.extractConcatPattern === 'function') {
     const parsed = SMT.extractConcatPattern(v.formula.expr);
@@ -26727,7 +26766,7 @@ function concatPattern(v) {
       const prefix = typeof parsed.parts[0] === 'string' ? parsed.parts[0] : '';
       const last = parsed.parts[parsed.parts.length - 1];
       const suffix = typeof last === 'string' ? last : '';
-      return { parts: parsed.parts, literals, prefix, suffix, complete: false };
+      return { parts: parsed.parts, literals, prefix, suffix, complete: false, exact: true };
     }
   }
   const pat = (v.kind === KINDS.STR_PATTERN)
@@ -26749,9 +26788,84 @@ function concatPattern(v) {
       parts.push(null);
     }
     if (suffix) { parts.push(suffix); literals.push(suffix); }
-    return { parts, literals, prefix, suffix, complete: false };
+    return { parts, literals, prefix, suffix, complete: false, exact: false };
   }
   return null;
+}
+
+const SAFE_SCALAR_OPAQUE_TYPES = new Set(['Number', 'Boolean', 'BigInt', 'Null', 'Undefined']);
+const CSS_RES_CHAR_RE = /[(@\\]/;
+
+function hasSanToken(v, token) {
+  if (!v || !v.sanitizedFor) return false;
+  if (v.sanitizedFor instanceof Set) return v.sanitizedFor.has(token);
+  if (Array.isArray(v.sanitizedFor)) return v.sanitizedFor.indexOf(token) >= 0;
+  return false;
+}
+
+// True iff every dynamic (non-literal) slot in `v` is provably CSS-token-safe
+// (numeric/boolean/CSS-safe alphabet without `(`, `@`, `\`, `:`, `/`, quotes).
+function hasSafeCssHoles(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind === KINDS.CONCRETE) {
+      if (cur.value !== null && typeof cur.value === 'object') return false;
+      continue;
+    }
+    if (cur.kind === KINDS.ONE_OF) {
+      if (!Array.isArray(cur.values) || cur.values.length === 0) return false;
+      for (let j = 0; j < cur.values.length; j++) {
+        if (cur.values[j] !== null && typeof cur.values[j] === 'object') return false;
+      }
+      continue;
+    }
+    if (cur.kind === KINDS.INTERVAL) continue;
+    if (cur.kind === KINDS.OPAQUE && cur.typeName && SAFE_SCALAR_OPAQUE_TYPES.has(cur.typeName)) {
+      continue;
+    }
+    if (hasSanToken(cur, 'C:safe-holes') || hasSanToken(cur, 'C:no-res') ||
+        hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// True iff the entire string `v` (static text and dynamic slots alike) is
+// provably free of `(`, `@`, and `\`, so it can never contain CSS `url(...)`,
+// `image-set(...)`, `src(...)`, or `@import` resource fetches.
+function hasNoCssResources(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur.kind === KINDS.CONCRETE) {
+      if (cur.value !== null && typeof cur.value === 'object') return false;
+      if (typeof cur.value === 'string' && CSS_RES_CHAR_RE.test(cur.value)) return false;
+      continue;
+    }
+    if (cur.kind === KINDS.ONE_OF) {
+      if (!Array.isArray(cur.values) || cur.values.length === 0) return false;
+      for (let j = 0; j < cur.values.length; j++) {
+        const val = cur.values[j];
+        if (val !== null && typeof val === 'object') return false;
+        if (typeof val === 'string' && CSS_RES_CHAR_RE.test(val)) return false;
+      }
+      continue;
+    }
+    if (cur.kind === KINDS.INTERVAL) continue;
+    if (cur.kind === KINDS.OPAQUE && cur.typeName && SAFE_SCALAR_OPAQUE_TYPES.has(cur.typeName)) {
+      continue;
+    }
+    if (hasSanToken(cur, 'C:no-res') || hasSanToken(cur, 'num') || hasSanToken(cur, 'css-safe')) {
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -27118,6 +27232,8 @@ module.exports = Object.freeze({
   hasType,
   formulaExpr,
   concatPattern,
+  hasSafeCssHoles,
+  hasNoCssResources,
   entries,
   blobContent,
   prop,
@@ -29643,7 +29759,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               wasDefiniteThrow = D.isDefiniteThrow(curState);
               ctx.frame.path = curState.path;
               ctx.step.stateAssumptionIds = curState.assumptionIds || [];
-              if (isTopFn) ctx.walk.liveTopState = curState;
+              if (isTopFn) {
+                ctx.walk.liveTopState = curState;
+                const iloc = module.sourceMap && instr._id != null ? module.sourceMap.get(instr._id) : null;
+                if (iloc && iloc.file) ctx.walk.activeTopScriptFile = iloc.file;
+              }
               ctx.step.instrThrew = false;
               ctx.step.instrSliced = false;
               ctx.step.callSplitStates = null;
@@ -39677,6 +39797,9 @@ const C_ORIGIN = 'url-origin';
 const C_CODE = 'code';
 const C_CODE_PARAM = 'code-param';
 const C_CSS = 'css';
+const C_CSS_SAFE_HOLES = 'C:safe-holes';
+const C_NO_CSS_RES = 'C:no-res';
+const CSS_NO_RES_CHAR_RE = /[(@\\]/;
 const C_PATH = 'path';
 const C_COMMAND = 'command';
 
@@ -40517,8 +40640,9 @@ function litSummary(db, text) {
     content.has('!"') && content.has("!'") && text.indexOf(':') === -1;
   const noDocNamed = !sink.hasDocNamed && h.k !== 'unknown' && h.k !== 'plaintext';
   const noOnAttr = !sink.hasOnAttr && h.k !== 'unknown' && h.k !== 'plaintext';
+  const noCssRes = !CSS_NO_RES_CHAR_RE.test(text);
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr });
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -40539,6 +40663,8 @@ function summaryFromTokens(set) {
     simple: false,
     noDocNamed: set.has(H_NO_DOC_NAMED),
     noOnAttr: set.has(H_NO_ON_ATTR),
+    cssSafeHoles: set.has(C_CSS_SAFE_HOLES),
+    noCssRes: set.has(C_NO_CSS_RES),
   };
 }
 
@@ -40589,13 +40715,15 @@ function mergeSummaries(x, y) {
       mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
     noOnAttr: !!(x.built && x.noOnAttr && y.built && y.noOnAttr &&
       mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
+    cssSafeHoles: !!(x.built && x.cssSafeHoles && y.built && y.cssSafeHoles),
+    noCssRes: !!(x.built && x.noCssRes && y.built && y.noCssRes),
   };
 }
 
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -40638,6 +40766,8 @@ function summaryTokens(s) {
   out.add(H_PREFIX + htmlSer(s.h));
   if (s.noDocNamed) out.add(H_NO_DOC_NAMED);
   if (s.noOnAttr) out.add(H_NO_ON_ATTR);
+  if (s.cssSafeHoles) out.add(C_CSS_SAFE_HOLES);
+  if (s.noCssRes) out.add(C_NO_CSS_RES);
   if (s.u !== 'B') {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
@@ -40671,6 +40801,23 @@ function carriesText(v) {
   return false;
 }
 
+function isUntaintedScalarVal(v) {
+  if (!v || v.kind === V.BOTTOM) return false;
+  if (v.kind === V.INTERVAL) return true;
+  if (v.kind === V.CONCRETE) return v.value === null || typeof v.value !== 'object';
+  if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    for (let i = 0; i < v.values.length; i++) {
+      if (v.values[i] !== null && typeof v.values[i] === 'object') return false;
+    }
+    return true;
+  }
+  if (v.kind === V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' ||
+      v.typeName === 'BigInt' || v.typeName === 'Null' || v.typeName === 'Undefined')) {
+    return true;
+  }
+  return false;
+}
+
 // Imported directly by `domain/product.js`: computes the
 // `sanitizedFor` of the merge of `a` and `b`, given `base`, the
 // domain's own merge of the taint facts.
@@ -40699,18 +40846,27 @@ function mergePositional(a, b, base, dbArg) {
   const hTok = findPrefixed(base, H_PREFIX);
   const uTok = findPrefixed(base, U_PREFIX);
   const hasUAscii = base.has(U_ASCII);
-  if (hTok === null && uTok === null && !hasUAscii) return base;
-  const s = trustedSummary(db, la ? b : a);
+  const hasCssSafeHoles = base.has(C_CSS_SAFE_HOLES);
+  const hasNoCssRes = base.has(C_NO_CSS_RES);
+  if (hTok === null && uTok === null && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes) return base;
+  const untaintedVal = la ? b : a;
+  const s = trustedSummary(db, untaintedVal);
   const sh = s.built ? htmlSer(s.h) : 'data';
   const su = s.built ? s.u : '0';
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
   const dropUAscii = hasUAscii && (dropU || !s.built || !s.uAscii);
-  if (!dropH && !dropU && !dropUAscii) return base;
+  const untaintedScalar = !s.built && isUntaintedScalarVal(untaintedVal);
+  const dropCssSafeHoles = hasCssSafeHoles && !((s.built && s.cssSafeHoles) || untaintedScalar);
+  const dropNoCssRes = hasNoCssRes && !((s.built && s.noCssRes) || (untaintedScalar &&
+    !(untaintedVal.kind === V.CONCRETE && typeof untaintedVal.value === 'string' && CSS_NO_RES_CHAR_RE.test(untaintedVal.value))));
+  if (!dropH && !dropU && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes) return base;
   const out = new Set(base);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
   if (dropUAscii) out.delete(U_ASCII);
+  if (dropCssSafeHoles) out.delete(C_CSS_SAFE_HOLES);
+  if (dropNoCssRes) out.delete(C_NO_CSS_RES);
   return freeze(out);
 }
 
@@ -40738,6 +40894,8 @@ function leqPositional(a, b, dbArg) {
   if (!isLabelled(b)) {
     if (bs && bs.has(H_NO_DOC_NAMED) && !(s.built && s.noDocNamed)) return false;
     if (bs && bs.has(H_NO_ON_ATTR) && !(s.built && s.noOnAttr)) return false;
+    if (bs && bs.has(C_CSS_SAFE_HOLES) && !(s.built && s.cssSafeHoles)) return false;
+    if (bs && bs.has(C_NO_CSS_RES) && !(s.built && s.noCssRes)) return false;
     if (s.built) {
       for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
         if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
@@ -41004,7 +41162,7 @@ module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
   T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
@@ -70426,11 +70584,16 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const profiler = (env && env.profiler) || null;
   const probes = (env && env.probes) || null;
 
+  const contextUrl = (options && typeof options.contextUrl === 'string' && options.contextUrl)
+    ? options.contextUrl
+    : null;
+
   const config = Object.freeze({
     module,
     typeDB,
     taintEnabled,
     closedWorld,
+    contextUrl,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -70643,6 +70806,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     liveValIdCount: 0,
     liveTopState: null,
     inTopLevelWalk: false,
+    activeTopScriptFile: null,
+    currentScriptReads: 0,
     callbackFixpointWidening: false,
     paramIdSet: new Set(),
     stepSeq: 0,
@@ -70735,6 +70900,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     typeDB,
     taintEnabled,
     closedWorld,
+    contextUrl,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -71864,6 +72030,18 @@ function isModuleScriptAttrs(attrs) {
   return String(typeVal).split(';')[0].trim().toLowerCase() === 'module';
 }
 
+// Per HTML Living Standard §4.12.1.1 and W3C CSP3 §6.1.1, inline `<script>`
+// elements with `type="importmap"` or `type="speculationrules"` are subject
+// to the same `script-src` inline CSP check (`'unsafe-inline'` / nonce / hash)
+// as executable JS scripts, even though they are JSON rather than JS code.
+function isCspInlineScriptAttrs(attrs) {
+  if (isExecutableScriptAttrs(attrs)) return true;
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) return false;
+  const mime = String(typeVal).split(';')[0].trim().toLowerCase();
+  return mime === 'importmap' || mime === 'speculationrules';
+}
+
 // The URLs in attribute `attrName` of start tag `tok` that a browser
 // would run if they are `javascript:` URLs: link activation (`a` /
 // `area` href, SVG `a` href / xlink:href, MathML href), form submission
@@ -72567,7 +72745,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           const scriptUrl = tok.ns === 'svg' ? (attrs.href || attrs['xlink:href']) : attrs.src;
           if (scriptUrl) {
             htmlResources.directives.push({ directive: 'script-src', url: scriptUrl, site, source: srcLabel });
-          } else if (tok.type === 'start' && isExecutableScriptAttrs(tok.attrs)) {
+          } else if (tok.type === 'start' && isCspInlineScriptAttrs(tok.attrs)) {
             let body = '';
             for (let k = ti + 1; k < tokens.length; k++) {
               if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
@@ -73091,16 +73269,61 @@ function createEmptyHtmlDomIndex() {
     byId: new Map(),
     attrsById: new Map(),
     attrsByTag: new Map(),
+    scriptAttrsByKey: new Map(),
     byClass: new Map(),
     byName: new Map(),
     allAttrNames: new Set(),
     allClassNamesLower: new Set(),
     allIdsLower: new Set(),
+    baseHref: null,
     isHtmlDocument: false,
     hasFrameset: false,
     hasUnloadedExternalScripts: false,
     loadedScriptFiles: new Set(),
   };
+}
+
+function freezeScriptTagMeta(tokAttrs, isModule) {
+  const list = [];
+  const seen = new Set();
+  let rawId = null;
+  if (Array.isArray(tokAttrs)) {
+    for (let i = 0; i < tokAttrs.length; i++) {
+      const a = tokAttrs[i];
+      if (!a || !a.name) continue;
+      const an = String(a.name).toLowerCase();
+      if (seen.has(an)) continue;
+      seen.add(an);
+      const val = a.value != null ? String(a.value) : '';
+      if (an === 'id' && rawId === null && val.length > 0) rawId = val;
+      list.push(Object.freeze({ name: an, value: val }));
+    }
+  }
+  return Object.freeze({
+    attrs: Object.freeze(list),
+    id: rawId,
+    isModule: !!isModule,
+  });
+}
+
+function recordScriptTagMeta(domIdx, key, meta) {
+  if (!domIdx || !domIdx.scriptAttrsByKey || !key || !meta) return;
+  if (!domIdx.scriptAttrsByKey.has(key)) {
+    domIdx.scriptAttrsByKey.set(key, meta);
+    return;
+  }
+  const prev = domIdx.scriptAttrsByKey.get(key);
+  if (!prev) return;
+  if (prev.isModule !== meta.isModule || prev.id !== meta.id || prev.attrs.length !== meta.attrs.length) {
+    domIdx.scriptAttrsByKey.set(key, null);
+    return;
+  }
+  for (let i = 0; i < prev.attrs.length; i++) {
+    if (prev.attrs[i].name !== meta.attrs[i].name || prev.attrs[i].value !== meta.attrs[i].value) {
+      domIdx.scriptAttrsByKey.set(key, null);
+      return;
+    }
+  }
 }
 
 function freezeImportMap(importsObj, scopesObj) {
@@ -73221,8 +73444,9 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
     if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
     if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
+    let docDomIndex = null;
     if (htmlDomIndicesByFile) {
-      const docDomIndex = createEmptyHtmlDomIndex();
+      docDomIndex = createEmptyHtmlDomIndex();
       docDomIndex.isHtmlDocument = true;
       indexHtmlDomTokens(toks, docDomIndex);
       htmlDomIndicesByFile[filename] = docDomIndex;
@@ -73260,7 +73484,13 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       const linesBeforeTag = htmlPosToLineCol(htmlLineStarts, siteTok.start || 0).line - 1;
       if (t.tagName === 'base' && !t.ns && doc.baseHref === null) {
         const hrefAttr = t.attrs.find(a => a.name === 'href');
-        if (hrefAttr) doc.baseHref = String(hrefAttr.value);
+        if (hrefAttr) {
+          doc.baseHref = String(hrefAttr.value);
+          if (!doc.host) {
+            if (htmlDomIndex && htmlDomIndex.baseHref === null) htmlDomIndex.baseHref = doc.baseHref;
+            if (docDomIndex && docDomIndex.baseHref === null) docDomIndex.baseHref = doc.baseHref;
+          }
+        }
       }
       if (t.tagName === 'link' && !t.ns && htmlResources) {
         const relAttr = t.attrs.find(a => a.name === 'rel');
@@ -73316,6 +73546,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
         if (srcAttr) {
           if (isExecutableScriptAttrs(t.attrs)) {
             const isMod = isModuleScriptAttrs(t.attrs);
+            const scriptTagMeta = !doc.host ? freezeScriptTagMeta(t.attrs, isMod) : null;
             const integAttr = t.attrs.find(a => a.name === 'integrity');
             const corsAttr = t.attrs.find(a => a.name === 'crossorigin');
             const asyncAttr = t.attrs.find(a => a.name === 'async');
@@ -73333,6 +73564,10 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
               ? resolveLocalScriptPath(target.file, srcAttr.value, files)
               : null;
             if (resolved) {
+              if (scriptTagMeta) {
+                recordScriptTagMeta(htmlDomIndex, resolved, scriptTagMeta);
+                recordScriptTagMeta(docDomIndex, resolved, scriptTagMeta);
+              }
               if (htmlResources) {
                 htmlResources.scripts.push({
                   url: srcAttr.value,
@@ -73364,6 +73599,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
                 targetUrl: target.url,
                 srcValue: srcAttr.value,
                 isMod,
+                scriptTagMeta,
                 integrity: integAttr ? String(integAttr.value || '') : null,
                 crossorigin: corsAttr ? String(corsAttr.value || '') : null,
                 async: !!asyncAttr,
@@ -73435,6 +73671,11 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
           extracted[synth] = aligned;
           inlineOrigin[synth] = filename;
           const isMod = isModuleScriptAttrs(t.attrs);
+          if (!doc.host) {
+            const inlineMeta = freezeScriptTagMeta(t.attrs, isMod);
+            recordScriptTagMeta(htmlDomIndex, synth, inlineMeta);
+            recordScriptTagMeta(docDomIndex, synth, inlineMeta);
+          }
           if (isMod) inlineModuleFiles.add(synth);
           if (doc.host || !isMod) {
             group.push(synth);
@@ -73665,6 +73906,10 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const fetchedKey = outcome.resolvedUrl || p.srcValue;
       workingFiles[fetchedKey] = outcome.source;
       if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+      if (p.scriptTagMeta) {
+        recordScriptTagMeta(htmlDomIndex, fetchedKey, p.scriptTagMeta);
+        recordScriptTagMeta(htmlDomIndicesByFile[p.filename], fetchedKey, p.scriptTagMeta);
+      }
       if (p.scriptRecordIdx >= 0) {
         trace.htmlResources.scripts[p.scriptRecordIdx] = {
           url: p.srcValue,
@@ -75022,11 +75267,15 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       remaining: (ctx.events.registeredCallbacks || []).length,
     };
     ctx.walk.inTopLevelWalk = true;
+    ctx.walk.activeTopScriptFile = null;
+    let pausedTopScriptFile = null;
     try {
       checkAborted(ctx.signal);
       result = await stepWorklistSession(topSession, reserveSlice);
+      pausedTopScriptFile = ctx.walk.activeTopScriptFile;
     } finally {
       ctx.walk.inTopLevelWalk = false;
+      ctx.walk.activeTopScriptFile = null;
     }
     if (result && result.sliced) {
       const liveTop = D.freezeState(ctx.walk.liveTopState || result.liveState || topSession.getLatestState() || initialState);
@@ -75043,11 +75292,13 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         phase: 'top-level',
       });
       ctx.walk.inTopLevelWalk = true;
+      ctx.walk.activeTopScriptFile = pausedTopScriptFile;
       try {
         checkAborted(ctx.signal);
         result = await stepWorklistSession(topSession, null);
       } finally {
         ctx.walk.inTopLevelWalk = false;
+        ctx.walk.activeTopScriptFile = null;
       }
     }
     if (result.thrownStates && result.thrownStates.length > 0) {
@@ -85608,7 +85859,12 @@ function createCells(deps) {
         if (viaAttr) return viaAttr;
       }
     }
-    return domPoolRead(ctx, state, obj, domPoolKindOfProp(obj, propName, true), loc);
+    const pooled = domPoolRead(ctx, state, obj, domPoolKindOfProp(obj, propName, true), loc);
+    if (pooled) return pooled;
+    if (obj.domCell) {
+      return staticDomReflectedProp(ctx, state, obj, propName, loc);
+    }
+    return null;
   }
 
   // `getAttribute(name)` that missed `attr:name`: the reflecting
@@ -86426,11 +86682,76 @@ function createCells(deps) {
     return acc;
   }
 
+  function staticDomAttrsForScript(ctx, state, scriptKey) {
+    if (!scriptKey || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.scriptAttrsByKey) {
+      return null;
+    }
+    const meta = domIdx.scriptAttrsByKey.get(scriptKey);
+    if (!meta || !meta.attrs) return null;
+    if (state && state.heap && (
+      isDomAttrDirtyKey(state.heap, '*') ||
+      isDomAttrDirtyKey(state.heap, 'script:' + scriptKey) ||
+      isDomAttrDirtyKey(state.heap, 'tag:*') ||
+      isDomAttrDirtyKey(state.heap, 'tag:script') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:*')
+    )) {
+      return null;
+    }
+    return meta.attrs;
+  }
+
+  function staticDomAttrForScript(ctx, state, scriptKey, attrName, loc) {
+    if (!scriptKey || typeof attrName !== 'string' || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.scriptAttrsByKey) {
+      return null;
+    }
+    const meta = domIdx.scriptAttrsByKey.get(scriptKey);
+    if (!meta || !meta.attrs) return null;
+    const lower = attrName.toLowerCase();
+    if (state && state.heap && (
+      isDomAttrDirtyKey(state.heap, '*') ||
+      isDomAttrDirtyKey(state.heap, 'script:*:' + scriptKey) ||
+      isDomAttrDirtyKey(state.heap, 'scriptAttr:' + scriptKey + ':' + lower) ||
+      isDomAttrDirtyKey(state.heap, 'tag:*') ||
+      isDomAttrDirtyKey(state.heap, 'tag:script') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:*') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:' + lower)
+    )) {
+      return null;
+    }
+    for (let i = 0; i < meta.attrs.length; i++) {
+      if (meta.attrs[i] && meta.attrs[i].name === lower) {
+        return D.concrete(meta.attrs[i].value, 'string', loc);
+      }
+    }
+    return D.concrete(null, 'null', loc);
+  }
+
+  function staticDomAttrsForDomCell(ctx, state, domCell) {
+    if (typeof domCell !== 'string') return null;
+    const idMatch = /^dom:getElementById\(([^()]+)\)$/.exec(domCell);
+    if (idMatch) return staticDomAttrsForId(ctx, state, idMatch[1]);
+    if (domCell.startsWith('dom:script(') && domCell.endsWith(')')) {
+      return staticDomAttrsForScript(ctx, state, domCell.slice('dom:script('.length, -1));
+    }
+    return null;
+  }
+
   function staticDomAttrForCell(ctx, state, baseCell, attrName, loc, missingVal) {
     if (typeof baseCell !== 'string' || !attrName) return null;
     const idMatch = /^dom:getElementById\(([^()]+)\)$/.exec(baseCell);
     if (idMatch) {
       const v = staticDomAttrForId(ctx, state, idMatch[1], attrName, loc);
+      if (v && missingVal !== undefined && v.kind === D.V.CONCRETE && v.value === null) {
+        return missingVal;
+      }
+      return v;
+    }
+    if (baseCell.startsWith('dom:script(') && baseCell.endsWith(')')) {
+      const v = staticDomAttrForScript(ctx, state, baseCell.slice('dom:script('.length, -1), attrName, loc);
       if (v && missingVal !== undefined && v.kind === D.V.CONCRETE && v.value === null) {
         return missingVal;
       }
@@ -86451,6 +86772,139 @@ function createCells(deps) {
       return staticDomAttrForTag(ctx, state, 'body', attrName, loc, missingVal);
     }
     return null;
+  }
+
+  // HTML Living Standard §2.6.1 reflected IDL attributes for static unmutated
+  // HTML elements. URL-reflecting properties resolve against `<base href>` /
+  // `ctx.contextUrl` via catch-free `URL.canParse`; plain string-reflecting
+  // properties return the content attribute string (or `""` when absent).
+  // Live user-mutable / taint-source properties (`value`, `innerHTML`, etc.)
+  // are intentionally excluded.
+  const STATIC_URL_REFLECT_PROPS = Object.freeze({
+    src: Object.freeze({
+      attr: 'src',
+      types: Object.freeze([
+        'HTMLScriptElement', 'HTMLImageElement', 'HTMLIFrameElement',
+        'HTMLMediaElement', 'HTMLAudioElement', 'HTMLVideoElement',
+        'HTMLSourceElement', 'HTMLTrackElement', 'HTMLEmbedElement', 'HTMLInputElement',
+      ]),
+    }),
+    href: Object.freeze({
+      attr: 'href',
+      types: Object.freeze(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLLinkElement']),
+    }),
+    poster: Object.freeze({
+      attr: 'poster',
+      types: Object.freeze(['HTMLVideoElement']),
+    }),
+    data: Object.freeze({
+      attr: 'data',
+      types: Object.freeze(['HTMLObjectElement']),
+    }),
+  });
+  const STATIC_STR_REFLECT_COMMON = Object.freeze({
+    id: 'id',
+    className: 'class',
+    title: 'title',
+    lang: 'lang',
+    dir: 'dir',
+    slot: 'slot',
+  });
+  const STATIC_STR_REFLECT_BY_TYPE = Object.freeze({
+    HTMLScriptElement: Object.freeze({ type: 'type', integrity: 'integrity', referrerPolicy: 'referrerpolicy' }),
+    HTMLMetaElement: Object.freeze({ name: 'name', content: 'content', httpEquiv: 'http-equiv' }),
+    HTMLLinkElement: Object.freeze({ rel: 'rel', as: 'as', type: 'type', media: 'media', integrity: 'integrity' }),
+    HTMLAnchorElement: Object.freeze({ target: 'target', rel: 'rel', download: 'download', type: 'type', ping: 'ping' }),
+    HTMLAreaElement: Object.freeze({ target: 'target', rel: 'rel', download: 'download', type: 'type', ping: 'ping' }),
+    HTMLFormElement: Object.freeze({ name: 'name', target: 'target' }),
+    HTMLButtonElement: Object.freeze({ name: 'name' }),
+    HTMLInputElement: Object.freeze({ name: 'name', placeholder: 'placeholder' }),
+    HTMLSelectElement: Object.freeze({ name: 'name' }),
+    HTMLTextAreaElement: Object.freeze({ name: 'name', placeholder: 'placeholder' }),
+    HTMLImageElement: Object.freeze({ alt: 'alt', sizes: 'sizes', srcset: 'srcset' }),
+    HTMLIFrameElement: Object.freeze({ name: 'name', title: 'title', allow: 'allow' }),
+  });
+
+  function effectiveDocumentBaseUrl(ctx) {
+    if (typeof URL === 'undefined' || typeof URL.canParse !== 'function') return null;
+    const ctxUrl = (ctx && typeof ctx.contextUrl === 'string' && ctx.contextUrl) ? ctx.contextUrl : null;
+    const baseHref = (ctx && ctx.htmlDomIndex && typeof ctx.htmlDomIndex.baseHref === 'string' && ctx.htmlDomIndex.baseHref)
+      ? ctx.htmlDomIndex.baseHref
+      : null;
+    if (baseHref) {
+      if (ctxUrl && URL.canParse(baseHref, ctxUrl)) return new URL(baseHref, ctxUrl).href;
+      if (URL.canParse(baseHref)) return new URL(baseHref).href;
+      return null;
+    }
+    if (ctxUrl && URL.canParse(ctxUrl)) return new URL(ctxUrl).href;
+    return null;
+  }
+
+  function resolveReflectedUrlAttr(rawVal, baseUrl) {
+    if (typeof URL === 'undefined' || typeof URL.canParse !== 'function') return null;
+    const trimmed = String(rawVal).trim();
+    if (baseUrl) {
+      return URL.canParse(trimmed, baseUrl) ? new URL(trimmed, baseUrl).href : null;
+    }
+    if (!trimmed) return null;
+    return URL.canParse(trimmed) ? new URL(trimmed).href : null;
+  }
+
+  function staticDomReflectedProp(ctx, state, obj, propName, loc) {
+    if (!obj || !obj.domCell || !obj.typeName || typeof propName !== 'string') return null;
+    const db = ctx ? ctx.typeDB : null;
+    let isUrl = false;
+    let attrName = null;
+    if (hasOwn(STATIC_URL_REFLECT_PROPS, propName)) {
+      const spec = STATIC_URL_REFLECT_PROPS[propName];
+      for (let i = 0; i < spec.types.length; i++) {
+        if (obj.typeName === spec.types[i] || (db && D.typeChainIncludes(db, obj.typeName, spec.types[i]))) {
+          isUrl = true;
+          attrName = spec.attr;
+          break;
+        }
+      }
+    }
+    if (!attrName && hasOwn(STATIC_STR_REFLECT_COMMON, propName)) {
+      if (obj.typeName === 'Element' || obj.typeName === 'HTMLElement' ||
+          (db && D.typeChainIncludes(db, obj.typeName, 'Element'))) {
+        attrName = STATIC_STR_REFLECT_COMMON[propName];
+      }
+    }
+    if (!attrName && hasOwn(STATIC_STR_REFLECT_BY_TYPE, obj.typeName) &&
+        hasOwn(STATIC_STR_REFLECT_BY_TYPE[obj.typeName], propName)) {
+      attrName = STATIC_STR_REFLECT_BY_TYPE[obj.typeName][propName];
+    }
+    if (!attrName) return null;
+    const staticVal = staticDomAttrForCell(ctx, state, obj.domCell, attrName, loc);
+    if (!staticVal || staticVal.kind === D.V.BOTTOM) return null;
+    const baseUrl = isUrl ? effectiveDocumentBaseUrl(ctx) : null;
+    const mapOne = (val) => {
+      if (val === null || val === undefined) return '';
+      if (typeof val !== 'string') return null;
+      return isUrl ? resolveReflectedUrlAttr(val, baseUrl) : val;
+    };
+    const out = [];
+    const vs = D.disjunctVariants(staticVal);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.CONCRETE) {
+        const mapped = mapOne(v.value);
+        if (mapped === null) return null;
+        out.push(D.concrete(mapped, 'string', loc));
+      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+        for (let j = 0; j < v.values.length; j++) {
+          const mapped = mapOne(v.values[j]);
+          if (mapped === null) return null;
+          out.push(D.concrete(mapped, 'string', loc));
+        }
+      } else {
+        return null;
+      }
+    }
+    if (out.length === 0) return null;
+    return out.length === 1 ? out[0] : D.joinMany(out, db);
   }
 
   function isStaticDocQueryEmpty(ctx, state, thisValue, requiredBranchesList) {
@@ -86747,6 +87201,21 @@ function createCells(deps) {
           state = markDocKey(state, docKey);
           continue;
         }
+        if (v.domCell.startsWith('dom:script(')) {
+          const baseSc = v.domCell.replace(/\.(?:dataset|style|classList|attributes)$/, '');
+          if (baseSc.endsWith(')')) {
+            const sk = baseSc.slice('dom:script('.length, -1);
+            if (propLower === 'id' || propLower === 'outerhtml') return markAll(state, false, propLower === 'outerhtml' ? writtenVal : null);
+            state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'script:' + sk, D.concrete(true, 'boolean'));
+            if (docKey === 'doc:*') {
+              state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'script:*:' + sk, D.concrete(true, 'boolean'));
+            } else if (docKey.startsWith('docAttr:')) {
+              state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'scriptAttr:' + sk + ':' + docKey.slice('docAttr:'.length), D.concrete(true, 'boolean'));
+            }
+            state = markDocKey(state, docKey);
+            continue;
+          }
+        }
         if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
           if (isHtmlOrId) return markAll(state, false, propLower !== 'id' ? writtenVal : null);
           state = markDocKey(state, docKey);
@@ -86996,7 +87465,7 @@ function createCells(deps) {
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
     invalidateAttachedCelDomSubtreeHtml,
-    staticDomAttrsForId,
+    staticDomAttrsForDomCell,
     isDetachedCelCell,
     markDomDocDirty,
     attachDomSubtreeNamedEffects,
@@ -101299,6 +101768,57 @@ function createTypedbCalls(deps) {
         }
         if (trackedDomAcc && !hasUntrackedDom) {
           return { value: trackedDomAcc, desc: desc, chainIds: [], callName };
+        }
+      }
+    }
+
+    if (callName === 'hasAttribute' && argStrings[0] && thisValue) {
+      const attrField = 'attr:' + argStrings[0].toLowerCase();
+      const rawDomVariants = D.disjunctVariants(thisValue);
+      const nonNullDomVariants = rawDomVariants.filter(
+        v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+      );
+      if (nonNullDomVariants.length > 0) {
+        let sawTrue = false;
+        let sawFalse = false;
+        let allKnown = true;
+        for (let vi = 0; vi < nonNullDomVariants.length; vi++) {
+          const variant = nonNullDomVariants[vi];
+          let vDomCell = variant.domCell || null;
+          if (!vDomCell && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          let tracked = domCellRead(state, vDomCell, attrField);
+          if (!tracked) {
+            tracked = domAttrFallbackRead(ctx, state, variant, argStrings[0], loc);
+          }
+          if (!tracked || tracked.kind === D.V.BOTTOM) { allKnown = false; break; }
+          const tVars = D.disjunctVariants(tracked);
+          for (let ti = 0; ti < tVars.length; ti++) {
+            const tv = tVars[ti];
+            if (!tv || tv.kind === D.V.BOTTOM) continue;
+            if (tv.kind === D.V.CONCRETE) {
+              if (tv.value === null || tv.value === undefined) sawFalse = true;
+              else sawTrue = true;
+            } else if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0) {
+              for (let oi = 0; oi < tv.values.length; oi++) {
+                if (tv.values[oi] === null || tv.values[oi] === undefined) sawFalse = true;
+                else sawTrue = true;
+              }
+            } else {
+              allKnown = false;
+              break;
+            }
+          }
+          if (!allKnown) break;
+        }
+        if (allKnown && (sawTrue || sawFalse)) {
+          const resVal = (sawTrue && sawFalse)
+            ? D.oneOf([true, false], 'boolean', loc)
+            : D.concrete(sawTrue, 'boolean', loc);
+          return { value: resVal, desc: desc, chainIds: [], callName };
         }
       }
     }
@@ -133582,6 +134102,7 @@ function runCalleeWalkAndFixpoint(args) {
   const dispatchedEventBefore = activeResume ? activeResume.startDispatchedEvent : (ctx.epochs.dispatchedEvent || 0);
   const channelMsgBefore = activeResume ? activeResume.startChannelMsg : (ctx.epochs.channelMsg || 0);
   const generatorMetaBefore = activeResume ? activeResume.startGeneratorMeta : (ctx.epochs.generatorMeta || 0);
+  const currentScriptReadsBefore = activeResume ? activeResume.startCurrentScriptReads : (ctx.walk.currentScriptReads || 0);
   let calleeFreshArgsIds = null;
   let calleeHitEntryDynKeys = null;
   let calleeUnaliasedObjIds = null;
@@ -133878,6 +134399,7 @@ function runCalleeWalkAndFixpoint(args) {
             startDispatchedEvent: dispatchedEventBefore,
             startChannelMsg: channelMsgBefore,
             startGeneratorMeta: generatorMetaBefore,
+            startCurrentScriptReads: currentScriptReadsBefore,
             pathKey,
             cacheArgsFp,
             ownRecFixpoint,
@@ -135309,7 +135831,7 @@ function runCalleeWalkAndFixpoint(args) {
   const allocFreeWalk = (ctx.epochs.siteAlloc || 0) === siteAllocBefore;
   const forInKeyFreeWalk = (ctx.epochs.forInKeyUsed || 0) === forInKeyUsedBefore;
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause), cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (canPromoteOwnRec) {
     const headObsReplayList = (!ancestorCutoffsClean && Array.isArray(passCacheHitList))
@@ -150305,7 +150827,7 @@ const { tagProtoPollutionRead } = require('./proto-provenance.js');
 function createGetIndexOpaque(deps, hooks) {
   const {
     allocArrayFromValues, dbType, hasOwn, invokeAccessor, iteratedElementType,
-    mergeLabelSets, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+    mergeLabelSets, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
   const {
     builtinCtorValue, builtinProtoId, ctorGlobalProtoStart, dynamicProtoChainIds,
@@ -150439,9 +150961,9 @@ function createGetIndexOpaque(deps, hooks) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
       if (obj.typeName === 'NamedNodeMap' && obj.domCell && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
-        const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-        if (am) {
-          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+        const baseCell = obj.domCell.endsWith('.attributes') ? obj.domCell.slice(0, -'.attributes'.length) : null;
+        if (baseCell) {
+          const staticAttrs = staticDomAttrsForDomCell(ctx, state, baseCell);
           if (staticAttrs) {
             const idx = Number(keyStr);
             if (idx < staticAttrs.length) {
@@ -150495,11 +151017,8 @@ function createGetIndexOpaque(deps, hooks) {
         ? resolveSummaryArrRegToken(ctx, instr.object)
         : null;
       const oneOfInBounds = !!(sTokOneOf && key.inBoundsOf && inBoundsSetMatchesToken(ctx, key.inBoundsOf, sTokOneOf));
-      const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell)
-        ? (() => {
-            const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-            return am ? staticDomAttrsForId(ctx, state, am[1]) : null;
-          })()
+      const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell && obj.domCell.endsWith('.attributes'))
+        ? staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length))
         : null;
       const collected = [];
       for (const kv of key.values) {
@@ -150535,11 +151054,9 @@ function createGetIndexOpaque(deps, hooks) {
     // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static
     // HTML element's unmutated `NamedNodeMap` can only produce its own
     // `Attr` entries in `[lo, hi]` (or `undefined` when out of bounds).
-    if (obj.typeName === 'NamedNodeMap' && obj.domCell && isDefinitelyNumberVal(key)) {
-      const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-      if (am) {
-        const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
-        if (staticAttrs) {
+    if (obj.typeName === 'NamedNodeMap' && obj.domCell && obj.domCell.endsWith('.attributes') && isDefinitelyNumberVal(key)) {
+      const staticAttrs = staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length));
+      if (staticAttrs) {
           let lo = 0;
           let hi = staticAttrs.length - 1;
           let mayOob = true;
@@ -150558,7 +151075,6 @@ function createGetIndexOpaque(deps, hooks) {
           }
           if (mayOob || out.length === 0) out.push(D.concrete(undefined, undefined, loc));
           return D.setReg(state, instr.dest, D.joinMany(out, ctx.typeDB));
-        }
       }
     }
     // Pair-iterable Web APIs (`for (const [k, v] of params/fd/headers)`):
@@ -154395,7 +154911,7 @@ function createGetPropOpaque(deps, hooks) {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
     domStateFallbackRead, formulaForValue, hasOwn, isTrackedDomSubtreeCell,
     iteratedElementTypeForValue, parentScopeFromSym, readTrackedDomSubtreeHtml,
-    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForId,
+    readTypeToSort, recordSourceDelivery, sourceLabelToReason, staticDomAttrsForDomCell,
   } = deps;
   const {
     builtinCtorValue, builtinInstanceTypeOfCtor, builtinProtoId,
@@ -154659,30 +155175,27 @@ function createGetPropOpaque(deps, hooks) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
       }
-      // WHATWG DOM §4.9: static HTML attributes for unique-id elements whose
-      // attributes have not been dynamically mutated in `state.heap`.
-      if (obj.domCell && obj.typeName === 'NamedNodeMap') {
-        const am = /^dom:getElementById\(([^()]+)\)\.attributes$/.exec(obj.domCell);
-        if (am) {
-          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
-          if (staticAttrs) {
-            if (instr.propName === 'length') return D.concrete(staticAttrs.length, 'number', loc);
-            if (/^(?:0|[1-9]\d*)$/.test(instr.propName)) {
-              const idx = Number(instr.propName);
-              if (idx < staticAttrs.length) {
-                return D.withDomCell(
-                  D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
-                  obj.domCell + '[' + idx + ']'
-                );
-              }
-              return D.concrete(undefined, undefined, loc);
+      // WHATWG DOM §4.9: static HTML attributes for unique-id and currentScript
+      // elements whose attributes have not been dynamically mutated in `state.heap`.
+      if (obj.domCell && obj.typeName === 'NamedNodeMap' && obj.domCell.endsWith('.attributes')) {
+        const staticAttrs = staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length));
+        if (staticAttrs) {
+          if (instr.propName === 'length') return D.concrete(staticAttrs.length, 'number', loc);
+          if (/^(?:0|[1-9]\d*)$/.test(instr.propName)) {
+            const idx = Number(instr.propName);
+            if (idx < staticAttrs.length) {
+              return D.withDomCell(
+                D.opaque(obj.assumptionIds || [], 'Attr', loc, obj.labels),
+                obj.domCell + '[' + idx + ']'
+              );
             }
+            return D.concrete(undefined, undefined, loc);
           }
         }
       } else if (obj.domCell && obj.typeName === 'Attr') {
-        const am = /^dom:getElementById\(([^()]+)\)\.attributes\[(\d+)\]$/.exec(obj.domCell);
+        const am = /^(.+)\.attributes\[(\d+)\]$/.exec(obj.domCell);
         if (am) {
-          const staticAttrs = staticDomAttrsForId(ctx, state, am[1]);
+          const staticAttrs = staticDomAttrsForDomCell(ctx, state, am[1]);
           const idx = Number(am[2]);
           if (staticAttrs && idx < staticAttrs.length) {
             if (instr.propName === 'name' || instr.propName === 'localName') {
@@ -154769,6 +155282,34 @@ function createGetPropOpaque(deps, hooks) {
            instr.propName === 'ownerDocument' || instr.propName === 'previousSibling' ||
            instr.propName === 'nextSibling' || instr.propName === 'nodeValue')) {
         return D.concrete(null, 'null', loc);
+      }
+      // HTML Living Standard §3.1.4 & §4.12.1.1 (`Document.prototype.currentScript`):
+      // during synchronous top-level evaluation of a classic `<script>` element
+      // in an HTML document, returns that `<script>` element (preserving its
+      // static attributes, `src`, `id`, and `dataset`); in ES module scripts
+      // and post-top-level async callbacks / event handlers, returns `null`.
+      if (obj.domCell === 'dom:global:document' && instr.propName === 'currentScript' &&
+          ctx.htmlDomIndex && ctx.htmlDomIndex.isHtmlDocument) {
+        ctx.walk.currentScriptReads = (ctx.walk.currentScriptReads || 0) + 1;
+        if (ctx.walk.inTopLevelWalk && ctx.walk.activeTopScriptFile && ctx.htmlDomIndex.scriptAttrsByKey) {
+          const sMeta = ctx.htmlDomIndex.scriptAttrsByKey.get(ctx.walk.activeTopScriptFile);
+          if (sMeta) {
+            if (sMeta.isModule) {
+              return D.concrete(null, 'null', loc);
+            }
+            const useIdCell = !!(sMeta.id && ctx.htmlDomIndex.attrsById && ctx.htmlDomIndex.attrsById.get(sMeta.id));
+            const scCell = useIdCell
+              ? ('dom:getElementById(' + sMeta.id + ')')
+              : ('dom:script(' + ctx.walk.activeTopScriptFile + ')');
+            return D.withDomCell(
+              D.opaque(obj.assumptionIds || [], 'HTMLScriptElement', loc, obj.labels),
+              scCell
+            );
+          }
+        } else if (!ctx.walk.inTopLevelWalk && !ctx.htmlDomIndex.hasUnloadedExternalScripts &&
+            ctx.closedWorld !== false) {
+          return D.concrete(null, 'null', loc);
+        }
       }
       const desc = TDB.lookupProp(db, obj.typeName, instr.propName);
       if (desc) {
@@ -155309,8 +155850,7 @@ function createGetPropOpaque(deps, hooks) {
             }
             let hasInlineOn = false;
             if (!clobbered && isLowerOn) {
-              const idMatch = obj.domCell ? /^dom:getElementById\(([^()]+)\)$/.exec(obj.domCell) : null;
-              const staticAttrs = idMatch ? staticDomAttrsForId(ctx, state, idMatch[1]) : null;
+              const staticAttrs = obj.domCell ? staticDomAttrsForDomCell(ctx, state, obj.domCell) : null;
               if (staticAttrs) {
                 for (let ai = 0; ai < staticAttrs.length; ai++) {
                   if (staticAttrs[ai] && staticAttrs[ai].name === propLower) {
@@ -181598,6 +182138,24 @@ function fromTrace(trace, options) {
     const fullRule = !!(opts && opts.fullRule);
     const srcTag = sourceLabel || 'css-api';
 
+    const recordWildcard = (targetSet, targetKey, suffixTag, lbls) => {
+      targetSet.add('*');
+      if (lbls && lbls.length > 0) {
+        sources[targetKey].push({ origin: '*', site, source: srcTag + suffixTag, labels: lbls });
+      } else {
+        sources[targetKey].push({ origin: '*', site, source: srcTag + suffixTag });
+      }
+    };
+    const recordLocked = (targetSet, targetKey, locked, lbls) => {
+      if (!locked || locked === "'self'" || (contextOrigin && locked === contextOrigin)) return;
+      targetSet.add(locked);
+      if (lbls && lbls.length > 0) {
+        sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix', labels: lbls });
+      } else {
+        sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix' });
+      }
+    };
+
     for (const vr of V.variants(cssVal)) {
       const prims = V.concretePrimitives(vr);
       if (prims.complete) {
@@ -181607,67 +182165,102 @@ function fromTrace(trace, options) {
         continue;
       }
 
+      const vrLabels = V.labels(vr);
       // Dynamic CSS value (`strPattern`, `opaque`, `top`).
       const pat = V.concatPattern(vr);
-      let prefix = pat ? pat.prefix : '';
-      const suffix = pat ? pat.suffix : '';
-      if (!prefix) {
+      const parts = (pat && Array.isArray(pat.parts) && pat.parts.length > 0) ? pat.parts : null;
+      let fallbackPrefix = pat ? pat.prefix : '';
+      if (!fallbackPrefix) {
         const fExpr = V.formulaExpr(vr);
-        if (fExpr) prefix = SMT.extractStaticPrefix(fExpr);
+        if (fExpr) fallbackPrefix = SMT.extractStaticPrefix(fExpr);
       }
 
-      if (prefix) addCssTextOrigins(prefix, site, srcTag, forceFont);
-      if (suffix) addCssTextOrigins(suffix, site, srcTag, forceFont);
+      // Scan every concrete literal segment (not only prefix/suffix) so static
+      // `url(...)` / `@import` rules between dynamic interpolations are captured.
+      if (parts) {
+        for (let pi = 0; pi < parts.length; pi++) {
+          if (typeof parts[pi] === 'string' && parts[pi]) {
+            addCssTextOrigins(parts[pi], site, srcTag, forceFont);
+          }
+        }
+      } else if (fallbackPrefix) {
+        addCssTextOrigins(fallbackPrefix, site, srcTag, forceFont);
+      }
 
-      // Inspect an unclosed `@import ...` or `url(...` right before the dynamic slot.
-      const unclosedImport = prefix.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
-      if (unclosedImport) {
-        const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
-        if (locked) {
-          if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
-            styleSrc.add(locked);
-            sources['style-src'].push({ origin: locked, site, source: srcTag + '.prefix' });
+      // Inspect the static text immediately before each dynamic hole for an
+      // unclosed `@import`, `url(`, `image-set(`, or `src(` fetch construct.
+      let anyHoleOutsideCssFetch = false;
+      let sawExplicitHole = false;
+      if (parts) {
+        let staticBefore = '';
+        for (let pi = 0; pi < parts.length; pi++) {
+          const seg = parts[pi];
+          if (typeof seg === 'string') {
+            staticBefore += seg;
+            continue;
           }
-        } else {
-          styleSrc.add('*');
-          sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-        }
-        continue;
-      }
-      const unclosedUrl = prefix.match(/url\(\s*["']?([^"')\s]*)$/i);
-      if (unclosedUrl) {
-        const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(prefix);
-        const targetSet = inFontFace ? fontSrc : imgSrc;
-        const targetKey = inFontFace ? 'font-src' : 'img-src';
-        const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
-        if (locked) {
-          if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
-            targetSet.add(locked);
-            sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix' });
+          sawExplicitHole = true;
+          const unclosedImport = staticBefore.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
+          if (unclosedImport) {
+            const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
+            if (locked) recordLocked(styleSrc, 'style-src', locked, vrLabels);
+            else recordWildcard(styleSrc, 'style-src', '.dynamic', vrLabels);
+            continue;
           }
-        } else {
-          targetSet.add('*');
-          sources[targetKey].push({ origin: '*', site, source: srcTag + '.dynamic' });
+          const unclosedUrl = staticBefore.match(/(?:url|(?:-webkit-)?image-set|src)\(\s*["']?([^"')\s]*)$/i);
+          if (unclosedUrl) {
+            const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(staticBefore);
+            const targetSet = inFontFace ? fontSrc : imgSrc;
+            const targetKey = inFontFace ? 'font-src' : 'img-src';
+            const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
+            if (locked) recordLocked(targetSet, targetKey, locked, vrLabels);
+            else recordWildcard(targetSet, targetKey, '.dynamic', vrLabels);
+            continue;
+          }
+          anyHoleOutsideCssFetch = true;
         }
-        continue;
+      } else {
+        const unclosedImport = fallbackPrefix.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
+        if (unclosedImport) {
+          const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
+          if (locked) recordLocked(styleSrc, 'style-src', locked, vrLabels);
+          else recordWildcard(styleSrc, 'style-src', '.dynamic', vrLabels);
+          continue;
+        }
+        const unclosedUrl = fallbackPrefix.match(/(?:url|(?:-webkit-)?image-set|src)\(\s*["']?([^"')\s]*)$/i);
+        if (unclosedUrl) {
+          const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(fallbackPrefix);
+          const targetSet = inFontFace ? fontSrc : imgSrc;
+          const targetKey = inFontFace ? 'font-src' : 'img-src';
+          const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
+          if (locked) recordLocked(targetSet, targetKey, locked, vrLabels);
+          else recordWildcard(targetSet, targetKey, '.dynamic', vrLabels);
+          continue;
+        }
+        anyHoleOutsideCssFetch = true;
       }
+
+      if (sawExplicitHole && !anyHoleOutsideCssFetch) continue;
+
+      // If the entire string is provably free of `(`, `@`, and `\` (e.g. a
+      // numeric/CSS-safe value or loop-built rule with only numeric holes and
+      // no resource syntax), OR every static literal segment was exact & scanned
+      // above and every dynamic hole is provably CSS-token-safe (`C:safe-holes`),
+      // no dynamic hole can introduce `url(...)`, `image-set(...)`, or `@import`.
+      if (V.hasNoCssResources(vr)) continue;
+      if (pat && pat.exact && V.hasSafeCssHoles(vr)) continue;
 
       if (forceFont) {
-        fontSrc.add('*');
-        sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        recordWildcard(fontSrc, 'font-src', '.dynamic', vrLabels);
       } else if (urlProp || declList) {
-        imgSrc.add('*');
-        sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        recordWildcard(imgSrc, 'img-src', '.dynamic', vrLabels);
       } else if (fullRule) {
         // Dynamic CSS rule text (e.g. `style.textContent = userCss` or
         // `sheet.replaceSync("body { " + userCss + " }")`) may introduce
         // arbitrary `url(...)`, `@import`, or `@font-face` fetches.
-        imgSrc.add('*');
-        sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-        styleSrc.add('*');
-        sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-        fontSrc.add('*');
-        sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        recordWildcard(imgSrc, 'img-src', '.dynamic', vrLabels);
+        recordWildcard(styleSrc, 'style-src', '.dynamic', vrLabels);
+        recordWildcard(fontSrc, 'font-src', '.dynamic', vrLabels);
       }
     }
   }
@@ -182047,7 +182640,7 @@ function fromTrace(trace, options) {
   fontSrc.add("'self'");
   if (frameSrc.size > 0 && sameOriginDirectives.has('frame-src')) frameSrc.add("'self'");
   if (workerSrc.size > 0 && sameOriginDirectives.has('worker-src')) workerSrc.add("'self'");
-  if (objectSrc.size > 0 && sameOriginDirectives.has('object-src')) objectSrc.add("'self'");
+  if (sameOriginDirectives.has('object-src')) objectSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
   const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;

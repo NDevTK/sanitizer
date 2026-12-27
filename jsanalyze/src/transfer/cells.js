@@ -936,7 +936,12 @@ function createCells(deps) {
         if (viaAttr) return viaAttr;
       }
     }
-    return domPoolRead(ctx, state, obj, domPoolKindOfProp(obj, propName, true), loc);
+    const pooled = domPoolRead(ctx, state, obj, domPoolKindOfProp(obj, propName, true), loc);
+    if (pooled) return pooled;
+    if (obj.domCell) {
+      return staticDomReflectedProp(ctx, state, obj, propName, loc);
+    }
+    return null;
   }
 
   // `getAttribute(name)` that missed `attr:name`: the reflecting
@@ -1754,11 +1759,76 @@ function createCells(deps) {
     return acc;
   }
 
+  function staticDomAttrsForScript(ctx, state, scriptKey) {
+    if (!scriptKey || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.scriptAttrsByKey) {
+      return null;
+    }
+    const meta = domIdx.scriptAttrsByKey.get(scriptKey);
+    if (!meta || !meta.attrs) return null;
+    if (state && state.heap && (
+      isDomAttrDirtyKey(state.heap, '*') ||
+      isDomAttrDirtyKey(state.heap, 'script:' + scriptKey) ||
+      isDomAttrDirtyKey(state.heap, 'tag:*') ||
+      isDomAttrDirtyKey(state.heap, 'tag:script') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:*')
+    )) {
+      return null;
+    }
+    return meta.attrs;
+  }
+
+  function staticDomAttrForScript(ctx, state, scriptKey, attrName, loc) {
+    if (!scriptKey || typeof attrName !== 'string' || !ctx || ctx.closedWorld === false) return null;
+    const domIdx = ctx.htmlDomIndex;
+    if (!domIdx || !domIdx.isHtmlDocument || domIdx.hasUnloadedExternalScripts || !domIdx.scriptAttrsByKey) {
+      return null;
+    }
+    const meta = domIdx.scriptAttrsByKey.get(scriptKey);
+    if (!meta || !meta.attrs) return null;
+    const lower = attrName.toLowerCase();
+    if (state && state.heap && (
+      isDomAttrDirtyKey(state.heap, '*') ||
+      isDomAttrDirtyKey(state.heap, 'script:*:' + scriptKey) ||
+      isDomAttrDirtyKey(state.heap, 'scriptAttr:' + scriptKey + ':' + lower) ||
+      isDomAttrDirtyKey(state.heap, 'tag:*') ||
+      isDomAttrDirtyKey(state.heap, 'tag:script') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:*') ||
+      isDomAttrDirtyKey(state.heap, 'tagAttr:' + lower)
+    )) {
+      return null;
+    }
+    for (let i = 0; i < meta.attrs.length; i++) {
+      if (meta.attrs[i] && meta.attrs[i].name === lower) {
+        return D.concrete(meta.attrs[i].value, 'string', loc);
+      }
+    }
+    return D.concrete(null, 'null', loc);
+  }
+
+  function staticDomAttrsForDomCell(ctx, state, domCell) {
+    if (typeof domCell !== 'string') return null;
+    const idMatch = /^dom:getElementById\(([^()]+)\)$/.exec(domCell);
+    if (idMatch) return staticDomAttrsForId(ctx, state, idMatch[1]);
+    if (domCell.startsWith('dom:script(') && domCell.endsWith(')')) {
+      return staticDomAttrsForScript(ctx, state, domCell.slice('dom:script('.length, -1));
+    }
+    return null;
+  }
+
   function staticDomAttrForCell(ctx, state, baseCell, attrName, loc, missingVal) {
     if (typeof baseCell !== 'string' || !attrName) return null;
     const idMatch = /^dom:getElementById\(([^()]+)\)$/.exec(baseCell);
     if (idMatch) {
       const v = staticDomAttrForId(ctx, state, idMatch[1], attrName, loc);
+      if (v && missingVal !== undefined && v.kind === D.V.CONCRETE && v.value === null) {
+        return missingVal;
+      }
+      return v;
+    }
+    if (baseCell.startsWith('dom:script(') && baseCell.endsWith(')')) {
+      const v = staticDomAttrForScript(ctx, state, baseCell.slice('dom:script('.length, -1), attrName, loc);
       if (v && missingVal !== undefined && v.kind === D.V.CONCRETE && v.value === null) {
         return missingVal;
       }
@@ -1779,6 +1849,139 @@ function createCells(deps) {
       return staticDomAttrForTag(ctx, state, 'body', attrName, loc, missingVal);
     }
     return null;
+  }
+
+  // HTML Living Standard §2.6.1 reflected IDL attributes for static unmutated
+  // HTML elements. URL-reflecting properties resolve against `<base href>` /
+  // `ctx.contextUrl` via catch-free `URL.canParse`; plain string-reflecting
+  // properties return the content attribute string (or `""` when absent).
+  // Live user-mutable / taint-source properties (`value`, `innerHTML`, etc.)
+  // are intentionally excluded.
+  const STATIC_URL_REFLECT_PROPS = Object.freeze({
+    src: Object.freeze({
+      attr: 'src',
+      types: Object.freeze([
+        'HTMLScriptElement', 'HTMLImageElement', 'HTMLIFrameElement',
+        'HTMLMediaElement', 'HTMLAudioElement', 'HTMLVideoElement',
+        'HTMLSourceElement', 'HTMLTrackElement', 'HTMLEmbedElement', 'HTMLInputElement',
+      ]),
+    }),
+    href: Object.freeze({
+      attr: 'href',
+      types: Object.freeze(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLLinkElement']),
+    }),
+    poster: Object.freeze({
+      attr: 'poster',
+      types: Object.freeze(['HTMLVideoElement']),
+    }),
+    data: Object.freeze({
+      attr: 'data',
+      types: Object.freeze(['HTMLObjectElement']),
+    }),
+  });
+  const STATIC_STR_REFLECT_COMMON = Object.freeze({
+    id: 'id',
+    className: 'class',
+    title: 'title',
+    lang: 'lang',
+    dir: 'dir',
+    slot: 'slot',
+  });
+  const STATIC_STR_REFLECT_BY_TYPE = Object.freeze({
+    HTMLScriptElement: Object.freeze({ type: 'type', integrity: 'integrity', referrerPolicy: 'referrerpolicy' }),
+    HTMLMetaElement: Object.freeze({ name: 'name', content: 'content', httpEquiv: 'http-equiv' }),
+    HTMLLinkElement: Object.freeze({ rel: 'rel', as: 'as', type: 'type', media: 'media', integrity: 'integrity' }),
+    HTMLAnchorElement: Object.freeze({ target: 'target', rel: 'rel', download: 'download', type: 'type', ping: 'ping' }),
+    HTMLAreaElement: Object.freeze({ target: 'target', rel: 'rel', download: 'download', type: 'type', ping: 'ping' }),
+    HTMLFormElement: Object.freeze({ name: 'name', target: 'target' }),
+    HTMLButtonElement: Object.freeze({ name: 'name' }),
+    HTMLInputElement: Object.freeze({ name: 'name', placeholder: 'placeholder' }),
+    HTMLSelectElement: Object.freeze({ name: 'name' }),
+    HTMLTextAreaElement: Object.freeze({ name: 'name', placeholder: 'placeholder' }),
+    HTMLImageElement: Object.freeze({ alt: 'alt', sizes: 'sizes', srcset: 'srcset' }),
+    HTMLIFrameElement: Object.freeze({ name: 'name', title: 'title', allow: 'allow' }),
+  });
+
+  function effectiveDocumentBaseUrl(ctx) {
+    if (typeof URL === 'undefined' || typeof URL.canParse !== 'function') return null;
+    const ctxUrl = (ctx && typeof ctx.contextUrl === 'string' && ctx.contextUrl) ? ctx.contextUrl : null;
+    const baseHref = (ctx && ctx.htmlDomIndex && typeof ctx.htmlDomIndex.baseHref === 'string' && ctx.htmlDomIndex.baseHref)
+      ? ctx.htmlDomIndex.baseHref
+      : null;
+    if (baseHref) {
+      if (ctxUrl && URL.canParse(baseHref, ctxUrl)) return new URL(baseHref, ctxUrl).href;
+      if (URL.canParse(baseHref)) return new URL(baseHref).href;
+      return null;
+    }
+    if (ctxUrl && URL.canParse(ctxUrl)) return new URL(ctxUrl).href;
+    return null;
+  }
+
+  function resolveReflectedUrlAttr(rawVal, baseUrl) {
+    if (typeof URL === 'undefined' || typeof URL.canParse !== 'function') return null;
+    const trimmed = String(rawVal).trim();
+    if (baseUrl) {
+      return URL.canParse(trimmed, baseUrl) ? new URL(trimmed, baseUrl).href : null;
+    }
+    if (!trimmed) return null;
+    return URL.canParse(trimmed) ? new URL(trimmed).href : null;
+  }
+
+  function staticDomReflectedProp(ctx, state, obj, propName, loc) {
+    if (!obj || !obj.domCell || !obj.typeName || typeof propName !== 'string') return null;
+    const db = ctx ? ctx.typeDB : null;
+    let isUrl = false;
+    let attrName = null;
+    if (hasOwn(STATIC_URL_REFLECT_PROPS, propName)) {
+      const spec = STATIC_URL_REFLECT_PROPS[propName];
+      for (let i = 0; i < spec.types.length; i++) {
+        if (obj.typeName === spec.types[i] || (db && D.typeChainIncludes(db, obj.typeName, spec.types[i]))) {
+          isUrl = true;
+          attrName = spec.attr;
+          break;
+        }
+      }
+    }
+    if (!attrName && hasOwn(STATIC_STR_REFLECT_COMMON, propName)) {
+      if (obj.typeName === 'Element' || obj.typeName === 'HTMLElement' ||
+          (db && D.typeChainIncludes(db, obj.typeName, 'Element'))) {
+        attrName = STATIC_STR_REFLECT_COMMON[propName];
+      }
+    }
+    if (!attrName && hasOwn(STATIC_STR_REFLECT_BY_TYPE, obj.typeName) &&
+        hasOwn(STATIC_STR_REFLECT_BY_TYPE[obj.typeName], propName)) {
+      attrName = STATIC_STR_REFLECT_BY_TYPE[obj.typeName][propName];
+    }
+    if (!attrName) return null;
+    const staticVal = staticDomAttrForCell(ctx, state, obj.domCell, attrName, loc);
+    if (!staticVal || staticVal.kind === D.V.BOTTOM) return null;
+    const baseUrl = isUrl ? effectiveDocumentBaseUrl(ctx) : null;
+    const mapOne = (val) => {
+      if (val === null || val === undefined) return '';
+      if (typeof val !== 'string') return null;
+      return isUrl ? resolveReflectedUrlAttr(val, baseUrl) : val;
+    };
+    const out = [];
+    const vs = D.disjunctVariants(staticVal);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.CONCRETE) {
+        const mapped = mapOne(v.value);
+        if (mapped === null) return null;
+        out.push(D.concrete(mapped, 'string', loc));
+      } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+        for (let j = 0; j < v.values.length; j++) {
+          const mapped = mapOne(v.values[j]);
+          if (mapped === null) return null;
+          out.push(D.concrete(mapped, 'string', loc));
+        }
+      } else {
+        return null;
+      }
+    }
+    if (out.length === 0) return null;
+    return out.length === 1 ? out[0] : D.joinMany(out, db);
   }
 
   function isStaticDocQueryEmpty(ctx, state, thisValue, requiredBranchesList) {
@@ -2075,6 +2278,21 @@ function createCells(deps) {
           state = markDocKey(state, docKey);
           continue;
         }
+        if (v.domCell.startsWith('dom:script(')) {
+          const baseSc = v.domCell.replace(/\.(?:dataset|style|classList|attributes)$/, '');
+          if (baseSc.endsWith(')')) {
+            const sk = baseSc.slice('dom:script('.length, -1);
+            if (propLower === 'id' || propLower === 'outerhtml') return markAll(state, false, propLower === 'outerhtml' ? writtenVal : null);
+            state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'script:' + sk, D.concrete(true, 'boolean'));
+            if (docKey === 'doc:*') {
+              state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'script:*:' + sk, D.concrete(true, 'boolean'));
+            } else if (docKey.startsWith('docAttr:')) {
+              state = writeHeapField(state, DOM_ATTRS_DIRTY_CELL, 'scriptAttr:' + sk + ':' + docKey.slice('docAttr:'.length), D.concrete(true, 'boolean'));
+            }
+            state = markDocKey(state, docKey);
+            continue;
+          }
+        }
         if (/^dom:Document\.(?:documentElement|head|body)(?:\.(?:dataset|style|classList|attributes))?$/.test(v.domCell)) {
           if (isHtmlOrId) return markAll(state, false, propLower !== 'id' ? writtenVal : null);
           state = markDocKey(state, docKey);
@@ -2324,7 +2542,7 @@ function createCells(deps) {
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
     invalidateAttachedCelDomSubtreeHtml,
-    staticDomAttrsForId,
+    staticDomAttrsForDomCell,
     isDetachedCelCell,
     markDomDocDirty,
     attachDomSubtreeNamedEffects,

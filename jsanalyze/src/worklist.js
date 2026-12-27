@@ -2510,7 +2510,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               wasDefiniteThrow = D.isDefiniteThrow(curState);
               ctx.frame.path = curState.path;
               ctx.step.stateAssumptionIds = curState.assumptionIds || [];
-              if (isTopFn) ctx.walk.liveTopState = curState;
+              if (isTopFn) {
+                ctx.walk.liveTopState = curState;
+                const iloc = module.sourceMap && instr._id != null ? module.sourceMap.get(instr._id) : null;
+                if (iloc && iloc.file) ctx.walk.activeTopScriptFile = iloc.file;
+              }
               ctx.step.instrThrew = false;
               ctx.step.instrSliced = false;
               ctx.step.callSplitStates = null;

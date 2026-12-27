@@ -839,6 +839,57 @@ function createTypedbCalls(deps) {
       }
     }
 
+    if (callName === 'hasAttribute' && argStrings[0] && thisValue) {
+      const attrField = 'attr:' + argStrings[0].toLowerCase();
+      const rawDomVariants = D.disjunctVariants(thisValue);
+      const nonNullDomVariants = rawDomVariants.filter(
+        v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+      );
+      if (nonNullDomVariants.length > 0) {
+        let sawTrue = false;
+        let sawFalse = false;
+        let allKnown = true;
+        for (let vi = 0; vi < nonNullDomVariants.length; vi++) {
+          const variant = nonNullDomVariants[vi];
+          let vDomCell = variant.domCell || null;
+          if (!vDomCell && variant.kind === D.V.OBJECT && variant.objId && state && state.heap) {
+            const vc = D.overlayGetStruct(state.heap, variant.objId);
+            const dm = vc ? D.cellMeta(vc, 'domCell') : null;
+            if (dm && dm.kind === D.V.CONCRETE && typeof dm.value === 'string') vDomCell = dm.value;
+          }
+          let tracked = domCellRead(state, vDomCell, attrField);
+          if (!tracked) {
+            tracked = domAttrFallbackRead(ctx, state, variant, argStrings[0], loc);
+          }
+          if (!tracked || tracked.kind === D.V.BOTTOM) { allKnown = false; break; }
+          const tVars = D.disjunctVariants(tracked);
+          for (let ti = 0; ti < tVars.length; ti++) {
+            const tv = tVars[ti];
+            if (!tv || tv.kind === D.V.BOTTOM) continue;
+            if (tv.kind === D.V.CONCRETE) {
+              if (tv.value === null || tv.value === undefined) sawFalse = true;
+              else sawTrue = true;
+            } else if (tv.kind === D.V.ONE_OF && Array.isArray(tv.values) && tv.values.length > 0) {
+              for (let oi = 0; oi < tv.values.length; oi++) {
+                if (tv.values[oi] === null || tv.values[oi] === undefined) sawFalse = true;
+                else sawTrue = true;
+              }
+            } else {
+              allKnown = false;
+              break;
+            }
+          }
+          if (!allKnown) break;
+        }
+        if (allKnown && (sawTrue || sawFalse)) {
+          const resVal = (sawTrue && sawFalse)
+            ? D.oneOf([true, false], 'boolean', loc)
+            : D.concrete(sawTrue, 'boolean', loc);
+          return { value: resVal, desc: desc, chainIds: [], callName };
+        }
+      }
+    }
+
     // Compute the labels and context-scoped `sanitizedFor` set that
     // propagate to the return value.
     let resultLabels = D.EMPTY_LABELS;

@@ -66,6 +66,9 @@ const C_ORIGIN = 'url-origin';
 const C_CODE = 'code';
 const C_CODE_PARAM = 'code-param';
 const C_CSS = 'css';
+const C_CSS_SAFE_HOLES = 'C:safe-holes';
+const C_NO_CSS_RES = 'C:no-res';
+const CSS_NO_RES_CHAR_RE = /[(@\\]/;
 const C_PATH = 'path';
 const C_COMMAND = 'command';
 
@@ -906,8 +909,9 @@ function litSummary(db, text) {
     content.has('!"') && content.has("!'") && text.indexOf(':') === -1;
   const noDocNamed = !sink.hasDocNamed && h.k !== 'unknown' && h.k !== 'plaintext';
   const noOnAttr = !sink.hasOnAttr && h.k !== 'unknown' && h.k !== 'plaintext';
+  const noCssRes = !CSS_NO_RES_CHAR_RE.test(text);
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr });
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -928,6 +932,8 @@ function summaryFromTokens(set) {
     simple: false,
     noDocNamed: set.has(H_NO_DOC_NAMED),
     noOnAttr: set.has(H_NO_ON_ATTR),
+    cssSafeHoles: set.has(C_CSS_SAFE_HOLES),
+    noCssRes: set.has(C_NO_CSS_RES),
   };
 }
 
@@ -978,13 +984,15 @@ function mergeSummaries(x, y) {
       mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
     noOnAttr: !!(x.built && x.noOnAttr && y.built && y.noOnAttr &&
       mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
+    cssSafeHoles: !!(x.built && x.cssSafeHoles && y.built && y.cssSafeHoles),
+    noCssRes: !!(x.built && x.noCssRes && y.built && y.noCssRes),
   };
 }
 
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -1027,6 +1035,8 @@ function summaryTokens(s) {
   out.add(H_PREFIX + htmlSer(s.h));
   if (s.noDocNamed) out.add(H_NO_DOC_NAMED);
   if (s.noOnAttr) out.add(H_NO_ON_ATTR);
+  if (s.cssSafeHoles) out.add(C_CSS_SAFE_HOLES);
+  if (s.noCssRes) out.add(C_NO_CSS_RES);
   if (s.u !== 'B') {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
@@ -1060,6 +1070,23 @@ function carriesText(v) {
   return false;
 }
 
+function isUntaintedScalarVal(v) {
+  if (!v || v.kind === V.BOTTOM) return false;
+  if (v.kind === V.INTERVAL) return true;
+  if (v.kind === V.CONCRETE) return v.value === null || typeof v.value !== 'object';
+  if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    for (let i = 0; i < v.values.length; i++) {
+      if (v.values[i] !== null && typeof v.values[i] === 'object') return false;
+    }
+    return true;
+  }
+  if (v.kind === V.OPAQUE && (v.typeName === 'Number' || v.typeName === 'Boolean' ||
+      v.typeName === 'BigInt' || v.typeName === 'Null' || v.typeName === 'Undefined')) {
+    return true;
+  }
+  return false;
+}
+
 // Imported directly by `domain/product.js`: computes the
 // `sanitizedFor` of the merge of `a` and `b`, given `base`, the
 // domain's own merge of the taint facts.
@@ -1088,18 +1115,27 @@ function mergePositional(a, b, base, dbArg) {
   const hTok = findPrefixed(base, H_PREFIX);
   const uTok = findPrefixed(base, U_PREFIX);
   const hasUAscii = base.has(U_ASCII);
-  if (hTok === null && uTok === null && !hasUAscii) return base;
-  const s = trustedSummary(db, la ? b : a);
+  const hasCssSafeHoles = base.has(C_CSS_SAFE_HOLES);
+  const hasNoCssRes = base.has(C_NO_CSS_RES);
+  if (hTok === null && uTok === null && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes) return base;
+  const untaintedVal = la ? b : a;
+  const s = trustedSummary(db, untaintedVal);
   const sh = s.built ? htmlSer(s.h) : 'data';
   const su = s.built ? s.u : '0';
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
   const dropUAscii = hasUAscii && (dropU || !s.built || !s.uAscii);
-  if (!dropH && !dropU && !dropUAscii) return base;
+  const untaintedScalar = !s.built && isUntaintedScalarVal(untaintedVal);
+  const dropCssSafeHoles = hasCssSafeHoles && !((s.built && s.cssSafeHoles) || untaintedScalar);
+  const dropNoCssRes = hasNoCssRes && !((s.built && s.noCssRes) || (untaintedScalar &&
+    !(untaintedVal.kind === V.CONCRETE && typeof untaintedVal.value === 'string' && CSS_NO_RES_CHAR_RE.test(untaintedVal.value))));
+  if (!dropH && !dropU && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes) return base;
   const out = new Set(base);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
   if (dropUAscii) out.delete(U_ASCII);
+  if (dropCssSafeHoles) out.delete(C_CSS_SAFE_HOLES);
+  if (dropNoCssRes) out.delete(C_NO_CSS_RES);
   return freeze(out);
 }
 
@@ -1127,6 +1163,8 @@ function leqPositional(a, b, dbArg) {
   if (!isLabelled(b)) {
     if (bs && bs.has(H_NO_DOC_NAMED) && !(s.built && s.noDocNamed)) return false;
     if (bs && bs.has(H_NO_ON_ATTR) && !(s.built && s.noOnAttr)) return false;
+    if (bs && bs.has(C_CSS_SAFE_HOLES) && !(s.built && s.cssSafeHoles)) return false;
+    if (bs && bs.has(C_NO_CSS_RES) && !(s.built && s.noCssRes)) return false;
     if (s.built) {
       for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
         if (bs.has(TRUSTED_CONTENT[i]) && !s.content.has(TRUSTED_CONTENT[i])) return false;
@@ -1393,7 +1431,7 @@ module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
   T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,

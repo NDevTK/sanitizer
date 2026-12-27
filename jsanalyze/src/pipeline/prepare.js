@@ -222,6 +222,18 @@ function isModuleScriptAttrs(attrs) {
   return String(typeVal).split(';')[0].trim().toLowerCase() === 'module';
 }
 
+// Per HTML Living Standard §4.12.1.1 and W3C CSP3 §6.1.1, inline `<script>`
+// elements with `type="importmap"` or `type="speculationrules"` are subject
+// to the same `script-src` inline CSP check (`'unsafe-inline'` / nonce / hash)
+// as executable JS scripts, even though they are JSON rather than JS code.
+function isCspInlineScriptAttrs(attrs) {
+  if (isExecutableScriptAttrs(attrs)) return true;
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) return false;
+  const mime = String(typeVal).split(';')[0].trim().toLowerCase();
+  return mime === 'importmap' || mime === 'speculationrules';
+}
+
 // The URLs in attribute `attrName` of start tag `tok` that a browser
 // would run if they are `javascript:` URLs: link activation (`a` /
 // `area` href, SVG `a` href / xlink:href, MathML href), form submission
@@ -925,7 +937,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           const scriptUrl = tok.ns === 'svg' ? (attrs.href || attrs['xlink:href']) : attrs.src;
           if (scriptUrl) {
             htmlResources.directives.push({ directive: 'script-src', url: scriptUrl, site, source: srcLabel });
-          } else if (tok.type === 'start' && isExecutableScriptAttrs(tok.attrs)) {
+          } else if (tok.type === 'start' && isCspInlineScriptAttrs(tok.attrs)) {
             let body = '';
             for (let k = ti + 1; k < tokens.length; k++) {
               if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
@@ -1449,16 +1461,61 @@ function createEmptyHtmlDomIndex() {
     byId: new Map(),
     attrsById: new Map(),
     attrsByTag: new Map(),
+    scriptAttrsByKey: new Map(),
     byClass: new Map(),
     byName: new Map(),
     allAttrNames: new Set(),
     allClassNamesLower: new Set(),
     allIdsLower: new Set(),
+    baseHref: null,
     isHtmlDocument: false,
     hasFrameset: false,
     hasUnloadedExternalScripts: false,
     loadedScriptFiles: new Set(),
   };
+}
+
+function freezeScriptTagMeta(tokAttrs, isModule) {
+  const list = [];
+  const seen = new Set();
+  let rawId = null;
+  if (Array.isArray(tokAttrs)) {
+    for (let i = 0; i < tokAttrs.length; i++) {
+      const a = tokAttrs[i];
+      if (!a || !a.name) continue;
+      const an = String(a.name).toLowerCase();
+      if (seen.has(an)) continue;
+      seen.add(an);
+      const val = a.value != null ? String(a.value) : '';
+      if (an === 'id' && rawId === null && val.length > 0) rawId = val;
+      list.push(Object.freeze({ name: an, value: val }));
+    }
+  }
+  return Object.freeze({
+    attrs: Object.freeze(list),
+    id: rawId,
+    isModule: !!isModule,
+  });
+}
+
+function recordScriptTagMeta(domIdx, key, meta) {
+  if (!domIdx || !domIdx.scriptAttrsByKey || !key || !meta) return;
+  if (!domIdx.scriptAttrsByKey.has(key)) {
+    domIdx.scriptAttrsByKey.set(key, meta);
+    return;
+  }
+  const prev = domIdx.scriptAttrsByKey.get(key);
+  if (!prev) return;
+  if (prev.isModule !== meta.isModule || prev.id !== meta.id || prev.attrs.length !== meta.attrs.length) {
+    domIdx.scriptAttrsByKey.set(key, null);
+    return;
+  }
+  for (let i = 0; i < prev.attrs.length; i++) {
+    if (prev.attrs[i].name !== meta.attrs[i].name || prev.attrs[i].value !== meta.attrs[i].value) {
+      domIdx.scriptAttrsByKey.set(key, null);
+      return;
+    }
+  }
 }
 
 function freezeImportMap(importsObj, scopesObj) {
@@ -1579,8 +1636,9 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
     if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
     if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
+    let docDomIndex = null;
     if (htmlDomIndicesByFile) {
-      const docDomIndex = createEmptyHtmlDomIndex();
+      docDomIndex = createEmptyHtmlDomIndex();
       docDomIndex.isHtmlDocument = true;
       indexHtmlDomTokens(toks, docDomIndex);
       htmlDomIndicesByFile[filename] = docDomIndex;
@@ -1618,7 +1676,13 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       const linesBeforeTag = htmlPosToLineCol(htmlLineStarts, siteTok.start || 0).line - 1;
       if (t.tagName === 'base' && !t.ns && doc.baseHref === null) {
         const hrefAttr = t.attrs.find(a => a.name === 'href');
-        if (hrefAttr) doc.baseHref = String(hrefAttr.value);
+        if (hrefAttr) {
+          doc.baseHref = String(hrefAttr.value);
+          if (!doc.host) {
+            if (htmlDomIndex && htmlDomIndex.baseHref === null) htmlDomIndex.baseHref = doc.baseHref;
+            if (docDomIndex && docDomIndex.baseHref === null) docDomIndex.baseHref = doc.baseHref;
+          }
+        }
       }
       if (t.tagName === 'link' && !t.ns && htmlResources) {
         const relAttr = t.attrs.find(a => a.name === 'rel');
@@ -1674,6 +1738,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
         if (srcAttr) {
           if (isExecutableScriptAttrs(t.attrs)) {
             const isMod = isModuleScriptAttrs(t.attrs);
+            const scriptTagMeta = !doc.host ? freezeScriptTagMeta(t.attrs, isMod) : null;
             const integAttr = t.attrs.find(a => a.name === 'integrity');
             const corsAttr = t.attrs.find(a => a.name === 'crossorigin');
             const asyncAttr = t.attrs.find(a => a.name === 'async');
@@ -1691,6 +1756,10 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
               ? resolveLocalScriptPath(target.file, srcAttr.value, files)
               : null;
             if (resolved) {
+              if (scriptTagMeta) {
+                recordScriptTagMeta(htmlDomIndex, resolved, scriptTagMeta);
+                recordScriptTagMeta(docDomIndex, resolved, scriptTagMeta);
+              }
               if (htmlResources) {
                 htmlResources.scripts.push({
                   url: srcAttr.value,
@@ -1722,6 +1791,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
                 targetUrl: target.url,
                 srcValue: srcAttr.value,
                 isMod,
+                scriptTagMeta,
                 integrity: integAttr ? String(integAttr.value || '') : null,
                 crossorigin: corsAttr ? String(corsAttr.value || '') : null,
                 async: !!asyncAttr,
@@ -1793,6 +1863,11 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
           extracted[synth] = aligned;
           inlineOrigin[synth] = filename;
           const isMod = isModuleScriptAttrs(t.attrs);
+          if (!doc.host) {
+            const inlineMeta = freezeScriptTagMeta(t.attrs, isMod);
+            recordScriptTagMeta(htmlDomIndex, synth, inlineMeta);
+            recordScriptTagMeta(docDomIndex, synth, inlineMeta);
+          }
           if (isMod) inlineModuleFiles.add(synth);
           if (doc.host || !isMod) {
             group.push(synth);
@@ -2023,6 +2098,10 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const fetchedKey = outcome.resolvedUrl || p.srcValue;
       workingFiles[fetchedKey] = outcome.source;
       if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+      if (p.scriptTagMeta) {
+        recordScriptTagMeta(htmlDomIndex, fetchedKey, p.scriptTagMeta);
+        recordScriptTagMeta(htmlDomIndicesByFile[p.filename], fetchedKey, p.scriptTagMeta);
+      }
       if (p.scriptRecordIdx >= 0) {
         trace.htmlResources.scripts[p.scriptRecordIdx] = {
           url: p.srcValue,

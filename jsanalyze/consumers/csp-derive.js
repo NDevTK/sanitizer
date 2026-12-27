@@ -648,6 +648,24 @@ function fromTrace(trace, options) {
     const fullRule = !!(opts && opts.fullRule);
     const srcTag = sourceLabel || 'css-api';
 
+    const recordWildcard = (targetSet, targetKey, suffixTag, lbls) => {
+      targetSet.add('*');
+      if (lbls && lbls.length > 0) {
+        sources[targetKey].push({ origin: '*', site, source: srcTag + suffixTag, labels: lbls });
+      } else {
+        sources[targetKey].push({ origin: '*', site, source: srcTag + suffixTag });
+      }
+    };
+    const recordLocked = (targetSet, targetKey, locked, lbls) => {
+      if (!locked || locked === "'self'" || (contextOrigin && locked === contextOrigin)) return;
+      targetSet.add(locked);
+      if (lbls && lbls.length > 0) {
+        sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix', labels: lbls });
+      } else {
+        sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix' });
+      }
+    };
+
     for (const vr of V.variants(cssVal)) {
       const prims = V.concretePrimitives(vr);
       if (prims.complete) {
@@ -657,67 +675,102 @@ function fromTrace(trace, options) {
         continue;
       }
 
+      const vrLabels = V.labels(vr);
       // Dynamic CSS value (`strPattern`, `opaque`, `top`).
       const pat = V.concatPattern(vr);
-      let prefix = pat ? pat.prefix : '';
-      const suffix = pat ? pat.suffix : '';
-      if (!prefix) {
+      const parts = (pat && Array.isArray(pat.parts) && pat.parts.length > 0) ? pat.parts : null;
+      let fallbackPrefix = pat ? pat.prefix : '';
+      if (!fallbackPrefix) {
         const fExpr = V.formulaExpr(vr);
-        if (fExpr) prefix = SMT.extractStaticPrefix(fExpr);
+        if (fExpr) fallbackPrefix = SMT.extractStaticPrefix(fExpr);
       }
 
-      if (prefix) addCssTextOrigins(prefix, site, srcTag, forceFont);
-      if (suffix) addCssTextOrigins(suffix, site, srcTag, forceFont);
+      // Scan every concrete literal segment (not only prefix/suffix) so static
+      // `url(...)` / `@import` rules between dynamic interpolations are captured.
+      if (parts) {
+        for (let pi = 0; pi < parts.length; pi++) {
+          if (typeof parts[pi] === 'string' && parts[pi]) {
+            addCssTextOrigins(parts[pi], site, srcTag, forceFont);
+          }
+        }
+      } else if (fallbackPrefix) {
+        addCssTextOrigins(fallbackPrefix, site, srcTag, forceFont);
+      }
 
-      // Inspect an unclosed `@import ...` or `url(...` right before the dynamic slot.
-      const unclosedImport = prefix.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
-      if (unclosedImport) {
-        const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
-        if (locked) {
-          if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
-            styleSrc.add(locked);
-            sources['style-src'].push({ origin: locked, site, source: srcTag + '.prefix' });
+      // Inspect the static text immediately before each dynamic hole for an
+      // unclosed `@import`, `url(`, `image-set(`, or `src(` fetch construct.
+      let anyHoleOutsideCssFetch = false;
+      let sawExplicitHole = false;
+      if (parts) {
+        let staticBefore = '';
+        for (let pi = 0; pi < parts.length; pi++) {
+          const seg = parts[pi];
+          if (typeof seg === 'string') {
+            staticBefore += seg;
+            continue;
           }
-        } else {
-          styleSrc.add('*');
-          sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-        }
-        continue;
-      }
-      const unclosedUrl = prefix.match(/url\(\s*["']?([^"')\s]*)$/i);
-      if (unclosedUrl) {
-        const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(prefix);
-        const targetSet = inFontFace ? fontSrc : imgSrc;
-        const targetKey = inFontFace ? 'font-src' : 'img-src';
-        const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
-        if (locked) {
-          if (locked !== "'self'" && !(contextOrigin && locked === contextOrigin)) {
-            targetSet.add(locked);
-            sources[targetKey].push({ origin: locked, site, source: srcTag + '.prefix' });
+          sawExplicitHole = true;
+          const unclosedImport = staticBefore.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
+          if (unclosedImport) {
+            const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
+            if (locked) recordLocked(styleSrc, 'style-src', locked, vrLabels);
+            else recordWildcard(styleSrc, 'style-src', '.dynamic', vrLabels);
+            continue;
           }
-        } else {
-          targetSet.add('*');
-          sources[targetKey].push({ origin: '*', site, source: srcTag + '.dynamic' });
+          const unclosedUrl = staticBefore.match(/(?:url|(?:-webkit-)?image-set|src)\(\s*["']?([^"')\s]*)$/i);
+          if (unclosedUrl) {
+            const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(staticBefore);
+            const targetSet = inFontFace ? fontSrc : imgSrc;
+            const targetKey = inFontFace ? 'font-src' : 'img-src';
+            const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
+            if (locked) recordLocked(targetSet, targetKey, locked, vrLabels);
+            else recordWildcard(targetSet, targetKey, '.dynamic', vrLabels);
+            continue;
+          }
+          anyHoleOutsideCssFetch = true;
         }
-        continue;
+      } else {
+        const unclosedImport = fallbackPrefix.match(/@import\s+(?:url\(\s*)?["']?([^"')\s;]*)$/i);
+        if (unclosedImport) {
+          const locked = extractLockedOriginFromPrefix(unclosedImport[1], originOpts);
+          if (locked) recordLocked(styleSrc, 'style-src', locked, vrLabels);
+          else recordWildcard(styleSrc, 'style-src', '.dynamic', vrLabels);
+          continue;
+        }
+        const unclosedUrl = fallbackPrefix.match(/(?:url|(?:-webkit-)?image-set|src)\(\s*["']?([^"')\s]*)$/i);
+        if (unclosedUrl) {
+          const inFontFace = forceFont || /@font-face\b[^}]*$/i.test(fallbackPrefix);
+          const targetSet = inFontFace ? fontSrc : imgSrc;
+          const targetKey = inFontFace ? 'font-src' : 'img-src';
+          const locked = extractLockedOriginFromPrefix(unclosedUrl[1], originOpts);
+          if (locked) recordLocked(targetSet, targetKey, locked, vrLabels);
+          else recordWildcard(targetSet, targetKey, '.dynamic', vrLabels);
+          continue;
+        }
+        anyHoleOutsideCssFetch = true;
       }
+
+      if (sawExplicitHole && !anyHoleOutsideCssFetch) continue;
+
+      // If the entire string is provably free of `(`, `@`, and `\` (e.g. a
+      // numeric/CSS-safe value or loop-built rule with only numeric holes and
+      // no resource syntax), OR every static literal segment was exact & scanned
+      // above and every dynamic hole is provably CSS-token-safe (`C:safe-holes`),
+      // no dynamic hole can introduce `url(...)`, `image-set(...)`, or `@import`.
+      if (V.hasNoCssResources(vr)) continue;
+      if (pat && pat.exact && V.hasSafeCssHoles(vr)) continue;
 
       if (forceFont) {
-        fontSrc.add('*');
-        sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        recordWildcard(fontSrc, 'font-src', '.dynamic', vrLabels);
       } else if (urlProp || declList) {
-        imgSrc.add('*');
-        sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        recordWildcard(imgSrc, 'img-src', '.dynamic', vrLabels);
       } else if (fullRule) {
         // Dynamic CSS rule text (e.g. `style.textContent = userCss` or
         // `sheet.replaceSync("body { " + userCss + " }")`) may introduce
         // arbitrary `url(...)`, `@import`, or `@font-face` fetches.
-        imgSrc.add('*');
-        sources['img-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-        styleSrc.add('*');
-        sources['style-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
-        fontSrc.add('*');
-        sources['font-src'].push({ origin: '*', site, source: srcTag + '.dynamic' });
+        recordWildcard(imgSrc, 'img-src', '.dynamic', vrLabels);
+        recordWildcard(styleSrc, 'style-src', '.dynamic', vrLabels);
+        recordWildcard(fontSrc, 'font-src', '.dynamic', vrLabels);
       }
     }
   }
@@ -1097,7 +1150,7 @@ function fromTrace(trace, options) {
   fontSrc.add("'self'");
   if (frameSrc.size > 0 && sameOriginDirectives.has('frame-src')) frameSrc.add("'self'");
   if (workerSrc.size > 0 && sameOriginDirectives.has('worker-src')) workerSrc.add("'self'");
-  if (objectSrc.size > 0 && sameOriginDirectives.has('object-src')) objectSrc.add("'self'");
+  if (sameOriginDirectives.has('object-src')) objectSrc.add("'self'");
   if (objectSrc.size === 0) objectSrc.add("'none'");
 
   const needsUnsafeInline = needsUnsafeInlineScript || needsUnsafeInlineStyle || hasLegacyHtmlWrite;

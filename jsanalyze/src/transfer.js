@@ -1654,7 +1654,7 @@ const {
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'domSubtreeClearChild',
   'readTrackedDomSubtreeHtml', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
-  'staticDomAttrsForId', 'markDomAttrsDirty',
+  'staticDomAttrsForDomCell', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
   'invokeCalleeValue', 'siteObjId', 'getFunctionById',
   'coerceTypedArrayWriteVal',

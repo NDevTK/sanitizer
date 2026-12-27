@@ -1094,11 +1094,16 @@ function createAnalysisContext(module, options, env, analyseFunction) {
   const profiler = (env && env.profiler) || null;
   const probes = (env && env.probes) || null;
 
+  const contextUrl = (options && typeof options.contextUrl === 'string' && options.contextUrl)
+    ? options.contextUrl
+    : null;
+
   const config = Object.freeze({
     module,
     typeDB,
     taintEnabled,
     closedWorld,
+    contextUrl,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
@@ -1311,6 +1316,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     liveValIdCount: 0,
     liveTopState: null,
     inTopLevelWalk: false,
+    activeTopScriptFile: null,
+    currentScriptReads: 0,
     callbackFixpointWidening: false,
     paramIdSet: new Set(),
     stepSeq: 0,
@@ -1403,6 +1410,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     typeDB,
     taintEnabled,
     closedWorld,
+    contextUrl,
     smtTimeoutMs: env.smtTimeoutMs,
     accept: env.accept,
     htmlDomIndex: env.htmlDomIndex || null,
