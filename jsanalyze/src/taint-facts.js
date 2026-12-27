@@ -87,13 +87,15 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
   attrClass, dropTokensViolatedBy,
+  endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional: _mergePositional, leqPositional: _leqPositional, htmlTrusted,
@@ -105,6 +107,9 @@ const {
 // quotes, backticks, `.`) and therefore when parsed as `FormalParameters` can
 // ONLY parse as a single `BindingIdentifier` or throw `SyntaxError`.
 const JS_IDENT_WS_SET = RX.csUnion(RX.CS_WORD, RX.csUnion(RX.csFromChars('$'), RX.CS_SPACE));
+// Strict ASCII JS IdentifierName alphabet (`[A-Za-z0-9_$]`, zero whitespace or
+// Unicode line terminators). Safe in binding declaration position (`var <id> =`).
+const JS_IDENT_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('$'));
 // W3C CSS Syntax Level 3 token-safe value alphabet (`[A-Za-z0-9_#.,%+- ]`):
 // forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, quotes, brackets,
 // HTML delimiters, and controls.
@@ -178,6 +183,7 @@ function charSetTokens(charSet) {
   if (!ws) tokens.add(T_WS);
   if (RX.csSubset(charSet, RX.CS_DIGIT)) tokens.add(T_NUM);
   if (RX.csSubset(charSet, JS_IDENT_WS_SET)) tokens.add(T_IDENT_WS);
+  if (RX.csSubset(charSet, JS_IDENT_SET)) tokens.add(T_JS_IDENT);
   if (!RX.csHas(charSet, 0x2F) && !RX.csHas(charSet, 0x5C) && !RX.csHas(charSet, 0x3A) &&
       !RX.csHas(charSet, 0x2E) && !RX.csHas(charSet, 0x00)) {
     tokens.add(T_PATH_SEG);
@@ -199,6 +205,7 @@ function factsFromLiterals(literals) {
   const tokens = new Set();
   let allNum = true;
   let allIdentWs = true;
+  let allJsIdent = true;
   let allPathSeg = true;
   let allShellSafe = true;
   let allCssSafe = true;
@@ -218,6 +225,7 @@ function factsFromLiterals(literals) {
       allNum = false;
     }
     if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
+    if (!JS_IDENT_RE.test(s)) allJsIdent = false;
     const trimmed = s.trim();
     if (/[\/\\:\0]|\.\./.test(s) ||
         (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
@@ -235,6 +243,7 @@ function factsFromLiterals(literals) {
   if (!ws) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
+  if (allJsIdent) tokens.add(T_JS_IDENT);
   if (allPathSeg) tokens.add(T_PATH_SEG);
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allCssSafe) tokens.add(T_CSS_SAFE);
@@ -870,6 +879,7 @@ function concatPair(db, da, dbb) {
       }
       if (!/^[A-Za-z0-9_]*$/.test(litText)) out.delete(T_SHELL_SAFE);
       if (!CSS_SAFE_VALUE_RE.test(litText)) out.delete(T_CSS_SAFE);
+      if (!JS_IDENT_RE.test(litText)) out.delete(T_JS_IDENT);
       if (litText.indexOf('&') !== -1) out.delete(T_ENT);
       out.add(T_ATOM);
     }
@@ -997,6 +1007,12 @@ function concatPair(db, da, dbb) {
   // --- Code / CSS / Path / Command ------------------------------------
   if (attackerNum || ((!ta || (fa && fa.has(C_CODE))) && (!tb || (fb && fb.has(C_CODE))))) {
     out.add(C_CODE);
+  } else if (!ta && da.k === 'lit' && tb && bIsAtom && fb && fb.has(T_JS_IDENT) &&
+             endsWithJsBindingDeclKeyword(da.text)) {
+    out.add(J_BIND);
+  } else if (ta && fa && fa.has(J_BIND) && !tb && dbb.k === 'lit' &&
+             startsWithJsBindingDeclTail(dbb.text)) {
+    out.add(C_CODE);
   }
   const pieceIdentWs = (d, isT, f) => {
     if (isT) return !!(f && f.has(C_CODE_PARAM));
@@ -1029,7 +1045,8 @@ function litTrustedContentMask(s) {
 }
 
 function litAtomViolationKey(litText) {
-  if (/[<>"'`:\/\\=]/.test(litText)) return 'M';
+  const bindLead = endsWithJsBindingDeclKeyword(litText) ? 1 : 0;
+  if (/[<>"'`:\/\\=]/.test(litText)) return 'M:' + bindLead;
   let mask = 0;
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
     if (litText.indexOf(CHAR_TOKENS[i]) !== -1) mask |= (1 << i);
@@ -1040,8 +1057,9 @@ function litAtomViolationKey(litText) {
   }
   const num = /^[0-9]*$/.test(litText) ? 1 : 0;
   const cssSafe = CSS_SAFE_VALUE_RE.test(litText) ? 1 : 0;
+  const jsIdent = JS_IDENT_RE.test(litText) ? 1 : 0;
   const amp = litText.indexOf('&') !== -1 ? 1 : 0;
-  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + amp;
+  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + jsIdent + ':' + bindLead + ':' + amp;
 }
 
 function dedupLeftDescriptors(db, das, hasTaintedRight) {
@@ -1494,6 +1512,7 @@ function replaceFacts(facts, removed, replacements, global) {
   if (has(T_PATH_SEG) && !hasDollar && repls.every(r => r.length > 0 && !/[\/\\:\0.]/.test(r))) out.add(T_PATH_SEG);
   if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
   if (has(T_CSS_SAFE) && !hasDollar && repls.every(r => CSS_SAFE_VALUE_RE.test(r))) out.add(T_CSS_SAFE);
+  if (has(T_JS_IDENT) && !hasDollar && repls.every(r => JS_IDENT_RE.test(r))) out.add(T_JS_IDENT);
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
@@ -1631,6 +1650,7 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
     }
     if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
     if (has(T_IDENT_WS) && rvContent.has(T_IDENT_WS)) out.add(T_IDENT_WS);
+    if (has(T_JS_IDENT) && rvContent.has(T_JS_IDENT)) out.add(T_JS_IDENT);
     const ampHandled = has(T_ENT) || has(charToken('&')) ||
       (isGlobal && removed !== null && removed.indexOf('&') !== -1);
     if (ampHandled && !out.has(charToken('&'))) {

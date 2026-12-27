@@ -648,12 +648,210 @@ function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo, val
   return updates ? D.overlayMergeMap(heap, updates) : heap;
 }
 
+// Strip caller-scoped key-owner metadata (`ownKeyOf`, `forInOf`, `inBoundsOf`
+// tokens that are NOT canonical callee-param `p:`/`sp:` tags, plus `keyFresh`
+// and `_keySourceSym`) from a parameter narrowing before storing it into a
+// cross-call-site cached splitSummary. Prevents both cross-caller tag leaks
+// and spurious `D.leq` mismatches when replaying the summary for a caller
+// whose argument carries different `forInOf`/`ownKeyOf` provenance.
+function filterCanonicalTokensOnly(set, canonPrefix) {
+  if (!set || set.size === 0) return null;
+  let kept = null;
+  let allCanon = true;
+  for (const tok of set) {
+    if (typeof tok === 'string' && tok.startsWith(canonPrefix)) {
+      if (!kept) kept = new Set();
+      kept.add(tok);
+    } else {
+      allCanon = false;
+    }
+  }
+  if (allCanon) return set;
+  return kept && kept.size > 0 ? D.freezeSet(kept) : null;
+}
+
+function stripSingleCallerKeyTags(u) {
+  if (!u || u.kind === D.V.BOTTOM) return u;
+  const hasOwn = !!(u.ownKeyOf && u.ownKeyOf.size > 0);
+  const hasForIn = !!(u.forInOf && u.forInOf.size > 0);
+  const hasInB = !!(u.inBoundsOf && u.inBoundsOf.size > 0);
+  const hasKf = !!u.keyFresh;
+  const hasKss = !!u._keySourceSym;
+  if (!hasOwn && !hasForIn && !hasInB && !hasKf && !hasKss) return u;
+  const nOwn = hasOwn ? filterCanonicalTokensOnly(u.ownKeyOf, 'p:') : u.ownKeyOf;
+  const nForIn = hasForIn ? filterCanonicalTokensOnly(u.forInOf, 'p:') : u.forInOf;
+  const nInB = hasInB ? filterCanonicalTokensOnly(u.inBoundsOf, 'sp:') : u.inBoundsOf;
+  if (nOwn === u.ownKeyOf && nForIn === u.forInOf && nInB === u.inBoundsOf && !hasKf && !hasKss) {
+    return u;
+  }
+  const copy = Object.assign({}, u);
+  if (nOwn) copy.ownKeyOf = nOwn;
+  else delete copy.ownKeyOf;
+  if (nForIn) copy.forInOf = nForIn;
+  else delete copy.forInOf;
+  if (nInB) copy.inBoundsOf = nInB;
+  else delete copy.inBoundsOf;
+  if (hasKf) delete copy.keyFresh;
+  if (hasKss) delete copy._keySourceSym;
+  return Object.freeze(copy);
+}
+
+function stripCallerScopedKeyTags(v) {
+  if (!v || v.kind === D.V.BOTTOM) return v;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    let changed = false;
+    let next = null;
+    for (let i = 0; i < v.variants.length; i++) {
+      const vi = v.variants[i];
+      const nv = stripSingleCallerKeyTags(vi);
+      if (nv !== vi) {
+        if (!changed) {
+          changed = true;
+          next = v.variants.slice();
+        }
+        next[i] = nv;
+      }
+    }
+    return changed ? D.disjunct(next, v.provenance) : v;
+  }
+  return stripSingleCallerKeyTags(v);
+}
+
+function atomHasCallerKeyTags(u) {
+  return !!(u && u.kind !== D.V.BOTTOM &&
+    ((u.ownKeyOf && u.ownKeyOf.size > 0) ||
+     (u.forInOf && u.forInOf.size > 0) ||
+     (u.inBoundsOf && u.inBoundsOf.size > 0) ||
+     u.keyFresh || u._keySourceSym));
+}
+
+function isNarrowAtomCompatibleWithOrig(ev, ov) {
+  if (!ev || !ov || ev.kind === D.V.BOTTOM || ov.kind === D.V.BOTTOM) return false;
+  if (ov.kind === D.V.TOP || (ov.kind === D.V.OPAQUE && !ov.typeName)) return true;
+  if (ov.kind === D.V.OPAQUE && ov.typeName === 'String') {
+    return (ev.kind === D.V.OPAQUE && (!ev.typeName || ev.typeName === 'String')) ||
+      (ev.kind === D.V.CONCRETE && typeof ev.value === 'string') ||
+      (ev.kind === D.V.ONE_OF && ev.typeName === 'string');
+  }
+  if (ov.kind === D.V.OPAQUE && ov.typeName === 'Number') {
+    return (ev.kind === D.V.OPAQUE && (!ev.typeName || ev.typeName === 'Number')) ||
+      ev.kind === D.V.INTERVAL ||
+      (ev.kind === D.V.CONCRETE && typeof ev.value === 'number') ||
+      (ev.kind === D.V.ONE_OF && ev.typeName === 'number');
+  }
+  return ev.kind === ov.kind && (ev.typeName || null) === (ov.typeName || null);
+}
+
+function intersectNonCanonSet(sets, canonPrefix) {
+  if (sets.length === 0) return null;
+  let inter = null;
+  for (let i = 0; i < sets.length; i++) {
+    const s = sets[i];
+    if (!s || s.size === 0) return null;
+    if (inter === null) {
+      inter = new Set();
+      for (const tok of s) {
+        if (!(typeof tok === 'string' && tok.startsWith(canonPrefix))) inter.add(tok);
+      }
+      if (inter.size === 0) return null;
+    } else {
+      for (const tok of Array.from(inter)) {
+        if (!s.has(tok)) inter.delete(tok);
+      }
+      if (inter.size === 0) return null;
+    }
+  }
+  return inter && inter.size > 0 ? inter : null;
+}
+
+function unionFrozenOwnerSets(existing, added) {
+  if (!added || added.size === 0) return existing;
+  if (!existing || existing.size === 0) return D.freezeSet(added);
+  let changed = false;
+  const out = new Set(existing);
+  for (const t of added) {
+    if (!out.has(t)) { out.add(t); changed = true; }
+  }
+  return changed ? D.freezeSet(out) : existing;
+}
+
+function reattachSingleCallerKeyTags(ev, origVars, preserveKeyFresh) {
+  if (!ev || ev.kind === D.V.BOTTOM) return ev;
+  const matches = [];
+  for (let i = 0; i < origVars.length; i++) {
+    if (isNarrowAtomCompatibleWithOrig(ev, origVars[i])) matches.push(origVars[i]);
+  }
+  if (matches.length === 0) return ev;
+  const ownSets = [];
+  const forInSets = [];
+  const inBSets = [];
+  let allKeyFresh = !!preserveKeyFresh;
+  let sharedKss = matches[0]._keySourceSym || null;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    ownSets.push(m.ownKeyOf || null);
+    forInSets.push(m.forInOf || null);
+    inBSets.push(m.inBoundsOf || null);
+    if (!m.keyFresh) allKeyFresh = false;
+    if (sharedKss !== null && m._keySourceSym !== sharedKss) sharedKss = null;
+  }
+  const addOwn = intersectNonCanonSet(ownSets, 'p:');
+  const addForIn = intersectNonCanonSet(forInSets, 'p:');
+  const addInB = intersectNonCanonSet(inBSets, 'sp:');
+  const nOwn = unionFrozenOwnerSets(ev.ownKeyOf, addOwn);
+  const nForIn = unionFrozenOwnerSets(ev.forInOf, addForIn);
+  const nInB = unionFrozenOwnerSets(ev.inBoundsOf, addInB);
+  const setKf = allKeyFresh && !ev.keyFresh;
+  const setKss = sharedKss != null && !ev._keySourceSym;
+  if (nOwn === ev.ownKeyOf && nForIn === ev.forInOf && nInB === ev.inBoundsOf && !setKf && !setKss) {
+    return ev;
+  }
+  const copy = Object.assign({}, ev);
+  if (nOwn) copy.ownKeyOf = nOwn;
+  if (nForIn) copy.forInOf = nForIn;
+  if (nInB) copy.inBoundsOf = nInB;
+  if (setKf) copy.keyFresh = true;
+  if (setKss) copy._keySourceSym = sharedKss;
+  return Object.freeze(copy);
+}
+
+function reattachCallerKeyTags(narrowedVal, origArg, preserveKeyFresh) {
+  if (!narrowedVal || narrowedVal.kind === D.V.BOTTOM || !origArg || origArg.kind === D.V.BOTTOM) {
+    return narrowedVal;
+  }
+  const origVars = D.disjunctVariants(origArg);
+  let anyTag = false;
+  for (let i = 0; i < origVars.length; i++) {
+    if (atomHasCallerKeyTags(origVars[i])) { anyTag = true; break; }
+  }
+  if (!anyTag) return narrowedVal;
+  if (narrowedVal.kind === D.V.DISJUNCT && Array.isArray(narrowedVal.variants)) {
+    let changed = false;
+    let next = null;
+    for (let i = 0; i < narrowedVal.variants.length; i++) {
+      const vi = narrowedVal.variants[i];
+      const nv = reattachSingleCallerKeyTags(vi, origVars, preserveKeyFresh);
+      if (nv !== vi) {
+        if (!changed) {
+          changed = true;
+          next = narrowedVal.variants.slice();
+        }
+        next[i] = nv;
+      }
+    }
+    return changed ? D.disjunct(next, narrowedVal.provenance) : narrowedVal;
+  }
+  return reattachSingleCallerKeyTags(narrowedVal, origVars, preserveKeyFresh);
+}
+
 module.exports = Object.freeze({
   valHasKeyOwnerTokens,
   remapValKeyOwners,
   remapCellKeyOwners,
   remapFieldDeltaKeyOwners,
   remapHeapDeltaKeyOwners,
+  stripCallerScopedKeyTags,
+  reattachCallerKeyTags,
   shouldMintParamValId,
   attachParamValId,
   findValIdDiffKeys,

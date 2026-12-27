@@ -2446,6 +2446,167 @@ const CORPUS_CASES = [
       return (hit && guarded) ? null : 'app.js did not invoke minimist with isConstructorOrProto guard (vacuous)';
     },
   },
+  // 22. Node CJS extend 3.0.1 vs 3.0.2 — CVE-2018-16491 (prototype pollution via deep extend)
+  {
+    id: 'cve-node-extend-3.0.1-vuln',
+    mode: 'node-cjs',
+    pkgName: 'extend',
+    bundle: 'cve-ab/extend-3.0.1.js',
+    appJs: 'const extend = require("extend"); const cp = require("node:child_process"); extend(true, {}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via extend 3.0.1 prototype pollution (CVE-2018-16491)';
+    },
+  },
+  {
+    id: 'cve-node-extend-3.0.2-patch',
+    mode: 'node-cjs',
+    pkgName: 'extend',
+    bundle: 'cve-ab/extend-3.0.2.js',
+    appJs: 'const extend = require("extend"); const cp = require("node:child_process"); extend(true, {}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'extend');
+      const guarded = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/extend/index.js' &&
+        c.callee && c.callee.calleeName === 'setProperty'
+      );
+      return (hit && guarded) ? null : 'app.js did not invoke extend 3.0.2 setProperty guard (vacuous)';
+    },
+  },
+  // 23. Node CJS deep-extend 0.5.0 vs 0.5.1 — CVE-2018-3750 (prototype pollution)
+  {
+    id: 'cve-node-deep-extend-0.5.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'deep-extend',
+    bundle: 'cve-ab/deep-extend-0.5.0.js',
+    appJs: 'const deepExtend = require("deep-extend"); const cp = require("node:child_process"); deepExtend({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via deep-extend 0.5.0 prototype pollution (CVE-2018-3750)';
+    },
+  },
+  {
+    id: 'cve-node-deep-extend-0.5.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'deep-extend',
+    bundle: 'cve-ab/deep-extend-0.5.1.js',
+    appJs: 'const deepExtend = require("deep-extend"); const cp = require("node:child_process"); deepExtend({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'deepExtend');
+      return hit ? null : 'app.js did not invoke deep-extend 0.5.1 (vacuous)';
+    },
+  },
+  // 24. Node CJS mixin-deep 1.3.1 vs 1.3.2 — CVE-2019-10746 (prototype pollution via constructor.prototype)
+  {
+    id: 'cve-node-mixin-deep-1.3.1-vuln',
+    mode: 'node-cjs',
+    pkgName: 'mixin-deep',
+    bundle: 'cve-ab/mixin-deep-1.3.1.js',
+    deps: {
+      'is-extendable': 'cve-ab/is-extendable-0.1.1.js',
+      'for-in': 'cve-ab/for-in-1.0.2.js',
+    },
+    appJs: 'const mixinDeep = require("mixin-deep"); const cp = require("node:child_process"); mixinDeep({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via mixin-deep 1.3.1 prototype pollution (CVE-2019-10746)';
+    },
+  },
+  {
+    id: 'cve-node-mixin-deep-1.3.2-patch',
+    mode: 'node-cjs',
+    pkgName: 'mixin-deep',
+    bundle: 'cve-ab/mixin-deep-1.3.2.js',
+    deps: {
+      'is-extendable': 'cve-ab/is-extendable-0.1.1.js',
+      'for-in': 'cve-ab/for-in-1.0.2.js',
+    },
+    appJs: 'const mixinDeep = require("mixin-deep"); const cp = require("node:child_process"); mixinDeep({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'mixinDeep');
+      const guarded = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/mixin-deep/index.js' &&
+        c.callee && c.callee.calleeName === 'isValidKey'
+      );
+      return (hit && guarded) ? null : 'app.js did not invoke mixin-deep 1.3.2 with isValidKey guard (vacuous)';
+    },
+  },
+  // 25. Node CJS ejs 3.1.6 vs 3.1.7 — CVE-2022-29078 (template RCE via outputFunctionName)
+  {
+    id: 'cve-node-ejs-3.1.6-vuln',
+    mode: 'node-cjs',
+    pkgName: 'ejs',
+    pkgJson: { name: 'ejs', version: '3.1.6', main: './lib/ejs.js' },
+    pkgFiles: {
+      'lib/ejs.js': 'cve-ab/ejs-3.1.6.js',
+      'lib/utils.js': 'cve-ab/ejs-utils-3.1.6.js',
+    },
+    appJs: 'const ejs = require("ejs"); ejs.render("<p><%= name %></p>", { name: "world" }, { outputFunctionName: process.argv[2] });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'node_modules/ejs/lib/ejs.js'
+      );
+      return hit ? null : 'expected code sink flow via ejs 3.1.6 outputFunctionName (CVE-2022-29078)';
+    },
+  },
+  {
+    id: 'cve-node-ejs-3.1.7-patch',
+    mode: 'node-cjs',
+    pkgName: 'ejs',
+    pkgJson: { name: 'ejs', version: '3.1.7', main: './lib/ejs.js' },
+    pkgFiles: {
+      'lib/ejs.js': 'cve-ab/ejs-3.1.7.js',
+      'lib/utils.js': 'cve-ab/ejs-utils-3.1.7.js',
+    },
+    appJs: 'const ejs = require("ejs"); ejs.render("<p><%= name %></p>", { name: "world" }, { outputFunctionName: process.argv[2] });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'render');
+      const compiled = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/ejs/lib/ejs.js' &&
+        c.resolved && c.resolved.effect && c.resolved.effect.kind === 'code-eval' &&
+        c.resolved.effect.form === 'function-ctor'
+      );
+      return (hit && compiled) ? null : 'app.js did not invoke ejs 3.1.7 compile path (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2923,6 +3084,135 @@ const CORPUS_ORACLE_PAIRS = [
       return null;
     },
   },
+  {
+    id: 'oracle-cve-extend',
+    bundles: ['cve-ab/extend-3.0.1.js', 'cve-ab/extend-3.0.2.js'],
+    run(cacheDir) {
+      const runPair = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports(true, {}, JSON.parse('{"__proto__":{"polluted":"PWNED"}}'));
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0]);
+      const p = runPair(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'extend 3.0.1 did not trigger CVE-2018-16491 in V8';
+      if (p.polluted !== null) return 'extend 3.0.2 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-deep-extend',
+    bundles: ['cve-ab/deep-extend-0.5.0.js', 'cve-ab/deep-extend-0.5.1.js'],
+    run(cacheDir) {
+      const runPair = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console, Buffer });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports({}, JSON.parse('{"__proto__":{"polluted":"PWNED"}}'));
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0]);
+      const p = runPair(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'deep-extend 0.5.0 did not trigger CVE-2018-3750 in V8';
+      if (p.polluted !== null) return 'deep-extend 0.5.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-mixin-deep',
+    bundles: [
+      'cve-ab/mixin-deep-1.3.1.js',
+      'cve-ab/mixin-deep-1.3.2.js',
+      'cve-ab/is-extendable-0.1.1.js',
+      'cve-ab/for-in-1.0.2.js',
+    ],
+    run(cacheDir) {
+      const runPair = (bundlePath) => {
+        const mods = {
+          'mixin-deep': fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8'),
+          'is-extendable': fs.readFileSync(path.join(cacheDir, 'cve-ab/is-extendable-0.1.1.js'), 'utf8'),
+          'for-in': fs.readFileSync(path.join(cacheDir, 'cve-ab/for-in-1.0.2.js'), 'utf8'),
+        };
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const sources = ${JSON.stringify(mods)};
+          const cache = Object.create(null);
+          function require(name) {
+            if (cache[name]) return cache[name].exports;
+            const m = { exports: {} };
+            cache[name] = m;
+            new Function('require', 'module', 'exports', sources[name])(require, m, m.exports);
+            return m.exports;
+          }
+          const mixinDeep = require('mixin-deep');
+          mixinDeep({}, JSON.parse('{"constructor":{"prototype":{"polluted":"PWNED"}}}'));
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0]);
+      const p = runPair(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'mixin-deep 1.3.1 did not trigger CVE-2019-10746 in V8';
+      if (p.polluted !== null) return 'mixin-deep 1.3.2 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-ejs',
+    bundles: [
+      'cve-ab/ejs-3.1.6.js',
+      'cve-ab/ejs-utils-3.1.6.js',
+      'cve-ab/ejs-3.1.7.js',
+      'cve-ab/ejs-utils-3.1.7.js',
+    ],
+    run(cacheDir) {
+      const runPair = (ejsPath, utilsPath, ver) => {
+        const ejsSrc = fs.readFileSync(path.join(cacheDir, ejsPath), 'utf8');
+        const utilsSrc = fs.readFileSync(path.join(cacheDir, utilsPath), 'utf8');
+        const ctx = vm.createContext({ console, process: { env: {}, versions: { node: '22.0.0' } } });
+        return vm.runInContext(`
+          const sources = {
+            './utils': ${JSON.stringify(utilsSrc)},
+            '../package.json': JSON.stringify({ name: 'ejs', version: ${JSON.stringify(ver)} }),
+          };
+          const cache = Object.create(null);
+          function require(name) {
+            if (name === 'fs') return { existsSync: () => false, readFileSync: () => '' };
+            if (name === 'path') return { resolve: (...a) => a.join('/'), dirname: (s) => s, extname: () => '.ejs', join: (...a) => a.join('/') };
+            if (name === '../package.json') return JSON.parse(sources[name]);
+            if (cache[name]) return cache[name].exports;
+            const m = { exports: {} };
+            cache[name] = m;
+            new Function('require', 'module', 'exports', sources[name])(require, m, m.exports);
+            return m.exports;
+          }
+          const m = { exports: {} };
+          new Function('require', 'module', 'exports', ${JSON.stringify(ejsSrc)})(require, m, m.exports);
+          let threw = null;
+          try {
+            m.exports.render('<p><%= name %></p>', { name: 'world' }, { outputFunctionName: "x; globalThis.__ejsPwn = 'PWNED';//" });
+          } catch (e) {
+            threw = String(e && e.message || e);
+          }
+          ({ pwn: globalThis.__ejsPwn || null, threw });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runPair(this.bundles[0], this.bundles[1], '3.1.6');
+      const p = runPair(this.bundles[2], this.bundles[3], '3.1.7');
+      if (v.pwn !== 'PWNED') return 'ejs 3.1.6 did not trigger CVE-2022-29078 in V8: ' + JSON.stringify(v);
+      if (p.pwn !== null || !p.threw || !p.threw.includes('outputFunctionName')) {
+        return 'ejs 3.1.7 did not reject outputFunctionName payload in V8: ' + JSON.stringify(p);
+      }
+      return null;
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -3077,8 +3367,9 @@ async function main() {
       }
       if (corpusFilter && !corpusFilter.some(f => c.id.includes(f))) continue;
       const classification = c.classification || (c.expectedMinFlows != null ? 'vuln' : 'safe');
-      const bundleList = Array.isArray(c.bundles) ? c.bundles : [c.bundle];
+      const bundleList = Array.isArray(c.bundles) ? c.bundles : (c.bundle ? [c.bundle] : []);
       const depEntries = c.deps ? Object.entries(c.deps) : [];
+      const pkgFileEntries = c.pkgFiles ? Object.entries(c.pkgFiles) : [];
       let missing = false;
       for (const b of bundleList) {
         if (!fs.existsSync(path.join(cacheDir, b))) {
@@ -3089,6 +3380,14 @@ async function main() {
       if (!missing) {
         for (const [, depPath] of depEntries) {
           if (!fs.existsSync(path.join(cacheDir, depPath))) {
+            missing = true;
+            break;
+          }
+        }
+      }
+      if (!missing) {
+        for (const [, relCachePath] of pkgFileEntries) {
+          if (!fs.existsSync(path.join(cacheDir, relCachePath))) {
             missing = true;
             break;
           }
@@ -3112,6 +3411,14 @@ async function main() {
           ? ('node_modules/' + c.pkgName + '/index.js')
           : base;
         files[mountPath] = fs.readFileSync(path.join(cacheDir, b), 'utf8');
+      }
+      if (c.mode === 'node-cjs' && c.pkgName) {
+        if (c.pkgJson) {
+          files['node_modules/' + c.pkgName + '/package.json'] = JSON.stringify(c.pkgJson);
+        }
+        for (const [relPath, relCachePath] of pkgFileEntries) {
+          files['node_modules/' + c.pkgName + '/' + relPath] = fs.readFileSync(path.join(cacheDir, relCachePath), 'utf8');
+        }
       }
       for (const [depPkg, depPath] of depEntries) {
         files['node_modules/' + depPkg + '/index.js'] = fs.readFileSync(path.join(cacheDir, depPath), 'utf8');

@@ -21128,13 +21128,15 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
   attrClass, dropTokensViolatedBy,
+  endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional: _mergePositional, leqPositional: _leqPositional, htmlTrusted,
@@ -21146,6 +21148,9 @@ const {
 // quotes, backticks, `.`) and therefore when parsed as `FormalParameters` can
 // ONLY parse as a single `BindingIdentifier` or throw `SyntaxError`.
 const JS_IDENT_WS_SET = RX.csUnion(RX.CS_WORD, RX.csUnion(RX.csFromChars('$'), RX.CS_SPACE));
+// Strict ASCII JS IdentifierName alphabet (`[A-Za-z0-9_$]`, zero whitespace or
+// Unicode line terminators). Safe in binding declaration position (`var <id> =`).
+const JS_IDENT_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('$'));
 // W3C CSS Syntax Level 3 token-safe value alphabet (`[A-Za-z0-9_#.,%+- ]`):
 // forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, quotes, brackets,
 // HTML delimiters, and controls.
@@ -21219,6 +21224,7 @@ function charSetTokens(charSet) {
   if (!ws) tokens.add(T_WS);
   if (RX.csSubset(charSet, RX.CS_DIGIT)) tokens.add(T_NUM);
   if (RX.csSubset(charSet, JS_IDENT_WS_SET)) tokens.add(T_IDENT_WS);
+  if (RX.csSubset(charSet, JS_IDENT_SET)) tokens.add(T_JS_IDENT);
   if (!RX.csHas(charSet, 0x2F) && !RX.csHas(charSet, 0x5C) && !RX.csHas(charSet, 0x3A) &&
       !RX.csHas(charSet, 0x2E) && !RX.csHas(charSet, 0x00)) {
     tokens.add(T_PATH_SEG);
@@ -21240,6 +21246,7 @@ function factsFromLiterals(literals) {
   const tokens = new Set();
   let allNum = true;
   let allIdentWs = true;
+  let allJsIdent = true;
   let allPathSeg = true;
   let allShellSafe = true;
   let allCssSafe = true;
@@ -21259,6 +21266,7 @@ function factsFromLiterals(literals) {
       allNum = false;
     }
     if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
+    if (!JS_IDENT_RE.test(s)) allJsIdent = false;
     const trimmed = s.trim();
     if (/[\/\\:\0]|\.\./.test(s) ||
         (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
@@ -21276,6 +21284,7 @@ function factsFromLiterals(literals) {
   if (!ws) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
+  if (allJsIdent) tokens.add(T_JS_IDENT);
   if (allPathSeg) tokens.add(T_PATH_SEG);
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allCssSafe) tokens.add(T_CSS_SAFE);
@@ -21911,6 +21920,7 @@ function concatPair(db, da, dbb) {
       }
       if (!/^[A-Za-z0-9_]*$/.test(litText)) out.delete(T_SHELL_SAFE);
       if (!CSS_SAFE_VALUE_RE.test(litText)) out.delete(T_CSS_SAFE);
+      if (!JS_IDENT_RE.test(litText)) out.delete(T_JS_IDENT);
       if (litText.indexOf('&') !== -1) out.delete(T_ENT);
       out.add(T_ATOM);
     }
@@ -22038,6 +22048,12 @@ function concatPair(db, da, dbb) {
   // --- Code / CSS / Path / Command ------------------------------------
   if (attackerNum || ((!ta || (fa && fa.has(C_CODE))) && (!tb || (fb && fb.has(C_CODE))))) {
     out.add(C_CODE);
+  } else if (!ta && da.k === 'lit' && tb && bIsAtom && fb && fb.has(T_JS_IDENT) &&
+             endsWithJsBindingDeclKeyword(da.text)) {
+    out.add(J_BIND);
+  } else if (ta && fa && fa.has(J_BIND) && !tb && dbb.k === 'lit' &&
+             startsWithJsBindingDeclTail(dbb.text)) {
+    out.add(C_CODE);
   }
   const pieceIdentWs = (d, isT, f) => {
     if (isT) return !!(f && f.has(C_CODE_PARAM));
@@ -22070,7 +22086,8 @@ function litTrustedContentMask(s) {
 }
 
 function litAtomViolationKey(litText) {
-  if (/[<>"'`:\/\\=]/.test(litText)) return 'M';
+  const bindLead = endsWithJsBindingDeclKeyword(litText) ? 1 : 0;
+  if (/[<>"'`:\/\\=]/.test(litText)) return 'M:' + bindLead;
   let mask = 0;
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
     if (litText.indexOf(CHAR_TOKENS[i]) !== -1) mask |= (1 << i);
@@ -22081,8 +22098,9 @@ function litAtomViolationKey(litText) {
   }
   const num = /^[0-9]*$/.test(litText) ? 1 : 0;
   const cssSafe = CSS_SAFE_VALUE_RE.test(litText) ? 1 : 0;
+  const jsIdent = JS_IDENT_RE.test(litText) ? 1 : 0;
   const amp = litText.indexOf('&') !== -1 ? 1 : 0;
-  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + amp;
+  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + jsIdent + ':' + bindLead + ':' + amp;
 }
 
 function dedupLeftDescriptors(db, das, hasTaintedRight) {
@@ -22535,6 +22553,7 @@ function replaceFacts(facts, removed, replacements, global) {
   if (has(T_PATH_SEG) && !hasDollar && repls.every(r => r.length > 0 && !/[\/\\:\0.]/.test(r))) out.add(T_PATH_SEG);
   if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
   if (has(T_CSS_SAFE) && !hasDollar && repls.every(r => CSS_SAFE_VALUE_RE.test(r))) out.add(T_CSS_SAFE);
+  if (has(T_JS_IDENT) && !hasDollar && repls.every(r => JS_IDENT_RE.test(r))) out.add(T_JS_IDENT);
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
@@ -22672,6 +22691,7 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
     }
     if (has(T_NUM) && rvContent.has(T_NUM)) out.add(T_NUM);
     if (has(T_IDENT_WS) && rvContent.has(T_IDENT_WS)) out.add(T_IDENT_WS);
+    if (has(T_JS_IDENT) && rvContent.has(T_JS_IDENT)) out.add(T_JS_IDENT);
     const ampHandled = has(T_ENT) || has(charToken('&')) ||
       (isGlobal && removed !== null && removed.indexOf('&') !== -1);
     if (ampHandled && !out.has(charToken('&'))) {
@@ -39582,6 +39602,13 @@ const T_SHELL_SAFE = 'shell-safe';
 // ever be formed.
 const T_CSS_SAFE = 'css-safe';
 const CSS_SAFE_VALUE_RE = /^[A-Za-z0-9_#.,%+\- ]*$/;
+// Strict ECMA-262 ASCII IdentifierName alphabet (`[A-Za-z0-9_$]`, zero whitespace
+// or Unicode line terminators). In binding declaration position (`var <id> =`),
+// every string over this alphabet is either a single BindingIdentifier or a
+// SyntaxError, never executable injected code.
+const T_JS_IDENT = 'js-ident';
+const JS_IDENT_RE = /^[A-Za-z0-9_$]*$/;
+const J_BIND = 'J:bind';
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -39624,7 +39651,7 @@ function inertAsText(facts) {
 
 function isContentToken(t) {
   return t === T_WS || t === T_NUM || t === T_IDENT_WS || t === T_PATH_SEG ||
-    t === T_SHELL_SAFE || t === T_CSS_SAFE || t === T_ENT ||
+    t === T_SHELL_SAFE || t === T_CSS_SAFE || t === T_JS_IDENT || t === T_ENT ||
     (t.length === 2 && t[0] === '!' && CHAR_TOKENS.indexOf(t[1]) !== -1);
 }
 
@@ -40884,18 +40911,60 @@ function dropTokensViolatedBy(content, text) {
   if (/[\/\\:\0]|\.\./.test(text) || text[0] === '.' || text[text.length - 1] === '.') content.delete(T_PATH_SEG);
   if (!/^[A-Za-z0-9_]*$/.test(text)) content.delete(T_SHELL_SAFE);
   if (!CSS_SAFE_VALUE_RE.test(text)) content.delete(T_CSS_SAFE);
+  if (!JS_IDENT_RE.test(text)) content.delete(T_JS_IDENT);
   if (text.indexOf('&') !== -1) content.delete(T_ENT);
+}
+
+// True iff trusted JS prefix `text` ends in normal lexical state (outside any
+// string literal, template literal, or comment) right after a statement-level
+// variable declaration keyword (`var `, `let `, `const `).
+const JS_BIND_LEAD_RE = /(?:^|[;\n\r{}])[ \t]*(?:var|let|const)[ \t]+$/;
+const JS_BIND_TAIL_RE = /^[ \t]*(?:=|;|,|\r|\n)/;
+function endsWithJsBindingDeclKeyword(text) {
+  if (typeof text !== 'string' || !JS_BIND_LEAD_RE.test(text)) return false;
+  let state = 0; // 0=normal, 1=single, 2=double, 3=template, 4=lineComment, 5=blockComment
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const ch = text[i];
+    if (state === 0) {
+      if (ch === "'") state = 1;
+      else if (ch === '"') state = 2;
+      else if (ch === '`') state = 3;
+      else if (ch === '/' && i + 1 < n && text[i + 1] === '/') { state = 4; i++; }
+      else if (ch === '/' && i + 1 < n && text[i + 1] === '*') { state = 5; i++; }
+    } else if (state === 1) {
+      if (ch === '\\') i++;
+      else if (ch === "'") state = 0;
+    } else if (state === 2) {
+      if (ch === '\\') i++;
+      else if (ch === '"') state = 0;
+    } else if (state === 3) {
+      if (ch === '\\') i++;
+      else if (ch === '`') state = 0;
+    } else if (state === 4) {
+      if (ch === '\n' || ch === '\r') state = 0;
+    } else if (state === 5) {
+      if (ch === '*' && i + 1 < n && text[i + 1] === '/') { state = 0; i++; }
+    }
+  }
+  return state === 0;
+}
+
+function startsWithJsBindingDeclTail(text) {
+  return typeof text === 'string' && JS_BIND_TAIL_RE.test(text);
 }
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
   attrClass, valueClassFor, dropTokensViolatedBy,
+  endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional, leqPositional, htmlTrusted,
@@ -130796,6 +130865,7 @@ const {
   paramSplitFp,
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
+const { reattachCallerKeyTags } = require('./param-remap.js');
 
 function buildCallReturn(args) {
   let {
@@ -130931,6 +131001,9 @@ function buildCallReturn(args) {
       }
       if (bPath !== vs.path) vs = D.withPath(vs, bPath);
       if (canBindArgs && sb.paramNarrowings && sb.paramNarrowings.length > 0) {
+        const preserveKeyFresh = !((sb.writtenPatch && sb.writtenPatch.size > 0) ||
+          (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) ||
+          (sb.deletedKeys && sb.deletedKeys.length > 0));
         for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
           const { pi, val } = sb.paramNarrowings[ni];
           if (pi >= instr.args.length) continue;
@@ -130938,8 +131011,9 @@ function buildCallReturn(args) {
           if (argReg == null) continue;
           const origArg = effectiveArgs[pi];
           if (!origArg || D.getReg(preCallState, argReg) !== origArg) continue;
-          if (isValidParamNarrowing(val, origArg, preCallState.heap, ctx.typeDB)) {
-            let nv = val;
+          const candVal = reattachCallerKeyTags(val, origArg, preserveKeyFresh);
+          if (isValidParamNarrowing(candVal, origArg, preCallState.heap, ctx.typeDB)) {
+            let nv = candVal;
             const origIds = [];
             const seenOid = new Set();
             const collectOrigIds = (v) => {
@@ -137657,12 +137731,210 @@ function remapValIdInHeapKeys(heap, keysIter, vidMap, stripPrefix, cellMemo, val
   return updates ? D.overlayMergeMap(heap, updates) : heap;
 }
 
+// Strip caller-scoped key-owner metadata (`ownKeyOf`, `forInOf`, `inBoundsOf`
+// tokens that are NOT canonical callee-param `p:`/`sp:` tags, plus `keyFresh`
+// and `_keySourceSym`) from a parameter narrowing before storing it into a
+// cross-call-site cached splitSummary. Prevents both cross-caller tag leaks
+// and spurious `D.leq` mismatches when replaying the summary for a caller
+// whose argument carries different `forInOf`/`ownKeyOf` provenance.
+function filterCanonicalTokensOnly(set, canonPrefix) {
+  if (!set || set.size === 0) return null;
+  let kept = null;
+  let allCanon = true;
+  for (const tok of set) {
+    if (typeof tok === 'string' && tok.startsWith(canonPrefix)) {
+      if (!kept) kept = new Set();
+      kept.add(tok);
+    } else {
+      allCanon = false;
+    }
+  }
+  if (allCanon) return set;
+  return kept && kept.size > 0 ? D.freezeSet(kept) : null;
+}
+
+function stripSingleCallerKeyTags(u) {
+  if (!u || u.kind === D.V.BOTTOM) return u;
+  const hasOwn = !!(u.ownKeyOf && u.ownKeyOf.size > 0);
+  const hasForIn = !!(u.forInOf && u.forInOf.size > 0);
+  const hasInB = !!(u.inBoundsOf && u.inBoundsOf.size > 0);
+  const hasKf = !!u.keyFresh;
+  const hasKss = !!u._keySourceSym;
+  if (!hasOwn && !hasForIn && !hasInB && !hasKf && !hasKss) return u;
+  const nOwn = hasOwn ? filterCanonicalTokensOnly(u.ownKeyOf, 'p:') : u.ownKeyOf;
+  const nForIn = hasForIn ? filterCanonicalTokensOnly(u.forInOf, 'p:') : u.forInOf;
+  const nInB = hasInB ? filterCanonicalTokensOnly(u.inBoundsOf, 'sp:') : u.inBoundsOf;
+  if (nOwn === u.ownKeyOf && nForIn === u.forInOf && nInB === u.inBoundsOf && !hasKf && !hasKss) {
+    return u;
+  }
+  const copy = Object.assign({}, u);
+  if (nOwn) copy.ownKeyOf = nOwn;
+  else delete copy.ownKeyOf;
+  if (nForIn) copy.forInOf = nForIn;
+  else delete copy.forInOf;
+  if (nInB) copy.inBoundsOf = nInB;
+  else delete copy.inBoundsOf;
+  if (hasKf) delete copy.keyFresh;
+  if (hasKss) delete copy._keySourceSym;
+  return Object.freeze(copy);
+}
+
+function stripCallerScopedKeyTags(v) {
+  if (!v || v.kind === D.V.BOTTOM) return v;
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    let changed = false;
+    let next = null;
+    for (let i = 0; i < v.variants.length; i++) {
+      const vi = v.variants[i];
+      const nv = stripSingleCallerKeyTags(vi);
+      if (nv !== vi) {
+        if (!changed) {
+          changed = true;
+          next = v.variants.slice();
+        }
+        next[i] = nv;
+      }
+    }
+    return changed ? D.disjunct(next, v.provenance) : v;
+  }
+  return stripSingleCallerKeyTags(v);
+}
+
+function atomHasCallerKeyTags(u) {
+  return !!(u && u.kind !== D.V.BOTTOM &&
+    ((u.ownKeyOf && u.ownKeyOf.size > 0) ||
+     (u.forInOf && u.forInOf.size > 0) ||
+     (u.inBoundsOf && u.inBoundsOf.size > 0) ||
+     u.keyFresh || u._keySourceSym));
+}
+
+function isNarrowAtomCompatibleWithOrig(ev, ov) {
+  if (!ev || !ov || ev.kind === D.V.BOTTOM || ov.kind === D.V.BOTTOM) return false;
+  if (ov.kind === D.V.TOP || (ov.kind === D.V.OPAQUE && !ov.typeName)) return true;
+  if (ov.kind === D.V.OPAQUE && ov.typeName === 'String') {
+    return (ev.kind === D.V.OPAQUE && (!ev.typeName || ev.typeName === 'String')) ||
+      (ev.kind === D.V.CONCRETE && typeof ev.value === 'string') ||
+      (ev.kind === D.V.ONE_OF && ev.typeName === 'string');
+  }
+  if (ov.kind === D.V.OPAQUE && ov.typeName === 'Number') {
+    return (ev.kind === D.V.OPAQUE && (!ev.typeName || ev.typeName === 'Number')) ||
+      ev.kind === D.V.INTERVAL ||
+      (ev.kind === D.V.CONCRETE && typeof ev.value === 'number') ||
+      (ev.kind === D.V.ONE_OF && ev.typeName === 'number');
+  }
+  return ev.kind === ov.kind && (ev.typeName || null) === (ov.typeName || null);
+}
+
+function intersectNonCanonSet(sets, canonPrefix) {
+  if (sets.length === 0) return null;
+  let inter = null;
+  for (let i = 0; i < sets.length; i++) {
+    const s = sets[i];
+    if (!s || s.size === 0) return null;
+    if (inter === null) {
+      inter = new Set();
+      for (const tok of s) {
+        if (!(typeof tok === 'string' && tok.startsWith(canonPrefix))) inter.add(tok);
+      }
+      if (inter.size === 0) return null;
+    } else {
+      for (const tok of Array.from(inter)) {
+        if (!s.has(tok)) inter.delete(tok);
+      }
+      if (inter.size === 0) return null;
+    }
+  }
+  return inter && inter.size > 0 ? inter : null;
+}
+
+function unionFrozenOwnerSets(existing, added) {
+  if (!added || added.size === 0) return existing;
+  if (!existing || existing.size === 0) return D.freezeSet(added);
+  let changed = false;
+  const out = new Set(existing);
+  for (const t of added) {
+    if (!out.has(t)) { out.add(t); changed = true; }
+  }
+  return changed ? D.freezeSet(out) : existing;
+}
+
+function reattachSingleCallerKeyTags(ev, origVars, preserveKeyFresh) {
+  if (!ev || ev.kind === D.V.BOTTOM) return ev;
+  const matches = [];
+  for (let i = 0; i < origVars.length; i++) {
+    if (isNarrowAtomCompatibleWithOrig(ev, origVars[i])) matches.push(origVars[i]);
+  }
+  if (matches.length === 0) return ev;
+  const ownSets = [];
+  const forInSets = [];
+  const inBSets = [];
+  let allKeyFresh = !!preserveKeyFresh;
+  let sharedKss = matches[0]._keySourceSym || null;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    ownSets.push(m.ownKeyOf || null);
+    forInSets.push(m.forInOf || null);
+    inBSets.push(m.inBoundsOf || null);
+    if (!m.keyFresh) allKeyFresh = false;
+    if (sharedKss !== null && m._keySourceSym !== sharedKss) sharedKss = null;
+  }
+  const addOwn = intersectNonCanonSet(ownSets, 'p:');
+  const addForIn = intersectNonCanonSet(forInSets, 'p:');
+  const addInB = intersectNonCanonSet(inBSets, 'sp:');
+  const nOwn = unionFrozenOwnerSets(ev.ownKeyOf, addOwn);
+  const nForIn = unionFrozenOwnerSets(ev.forInOf, addForIn);
+  const nInB = unionFrozenOwnerSets(ev.inBoundsOf, addInB);
+  const setKf = allKeyFresh && !ev.keyFresh;
+  const setKss = sharedKss != null && !ev._keySourceSym;
+  if (nOwn === ev.ownKeyOf && nForIn === ev.forInOf && nInB === ev.inBoundsOf && !setKf && !setKss) {
+    return ev;
+  }
+  const copy = Object.assign({}, ev);
+  if (nOwn) copy.ownKeyOf = nOwn;
+  if (nForIn) copy.forInOf = nForIn;
+  if (nInB) copy.inBoundsOf = nInB;
+  if (setKf) copy.keyFresh = true;
+  if (setKss) copy._keySourceSym = sharedKss;
+  return Object.freeze(copy);
+}
+
+function reattachCallerKeyTags(narrowedVal, origArg, preserveKeyFresh) {
+  if (!narrowedVal || narrowedVal.kind === D.V.BOTTOM || !origArg || origArg.kind === D.V.BOTTOM) {
+    return narrowedVal;
+  }
+  const origVars = D.disjunctVariants(origArg);
+  let anyTag = false;
+  for (let i = 0; i < origVars.length; i++) {
+    if (atomHasCallerKeyTags(origVars[i])) { anyTag = true; break; }
+  }
+  if (!anyTag) return narrowedVal;
+  if (narrowedVal.kind === D.V.DISJUNCT && Array.isArray(narrowedVal.variants)) {
+    let changed = false;
+    let next = null;
+    for (let i = 0; i < narrowedVal.variants.length; i++) {
+      const vi = narrowedVal.variants[i];
+      const nv = reattachSingleCallerKeyTags(vi, origVars, preserveKeyFresh);
+      if (nv !== vi) {
+        if (!changed) {
+          changed = true;
+          next = narrowedVal.variants.slice();
+        }
+        next[i] = nv;
+      }
+    }
+    return changed ? D.disjunct(next, narrowedVal.provenance) : narrowedVal;
+  }
+  return reattachSingleCallerKeyTags(narrowedVal, origVars, preserveKeyFresh);
+}
+
 module.exports = Object.freeze({
   valHasKeyOwnerTokens,
   remapValKeyOwners,
   remapCellKeyOwners,
   remapFieldDeltaKeyOwners,
   remapHeapDeltaKeyOwners,
+  stripCallerScopedKeyTags,
+  reattachCallerKeyTags,
   shouldMintParamValId,
   attachParamValId,
   findValIdDiffKeys,
@@ -137948,10 +138220,32 @@ function replayAndRemapCalleeResult(args) {
           nsh = remapHeapDeltaKeyOwners(sb.heap, dKeys, canonToCaller, 'p:', null, hitSeOpt);
         }
         const nsed = sb.exitDynIdx ? remapKoDynIdx(sb.exitDynIdx) : sb.exitDynIdx;
+        const np0 = sb.param0 ? remapValKeyOwners(sb.param0, canonToCaller, 'p:', null, hitSeOpt) : sb.param0;
+        let npn = sb.paramNarrowings;
+        if (Array.isArray(sb.paramNarrowings) && sb.paramNarrowings.length > 0) {
+          let nextPN = null;
+          for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
+            const pn = sb.paramNarrowings[ni];
+            const rpv = pn && pn.val ? remapValKeyOwners(pn.val, canonToCaller, 'p:', null, hitSeOpt) : (pn && pn.val);
+            if (pn && rpv !== pn.val) {
+              if (!nextPN) nextPN = sb.paramNarrowings.slice();
+              nextPN[ni] = { pi: pn.pi, val: rpv };
+            }
+          }
+          if (nextPN) npn = nextPN;
+        }
         if (nv !== sb.value || nsp !== sb.writtenPatch || nsfp !== sb.writtenFieldPatch ||
-            nsh !== sb.heap || nsed !== sb.exitDynIdx) {
+            nsh !== sb.heap || nsed !== sb.exitDynIdx || np0 !== sb.param0 || npn !== sb.paramNarrowings) {
           if (!nSplits) nSplits = calleeResult.splitSummaries.slice();
-          nSplits[bi] = Object.assign({}, sb, { value: nv, writtenPatch: nsp, writtenFieldPatch: nsfp, heap: nsh, exitDynIdx: nsed });
+          nSplits[bi] = Object.assign({}, sb, {
+            value: nv,
+            writtenPatch: nsp,
+            writtenFieldPatch: nsfp,
+            heap: nsh,
+            exitDynIdx: nsed,
+            param0: np0,
+            paramNarrowings: npn,
+          });
         }
       }
       if (nSplits) { resPatch.splitSummaries = nSplits; resChanged = true; }
@@ -146330,6 +146624,7 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 const { filterRebindableExitDynIdx } = require('./alpha-canon.js');
+const { stripCallerScopedKeyTags } = require('./param-remap.js');
 
 // Cross-call-site caching is alias-safe whenever the callee does not
 // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
@@ -146469,7 +146764,7 @@ function buildExitSplitSummaries(args, opts) {
           const evParam = D.getReg(ev, calleeFn.params[pi]);
           if (isValidParamNarrowing(evParam, origArg, ev.heap, ctx.typeDB)) {
             if (!pNarrow) pNarrow = new Map();
-            pNarrow.set(pi, evParam);
+            pNarrow.set(pi, stripCallerScopedKeyTags(evParam));
           }
         }
       }
@@ -146482,7 +146777,7 @@ function buildExitSplitSummaries(args, opts) {
           D.overlayGetRaw(ev.heap, p0.objId) && D.overlayGetRaw(ev.heap, p0.objId).kind === 'ClosureCell');
         if (p0 && p0.kind !== D.V.BOTTOM && !isClosureCellRef &&
             (p0 === orig0 || isValidParamNarrowing(p0, orig0, ev.heap, ctx.typeDB))) {
-          splitParam0 = p0;
+          splitParam0 = stripCallerScopedKeyTags(p0);
         }
       }
       let retKey;

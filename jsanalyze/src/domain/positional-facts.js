@@ -37,6 +37,13 @@ const T_SHELL_SAFE = 'shell-safe';
 // ever be formed.
 const T_CSS_SAFE = 'css-safe';
 const CSS_SAFE_VALUE_RE = /^[A-Za-z0-9_#.,%+\- ]*$/;
+// Strict ECMA-262 ASCII IdentifierName alphabet (`[A-Za-z0-9_$]`, zero whitespace
+// or Unicode line terminators). In binding declaration position (`var <id> =`),
+// every string over this alphabet is either a single BindingIdentifier or a
+// SyntaxError, never executable injected code.
+const T_JS_IDENT = 'js-ident';
+const JS_IDENT_RE = /^[A-Za-z0-9_$]*$/;
+const J_BIND = 'J:bind';
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -79,7 +86,7 @@ function inertAsText(facts) {
 
 function isContentToken(t) {
   return t === T_WS || t === T_NUM || t === T_IDENT_WS || t === T_PATH_SEG ||
-    t === T_SHELL_SAFE || t === T_CSS_SAFE || t === T_ENT ||
+    t === T_SHELL_SAFE || t === T_CSS_SAFE || t === T_JS_IDENT || t === T_ENT ||
     (t.length === 2 && t[0] === '!' && CHAR_TOKENS.indexOf(t[1]) !== -1);
 }
 
@@ -1339,18 +1346,60 @@ function dropTokensViolatedBy(content, text) {
   if (/[\/\\:\0]|\.\./.test(text) || text[0] === '.' || text[text.length - 1] === '.') content.delete(T_PATH_SEG);
   if (!/^[A-Za-z0-9_]*$/.test(text)) content.delete(T_SHELL_SAFE);
   if (!CSS_SAFE_VALUE_RE.test(text)) content.delete(T_CSS_SAFE);
+  if (!JS_IDENT_RE.test(text)) content.delete(T_JS_IDENT);
   if (text.indexOf('&') !== -1) content.delete(T_ENT);
+}
+
+// True iff trusted JS prefix `text` ends in normal lexical state (outside any
+// string literal, template literal, or comment) right after a statement-level
+// variable declaration keyword (`var `, `let `, `const `).
+const JS_BIND_LEAD_RE = /(?:^|[;\n\r{}])[ \t]*(?:var|let|const)[ \t]+$/;
+const JS_BIND_TAIL_RE = /^[ \t]*(?:=|;|,|\r|\n)/;
+function endsWithJsBindingDeclKeyword(text) {
+  if (typeof text !== 'string' || !JS_BIND_LEAD_RE.test(text)) return false;
+  let state = 0; // 0=normal, 1=single, 2=double, 3=template, 4=lineComment, 5=blockComment
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const ch = text[i];
+    if (state === 0) {
+      if (ch === "'") state = 1;
+      else if (ch === '"') state = 2;
+      else if (ch === '`') state = 3;
+      else if (ch === '/' && i + 1 < n && text[i + 1] === '/') { state = 4; i++; }
+      else if (ch === '/' && i + 1 < n && text[i + 1] === '*') { state = 5; i++; }
+    } else if (state === 1) {
+      if (ch === '\\') i++;
+      else if (ch === "'") state = 0;
+    } else if (state === 2) {
+      if (ch === '\\') i++;
+      else if (ch === '"') state = 0;
+    } else if (state === 3) {
+      if (ch === '\\') i++;
+      else if (ch === '`') state = 0;
+    } else if (state === 4) {
+      if (ch === '\n' || ch === '\r') state = 0;
+    } else if (state === 5) {
+      if (ch === '*' && i + 1 < n && text[i + 1] === '/') { state = 0; i++; }
+    }
+  }
+  return state === 0;
+}
+
+function startsWithJsBindingDeclTail(text) {
+  return typeof text === 'string' && JS_BIND_TAIL_RE.test(text);
 }
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
   attrClass, valueClassFor, dropTokensViolatedBy,
+  endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional, leqPositional, htmlTrusted,

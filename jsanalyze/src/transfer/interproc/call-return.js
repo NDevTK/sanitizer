@@ -16,6 +16,7 @@ const {
   paramSplitFp,
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
+const { reattachCallerKeyTags } = require('./param-remap.js');
 
 function buildCallReturn(args) {
   let {
@@ -151,6 +152,9 @@ function buildCallReturn(args) {
       }
       if (bPath !== vs.path) vs = D.withPath(vs, bPath);
       if (canBindArgs && sb.paramNarrowings && sb.paramNarrowings.length > 0) {
+        const preserveKeyFresh = !((sb.writtenPatch && sb.writtenPatch.size > 0) ||
+          (sb.writtenFieldPatch && sb.writtenFieldPatch.size > 0) ||
+          (sb.deletedKeys && sb.deletedKeys.length > 0));
         for (let ni = 0; ni < sb.paramNarrowings.length; ni++) {
           const { pi, val } = sb.paramNarrowings[ni];
           if (pi >= instr.args.length) continue;
@@ -158,8 +162,9 @@ function buildCallReturn(args) {
           if (argReg == null) continue;
           const origArg = effectiveArgs[pi];
           if (!origArg || D.getReg(preCallState, argReg) !== origArg) continue;
-          if (isValidParamNarrowing(val, origArg, preCallState.heap, ctx.typeDB)) {
-            let nv = val;
+          const candVal = reattachCallerKeyTags(val, origArg, preserveKeyFresh);
+          if (isValidParamNarrowing(candVal, origArg, preCallState.heap, ctx.typeDB)) {
+            let nv = candVal;
             const origIds = [];
             const seenOid = new Set();
             const collectOrigIds = (v) => {

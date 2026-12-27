@@ -14,6 +14,7 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 const { filterRebindableExitDynIdx } = require('./alpha-canon.js');
+const { stripCallerScopedKeyTags } = require('./param-remap.js');
 
 // Cross-call-site caching is alias-safe whenever the callee does not
 // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
@@ -153,7 +154,7 @@ function buildExitSplitSummaries(args, opts) {
           const evParam = D.getReg(ev, calleeFn.params[pi]);
           if (isValidParamNarrowing(evParam, origArg, ev.heap, ctx.typeDB)) {
             if (!pNarrow) pNarrow = new Map();
-            pNarrow.set(pi, evParam);
+            pNarrow.set(pi, stripCallerScopedKeyTags(evParam));
           }
         }
       }
@@ -166,7 +167,7 @@ function buildExitSplitSummaries(args, opts) {
           D.overlayGetRaw(ev.heap, p0.objId) && D.overlayGetRaw(ev.heap, p0.objId).kind === 'ClosureCell');
         if (p0 && p0.kind !== D.V.BOTTOM && !isClosureCellRef &&
             (p0 === orig0 || isValidParamNarrowing(p0, orig0, ev.heap, ctx.typeDB))) {
-          splitParam0 = p0;
+          splitParam0 = stripCallerScopedKeyTags(p0);
         }
       }
       let retKey;
