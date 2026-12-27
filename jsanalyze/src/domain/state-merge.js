@@ -42,7 +42,7 @@ const SMT = require('../smt.js');
 const { bottom, disjunctVariants, truthiness } = require('./value-core.js');
 const { leq } = require('./value-order.js');
 const { join } = require('./value.js');
-const { joinDynIdx, dynIdxLeq, sameDynIdxKeys } = require('./dyn-idx.js');
+const { joinDynIdx, dynIdxLeq, concreteKeyDynEntrySatisfied, sameDynIdxKeys } = require('./dyn-idx.js');
 const { joinDenseRel, denseRelLeq } = require('./dense-rel.js');
 const {
   EMPTY_THROWS,
@@ -856,7 +856,18 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let diffPending = false;
   let diffMetaScalar = false;
   let diffThrowsMay = false;
-  if (existing.dynIdx !== incoming.dynIdx && !sameDynIdxKeys(existing.dynIdx, incoming.dynIdx)) {
+  const extraDynKeySatisfied = (srcDyn, dstDyn, dstState) => {
+    if (!srcDyn) return true;
+    for (const k in srcDyn) {
+      if (!dstDyn || !Object.prototype.hasOwnProperty.call(dstDyn, k)) {
+        if (!concreteKeyDynEntrySatisfied(k, srcDyn[k], dstState, typeDB, false)) return false;
+      }
+    }
+    return true;
+  };
+  if (existing.dynIdx !== incoming.dynIdx && !sameDynIdxKeys(existing.dynIdx, incoming.dynIdx) &&
+      !(extraDynKeySatisfied(existing.dynIdx, incoming.dynIdx, incoming) &&
+        extraDynKeySatisfied(incoming.dynIdx, existing.dynIdx, existing))) {
     return reject('dynIdxKeys', null);
   }
   const pcA = normPathKeyForMerge(existing.path);
@@ -1974,13 +1985,17 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (dynDiffers) {
       let allowMultiDyn = false;
       if (totalDiffs >= 1 && samePath && canMultiMerge() &&
-          sameDynIdxKeys(joinedD, existing.dynIdx)) {
+          (sameDynIdxKeys(joinedD, existing.dynIdx) ||
+            extraDynKeySatisfied(existing.dynIdx, joinedD, incoming))) {
         allowMultiDyn = true;
         for (const dk in existing.dynIdx) {
           const ea = existing.dynIdx[dk];
-          const eb = incoming.dynIdx[dk];
+          const eb = incoming.dynIdx && Object.prototype.hasOwnProperty.call(incoming.dynIdx, dk)
+            ? incoming.dynIdx[dk]
+            : null;
+          if (!eb) continue;
           if (ea === eb) continue;
-          const ej = joinedD[dk];
+          const ej = joinedD && Object.prototype.hasOwnProperty.call(joinedD, dk) ? joinedD[dk] : null;
           if (!ej) { allowMultiDyn = false; break; }
           if (ej.specialOnly) continue;
           if (!ea.val || !eb.val) { allowMultiDyn = false; break; }

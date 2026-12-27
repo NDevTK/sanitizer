@@ -1537,6 +1537,143 @@ const tests = [
         'dirtyTagOut and dirtyJsonOut must taint #dirtyTag/#dirtyJson while safeOut stays clean, got ' + t.taintFlows.length);
     },
   },
+  {
+    name: 'interproc site-scoped partial RO structural summaries: hits across distinct read-only arg allocations at the same call site while rejecting aliasing and preserving taint',
+    fn: async () => {
+      const t = await analyze(`
+        (function() {
+          function applyPath(dst, keys, val) {
+            var cur = dst;
+            for (var i = 0; i < keys.length - 1; i++) {
+              var k = keys[i];
+              if (!cur[k]) cur[k] = {};
+              cur = cur[k];
+            }
+            cur[keys[keys.length - 1]] = val;
+          }
+          function runOne(dst, keys, val, tag) {
+            applyPath(dst, keys, val);
+            return tag;
+          }
+          var target = { a: { b: "init" } };
+          // Distinct read-only key-array allocations with identical structure passed
+          // through the same call site inside runOne on the same target: applyPath
+          // mutates target.a.b with 2 canonical object args (dst + keys), so neither
+          // canStructReadOnly nor single-arg canStructMutator applies; kB hits the
+          // site-scoped partial RO structural summary cached by kA.
+          var kA = ["a", "b"];
+          var kB = ["a", "b"];
+          runOne(target, kA, "safe", 1);
+          target.a.b = "init";
+          runOne(target, kB, "safe", 2);
+          document.getElementById("safe").innerHTML = target.a.b;
+
+          // Tainted write through a third distinct RO allocation must still report flow.
+          var kC = ["a", "b"];
+          runOne(target, kC, location.hash, 3);
+          document.getElementById("vuln").innerHTML = target.a.b;
+
+          // Soundness: if RO arg aliases a mutated/referenced object, struct cache must not mis-hit.
+          var aliased = ["x"];
+          runOne(aliased, aliased, location.hash, 4);
+          document.getElementById("alias").innerHTML = aliased.x;
+        })();
+      `, { typeDB: TDB, z3: false, profile: true });
+      assertEqual(t.partial, false, 'partial RO structural summary test must converge');
+      assertEqual(t.taintFlows.length, 2,
+        'only #vuln and #alias must be tainted while #safe stays clean, got ' + t.taintFlows.length);
+      const spot = t.stats.hotspots.find(h => h.name === 'applyPath');
+      assert(spot && spot.hitKinds && (spot.hitKinds.struct || 0) >= 1,
+        'applyPath must reuse site-scoped partial RO structural summary across distinct RO arrays, got: ' +
+        JSON.stringify(spot && { calls: spot.calls, hits: spot.summaryHits, hk: spot.hitKinds, mr: spot.missReasons }));
+    },
+  },
+  {
+    name: 'concrete-key dynIdx symmetry on DISJUNCT receiver writes preserves precision across conditional write/read joins',
+    fn: async () => {
+      const t = await analyze(`
+        (function() {
+          var a = { k: location.hash };
+          var b = { k: location.hash };
+          var o = Math.random() > 0.5 ? a : b;
+          var key = "k";
+          if (Math.random() > 0.5) {
+            o[key] = "clean1";
+          } else {
+            o[key] = "clean2";
+          }
+          // Both branches wrote clean strings via concrete key on DISJUNCT o;
+          // post-write dynIdx must know o[key] is clean without reading stale pre-write taint.
+          document.getElementById("safe").innerHTML = o[key];
+
+          var c = { m: "safe" };
+          var d = { m: "safe" };
+          var o2 = Math.random() > 0.5 ? c : d;
+          var key2 = "m";
+          if (Math.random() > 0.5) {
+            o2[key2] = location.hash;
+          }
+          document.getElementById("vuln").innerHTML = o2[key2];
+        })();
+      `, { typeDB: TDB, z3: false });
+      assertEqual(t.partial, false, 'concrete-key DISJUNCT dynIdx test must converge');
+      assertEqual(t.taintFlows.length, 1,
+        'only #vuln must be tainted while overwritten #safe stays clean, got ' + t.taintFlows.length);
+    },
+  },
+  {
+    name: 'recursion cutoff 1A/1B/1C: recursive ancestor field tags, root-reachable pre-existing check, and disjoint-callback higher-order re-entry',
+    fn: async () => {
+      const t = await analyze(`
+        (function() {
+          // 1A: wrapper chain allocating self-linked prevObject on recursive re-entry must cut off cleanly.
+          function wrap(node, depth) {
+            if (depth <= 0) return node.val;
+            var next = { val: node.val, prevObject: node };
+            return wrap(next, depth - 1);
+          }
+          var cleanWrap = wrap({ val: "ok" }, Math.random() * 100);
+          var dirtyWrap = wrap({ val: location.hash }, Math.random() * 100);
+          document.getElementById("safe1").innerHTML = cleanWrap;
+          document.getElementById("vuln1").innerHTML = dirtyWrap;
+
+          // 1B: dead leftover Arguments / 1-CFA object from an earlier sibling call must not defeat recursion cutoff.
+          function passArgs(x) {
+            var a = arguments;
+            if (Math.random() > 0.5) return passArgs(a[0]);
+            return x;
+          }
+          var pre = passArgs("warmup");
+          var resClean = passArgs("clean");
+          var resDirty = passArgs(location.hash);
+          document.getElementById("safe2").innerHTML = pre + resClean;
+          document.getElementById("vuln2").innerHTML = resDirty;
+
+          // 1C: nested higher-order each(a, cb1 -> each(b, cb2)) with disjoint callbacks preserves exact taint separation.
+          function each(arr, cb) {
+            for (var i = 0; i < arr.length; i++) cb(arr[i], i, arr);
+          }
+          var outSafe = "";
+          var outVuln = "";
+          each(["a", "b"], function outerCb(x) {
+            each(["1", "2"], function innerSafeCb(y) {
+              outSafe += x + y;
+            });
+          });
+          each([location.hash], function outerVulnCb(x) {
+            each(["z"], function innerVulnCb(y) {
+              outVuln += x + y;
+            });
+          });
+          document.getElementById("safe3").innerHTML = outSafe;
+          document.getElementById("vuln3").innerHTML = outVuln;
+        })();
+      `, { typeDB: TDB, z3: false });
+      assertEqual(t.partial, false, 'recursion 1A/1B/1C test must converge without partial');
+      assertEqual(t.taintFlows.length, 3,
+        'exactly #vuln1, #vuln2, #vuln3 must be tainted while #safe1/#safe2/#safe3 stay clean, got ' + t.taintFlows.length);
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -382,6 +382,30 @@ function createSetIndex(deps, hooks) {
     if (nullThrow === 'may') state = markMayThrow(state);
     markEscapedArgsValue(ctx, val);
     const defineOwnOnly = !!instr.isDefineField;
+    function finishUnresolvedDynIdx(cur) {
+      if (!defineOwnOnly) {
+        const oRef = resolveDynRef(ctx, cur, instr.object);
+        const kRef = resolveDynRef(ctx, cur, instr.key);
+        const meta = D.dynIdxKeyAndMeta(
+          ctx, cur, obj, key,
+          oRef, kRef,
+          true, val, prevDynEntry ? prevDynEntry.val : null,
+          false, prevDynEntry ? prevDynEntry.coveredObjIds : null
+        );
+        if (meta) {
+          cur = D.setDynIdx(cur, meta.dynKey, {
+            val: meta.storeVal || val,
+            objIds: meta.objIds,
+            coveredObjIds: meta.coveredObjIds,
+            partial: meta.partial,
+            regs: meta.regs,
+            cells: meta.cells,
+          });
+          if (ctx) ctx.step.preservedOpaqueDynKey = meta.dynKey;
+        }
+      }
+      return cur;
+    }
     if (instr.isProtoMethod || instr.accessorKind) {
       const isSymKey = !!(key && key.kind === D.V.OPAQUE && key.typeName === 'Symbol');
       const rawKeys = isSymKey
@@ -726,10 +750,17 @@ function createSetIndex(deps, hooks) {
     };
     const exactKStr = exactStrKey(key);
     if (exactKStr !== null) {
-      return finishDenseIndexWrite(
+      const wRes = finishDenseIndexWrite(
         writePropCore(ctx, state, obj, exactKStr, val, loc, false, undefined, undefined, defineOwnOnly),
         exactKStr === 'length'
       );
+      if (obj && obj.kind === D.V.DISJUNCT && !defineOwnOnly) {
+        if (wRes && typeof wRes.then === 'function') {
+          return wRes.then((curSt) => !D.isDefiniteThrow(curSt) ? finishUnresolvedDynIdx(curSt) : curSt);
+        }
+        return !D.isDefiniteThrow(wRes) ? finishUnresolvedDynIdx(wRes) : wRes;
+      }
+      return wRes;
     }
     if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values) && key.values.length > 0) {
       const names = new Array(key.values.length);
@@ -1353,31 +1384,6 @@ function createSetIndex(deps, hooks) {
         }
       }
       return cur;
-    }
-
-    function finishUnresolvedDynIdx(cur) {
-    if (!defineOwnOnly) {
-      const oRef = resolveDynRef(ctx, cur, instr.object);
-      const kRef = resolveDynRef(ctx, cur, instr.key);
-      const meta = D.dynIdxKeyAndMeta(
-        ctx, cur, obj, key,
-        oRef, kRef,
-        true, val, prevDynEntry ? prevDynEntry.val : null,
-        false, prevDynEntry ? prevDynEntry.coveredObjIds : null
-      );
-      if (meta) {
-        cur = D.setDynIdx(cur, meta.dynKey, {
-          val: meta.storeVal || val,
-          objIds: meta.objIds,
-          coveredObjIds: meta.coveredObjIds,
-          partial: meta.partial,
-          regs: meta.regs,
-          cells: meta.cells,
-        });
-        if (ctx) ctx.step.preservedOpaqueDynKey = meta.dynKey;
-      }
-    }
-    return cur;
     }
     }
   }

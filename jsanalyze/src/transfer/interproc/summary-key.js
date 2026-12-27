@@ -66,7 +66,7 @@ function createSummaryKeyBuilder(deps, hooks) {
   function buildCallSummaryMeta(args) {
     const {
       activeForInKey, callOpts, calleeFn, callerPath, closureCaptures, ctx,
-      effectiveArgs, instr, isArgDeadForRec, isRecursive, normalParamCount,
+      effectiveArgs, instr, isArgDeadForRec, isTrueRecursive, normalParamCount,
       origCallerEffectiveArgs, origCallerThisValue, recFp, recFpParts, state,
       thisValue,
     } = args;
@@ -149,7 +149,7 @@ function createSummaryKeyBuilder(deps, hooks) {
       }
     }
     let elemAliasTag = '';
-    if (callOpts && callOpts.arrElemAlias && !isRecursive && calleeFn.params) {
+    if (callOpts && callOpts.arrElemAlias && !isTrueRecursive && calleeFn.params) {
       const { arrVal, elemArgIdx, idxArgIdx, arrArgIdx } = callOpts.arrElemAlias;
       if (arrVal && arrVal.kind === D.V.OBJECT && arrVal.objId &&
           elemArgIdx < normalParamCount && idxArgIdx < normalParamCount &&
@@ -388,7 +388,7 @@ function createSummaryKeyBuilder(deps, hooks) {
         }
       }
     }
-    const entryReboundDynIdx = (!isRecursive && state.dynIdx)
+    const entryReboundDynIdx = (!isTrueRecursive && state.dynIdx)
       ? rebindDynIdx(state.dynIdx, callerThisDynKey, calleeThisDynKey, null, thisObjIdForDyn, callerToParamDyn)
       : null;
     let entryDynCellChecksByKey = null;
@@ -716,7 +716,7 @@ function createSummaryKeyBuilder(deps, hooks) {
     const rawPreCallHeap = D.overlayWithoutReadLog(calleeInit.heap);
 
     const getStructCanon = createStructCanonGetter({
-      cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
+      activeForInKey, cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue,
     });
     const { buildAlphaCanonFor, getAlphaCanon } = createAlphaCanonBuilders({
       activeForInKey, calleeFn, calleeInit, callerPath, closureCaptures, ctx, effectiveArgs, epochKey, extraArgsTag, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, recFpParts, thisValue,

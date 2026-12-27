@@ -1106,6 +1106,13 @@ function buildRecursionFrame(args) {
     thisVal: thisValue || null,
     capVals,
     usesThis: !!(calleeEff.usesThis),
+    argFieldTags: (isRecursive && argObjIds.size > 0 && state && state.heap)
+      ? D.extractFrameFieldTags({
+          usesThis: !!(calleeEff.usesThis),
+          thisVal: thisValue || null,
+          argVals: effArgsForCall || [],
+        }, state.heap)
+      : null,
     rootHeap: entryHeapSnap,
     recFixpoint: (!existingRecRoot && !enclosingSccHead && !calleeFn.isAsync && !calleeFn.isGenerator) ? {
       pass: 1,

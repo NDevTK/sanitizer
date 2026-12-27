@@ -2473,6 +2473,7 @@ module.exports = {
   invalidateDynIdxForReg,
   joinDynIdx,
   dynIdxLeq,
+  concreteKeyDynEntrySatisfied,
   sameDynIdxKeys,
   areSameValueRegs,
   findSpecialStableDynKeys,

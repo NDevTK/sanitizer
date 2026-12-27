@@ -603,7 +603,8 @@ function lookupCallSummary(args) {
       if (!cacheHit && calleeFn._hasStructCache) {
         const sc = getStructCanon();
         if (sc) {
-          const matchStructEntry = (e, checkProj) => {
+          const matchStructEntry = (e, checkProj, requireFkFree) => {
+            if (requireFkFree && !e.forInKeyFree) return false;
             if (!mutCountOk(e)) { if (trackMiss) recordGuardMiss(); return false; }
             if (!dynIdxSafeHit(e)) { if (trackMiss) recordDynMiss(); return false; }
             if (checkProj && !pathProjOk(e)) { if (trackMiss) missReason = 'pathProjDiff'; return false; }
@@ -611,11 +612,22 @@ function lookupCallSummary(args) {
               if (trackMiss && !missReason) missReason = 'structCellDiff';
               return false;
             }
+            const fixedOids = e.fixedCanonOids || null;
+            if (fixedOids) {
+              for (let ci = 0; ci < sc.canonOids.length; ci++) {
+                const fix = fixedOids[ci];
+                if (fix !== null && sc.canonOids[ci] !== fix) {
+                  if (trackMiss && !missReason) missReason = 'structCellDiff';
+                  return false;
+                }
+              }
+            }
             if (e.otherObjIdSets) {
               const sets = e.otherObjIdSets;
               for (let si = 0; si < sets.length; si++) {
                 const s = sets[si];
                 for (let ci = 0; ci < sc.canonOids.length; ci++) {
+                  if (fixedOids && fixedOids[ci] !== null) continue;
                   if (s.has(sc.canonOids[ci])) {
                     if (trackMiss && !missReason) missReason = 'structCellDiff';
                     return false;
@@ -670,7 +682,7 @@ function lookupCallSummary(args) {
             if (!matchSlotReadSnap(e.slotReadSnap)) { if (trackMiss) missReason = 'slotDiff'; return false; }
             return true;
           };
-          const matchStructBucket = (bucket, checkProj) => {
+          const matchStructBucket = (bucket, checkProj, requireFkFree) => {
             if (!bucket) return null;
             if (!heapLookupCache) heapLookupCache = new Map();
             if (bucket.byCanon0) {
@@ -683,19 +695,25 @@ function lookupCallSummary(args) {
                 const list = cSlot.fpMap.get(fp);
                 if (!list) continue;
                 for (let bi = list.length - 1; bi >= 0; bi--) {
-                  if (matchStructEntry(list[bi], checkProj)) return list[bi];
+                  if (matchStructEntry(list[bi], checkProj, requireFkFree)) return list[bi];
                 }
               }
             }
             if (bucket.empty) {
               for (let bi = bucket.empty.length - 1; bi >= 0; bi--) {
-                if (matchStructEntry(bucket.empty[bi], checkProj)) return bucket.empty[bi];
+                if (matchStructEntry(bucket.empty[bi], checkProj, requireFkFree)) return bucket.empty[bi];
               }
             }
             return null;
           };
-          const stHit = matchStructBucket(calleeFn._summaryCache.get(sc.structKey), false) ||
-            matchStructBucket(calleeFn._summaryCache.get(sc.structAnyPKey), true);
+          let stHit = matchStructBucket(calleeFn._summaryCache.get(sc.structKey), false, false) ||
+            matchStructBucket(calleeFn._summaryCache.get(sc.structAnyPKey), true, false);
+          if (!stHit && calleeFn._hasSiteStructCache) {
+            stHit = matchStructBucket(calleeFn._summaryCache.get(sc.structSiteKey), false, false) ||
+              (activeForInKey ? matchStructBucket(calleeFn._summaryCache.get(sc.structSiteKeyNoFk), false, true) : null) ||
+              matchStructBucket(calleeFn._summaryCache.get(sc.structAnyPSiteKey), true, false) ||
+              (activeForInKey ? matchStructBucket(calleeFn._summaryCache.get(sc.structAnyPSiteKeyNoFk), true, true) : null);
+          }
           if (stHit) {
             if (stHit.structRemapTag) {
               const tag = stHit.structRemapTag;

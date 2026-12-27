@@ -376,7 +376,7 @@ function renameFieldPatchFormulas(fPatch, symMap, typeDB) {
 }
 
 function createStructCanonGetter(args) {
-  const { cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue } = args;
+  const { activeForInKey, cacheArgsFp, calleeFn, calleeInit, closureCaptures, eff, effectiveArgs, elemAliasTag, epochKey, heapIndependentInputs, instr, isArgDeadForRec, noThisSafe, pathKey, rawPreCallHeap, recFpParts, thisValue } = args;
   // Structural canonicalization for plain Object/Array/Function/RegExp/Arguments
   // receivers & arguments (`obj.m(...)`, `f({ a, b })` at distinct allocation
   // sites): alpha-rename non-captured, non-global `objId`s to `$A0:<kind>, ...`
@@ -451,12 +451,23 @@ function createStructCanonGetter(args) {
       }
       stArgsFp = out + stArgsFp.slice(pos);
     }
+    const structKey = 'st=' + calleeFn.id + '|a=' + stArgsFp + '|p=' + pathKey + epochKey;
+    const structAnyPKey = 'st=' + calleeFn.id + '|a=' + stArgsFp + '|p=*' + epochKey;
+    const csPart = '|cs=' + (instr && instr._id != null ? instr._id : '');
+    const structSiteKeyNoFk = structKey + csPart;
+    const structSiteKey = activeForInKey ? (structSiteKeyNoFk + '|fk=' + activeForInKey) : structSiteKeyNoFk;
+    const structAnyPSiteKeyNoFk = structAnyPKey + csPart;
+    const structAnyPSiteKey = activeForInKey ? (structAnyPSiteKeyNoFk + '|fk=' + activeForInKey) : structAnyPSiteKeyNoFk;
     structCanon = {
       oidToCanon,
       canonOids,
       canonCells,
-      structKey: 'st=' + calleeFn.id + '|a=' + stArgsFp + '|p=' + pathKey + epochKey,
-      structAnyPKey: 'st=' + calleeFn.id + '|a=' + stArgsFp + '|p=*' + epochKey,
+      structKey,
+      structAnyPKey,
+      structSiteKey,
+      structSiteKeyNoFk,
+      structAnyPSiteKey,
+      structAnyPSiteKeyNoFk,
     };
     return structCanon;
   };

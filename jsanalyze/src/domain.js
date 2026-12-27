@@ -107,6 +107,7 @@ module.exports = {
   withPath: stateMod.withPath,
   pushCallStack: stateMod.pushCallStack,
   callStackContains: stateMod.callStackContains,
+  extractFrameFieldTags: stateMod.extractFrameFieldTags,
   frameStructFps: stateMod.frameStructFps,
   setReg: stateMod.setReg,
   refineReg: stateMod.refineReg,

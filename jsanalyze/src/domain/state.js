@@ -25,7 +25,7 @@ const {
   AUX_META_IS_SUMMARY,
 } = require('./hamt.js');
 const { V, unionAssumptionIdArrays } = require('./product.js');
-const { cellMeta, joinObject, objectCellLeq } = require('./heap.js');
+const { CELL_VALUE_MAPS, cellMeta, cellProtos, joinObject, objectCellLeq } = require('./heap.js');
 const SMT = require('../smt.js');
 const { bottom, valueFingerprint } = require('./value-core.js');
 const { leq } = require('./value-order.js');
@@ -416,6 +416,92 @@ function frameStructFps(sf) {
   return res;
 }
 
+const _rootFrameReachMemo = new WeakMap();
+
+function getRootFrameReachable(rootFrame) {
+  if (!rootFrame || !rootFrame.rootHeap) return null;
+  const cached = _rootFrameReachMemo.get(rootFrame);
+  if (cached !== undefined) return cached;
+  const heap = rootFrame.rootHeap;
+  const reach = new Set();
+  const work = [];
+  const valSeen = new Set();
+  const scanVal = (root) => {
+    if (!root || typeof root !== 'object') return;
+    if (valSeen.has(root)) return;
+    const stk = [root];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || typeof cur !== 'object' || valSeen.has(cur)) continue;
+      valSeen.add(cur);
+      const ck = cur.kind;
+      if (ck === V.BOTTOM) continue;
+      if ((ck === V.OBJECT || ck === V.KEY_LIST) && cur.objId) {
+        if (!reach.has(cur.objId)) {
+          reach.add(cur.objId);
+          work.push(cur.objId);
+        }
+      } else if (ck === V.CLOSURE) {
+        if (cur.fnCell && !reach.has(cur.fnCell)) {
+          reach.add(cur.fnCell);
+          work.push(cur.fnCell);
+        }
+        if (Array.isArray(cur.captures)) {
+          for (let ci = 0; ci < cur.captures.length; ci++) {
+            const cap = cur.captures[ci];
+            if (!cap) continue;
+            if (cap.envCellId && !reach.has(cap.envCellId)) {
+              reach.add(cap.envCellId);
+              work.push(cap.envCellId);
+            }
+            if (cap.value) stk.push(cap.value);
+          }
+        }
+      } else if (ck === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let vi = 0; vi < cur.variants.length; vi++) stk.push(cur.variants[vi]);
+      }
+      if (cur.resolutionValue) stk.push(cur.resolutionValue);
+      if (cur.rejectionValue) stk.push(cur.rejectionValue);
+      if (cur.boundCall) {
+        if (cur.boundCall.target) stk.push(cur.boundCall.target);
+        if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
+        if (cur.boundCall.boundThis) stk.push(cur.boundCall.boundThis);
+        const ba = cur.boundCall.boundArgs || cur.boundCall.args;
+        if (Array.isArray(ba)) {
+          for (let bi = 0; bi < ba.length; bi++) stk.push(ba[bi]);
+        }
+      }
+    }
+  };
+  if (rootFrame.usesThis && rootFrame.thisVal) scanVal(rootFrame.thisVal);
+  if (Array.isArray(rootFrame.argVals)) {
+    for (let ai = 0; ai < rootFrame.argVals.length; ai++) scanVal(rootFrame.argVals[ai]);
+  }
+  if (Array.isArray(rootFrame.capVals)) {
+    for (let ci = 0; ci < rootFrame.capVals.length; ci++) scanVal(rootFrame.capVals[ci]);
+  }
+  while (work.length > 0) {
+    const oid = work.pop();
+    const cell = overlayGetRaw(heap, oid);
+    if (!cell || cell.kind === 'Arguments') continue;
+    const ps = cellProtos(cell);
+    for (let pi = 0; pi < ps.length; pi++) {
+      const p = ps[pi];
+      if (typeof p === 'string' && !reach.has(p)) {
+        reach.add(p);
+        work.push(p);
+      }
+    }
+    for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+      const cm = cell[CELL_VALUE_MAPS[mi]];
+      if (!cm) continue;
+      for (const fk in cm) scanVal(cm[fk]);
+    }
+  }
+  _rootFrameReachMemo.set(rootFrame, reach);
+  return reach;
+}
+
 // D7 recursion guard: true iff any frame on the call stack cycles on
 // `(funcId, recFp/argsFp)`, widened recursive params, opaque call-site, or
 // heap-graph allocation-site cycle.
@@ -441,12 +527,16 @@ function callStackContains(state, frame, outFlags) {
   let ancestorArgFnIds = null;
   let ancestorFieldTags = null;
   let rootHeap = null;
+  let rootFrame = null;
   let sameFnAncestors = null;
   for (let idx = 0; idx < state.callStack.length; idx++) {
     const f = state.callStack[idx];
     if (f.funcId !== frame.funcId) continue;
     if (frame.isConstruct && !f.isConstruct) continue;
-    if (!seenSameFn && f.rootHeap) rootHeap = f.rootHeap;
+    if (!seenSameFn && f.rootHeap) {
+      rootHeap = f.rootHeap;
+      rootFrame = f;
+    }
     seenSameFn = true;
     if (!sameFnAncestors) sameFnAncestors = [f];
     else sameFnAncestors.push(f);
@@ -513,7 +603,7 @@ function callStackContains(state, frame, outFlags) {
     const frameFieldTags = extractFrameFieldTags(frame, state.heap);
     if (frameFieldTags) {
       for (let ai = 0; ai < sameFnAncestors.length; ai++) {
-        if (outFlags && sameFnAncestors[ai].rootHeap) outFlags.usedRootHeap = true;
+        if (outFlags && (sameFnAncestors[ai].rootHeap || sameFnAncestors[ai].argFieldTags)) outFlags.usedRootHeap = true;
         const fTags = extractFrameFieldTags(sameFnAncestors[ai], sameFnAncestors[ai].rootHeap);
         if (fTags) {
           if (!ancestorFieldTags) ancestorFieldTags = new Set();
@@ -639,6 +729,13 @@ function callStackContains(state, frame, outFlags) {
         }
         return false;
       };
+      let rootReach = undefined;
+      const getRootReach = () => {
+        if (rootReach === undefined) {
+          rootReach = rootFrame ? getRootFrameReachable(rootFrame) : null;
+        }
+        return rootReach;
+      };
       for (const id of frame.argObjIds) {
         if (!ancestorObjIds || !ancestorObjIds.has(id)) {
           const baseSite = baseObjSiteOfId(id);
@@ -646,7 +743,8 @@ function callStackContains(state, frame, outFlags) {
           if (sameAncSiteClone && rootHeap) {
             if (outFlags) outFlags.usedRootHeap = true;
             const rcCheck = overlayGetRaw(rootHeap, id);
-            if (!rcCheck || cellRefersToAncestorOrOpaque(id, rcCheck)) {
+            const rr = getRootReach();
+            if (!rcCheck || (rr && !rr.has(id)) || cellRefersToAncestorOrOpaque(id, rcCheck)) {
               continue;
             }
           }
@@ -655,6 +753,7 @@ function callStackContains(state, frame, outFlags) {
           if (rootHeap && !(frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0)) {
             if (outFlags) outFlags.usedRootHeap = true;
             const rc = overlayGetRaw(rootHeap, id);
+            const rr = getRootReach();
             const rcLen = rc && rc.kind === 'Array' && rc.fields ? rc.fields.length : null;
             const rcUnboundedArr = !!(rcLen && (
               (rcLen.kind === V.CONCRETE && rcLen.value === 0) ||
@@ -662,7 +761,8 @@ function callStackContains(state, frame, outFlags) {
               rcLen.kind === V.OPAQUE || rcLen.kind === V.TOP
             ));
             if (rc && state && state.heap) noteAuxMetaRead(state.heap, id, AUX_META_IS_SUMMARY);
-            if (rc && !rc.isSummary && rc.kind !== 'TypedArray' && !rcUnboundedArr && !cellMeta(rc, 'widened') &&
+            if (rc && !rc.isSummary && rc.kind !== 'TypedArray' && rc.kind !== 'Arguments' &&
+                (!rr || rr.has(id)) && !rcUnboundedArr && !cellMeta(rc, 'widened') &&
                 !cellMeta(rc, 'computedWrite') && !cellMeta(rc, 'any') && !cellMeta(rc, 'opaqueSource') &&
                 rc.fields && Object.keys(rc.fields).length > 0) {
               hasFreshPreExistingObj = true;
@@ -1642,6 +1742,7 @@ module.exports = {
   withPath,
   pushCallStack,
   callStackContains,
+  extractFrameFieldTags,
   frameStructFps,
   setReg,
   refineReg,

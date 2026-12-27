@@ -48,7 +48,7 @@ function runCalleeWalkAndFixpoint(args) {
   let ownRecFixpoint = recursionFrame.recFixpoint;
   const rfIdle = (rf) => !rf || (!rf.cutoffHit && !rf.delegatedTo && rf.pass === 1 && (rf.obsCount || 0) === 0);
   const canResumeNested = !!(
-    !isRecursive && !existingRecRoot && !enclosingSccHead &&
+    !existingRecRoot && !enclosingSccHead &&
     !calleeFn.isGenerator && !calleeFn.isAsync &&
     rfIdle(ownRecFixpoint)
   );

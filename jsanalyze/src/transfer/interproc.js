@@ -882,9 +882,10 @@ function createInterproc(deps) {
 
     // --- C3 (D7): state-correlated function summary cache ---
     let summaryMeta;
+    const isTrueRecursive = !!(existingRecRoot || enclosingSccHead);
     ({ calleeInit, meta: summaryMeta } = buildCallSummaryMeta({
       activeForInKey, callOpts, calleeFn, calleeInit, callerPath, closureCaptures, ctx,
-      effectiveArgs, instr, isArgDeadForRec, isRecursive, normalParamCount,
+      effectiveArgs, instr, isArgDeadForRec, isRecursive, isTrueRecursive, normalParamCount,
       origCallerEffectiveArgs, origCallerThisValue, recFp, recFpParts, state, thisValue,
     }));
     const {
