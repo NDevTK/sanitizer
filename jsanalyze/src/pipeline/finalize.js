@@ -200,6 +200,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   // so streaming consumers never receive refuted dead-branch flows.
   for (const flow of ctx.taintFlows) {
     remapFlowLocations(flow, inlineOrigin);
+    flow.id = trace.taintFlows.length + 1;
     trace.taintFlows.push(flow);
   }
 

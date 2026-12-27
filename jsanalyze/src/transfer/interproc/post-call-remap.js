@@ -340,11 +340,30 @@ function replayAndRemapCalleeResult(args) {
       canonBackMap.set('$v' + vi, entryCanonToVid[vi]);
     }
     const remapValMemo = new Map();
+    const remapRawHeapMemo = new Map();
+    const remapCellMemo = new Map();
+    if (entryValIdCellKeys && entryValIdCellKeys.length > 0 && preCallHeap && rawPreCallHeap) {
+      const rawOrigPreCallHeap = D.overlayWithoutReadLog(preCallHeap);
+      for (let ei = 0; ei < entryValIdCellKeys.length; ei++) {
+        const ek = entryValIdCellKeys[ei];
+        const canonC = D.overlayGetRaw(rawPreCallHeap, ek);
+        const origC = D.overlayGetRaw(rawOrigPreCallHeap, ek);
+        if (canonC && origC && canonC !== origC) {
+          remapCellMemo.set(canonC, origC);
+        }
+      }
+    }
     const remapVidPatchMap = (pm) => {
       if (!pm || pm.size === 0) return pm;
       let out = null;
       for (const [k, cell] of pm) {
-        const nc = remapValIdInCell(cell, canonBackMap, null, remapValMemo);
+        let nc;
+        if (remapCellMemo.has(cell)) {
+          nc = remapCellMemo.get(cell);
+        } else {
+          nc = remapValIdInCell(cell, canonBackMap, null, remapValMemo);
+          remapCellMemo.set(cell, nc);
+        }
         if (nc !== cell) {
           if (!out) out = new Map(pm);
           out.set(k, nc);
@@ -364,19 +383,6 @@ function replayAndRemapCalleeResult(args) {
       }
       return out || fpm;
     };
-    const remapRawHeapMemo = new Map();
-    const remapCellMemo = new Map();
-    if (entryValIdCellKeys && entryValIdCellKeys.length > 0 && preCallHeap && rawPreCallHeap) {
-      const rawOrigPreCallHeap = D.overlayWithoutReadLog(preCallHeap);
-      for (let ei = 0; ei < entryValIdCellKeys.length; ei++) {
-        const ek = entryValIdCellKeys[ei];
-        const canonC = D.overlayGetRaw(rawPreCallHeap, ek);
-        const origC = D.overlayGetRaw(rawOrigPreCallHeap, ek);
-        if (canonC && origC && canonC !== origC) {
-          remapCellMemo.set(canonC, origC);
-        }
-      }
-    }
     const remapVidHeap = (h, knownKeys) => {
       if (!h) return h;
       const rl = h._readLog;

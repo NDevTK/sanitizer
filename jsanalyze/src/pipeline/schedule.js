@@ -276,11 +276,11 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
   return D.overlayMergeMap(D.createState().heap, liveMap);
 }
 
-function computeUnitRootFiles(unit, workingFiles, importMap, resolveOpts) {
+function computeUnitRootFiles(unit, workingFiles, importMap, resolveOpts, moduleScanCache) {
   if (!unit.order || !unit.isEsModuleGroup) return null;
   const imported = new Set();
   for (const f of unit.order) {
-    for (const dep of extractStaticModuleDeps(f, workingFiles[f], workingFiles, importMap, resolveOpts)) imported.add(dep);
+    for (const dep of extractStaticModuleDeps(f, workingFiles[f], workingFiles, importMap, resolveOpts, moduleScanCache)) imported.add(dep);
   }
   return new Set(unit.order.filter(f => !imported.has(f)));
 }

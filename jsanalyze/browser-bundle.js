@@ -11392,6 +11392,7 @@ async function analyzeInternal(input, options, moduleCache) {
     externalImportSites,
     walkUnits,
     importMap,
+    moduleScanCache,
   } = await prepareAnalysis(
     files,
     effectiveOptions,
@@ -11428,9 +11429,11 @@ async function analyzeInternal(input, options, moduleCache) {
   let lastScheduleProgress = null;
   const unitBudgetExceedings = [];
   let unitWeights = null;
+  let schedOrder = null;
   let suffixWeights = null;
   if (budgetState && walkUnits.length > 1) {
     unitWeights = new Array(walkUnits.length);
+    schedOrder = new Array(walkUnits.length);
     for (let wi = 0; wi < walkUnits.length; wi++) {
       const u = walkUnits[wi];
       const uFiles = (u.order && u.order.length > 0) ? u.order : [u.name];
@@ -11440,159 +11443,198 @@ async function analyzeInternal(input, options, moduleCache) {
         if (typeof src === 'string') bytes += src.length;
       }
       unitWeights[wi] = bytes > 0 ? bytes : 1;
+      schedOrder[wi] = wi;
     }
+    // Shortest-Job-First (ascending source byte weight, tie-broken by original
+    // index): smaller units finish quickly under a bounded fair share and roll
+    // 100% of their unused budget forward into the largest unit, which runs
+    // last with the full remaining budget. Results are merged back into `trace`
+    // in original `0..walkUnits.length-1` order for deterministic output.
+    schedOrder.sort((a, b) => (unitWeights[a] - unitWeights[b]) || (a - b));
     suffixWeights = new Array(walkUnits.length);
     let acc = 0;
-    for (let wi = walkUnits.length - 1; wi >= 0; wi--) {
-      acc += unitWeights[wi];
-      suffixWeights[wi] = acc;
+    for (let si = walkUnits.length - 1; si >= 0; si--) {
+      acc += unitWeights[schedOrder[si]];
+      suffixWeights[si] = acc;
     }
   }
 
+  const deferMerge = schedOrder !== null;
+  const completedUnits = deferMerge ? new Array(walkUnits.length) : null;
+  const heldCacheEntries = deferMerge ? [] : null;
+  const mergeUnitScheduleProgress = (sp) => {
+    if (!sp) return;
+    if (!lastScheduleProgress) {
+      lastScheduleProgress = {
+        phase: sp.phase,
+        activeFnId: sp.activeFnId,
+        callbacks: sp.callbacks
+          ? { total: sp.callbacks.total, completed: sp.callbacks.completed, remaining: sp.callbacks.remaining }
+          : null,
+      };
+      return;
+    }
+    lastScheduleProgress.phase = sp.phase;
+    lastScheduleProgress.activeFnId = sp.activeFnId;
+    if (sp.callbacks) {
+      if (!lastScheduleProgress.callbacks) {
+        lastScheduleProgress.callbacks = {
+          total: sp.callbacks.total,
+          completed: sp.callbacks.completed,
+          remaining: sp.callbacks.remaining,
+        };
+      } else {
+        lastScheduleProgress.callbacks.total += sp.callbacks.total;
+        lastScheduleProgress.callbacks.completed += sp.callbacks.completed;
+        lastScheduleProgress.callbacks.remaining += sp.callbacks.remaining;
+      }
+    }
+  };
+
   // Stage 2 + per-unit projection: build IR, run worklist + callback fixpoint,
   // and project each unit's observations into the public Trace.
-  for (let ui = 0; ui < walkUnits.length; ui++) {
-    const unit = walkUnits[ui];
-    checkAborted(signal);
-    if (budgetState && checkBudget(budgetState, null, null, false)) break;
-    const filename = unit.name;
-    const unitImportMap = unit.importMap !== undefined ? unit.importMap : importMap;
-    const unitHtmlDomIndex = unit.htmlDomIndex !== undefined ? unit.htmlDomIndex : htmlDomIndex;
-    const tIr0 = profiler ? Date.now() : 0;
-    let module = null;
-    let cacheEntry = null;
-    if (moduleCache) {
-      const unitKey = computeUnitCacheKey(
-        unit, workingFiles, effectiveOptions, unitImportMap, moduleCache, jsonFiles, resolvedSpecifiers
-      );
-      const existing = moduleCache.modules.get(unitKey);
-      if (existing && !existing.busy) {
-        existing.busy = true;
-        cacheEntry = existing;
-        module = existing.module;
-        resetModuleRunCaches(module);
-        if (profiler) profiler.cache.moduleHits++;
+  try {
+    for (let si = 0; si < walkUnits.length; si++) {
+      const ui = schedOrder ? schedOrder[si] : si;
+      const unit = walkUnits[ui];
+      checkAborted(signal);
+      if (budgetState && checkBudget(budgetState, null, null, false)) break;
+      const filename = unit.name;
+      const unitImportMap = unit.importMap !== undefined ? unit.importMap : importMap;
+      const unitHtmlDomIndex = unit.htmlDomIndex !== undefined ? unit.htmlDomIndex : htmlDomIndex;
+      const tIr0 = profiler ? Date.now() : 0;
+      let module = null;
+      let cacheEntry = null;
+      if (moduleCache) {
+        const unitKey = computeUnitCacheKey(
+          unit, workingFiles, effectiveOptions, unitImportMap, moduleCache, jsonFiles, resolvedSpecifiers
+        );
+        const existing = moduleCache.modules.get(unitKey);
+        if (existing && !existing.busy) {
+          existing.busy = true;
+          cacheEntry = existing;
+          module = existing.module;
+          resetModuleRunCaches(module);
+          if (profiler) profiler.cache.moduleHits++;
+        } else {
+          if (profiler) profiler.cache.moduleMisses++;
+          module = buildUnit(
+            unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
+          );
+          if (module !== null && !existing) {
+            cacheEntry = { module, busy: true };
+            moduleCache.modules.set(unitKey, cacheEntry);
+          }
+        }
       } else {
-        if (profiler) profiler.cache.moduleMisses++;
         module = buildUnit(
           unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
         );
-        if (module !== null && !existing) {
-          cacheEntry = { module, busy: true };
-          moduleCache.modules.set(unitKey, cacheEntry);
-        }
       }
-    } else {
-      module = buildUnit(
-        unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
-      );
-    }
-    if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
-    if (module === null) {
-      if (cacheEntry) cacheEntry.busy = false;
-      continue;
-    }
-    if (module._cleanParsedAsts) {
-      for (let ai = 0; ai < module._cleanParsedAsts.length; ai++) {
-        const entry = module._cleanParsedAsts[ai];
-        AST.registerTraceAst(trace, entry.source, entry.sourceType, entry.ast);
-      }
-    }
-
-    // Fair per-unit budget allocation across multi-unit HTML documents / projects:
-    // blend equal share and source-size share so a large classic script bundle
-    // cannot starve later `<script type="module">` or sibling units, while
-    // unused budget from finished units rolls over automatically to later units.
-    const remainingUnits = walkUnits.length - ui;
-    let unitBudget = budgetState;
-    if (budgetState && remainingUnits > 1 && unitWeights && suffixWeights) {
-      const equalShare = 1 / remainingUnits;
-      const sizeShare = unitWeights[ui] / suffixWeights[ui];
-      const share = (equalShare + sizeShare) / 2;
-      unitBudget = createUnitBudgetSlice(budgetState, share);
-      if (unitBudget === null) {
+      if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
+      if (module === null) {
         if (cacheEntry) cacheEntry.busy = false;
-        break;
+        continue;
       }
-    }
-
-    if (module.assumptions && module.assumptions.length > 0) {
-      for (const a of module.assumptions) {
-        assumptions.raise(a.reason, a.details, a.loc, a.extra || undefined);
-      }
-    }
-
-    if (!accept.has(REASONS.SUMMARY_REUSED)) {
-      for (const fn of module.functions) {
-        if (fn._summaryCache) fn._summaryCache = new Map();
-      }
-    }
-
-    const ctx = createAnalysisContext(module, runOptions, {
-      assumptions,
-      nextSymId: globalNextSymId,
-      nextFlowId: globalNextFlowId,
-      externalImportSites,
-      smtTimeoutMs,
-      solverCheckPathSat: makeSolverCheckPathSat(unitBudget),
-      accept,
-      htmlDomIndex: unitHtmlDomIndex,
-      signal,
-      budget: unitBudget,
-      profiler,
-      probes: probeCollector,
-    });
-    const unitRootFiles = computeUnitRootFiles(
-      unit, workingFiles, unitImportMap, module._moduleResolveOpts || null
-    );
-    const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
-
-    const tWalk0 = profiler ? Date.now() : 0;
-    const releaseCacheEntry = cacheEntry ? () => { resetModuleRunCaches(module); cacheEntry.busy = false; } : null;
-    const result = await runUnitWalk(filename, trace, assumptions, () =>
-      runUnitFixpoint(module, ctx, effectiveOptions, filename, unitRootFiles, walkCallbackGuarded),
-      releaseCacheEntry
-    );
-    if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
-    if (unitBudget && unitBudget !== budgetState) {
-      budgetState.steps += unitBudget.steps;
-      if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
-    }
-    if (result === null) continue;
-
-    globalNextFlowId = ctx.nextFlowId;
-    if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
-    if (result.scheduleProgress) {
-      const sp = result.scheduleProgress;
-      if (!lastScheduleProgress) {
-        lastScheduleProgress = {
-          phase: sp.phase,
-          activeFnId: sp.activeFnId,
-          callbacks: sp.callbacks
-            ? { total: sp.callbacks.total, completed: sp.callbacks.completed, remaining: sp.callbacks.remaining }
-            : null,
-        };
-      } else {
-        lastScheduleProgress.phase = sp.phase;
-        lastScheduleProgress.activeFnId = sp.activeFnId;
-        if (sp.callbacks) {
-          if (!lastScheduleProgress.callbacks) {
-            lastScheduleProgress.callbacks = {
-              total: sp.callbacks.total,
-              completed: sp.callbacks.completed,
-              remaining: sp.callbacks.remaining,
-            };
-          } else {
-            lastScheduleProgress.callbacks.total += sp.callbacks.total;
-            lastScheduleProgress.callbacks.completed += sp.callbacks.completed;
-            lastScheduleProgress.callbacks.remaining += sp.callbacks.remaining;
-          }
+      if (module._cleanParsedAsts) {
+        for (let ai = 0; ai < module._cleanParsedAsts.length; ai++) {
+          const entry = module._cleanParsedAsts[ai];
+          AST.registerTraceAst(trace, entry.source, entry.sourceType, entry.ast);
         }
       }
+
+      // Fair per-unit budget allocation across multi-unit HTML documents / projects:
+      // blend equal share and source-size share so no single unit can starve
+      // remaining units, while unused budget from smaller finished units rolls
+      // over automatically into larger units.
+      const remainingUnits = walkUnits.length - si;
+      let unitBudget = budgetState;
+      if (budgetState && remainingUnits > 1 && unitWeights && suffixWeights) {
+        const equalShare = 1 / remainingUnits;
+        const sizeShare = unitWeights[ui] / suffixWeights[si];
+        const share = (equalShare + sizeShare) / 2;
+        unitBudget = createUnitBudgetSlice(budgetState, share);
+        if (unitBudget === null) {
+          if (cacheEntry) cacheEntry.busy = false;
+          break;
+        }
+      }
+
+      if (module.assumptions && module.assumptions.length > 0) {
+        for (const a of module.assumptions) {
+          assumptions.raise(a.reason, a.details, a.loc, a.extra || undefined);
+        }
+      }
+
+      if (!accept.has(REASONS.SUMMARY_REUSED)) {
+        for (const fn of module.functions) {
+          if (fn._summaryCache) fn._summaryCache = new Map();
+        }
+      }
+
+      const ctx = createAnalysisContext(module, runOptions, {
+        assumptions,
+        nextSymId: globalNextSymId,
+        nextFlowId: globalNextFlowId,
+        externalImportSites,
+        smtTimeoutMs,
+        solverCheckPathSat: makeSolverCheckPathSat(unitBudget),
+        accept,
+        htmlDomIndex: unitHtmlDomIndex,
+        signal,
+        budget: unitBudget,
+        profiler,
+        probes: probeCollector,
+      });
+      const unitRootFiles = computeUnitRootFiles(
+        unit, workingFiles, unitImportMap, module._moduleResolveOpts || null, moduleScanCache
+      );
+      const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
+
+      const tWalk0 = profiler ? Date.now() : 0;
+      const releaseCacheEntry = cacheEntry
+        ? (deferMerge
+            ? () => { resetModuleRunCaches(module); }
+            : () => { resetModuleRunCaches(module); cacheEntry.busy = false; })
+        : null;
+      if (cacheEntry && deferMerge) heldCacheEntries.push(cacheEntry);
+      const result = await runUnitWalk(filename, trace, assumptions, () =>
+        runUnitFixpoint(module, ctx, effectiveOptions, filename, unitRootFiles, walkCallbackGuarded),
+        releaseCacheEntry
+      );
+      if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
+      if (unitBudget && unitBudget !== budgetState) {
+        budgetState.steps += unitBudget.steps;
+        if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
+      }
+      if (result === null) continue;
+
+      globalNextFlowId = ctx.nextFlowId;
+      if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
+      if (deferMerge) {
+        completedUnits[ui] = { filename, module, ctx, result };
+      } else {
+        mergeUnitScheduleProgress(result.scheduleProgress);
+        mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
+      }
+      if (budgetState && budgetState.exceeded) break;
     }
 
-    mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
-    if (budgetState && budgetState.exceeded) break;
+    if (deferMerge) {
+      for (let ui = 0; ui < walkUnits.length; ui++) {
+        const rec = completedUnits[ui];
+        if (!rec) continue;
+        mergeUnitScheduleProgress(rec.result.scheduleProgress);
+        mergeUnitIntoTrace(rec.filename, rec.module, rec.ctx, rec.result, trace, workingFiles, inlineOrigin);
+      }
+    }
+  } finally {
+    if (heldCacheEntries) {
+      for (let hi = 0; hi < heldCacheEntries.length; hi++) {
+        resetModuleRunCaches(heldCacheEntries[hi].module);
+        heldCacheEntries[hi].busy = false;
+      }
+    }
   }
 
   if (budgetState && (budgetState.exceeded || unitBudgetExceedings.length > 0)) {
@@ -28302,6 +28344,25 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   const charScannerInitAccs = new Map();     // hdrBid -> Value[]
   const charScannerRegexes = new Map();      // hdrBid -> Value[]
   const charScannerBackVisited = new Set();  // hdrBid
+  const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  const isBoundedLoopLen = (lv) => !!(lv && (
+    (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= MAX_EXACT_ITERS) ||
+    (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
+      lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= MAX_EXACT_ITERS)) ||
+    (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
+      lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= MAX_EXACT_ITERS)
+  ));
+  let activeTombstoneBlockId = null;
+  const onTombstone = (idx) => {
+    const bid = activeTombstoneBlockId;
+    suspendedBlocks.delete(makeKey(bid, idx));
+    const oList = variantOutStates.get(bid);
+    if (oList && idx < oList.length) oList[idx] = null;
+    const fList = variantOutFrom.get(bid);
+    if (fList && idx < fList.length) fList[idx] = null;
+    const sList = variantConcreteStep.get(bid);
+    if (sList && idx < sList.length) sList[idx] = null;
+  };
 
 
   function enqueue(blockId, state, fromBlock) {
@@ -28418,7 +28479,6 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     let isExactFiniteForInStep = false;
     let exactLoopIdxReg = null;
     let exactLoopExceededBound = false;
-    const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
     if (!isBackEdge) {
       if (target && target._exactForInIdx && target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
         recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
@@ -28710,13 +28770,6 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }));
       }
     }
-    const isBoundedLoopLen = (lv) => !!(lv && (
-      (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= MAX_EXACT_ITERS) ||
-      (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
-        lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= MAX_EXACT_ITERS)) ||
-      (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
-        lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= MAX_EXACT_ITERS)
-    ));
     const extraNoMerge = loopNoMergeRegs.get(blockId);
     let blockNoMerge = noMergeRegs;
     if (extraNoMerge || exactLoopIdxReg) {
@@ -28958,15 +29011,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       variantWidenGen.set(blockId, wgList);
     }
     const isForwardInsert = !isWideningJoin && !latchJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
-    const onTombstone = (idx) => {
-      suspendedBlocks.delete(makeKey(blockId, idx));
-      const oList = variantOutStates.get(blockId);
-      if (oList && idx < oList.length) oList[idx] = null;
-      const fList = variantOutFrom.get(blockId);
-      if (fList && idx < fList.length) fList[idx] = null;
-      const sList = variantConcreteStep.get(blockId);
-      if (sList && idx < sList.length) sList[idx] = null;
-    };
+    activeTombstoneBlockId = blockId;
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),
@@ -28994,6 +29039,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       variantGenList: isForwardInsert ? wgList : null,
       onTombstone,
     });
+    activeTombstoneBlockId = null;
     if (!isForwardInsert && variantIdx >= 0) {
       if (isWideningJoin) {
         if (!wgList) { wgList = []; variantWidenGen.set(blockId, wgList); }
@@ -70958,6 +71004,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   // so streaming consumers never receive refuted dead-branch flows.
   for (const flow of ctx.taintFlows) {
     remapFlowLocations(flow, inlineOrigin);
+    flow.id = trace.taintFlows.length + 1;
     trace.taintFlows.push(flow);
   }
 
@@ -72034,12 +72081,34 @@ function extractCssImports(cssText) {
 const ES_MODULE_KW_RE = /(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/;
 const CJS_REQ_KW_RE = /(?:^|[^A-Za-z0-9_$])require(?![A-Za-z0-9_$])/;
 
-function scanStaticModuleSpecifiers(src, fn, opts) {
-  const specs = [];
-  const includeRequire = !!(opts && opts.includeRequire);
-  if (!src || (!ES_MODULE_KW_RE.test(src) && (!includeRequire || !CJS_REQ_KW_RE.test(src)))) {
-    return specs;
+function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
+  if (!src) return { specs: [], hasEsSyntax: false };
+  if (scanCache) {
+    const exactKey = (includeRequire ? 'R\0' : 'E\0') + fn;
+    const hit = scanCache.get(exactKey);
+    if (hit && hit.src === src) return hit;
+    if (!includeRequire) {
+      const reqHit = scanCache.get('R\0' + fn);
+      if (reqHit && reqHit.src === src) {
+        if (!reqHit.esOnly) {
+          reqHit.esOnly = {
+            src,
+            specs: reqHit.specs.filter(s => !s.isRequire),
+            hasEsSyntax: reqHit.hasEsSyntax,
+          };
+        }
+        return reqHit.esOnly;
+      }
+    }
   }
+  const hasEsKw = ES_MODULE_KW_RE.test(src);
+  if (!hasEsKw && (!includeRequire || !CJS_REQ_KW_RE.test(src))) {
+    const empty = { src, specs: [], hasEsSyntax: false };
+    if (scanCache) scanCache.set((includeRequire ? 'R\0' : 'E\0') + fn, empty);
+    return empty;
+  }
+  const specs = [];
+  let hasEsSyntax = false;
   const quoteAt = (pos) => (typeof pos === 'number' && src[pos] === "'" ? "'" : '"');
   const lex = createTokenStream(src, fn);
   let depth = 0;
@@ -72128,6 +72197,7 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
         tok = t;
         continue;
       }
+      if (t) hasEsSyntax = true;
       // Bare side-effect import: `import "spec"`.
       if (t && t.type.label === 'string' && typeof t.value === 'string') {
         specs.push({
@@ -72187,6 +72257,7 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
       continue;
     }
     if (depth === 0 && lbl === 'export' && prevLabel !== '.' && prevLabel !== '?.') {
+      hasEsSyntax = true;
       const startPos = tok.start;
       let t = lex.getToken();
       let clauseBrace = 0;
@@ -72233,14 +72304,22 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
     prevLabel = lbl;
     tok = lex.getToken();
   }
-  return specs;
+  const entry = { src, specs, hasEsSyntax };
+  if (scanCache) scanCache.set((includeRequire ? 'R\0' : 'E\0') + fn, entry);
+  return entry;
 }
 
-function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts) {
+function scanStaticModuleSpecifiers(src, fn, opts) {
+  const includeRequire = !!(opts && opts.includeRequire);
+  const scanCache = (opts && opts.scanCache) || null;
+  return scanFileModuleSyntax(src, fn, includeRequire, scanCache).specs;
+}
+
+function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts, scanCache) {
   if (!source || (source.indexOf('import') < 0 && source.indexOf('export') < 0)) return [];
   const deps = [];
   const seen = new Set();
-  const found = scanStaticModuleSpecifiers(source, filename);
+  const found = scanFileModuleSyntax(source, filename, false, scanCache).specs;
   for (let i = 0; i < found.length; i++) {
     const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap, resolveOpts);
     if (resolved && resolved !== filename && !seen.has(resolved)) {
@@ -72251,11 +72330,11 @@ function extractStaticModuleDeps(filename, source, workingFiles, importMap, reso
   return deps;
 }
 
-function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolveOpts) {
+function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolveOpts, scanCache) {
   if (!source || source.indexOf('require') < 0) return [];
   const deps = [];
   const seen = new Set();
-  const found = scanStaticModuleSpecifiers(source, filename, { includeRequire: true });
+  const found = scanFileModuleSyntax(source, filename, true, scanCache).specs;
   for (let i = 0; i < found.length; i++) {
     if (!found[i].isRequire) continue;
     const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap, resolveOpts);
@@ -72267,8 +72346,15 @@ function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolve
   return deps;
 }
 
-function hasTopLevelEsModuleSyntax(src, fn) {
+function hasTopLevelEsModuleSyntax(src, fn, scanCache) {
   if (!src || !ES_MODULE_KW_RE.test(src)) return false;
+  if (scanCache) {
+    const eHit = scanCache.get('E\0' + fn);
+    if (eHit && eHit.src === src) return eHit.hasEsSyntax;
+    const rHit = scanCache.get('R\0' + fn);
+    if (rHit && rHit.src === src) return rHit.hasEsSyntax;
+    return scanFileModuleSyntax(src, fn, false, scanCache).hasEsSyntax;
+  }
   const lex = createTokenStream(src, fn);
   let depth = 0;
   let prevLabel = null;
@@ -72303,11 +72389,11 @@ function hasTopLevelEsModuleSyntax(src, fn) {
   return false;
 }
 
-function isEsModuleSource(filename, source, options) {
+function isEsModuleSource(filename, source, options, scanCache) {
   if (options && options.sourceType === 'module') return true;
   if (/\.mjs$/i.test(filename)) return true;
   if (/\.cjs$/i.test(filename)) return false;
-  return hasTopLevelEsModuleSyntax(source, filename);
+  return hasTopLevelEsModuleSyntax(source, filename, scanCache);
 }
 
 const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
@@ -72650,7 +72736,8 @@ function buildWalkUnits(
   htmlModuleGroups,
   htmlDomIndicesByFile,
   htmlImportMapsByFile,
-  fallbackHtmlDomIndex
+  fallbackHtmlDomIndex,
+  scanCache
 ) {
   // Assemble the list of walk units. Each unit is either a single
   // file (`order: null`) or an ordered shared-scope bundle
@@ -72704,7 +72791,7 @@ function buildWalkUnits(
       const projDepMap = new Map();
       let hasEsEdge = false;
       for (const fn of expandedOrder) {
-        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, projImportMap, esmResolveOpts)
+        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, projImportMap, esmResolveOpts, scanCache)
           .filter(d => projSet.has(d));
         if (deps.length > 0) {
           projDepMap.set(fn, deps);
@@ -72712,7 +72799,7 @@ function buildWalkUnits(
         }
       }
       if (isNodePlatform && !hasHtmlGroup && !hasEsEdge &&
-          !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options))) {
+          !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options, scanCache))) {
         // Pull in transitive local & node_modules `require()` targets so passing only
         // the entry file(s) in `options.project` still links all CommonJS dependencies.
         const cjsOrder = expandedOrder.slice();
@@ -72721,7 +72808,7 @@ function buildWalkUnits(
         const q = cjsOrder.slice();
         while (q.length > 0) {
           const cur = q.shift();
-          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, projImportMap, cjsResolveOpts);
+          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, projImportMap, cjsResolveOpts, scanCache);
           for (let di = 0; di < deps.length; di++) {
             const d = deps[di];
             requiredByOther.add(d);
@@ -72800,7 +72887,7 @@ function buildWalkUnits(
       while (q.length > 0) {
         const cur = q.shift();
         reachable.push(cur);
-        const deps = extractStaticModuleDeps(cur, workingFiles[cur], workingFiles, docIm, esmResolveOpts);
+        const deps = extractStaticModuleDeps(cur, workingFiles[cur], workingFiles, docIm, esmResolveOpts, scanCache);
         if (deps.length > 0) {
           docDepMap.set(cur, deps);
           for (let di = 0; di < deps.length; di++) {
@@ -72836,7 +72923,7 @@ function buildWalkUnits(
   const esNodes = new Set();
   for (const fn of Object.keys(workingFiles)) {
     if (groupedSynths.has(fn)) continue;
-    const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts);
+    const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts, scanCache);
     if (deps.length > 0) {
       const filteredDeps = deps.filter(d => !groupedSynths.has(d));
       if (filteredDeps.length > 0) {
@@ -72878,7 +72965,7 @@ function buildWalkUnits(
       let cjsFiles = null;
       let esmImportedCjs = null;
       if (isNodePlatform) {
-        const directCjs = ordered.filter(m => !isEsModuleSource(m, workingFiles[m], options));
+        const directCjs = ordered.filter(m => !isEsModuleSource(m, workingFiles[m], options, scanCache));
         if (directCjs.length > 0) {
           esmImportedCjs = directCjs.slice();
           const allCjs = directCjs.slice();
@@ -72887,10 +72974,10 @@ function buildWalkUnits(
           const q = directCjs.slice();
           while (q.length > 0) {
             const cur = q.shift();
-            const cdeps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts);
+            const cdeps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts, scanCache);
             for (let di = 0; di < cdeps.length; di++) {
               const d = cdeps[di];
-              if (groupedSynths.has(d) || isEsModuleSource(d, workingFiles[d], options)) continue;
+              if (groupedSynths.has(d) || isEsModuleSource(d, workingFiles[d], options, scanCache)) continue;
               if (!allCjsSet.has(d)) {
                 allCjsSet.add(d);
                 allCjs.push(d);
@@ -72925,7 +73012,7 @@ function buildWalkUnits(
     for (let i = 0; i < allWorkingKeys.length; i++) {
       const fn = allWorkingKeys[i];
       if (groupedSynths.has(fn)) continue;
-      if (isEsModuleSource(fn, workingFiles[fn], options)) continue;
+      if (isEsModuleSource(fn, workingFiles[fn], options, scanCache)) continue;
       cjsCandidates.push(fn);
       cjsCandidateSet.add(fn);
     }
@@ -72933,7 +73020,7 @@ function buildWalkUnits(
     const cjsUndir = new Map();
     for (let i = 0; i < cjsCandidates.length; i++) {
       const fn = cjsCandidates[i];
-      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap, cjsResolveOpts)
+      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap, cjsResolveOpts, scanCache)
         .filter(d => cjsCandidateSet.has(d));
       cjsDeps.set(fn, deps);
       if (!cjsUndir.has(fn)) cjsUndir.set(fn, new Set());
@@ -72993,7 +73080,7 @@ function buildWalkUnits(
     walkUnits.push({
       name: fn,
       order: null,
-      isEsModuleGroup: isNodePlatform && isEsModuleSource(fn, workingFiles[fn], options),
+      isEsModuleGroup: isNodePlatform && isEsModuleSource(fn, workingFiles[fn], options, scanCache),
     });
   }
   return walkUnits;
@@ -73130,6 +73217,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       continue;
     }
     const htmlSource = files[filename];
+    const htmlLineStarts = buildHtmlLineStarts(htmlSource);
     if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
     if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
@@ -73169,7 +73257,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       if (t.ignored || t.inert) continue;
       // Sites inside a srcdoc document are reported at its <iframe> tag.
       const siteTok = doc.host || t;
-      const linesBeforeTag = countNewlines(htmlSource, 0, siteTok.start || 0);
+      const linesBeforeTag = htmlPosToLineCol(htmlLineStarts, siteTok.start || 0).line - 1;
       if (t.tagName === 'base' && !t.ns && doc.baseHref === null) {
         const hrefAttr = t.attrs.find(a => a.name === 'href');
         if (hrefAttr) doc.baseHref = String(hrefAttr.value);
@@ -73337,7 +73425,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
           continue;
         }
         if (bodyStart >= 0 && (doc.host ? body.trim().length > 0 : body.length > 0)) {
-          const linesBeforeBody = doc.host ? linesBeforeTag : countNewlines(htmlSource, 0, bodyStart);
+          const linesBeforeBody = doc.host ? linesBeforeTag : (htmlPosToLineCol(htmlLineStarts, bodyStart).line - 1);
           const colBeforeBody = doc.host
             ? 0
             : (bodyStart - (bodyStart > 0 ? (htmlSource.lastIndexOf('\n', bodyStart - 1) + 1) : 0));
@@ -73505,6 +73593,7 @@ function prepareSyncUnits(inputOrTrace, options) {
   const local = extractLocalSources(files, opts, null, null, null);
   finalizeHtmlScriptGroups(local.htmlScriptGroups, null);
   finalizeHtmlScriptGroups(local.htmlModuleGroups, null);
+  const syncScanCache = new Map();
   const walkUnits = buildWalkUnits(
     local.workingFiles,
     local.htmlScriptGroups,
@@ -73515,7 +73604,8 @@ function prepareSyncUnits(inputOrTrace, options) {
     local.htmlModuleGroups,
     null,
     local.htmlImportMapsByFile,
-    null
+    null,
+    syncScanCache
   );
   return buildSourceUnits(
     walkUnits, local.workingFiles, local.inlineOrigin, local.inlineModuleFiles, null, opts
@@ -73771,6 +73861,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // deterministic discovery order) so transitive imports/requires are traced
   // without serializing network round-trips (cycles terminate via `scannedModuleFiles`).
   const isNodePlatform = !!(options && options.platform === 'node');
+  const moduleScanCache = new Map();
   const resolvedSpecifiers = new Map();
   let hasJsonFiles = !!local.hasJsonFiles;
   const externalImportSites = new Set();
@@ -73794,7 +73885,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
       const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
       if (!hasEsKw && !hasReqKw) continue;
-      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform });
+      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform, scanCache: moduleScanCache });
       for (let si = 0; si < foundSpecs.length; si++) {
         const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
         if (!spec || isDynamic) continue;
@@ -73961,7 +74052,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     htmlModuleGroups,
     htmlDomIndicesByFile,
     htmlImportMapsByFile,
-    htmlDomIndex
+    htmlDomIndex,
+    moduleScanCache
   );
 
   // Build normalized analyzed JS unit descriptors once on `trace.units` so
@@ -73988,6 +74080,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     externalImportSites,
     walkUnits,
     importMap,
+    moduleScanCache,
   };
 }
 
@@ -74289,11 +74382,11 @@ function pruneUnreachableHeapCells(heap, rootRegs, callbacks, extraRoots) {
   return D.overlayMergeMap(D.createState().heap, liveMap);
 }
 
-function computeUnitRootFiles(unit, workingFiles, importMap, resolveOpts) {
+function computeUnitRootFiles(unit, workingFiles, importMap, resolveOpts, moduleScanCache) {
   if (!unit.order || !unit.isEsModuleGroup) return null;
   const imported = new Set();
   for (const f of unit.order) {
-    for (const dep of extractStaticModuleDeps(f, workingFiles[f], workingFiles, importMap, resolveOpts)) imported.add(dep);
+    for (const dep of extractStaticModuleDeps(f, workingFiles[f], workingFiles, importMap, resolveOpts, moduleScanCache)) imported.add(dep);
   }
   return new Set(unit.order.filter(f => !imported.has(f)));
 }
@@ -92715,47 +92808,54 @@ function createInterproc(deps) {
         }
       }
       if (canonToVid.length > 0) {
-        entryCanonToVid = canonToVid;
-        if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
-        const nThis = remapValIdInVal(thisValue, vidToCanon, null);
-        if (nThis !== thisValue) thisValue = nThis;
-        if (effArgsForCall && effArgsForCall.length > 0) {
-          let nextEA = null;
-          for (let ai = 0; ai < effArgsForCall.length; ai++) {
-            if (isArgDeadForRec(ai)) continue;
-            const nv = remapValIdInVal(effArgsForCall[ai], vidToCanon, null);
-            if (nv !== effArgsForCall[ai]) {
-              if (!nextEA) nextEA = effArgsForCall.slice();
-              nextEA[ai] = nv;
+        let needsVidRemap = false;
+        for (let vi = 0; vi < canonToVid.length; vi++) {
+          if (canonToVid[vi] !== '$v' + vi) { needsVidRemap = true; break; }
+        }
+        if (needsVidRemap) {
+          entryCanonToVid = canonToVid;
+          if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
+          const entryValMemo = new Map();
+          const nThis = remapValIdInVal(thisValue, vidToCanon, null, entryValMemo);
+          if (nThis !== thisValue) thisValue = nThis;
+          if (effArgsForCall && effArgsForCall.length > 0) {
+            let nextEA = null;
+            for (let ai = 0; ai < effArgsForCall.length; ai++) {
+              if (isArgDeadForRec(ai)) continue;
+              const nv = remapValIdInVal(effArgsForCall[ai], vidToCanon, null, entryValMemo);
+              if (nv !== effArgsForCall[ai]) {
+                if (!nextEA) nextEA = effArgsForCall.slice();
+                nextEA[ai] = nv;
+              }
+            }
+            if (nextEA) {
+              if (effArgsForCall === effectiveArgs) effectiveArgs = nextEA;
+              effArgsForCall = nextEA;
             }
           }
-          if (nextEA) {
-            if (effArgsForCall === effectiveArgs) effectiveArgs = nextEA;
-            effArgsForCall = nextEA;
+          if (closureCaptures && closureCaptures.length > 0) {
+            let nextCC = null;
+            for (let ci = 0; ci < closureCaptures.length; ci++) {
+              const cap = closureCaptures[ci];
+              if (!cap || !cap.value) continue;
+              const nv = remapValIdInVal(cap.value, vidToCanon, null, entryValMemo);
+              if (nv !== cap.value) {
+                if (!nextCC) nextCC = closureCaptures.slice();
+                nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+              }
+            }
+            if (nextCC) closureCaptures = nextCC;
           }
-        }
-        if (closureCaptures && closureCaptures.length > 0) {
-          let nextCC = null;
-          for (let ci = 0; ci < closureCaptures.length; ci++) {
-            const cap = closureCaptures[ci];
-            if (!cap || !cap.value) continue;
-            const nv = remapValIdInVal(cap.value, vidToCanon, null);
-            if (nv !== cap.value) {
-              if (!nextCC) nextCC = closureCaptures.slice();
-              nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+          if (calleeInit.regs) {
+            for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
+              const nv = remapValIdInVal(rv, vidToCanon, null, entryValMemo);
+              if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
             }
           }
-          if (nextCC) closureCaptures = nextCC;
-        }
-        if (calleeInit.regs) {
-          for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
-            const nv = remapValIdInVal(rv, vidToCanon, null);
-            if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
+          if (vidDeltaKeys.length > 0) {
+            const nextH = remapValIdInHeapKeys(rawInitH, vidDeltaKeys, vidToCanon, null, null, entryValMemo);
+            if (nextH !== rawInitH) calleeInit = D.withHeap(calleeInit, nextH);
           }
-        }
-        if (vidDeltaKeys.length > 0) {
-          const nextH = remapValIdInHeapKeys(rawInitH, vidDeltaKeys, vidToCanon, null);
-          if (nextH !== rawInitH) calleeInit = D.withHeap(calleeInit, nextH);
         }
       }
     }
@@ -124094,49 +124194,56 @@ function createCtorChain(deps, helpers) {
           }
         }
         if (canonToVid.length > 0) {
-          entryCanonToVid = canonToVid;
-          if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
-          const nThis = remapValIdInVal(curThisRef, vidToCanon, null);
-          if (nThis !== curThisRef) curThisRef = nThis;
-          if (curNewTarget) {
-            const nNt = remapValIdInVal(curNewTarget, vidToCanon, null);
-            if (nNt !== curNewTarget) curNewTarget = nNt;
+          let needsVidRemap = false;
+          for (let vi = 0; vi < canonToVid.length; vi++) {
+            if (canonToVid[vi] !== '$v' + vi) { needsVidRemap = true; break; }
           }
-          if (curEffectiveArgs && curEffectiveArgs.length > 0) {
-            let nextEA = null;
-            for (let ai = 0; ai < curEffectiveArgs.length; ai++) {
-              const nv = remapValIdInVal(curEffectiveArgs[ai], vidToCanon, null);
-              if (nv !== curEffectiveArgs[ai]) {
-                if (!nextEA) nextEA = curEffectiveArgs.slice();
-                nextEA[ai] = nv;
+          if (needsVidRemap) {
+            entryCanonToVid = canonToVid;
+            if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
+            const entryValMemo = new Map();
+            const nThis = remapValIdInVal(curThisRef, vidToCanon, null, entryValMemo);
+            if (nThis !== curThisRef) curThisRef = nThis;
+            if (curNewTarget) {
+              const nNt = remapValIdInVal(curNewTarget, vidToCanon, null, entryValMemo);
+              if (nNt !== curNewTarget) curNewTarget = nNt;
+            }
+            if (curEffectiveArgs && curEffectiveArgs.length > 0) {
+              let nextEA = null;
+              for (let ai = 0; ai < curEffectiveArgs.length; ai++) {
+                const nv = remapValIdInVal(curEffectiveArgs[ai], vidToCanon, null, entryValMemo);
+                if (nv !== curEffectiveArgs[ai]) {
+                  if (!nextEA) nextEA = curEffectiveArgs.slice();
+                  nextEA[ai] = nv;
+                }
+              }
+              if (nextEA) curEffectiveArgs = nextEA;
+            }
+            if (closureCaptures && closureCaptures.length > 0) {
+              let nextCC = null;
+              for (let ci = 0; ci < closureCaptures.length; ci++) {
+                const cap = closureCaptures[ci];
+                if (!cap || !cap.value) continue;
+                const nv = remapValIdInVal(cap.value, vidToCanon, null, entryValMemo);
+                if (nv !== cap.value) {
+                  if (!nextCC) nextCC = closureCaptures.slice();
+                  nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+                }
+              }
+              if (nextCC) closureCaptures = nextCC;
+            }
+            if (calleeInit.regs) {
+              for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
+                const nv = remapValIdInVal(rv, vidToCanon, null, entryValMemo);
+                if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
               }
             }
-            if (nextEA) curEffectiveArgs = nextEA;
-          }
-          if (closureCaptures && closureCaptures.length > 0) {
-            let nextCC = null;
-            for (let ci = 0; ci < closureCaptures.length; ci++) {
-              const cap = closureCaptures[ci];
-              if (!cap || !cap.value) continue;
-              const nv = remapValIdInVal(cap.value, vidToCanon, null);
-              if (nv !== cap.value) {
-                if (!nextCC) nextCC = closureCaptures.slice();
-                nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+            if (vidDeltaKeys.length > 0) {
+              const nH = remapValIdInHeapKeys(rawPreCtorHeap, vidDeltaKeys, vidToCanon, null, null, entryValMemo);
+              if (nH !== rawPreCtorHeap) {
+                rawPreCtorHeap = nH;
+                calleeInit = D.withHeap(calleeInit, nH);
               }
-            }
-            if (nextCC) closureCaptures = nextCC;
-          }
-          if (calleeInit.regs) {
-            for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
-              const nv = remapValIdInVal(rv, vidToCanon, null);
-              if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
-            }
-          }
-          if (vidDeltaKeys.length > 0) {
-            const nH = remapValIdInHeapKeys(rawPreCtorHeap, vidDeltaKeys, vidToCanon, null);
-            if (nH !== rawPreCtorHeap) {
-              rawPreCtorHeap = nH;
-              calleeInit = D.withHeap(calleeInit, nH);
             }
           }
         }
@@ -136154,7 +136261,7 @@ const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
 const { effectSummaryOf } = require('../effects.js');
 const { getFunctionById } = require('../primitives.js');
-const { buildDefs, computeBlockLiveIn } = require('../../worklist/liveness.js');
+const { buildDefs } = require('../../worklist/liveness.js');
 
 // Static CFG parameter-usage reachability: given incoming arguments for a
 // callee without `arguments` / direct `eval` / rest parameter, compute a sound
@@ -136170,24 +136277,80 @@ function getStaticParamReachInfo(fn, capturedKeys) {
     fn._staticParamReachInfo = null;
     return null;
   }
-  const defs = buildDefs(fn);
-  if (!fn._blockBodyUse || !fn._blockPhis) {
-    computeBlockLiveIn(fn, defs);
-  }
+  const cfg = fn.cfg;
   const nParams = fn.params.length;
+  const useBitmask = nParams <= 30;
+  const allParamsMask = useBitmask ? ((1 << nParams) - 1) : 0;
   const paramRegToIdx = new Map();
   for (let pi = 0; pi < nParams; pi++) {
     const pr = fn.params[pi];
     if (typeof pr === 'string') paramRegToIdx.set(pr, pi);
   }
+  const numBlocks = cfg.blocks.size;
+  if (numBlocks === 0) {
+    fn._staticParamReachInfo = null;
+    return null;
+  }
+  const defs = buildDefs(fn);
+
+  const bidList = new Array(numBlocks);
+  const bidToIdx = new Map();
+  let bSeq = 0;
+  for (const [bid] of cfg.blocks) {
+    bidList[bSeq] = bid;
+    bidToIdx.set(bid, bSeq++);
+  }
+  const entryIdx = bidToIdx.get(cfg.entry);
+  if (entryIdx === undefined) {
+    fn._staticParamReachInfo = null;
+    return null;
+  }
+
+  // Pass 1: def counts and hoisted parameter captures across blocks (matches
+  // `liveness.js` capture-reachability rules without running backward liveness).
   const defCounts = new Map();
-  for (const [, block] of fn.cfg.blocks) {
+  const hoistedParamBits = useBitmask ? { mask: 0 } : null;
+  const hoistedParamIdxs = [];
+  const hoistedParamSeen = useBitmask ? null : new Uint8Array(nParams);
+  const markHoistedParam = (r) => {
+    const pi = paramRegToIdx.get(r);
+    if (pi === undefined) return;
+    if (useBitmask) {
+      hoistedParamBits.mask |= (1 << pi);
+    } else if (!hoistedParamSeen[pi]) {
+      hoistedParamSeen[pi] = 1;
+      hoistedParamIdxs.push(pi);
+    }
+  };
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const block = cfg.blocks.get(bidList[bi]);
     const ins = block.instructions;
+    let seenDefInBlock = null;
     for (let ii = 0; ii < ins.length; ii++) {
-      const d = ins[ii].dest;
-      if (d != null) defCounts.set(d, (defCounts.get(d) || 0) + 1);
+      const instr = ins[ii];
+      if (instr.op === OP.FUNC && instr.captures) {
+        for (let ci = 0; ci < instr.captures.length; ci++) {
+          const c = instr.captures[ci];
+          if (!c) continue;
+          if (typeof c.outerReg === 'string' && (!c.slotKey || !(seenDefInBlock && seenDefInBlock.has(c.outerReg)))) {
+            markHoistedParam(c.outerReg);
+          }
+          if (typeof c.finalOuterReg === 'string' && c.finalOuterReg !== c.outerReg) {
+            markHoistedParam(c.finalOuterReg);
+          }
+        }
+      }
+      const d = instr.dest;
+      if (d != null) {
+        defCounts.set(d, (defCounts.get(d) || 0) + 1);
+        if (paramRegToIdx.has(d)) {
+          if (!seenDefInBlock) seenDefInBlock = new Set();
+          seenDefInBlock.add(d);
+        }
+      }
     }
   }
+  const hasHoistedParams = useBitmask ? (hoistedParamBits.mask !== 0) : (hoistedParamIdxs.length > 0);
   const reassigned = new Uint8Array(nParams);
   for (let pi = 0; pi < nParams; pi++) {
     if ((defCounts.get(fn.params[pi]) || 0) > 0) reassigned[pi] = 1;
@@ -136203,13 +136366,302 @@ function getStaticParamReachInfo(fn, capturedKeys) {
     }
   }
   const alwaysUsed = new Uint8Array(nParams);
+  let alwaysUsedMask = 0;
   if (fn._finalSlotRegs) {
     for (const sk in fn._finalSlotRegs) {
       if (capturedKeys && !capturedKeys.has(sk)) continue;
       const pi = paramRegToIdx.get(fn._finalSlotRegs[sk]);
-      if (pi !== undefined) alwaysUsed[pi] = 1;
+      if (pi !== undefined) {
+        alwaysUsed[pi] = 1;
+        if (useBitmask) alwaysUsedMask |= (1 << pi);
+      }
     }
   }
+
+  // Pass 2: direct per-block parameter use extraction + integer-indexed CFG.
+  const blockParamMask = useBitmask ? new Uint32Array(numBlocks) : null;
+  const blockParamList = useBitmask ? null : new Array(numBlocks);
+  const succIdxArr = new Array(numBlocks);
+  // Sparse edge-triggered PHI param uses: indexed by predecessor block index,
+  // flat triples `[targetIdx, paramIdx, ...]` (only populated for PHIs whose
+  // incoming operand is directly a formal parameter register).
+  let phiUsesByPred = null;
+  const lbParamCache = new Map();
+  const getLbParamList = (lb) => {
+    let list = lbParamCache.get(lb);
+    if (list !== undefined) return list;
+    list = null;
+    for (const k in lb) {
+      const r = lb[k];
+      if (typeof r !== 'string') continue;
+      const pi = paramRegToIdx.get(r);
+      if (pi !== undefined) {
+        if (!list) list = [pi];
+        else list.push(pi);
+      }
+    }
+    lbParamCache.set(lb, list);
+    return list;
+  };
+
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const bid = bidList[bi];
+    const block = cfg.blocks.get(bid);
+    let mask = 0;
+    let pList = null;
+    let pSeen = null;
+    let defParams = null;
+    const addParamUse = (r) => {
+      if (typeof r !== 'string') return;
+      const pi = paramRegToIdx.get(r);
+      if (pi === undefined) return;
+      if (defParams && defParams.has(r)) return;
+      if (useBitmask) {
+        mask |= (1 << pi);
+      } else {
+        if (!pSeen) { pSeen = new Uint8Array(nParams); pList = []; }
+        if (!pSeen[pi]) { pSeen[pi] = 1; pList.push(pi); }
+      }
+    };
+    const addParamIdx = (pi) => {
+      const r = fn.params[pi];
+      if (defParams && defParams.has(r)) return;
+      if (useBitmask) {
+        mask |= (1 << pi);
+      } else {
+        if (!pSeen) { pSeen = new Uint8Array(nParams); pList = []; }
+        if (!pSeen[pi]) { pSeen[pi] = 1; pList.push(pi); }
+      }
+    };
+    let addedHoisted = !hasHoistedParams;
+    const markHoisted = () => {
+      if (addedHoisted) return;
+      addedHoisted = true;
+      if (useBitmask) {
+        if (!defParams) {
+          mask |= hoistedParamBits.mask;
+        } else {
+          let hm = hoistedParamBits.mask;
+          while (hm !== 0) {
+            const lsb = hm & -hm;
+            const pi = 31 - Math.clz32(lsb);
+            if (!defParams.has(fn.params[pi])) mask |= lsb;
+            hm ^= lsb;
+          }
+        }
+      } else {
+        for (let hi = 0; hi < hoistedParamIdxs.length; hi++) addParamIdx(hoistedParamIdxs[hi]);
+      }
+    };
+    let seenLb = null;
+    const scanLiveBindings = (lb) => {
+      if (!lb) return;
+      if (seenLb) {
+        if (seenLb.has(lb)) return;
+      } else {
+        seenLb = new Set();
+      }
+      seenLb.add(lb);
+      const lp = getLbParamList(lb);
+      if (lp) {
+        for (let li = 0; li < lp.length; li++) addParamIdx(lp[li]);
+      }
+    };
+
+    const ins = block.instructions;
+    for (let ii = 0; ii < ins.length; ii++) {
+      const instr = ins[ii];
+      if (instr.op === OP.PHI) {
+        const incList = instr.incoming;
+        if (incList) {
+          for (let ji = 0; ji < incList.length; ji++) {
+            const inc = incList[ji];
+            if (!inc || inc.pred == null || typeof inc.value !== 'string') continue;
+            const pi = paramRegToIdx.get(inc.value);
+            if (pi === undefined) continue;
+            const predIdx = bidToIdx.get(inc.pred);
+            if (predIdx === undefined) continue;
+            if (!phiUsesByPred) phiUsesByPred = new Array(numBlocks);
+            let arr = phiUsesByPred[predIdx];
+            if (!arr) { arr = []; phiUsesByPred[predIdx] = arr; }
+            arr.push(bi, pi);
+          }
+        }
+        continue;
+      }
+      switch (instr.op) {
+        case OP.YIELD:
+          addParamUse(instr.value);
+          break;
+        case OP.COPY:
+          addParamUse(instr.src);
+          break;
+        case OP.BIN_OP:
+          addParamUse(instr.left);
+          addParamUse(instr.right);
+          break;
+        case OP.UN_OP:
+          addParamUse(instr.operand);
+          break;
+        case OP.GET_PROP:
+          addParamUse(instr.object);
+          addParamUse(instr.superFallbackThis);
+          markHoisted();
+          break;
+        case OP.GET_INDEX:
+          addParamUse(instr.object);
+          addParamUse(instr.key);
+          addParamUse(instr.superFallbackThis);
+          markHoisted();
+          break;
+        case OP.SET_PROP:
+          addParamUse(instr.object);
+          addParamUse(instr.value);
+          markHoisted();
+          break;
+        case OP.SET_INDEX:
+          addParamUse(instr.object);
+          addParamUse(instr.key);
+          addParamUse(instr.value);
+          markHoisted();
+          break;
+        case OP.SET_GLOBAL:
+          addParamUse(instr.value);
+          break;
+        case OP.DELETE_PROP:
+          addParamUse(instr.object);
+          markHoisted();
+          break;
+        case OP.DELETE_INDEX:
+          addParamUse(instr.object);
+          addParamUse(instr.key);
+          markHoisted();
+          break;
+        case OP.ALLOC:
+          if (instr.entries) {
+            for (let ei = 0; ei < instr.entries.length; ei++) {
+              const e = instr.entries[ei];
+              addParamUse(e.valReg); addParamUse(e.keyReg); addParamUse(e.reg);
+            }
+          }
+          if (instr.fields) {
+            for (let fi = 0; fi < instr.fields.length; fi++) {
+              const pair = instr.fields[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.getters) {
+            for (let fi = 0; fi < instr.getters.length; fi++) {
+              const pair = instr.getters[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.setters) {
+            for (let fi = 0; fi < instr.setters.length; fi++) {
+              const pair = instr.setters[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.meta) {
+            for (let fi = 0; fi < instr.meta.length; fi++) {
+              const pair = instr.meta[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.spreads) {
+            for (let si = 0; si < instr.spreads.length; si++) {
+              const sp = instr.spreads[si];
+              if (typeof sp === 'string') addParamUse(sp);
+              else if (sp && sp.reg) addParamUse(sp.reg);
+            }
+          }
+          if (instr.computed) {
+            for (let ci = 0; ci < instr.computed.length; ci++) {
+              addParamUse(instr.computed[ci].keyReg);
+              addParamUse(instr.computed[ci].valReg);
+            }
+          }
+          addParamUse(instr.restSource);
+          break;
+        case OP.FUNC:
+          if (instr.captures) {
+            for (let ci = 0; ci < instr.captures.length; ci++) {
+              const c = instr.captures[ci];
+              if (c) { addParamUse(c.outerReg); addParamUse(c.finalOuterReg); }
+            }
+          }
+          break;
+        case OP.CALL:
+          addParamUse(instr.callee);
+          addParamUse(instr.thisArg);
+          if (instr.args) for (let ai = 0; ai < instr.args.length; ai++) addParamUse(instr.args[ai]);
+          if (instr.liveBindings) scanLiveBindings(instr.liveBindings);
+          markHoisted();
+          break;
+        case OP.NEW:
+          addParamUse(instr.ctor);
+          if (instr.args) for (let ai = 0; ai < instr.args.length; ai++) addParamUse(instr.args[ai]);
+          if (instr.liveBindings) scanLiveBindings(instr.liveBindings);
+          markHoisted();
+          break;
+        case OP.CAST:
+          addParamUse(instr.source);
+          addParamUse(instr.catchFallbackReg);
+          break;
+        case OP.OPAQUE:
+          addParamUse(instr.catchFallbackReg);
+          addParamUse(instr.savedThrowReg);
+          addParamUse(instr.savedDefReg);
+          break;
+        default:
+          break;
+      }
+      if (instr.dest != null && paramRegToIdx.has(instr.dest)) {
+        if (!defParams) defParams = new Set();
+        defParams.add(instr.dest);
+      }
+    }
+    const term = block.terminator;
+    if (term) {
+      if (term.op === OP.THROW) {
+        addParamUse(term.value);
+      } else if (term.op === OP.RETURN) {
+        addParamUse(term.value);
+        if (term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) addParamUse(term.exitSlotCopies[ci][1]);
+        }
+      } else if (term.op === OP.BRANCH) {
+        addParamUse(term.cond);
+      }
+    }
+    if (bid === cfg.exit && fn._exitSlotFallbackCopies) {
+      for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+        addParamUse(fn._exitSlotFallbackCopies[ci][1]);
+      }
+    }
+    if (useBitmask) blockParamMask[bi] = mask;
+    else blockParamList[bi] = pList;
+
+    const succs = block.succs;
+    if (succs && succs.length > 0) {
+      const sArr = [];
+      for (let si = 0; si < succs.length; si++) {
+        const sIdx = bidToIdx.get(succs[si]);
+        if (sIdx !== undefined) sArr.push(sIdx);
+      }
+      succIdxArr[bi] = sArr.length > 0 ? sArr : null;
+    } else {
+      succIdxArr[bi] = null;
+    }
+  }
+
+  // Fast exit: if entry block + alwaysUsed already reads every parameter,
+  // no branch outcome can ever render any parameter unused.
+  if (useBitmask && ((alwaysUsedMask | blockParamMask[entryIdx]) === allParamsMask)) {
+    fn._staticParamReachInfo = null;
+    return null;
+  }
+
   const resolveInputReg = (startReg) => {
     let cur = startReg;
     for (let depth = 0; depth < 6 && typeof cur === 'string'; depth++) {
@@ -136243,8 +136695,11 @@ function getStaticParamReachInfo(fn, capturedKeys) {
     return null;
   };
   const branchDeps = [];
-  const bidToBranchIdx = new Map();
-  for (const [bid, block] of fn.cfg.blocks) {
+  const blockBranchIdx = new Int32Array(numBlocks);
+  blockBranchIdx.fill(-1);
+  let branchTargets = null;
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const block = cfg.blocks.get(bidList[bi]);
     const term = block.terminator;
     if (!term || term.op !== OP.BRANCH || typeof term.cond !== 'string') continue;
     if (term.trueTarget === term.falseTarget) continue;
@@ -136284,20 +136739,140 @@ function getStaticParamReachInfo(fn, capturedKeys) {
       break;
     }
     if (dep) {
-      bidToBranchIdx.set(bid, branchDeps.length);
+      const dIdx = branchDeps.length;
+      blockBranchIdx[bi] = dIdx;
       branchDeps.push(dep);
+      if (!branchTargets) branchTargets = [];
+      const tIdx = bidToIdx.get(term.trueTarget);
+      const fIdx = bidToIdx.get(term.falseTarget);
+      branchTargets.push(tIdx !== undefined ? tIdx : -1, fIdx !== undefined ? fIdx : -1);
     }
   }
   const info = {
     nParams,
-    paramRegToIdx,
+    useBitmask,
+    allParamsMask,
+    numBlocks,
+    entryIdx,
     alwaysUsed,
+    alwaysUsedMask,
+    blockParamMask,
+    blockParamList,
+    succIdxArr,
+    phiUsesByPred,
     branchDeps,
-    bidToBranchIdx,
-    cache: new Map(),
+    blockBranchIdx,
+    branchTargets,
+    constComputed: false,
+    constResult: null,
+    cache: null,
   };
+  if (branchDeps.length === 0) {
+    const res = runStaticParamReachBfs(info, '');
+    if (res === null) {
+      fn._staticParamReachInfo = null;
+      return null;
+    }
+    info.constComputed = true;
+    info.constResult = res;
+  } else {
+    info.cache = new Map();
+  }
   fn._staticParamReachInfo = info;
   return info;
+}
+
+function runStaticParamReachBfs(info, key) {
+  const {
+    nParams, useBitmask, allParamsMask, numBlocks, entryIdx,
+    alwaysUsed, alwaysUsedMask, blockParamMask, blockParamList,
+    succIdxArr, phiUsesByPred, branchDeps, blockBranchIdx, branchTargets,
+  } = info;
+  const visited = new Uint8Array(numBlocks);
+  const queue = new Int32Array(numBlocks);
+  let qHead = 0;
+  let qTail = 0;
+  visited[entryIdx] = 1;
+  queue[qTail++] = entryIdx;
+  let usedMask = alwaysUsedMask;
+  const used = useBitmask ? null : new Uint8Array(alwaysUsed);
+  let usedCount = 0;
+  if (!useBitmask) {
+    for (let pi = 0; pi < nParams; pi++) if (used[pi]) usedCount++;
+  }
+  while (qHead < qTail) {
+    const bi = queue[qHead++];
+    if (useBitmask) {
+      usedMask |= blockParamMask[bi];
+      if (usedMask === allParamsMask) return null;
+    } else {
+      const pl = blockParamList[bi];
+      if (pl) {
+        for (let i = 0; i < pl.length; i++) {
+          const pi = pl[i];
+          if (!used[pi]) { used[pi] = 1; usedCount++; }
+        }
+        if (usedCount === nParams) return null;
+      }
+    }
+    let deadIdx = -1;
+    const bIdx = blockBranchIdx[bi];
+    if (bIdx >= 0 && key.charCodeAt(bIdx) !== 63) { // '?'
+      const taken = key.charCodeAt(bIdx) === 49; // '1'
+      const tIdx = branchTargets[bIdx * 2];
+      const fIdx = branchTargets[bIdx * 2 + 1];
+      const liveTarget = taken ? tIdx : fIdx;
+      const candDead = taken ? fIdx : tIdx;
+      if (candDead !== liveTarget) {
+        deadIdx = candDead;
+        const dep = branchDeps[bIdx];
+        if (!dep.isCap) {
+          if (useBitmask) {
+            usedMask |= (1 << dep.pi);
+            if (usedMask === allParamsMask) return null;
+          } else if (!used[dep.pi]) {
+            used[dep.pi] = 1;
+            if (++usedCount === nParams) return null;
+          }
+        }
+      }
+    }
+    const succs = succIdxArr[bi];
+    if (succs) {
+      const phiList = phiUsesByPred ? phiUsesByPred[bi] : null;
+      for (let si = 0; si < succs.length; si++) {
+        const sIdx = succs[si];
+        if (sIdx === deadIdx) continue;
+        if (phiList) {
+          for (let fi = 0; fi < phiList.length; fi += 2) {
+            if (phiList[fi] === sIdx) {
+              const pi = phiList[fi + 1];
+              if (useBitmask) {
+                usedMask |= (1 << pi);
+                if (usedMask === allParamsMask) return null;
+              } else if (!used[pi]) {
+                used[pi] = 1;
+                if (++usedCount === nParams) return null;
+              }
+            }
+          }
+        }
+        if (!visited[sIdx]) {
+          visited[sIdx] = 1;
+          queue[qTail++] = sIdx;
+        }
+      }
+    }
+  }
+  if (useBitmask) {
+    if (usedMask === allParamsMask) return null;
+    const out = new Uint8Array(nParams);
+    for (let pi = 0; pi < nParams; pi++) {
+      if ((usedMask & (1 << pi)) !== 0) out[pi] = 1;
+    }
+    return out;
+  }
+  return usedCount === nParams ? null : used;
 }
 
 function evalStaticBranchDep(dep, calleeInit) {
@@ -136330,6 +136905,7 @@ function evalStaticBranchDep(dep, calleeInit) {
 function computeStaticUsedParams(fn, calleeInit, capturedKeys) {
   const info = getStaticParamReachInfo(fn, capturedKeys);
   if (!info) return null;
+  if (info.constComputed) return info.constResult;
   const deps = info.branchDeps;
   let key = '';
   for (let i = 0; i < deps.length; i++) {
@@ -136337,73 +136913,7 @@ function computeStaticUsedParams(fn, calleeInit, capturedKeys) {
   }
   const cached = info.cache.get(key);
   if (cached !== undefined) return cached;
-  const cfg = fn.cfg;
-  const entry = cfg.entry;
-  const used = new Uint8Array(info.alwaysUsed);
-  const visited = new Set([entry]);
-  const takenEdges = new Set();
-  const queue = [entry];
-  let qi = 0;
-  while (qi < queue.length) {
-    const bid = queue[qi++];
-    const block = cfg.blocks.get(bid);
-    if (!block) continue;
-    let deadTarget = null;
-    const bIdx = info.bidToBranchIdx.get(bid);
-    if (bIdx !== undefined && key[bIdx] !== '?') {
-      const term = block.terminator;
-      const taken = key[bIdx] === '1';
-      const liveTarget = taken ? term.trueTarget : term.falseTarget;
-      const candDead = taken ? term.falseTarget : term.trueTarget;
-      if (candDead !== liveTarget) {
-        deadTarget = candDead;
-        if (!deps[bIdx].isCap) used[deps[bIdx].pi] = 1;
-      }
-    }
-    const succs = block.succs;
-    if (succs) {
-      for (let si = 0; si < succs.length; si++) {
-        const s = succs[si];
-        if (s === deadTarget) continue;
-        takenEdges.add(bid + '\0' + s);
-        if (!visited.has(s)) {
-          visited.add(s);
-          queue.push(s);
-        }
-      }
-    }
-  }
-  const bodyUse = fn._blockBodyUse;
-  const blockPhis = fn._blockPhis;
-  const pMap = info.paramRegToIdx;
-  for (const bid of visited) {
-    const bu = bodyUse.get(bid);
-    if (bu && bu.size > 0) {
-      for (const r of bu) {
-        const pi = pMap.get(r);
-        if (pi !== undefined) used[pi] = 1;
-      }
-    }
-    const phis = blockPhis.get(bid);
-    if (phis && phis.length > 0) {
-      for (let fi = 0; fi < phis.length; fi++) {
-        const incList = phis[fi].incoming;
-        if (!incList) continue;
-        for (let ii = 0; ii < incList.length; ii++) {
-          const inc = incList[ii];
-          if (inc && takenEdges.has(inc.pred + '\0' + bid) && typeof inc.value === 'string') {
-            const pi = pMap.get(inc.value);
-            if (pi !== undefined) used[pi] = 1;
-          }
-        }
-      }
-    }
-  }
-  let allUsed = true;
-  for (let pi = 0; pi < used.length; pi++) {
-    if (!used[pi]) { allUsed = false; break; }
-  }
-  const result = allUsed ? null : used;
+  const result = runStaticParamReachBfs(info, key);
   info.cache.set(key, result);
   return result;
 }
@@ -137623,7 +138133,28 @@ function remapValIdInVal(v, vidMap, stripPrefix, valMemo) {
         next[i] = nv;
       }
     }
-    const res = changed ? D.disjunct(next, v.provenance) : v;
+    if (!changed) {
+      memo.set(v, v);
+      return v;
+    }
+    // `singleVariantKey` and disjunct subsumption are independent of `valId`
+    // under a bijective `vidMap` (`!stripPrefix`), because every leaf keeps its
+    // exact kind, variantKey, presence/absence of `valId`, labels, and metadata.
+    let res;
+    if (!stripPrefix) {
+      res = Object.freeze(Object.assign({}, v, { variants: Object.freeze(next) }));
+      const origIds = _valValIdsCache.get(v);
+      if (origIds) {
+        const mappedIds = new Array(origIds.length);
+        for (let i = 0; i < origIds.length; i++) {
+          const oid = origIds[i];
+          mappedIds[i] = (vidMap && vidMap.has(oid)) ? vidMap.get(oid) : oid;
+        }
+        _valValIdsCache.set(res, mappedIds);
+      }
+    } else {
+      res = D.disjunct(next, v.provenance);
+    }
     memo.set(v, res);
     return res;
   }
@@ -138291,11 +138822,30 @@ function replayAndRemapCalleeResult(args) {
       canonBackMap.set('$v' + vi, entryCanonToVid[vi]);
     }
     const remapValMemo = new Map();
+    const remapRawHeapMemo = new Map();
+    const remapCellMemo = new Map();
+    if (entryValIdCellKeys && entryValIdCellKeys.length > 0 && preCallHeap && rawPreCallHeap) {
+      const rawOrigPreCallHeap = D.overlayWithoutReadLog(preCallHeap);
+      for (let ei = 0; ei < entryValIdCellKeys.length; ei++) {
+        const ek = entryValIdCellKeys[ei];
+        const canonC = D.overlayGetRaw(rawPreCallHeap, ek);
+        const origC = D.overlayGetRaw(rawOrigPreCallHeap, ek);
+        if (canonC && origC && canonC !== origC) {
+          remapCellMemo.set(canonC, origC);
+        }
+      }
+    }
     const remapVidPatchMap = (pm) => {
       if (!pm || pm.size === 0) return pm;
       let out = null;
       for (const [k, cell] of pm) {
-        const nc = remapValIdInCell(cell, canonBackMap, null, remapValMemo);
+        let nc;
+        if (remapCellMemo.has(cell)) {
+          nc = remapCellMemo.get(cell);
+        } else {
+          nc = remapValIdInCell(cell, canonBackMap, null, remapValMemo);
+          remapCellMemo.set(cell, nc);
+        }
         if (nc !== cell) {
           if (!out) out = new Map(pm);
           out.set(k, nc);
@@ -138315,19 +138865,6 @@ function replayAndRemapCalleeResult(args) {
       }
       return out || fpm;
     };
-    const remapRawHeapMemo = new Map();
-    const remapCellMemo = new Map();
-    if (entryValIdCellKeys && entryValIdCellKeys.length > 0 && preCallHeap && rawPreCallHeap) {
-      const rawOrigPreCallHeap = D.overlayWithoutReadLog(preCallHeap);
-      for (let ei = 0; ei < entryValIdCellKeys.length; ei++) {
-        const ek = entryValIdCellKeys[ei];
-        const canonC = D.overlayGetRaw(rawPreCallHeap, ek);
-        const origC = D.overlayGetRaw(rawOrigPreCallHeap, ek);
-        if (canonC && origC && canonC !== origC) {
-          remapCellMemo.set(canonC, origC);
-        }
-      }
-    }
     const remapVidHeap = (h, knownKeys) => {
       if (!h) return h;
       const rl = h._readLog;

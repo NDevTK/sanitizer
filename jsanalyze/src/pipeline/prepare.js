@@ -439,12 +439,34 @@ function extractCssImports(cssText) {
 const ES_MODULE_KW_RE = /(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/;
 const CJS_REQ_KW_RE = /(?:^|[^A-Za-z0-9_$])require(?![A-Za-z0-9_$])/;
 
-function scanStaticModuleSpecifiers(src, fn, opts) {
-  const specs = [];
-  const includeRequire = !!(opts && opts.includeRequire);
-  if (!src || (!ES_MODULE_KW_RE.test(src) && (!includeRequire || !CJS_REQ_KW_RE.test(src)))) {
-    return specs;
+function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
+  if (!src) return { specs: [], hasEsSyntax: false };
+  if (scanCache) {
+    const exactKey = (includeRequire ? 'R\0' : 'E\0') + fn;
+    const hit = scanCache.get(exactKey);
+    if (hit && hit.src === src) return hit;
+    if (!includeRequire) {
+      const reqHit = scanCache.get('R\0' + fn);
+      if (reqHit && reqHit.src === src) {
+        if (!reqHit.esOnly) {
+          reqHit.esOnly = {
+            src,
+            specs: reqHit.specs.filter(s => !s.isRequire),
+            hasEsSyntax: reqHit.hasEsSyntax,
+          };
+        }
+        return reqHit.esOnly;
+      }
+    }
   }
+  const hasEsKw = ES_MODULE_KW_RE.test(src);
+  if (!hasEsKw && (!includeRequire || !CJS_REQ_KW_RE.test(src))) {
+    const empty = { src, specs: [], hasEsSyntax: false };
+    if (scanCache) scanCache.set((includeRequire ? 'R\0' : 'E\0') + fn, empty);
+    return empty;
+  }
+  const specs = [];
+  let hasEsSyntax = false;
   const quoteAt = (pos) => (typeof pos === 'number' && src[pos] === "'" ? "'" : '"');
   const lex = createTokenStream(src, fn);
   let depth = 0;
@@ -533,6 +555,7 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
         tok = t;
         continue;
       }
+      if (t) hasEsSyntax = true;
       // Bare side-effect import: `import "spec"`.
       if (t && t.type.label === 'string' && typeof t.value === 'string') {
         specs.push({
@@ -592,6 +615,7 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
       continue;
     }
     if (depth === 0 && lbl === 'export' && prevLabel !== '.' && prevLabel !== '?.') {
+      hasEsSyntax = true;
       const startPos = tok.start;
       let t = lex.getToken();
       let clauseBrace = 0;
@@ -638,14 +662,22 @@ function scanStaticModuleSpecifiers(src, fn, opts) {
     prevLabel = lbl;
     tok = lex.getToken();
   }
-  return specs;
+  const entry = { src, specs, hasEsSyntax };
+  if (scanCache) scanCache.set((includeRequire ? 'R\0' : 'E\0') + fn, entry);
+  return entry;
 }
 
-function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts) {
+function scanStaticModuleSpecifiers(src, fn, opts) {
+  const includeRequire = !!(opts && opts.includeRequire);
+  const scanCache = (opts && opts.scanCache) || null;
+  return scanFileModuleSyntax(src, fn, includeRequire, scanCache).specs;
+}
+
+function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts, scanCache) {
   if (!source || (source.indexOf('import') < 0 && source.indexOf('export') < 0)) return [];
   const deps = [];
   const seen = new Set();
-  const found = scanStaticModuleSpecifiers(source, filename);
+  const found = scanFileModuleSyntax(source, filename, false, scanCache).specs;
   for (let i = 0; i < found.length; i++) {
     const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap, resolveOpts);
     if (resolved && resolved !== filename && !seen.has(resolved)) {
@@ -656,11 +688,11 @@ function extractStaticModuleDeps(filename, source, workingFiles, importMap, reso
   return deps;
 }
 
-function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolveOpts) {
+function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolveOpts, scanCache) {
   if (!source || source.indexOf('require') < 0) return [];
   const deps = [];
   const seen = new Set();
-  const found = scanStaticModuleSpecifiers(source, filename, { includeRequire: true });
+  const found = scanFileModuleSyntax(source, filename, true, scanCache).specs;
   for (let i = 0; i < found.length; i++) {
     if (!found[i].isRequire) continue;
     const resolved = resolveRelativeModulePath(filename, found[i].spec, workingFiles, importMap, resolveOpts);
@@ -672,8 +704,15 @@ function extractStaticCjsDeps(filename, source, workingFiles, importMap, resolve
   return deps;
 }
 
-function hasTopLevelEsModuleSyntax(src, fn) {
+function hasTopLevelEsModuleSyntax(src, fn, scanCache) {
   if (!src || !ES_MODULE_KW_RE.test(src)) return false;
+  if (scanCache) {
+    const eHit = scanCache.get('E\0' + fn);
+    if (eHit && eHit.src === src) return eHit.hasEsSyntax;
+    const rHit = scanCache.get('R\0' + fn);
+    if (rHit && rHit.src === src) return rHit.hasEsSyntax;
+    return scanFileModuleSyntax(src, fn, false, scanCache).hasEsSyntax;
+  }
   const lex = createTokenStream(src, fn);
   let depth = 0;
   let prevLabel = null;
@@ -708,11 +747,11 @@ function hasTopLevelEsModuleSyntax(src, fn) {
   return false;
 }
 
-function isEsModuleSource(filename, source, options) {
+function isEsModuleSource(filename, source, options, scanCache) {
   if (options && options.sourceType === 'module') return true;
   if (/\.mjs$/i.test(filename)) return true;
   if (/\.cjs$/i.test(filename)) return false;
-  return hasTopLevelEsModuleSyntax(source, filename);
+  return hasTopLevelEsModuleSyntax(source, filename, scanCache);
 }
 
 const NON_JS_ASSET_RE = /\.(css|scss|less|sass|svg|json|txt|md|xml|map|wasm|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot)$/i;
@@ -1055,7 +1094,8 @@ function buildWalkUnits(
   htmlModuleGroups,
   htmlDomIndicesByFile,
   htmlImportMapsByFile,
-  fallbackHtmlDomIndex
+  fallbackHtmlDomIndex,
+  scanCache
 ) {
   // Assemble the list of walk units. Each unit is either a single
   // file (`order: null`) or an ordered shared-scope bundle
@@ -1109,7 +1149,7 @@ function buildWalkUnits(
       const projDepMap = new Map();
       let hasEsEdge = false;
       for (const fn of expandedOrder) {
-        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, projImportMap, esmResolveOpts)
+        const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, projImportMap, esmResolveOpts, scanCache)
           .filter(d => projSet.has(d));
         if (deps.length > 0) {
           projDepMap.set(fn, deps);
@@ -1117,7 +1157,7 @@ function buildWalkUnits(
         }
       }
       if (isNodePlatform && !hasHtmlGroup && !hasEsEdge &&
-          !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options))) {
+          !expandedOrder.some(fn => isEsModuleSource(fn, workingFiles[fn], options, scanCache))) {
         // Pull in transitive local & node_modules `require()` targets so passing only
         // the entry file(s) in `options.project` still links all CommonJS dependencies.
         const cjsOrder = expandedOrder.slice();
@@ -1126,7 +1166,7 @@ function buildWalkUnits(
         const q = cjsOrder.slice();
         while (q.length > 0) {
           const cur = q.shift();
-          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, projImportMap, cjsResolveOpts);
+          const deps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, projImportMap, cjsResolveOpts, scanCache);
           for (let di = 0; di < deps.length; di++) {
             const d = deps[di];
             requiredByOther.add(d);
@@ -1205,7 +1245,7 @@ function buildWalkUnits(
       while (q.length > 0) {
         const cur = q.shift();
         reachable.push(cur);
-        const deps = extractStaticModuleDeps(cur, workingFiles[cur], workingFiles, docIm, esmResolveOpts);
+        const deps = extractStaticModuleDeps(cur, workingFiles[cur], workingFiles, docIm, esmResolveOpts, scanCache);
         if (deps.length > 0) {
           docDepMap.set(cur, deps);
           for (let di = 0; di < deps.length; di++) {
@@ -1241,7 +1281,7 @@ function buildWalkUnits(
   const esNodes = new Set();
   for (const fn of Object.keys(workingFiles)) {
     if (groupedSynths.has(fn)) continue;
-    const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts);
+    const deps = extractStaticModuleDeps(fn, workingFiles[fn], workingFiles, importMap, esmResolveOpts, scanCache);
     if (deps.length > 0) {
       const filteredDeps = deps.filter(d => !groupedSynths.has(d));
       if (filteredDeps.length > 0) {
@@ -1283,7 +1323,7 @@ function buildWalkUnits(
       let cjsFiles = null;
       let esmImportedCjs = null;
       if (isNodePlatform) {
-        const directCjs = ordered.filter(m => !isEsModuleSource(m, workingFiles[m], options));
+        const directCjs = ordered.filter(m => !isEsModuleSource(m, workingFiles[m], options, scanCache));
         if (directCjs.length > 0) {
           esmImportedCjs = directCjs.slice();
           const allCjs = directCjs.slice();
@@ -1292,10 +1332,10 @@ function buildWalkUnits(
           const q = directCjs.slice();
           while (q.length > 0) {
             const cur = q.shift();
-            const cdeps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts);
+            const cdeps = extractStaticCjsDeps(cur, workingFiles[cur], workingFiles, importMap, cjsResolveOpts, scanCache);
             for (let di = 0; di < cdeps.length; di++) {
               const d = cdeps[di];
-              if (groupedSynths.has(d) || isEsModuleSource(d, workingFiles[d], options)) continue;
+              if (groupedSynths.has(d) || isEsModuleSource(d, workingFiles[d], options, scanCache)) continue;
               if (!allCjsSet.has(d)) {
                 allCjsSet.add(d);
                 allCjs.push(d);
@@ -1330,7 +1370,7 @@ function buildWalkUnits(
     for (let i = 0; i < allWorkingKeys.length; i++) {
       const fn = allWorkingKeys[i];
       if (groupedSynths.has(fn)) continue;
-      if (isEsModuleSource(fn, workingFiles[fn], options)) continue;
+      if (isEsModuleSource(fn, workingFiles[fn], options, scanCache)) continue;
       cjsCandidates.push(fn);
       cjsCandidateSet.add(fn);
     }
@@ -1338,7 +1378,7 @@ function buildWalkUnits(
     const cjsUndir = new Map();
     for (let i = 0; i < cjsCandidates.length; i++) {
       const fn = cjsCandidates[i];
-      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap, cjsResolveOpts)
+      const deps = extractStaticCjsDeps(fn, workingFiles[fn], workingFiles, importMap, cjsResolveOpts, scanCache)
         .filter(d => cjsCandidateSet.has(d));
       cjsDeps.set(fn, deps);
       if (!cjsUndir.has(fn)) cjsUndir.set(fn, new Set());
@@ -1398,7 +1438,7 @@ function buildWalkUnits(
     walkUnits.push({
       name: fn,
       order: null,
-      isEsModuleGroup: isNodePlatform && isEsModuleSource(fn, workingFiles[fn], options),
+      isEsModuleGroup: isNodePlatform && isEsModuleSource(fn, workingFiles[fn], options, scanCache),
     });
   }
   return walkUnits;
@@ -1535,6 +1575,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       continue;
     }
     const htmlSource = files[filename];
+    const htmlLineStarts = buildHtmlLineStarts(htmlSource);
     if (htmlDomIndex) htmlDomIndex.isHtmlDocument = true;
     const toks = HTML.tokenize(htmlSource, { context: '#document' });
     if (htmlDomIndex) indexHtmlDomTokens(toks, htmlDomIndex);
@@ -1574,7 +1615,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
       if (t.ignored || t.inert) continue;
       // Sites inside a srcdoc document are reported at its <iframe> tag.
       const siteTok = doc.host || t;
-      const linesBeforeTag = countNewlines(htmlSource, 0, siteTok.start || 0);
+      const linesBeforeTag = htmlPosToLineCol(htmlLineStarts, siteTok.start || 0).line - 1;
       if (t.tagName === 'base' && !t.ns && doc.baseHref === null) {
         const hrefAttr = t.attrs.find(a => a.name === 'href');
         if (hrefAttr) doc.baseHref = String(hrefAttr.value);
@@ -1742,7 +1783,7 @@ function extractLocalSources(files, options, htmlResources, htmlDomIndex, htmlDo
           continue;
         }
         if (bodyStart >= 0 && (doc.host ? body.trim().length > 0 : body.length > 0)) {
-          const linesBeforeBody = doc.host ? linesBeforeTag : countNewlines(htmlSource, 0, bodyStart);
+          const linesBeforeBody = doc.host ? linesBeforeTag : (htmlPosToLineCol(htmlLineStarts, bodyStart).line - 1);
           const colBeforeBody = doc.host
             ? 0
             : (bodyStart - (bodyStart > 0 ? (htmlSource.lastIndexOf('\n', bodyStart - 1) + 1) : 0));
@@ -1910,6 +1951,7 @@ function prepareSyncUnits(inputOrTrace, options) {
   const local = extractLocalSources(files, opts, null, null, null);
   finalizeHtmlScriptGroups(local.htmlScriptGroups, null);
   finalizeHtmlScriptGroups(local.htmlModuleGroups, null);
+  const syncScanCache = new Map();
   const walkUnits = buildWalkUnits(
     local.workingFiles,
     local.htmlScriptGroups,
@@ -1920,7 +1962,8 @@ function prepareSyncUnits(inputOrTrace, options) {
     local.htmlModuleGroups,
     null,
     local.htmlImportMapsByFile,
-    null
+    null,
+    syncScanCache
   );
   return buildSourceUnits(
     walkUnits, local.workingFiles, local.inlineOrigin, local.inlineModuleFiles, null, opts
@@ -2176,6 +2219,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // deterministic discovery order) so transitive imports/requires are traced
   // without serializing network round-trips (cycles terminate via `scannedModuleFiles`).
   const isNodePlatform = !!(options && options.platform === 'node');
+  const moduleScanCache = new Map();
   const resolvedSpecifiers = new Map();
   let hasJsonFiles = !!local.hasJsonFiles;
   const externalImportSites = new Set();
@@ -2199,7 +2243,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
       const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
       if (!hasEsKw && !hasReqKw) continue;
-      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform });
+      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform, scanCache: moduleScanCache });
       for (let si = 0; si < foundSpecs.length; si++) {
         const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
         if (!spec || isDynamic) continue;
@@ -2366,7 +2410,8 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     htmlModuleGroups,
     htmlDomIndicesByFile,
     htmlImportMapsByFile,
-    htmlDomIndex
+    htmlDomIndex,
+    moduleScanCache
   );
 
   // Build normalized analyzed JS unit descriptors once on `trace.units` so
@@ -2393,6 +2438,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     externalImportSites,
     walkUnits,
     importMap,
+    moduleScanCache,
   };
 }
 

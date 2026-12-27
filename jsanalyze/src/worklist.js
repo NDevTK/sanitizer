@@ -1211,6 +1211,25 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   const charScannerInitAccs = new Map();     // hdrBid -> Value[]
   const charScannerRegexes = new Map();      // hdrBid -> Value[]
   const charScannerBackVisited = new Set();  // hdrBid
+  const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  const isBoundedLoopLen = (lv) => !!(lv && (
+    (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= MAX_EXACT_ITERS) ||
+    (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
+      lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= MAX_EXACT_ITERS)) ||
+    (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
+      lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= MAX_EXACT_ITERS)
+  ));
+  let activeTombstoneBlockId = null;
+  const onTombstone = (idx) => {
+    const bid = activeTombstoneBlockId;
+    suspendedBlocks.delete(makeKey(bid, idx));
+    const oList = variantOutStates.get(bid);
+    if (oList && idx < oList.length) oList[idx] = null;
+    const fList = variantOutFrom.get(bid);
+    if (fList && idx < fList.length) fList[idx] = null;
+    const sList = variantConcreteStep.get(bid);
+    if (sList && idx < sList.length) sList[idx] = null;
+  };
 
 
   function enqueue(blockId, state, fromBlock) {
@@ -1327,7 +1346,6 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     let isExactFiniteForInStep = false;
     let exactLoopIdxReg = null;
     let exactLoopExceededBound = false;
-    const MAX_EXACT_ITERS = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
     if (!isBackEdge) {
       if (target && target._exactForInIdx && target._exactForInIdx.isForOf && target._exactForInIdx.keysReg) {
         recordExactArrEntryLen(blockId, D.getReg(baked, target._exactForInIdx.keysReg), baked.heap);
@@ -1619,13 +1637,6 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }));
       }
     }
-    const isBoundedLoopLen = (lv) => !!(lv && (
-      (lv.kind === D.V.CONCRETE && typeof lv.value === 'number' && Number.isInteger(lv.value) && lv.value >= 0 && lv.value <= MAX_EXACT_ITERS) ||
-      (lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0 &&
-        lv.values.every(x => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= MAX_EXACT_ITERS)) ||
-      (lv.kind === D.V.INTERVAL && lv.isInt && Number.isInteger(lv.lo) && Number.isInteger(lv.hi) &&
-        lv.lo >= 0 && lv.hi >= lv.lo && lv.hi <= MAX_EXACT_ITERS)
-    ));
     const extraNoMerge = loopNoMergeRegs.get(blockId);
     let blockNoMerge = noMergeRegs;
     if (extraNoMerge || exactLoopIdxReg) {
@@ -1867,15 +1878,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       variantWidenGen.set(blockId, wgList);
     }
     const isForwardInsert = !isWideningJoin && !latchJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
-    const onTombstone = (idx) => {
-      suspendedBlocks.delete(makeKey(blockId, idx));
-      const oList = variantOutStates.get(blockId);
-      if (oList && idx < oList.length) oList[idx] = null;
-      const fList = variantOutFrom.get(blockId);
-      if (fList && idx < fList.length) fList[idx] = null;
-      const sList = variantConcreteStep.get(blockId);
-      if (sList && idx < sList.length) sList[idx] = null;
-    };
+    activeTombstoneBlockId = blockId;
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),
@@ -1903,6 +1906,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       variantGenList: isForwardInsert ? wgList : null,
       onTombstone,
     });
+    activeTombstoneBlockId = null;
     if (!isForwardInsert && variantIdx >= 0) {
       if (isWideningJoin) {
         if (!wgList) { wgList = []; variantWidenGen.set(blockId, wgList); }

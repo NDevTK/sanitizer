@@ -615,47 +615,54 @@ function createInterproc(deps) {
         }
       }
       if (canonToVid.length > 0) {
-        entryCanonToVid = canonToVid;
-        if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
-        const nThis = remapValIdInVal(thisValue, vidToCanon, null);
-        if (nThis !== thisValue) thisValue = nThis;
-        if (effArgsForCall && effArgsForCall.length > 0) {
-          let nextEA = null;
-          for (let ai = 0; ai < effArgsForCall.length; ai++) {
-            if (isArgDeadForRec(ai)) continue;
-            const nv = remapValIdInVal(effArgsForCall[ai], vidToCanon, null);
-            if (nv !== effArgsForCall[ai]) {
-              if (!nextEA) nextEA = effArgsForCall.slice();
-              nextEA[ai] = nv;
+        let needsVidRemap = false;
+        for (let vi = 0; vi < canonToVid.length; vi++) {
+          if (canonToVid[vi] !== '$v' + vi) { needsVidRemap = true; break; }
+        }
+        if (needsVidRemap) {
+          entryCanonToVid = canonToVid;
+          if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
+          const entryValMemo = new Map();
+          const nThis = remapValIdInVal(thisValue, vidToCanon, null, entryValMemo);
+          if (nThis !== thisValue) thisValue = nThis;
+          if (effArgsForCall && effArgsForCall.length > 0) {
+            let nextEA = null;
+            for (let ai = 0; ai < effArgsForCall.length; ai++) {
+              if (isArgDeadForRec(ai)) continue;
+              const nv = remapValIdInVal(effArgsForCall[ai], vidToCanon, null, entryValMemo);
+              if (nv !== effArgsForCall[ai]) {
+                if (!nextEA) nextEA = effArgsForCall.slice();
+                nextEA[ai] = nv;
+              }
+            }
+            if (nextEA) {
+              if (effArgsForCall === effectiveArgs) effectiveArgs = nextEA;
+              effArgsForCall = nextEA;
             }
           }
-          if (nextEA) {
-            if (effArgsForCall === effectiveArgs) effectiveArgs = nextEA;
-            effArgsForCall = nextEA;
+          if (closureCaptures && closureCaptures.length > 0) {
+            let nextCC = null;
+            for (let ci = 0; ci < closureCaptures.length; ci++) {
+              const cap = closureCaptures[ci];
+              if (!cap || !cap.value) continue;
+              const nv = remapValIdInVal(cap.value, vidToCanon, null, entryValMemo);
+              if (nv !== cap.value) {
+                if (!nextCC) nextCC = closureCaptures.slice();
+                nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+              }
+            }
+            if (nextCC) closureCaptures = nextCC;
           }
-        }
-        if (closureCaptures && closureCaptures.length > 0) {
-          let nextCC = null;
-          for (let ci = 0; ci < closureCaptures.length; ci++) {
-            const cap = closureCaptures[ci];
-            if (!cap || !cap.value) continue;
-            const nv = remapValIdInVal(cap.value, vidToCanon, null);
-            if (nv !== cap.value) {
-              if (!nextCC) nextCC = closureCaptures.slice();
-              nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+          if (calleeInit.regs) {
+            for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
+              const nv = remapValIdInVal(rv, vidToCanon, null, entryValMemo);
+              if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
             }
           }
-          if (nextCC) closureCaptures = nextCC;
-        }
-        if (calleeInit.regs) {
-          for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
-            const nv = remapValIdInVal(rv, vidToCanon, null);
-            if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
+          if (vidDeltaKeys.length > 0) {
+            const nextH = remapValIdInHeapKeys(rawInitH, vidDeltaKeys, vidToCanon, null, null, entryValMemo);
+            if (nextH !== rawInitH) calleeInit = D.withHeap(calleeInit, nextH);
           }
-        }
-        if (vidDeltaKeys.length > 0) {
-          const nextH = remapValIdInHeapKeys(rawInitH, vidDeltaKeys, vidToCanon, null);
-          if (nextH !== rawInitH) calleeInit = D.withHeap(calleeInit, nextH);
         }
       }
     }

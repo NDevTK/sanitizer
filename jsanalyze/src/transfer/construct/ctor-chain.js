@@ -219,49 +219,56 @@ function createCtorChain(deps, helpers) {
           }
         }
         if (canonToVid.length > 0) {
-          entryCanonToVid = canonToVid;
-          if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
-          const nThis = remapValIdInVal(curThisRef, vidToCanon, null);
-          if (nThis !== curThisRef) curThisRef = nThis;
-          if (curNewTarget) {
-            const nNt = remapValIdInVal(curNewTarget, vidToCanon, null);
-            if (nNt !== curNewTarget) curNewTarget = nNt;
+          let needsVidRemap = false;
+          for (let vi = 0; vi < canonToVid.length; vi++) {
+            if (canonToVid[vi] !== '$v' + vi) { needsVidRemap = true; break; }
           }
-          if (curEffectiveArgs && curEffectiveArgs.length > 0) {
-            let nextEA = null;
-            for (let ai = 0; ai < curEffectiveArgs.length; ai++) {
-              const nv = remapValIdInVal(curEffectiveArgs[ai], vidToCanon, null);
-              if (nv !== curEffectiveArgs[ai]) {
-                if (!nextEA) nextEA = curEffectiveArgs.slice();
-                nextEA[ai] = nv;
+          if (needsVidRemap) {
+            entryCanonToVid = canonToVid;
+            if (vidDeltaKeys.length > 0) entryValIdCellKeys = vidDeltaKeys;
+            const entryValMemo = new Map();
+            const nThis = remapValIdInVal(curThisRef, vidToCanon, null, entryValMemo);
+            if (nThis !== curThisRef) curThisRef = nThis;
+            if (curNewTarget) {
+              const nNt = remapValIdInVal(curNewTarget, vidToCanon, null, entryValMemo);
+              if (nNt !== curNewTarget) curNewTarget = nNt;
+            }
+            if (curEffectiveArgs && curEffectiveArgs.length > 0) {
+              let nextEA = null;
+              for (let ai = 0; ai < curEffectiveArgs.length; ai++) {
+                const nv = remapValIdInVal(curEffectiveArgs[ai], vidToCanon, null, entryValMemo);
+                if (nv !== curEffectiveArgs[ai]) {
+                  if (!nextEA) nextEA = curEffectiveArgs.slice();
+                  nextEA[ai] = nv;
+                }
+              }
+              if (nextEA) curEffectiveArgs = nextEA;
+            }
+            if (closureCaptures && closureCaptures.length > 0) {
+              let nextCC = null;
+              for (let ci = 0; ci < closureCaptures.length; ci++) {
+                const cap = closureCaptures[ci];
+                if (!cap || !cap.value) continue;
+                const nv = remapValIdInVal(cap.value, vidToCanon, null, entryValMemo);
+                if (nv !== cap.value) {
+                  if (!nextCC) nextCC = closureCaptures.slice();
+                  nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+                }
+              }
+              if (nextCC) closureCaptures = nextCC;
+            }
+            if (calleeInit.regs) {
+              for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
+                const nv = remapValIdInVal(rv, vidToCanon, null, entryValMemo);
+                if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
               }
             }
-            if (nextEA) curEffectiveArgs = nextEA;
-          }
-          if (closureCaptures && closureCaptures.length > 0) {
-            let nextCC = null;
-            for (let ci = 0; ci < closureCaptures.length; ci++) {
-              const cap = closureCaptures[ci];
-              if (!cap || !cap.value) continue;
-              const nv = remapValIdInVal(cap.value, vidToCanon, null);
-              if (nv !== cap.value) {
-                if (!nextCC) nextCC = closureCaptures.slice();
-                nextCC[ci] = Object.freeze(Object.assign({}, cap, { value: nv }));
+            if (vidDeltaKeys.length > 0) {
+              const nH = remapValIdInHeapKeys(rawPreCtorHeap, vidDeltaKeys, vidToCanon, null, null, entryValMemo);
+              if (nH !== rawPreCtorHeap) {
+                rawPreCtorHeap = nH;
+                calleeInit = D.withHeap(calleeInit, nH);
               }
-            }
-            if (nextCC) closureCaptures = nextCC;
-          }
-          if (calleeInit.regs) {
-            for (const [r, rv] of D.overlayEntries(calleeInit.regs)) {
-              const nv = remapValIdInVal(rv, vidToCanon, null);
-              if (nv !== rv) calleeInit = D.setReg(calleeInit, r, nv);
-            }
-          }
-          if (vidDeltaKeys.length > 0) {
-            const nH = remapValIdInHeapKeys(rawPreCtorHeap, vidDeltaKeys, vidToCanon, null);
-            if (nH !== rawPreCtorHeap) {
-              rawPreCtorHeap = nH;
-              calleeInit = D.withHeap(calleeInit, nH);
             }
           }
         }

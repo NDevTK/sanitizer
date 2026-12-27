@@ -540,7 +540,28 @@ function remapValIdInVal(v, vidMap, stripPrefix, valMemo) {
         next[i] = nv;
       }
     }
-    const res = changed ? D.disjunct(next, v.provenance) : v;
+    if (!changed) {
+      memo.set(v, v);
+      return v;
+    }
+    // `singleVariantKey` and disjunct subsumption are independent of `valId`
+    // under a bijective `vidMap` (`!stripPrefix`), because every leaf keeps its
+    // exact kind, variantKey, presence/absence of `valId`, labels, and metadata.
+    let res;
+    if (!stripPrefix) {
+      res = Object.freeze(Object.assign({}, v, { variants: Object.freeze(next) }));
+      const origIds = _valValIdsCache.get(v);
+      if (origIds) {
+        const mappedIds = new Array(origIds.length);
+        for (let i = 0; i < origIds.length; i++) {
+          const oid = origIds[i];
+          mappedIds[i] = (vidMap && vidMap.has(oid)) ? vidMap.get(oid) : oid;
+        }
+        _valValIdsCache.set(res, mappedIds);
+      }
+    } else {
+      res = D.disjunct(next, v.provenance);
+    }
     memo.set(v, res);
     return res;
   }

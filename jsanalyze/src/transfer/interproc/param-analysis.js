@@ -10,7 +10,7 @@ const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
 const { effectSummaryOf } = require('../effects.js');
 const { getFunctionById } = require('../primitives.js');
-const { buildDefs, computeBlockLiveIn } = require('../../worklist/liveness.js');
+const { buildDefs } = require('../../worklist/liveness.js');
 
 // Static CFG parameter-usage reachability: given incoming arguments for a
 // callee without `arguments` / direct `eval` / rest parameter, compute a sound
@@ -26,24 +26,80 @@ function getStaticParamReachInfo(fn, capturedKeys) {
     fn._staticParamReachInfo = null;
     return null;
   }
-  const defs = buildDefs(fn);
-  if (!fn._blockBodyUse || !fn._blockPhis) {
-    computeBlockLiveIn(fn, defs);
-  }
+  const cfg = fn.cfg;
   const nParams = fn.params.length;
+  const useBitmask = nParams <= 30;
+  const allParamsMask = useBitmask ? ((1 << nParams) - 1) : 0;
   const paramRegToIdx = new Map();
   for (let pi = 0; pi < nParams; pi++) {
     const pr = fn.params[pi];
     if (typeof pr === 'string') paramRegToIdx.set(pr, pi);
   }
+  const numBlocks = cfg.blocks.size;
+  if (numBlocks === 0) {
+    fn._staticParamReachInfo = null;
+    return null;
+  }
+  const defs = buildDefs(fn);
+
+  const bidList = new Array(numBlocks);
+  const bidToIdx = new Map();
+  let bSeq = 0;
+  for (const [bid] of cfg.blocks) {
+    bidList[bSeq] = bid;
+    bidToIdx.set(bid, bSeq++);
+  }
+  const entryIdx = bidToIdx.get(cfg.entry);
+  if (entryIdx === undefined) {
+    fn._staticParamReachInfo = null;
+    return null;
+  }
+
+  // Pass 1: def counts and hoisted parameter captures across blocks (matches
+  // `liveness.js` capture-reachability rules without running backward liveness).
   const defCounts = new Map();
-  for (const [, block] of fn.cfg.blocks) {
+  const hoistedParamBits = useBitmask ? { mask: 0 } : null;
+  const hoistedParamIdxs = [];
+  const hoistedParamSeen = useBitmask ? null : new Uint8Array(nParams);
+  const markHoistedParam = (r) => {
+    const pi = paramRegToIdx.get(r);
+    if (pi === undefined) return;
+    if (useBitmask) {
+      hoistedParamBits.mask |= (1 << pi);
+    } else if (!hoistedParamSeen[pi]) {
+      hoistedParamSeen[pi] = 1;
+      hoistedParamIdxs.push(pi);
+    }
+  };
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const block = cfg.blocks.get(bidList[bi]);
     const ins = block.instructions;
+    let seenDefInBlock = null;
     for (let ii = 0; ii < ins.length; ii++) {
-      const d = ins[ii].dest;
-      if (d != null) defCounts.set(d, (defCounts.get(d) || 0) + 1);
+      const instr = ins[ii];
+      if (instr.op === OP.FUNC && instr.captures) {
+        for (let ci = 0; ci < instr.captures.length; ci++) {
+          const c = instr.captures[ci];
+          if (!c) continue;
+          if (typeof c.outerReg === 'string' && (!c.slotKey || !(seenDefInBlock && seenDefInBlock.has(c.outerReg)))) {
+            markHoistedParam(c.outerReg);
+          }
+          if (typeof c.finalOuterReg === 'string' && c.finalOuterReg !== c.outerReg) {
+            markHoistedParam(c.finalOuterReg);
+          }
+        }
+      }
+      const d = instr.dest;
+      if (d != null) {
+        defCounts.set(d, (defCounts.get(d) || 0) + 1);
+        if (paramRegToIdx.has(d)) {
+          if (!seenDefInBlock) seenDefInBlock = new Set();
+          seenDefInBlock.add(d);
+        }
+      }
     }
   }
+  const hasHoistedParams = useBitmask ? (hoistedParamBits.mask !== 0) : (hoistedParamIdxs.length > 0);
   const reassigned = new Uint8Array(nParams);
   for (let pi = 0; pi < nParams; pi++) {
     if ((defCounts.get(fn.params[pi]) || 0) > 0) reassigned[pi] = 1;
@@ -59,13 +115,302 @@ function getStaticParamReachInfo(fn, capturedKeys) {
     }
   }
   const alwaysUsed = new Uint8Array(nParams);
+  let alwaysUsedMask = 0;
   if (fn._finalSlotRegs) {
     for (const sk in fn._finalSlotRegs) {
       if (capturedKeys && !capturedKeys.has(sk)) continue;
       const pi = paramRegToIdx.get(fn._finalSlotRegs[sk]);
-      if (pi !== undefined) alwaysUsed[pi] = 1;
+      if (pi !== undefined) {
+        alwaysUsed[pi] = 1;
+        if (useBitmask) alwaysUsedMask |= (1 << pi);
+      }
     }
   }
+
+  // Pass 2: direct per-block parameter use extraction + integer-indexed CFG.
+  const blockParamMask = useBitmask ? new Uint32Array(numBlocks) : null;
+  const blockParamList = useBitmask ? null : new Array(numBlocks);
+  const succIdxArr = new Array(numBlocks);
+  // Sparse edge-triggered PHI param uses: indexed by predecessor block index,
+  // flat triples `[targetIdx, paramIdx, ...]` (only populated for PHIs whose
+  // incoming operand is directly a formal parameter register).
+  let phiUsesByPred = null;
+  const lbParamCache = new Map();
+  const getLbParamList = (lb) => {
+    let list = lbParamCache.get(lb);
+    if (list !== undefined) return list;
+    list = null;
+    for (const k in lb) {
+      const r = lb[k];
+      if (typeof r !== 'string') continue;
+      const pi = paramRegToIdx.get(r);
+      if (pi !== undefined) {
+        if (!list) list = [pi];
+        else list.push(pi);
+      }
+    }
+    lbParamCache.set(lb, list);
+    return list;
+  };
+
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const bid = bidList[bi];
+    const block = cfg.blocks.get(bid);
+    let mask = 0;
+    let pList = null;
+    let pSeen = null;
+    let defParams = null;
+    const addParamUse = (r) => {
+      if (typeof r !== 'string') return;
+      const pi = paramRegToIdx.get(r);
+      if (pi === undefined) return;
+      if (defParams && defParams.has(r)) return;
+      if (useBitmask) {
+        mask |= (1 << pi);
+      } else {
+        if (!pSeen) { pSeen = new Uint8Array(nParams); pList = []; }
+        if (!pSeen[pi]) { pSeen[pi] = 1; pList.push(pi); }
+      }
+    };
+    const addParamIdx = (pi) => {
+      const r = fn.params[pi];
+      if (defParams && defParams.has(r)) return;
+      if (useBitmask) {
+        mask |= (1 << pi);
+      } else {
+        if (!pSeen) { pSeen = new Uint8Array(nParams); pList = []; }
+        if (!pSeen[pi]) { pSeen[pi] = 1; pList.push(pi); }
+      }
+    };
+    let addedHoisted = !hasHoistedParams;
+    const markHoisted = () => {
+      if (addedHoisted) return;
+      addedHoisted = true;
+      if (useBitmask) {
+        if (!defParams) {
+          mask |= hoistedParamBits.mask;
+        } else {
+          let hm = hoistedParamBits.mask;
+          while (hm !== 0) {
+            const lsb = hm & -hm;
+            const pi = 31 - Math.clz32(lsb);
+            if (!defParams.has(fn.params[pi])) mask |= lsb;
+            hm ^= lsb;
+          }
+        }
+      } else {
+        for (let hi = 0; hi < hoistedParamIdxs.length; hi++) addParamIdx(hoistedParamIdxs[hi]);
+      }
+    };
+    let seenLb = null;
+    const scanLiveBindings = (lb) => {
+      if (!lb) return;
+      if (seenLb) {
+        if (seenLb.has(lb)) return;
+      } else {
+        seenLb = new Set();
+      }
+      seenLb.add(lb);
+      const lp = getLbParamList(lb);
+      if (lp) {
+        for (let li = 0; li < lp.length; li++) addParamIdx(lp[li]);
+      }
+    };
+
+    const ins = block.instructions;
+    for (let ii = 0; ii < ins.length; ii++) {
+      const instr = ins[ii];
+      if (instr.op === OP.PHI) {
+        const incList = instr.incoming;
+        if (incList) {
+          for (let ji = 0; ji < incList.length; ji++) {
+            const inc = incList[ji];
+            if (!inc || inc.pred == null || typeof inc.value !== 'string') continue;
+            const pi = paramRegToIdx.get(inc.value);
+            if (pi === undefined) continue;
+            const predIdx = bidToIdx.get(inc.pred);
+            if (predIdx === undefined) continue;
+            if (!phiUsesByPred) phiUsesByPred = new Array(numBlocks);
+            let arr = phiUsesByPred[predIdx];
+            if (!arr) { arr = []; phiUsesByPred[predIdx] = arr; }
+            arr.push(bi, pi);
+          }
+        }
+        continue;
+      }
+      switch (instr.op) {
+        case OP.YIELD:
+          addParamUse(instr.value);
+          break;
+        case OP.COPY:
+          addParamUse(instr.src);
+          break;
+        case OP.BIN_OP:
+          addParamUse(instr.left);
+          addParamUse(instr.right);
+          break;
+        case OP.UN_OP:
+          addParamUse(instr.operand);
+          break;
+        case OP.GET_PROP:
+          addParamUse(instr.object);
+          addParamUse(instr.superFallbackThis);
+          markHoisted();
+          break;
+        case OP.GET_INDEX:
+          addParamUse(instr.object);
+          addParamUse(instr.key);
+          addParamUse(instr.superFallbackThis);
+          markHoisted();
+          break;
+        case OP.SET_PROP:
+          addParamUse(instr.object);
+          addParamUse(instr.value);
+          markHoisted();
+          break;
+        case OP.SET_INDEX:
+          addParamUse(instr.object);
+          addParamUse(instr.key);
+          addParamUse(instr.value);
+          markHoisted();
+          break;
+        case OP.SET_GLOBAL:
+          addParamUse(instr.value);
+          break;
+        case OP.DELETE_PROP:
+          addParamUse(instr.object);
+          markHoisted();
+          break;
+        case OP.DELETE_INDEX:
+          addParamUse(instr.object);
+          addParamUse(instr.key);
+          markHoisted();
+          break;
+        case OP.ALLOC:
+          if (instr.entries) {
+            for (let ei = 0; ei < instr.entries.length; ei++) {
+              const e = instr.entries[ei];
+              addParamUse(e.valReg); addParamUse(e.keyReg); addParamUse(e.reg);
+            }
+          }
+          if (instr.fields) {
+            for (let fi = 0; fi < instr.fields.length; fi++) {
+              const pair = instr.fields[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.getters) {
+            for (let fi = 0; fi < instr.getters.length; fi++) {
+              const pair = instr.getters[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.setters) {
+            for (let fi = 0; fi < instr.setters.length; fi++) {
+              const pair = instr.setters[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.meta) {
+            for (let fi = 0; fi < instr.meta.length; fi++) {
+              const pair = instr.meta[fi];
+              if (Array.isArray(pair)) addParamUse(pair[1]);
+            }
+          }
+          if (instr.spreads) {
+            for (let si = 0; si < instr.spreads.length; si++) {
+              const sp = instr.spreads[si];
+              if (typeof sp === 'string') addParamUse(sp);
+              else if (sp && sp.reg) addParamUse(sp.reg);
+            }
+          }
+          if (instr.computed) {
+            for (let ci = 0; ci < instr.computed.length; ci++) {
+              addParamUse(instr.computed[ci].keyReg);
+              addParamUse(instr.computed[ci].valReg);
+            }
+          }
+          addParamUse(instr.restSource);
+          break;
+        case OP.FUNC:
+          if (instr.captures) {
+            for (let ci = 0; ci < instr.captures.length; ci++) {
+              const c = instr.captures[ci];
+              if (c) { addParamUse(c.outerReg); addParamUse(c.finalOuterReg); }
+            }
+          }
+          break;
+        case OP.CALL:
+          addParamUse(instr.callee);
+          addParamUse(instr.thisArg);
+          if (instr.args) for (let ai = 0; ai < instr.args.length; ai++) addParamUse(instr.args[ai]);
+          if (instr.liveBindings) scanLiveBindings(instr.liveBindings);
+          markHoisted();
+          break;
+        case OP.NEW:
+          addParamUse(instr.ctor);
+          if (instr.args) for (let ai = 0; ai < instr.args.length; ai++) addParamUse(instr.args[ai]);
+          if (instr.liveBindings) scanLiveBindings(instr.liveBindings);
+          markHoisted();
+          break;
+        case OP.CAST:
+          addParamUse(instr.source);
+          addParamUse(instr.catchFallbackReg);
+          break;
+        case OP.OPAQUE:
+          addParamUse(instr.catchFallbackReg);
+          addParamUse(instr.savedThrowReg);
+          addParamUse(instr.savedDefReg);
+          break;
+        default:
+          break;
+      }
+      if (instr.dest != null && paramRegToIdx.has(instr.dest)) {
+        if (!defParams) defParams = new Set();
+        defParams.add(instr.dest);
+      }
+    }
+    const term = block.terminator;
+    if (term) {
+      if (term.op === OP.THROW) {
+        addParamUse(term.value);
+      } else if (term.op === OP.RETURN) {
+        addParamUse(term.value);
+        if (term.exitSlotCopies) {
+          for (let ci = 0; ci < term.exitSlotCopies.length; ci++) addParamUse(term.exitSlotCopies[ci][1]);
+        }
+      } else if (term.op === OP.BRANCH) {
+        addParamUse(term.cond);
+      }
+    }
+    if (bid === cfg.exit && fn._exitSlotFallbackCopies) {
+      for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+        addParamUse(fn._exitSlotFallbackCopies[ci][1]);
+      }
+    }
+    if (useBitmask) blockParamMask[bi] = mask;
+    else blockParamList[bi] = pList;
+
+    const succs = block.succs;
+    if (succs && succs.length > 0) {
+      const sArr = [];
+      for (let si = 0; si < succs.length; si++) {
+        const sIdx = bidToIdx.get(succs[si]);
+        if (sIdx !== undefined) sArr.push(sIdx);
+      }
+      succIdxArr[bi] = sArr.length > 0 ? sArr : null;
+    } else {
+      succIdxArr[bi] = null;
+    }
+  }
+
+  // Fast exit: if entry block + alwaysUsed already reads every parameter,
+  // no branch outcome can ever render any parameter unused.
+  if (useBitmask && ((alwaysUsedMask | blockParamMask[entryIdx]) === allParamsMask)) {
+    fn._staticParamReachInfo = null;
+    return null;
+  }
+
   const resolveInputReg = (startReg) => {
     let cur = startReg;
     for (let depth = 0; depth < 6 && typeof cur === 'string'; depth++) {
@@ -99,8 +444,11 @@ function getStaticParamReachInfo(fn, capturedKeys) {
     return null;
   };
   const branchDeps = [];
-  const bidToBranchIdx = new Map();
-  for (const [bid, block] of fn.cfg.blocks) {
+  const blockBranchIdx = new Int32Array(numBlocks);
+  blockBranchIdx.fill(-1);
+  let branchTargets = null;
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const block = cfg.blocks.get(bidList[bi]);
     const term = block.terminator;
     if (!term || term.op !== OP.BRANCH || typeof term.cond !== 'string') continue;
     if (term.trueTarget === term.falseTarget) continue;
@@ -140,20 +488,140 @@ function getStaticParamReachInfo(fn, capturedKeys) {
       break;
     }
     if (dep) {
-      bidToBranchIdx.set(bid, branchDeps.length);
+      const dIdx = branchDeps.length;
+      blockBranchIdx[bi] = dIdx;
       branchDeps.push(dep);
+      if (!branchTargets) branchTargets = [];
+      const tIdx = bidToIdx.get(term.trueTarget);
+      const fIdx = bidToIdx.get(term.falseTarget);
+      branchTargets.push(tIdx !== undefined ? tIdx : -1, fIdx !== undefined ? fIdx : -1);
     }
   }
   const info = {
     nParams,
-    paramRegToIdx,
+    useBitmask,
+    allParamsMask,
+    numBlocks,
+    entryIdx,
     alwaysUsed,
+    alwaysUsedMask,
+    blockParamMask,
+    blockParamList,
+    succIdxArr,
+    phiUsesByPred,
     branchDeps,
-    bidToBranchIdx,
-    cache: new Map(),
+    blockBranchIdx,
+    branchTargets,
+    constComputed: false,
+    constResult: null,
+    cache: null,
   };
+  if (branchDeps.length === 0) {
+    const res = runStaticParamReachBfs(info, '');
+    if (res === null) {
+      fn._staticParamReachInfo = null;
+      return null;
+    }
+    info.constComputed = true;
+    info.constResult = res;
+  } else {
+    info.cache = new Map();
+  }
   fn._staticParamReachInfo = info;
   return info;
+}
+
+function runStaticParamReachBfs(info, key) {
+  const {
+    nParams, useBitmask, allParamsMask, numBlocks, entryIdx,
+    alwaysUsed, alwaysUsedMask, blockParamMask, blockParamList,
+    succIdxArr, phiUsesByPred, branchDeps, blockBranchIdx, branchTargets,
+  } = info;
+  const visited = new Uint8Array(numBlocks);
+  const queue = new Int32Array(numBlocks);
+  let qHead = 0;
+  let qTail = 0;
+  visited[entryIdx] = 1;
+  queue[qTail++] = entryIdx;
+  let usedMask = alwaysUsedMask;
+  const used = useBitmask ? null : new Uint8Array(alwaysUsed);
+  let usedCount = 0;
+  if (!useBitmask) {
+    for (let pi = 0; pi < nParams; pi++) if (used[pi]) usedCount++;
+  }
+  while (qHead < qTail) {
+    const bi = queue[qHead++];
+    if (useBitmask) {
+      usedMask |= blockParamMask[bi];
+      if (usedMask === allParamsMask) return null;
+    } else {
+      const pl = blockParamList[bi];
+      if (pl) {
+        for (let i = 0; i < pl.length; i++) {
+          const pi = pl[i];
+          if (!used[pi]) { used[pi] = 1; usedCount++; }
+        }
+        if (usedCount === nParams) return null;
+      }
+    }
+    let deadIdx = -1;
+    const bIdx = blockBranchIdx[bi];
+    if (bIdx >= 0 && key.charCodeAt(bIdx) !== 63) { // '?'
+      const taken = key.charCodeAt(bIdx) === 49; // '1'
+      const tIdx = branchTargets[bIdx * 2];
+      const fIdx = branchTargets[bIdx * 2 + 1];
+      const liveTarget = taken ? tIdx : fIdx;
+      const candDead = taken ? fIdx : tIdx;
+      if (candDead !== liveTarget) {
+        deadIdx = candDead;
+        const dep = branchDeps[bIdx];
+        if (!dep.isCap) {
+          if (useBitmask) {
+            usedMask |= (1 << dep.pi);
+            if (usedMask === allParamsMask) return null;
+          } else if (!used[dep.pi]) {
+            used[dep.pi] = 1;
+            if (++usedCount === nParams) return null;
+          }
+        }
+      }
+    }
+    const succs = succIdxArr[bi];
+    if (succs) {
+      const phiList = phiUsesByPred ? phiUsesByPred[bi] : null;
+      for (let si = 0; si < succs.length; si++) {
+        const sIdx = succs[si];
+        if (sIdx === deadIdx) continue;
+        if (phiList) {
+          for (let fi = 0; fi < phiList.length; fi += 2) {
+            if (phiList[fi] === sIdx) {
+              const pi = phiList[fi + 1];
+              if (useBitmask) {
+                usedMask |= (1 << pi);
+                if (usedMask === allParamsMask) return null;
+              } else if (!used[pi]) {
+                used[pi] = 1;
+                if (++usedCount === nParams) return null;
+              }
+            }
+          }
+        }
+        if (!visited[sIdx]) {
+          visited[sIdx] = 1;
+          queue[qTail++] = sIdx;
+        }
+      }
+    }
+  }
+  if (useBitmask) {
+    if (usedMask === allParamsMask) return null;
+    const out = new Uint8Array(nParams);
+    for (let pi = 0; pi < nParams; pi++) {
+      if ((usedMask & (1 << pi)) !== 0) out[pi] = 1;
+    }
+    return out;
+  }
+  return usedCount === nParams ? null : used;
 }
 
 function evalStaticBranchDep(dep, calleeInit) {
@@ -186,6 +654,7 @@ function evalStaticBranchDep(dep, calleeInit) {
 function computeStaticUsedParams(fn, calleeInit, capturedKeys) {
   const info = getStaticParamReachInfo(fn, capturedKeys);
   if (!info) return null;
+  if (info.constComputed) return info.constResult;
   const deps = info.branchDeps;
   let key = '';
   for (let i = 0; i < deps.length; i++) {
@@ -193,73 +662,7 @@ function computeStaticUsedParams(fn, calleeInit, capturedKeys) {
   }
   const cached = info.cache.get(key);
   if (cached !== undefined) return cached;
-  const cfg = fn.cfg;
-  const entry = cfg.entry;
-  const used = new Uint8Array(info.alwaysUsed);
-  const visited = new Set([entry]);
-  const takenEdges = new Set();
-  const queue = [entry];
-  let qi = 0;
-  while (qi < queue.length) {
-    const bid = queue[qi++];
-    const block = cfg.blocks.get(bid);
-    if (!block) continue;
-    let deadTarget = null;
-    const bIdx = info.bidToBranchIdx.get(bid);
-    if (bIdx !== undefined && key[bIdx] !== '?') {
-      const term = block.terminator;
-      const taken = key[bIdx] === '1';
-      const liveTarget = taken ? term.trueTarget : term.falseTarget;
-      const candDead = taken ? term.falseTarget : term.trueTarget;
-      if (candDead !== liveTarget) {
-        deadTarget = candDead;
-        if (!deps[bIdx].isCap) used[deps[bIdx].pi] = 1;
-      }
-    }
-    const succs = block.succs;
-    if (succs) {
-      for (let si = 0; si < succs.length; si++) {
-        const s = succs[si];
-        if (s === deadTarget) continue;
-        takenEdges.add(bid + '\0' + s);
-        if (!visited.has(s)) {
-          visited.add(s);
-          queue.push(s);
-        }
-      }
-    }
-  }
-  const bodyUse = fn._blockBodyUse;
-  const blockPhis = fn._blockPhis;
-  const pMap = info.paramRegToIdx;
-  for (const bid of visited) {
-    const bu = bodyUse.get(bid);
-    if (bu && bu.size > 0) {
-      for (const r of bu) {
-        const pi = pMap.get(r);
-        if (pi !== undefined) used[pi] = 1;
-      }
-    }
-    const phis = blockPhis.get(bid);
-    if (phis && phis.length > 0) {
-      for (let fi = 0; fi < phis.length; fi++) {
-        const incList = phis[fi].incoming;
-        if (!incList) continue;
-        for (let ii = 0; ii < incList.length; ii++) {
-          const inc = incList[ii];
-          if (inc && takenEdges.has(inc.pred + '\0' + bid) && typeof inc.value === 'string') {
-            const pi = pMap.get(inc.value);
-            if (pi !== undefined) used[pi] = 1;
-          }
-        }
-      }
-    }
-  }
-  let allUsed = true;
-  for (let pi = 0; pi < used.length; pi++) {
-    if (!used[pi]) { allUsed = false; break; }
-  }
-  const result = allUsed ? null : used;
+  const result = runStaticParamReachBfs(info, key);
   info.cache.set(key, result);
   return result;
 }

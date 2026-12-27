@@ -637,6 +637,7 @@ async function analyzeInternal(input, options, moduleCache) {
     externalImportSites,
     walkUnits,
     importMap,
+    moduleScanCache,
   } = await prepareAnalysis(
     files,
     effectiveOptions,
@@ -673,9 +674,11 @@ async function analyzeInternal(input, options, moduleCache) {
   let lastScheduleProgress = null;
   const unitBudgetExceedings = [];
   let unitWeights = null;
+  let schedOrder = null;
   let suffixWeights = null;
   if (budgetState && walkUnits.length > 1) {
     unitWeights = new Array(walkUnits.length);
+    schedOrder = new Array(walkUnits.length);
     for (let wi = 0; wi < walkUnits.length; wi++) {
       const u = walkUnits[wi];
       const uFiles = (u.order && u.order.length > 0) ? u.order : [u.name];
@@ -685,159 +688,198 @@ async function analyzeInternal(input, options, moduleCache) {
         if (typeof src === 'string') bytes += src.length;
       }
       unitWeights[wi] = bytes > 0 ? bytes : 1;
+      schedOrder[wi] = wi;
     }
+    // Shortest-Job-First (ascending source byte weight, tie-broken by original
+    // index): smaller units finish quickly under a bounded fair share and roll
+    // 100% of their unused budget forward into the largest unit, which runs
+    // last with the full remaining budget. Results are merged back into `trace`
+    // in original `0..walkUnits.length-1` order for deterministic output.
+    schedOrder.sort((a, b) => (unitWeights[a] - unitWeights[b]) || (a - b));
     suffixWeights = new Array(walkUnits.length);
     let acc = 0;
-    for (let wi = walkUnits.length - 1; wi >= 0; wi--) {
-      acc += unitWeights[wi];
-      suffixWeights[wi] = acc;
+    for (let si = walkUnits.length - 1; si >= 0; si--) {
+      acc += unitWeights[schedOrder[si]];
+      suffixWeights[si] = acc;
     }
   }
 
+  const deferMerge = schedOrder !== null;
+  const completedUnits = deferMerge ? new Array(walkUnits.length) : null;
+  const heldCacheEntries = deferMerge ? [] : null;
+  const mergeUnitScheduleProgress = (sp) => {
+    if (!sp) return;
+    if (!lastScheduleProgress) {
+      lastScheduleProgress = {
+        phase: sp.phase,
+        activeFnId: sp.activeFnId,
+        callbacks: sp.callbacks
+          ? { total: sp.callbacks.total, completed: sp.callbacks.completed, remaining: sp.callbacks.remaining }
+          : null,
+      };
+      return;
+    }
+    lastScheduleProgress.phase = sp.phase;
+    lastScheduleProgress.activeFnId = sp.activeFnId;
+    if (sp.callbacks) {
+      if (!lastScheduleProgress.callbacks) {
+        lastScheduleProgress.callbacks = {
+          total: sp.callbacks.total,
+          completed: sp.callbacks.completed,
+          remaining: sp.callbacks.remaining,
+        };
+      } else {
+        lastScheduleProgress.callbacks.total += sp.callbacks.total;
+        lastScheduleProgress.callbacks.completed += sp.callbacks.completed;
+        lastScheduleProgress.callbacks.remaining += sp.callbacks.remaining;
+      }
+    }
+  };
+
   // Stage 2 + per-unit projection: build IR, run worklist + callback fixpoint,
   // and project each unit's observations into the public Trace.
-  for (let ui = 0; ui < walkUnits.length; ui++) {
-    const unit = walkUnits[ui];
-    checkAborted(signal);
-    if (budgetState && checkBudget(budgetState, null, null, false)) break;
-    const filename = unit.name;
-    const unitImportMap = unit.importMap !== undefined ? unit.importMap : importMap;
-    const unitHtmlDomIndex = unit.htmlDomIndex !== undefined ? unit.htmlDomIndex : htmlDomIndex;
-    const tIr0 = profiler ? Date.now() : 0;
-    let module = null;
-    let cacheEntry = null;
-    if (moduleCache) {
-      const unitKey = computeUnitCacheKey(
-        unit, workingFiles, effectiveOptions, unitImportMap, moduleCache, jsonFiles, resolvedSpecifiers
-      );
-      const existing = moduleCache.modules.get(unitKey);
-      if (existing && !existing.busy) {
-        existing.busy = true;
-        cacheEntry = existing;
-        module = existing.module;
-        resetModuleRunCaches(module);
-        if (profiler) profiler.cache.moduleHits++;
+  try {
+    for (let si = 0; si < walkUnits.length; si++) {
+      const ui = schedOrder ? schedOrder[si] : si;
+      const unit = walkUnits[ui];
+      checkAborted(signal);
+      if (budgetState && checkBudget(budgetState, null, null, false)) break;
+      const filename = unit.name;
+      const unitImportMap = unit.importMap !== undefined ? unit.importMap : importMap;
+      const unitHtmlDomIndex = unit.htmlDomIndex !== undefined ? unit.htmlDomIndex : htmlDomIndex;
+      const tIr0 = profiler ? Date.now() : 0;
+      let module = null;
+      let cacheEntry = null;
+      if (moduleCache) {
+        const unitKey = computeUnitCacheKey(
+          unit, workingFiles, effectiveOptions, unitImportMap, moduleCache, jsonFiles, resolvedSpecifiers
+        );
+        const existing = moduleCache.modules.get(unitKey);
+        if (existing && !existing.busy) {
+          existing.busy = true;
+          cacheEntry = existing;
+          module = existing.module;
+          resetModuleRunCaches(module);
+          if (profiler) profiler.cache.moduleHits++;
+        } else {
+          if (profiler) profiler.cache.moduleMisses++;
+          module = buildUnit(
+            unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
+          );
+          if (module !== null && !existing) {
+            cacheEntry = { module, busy: true };
+            moduleCache.modules.set(unitKey, cacheEntry);
+          }
+        }
       } else {
-        if (profiler) profiler.cache.moduleMisses++;
         module = buildUnit(
           unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
         );
-        if (module !== null && !existing) {
-          cacheEntry = { module, busy: true };
-          moduleCache.modules.set(unitKey, cacheEntry);
-        }
       }
-    } else {
-      module = buildUnit(
-        unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
-      );
-    }
-    if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
-    if (module === null) {
-      if (cacheEntry) cacheEntry.busy = false;
-      continue;
-    }
-    if (module._cleanParsedAsts) {
-      for (let ai = 0; ai < module._cleanParsedAsts.length; ai++) {
-        const entry = module._cleanParsedAsts[ai];
-        AST.registerTraceAst(trace, entry.source, entry.sourceType, entry.ast);
-      }
-    }
-
-    // Fair per-unit budget allocation across multi-unit HTML documents / projects:
-    // blend equal share and source-size share so a large classic script bundle
-    // cannot starve later `<script type="module">` or sibling units, while
-    // unused budget from finished units rolls over automatically to later units.
-    const remainingUnits = walkUnits.length - ui;
-    let unitBudget = budgetState;
-    if (budgetState && remainingUnits > 1 && unitWeights && suffixWeights) {
-      const equalShare = 1 / remainingUnits;
-      const sizeShare = unitWeights[ui] / suffixWeights[ui];
-      const share = (equalShare + sizeShare) / 2;
-      unitBudget = createUnitBudgetSlice(budgetState, share);
-      if (unitBudget === null) {
+      if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
+      if (module === null) {
         if (cacheEntry) cacheEntry.busy = false;
-        break;
+        continue;
       }
-    }
-
-    if (module.assumptions && module.assumptions.length > 0) {
-      for (const a of module.assumptions) {
-        assumptions.raise(a.reason, a.details, a.loc, a.extra || undefined);
-      }
-    }
-
-    if (!accept.has(REASONS.SUMMARY_REUSED)) {
-      for (const fn of module.functions) {
-        if (fn._summaryCache) fn._summaryCache = new Map();
-      }
-    }
-
-    const ctx = createAnalysisContext(module, runOptions, {
-      assumptions,
-      nextSymId: globalNextSymId,
-      nextFlowId: globalNextFlowId,
-      externalImportSites,
-      smtTimeoutMs,
-      solverCheckPathSat: makeSolverCheckPathSat(unitBudget),
-      accept,
-      htmlDomIndex: unitHtmlDomIndex,
-      signal,
-      budget: unitBudget,
-      profiler,
-      probes: probeCollector,
-    });
-    const unitRootFiles = computeUnitRootFiles(
-      unit, workingFiles, unitImportMap, module._moduleResolveOpts || null
-    );
-    const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
-
-    const tWalk0 = profiler ? Date.now() : 0;
-    const releaseCacheEntry = cacheEntry ? () => { resetModuleRunCaches(module); cacheEntry.busy = false; } : null;
-    const result = await runUnitWalk(filename, trace, assumptions, () =>
-      runUnitFixpoint(module, ctx, effectiveOptions, filename, unitRootFiles, walkCallbackGuarded),
-      releaseCacheEntry
-    );
-    if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
-    if (unitBudget && unitBudget !== budgetState) {
-      budgetState.steps += unitBudget.steps;
-      if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
-    }
-    if (result === null) continue;
-
-    globalNextFlowId = ctx.nextFlowId;
-    if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
-    if (result.scheduleProgress) {
-      const sp = result.scheduleProgress;
-      if (!lastScheduleProgress) {
-        lastScheduleProgress = {
-          phase: sp.phase,
-          activeFnId: sp.activeFnId,
-          callbacks: sp.callbacks
-            ? { total: sp.callbacks.total, completed: sp.callbacks.completed, remaining: sp.callbacks.remaining }
-            : null,
-        };
-      } else {
-        lastScheduleProgress.phase = sp.phase;
-        lastScheduleProgress.activeFnId = sp.activeFnId;
-        if (sp.callbacks) {
-          if (!lastScheduleProgress.callbacks) {
-            lastScheduleProgress.callbacks = {
-              total: sp.callbacks.total,
-              completed: sp.callbacks.completed,
-              remaining: sp.callbacks.remaining,
-            };
-          } else {
-            lastScheduleProgress.callbacks.total += sp.callbacks.total;
-            lastScheduleProgress.callbacks.completed += sp.callbacks.completed;
-            lastScheduleProgress.callbacks.remaining += sp.callbacks.remaining;
-          }
+      if (module._cleanParsedAsts) {
+        for (let ai = 0; ai < module._cleanParsedAsts.length; ai++) {
+          const entry = module._cleanParsedAsts[ai];
+          AST.registerTraceAst(trace, entry.source, entry.sourceType, entry.ast);
         }
       }
+
+      // Fair per-unit budget allocation across multi-unit HTML documents / projects:
+      // blend equal share and source-size share so no single unit can starve
+      // remaining units, while unused budget from smaller finished units rolls
+      // over automatically into larger units.
+      const remainingUnits = walkUnits.length - si;
+      let unitBudget = budgetState;
+      if (budgetState && remainingUnits > 1 && unitWeights && suffixWeights) {
+        const equalShare = 1 / remainingUnits;
+        const sizeShare = unitWeights[ui] / suffixWeights[si];
+        const share = (equalShare + sizeShare) / 2;
+        unitBudget = createUnitBudgetSlice(budgetState, share);
+        if (unitBudget === null) {
+          if (cacheEntry) cacheEntry.busy = false;
+          break;
+        }
+      }
+
+      if (module.assumptions && module.assumptions.length > 0) {
+        for (const a of module.assumptions) {
+          assumptions.raise(a.reason, a.details, a.loc, a.extra || undefined);
+        }
+      }
+
+      if (!accept.has(REASONS.SUMMARY_REUSED)) {
+        for (const fn of module.functions) {
+          if (fn._summaryCache) fn._summaryCache = new Map();
+        }
+      }
+
+      const ctx = createAnalysisContext(module, runOptions, {
+        assumptions,
+        nextSymId: globalNextSymId,
+        nextFlowId: globalNextFlowId,
+        externalImportSites,
+        smtTimeoutMs,
+        solverCheckPathSat: makeSolverCheckPathSat(unitBudget),
+        accept,
+        htmlDomIndex: unitHtmlDomIndex,
+        signal,
+        budget: unitBudget,
+        profiler,
+        probes: probeCollector,
+      });
+      const unitRootFiles = computeUnitRootFiles(
+        unit, workingFiles, unitImportMap, module._moduleResolveOpts || null, moduleScanCache
+      );
+      const walkCallbackGuarded = makeCallbackBoundary(filename, trace, assumptions);
+
+      const tWalk0 = profiler ? Date.now() : 0;
+      const releaseCacheEntry = cacheEntry
+        ? (deferMerge
+            ? () => { resetModuleRunCaches(module); }
+            : () => { resetModuleRunCaches(module); cacheEntry.busy = false; })
+        : null;
+      if (cacheEntry && deferMerge) heldCacheEntries.push(cacheEntry);
+      const result = await runUnitWalk(filename, trace, assumptions, () =>
+        runUnitFixpoint(module, ctx, effectiveOptions, filename, unitRootFiles, walkCallbackGuarded),
+        releaseCacheEntry
+      );
+      if (profiler) profiler.stages.worklistMs += Date.now() - tWalk0;
+      if (unitBudget && unitBudget !== budgetState) {
+        budgetState.steps += unitBudget.steps;
+        if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
+      }
+      if (result === null) continue;
+
+      globalNextFlowId = ctx.nextFlowId;
+      if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
+      if (deferMerge) {
+        completedUnits[ui] = { filename, module, ctx, result };
+      } else {
+        mergeUnitScheduleProgress(result.scheduleProgress);
+        mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
+      }
+      if (budgetState && budgetState.exceeded) break;
     }
 
-    mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, inlineOrigin);
-    if (budgetState && budgetState.exceeded) break;
+    if (deferMerge) {
+      for (let ui = 0; ui < walkUnits.length; ui++) {
+        const rec = completedUnits[ui];
+        if (!rec) continue;
+        mergeUnitScheduleProgress(rec.result.scheduleProgress);
+        mergeUnitIntoTrace(rec.filename, rec.module, rec.ctx, rec.result, trace, workingFiles, inlineOrigin);
+      }
+    }
+  } finally {
+    if (heldCacheEntries) {
+      for (let hi = 0; hi < heldCacheEntries.length; hi++) {
+        resetModuleRunCaches(heldCacheEntries[hi].module);
+        heldCacheEntries[hi].busy = false;
+      }
+    }
   }
 
   if (budgetState && (budgetState.exceeded || unitBudgetExceedings.length > 0)) {
