@@ -28,6 +28,15 @@ const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
 const T_PATH_SEG = 'path-seg';
 const T_SHELL_SAFE = 'shell-safe';
+// Strict W3C CSS Syntax Level 3 token-safe value alphabet: ASCII letters,
+// digits, `_`, `#`, `.`, `,`, `%`, `+`, `-`, and ASCII space (U+0020).
+// Forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, `"`, `'`,
+// `[`, `]`, `<`, `>`, `&`, `!`, `=`, and all C0 controls/newlines, so no
+// CSS function (`url(`, `image-set(`, `expression(`), at-rule (`@import`),
+// declaration/block breakout, escape sequence, or HTML tag breakout can
+// ever be formed.
+const T_CSS_SAFE = 'css-safe';
+const CSS_SAFE_VALUE_RE = /^[A-Za-z0-9_#.,%+\- ]*$/;
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -70,7 +79,7 @@ function inertAsText(facts) {
 
 function isContentToken(t) {
   return t === T_WS || t === T_NUM || t === T_IDENT_WS || t === T_PATH_SEG ||
-    t === T_SHELL_SAFE || t === T_ENT ||
+    t === T_SHELL_SAFE || t === T_CSS_SAFE || t === T_ENT ||
     (t.length === 2 && t[0] === '!' && CHAR_TOKENS.indexOf(t[1]) !== -1);
 }
 
@@ -1329,12 +1338,13 @@ function dropTokensViolatedBy(content, text) {
   if (!/^[\w$\s]*$/.test(text)) content.delete(T_IDENT_WS);
   if (/[\/\\:\0]|\.\./.test(text) || text[0] === '.' || text[text.length - 1] === '.') content.delete(T_PATH_SEG);
   if (!/^[A-Za-z0-9_]*$/.test(text)) content.delete(T_SHELL_SAFE);
+  if (!CSS_SAFE_VALUE_RE.test(text)) content.delete(T_CSS_SAFE);
   if (text.indexOf('&') !== -1) content.delete(T_ENT);
 }
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,

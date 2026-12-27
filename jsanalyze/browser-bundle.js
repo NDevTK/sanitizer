@@ -21128,7 +21128,7 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -21146,6 +21146,10 @@ const {
 // quotes, backticks, `.`) and therefore when parsed as `FormalParameters` can
 // ONLY parse as a single `BindingIdentifier` or throw `SyntaxError`.
 const JS_IDENT_WS_SET = RX.csUnion(RX.CS_WORD, RX.csUnion(RX.csFromChars('$'), RX.CS_SPACE));
+// W3C CSS Syntax Level 3 token-safe value alphabet (`[A-Za-z0-9_#.,%+- ]`):
+// forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, quotes, brackets,
+// HTML delimiters, and controls.
+const CSS_SAFE_VALUE_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('#.,%+- '));
 
 function mergePositional(a, b, base, db) {
   return _mergePositional(a, b, base, db || DEFAULT_TYPEDB);
@@ -21180,6 +21184,9 @@ function closeAtom(tokens) {
   if (set.has(T_SHELL_SAFE)) {
     set.add(C_COMMAND);
     set.add(C_PATH);
+  }
+  if (set.has(T_CSS_SAFE)) {
+    set.add(C_CSS);
   }
   // HTML: an atom in the data state.
   if (inertAsText(set) || set.has(T_MARKUP)) {
@@ -21217,6 +21224,7 @@ function charSetTokens(charSet) {
     tokens.add(T_PATH_SEG);
   }
   if (RX.csSubset(charSet, RX.CS_WORD)) tokens.add(T_SHELL_SAFE);
+  if (RX.csSubset(charSet, CSS_SAFE_VALUE_SET)) tokens.add(T_CSS_SAFE);
   return tokens;
 }
 
@@ -21234,6 +21242,7 @@ function factsFromLiterals(literals) {
   let allIdentWs = true;
   let allPathSeg = true;
   let allShellSafe = true;
+  let allCssSafe = true;
   let allAscii = true;
   let present = '';
   let ws = false;
@@ -21257,6 +21266,7 @@ function factsFromLiterals(literals) {
       allPathSeg = false;
     }
     if (!/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
+    if (!CSS_SAFE_VALUE_RE.test(s)) allCssSafe = false;
     if (!urlPrefixIsAscii(s)) allAscii = false;
     states.add(urlRun('0', s));
   }
@@ -21268,6 +21278,7 @@ function factsFromLiterals(literals) {
   if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allPathSeg) tokens.add(T_PATH_SEG);
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
+  if (allCssSafe) tokens.add(T_CSS_SAFE);
   if (allAscii) tokens.add(U_ASCII);
   return closeAtomWithUrlStates(tokens, states);
 }
@@ -21899,6 +21910,7 @@ function concatPair(db, da, dbb) {
         out.delete(T_PATH_SEG);
       }
       if (!/^[A-Za-z0-9_]*$/.test(litText)) out.delete(T_SHELL_SAFE);
+      if (!CSS_SAFE_VALUE_RE.test(litText)) out.delete(T_CSS_SAFE);
       if (litText.indexOf('&') !== -1) out.delete(T_ENT);
       out.add(T_ATOM);
     }
@@ -22068,8 +22080,9 @@ function litAtomViolationKey(litText) {
     if (litText.indexOf(WS_CHARS[i]) !== -1) { ws = 1; break; }
   }
   const num = /^[0-9]*$/.test(litText) ? 1 : 0;
+  const cssSafe = CSS_SAFE_VALUE_RE.test(litText) ? 1 : 0;
   const amp = litText.indexOf('&') !== -1 ? 1 : 0;
-  return mask + ':' + ws + ':' + num + ':' + amp;
+  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + amp;
 }
 
 function dedupLeftDescriptors(db, das, hasTaintedRight) {
@@ -22334,6 +22347,7 @@ function joinFacts(db, parts, sepValue, exact) {
   if (allIdentWs && out.has(T_IDENT_WS)) out.add(C_CODE_PARAM);
   if (out.has(T_PATH_SEG)) out.add(C_PATH);
   if (out.has(T_SHELL_SAFE)) { out.add(C_COMMAND); out.add(C_PATH); }
+  if (out.has(T_CSS_SAFE)) out.add(C_CSS);
   return freeze(out);
 }
 
@@ -22431,6 +22445,7 @@ function propagate(mode, facts) {
     if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
     if (content.has(T_PATH_SEG) && facts.has(C_PATH)) content.add(C_PATH);
     if (content.has(T_SHELL_SAFE) && facts.has(C_COMMAND)) content.add(C_COMMAND);
+    if (content.has(T_CSS_SAFE) && facts.has(C_CSS)) content.add(C_CSS);
     return freeze(content);
   }
   if (mode === 'repeat') {
@@ -22454,6 +22469,7 @@ function propagate(mode, facts) {
       if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
       if (content.has(T_SHELL_SAFE) && facts.has(C_COMMAND)) content.add(C_COMMAND);
       if (content.has(T_SHELL_SAFE) && facts.has(C_PATH)) content.add(C_PATH);
+      if (content.has(T_CSS_SAFE) && facts.has(C_CSS)) content.add(C_CSS);
       return freeze(content);
     }
     return closeAtom(content);
@@ -22518,6 +22534,7 @@ function replaceFacts(facts, removed, replacements, global) {
   if (has(T_IDENT_WS) && !hasDollar && repls.every(r => /^[\w$\s]*$/.test(r))) out.add(T_IDENT_WS);
   if (has(T_PATH_SEG) && !hasDollar && repls.every(r => r.length > 0 && !/[\/\\:\0.]/.test(r))) out.add(T_PATH_SEG);
   if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
+  if (has(T_CSS_SAFE) && !hasDollar && repls.every(r => CSS_SAFE_VALUE_RE.test(r))) out.add(T_CSS_SAFE);
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
@@ -39556,6 +39573,15 @@ const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
 const T_PATH_SEG = 'path-seg';
 const T_SHELL_SAFE = 'shell-safe';
+// Strict W3C CSS Syntax Level 3 token-safe value alphabet: ASCII letters,
+// digits, `_`, `#`, `.`, `,`, `%`, `+`, `-`, and ASCII space (U+0020).
+// Forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, `"`, `'`,
+// `[`, `]`, `<`, `>`, `&`, `!`, `=`, and all C0 controls/newlines, so no
+// CSS function (`url(`, `image-set(`, `expression(`), at-rule (`@import`),
+// declaration/block breakout, escape sequence, or HTML tag breakout can
+// ever be formed.
+const T_CSS_SAFE = 'css-safe';
+const CSS_SAFE_VALUE_RE = /^[A-Za-z0-9_#.,%+\- ]*$/;
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -39598,7 +39624,7 @@ function inertAsText(facts) {
 
 function isContentToken(t) {
   return t === T_WS || t === T_NUM || t === T_IDENT_WS || t === T_PATH_SEG ||
-    t === T_SHELL_SAFE || t === T_ENT ||
+    t === T_SHELL_SAFE || t === T_CSS_SAFE || t === T_ENT ||
     (t.length === 2 && t[0] === '!' && CHAR_TOKENS.indexOf(t[1]) !== -1);
 }
 
@@ -40857,12 +40883,13 @@ function dropTokensViolatedBy(content, text) {
   if (!/^[\w$\s]*$/.test(text)) content.delete(T_IDENT_WS);
   if (/[\/\\:\0]|\.\./.test(text) || text[0] === '.' || text[text.length - 1] === '.') content.delete(T_PATH_SEG);
   if (!/^[A-Za-z0-9_]*$/.test(text)) content.delete(T_SHELL_SAFE);
+  if (!CSS_SAFE_VALUE_RE.test(text)) content.delete(T_CSS_SAFE);
   if (text.indexOf('&') !== -1) content.delete(T_ENT);
 }
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -181635,13 +181662,14 @@ module.exports = Object.freeze({
 //        'sanitized-fallback' a trusted value of unknown content is parsed
 //                             by the sanitizing run-time helper
 //        'url-guarded'        a dynamic URL passes a scheme check first
+//        'css-guarded'        an untrusted CSS value passes a token allowlist
 //        'blocked'            a construct was removed (dynamic handler, eval,
 //                             string timer, srcdoc, script-scheme URL, …)
 //        'unconverted'        a recognised HTML / code / navigation sink was
 //                             left as it is; `message` gives the reason
 //
-// `text-coerced`, `sanitized-fallback`, `url-guarded` and `blocked` are the
-// deliberate behaviour changes; `unconverted` lists everything a caller
+// `text-coerced`, `sanitized-fallback`, `url-guarded`, `css-guarded` and
+// `blocked` are the deliberate behaviour changes; `unconverted` lists everything a caller
 // still has to look at. A project with nothing to
 // convert yields an empty file map and no diagnostics.
 //
@@ -181865,7 +181893,8 @@ async function convertProjectDetailed(filesOrTrace, options) {
   const pageScripts = Object.create(null);    // page → [resolvedJsPath, ...] in source order
   const pendingJs = Object.create(null);      // resolvedPath → source
   const generatedJs = new Set();              // files newly generated by Stage 1
-  const styleOnlyJs = new Set();              // generated *.handlers.js containing only style.setProperty
+  const inertGeneratedJs = new Set();         // generated *.handlers.js with only style.setProperty and/or inert handlers
+  const handlersPageByPath = Object.create(null); // non-inert *.handlers.js → owning HTML page
   const extractedScriptOrigins = Object.create(null); // extractedScriptPath → { file, posOffset, ... }
   const vendoredPaths = new Set();            // external scripts vendored locally
   const vendoredRemoteUrls = new Set();       // remote URL keys replaced by local vendorPath
@@ -181933,7 +181962,11 @@ async function convertProjectDetailed(filesOrTrace, options) {
       pendingJs[result.handlers.name] = result.handlers.content;
       generatedJs.add(result.handlers.name);
       usedPaths.add(result.handlers.name);
-      if (result.handlers.styleOnly) styleOnlyJs.add(result.handlers.name);
+      if (result.handlers.styleOnly || result.handlers.inertOnly) {
+        inertGeneratedJs.add(result.handlers.name);
+      } else {
+        handlersPageByPath[result.handlers.name] = page;
+      }
       anyChange = true;
     }
     if (result.early) {
@@ -182032,7 +182065,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     const moduleScanQueue = [];
     const scannedModules = new Set();
     for (const p of Object.keys(pendingJs)) {
-      if (styleOnlyJs.has(p)) continue;
+      if (inertGeneratedJs.has(p)) continue;
       if (/^https?:\/\//i.test(p) && prefetchedByUrl.has(p)) continue;
       moduleScanQueue.push(p);
     }
@@ -182451,6 +182484,72 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
   }
 
+  const HANDLER_SINK_IDENT_RE = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|createContextualFragment|write|writeln|setAttribute|setAttributeNS|createElement|createElementNS|eval|Function|setTimeout|setInterval|html|cssText|insertRule|replace|replaceSync|srcdoc|href|src|action|formAction|location|open|textContent|innerText|appendChild|append|prepend|replaceChildren|insertBefore|replaceChild|insertAdjacentText)\b/;
+  const isHandlerFileSinkFreeInTrace = (handlerPath, srcTrace, projectExtractedList) => {
+    if (!srcTrace || srcTrace.partial) return false;
+    const ownerPage = handlersPageByPath[handlerPath];
+    if (!ownerPage || typeof files[ownerPage] !== 'string') return false;
+    let tracePageKey = null;
+    if (srcTrace.files && srcTrace.files[ownerPage] === files[ownerPage]) {
+      tracePageKey = ownerPage;
+    } else if (traceFileByContent) {
+      tracePageKey = traceFileByContent.get(files[ownerPage]) || null;
+    }
+    if (!tracePageKey) return false;
+    const src = currentJs[handlerPath];
+    if (typeof src !== 'string') return false;
+    if (HANDLER_SINK_IDENT_RE.test(src)) return false;
+    // Check that no dynamic (non-literal) style.setProperty call exists inside the handlers file.
+    if (src.indexOf('setProperty') >= 0) {
+      const parsed = parseFileOnce(src, handlerPath);
+      if (!parsed || !parsed.ast) return false;
+      let hasDynamicSetProp = false;
+      AST.traverse(parsed.ast, (nd) => {
+        if (hasDynamicSetProp) return;
+        if (nd.type === 'CallExpression' && nd.callee && nd.callee.type === 'MemberExpression' &&
+            !nd.callee.computed && nd.callee.property && nd.callee.property.name === 'setProperty') {
+          const args = Array.isArray(nd.arguments) ? nd.arguments : [];
+          if (!args.every(a => a && a.type === 'Literal' && typeof a.value === 'string')) {
+            hasDynamicSetProp = true;
+          }
+        }
+      });
+      if (hasDynamicSetProp) return false;
+    }
+    const locInExtractedScript = (loc) => {
+      if (!loc || loc.file !== tracePageKey) return false;
+      const line = loc.line;
+      const col = loc.col || 0;
+      for (let ei = 0; ei < projectExtractedList.length; ei++) {
+        const pe = projectExtractedList[ei];
+        if (pe.traceFile !== tracePageKey) continue;
+        const o = pe.origin;
+        if (line > o.startLine && line < o.endLine) return true;
+        if (line === o.startLine && line === o.endLine && col >= o.startCol && col <= o.endCol) return true;
+        if (line === o.startLine && line < o.endLine && col >= o.startCol) return true;
+        if (line === o.endLine && line > o.startLine && col <= o.endCol) return true;
+      }
+      return false;
+    };
+    const isPageHandlerLoc = (loc) => !!(loc && loc.file === tracePageKey && !locInExtractedScript(loc));
+    for (const fl of srcTrace.taintFlows || []) {
+      if (fl && fl.sink && isPageHandlerLoc(fl.sink.location)) return false;
+    }
+    for (const ih of srcTrace.innerHtmlAssignments || []) {
+      if (ih && (isPageHandlerLoc(ih.location) || isPageHandlerLoc(ih.site))) return false;
+    }
+    for (const c of srcTrace.calls || []) {
+      const eff = c && c.resolved && c.resolved.effect;
+      if (!eff) continue;
+      if ((eff.kind === 'html-write' || eff.kind === 'dom-attr-write' ||
+           eff.kind === 'code-eval' || eff.kind === 'css-rule-write' ||
+           eff.kind === 'navigation') && isPageHandlerLoc(c.site)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   for (const project of projects) {
     checkSignal();
     // Reuse a caller-supplied precomputed `options.trace` whenever every
@@ -182458,12 +182557,21 @@ async function convertProjectDetailed(filesOrTrace, options) {
     // `options.trace.files` — including multi-page HTML projects, same-line
     // extracted inline `<script>` blocks (matched by exact byte span when no
     // `<iframe srcdoc>` is present), single-string `analyze(html)` traces keyed
-    // under `<input>`, and vendored external scripts (including ones whose ES
-    // import specifiers were rewritten in Stage 1) — remapping trace coordinates
+    // under `<input>`, vendored external scripts (including ones whose ES
+    // import specifiers were rewritten in Stage 1), and inert or trace-verified
+    // sink-free generated `*.handlers.js` files — remapping trace coordinates
     // in O(trace) instead of running a redundant second whole-program `analyze()`.
     const projectExtracted = [];
     const vendorUrlToLocal = new Map();
-    const hasSrcdoc = !!(project.page && files[project.page] && /srcdoc\s*=/i.test(files[project.page]));
+    const pendingHandlerChecks = [];
+    const skipReuseJs = new Set();
+    const pageToks = project.page ? htmlTokensByPage.get(project.page) : null;
+    const hasSrcdoc = !!(pageToks && pageToks.some(tok =>
+      (tok.type === 'start' || tok.type === 'self') &&
+      !tok.inert && !tok.ignored &&
+      tok.tagName === 'iframe' &&
+      Array.isArray(tok.attrs) && tok.attrs.some(a => a.name === 'srcdoc')
+    ));
     let hasSpecEditsInProject = false;
     let canReuseProjectTrace =
       options.trace != null &&
@@ -182472,7 +182580,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
     if (canReuseProjectTrace) {
       for (let pi = 0; pi < project.order.length; pi++) {
         const p = project.order[pi];
-        if (styleOnlyJs.has(p)) continue;
+        if (inertGeneratedJs.has(p)) {
+          skipReuseJs.add(p);
+          continue;
+        }
+        if (handlersPageByPath[p]) {
+          pendingHandlerChecks.push(p);
+          continue;
+        }
         if (specEditsByPath[p]) hasSpecEditsInProject = true;
         if (vendoredPaths.has(p)) {
           const remoteUrl = vendorUrlByPath[p];
@@ -182502,6 +182617,17 @@ async function convertProjectDetailed(filesOrTrace, options) {
         }
         canReuseProjectTrace = false;
         break;
+      }
+      if (canReuseProjectTrace && pendingHandlerChecks.length > 0) {
+        for (let hi = 0; hi < pendingHandlerChecks.length; hi++) {
+          const hp = pendingHandlerChecks[hi];
+          if (isHandlerFileSinkFreeInTrace(hp, options.trace, projectExtracted)) {
+            skipReuseJs.add(hp);
+          } else {
+            canReuseProjectTrace = false;
+            break;
+          }
+        }
       }
       if (canReuseProjectTrace && projectExtracted.length > 1) {
         const sorted = projectExtracted.slice().sort((a, b) => {
@@ -182549,7 +182675,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
 
     for (const jsPath of project.order) {
-      if (canReuseProjectTrace && styleOnlyJs.has(jsPath)) continue;
+      if (canReuseProjectTrace && skipReuseJs.has(jsPath)) continue;
       const src = currentJs[jsPath];
       if (src == null) continue;
       const converted = convertJsFileDetailed(src, trace, jsPath, {
@@ -183007,10 +183133,129 @@ function extractMethodString(v) {
   return methods.join(' | ');
 }
 
+function splitUrlBaseQueryHash(p) {
+  const hashIdx = p.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? p.slice(0, hashIdx) : p;
+  const hashPart = hashIdx >= 0 ? p.slice(hashIdx) : '';
+  const qIdx = beforeHash.indexOf('?');
+  const base = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+  const query = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : null;
+  return { base, query, hashPart };
+}
+
+function factorQueryGroup(base, hashPart, entries) {
+  const paramOrder = [];
+  const paramMap = new Map();
+  let anyQuery = false;
+  for (let i = 0; i < entries.length; i++) {
+    const q = entries[i].query;
+    if (q === null) continue;
+    anyQuery = true;
+    if (q === '') continue;
+    const pairs = q.split('&');
+    const seenInVariant = new Set();
+    for (let pi = 0; pi < pairs.length; pi++) {
+      const pair = pairs[pi];
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const hasEq = eq >= 0;
+      const key = hasEq ? pair.slice(0, eq) : pair;
+      const val = hasEq ? pair.slice(eq + 1) : null;
+      if (!key || key.indexOf('<*>') >= 0 || seenInVariant.has(key)) return null;
+      seenInVariant.add(key);
+      let rec = paramMap.get(key);
+      if (!rec) {
+        rec = { key, count: 0, hasEq: false, values: new Set() };
+        paramMap.set(key, rec);
+        paramOrder.push(rec);
+      }
+      rec.count++;
+      if (hasEq) {
+        rec.hasEq = true;
+        rec.values.add(val);
+      }
+    }
+  }
+  if (!anyQuery || paramOrder.length === 0) return null;
+  const renderPair = (rec) => {
+    if (!rec.hasEq) return rec.key;
+    if (rec.values.size === 1) {
+      for (const only of rec.values) return rec.key + '=' + only;
+    }
+    if (rec.values.has('<*>') || rec.values.size > 2) return rec.key + '=<*>';
+    return rec.key + '=' + Array.from(rec.values).join('|');
+  };
+  const required = [];
+  const optional = [];
+  for (let i = 0; i < paramOrder.length; i++) {
+    const rec = paramOrder[i];
+    if (rec.count === entries.length) required.push(renderPair(rec));
+    else optional.push(renderPair(rec));
+  }
+  let out = base;
+  if (required.length > 0) {
+    out += '?' + required.join('&');
+    for (let i = 0; i < optional.length; i++) out += '[&' + optional[i] + ']';
+  } else {
+    for (let i = 0; i < optional.length; i++) {
+      out += (i === 0 ? '[?' : '[&') + optional[i] + ']';
+    }
+  }
+  return out + hashPart;
+}
+
+function compactUrlPatternParts(parts) {
+  if (parts.length < 4) return parts;
+  const groups = new Map();
+  const order = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    const parsed = splitUrlBaseQueryHash(p);
+    const key = (parsed.base && parsed.base !== '<*>')
+      ? (parsed.base + '\0' + parsed.hashPart)
+      : null;
+    if (!key) {
+      order.push({ kind: 'single', raw: p });
+      continue;
+    }
+    let grp = groups.get(key);
+    if (!grp) {
+      grp = { kind: 'group', base: parsed.base, hashPart: parsed.hashPart, entries: [] };
+      groups.set(key, grp);
+      order.push(grp);
+    }
+    grp.entries.push({ raw: p, query: parsed.query });
+  }
+  const out = [];
+  const seen = new Set();
+  const emit = (s) => {
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  };
+  for (let i = 0; i < order.length; i++) {
+    const item = order[i];
+    if (item.kind === 'single') {
+      emit(item.raw);
+      continue;
+    }
+    if (item.entries.length >= 4) {
+      const factored = factorQueryGroup(item.base, item.hashPart, item.entries);
+      if (factored) {
+        emit(factored);
+        continue;
+      }
+    }
+    for (let j = 0; j < item.entries.length; j++) emit(item.entries[j].raw);
+  }
+  return out;
+}
+
 function extractUrlPatternVariant(target) {
   const strs = V.concreteStrings(target);
   if (strs.complete && strs.values.length > 0) {
-    return strs.values.join(' | ');
+    return compactUrlPatternParts(strs.values).join(' | ');
   }
   // Prefer the full SMT concat pattern (which preserves middle literal segments
   // like `&limit=` in `"/api/search?q=" + x + "&limit=" + y + "&sort=asc"`)
@@ -183033,16 +183278,27 @@ function extractUrlPattern(v) {
   if (vs.length > 1) {
     const parts = [];
     const seen = new Set();
-    for (let i = 0; i < vs.length; i++) {
-      const variant = vs[i];
-      const c = concreteString(variant);
-      const p = c != null ? c : (extractUrlPatternVariant(variant) || '<*>');
+    const pushPart = (p) => {
       if (p && !seen.has(p)) {
         seen.add(p);
         parts.push(p);
       }
+    };
+    for (let i = 0; i < vs.length; i++) {
+      const variant = vs[i];
+      const c = concreteString(variant);
+      if (c != null) {
+        pushPart(c);
+        continue;
+      }
+      const strs = V.concreteStrings(variant);
+      if (strs.complete && strs.values.length > 0) {
+        for (let si = 0; si < strs.values.length; si++) pushPart(strs.values[si]);
+        continue;
+      }
+      pushPart(extractUrlPatternVariant(variant) || '<*>');
     }
-    if (parts.length > 0) return parts.join(' | ');
+    if (parts.length > 0) return compactUrlPatternParts(parts).join(' | ');
   }
   return extractUrlPatternVariant(vs.length === 1 ? vs[0] : v);
 }
@@ -187739,7 +187995,7 @@ const {
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,
-  isValidHandlerBody,
+  classifyHandlerBody,
 } = require('./runtime-helpers.js');
 
 // --- CSS declaration parser ---------------------------------------------
@@ -187904,6 +188160,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   let elemCounter = 0;
   const jsLines = [];
   let hasUserHandlerCode = false;
+  let hasActiveHandlerCode = false;
   const extractedScripts = [];
   const extractedStyles = [];
   const deferredHeadLinks = [];
@@ -188385,12 +188642,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
 
-    // Validate extracted handler and javascript: URL bodies via parse() so one
-    // malformed attribute never breaks `<page>.handlers.js` with a SyntaxError.
+    // Validate and classify extracted handler and javascript: URL bodies via
+    // parse() so malformed attributes never break `<page>.handlers.js` and
+    // inert no-op handlers (`javascript:;`, `void(0)`, `return false`) are tracked.
     const events = [];
     for (const ev of rawEvents) {
-      if (isValidHandlerBody(ev.handler)) {
-        events.push(ev);
+      const cls = classifyHandlerBody(ev.handler);
+      if (cls.valid) {
+        events.push({ event: ev.event, handler: ev.handler, inert: cls.inert });
       } else {
         report('blocked', 'malformed-handler', tok,
           'malformed on' + ev.event + ' handler on <' + tok.tagName + '> could not be parsed and was omitted',
@@ -188398,9 +188657,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
     let jsHref = null;
+    let jsHrefInert = true;
     if (rawJsHref !== null) {
-      if (isValidHandlerBody(rawJsHref.body)) {
+      const cls = classifyHandlerBody(rawJsHref.body);
+      if (cls.valid) {
         jsHref = rawJsHref.body;
+        jsHrefInert = cls.inert;
         // The element stays a link (focusable, :link styling, activation
         // by keyboard); its click listener cancels the "#" navigation.
         keepAttrs.push(Object.assign({}, rawJsHref.attr, { value: '#', quoted: rawJsHref.attr.quoted || '"' }));
@@ -188411,9 +188673,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
     let jsAction = null;
+    let jsActionInert = true;
     if (rawJsAction !== null) {
-      if (isValidHandlerBody(rawJsAction.body)) {
+      const cls = classifyHandlerBody(rawJsAction.body);
+      if (cls.valid) {
         jsAction = rawJsAction;
+        jsActionInert = cls.inert;
       } else {
         report('blocked', 'malformed-handler', tok,
           'malformed ' + rawJsAction.attr + '="javascript:…" on <' + tok.tagName + '> could not be parsed and was omitted',
@@ -188479,6 +188744,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
 
     for (const ev of events) {
       hasUserHandlerCode = true;
+      if (!ev.inert) hasActiveHandlerCode = true;
       const win = onWindow(ev);
       let lines = inlineHandlerLines(win ? 'window' : ref, ev.event, ev.handler, win, tok.tagName);
       if (!win && (ev.event === 'load' || ev.event === 'error')) {
@@ -188496,6 +188762,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
 
     if (jsHref !== null) {
       hasUserHandlerCode = true;
+      if (!jsHrefInert) hasActiveHandlerCode = true;
       for (const l of jsUrlListenerLines(ref, 'click', jsHref)) jsLines.push(l);
       report('converted', 'javascript-url', tok,
         'href="javascript:…" of <' + tok.tagName + '> replaced by href="#" and a click listener in ' + handlersRel +
@@ -188505,6 +188772,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
 
     if (jsAction !== null) {
       hasUserHandlerCode = true;
+      if (!jsActionInert) hasActiveHandlerCode = true;
       const evName = jsAction.attr === 'action' ? 'submit' : 'click';
       for (const l of jsUrlListenerLines(ref, evName, jsAction.body)) jsLines.push(l);
       report('converted', 'javascript-url', tok,
@@ -188627,7 +188895,13 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   return {
     html: html.serializeTokens(tokens),
     handlers: jsLines.length
-      ? { name: handlersFull, relName: handlersRel, content: jsLines.join('\n'), styleOnly: !hasUserHandlerCode }
+      ? {
+          name: handlersFull,
+          relName: handlersRel,
+          content: jsLines.join('\n'),
+          styleOnly: !hasUserHandlerCode,
+          inertOnly: !hasActiveHandlerCode,
+        }
       : null,
     early,
     extractedScripts,
@@ -193213,19 +193487,69 @@ function isDangerousStaticAttrUrl(attrName, val) {
   return isDangerousStaticUrl(val);
 }
 
-// Validate an extracted inline handler or javascript: URL body via `parse()`
-// so a single malformed handler never introduces a SyntaxError (or breaks out
-// of its wrapper) in `<page>.handlers.js`.
-function isValidHandlerBody(rawBody) {
+// Validate and classify an extracted inline handler or javascript: URL body
+// via `parse()` so a malformed handler never introduces a SyntaxError in
+// `<page>.handlers.js`, and benign no-op bodies (`;`, `void(0)`, `return false`,
+// `event.preventDefault()`) are identified as inert without re-running analysis.
+function isInertHandlerExpr(root) {
+  if (!root) return true;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'Literal' || n.type === 'Identifier' || n.type === 'ThisExpression') {
+      continue;
+    }
+    if (n.type === 'UnaryExpression') {
+      if (n.operator === 'void' || n.operator === '!' || n.operator === '+' ||
+          n.operator === '-' || n.operator === '~' || n.operator === 'typeof') {
+        stack.push(n.argument);
+        continue;
+      }
+      return false;
+    }
+    if (n.type === 'SequenceExpression' && Array.isArray(n.expressions)) {
+      for (let i = 0; i < n.expressions.length; i++) stack.push(n.expressions[i]);
+      continue;
+    }
+    if (n.type === 'CallExpression' && Array.isArray(n.arguments) && n.arguments.length === 0 &&
+        n.callee && n.callee.type === 'MemberExpression' && !n.callee.computed &&
+        n.callee.object && n.callee.object.type === 'Identifier' && n.callee.object.name === 'event' &&
+        n.callee.property && n.callee.property.type === 'Identifier' &&
+        (n.callee.property.name === 'preventDefault' ||
+         n.callee.property.name === 'stopPropagation' ||
+         n.callee.property.name === 'stopImmediatePropagation')) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function classifyHandlerBody(rawBody) {
   const body = String(rawBody == null ? '' : rawBody).trim();
   const wrapped = '(function(event){\n' + body + '\n})';
   try {
     const ast = parse(wrapped, '<handler>.js');
     const st = ast && ast.body && ast.body.length === 1 ? ast.body[0] : null;
     const fn = st && st.type === 'ExpressionStatement' ? st.expression : null;
-    return !!(fn && fn.type === 'FunctionExpression' && fn.end >= wrapped.length - 1);
+    if (!(fn && fn.type === 'FunctionExpression' && fn.end >= wrapped.length - 1)) {
+      return { valid: false, inert: false };
+    }
+    const stmts = fn.body && Array.isArray(fn.body.body) ? fn.body.body : null;
+    if (!stmts) return { valid: true, inert: false };
+    let inert = true;
+    for (let i = 0; i < stmts.length; i++) {
+      const s = stmts[i];
+      if (!s || s.type === 'EmptyStatement') continue;
+      if (s.type === 'ExpressionStatement' && isInertHandlerExpr(s.expression)) continue;
+      if (s.type === 'ReturnStatement' && isInertHandlerExpr(s.argument)) continue;
+      inert = false;
+      break;
+    }
+    return { valid: true, inert };
   } catch (_) {
-    return false;
+    return { valid: false, inert: false };
   }
 }
 
@@ -193275,6 +193599,19 @@ const RUNTIME_HELPERS = {
       'if(/' + ALLOWED_URL_SCHEME_PATTERN_SRC + '/i.test(n)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(n)||/' + RELATIVE_URL_PATTERN_SRC + '/.test(n))return s;' +
       'if(typeof console!=="undefined"&&console.warn)' +
       'console.warn("[dom-convert] blocked disallowed URL scheme: "+s.slice(0,64));' +
+      'return undefined}',
+  },
+  // UNTRUSTED CSS property value reaching CSSStyleDeclaration.setProperty or
+  // a style property assignment: strict token allowlist permitting only ASCII
+  // letters, digits, `_`, `#`, `.`, `,`, `%`, `+`, `-`, and space (forbidding
+  // `(`, `)`, `;`, `:`, `{`, `}`, `@`, `\`, `/`, `*`, quotes, brackets, and
+  // HTML chars). Verified by the engine's general regex alphabet analysis.
+  css: {
+    base: '__safeCssVal',
+    code: 'function %NAME%(v){var s=String(v);' +
+      'if(/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(s))return s;' +
+      'if(typeof console!=="undefined"&&console.warn)' +
+      'console.warn("[dom-convert] blocked untrusted CSS value: "+s.slice(0,64));' +
       'return undefined}',
   },
   // Parse dynamic markup in an inert document in the context of `c` (so
@@ -193461,7 +193798,7 @@ module.exports = {
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,
-  isValidHandlerBody,
+  classifyHandlerBody,
   RUNTIME_HELPERS,
   untrustedSchemeClause,
   helperSource,
@@ -193741,7 +194078,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     for (const kind of Object.keys(RUNTIME_HELPERS)) {
       if (name.indexOf(RUNTIME_HELPERS[kind].base) === 0 && text === helperSource(kind, name, options)) {
         helperRanges.push([b.fnNode.start, b.fnNode.end]);
-        if (kind === 'nav' || kind === 'origin' || kind === 'url') helperFns.add(b.fnNode);
+        if (kind === 'nav' || kind === 'origin' || kind === 'url' || kind === 'css') helperFns.add(b.fnNode);
       }
     }
   }
@@ -193880,6 +194217,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     return '(()=>{var ' + decls.join(',') + ';if(' + U + '!==undefined)' + action(U) + '})()';
   };
   const guardDiag = (span, what, helperKind) => {
+    if (helperKind === 'css') {
+      fc.diag('css-guarded', 'untrusted-css-value', span,
+        what + ': untrusted CSS value is restricted to safe token characters (no functions, escapes, quotes, or delimiters); other values are rejected with a console warning',
+        { sink: what });
+      return;
+    }
     if (helperKind === 'origin') {
       fc.diag('url-guarded', 'untrusted-active-url', span,
         what + ': untrusted active-code/base URL is restricted to same-origin http:/https:; other URLs are rejected with a console warning',
@@ -193893,8 +194236,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       { sink: what });
   };
 
-  // Build guarded setAttribute / setAttributeNS call preserving left-to-right
-  // evaluation order of receiver, prefix arguments, value argument, and tail arguments.
+  // Build guarded setAttribute / setAttributeNS / style.setProperty call
+  // preserving left-to-right evaluation order of receiver, prefix arguments,
+  // value argument, and tail arguments.
   const buildGuardedSetAttr = (synSet, callNode, method, valIdx, helperKind, sliceFn) => {
     const preDecls = [];
     const postDecls = [];
@@ -193957,7 +194301,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
 
   const secOps = [];
 
-  // Priority 1: traced taintFlows (navigation / URL / setAttribute / srcdoc / script / style bodies).
+  // Priority 1: traced taintFlows (navigation / URL / setAttribute / srcdoc / script / style / CSSOM).
   for (const flow of trace.taintFlows || []) {
     if (!matchesFile(flow.sink && flow.sink.location)) continue;
     if (!flow.sink) continue;
@@ -193999,8 +194343,18 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           sinkProp === 'textContent' || sinkProp === 'innerText' || isDomInsertProp
         );
         const isTaintedStyleSetAttr = sinkKind === 'css' && isAnySetAttr;
+        const isTaintedCssSetProperty = sinkKind === 'css' && sinkProp === 'setProperty.arg1';
+        const isTaintedCssText = sinkKind === 'css' && sinkProp === 'cssText';
+        const isTaintedCssSheetRule = sinkKind === 'css' && (
+          sinkProp === 'insertRule.arg0' || sinkProp === 'replace.arg0' || sinkProp === 'replaceSync.arg0'
+        );
+        const isTaintedCssPropAssign = sinkKind === 'css' &&
+          !isTaintedStyleBody && !isTaintedStyleSetAttr &&
+          !isTaintedCssSetProperty && !isTaintedCssText && !isTaintedCssSheetRule &&
+          flow.sink.targetType === 'CSSStyleDeclaration';
         if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody &&
-            !isTaintedStyleBody && !isTaintedStyleSetAttr) return;
+            !isTaintedStyleBody && !isTaintedStyleSetAttr && !isTaintedCssSetProperty &&
+            !isTaintedCssText && !isTaintedCssSheetRule && !isTaintedCssPropAssign) return;
 
         const syn = syntaxBySpan[spanKey] || null;
         if (!syn) {
@@ -194016,22 +194370,63 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         const mark = fc.diagnostics.length;
 
         // Case 2a-block: tainted `iframe.srcdoc`, `script.textContent` / `script.append(...)`,
-        // or `style.textContent` / `style.append(...)`.
+        // `style.textContent` / `style.append(...)`, `style.cssText`, or `sheet.insertRule(...)` / `replace(...)` / `replaceSync(...)`.
         if ((isTaintedSrcdoc && (isAssign || isCall)) ||
             (isTaintedScriptBody && (isAssign || isCall)) ||
-            (isTaintedStyleBody && (isAssign || isCall))) {
+            (isTaintedStyleBody && (isAssign || isCall)) ||
+            (isTaintedCssText && isAssign) ||
+            (isTaintedCssSheetRule && isCall)) {
           handledSinkSpans.add(spanKey);
-          const repText = isTaintedSrcdoc
-            ? '/* [blocked: unsafe dynamic srcdoc] */ void 0'
-            : (isTaintedStyleBody
-              ? '/* [blocked: untrusted dynamic style body] */ void 0'
-              : '/* [blocked: unsafe dynamic script body] */ void 0');
-          const code = isTaintedSrcdoc ? 'srcdoc' : (isTaintedStyleBody ? 'untrusted-style' : 'script-body');
-          const msg = isTaintedSrcdoc
-            ? 'untrusted srcdoc document removed'
-            : (isTaintedStyleBody ? 'untrusted style text removed' : 'untrusted script text removed');
+          let repText;
+          let code;
+          let msg;
+          if (isTaintedSrcdoc) {
+            repText = '/* [blocked: unsafe dynamic srcdoc] */ void 0';
+            code = 'srcdoc';
+            msg = 'untrusted srcdoc document removed';
+          } else if (isTaintedStyleBody) {
+            repText = '/* [blocked: untrusted dynamic style body] */ void 0';
+            code = 'untrusted-style';
+            msg = 'untrusted style text removed';
+          } else if (isTaintedCssText) {
+            repText = '/* [blocked: untrusted dynamic cssText] */ void 0';
+            code = 'untrusted-style';
+            msg = 'untrusted cssText assignment removed';
+          } else if (isTaintedCssSheetRule) {
+            repText = sinkProp === 'replace.arg0'
+              ? '/* [blocked: untrusted dynamic stylesheet rule] */ Promise.resolve()'
+              : '/* [blocked: untrusted dynamic stylesheet rule] */ void 0';
+            code = 'untrusted-style';
+            msg = 'untrusted stylesheet rule write removed';
+          } else {
+            repText = '/* [blocked: unsafe dynamic script body] */ void 0';
+            code = 'script-body';
+            msg = 'untrusted script text removed';
+          }
           fc.diag('blocked', code, span, msg, { sink: sinkProp });
           pushSecRep({ start: repSpan.start, end: repSpan.end, replacement: repText, blocksAll: true }, mark);
+          return;
+        }
+
+        // Case 2a-css: `el.style.setProperty(name, taintedVal[, priority])`
+        if (isTaintedCssSetProperty && isCall && syn.receiver && syn.method === 'setProperty' &&
+            syn.args && syn.args.length >= 2) {
+          const callNode = spanNode(span);
+          if (callNode && callNode.arguments && isGuardedValue(callNode.arguments[1])) return;
+          if (!movable(span)) {
+            fc.diag('unconverted', 'await-in-expression', span,
+              'style.setProperty with untrusted CSS value left unchanged: contains await/yield', { sink: 'setProperty' });
+            return;
+          }
+          handledSinkSpans.add(spanKey);
+          guardDiag(span, 'setProperty', 'css');
+          pushSecRep({
+            start: repSpan.start,
+            end: repSpan.end,
+            replacement: buildGuardedSetAttr(syn, callNode, 'setProperty', 1, 'css'),
+            compose: (_childEdits, sliceSpan) =>
+              buildGuardedSetAttr(syn, callNode, 'setProperty', 1, 'css', sliceSpan),
+          }, mark);
           return;
         }
 
@@ -194188,24 +194583,29 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
 
         // Case 2c: assignment (`location.href = rhs`, `location.href += rhs`,
         // `document.querySelector("a").href = rhs`, `el.src = rhs`, `window.location = rhs`,
-        // `script.src = rhs`, `base.href = rhs`, etc.).
-        if (isNav && isAssign && syn.left && syn.right) {
+        // `script.src = rhs`, `base.href = rhs`, or direct CSS property assignment).
+        if ((isNav || isTaintedCssPropAssign) && isAssign && syn.left && syn.right) {
           const target = sliceSynExpr(fc, syn.left);
-          if (!isPlusAssign && syn.rightIsStringLiteral && !isDangerousStaticAttrUrl(sinkProp, syn.rightStringValue)) {
-            return;
-          }
-          if (!movable(span)) {
-            fc.diag('unconverted', 'await-in-expression', span, 'URL assignment left unchanged: contains await/yield', { sink: target });
+          if (isNav && !isPlusAssign && syn.rightIsStringLiteral && !isDangerousStaticAttrUrl(sinkProp, syn.rightStringValue)) {
             return;
           }
           const n = spanNode(span);
+          if (n && n.right && isGuardedValue(n.right)) return;
+          if (!movable(span)) {
+            fc.diag('unconverted', 'await-in-expression', span,
+              (isTaintedCssPropAssign ? 'CSS assignment' : 'URL assignment') + ' left unchanged: contains await/yield',
+              { sink: target });
+            return;
+          }
           const recvNode = n && n.left && n.left.type === 'MemberExpression' ? n.left.object : null;
           const recvInfo = recvNode ? elementInfoOf(fc, recvNode) : null;
           const elemTag = flow.sink.elementTag || (recvInfo && recvInfo.tag) || '';
           const targetType = flow.sink.targetType || '';
-          const helperKind = isActiveCodeUrlSink(targetType, elemTag, sinkProp) ? 'origin' : 'nav';
+          const helperKind = isTaintedCssPropAssign
+            ? 'css'
+            : (isActiveCodeUrlSink(targetType, elemTag, sinkProp) ? 'origin' : 'nav');
           const wantAssignValue = !!(n && fc.scopes.link(n) && isValueUsed(fc, n));
-          const renderUrlAssign = (sliceFn) => {
+          const renderGuardedAssign = (sliceFn) => {
             const preDecls = [];
             let lhsText = sliceSynExpr(fc, syn.left, sliceFn);
             const rhsText = sliceSynExpr(fc, syn.right, sliceFn);
@@ -194231,8 +194631,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
                 lhsText = computed ? objExpr + '[' + fc.text(propNode, sliceFn) + ']' : objExpr + '.' + propNode.name;
               }
             }
-            const urlExpr = isPlusAssign ? ('String(' + lhsText + ')+(' + rhsText + ')') : rhsText;
-            return guardIife(urlExpr, u => lhsText + '=' + u, {
+            const valExpr = isPlusAssign ? ('String(' + lhsText + ')+(' + rhsText + ')') : rhsText;
+            return guardIife(valExpr, u => lhsText + '=' + u, {
               helperKind,
               wantAssignValue,
               preDecls,
@@ -194243,8 +194643,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           pushSecRep({
             start: repSpan.start,
             end: repSpan.end,
-            replacement: renderUrlAssign(null),
-            compose: (_childEdits, sliceSpan) => renderUrlAssign(sliceSpan),
+            replacement: renderGuardedAssign(null),
+            compose: (_childEdits, sliceSpan) => renderGuardedAssign(sliceSpan),
           }, mark);
         }
       },
@@ -195040,7 +195440,8 @@ function dropPrunedDiagnostics(fc, rep) {
   const downgrade = (d) => {
     if (!d || seen.has(d)) return;
     seen.add(d);
-    if (d.kind === 'converted' || d.kind === 'blocked' || d.kind === 'url-guarded' || d.kind === 'sanitized-fallback') {
+    if (d.kind === 'converted' || d.kind === 'blocked' || d.kind === 'url-guarded' ||
+        d.kind === 'css-guarded' || d.kind === 'sanitized-fallback') {
       d.kind = 'unconverted';
       d.code = 'nested-in-rewritten-code';
       d.message = (d.detail && d.detail.sink ? d.detail.sink : 'sink') +

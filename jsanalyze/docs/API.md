@@ -1211,6 +1211,7 @@ type ConvertDiagnostic = {
                               // sanitizing fragment helper (scripts, on* attributes,
                               // script-scheme URLs and srcdoc removed)
       | 'url-guarded'         // a dynamic URL is only used when its scheme is allowed
+      | 'css-guarded'         // an untrusted CSS value is checked against a safe token allowlist
       | 'blocked'             // a construct was removed (dynamic inline handler, eval, string
                               // timer, srcdoc, script-scheme URL, inert <script> in a string)
       | 'unconverted';        // a recognised HTML / code / navigation sink left unchanged
@@ -1236,9 +1237,9 @@ type ConvertDiagnostic = {
 };
 ```
 
-`text-coerced`, `sanitized-fallback`, `url-guarded` and `blocked` are the
-deliberate behaviour changes; everything else the converter emits is meant
-to be observably equivalent to the original. `unconverted` is the list of
+`text-coerced`, `sanitized-fallback`, `url-guarded`, `css-guarded` and `blocked`
+are the deliberate behaviour changes; everything else the converter emits is
+meant to be observably equivalent to the original. `unconverted` is the list of
 sites a caller still has to review: nothing recognised is skipped
 silently. For a project with nothing to convert `files` is `{}` and
 `diagnostics` is `[]`.

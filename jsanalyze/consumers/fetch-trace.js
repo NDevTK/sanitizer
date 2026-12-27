@@ -416,10 +416,129 @@ function extractMethodString(v) {
   return methods.join(' | ');
 }
 
+function splitUrlBaseQueryHash(p) {
+  const hashIdx = p.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? p.slice(0, hashIdx) : p;
+  const hashPart = hashIdx >= 0 ? p.slice(hashIdx) : '';
+  const qIdx = beforeHash.indexOf('?');
+  const base = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+  const query = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : null;
+  return { base, query, hashPart };
+}
+
+function factorQueryGroup(base, hashPart, entries) {
+  const paramOrder = [];
+  const paramMap = new Map();
+  let anyQuery = false;
+  for (let i = 0; i < entries.length; i++) {
+    const q = entries[i].query;
+    if (q === null) continue;
+    anyQuery = true;
+    if (q === '') continue;
+    const pairs = q.split('&');
+    const seenInVariant = new Set();
+    for (let pi = 0; pi < pairs.length; pi++) {
+      const pair = pairs[pi];
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const hasEq = eq >= 0;
+      const key = hasEq ? pair.slice(0, eq) : pair;
+      const val = hasEq ? pair.slice(eq + 1) : null;
+      if (!key || key.indexOf('<*>') >= 0 || seenInVariant.has(key)) return null;
+      seenInVariant.add(key);
+      let rec = paramMap.get(key);
+      if (!rec) {
+        rec = { key, count: 0, hasEq: false, values: new Set() };
+        paramMap.set(key, rec);
+        paramOrder.push(rec);
+      }
+      rec.count++;
+      if (hasEq) {
+        rec.hasEq = true;
+        rec.values.add(val);
+      }
+    }
+  }
+  if (!anyQuery || paramOrder.length === 0) return null;
+  const renderPair = (rec) => {
+    if (!rec.hasEq) return rec.key;
+    if (rec.values.size === 1) {
+      for (const only of rec.values) return rec.key + '=' + only;
+    }
+    if (rec.values.has('<*>') || rec.values.size > 2) return rec.key + '=<*>';
+    return rec.key + '=' + Array.from(rec.values).join('|');
+  };
+  const required = [];
+  const optional = [];
+  for (let i = 0; i < paramOrder.length; i++) {
+    const rec = paramOrder[i];
+    if (rec.count === entries.length) required.push(renderPair(rec));
+    else optional.push(renderPair(rec));
+  }
+  let out = base;
+  if (required.length > 0) {
+    out += '?' + required.join('&');
+    for (let i = 0; i < optional.length; i++) out += '[&' + optional[i] + ']';
+  } else {
+    for (let i = 0; i < optional.length; i++) {
+      out += (i === 0 ? '[?' : '[&') + optional[i] + ']';
+    }
+  }
+  return out + hashPart;
+}
+
+function compactUrlPatternParts(parts) {
+  if (parts.length < 4) return parts;
+  const groups = new Map();
+  const order = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    const parsed = splitUrlBaseQueryHash(p);
+    const key = (parsed.base && parsed.base !== '<*>')
+      ? (parsed.base + '\0' + parsed.hashPart)
+      : null;
+    if (!key) {
+      order.push({ kind: 'single', raw: p });
+      continue;
+    }
+    let grp = groups.get(key);
+    if (!grp) {
+      grp = { kind: 'group', base: parsed.base, hashPart: parsed.hashPart, entries: [] };
+      groups.set(key, grp);
+      order.push(grp);
+    }
+    grp.entries.push({ raw: p, query: parsed.query });
+  }
+  const out = [];
+  const seen = new Set();
+  const emit = (s) => {
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  };
+  for (let i = 0; i < order.length; i++) {
+    const item = order[i];
+    if (item.kind === 'single') {
+      emit(item.raw);
+      continue;
+    }
+    if (item.entries.length >= 4) {
+      const factored = factorQueryGroup(item.base, item.hashPart, item.entries);
+      if (factored) {
+        emit(factored);
+        continue;
+      }
+    }
+    for (let j = 0; j < item.entries.length; j++) emit(item.entries[j].raw);
+  }
+  return out;
+}
+
 function extractUrlPatternVariant(target) {
   const strs = V.concreteStrings(target);
   if (strs.complete && strs.values.length > 0) {
-    return strs.values.join(' | ');
+    return compactUrlPatternParts(strs.values).join(' | ');
   }
   // Prefer the full SMT concat pattern (which preserves middle literal segments
   // like `&limit=` in `"/api/search?q=" + x + "&limit=" + y + "&sort=asc"`)
@@ -442,16 +561,27 @@ function extractUrlPattern(v) {
   if (vs.length > 1) {
     const parts = [];
     const seen = new Set();
-    for (let i = 0; i < vs.length; i++) {
-      const variant = vs[i];
-      const c = concreteString(variant);
-      const p = c != null ? c : (extractUrlPatternVariant(variant) || '<*>');
+    const pushPart = (p) => {
       if (p && !seen.has(p)) {
         seen.add(p);
         parts.push(p);
       }
+    };
+    for (let i = 0; i < vs.length; i++) {
+      const variant = vs[i];
+      const c = concreteString(variant);
+      if (c != null) {
+        pushPart(c);
+        continue;
+      }
+      const strs = V.concreteStrings(variant);
+      if (strs.complete && strs.values.length > 0) {
+        for (let si = 0; si < strs.values.length; si++) pushPart(strs.values[si]);
+        continue;
+      }
+      pushPart(extractUrlPatternVariant(variant) || '<*>');
     }
-    if (parts.length > 0) return parts.join(' | ');
+    if (parts.length > 0) return compactUrlPatternParts(parts).join(' | ');
   }
   return extractUrlPatternVariant(vs.length === 1 ? vs[0] : v);
 }

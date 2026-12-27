@@ -87,7 +87,7 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -105,6 +105,10 @@ const {
 // quotes, backticks, `.`) and therefore when parsed as `FormalParameters` can
 // ONLY parse as a single `BindingIdentifier` or throw `SyntaxError`.
 const JS_IDENT_WS_SET = RX.csUnion(RX.CS_WORD, RX.csUnion(RX.csFromChars('$'), RX.CS_SPACE));
+// W3C CSS Syntax Level 3 token-safe value alphabet (`[A-Za-z0-9_#.,%+- ]`):
+// forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, quotes, brackets,
+// HTML delimiters, and controls.
+const CSS_SAFE_VALUE_SET = RX.csUnion(RX.CS_WORD, RX.csFromChars('#.,%+- '));
 
 function mergePositional(a, b, base, db) {
   return _mergePositional(a, b, base, db || DEFAULT_TYPEDB);
@@ -139,6 +143,9 @@ function closeAtom(tokens) {
   if (set.has(T_SHELL_SAFE)) {
     set.add(C_COMMAND);
     set.add(C_PATH);
+  }
+  if (set.has(T_CSS_SAFE)) {
+    set.add(C_CSS);
   }
   // HTML: an atom in the data state.
   if (inertAsText(set) || set.has(T_MARKUP)) {
@@ -176,6 +183,7 @@ function charSetTokens(charSet) {
     tokens.add(T_PATH_SEG);
   }
   if (RX.csSubset(charSet, RX.CS_WORD)) tokens.add(T_SHELL_SAFE);
+  if (RX.csSubset(charSet, CSS_SAFE_VALUE_SET)) tokens.add(T_CSS_SAFE);
   return tokens;
 }
 
@@ -193,6 +201,7 @@ function factsFromLiterals(literals) {
   let allIdentWs = true;
   let allPathSeg = true;
   let allShellSafe = true;
+  let allCssSafe = true;
   let allAscii = true;
   let present = '';
   let ws = false;
@@ -216,6 +225,7 @@ function factsFromLiterals(literals) {
       allPathSeg = false;
     }
     if (!/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
+    if (!CSS_SAFE_VALUE_RE.test(s)) allCssSafe = false;
     if (!urlPrefixIsAscii(s)) allAscii = false;
     states.add(urlRun('0', s));
   }
@@ -227,6 +237,7 @@ function factsFromLiterals(literals) {
   if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allPathSeg) tokens.add(T_PATH_SEG);
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
+  if (allCssSafe) tokens.add(T_CSS_SAFE);
   if (allAscii) tokens.add(U_ASCII);
   return closeAtomWithUrlStates(tokens, states);
 }
@@ -858,6 +869,7 @@ function concatPair(db, da, dbb) {
         out.delete(T_PATH_SEG);
       }
       if (!/^[A-Za-z0-9_]*$/.test(litText)) out.delete(T_SHELL_SAFE);
+      if (!CSS_SAFE_VALUE_RE.test(litText)) out.delete(T_CSS_SAFE);
       if (litText.indexOf('&') !== -1) out.delete(T_ENT);
       out.add(T_ATOM);
     }
@@ -1027,8 +1039,9 @@ function litAtomViolationKey(litText) {
     if (litText.indexOf(WS_CHARS[i]) !== -1) { ws = 1; break; }
   }
   const num = /^[0-9]*$/.test(litText) ? 1 : 0;
+  const cssSafe = CSS_SAFE_VALUE_RE.test(litText) ? 1 : 0;
   const amp = litText.indexOf('&') !== -1 ? 1 : 0;
-  return mask + ':' + ws + ':' + num + ':' + amp;
+  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + amp;
 }
 
 function dedupLeftDescriptors(db, das, hasTaintedRight) {
@@ -1293,6 +1306,7 @@ function joinFacts(db, parts, sepValue, exact) {
   if (allIdentWs && out.has(T_IDENT_WS)) out.add(C_CODE_PARAM);
   if (out.has(T_PATH_SEG)) out.add(C_PATH);
   if (out.has(T_SHELL_SAFE)) { out.add(C_COMMAND); out.add(C_PATH); }
+  if (out.has(T_CSS_SAFE)) out.add(C_CSS);
   return freeze(out);
 }
 
@@ -1390,6 +1404,7 @@ function propagate(mode, facts) {
     if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
     if (content.has(T_PATH_SEG) && facts.has(C_PATH)) content.add(C_PATH);
     if (content.has(T_SHELL_SAFE) && facts.has(C_COMMAND)) content.add(C_COMMAND);
+    if (content.has(T_CSS_SAFE) && facts.has(C_CSS)) content.add(C_CSS);
     return freeze(content);
   }
   if (mode === 'repeat') {
@@ -1413,6 +1428,7 @@ function propagate(mode, facts) {
       if (content.has(T_IDENT_WS) && facts.has(C_CODE_PARAM)) content.add(C_CODE_PARAM);
       if (content.has(T_SHELL_SAFE) && facts.has(C_COMMAND)) content.add(C_COMMAND);
       if (content.has(T_SHELL_SAFE) && facts.has(C_PATH)) content.add(C_PATH);
+      if (content.has(T_CSS_SAFE) && facts.has(C_CSS)) content.add(C_CSS);
       return freeze(content);
     }
     return closeAtom(content);
@@ -1477,6 +1493,7 @@ function replaceFacts(facts, removed, replacements, global) {
   if (has(T_IDENT_WS) && !hasDollar && repls.every(r => /^[\w$\s]*$/.test(r))) out.add(T_IDENT_WS);
   if (has(T_PATH_SEG) && !hasDollar && repls.every(r => r.length > 0 && !/[\/\\:\0.]/.test(r))) out.add(T_PATH_SEG);
   if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
+  if (has(T_CSS_SAFE) && !hasDollar && repls.every(r => CSS_SAFE_VALUE_RE.test(r))) out.add(T_CSS_SAFE);
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals

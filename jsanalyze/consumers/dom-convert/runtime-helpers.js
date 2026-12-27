@@ -160,19 +160,69 @@ function isDangerousStaticAttrUrl(attrName, val) {
   return isDangerousStaticUrl(val);
 }
 
-// Validate an extracted inline handler or javascript: URL body via `parse()`
-// so a single malformed handler never introduces a SyntaxError (or breaks out
-// of its wrapper) in `<page>.handlers.js`.
-function isValidHandlerBody(rawBody) {
+// Validate and classify an extracted inline handler or javascript: URL body
+// via `parse()` so a malformed handler never introduces a SyntaxError in
+// `<page>.handlers.js`, and benign no-op bodies (`;`, `void(0)`, `return false`,
+// `event.preventDefault()`) are identified as inert without re-running analysis.
+function isInertHandlerExpr(root) {
+  if (!root) return true;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.type === 'Literal' || n.type === 'Identifier' || n.type === 'ThisExpression') {
+      continue;
+    }
+    if (n.type === 'UnaryExpression') {
+      if (n.operator === 'void' || n.operator === '!' || n.operator === '+' ||
+          n.operator === '-' || n.operator === '~' || n.operator === 'typeof') {
+        stack.push(n.argument);
+        continue;
+      }
+      return false;
+    }
+    if (n.type === 'SequenceExpression' && Array.isArray(n.expressions)) {
+      for (let i = 0; i < n.expressions.length; i++) stack.push(n.expressions[i]);
+      continue;
+    }
+    if (n.type === 'CallExpression' && Array.isArray(n.arguments) && n.arguments.length === 0 &&
+        n.callee && n.callee.type === 'MemberExpression' && !n.callee.computed &&
+        n.callee.object && n.callee.object.type === 'Identifier' && n.callee.object.name === 'event' &&
+        n.callee.property && n.callee.property.type === 'Identifier' &&
+        (n.callee.property.name === 'preventDefault' ||
+         n.callee.property.name === 'stopPropagation' ||
+         n.callee.property.name === 'stopImmediatePropagation')) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function classifyHandlerBody(rawBody) {
   const body = String(rawBody == null ? '' : rawBody).trim();
   const wrapped = '(function(event){\n' + body + '\n})';
   try {
     const ast = parse(wrapped, '<handler>.js');
     const st = ast && ast.body && ast.body.length === 1 ? ast.body[0] : null;
     const fn = st && st.type === 'ExpressionStatement' ? st.expression : null;
-    return !!(fn && fn.type === 'FunctionExpression' && fn.end >= wrapped.length - 1);
+    if (!(fn && fn.type === 'FunctionExpression' && fn.end >= wrapped.length - 1)) {
+      return { valid: false, inert: false };
+    }
+    const stmts = fn.body && Array.isArray(fn.body.body) ? fn.body.body : null;
+    if (!stmts) return { valid: true, inert: false };
+    let inert = true;
+    for (let i = 0; i < stmts.length; i++) {
+      const s = stmts[i];
+      if (!s || s.type === 'EmptyStatement') continue;
+      if (s.type === 'ExpressionStatement' && isInertHandlerExpr(s.expression)) continue;
+      if (s.type === 'ReturnStatement' && isInertHandlerExpr(s.argument)) continue;
+      inert = false;
+      break;
+    }
+    return { valid: true, inert };
   } catch (_) {
-    return false;
+    return { valid: false, inert: false };
   }
 }
 
@@ -222,6 +272,19 @@ const RUNTIME_HELPERS = {
       'if(/' + ALLOWED_URL_SCHEME_PATTERN_SRC + '/i.test(n)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(n)||/' + RELATIVE_URL_PATTERN_SRC + '/.test(n))return s;' +
       'if(typeof console!=="undefined"&&console.warn)' +
       'console.warn("[dom-convert] blocked disallowed URL scheme: "+s.slice(0,64));' +
+      'return undefined}',
+  },
+  // UNTRUSTED CSS property value reaching CSSStyleDeclaration.setProperty or
+  // a style property assignment: strict token allowlist permitting only ASCII
+  // letters, digits, `_`, `#`, `.`, `,`, `%`, `+`, `-`, and space (forbidding
+  // `(`, `)`, `;`, `:`, `{`, `}`, `@`, `\`, `/`, `*`, quotes, brackets, and
+  // HTML chars). Verified by the engine's general regex alphabet analysis.
+  css: {
+    base: '__safeCssVal',
+    code: 'function %NAME%(v){var s=String(v);' +
+      'if(/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(s))return s;' +
+      'if(typeof console!=="undefined"&&console.warn)' +
+      'console.warn("[dom-convert] blocked untrusted CSS value: "+s.slice(0,64));' +
       'return undefined}',
   },
   // Parse dynamic markup in an inert document in the context of `c` (so
@@ -408,7 +471,7 @@ module.exports = {
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,
-  isValidHandlerBody,
+  classifyHandlerBody,
   RUNTIME_HELPERS,
   untrustedSchemeClause,
   helperSource,

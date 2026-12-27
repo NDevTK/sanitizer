@@ -16,7 +16,7 @@ const {
   jsSingleQuote,
   isDangerousStaticUrl,
   isDangerousStaticAttrUrl,
-  isValidHandlerBody,
+  classifyHandlerBody,
 } = require('./runtime-helpers.js');
 
 // --- CSS declaration parser ---------------------------------------------
@@ -181,6 +181,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   let elemCounter = 0;
   const jsLines = [];
   let hasUserHandlerCode = false;
+  let hasActiveHandlerCode = false;
   const extractedScripts = [];
   const extractedStyles = [];
   const deferredHeadLinks = [];
@@ -662,12 +663,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
 
-    // Validate extracted handler and javascript: URL bodies via parse() so one
-    // malformed attribute never breaks `<page>.handlers.js` with a SyntaxError.
+    // Validate and classify extracted handler and javascript: URL bodies via
+    // parse() so malformed attributes never break `<page>.handlers.js` and
+    // inert no-op handlers (`javascript:;`, `void(0)`, `return false`) are tracked.
     const events = [];
     for (const ev of rawEvents) {
-      if (isValidHandlerBody(ev.handler)) {
-        events.push(ev);
+      const cls = classifyHandlerBody(ev.handler);
+      if (cls.valid) {
+        events.push({ event: ev.event, handler: ev.handler, inert: cls.inert });
       } else {
         report('blocked', 'malformed-handler', tok,
           'malformed on' + ev.event + ' handler on <' + tok.tagName + '> could not be parsed and was omitted',
@@ -675,9 +678,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
     let jsHref = null;
+    let jsHrefInert = true;
     if (rawJsHref !== null) {
-      if (isValidHandlerBody(rawJsHref.body)) {
+      const cls = classifyHandlerBody(rawJsHref.body);
+      if (cls.valid) {
         jsHref = rawJsHref.body;
+        jsHrefInert = cls.inert;
         // The element stays a link (focusable, :link styling, activation
         // by keyboard); its click listener cancels the "#" navigation.
         keepAttrs.push(Object.assign({}, rawJsHref.attr, { value: '#', quoted: rawJsHref.attr.quoted || '"' }));
@@ -688,9 +694,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
     let jsAction = null;
+    let jsActionInert = true;
     if (rawJsAction !== null) {
-      if (isValidHandlerBody(rawJsAction.body)) {
+      const cls = classifyHandlerBody(rawJsAction.body);
+      if (cls.valid) {
         jsAction = rawJsAction;
+        jsActionInert = cls.inert;
       } else {
         report('blocked', 'malformed-handler', tok,
           'malformed ' + rawJsAction.attr + '="javascript:…" on <' + tok.tagName + '> could not be parsed and was omitted',
@@ -756,6 +765,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
 
     for (const ev of events) {
       hasUserHandlerCode = true;
+      if (!ev.inert) hasActiveHandlerCode = true;
       const win = onWindow(ev);
       let lines = inlineHandlerLines(win ? 'window' : ref, ev.event, ev.handler, win, tok.tagName);
       if (!win && (ev.event === 'load' || ev.event === 'error')) {
@@ -773,6 +783,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
 
     if (jsHref !== null) {
       hasUserHandlerCode = true;
+      if (!jsHrefInert) hasActiveHandlerCode = true;
       for (const l of jsUrlListenerLines(ref, 'click', jsHref)) jsLines.push(l);
       report('converted', 'javascript-url', tok,
         'href="javascript:…" of <' + tok.tagName + '> replaced by href="#" and a click listener in ' + handlersRel +
@@ -782,6 +793,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
 
     if (jsAction !== null) {
       hasUserHandlerCode = true;
+      if (!jsActionInert) hasActiveHandlerCode = true;
       const evName = jsAction.attr === 'action' ? 'submit' : 'click';
       for (const l of jsUrlListenerLines(ref, evName, jsAction.body)) jsLines.push(l);
       report('converted', 'javascript-url', tok,
@@ -904,7 +916,13 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   return {
     html: html.serializeTokens(tokens),
     handlers: jsLines.length
-      ? { name: handlersFull, relName: handlersRel, content: jsLines.join('\n'), styleOnly: !hasUserHandlerCode }
+      ? {
+          name: handlersFull,
+          relName: handlersRel,
+          content: jsLines.join('\n'),
+          styleOnly: !hasUserHandlerCode,
+          inertOnly: !hasActiveHandlerCode,
+        }
       : null,
     early,
     extractedScripts,
