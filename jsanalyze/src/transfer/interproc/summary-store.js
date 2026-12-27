@@ -595,7 +595,16 @@ function promoteConvergedPassCache(rf, headCtx, headObsReplayList) {
       let c = clones.get(orig);
       if (!c) {
         c = Object.assign({}, orig);
+        const pm = orig.passMeta;
         delete c.passMeta;
+        if (pm) {
+          if (pm.siteCtxSuffix !== null && pm.siteCtxSuffix !== undefined) {
+            c.requiredSiteCtx = pm.siteCtxSuffix;
+          }
+          if (pm.topInLoop !== null && pm.topInLoop !== undefined) {
+            c.requiredTopInLoop = pm.topInLoop;
+          }
+        }
         if (mergedObs) c.obsReplayList = mergedObs;
         if (p.intermediate) {
           if (!mergeHeadIntoPromotedEntry(c, headEntry)) {
@@ -1005,16 +1014,18 @@ function storeCallSummary(args) {
         cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
         cacheEntry.exactFlowInputKey = getFlowInputKey();
       }
+      const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+        state.callStack[state.callStack.length - 1] &&
+        state.callStack[state.callStack.length - 1].inLoop);
       const canPromoteObsOnly = !ancestorCutoffsClean && !passCacheHasCutoff &&
-        !deferredOwnRecFixpoint && siteFreeEntry &&
+        !deferredOwnRecFixpoint && !exactNoOpFlowReplay &&
         Array.isArray(passCacheHitList) && passCacheHitList.length > 0;
       const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
+        if (!siteFreeCtx) cacheEntry.requiredSiteCtx = siteContextSuffix(state, true);
+        if (!allocFreeWalk) cacheEntry.requiredTopInLoop = curTopInLoop;
       } else if (isPassCacheStore) {
-        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
-          state.callStack[state.callStack.length - 1] &&
-          state.callStack[state.callStack.length - 1].inLoop);
         cacheEntry.passMeta = {
           hitList: passCacheHitList,
           ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns, calleeRecFpUsedFns),
@@ -1059,10 +1070,10 @@ function storeCallSummary(args) {
             }
           }
         }
-        if (siteFreeCtx && !deferredOwnRecFixpoint &&
+        if ((siteFreeCtx || isDirectHeadEntry) && !exactNoOpFlowReplay && !deferredOwnRecFixpoint &&
             (isDirectHeadEntry || isIntermediateEntry) &&
             hasOwnRfHit && !hasOtherBlockingHit &&
-            (!otherObsHits || siteFreeEntry)) {
+            (!otherObsHits || siteFreeCtx)) {
           promotableWrites = [];
           const entryRoots = [];
           if (thisValue) entryRoots.push(thisValue);
@@ -1125,7 +1136,8 @@ function storeCallSummary(args) {
       const hasUnaliasedObjIds = !!(cacheEntry.unaliasedObjIds && cacheEntry.unaliasedObjIds.length > 0);
       const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
       const hasUnhitEntryDynIdx = !!(cacheEntry.unhitEntryDynIdx && cacheEntry.unhitEntryDynIdx.length > 0);
-      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
+      const hasSiteCtxGuard = cacheEntry.requiredSiteCtx != null || cacheEntry.requiredTopInLoop != null;
+      const needListSlot = !!(isPassCacheStore || hasSiteCtxGuard || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
       if (isPureStore && anyPathAllowed && pureAnyPathKey) {
         storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
       } else {

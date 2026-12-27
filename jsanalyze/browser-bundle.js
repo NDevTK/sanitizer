@@ -49007,9 +49007,10 @@ function callStackContains(state, frame, outFlags) {
   if (seenSameFn && !sameRecFp && !widenedParamsMatch &&
       frame.argObjIds && frame.argObjIds.size > 0 && sameFnAncestors) {
     const frameFieldTags = extractFrameFieldTags(frame, state.heap);
-    if (frameFieldTags) {
+    if (frameFieldTags && frameFieldTags.size > 0) {
+      let anyAncRootHeap = false;
       for (let ai = 0; ai < sameFnAncestors.length; ai++) {
-        if (outFlags && (sameFnAncestors[ai].rootHeap || sameFnAncestors[ai].argFieldTags)) outFlags.usedRootHeap = true;
+        if (sameFnAncestors[ai].rootHeap || sameFnAncestors[ai].argFieldTags) anyAncRootHeap = true;
         const fTags = extractFrameFieldTags(sameFnAncestors[ai], sameFnAncestors[ai].rootHeap);
         if (fTags) {
           if (!ancestorFieldTags) ancestorFieldTags = new Set();
@@ -49017,12 +49018,22 @@ function callStackContains(state, frame, outFlags) {
         }
       }
       if (ancestorFieldTags) {
+        if (outFlags && anyAncRootHeap) outFlags.usedRootHeap = true;
         for (const t of frameFieldTags) {
-          if (!ancestorFieldTags.has(t)) {
-            hasFreshFieldTag = true;
-            freshFieldTag = t;
-            break;
+          if (ancestorFieldTags.has(t)) continue;
+          const firstColon = t.indexOf(':');
+          if (firstColon > 0) {
+            const prefix = t.slice(0, firstColon + 1);
+            const tagKind = t.slice(firstColon + 1);
+            if (ancestorFieldTags.has(prefix + 'opaque:')) continue;
+            if ((tagKind === 'boolean:true' || tagKind === 'boolean:false') &&
+                ancestorFieldTags.has(prefix + 'boolean')) {
+              continue;
+            }
           }
+          hasFreshFieldTag = true;
+          freshFieldTag = t;
+          break;
         }
       }
     }
@@ -94953,12 +94964,37 @@ function createInterproc(deps) {
     // strings (`add(el, 'focus', ...) -> add(el, 'blur', ...)`), or multi-site
     // mutual recursion (`merge@A -> merge@B -> merge@A`) converge in finite
     // lattice height with zero magic depth caps.
+    let curDirectArgFnIds = null;
+    if (effectiveArgs && effectiveArgs.length > 0) {
+      const collectDirectFnIds = (v) => {
+        if (!v) return;
+        if (v.boundCall && v.boundCall.callee) collectDirectFnIds(v.boundCall.callee);
+        if (v.kind === D.V.CLOSURE && v.functionId) {
+          if (!curDirectArgFnIds) curDirectArgFnIds = new Set();
+          curDirectArgFnIds.add(v.functionId);
+          return;
+        }
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) collectDirectFnIds(v.variants[vi]);
+        }
+      };
+      for (let ai = 0; ai < effectiveArgs.length; ai++) collectDirectFnIds(effectiveArgs[ai]);
+    }
+    const sameHigherOrderFrame = (f) => {
+      if (!curDirectArgFnIds || curDirectArgFnIds.size === 0) return true;
+      if (!f.argFnIds || f.argFnIds.size === 0) return true;
+      for (const fid of curDirectArgFnIds) {
+        if (f.argFnIds.has(fid)) return true;
+      }
+      return false;
+    };
     let anySameFnFrame = null;
     let prevRecFrame = null;
     if (state.callStack && state.callStack.length > 0) {
       for (let si = state.callStack.length - 1; si >= 0; si--) {
         const f = state.callStack[si];
         if (f.funcId !== calleeFn.id) continue;
+        if (!sameHigherOrderFrame(f)) continue;
         if (!anySameFnFrame) anySameFnFrame = f;
         if (f.isRecursive) {
           prevRecFrame = f;
@@ -149281,6 +149317,25 @@ function lookupCallSummary(args) {
         }
         return false;
       }
+      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== siteContextSuffix(state, true)) {
+        if (trackMiss) {
+          lastGuardReason = 'siteCtxDiff';
+          if (needGuardDetail) lastGuardDetail = 'siteCtx:' + e.requiredSiteCtx;
+        }
+        return false;
+      }
+      if (e.requiredTopInLoop != null) {
+        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+          state.callStack[state.callStack.length - 1] &&
+          state.callStack[state.callStack.length - 1].inLoop);
+        if (e.requiredTopInLoop !== curTopInLoop) {
+          if (trackMiss) {
+            lastGuardReason = 'topInLoopDiff';
+            if (needGuardDetail) lastGuardDetail = 'topInLoop:' + e.requiredTopInLoop + '->' + curTopInLoop;
+          }
+          return false;
+        }
+      }
       if (e.deadGcObjIds && e.deadGcObjIds.length > 0) {
         for (let di = 0; di < e.deadGcObjIds.length; di++) {
           const doid = e.deadGcObjIds[di];
@@ -153073,7 +153128,16 @@ function promoteConvergedPassCache(rf, headCtx, headObsReplayList) {
       let c = clones.get(orig);
       if (!c) {
         c = Object.assign({}, orig);
+        const pm = orig.passMeta;
         delete c.passMeta;
+        if (pm) {
+          if (pm.siteCtxSuffix !== null && pm.siteCtxSuffix !== undefined) {
+            c.requiredSiteCtx = pm.siteCtxSuffix;
+          }
+          if (pm.topInLoop !== null && pm.topInLoop !== undefined) {
+            c.requiredTopInLoop = pm.topInLoop;
+          }
+        }
         if (mergedObs) c.obsReplayList = mergedObs;
         if (p.intermediate) {
           if (!mergeHeadIntoPromotedEntry(c, headEntry)) {
@@ -153483,16 +153547,18 @@ function storeCallSummary(args) {
         cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
         cacheEntry.exactFlowInputKey = getFlowInputKey();
       }
+      const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+        state.callStack[state.callStack.length - 1] &&
+        state.callStack[state.callStack.length - 1].inLoop);
       const canPromoteObsOnly = !ancestorCutoffsClean && !passCacheHasCutoff &&
-        !deferredOwnRecFixpoint && siteFreeEntry &&
+        !deferredOwnRecFixpoint && !exactNoOpFlowReplay &&
         Array.isArray(passCacheHitList) && passCacheHitList.length > 0;
       const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
+        if (!siteFreeCtx) cacheEntry.requiredSiteCtx = siteContextSuffix(state, true);
+        if (!allocFreeWalk) cacheEntry.requiredTopInLoop = curTopInLoop;
       } else if (isPassCacheStore) {
-        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
-          state.callStack[state.callStack.length - 1] &&
-          state.callStack[state.callStack.length - 1].inLoop);
         cacheEntry.passMeta = {
           hitList: passCacheHitList,
           ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns, calleeRecFpUsedFns),
@@ -153537,10 +153603,10 @@ function storeCallSummary(args) {
             }
           }
         }
-        if (siteFreeCtx && !deferredOwnRecFixpoint &&
+        if ((siteFreeCtx || isDirectHeadEntry) && !exactNoOpFlowReplay && !deferredOwnRecFixpoint &&
             (isDirectHeadEntry || isIntermediateEntry) &&
             hasOwnRfHit && !hasOtherBlockingHit &&
-            (!otherObsHits || siteFreeEntry)) {
+            (!otherObsHits || siteFreeCtx)) {
           promotableWrites = [];
           const entryRoots = [];
           if (thisValue) entryRoots.push(thisValue);
@@ -153603,7 +153669,8 @@ function storeCallSummary(args) {
       const hasUnaliasedObjIds = !!(cacheEntry.unaliasedObjIds && cacheEntry.unaliasedObjIds.length > 0);
       const hasRequiredEntryDynIdx = !!(cacheEntry.requiredEntryDynIdx && cacheEntry.requiredEntryDynIdx.length > 0);
       const hasUnhitEntryDynIdx = !!(cacheEntry.unhitEntryDynIdx && cacheEntry.unhitEntryDynIdx.length > 0);
-      const needListSlot = !!(isPassCacheStore || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
+      const hasSiteCtxGuard = cacheEntry.requiredSiteCtx != null || cacheEntry.requiredTopInLoop != null;
+      const needListSlot = !!(isPassCacheStore || hasSiteCtxGuard || hasStackAllocChecks || hasHoistedRecency || hasUnaliasedObjIds || hasRequiredEntryDynIdx || hasUnhitEntryDynIdx);
       if (isPureStore && anyPathAllowed && pureAnyPathKey) {
         storeMapSlot(storeTargetMap, pureAnyPathKey, cacheEntry, !!(testedSymsForEntry || needListSlot));
       } else {

@@ -396,12 +396,37 @@ function createInterproc(deps) {
     // strings (`add(el, 'focus', ...) -> add(el, 'blur', ...)`), or multi-site
     // mutual recursion (`merge@A -> merge@B -> merge@A`) converge in finite
     // lattice height with zero magic depth caps.
+    let curDirectArgFnIds = null;
+    if (effectiveArgs && effectiveArgs.length > 0) {
+      const collectDirectFnIds = (v) => {
+        if (!v) return;
+        if (v.boundCall && v.boundCall.callee) collectDirectFnIds(v.boundCall.callee);
+        if (v.kind === D.V.CLOSURE && v.functionId) {
+          if (!curDirectArgFnIds) curDirectArgFnIds = new Set();
+          curDirectArgFnIds.add(v.functionId);
+          return;
+        }
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) collectDirectFnIds(v.variants[vi]);
+        }
+      };
+      for (let ai = 0; ai < effectiveArgs.length; ai++) collectDirectFnIds(effectiveArgs[ai]);
+    }
+    const sameHigherOrderFrame = (f) => {
+      if (!curDirectArgFnIds || curDirectArgFnIds.size === 0) return true;
+      if (!f.argFnIds || f.argFnIds.size === 0) return true;
+      for (const fid of curDirectArgFnIds) {
+        if (f.argFnIds.has(fid)) return true;
+      }
+      return false;
+    };
     let anySameFnFrame = null;
     let prevRecFrame = null;
     if (state.callStack && state.callStack.length > 0) {
       for (let si = state.callStack.length - 1; si >= 0; si--) {
         const f = state.callStack[si];
         if (f.funcId !== calleeFn.id) continue;
+        if (!sameHigherOrderFrame(f)) continue;
         if (!anySameFnFrame) anySameFnFrame = f;
         if (f.isRecursive) {
           prevRecFrame = f;

@@ -148,6 +148,97 @@ const tests = [
       }
     },
   },
+  {
+    name: 'nested higher-order calls with disjoint callbacks do not falsely widen scalar args while genuine callback recursion terminates soundly',
+    async fn() {
+      // Three nested `each(arr, cb, mode)` calls with strictly disjoint callback
+      // functions (`outerCb`, `midCb`, `innerCb`): previously `midCb` was marked
+      // `isRecursive` so `innerCb` falsely widened `mode` ('safe' vs 'unsafe')
+      // against `midCb`. Genuine recursion (`recCb` calling `each(..., recCb)`)
+      // must still hit recursive cutoff and preserve taint.
+      const code = `
+        function each(arr, cb, mode) {
+          for (let i = 0; i < arr.length; i++) cb(arr[i], mode);
+        }
+        const safeOut = [];
+        const vulnOut = [];
+        each(['a'], function outerCb(x, m1) {
+          each([x], function midCb(y, m2) {
+            each([y], function innerCb(z, m3) {
+              if (m3 === 'safe') safeOut.push(z);
+              else vulnOut.push(location.hash);
+            }, 'safe');
+          }, 'mid');
+        }, 'outer');
+        document.getElementById('safe').innerHTML = safeOut.join('');
+
+        function recTree(items) {
+          each(items, function recCb(item) {
+            if (item && item.children) recTree(item.children);
+            else vulnOut.push(item.text);
+          }, 'rec');
+        }
+        const root = { children: [{ text: location.search }] };
+        recTree([root]);
+        document.getElementById('vuln').innerHTML = vulnOut.join('');
+      `;
+      const tr = await api.analyze(code, { z3: false });
+      assertEqual(tr.partial, false, 'higher-order nested + recursive analysis must complete without partial');
+      assertEqual(tr.taintFlows.length, 1, 'only vulnOut must flow to innerHTML (no false scalar widening into safeOut)');
+    },
+  },
+  {
+    name: 'converged allocating recursive helper promotes site-guarded summary without cross-site aliasing or taint loss',
+    async fn() {
+      // Recursive helper allocating fresh wrapper objects on every call,
+      // invoked from two distinct sites (one clean, one tainted) and repeatedly
+      // from the same site to exercise promoted `requiredSiteCtx` hits.
+      const code = `
+        const registry = Object.create(null);
+        function register(bucket, key, spec) {
+          const entry = { key, payload: spec.payload, flag: !!spec.flag };
+          if (!registry[bucket]) registry[bucket] = [];
+          registry[bucket].push(entry);
+          if (spec.nested) {
+            register(bucket, key + ':sub', { payload: spec.payload, flag: false, nested: false });
+          }
+          return entry;
+        }
+        const cleanA = register('safe', 'k1', { payload: 'hello', nested: true });
+        const cleanB = register('safe', 'k1', { payload: 'hello', nested: true });
+        const tainted = register('user', 'k1', { payload: location.hash, nested: true });
+        document.getElementById('s1').innerHTML = cleanA.payload;
+        document.getElementById('s2').innerHTML = cleanB.payload;
+        document.getElementById('s3').innerHTML = registry.safe[0].payload;
+        document.getElementById('v1').innerHTML = tainted.payload;
+        document.getElementById('v2').innerHTML = registry.user[1].payload;
+      `;
+      const tr = await api.analyze(code, { z3: false });
+      assertEqual(tr.partial, false, 'allocating recursive helper must converge cleanly');
+      assertEqual(tr.taintFlows.length, 2, 'only tainted/registry.user sinks must flow (clean sites stay isolated)');
+    },
+  },
+  {
+    name: 'recursive field-tag cutoff subsumes concrete booleans under ancestor widened Boolean without losing taint',
+    async fn() {
+      const code = `
+        function walk(opts, depth) {
+          if (opts.flag) {
+            walk({ flag: false, data: opts.data }, depth + 1);
+          } else if (depth < 1) {
+            walk({ flag: true, data: opts.data }, depth + 1);
+          } else {
+            document.getElementById('out').innerHTML = opts.data;
+          }
+        }
+        const coin = Math.random() > 0.5;
+        walk({ flag: coin, data: location.hash }, 0);
+      `;
+      const tr = await api.analyze(code, { z3: false });
+      assertEqual(tr.partial, false, 'widened Boolean field-tag recursion must converge without partial');
+      assert(tr.taintFlows.length >= 1, 'tainted opts.data must reach innerHTML across recursive boolean transitions');
+    },
+  },
 ];
 
 module.exports = { tests };

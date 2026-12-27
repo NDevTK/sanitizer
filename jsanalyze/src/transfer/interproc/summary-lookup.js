@@ -64,6 +64,25 @@ function lookupCallSummary(args) {
         }
         return false;
       }
+      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== siteContextSuffix(state, true)) {
+        if (trackMiss) {
+          lastGuardReason = 'siteCtxDiff';
+          if (needGuardDetail) lastGuardDetail = 'siteCtx:' + e.requiredSiteCtx;
+        }
+        return false;
+      }
+      if (e.requiredTopInLoop != null) {
+        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+          state.callStack[state.callStack.length - 1] &&
+          state.callStack[state.callStack.length - 1].inLoop);
+        if (e.requiredTopInLoop !== curTopInLoop) {
+          if (trackMiss) {
+            lastGuardReason = 'topInLoopDiff';
+            if (needGuardDetail) lastGuardDetail = 'topInLoop:' + e.requiredTopInLoop + '->' + curTopInLoop;
+          }
+          return false;
+        }
+      }
       if (e.deadGcObjIds && e.deadGcObjIds.length > 0) {
         for (let di = 0; di < e.deadGcObjIds.length; di++) {
           const doid = e.deadGcObjIds[di];

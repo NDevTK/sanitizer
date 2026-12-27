@@ -647,9 +647,10 @@ function callStackContains(state, frame, outFlags) {
   if (seenSameFn && !sameRecFp && !widenedParamsMatch &&
       frame.argObjIds && frame.argObjIds.size > 0 && sameFnAncestors) {
     const frameFieldTags = extractFrameFieldTags(frame, state.heap);
-    if (frameFieldTags) {
+    if (frameFieldTags && frameFieldTags.size > 0) {
+      let anyAncRootHeap = false;
       for (let ai = 0; ai < sameFnAncestors.length; ai++) {
-        if (outFlags && (sameFnAncestors[ai].rootHeap || sameFnAncestors[ai].argFieldTags)) outFlags.usedRootHeap = true;
+        if (sameFnAncestors[ai].rootHeap || sameFnAncestors[ai].argFieldTags) anyAncRootHeap = true;
         const fTags = extractFrameFieldTags(sameFnAncestors[ai], sameFnAncestors[ai].rootHeap);
         if (fTags) {
           if (!ancestorFieldTags) ancestorFieldTags = new Set();
@@ -657,12 +658,22 @@ function callStackContains(state, frame, outFlags) {
         }
       }
       if (ancestorFieldTags) {
+        if (outFlags && anyAncRootHeap) outFlags.usedRootHeap = true;
         for (const t of frameFieldTags) {
-          if (!ancestorFieldTags.has(t)) {
-            hasFreshFieldTag = true;
-            freshFieldTag = t;
-            break;
+          if (ancestorFieldTags.has(t)) continue;
+          const firstColon = t.indexOf(':');
+          if (firstColon > 0) {
+            const prefix = t.slice(0, firstColon + 1);
+            const tagKind = t.slice(firstColon + 1);
+            if (ancestorFieldTags.has(prefix + 'opaque:')) continue;
+            if ((tagKind === 'boolean:true' || tagKind === 'boolean:false') &&
+                ancestorFieldTags.has(prefix + 'boolean')) {
+              continue;
+            }
           }
+          hasFreshFieldTag = true;
+          freshFieldTag = t;
+          break;
         }
       }
     }
