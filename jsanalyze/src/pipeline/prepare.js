@@ -958,33 +958,27 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
         }
       } else if (tag === 'link') {
         const rel = String(attrs.rel || '').toLowerCase();
-        const relTokens = rel.trim().split(/\s+/);
-        const asAttr = String(attrs.as || '').toLowerCase();
+        const relTokens = rel.trim().split(/\s+/).filter(Boolean);
+        const asAttr = String(attrs.as || '').toLowerCase().trim();
         if (attrs.href) {
-          if (asAttr === 'font') {
-            htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: srcLabel });
-          } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
-            htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: srcLabel });
-          } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
-            htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: srcLabel });
-          } else if (relTokens.includes('modulepreload') || asAttr === 'script' ||
-              asAttr === 'audioworklet' || asAttr === 'paintworklet') {
-            htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
-            htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'fetch') {
-            htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'worker' || asAttr === 'sharedworker' || asAttr === 'serviceworker') {
-            htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'document' || asAttr === 'iframe') {
-            htmlResources.directives.push({ directive: 'frame-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'object' || asAttr === 'embed') {
-            htmlResources.directives.push({ directive: 'object-src', url: attrs.href, site, source: srcLabel });
-          } else if (relTokens.includes('manifest')) {
-            htmlResources.directives.push({ directive: 'manifest-src', url: attrs.href, site, source: srcLabel });
+          const dirs = new Set();
+          if (asAttr === 'font') dirs.add('font-src');
+          if (asAttr === 'style' || relTokens.includes('stylesheet')) dirs.add('style-src');
+          if (asAttr === 'image' || rel.indexOf('icon') >= 0) dirs.add('img-src');
+          if (relTokens.includes('modulepreload') || asAttr === 'script' ||
+              asAttr === 'audioworklet' || asAttr === 'paintworklet') dirs.add('script-src');
+          if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') dirs.add('media-src');
+          if (asAttr === 'fetch') dirs.add('connect-src');
+          if (asAttr === 'worker' || asAttr === 'sharedworker' || asAttr === 'serviceworker') dirs.add('worker-src');
+          if (asAttr === 'document' || asAttr === 'iframe') dirs.add('frame-src');
+          if (asAttr === 'object' || asAttr === 'embed') dirs.add('object-src');
+          if (asAttr === 'manifest' || relTokens.includes('manifest')) dirs.add('manifest-src');
+          if (dirs.size === 0 && relTokens.includes('prefetch')) dirs.add('connect-src');
+          for (const dir of dirs) {
+            htmlResources.directives.push({ directive: dir, url: attrs.href, site, source: srcLabel });
           }
         }
-        if (attrs.imagesrcset && asAttr === 'image') {
+        if (attrs.imagesrcset) {
           for (const urlPart of HTML.parseSrcsetUrls(attrs.imagesrcset)) {
             htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: srcLabel });
           }

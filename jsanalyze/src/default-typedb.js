@@ -492,6 +492,7 @@ const BROWSER_PATCH = {
     CSSStyleSheet: {
       methods: {
         insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
+        addRule:     { args: [{}, { sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 1 } },
         replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', effect: { kind: 'css-rule-write', cssTextArg: 0 } },
         replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
       },
@@ -1525,7 +1526,7 @@ const BROWSER_PATCH = {
     WebSocket: {
       extends: 'EventTarget',
       methods: {
-        send:  { args: [{}] },
+        send:  { args: [{}], effect: { kind: 'network-request', transport: 'WebSocket', wsOp: 'send', bodyArg: 0 } },
         close: {},
       },
     },
@@ -1800,8 +1801,8 @@ const BROWSER_PATCH = {
       methods: {
         match:    { source: 'storage', returnType: 'Promise', innerType: 'Response' },
         matchAll: { source: 'storage', returnType: 'Promise', innerType: 'Array' },
-        add:      { returnType: 'Promise' },
-        addAll:   { returnType: 'Promise' },
+        add:      { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', effect: { kind: 'network-request', transport: 'Cache.add', urlArg: 0 } },
+        addAll:   { args: [{}], returnType: 'Promise', effect: { kind: 'network-request', transport: 'Cache.addAll', urlArg: 0, urlArray: true } },
         put:      { returnType: 'Promise' },
         delete:   { returnType: 'Promise', innerType: 'Boolean' },
         keys:     { returnType: 'Promise', innerType: 'Array' },

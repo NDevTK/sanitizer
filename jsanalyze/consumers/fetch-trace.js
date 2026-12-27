@@ -72,14 +72,43 @@ const V = query.value;
 // functions like `function fetch()` or `function Request()` produce zero FPs).
 function matchFetchApi(callInfo) {
   const eff = callInfo && callInfo.resolved && callInfo.resolved.effect;
-  if (!eff || eff.kind !== 'network-request' || eff.xhrOp) return null;
+  if (!eff || eff.kind !== 'network-request' || eff.xhrOp || eff.wsOp) return null;
   return {
-    api: eff.transport,
+    api: eff.transport || 'fetch',
     urlArgIdx: eff.urlArg,
     initArgIdx: eff.initArg,
     methodArgIdx: eff.methodArg,
     bodyArgIdx: eff.bodyArg,
+    urlArray: !!eff.urlArray,
   };
+}
+
+function buildNodeHttpOptionsUrl(optObj) {
+  if (!optObj || optObj.kind !== V.KINDS.OBJECT) return null;
+  const hostVal = readInitFieldRaw(optObj, 'host');
+  const hostnameVal = readInitFieldRaw(optObj, 'hostname');
+  if (!hostVal && !hostnameVal) return null;
+  const protoVal = readInitFieldRaw(optObj, 'protocol');
+  const portVal = readInitFieldRaw(optObj, 'port');
+  const pathVal = readInitFieldRaw(optObj, 'path');
+  const protoStr = concreteString(protoVal) || 'http:';
+  const hostStr = concreteString(hostVal);
+  const hostnameStr = concreteString(hostnameVal);
+  const portRaw = portVal ? V.asConcrete(portVal) : undefined;
+  const portStr = (typeof portRaw === 'number' && Number.isFinite(portRaw))
+    ? String(portRaw)
+    : (typeof portRaw === 'string' && portRaw ? portRaw : null);
+  const pathStr = pathVal ? concreteString(pathVal) : '/';
+  let authority = hostStr;
+  if (authority == null) {
+    if (hostnameStr == null) return null;
+    authority = portStr != null ? (hostnameStr + ':' + portStr) : hostnameStr;
+  }
+  const suffix = pathStr != null ? (pathStr.startsWith('/') ? pathStr : '/' + pathStr) : '/<*>';
+  const full = protoStr + '//' + authority + suffix;
+  return pathStr != null
+    ? { concrete: full, pattern: null }
+    : { concrete: null, pattern: full };
 }
 
 async function trace(inputOrTrace, options) {
@@ -93,16 +122,37 @@ function fromTrace(t, options) {
     throw new TypeError('fetch-trace.fromTrace: trace must be a Trace returned by analyze()');
   }
 
-  // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
-  // sequentially per `open()` epoch on each owning XHR instance (`thisArg.objId`)
-  // so reusing a single XHR for multiple requests never leaks headers or bodies
-  // across requests. Duplicate XHR headers merge case-insensitively with `, `.
+  // Correlate XMLHttpRequest.setRequestHeader/send per `open()` epoch and
+  // WebSocket.send payloads with `new WebSocket(url)` by owning `objId`.
   const networkCalls = query.effects(t, 'network-request');
   const xhrEpochByOpenCall = new Map();
   const activeXhrEpochByObjId = new Map();
+  const wsBodiesBySiteKey = new Map();
   for (const c of networkCalls) {
     const eff = c && c.resolved && c.resolved.effect;
-    if (!eff || eff.transport !== 'XMLHttpRequest') continue;
+    if (!eff) continue;
+    const args = Array.isArray(c.args) ? c.args : [];
+    if (eff.transport === 'WebSocket' && eff.wsOp === 'send') {
+      const payload = args[0];
+      if (!payload) continue;
+      const seenKeys = new Set();
+      for (const tv of V.variants(c.thisArg)) {
+        const provs = tv && Array.isArray(tv.provenance) ? tv.provenance : null;
+        if (!provs) continue;
+        for (let pi = 0; pi < provs.length; pi++) {
+          const p = provs[pi];
+          if (!p || p.pos == null || p.endPos == null) continue;
+          const sk = (p.file || '') + ':' + p.pos + ':' + p.endPos;
+          if (seenKeys.has(sk)) continue;
+          seenKeys.add(sk);
+          let list = wsBodiesBySiteKey.get(sk);
+          if (!list) { list = []; wsBodiesBySiteKey.set(sk, list); }
+          if (list.indexOf(payload) < 0) list.push(payload);
+        }
+      }
+      continue;
+    }
+    if (eff.transport !== 'XMLHttpRequest') continue;
     const objIds = [];
     for (const tv of V.variants(c.thisArg)) {
       if (tv && tv.kind === V.KINDS.OBJECT && tv.objId && objIds.indexOf(tv.objId) < 0) {
@@ -110,12 +160,12 @@ function fromTrace(t, options) {
       }
     }
     if (objIds.length === 0) continue;
-    const args = Array.isArray(c.args) ? c.args : [];
     if (!eff.xhrOp) {
       const epoch = {
         headers: Object.create(null),
         lowerKeyToCanon: Object.create(null),
         headerPaths: Object.create(null),
+        headerPathSets: Object.create(null),
         body: null,
       };
       xhrEpochByOpenCall.set(c, epoch);
@@ -128,22 +178,32 @@ function fromTrace(t, options) {
       if (!epoch || seenEpochs.has(epoch)) continue;
       seenEpochs.add(epoch);
       if (eff.xhrOp === 'setRequestHeader') {
-        const k = concreteString(args[0]);
+        const keyStrs = V.concreteStrings(args[0]);
         const vStr = formatFieldValue(args[1], false);
-        if (k != null && vStr != null) {
-          const lk = k.toLowerCase();
+        if (keyStrs.values.length > 0 && vStr != null) {
           const curPath = (c.pathFormula && c.pathFormula.expr) || null;
-          const prevPaths = epoch.headerPaths[lk];
-          const exclusive = !!(curPath && Array.isArray(prevPaths) &&
-            prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
-          if (exclusive && epoch.lowerKeyToCanon[lk]) {
-            const canon = epoch.lowerKeyToCanon[lk];
-            epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
-          } else {
-            appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+          for (let ki = 0; ki < keyStrs.values.length; ki++) {
+            const k = keyStrs.values[ki];
+            const lk = k.toLowerCase();
+            const prevPaths = epoch.headerPaths[lk];
+            const exclusive = !!(curPath && Array.isArray(prevPaths) &&
+              prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
+            if (exclusive && epoch.lowerKeyToCanon[lk]) {
+              const canon = epoch.lowerKeyToCanon[lk];
+              epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
+            } else {
+              appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+            }
+            if (!epoch.headerPaths[lk]) {
+              epoch.headerPaths[lk] = [];
+              epoch.headerPathSets[lk] = new Set();
+            }
+            const pKey = curPath || '';
+            if (!epoch.headerPathSets[lk].has(pKey)) {
+              epoch.headerPathSets[lk].add(pKey);
+              epoch.headerPaths[lk].push(curPath);
+            }
           }
-          if (!epoch.headerPaths[lk]) epoch.headerPaths[lk] = [];
-          epoch.headerPaths[lk].push(curPath);
         }
       } else if (eff.xhrOp === 'send') {
         if (args.length > 0 && args[0]) {
@@ -161,166 +221,211 @@ function fromTrace(t, options) {
     if (!desc) continue;
 
     const args = Array.isArray(c.args) ? c.args : [];
-    const rawUrlArg = args[desc.urlArgIdx] || null;
-    // Unwrap Request / URL objects (including Disjuncts of Request objects from
-    // shared `fetch(req)` helpers) to extract their underlying URL and method.
-    const rawVars = V.variants(rawUrlArg);
-    const isReqObj = rawVars.some(rv => rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request'));
-    let urlValue = rawUrlArg;
-    const reqMethods = [];
-    let anyReqDynamicMethod = false;
-    let anyUnwrapped = false;
-    const unwrappedUrls = [];
-    for (let vi = 0; vi < rawVars.length; vi++) {
-      const rv = rawVars[vi];
-      if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request')) {
-        anyUnwrapped = true;
-        const u = readInitFieldRaw(rv, 'url');
-        if (u) unwrappedUrls.push(u);
-        const rawRm = readInitFieldRaw(rv, 'method');
-        const rm = extractMethodString(rawRm);
-        if (rm && typeof rm === 'string') {
-          for (const part of rm.split(' | ')) {
-            const up = part.trim().toUpperCase();
-            if (up && reqMethods.indexOf(up) === -1) reqMethods.push(up);
+    const rawArg0 = args[desc.urlArgIdx] || null;
+
+    // Cache.addAll(urls): expand concrete array elements into individual requests.
+    let targetUrlArgs = [rawArg0];
+    if (desc.urlArray && rawArg0) {
+      const expanded = [];
+      const seenConc = new Set();
+      for (const av of V.variants(rawArg0)) {
+        const props = av && av.kind === V.KINDS.OBJECT ? V.props(av) : null;
+        if (!props) continue;
+        const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
+        for (let ei = 0; ei < idxs.length; ei++) {
+          const el = props[String(idxs[ei])];
+          const cs = concreteString(el);
+          if (cs != null) {
+            if (seenConc.has(cs)) continue;
+            seenConc.add(cs);
           }
-          if (hasDynamicMethodVariant(rawRm)) anyReqDynamicMethod = true;
-        } else if (hasDynamicMethodVariant(rawRm)) {
-          anyReqDynamicMethod = true;
+          expanded.push(el);
         }
-      } else if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'URL')) {
-        anyUnwrapped = true;
-        const u = readInitFieldRaw(rv, 'href');
-        if (u) unwrappedUrls.push(u);
+      }
+      if (expanded.length > 0) targetUrlArgs = expanded;
+    }
+
+    for (let uai = 0; uai < targetUrlArgs.length; uai++) {
+      const rawUrlArg = targetUrlArgs[uai];
+      const rawVars = V.variants(rawUrlArg);
+      const isReqObj = rawVars.some(rv => rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request'));
+      const isNodeHttpApi = desc.api === 'http.request' || desc.api === 'http.get';
+      let urlValue = rawUrlArg;
+      const reqMethods = [];
+      let anyReqDynamicMethod = false;
+      let anyUnwrapped = false;
+      const unwrappedUrls = [];
+      let nodeOptsObj = null;
+      let nodeOptsUrl = null;
+      // Iteratively unwrap Request / URL wrappers (handles `new Request(new URL(...))`).
+      const unwrapStack = rawVars.slice().reverse();
+      const unwrapSeen = new Set();
+      while (unwrapStack.length > 0) {
+        const rv = unwrapStack.pop();
+        if (!rv || unwrapSeen.has(rv)) continue;
+        unwrapSeen.add(rv);
+        if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request')) {
+          anyUnwrapped = true;
+          const u = readInitFieldRaw(rv, 'url');
+          if (u) {
+            const uVars = V.variants(u);
+            for (let ui = uVars.length - 1; ui >= 0; ui--) unwrapStack.push(uVars[ui]);
+          }
+          const rawRm = readInitFieldRaw(rv, 'method');
+          const rm = extractMethodString(rawRm);
+          if (rm && typeof rm === 'string') {
+            for (const part of rm.split(' | ')) {
+              const up = part.trim().toUpperCase();
+              if (up && reqMethods.indexOf(up) === -1) reqMethods.push(up);
+            }
+            if (hasDynamicMethodVariant(rawRm)) anyReqDynamicMethod = true;
+          } else if (hasDynamicMethodVariant(rawRm)) {
+            anyReqDynamicMethod = true;
+          }
+        } else if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'URL')) {
+          anyUnwrapped = true;
+          const u = readInitFieldRaw(rv, 'href');
+          if (u) unwrappedUrls.push(u);
+        } else if (isNodeHttpApi && rv.kind === V.KINDS.OBJECT && !nodeOptsUrl) {
+          const built = buildNodeHttpOptionsUrl(rv);
+          if (built) {
+            nodeOptsObj = rv;
+            nodeOptsUrl = built;
+            continue;
+          }
+          unwrappedUrls.push(rv);
+        } else {
+          unwrappedUrls.push(rv);
+        }
+      }
+      const mergedUrlLabelSet = new Set(valueLabels(rawUrlArg));
+      for (let ui = 0; ui < unwrappedUrls.length; ui++) {
+        for (const l of valueLabels(unwrappedUrls[ui])) mergedUrlLabelSet.add(l);
+      }
+      if (anyUnwrapped && unwrappedUrls.length > 0) {
+        urlValue = unwrappedUrls.length === 1
+          ? unwrappedUrls[0]
+          : { kind: V.KINDS.DISJUNCT, variants: unwrappedUrls, labels: mergedUrlLabelSet };
+      }
+      const url = nodeOptsUrl ? nodeOptsUrl.concrete : concreteString(urlValue);
+      const urlPattern = nodeOptsUrl ? nodeOptsUrl.pattern : (url != null ? null : extractUrlPattern(urlValue));
+      const queryKeys = extractQueryKeysForValue(url, urlValue);
+      const urlLabels = Array.from(mergedUrlLabelSet).sort();
+
+      let method;
+      if (reqMethods.length > 0) {
+        const list = reqMethods.slice().sort();
+        if (anyReqDynamicMethod) list.push('<dynamic>');
+        method = list.join(' | ');
+      } else if (anyReqDynamicMethod) {
+        method = '<dynamic>';
       } else {
-        unwrappedUrls.push(rv);
+        method = 'GET';
       }
-    }
-    const mergedUrlLabelSet = new Set(valueLabels(rawUrlArg));
-    for (let ui = 0; ui < unwrappedUrls.length; ui++) {
-      for (const l of valueLabels(unwrappedUrls[ui])) mergedUrlLabelSet.add(l);
-    }
-    if (anyUnwrapped && unwrappedUrls.length > 0) {
-      urlValue = unwrappedUrls.length === 1
-        ? unwrappedUrls[0]
-        : { kind: V.KINDS.DISJUNCT, variants: unwrappedUrls, labels: mergedUrlLabelSet };
-    }
-    const url = concreteString(urlValue);
-    const urlPattern = url != null ? null : extractUrlPattern(urlValue);
-    const queryKeys = extractQueryKeysForValue(url, urlValue);
-    const urlLabels = Array.from(mergedUrlLabelSet).sort();
-
-    let method;
-    if (reqMethods.length > 0) {
-      const list = reqMethods.slice().sort();
-      if (anyReqDynamicMethod) list.push('<dynamic>');
-      method = list.join(' | ');
-    } else if (anyReqDynamicMethod) {
-      method = '<dynamic>';
-    } else {
-      method = 'GET';
-    }
-    if (desc.methodArgIdx != null) {
-      const mArg = args[desc.methodArgIdx];
-      const m = extractMethodString(mArg);
-      const dyn = hasDynamicMethodVariant(mArg);
-      if (m) method = dyn ? (m + ' | <dynamic>') : m;
-      else if (dyn) method = '<dynamic>';
-    } else if (desc.initArgIdx != null) {
-      const init = args[desc.initArgIdx];
-      const initVars = V.variants(init);
-      const mSet = new Set();
-      let anyOmitsMethod = false;
-      let anyDynMethod = false;
-      for (let vi = 0; vi < initVars.length; vi++) {
-        const iv = initVars[vi];
-        const rawM = readInitFieldRaw(iv, 'method');
-        const m = extractMethodString(rawM);
-        const dyn = hasDynamicMethodVariant(rawM);
-        if (m) {
-          for (const part of m.split(' | ')) mSet.add(part);
-          if (dyn) anyDynMethod = true;
-          // If the method value itself includes an `undefined` variant, that arm falls back.
-          if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+      const effectiveInitArg = nodeOptsObj || (desc.initArgIdx != null ? args[desc.initArgIdx] : null);
+      if (desc.methodArgIdx != null) {
+        const mArg = args[desc.methodArgIdx];
+        const m = extractMethodString(mArg);
+        const dyn = hasDynamicMethodVariant(mArg);
+        if (m) method = dyn ? (m + ' | <dynamic>') : m;
+        else if (dyn) method = '<dynamic>';
+      } else if (effectiveInitArg != null) {
+        const initVars = V.variants(effectiveInitArg);
+        const mSet = new Set();
+        let anyOmitsMethod = false;
+        let anyDynMethod = false;
+        for (let vi = 0; vi < initVars.length; vi++) {
+          const iv = initVars[vi];
+          const rawM = readInitFieldRaw(iv, 'method');
+          const m = extractMethodString(rawM);
+          const dyn = hasDynamicMethodVariant(rawM);
+          if (m) {
+            for (const part of m.split(' | ')) mSet.add(part);
+            if (dyn) anyDynMethod = true;
+            if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+              anyOmitsMethod = true;
+            }
+          } else if (dyn) {
+            anyDynMethod = true;
+            if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+              anyOmitsMethod = true;
+            }
+          } else if (iv.kind === V.KINDS.OBJECT || (iv.kind === V.KINDS.CONCRETE && (iv.value === undefined || iv.value === null))) {
             anyOmitsMethod = true;
           }
-        } else if (dyn) {
-          anyDynMethod = true;
-          if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
-            anyOmitsMethod = true;
+        }
+        if (mSet.size > 0 || anyDynMethod) {
+          if (anyOmitsMethod) {
+            if (reqMethods.length > 0) {
+              for (const rm of reqMethods) mSet.add(rm);
+            } else if (!anyReqDynamicMethod) {
+              mSet.add('GET');
+            }
           }
-        } else if (iv.kind === V.KINDS.OBJECT || (iv.kind === V.KINDS.CONCRETE && (iv.value === undefined || iv.value === null))) {
-          anyOmitsMethod = true;
+          const parts = Array.from(mSet).sort();
+          if (anyDynMethod || (anyOmitsMethod && anyReqDynamicMethod)) parts.push('<dynamic>');
+          method = parts.join(' | ');
         }
       }
-      if (mSet.size > 0 || anyDynMethod) {
-        if (anyOmitsMethod) {
-          if (reqMethods.length > 0) {
-            for (const rm of reqMethods) mSet.add(rm);
-          } else if (!anyReqDynamicMethod) {
-            mSet.add('GET');
-          }
+      if (desc.api === 'Beacon') method = 'POST';
+
+      let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
+      if (effectiveInitArg != null) {
+        const h = readInitFieldRaw(effectiveInitArg, 'headers');
+        const parsed = canonicalizeHeaders(h);
+        if (parsed) {
+          headers = parsed;
+        } else if (h != null) {
+          const hVars = V.variants(h);
+          const allExplicitNonNullish = hVars.length > 0 && hVars.every(hv =>
+            hv && hv.kind === V.KINDS.OBJECT
+          );
+          if (allExplicitNonNullish) headers = null;
         }
-        const parts = Array.from(mSet).sort();
-        if (anyDynMethod || (anyOmitsMethod && anyReqDynamicMethod)) parts.push('<dynamic>');
-        method = parts.join(' | ');
+      } else if (desc.api === 'XMLHttpRequest') {
+        const epoch = xhrEpochByOpenCall.get(c);
+        if (epoch && Object.keys(epoch.headers).length > 0) {
+          headers = Object.assign(Object.create(null), epoch.headers);
+        }
       }
-    }
-    if (desc.api === 'Beacon') method = 'POST';
 
-    let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
-    if (desc.initArgIdx != null) {
-      const init = args[desc.initArgIdx];
-      const h = readInitFieldRaw(init, 'headers');
-      const parsed = canonicalizeHeaders(h);
-      if (parsed) {
-        headers = parsed;
-      } else if (h != null) {
-        // Explicit `headers: {}` or `headers: new Headers()` in `fetch(req, init)`
-        // replaces the Request's headers with an empty header set rather than
-        // inheriting `req.headers`.
-        const hVars = V.variants(h);
-        const allExplicitNonNullish = hVars.length > 0 && hVars.every(hv =>
-          hv && hv.kind === V.KINDS.OBJECT
-        );
-        if (allExplicitNonNullish) headers = null;
+      let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
+      if (effectiveInitArg != null) {
+        const initBody = readInitFieldRaw(effectiveInitArg, 'body');
+        if (initBody != null) bodyValue = initBody;
+      } else if (desc.bodyArgIdx != null) {
+        bodyValue = args[desc.bodyArgIdx] || null;
+      } else if (desc.api === 'XMLHttpRequest') {
+        const epoch = xhrEpochByOpenCall.get(c);
+        if (epoch && epoch.body != null) bodyValue = epoch.body;
+      } else if (desc.api === 'WebSocket' && c.site) {
+        const wsKey = (c.site.file || '') + ':' + c.site.pos + ':' + c.site.endPos;
+        const payloads = wsBodiesBySiteKey.get(wsKey);
+        if (payloads && payloads.length === 1) {
+          bodyValue = payloads[0];
+        } else if (payloads && payloads.length > 1) {
+          bodyValue = { kind: V.KINDS.DISJUNCT, variants: payloads };
+        }
       }
-    } else if (desc.api === 'XMLHttpRequest') {
-      const epoch = xhrEpochByOpenCall.get(c);
-      if (epoch && Object.keys(epoch.headers).length > 0) {
-        headers = Object.assign(Object.create(null), epoch.headers);
-      }
-    }
+      const body = extractBodyString(bodyValue);
+      const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
 
-    let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
-    if (desc.initArgIdx != null) {
-      const init = args[desc.initArgIdx];
-      const initBody = readInitFieldRaw(init, 'body');
-      if (initBody != null) bodyValue = initBody;
-    } else if (desc.bodyArgIdx != null) {
-      bodyValue = args[desc.bodyArgIdx] || null;
-    } else if (desc.api === 'XMLHttpRequest') {
-      const epoch = xhrEpochByOpenCall.get(c);
-      if (epoch && epoch.body != null) bodyValue = epoch.body;
+      out.push({
+        api: desc.api,
+        url,
+        urlPattern,
+        urlValue,
+        method,
+        headers,
+        body,
+        bodyFields,
+        bodyValue,
+        queryKeys,
+        site: c.site,
+        reachable: c.reachability !== 'unreachable',
+        urlLabels,
+      });
     }
-    const body = extractBodyString(bodyValue);
-    const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
-
-    out.push({
-      api: desc.api,
-      url,
-      urlPattern,
-      urlValue,
-      method,
-      headers,
-      body,
-      bodyFields,
-      bodyValue,
-      queryKeys,
-      site: c.site,
-      reachable: c.reachability !== 'unreachable',
-      urlLabels,
-    });
   }
 
   return out;
@@ -873,28 +978,39 @@ function parseStringBodyFields(body, bodyValue, headers) {
     const out = Object.create(null);
     for (let i = 0; i < vs.length; i++) {
       const bv = vs[i];
-      if (!bv || !bv.strPattern || typeof bv.strPattern.prefix !== 'string') continue;
-      const pfx = bv.strPattern.prefix;
-      if (!pfx) continue;
-      const parts = pfx.split('&');
+      if (!bv) continue;
+      const pat = V.concatPattern(bv);
+      const labs = valueLabels(bv);
+      const dynTag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
+      let combined = '';
+      if (pat && Array.isArray(pat.parts) && pat.parts.length > 0) {
+        for (let pi = 0; pi < pat.parts.length; pi++) {
+          combined += typeof pat.parts[pi] === 'string' ? pat.parts[pi] : dynTag;
+        }
+      } else if (pat && pat.prefix) {
+        combined = pat.prefix + dynTag + (pat.suffix || '');
+      } else {
+        const fExpr = V.formulaExpr(bv);
+        const fPat = fExpr ? SMT.extractConcatPattern(fExpr) : null;
+        if (fPat && Array.isArray(fPat.parts) && fPat.parts.length > 0) {
+          for (let pi = 0; pi < fPat.parts.length; pi++) {
+            combined += typeof fPat.parts[pi] === 'string' ? fPat.parts[pi] : dynTag;
+          }
+        }
+      }
+      if (!combined || combined.indexOf('=') < 0) continue;
+      const parts = combined.split('&');
       for (let pi = 0; pi < parts.length; pi++) {
         const part = parts[pi];
         const eq = part.indexOf('=');
         if (eq <= 0) continue;
         const rawK = part.slice(0, eq).replace(/\+/g, ' ');
+        if (rawK.indexOf('<dynamic>') >= 0 || rawK.indexOf('<tainted:') >= 0) continue;
         const rawV = part.slice(eq + 1).replace(/\+/g, ' ');
         let k = rawK;
         try { k = decodeURIComponent(rawK); } catch (_) { /* keep raw */ }
-        const isTrailingDynamic = (pi === parts.length - 1);
-        let v;
-        if (isTrailingDynamic) {
-          const labs = valueLabels(bv);
-          const dynTag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
-          let vPre = rawV;
-          try { vPre = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
-          v = vPre ? (vPre + dynTag) : dynTag;
-        } else {
-          v = rawV;
+        let v = rawV;
+        if (rawV.indexOf('<dynamic>') < 0 && rawV.indexOf('<tainted:') < 0) {
           try { v = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
         }
         if (k in out) out[k] = mergeDistinctParts(out[k], v, ' | ');

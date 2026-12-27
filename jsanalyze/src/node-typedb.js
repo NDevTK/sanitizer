@@ -306,7 +306,7 @@ const NODE_PATCH = {
         clearInterval:      {},
         clearImmediate:     {},
         queueMicrotask:     { args: [{}], callbackArgs: [0] },
-        fetch:              { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', innerType: 'Response', effect: { kind: 'network-request', urlArg: 0 } },
+        fetch:              { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', innerType: 'Response', effect: { kind: 'network-request', transport: 'fetch', urlArg: 0, initArg: 1 } },
         atob:               { returnType: 'String', preservesLabelsFromArg: 0 },
         btoa:               { returnType: 'String', sanitizer: true, sanitizes: ['@base64'] },
         encodeURIComponent: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] },
@@ -359,7 +359,7 @@ const NODE_PATCH = {
         args: [{ sink: 'url', severity: 'high' }],
         returnType: 'Promise',
         innerType: 'Response',
-        effect: { kind: 'network-request', urlArg: 0 },
+        effect: { kind: 'network-request', transport: 'fetch', urlArg: 0, initArg: 1 },
       },
     },
     GlobalImport: {
@@ -380,7 +380,7 @@ const NODE_PATCH = {
       construct: { returnType: 'URLSearchParams', preservesLabelsFromArg: 0 },
     },
     GlobalRequestCtor: {
-      construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Request', effect: { kind: 'network-request', urlArg: 0 } },
+      construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Request', effect: { kind: 'network-request', transport: 'Request', urlArg: 0, initArg: 1 } },
     },
     GlobalResponseCtor: {
       builtinName: 'Response',
@@ -534,14 +534,14 @@ const NODE_PATCH = {
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeWritableStream',
-          effect: { kind: 'network-request', urlArg: 0 },
+          effect: { kind: 'network-request', transport: 'http.request', urlArg: 0, initArg: 1 },
         },
         get: {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeWritableStream',
-          effect: { kind: 'network-request', urlArg: 0 },
+          effect: { kind: 'network-request', transport: 'http.get', urlArg: 0, initArg: 1 },
         },
       },
     },

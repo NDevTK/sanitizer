@@ -930,7 +930,7 @@ const tests = [
         'onerror="log(event + \'@\' + lineno); return true" onbeforeunload="return \'sure?\'"><p>x</p></body>', 'p.html');
       const js = res.handlers.content;
       assert(/window\.addEventListener\('load', function\(event\) \{ \(function\(\) \{ with \(document\) \{ return function\(event\) \{/.test(js), js);
-      assert(/document\.querySelector\('\[data-handler="0"\]'\)\.addEventListener\('click'/.test(js), 'onclick stays on <body>: ' + js);
+      assert(/var el = document\.querySelector\('\[data-handler="0"\]'\);\nif \(!el\) return;\nel\.addEventListener\('click'/.test(js), 'onclick stays on <body> with null guard: ' + js);
       assert(/function\(event, source, lineno, colno, error\)/.test(js), js);
       assert(/=== true\) __e\.preventDefault\(\)/.test(js), 'window.onerror cancels on true: ' + js);
       assert(/!= null\) \{ event\.preventDefault\(\); if \(event\.returnValue === ''\) event\.returnValue = __r; \}/.test(js), js);

@@ -4658,6 +4658,7 @@ const BROWSER_PATCH = {
     CSSStyleSheet: {
       methods: {
         insertRule:  { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
+        addRule:     { args: [{}, { sink: 'css', severity: 'medium', exploit: 'css-injection' }, {}], effect: { kind: 'css-rule-write', cssTextArg: 1 } },
         replace:     { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], returnType: 'Promise', innerType: 'CSSStyleSheet', effect: { kind: 'css-rule-write', cssTextArg: 0 } },
         replaceSync: { args: [{ sink: 'css', severity: 'medium', exploit: 'css-injection' }], effect: { kind: 'css-rule-write', cssTextArg: 0 } },
       },
@@ -5691,7 +5692,7 @@ const BROWSER_PATCH = {
     WebSocket: {
       extends: 'EventTarget',
       methods: {
-        send:  { args: [{}] },
+        send:  { args: [{}], effect: { kind: 'network-request', transport: 'WebSocket', wsOp: 'send', bodyArg: 0 } },
         close: {},
       },
     },
@@ -5966,8 +5967,8 @@ const BROWSER_PATCH = {
       methods: {
         match:    { source: 'storage', returnType: 'Promise', innerType: 'Response' },
         matchAll: { source: 'storage', returnType: 'Promise', innerType: 'Array' },
-        add:      { returnType: 'Promise' },
-        addAll:   { returnType: 'Promise' },
+        add:      { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', effect: { kind: 'network-request', transport: 'Cache.add', urlArg: 0 } },
+        addAll:   { args: [{}], returnType: 'Promise', effect: { kind: 'network-request', transport: 'Cache.addAll', urlArg: 0, urlArray: true } },
         put:      { returnType: 'Promise' },
         delete:   { returnType: 'Promise', innerType: 'Boolean' },
         keys:     { returnType: 'Promise', innerType: 'Array' },
@@ -15241,7 +15242,7 @@ const NODE_PATCH = {
         clearInterval:      {},
         clearImmediate:     {},
         queueMicrotask:     { args: [{}], callbackArgs: [0] },
-        fetch:              { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', innerType: 'Response', effect: { kind: 'network-request', urlArg: 0 } },
+        fetch:              { args: [{ sink: 'url', severity: 'high' }], returnType: 'Promise', innerType: 'Response', effect: { kind: 'network-request', transport: 'fetch', urlArg: 0, initArg: 1 } },
         atob:               { returnType: 'String', preservesLabelsFromArg: 0 },
         btoa:               { returnType: 'String', sanitizer: true, sanitizes: ['@base64'] },
         encodeURIComponent: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] },
@@ -15294,7 +15295,7 @@ const NODE_PATCH = {
         args: [{ sink: 'url', severity: 'high' }],
         returnType: 'Promise',
         innerType: 'Response',
-        effect: { kind: 'network-request', urlArg: 0 },
+        effect: { kind: 'network-request', transport: 'fetch', urlArg: 0, initArg: 1 },
       },
     },
     GlobalImport: {
@@ -15315,7 +15316,7 @@ const NODE_PATCH = {
       construct: { returnType: 'URLSearchParams', preservesLabelsFromArg: 0 },
     },
     GlobalRequestCtor: {
-      construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Request', effect: { kind: 'network-request', urlArg: 0 } },
+      construct: { args: [{ sink: 'url', severity: 'high' }], returnType: 'Request', effect: { kind: 'network-request', transport: 'Request', urlArg: 0, initArg: 1 } },
     },
     GlobalResponseCtor: {
       builtinName: 'Response',
@@ -15469,14 +15470,14 @@ const NODE_PATCH = {
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeWritableStream',
-          effect: { kind: 'network-request', urlArg: 0 },
+          effect: { kind: 'network-request', transport: 'http.request', urlArg: 0, initArg: 1 },
         },
         get: {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeWritableStream',
-          effect: { kind: 'network-request', urlArg: 0 },
+          effect: { kind: 'network-request', transport: 'http.get', urlArg: 0, initArg: 1 },
         },
       },
     },
@@ -71868,7 +71869,19 @@ function collectDynamicHtmlWriteResources(trace) {
       const d = tmpHr.directives[i];
       if (!d || typeof d.url !== 'string') continue;
       const safeUrl = lockedOriginPrefixBeforeSlot(d.url);
-      if (!safeUrl) continue;
+      if (!safeUrl) {
+        const dk = d.directive + '|*|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
+        if (seenDirKeys.has(dk)) continue;
+        seenDirKeys.add(dk);
+        hr.directives.push({
+          directive: d.directive,
+          url: '*',
+          dynamicWildcard: true,
+          site: d.site,
+          source: (d.source || sourceLabel || 'html') + '.dynamic',
+        });
+        continue;
+      }
       const dk = d.directive + '|' + safeUrl + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
       if (seenDirKeys.has(dk)) continue;
       seenDirKeys.add(dk);
@@ -71881,8 +71894,18 @@ function collectDynamicHtmlWriteResources(trace) {
     }
     for (let i = 0; i < tmpHr.cssTexts.length; i++) {
       const c = tmpHr.cssTexts[i];
-      if (c && typeof c.css === 'string' && c.css.indexOf(DYN_HTML_SLOT) < 0) {
+      if (!c || typeof c.css !== 'string') continue;
+      if (c.css.indexOf(DYN_HTML_SLOT) < 0) {
         hr.cssTexts.push(c);
+      } else {
+        // Strip dynamic slots while preserving surrounding static CSS url()/import
+        // rules and also flag dynamic CSS so csp-derive widens safely.
+        hr.cssTexts.push({
+          css: c.css.split(DYN_HTML_SLOT).join(' '),
+          site: c.site,
+          source: c.source,
+          dynamic: true,
+        });
       }
     }
   };
@@ -71944,12 +71967,38 @@ function collectDynamicHtmlWriteResources(trace) {
   };
 
   for (const ih of trace.innerHtmlAssignments || []) {
-    ingestHtmlValue(ih && ih.value, true, ih && ih.location, 'innerHTML', ih && ih.concrete, ih && ih.htmlTokens);
+    if (!ih) continue;
+    const tt = ih.targetType || '';
+    if (/Script/i.test(tt)) {
+      hr.hasInlineScript = true;
+      continue;
+    }
+    if (/Style/i.test(tt)) {
+      hr.hasInlineStyle = true;
+      const val = ih.value;
+      if (val) {
+        const prims = ValueView.concretePrimitives(val);
+        if (prims.complete) {
+          for (let i = 0; i < prims.values.length; i++) {
+            if (typeof prims.values[i] === 'string' && prims.values[i].trim()) {
+              hr.cssTexts.push({ css: prims.values[i], site: ih.location || null, source: 'dom-style-el' });
+            }
+          }
+        } else {
+          hr.cssTexts.push({ css: '', dynamic: true, value: val, site: ih.location || null, source: 'dom-style-el' });
+        }
+      } else {
+        hr.cssTexts.push({ css: '', dynamic: true, site: ih.location || null, source: 'dom-style-el' });
+      }
+      continue;
+    }
+    ingestHtmlValue(ih.value, true, ih.location, 'innerHTML', ih.concrete, ih.htmlTokens);
   }
   for (const c of trace.calls || []) {
     if (!c || c.reachability === 'unreachable') continue;
     const eff = c.resolved && c.resolved.effect;
-    if (!eff || eff.kind !== 'html-write' || !eff.inlineHtml) continue;
+    if (!eff || eff.kind !== 'html-write') continue;
+    if (!eff.inlineHtml && eff.method !== 'createContextualFragment') continue;
     const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
     const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
     ingestHtmlValue(htmlArg, !isDocWrite, c.site, eff.method || 'html-write', null, null);
@@ -73060,33 +73109,27 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
         }
       } else if (tag === 'link') {
         const rel = String(attrs.rel || '').toLowerCase();
-        const relTokens = rel.trim().split(/\s+/);
-        const asAttr = String(attrs.as || '').toLowerCase();
+        const relTokens = rel.trim().split(/\s+/).filter(Boolean);
+        const asAttr = String(attrs.as || '').toLowerCase().trim();
         if (attrs.href) {
-          if (asAttr === 'font') {
-            htmlResources.directives.push({ directive: 'font-src', url: attrs.href, site, source: srcLabel });
-          } else if (rel.indexOf('stylesheet') >= 0 || asAttr === 'style') {
-            htmlResources.directives.push({ directive: 'style-src', url: attrs.href, site, source: srcLabel });
-          } else if (rel.indexOf('icon') >= 0 || asAttr === 'image') {
-            htmlResources.directives.push({ directive: 'img-src', url: attrs.href, site, source: srcLabel });
-          } else if (relTokens.includes('modulepreload') || asAttr === 'script' ||
-              asAttr === 'audioworklet' || asAttr === 'paintworklet') {
-            htmlResources.directives.push({ directive: 'script-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') {
-            htmlResources.directives.push({ directive: 'media-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'fetch') {
-            htmlResources.directives.push({ directive: 'connect-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'worker' || asAttr === 'sharedworker' || asAttr === 'serviceworker') {
-            htmlResources.directives.push({ directive: 'worker-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'document' || asAttr === 'iframe') {
-            htmlResources.directives.push({ directive: 'frame-src', url: attrs.href, site, source: srcLabel });
-          } else if (asAttr === 'object' || asAttr === 'embed') {
-            htmlResources.directives.push({ directive: 'object-src', url: attrs.href, site, source: srcLabel });
-          } else if (relTokens.includes('manifest')) {
-            htmlResources.directives.push({ directive: 'manifest-src', url: attrs.href, site, source: srcLabel });
+          const dirs = new Set();
+          if (asAttr === 'font') dirs.add('font-src');
+          if (asAttr === 'style' || relTokens.includes('stylesheet')) dirs.add('style-src');
+          if (asAttr === 'image' || rel.indexOf('icon') >= 0) dirs.add('img-src');
+          if (relTokens.includes('modulepreload') || asAttr === 'script' ||
+              asAttr === 'audioworklet' || asAttr === 'paintworklet') dirs.add('script-src');
+          if (asAttr === 'audio' || asAttr === 'video' || asAttr === 'track') dirs.add('media-src');
+          if (asAttr === 'fetch') dirs.add('connect-src');
+          if (asAttr === 'worker' || asAttr === 'sharedworker' || asAttr === 'serviceworker') dirs.add('worker-src');
+          if (asAttr === 'document' || asAttr === 'iframe') dirs.add('frame-src');
+          if (asAttr === 'object' || asAttr === 'embed') dirs.add('object-src');
+          if (asAttr === 'manifest' || relTokens.includes('manifest')) dirs.add('manifest-src');
+          if (dirs.size === 0 && relTokens.includes('prefetch')) dirs.add('connect-src');
+          for (const dir of dirs) {
+            htmlResources.directives.push({ directive: dir, url: attrs.href, site, source: srcLabel });
           }
         }
-        if (attrs.imagesrcset && asAttr === 'image') {
+        if (attrs.imagesrcset) {
           for (const urlPart of HTML.parseSrcsetUrls(attrs.imagesrcset)) {
             htmlResources.directives.push({ directive: 'img-src', url: urlPart, site, source: srcLabel });
           }
@@ -82950,7 +82993,7 @@ const WEB_INSTANCE_KINDS = D.freezeSet([
 ]);
 
 const WEB_INSTANCE_TYPES = D.freezeSet([
-  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData',
+  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData', 'HTMLCanvasElement',
 ]);
 
 const ARRAY_ITER_METHODS = D.freezeSet([
@@ -90015,6 +90058,30 @@ function createConstructWeb(deps) {
         D.freezeSet(['network'])
       );
       return { state, value: xhrRef };
+    }
+
+    // Builtin `new WebSocket(url, protocols?)` — unique live cell with WHATWG
+    // `url`, `binaryType`, and `readyState` fields so `ws.send(...)` correlates
+    // per-instance with its constructing `new WebSocket(url)` site.
+    if (ctorValue && (ctorValue.typeName === 'GlobalWebSocketCtor' || ctorValue.globalName === 'WebSocket')) {
+      const wsId = siteObjId(ctx, state, instr, 'nws');
+      noteObjectAllocation(ctx, state, wsId);
+      const wsFields = Object.create(null);
+      wsFields.url = effectiveArgs[0] || D.opaque([], 'String', loc);
+      wsFields.binaryType = D.concrete('blob', 'string', loc);
+      wsFields.readyState = D.concrete(0, 'number', loc);
+      const wsCell = Object.freeze({
+        kind: 'WebSocket',
+        fields: Object.freeze(wsFields),
+        typeName: 'WebSocket',
+        origin: loc,
+      });
+      state = writeHeapCell(state, wsId, wsCell);
+      const wsRef = D.withLabels(
+        D.objectRef(wsId, 'WebSocket', loc),
+        D.freezeSet(['network'])
+      );
+      return { state, value: wsRef };
     }
   
     // Builtin `new MessageChannel()` — allocates linked `port1` and `port2` cells
@@ -123456,6 +123523,14 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   }
 
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    if (tv.typeName === 'HTMLCanvasElement' && m === 'toDataURL') {
+      const dataUrlSym = SMT.mkSym('__canvas_data_url_' + instr._id, 'String');
+      const dataUrlFormula = SMT.mkConcat(SMT.mkConst('data:'), dataUrlSym);
+      const out = Object.freeze(Object.assign({}, D.withFormula(D.opaque([], 'String', loc), dataUrlFormula), {
+        strPattern: Object.freeze({ prefix: 'data:', suffix: '' }),
+      }));
+      return { state, value: out };
+    }
     if ((tv.typeName === 'Request' || tv.typeName === 'Response') && m === 'clone') {
       return { state, value: tv };
     }
@@ -182421,8 +182496,11 @@ const ALLOWED_NETWORK_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:
 const CSS_URL_STYLE_PROPS = new Set([
   'background', 'backgroundimage', 'background-image',
   'liststyle', 'liststyleimage', 'list-style', 'list-style-image',
-  'mask', 'maskimage', 'mask-image', 'webkitmaskimage', '-webkit-mask-image',
+  'mask', 'maskimage', 'mask-image', 'webkitmask', '-webkit-mask', 'webkitmaskimage', '-webkit-mask-image',
+  'maskbordersource', 'mask-border-source',
   'borderimage', 'borderimagesource', 'border-image', 'border-image-source',
+  'webkitborderimage', '-webkit-border-image',
+  'offsetpath', 'offset-path',
   'cursor', 'shapeoutside', 'shape-outside',
   'filter', 'backdropfilter', 'backdrop-filter', 'clippath', 'clip-path', 'content',
 ]);
@@ -182441,7 +182519,7 @@ function isIdentCharCode(c) {
     (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
 }
 
-const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|@import\b)/i;
+const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|src\s*\(|@import\b)/i;
 
 // Iterative CSS lexer extracting `@import` targets, `url(...)`, and
 // `image-set(...)` / `-webkit-image-set(...)` resources while ignoring CSS
@@ -182517,6 +182595,24 @@ function extractCssResources(cssText) {
     const c1 = s.charCodeAt(pos + 1);
     const c2 = s.charCodeAt(pos + 2);
     return (c1 === 114 || c1 === 82) && (c2 === 108 || c2 === 76) && s.charCodeAt(pos + 3) === 40;
+  }
+
+  function matchSrcAt(pos) {
+    if (pos + 4 > n) return false;
+    const c1 = s.charCodeAt(pos + 1);
+    const c2 = s.charCodeAt(pos + 2);
+    return (c1 === 114 || c1 === 82) && (c2 === 99 || c2 === 67) && s.charCodeAt(pos + 3) === 40;
+  }
+
+  function readSrcStringArg() {
+    skipWsAndComments();
+    if (i >= n) return null;
+    const fc = s.charCodeAt(i);
+    if (fc !== 34 && fc !== 39) return null;
+    const raw = readCssString().trim();
+    skipWsAndComments();
+    if (i < n && s.charCodeAt(i) === 41) i++;
+    return raw || null;
   }
 
   function matchImageSetAt(pos) {
@@ -182689,6 +182785,13 @@ function extractCssResources(cssText) {
         (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
       i += 4;
       const u = readUrlArg();
+      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      continue;
+    }
+    if ((c === 115 || c === 83) && matchSrcAt(i) &&
+        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+      i += 4;
+      const u = readSrcStringArg();
       if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
       continue;
     }
@@ -182872,9 +182975,22 @@ function fromTrace(trace, options) {
   const sameOriginDirectives = new Set();
   const SAME_ORIGIN_TRACKED = new Set(['frame-src', 'worker-src', 'object-src', 'manifest-src']);
 
+  const originCache = new Map();
+  function cachedOriginOf(rawUrl, optsOverride) {
+    if (typeof rawUrl !== 'string') return null;
+    const useOpts = optsOverride || originOpts;
+    const key = (useOpts.baseHref || '') + '\0' + rawUrl;
+    let res = originCache.get(key);
+    if (res === undefined) {
+      res = originOf(rawUrl, useOpts);
+      originCache.set(key, res);
+    }
+    return res;
+  }
+
   function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel, directiveName) {
     const useOpts = optsOverride || originOpts;
-    const origin = originOf(rawUrl, useOpts);
+    const origin = cachedOriginOf(rawUrl, useOpts);
     if (origin) {
       if (contextOrigin && origin === contextOrigin) {
         if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName)) {
@@ -182951,7 +183067,7 @@ function fromTrace(trace, options) {
           if (seenImpUrls.has(imp)) continue;
           seenImpUrls.add(imp);
         }
-        const origin = originOf(imp, useOpts);
+        const origin = cachedOriginOf(imp, useOpts);
         if (origin && !(contextOrigin && origin === contextOrigin)) {
           if (seenImpOrigins) {
             if (seenImpOrigins.has(origin)) continue;
@@ -182975,7 +183091,7 @@ function fromTrace(trace, options) {
           if (urlSet.has(item.url)) continue;
           urlSet.add(item.url);
         }
-        const origin = originOf(item.url, useOpts);
+        const origin = cachedOriginOf(item.url, useOpts);
         if (!origin || (contextOrigin && origin === contextOrigin)) continue;
         const origSet = isFont ? seenFontOrigins : seenImgOrigins;
         if (origSet) {
@@ -183143,8 +183259,9 @@ function fromTrace(trace, options) {
     if (a !== 'rel' && a !== 'as') return;
     const strs = V.concreteStrings(val);
     let rec = linkMetaByKey.get(key);
-    if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false }; linkMetaByKey.set(key, rec); }
+    if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false, hasDynamicRel: false }; linkMetaByKey.set(key, rec); }
     if (a === 'as' && !strs.complete) rec.hasDynamicAs = true;
+    if (a === 'rel' && !strs.complete) rec.hasDynamicRel = true;
     for (const s of strs.values) {
       if (a === 'rel') {
         for (const tok of s.toLowerCase().split(/\s+/)) {
@@ -183163,8 +183280,9 @@ function fromTrace(trace, options) {
     } else if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
       const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
       const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
-      const attrStr = V.asConcrete(attrArg);
-      if (typeof attrStr === 'string') {
+      const attrNames = [];
+      collectConcreteStrings(attrArg, attrNames);
+      for (const attrStr of attrNames) {
         recordLinkAttr(m.target, attrStr, valArg);
       }
     }
@@ -183173,7 +183291,7 @@ function fromTrace(trace, options) {
   function routeLinkHref(val, site, target) {
     const key = targetKeyOf(target);
     const meta = key ? linkMetaByKey.get(key) : null;
-    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0 && !meta.hasDynamicAs)) {
+    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0 && !meta.hasDynamicAs && !meta.hasDynamicRel)) {
       addOrigins(val, styleSrc, sources['style-src'], site, originOpts);
       return;
     }
@@ -183188,14 +183306,22 @@ function fromTrace(trace, options) {
       else if (asVal === 'worker' || asVal === 'sharedworker' || asVal === 'serviceworker') dirs.add('worker-src');
       else if (asVal === 'document' || asVal === 'iframe') dirs.add('frame-src');
       else if (asVal === 'object' || asVal === 'embed') dirs.add('object-src');
+      else if (asVal === 'manifest') dirs.add('manifest-src');
     }
+    let sawPreload = false;
+    let sawPrefetch = false;
     for (const relVal of meta.rels) {
       if (relVal === 'stylesheet') dirs.add('style-src');
       else if (relVal === 'modulepreload') dirs.add('script-src');
-      else if (relVal === 'icon' || relVal === 'apple-touch-icon' || relVal === 'mask-icon') dirs.add('img-src');
+      else if (relVal.indexOf('icon') >= 0) dirs.add('img-src');
       else if (relVal === 'manifest') dirs.add('manifest-src');
+      else if (relVal === 'preload') sawPreload = true;
+      else if (relVal === 'prefetch') sawPrefetch = true;
     }
-    if (meta.hasDynamicAs) {
+    if (dirs.size === 0 && sawPrefetch) {
+      dirs.add('connect-src');
+    }
+    if (meta.hasDynamicAs || meta.hasDynamicRel || (sawPreload && meta.ases.size === 0)) {
       dirs.add('script-src');
       dirs.add('style-src');
       dirs.add('img-src');
@@ -183221,8 +183347,8 @@ function fromTrace(trace, options) {
         for (const s of strs.values) {
           for (const tok of s.split(/[\t\n\f\r ]+/)) {
             if (!tok) continue;
-            const origin = originOf(tok, originOpts);
-            if (origin) {
+            const origin = cachedOriginOf(tok, originOpts);
+            if (origin && !(contextOrigin && origin === contextOrigin)) {
               connectSrc.add(origin);
               sources['connect-src'].push({ origin, site, source: 'ping' });
             }
@@ -183246,6 +183372,7 @@ function fromTrace(trace, options) {
     const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
     const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
       nsUri === 'http://www.w3.org/1999/xlink';
+    const isGenericEl = t === '' || t === 'HTMLElement' || t === 'Element';
 
     if (attr === 'src') {
       if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
@@ -183255,7 +183382,7 @@ function fromTrace(trace, options) {
       else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
-    if (attr === 'srcset') {
+    if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
       return;
     }
@@ -183274,15 +183401,15 @@ function fromTrace(trace, options) {
       addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
-    if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
+    if ((attr === 'action' || attr === 'formaction') && (isGenericEl || /Form|Input|Button/i.test(t))) {
       addOrigins(val, formAction, sources['form-action'], site, originOpts);
       return;
     }
-    if (attr === 'poster' && /Video/i.test(t)) {
+    if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
       addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       return;
     }
-    if (attr === 'srcdoc' && /Iframe|Frame/i.test(t)) {
+    if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
       needsUnsafeInlineScript = true;
     }
   }
@@ -183292,15 +183419,35 @@ function fromTrace(trace, options) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
-    if (eff.kind === 'network-request' && !eff.xhrOp && typeof eff.urlArg === 'number') {
+    if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
-      for (const v of V.variants(arg)) {
-        if (V.hasType(v, 'Request')) {
-          const reqUrl = V.prop(v, 'url');
-          addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
-        } else {
-          addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
+      const addNetVal = (nv) => {
+        for (const v of V.variants(nv)) {
+          if (V.hasType(v, 'Request')) {
+            const reqUrl = V.prop(v, 'url');
+            addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
+          } else {
+            addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
+          }
         }
+      };
+      if (eff.urlArray) {
+        let sawConcreteArr = false;
+        for (const av of V.variants(arg)) {
+          const props = av && av.kind === V.KINDS.OBJECT ? V.props(av) : null;
+          if (!props) continue;
+          const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
+          if (idxs.length > 0) {
+            sawConcreteArr = true;
+            for (let ei = 0; ei < idxs.length; ei++) addNetVal(props[String(idxs[ei])]);
+          }
+        }
+        if (!sawConcreteArr && arg) {
+          connectSrc.add('*');
+          sources['connect-src'].push({ origin: '*', site: c.site, source: 'cache.addAll.dynamic', labels: V.labels(arg) });
+        }
+      } else {
+        addNetVal(arg);
       }
       continue;
     }
@@ -183383,7 +183530,8 @@ function fromTrace(trace, options) {
     if (m.category === 'property-set') {
       const prop = m.kind;
       const val = m.args && m.args[0];
-      if (prop === 'src' || prop === 'srcset' || prop === 'href' || prop === 'data' ||
+      if (prop === 'src' || prop === 'srcset' || prop === 'imageSrcset' || prop === 'imagesrcset' ||
+          prop === 'href' || prop === 'data' ||
           prop === 'action' || prop === 'formaction' || prop === 'formAction' ||
           prop === 'poster' || prop === 'ping' || prop === 'srcdoc') {
         routeElementUrl(t, prop, val, m.site, m.target, null);
@@ -183432,9 +183580,21 @@ function fromTrace(trace, options) {
       const valArg = m.args && m.args[1];
       const propNames = [];
       collectConcreteStrings(propArg, propNames);
+      let checkedCustomProp = false;
       for (const pn of propNames) {
-        if (CSS_URL_STYLE_PROPS.has(pn.toLowerCase())) {
+        const lpn = pn.toLowerCase();
+        if (CSS_URL_STYLE_PROPS.has(lpn)) {
           addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
+        } else if (!checkedCustomProp && pn.startsWith('--') && valArg) {
+          checkedCustomProp = true;
+          // Extract explicit url()/image-set()/src() origins from CSS custom properties
+          // without wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
+          const strs = V.concreteStrings(valArg);
+          for (const sv of strs.values) {
+            if (CSS_RESOURCE_HINT_RE.test(sv)) {
+              addCssTextOrigins(sv, m.site, 'dom-style', false, originOpts);
+            }
+          }
         }
       }
       continue;
@@ -183469,8 +183629,13 @@ function fromTrace(trace, options) {
       const targetSet = allDirectiveSets[d.directive];
       const targetList = sources[d.directive];
       if (targetSet && targetList) {
-        const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
-        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
+        if (d.dynamicWildcard) {
+          targetSet.add('*');
+          targetList.push({ origin: '*', site: d.site, source: d.source || 'html.dynamic' });
+        } else {
+          const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
+          addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
+        }
       }
     }
     for (const s of hr.scripts || []) {
@@ -183479,17 +183644,46 @@ function fromTrace(trace, options) {
         if (u) addStaticOrigin(u, scriptSrc, sources['script-src'], s.site, originOpts);
       }
     }
+    const cssOptsByBase = new Map();
+    const seenInlineStyleCss = new Set();
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
-        const { urls } = extractCssResources(c.css);
-        for (const item of urls) {
-          addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
+        if (typeof c.css === 'string') {
+          if (seenInlineStyleCss.has(c.css)) continue;
+          seenInlineStyleCss.add(c.css);
+          const { urls } = extractCssResources(c.css);
+          for (const item of urls) {
+            addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
+          }
         }
+      } else if (c.dynamic && c.value) {
+        addCssValueOrigins(c.value, c.site, c.source || 'dom-style-el', { fullRule: true });
       } else {
         // Per CSS Values §4.5 / CSP3, relative URLs inside an external
         // stylesheet resolve against the stylesheet's URL, not the document.
-        const cssOpts = c.baseUrl ? { contextUrl, baseHref: c.baseUrl, contextOrigin } : originOpts;
-        addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
+        let cssOpts = originOpts;
+        if (c.baseUrl) {
+          cssOpts = cssOptsByBase.get(c.baseUrl);
+          if (!cssOpts) {
+            cssOpts = {
+              contextUrl,
+              baseHref: c.baseUrl,
+              contextOrigin,
+              parsedContext: parsedContextUrl,
+              parsedBase: tryParseUrl(c.baseUrl),
+            };
+            cssOptsByBase.set(c.baseUrl, cssOpts);
+          }
+        }
+        if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
+        if (c.dynamic) {
+          imgSrc.add('*');
+          sources['img-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+          styleSrc.add('*');
+          sources['style-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+          fontSrc.add('*');
+          sources['font-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+        }
       }
     }
   }
@@ -184838,6 +185032,19 @@ async function convertProjectDetailed(filesOrTrace, options) {
     return true;
   };
 
+  const scriptPageCount = Object.create(null);
+  for (let pi = 0; pi < projects.length; pi++) {
+    const seenInThis = new Set();
+    const order = projects[pi].order;
+    for (let oi = 0; oi < order.length; oi++) {
+      const p = order[oi];
+      if (seenInThis.has(p)) continue;
+      seenInThis.add(p);
+      scriptPageCount[p] = (scriptPageCount[p] || 0) + 1;
+    }
+  }
+  const convertedUnderOptionsTrace = new Set();
+
   for (const project of projects) {
     checkSignal();
     // Reuse a caller-supplied precomputed `options.trace` whenever every
@@ -184868,7 +185075,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     if (canReuseProjectTrace) {
       for (let pi = 0; pi < project.order.length; pi++) {
         const p = project.order[pi];
-        if (inertGeneratedJs.has(p)) {
+        if (inertGeneratedJs.has(p) || convertedUnderOptionsTrace.has(p)) {
           skipReuseJs.add(p);
           continue;
         }
@@ -184966,19 +185173,23 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (canReuseProjectTrace && skipReuseJs.has(jsPath)) continue;
       const src = currentJs[jsPath];
       if (src == null) continue;
+      const isSharedScript = (scriptPageCount[jsPath] || 0) > 1;
       const converted = convertJsFileDetailed(src, trace, jsPath, {
         reservedNames,
         preParsed: parsedJsByPath.get(jsPath) || null,
-        pageElements: { ids: project.page ? (pageIds[project.page] || mergedIds) : mergedIds },
+        pageElements: { ids: (project.page && !isSharedScript) ? (pageIds[project.page] || mergedIds) : mergedIds },
         scriptKind: scriptKinds[jsPath] || (htmlPaths.length > 0 && !project.page ? null : 'classic'),
         untrustedUrlSchemes: options.untrustedUrlSchemes,
       });
       for (const d of converted.diagnostics) report(d);
       const rewritten = converted.code;
       if (rewritten !== src) {
+        if (preRewriteSourceByPath[jsPath] == null) preRewriteSourceByPath[jsPath] = src;
         currentJs[jsPath] = rewritten;
         output[jsPath] = rewritten;
+        parsedJsByPath.delete(jsPath);
       }
+      if (canReuseProjectTrace) convertedUnderOptionsTrace.add(jsPath);
     }
   }
 
@@ -185077,14 +185288,43 @@ const V = query.value;
 // functions like `function fetch()` or `function Request()` produce zero FPs).
 function matchFetchApi(callInfo) {
   const eff = callInfo && callInfo.resolved && callInfo.resolved.effect;
-  if (!eff || eff.kind !== 'network-request' || eff.xhrOp) return null;
+  if (!eff || eff.kind !== 'network-request' || eff.xhrOp || eff.wsOp) return null;
   return {
-    api: eff.transport,
+    api: eff.transport || 'fetch',
     urlArgIdx: eff.urlArg,
     initArgIdx: eff.initArg,
     methodArgIdx: eff.methodArg,
     bodyArgIdx: eff.bodyArg,
+    urlArray: !!eff.urlArray,
   };
+}
+
+function buildNodeHttpOptionsUrl(optObj) {
+  if (!optObj || optObj.kind !== V.KINDS.OBJECT) return null;
+  const hostVal = readInitFieldRaw(optObj, 'host');
+  const hostnameVal = readInitFieldRaw(optObj, 'hostname');
+  if (!hostVal && !hostnameVal) return null;
+  const protoVal = readInitFieldRaw(optObj, 'protocol');
+  const portVal = readInitFieldRaw(optObj, 'port');
+  const pathVal = readInitFieldRaw(optObj, 'path');
+  const protoStr = concreteString(protoVal) || 'http:';
+  const hostStr = concreteString(hostVal);
+  const hostnameStr = concreteString(hostnameVal);
+  const portRaw = portVal ? V.asConcrete(portVal) : undefined;
+  const portStr = (typeof portRaw === 'number' && Number.isFinite(portRaw))
+    ? String(portRaw)
+    : (typeof portRaw === 'string' && portRaw ? portRaw : null);
+  const pathStr = pathVal ? concreteString(pathVal) : '/';
+  let authority = hostStr;
+  if (authority == null) {
+    if (hostnameStr == null) return null;
+    authority = portStr != null ? (hostnameStr + ':' + portStr) : hostnameStr;
+  }
+  const suffix = pathStr != null ? (pathStr.startsWith('/') ? pathStr : '/' + pathStr) : '/<*>';
+  const full = protoStr + '//' + authority + suffix;
+  return pathStr != null
+    ? { concrete: full, pattern: null }
+    : { concrete: null, pattern: full };
 }
 
 async function trace(inputOrTrace, options) {
@@ -185098,16 +185338,37 @@ function fromTrace(t, options) {
     throw new TypeError('fetch-trace.fromTrace: trace must be a Trace returned by analyze()');
   }
 
-  // Correlate XMLHttpRequest.setRequestHeader and XMLHttpRequest.send calls
-  // sequentially per `open()` epoch on each owning XHR instance (`thisArg.objId`)
-  // so reusing a single XHR for multiple requests never leaks headers or bodies
-  // across requests. Duplicate XHR headers merge case-insensitively with `, `.
+  // Correlate XMLHttpRequest.setRequestHeader/send per `open()` epoch and
+  // WebSocket.send payloads with `new WebSocket(url)` by owning `objId`.
   const networkCalls = query.effects(t, 'network-request');
   const xhrEpochByOpenCall = new Map();
   const activeXhrEpochByObjId = new Map();
+  const wsBodiesBySiteKey = new Map();
   for (const c of networkCalls) {
     const eff = c && c.resolved && c.resolved.effect;
-    if (!eff || eff.transport !== 'XMLHttpRequest') continue;
+    if (!eff) continue;
+    const args = Array.isArray(c.args) ? c.args : [];
+    if (eff.transport === 'WebSocket' && eff.wsOp === 'send') {
+      const payload = args[0];
+      if (!payload) continue;
+      const seenKeys = new Set();
+      for (const tv of V.variants(c.thisArg)) {
+        const provs = tv && Array.isArray(tv.provenance) ? tv.provenance : null;
+        if (!provs) continue;
+        for (let pi = 0; pi < provs.length; pi++) {
+          const p = provs[pi];
+          if (!p || p.pos == null || p.endPos == null) continue;
+          const sk = (p.file || '') + ':' + p.pos + ':' + p.endPos;
+          if (seenKeys.has(sk)) continue;
+          seenKeys.add(sk);
+          let list = wsBodiesBySiteKey.get(sk);
+          if (!list) { list = []; wsBodiesBySiteKey.set(sk, list); }
+          if (list.indexOf(payload) < 0) list.push(payload);
+        }
+      }
+      continue;
+    }
+    if (eff.transport !== 'XMLHttpRequest') continue;
     const objIds = [];
     for (const tv of V.variants(c.thisArg)) {
       if (tv && tv.kind === V.KINDS.OBJECT && tv.objId && objIds.indexOf(tv.objId) < 0) {
@@ -185115,12 +185376,12 @@ function fromTrace(t, options) {
       }
     }
     if (objIds.length === 0) continue;
-    const args = Array.isArray(c.args) ? c.args : [];
     if (!eff.xhrOp) {
       const epoch = {
         headers: Object.create(null),
         lowerKeyToCanon: Object.create(null),
         headerPaths: Object.create(null),
+        headerPathSets: Object.create(null),
         body: null,
       };
       xhrEpochByOpenCall.set(c, epoch);
@@ -185133,22 +185394,32 @@ function fromTrace(t, options) {
       if (!epoch || seenEpochs.has(epoch)) continue;
       seenEpochs.add(epoch);
       if (eff.xhrOp === 'setRequestHeader') {
-        const k = concreteString(args[0]);
+        const keyStrs = V.concreteStrings(args[0]);
         const vStr = formatFieldValue(args[1], false);
-        if (k != null && vStr != null) {
-          const lk = k.toLowerCase();
+        if (keyStrs.values.length > 0 && vStr != null) {
           const curPath = (c.pathFormula && c.pathFormula.expr) || null;
-          const prevPaths = epoch.headerPaths[lk];
-          const exclusive = !!(curPath && Array.isArray(prevPaths) &&
-            prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
-          if (exclusive && epoch.lowerKeyToCanon[lk]) {
-            const canon = epoch.lowerKeyToCanon[lk];
-            epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
-          } else {
-            appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+          for (let ki = 0; ki < keyStrs.values.length; ki++) {
+            const k = keyStrs.values[ki];
+            const lk = k.toLowerCase();
+            const prevPaths = epoch.headerPaths[lk];
+            const exclusive = !!(curPath && Array.isArray(prevPaths) &&
+              prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
+            if (exclusive && epoch.lowerKeyToCanon[lk]) {
+              const canon = epoch.lowerKeyToCanon[lk];
+              epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
+            } else {
+              appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+            }
+            if (!epoch.headerPaths[lk]) {
+              epoch.headerPaths[lk] = [];
+              epoch.headerPathSets[lk] = new Set();
+            }
+            const pKey = curPath || '';
+            if (!epoch.headerPathSets[lk].has(pKey)) {
+              epoch.headerPathSets[lk].add(pKey);
+              epoch.headerPaths[lk].push(curPath);
+            }
           }
-          if (!epoch.headerPaths[lk]) epoch.headerPaths[lk] = [];
-          epoch.headerPaths[lk].push(curPath);
         }
       } else if (eff.xhrOp === 'send') {
         if (args.length > 0 && args[0]) {
@@ -185166,166 +185437,211 @@ function fromTrace(t, options) {
     if (!desc) continue;
 
     const args = Array.isArray(c.args) ? c.args : [];
-    const rawUrlArg = args[desc.urlArgIdx] || null;
-    // Unwrap Request / URL objects (including Disjuncts of Request objects from
-    // shared `fetch(req)` helpers) to extract their underlying URL and method.
-    const rawVars = V.variants(rawUrlArg);
-    const isReqObj = rawVars.some(rv => rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request'));
-    let urlValue = rawUrlArg;
-    const reqMethods = [];
-    let anyReqDynamicMethod = false;
-    let anyUnwrapped = false;
-    const unwrappedUrls = [];
-    for (let vi = 0; vi < rawVars.length; vi++) {
-      const rv = rawVars[vi];
-      if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request')) {
-        anyUnwrapped = true;
-        const u = readInitFieldRaw(rv, 'url');
-        if (u) unwrappedUrls.push(u);
-        const rawRm = readInitFieldRaw(rv, 'method');
-        const rm = extractMethodString(rawRm);
-        if (rm && typeof rm === 'string') {
-          for (const part of rm.split(' | ')) {
-            const up = part.trim().toUpperCase();
-            if (up && reqMethods.indexOf(up) === -1) reqMethods.push(up);
+    const rawArg0 = args[desc.urlArgIdx] || null;
+
+    // Cache.addAll(urls): expand concrete array elements into individual requests.
+    let targetUrlArgs = [rawArg0];
+    if (desc.urlArray && rawArg0) {
+      const expanded = [];
+      const seenConc = new Set();
+      for (const av of V.variants(rawArg0)) {
+        const props = av && av.kind === V.KINDS.OBJECT ? V.props(av) : null;
+        if (!props) continue;
+        const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
+        for (let ei = 0; ei < idxs.length; ei++) {
+          const el = props[String(idxs[ei])];
+          const cs = concreteString(el);
+          if (cs != null) {
+            if (seenConc.has(cs)) continue;
+            seenConc.add(cs);
           }
-          if (hasDynamicMethodVariant(rawRm)) anyReqDynamicMethod = true;
-        } else if (hasDynamicMethodVariant(rawRm)) {
-          anyReqDynamicMethod = true;
+          expanded.push(el);
         }
-      } else if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'URL')) {
-        anyUnwrapped = true;
-        const u = readInitFieldRaw(rv, 'href');
-        if (u) unwrappedUrls.push(u);
+      }
+      if (expanded.length > 0) targetUrlArgs = expanded;
+    }
+
+    for (let uai = 0; uai < targetUrlArgs.length; uai++) {
+      const rawUrlArg = targetUrlArgs[uai];
+      const rawVars = V.variants(rawUrlArg);
+      const isReqObj = rawVars.some(rv => rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request'));
+      const isNodeHttpApi = desc.api === 'http.request' || desc.api === 'http.get';
+      let urlValue = rawUrlArg;
+      const reqMethods = [];
+      let anyReqDynamicMethod = false;
+      let anyUnwrapped = false;
+      const unwrappedUrls = [];
+      let nodeOptsObj = null;
+      let nodeOptsUrl = null;
+      // Iteratively unwrap Request / URL wrappers (handles `new Request(new URL(...))`).
+      const unwrapStack = rawVars.slice().reverse();
+      const unwrapSeen = new Set();
+      while (unwrapStack.length > 0) {
+        const rv = unwrapStack.pop();
+        if (!rv || unwrapSeen.has(rv)) continue;
+        unwrapSeen.add(rv);
+        if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request')) {
+          anyUnwrapped = true;
+          const u = readInitFieldRaw(rv, 'url');
+          if (u) {
+            const uVars = V.variants(u);
+            for (let ui = uVars.length - 1; ui >= 0; ui--) unwrapStack.push(uVars[ui]);
+          }
+          const rawRm = readInitFieldRaw(rv, 'method');
+          const rm = extractMethodString(rawRm);
+          if (rm && typeof rm === 'string') {
+            for (const part of rm.split(' | ')) {
+              const up = part.trim().toUpperCase();
+              if (up && reqMethods.indexOf(up) === -1) reqMethods.push(up);
+            }
+            if (hasDynamicMethodVariant(rawRm)) anyReqDynamicMethod = true;
+          } else if (hasDynamicMethodVariant(rawRm)) {
+            anyReqDynamicMethod = true;
+          }
+        } else if (rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'URL')) {
+          anyUnwrapped = true;
+          const u = readInitFieldRaw(rv, 'href');
+          if (u) unwrappedUrls.push(u);
+        } else if (isNodeHttpApi && rv.kind === V.KINDS.OBJECT && !nodeOptsUrl) {
+          const built = buildNodeHttpOptionsUrl(rv);
+          if (built) {
+            nodeOptsObj = rv;
+            nodeOptsUrl = built;
+            continue;
+          }
+          unwrappedUrls.push(rv);
+        } else {
+          unwrappedUrls.push(rv);
+        }
+      }
+      const mergedUrlLabelSet = new Set(valueLabels(rawUrlArg));
+      for (let ui = 0; ui < unwrappedUrls.length; ui++) {
+        for (const l of valueLabels(unwrappedUrls[ui])) mergedUrlLabelSet.add(l);
+      }
+      if (anyUnwrapped && unwrappedUrls.length > 0) {
+        urlValue = unwrappedUrls.length === 1
+          ? unwrappedUrls[0]
+          : { kind: V.KINDS.DISJUNCT, variants: unwrappedUrls, labels: mergedUrlLabelSet };
+      }
+      const url = nodeOptsUrl ? nodeOptsUrl.concrete : concreteString(urlValue);
+      const urlPattern = nodeOptsUrl ? nodeOptsUrl.pattern : (url != null ? null : extractUrlPattern(urlValue));
+      const queryKeys = extractQueryKeysForValue(url, urlValue);
+      const urlLabels = Array.from(mergedUrlLabelSet).sort();
+
+      let method;
+      if (reqMethods.length > 0) {
+        const list = reqMethods.slice().sort();
+        if (anyReqDynamicMethod) list.push('<dynamic>');
+        method = list.join(' | ');
+      } else if (anyReqDynamicMethod) {
+        method = '<dynamic>';
       } else {
-        unwrappedUrls.push(rv);
+        method = 'GET';
       }
-    }
-    const mergedUrlLabelSet = new Set(valueLabels(rawUrlArg));
-    for (let ui = 0; ui < unwrappedUrls.length; ui++) {
-      for (const l of valueLabels(unwrappedUrls[ui])) mergedUrlLabelSet.add(l);
-    }
-    if (anyUnwrapped && unwrappedUrls.length > 0) {
-      urlValue = unwrappedUrls.length === 1
-        ? unwrappedUrls[0]
-        : { kind: V.KINDS.DISJUNCT, variants: unwrappedUrls, labels: mergedUrlLabelSet };
-    }
-    const url = concreteString(urlValue);
-    const urlPattern = url != null ? null : extractUrlPattern(urlValue);
-    const queryKeys = extractQueryKeysForValue(url, urlValue);
-    const urlLabels = Array.from(mergedUrlLabelSet).sort();
-
-    let method;
-    if (reqMethods.length > 0) {
-      const list = reqMethods.slice().sort();
-      if (anyReqDynamicMethod) list.push('<dynamic>');
-      method = list.join(' | ');
-    } else if (anyReqDynamicMethod) {
-      method = '<dynamic>';
-    } else {
-      method = 'GET';
-    }
-    if (desc.methodArgIdx != null) {
-      const mArg = args[desc.methodArgIdx];
-      const m = extractMethodString(mArg);
-      const dyn = hasDynamicMethodVariant(mArg);
-      if (m) method = dyn ? (m + ' | <dynamic>') : m;
-      else if (dyn) method = '<dynamic>';
-    } else if (desc.initArgIdx != null) {
-      const init = args[desc.initArgIdx];
-      const initVars = V.variants(init);
-      const mSet = new Set();
-      let anyOmitsMethod = false;
-      let anyDynMethod = false;
-      for (let vi = 0; vi < initVars.length; vi++) {
-        const iv = initVars[vi];
-        const rawM = readInitFieldRaw(iv, 'method');
-        const m = extractMethodString(rawM);
-        const dyn = hasDynamicMethodVariant(rawM);
-        if (m) {
-          for (const part of m.split(' | ')) mSet.add(part);
-          if (dyn) anyDynMethod = true;
-          // If the method value itself includes an `undefined` variant, that arm falls back.
-          if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+      const effectiveInitArg = nodeOptsObj || (desc.initArgIdx != null ? args[desc.initArgIdx] : null);
+      if (desc.methodArgIdx != null) {
+        const mArg = args[desc.methodArgIdx];
+        const m = extractMethodString(mArg);
+        const dyn = hasDynamicMethodVariant(mArg);
+        if (m) method = dyn ? (m + ' | <dynamic>') : m;
+        else if (dyn) method = '<dynamic>';
+      } else if (effectiveInitArg != null) {
+        const initVars = V.variants(effectiveInitArg);
+        const mSet = new Set();
+        let anyOmitsMethod = false;
+        let anyDynMethod = false;
+        for (let vi = 0; vi < initVars.length; vi++) {
+          const iv = initVars[vi];
+          const rawM = readInitFieldRaw(iv, 'method');
+          const m = extractMethodString(rawM);
+          const dyn = hasDynamicMethodVariant(rawM);
+          if (m) {
+            for (const part of m.split(' | ')) mSet.add(part);
+            if (dyn) anyDynMethod = true;
+            if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+              anyOmitsMethod = true;
+            }
+          } else if (dyn) {
+            anyDynMethod = true;
+            if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
+              anyOmitsMethod = true;
+            }
+          } else if (iv.kind === V.KINDS.OBJECT || (iv.kind === V.KINDS.CONCRETE && (iv.value === undefined || iv.value === null))) {
             anyOmitsMethod = true;
           }
-        } else if (dyn) {
-          anyDynMethod = true;
-          if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
-            anyOmitsMethod = true;
+        }
+        if (mSet.size > 0 || anyDynMethod) {
+          if (anyOmitsMethod) {
+            if (reqMethods.length > 0) {
+              for (const rm of reqMethods) mSet.add(rm);
+            } else if (!anyReqDynamicMethod) {
+              mSet.add('GET');
+            }
           }
-        } else if (iv.kind === V.KINDS.OBJECT || (iv.kind === V.KINDS.CONCRETE && (iv.value === undefined || iv.value === null))) {
-          anyOmitsMethod = true;
+          const parts = Array.from(mSet).sort();
+          if (anyDynMethod || (anyOmitsMethod && anyReqDynamicMethod)) parts.push('<dynamic>');
+          method = parts.join(' | ');
         }
       }
-      if (mSet.size > 0 || anyDynMethod) {
-        if (anyOmitsMethod) {
-          if (reqMethods.length > 0) {
-            for (const rm of reqMethods) mSet.add(rm);
-          } else if (!anyReqDynamicMethod) {
-            mSet.add('GET');
-          }
+      if (desc.api === 'Beacon') method = 'POST';
+
+      let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
+      if (effectiveInitArg != null) {
+        const h = readInitFieldRaw(effectiveInitArg, 'headers');
+        const parsed = canonicalizeHeaders(h);
+        if (parsed) {
+          headers = parsed;
+        } else if (h != null) {
+          const hVars = V.variants(h);
+          const allExplicitNonNullish = hVars.length > 0 && hVars.every(hv =>
+            hv && hv.kind === V.KINDS.OBJECT
+          );
+          if (allExplicitNonNullish) headers = null;
         }
-        const parts = Array.from(mSet).sort();
-        if (anyDynMethod || (anyOmitsMethod && anyReqDynamicMethod)) parts.push('<dynamic>');
-        method = parts.join(' | ');
+      } else if (desc.api === 'XMLHttpRequest') {
+        const epoch = xhrEpochByOpenCall.get(c);
+        if (epoch && Object.keys(epoch.headers).length > 0) {
+          headers = Object.assign(Object.create(null), epoch.headers);
+        }
       }
-    }
-    if (desc.api === 'Beacon') method = 'POST';
 
-    let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
-    if (desc.initArgIdx != null) {
-      const init = args[desc.initArgIdx];
-      const h = readInitFieldRaw(init, 'headers');
-      const parsed = canonicalizeHeaders(h);
-      if (parsed) {
-        headers = parsed;
-      } else if (h != null) {
-        // Explicit `headers: {}` or `headers: new Headers()` in `fetch(req, init)`
-        // replaces the Request's headers with an empty header set rather than
-        // inheriting `req.headers`.
-        const hVars = V.variants(h);
-        const allExplicitNonNullish = hVars.length > 0 && hVars.every(hv =>
-          hv && hv.kind === V.KINDS.OBJECT
-        );
-        if (allExplicitNonNullish) headers = null;
+      let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
+      if (effectiveInitArg != null) {
+        const initBody = readInitFieldRaw(effectiveInitArg, 'body');
+        if (initBody != null) bodyValue = initBody;
+      } else if (desc.bodyArgIdx != null) {
+        bodyValue = args[desc.bodyArgIdx] || null;
+      } else if (desc.api === 'XMLHttpRequest') {
+        const epoch = xhrEpochByOpenCall.get(c);
+        if (epoch && epoch.body != null) bodyValue = epoch.body;
+      } else if (desc.api === 'WebSocket' && c.site) {
+        const wsKey = (c.site.file || '') + ':' + c.site.pos + ':' + c.site.endPos;
+        const payloads = wsBodiesBySiteKey.get(wsKey);
+        if (payloads && payloads.length === 1) {
+          bodyValue = payloads[0];
+        } else if (payloads && payloads.length > 1) {
+          bodyValue = { kind: V.KINDS.DISJUNCT, variants: payloads };
+        }
       }
-    } else if (desc.api === 'XMLHttpRequest') {
-      const epoch = xhrEpochByOpenCall.get(c);
-      if (epoch && Object.keys(epoch.headers).length > 0) {
-        headers = Object.assign(Object.create(null), epoch.headers);
-      }
-    }
+      const body = extractBodyString(bodyValue);
+      const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
 
-    let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
-    if (desc.initArgIdx != null) {
-      const init = args[desc.initArgIdx];
-      const initBody = readInitFieldRaw(init, 'body');
-      if (initBody != null) bodyValue = initBody;
-    } else if (desc.bodyArgIdx != null) {
-      bodyValue = args[desc.bodyArgIdx] || null;
-    } else if (desc.api === 'XMLHttpRequest') {
-      const epoch = xhrEpochByOpenCall.get(c);
-      if (epoch && epoch.body != null) bodyValue = epoch.body;
+      out.push({
+        api: desc.api,
+        url,
+        urlPattern,
+        urlValue,
+        method,
+        headers,
+        body,
+        bodyFields,
+        bodyValue,
+        queryKeys,
+        site: c.site,
+        reachable: c.reachability !== 'unreachable',
+        urlLabels,
+      });
     }
-    const body = extractBodyString(bodyValue);
-    const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
-
-    out.push({
-      api: desc.api,
-      url,
-      urlPattern,
-      urlValue,
-      method,
-      headers,
-      body,
-      bodyFields,
-      bodyValue,
-      queryKeys,
-      site: c.site,
-      reachable: c.reachability !== 'unreachable',
-      urlLabels,
-    });
   }
 
   return out;
@@ -185878,28 +186194,39 @@ function parseStringBodyFields(body, bodyValue, headers) {
     const out = Object.create(null);
     for (let i = 0; i < vs.length; i++) {
       const bv = vs[i];
-      if (!bv || !bv.strPattern || typeof bv.strPattern.prefix !== 'string') continue;
-      const pfx = bv.strPattern.prefix;
-      if (!pfx) continue;
-      const parts = pfx.split('&');
+      if (!bv) continue;
+      const pat = V.concatPattern(bv);
+      const labs = valueLabels(bv);
+      const dynTag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
+      let combined = '';
+      if (pat && Array.isArray(pat.parts) && pat.parts.length > 0) {
+        for (let pi = 0; pi < pat.parts.length; pi++) {
+          combined += typeof pat.parts[pi] === 'string' ? pat.parts[pi] : dynTag;
+        }
+      } else if (pat && pat.prefix) {
+        combined = pat.prefix + dynTag + (pat.suffix || '');
+      } else {
+        const fExpr = V.formulaExpr(bv);
+        const fPat = fExpr ? SMT.extractConcatPattern(fExpr) : null;
+        if (fPat && Array.isArray(fPat.parts) && fPat.parts.length > 0) {
+          for (let pi = 0; pi < fPat.parts.length; pi++) {
+            combined += typeof fPat.parts[pi] === 'string' ? fPat.parts[pi] : dynTag;
+          }
+        }
+      }
+      if (!combined || combined.indexOf('=') < 0) continue;
+      const parts = combined.split('&');
       for (let pi = 0; pi < parts.length; pi++) {
         const part = parts[pi];
         const eq = part.indexOf('=');
         if (eq <= 0) continue;
         const rawK = part.slice(0, eq).replace(/\+/g, ' ');
+        if (rawK.indexOf('<dynamic>') >= 0 || rawK.indexOf('<tainted:') >= 0) continue;
         const rawV = part.slice(eq + 1).replace(/\+/g, ' ');
         let k = rawK;
         try { k = decodeURIComponent(rawK); } catch (_) { /* keep raw */ }
-        const isTrailingDynamic = (pi === parts.length - 1);
-        let v;
-        if (isTrailingDynamic) {
-          const labs = valueLabels(bv);
-          const dynTag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
-          let vPre = rawV;
-          try { vPre = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
-          v = vPre ? (vPre + dynTag) : dynTag;
-        } else {
-          v = rawV;
+        let v = rawV;
+        if (rawV.indexOf('<dynamic>') < 0 && rawV.indexOf('<tainted:') < 0) {
           try { v = decodeURIComponent(rawV); } catch (_) { /* keep raw */ }
         }
         if (k in out) out[k] = mergeDistinctParts(out[k], v, ' | ');
@@ -190428,18 +190755,22 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   const pageIds = collectPageElementsFromTokens(tokens, Object.create(null));
   const diagnostics = [];
   let lineStarts = null;
-  const report = (kind, code, tok, message, detail) => {
-    const start = tok && tok.start != null ? tok.start : 0;
-    const end = tok && tok.end != null ? tok.end : start;
+  const lineColOf = (offset) => {
     if (!lineStarts) lineStarts = lineStartsOf(htmlContent);
     let lo = 0;
     let hi = lineStarts.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (lineStarts[mid] <= start) lo = mid; else hi = mid - 1;
+      if (lineStarts[mid] <= offset) lo = mid; else hi = mid - 1;
     }
+    return { line: lo + 1, col: offset - lineStarts[lo] + 1 };
+  };
+  const report = (kind, code, tok, message, detail) => {
+    const start = tok && tok.start != null ? tok.start : 0;
+    const end = tok && tok.end != null ? tok.end : start;
+    const lc = lineColOf(start);
     const d = {
-      kind, code, file: pagePath || 'page.html', line: lo + 1, col: start - lineStarts[lo] + 1,
+      kind, code, file: pagePath || 'page.html', line: lc.line, col: lc.col,
       start, end, message,
     };
     if (detail) d.detail = detail;
@@ -190574,9 +190905,9 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
           for (let i = from; i < to; i++) if (s.charCodeAt(i) === 10) c++;
           return c;
         };
-        const linesBeforeBody = countNl(htmlContent, 0, rawBodyStart);
-        const lastHtmlNl = rawBodyStart > 0 ? htmlContent.lastIndexOf('\n', rawBodyStart - 1) : -1;
-        const colBeforeBody = rawBodyStart - (lastHtmlNl + 1);
+        const lc = lineColOf(rawBodyStart);
+        const linesBeforeBody = lc.line - 1;
+        const colBeforeBody = lc.col - 1;
         const leadWs = bodyRaw.length - bodyRaw.trimStart().length;
         const leadNl = countNl(bodyRaw, 0, leadWs);
         const lastLeadNl = leadWs > 0 ? bodyRaw.lastIndexOf('\n', leadWs - 1) : -1;
@@ -190643,14 +190974,24 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       const alloc = allocName(baseName, '.css', styleCounter);
       extractedStyles.push({ name: alloc.full, relName: alloc.rel, content: body });
       report('converted', 'inline-style', tok, 'inline <style> moved to ' + alloc.rel, { file: alloc.full });
+      const linkAttrs = [
+        { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
+        { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
+      ];
+      // HTML5 §4.2.4 / §4.2.6: preserve stylesheet activation & media semantics
+      // (`media`, `title`, `disabled`, `blocking`) when converting <style> → <link>.
+      for (let ai = 0; ai < tok.attrs.length; ai++) {
+        const a = tok.attrs[ai];
+        if (!a) continue;
+        if (a.name === 'media' || a.name === 'title' || a.name === 'disabled' || a.name === 'blocking') {
+          linkAttrs.push(a);
+        }
+      }
       const linkTok = {
         type: 'self',
         tagName: 'link',
         tagRaw: 'link',
-        attrs: [
-          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
-          { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
-        ],
+        attrs: linkAttrs,
       };
       if (inSvg) {
         // An HTML <link> inside <svg> is inert; emit it in <head> / document root instead.
@@ -191012,10 +191353,27 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
 
-    const useVar = elementOps > 1;
+    const winEvents = [];
+    const elemEvents = [];
+    for (const ev of events) {
+      if (onWindow(ev)) winEvents.push(ev);
+      else elemEvents.push(ev);
+    }
+
+    for (const ev of winEvents) {
+      hasUserHandlerCode = true;
+      if (!ev.inert) hasActiveHandlerCode = true;
+      const lines = inlineHandlerLines('window', ev.event, ev.handler, true, tok.tagName);
+      for (const l of lines) jsLines.push(l);
+      report('converted', 'inline-handler', tok,
+        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel + ' as a window listener',
+        { attribute: 'on' + ev.event, target: 'window' });
+    }
+
+    const useVar = elementOps > 0;
     let ref = sel;
     if (useVar) {
-      const elemCode = events.map(e => e.handler).concat(jsHref || '', jsAction ? jsAction.body : '').join('\n');
+      const elemCode = elemEvents.map(e => e.handler).concat(jsHref || '', jsAction ? jsAction.body : '').join('\n');
       const elCollides = knownIdents.has('el') || /\bel\b/.test(elemCode) || /\beval\b/.test(elemCode);
       if (!elCollides) {
         ref = 'el';
@@ -191028,14 +191386,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
       jsLines.push('(function() {');
       jsLines.push('var ' + ref + ' = ' + sel + ';');
+      jsLines.push('if (!' + ref + ') return;');
     }
 
-    for (const ev of events) {
+    for (const ev of elemEvents) {
       hasUserHandlerCode = true;
       if (!ev.inert) hasActiveHandlerCode = true;
-      const win = onWindow(ev);
-      let lines = inlineHandlerLines(win ? 'window' : ref, ev.event, ev.handler, win, tok.tagName);
-      if (!win && (ev.event === 'load' || ev.event === 'error')) {
+      let lines = inlineHandlerLines(ref, ev.event, ev.handler, false, tok.tagName);
+      if (ev.event === 'load' || ev.event === 'error') {
         // A resource can finish loading (or fail) before this file runs:
         // replay what the early recorder saw for this element.
         lines = withEarlyReplay(lines, ref, ev.event);
@@ -191043,9 +191401,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
       for (const l of lines) jsLines.push(l);
       report('converted', 'inline-handler', tok,
-        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel +
-        (win ? ' as a window listener' : ' as an addEventListener call'),
-        { attribute: 'on' + ev.event, target: win ? 'window' : 'element' });
+        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel + ' as an addEventListener call',
+        { attribute: 'on' + ev.event, target: 'element' });
     }
 
     if (jsHref !== null) {
@@ -196270,18 +196627,80 @@ function isDangerousAttrName(name) {
   return isEventAttr(name) || name === 'srcdoc' || name === 'style' || isUrlAttr(name);
 }
 
+const EMPTY_TRACE_ARR = Object.freeze([]);
+const EMPTY_FILE_TRACE = Object.freeze({
+  innerHtmlAssignments: EMPTY_TRACE_ARR,
+  walkedHtmlSites: EMPTY_TRACE_ARR,
+  taintFlows: EMPTY_TRACE_ARR,
+  calls: EMPTY_TRACE_ARR,
+  domMutations: EMPTY_TRACE_ARR,
+});
+const TRACE_FILE_INDEX_CACHE = new WeakMap();
+
+function getTraceFileSlice(trace, filename) {
+  if (!trace || typeof trace !== 'object') return EMPTY_FILE_TRACE;
+  if (filename == null) {
+    return {
+      innerHtmlAssignments: trace.innerHtmlAssignments || EMPTY_TRACE_ARR,
+      walkedHtmlSites: trace.walkedHtmlSites || EMPTY_TRACE_ARR,
+      taintFlows: trace.taintFlows || EMPTY_TRACE_ARR,
+      calls: trace.calls || EMPTY_TRACE_ARR,
+      domMutations: trace.domMutations || EMPTY_TRACE_ARR,
+    };
+  }
+  let byFile = TRACE_FILE_INDEX_CACHE.get(trace);
+  if (!byFile) {
+    byFile = new Map();
+    const bucketOf = (file) => {
+      let b = byFile.get(file);
+      if (!b) {
+        b = { innerHtmlAssignments: [], walkedHtmlSites: [], taintFlows: [], calls: [], domMutations: [] };
+        byFile.set(file, b);
+      }
+      return b;
+    };
+    const ihs = trace.innerHtmlAssignments || EMPTY_TRACE_ARR;
+    for (let i = 0; i < ihs.length; i++) {
+      const f = ihs[i] && ihs[i].location && ihs[i].location.file;
+      if (f != null) bucketOf(f).innerHtmlAssignments.push(ihs[i]);
+    }
+    const ws = trace.walkedHtmlSites || EMPTY_TRACE_ARR;
+    for (let i = 0; i < ws.length; i++) {
+      const f = ws[i] && ws[i].file;
+      if (f != null) bucketOf(f).walkedHtmlSites.push(ws[i]);
+    }
+    const tfs = trace.taintFlows || EMPTY_TRACE_ARR;
+    for (let i = 0; i < tfs.length; i++) {
+      const f = tfs[i] && tfs[i].sink && tfs[i].sink.location && tfs[i].sink.location.file;
+      if (f != null) bucketOf(f).taintFlows.push(tfs[i]);
+    }
+    const cs = trace.calls || EMPTY_TRACE_ARR;
+    for (let i = 0; i < cs.length; i++) {
+      const f = cs[i] && cs[i].site && cs[i].site.file;
+      if (f != null) bucketOf(f).calls.push(cs[i]);
+    }
+    const dms = trace.domMutations || EMPTY_TRACE_ARR;
+    for (let i = 0; i < dms.length; i++) {
+      const f = dms[i] && dms[i].site && dms[i].site.file;
+      if (f != null) bucketOf(f).domMutations.push(dms[i]);
+    }
+    TRACE_FILE_INDEX_CACHE.set(trace, byFile);
+  }
+  return byFile.get(filename) || EMPTY_FILE_TRACE;
+}
+
+function cssHasImportRule(cssText) {
+  if (typeof cssText !== 'string' || cssText.length < 7) return false;
+  return /@import\b/i.test(cssText.replace(/\/\*[\s\S]*?\*\//g, ''));
+}
+
 function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const fc = createFileContext(jsSource, filename, trace, options, carry);
   if (!fc.ast || !fc.scopes) return { code: jsSource, diagnostics: [] };
   const fileTag = fc.file;
   const astCache = fc.astCache;
   const replacements = [];
-
-  const matchesFile = loc => {
-    if (!loc) return false;
-    if (filename == null) return true;
-    return loc.file === filename;
-  };
+  const fileTrace = getTraceFileSlice(trace, filename);
 
   // Assignment / call nodes by source span + single-pass candidate collection
   // so large files are never walked 8 separate times when sinks are absent.
@@ -196379,8 +196798,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // hardcode the site to the first caller's concrete string!
   const traceByPos = Object.create(null);
   const concreteConflict = new Set();
-  for (const ih of trace.innerHtmlAssignments || []) {
-    if (!matchesFile(ih.location)) continue;
+  for (const ih of fileTrace.innerHtmlAssignments) {
+    if (!ih || !ih.location) continue;
     const k = ih.location.pos + ':' + ih.location.endPos;
     const existing = traceByPos[k];
     if (!existing) {
@@ -196394,16 +196813,24 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   for (const k of concreteConflict) traceByPos[k].concrete = null;
 
   const walkedNonDom = new Set();
-  for (const w of trace.walkedHtmlSites || []) {
-    if (!matchesFile(w)) continue;
+  for (const w of fileTrace.walkedHtmlSites) {
+    if (!w) continue;
     const k = w.pos + ':' + w.endPos;
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
+  const wantedSpans = new Map();
+  function addWantedSpan(loc) {
+    if (!loc || loc.pos == null || loc.endPos == null) return;
+    let s = wantedSpans.get(loc.pos);
+    if (!s) { s = new Set(); wantedSpans.set(loc.pos, s); }
+    s.add(loc.endPos);
+  }
   const taintedSinkSpans = new Set();
   const taintFlowsBySpan = new Map();
-  for (const flow of trace.taintFlows || []) {
+  for (const flow of fileTrace.taintFlows) {
     const loc = flow && flow.sink && flow.sink.location;
-    if (loc && matchesFile(loc)) {
+    if (loc) {
+      addWantedSpan(loc);
       const fk = loc.pos + ':' + loc.endPos;
       taintedSinkSpans.add(fk);
       let list = taintFlowsBySpan.get(fk);
@@ -196414,22 +196841,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
 
   // Build exact AST syntax-span table for traced taint sinks and semantic-effect
   // call sites in this file (single cached `parse()` via `HtmlTemplates`).
-  const wantedSpans = new Map();
-  function addWantedSpan(loc) {
-    if (!loc || loc.pos == null || loc.endPos == null || !matchesFile(loc)) return;
-    let s = wantedSpans.get(loc.pos);
-    if (!s) { s = new Set(); wantedSpans.set(loc.pos, s); }
-    s.add(loc.endPos);
-  }
-  for (const flow of trace.taintFlows || []) {
-    if (flow && flow.sink && flow.sink.location) addWantedSpan(flow.sink.location);
-  }
   const walkedNonDomCallSites = new Set();
   const walkedNonDomAttrSites = new Set();
   const htmlCallKinds = new Map();
   const callBySpan = Object.create(null);
-  for (const c of trace.calls || []) {
-    if (!c || !c.site || !matchesFile(c.site)) continue;
+  for (const c of fileTrace.calls) {
+    if (!c || !c.site) continue;
     const eff = c.resolved && c.resolved.effect;
     const key = c.site.pos + ':' + c.site.endPos;
     if (eff && (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval')) {
@@ -196590,9 +197007,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const secOps = [];
 
   // Priority 1: traced taintFlows (navigation / URL / setAttribute / srcdoc / script / style / CSSOM).
-  for (const flow of trace.taintFlows || []) {
-    if (!matchesFile(flow.sink && flow.sink.location)) continue;
-    if (!flow.sink) continue;
+  for (const flow of fileTrace.taintFlows) {
+    if (!flow || !flow.sink || !flow.sink.location) continue;
     if (inHelper(flow.sink.location.pos)) continue;
     const span = { start: flow.sink.location.pos, end: flow.sink.location.endPos };
     secOps.push({
@@ -196940,8 +197356,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Priority 2: TypeDB-resolved eval / Function / timers / setAttribute / setAttributeNS.
-  for (const c of trace.calls || []) {
-    if (!matchesFile(c.site)) continue;
+  for (const c of fileTrace.calls) {
+    if (!c || !c.site) continue;
     const eff = c.resolved && c.resolved.effect;
     if (!eff || inHelper(c.site.pos)) continue;
     const span = { start: c.site.pos, end: c.site.endPos };
@@ -197257,9 +197673,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // Priority 2b: Static/untainted `iframe.srcdoc = ...` property writes
   // observed in `trace.domMutations` (consistent with `setAttribute("srcdoc")`
   // and static `<iframe srcdoc="...">` stripping under strict CSP).
-  for (const dm of trace.domMutations || []) {
+  for (const dm of fileTrace.domMutations) {
     if (!dm || dm.category !== 'property-set' || dm.kind !== 'srcdoc') continue;
-    if (!dm.site || !matchesFile(dm.site) || inHelper(dm.site.pos)) continue;
+    if (!dm.site || inHelper(dm.site.pos)) continue;
     if (dm.targetType && dm.targetType !== 'HTMLIFrameElement' && dm.targetType !== 'HTMLFrameElement') continue;
     const span = { start: dm.site.pos, end: dm.site.endPos };
     secOps.push({
@@ -197366,8 +197782,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const textNodeCreateSpans = new Set();
   const domAppendSpans = new Set();
   const walkedCallSpans = new Set();
-  for (const c of trace.calls || []) {
-    if (!matchesFile(c.site) || c.site.pos == null || c.site.endPos == null) continue;
+  for (const c of fileTrace.calls) {
+    if (!c || !c.site || c.site.pos == null || c.site.endPos == null) continue;
     const ck = c.site.pos + ':' + c.site.endPos;
     walkedCallSpans.add(ck);
     const res = c.resolved;
@@ -197393,6 +197809,62 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         walkedCallSpans,
       })
     : [];
+  const domMutBySpan = styleInjections.length > 0 ? new Map() : null;
+  if (domMutBySpan) {
+    for (const dm of fileTrace.domMutations) {
+      if (!dm || dm.category !== 'property-set' || !dm.site || dm.site.pos == null || dm.site.endPos == null) continue;
+      const k = dm.site.pos + ':' + dm.site.endPos;
+      let list = domMutBySpan.get(k);
+      if (!list) { list = []; domMutBySpan.set(k, list); }
+      list.push(dm);
+    }
+  }
+  const writeHasCssImport = (w) => {
+    const wk = w.start + ':' + w.end;
+    const ih = traceByPos[wk] || (jsSource[w.end] === ';' ? traceByPos[w.start + ':' + (w.end + 1)] : null);
+    if (ih) {
+      if (cssHasImportRule(ih.concrete)) return true;
+      if (ih.value && V.concreteStrings(ih.value).values.some(cssHasImportRule)) return true;
+    }
+    if (domMutBySpan) {
+      const dms = domMutBySpan.get(wk) || (jsSource[w.end] === ';' ? domMutBySpan.get(w.start + ':' + (w.end + 1)) : null);
+      if (dms) {
+        for (let di = 0; di < dms.length; di++) {
+          const v = dms[di] && dms[di].args && dms[di].args[0];
+          if (v && V.concreteStrings(v).values.some(cssHasImportRule)) return true;
+        }
+      }
+    }
+    const wNode = nodeAt(w.start, w.end);
+    let exprNode = null;
+    if (w.kind === 'appendChildText') {
+      const tnCallNode = wNode && wNode.type === 'CallExpression' && wNode.arguments && wNode.arguments[0];
+      if (tnCallNode && tnCallNode.type === 'CallExpression') {
+        const tnTraced = callBySpan[tnCallNode.start + ':' + tnCallNode.end];
+        const tnVal = tnTraced && tnTraced.args && tnTraced.args[0];
+        if (tnVal && V.concreteStrings(tnVal).values.some(cssHasImportRule)) return true;
+        exprNode = tnCallNode.arguments && tnCallNode.arguments[0] || null;
+      }
+    } else if (wNode && wNode.type === 'AssignmentExpression') {
+      exprNode = wNode.right;
+    }
+    if (exprNode) {
+      const lit = HtmlTemplates.isPureStringLiteral(exprNode);
+      if (lit !== null && cssHasImportRule(lit)) return true;
+      let foundImport = false;
+      AST.traverse(exprNode, (nd) => {
+        if (foundImport) return;
+        if (nd.type === 'Literal' && typeof nd.value === 'string' && cssHasImportRule(nd.value)) {
+          foundImport = true;
+        } else if (nd.type === 'TemplateElement' && nd.value) {
+          const txt = nd.value.cooked != null ? nd.value.cooked : nd.value.raw;
+          if (cssHasImportRule(txt)) foundImport = true;
+        }
+      });
+      if (foundImport) return true;
+    }
+    return false;
+  };
   const styleOwnedInnerHtmlSpans = new Set();
   for (const inj of styleInjections) {
     // Skip any <style> element that receives tainted/blocked CSS writes so
@@ -197404,6 +197876,15 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       return !!(ih && ih.labels && ih.labels.length > 0);
     });
     if (hasTaintedOrBlockedWrite) continue;
+    // CSSOM §CSSStyleSheet.replaceSync: `@import` rules are disallowed in
+    // constructed stylesheets and silently dropped. Preserve `<style>` rather
+    // than silently breaking imported stylesheets.
+    if (inj.writes.some(writeHasCssImport)) {
+      fc.diag('unconverted', 'style-element-import', inj.createSpan,
+        'injected <style> element left unchanged: CSS @import rules are disallowed in CSSStyleSheet.replaceSync()',
+        { sink: 'createElement("style")' });
+      continue;
+    }
 
     const mark = fc.diagnostics.length;
     fc.diag('converted', 'style-element', inj.createSpan,

@@ -989,6 +989,19 @@ async function convertProjectDetailed(filesOrTrace, options) {
     return true;
   };
 
+  const scriptPageCount = Object.create(null);
+  for (let pi = 0; pi < projects.length; pi++) {
+    const seenInThis = new Set();
+    const order = projects[pi].order;
+    for (let oi = 0; oi < order.length; oi++) {
+      const p = order[oi];
+      if (seenInThis.has(p)) continue;
+      seenInThis.add(p);
+      scriptPageCount[p] = (scriptPageCount[p] || 0) + 1;
+    }
+  }
+  const convertedUnderOptionsTrace = new Set();
+
   for (const project of projects) {
     checkSignal();
     // Reuse a caller-supplied precomputed `options.trace` whenever every
@@ -1019,7 +1032,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     if (canReuseProjectTrace) {
       for (let pi = 0; pi < project.order.length; pi++) {
         const p = project.order[pi];
-        if (inertGeneratedJs.has(p)) {
+        if (inertGeneratedJs.has(p) || convertedUnderOptionsTrace.has(p)) {
           skipReuseJs.add(p);
           continue;
         }
@@ -1117,19 +1130,23 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (canReuseProjectTrace && skipReuseJs.has(jsPath)) continue;
       const src = currentJs[jsPath];
       if (src == null) continue;
+      const isSharedScript = (scriptPageCount[jsPath] || 0) > 1;
       const converted = convertJsFileDetailed(src, trace, jsPath, {
         reservedNames,
         preParsed: parsedJsByPath.get(jsPath) || null,
-        pageElements: { ids: project.page ? (pageIds[project.page] || mergedIds) : mergedIds },
+        pageElements: { ids: (project.page && !isSharedScript) ? (pageIds[project.page] || mergedIds) : mergedIds },
         scriptKind: scriptKinds[jsPath] || (htmlPaths.length > 0 && !project.page ? null : 'classic'),
         untrustedUrlSchemes: options.untrustedUrlSchemes,
       });
       for (const d of converted.diagnostics) report(d);
       const rewritten = converted.code;
       if (rewritten !== src) {
+        if (preRewriteSourceByPath[jsPath] == null) preRewriteSourceByPath[jsPath] = src;
         currentJs[jsPath] = rewritten;
         output[jsPath] = rewritten;
+        parsedJsByPath.delete(jsPath);
       }
+      if (canReuseProjectTrace) convertedUnderOptionsTrace.add(jsPath);
     }
   }
 

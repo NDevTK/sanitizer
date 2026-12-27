@@ -161,18 +161,22 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   const pageIds = collectPageElementsFromTokens(tokens, Object.create(null));
   const diagnostics = [];
   let lineStarts = null;
-  const report = (kind, code, tok, message, detail) => {
-    const start = tok && tok.start != null ? tok.start : 0;
-    const end = tok && tok.end != null ? tok.end : start;
+  const lineColOf = (offset) => {
     if (!lineStarts) lineStarts = lineStartsOf(htmlContent);
     let lo = 0;
     let hi = lineStarts.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (lineStarts[mid] <= start) lo = mid; else hi = mid - 1;
+      if (lineStarts[mid] <= offset) lo = mid; else hi = mid - 1;
     }
+    return { line: lo + 1, col: offset - lineStarts[lo] + 1 };
+  };
+  const report = (kind, code, tok, message, detail) => {
+    const start = tok && tok.start != null ? tok.start : 0;
+    const end = tok && tok.end != null ? tok.end : start;
+    const lc = lineColOf(start);
     const d = {
-      kind, code, file: pagePath || 'page.html', line: lo + 1, col: start - lineStarts[lo] + 1,
+      kind, code, file: pagePath || 'page.html', line: lc.line, col: lc.col,
       start, end, message,
     };
     if (detail) d.detail = detail;
@@ -307,9 +311,9 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
           for (let i = from; i < to; i++) if (s.charCodeAt(i) === 10) c++;
           return c;
         };
-        const linesBeforeBody = countNl(htmlContent, 0, rawBodyStart);
-        const lastHtmlNl = rawBodyStart > 0 ? htmlContent.lastIndexOf('\n', rawBodyStart - 1) : -1;
-        const colBeforeBody = rawBodyStart - (lastHtmlNl + 1);
+        const lc = lineColOf(rawBodyStart);
+        const linesBeforeBody = lc.line - 1;
+        const colBeforeBody = lc.col - 1;
         const leadWs = bodyRaw.length - bodyRaw.trimStart().length;
         const leadNl = countNl(bodyRaw, 0, leadWs);
         const lastLeadNl = leadWs > 0 ? bodyRaw.lastIndexOf('\n', leadWs - 1) : -1;
@@ -376,14 +380,24 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       const alloc = allocName(baseName, '.css', styleCounter);
       extractedStyles.push({ name: alloc.full, relName: alloc.rel, content: body });
       report('converted', 'inline-style', tok, 'inline <style> moved to ' + alloc.rel, { file: alloc.full });
+      const linkAttrs = [
+        { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
+        { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
+      ];
+      // HTML5 §4.2.4 / §4.2.6: preserve stylesheet activation & media semantics
+      // (`media`, `title`, `disabled`, `blocking`) when converting <style> → <link>.
+      for (let ai = 0; ai < tok.attrs.length; ai++) {
+        const a = tok.attrs[ai];
+        if (!a) continue;
+        if (a.name === 'media' || a.name === 'title' || a.name === 'disabled' || a.name === 'blocking') {
+          linkAttrs.push(a);
+        }
+      }
       const linkTok = {
         type: 'self',
         tagName: 'link',
         tagRaw: 'link',
-        attrs: [
-          { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
-          { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
-        ],
+        attrs: linkAttrs,
       };
       if (inSvg) {
         // An HTML <link> inside <svg> is inert; emit it in <head> / document root instead.
@@ -745,10 +759,27 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
     }
 
-    const useVar = elementOps > 1;
+    const winEvents = [];
+    const elemEvents = [];
+    for (const ev of events) {
+      if (onWindow(ev)) winEvents.push(ev);
+      else elemEvents.push(ev);
+    }
+
+    for (const ev of winEvents) {
+      hasUserHandlerCode = true;
+      if (!ev.inert) hasActiveHandlerCode = true;
+      const lines = inlineHandlerLines('window', ev.event, ev.handler, true, tok.tagName);
+      for (const l of lines) jsLines.push(l);
+      report('converted', 'inline-handler', tok,
+        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel + ' as a window listener',
+        { attribute: 'on' + ev.event, target: 'window' });
+    }
+
+    const useVar = elementOps > 0;
     let ref = sel;
     if (useVar) {
-      const elemCode = events.map(e => e.handler).concat(jsHref || '', jsAction ? jsAction.body : '').join('\n');
+      const elemCode = elemEvents.map(e => e.handler).concat(jsHref || '', jsAction ? jsAction.body : '').join('\n');
       const elCollides = knownIdents.has('el') || /\bel\b/.test(elemCode) || /\beval\b/.test(elemCode);
       if (!elCollides) {
         ref = 'el';
@@ -761,14 +792,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
       jsLines.push('(function() {');
       jsLines.push('var ' + ref + ' = ' + sel + ';');
+      jsLines.push('if (!' + ref + ') return;');
     }
 
-    for (const ev of events) {
+    for (const ev of elemEvents) {
       hasUserHandlerCode = true;
       if (!ev.inert) hasActiveHandlerCode = true;
-      const win = onWindow(ev);
-      let lines = inlineHandlerLines(win ? 'window' : ref, ev.event, ev.handler, win, tok.tagName);
-      if (!win && (ev.event === 'load' || ev.event === 'error')) {
+      let lines = inlineHandlerLines(ref, ev.event, ev.handler, false, tok.tagName);
+      if (ev.event === 'load' || ev.event === 'error') {
         // A resource can finish loading (or fail) before this file runs:
         // replay what the early recorder saw for this element.
         lines = withEarlyReplay(lines, ref, ev.event);
@@ -776,9 +807,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
       }
       for (const l of lines) jsLines.push(l);
       report('converted', 'inline-handler', tok,
-        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel +
-        (win ? ' as a window listener' : ' as an addEventListener call'),
-        { attribute: 'on' + ev.event, target: win ? 'window' : 'element' });
+        'on' + ev.event + ' attribute of <' + tok.tagName + '> moved to ' + handlersRel + ' as an addEventListener call',
+        { attribute: 'on' + ev.event, target: 'element' });
     }
 
     if (jsHref !== null) {

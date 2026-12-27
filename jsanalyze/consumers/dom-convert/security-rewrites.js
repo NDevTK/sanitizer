@@ -173,18 +173,80 @@ function isDangerousAttrName(name) {
   return isEventAttr(name) || name === 'srcdoc' || name === 'style' || isUrlAttr(name);
 }
 
+const EMPTY_TRACE_ARR = Object.freeze([]);
+const EMPTY_FILE_TRACE = Object.freeze({
+  innerHtmlAssignments: EMPTY_TRACE_ARR,
+  walkedHtmlSites: EMPTY_TRACE_ARR,
+  taintFlows: EMPTY_TRACE_ARR,
+  calls: EMPTY_TRACE_ARR,
+  domMutations: EMPTY_TRACE_ARR,
+});
+const TRACE_FILE_INDEX_CACHE = new WeakMap();
+
+function getTraceFileSlice(trace, filename) {
+  if (!trace || typeof trace !== 'object') return EMPTY_FILE_TRACE;
+  if (filename == null) {
+    return {
+      innerHtmlAssignments: trace.innerHtmlAssignments || EMPTY_TRACE_ARR,
+      walkedHtmlSites: trace.walkedHtmlSites || EMPTY_TRACE_ARR,
+      taintFlows: trace.taintFlows || EMPTY_TRACE_ARR,
+      calls: trace.calls || EMPTY_TRACE_ARR,
+      domMutations: trace.domMutations || EMPTY_TRACE_ARR,
+    };
+  }
+  let byFile = TRACE_FILE_INDEX_CACHE.get(trace);
+  if (!byFile) {
+    byFile = new Map();
+    const bucketOf = (file) => {
+      let b = byFile.get(file);
+      if (!b) {
+        b = { innerHtmlAssignments: [], walkedHtmlSites: [], taintFlows: [], calls: [], domMutations: [] };
+        byFile.set(file, b);
+      }
+      return b;
+    };
+    const ihs = trace.innerHtmlAssignments || EMPTY_TRACE_ARR;
+    for (let i = 0; i < ihs.length; i++) {
+      const f = ihs[i] && ihs[i].location && ihs[i].location.file;
+      if (f != null) bucketOf(f).innerHtmlAssignments.push(ihs[i]);
+    }
+    const ws = trace.walkedHtmlSites || EMPTY_TRACE_ARR;
+    for (let i = 0; i < ws.length; i++) {
+      const f = ws[i] && ws[i].file;
+      if (f != null) bucketOf(f).walkedHtmlSites.push(ws[i]);
+    }
+    const tfs = trace.taintFlows || EMPTY_TRACE_ARR;
+    for (let i = 0; i < tfs.length; i++) {
+      const f = tfs[i] && tfs[i].sink && tfs[i].sink.location && tfs[i].sink.location.file;
+      if (f != null) bucketOf(f).taintFlows.push(tfs[i]);
+    }
+    const cs = trace.calls || EMPTY_TRACE_ARR;
+    for (let i = 0; i < cs.length; i++) {
+      const f = cs[i] && cs[i].site && cs[i].site.file;
+      if (f != null) bucketOf(f).calls.push(cs[i]);
+    }
+    const dms = trace.domMutations || EMPTY_TRACE_ARR;
+    for (let i = 0; i < dms.length; i++) {
+      const f = dms[i] && dms[i].site && dms[i].site.file;
+      if (f != null) bucketOf(f).domMutations.push(dms[i]);
+    }
+    TRACE_FILE_INDEX_CACHE.set(trace, byFile);
+  }
+  return byFile.get(filename) || EMPTY_FILE_TRACE;
+}
+
+function cssHasImportRule(cssText) {
+  if (typeof cssText !== 'string' || cssText.length < 7) return false;
+  return /@import\b/i.test(cssText.replace(/\/\*[\s\S]*?\*\//g, ''));
+}
+
 function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const fc = createFileContext(jsSource, filename, trace, options, carry);
   if (!fc.ast || !fc.scopes) return { code: jsSource, diagnostics: [] };
   const fileTag = fc.file;
   const astCache = fc.astCache;
   const replacements = [];
-
-  const matchesFile = loc => {
-    if (!loc) return false;
-    if (filename == null) return true;
-    return loc.file === filename;
-  };
+  const fileTrace = getTraceFileSlice(trace, filename);
 
   // Assignment / call nodes by source span + single-pass candidate collection
   // so large files are never walked 8 separate times when sinks are absent.
@@ -282,8 +344,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // hardcode the site to the first caller's concrete string!
   const traceByPos = Object.create(null);
   const concreteConflict = new Set();
-  for (const ih of trace.innerHtmlAssignments || []) {
-    if (!matchesFile(ih.location)) continue;
+  for (const ih of fileTrace.innerHtmlAssignments) {
+    if (!ih || !ih.location) continue;
     const k = ih.location.pos + ':' + ih.location.endPos;
     const existing = traceByPos[k];
     if (!existing) {
@@ -297,16 +359,24 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   for (const k of concreteConflict) traceByPos[k].concrete = null;
 
   const walkedNonDom = new Set();
-  for (const w of trace.walkedHtmlSites || []) {
-    if (!matchesFile(w)) continue;
+  for (const w of fileTrace.walkedHtmlSites) {
+    if (!w) continue;
     const k = w.pos + ':' + w.endPos;
     if (!traceByPos[k]) walkedNonDom.add(k);
   }
+  const wantedSpans = new Map();
+  function addWantedSpan(loc) {
+    if (!loc || loc.pos == null || loc.endPos == null) return;
+    let s = wantedSpans.get(loc.pos);
+    if (!s) { s = new Set(); wantedSpans.set(loc.pos, s); }
+    s.add(loc.endPos);
+  }
   const taintedSinkSpans = new Set();
   const taintFlowsBySpan = new Map();
-  for (const flow of trace.taintFlows || []) {
+  for (const flow of fileTrace.taintFlows) {
     const loc = flow && flow.sink && flow.sink.location;
-    if (loc && matchesFile(loc)) {
+    if (loc) {
+      addWantedSpan(loc);
       const fk = loc.pos + ':' + loc.endPos;
       taintedSinkSpans.add(fk);
       let list = taintFlowsBySpan.get(fk);
@@ -317,22 +387,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
 
   // Build exact AST syntax-span table for traced taint sinks and semantic-effect
   // call sites in this file (single cached `parse()` via `HtmlTemplates`).
-  const wantedSpans = new Map();
-  function addWantedSpan(loc) {
-    if (!loc || loc.pos == null || loc.endPos == null || !matchesFile(loc)) return;
-    let s = wantedSpans.get(loc.pos);
-    if (!s) { s = new Set(); wantedSpans.set(loc.pos, s); }
-    s.add(loc.endPos);
-  }
-  for (const flow of trace.taintFlows || []) {
-    if (flow && flow.sink && flow.sink.location) addWantedSpan(flow.sink.location);
-  }
   const walkedNonDomCallSites = new Set();
   const walkedNonDomAttrSites = new Set();
   const htmlCallKinds = new Map();
   const callBySpan = Object.create(null);
-  for (const c of trace.calls || []) {
-    if (!c || !c.site || !matchesFile(c.site)) continue;
+  for (const c of fileTrace.calls) {
+    if (!c || !c.site) continue;
     const eff = c.resolved && c.resolved.effect;
     const key = c.site.pos + ':' + c.site.endPos;
     if (eff && (eff.kind === 'html-write' || eff.kind === 'dom-attr-write' || eff.kind === 'code-eval')) {
@@ -493,9 +553,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const secOps = [];
 
   // Priority 1: traced taintFlows (navigation / URL / setAttribute / srcdoc / script / style / CSSOM).
-  for (const flow of trace.taintFlows || []) {
-    if (!matchesFile(flow.sink && flow.sink.location)) continue;
-    if (!flow.sink) continue;
+  for (const flow of fileTrace.taintFlows) {
+    if (!flow || !flow.sink || !flow.sink.location) continue;
     if (inHelper(flow.sink.location.pos)) continue;
     const span = { start: flow.sink.location.pos, end: flow.sink.location.endPos };
     secOps.push({
@@ -843,8 +902,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   }
 
   // Priority 2: TypeDB-resolved eval / Function / timers / setAttribute / setAttributeNS.
-  for (const c of trace.calls || []) {
-    if (!matchesFile(c.site)) continue;
+  for (const c of fileTrace.calls) {
+    if (!c || !c.site) continue;
     const eff = c.resolved && c.resolved.effect;
     if (!eff || inHelper(c.site.pos)) continue;
     const span = { start: c.site.pos, end: c.site.endPos };
@@ -1160,9 +1219,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // Priority 2b: Static/untainted `iframe.srcdoc = ...` property writes
   // observed in `trace.domMutations` (consistent with `setAttribute("srcdoc")`
   // and static `<iframe srcdoc="...">` stripping under strict CSP).
-  for (const dm of trace.domMutations || []) {
+  for (const dm of fileTrace.domMutations) {
     if (!dm || dm.category !== 'property-set' || dm.kind !== 'srcdoc') continue;
-    if (!dm.site || !matchesFile(dm.site) || inHelper(dm.site.pos)) continue;
+    if (!dm.site || inHelper(dm.site.pos)) continue;
     if (dm.targetType && dm.targetType !== 'HTMLIFrameElement' && dm.targetType !== 'HTMLFrameElement') continue;
     const span = { start: dm.site.pos, end: dm.site.endPos };
     secOps.push({
@@ -1269,8 +1328,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   const textNodeCreateSpans = new Set();
   const domAppendSpans = new Set();
   const walkedCallSpans = new Set();
-  for (const c of trace.calls || []) {
-    if (!matchesFile(c.site) || c.site.pos == null || c.site.endPos == null) continue;
+  for (const c of fileTrace.calls) {
+    if (!c || !c.site || c.site.pos == null || c.site.endPos == null) continue;
     const ck = c.site.pos + ':' + c.site.endPos;
     walkedCallSpans.add(ck);
     const res = c.resolved;
@@ -1296,6 +1355,62 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         walkedCallSpans,
       })
     : [];
+  const domMutBySpan = styleInjections.length > 0 ? new Map() : null;
+  if (domMutBySpan) {
+    for (const dm of fileTrace.domMutations) {
+      if (!dm || dm.category !== 'property-set' || !dm.site || dm.site.pos == null || dm.site.endPos == null) continue;
+      const k = dm.site.pos + ':' + dm.site.endPos;
+      let list = domMutBySpan.get(k);
+      if (!list) { list = []; domMutBySpan.set(k, list); }
+      list.push(dm);
+    }
+  }
+  const writeHasCssImport = (w) => {
+    const wk = w.start + ':' + w.end;
+    const ih = traceByPos[wk] || (jsSource[w.end] === ';' ? traceByPos[w.start + ':' + (w.end + 1)] : null);
+    if (ih) {
+      if (cssHasImportRule(ih.concrete)) return true;
+      if (ih.value && V.concreteStrings(ih.value).values.some(cssHasImportRule)) return true;
+    }
+    if (domMutBySpan) {
+      const dms = domMutBySpan.get(wk) || (jsSource[w.end] === ';' ? domMutBySpan.get(w.start + ':' + (w.end + 1)) : null);
+      if (dms) {
+        for (let di = 0; di < dms.length; di++) {
+          const v = dms[di] && dms[di].args && dms[di].args[0];
+          if (v && V.concreteStrings(v).values.some(cssHasImportRule)) return true;
+        }
+      }
+    }
+    const wNode = nodeAt(w.start, w.end);
+    let exprNode = null;
+    if (w.kind === 'appendChildText') {
+      const tnCallNode = wNode && wNode.type === 'CallExpression' && wNode.arguments && wNode.arguments[0];
+      if (tnCallNode && tnCallNode.type === 'CallExpression') {
+        const tnTraced = callBySpan[tnCallNode.start + ':' + tnCallNode.end];
+        const tnVal = tnTraced && tnTraced.args && tnTraced.args[0];
+        if (tnVal && V.concreteStrings(tnVal).values.some(cssHasImportRule)) return true;
+        exprNode = tnCallNode.arguments && tnCallNode.arguments[0] || null;
+      }
+    } else if (wNode && wNode.type === 'AssignmentExpression') {
+      exprNode = wNode.right;
+    }
+    if (exprNode) {
+      const lit = HtmlTemplates.isPureStringLiteral(exprNode);
+      if (lit !== null && cssHasImportRule(lit)) return true;
+      let foundImport = false;
+      AST.traverse(exprNode, (nd) => {
+        if (foundImport) return;
+        if (nd.type === 'Literal' && typeof nd.value === 'string' && cssHasImportRule(nd.value)) {
+          foundImport = true;
+        } else if (nd.type === 'TemplateElement' && nd.value) {
+          const txt = nd.value.cooked != null ? nd.value.cooked : nd.value.raw;
+          if (cssHasImportRule(txt)) foundImport = true;
+        }
+      });
+      if (foundImport) return true;
+    }
+    return false;
+  };
   const styleOwnedInnerHtmlSpans = new Set();
   for (const inj of styleInjections) {
     // Skip any <style> element that receives tainted/blocked CSS writes so
@@ -1307,6 +1422,15 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       return !!(ih && ih.labels && ih.labels.length > 0);
     });
     if (hasTaintedOrBlockedWrite) continue;
+    // CSSOM §CSSStyleSheet.replaceSync: `@import` rules are disallowed in
+    // constructed stylesheets and silently dropped. Preserve `<style>` rather
+    // than silently breaking imported stylesheets.
+    if (inj.writes.some(writeHasCssImport)) {
+      fc.diag('unconverted', 'style-element-import', inj.createSpan,
+        'injected <style> element left unchanged: CSS @import rules are disallowed in CSSStyleSheet.replaceSync()',
+        { sink: 'createElement("style")' });
+      continue;
+    }
 
     const mark = fc.diagnostics.length;
     fc.diag('converted', 'style-element', inj.createSpan,

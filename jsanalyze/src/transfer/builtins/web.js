@@ -358,6 +358,14 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
   }
 
   async function handleInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+    if (tv.typeName === 'HTMLCanvasElement' && m === 'toDataURL') {
+      const dataUrlSym = SMT.mkSym('__canvas_data_url_' + instr._id, 'String');
+      const dataUrlFormula = SMT.mkConcat(SMT.mkConst('data:'), dataUrlSym);
+      const out = Object.freeze(Object.assign({}, D.withFormula(D.opaque([], 'String', loc), dataUrlFormula), {
+        strPattern: Object.freeze({ prefix: 'data:', suffix: '' }),
+      }));
+      return { state, value: out };
+    }
     if ((tv.typeName === 'Request' || tv.typeName === 'Response') && m === 'clone') {
       return { state, value: tv };
     }

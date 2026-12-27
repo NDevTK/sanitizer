@@ -604,7 +604,19 @@ function collectDynamicHtmlWriteResources(trace) {
       const d = tmpHr.directives[i];
       if (!d || typeof d.url !== 'string') continue;
       const safeUrl = lockedOriginPrefixBeforeSlot(d.url);
-      if (!safeUrl) continue;
+      if (!safeUrl) {
+        const dk = d.directive + '|*|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
+        if (seenDirKeys.has(dk)) continue;
+        seenDirKeys.add(dk);
+        hr.directives.push({
+          directive: d.directive,
+          url: '*',
+          dynamicWildcard: true,
+          site: d.site,
+          source: (d.source || sourceLabel || 'html') + '.dynamic',
+        });
+        continue;
+      }
       const dk = d.directive + '|' + safeUrl + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
       if (seenDirKeys.has(dk)) continue;
       seenDirKeys.add(dk);
@@ -617,8 +629,18 @@ function collectDynamicHtmlWriteResources(trace) {
     }
     for (let i = 0; i < tmpHr.cssTexts.length; i++) {
       const c = tmpHr.cssTexts[i];
-      if (c && typeof c.css === 'string' && c.css.indexOf(DYN_HTML_SLOT) < 0) {
+      if (!c || typeof c.css !== 'string') continue;
+      if (c.css.indexOf(DYN_HTML_SLOT) < 0) {
         hr.cssTexts.push(c);
+      } else {
+        // Strip dynamic slots while preserving surrounding static CSS url()/import
+        // rules and also flag dynamic CSS so csp-derive widens safely.
+        hr.cssTexts.push({
+          css: c.css.split(DYN_HTML_SLOT).join(' '),
+          site: c.site,
+          source: c.source,
+          dynamic: true,
+        });
       }
     }
   };
@@ -680,12 +702,38 @@ function collectDynamicHtmlWriteResources(trace) {
   };
 
   for (const ih of trace.innerHtmlAssignments || []) {
-    ingestHtmlValue(ih && ih.value, true, ih && ih.location, 'innerHTML', ih && ih.concrete, ih && ih.htmlTokens);
+    if (!ih) continue;
+    const tt = ih.targetType || '';
+    if (/Script/i.test(tt)) {
+      hr.hasInlineScript = true;
+      continue;
+    }
+    if (/Style/i.test(tt)) {
+      hr.hasInlineStyle = true;
+      const val = ih.value;
+      if (val) {
+        const prims = ValueView.concretePrimitives(val);
+        if (prims.complete) {
+          for (let i = 0; i < prims.values.length; i++) {
+            if (typeof prims.values[i] === 'string' && prims.values[i].trim()) {
+              hr.cssTexts.push({ css: prims.values[i], site: ih.location || null, source: 'dom-style-el' });
+            }
+          }
+        } else {
+          hr.cssTexts.push({ css: '', dynamic: true, value: val, site: ih.location || null, source: 'dom-style-el' });
+        }
+      } else {
+        hr.cssTexts.push({ css: '', dynamic: true, site: ih.location || null, source: 'dom-style-el' });
+      }
+      continue;
+    }
+    ingestHtmlValue(ih.value, true, ih.location, 'innerHTML', ih.concrete, ih.htmlTokens);
   }
   for (const c of trace.calls || []) {
     if (!c || c.reachability === 'unreachable') continue;
     const eff = c.resolved && c.resolved.effect;
-    if (!eff || eff.kind !== 'html-write' || !eff.inlineHtml) continue;
+    if (!eff || eff.kind !== 'html-write') continue;
+    if (!eff.inlineHtml && eff.method !== 'createContextualFragment') continue;
     const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
     const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
     ingestHtmlValue(htmlArg, !isDocWrite, c.site, eff.method || 'html-write', null, null);

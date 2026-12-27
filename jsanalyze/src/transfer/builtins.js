@@ -40,7 +40,7 @@ const WEB_INSTANCE_KINDS = D.freezeSet([
 ]);
 
 const WEB_INSTANCE_TYPES = D.freezeSet([
-  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData',
+  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData', 'HTMLCanvasElement',
 ]);
 
 const ARRAY_ITER_METHODS = D.freezeSet([

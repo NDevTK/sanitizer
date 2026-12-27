@@ -91,6 +91,7 @@ const testFiles = [
   'strict-csp-and-library-tracing.test.js',
   'ecmascript-semantics.test.js',
   'regexp-json-and-key-guards.test.js',
+  'consumer-completeness-and-quality.test.js',
   'architecture-boundary.test.js',
 ];
 

@@ -729,6 +729,30 @@ function createConstructWeb(deps) {
       );
       return { state, value: xhrRef };
     }
+
+    // Builtin `new WebSocket(url, protocols?)` — unique live cell with WHATWG
+    // `url`, `binaryType`, and `readyState` fields so `ws.send(...)` correlates
+    // per-instance with its constructing `new WebSocket(url)` site.
+    if (ctorValue && (ctorValue.typeName === 'GlobalWebSocketCtor' || ctorValue.globalName === 'WebSocket')) {
+      const wsId = siteObjId(ctx, state, instr, 'nws');
+      noteObjectAllocation(ctx, state, wsId);
+      const wsFields = Object.create(null);
+      wsFields.url = effectiveArgs[0] || D.opaque([], 'String', loc);
+      wsFields.binaryType = D.concrete('blob', 'string', loc);
+      wsFields.readyState = D.concrete(0, 'number', loc);
+      const wsCell = Object.freeze({
+        kind: 'WebSocket',
+        fields: Object.freeze(wsFields),
+        typeName: 'WebSocket',
+        origin: loc,
+      });
+      state = writeHeapCell(state, wsId, wsCell);
+      const wsRef = D.withLabels(
+        D.objectRef(wsId, 'WebSocket', loc),
+        D.freezeSet(['network'])
+      );
+      return { state, value: wsRef };
+    }
   
     // Builtin `new MessageChannel()` — allocates linked `port1` and `port2` cells
     // so `port1.postMessage(x)` delivers directly to `port2.onmessage` / listeners.

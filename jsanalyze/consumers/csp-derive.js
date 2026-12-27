@@ -68,8 +68,11 @@ const ALLOWED_NETWORK_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:
 const CSS_URL_STYLE_PROPS = new Set([
   'background', 'backgroundimage', 'background-image',
   'liststyle', 'liststyleimage', 'list-style', 'list-style-image',
-  'mask', 'maskimage', 'mask-image', 'webkitmaskimage', '-webkit-mask-image',
+  'mask', 'maskimage', 'mask-image', 'webkitmask', '-webkit-mask', 'webkitmaskimage', '-webkit-mask-image',
+  'maskbordersource', 'mask-border-source',
   'borderimage', 'borderimagesource', 'border-image', 'border-image-source',
+  'webkitborderimage', '-webkit-border-image',
+  'offsetpath', 'offset-path',
   'cursor', 'shapeoutside', 'shape-outside',
   'filter', 'backdropfilter', 'backdrop-filter', 'clippath', 'clip-path', 'content',
 ]);
@@ -88,7 +91,7 @@ function isIdentCharCode(c) {
     (c >= 97 && c <= 122) || c === 45 || c === 95 || c >= 128;
 }
 
-const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|@import\b)/i;
+const CSS_RESOURCE_HINT_RE = /(?:url\s*\(|image-set\s*\(|src\s*\(|@import\b)/i;
 
 // Iterative CSS lexer extracting `@import` targets, `url(...)`, and
 // `image-set(...)` / `-webkit-image-set(...)` resources while ignoring CSS
@@ -164,6 +167,24 @@ function extractCssResources(cssText) {
     const c1 = s.charCodeAt(pos + 1);
     const c2 = s.charCodeAt(pos + 2);
     return (c1 === 114 || c1 === 82) && (c2 === 108 || c2 === 76) && s.charCodeAt(pos + 3) === 40;
+  }
+
+  function matchSrcAt(pos) {
+    if (pos + 4 > n) return false;
+    const c1 = s.charCodeAt(pos + 1);
+    const c2 = s.charCodeAt(pos + 2);
+    return (c1 === 114 || c1 === 82) && (c2 === 99 || c2 === 67) && s.charCodeAt(pos + 3) === 40;
+  }
+
+  function readSrcStringArg() {
+    skipWsAndComments();
+    if (i >= n) return null;
+    const fc = s.charCodeAt(i);
+    if (fc !== 34 && fc !== 39) return null;
+    const raw = readCssString().trim();
+    skipWsAndComments();
+    if (i < n && s.charCodeAt(i) === 41) i++;
+    return raw || null;
   }
 
   function matchImageSetAt(pos) {
@@ -336,6 +357,13 @@ function extractCssResources(cssText) {
         (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
       i += 4;
       const u = readUrlArg();
+      if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
+      continue;
+    }
+    if ((c === 115 || c === 83) && matchSrcAt(i) &&
+        (i === 0 || !isIdentCharCode(s.charCodeAt(i - 1)))) {
+      i += 4;
+      const u = readSrcStringArg();
       if (u) urls.push({ url: u, inFontFace: fontFaceDepth !== null });
       continue;
     }
@@ -519,9 +547,22 @@ function fromTrace(trace, options) {
   const sameOriginDirectives = new Set();
   const SAME_ORIGIN_TRACKED = new Set(['frame-src', 'worker-src', 'object-src', 'manifest-src']);
 
+  const originCache = new Map();
+  function cachedOriginOf(rawUrl, optsOverride) {
+    if (typeof rawUrl !== 'string') return null;
+    const useOpts = optsOverride || originOpts;
+    const key = (useOpts.baseHref || '') + '\0' + rawUrl;
+    let res = originCache.get(key);
+    if (res === undefined) {
+      res = originOf(rawUrl, useOpts);
+      originCache.set(key, res);
+    }
+    return res;
+  }
+
   function addStaticOrigin(rawUrl, set, list, site, optsOverride, sourceLabel, directiveName) {
     const useOpts = optsOverride || originOpts;
-    const origin = originOf(rawUrl, useOpts);
+    const origin = cachedOriginOf(rawUrl, useOpts);
     if (origin) {
       if (contextOrigin && origin === contextOrigin) {
         if (directiveName && SAME_ORIGIN_TRACKED.has(directiveName)) {
@@ -598,7 +639,7 @@ function fromTrace(trace, options) {
           if (seenImpUrls.has(imp)) continue;
           seenImpUrls.add(imp);
         }
-        const origin = originOf(imp, useOpts);
+        const origin = cachedOriginOf(imp, useOpts);
         if (origin && !(contextOrigin && origin === contextOrigin)) {
           if (seenImpOrigins) {
             if (seenImpOrigins.has(origin)) continue;
@@ -622,7 +663,7 @@ function fromTrace(trace, options) {
           if (urlSet.has(item.url)) continue;
           urlSet.add(item.url);
         }
-        const origin = originOf(item.url, useOpts);
+        const origin = cachedOriginOf(item.url, useOpts);
         if (!origin || (contextOrigin && origin === contextOrigin)) continue;
         const origSet = isFont ? seenFontOrigins : seenImgOrigins;
         if (origSet) {
@@ -790,8 +831,9 @@ function fromTrace(trace, options) {
     if (a !== 'rel' && a !== 'as') return;
     const strs = V.concreteStrings(val);
     let rec = linkMetaByKey.get(key);
-    if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false }; linkMetaByKey.set(key, rec); }
+    if (!rec) { rec = { rels: new Set(), ases: new Set(), hasDynamicAs: false, hasDynamicRel: false }; linkMetaByKey.set(key, rec); }
     if (a === 'as' && !strs.complete) rec.hasDynamicAs = true;
+    if (a === 'rel' && !strs.complete) rec.hasDynamicRel = true;
     for (const s of strs.values) {
       if (a === 'rel') {
         for (const tok of s.toLowerCase().split(/\s+/)) {
@@ -810,8 +852,9 @@ function fromTrace(trace, options) {
     } else if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
       const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
       const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
-      const attrStr = V.asConcrete(attrArg);
-      if (typeof attrStr === 'string') {
+      const attrNames = [];
+      collectConcreteStrings(attrArg, attrNames);
+      for (const attrStr of attrNames) {
         recordLinkAttr(m.target, attrStr, valArg);
       }
     }
@@ -820,7 +863,7 @@ function fromTrace(trace, options) {
   function routeLinkHref(val, site, target) {
     const key = targetKeyOf(target);
     const meta = key ? linkMetaByKey.get(key) : null;
-    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0 && !meta.hasDynamicAs)) {
+    if (!meta || (meta.rels.size === 0 && meta.ases.size === 0 && !meta.hasDynamicAs && !meta.hasDynamicRel)) {
       addOrigins(val, styleSrc, sources['style-src'], site, originOpts);
       return;
     }
@@ -835,14 +878,22 @@ function fromTrace(trace, options) {
       else if (asVal === 'worker' || asVal === 'sharedworker' || asVal === 'serviceworker') dirs.add('worker-src');
       else if (asVal === 'document' || asVal === 'iframe') dirs.add('frame-src');
       else if (asVal === 'object' || asVal === 'embed') dirs.add('object-src');
+      else if (asVal === 'manifest') dirs.add('manifest-src');
     }
+    let sawPreload = false;
+    let sawPrefetch = false;
     for (const relVal of meta.rels) {
       if (relVal === 'stylesheet') dirs.add('style-src');
       else if (relVal === 'modulepreload') dirs.add('script-src');
-      else if (relVal === 'icon' || relVal === 'apple-touch-icon' || relVal === 'mask-icon') dirs.add('img-src');
+      else if (relVal.indexOf('icon') >= 0) dirs.add('img-src');
       else if (relVal === 'manifest') dirs.add('manifest-src');
+      else if (relVal === 'preload') sawPreload = true;
+      else if (relVal === 'prefetch') sawPrefetch = true;
     }
-    if (meta.hasDynamicAs) {
+    if (dirs.size === 0 && sawPrefetch) {
+      dirs.add('connect-src');
+    }
+    if (meta.hasDynamicAs || meta.hasDynamicRel || (sawPreload && meta.ases.size === 0)) {
       dirs.add('script-src');
       dirs.add('style-src');
       dirs.add('img-src');
@@ -868,8 +919,8 @@ function fromTrace(trace, options) {
         for (const s of strs.values) {
           for (const tok of s.split(/[\t\n\f\r ]+/)) {
             if (!tok) continue;
-            const origin = originOf(tok, originOpts);
-            if (origin) {
+            const origin = cachedOriginOf(tok, originOpts);
+            if (origin && !(contextOrigin && origin === contextOrigin)) {
               connectSrc.add(origin);
               sources['connect-src'].push({ origin, site, source: 'ping' });
             }
@@ -893,6 +944,7 @@ function fromTrace(trace, options) {
     const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
     const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
       nsUri === 'http://www.w3.org/1999/xlink';
+    const isGenericEl = t === '' || t === 'HTMLElement' || t === 'Element';
 
     if (attr === 'src') {
       if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
@@ -902,7 +954,7 @@ function fromTrace(trace, options) {
       else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
-    if (attr === 'srcset') {
+    if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
       return;
     }
@@ -921,15 +973,15 @@ function fromTrace(trace, options) {
       addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
       return;
     }
-    if ((attr === 'action' || attr === 'formaction') && /Form|Input|Button/i.test(t)) {
+    if ((attr === 'action' || attr === 'formaction') && (isGenericEl || /Form|Input|Button/i.test(t))) {
       addOrigins(val, formAction, sources['form-action'], site, originOpts);
       return;
     }
-    if (attr === 'poster' && /Video/i.test(t)) {
+    if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
       addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
       return;
     }
-    if (attr === 'srcdoc' && /Iframe|Frame/i.test(t)) {
+    if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
       needsUnsafeInlineScript = true;
     }
   }
@@ -939,15 +991,35 @@ function fromTrace(trace, options) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
-    if (eff.kind === 'network-request' && !eff.xhrOp && typeof eff.urlArg === 'number') {
+    if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
-      for (const v of V.variants(arg)) {
-        if (V.hasType(v, 'Request')) {
-          const reqUrl = V.prop(v, 'url');
-          addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
-        } else {
-          addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
+      const addNetVal = (nv) => {
+        for (const v of V.variants(nv)) {
+          if (V.hasType(v, 'Request')) {
+            const reqUrl = V.prop(v, 'url');
+            addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
+          } else {
+            addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
+          }
         }
+      };
+      if (eff.urlArray) {
+        let sawConcreteArr = false;
+        for (const av of V.variants(arg)) {
+          const props = av && av.kind === V.KINDS.OBJECT ? V.props(av) : null;
+          if (!props) continue;
+          const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
+          if (idxs.length > 0) {
+            sawConcreteArr = true;
+            for (let ei = 0; ei < idxs.length; ei++) addNetVal(props[String(idxs[ei])]);
+          }
+        }
+        if (!sawConcreteArr && arg) {
+          connectSrc.add('*');
+          sources['connect-src'].push({ origin: '*', site: c.site, source: 'cache.addAll.dynamic', labels: V.labels(arg) });
+        }
+      } else {
+        addNetVal(arg);
       }
       continue;
     }
@@ -1030,7 +1102,8 @@ function fromTrace(trace, options) {
     if (m.category === 'property-set') {
       const prop = m.kind;
       const val = m.args && m.args[0];
-      if (prop === 'src' || prop === 'srcset' || prop === 'href' || prop === 'data' ||
+      if (prop === 'src' || prop === 'srcset' || prop === 'imageSrcset' || prop === 'imagesrcset' ||
+          prop === 'href' || prop === 'data' ||
           prop === 'action' || prop === 'formaction' || prop === 'formAction' ||
           prop === 'poster' || prop === 'ping' || prop === 'srcdoc') {
         routeElementUrl(t, prop, val, m.site, m.target, null);
@@ -1079,9 +1152,21 @@ function fromTrace(trace, options) {
       const valArg = m.args && m.args[1];
       const propNames = [];
       collectConcreteStrings(propArg, propNames);
+      let checkedCustomProp = false;
       for (const pn of propNames) {
-        if (CSS_URL_STYLE_PROPS.has(pn.toLowerCase())) {
+        const lpn = pn.toLowerCase();
+        if (CSS_URL_STYLE_PROPS.has(lpn)) {
           addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
+        } else if (!checkedCustomProp && pn.startsWith('--') && valArg) {
+          checkedCustomProp = true;
+          // Extract explicit url()/image-set()/src() origins from CSS custom properties
+          // without wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
+          const strs = V.concreteStrings(valArg);
+          for (const sv of strs.values) {
+            if (CSS_RESOURCE_HINT_RE.test(sv)) {
+              addCssTextOrigins(sv, m.site, 'dom-style', false, originOpts);
+            }
+          }
         }
       }
       continue;
@@ -1116,8 +1201,13 @@ function fromTrace(trace, options) {
       const targetSet = allDirectiveSets[d.directive];
       const targetList = sources[d.directive];
       if (targetSet && targetList) {
-        const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
-        addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
+        if (d.dynamicWildcard) {
+          targetSet.add('*');
+          targetList.push({ origin: '*', site: d.site, source: d.source || 'html.dynamic' });
+        } else {
+          const optsForDir = d.directive === 'base-uri' ? baseUriOriginOpts : originOpts;
+          addStaticOrigin(d.url, targetSet, targetList, d.site, optsForDir, d.source || 'html', d.directive);
+        }
       }
     }
     for (const s of hr.scripts || []) {
@@ -1126,17 +1216,46 @@ function fromTrace(trace, options) {
         if (u) addStaticOrigin(u, scriptSrc, sources['script-src'], s.site, originOpts);
       }
     }
+    const cssOptsByBase = new Map();
+    const seenInlineStyleCss = new Set();
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
-        const { urls } = extractCssResources(c.css);
-        for (const item of urls) {
-          addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
+        if (typeof c.css === 'string') {
+          if (seenInlineStyleCss.has(c.css)) continue;
+          seenInlineStyleCss.add(c.css);
+          const { urls } = extractCssResources(c.css);
+          for (const item of urls) {
+            addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
+          }
         }
+      } else if (c.dynamic && c.value) {
+        addCssValueOrigins(c.value, c.site, c.source || 'dom-style-el', { fullRule: true });
       } else {
         // Per CSS Values §4.5 / CSP3, relative URLs inside an external
         // stylesheet resolve against the stylesheet's URL, not the document.
-        const cssOpts = c.baseUrl ? { contextUrl, baseHref: c.baseUrl, contextOrigin } : originOpts;
-        addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
+        let cssOpts = originOpts;
+        if (c.baseUrl) {
+          cssOpts = cssOptsByBase.get(c.baseUrl);
+          if (!cssOpts) {
+            cssOpts = {
+              contextUrl,
+              baseHref: c.baseUrl,
+              contextOrigin,
+              parsedContext: parsedContextUrl,
+              parsedBase: tryParseUrl(c.baseUrl),
+            };
+            cssOptsByBase.set(c.baseUrl, cssOpts);
+          }
+        }
+        if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
+        if (c.dynamic) {
+          imgSrc.add('*');
+          sources['img-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+          styleSrc.add('*');
+          sources['style-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+          fontSrc.add('*');
+          sources['font-src'].push({ origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' });
+        }
       }
     }
   }
