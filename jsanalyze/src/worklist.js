@@ -2003,8 +2003,8 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
 
   function step(sliceOpts) {
     if (done && finalResult) return finalResult;
-    const depth = ctx.walk.walkDepth || 0;
-    if (depth > 0 && (depth & (SYNC_CALL_DEPTH_STRIDE - 1)) === 0) {
+    const walkDepth = ctx.walk.walkDepth || 0;
+    if (walkDepth && (walkDepth & (SYNC_CALL_DEPTH_STRIDE - 1)) === 0) {
       return Promise.resolve().then(() => stepInner(sliceOpts));
     }
     return stepInner(sliceOpts);
@@ -2469,6 +2469,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             if (recvVal && recvVal.refinedProps) dropRefinements = true;
           }
           outerSliceNow = ctx.walk.activeSlice;
+          const hasOuterSlice = !!outerSliceNow;
           let outerSliceActive = false;
           if (outerSliceNow) {
             const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
@@ -2480,7 +2481,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           const hasTrueSibling = !inNestedChildSlice && pending.length > 0 &&
             hasPendingSibling(curWave, topoLevel.get(blockId) || 0, null, blockId);
           const canArmChild = ctx.walk.inRecPass1 === 0 && hasTrueSibling && (outerSliceActive || budget !== null);
-          const mayNeedSlice = outerSliceActive || canArmChild;
+          const mayNeedSlice = hasOuterSlice || canArmChild;
           // ECMA-262: opaque (JSON-decoded) objects have no heap cell, so a
           // `dynIdx` entry covering them is only valid until an instruction
           // may have written to one — any call / construction / resumption,
@@ -2549,7 +2550,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             }
           }
           const shouldArmChild = canInvoke && canArmChild;
-          const needPreSnap = canInvoke && (outerSliceActive || shouldArmChild);
+          const needPreSnap = canInvoke && (hasOuterSlice || shouldArmChild);
           savedPreInstrState = null;
           childSlice = null;
           if (needPreSnap) {
@@ -2683,12 +2684,15 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
             }
             const rawPreSnapHeap = savedPreInstrState ? D.overlayWithoutReadLog(savedPreInstrState.heap) : null;
             const preSnapTrie = rawPreSnapHeap ? D.overlayFreeze(rawPreSnapHeap)._trie : undefined;
+            const expectedResumeTrie = emittedResume
+              ? (emittedResume.outerPreHeapTrie !== undefined ? emittedResume.outerPreHeapTrie : emittedResume.callerPreHeapTrie)
+              : undefined;
             const canAttachResume = !!(
               emittedResume &&
               emittedResume.instrId === instr._id &&
               emittedResume.userInvokeStart === userInvokeBefore + 1 &&
               preSnapTrie !== undefined &&
-              emittedResume.callerPreHeapTrie === preSnapTrie
+              expectedResumeTrie === preSnapTrie
             );
             suspendedBlocks.set(bKey, {
               ii, ai, activeStates, nextActive,

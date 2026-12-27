@@ -1281,6 +1281,14 @@ function createArrayIterBuiltins(deps, helpers) {
     if (arrProto && ((arrProto.fields && hasOwn(arrProto.fields, m)) || (arrProto.getters && hasOwn(arrProto.getters, m)))) {
       return null;
     }
+    const hasNonConcreteArrElem = (info) => {
+      if (!info || !info.elemVals) return false;
+      for (let ei = 0; ei < info.elemVals.length; ei++) {
+        const ev = info.elemVals[ei];
+        if (ev && ev.kind !== D.V.CONCRETE && ev.kind !== D.V.BOTTOM) return true;
+      }
+      return false;
+    };
     const coalescedRecvs = [];
     const coalescedElems = [];
     const remaining = [];
@@ -1291,12 +1299,21 @@ function createArrayIterBuiltins(deps, helpers) {
         const cell = D.overlayGet(state.heap, tv.objId);
         if (cell && isArrayCell(tv, cell) &&
             !(cell.fields && hasOwn(cell.fields, m)) && !(cell.getters && hasOwn(cell.getters, m)) &&
-            !D.cellMeta(cell, 'computedWrite') && !D.cellMeta(cell, 'opaqueSource')) {
+            !D.cellMeta(cell, 'opaqueSource')) {
           const info = inspectArrayCell(cell);
-          if ((info.exactLen === null || info.exactLen > 32) && info.joinedElems) {
-            coalescedRecvs.push(tv);
-            coalescedElems.push(info.joinedElems);
-            continue;
+          const cwVal = D.cellMeta(cell, 'computedWrite');
+          const canCoalesceArr =
+            (info.exactLen === null || info.exactLen > 32) ||
+            (m === 'forEach' && info.exactLen > 0 && (!!cwVal || !!cell.isSummary || hasNonConcreteArrElem(info)));
+          if (canCoalesceArr) {
+            const elem = info.joinedElems
+              ? (cwVal ? D.join(info.joinedElems, cwVal, ctx.typeDB) : info.joinedElems)
+              : cwVal;
+            if (elem && elem.kind !== D.V.BOTTOM) {
+              coalescedRecvs.push(tv);
+              coalescedElems.push(elem);
+              continue;
+            }
           }
         }
       } else if (tv.kind === D.V.OPAQUE || tv.kind === D.V.TOP) {
@@ -1353,6 +1370,10 @@ function createArrayIterBuiltins(deps, helpers) {
             ctx, curState, instr, cb, D.concrete(undefined, undefined, loc),
             [curAcc, mergedElem, idxVal, mergedRecv], loc
           );
+          if ((r && r.sliced) || ctx.step.instrSliced) {
+            ctx.step.instrSliced = true;
+            return { result: { state: curState, value: D.bottom(), sliced: true }, remaining };
+          }
           const nextAcc = iter === 0
             ? D.join(curAcc, r.value, ctx.typeDB)
             : D.widen(curAcc, r.value, ctx.typeDB);
@@ -1387,6 +1408,10 @@ function createArrayIterBuiltins(deps, helpers) {
           ctx, curState, instr, cb, cbThis, [mergedElem, idxVal, mergedRecv], loc,
           m === 'forEach' ? { discardReturn: true } : null
         );
+        if ((r && r.sliced) || ctx.step.instrSliced) {
+          ctx.step.instrSliced = true;
+          return { result: { state: curState, value: D.bottom(), sliced: true }, remaining };
+        }
         const nextRv = rvAcc
           ? (iter === 0 ? D.join(rvAcc, r.value, ctx.typeDB) : D.widen(rvAcc, r.value, ctx.typeDB))
           : r.value;

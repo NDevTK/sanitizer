@@ -660,6 +660,11 @@ function createBuiltins(deps) {
     let loopVariants = variants;
     ctx.step.instrThrew = false;
     const coalesced = await _arrayIter.coalesceSummaryIterVariants(ctx, state, instr, variants, effectiveArgs, loc, instr.methodName);
+    if ((coalesced && coalesced.result && coalesced.result.sliced) || ctx.step.instrSliced) {
+      ctx.step.instrThrew = savedInstrThrew;
+      ctx.step.instrSliced = true;
+      return { state, value: D.bottom(), sliced: true };
+    }
     const hasCoalesced = !!coalesced;
     if (coalesced) {
       anyHandled = true;
@@ -782,6 +787,11 @@ function createBuiltins(deps) {
       const { tv, cachedTvCallee, hasCachedTvCallee } = runnableVariants[rvi];
       ctx.step.instrThrew = false;
       const r = await applyBuiltinOnVariant(ctx, state, instr, tv, effectiveArgs, loc, true);
+      if ((r && r.sliced) || ctx.step.instrSliced) {
+        ctx.step.instrThrew = savedInstrThrew;
+        ctx.step.instrSliced = true;
+        return { state, value: D.bottom(), sliced: true };
+      }
       if (r) {
         anyHandled = true;
         const vDefThrew = !!(r.threw || ctx.step.instrThrew || D.isDefiniteThrow(r.state));

@@ -334,6 +334,7 @@ function mergeProvenance(a, b) {
     const p0 = pa[0];
     const p1 = pb[0];
     if (p0 === p1 || (p0 && p1 && p0.pos === p1.pos && p0.file === p1.file)) return pa;
+    return Object.freeze([p0, p1]);
   }
   const byB = PROV_MERGE_CACHE.get(pa);
   if (byB) {
@@ -341,9 +342,7 @@ function mergeProvenance(a, b) {
     if (hit !== undefined) return hit;
   }
   let res;
-  if (pa.length === 1 && pb.length === 1) {
-    res = Object.freeze([pa[0], pb[0]]);
-  } else if (pb.length === 1) {
+  if (pb.length === 1) {
     const p1 = pb[0];
     let found = false;
     for (let i = 0; i < pa.length; i++) {
@@ -366,16 +365,21 @@ function mergeProvenance(a, b) {
     }
     res = found ? pb : Object.freeze([p0].concat(pb));
   } else {
+    const seenRef = new Set();
     const seen = new Set();
     const out = [];
     for (let i = 0; i < pa.length; i++) {
       const p = pa[i];
+      if (seenRef.has(p)) continue;
+      seenRef.add(p);
       const k = p.pos + ':' + p.file;
       if (!seen.has(k)) { seen.add(k); out.push(p); }
     }
     let added = false;
     for (let i = 0; i < pb.length; i++) {
       const p = pb[i];
+      if (seenRef.has(p)) continue;
+      seenRef.add(p);
       const k = p.pos + ':' + p.file;
       if (!seen.has(k)) { seen.add(k); out.push(p); added = true; }
     }
@@ -388,16 +392,19 @@ function mergeProvenance(a, b) {
 }
 
 function mergeProvenanceMany(values) {
+  const n = values.length;
+  if (n === 0) return EMPTY_PROVENANCE;
+  if (n === 2) return mergeProvenance(values[0], values[1]);
   let first = null;
   let allSame = true;
-  for (let vi = 0; vi < values.length; vi++) {
+  for (let vi = 0; vi < n; vi++) {
     const pv = values[vi] && values[vi].provenance;
     if (!pv || pv.length === 0) continue;
     if (first === null) {
       first = pv;
     } else if (pv !== first) {
       if (first.length === 1 && pv.length === 1 &&
-          first[0] && pv[0] && first[0].pos === pv[0].pos && first[0].file === pv[0].file) {
+          first[0] && pv[0] && (first[0] === pv[0] || (first[0].pos === pv[0].pos && first[0].file === pv[0].file))) {
         continue;
       }
       allSame = false;
@@ -406,18 +413,17 @@ function mergeProvenanceMany(values) {
   }
   if (first === null) return EMPTY_PROVENANCE;
   if (allSame) return first;
-  const seenArr = values.length > 4 ? new Set() : null;
   const seen = new Set();
   const out = [];
-  for (let vi = 0; vi < values.length; vi++) {
+  for (let vi = 0; vi < n; vi++) {
     const pv = values[vi] && values[vi].provenance;
     if (!pv || pv.length === 0) continue;
-    if (seenArr) {
-      if (seenArr.has(pv)) continue;
-      seenArr.add(pv);
-    }
+    if (seen.has(pv)) continue;
+    seen.add(pv);
     for (let i = 0; i < pv.length; i++) {
       const p = pv[i];
+      if (seen.has(p)) continue;
+      seen.add(p);
       const k = p.pos + ':' + p.file;
       if (!seen.has(k)) { seen.add(k); out.push(p); }
     }
@@ -628,10 +634,28 @@ function typeChainIncludes(db, typeName, ctorName) {
   if (!typeName || !ctorName) return false;
   if (typeName === ctorName) return true;
   if (!db || !db.types) return false;
-  const seen = new Set();
+  let seen = null;
+  let s0 = null;
+  let s1 = null;
+  let s2 = null;
+  let hops = 0;
   let cur = typeName;
-  while (cur && !seen.has(cur)) {
-    seen.add(cur);
+  while (cur) {
+    if (seen) {
+      if (seen.has(cur)) return false;
+      seen.add(cur);
+    } else if (cur === s0 || cur === s1 || cur === s2) {
+      return false;
+    } else if (hops === 0) {
+      s0 = cur;
+    } else if (hops === 1) {
+      s1 = cur;
+    } else if (hops === 2) {
+      s2 = cur;
+    } else {
+      seen = new Set([s0, s1, s2, cur]);
+    }
+    hops++;
     if (cur === ctorName) return true;
     if (!Object.prototype.hasOwnProperty.call(db.types, cur)) return false;
     const desc = db.types[cur];

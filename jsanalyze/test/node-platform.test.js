@@ -825,6 +825,53 @@ const tests = [
         'process.argv[2] preserves child symbol formula: ' + JSON.stringify(trVuln.taintFlows[0].valueFormula));
     },
   },
+  {
+    name: 'node platform: CJS require() resuming across reserveSlice after callback registration never silently drops module body or partial flag',
+    async fn() {
+      const files = {
+        'app.js': `
+          const cp = require('node:child_process');
+          const mod = require('./mod.js');
+          const out = mod.run(process.argv[2]);
+          cp.execSync(out);
+        `,
+        'mod.js': `
+          let sum = 0;
+          setTimeout(() => { sum = sum + 1; }, 0);
+          for (let i = 0; i < 40; i++) {
+            sum += i;
+          }
+          module.exports = {
+            run(x) { return x + ':' + sum; }
+          };
+        `,
+      };
+      // Tight and mid-loop step budgets force reserveSlice at 75% after setTimeout
+      // registers inside require('./mod.js'). Must report partial:true when budget
+      // expires (never silently return partial:false with empty cjs_mod exports!).
+      for (const ws of [30, 120]) {
+        const trTight = await api.analyze(files, {
+          platform: 'node',
+          z3: false,
+          budget: { worklistSteps: ws },
+        });
+        assertEqual(trTight.partial, true,
+          'exhausted step budget (' + ws + ') inside require() after reserveSlice must report partial:true');
+      }
+
+      // Budget just above total step count (~270 steps) crosses the 75% reserveSlice
+      // boundary mid-loop inside require('./mod.js'), runs the callback fixpoint,
+      // resumes require('./mod.js'), and reaches execSync cleanly.
+      const trResumed = await api.analyze(files, {
+        platform: 'node',
+        z3: false,
+        budget: { worklistSteps: 310 },
+      });
+      assertEqual(trResumed.partial, false, 'budget crossing 75% reserveSlice must resume require() to completion');
+      assertEqual(trResumed.taintFlows.length, 1,
+        'resumed CJS module exports must flow process.argv[2] into execSync');
+    },
+  },
 ];
 
 module.exports = { tests };

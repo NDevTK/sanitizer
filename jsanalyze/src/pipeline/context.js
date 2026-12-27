@@ -1276,6 +1276,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     joinedSplitMeta: null,
     ownKeyCellUids: null,
     hasOwnWrapperSpecs: null,
+    toPrimitive: null,
+    getIndex: null,
   });
 
   // Sealed whole-program walk, call-stack, generator & summary-tracking tables

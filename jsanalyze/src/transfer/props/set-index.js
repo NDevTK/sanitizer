@@ -321,10 +321,11 @@ function createSetIndex(deps, hooks) {
     const key = D.getReg(state, instr.key);
     const val = D.getReg(state, instr.value);
     if (key && key.kind === D.V.OBJECT && key.objId) {
-      return (async () => {
-        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-        return applySetIndexPostCoerce(ctx, kr.state, instr, obj, (kr.value && kr.value !== key) ? kr.value : key, val, loc);
-      })();
+      const kr = coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+      if (kr && typeof kr.then === 'function') {
+        return kr.then((r) => applySetIndexPostCoerce(ctx, r.state, instr, obj, (r.value && r.value !== key) ? r.value : key, val, loc));
+      }
+      return applySetIndexPostCoerce(ctx, kr.state, instr, obj, (kr.value && kr.value !== key) ? kr.value : key, val, loc);
     }
     return applySetIndexPostCoerce(ctx, state, instr, obj, key, val, loc);
   }

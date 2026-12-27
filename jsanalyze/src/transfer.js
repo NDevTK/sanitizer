@@ -814,6 +814,10 @@ function applyCallPostCoerce(ctx, state, instr, callee, thisValue, effectiveArgs
 }
 
 function finishBuiltinCallResult(ctx, state, instr, loc, builtinRes) {
+  if (ctx.step.instrSliced || builtinRes.sliced) {
+    ctx.step.instrSliced = true;
+    return state;
+  }
   if (builtinRes.threw) {
     const nextSt = markDefiniteThrow(
       ctx, builtinRes.state, builtinRes.thrownValue || D.opaque([], 'TypeError', loc), loc
@@ -841,6 +845,10 @@ function finishBuiltinCallResult(ctx, state, instr, loc, builtinRes) {
 }
 
 function finishBoundMethodResult(ctx, state, instr, loc, bmRes) {
+  if (ctx.step.instrSliced || bmRes.sliced) {
+    ctx.step.instrSliced = true;
+    return state;
+  }
   if (bmRes.threw) {
     const nextSt = markDefiniteThrow(
       ctx, bmRes.state, bmRes.thrownValue || D.opaque([], 'TypeError', loc), loc

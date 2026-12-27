@@ -197,34 +197,51 @@ function createBuiltinDispatch(deps, hooks) {
           if (existingModCell && existingModCell.fields && existingModCell.fields.exports !== undefined) {
             return { state: curState, value: existingModCell.fields.exports };
           }
+          const preCjsRawHeap = D.overlayWithoutReadLog(curState.heap);
+          const preCjsHeapTrie = D.overlayFreeze(preCjsRawHeap)._trie;
           const expRef = D.objectRef(expId, 'Object', loc);
           const modRef = D.objectRef(modId, 'Object', loc);
-          if (!ctx.alloc.multiAllocObjIds.has(expId)) ctx.alloc.singletonObjIds.add(expId);
-          if (!ctx.alloc.multiAllocObjIds.has(modId)) ctx.alloc.singletonObjIds.add(modId);
-          curState = writeHeapCell(curState, expId, Object.freeze({
-            kind: 'Object',
-            fields: Object.freeze(Object.create(null)),
-            typeName: 'Object',
-            origin: loc,
-          }));
           const boundReq = D.boundMethod('CjsRequire', targetFile, loc);
           const dirName = cjsDirnameOf(targetFile);
-          const modFields = Object.create(null);
-          modFields.exports = expRef;
-          modFields.id = D.concrete(targetFile, 'string', loc);
-          modFields.filename = D.concrete(targetFile, 'string', loc);
-          modFields.path = D.concrete(dirName, 'string', loc);
-          modFields.loaded = D.concrete(false, 'boolean', loc);
-          modFields.require = boundReq;
-          curState = writeHeapCell(curState, modId, Object.freeze({
-            kind: 'Object',
-            fields: Object.freeze(modFields),
-            typeName: 'Object',
-            origin: loc,
-          }));
-          if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(targetFile, modId);
-
           const modFn = mod._cjsModules.get(targetFile);
+          const incomingResume = ctx.walk && ctx.walk.resumeCallIn;
+          let postSetupState;
+          if (incomingResume && incomingResume.cjsTargetFile === targetFile &&
+              incomingResume.fnId === modFn.id &&
+              incomingResume.outerPreHeapTrie === preCjsHeapTrie &&
+              incomingResume.cjsPostSetupState) {
+            postSetupState = incomingResume.cjsPostSetupState;
+            const prevReadLog = curState.heap && curState.heap._readLog;
+            curState = prevReadLog
+              ? D.withHeap(postSetupState, D.overlayWithReadLog(D.overlayWithoutReadLog(postSetupState.heap), prevReadLog))
+              : postSetupState;
+            if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(targetFile, modId);
+          } else {
+            if (!ctx.alloc.multiAllocObjIds.has(expId)) ctx.alloc.singletonObjIds.add(expId);
+            if (!ctx.alloc.multiAllocObjIds.has(modId)) ctx.alloc.singletonObjIds.add(modId);
+            curState = writeHeapCell(curState, expId, Object.freeze({
+              kind: 'Object',
+              fields: Object.freeze(Object.create(null)),
+              typeName: 'Object',
+              origin: loc,
+            }));
+            const modFields = Object.create(null);
+            modFields.exports = expRef;
+            modFields.id = D.concrete(targetFile, 'string', loc);
+            modFields.filename = D.concrete(targetFile, 'string', loc);
+            modFields.path = D.concrete(dirName, 'string', loc);
+            modFields.loaded = D.concrete(false, 'boolean', loc);
+            modFields.require = boundReq;
+            curState = writeHeapCell(curState, modId, Object.freeze({
+              kind: 'Object',
+              fields: Object.freeze(modFields),
+              typeName: 'Object',
+              origin: loc,
+            }));
+            postSetupState = D.freezeState(curState);
+            if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.set(targetFile, modId);
+          }
+
           const closureVal = D.closure(modFn.id, null, null, loc);
           const modArgs = [
             expRef,
@@ -234,6 +251,16 @@ function createBuiltinDispatch(deps, hooks) {
             D.concrete(dirName, 'string', loc),
           ];
           const res = await invokeCalleeValue(ctx, curState, instr, closureVal, expRef, modArgs, loc);
+          if ((res && res.sliced) || ctx.step.instrSliced) {
+            if (ctx.cjs && ctx.cjs.cache) ctx.cjs.cache.delete(targetFile);
+            if (ctx.walk && ctx.walk.resumeCallOut && ctx.walk.resumeCallOut.fnId === modFn.id) {
+              ctx.walk.resumeCallOut.outerPreHeapTrie = preCjsHeapTrie;
+              ctx.walk.resumeCallOut.cjsTargetFile = targetFile;
+              ctx.walk.resumeCallOut.cjsPostSetupState = postSetupState;
+            }
+            ctx.step.instrSliced = true;
+            return { state: curState, value: D.bottom(), sliced: true };
+          }
           let nextState = (res && res.state) ? res.state : curState;
           const afterModCell = D.overlayGet(nextState.heap, modId);
           if (afterModCell && afterModCell.fields) {
@@ -312,6 +339,11 @@ function createBuiltinDispatch(deps, hooks) {
     let joinedVal = D.bottom();
     for (let i = 0; i < specs.length; i++) {
       const r = await resolveSingleSpec(state, specs[i]);
+      if ((r && r.sliced) || ctx.step.instrSliced) {
+        if (ctx.walk) ctx.walk.resumeCallOut = null;
+        ctx.step.instrSliced = true;
+        return { state, value: D.bottom(), sliced: true };
+      }
       joinedState = joinedState ? D.joinStates(joinedState, r.state, ctx.typeDB) : r.state;
       joinedVal = D.join(joinedVal, r.value, ctx.typeDB);
     }

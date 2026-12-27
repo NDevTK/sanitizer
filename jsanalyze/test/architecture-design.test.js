@@ -587,6 +587,8 @@ const tests = [
           branchTestSyms: null,
           calleeCalledFns: null,
           ancRootHeapUsedFns: null,
+          ancRecFpUsedFns: null,
+          ancNonCutoffStructFps: null,
           envCells: { F0: 'E0' },
           effectiveArgs: ['a0'],
           argsIds: ['args:outer'],
@@ -3540,7 +3542,7 @@ const tests = [
           accept: ['smt-skipped'],
         });
         assertEqual(rep.trace.taintFlows[0].poc, rep.flows[0].poc, 'includeTrace must return enriched trace with poc');
-        const rep2 = await taintReport.analyze('document.body.innerHTML = location.hash;', { z3: false });
+        const rep2 = await taintReport.analyze('document.body.innerHTML = location.hash;');
         const repro = taintReport.buildReproducer(rep2.flows[0], rep2.flows[0].poc, api.defaultTypeDB, {
           contextUrl: 'https://target.test/',
         });

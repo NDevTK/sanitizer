@@ -121,10 +121,11 @@ function createGetIndex(deps, hooks) {
     }
     if (key && ((key.kind === D.V.OBJECT && key.objId) ||
         (key.kind === D.V.DISJUNCT && D.disjunctVariants(key).some(v => v && v.kind === D.V.OBJECT && v.objId)))) {
-      return (async () => {
-        const kr = await coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
-        return applyGetIndexPostCoerce(ctx, kr.state, instr, noSplit, obj, (kr.value && kr.value !== key) ? kr.value : key, loc);
-      })();
+      const kr = coerceObjectToPrimitive(ctx, state, instr, key, 'string', loc);
+      if (kr && typeof kr.then === 'function') {
+        return kr.then((r) => applyGetIndexPostCoerce(ctx, r.state, instr, noSplit, obj, (r.value && r.value !== key) ? r.value : key, loc));
+      }
+      return applyGetIndexPostCoerce(ctx, kr.state, instr, noSplit, obj, (kr.value && kr.value !== key) ? kr.value : key, loc);
     }
     return applyGetIndexPostCoerce(ctx, state, instr, noSplit, obj, key, loc);
   }
@@ -690,6 +691,123 @@ function createGetIndex(deps, hooks) {
         (getMultiUseRegSet(curFnForSymSplit) && getMultiUseRegSet(curFnForSymSplit).has(instr.object))
       ));
       const symBrandRows = canSymBrandSplit ? [] : null;
+      const computeGetIdxTamperSig = () => {
+        let pwVer = 0;
+        if (ctx.tamper.protoWrites) {
+          for (const [, list] of ctx.tamper.protoWrites) pwVer += (list._ver || 0);
+        }
+        return (ctx.tamper.epoch || 0) + ':' + pwVer + ':' + (
+          (ctx.tamper.builtinProtoTouched ? 1 : 0) |
+          (ctx.opaque.metaMutated ? 2 : 0) |
+          (ctx.opaque.jsonPropMutated ? 4 : 0) |
+          (ctx.opaque.jsonOrProtoMutated ? 8 : 0) |
+          (ctx.opaque.arraySparseMutated ? 16 : 0) |
+          (ctx.opaque.arrayNonIdxMutated ? 32 : 0)
+        );
+      };
+      const replayIdxReadLog = (dst, src) => {
+        if (!dst || !src) return;
+        for (const id of src) dst.add(id);
+        if (src._full && dst._full) {
+          for (const id of src._full) dst._full.add(id);
+        }
+        if (src._fields && dst._fields) {
+          for (const [id, fset] of src._fields) {
+            let df = dst._fields.get(id);
+            if (!df) { df = new Set(); dst._fields.set(id, df); }
+            for (const f of fset) df.add(f);
+          }
+        }
+        if (src._auxMeta && dst._auxMeta) {
+          for (const [id, bits] of src._auxMeta) {
+            const prev = dst._auxMeta.get(id) || 0;
+            if ((prev | bits) !== prev) dst._auxMeta.set(id, prev | bits);
+          }
+        }
+        if (src._uwQueries && src._uwQueries.length > 0 && !(dst._full && dst._full.has('dom:__untracked_writes__'))) {
+          if (!dst._uwQueries) {
+            dst._uwQueries = [];
+            dst._uwQueryKeys = new Set();
+          }
+          for (let i = 0; i < src._uwQueries.length; i++) {
+            const q = src._uwQueries[i];
+            const dk = q && q.dedupKey;
+            if (dk) {
+              if (dst._uwQueryKeys.has(dk)) continue;
+              dst._uwQueryKeys.add(dk);
+            }
+            dst._uwQueries.push(q);
+          }
+        }
+      };
+      const finishDisjPostSplit = (outSt) => {
+        if (allDynCovered && dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
+          return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+        }
+        if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(outSt) &&
+            outSt.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
+          return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+        }
+        return recordPureDynRead(outSt);
+      };
+      const canUseGetIdxCache = !!(ctx && ctx.caches && !instr.superProp && !dynEntry &&
+        !canSymBrandSplit && iterVariants.length >= 2 && state.heap);
+      let giFrozenHeap = null;
+      let giHeapTrie = null;
+      let giTamperSig = null;
+      let giHeapMap = null;
+      let giSubLog = null;
+      let giEntryState = null;
+      const giOrigReadLog = state.heap && state.heap._readLog;
+      const giAsmBefore = canUseGetIdxCache && ctx.assumptions && ctx.assumptions.list ? ctx.assumptions.list.length : -1;
+      const giFlowBefore = (ctx && ctx.epochs && ctx.epochs.flowEmit) || 0;
+      const giUserInvBefore = (ctx && ctx.epochs && ctx.epochs.userInvoke) || 0;
+      const giMutBefore = (ctx && ctx.epochs && ctx.epochs.mutSeq) || 0;
+      if (canUseGetIdxCache) {
+        giFrozenHeap = D.overlayFreeze(state.heap);
+        giHeapTrie = giFrozenHeap._trie || null;
+        if (giHeapTrie) {
+          giTamperSig = computeGetIdxTamperSig();
+          if (!ctx.caches.getIndex) ctx.caches.getIndex = new WeakMap();
+          giHeapMap = ctx.caches.getIndex.get(giHeapTrie);
+          if (giHeapMap) {
+            const byObj = giHeapMap.get(giTamperSig);
+            const byKey = byObj && byObj.get(obj);
+            const hit = byKey && byKey.get(key);
+            if (hit) {
+              if (giOrigReadLog !== undefined && hit.readLog) {
+                replayIdxReadLog(giOrigReadLog, hit.readLog);
+              }
+              let hitSt = hit.addedMayThrow ? markMayThrow(state) : state;
+              let hitVal;
+              if (hit.impVal) {
+                const a = ctx.assumptions.raise(
+                  REASONS.UNIMPLEMENTED,
+                  'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
+                  loc
+                );
+                const taggedImp = D.withAssumptionIds(hit.impVal, [a.id]);
+                hitVal = hit.directVal ? D.join(hit.directVal, taggedImp, ctx.typeDB) : taggedImp;
+              } else {
+                hitVal = hit.directVal || D.bottom();
+              }
+              const disjOut = D.setReg(hitSt, instr.dest, hitVal);
+              const splitDisj = maybeSplitSpecialProtoKeyRead(disjOut);
+              if (splitDisj && typeof splitDisj.then === 'function') {
+                return splitDisj.then((sp) => sp || finishDisjPostSplit(disjOut));
+              }
+              if (splitDisj) return splitDisj;
+              return finishDisjPostSplit(disjOut);
+            }
+          }
+          giSubLog = D.createReadLog();
+          giEntryState = Object.assign({}, state, {
+            heap: D.overlayWithReadLog(giFrozenHeap, giSubLog),
+            _frozen: true,
+          });
+          newState = giEntryState;
+        }
+      }
       const prevDedup = ctx.step.idxProtoDedup;
       const dedup = iterVariants.length > 1
         ? { heap: newState.heap, key, seen: new Set(), objSeen: new Map(),
@@ -739,15 +857,10 @@ function createGetIndex(deps, hooks) {
             return symSplits[0];
           }
         }
+        let joinedImpVal = null;
         if (dedup && dedup.impreciseBuf.length > 0) {
-          let joinedImp = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
-          if (bufRecvVia) joinedImp = attachViaIfFlowCarrier(joinedImp, bufRecvVia);
-          const a = ctx.assumptions.raise(
-            REASONS.UNIMPLEMENTED,
-            'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
-            loc
-          );
-          collected.push(D.withAssumptionIds(joinedImp, [a.id]));
+          joinedImpVal = D.joinMany(dedup.impreciseBuf, ctx.typeDB);
+          if (bufRecvVia) joinedImpVal = attachViaIfFlowCarrier(joinedImpVal, bufRecvVia);
         }
         if (dedup && dedup.directBuf.length > 0) {
           for (let di = 0; di < dedup.directBuf.length; di++) {
@@ -755,17 +868,57 @@ function createGetIndex(deps, hooks) {
             collected.push(bufRecvVia ? attachViaIfFlowCarrier(dv, bufRecvVia) : dv);
           }
         }
-        const disjOut = D.setReg(curState, instr.dest, collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : D.bottom());
-        const finishDisjPostSplit = (outSt) => {
-          if (allDynCovered && dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
-            return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+        const directJoined = collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : null;
+        if (giSubLog) {
+          if (giOrigReadLog !== undefined) replayIdxReadLog(giOrigReadLog, giSubLog);
+          const asmNow = ctx.assumptions && ctx.assumptions.list ? ctx.assumptions.list.length : -1;
+          const pureMeta =
+            asmNow === giAsmBefore &&
+            ((ctx.epochs && ctx.epochs.flowEmit) || 0) === giFlowBefore &&
+            ((ctx.epochs && ctx.epochs.userInvoke) || 0) === giUserInvBefore &&
+            ((ctx.epochs && ctx.epochs.mutSeq) || 0) === giMutBefore;
+          const pureState = pureMeta &&
+            curState.heap === giEntryState.heap &&
+            curState.path === giEntryState.path &&
+            curState.effects === giEntryState.effects &&
+            curState.assumptionIds === giEntryState.assumptionIds &&
+            !D.isDefiniteThrow(curState);
+          const addedMayThrow = pureState && !D.mayThrow(giEntryState) && D.mayThrow(curState);
+          if (pureState && (curState.throws === giEntryState.throws || addedMayThrow)) {
+            if (!giHeapMap) {
+              giHeapMap = new Map();
+              ctx.caches.getIndex.set(giHeapTrie, giHeapMap);
+            }
+            let byObj = giHeapMap.get(giTamperSig);
+            if (!byObj) { byObj = new Map(); giHeapMap.set(giTamperSig, byObj); }
+            let byKey = byObj.get(obj);
+            if (!byKey) { byKey = new Map(); byObj.set(obj, byKey); }
+            byKey.set(key, {
+              directVal: directJoined,
+              impVal: joinedImpVal,
+              readLog: giSubLog,
+              addedMayThrow,
+            });
+            curState = addedMayThrow ? markMayThrow(state) : state;
+          } else if (curState.heap && curState.heap._readLog === giSubLog) {
+            curState = D.withHeap(curState, giOrigReadLog !== undefined
+              ? D.overlayWithReadLog(curState.heap, giOrigReadLog)
+              : D.overlayWithoutReadLog(curState.heap));
           }
-          if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(outSt) &&
-              outSt.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
-            return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
-          }
-          return recordPureDynRead(outSt);
-        };
+        }
+        let finalVal;
+        if (joinedImpVal) {
+          const a = ctx.assumptions.raise(
+            REASONS.UNIMPLEMENTED,
+            'imprecise-index: computed index read with opaque key, joining every field as a sound over-approximation',
+            loc
+          );
+          const taggedImp = D.withAssumptionIds(joinedImpVal, [a.id]);
+          finalVal = directJoined ? D.join(directJoined, taggedImp, ctx.typeDB) : taggedImp;
+        } else {
+          finalVal = directJoined || D.bottom();
+        }
+        const disjOut = D.setReg(curState, instr.dest, finalVal);
         const splitDisj = maybeSplitSpecialProtoKeyRead(disjOut);
         if (splitDisj && typeof splitDisj.then === 'function') {
           return splitDisj.then((sp) => sp || finishDisjPostSplit(disjOut));

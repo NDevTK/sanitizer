@@ -748,24 +748,57 @@ function joinValueMap(ma, mb, pathA, pathB, opts, comb, isWidening, db, alwaysRe
 // `cell.proto` is omitted. `cell.protoUnknown` marks that an unknown or
 // default built-in prototype is also possible alongside any recorded targets.
 
+const EMPTY_PROTO_ARR = Object.freeze([]);
+const NULL_PROTO_ARR = Object.freeze([null]);
+const SINGLE_BUILTIN_PROTO_ARR = Object.freeze(Object.assign(Object.create(null), {
+  'builtin:Object.prototype': Object.freeze(['builtin:Object.prototype']),
+  'builtin:Array.prototype': Object.freeze(['builtin:Array.prototype']),
+  'builtin:Function.prototype': Object.freeze(['builtin:Function.prototype']),
+  'builtin:String.prototype': Object.freeze(['builtin:String.prototype']),
+  'builtin:Number.prototype': Object.freeze(['builtin:Number.prototype']),
+  'builtin:Boolean.prototype': Object.freeze(['builtin:Boolean.prototype']),
+}));
+const _protoSetArrCache = new WeakMap();
+const _protoSetIdsCache = new WeakMap();
+
 function cellProtos(cell) {
-  if (!cell) return [];
-  if (cell.protos && cell.protos.size > 0) return Array.from(cell.protos);
-  if (cell.proto !== undefined) return [cell.proto];
-  if (cell.nullProto) return [null];
-  return [];
+  if (!cell) return EMPTY_PROTO_ARR;
+  const ps = cell.protos;
+  if (ps && ps.size > 0) {
+    let arr = _protoSetArrCache.get(ps);
+    if (arr === undefined) {
+      arr = Object.freeze(Array.from(ps));
+      _protoSetArrCache.set(ps, arr);
+    }
+    return arr;
+  }
+  const p = cell.proto;
+  if (p !== undefined) {
+    if (p === null) return NULL_PROTO_ARR;
+    return SINGLE_BUILTIN_PROTO_ARR[p] || [p];
+  }
+  if (cell.nullProto) return NULL_PROTO_ARR;
+  return EMPTY_PROTO_ARR;
 }
 
 function cellProtoIds(cell) {
-  if (!cell) return [];
-  if (cell.protos && cell.protos.size > 0) {
-    const out = [];
-    for (const p of cell.protos) {
-      if (typeof p === 'string') out.push(p);
+  if (!cell) return EMPTY_PROTO_ARR;
+  const ps = cell.protos;
+  if (ps && ps.size > 0) {
+    let arr = _protoSetIdsCache.get(ps);
+    if (arr === undefined) {
+      const out = [];
+      for (const p of ps) {
+        if (typeof p === 'string') out.push(p);
+      }
+      arr = out.length === 0 ? EMPTY_PROTO_ARR : Object.freeze(out);
+      _protoSetIdsCache.set(ps, arr);
     }
-    return out;
+    return arr;
   }
-  return typeof cell.proto === 'string' ? [cell.proto] : [];
+  const p = cell.proto;
+  if (typeof p === 'string') return SINGLE_BUILTIN_PROTO_ARR[p] || [p];
+  return EMPTY_PROTO_ARR;
 }
 
 function applyProtoSet(target, protoSet, protoUnknown, protoMayHaveAccessors) {

@@ -75,7 +75,10 @@ function computeBlockLiveIn(fn, defs) {
     for (const [, blk] of cfg.blocks) {
       if (!blk) continue;
       if (blk.terminator && blk.terminator.op === OP.RETURN && typeof blk.terminator.value === 'string') {
-        hasReturn = true;
+        const rvDef = defs ? defs.get(blk.terminator.value) : null;
+        if (!rvDef || rvDef.op !== OP.CONST || rvDef.value !== undefined) {
+          hasReturn = true;
+        }
       }
       const ins = blk.instructions;
       if (ins) {

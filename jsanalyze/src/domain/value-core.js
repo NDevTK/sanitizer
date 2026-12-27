@@ -581,7 +581,7 @@ function singleVariantKey(v) {
     case V.OPAQUE: {
       const base = 'X:' + (v.typeName || '') +
         (!v.typeName && v.typeNames && v.typeNames.size > 0
-          ? ':TN[' + Array.from(v.typeNames).sort().join(',') + ']'
+          ? ':TN[' + (v.typeNames.size === 1 ? v.typeNames.values().next().value : Array.from(v.typeNames).sort().join(',')) + ']'
           : '') +
         (v.symbolName ? ':SYM[' + v.symbolName + ']' : '') +
         (v.entityId ? ':E[' + v.entityId + ']' : '') +
@@ -598,7 +598,7 @@ function singleVariantKey(v) {
         (v.domMainDoc ? ':DM' : '') +
         (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '');
       if (v.labels && v.labels.size > 0) {
-        return base + ':L[' + Array.from(v.labels).sort().join(',') + ']';
+        return base + ':L[' + (v.labels.size === 1 ? v.labels.values().next().value : Array.from(v.labels).sort().join(',')) + ']';
       }
       return base;
     }
@@ -648,6 +648,45 @@ function variantKey(root) {
     _vkCache.set(v, dk);
   }
   return memo.get(root) || _vkCache.get(root);
+}
+
+// Lexicographic rank of each Value.kind matching `singleVariantKey` prefixes:
+// 'B' < 'BM:' < 'C:' < 'D:[' < 'F:' < 'I:' < 'KL:' < 'O:[' < 'P:' < 'R:' < 'T' < 'X:'
+const VARIANT_KIND_RANK = Object.freeze({
+  [V.BOTTOM]: 0,
+  [V.BOUND_METHOD]: 1,
+  [V.CONCRETE]: 2,
+  [V.DISJUNCT]: 3,
+  [V.CLOSURE]: 4,
+  [V.INTERVAL]: 5,
+  [V.KEY_LIST]: 6,
+  [V.ONE_OF]: 7,
+  [V.STR_PATTERN]: 8,
+  [V.OBJECT]: 9,
+  [V.TOP]: 10,
+  [V.OPAQUE]: 11,
+});
+
+function cmpVariantKeys(a, b) {
+  if (a === b) return 0;
+  const ka = a.kind;
+  const kb = b.kind;
+  if (ka !== kb) {
+    const ra = VARIANT_KIND_RANK[ka];
+    const rb = VARIANT_KIND_RANK[kb];
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+  } else if (ka === V.OBJECT) {
+    const oa = a.objId;
+    const ob = b.objId;
+    return oa === ob ? 0 : (oa < ob ? -1 : 1);
+  } else if (ka === V.CLOSURE) {
+    const fa = a.functionId;
+    const fb = b.functionId;
+    return fa === fb ? 0 : (fa < fb ? -1 : 1);
+  }
+  const sa = variantKey(a);
+  const sb = variantKey(b);
+  return sa === sb ? 0 : (sa < sb ? -1 : 1);
 }
 
 // --- Value utilities & fingerprinting -------------------------------------
@@ -1140,6 +1179,7 @@ module.exports = {
   forInKeyListEqual,
   strPatternKey,
   variantKey,
+  cmpVariantKeys,
   inferTypeName,
   canonKey,
   valueFingerprint,

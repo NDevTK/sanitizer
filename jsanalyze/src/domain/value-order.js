@@ -19,6 +19,7 @@ const {
   captureEnvIdsLeq,
   forInKeyListEqual,
   variantKey,
+  cmpVariantKeys,
   inferTypeName,
   canonKey,
 } = require('./value-core.js');
@@ -302,7 +303,73 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
       if (hit !== undefined) return hit;
     }
     const avs = a.variants;
-    const memo = _memo || ((b.kind === V.DISJUNCT && avs.length >= 4) ? new Map() : null);
+    let memo = _memo || null;
+    if (b.kind === V.DISJUNCT && a.provenance !== undefined && b.provenance !== undefined) {
+      const bvs = b.variants;
+      const al = avs.length;
+      const bl = bvs.length;
+      let ia = 0;
+      let ib = 0;
+      for (; ia < al; ia++) {
+        const av = avs[ia];
+        if (!av || av.kind === V.BOTTOM) continue;
+        if (ib < bl && bvs[ib] === av) {
+          ib++;
+          continue;
+        }
+        let cmp = 1;
+        while (ib < bl) {
+          if (bvs[ib] === av) { cmp = 0; break; }
+          cmp = cmpVariantKeys(bvs[ib], av);
+          if (cmp < 0) {
+            ib++;
+          } else {
+            break;
+          }
+        }
+        if (ib < bl && bvs[ib] === av) {
+          ib++;
+          continue;
+        }
+        if (ib < bl && cmp === 0) {
+          if (!memo && av.kind === V.CLOSURE && al >= 4) memo = new Map();
+          if (leq(av, bvs[ib], db, memo, ignoreAssumptions)) {
+            ib++;
+            continue;
+          }
+          if (av.kind === V.OBJECT || av.kind === V.CLOSURE ||
+              av.kind === V.BOUND_METHOD || av.kind === V.STR_PATTERN) {
+            if (memo) _pairSet(memo, a, b, false);
+            if (cacheDisj && (!memo || !memo._hitCycle || !_memo)) {
+              _leqCacheSet(db, ignoreAssumptions, a, b, false);
+            }
+            return false;
+          }
+        }
+        if (av.kind === V.OBJECT || av.kind === V.CLOSURE ||
+            av.kind === V.BOUND_METHOD || av.kind === V.STR_PATTERN) {
+          if (memo) _pairSet(memo, a, b, false);
+          if (cacheDisj && (!memo || !memo._hitCycle || !_memo)) {
+            _leqCacheSet(db, ignoreAssumptions, a, b, false);
+          }
+          return false;
+        }
+        if (!memo && al >= 4) memo = new Map();
+        if (!leq(av, b, db, memo, ignoreAssumptions)) {
+          if (memo) _pairSet(memo, a, b, false);
+          if (cacheDisj && (!memo || !memo._hitCycle || !_memo)) {
+            _leqCacheSet(db, ignoreAssumptions, a, b, false);
+          }
+          return false;
+        }
+      }
+      if (memo) _pairSet(memo, a, b, true);
+      if (cacheDisj && (!memo || !memo._hitCycle || !_memo)) {
+        _leqCacheSet(db, ignoreAssumptions, a, b, true);
+      }
+      return true;
+    }
+    if (!memo && b.kind === V.DISJUNCT && avs.length >= 4) memo = new Map();
     for (let i = 0; i < avs.length; i++) {
       if (!leq(avs[i], b, db, memo, ignoreAssumptions)) {
         if (memo) _pairSet(memo, a, b, false);

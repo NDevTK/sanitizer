@@ -79,9 +79,19 @@ function hasFormulaRec(v) {
   if (!v) return false;
   if (v.kind !== V.DISJUNCT) return formulaHasSym(v.formula);
   if (formulaHasSym(v.formula)) return true;
-  if (!Array.isArray(v.variants)) return false;
-  const stack = v.variants.slice();
-  while (stack.length > 0) {
+  const vs = v.variants;
+  if (!Array.isArray(vs)) return false;
+  let stack = null;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (!cur) continue;
+    if (formulaHasSym(cur.formula)) return true;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      if (!stack) stack = [];
+      for (let j = 0; j < cur.variants.length; j++) stack.push(cur.variants[j]);
+    }
+  }
+  while (stack && stack.length > 0) {
     const cur = stack.pop();
     if (!cur) continue;
     if (formulaHasSym(cur.formula)) return true;
@@ -96,8 +106,18 @@ function hasObjectRefRec(v) {
   if (!v) return false;
   if (v.kind === V.OBJECT) return true;
   if (v.kind !== V.DISJUNCT || !Array.isArray(v.variants)) return false;
-  const stack = v.variants.slice();
-  while (stack.length > 0) {
+  const vs = v.variants;
+  let stack = null;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (!cur) continue;
+    if (cur.kind === V.OBJECT) return true;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      if (!stack) stack = [];
+      for (let j = 0; j < cur.variants.length; j++) stack.push(cur.variants[j]);
+    }
+  }
+  while (stack && stack.length > 0) {
     const cur = stack.pop();
     if (!cur) continue;
     if (cur.kind === V.OBJECT) return true;
@@ -112,8 +132,18 @@ function hasClosureRec(v) {
   if (!v) return false;
   if (v.kind === V.CLOSURE) return true;
   if (v.kind !== V.DISJUNCT || !Array.isArray(v.variants)) return false;
-  const stack = v.variants.slice();
-  while (stack.length > 0) {
+  const vs = v.variants;
+  let stack = null;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (!cur) continue;
+    if (cur.kind === V.CLOSURE) return true;
+    if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+      if (!stack) stack = [];
+      for (let j = 0; j < cur.variants.length; j++) stack.push(cur.variants[j]);
+    }
+  }
+  while (stack && stack.length > 0) {
     const cur = stack.pop();
     if (!cur) continue;
     if (cur.kind === V.CLOSURE) return true;
