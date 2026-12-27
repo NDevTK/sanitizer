@@ -353,6 +353,83 @@ const tests = [
         'purely concrete split().join() must still fold to exact concrete string');
     },
   },
+  {
+    name: 'detached DOM celchild sibling propagation and cloneNode ownerDocument isolation',
+    fn: async () => {
+      const code = `
+        const k = 'expando_' + Math.random();
+        const existing = document.getElementsByTagName('span')[0];
+        if (existing) existing[k] = { payload: location.hash };
+        const d = document.createElement('div');
+        d.innerHTML = '<span>a</span><span>b</span>';
+        const sib = d.firstChild && d.firstChild.nextSibling;
+        if (sib && sib[k]) {
+          document.getElementById('out').innerHTML = sib[k].payload;
+        }
+        const clone = document.getElementById('out').cloneNode(true);
+        if (clone.ownerDocument !== document) {
+          document.getElementById('err').innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.taintFlows.length, 0,
+        'detached celchild sibling must not read untracked DOM expando and main-doc cloneNode must keep ownerDocument === document');
+
+      const attachedCode = `
+        const k = 'expando_' + Math.random();
+        const existing = document.getElementsByTagName('span')[0];
+        if (existing) existing[k] = { payload: location.hash };
+        const d = document.createElement('div');
+        d.innerHTML = '<span>a</span><span>b</span>';
+        document.body.appendChild(d);
+        const sib = d.firstChild && d.firstChild.nextSibling;
+        if (sib && sib[k]) {
+          document.getElementById('out').innerHTML = sib[k].payload;
+        }
+      `;
+      const attachedTrace = await api.analyze(attachedCode, { z3: false });
+      assertEqual(attachedTrace.taintFlows.length, 1,
+        'once attached to document, celchild sibling must soundly include untracked DOM expando writes (1 flow)');
+    },
+  },
+  {
+    name: 'dom:__attrsDirty and untainted non-definite throws.pending merge cleanly without variant explosion',
+    fn: async () => {
+      const code = `
+        const el = document.getElementsByTagName('div')[0];
+        const maybeStr = Math.random() > 0.5 ? 'ok' : null;
+        let tag = 'base';
+        if (Math.random() > 0.5) { el.setAttribute('title', 'a'); tag = maybeStr.trim(); }
+        if (Math.random() > 0.5) { el.setAttribute('role', 'b'); tag = maybeStr.trim(); }
+        if (Math.random() > 0.5) { el.setAttribute('lang', 'c'); tag = maybeStr.trim(); }
+        if (Math.random() > 0.5) { el.setAttribute('dir', 'd'); tag = maybeStr.trim(); }
+        if (Math.random() > 0.5) { el.setAttribute('tabindex', '0'); tag = maybeStr.trim(); }
+        if (Math.random() > 0.5) { el.setAttribute('aria-label', 'e'); tag = maybeStr.trim(); }
+        el.textContent = tag;
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(trace.partial, false, 'sequential setAttribute + may-throw chain must converge');
+      assertEqual(trace.taintFlows.length, 0, 'textContent sink must report 0 flows');
+      assert(trace.stats.worklist.maxVariantsAtBlock <= 4,
+        'dom:__attrsDirty + non-definite TypeError pending throws must not explode variants; got maxVariants=' +
+        trace.stats.worklist.maxVariantsAtBlock);
+
+      const caughtCode = `
+        let out = '';
+        try {
+          if (location.hash.length > 2) {
+            throw location.hash;
+          }
+        } catch (e) {
+          out = e;
+        }
+        document.getElementById('out').innerHTML = out;
+      `;
+      const caughtTrace = await api.analyze(caughtCode, { z3: false });
+      assertEqual(caughtTrace.taintFlows.length, 1,
+        'tainted thrown values must remain tracked through try/catch (1 flow)');
+    },
+  },
 ];
 
 module.exports = { tests };

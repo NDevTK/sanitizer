@@ -46561,7 +46561,7 @@ function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
     mk === 'domChildCleared' || mk === 'domSubtreeChildren' ||
     (isArr && mk === 'writer') ||
-    (isSummaryAcc && mk.startsWith('key:'))
+    (isSummaryAcc && (mk.startsWith('key:') || mk === 'namedKey'))
   );
 }
 
@@ -47025,11 +47025,33 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     return true;
   };
+  const isUntaintedPendingBuiltinErrOrBot = (v) => {
+    if (!v || v.kind === V.BOTTOM) return true;
+    const vs = v.kind === V.DISJUNCT && Array.isArray(v.variants) ? v.variants : [v];
+    for (let i = 0; i < vs.length; i++) {
+      const u = vs[i];
+      if (!u || u.kind === V.BOTTOM) continue;
+      if (u.kind !== V.OPAQUE || u.formula || u.domCell || u.entityId || u.globalName || u.boundCall) return false;
+      if (u.labels && u.labels.size > 0) return false;
+      if (u.sanitizedFor && u.sanitizedFor.size > 0) return false;
+      const tn = u.typeName;
+      if (tn !== 'TypeError' && tn !== 'RangeError' && tn !== 'ReferenceError' &&
+          tn !== 'SyntaxError' && tn !== 'URIError' && tn !== 'Error') {
+        return false;
+      }
+    }
+    return true;
+  };
   if (exThrows !== inThrows) {
     const pa = exThrows.pending || bottom();
     const pb = inThrows.pending || bottom();
     if (pa !== pb && !valueEquivalentForMerge(pa, pb)) {
-      if (!recordMetaDiff(true, pa, pb)) return reject('throwsPending', diffReg ? diffReg.key : null, pa, pb);
+      if (!exThrows.definite && !inThrows.definite &&
+          isUntaintedPendingBuiltinErrOrBot(pa) && isUntaintedPendingBuiltinErrOrBot(pb)) {
+        diffPending = true;
+      } else if (!recordMetaDiff(true, pa, pb)) {
+        return reject('throwsPending', diffReg ? diffReg.key : null, pa, pb);
+      }
     }
     if (exThrows.definite !== inThrows.definite) {
       if (!samePath) return reject('throwsDefinitePath', null);
@@ -47361,7 +47383,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       const ok = trieForEachDiff(ha, hb, (k, ca, cb) => {
         if (ca === cb) return true;
         const isDom = isDomCellKey(k);
-        const isSummaryAccumulator = (k === 'dom:__untracked_writes__');
+        const isSummaryAccumulator = (k === 'dom:__untracked_writes__' || k === 'dom:__attrsDirty');
         const isTrackedCelCell = typeof k === 'string' && k.startsWith('cel:');
         const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (
           k.startsWith('builtin:') || k.startsWith('dom:global:') || k.startsWith('dom:bound:')
@@ -99455,6 +99477,67 @@ function siteContextSuffix(state, includeRoot) {
   return cs;
 }
 
+// Compute the exact subset of the caller's `state.callStack` that `siteObjId` /
+// `currentEnvCellId` inside `calleeFn` (or any transitive callee in `calledFns`)
+// can observe once `calleeFrame` is pushed: `inCallback`, `rootCs`, `parentCs`
+// (caller's top frame only when non-recursive and not in-loop), `allowDeep`,
+// `isRecursive`, and non-opaque recursion depths of `calleeFnId`/`calledFns`.
+// Excludes irrelevant caller fields (`callerGrandparent`, `callerThisVal`,
+// in-loop caller site IDs) that previously caused spurious `siteCtxDiff` misses.
+function calleeSiteContextKey(state, calleeFnId, calledFns) {
+  if (!state || !state.callStack || state.callStack.length === 0) return '';
+  const cs = state.callStack;
+  const len = cs.length;
+  let inCallback = false;
+  let rootCs = null;
+  let allowDeep = true;
+  let isRec = false;
+  let recDepthMap = null;
+  for (let i = 0; i < len; i++) {
+    const f = cs[i];
+    if (!f) continue;
+    if (allowDeep && ((f.hasOpaqueArg && (f.isRecursive || f.inLoop)) ||
+        (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit)))) {
+      allowDeep = false;
+    }
+    if (!inCallback && f.callSiteId != null) {
+      if (String(f.callSiteId).startsWith('cb:')) {
+        inCallback = true;
+      } else if (rootCs === null && !f.isRecursive) {
+        rootCs = f.callSiteId;
+      }
+    }
+    if (f.funcId) {
+      if (f.funcId === calleeFnId) isRec = true;
+      if (!inCallback && (f.funcId === calleeFnId || (calledFns && calledFns.has(f.funcId)))) {
+        if (!recDepthMap) recDepthMap = new Map();
+        const cur = recDepthMap.get(f.funcId);
+        if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
+          recDepthMap.set(f.funcId, -1);
+        } else if (cur !== -1) {
+          recDepthMap.set(f.funcId, (cur || 0) + 1);
+        }
+      }
+    }
+  }
+  if (inCallback) return (allowDeep ? 'cb|1' : 'cb|0') + (isRec ? '|R' : '');
+  const callerTop = cs[len - 1];
+  const parentCs = (!isRec && callerTop && !callerTop.isRecursive && !callerTop.inLoop &&
+    callerTop.callSiteId != null && !String(callerTop.callSiteId).startsWith('cb:'))
+    ? callerTop.callSiteId : null;
+  let key = (rootCs !== null ? ('r' + rootCs) : '') +
+    (parentCs !== null && parentCs !== rootCs ? ('|p' + parentCs) : '') +
+    (allowDeep ? '|1' : '|0') +
+    (isRec ? '|R' : '');
+  if (recDepthMap && recDepthMap.size > 0) {
+    const keys = Array.from(recDepthMap.keys()).sort();
+    for (let i = 0; i < keys.length; i++) {
+      key += '|' + keys[i] + ':' + recDepthMap.get(keys[i]);
+    }
+  }
+  return key;
+}
+
 function currentEnvCellId(state, fnId, ctx) {
   if (ctx && ctx.epochs) {
     ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
@@ -100485,7 +100568,7 @@ module.exports = {
   iteratedElementTypeForValue,
   raiseGeneratorThrow,
   getCapturedSlotKeySet,
-  siteContextSuffix,
+  calleeSiteContextKey,
   currentEnvCellId,
   callStackAllowsDeepPeerSlots,
   stackHasObjId,
@@ -150322,7 +150405,7 @@ module.exports = Object.freeze({
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { REASONS } = require('../../assumptions.js');
-const { noteArrayLengthShrunk, siteContextSuffix, findHeapCellMentioningObjId } = require('../primitives.js');
+const { noteArrayLengthShrunk, calleeSiteContextKey, findHeapCellMentioningObjId } = require('../primitives.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerNeedsMissDetail, describeCellDiffForProfile } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -150377,7 +150460,7 @@ function lookupCallSummary(args) {
         }
         return false;
       }
-      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== siteContextSuffix(state, true)) {
+      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== calleeSiteContextKey(state, calleeFn.id, e.calledFns)) {
         if (trackMiss) {
           lastGuardReason = 'siteCtxDiff';
           if (needGuardDetail) lastGuardDetail = 'siteCtx:' + e.requiredSiteCtx;
@@ -150385,7 +150468,8 @@ function lookupCallSummary(args) {
         return false;
       }
       if (e.requiredTopInLoop != null) {
-        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+        const curTopInLoop = !!(ctx && ctx.step && ctx.step.inLoopBlock) ||
+          !!(state.callStack && state.callStack.length > 0 &&
           state.callStack[state.callStack.length - 1] &&
           state.callStack[state.callStack.length - 1].inLoop);
         if (e.requiredTopInLoop !== curTopInLoop) {
@@ -151240,9 +151324,9 @@ function lookupCallSummary(args) {
       // every ancestor frame whose funcId was invoked during the cached walk.
       if (!cacheHit && state.callStack && state.callStack.length > 0) {
         let activeRfSet = null;
-        let curSiteCtxSuffix = null;
         let curAncPass1Cutoff = null;
-        const curTopInLoop = !!(state.callStack[state.callStack.length - 1] &&
+        const curTopInLoop = !!(ctx && ctx.step && ctx.step.inLoopBlock) ||
+          !!(state.callStack[state.callStack.length - 1] &&
           state.callStack[state.callStack.length - 1].inLoop);
         const findLiveRf = (h) => {
           for (let ai = 0; ai < state.callStack.length; ai++) {
@@ -151317,8 +151401,7 @@ function lookupCallSummary(args) {
             }
           }
           if (pm.siteCtxSuffix !== null) {
-            if (curSiteCtxSuffix === null) curSiteCtxSuffix = siteContextSuffix(state, true);
-            if (pm.siteCtxSuffix !== curSiteCtxSuffix) {
+            if (pm.siteCtxSuffix !== calleeSiteContextKey(state, calleeFn.id, pm.calledFns)) {
               if (needPassDetail) lastPassFailDetail = 'siteCtxSuffix';
               return false;
             }
@@ -153664,7 +153747,7 @@ module.exports = Object.freeze({
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
-const { siteContextSuffix } = require('../primitives.js');
+const { calleeSiteContextKey } = require('../primitives.js');
 const { profilerRecordSummaryStore, profilerRecordSummaryStoreSkip } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -154710,7 +154793,8 @@ function storeCallSummary(args) {
         cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
         cacheEntry.exactFlowInputKey = getFlowInputKey();
       }
-      const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+      const curTopInLoop = !!(ctx && ctx.step && ctx.step.inLoopBlock) ||
+        !!(state.callStack && state.callStack.length > 0 &&
         state.callStack[state.callStack.length - 1] &&
         state.callStack[state.callStack.length - 1].inLoop);
       const canPromoteObsOnly = !ancestorCutoffsClean && !passCacheHasCutoff &&
@@ -154719,14 +154803,14 @@ function storeCallSummary(args) {
       const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
-        if (!siteFreeCtx) cacheEntry.requiredSiteCtx = siteContextSuffix(state, true);
+        if (!siteFreeCtx) cacheEntry.requiredSiteCtx = calleeSiteContextKey(state, calleeFn.id, cacheEntry.calledFns);
         if (!allocFreeWalk) cacheEntry.requiredTopInLoop = curTopInLoop;
       } else if (isPassCacheStore) {
         cacheEntry.passMeta = {
           hitList: passCacheHitList,
           ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns, calleeRecFpUsedFns),
           calledFns: cacheEntry.calledFns,
-          siteCtxSuffix: siteFreeCtx ? null : siteContextSuffix(state, true),
+          siteCtxSuffix: siteFreeCtx ? null : calleeSiteContextKey(state, calleeFn.id, cacheEntry.calledFns),
           forInKey: forInKeyFree ? undefined : activeForInKey,
           topInLoop: allocFreeWalk ? null : curTopInLoop,
           ancPass1Cutoff: deferredOwnRecFixpoint,
@@ -155323,7 +155407,7 @@ function storeCallSummary(args) {
                 cutoffHeadSpecs,
               };
               if (needSiteKey) {
-                if (cacheEntry.requiredSiteCtx == null) stPatch.requiredSiteCtx = siteContextSuffix(state, true);
+                if (cacheEntry.requiredSiteCtx == null) stPatch.requiredSiteCtx = calleeSiteContextKey(state, calleeFn.id, cacheEntry.calledFns);
                 if (cacheEntry.requiredTopInLoop == null && !allocFreeWalk) stPatch.requiredTopInLoop = curTopInLoop;
               }
               const stEntry = Object.assign({}, cacheEntry, stPatch);
@@ -161139,31 +161223,40 @@ function createGetPropOpaque(deps, hooks) {
           v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
         }
         if (resultFormula) v = D.withFormula(v, resultFormula);
-        if (instr.propName === 'childNodes' || instr.propName === 'children' ||
-            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
-            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') {
+        const isDownwardChildProp =
+          instr.propName === 'childNodes' || instr.propName === 'children' ||
+          instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+          instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild';
+        const isSiblingProp =
+          instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
+          instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling';
+        if (isDownwardChildProp || isSiblingProp) {
           let subDh = null;
           let detachedChildCell = null;
           if (obj.domCell) {
-            if (isTrackedDomSubtreeCell(obj.domCell)) {
-              subDh = readTrackedDomSubtreeHtml(state, obj);
+            if (isDownwardChildProp && obj.domCell.startsWith('cel:')) {
+              if (isTrackedDomSubtreeCell(obj.domCell)) {
+                subDh = readTrackedDomSubtreeHtml(state, obj);
+              }
               const tc = D.overlayGetStruct(state.heap, obj.domCell);
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
                 detachedChildCell = 'celchild:' + obj.domCell;
               }
             } else if (obj.domCell.startsWith('celchild:')) {
-              subDh = readTrackedDomSubtreeHtml(state, obj);
+              if (isDownwardChildProp) subDh = readTrackedDomSubtreeHtml(state, obj);
               const rootId = obj.domCell.startsWith('celchild:cel:')
                 ? obj.domCell.slice('celchild:'.length)
                 : obj.domCell;
               const rtc = D.overlayGetStruct(state.heap, rootId);
-              if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc))) {
+              const selfC = rootId !== obj.domCell ? D.overlayGetStruct(state.heap, obj.domCell) : rtc;
+              if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc)) &&
+                  !(selfC && selfC.meta && selfC.meta.attachedToDoc)) {
                 detachedChildCell = obj.domCell;
               }
             }
-          } else if (obj.domHtml) {
+          } else if (isDownwardChildProp && obj.domHtml) {
             subDh = obj.domHtml;
-          } else if (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') {
+          } else if (isDownwardChildProp && (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment')) {
             subDh = D.EMPTY_DOM_HTML;
           }
           if (subDh) {
@@ -161202,6 +161295,7 @@ function createGetPropOpaque(deps, hooks) {
             o.domCell === 'dom:Document.head' ||
             o.domCell === 'dom:Document.documentElement' ||
             o.domCell === 'celchild:detached' ||
+            o.domCell === 'celchild:clone' ||
             o.domCell.startsWith('dom:getElementById(') ||
             o.domCell.startsWith('dom:querySelector(') ||
             (o.domCell.startsWith('cel:') && !o.domCell.startsWith('cel:ext:')) ||
@@ -161240,18 +161334,9 @@ function createGetPropOpaque(deps, hooks) {
         }
         if (!extDocAdopted && !v.domCell && (
             instr.propName === 'parentElement' || instr.propName === 'offsetParent' ||
-            instr.propName === 'host' ||
-            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
-            instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
-            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
-            instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
-            instr.propName === 'childNodes' || instr.propName === 'children')) {
+            instr.propName === 'host' || isDownwardChildProp || isSiblingProp)) {
           const fromMainDoc = isMainDocNode(obj) ||
-            (obj.domCell === 'dom:global:document' && (
-              instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
-              instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
-              instr.propName === 'childNodes' || instr.propName === 'children'
-            ));
+            (obj.domCell === 'dom:global:document' && isDownwardChildProp);
           if (fromMainDoc) {
             v = Object.freeze(Object.assign({}, v, { domMainDoc: true }));
           }

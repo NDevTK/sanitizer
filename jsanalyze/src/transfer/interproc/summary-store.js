@@ -9,7 +9,7 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
-const { siteContextSuffix } = require('../primitives.js');
+const { calleeSiteContextKey } = require('../primitives.js');
 const { profilerRecordSummaryStore, profilerRecordSummaryStoreSkip } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -1055,7 +1055,8 @@ function storeCallSummary(args) {
         cacheEntry.exactFlowTaintEnabled = ctx.taintEnabled !== false;
         cacheEntry.exactFlowInputKey = getFlowInputKey();
       }
-      const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+      const curTopInLoop = !!(ctx && ctx.step && ctx.step.inLoopBlock) ||
+        !!(state.callStack && state.callStack.length > 0 &&
         state.callStack[state.callStack.length - 1] &&
         state.callStack[state.callStack.length - 1].inLoop);
       const canPromoteObsOnly = !ancestorCutoffsClean && !passCacheHasCutoff &&
@@ -1064,14 +1065,14 @@ function storeCallSummary(args) {
       const isPassCacheStore = !ancestorCutoffsClean && !canPromoteObsOnly && !!passCacheStoreRf;
       if (canPromoteObsOnly) {
         cacheEntry.obsReplayList = passCacheHitList;
-        if (!siteFreeCtx) cacheEntry.requiredSiteCtx = siteContextSuffix(state, true);
+        if (!siteFreeCtx) cacheEntry.requiredSiteCtx = calleeSiteContextKey(state, calleeFn.id, cacheEntry.calledFns);
         if (!allocFreeWalk) cacheEntry.requiredTopInLoop = curTopInLoop;
       } else if (isPassCacheStore) {
         cacheEntry.passMeta = {
           hitList: passCacheHitList,
           ancFrameSigs: buildAncFrameSigsMap(ctx, state.callStack, calleeCalledFns, calleeRootHeapUsedFns, calleeRecFpUsedFns),
           calledFns: cacheEntry.calledFns,
-          siteCtxSuffix: siteFreeCtx ? null : siteContextSuffix(state, true),
+          siteCtxSuffix: siteFreeCtx ? null : calleeSiteContextKey(state, calleeFn.id, cacheEntry.calledFns),
           forInKey: forInKeyFree ? undefined : activeForInKey,
           topInLoop: allocFreeWalk ? null : curTopInLoop,
           ancPass1Cutoff: deferredOwnRecFixpoint,
@@ -1668,7 +1669,7 @@ function storeCallSummary(args) {
                 cutoffHeadSpecs,
               };
               if (needSiteKey) {
-                if (cacheEntry.requiredSiteCtx == null) stPatch.requiredSiteCtx = siteContextSuffix(state, true);
+                if (cacheEntry.requiredSiteCtx == null) stPatch.requiredSiteCtx = calleeSiteContextKey(state, calleeFn.id, cacheEntry.calledFns);
                 if (cacheEntry.requiredTopInLoop == null && !allocFreeWalk) stPatch.requiredTopInLoop = curTopInLoop;
               }
               const stEntry = Object.assign({}, cacheEntry, stPatch);

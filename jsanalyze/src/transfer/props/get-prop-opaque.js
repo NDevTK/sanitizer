@@ -634,31 +634,40 @@ function createGetPropOpaque(deps, hooks) {
           v = D.withSanitizedFor(v, TF.closeAtom([TF.U_PREFIX + 'W']));
         }
         if (resultFormula) v = D.withFormula(v, resultFormula);
-        if (instr.propName === 'childNodes' || instr.propName === 'children' ||
-            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
-            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild') {
+        const isDownwardChildProp =
+          instr.propName === 'childNodes' || instr.propName === 'children' ||
+          instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
+          instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild';
+        const isSiblingProp =
+          instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
+          instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling';
+        if (isDownwardChildProp || isSiblingProp) {
           let subDh = null;
           let detachedChildCell = null;
           if (obj.domCell) {
-            if (isTrackedDomSubtreeCell(obj.domCell)) {
-              subDh = readTrackedDomSubtreeHtml(state, obj);
+            if (isDownwardChildProp && obj.domCell.startsWith('cel:')) {
+              if (isTrackedDomSubtreeCell(obj.domCell)) {
+                subDh = readTrackedDomSubtreeHtml(state, obj);
+              }
               const tc = D.overlayGetStruct(state.heap, obj.domCell);
               if (!(tc && tc.meta && (tc.meta.hasForeignChild || tc.meta.attachedToDoc))) {
                 detachedChildCell = 'celchild:' + obj.domCell;
               }
             } else if (obj.domCell.startsWith('celchild:')) {
-              subDh = readTrackedDomSubtreeHtml(state, obj);
+              if (isDownwardChildProp) subDh = readTrackedDomSubtreeHtml(state, obj);
               const rootId = obj.domCell.startsWith('celchild:cel:')
                 ? obj.domCell.slice('celchild:'.length)
                 : obj.domCell;
               const rtc = D.overlayGetStruct(state.heap, rootId);
-              if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc))) {
+              const selfC = rootId !== obj.domCell ? D.overlayGetStruct(state.heap, obj.domCell) : rtc;
+              if (!(rtc && rtc.meta && (rtc.meta.hasForeignChild || rtc.meta.attachedToDoc)) &&
+                  !(selfC && selfC.meta && selfC.meta.attachedToDoc)) {
                 detachedChildCell = obj.domCell;
               }
             }
-          } else if (obj.domHtml) {
+          } else if (isDownwardChildProp && obj.domHtml) {
             subDh = obj.domHtml;
-          } else if (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment') {
+          } else if (isDownwardChildProp && (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment')) {
             subDh = D.EMPTY_DOM_HTML;
           }
           if (subDh) {
@@ -697,6 +706,7 @@ function createGetPropOpaque(deps, hooks) {
             o.domCell === 'dom:Document.head' ||
             o.domCell === 'dom:Document.documentElement' ||
             o.domCell === 'celchild:detached' ||
+            o.domCell === 'celchild:clone' ||
             o.domCell.startsWith('dom:getElementById(') ||
             o.domCell.startsWith('dom:querySelector(') ||
             (o.domCell.startsWith('cel:') && !o.domCell.startsWith('cel:ext:')) ||
@@ -735,18 +745,9 @@ function createGetPropOpaque(deps, hooks) {
         }
         if (!extDocAdopted && !v.domCell && (
             instr.propName === 'parentElement' || instr.propName === 'offsetParent' ||
-            instr.propName === 'host' ||
-            instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
-            instr.propName === 'nextSibling' || instr.propName === 'previousSibling' ||
-            instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
-            instr.propName === 'nextElementSibling' || instr.propName === 'previousElementSibling' ||
-            instr.propName === 'childNodes' || instr.propName === 'children')) {
+            instr.propName === 'host' || isDownwardChildProp || isSiblingProp)) {
           const fromMainDoc = isMainDocNode(obj) ||
-            (obj.domCell === 'dom:global:document' && (
-              instr.propName === 'firstChild' || instr.propName === 'lastChild' ||
-              instr.propName === 'firstElementChild' || instr.propName === 'lastElementChild' ||
-              instr.propName === 'childNodes' || instr.propName === 'children'
-            ));
+            (obj.domCell === 'dom:global:document' && isDownwardChildProp);
           if (fromMainDoc) {
             v = Object.freeze(Object.assign({}, v, { domMainDoc: true }));
           }

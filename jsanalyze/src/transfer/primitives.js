@@ -692,6 +692,67 @@ function siteContextSuffix(state, includeRoot) {
   return cs;
 }
 
+// Compute the exact subset of the caller's `state.callStack` that `siteObjId` /
+// `currentEnvCellId` inside `calleeFn` (or any transitive callee in `calledFns`)
+// can observe once `calleeFrame` is pushed: `inCallback`, `rootCs`, `parentCs`
+// (caller's top frame only when non-recursive and not in-loop), `allowDeep`,
+// `isRecursive`, and non-opaque recursion depths of `calleeFnId`/`calledFns`.
+// Excludes irrelevant caller fields (`callerGrandparent`, `callerThisVal`,
+// in-loop caller site IDs) that previously caused spurious `siteCtxDiff` misses.
+function calleeSiteContextKey(state, calleeFnId, calledFns) {
+  if (!state || !state.callStack || state.callStack.length === 0) return '';
+  const cs = state.callStack;
+  const len = cs.length;
+  let inCallback = false;
+  let rootCs = null;
+  let allowDeep = true;
+  let isRec = false;
+  let recDepthMap = null;
+  for (let i = 0; i < len; i++) {
+    const f = cs[i];
+    if (!f) continue;
+    if (allowDeep && ((f.hasOpaqueArg && (f.isRecursive || f.inLoop)) ||
+        (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit)))) {
+      allowDeep = false;
+    }
+    if (!inCallback && f.callSiteId != null) {
+      if (String(f.callSiteId).startsWith('cb:')) {
+        inCallback = true;
+      } else if (rootCs === null && !f.isRecursive) {
+        rootCs = f.callSiteId;
+      }
+    }
+    if (f.funcId) {
+      if (f.funcId === calleeFnId) isRec = true;
+      if (!inCallback && (f.funcId === calleeFnId || (calledFns && calledFns.has(f.funcId)))) {
+        if (!recDepthMap) recDepthMap = new Map();
+        const cur = recDepthMap.get(f.funcId);
+        if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
+          recDepthMap.set(f.funcId, -1);
+        } else if (cur !== -1) {
+          recDepthMap.set(f.funcId, (cur || 0) + 1);
+        }
+      }
+    }
+  }
+  if (inCallback) return (allowDeep ? 'cb|1' : 'cb|0') + (isRec ? '|R' : '');
+  const callerTop = cs[len - 1];
+  const parentCs = (!isRec && callerTop && !callerTop.isRecursive && !callerTop.inLoop &&
+    callerTop.callSiteId != null && !String(callerTop.callSiteId).startsWith('cb:'))
+    ? callerTop.callSiteId : null;
+  let key = (rootCs !== null ? ('r' + rootCs) : '') +
+    (parentCs !== null && parentCs !== rootCs ? ('|p' + parentCs) : '') +
+    (allowDeep ? '|1' : '|0') +
+    (isRec ? '|R' : '');
+  if (recDepthMap && recDepthMap.size > 0) {
+    const keys = Array.from(recDepthMap.keys()).sort();
+    for (let i = 0; i < keys.length; i++) {
+      key += '|' + keys[i] + ':' + recDepthMap.get(keys[i]);
+    }
+  }
+  return key;
+}
+
 function currentEnvCellId(state, fnId, ctx) {
   if (ctx && ctx.epochs) {
     ctx.epochs.siteAlloc = (ctx.epochs.siteAlloc || 0) + 1;
@@ -1722,7 +1783,7 @@ module.exports = {
   iteratedElementTypeForValue,
   raiseGeneratorThrow,
   getCapturedSlotKeySet,
-  siteContextSuffix,
+  calleeSiteContextKey,
   currentEnvCellId,
   callStackAllowsDeepPeerSlots,
   stackHasObjId,

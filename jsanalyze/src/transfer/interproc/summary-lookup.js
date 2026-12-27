@@ -9,7 +9,7 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { REASONS } = require('../../assumptions.js');
-const { noteArrayLengthShrunk, siteContextSuffix, findHeapCellMentioningObjId } = require('../primitives.js');
+const { noteArrayLengthShrunk, calleeSiteContextKey, findHeapCellMentioningObjId } = require('../primitives.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerNeedsMissDetail, describeCellDiffForProfile } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -64,7 +64,7 @@ function lookupCallSummary(args) {
         }
         return false;
       }
-      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== siteContextSuffix(state, true)) {
+      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== calleeSiteContextKey(state, calleeFn.id, e.calledFns)) {
         if (trackMiss) {
           lastGuardReason = 'siteCtxDiff';
           if (needGuardDetail) lastGuardDetail = 'siteCtx:' + e.requiredSiteCtx;
@@ -72,7 +72,8 @@ function lookupCallSummary(args) {
         return false;
       }
       if (e.requiredTopInLoop != null) {
-        const curTopInLoop = !!(state.callStack && state.callStack.length > 0 &&
+        const curTopInLoop = !!(ctx && ctx.step && ctx.step.inLoopBlock) ||
+          !!(state.callStack && state.callStack.length > 0 &&
           state.callStack[state.callStack.length - 1] &&
           state.callStack[state.callStack.length - 1].inLoop);
         if (e.requiredTopInLoop !== curTopInLoop) {
@@ -927,9 +928,9 @@ function lookupCallSummary(args) {
       // every ancestor frame whose funcId was invoked during the cached walk.
       if (!cacheHit && state.callStack && state.callStack.length > 0) {
         let activeRfSet = null;
-        let curSiteCtxSuffix = null;
         let curAncPass1Cutoff = null;
-        const curTopInLoop = !!(state.callStack[state.callStack.length - 1] &&
+        const curTopInLoop = !!(ctx && ctx.step && ctx.step.inLoopBlock) ||
+          !!(state.callStack[state.callStack.length - 1] &&
           state.callStack[state.callStack.length - 1].inLoop);
         const findLiveRf = (h) => {
           for (let ai = 0; ai < state.callStack.length; ai++) {
@@ -1004,8 +1005,7 @@ function lookupCallSummary(args) {
             }
           }
           if (pm.siteCtxSuffix !== null) {
-            if (curSiteCtxSuffix === null) curSiteCtxSuffix = siteContextSuffix(state, true);
-            if (pm.siteCtxSuffix !== curSiteCtxSuffix) {
+            if (pm.siteCtxSuffix !== calleeSiteContextKey(state, calleeFn.id, pm.calledFns)) {
               if (needPassDetail) lastPassFailDetail = 'siteCtxSuffix';
               return false;
             }

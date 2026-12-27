@@ -770,7 +770,7 @@ function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
     mk === 'domChildCleared' || mk === 'domSubtreeChildren' ||
     (isArr && mk === 'writer') ||
-    (isSummaryAcc && mk.startsWith('key:'))
+    (isSummaryAcc && (mk.startsWith('key:') || mk === 'namedKey'))
   );
 }
 
@@ -1234,11 +1234,33 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     return true;
   };
+  const isUntaintedPendingBuiltinErrOrBot = (v) => {
+    if (!v || v.kind === V.BOTTOM) return true;
+    const vs = v.kind === V.DISJUNCT && Array.isArray(v.variants) ? v.variants : [v];
+    for (let i = 0; i < vs.length; i++) {
+      const u = vs[i];
+      if (!u || u.kind === V.BOTTOM) continue;
+      if (u.kind !== V.OPAQUE || u.formula || u.domCell || u.entityId || u.globalName || u.boundCall) return false;
+      if (u.labels && u.labels.size > 0) return false;
+      if (u.sanitizedFor && u.sanitizedFor.size > 0) return false;
+      const tn = u.typeName;
+      if (tn !== 'TypeError' && tn !== 'RangeError' && tn !== 'ReferenceError' &&
+          tn !== 'SyntaxError' && tn !== 'URIError' && tn !== 'Error') {
+        return false;
+      }
+    }
+    return true;
+  };
   if (exThrows !== inThrows) {
     const pa = exThrows.pending || bottom();
     const pb = inThrows.pending || bottom();
     if (pa !== pb && !valueEquivalentForMerge(pa, pb)) {
-      if (!recordMetaDiff(true, pa, pb)) return reject('throwsPending', diffReg ? diffReg.key : null, pa, pb);
+      if (!exThrows.definite && !inThrows.definite &&
+          isUntaintedPendingBuiltinErrOrBot(pa) && isUntaintedPendingBuiltinErrOrBot(pb)) {
+        diffPending = true;
+      } else if (!recordMetaDiff(true, pa, pb)) {
+        return reject('throwsPending', diffReg ? diffReg.key : null, pa, pb);
+      }
     }
     if (exThrows.definite !== inThrows.definite) {
       if (!samePath) return reject('throwsDefinitePath', null);
@@ -1570,7 +1592,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       const ok = trieForEachDiff(ha, hb, (k, ca, cb) => {
         if (ca === cb) return true;
         const isDom = isDomCellKey(k);
-        const isSummaryAccumulator = (k === 'dom:__untracked_writes__');
+        const isSummaryAccumulator = (k === 'dom:__untracked_writes__' || k === 'dom:__attrsDirty');
         const isTrackedCelCell = typeof k === 'string' && k.startsWith('cel:');
         const isBuiltinOrGlobalMetaCell = !isSummaryAccumulator && (
           k.startsWith('builtin:') || k.startsWith('dom:global:') || k.startsWith('dom:bound:')
