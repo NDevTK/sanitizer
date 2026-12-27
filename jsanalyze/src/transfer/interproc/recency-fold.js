@@ -729,11 +729,13 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
       ctx.opaque.jsonEscapedObjIds.add(baseId);
       ctx.opaque.jsonEscapedObjIds.delete(rid);
       if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.delete(rid);
+      ctx.opaque.jsonEscapedVer++;
     }
     if (ctx.opaque && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(rid)) {
       ctx.opaque.jsonOrProtoEscapedObjIds.add(baseId);
       ctx.opaque.jsonOrProtoEscapedObjIds.delete(rid);
       if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.delete(rid);
+      ctx.opaque.jsonOrProtoEscapedVer++;
     }
     if (ctx.frame && ctx.frame.deadGcObjIds && ctx.frame.deadGcObjIds.has(rid)) {
       ctx.frame.deadGcObjIds.delete(rid);
@@ -924,11 +926,13 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
     ctx.opaque.jsonEscapedObjIds.add(baseId);
     ctx.opaque.jsonEscapedObjIds.delete(recentId);
     if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.delete(recentId);
+    ctx.opaque.jsonEscapedVer++;
   }
   if (ctx.opaque && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(recentId)) {
     ctx.opaque.jsonOrProtoEscapedObjIds.add(baseId);
     ctx.opaque.jsonOrProtoEscapedObjIds.delete(recentId);
     if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.delete(recentId);
+    ctx.opaque.jsonOrProtoEscapedVer++;
   }
   if (ctx.frame && ctx.frame.deadGcObjIds && ctx.frame.deadGcObjIds.has(recentId)) {
     ctx.frame.deadGcObjIds.delete(recentId);

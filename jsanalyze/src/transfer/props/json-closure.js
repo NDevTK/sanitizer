@@ -113,7 +113,12 @@ function valueCanIntroduceCustomProto(state, val, _seenOids, forToStringTag, dia
   return false;
 }
 
-function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _seenVals, _verifiedCellMap) {
+const _pureTrieCellOk = new WeakMap();
+const _protoTrieCellOk = new WeakMap();
+const _pureLeafCellOk = new WeakSet();
+const _protoLeafCellOk = new WeakSet();
+
+function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _seenVals, _verifiedCellMap, _trieOkSet) {
   if (!val || val.kind === D.V.BOTTOM) return true;
   if (val.kind === D.V.CONCRETE) {
     if (val.value !== null && (typeof val.value === 'object' || typeof val.value === 'function' ||
@@ -144,6 +149,15 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _see
     }
     if (diag) diag.reason = 'opaque:' + (val.typeName || '?') + (val.jsonOrProto ? ':JP' : '');
     return false;
+  }
+  // Cycle-safe top-level trie-node cell memoization when caller does not need
+  // the full reachable `_seenOids` set or heap `_readLog` recording.
+  const isTopAutoMemo = !_seenOids && !_trieOkSet && !diag && state && state.heap &&
+    !state.heap._readLog && state.heap._trie && (!state.heap.own || state.heap.own.size === 0);
+  let trieOkSet = _trieOkSet || null;
+  if (isTopAutoMemo) {
+    const cacheMap = allowProtoFn ? _protoTrieCellOk : _pureTrieCellOk;
+    trieOkSet = cacheMap.get(state.heap._trie) || null;
   }
   let seenVals = _seenVals || null;
   if (val.kind === D.V.DISJUNCT) {
@@ -221,9 +235,16 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _see
         if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
         return false;
       }
-      if (_verifiedCellMap && _verifiedCellMap.get(vv.objId) === vc) {
+      const leafOkSet = allowProtoFn ? _protoLeafCellOk : _pureLeafCellOk;
+      if ((_verifiedCellMap && _verifiedCellMap.get(vv.objId) === vc) ||
+          (trieOkSet && trieOkSet.has(vc)) ||
+          leafOkSet.has(vc)) {
+        if (!allowProtoFn && state && state.heap && state.heap._readLog) {
+          D.noteAuxMetaRead(state.heap, vv.objId, D.AUX_META_HAS_NON_WRITABLE);
+        }
         continue;
       }
+      const seenBeforeCell = seen.size;
       const okKind = vc.kind === 'Object' || vc.kind === 'object' || vc.kind === 'Array' ||
         (allowProtoFn && (vc.kind === 'String' || vc.kind === 'Number' || vc.kind === 'Boolean'));
       if (!okKind) {
@@ -248,12 +269,12 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _see
       }
       const po = D.cellMeta(vc, 'protoOpaque');
       if (vc.protoUnknown) {
-        if (!po || po.kind === D.V.BOTTOM || !valueStaysInJsonClosure(state, po, allowProtoFn, seen, diag, seenVals, _verifiedCellMap)) {
+        if (!po || po.kind === D.V.BOTTOM || !valueStaysInJsonClosure(state, po, allowProtoFn, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
           if (diag) diag.reason = vv.objId + '.protoOpaque->' + (diag.reason || 'unbounded');
           if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
           return false;
         }
-      } else if (po && po.kind !== D.V.BOTTOM && !valueStaysInJsonClosure(state, po, allowProtoFn, seen, diag, seenVals, _verifiedCellMap)) {
+      } else if (po && po.kind !== D.V.BOTTOM && !valueStaysInJsonClosure(state, po, allowProtoFn, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
         if (diag) diag.reason = vv.objId + '.protoOpaque->' + (diag.reason || '?');
         if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
         return false;
@@ -269,6 +290,7 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _see
       if (vc.setters && Object.keys(vc.setters).length > 0) { if (diag) diag.reason = vv.objId + '.setters'; if (val.kind === D.V.DISJUNCT) seenVals.delete(val); return false; }
       if (vc.symbolGetters && Object.keys(vc.symbolGetters).length > 0) { if (diag) diag.reason = vv.objId + '.symbolGetters'; if (val.kind === D.V.DISJUNCT) seenVals.delete(val); return false; }
       if (vc.symbolSetters && Object.keys(vc.symbolSetters).length > 0) { if (diag) diag.reason = vv.objId + '.symbolSetters'; if (val.kind === D.V.DISJUNCT) seenVals.delete(val); return false; }
+      if (D.cellMeta(vc, 'hasAccessor')) { if (diag) diag.reason = vv.objId + '.hasAccessor'; if (val.kind === D.V.DISJUNCT) seenVals.delete(val); return false; }
       if (D.cellMeta(vc, 'anySymbol')) { if (diag) diag.reason = vv.objId + '.anySymbol'; if (val.kind === D.V.DISJUNCT) seenVals.delete(val); return false; }
       if (vc.symbols) {
         const sks = Object.keys(vc.symbols);
@@ -281,7 +303,7 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _see
               if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
               return false;
             }
-            if (!valueStaysInJsonClosure(state, vc.symbols[sk], true, seen, diag, seenVals, _verifiedCellMap)) {
+            if (!valueStaysInJsonClosure(state, vc.symbols[sk], true, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
               if (diag) diag.reason = vv.objId + '.symbol[' + sk + ']->' + (diag.reason || '?');
               if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
               return false;
@@ -295,36 +317,52 @@ function valueStaysInJsonClosure(state, val, allowProtoFn, _seenOids, diag, _see
         if (p === null || p === 'builtin:Object.prototype' || p === 'builtin:Array.prototype') continue;
         if (allowProtoFn && (p === 'builtin:Function.prototype' || p === 'builtin:String.prototype' ||
             p === 'builtin:Number.prototype' || p === 'builtin:Boolean.prototype')) continue;
-        if (typeof p !== 'string' || !valueStaysInJsonClosure(state, D.objectRef(p, null, null), allowProtoFn, seen, diag, seenVals, _verifiedCellMap)) {
+        if (typeof p !== 'string' || !valueStaysInJsonClosure(state, D.objectRef(p, null, null), allowProtoFn, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
           if (diag) diag.reason = vv.objId + '.proto(' + String(p) + ')->' + (diag.reason || '?');
           if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
           return false;
         }
       }
-      if (D.cellMeta(vc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'any'), allowProtoFn, seen, diag, seenVals, _verifiedCellMap)) {
+      if (D.cellMeta(vc, 'any') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'any'), allowProtoFn, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
         if (diag) diag.reason = vv.objId + '.any->' + (diag.reason || '?');
         if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
         return false;
       }
-      if (D.cellMeta(vc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'computedWrite'), allowProtoFn, seen, diag, seenVals, _verifiedCellMap)) {
+      if (D.cellMeta(vc, 'computedWrite') && !valueStaysInJsonClosure(state, D.cellMeta(vc, 'computedWrite'), allowProtoFn, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
         if (diag) diag.reason = vv.objId + '.cw->' + (diag.reason || '?');
         if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
         return false;
       }
       if (vc.fields) {
         for (const fk in vc.fields) {
-          if (!valueStaysInJsonClosure(state, vc.fields[fk], allowProtoFn, seen, diag, seenVals, _verifiedCellMap)) {
+          if (!valueStaysInJsonClosure(state, vc.fields[fk], allowProtoFn, seen, diag, seenVals, _verifiedCellMap, trieOkSet)) {
             if (diag) diag.reason = vv.objId + '.field[' + fk + ']->' + (diag.reason || '?');
             if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
             return false;
           }
         }
       }
+      if (seen.size === seenBeforeCell && Object.isFrozen(vc)) {
+        leafOkSet.add(vc);
+        if (!allowProtoFn) _protoLeafCellOk.add(vc);
+      }
       continue;
     }
     if (diag) diag.reason = 'kind:' + vv.kind;
     if (val.kind === D.V.DISJUNCT) seenVals.delete(val);
     return false;
+  }
+  if (isTopAutoMemo && seen && seen.size > 0) {
+    const cacheMap = allowProtoFn ? _protoTrieCellOk : _pureTrieCellOk;
+    let okSet = cacheMap.get(state.heap._trie);
+    if (!okSet) {
+      okSet = new WeakSet();
+      cacheMap.set(state.heap._trie, okSet);
+    }
+    for (const oid of seen) {
+      const c = D.overlayGetRaw(state.heap, oid);
+      if (c) okSet.add(c);
+    }
   }
   return true;
 }
@@ -402,6 +440,7 @@ function registerJsonEscapedObjs(ctx, state, seen, pure) {
   const idSet = pure ? ctx.opaque.jsonEscapedObjIds : ctx.opaque.jsonOrProtoEscapedObjIds;
   const lastMap = pure ? ctx.opaque.jsonEscapedLastCell : ctx.opaque.jsonOrProtoEscapedLastCell;
   if (!idSet || !lastMap) return;
+  const prevSize = idSet.size;
   for (const oid of seen) {
     if (typeof oid !== 'string' || oid.startsWith('builtin:')) continue;
     idSet.add(oid);
@@ -409,6 +448,10 @@ function registerJsonEscapedObjs(ctx, state, seen, pure) {
       const c = D.overlayGetRaw(state.heap, oid);
       if (c) lastMap.set(oid, c);
     }
+  }
+  if (idSet.size !== prevSize) {
+    if (pure) ctx.opaque.jsonEscapedVer++;
+    else ctx.opaque.jsonOrProtoEscapedVer++;
   }
 }
 
@@ -422,15 +465,26 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
   // Global invariant checks must not log spurious read-log dependencies on
   // untouched escaped cells into the active callee's summary footprint.
   const rawHeap = D.overlayWithoutReadLog(state.heap);
+  const baseTrie = rawHeap._trie || null;
+  const ownMap = rawHeap.own;
+  const hasOwn = !!(ownMap && ownMap.size > 0);
+  const pureTrieOk = !!(checkPure && baseTrie && ctx.opaque.verifiedPureTries &&
+    ctx.opaque.verifiedPureTries.get(baseTrie) === ctx.opaque.jsonEscapedVer);
+  const protoTrieOk = !!(checkProto && baseTrie && ctx.opaque.verifiedProtoTries &&
+    ctx.opaque.verifiedProtoTries.get(baseTrie) === ctx.opaque.jsonOrProtoEscapedVer);
+  // Fast path: immutable HAMT root already verified at current escaped-set
+  // version and overlay has no pending local writes.
+  if ((!checkPure || (pureTrieOk && !hasOwn)) && (!checkProto || (protoTrieOk && !hasOwn))) {
+    return;
+  }
   const rawState = rawHeap === state.heap ? state : { heap: rawHeap };
   const mkDiag = () => (ctx.profiler ? { reason: null } : null);
-  if (checkPure) {
+  if (checkPure && !(pureTrieOk && !hasOwn)) {
     const lastMap = ctx.opaque.jsonEscapedLastCell;
-    const verifiedPureOk = new Set();
-    const verifiedPureVals = new Set();
-    for (const oid of Array.from(pureSet)) {
-      const cur = D.overlayGetRaw(rawHeap, oid);
-      if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
+    let verifiedPureOk = null;
+    let verifiedPureVals = null;
+    const checkOnePure = (oid, cur) => {
+      if (!cur || (lastMap && lastMap.get(oid) === cur)) return;
       if (!ctx.opaque.metaMutated) {
         const d = mkDiag();
         if (cellViolatesOpaqueMeta(rawState, cur, d)) {
@@ -445,12 +499,16 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueToStringTagMutated', loc, oid, null, 'json-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
         }
       }
-      if (!ctx.opaque.jsonPropMutated && !verifiedPureOk.has(oid)) {
+      if (!ctx.opaque.jsonPropMutated && !(verifiedPureOk && verifiedPureOk.has(oid))) {
+        if (!verifiedPureOk) verifiedPureOk = new Set();
+        if (!verifiedPureVals) verifiedPureVals = new Set();
         const newlySeen = new Set(verifiedPureOk);
         const d = mkDiag();
         if (valueStaysInJsonClosure(rawState, D.objectRef(oid, null, null), false, newlySeen, d, verifiedPureVals, lastMap)) {
           const syncProto = !ctx.opaque.jsonOrProtoMutated && !!protoSet;
           const protoLastMap = syncProto ? ctx.opaque.jsonOrProtoEscapedLastCell : null;
+          const prevPureSz = pureSet.size;
+          const prevProtoSz = protoSet ? protoSet.size : 0;
           for (const okId of newlySeen) {
             if (!verifiedPureOk.has(okId)) {
               verifiedPureOk.add(okId);
@@ -465,21 +523,35 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
               }
             }
           }
+          if (pureSet.size !== prevPureSz) ctx.opaque.jsonEscapedVer++;
+          if (protoSet && protoSet.size !== prevProtoSz) ctx.opaque.jsonOrProtoEscapedVer++;
         } else {
           ctx.opaque.jsonPropMutated = true;
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, oid, null, 'json-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
         }
       }
       if (lastMap) lastMap.set(oid, cur);
+    };
+    if (pureTrieOk) {
+      // Base HAMT trie is verified; only intra-block mutations to escaped cells can differ.
+      for (const [oid, cur] of ownMap) {
+        if (pureSet.has(oid)) checkOnePure(oid, cur);
+      }
+    } else {
+      for (const oid of pureSet) {
+        checkOnePure(oid, D.overlayGetRaw(rawHeap, oid));
+      }
+      if (!hasOwn && baseTrie && ctx.opaque.verifiedPureTries) {
+        ctx.opaque.verifiedPureTries.set(baseTrie, ctx.opaque.jsonEscapedVer);
+      }
     }
   }
-  if (checkProto) {
+  if (checkProto && !(protoTrieOk && !hasOwn)) {
     const lastMap = ctx.opaque.jsonOrProtoEscapedLastCell;
-    const verifiedProtoOk = new Set();
-    const verifiedProtoVals = new Set();
-    for (const oid of Array.from(protoSet)) {
-      const cur = D.overlayGetRaw(rawHeap, oid);
-      if (!cur || (lastMap && lastMap.get(oid) === cur)) continue;
+    let verifiedProtoOk = null;
+    let verifiedProtoVals = null;
+    const checkOneProto = (oid, cur) => {
+      if (!cur || (lastMap && lastMap.get(oid) === cur)) return;
       if (!ctx.opaque.metaMutated) {
         const d = mkDiag();
         if (cellViolatesOpaqueMeta(rawState, cur, d)) {
@@ -499,10 +571,13 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
         ctx.opaque.jsonOrProtoExoticWritten = true;
         if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoExoticWritten', loc, oid, null, 'json-or-proto-escaped-cell');
       }
-      if (!ctx.opaque.jsonOrProtoMutated && !verifiedProtoOk.has(oid)) {
+      if (!ctx.opaque.jsonOrProtoMutated && !(verifiedProtoOk && verifiedProtoOk.has(oid))) {
+        if (!verifiedProtoOk) verifiedProtoOk = new Set();
+        if (!verifiedProtoVals) verifiedProtoVals = new Set();
         const newlySeen = new Set(verifiedProtoOk);
         const d = mkDiag();
         if (valueStaysInJsonClosure(rawState, D.objectRef(oid, null, null), true, newlySeen, d, verifiedProtoVals, lastMap)) {
+          const prevProtoSz = protoSet.size;
           for (const okId of newlySeen) {
             if (!verifiedProtoOk.has(okId)) {
               verifiedProtoOk.add(okId);
@@ -515,23 +590,62 @@ function verifyJsonEscapedHeapCells(ctx, state, loc) {
               }
             }
           }
+          if (protoSet.size !== prevProtoSz) ctx.opaque.jsonOrProtoEscapedVer++;
         } else {
           ctx.opaque.jsonOrProtoMutated = true;
           if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, oid, null, 'json-or-proto-escaped-cell' + (d && d.reason ? ' (' + d.reason + ')' : ''));
         }
       }
       if (lastMap) lastMap.set(oid, cur);
+    };
+    if (protoTrieOk) {
+      for (const [oid, cur] of ownMap) {
+        if (protoSet.has(oid)) checkOneProto(oid, cur);
+      }
+    } else {
+      for (const oid of protoSet) {
+        checkOneProto(oid, D.overlayGetRaw(rawHeap, oid));
+      }
+      if (!hasOwn && baseTrie && ctx.opaque.verifiedProtoTries) {
+        ctx.opaque.verifiedProtoTries.set(baseTrie, ctx.opaque.jsonOrProtoEscapedVer);
+      }
     }
   }
 }
 
 const _protoJsonClosureCache = new WeakMap();
+const _protoJsonClosureTrieCache = new WeakMap();
 function protoCellStaysInJsonClosure(state, pid, enumOnly, allowProtoFn) {
   const h = state && state.heap;
   if (!h) return true;
   const pc = D.overlayGet(h, pid);
   if (!pc) return true;
   const ck = pid + '|' + (enumOnly ? '1' : '0') + '|' + (allowProtoFn ? '1' : '0');
+  const rawH = D.overlayWithoutReadLog(h);
+  const baseTrie = rawH && rawH._trie ? rawH._trie : null;
+  const hasOwn = !!(rawH && rawH.own && rawH.own.size > 0);
+  if (baseTrie) {
+    const byTrie = _protoJsonClosureTrieCache.get(baseTrie);
+    if (byTrie) {
+      const thit = byTrie.get(ck);
+      if (thit !== undefined) {
+        let valid = true;
+        if (hasOwn) {
+          const ids = thit.readIds;
+          for (let i = 0; i < ids.length; i++) {
+            if (rawH.own.has(ids[i])) { valid = false; break; }
+          }
+        }
+        if (valid) {
+          if (h._readLog) {
+            const ids = thit.readIds;
+            for (let i = 0; i < ids.length; i++) D.overlayMarkFullRead(h, ids[i]);
+          }
+          return thit.ok;
+        }
+      }
+    }
+  }
   let byCk = _protoJsonClosureCache.get(pc);
   if (byCk) {
     const hit = byCk.get(ck);
@@ -604,6 +718,22 @@ function protoCellStaysInJsonClosure(state, pid, enumOnly, allowProtoFn) {
     readCells[rci++] = D.overlayGetRaw(h, rid);
   }
   byCk.set(ck, { ok, readIds, readCells });
+  if (baseTrie) {
+    let anyInOwn = false;
+    if (hasOwn) {
+      for (let i = 0; i < readIds.length; i++) {
+        if (rawH.own.has(readIds[i])) { anyInOwn = true; break; }
+      }
+    }
+    if (!anyInOwn) {
+      let byTrie = _protoJsonClosureTrieCache.get(baseTrie);
+      if (!byTrie) {
+        byTrie = new Map();
+        _protoJsonClosureTrieCache.set(baseTrie, byTrie);
+      }
+      byTrie.set(ck, { ok, readIds });
+    }
+  }
   return ok;
 }
 
@@ -795,6 +925,7 @@ function valueMayContainExoticStringProto(state, rootVal, diag) {
       seenOids.add(cur.objId);
       const vc = state && state.heap ? D.overlayGetRaw(state.heap, cur.objId) : null;
       if (!vc || vc.isDomCell) { if (diag) diag.reason = cur.objId + ':' + (!vc ? 'missing' : 'domCell'); return true; }
+      if (_pureLeafCellOk.has(vc)) continue;
       if (vc.kind === 'String' || vc.kind === 'Proxy' ||
           vc.frozen || vc.sealed || vc.nonExtensible || vc.nonWritable ||
           (vc.nonWritableFields && vc.nonWritableFields.size > 0) ||
@@ -887,32 +1018,65 @@ function noteOpaquePropWrite(ctx, state, val, loc, targetVal, keyVal) {
     ctx.opaque.jsonPropCallableWritten = true;
     if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropCallableWritten', loc, targetVal, keyVal, val);
   }
-  if (!ctx.opaque.jsonOrProtoExoticWritten) {
-    const ed = ctx.profiler ? { reason: null } : null;
-    if (valueMayContainExoticStringProto(rawState, val, ed)) {
-      ctx.opaque.jsonOrProtoExoticWritten = true;
-      if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoExoticWritten', loc, targetVal, keyVal, (ed && ed.reason) || val);
-    }
-  }
-  if (ctx.opaque.jsonPropMutated && ctx.opaque.jsonOrProtoMutated) return;
+  const cleanTrie = (rawHeap && rawHeap._trie && (!rawHeap.own || rawHeap.own.size === 0)) ? rawHeap._trie : null;
   let purePassed = false;
   if (tgtMayBeJson && !ctx.opaque.jsonPropMutated) {
     const seenPure = new Set();
-    if (valueStaysInJsonClosure(rawState, val, false, seenPure, null, null, ctx.opaque.jsonEscapedLastCell)) {
+    const pureTrieOk = (cleanTrie && ctx.opaque.verifiedEscapedPureCells)
+      ? (ctx.opaque.verifiedEscapedPureCells.get(cleanTrie) || null)
+      : null;
+    if (valueStaysInJsonClosure(rawState, val, false, seenPure, null, null, ctx.opaque.jsonEscapedLastCell, pureTrieOk)) {
       purePassed = true;
       registerJsonEscapedObjs(ctx, rawState, seenPure, true);
+      if (cleanTrie && ctx.opaque.verifiedEscapedPureCells && seenPure.size > 0) {
+        let s = pureTrieOk;
+        if (!s) { s = new WeakSet(); ctx.opaque.verifiedEscapedPureCells.set(cleanTrie, s); }
+        for (const oid of seenPure) {
+          const c = D.overlayGetRaw(rawHeap, oid);
+          if (c) s.add(c);
+        }
+      }
       if (!ctx.opaque.jsonOrProtoMutated) {
         registerJsonEscapedObjs(ctx, rawState, seenPure, false);
+        if (cleanTrie && ctx.opaque.verifiedEscapedProtoCells && seenPure.size > 0) {
+          let s = ctx.opaque.verifiedEscapedProtoCells.get(cleanTrie);
+          if (!s) { s = new WeakSet(); ctx.opaque.verifiedEscapedProtoCells.set(cleanTrie, s); }
+          for (const oid of seenPure) {
+            const c = D.overlayGetRaw(rawHeap, oid);
+            if (c) s.add(c);
+          }
+        }
       }
     } else {
       ctx.opaque.jsonPropMutated = true;
       if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropMutated', loc, targetVal, keyVal, val);
     }
   }
+  // Pure JSON closure strictly excludes String/Function/Proxy/non-writable/accessor
+  // cells and String.prototype/Function.prototype, so `purePassed` guarantees
+  // `!valueMayContainExoticStringProto`.
+  if (!purePassed && !ctx.opaque.jsonOrProtoExoticWritten) {
+    const ed = ctx.profiler ? { reason: null } : null;
+    if (valueMayContainExoticStringProto(rawState, val, ed)) {
+      ctx.opaque.jsonOrProtoExoticWritten = true;
+      if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoExoticWritten', loc, targetVal, keyVal, (ed && ed.reason) || val);
+    }
+  }
   if (!purePassed && !ctx.opaque.jsonOrProtoMutated) {
     const seenProto = new Set();
-    if (valueStaysInJsonClosure(rawState, val, true, seenProto, null, null, ctx.opaque.jsonOrProtoEscapedLastCell)) {
+    const protoTrieOk = (cleanTrie && ctx.opaque.verifiedEscapedProtoCells)
+      ? (ctx.opaque.verifiedEscapedProtoCells.get(cleanTrie) || null)
+      : null;
+    if (valueStaysInJsonClosure(rawState, val, true, seenProto, null, null, ctx.opaque.jsonOrProtoEscapedLastCell, protoTrieOk)) {
       registerJsonEscapedObjs(ctx, rawState, seenProto, false);
+      if (cleanTrie && ctx.opaque.verifiedEscapedProtoCells && seenProto.size > 0) {
+        let s = protoTrieOk;
+        if (!s) { s = new WeakSet(); ctx.opaque.verifiedEscapedProtoCells.set(cleanTrie, s); }
+        for (const oid of seenProto) {
+          const c = D.overlayGetRaw(rawHeap, oid);
+          if (c) s.add(c);
+        }
+      }
     } else {
       ctx.opaque.jsonOrProtoMutated = true;
       if (ctx.profiler) profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonOrProtoMutated', loc, targetVal, keyVal, val);

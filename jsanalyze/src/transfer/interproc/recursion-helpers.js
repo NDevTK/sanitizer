@@ -13,10 +13,17 @@ const { createRecPassObs, mergeRecPassObs } = require('./rec-obs-widen.js');
 
 function stackAllocMask(cs, bid, heap) {
   if (!cs || cs.length === 0) return 0;
-  if (!stackHasObjId(cs, bid, heap)) return 0;
-  const maxSlots = callStackAllowsDeepPeerSlots(cs) ? 3 : 1;
+  const inLoopSite = typeof bid === 'string' && bid.charCodeAt(0) === 1;
+  const rawId = inLoopSite ? bid.slice(1) : bid;
+  const top = cs[cs.length - 1];
+  const inAnyLoop = !!(inLoopSite || (top && top.inLoop));
+  const allowDeep = callStackAllowsDeepPeerSlots(cs, inLoopSite);
+  if (inAnyLoop && !allowDeep) return 0;
+  const effHeap = allowDeep ? heap : null;
+  if (!stackHasObjId(cs, rawId, effHeap)) return 0;
+  const maxSlots = allowDeep ? 3 : 1;
   for (let slot = 1; slot <= maxSlots; slot++) {
-    if (!stackHasObjId(cs, bid + '~' + slot, heap)) return slot;
+    if (!stackHasObjId(cs, rawId + '~' + slot, effHeap)) return slot;
   }
   return maxSlots + 1;
 }
@@ -671,8 +678,10 @@ function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   if (!snap.opaqueJsonOrProtoExoticWritten) ctx.opaque.jsonOrProtoExoticWritten = false;
   truncateCollectionToSize(ctx.opaque.jsonEscapedObjIds, snap.jsonEscapedSize);
   if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.clear();
+  ctx.opaque.jsonEscapedVer++;
   truncateCollectionToSize(ctx.opaque.jsonOrProtoEscapedObjIds, snap.jsonOrProtoEscapedSize);
   if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.clear();
+  ctx.opaque.jsonOrProtoEscapedVer++;
   if (!preserveSideOutputs) {
     if (ctx.profiler && ctx.profiler.opaqueCallMeta) {
       truncateCollectionToSize(ctx.profiler.opaqueCallMeta, snap.opaqueCallMetaSize);

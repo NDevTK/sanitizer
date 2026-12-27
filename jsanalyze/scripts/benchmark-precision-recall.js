@@ -2409,6 +2409,43 @@ const CORPUS_CASES = [
       return hit ? null : 'app.js did not invoke ini.parse (vacuous)';
     },
   },
+  // 21. Node CJS minimist 1.2.5 vs 1.2.6 — CVE-2021-44906 (prototype pollution via constructor.prototype)
+  {
+    id: 'cve-node-minimist-1.2.5-vuln',
+    mode: 'node-cjs',
+    pkgName: 'minimist',
+    bundle: 'cve-ab/minimist-1.2.5.js',
+    appJs: 'const minimist = require("minimist"); const cp = require("node:child_process"); minimist(process.argv.slice(2)); const probe = {}; if (probe.a && probe.a.b) cp.execSync(probe.a.b);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 45000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via minimist 1.2.5 prototype pollution (CVE-2021-44906)';
+    },
+  },
+  {
+    id: 'cve-node-minimist-1.2.6-patch',
+    mode: 'node-cjs',
+    pkgName: 'minimist',
+    bundle: 'cve-ab/minimist-1.2.6.js',
+    appJs: 'const minimist = require("minimist"); const cp = require("node:child_process"); minimist(process.argv.slice(2)); const probe = {}; if (probe.a && probe.a.b) cp.execSync(probe.a.b);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'minimist');
+      const guarded = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/minimist/index.js' &&
+        c.callee && c.callee.calleeName === 'isConstructorOrProto'
+      );
+      return (hit && guarded) ? null : 'app.js did not invoke minimist with isConstructorOrProto guard (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2855,6 +2892,34 @@ const CORPUS_ORACLE_PAIRS = [
       const p = runPair(this.bundles[1]);
       if (v.polluted !== 'PWNED') return 'ini 1.3.5 did not trigger CVE-2020-7788 in V8';
       if (p.polluted !== null) return 'ini 1.3.7 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-minimist',
+    bundles: ['cve-ab/minimist-1.2.5.js', 'cve-ab/minimist-1.2.6.js'],
+    run(cacheDir) {
+      const runCase = (bundlePath, argv, probeExpr) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports(${JSON.stringify(argv)});
+          (${probeExpr}) || null;
+        `, ctx, { timeout: 3000 });
+      };
+      const vectors = [
+        { name: 'nested Object.prototype', argv: ['--constructor.prototype.a.b', 'PWNED'], probe: '({}).a && ({}).a.b' },
+        { name: 'Boolean.prototype', argv: ['--x', '--x.constructor.prototype.polluted', 'PWNED'], probe: '(true).polluted' },
+        { name: 'Function.prototype', argv: ['--constructor.constructor.prototype.polluted', 'PWNED'], probe: '(function(){}).polluted' },
+      ];
+      for (const vec of vectors) {
+        const v = runCase(this.bundles[0], vec.argv, vec.probe);
+        const p = runCase(this.bundles[1], vec.argv, vec.probe);
+        if (v !== 'PWNED') return 'minimist 1.2.5 did not trigger CVE-2021-44906 (' + vec.name + ') in V8';
+        if (p !== null) return 'minimist 1.2.6 unexpectedly polluted (' + vec.name + ') in V8';
+      }
       return null;
     },
   },

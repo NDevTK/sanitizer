@@ -338,6 +338,39 @@ function plainDataObjectRefsMergeable(va, vb, heapA, heapB, ctrlProps, typeDB) {
   return true;
 }
 
+function sameObjRefSigSet(va, vb) {
+  const extract = (root) => {
+    const sigs = new Set();
+    const stk = [root];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || cur.kind === V.BOTTOM) continue;
+      if (cur.kind === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let i = 0; i < cur.variants.length; i++) stk.push(cur.variants[i]);
+        continue;
+      }
+      if (cur.kind === V.CLOSURE) return null;
+      if (cur.kind === V.OPAQUE && (cur.domCell || cur._promiseBox)) return null;
+      if (cur.kind !== V.OBJECT) continue;
+      if (!cur.objId || typeof cur.objId !== 'string') return null;
+      const lbl = cur.labels && cur.labels.size > 0 ? Array.from(cur.labels).sort().join(',') : '';
+      const san = cur.sanitizedFor && cur.sanitizedFor.size > 0 ? Array.from(cur.sanitizedFor).sort().join(',') : '';
+      const ipk = cur.implicitProtoKey || '';
+      const vid = cur.valId || '';
+      sigs.add(cur.objId + '|' + lbl + '|' + san + '|' + ipk + '|' + vid);
+    }
+    return sigs.size > 0 ? sigs : null;
+  };
+  const sa = extract(va);
+  if (!sa) return false;
+  const sb = extract(vb);
+  if (!sb || sa.size !== sb.size) return false;
+  for (const s of sa) {
+    if (!sb.has(s)) return false;
+  }
+  return true;
+}
+
 function summarizeMergeVal(v) {
   if (!v) return 'null';
   if (v.kind === V.BOTTOM) return 'bot';
@@ -723,9 +756,15 @@ function sameExactFormula(va, vb) {
   return checkAll(va) && checkAll(vb);
 }
 
+function cellKindsMatch(ka, kb) {
+  if (ka === kb) return true;
+  return (ka === 'Object' || ka === 'object') && (kb === 'Object' || kb === 'object');
+}
+
 function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
   return (
     mk === 'computedWrite' || mk === 'computedWriteKey' ||
+    mk === 'cwSpecialTracked' || mk === 'cwProto' || mk === 'cwCtor' || mk === 'cwPrototype' ||
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
@@ -1021,7 +1060,11 @@ function tryMergeVariantStates(existing, incoming, opts) {
     if (hasCallabilityConflict(va, vb, typeDB)) return false;
     if (hasSpecialProtoKeyConflict(va, vb)) return false;
     if (hasPathConstrainedFormula(va, existing.path, incoming.path) ||
-        hasPathConstrainedFormula(vb, existing.path, incoming.path)) return false;
+        hasPathConstrainedFormula(vb, existing.path, incoming.path)) {
+      if (!sameTopFormula(va, vb)) return false;
+      const joinedF = join(va, vb);
+      if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+    }
     if (isUntypedOpaqueAndFalsyOneOfPair(va, vb)) {
       return true;
     }
@@ -1038,10 +1081,12 @@ function tryMergeVariantStates(existing, incoming, opts) {
       const aLeB = leq(va, vb);
       if (aLeB || leq(vb, va)) {
         const big = aLeB ? vb : va;
-        if (big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
+        if ((big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
             !big.domCell && !big.boundCall && !big._promiseBox &&
             !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
-            truthiness(big) === null) {
+            truthiness(big) === null) ||
+            (big.kind === V.INTERVAL && (!Number.isFinite(big.lo) || !Number.isFinite(big.hi)) &&
+            truthiness(va) === truthiness(vb))) {
           return true;
         }
       }
@@ -1075,6 +1120,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       }
     }
     if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
+      if (samePath && (leq(va, vb) || leq(vb, va))) return true;
       return homogeneousPlainObjMergeable(regKey, va, vb);
     }
     return true;
@@ -1217,7 +1263,11 @@ function tryMergeVariantStates(existing, incoming, opts) {
       }
     }
     const allowSingleReadObj = !!(samePath && singleUseReadRegs && singleUseReadRegs.has(diffReg.key));
-    if (!allowSingleReadObj && hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb) &&
+    const allowSamePathSubObj = !!(samePath &&
+      labelsEqual(diffReg.va, diffReg.vb) &&
+      sanitizedForEqual(diffReg.va && diffReg.va.sanitizedFor, diffReg.vb && diffReg.vb.sanitizedFor) &&
+      (leq(diffReg.va, diffReg.vb) || leq(diffReg.vb, diffReg.va)));
+    if (!allowSingleReadObj && !allowSamePathSubObj && hasObjectRefRec(diffReg.va) && hasObjectRefRec(diffReg.vb) &&
         !homogeneousPlainObjMergeable(diffReg.key, diffReg.va, diffReg.vb, true)) {
       return reject('regObjectRef', diffReg.key, diffReg.va, diffReg.vb);
     }
@@ -1407,6 +1457,11 @@ function tryMergeVariantStates(existing, incoming, opts) {
         if (hasA !== hasB) return false;
         return valueEquivalentForMerge(va, vb);
       }
+      if (mk === 'cwSpecialTracked' && hasA !== hasB) {
+        const missingSideHasUnboundedCw = (hasA && Object.prototype.hasOwnProperty.call(b, 'computedWrite')) ||
+          (hasB && Object.prototype.hasOwnProperty.call(a, 'computedWrite'));
+        if (missingSideHasUnboundedCw) return false;
+      }
       if (valueEquivalentForMerge(va, vb)) return true;
       const isKeyMeta = mk === 'computedWriteKey' || (isSummaryAcc && mk.startsWith('key:'));
       if (hasFormulaRec(va) || hasFormulaRec(vb)) {
@@ -1427,7 +1482,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
       }
       if (hasClosureRec(va) && hasClosureRec(vb)) return false;
       if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
-        if (!(samePath && (leq(va, vb) || leq(vb, va))) &&
+        if (!(samePath && (leq(va, vb) || leq(vb, va) ||
+              (!hasCallabilityConflict(va, vb, typeDB) && sameObjRefSigSet(va, vb)))) &&
             !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps)) {
           return false;
         }
@@ -1442,7 +1498,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
+          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'cwSpecialTracked' &&
+          mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
           mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
@@ -1503,7 +1560,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           if (!ca) ca = emptyCell;
           if (!cb) cb = emptyCell;
         }
-        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell && !isTrackedCelCell) || !ca || !cb || ca.kind !== cb.kind || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
+        if ((isDom && !isSummaryAccumulator && !isBuiltinOrGlobalMetaCell && !isTrackedCelCell) || !ca || !cb || !cellKindsMatch(ca.kind, cb.kind) || ca.typeName !== cb.typeName || !cellProtosEqual(ca, cb)) {
           return failOrDeadCell(k, ca, cb);
         }
         if (!setsEq(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) {
@@ -1915,7 +1972,35 @@ function tryMergeVariantStates(existing, incoming, opts) {
     const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, null) ||
       !dynIdxLeq(existing.dynIdx, incoming.dynIdx, null);
     if (dynDiffers) {
-      if (totalDiffs >= 1 || pcA !== pcB) return reject('dynIdxDiff', null);
+      let allowMultiDyn = false;
+      if (totalDiffs >= 1 && samePath && canMultiMerge() &&
+          sameDynIdxKeys(joinedD, existing.dynIdx)) {
+        allowMultiDyn = true;
+        for (const dk in existing.dynIdx) {
+          const ea = existing.dynIdx[dk];
+          const eb = incoming.dynIdx[dk];
+          if (ea === eb) continue;
+          const ej = joinedD[dk];
+          if (!ej) { allowMultiDyn = false; break; }
+          if (ej.specialOnly) continue;
+          if (!ea.val || !eb.val) { allowMultiDyn = false; break; }
+          if (hasCallabilityConflict(ea.val, eb.val, typeDB) ||
+              hasSpecialProtoKeyConflict(ea.val, eb.val) ||
+              !labelsEqual(ea.val, eb.val) ||
+              !sanitizedForEqual(ea.val.sanitizedFor, eb.val.sanitizedFor) ||
+              (hasClosureRec(ea.val) && hasClosureRec(eb.val)) ||
+              hasPathConstrainedFormula(ea.val, existing.path, incoming.path) ||
+              hasPathConstrainedFormula(eb.val, existing.path, incoming.path) ||
+              (hasObjectRefRec(ea.val) && hasObjectRefRec(eb.val) &&
+                !(leq(ea.val, eb.val) || leq(eb.val, ea.val)) &&
+                !sameObjRefSigSet(ea.val, eb.val) &&
+                !plainDataObjectRefsMergeable(ea.val, eb.val, existing.heap, incoming.heap, ctrlProps, typeDB))) {
+            allowMultiDyn = false;
+            break;
+          }
+        }
+      }
+      if ((totalDiffs >= 1 && !allowMultiDyn) || pcA !== pcB) return reject('dynIdxDiff', null);
       mergedDynIdx = joinedD;
       dynChanged = true;
     }
@@ -2306,7 +2391,7 @@ function cellPreservesOpaqueTypes(ca, cb) {
   return ok;
 }
 
-function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pathKnownEqual) {
+function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pathKnownEqual, allowFormulaDrop) {
   if (!pathKnownEqual && smaller.path !== bigger.path) {
     if (!smaller.path || !bigger.path) return false;
     const astA = SMT.astOf(smaller.path);
@@ -2315,7 +2400,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   }
   if (!throwsSubsume(bigger.throws, smaller.throws, db, ignoreAssumptions)) return false;
   if (!epochLeq(smaller.mutationEpoch, bigger.mutationEpoch)) return false;
-  if (!dynIdxLeq(smaller.dynIdx, bigger.dynIdx, db, ignoreAssumptions)) return false;
+  if (!dynIdxLeq(smaller.dynIdx, bigger.dynIdx, db, ignoreAssumptions, smaller)) return false;
   if (!denseRelLeq(smaller.denseRel, bigger.denseRel, smaller)) return false;
   let alphaCtx = null;
   const getAlphaCtx = () => {
@@ -2327,6 +2412,12 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
       alphaCtx = { fwd: new Map(), rev: new Map(), pathSyms };
     }
     return alphaCtx;
+  };
+  const formulaOkForSub = (va, vb) => {
+    if (!hasFormulaRec(va)) return true;
+    if (valuePreservesSymFormula(va, vb, getAlphaCtx())) return true;
+    if (!allowFormulaDrop || hasFormulaRec(vb)) return false;
+    return !hasPathConstrainedFormula(va, bigger.path, null);
   };
   if (smaller.regs !== bigger.regs && liveRegs && liveRegs.size > 0) {
     const ta = overlayToTrie(smaller.regs);
@@ -2340,7 +2431,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
           if (va === vb) return true;
           if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
           if (!valuePreservesOpaqueTypes(va, vb)) return false;
-          if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+          if (!formulaOkForSub(va, vb)) return false;
           return true;
         });
         if (!okRegs) return false;
@@ -2351,7 +2442,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
           if (va === vb) continue;
           if (!leq(va, vb, db, null, ignoreAssumptions)) return false;
           if (!valuePreservesOpaqueTypes(va, vb)) return false;
-          if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+          if (!formulaOkForSub(va, vb)) return false;
         }
       }
     }
@@ -2363,7 +2454,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
       const okHeap = trieForEachDiff(ha, hb, (k, ca, cb) => {
         if (!ca || ca === cb) return true;
         if (!cb) return false;
-        if (ca.kind && cb.kind && ca.kind !== cb.kind) return false;
+        if (ca.kind && cb.kind && !cellKindsMatch(ca.kind, cb.kind)) return false;
         if (cb.typeName && ca.typeName !== cb.typeName) return false;
         if (!objectCellLeq(ca, cb, db, ignoreAssumptions)) return false;
         if (!cellPreservesOpaqueTypes(ca, cb)) return false;
@@ -2379,7 +2470,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
               const va = ma[f] || bottom();
               const vb = (mb && mb[f]) || bottom();
               if (va === vb || (va === lastA && vb === lastB)) continue;
-              if (hasFormulaRec(va) && !valuePreservesSymFormula(va, vb, getAlphaCtx())) return false;
+              if (!formulaOkForSub(va, vb)) return false;
               lastA = va;
               lastB = vb;
             }
@@ -2429,6 +2520,15 @@ function scoreVariantSimilarity(a, b, liveRegs) {
   const ta = overlayToTrie(a.regs);
   const tb = overlayToTrie(b.regs);
   if (ta === tb) return liveRegs.size * 4;
+  const scoreDiffPair = (va, vb) => {
+    if (hasSpecialProtoKeyConflict(va, vb)) return -200;
+    let delta = 0;
+    if (!labelsEqual(va, vb)) delta -= 16;
+    if (va && vb && va.kind === vb.kind) {
+      delta += (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 1;
+    }
+    return delta;
+  };
   if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
     let score = liveRegs.size * 4;
     trieForEachDiff(ta, tb, (rName, rawA, rawB) => {
@@ -2436,11 +2536,7 @@ function scoreVariantSimilarity(a, b, liveRegs) {
       const va = rawA || bottom();
       const vb = rawB || bottom();
       if (va === vb) return true;
-      if (va && vb && va.kind === vb.kind) {
-        score -= (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 3;
-      } else {
-        score -= 4;
-      }
+      score += scoreDiffPair(va, vb) - 4;
       return true;
     });
     return score;
@@ -2450,9 +2546,7 @@ function scoreVariantSimilarity(a, b, liveRegs) {
     const va = trieGet(ta, rName) || bottom();
     const vb = trieGet(tb, rName) || bottom();
     if (va === vb) score += 4;
-    else if (va && vb && va.kind === vb.kind) {
-      score += (va.kind === V.CONCRETE && typeof va.value === typeof vb.value) ? 2 : 1;
-    }
+    else score += scoreDiffPair(va, vb);
   }
   return score;
 }

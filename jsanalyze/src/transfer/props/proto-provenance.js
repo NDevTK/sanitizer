@@ -161,16 +161,34 @@ function inferProtoKeyPaths(targetObjId, targetVariant) {
   return Array.from(byKey.values());
 }
 
-function valueHasObjectRef(v) {
-  if (!v || v.kind === D.V.BOTTOM) return false;
-  if (v.kind === D.V.OBJECT || v.kind === D.V.CLOSURE || v.boundCall) return true;
+const CARRIER_USER_OBJ    = 1;
+const CARRIER_BUILTIN_OBJ = 2;
+const CARRIER_CLOSURE     = 4;
+const CARRIER_BOUND_CALL  = 8;
+
+function valueCarrierMask(v) {
+  if (!v || v.kind === D.V.BOTTOM) return 0;
+  if (v.kind === D.V.OBJECT) {
+    return (typeof v.objId === 'string' && v.objId.startsWith('builtin:')) ? CARRIER_BUILTIN_OBJ : CARRIER_USER_OBJ;
+  }
+  if (v.kind === D.V.CLOSURE) return CARRIER_CLOSURE;
+  if (v.kind === D.V.BOUND_METHOD || v.boundCall) return CARRIER_BOUND_CALL;
   if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    let m = 0;
     for (let i = 0; i < v.variants.length; i++) {
       const vv = v.variants[i];
-      if (vv && (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.boundCall)) return true;
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.OBJECT) {
+        m |= (typeof vv.objId === 'string' && vv.objId.startsWith('builtin:')) ? CARRIER_BUILTIN_OBJ : CARRIER_USER_OBJ;
+      } else if (vv.kind === D.V.CLOSURE) {
+        m |= CARRIER_CLOSURE;
+      } else if (vv.kind === D.V.BOUND_METHOD || vv.boundCall) {
+        m |= CARRIER_BOUND_CALL;
+      }
     }
+    return m;
   }
-  return false;
+  return 0;
 }
 
 // Record provenance whenever a tainted value or object/array container write
@@ -180,8 +198,8 @@ function valueHasObjectRef(v) {
 function recordProtoPollutionWrite(ctx, targetObjId, targetVariant, propName, keyVal, val, loc) {
   if (!ctx || typeof targetObjId !== 'string' || !targetObjId.startsWith('builtin:')) return;
   const hasDirectLabels = !!(val && val.labels && val.labels.size > 0);
-  const hasObjRef = !!(val && valueHasObjectRef(val));
-  if (!hasDirectLabels && !hasObjRef) return;
+  const objMask = val ? valueCarrierMask(val) : 0;
+  if (!hasDirectLabels && objMask === 0) return;
   if (!ctx.tamper.protoWrites) ctx.tamper.protoWrites = new Map();
   let list = ctx.tamper.protoWrites.get(targetObjId);
   if (!list) {
@@ -206,8 +224,8 @@ function recordProtoPollutionWrite(ctx, targetObjId, targetVariant, propName, ke
       const prevSize = existing.valLabels.size;
       for (let li = 0; li < valLabels.length; li++) existing.valLabels.add(valLabels[li]);
       let mutated = existing.valLabels.size !== prevSize;
-      if (hasObjRef && !existing.hasObjWrite) {
-        existing.hasObjWrite = true;
+      if ((existing.objMask | objMask) !== existing.objMask) {
+        existing.objMask |= objMask;
         mutated = true;
       }
       if (!kpInfo.keyCoercedNonString && existing.keyCoercedNonString) {
@@ -225,7 +243,7 @@ function recordProtoPollutionWrite(ctx, targetObjId, targetVariant, propName, ke
         writeKeySymbol,
         writeLoc: loc || null,
         valLabels: new Set(valLabels),
-        hasObjWrite: hasObjRef,
+        objMask,
       });
       list._ver = (list._ver || 0) + 1;
     }
@@ -239,8 +257,8 @@ function recordProtoPollutionWrite(ctx, targetObjId, targetVariant, propName, ke
 function tagProtoPollutionRead(ctx, val, protoObjId, propName, loc) {
   if (!ctx || !ctx.tamper.protoWrites || !val || val.kind === D.V.BOTTOM) return val;
   const hasDirectLabels = !!(val.labels && val.labels.size > 0);
-  const hasObjRef = valueHasObjectRef(val);
-  if (!hasDirectLabels && !hasObjRef) return val;
+  const valMask = valueCarrierMask(val);
+  if (!hasDirectLabels && valMask === 0) return val;
   if (typeof protoObjId !== 'string' || !protoObjId.startsWith('builtin:')) return val;
   const writes = ctx.tamper.protoWrites.get(protoObjId);
   if (!writes || writes.length === 0) return val;
@@ -251,7 +269,7 @@ function tagProtoPollutionRead(ctx, val, protoObjId, propName, loc) {
       : Array.from(val.labels).sort().join('\x01'));
   const locKey = loc ? ((loc.file || '') + ':' + (loc.pos != null ? loc.pos : '')) : '';
   const ver = writes._ver || 0;
-  const cacheKey = protoObjId + '\0' + (readProp || '') + '\0' + locKey + '\0' + ver + '\0' + labelSig + '\0' + (hasObjRef ? '1' : '0');
+  const cacheKey = protoObjId + '\0' + (readProp || '') + '\0' + locKey + '\0' + ver + '\0' + labelSig + '\0' + valMask;
   let cache = ctx.tamper.protoReadCache;
   if (!cache) {
     cache = new Map();
@@ -262,26 +280,45 @@ function tagProtoPollutionRead(ctx, val, protoObjId, propName, loc) {
   let entry = cache.get(cacheKey);
   if (entry === undefined) {
     const steps = [];
+    const stepIdxByKey = new Map();
     for (let i = 0; i < writes.length; i++) {
       const w = writes[i];
       if (w.writeProp !== null && readProp !== null && w.writeProp !== readProp) continue;
-      let matched = !!(hasObjRef && w.hasObjWrite);
+      let matched = (valMask & w.objMask) !== 0;
       if (!matched && hasDirectLabels) {
         for (const l of val.labels) {
           if (w.valLabels.has(l)) { matched = true; break; }
         }
       }
       if (!matched) continue;
+      const stepProp = readProp || w.writeProp || null;
+      const stepKey = 'pp|' + w.target + '|' + (stepProp || '') + '|' + w.keyPath.join('.') + '|' + (w.writeKeySymbol || '');
+      const prevIdx = stepIdxByKey.get(stepKey);
+      if (prevIdx !== undefined) {
+        if (steps[prevIdx].keyCoercedNonString && !w.keyCoercedNonString) {
+          steps[prevIdx] = Object.freeze({
+            kind: 'prototype-pollution',
+            target: w.target,
+            property: stepProp,
+            keyPath: w.keyPath,
+            writeLoc: w.writeLoc || null,
+            readLoc: loc || null,
+            writeKeySymbol: w.writeKeySymbol || null,
+          });
+        }
+        continue;
+      }
       const step = {
         kind: 'prototype-pollution',
         target: w.target,
-        property: readProp || w.writeProp || null,
+        property: stepProp,
         keyPath: w.keyPath,
         writeLoc: w.writeLoc || null,
         readLoc: loc || null,
         writeKeySymbol: w.writeKeySymbol || null,
       };
       if (w.keyCoercedNonString) step.keyCoercedNonString = true;
+      stepIdxByKey.set(stepKey, steps.length);
       steps.push(Object.freeze(step));
     }
     entry = steps.length > 0

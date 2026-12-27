@@ -20,6 +20,54 @@ const BOUNDS = require('../bounds.js');
 //     iteration-count differences at the lattice level so loops terminate.
 //   * Otherwise the newcomer is appended (or coalesced once a bucket reaches
 //     `BOUNDS.MAX_BLOCK_VARIANTS`) and `added` is true.
+const _pathConjunctsMemo = new WeakMap();
+
+function pathConjunctsOf(p) {
+  if (!p) return null;
+  const hit = _pathConjunctsMemo.get(p);
+  if (hit !== undefined) return hit;
+  const ast = SMT.astOf(p);
+  if (!ast) return null;
+  const items = [];
+  const stk = [ast];
+  while (stk.length > 0) {
+    const cur = stk.pop();
+    if (!cur) continue;
+    if (cur.op === 'and' && Array.isArray(cur.args)) {
+      for (let i = cur.args.length - 1; i >= 0; i--) stk.push(cur.args[i]);
+    } else {
+      items.push({ ast: cur, hash: SMT.astHash(cur) });
+    }
+  }
+  if (Object.isFrozen(p)) _pathConjunctsMemo.set(p, items);
+  return items;
+}
+
+// Syntactic entailment `stronger ⇒ weaker`: true iff `weaker` is unconditionally
+// true (`null`), identical to `stronger`, or every top-level `and` conjunct of
+// `weaker` appears syntactically in `stronger`. Never crosses incompatible paths.
+function pathImplies(stronger, weaker) {
+  if (stronger === weaker) return true;
+  if (!weaker) return !(stronger && stronger.incompatible);
+  if (!stronger) return false;
+  if (!!stronger.incompatible !== !!weaker.incompatible) return false;
+  const wc = pathConjunctsOf(weaker);
+  const sc = pathConjunctsOf(stronger);
+  if (!wc || !sc || sc.length < wc.length) return false;
+  for (let wi = 0; wi < wc.length; wi++) {
+    const wItem = wc[wi];
+    let matched = false;
+    for (let si = 0; si < sc.length; si++) {
+      if (sc[si].hash === wItem.hash && SMT.astEquals(sc[si].ast, wItem.ast)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 function readShrinkMeasure(state, cand, trackRead) {
   if (!state || !cand) return null;
   if (cand.kind === 'reg') {
@@ -34,6 +82,55 @@ function readShrinkMeasure(state, cand, trackRead) {
     return (v && v.kind === D.V.CONCRETE && typeof v.value === 'string') ? v.value.length : null;
   }
   return null;
+}
+
+function mergeWidenGen(gA, gB) {
+  if (!gA || !gB) return null;
+  if (gA === gB) return gA;
+  let out = null;
+  let sameAsA = true;
+  let sameAsB = true;
+  let aCount = 0;
+  let outCount = 0;
+  for (const k in gA) {
+    aCount++;
+    if (Object.prototype.hasOwnProperty.call(gB, k)) {
+      const va = gA[k];
+      const vb = gB[k];
+      const vm = va >= vb ? va : vb;
+      if (!out) out = Object.create(null);
+      out[k] = vm;
+      outCount++;
+      if (vm !== va) sameAsA = false;
+      if (vm !== vb) sameAsB = false;
+    } else {
+      sameAsA = false;
+    }
+  }
+  if (!out) return null;
+  if (sameAsA && outCount === aCount) return gA;
+  let bCount = 0;
+  for (const k in gB) bCount++;
+  if (sameAsB && outCount === bCount) return gB;
+  return Object.freeze(out);
+}
+
+function isGenStrictlySuperseded(exGen, newGen) {
+  if (!exGen || !newGen || exGen === newGen) return false;
+  let anyGreater = false;
+  let exCount = 0;
+  let newCount = 0;
+  for (const k in newGen) {
+    newCount++;
+    if (!Object.prototype.hasOwnProperty.call(exGen, k)) return false;
+    const nv = newGen[k];
+    const ev = exGen[k];
+    if (nv < ev) return false;
+    if (nv > ev) anyGreater = true;
+  }
+  if (!anyGreater) return false;
+  for (const k in exGen) exCount++;
+  return exCount === newCount;
 }
 
 /**
@@ -69,12 +166,20 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     exactConcreteStep = null,
     bodyConcreteStep = null,
     heapReachCache = null,
+    inWidenGen = null,
+    variantGenList = null,
+    onTombstone = null,
   } = opts || {};
   let list = blockVariants.get(blockId);
   if (!list) {
     list = [];
     blockVariants.set(blockId, list);
   }
+  const tombstoneSlot = (idx) => {
+    list[idx] = null;
+    if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
+    if (onTombstone) onTombstone(idx);
+  };
   const outerExactBucketMatches = (existing, candidate, newOuterLen) => {
     if (outerShrinkCand && newOuterLen !== null) {
       if (readShrinkMeasure(existing, outerShrinkCand) !== newOuterLen) return false;
@@ -435,6 +540,22 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   // other or merge, so indexing exact concrete tuples in `list._nmBuckets`
   // (alongside `list._nmWild` for non-concrete entries) preserves 100% exact
   // semantics while avoiding O(N^2) pairwise scans.
+  if (inWidenGen && variantGenList && list.length > 0) {
+    let anySuperseded = false;
+    for (let si = 0; si < list.length; si++) {
+      if (!list[si]) continue;
+      const exG = si < variantGenList.length ? variantGenList[si] : null;
+      if (exG && isGenStrictlySuperseded(exG, inWidenGen)) {
+        tombstoneSlot(si);
+        anySuperseded = true;
+      }
+    }
+    if (anySuperseded) {
+      if (list._pathBuckets) list._pathBuckets = null;
+      if (list._nmSig !== undefined) list._nmSig = undefined;
+      if (list._widenFromBuckets) list._widenFromBuckets = null;
+    }
+  }
   let candIndices = null;
   let nmKey = null;
   let useNmIndex = false;
@@ -522,7 +643,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let newPathAst = undefined;
   let newPathHash = undefined;
   let subCandIndices = candIndices;
-  if (!candIndices && list.length >= 8) {
+  const usePathBuckets = !candIndices && list.length > BOUNDS.MAX_BLOCK_VARIANTS * 2;
+  if (usePathBuckets) {
     if (!list._pathBuckets) {
       list._pathBuckets = new Map();
       list._pathIndexedLen = 0;
@@ -550,9 +672,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   }
   const subCandLen = subCandIndices
     ? subCandIndices.length
-    : (!candIndices && list.length >= 8 ? 0 : candLen);
-  let samePathMask = 0;
-  let samePathFlags = subCandLen > 30 ? new Uint8Array(subCandLen) : null;
+    : (usePathBuckets ? 0 : candLen);
+  let newSubsumesMask = 0;
+  let newSubsumesFlags = subCandLen > 30 ? new Uint8Array(subCandLen) : null;
   for (let ci = 0; ci < subCandLen; ci++) {
     const i = subCandIndices ? subCandIndices[ci] : ci;
     const existing = list[i];
@@ -567,9 +689,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const exAst = newPathAst ? SMT.astOf(exPath) : null;
       sameP = !!(exAst && SMT.astHash(exAst) === newPathHash && SMT.astEquals(exAst, newPathAst));
     }
-    if (!sameP) continue;
-    if (samePathFlags) samePathFlags[ci] = 1;
-    else samePathMask |= (1 << ci);
+    const exCoversNewPath = sameP || (!usePathBuckets && pathImplies(newPath, exPath));
+    const newCoversExPath = sameP || (!usePathBuckets && pathImplies(exPath, newPath));
+    if (newCoversExPath) {
+      if (newSubsumesFlags) newSubsumesFlags[ci] = sameP ? 1 : 2;
+      else newSubsumesMask |= (1 << ci);
+    }
+    if (!exCoversNewPath) continue;
     if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true, true)) {
       const seen = new Set(existing.assumptionIds);
       const mergedIds = existing.assumptionIds.slice();
@@ -590,6 +716,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
         });
       }
+      if (variantGenList) {
+        variantGenList[i] = mergeWidenGen(i < variantGenList.length ? variantGenList[i] : null, inWidenGen);
+      }
       const deadPropagate = (keepDeadRegs instanceof Set) && deadMerge.changed;
       // Re-enqueue when a register in an explicit `keepDeadRegs` Set
       // (`fn.params`, `_finalSlotRegs`, `_branchPhiRefRegs`, `_finalScope`)
@@ -604,16 +733,22 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let subsumedIds = null;
   let subsumedFrom = newState._fromBlock;
   let subsumedHasRefProps = !!newState._hasRefProps;
+  let subsumedGen = inWidenGen;
   let anySubsumedTombstoned = false;
-  if (samePathFlags || samePathMask !== 0) {
+  let anySubsumedPathChanged = false;
+  if (newSubsumesFlags || newSubsumesMask !== 0) {
     for (let ci = 0; ci < subCandLen; ci++) {
-      if (samePathFlags ? !samePathFlags[ci] : ((samePathMask & (1 << ci)) === 0)) continue;
+      if (newSubsumesFlags ? !newSubsumesFlags[ci] : ((newSubsumesMask & (1 << ci)) === 0)) continue;
       const i = subCandIndices ? subCandIndices[ci] : ci;
       const existing = list[i];
       if (!existing) continue;
-      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true)) {
+      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true, inLoopBlock)) {
+        if (existing.path !== newPath) anySubsumedPathChanged = true;
         if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
         if (existing._hasRefProps) subsumedHasRefProps = true;
+        if (variantGenList) {
+          subsumedGen = mergeWidenGen(subsumedGen, i < variantGenList.length ? variantGenList[i] : null);
+        }
         if (keepDeadRegs) {
           const deadMerge = D.mergeDeadRegs(
             { regs: subsumedRegs }, existing, liveRegs, keepDeadRegs
@@ -625,19 +760,21 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (subsumedIdx < 0) {
           subsumedIdx = i;
         } else {
-          list[i] = null;
+          tombstoneSlot(i);
           anySubsumedTombstoned = true;
         }
       }
     }
   }
   if (subsumedIdx >= 0) {
+    if (anySubsumedPathChanged && list._pathBuckets) list._pathBuckets = null;
     list[subsumedIdx] = D.deriveState(newState, {
       regs: subsumedRegs,
       assumptionIds: Object.freeze(Array.from(subsumedIds)),
       _fromBlock: subsumedFrom,
       _hasRefProps: subsumedHasRefProps,
     });
+    if (variantGenList) variantGenList[subsumedIdx] = subsumedGen;
     if (anySubsumedTombstoned) pruneNmTombstones();
     if (useNmIndex && nmKey === null && list._nmWild.indexOf(subsumedIdx) < 0) {
       list._nmWild.push(subsumedIdx);
@@ -690,6 +827,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
       });
     }
+    if (variantGenList) {
+      variantGenList[i] = mergeWidenGen(i < variantGenList.length ? variantGenList[i] : null, inWidenGen);
+    }
     // When a complementary-path merge simplified `list[i].path` (e.g.
     // `(P ∧ C1 ∧ C2) ∨ (P ∧ C1 ∧ ¬C2) → P ∧ C1`), cascade against earlier
     // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
@@ -698,8 +838,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
     let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
     let anyCascaded = false;
-    if (pcChanged) {
-      if (list._pathBuckets) list._pathBuckets = null;
+    if (pcChanged || (merged.changed && candLen <= BOUNDS.MAX_BLOCK_VARIANTS)) {
+      if (pcChanged && list._pathBuckets) list._pathBuckets = null;
       let cascaded = true;
       while (cascaded) {
         cascaded = false;
@@ -713,6 +853,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           const cm = D.tryMergeVariantStates(peer, cur, cascadeMergeOpts);
           if (!cm) continue;
           const cPath = D.joinPaths(peer.path, cur.path);
+          if (cPath !== peer.path && list._pathBuckets) list._pathBuckets = null;
           const cSeen = new Set(peer.assumptionIds);
           const cIds = peer.assumptionIds.slice();
           for (const id of cur.assumptionIds) {
@@ -731,7 +872,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
             _fromBlock: cFrom,
             _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
           });
-          list[activeIdx] = null;
+          if (variantGenList) {
+            variantGenList[j] = mergeWidenGen(
+              j < variantGenList.length ? variantGenList[j] : null,
+              activeIdx < variantGenList.length ? variantGenList[activeIdx] : null
+            );
+          }
+          tombstoneSlot(activeIdx);
           activeIdx = j;
           anyChanged = true;
           anyCascaded = true;
@@ -778,7 +925,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   }
   if (capTriggered) {
     let capTargetIdx = -1;
-    let capTargetScore = -1;
+    let capTargetScore = -Infinity;
     const scanArr = capCrossBucket ? null : bucketScan;
     const scanLen = scanArr ? scanArr.length : list.length;
     for (let bi = 0; bi < scanLen; bi++) {
@@ -829,8 +976,50 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         nextState.denseRel === existing.denseRel;
       const added = pcChanged || fromCleared || deadPropagate ||
         (!sameCore && !D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true, true));
-      list[capTargetIdx] = nextState;
-      if (pcChanged && list._pathBuckets) list._pathBuckets = null;
+      let finalState = nextState;
+      let capGen = variantGenList
+        ? mergeWidenGen(capTargetIdx < variantGenList.length ? variantGenList[capTargetIdx] : null, inWidenGen)
+        : null;
+      let capPrunedAny = false;
+      if (added && scanLen <= BOUNDS.MAX_BLOCK_VARIANTS * 2) {
+        let capRegs = finalState.regs;
+        let capIds = null;
+        let capFrom = finalState._fromBlock;
+        let capRefProps = !!finalState._hasRefProps;
+        for (let bi = 0; bi < scanLen; bi++) {
+          const idx = scanArr ? scanArr[bi] : bi;
+          if (idx === capTargetIdx) continue;
+          const peer = list[idx];
+          if (!peer) continue;
+          if (!pathImplies(peer.path, finalState.path)) continue;
+          if (!D.liveStateSubsumes(finalState, peer, liveRegs, typeDB, true, true)) continue;
+          if (capFrom !== peer._fromBlock) capFrom = null;
+          if (peer._hasRefProps) capRefProps = true;
+          if (variantGenList) {
+            capGen = mergeWidenGen(capGen, idx < variantGenList.length ? variantGenList[idx] : null);
+          }
+          if (keepDeadRegs) {
+            const dm = D.mergeDeadRegs({ regs: capRegs }, peer, liveRegs, keepDeadRegs);
+            capRegs = dm.regs;
+          }
+          if (!capIds) capIds = new Set(finalState.assumptionIds);
+          for (const id of peer.assumptionIds) capIds.add(id);
+          tombstoneSlot(idx);
+          capPrunedAny = true;
+        }
+        if (capPrunedAny) {
+          finalState = D.deriveState(finalState, {
+            regs: capRegs,
+            assumptionIds: Object.freeze(Array.from(capIds)),
+            _fromBlock: capFrom,
+            _hasRefProps: capRefProps,
+          });
+        }
+      }
+      list[capTargetIdx] = finalState;
+      if (variantGenList) variantGenList[capTargetIdx] = capGen;
+      if ((pcChanged || capPrunedAny) && list._pathBuckets) list._pathBuckets = null;
+      if (capPrunedAny) pruneNmTombstones();
       if (capCrossBucket && list._nmSig !== undefined) list._nmSig = undefined;
       return {
         added,
@@ -839,19 +1028,31 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       };
     }
   }
-  const newIdx = list.length;
-  list.push(newState);
-  if (useNmIndex) {
-    if (nmKey === null) {
-      list._nmWild.push(newIdx);
-    } else {
-      let b = list._nmBuckets.get(nmKey);
-      if (!b) { b = []; list._nmBuckets.set(nmKey, b); }
-      b.push(newIdx);
-    }
-  } else if (list._nmSig !== undefined) {
-    list._nmSig = undefined;
+  let newIdx = -1;
+  for (let fi = 0; fi < list.length; fi++) {
+    if (!list[fi]) { newIdx = fi; break; }
   }
+  if (newIdx >= 0) {
+    list[newIdx] = newState;
+    if (list._pathBuckets) list._pathBuckets = null;
+    if (list._widenFromBuckets) list._widenFromBuckets = null;
+    if (list._nmSig !== undefined) list._nmSig = undefined;
+  } else {
+    newIdx = list.length;
+    list.push(newState);
+    if (useNmIndex) {
+      if (nmKey === null) {
+        list._nmWild.push(newIdx);
+      } else {
+        let b = list._nmBuckets.get(nmKey);
+        if (!b) { b = []; list._nmBuckets.set(nmKey, b); }
+        b.push(newIdx);
+      }
+    } else if (list._nmSig !== undefined) {
+      list._nmSig = undefined;
+    }
+  }
+  if (variantGenList) variantGenList[newIdx] = inWidenGen;
   return { added: true, variantIdx: newIdx };
 }
 
@@ -911,6 +1112,7 @@ function receiverMayBeNonOrdinary(state, recv) {
 
 module.exports = {
   readShrinkMeasure,
+  mergeWidenGen,
   insertVariant,
   withFromBlock,
   stripRefinedProps,

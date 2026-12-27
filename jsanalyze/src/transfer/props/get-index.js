@@ -222,6 +222,18 @@ function createGetIndex(deps, hooks) {
         : null;
       const multiSet = getMultiUseRegSet(curFn);
       if (!multiSet || !multiSet.has(instr.object)) return null;
+      const protoMutatedFor = (protoId) => {
+        const pc = baseSt.heap ? D.overlayGet(baseSt.heap, protoId) : null;
+        if (!pc) return false;
+        if (pc.fields && pc.fields[spKeyStr] !== undefined) return true;
+        if (D.cellMeta(pc, 'computedWrite') &&
+            cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), spKeyStr)) return true;
+        if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'opaqueSource') || D.cellMeta(pc, 'hasDeletedProp')) return true;
+        return false;
+      };
+      const opMut = protoMutatedFor('builtin:Object.prototype');
+      const apMut = spKeyStr === 'constructor' ? protoMutatedFor('builtin:Array.prototype') : opMut;
+      const fpMut = spKeyStr === 'constructor' ? protoMutatedFor('builtin:Function.prototype') : opMut;
       const buckets = new Map();
       let hasIntact = false;
       for (let vi = 0; vi < curObj.variants.length; vi++) {
@@ -244,12 +256,17 @@ function createGetIndex(deps, hooks) {
             (isBuiltinId && v.objId !== 'builtin:Object.prototype' &&
               D.cellProtos(cell).some(p => p !== 'builtin:Object.prototype'))
           ));
-          if (!hasOwnField && !hasMatchCw && !hasOpaqueSrc && !hasNonIdxAny && !hasCustomProto) {
-            if (isBuiltinId) {
+          const bk = (cell && cell.kind === 'Array') || v.typeName === 'Array' ? 'Array'
+            : ((cell && cell.kind === 'Function') ? 'Function' : 'Object');
+          const inheritedMut = isBuiltinId
+            ? (spKeyStr === 'prototype' || spKeyStr === '__proto__' ? opMut : false)
+            : (bk === 'Array' ? apMut : (bk === 'Function' ? fpMut : opMut));
+          if (!hasOwnField && !hasMatchCw && !hasOpaqueSrc && !hasNonIdxAny && !hasCustomProto && !inheritedMut) {
+            if (spKeyStr === 'prototype' && bk !== 'Function') {
+              bKey = 'intact:nonFn';
+            } else if (isBuiltinId) {
               bKey = 'intact:' + v.objId;
             } else {
-              const bk = (cell && cell.kind === 'Array') || v.typeName === 'Array' ? 'Array'
-                : ((cell && cell.kind === 'Function') ? 'Function' : 'Object');
               bKey = 'intact:' + bk;
             }
             hasIntact = true;
@@ -707,7 +724,11 @@ function createGetIndex(deps, hooks) {
           (ctx.opaque.jsonPropMutated ? 4 : 0) |
           (ctx.opaque.jsonOrProtoMutated ? 8 : 0) |
           (ctx.opaque.arraySparseMutated ? 16 : 0) |
-          (ctx.opaque.arrayNonIdxMutated ? 32 : 0)
+          (ctx.opaque.arrayNonIdxMutated ? 32 : 0) |
+          (ctx.opaque.jsonPropCallableWritten ? 64 : 0) |
+          (ctx.opaque.jsonOrProtoExoticWritten ? 128 : 0) |
+          (ctx.opaque.jsonTreeMutated ? 256 : 0) |
+          (ctx.opaque.jsonPropDeleted ? 512 : 0)
         );
       };
       const replayIdxReadLog = (dst, src) => {
@@ -755,7 +776,8 @@ function createGetIndex(deps, hooks) {
         }
         return recordPureDynRead(outSt);
       };
-      const canUseGetIdxCache = !!(ctx && ctx.caches && !instr.superProp && !dynEntry &&
+      const giDynKey = (dynEntry && !dynEntry.specialOnly) ? dynEntry : null;
+      const canUseGetIdxCache = !!(ctx && ctx.caches && !instr.superProp &&
         !canSymBrandSplit && iterVariants.length >= 2 && state.heap);
       let giFrozenHeap = null;
       let giHeapTrie = null;
@@ -778,11 +800,13 @@ function createGetIndex(deps, hooks) {
           if (giHeapMap) {
             const byObj = giHeapMap.get(giTamperSig);
             const byKey = byObj && byObj.get(obj);
-            const hit = byKey && byKey.get(key);
+            const byDyn = byKey && byKey.get(key);
+            const hit = byDyn && byDyn.get(giDynKey);
             if (hit) {
               if (giOrigReadLog !== undefined && hit.readLog) {
                 replayIdxReadLog(giOrigReadLog, hit.readLog);
               }
+              allDynCovered = !!hit.allDynCovered;
               let hitSt = hit.addedMayThrow ? markMayThrow(state) : state;
               let hitVal;
               if (hit.impVal) {
@@ -898,11 +922,14 @@ function createGetIndex(deps, hooks) {
             if (!byObj) { byObj = new Map(); giHeapMap.set(giTamperSig, byObj); }
             let byKey = byObj.get(obj);
             if (!byKey) { byKey = new Map(); byObj.set(obj, byKey); }
-            byKey.set(key, {
+            let byDyn = byKey.get(key);
+            if (!byDyn) { byDyn = new Map(); byKey.set(key, byDyn); }
+            byDyn.set(giDynKey, {
               directVal: directJoined,
               impVal: joinedImpVal,
               readLog: giSubLog,
               addedMayThrow,
+              allDynCovered,
             });
             curState = addedMayThrow ? markMayThrow(state) : state;
           } else if (curState.heap && curState.heap._readLog === giSubLog) {
@@ -2510,6 +2537,21 @@ function createGetIndex(deps, hooks) {
           outFn.push(defFnP === 'builtin:Function.prototype'
             ? Object.freeze(Object.assign({}, D.opaque([], 'Function', loc), { jsonOrProto: true }))
             : D.opaque([], 'Function', loc));
+        }
+        if (defFnP === 'builtin:Function.prototype' &&
+            keyCouldBeSpecial(key, 'constructor', '!constructor') &&
+            (!readPatFn || strPatternMatches(readPatFn, 'constructor')) &&
+            numericKeyCouldMatchProp(key, 'constructor')) {
+          const fnHasOwnCtor = !!(fnCell && fnCell.fields && hasOwn(fnCell.fields, 'constructor'));
+          const fnCtorV = builtinCtorValue(ctx, 'Function', loc);
+          if (fnCtorV) {
+            const fnCtorTag = [keyMatchesSpecialOnlyCoerced(key, 'constructor', '!constructor', obj) ? 'constructor:coerced' : 'constructor'];
+            let taggedFnCtor = D.withProtoPath(fnCtorV, fnCtorTag);
+            if (!fnHasOwnCtor) {
+              taggedFnCtor = Object.freeze(Object.assign({}, taggedFnCtor, { implicitProtoKey: 'constructor' }));
+            }
+            outFn.push(taggedFnCtor);
+          }
         }
         if (keyCouldBeSpecial(key, '__proto__', '!__proto__')) {
           const fnProtoTag = [keyMatchesSpecialOnlyCoerced(key, '__proto__', '!__proto__', obj) ? '__proto__:coerced' : '__proto__'];

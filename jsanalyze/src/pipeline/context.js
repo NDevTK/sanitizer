@@ -1223,8 +1223,14 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     jsonOrProtoExoticWritten: false,
     jsonEscapedObjIds: new Set(),
     jsonEscapedLastCell: new Map(),
+    jsonEscapedVer: 0,
+    verifiedPureTries: new WeakMap(),
+    verifiedEscapedPureCells: new WeakMap(),
     jsonOrProtoEscapedObjIds: new Set(),
     jsonOrProtoEscapedLastCell: new Map(),
+    jsonOrProtoEscapedVer: 0,
+    verifiedProtoTries: new WeakMap(),
+    verifiedEscapedProtoCells: new WeakMap(),
   });
 
   // Sealed prototype-pollution, accessor & method-tampering state (replaces 9 flat ctx._* fields).

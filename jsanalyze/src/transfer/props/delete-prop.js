@@ -183,7 +183,7 @@ function createDeleteProp(deps, hooks) {
         ctx.tamper.builtinProtoTouched = true;
       }
       const baseCell = cell || Object.freeze({
-        kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
+        kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: null, origin: null,
       });
       if (!D.cellMeta(baseCell, 'hasDeletedProp')) {
         state = replaceHeapCell(state, objVal.objId, D.cellWithMeta(baseCell, 'hasDeletedProp', D.concrete(true, 'boolean', loc)), false);
@@ -356,7 +356,7 @@ function createDeleteProp(deps, hooks) {
               ctx.tamper.builtinProtoTouched = true;
             }
             const baseVc = vc || Object.freeze({
-              kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: null,
+              kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: null, origin: null,
             });
             if (!D.cellMeta(baseVc, 'hasDeletedProp')) {
               nextState = replaceHeapCell(nextState, v.objId, D.cellWithMeta(baseVc, 'hasDeletedProp', D.concrete(true, 'boolean', loc)), false);

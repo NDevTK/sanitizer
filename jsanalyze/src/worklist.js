@@ -128,7 +128,7 @@ const {
   matchProbes,
   recordProbeObservation,
 } = require('./pipeline/context.js');
-const { bakePhis } = require('./worklist/liveness.js');
+const { bakePhis, computeBlockDynIdxRelevance } = require('./worklist/liveness.js');
 const {
   refineForBranch,
   noteMethodTamper,
@@ -136,6 +136,7 @@ const {
 } = require('./worklist/refine.js');
 const {
   readShrinkMeasure,
+  mergeWidenGen,
   insertVariant,
   withFromBlock,
   stripRefinedProps,
@@ -806,6 +807,9 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   const concreteLoopStates = new Map(); // hdrBid -> { entryPath, steps, disabled }
   const variantConcreteStep = new Map(); // blockId -> Array<string | null>
   let currentConcreteStep = null;
+  const headerWidenGen = new Map(); // 'hdrBid:vIdx' -> monotonic widening generation
+  const variantWidenGen = new Map(); // blockId -> Array<Record<string, number> | null>
+  let currentWidenGen = null;
   const disableConcreteLoopsForBlock = (bid) => {
     const hdrs = enclosingLoopHeaders.get(bid);
     if (!hdrs) return;
@@ -984,6 +988,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
   }
   const dynLiveAfterPhis = fn._dynLiveAfterPhis;
+  const dynBlockRel = computeBlockDynIdxRelevance(fn, fn._defs, universalGuardLoopOfBlock, universalArrGuardLoops);
   let blockPerIterSlots = null;
   if (fn._perIterationMutatedRegToSlot && fn._perIterationMutatedRegToSlot.size > 0) {
     if (!fn._blockPerIterSlots) {
@@ -1291,7 +1296,13 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       }
     }
     if (baked.dynIdx) {
-      const prunedDyn = D.pruneDeadDynIdx(baked.dynIdx, dynLiveAfterPhis.get(blockId), dynParamRegs);
+      const prunedDyn = D.pruneDeadDynIdx(
+        baked.dynIdx,
+        dynLiveAfterPhis.get(blockId),
+        dynParamRegs,
+        dynBlockRel ? dynBlockRel.get(blockId) : null,
+        baked.regs
+      );
       if (prunedDyn !== baked.dynIdx) {
         baked = D.deriveState(baked, { dynIdx: prunedDyn });
       }
@@ -1850,6 +1861,21 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         }
       }
     }
+    let wgList = variantWidenGen.get(blockId);
+    if (!wgList && (currentWidenGen || isWideningJoin)) {
+      wgList = [];
+      variantWidenGen.set(blockId, wgList);
+    }
+    const isForwardInsert = !isWideningJoin && !latchJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
+    const onTombstone = (idx) => {
+      suspendedBlocks.delete(makeKey(blockId, idx));
+      const oList = variantOutStates.get(blockId);
+      if (oList && idx < oList.length) oList[idx] = null;
+      const fList = variantOutFrom.get(blockId);
+      if (fList && idx < fList.length) fList[idx] = null;
+      const sList = variantConcreteStep.get(blockId);
+      if (sList && idx < sList.length) sList[idx] = null;
+    };
     const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
       wideningJoin: isWideningJoin,
       liveRegs: liveAfterPhis.get(blockId),
@@ -1873,7 +1899,40 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       exactConcreteStep,
       bodyConcreteStep,
       heapReachCache: walkHeapReachCache,
+      inWidenGen: isForwardInsert ? currentWidenGen : null,
+      variantGenList: isForwardInsert ? wgList : null,
+      onTombstone,
     });
+    if (!isForwardInsert && variantIdx >= 0) {
+      if (isWideningJoin) {
+        if (!wgList) { wgList = []; variantWidenGen.set(blockId, wgList); }
+        const hdrSlotKey = blockId + ':' + variantIdx;
+        const prevWg = variantIdx < wgList.length ? wgList[variantIdx] : undefined;
+        const nextG = added
+          ? ((headerWidenGen.get(hdrSlotKey) || 0) + 1)
+          : (headerWidenGen.get(hdrSlotKey) || 0);
+        if (added) headerWidenGen.set(hdrSlotKey, nextG);
+        if (nextG > 0) {
+          const encHdrs = enclosingLoopHeaders.get(blockId);
+          const nextWg = Object.create(null);
+          if (encHdrs && encHdrs.length > 1) {
+            const baseEnc = prevWg === undefined ? currentWidenGen : mergeWidenGen(prevWg, currentWidenGen);
+            if (baseEnc) {
+              for (const ek in baseEnc) {
+                const colon = ek.indexOf(':');
+                const eh = colon >= 0 ? ek.slice(0, colon) : ek;
+                if (eh !== blockId && encHdrs.indexOf(eh) !== -1) nextWg[ek] = baseEnc[ek];
+              }
+            }
+          }
+          nextWg[hdrSlotKey] = nextG;
+          wgList[variantIdx] = Object.freeze(nextWg);
+        }
+      } else if (wgList) {
+        const prevWg = variantIdx < wgList.length ? wgList[variantIdx] : undefined;
+        wgList[variantIdx] = prevWg === undefined ? currentWidenGen : mergeWidenGen(prevWg, currentWidenGen);
+      }
+    }
 
     if (variantCapped && ctx.assumptions) {
       const capBlk = cfg.blocks.get(blockId);
@@ -2117,6 +2176,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                 liveOut: tLiveOut,
                 blockCtrlLabels: tBlockCtrlLabels,
                 nextLi: li + 1,
+                widenGen: currentWidenGen,
               };
             }
             break;
@@ -2156,6 +2216,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         if (resumePause && resumePause.kind === 'branch') {
           const rp = resumePause;
           resumePause = null;
+          currentWidenGen = rp.widenGen || null;
           const brPause = runTerminators(rp.blockId, rp.inState, rp.term, rp.liveOut, rp.blockCtrlLabels, rp.nextLi);
           if (brPause) return brPause;
           continue;
@@ -2195,6 +2256,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           prevCallSplitStates = bc.prevCallSplitStates;
           prevCtrlTaint = bc.prevCtrlTaint;
           blockCtrlLabels = bc.blockCtrlLabels;
+          currentWidenGen = bc.widenGen || null;
         } else {
         if (pending.length === 0) break;
         if (ctx && ctx.signal) {
@@ -2244,6 +2306,26 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
         if (!variants || variantIdx >= variants.length) continue;
         inState = variants[variantIdx];
         if (!inState) continue;
+        const wgList = variantWidenGen.get(blockId);
+        currentWidenGen = (wgList && variantIdx < wgList.length) ? (wgList[variantIdx] || null) : null;
+        if (currentWidenGen && blkHdrs && blkHdrs.length > 0) {
+          const innerHdr = blkHdrs[blkHdrs.length - 1];
+          if (innerHdr !== blockId) {
+            let staleInLoop = false;
+            for (const hk in currentWidenGen) {
+              const colon = hk.indexOf(':');
+              const hBid = colon >= 0 ? hk.slice(0, colon) : hk;
+              if (hBid === innerHdr && currentWidenGen[hk] < (headerWidenGen.get(hk) || 0)) {
+                staleInLoop = true;
+                break;
+              }
+            }
+            if (staleInLoop) {
+              suspendedBlocks.delete(makeKey(blockId, variantIdx));
+              continue;
+            }
+          }
+        }
         latestState = inState;
         currentInFromBlock = inState._fromBlock || null;
         const stepList = variantConcreteStep.get(blockId);
@@ -2625,6 +2707,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
                   blockId, variantIdx, curWave, curItemKey, curSeq, curWaitLoopHdr, blkHdrs, block, inState,
                   prevPath, prevBlockId, prevFromBlock, prevInLoopBlock, prevStateIds, prevForInKey,
                   bKey, maxIntraBlockSplits, activeStates, prevCallSplitStates, prevCtrlTaint, blockCtrlLabels,
+                  widenGen: currentWidenGen,
                 },
                 ii, ai, nextActive,
                 wasDefiniteThrow, mutSeqBefore, mutCountBefore, dropRefinements,

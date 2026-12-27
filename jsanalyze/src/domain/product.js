@@ -577,10 +577,17 @@ function sanitizedForEqual(sa, sb) {
 const AUTO_NONSPECIAL_SET = new Set([
   '~nonspecial', '!__proto__', '!constructor', '!prototype',
 ]);
+const NON_SECURITY_DERIVED_FACT_SET = new Set([
+  'atom',
+  '!toString', '!valueOf', '!hasOwnProperty',
+  '!isPrototypeOf', '!propertyIsEnumerable', '!toLocaleString',
+]);
 
 // True iff `sa` and `sb` agree on every sink sanitizer and every explicit
-// key-exclusion fact, differing only on auto-derived `~nonspecial` facts
-// (where the side carrying those tokens carries `'~nonspecial'`).
+// prototype-pollution key-exclusion fact, differing only on auto-derived
+// `~nonspecial` facts (where the side carrying those tokens carries
+// `'~nonspecial'`) or non-security inherited Object.prototype method exclusions
+// / positional `'atom'` flags.
 function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
   if (sanitizedForEqual(sa, sb)) return true;
   const aHas = !!(sa && sa.size > 0);
@@ -590,6 +597,7 @@ function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
   if (aHas) {
     for (const x of sa) {
       if (bHas && sb.has(x)) continue;
+      if (NON_SECURITY_DERIVED_FACT_SET.has(x)) continue;
       if (aAuto && AUTO_NONSPECIAL_SET.has(x)) continue;
       return false;
     }
@@ -597,6 +605,7 @@ function sanitizedForEqualModuloAutoNonSpecial(sa, sb) {
   if (bHas) {
     for (const x of sb) {
       if (aHas && sa.has(x)) continue;
+      if (NON_SECURITY_DERIVED_FACT_SET.has(x)) continue;
       if (bAuto && AUTO_NONSPECIAL_SET.has(x)) continue;
       return false;
     }

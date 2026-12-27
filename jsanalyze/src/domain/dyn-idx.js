@@ -12,6 +12,7 @@ const {
   bottom,
   concrete,
   opaque,
+  objectRef,
   interval,
   disjunctVariants,
 } = require('./value-core.js');
@@ -1796,14 +1797,199 @@ function joinDynIdx(a, b, combine, db) {
   return allSameA ? a : Object.freeze(out);
 }
 
-function dynIdxLeq(smaller, bigger, db, ignoreAssumptions) {
+function dynCoveredIdMayMatchVal(cid, objVal, smallerHeap) {
+  if (!objVal || objVal.kind === V.BOTTOM) return false;
+  const vs = disjunctVariants(objVal);
+  const isPrim = cid.startsWith('prim:');
+  const primName = isPrim ? cid.slice(5) : null;
+  const isCtor = !isPrim && cid.startsWith('ctor:');
+  const ctorName = isCtor ? cid.slice(5) : null;
+  const isBm = !isPrim && !isCtor && cid.startsWith('bm:');
+  const isFnJp = cid === 'fn:jp';
+  const isJsonCov = cid === OPAQUE_JSON_COV_ID;
+  const isJsonOrProtoCov = cid === OPAQUE_JSON_OR_PROTO_COV_ID;
+  const isPlainObjCell = !isPrim && !isCtor && !isBm && !isFnJp && !isJsonCov && !isJsonOrProtoCov &&
+    !cid.startsWith('builtin:') && smallerHeap && (() => {
+      const c = overlayGet(smallerHeap, cid);
+      return !!(c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array'));
+    })();
+  for (let i = 0; i < vs.length; i++) {
+    const ov = vs[i];
+    if (!ov || ov.kind === V.BOTTOM) continue;
+    if (ov.kind === V.TOP) return true;
+    if (ov.kind === V.CONCRETE && (ov.value === null || ov.value === undefined)) continue;
+    const pw = primitiveWrapperOfVariant(ov);
+    if (pw) {
+      if (isPrim && pw === primName) return true;
+      continue;
+    }
+    if (ov.kind === V.OBJECT) {
+      if (ov.objId === cid) return true;
+      continue;
+    }
+    if (ov.kind === V.CLOSURE) {
+      if (ov.fnCell === cid) return true;
+      continue;
+    }
+    if (ov.kind === V.BOUND_METHOD) {
+      if (isBm && cid === 'bm:dom:bound:' + (ov.ownerType || '') + ':' + (ov.namespaceName || '') + ':' + (ov.methodName || '')) {
+        return true;
+      }
+      continue;
+    }
+    if (ov.kind === V.OPAQUE) {
+      if (ov.typeName && Object.prototype.hasOwnProperty.call(DYN_IDX_STD_CTORS, ov.typeName)) {
+        if (isCtor && ov.typeName === ctorName) return true;
+        continue;
+      }
+      if (isJsonCov && ov.jsonDecoded) return true;
+      if (isJsonOrProtoCov && ov.jsonOrProto) return true;
+      if (isFnJp && ov.jsonOrProto && ov.typeName === 'Function') return true;
+      if (ov.typeName === 'Function' && !(ov.typeNames && ov.typeNames.size > 1)) {
+        if (isPrim || isPlainObjCell) continue;
+        return true;
+      }
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
+function concreteKeyDynEntrySatisfied(dk, eb, smallerState, db, ignoreAssumptions) {
+  if (!smallerState || !smallerState.regs || !smallerState.heap || !eb || !eb.val || eb.val.kind === V.BOTTOM) {
+    return false;
+  }
+  if (eb.specialOnly || eb.aliasReg || (eb.sameValRegs && eb.sameValRegs.length > 0)) {
+    return false;
+  }
+  const sep = dk.indexOf('\0');
+  if (sep <= 2 || !dk.startsWith('r:')) return false;
+  const kPart = dk.slice(sep + 1);
+  if (!kPart.startsWith('r:')) return false;
+  const oReg = dk.slice(2, sep);
+  const kReg = kPart.slice(2);
+  const kVal = overlayGet(smallerState.regs, kReg);
+  if (!kVal || kVal.kind !== V.CONCRETE || typeof kVal.value !== 'string') return false;
+  const ks = kVal.value;
+  const oVal = overlayGet(smallerState.regs, oReg);
+  if (!oVal || oVal.kind === V.BOTTOM) return true;
+  const heap = smallerState.heap;
+  const ovs = disjunctVariants(oVal);
+  const valLeqEb = (v) => leq(v, eb.val, db, null, ignoreAssumptions);
+  for (let i = 0; i < ovs.length; i++) {
+    const ov = ovs[i];
+    if (!ov || ov.kind === V.BOTTOM) continue;
+    if (ov.kind === V.CONCRETE && (ov.value === null || ov.value === undefined)) continue;
+    if (eb.partial && eb.coveredObjIds) {
+      let covered = false;
+      for (let ci = 0; ci < eb.coveredObjIds.length; ci++) {
+        if (dynCoveredIdMayMatchVal(eb.coveredObjIds[ci], ov, heap)) { covered = true; break; }
+      }
+      if (!covered) continue;
+    }
+    if (ov.kind === V.OPAQUE && ov.typeName &&
+        Object.prototype.hasOwnProperty.call(DYN_IDX_STD_CTORS, ov.typeName)) {
+      const ctorName = DYN_IDX_STD_CTORS[ov.typeName];
+      const gCell = overlayGet(heap, 'dom:global:' + ctorName);
+      if (gCell) {
+        if (cellHasAccessors(gCell) || gCell.protoUnknown || cellMeta(gCell, 'any') ||
+            cellMeta(gCell, 'widened') || cellMeta(gCell, 'opaqueSource')) return false;
+        const gcw = cellMeta(gCell, 'computedWrite');
+        if (gcw && !keyValueExcludesProp(cellMeta(gCell, 'computedWriteKey'), ks, '!' + ks) && !valLeqEb(gcw)) {
+          return false;
+        }
+        if (gCell.fields && Object.prototype.hasOwnProperty.call(gCell.fields, ks)) {
+          if (!valLeqEb(gCell.fields[ks])) return false;
+          if (!(gCell.maybeAbsentFields && gCell.maybeAbsentFields.has(ks))) continue;
+        }
+      }
+      if (ks === 'prototype') {
+        if (!valLeqEb(objectRef('builtin:' + ctorName + '.prototype', null, null))) return false;
+        continue;
+      }
+      if (ks === 'constructor') {
+        const fp = overlayGet(heap, 'builtin:Function.prototype');
+        if (fp) {
+          if (cellHasAccessors(fp) || fp.protoUnknown || cellMeta(fp, 'any') || cellMeta(fp, 'widened')) return false;
+          const fcw = cellMeta(fp, 'computedWrite');
+          if (fcw && !keyValueExcludesProp(cellMeta(fp, 'computedWriteKey'), ks, '!' + ks) && !valLeqEb(fcw)) return false;
+          if (fp.fields && Object.prototype.hasOwnProperty.call(fp.fields, ks) && !valLeqEb(fp.fields[ks])) return false;
+        }
+        if (!valLeqEb(opaque('GlobalFunctionCtor', null, null))) return false;
+        continue;
+      }
+      return false;
+    }
+    if (ov.kind === V.OBJECT && ov.objId && !String(ov.objId).startsWith('builtin:')) {
+      const cell = overlayGet(heap, ov.objId);
+      if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object' && cell.kind !== 'Array')) return false;
+      if (cellHasAccessors(cell) || cell.protoUnknown || cellMeta(cell, 'opaqueSource') ||
+          cellMeta(cell, 'any') || cellMeta(cell, 'widened')) return false;
+      const cw = cellMeta(cell, 'computedWrite');
+      if (cw && !keyValueExcludesProp(cellMeta(cell, 'computedWriteKey'), ks, '!' + ks) && !valLeqEb(cw)) {
+        return false;
+      }
+      if (cell.fields && Object.prototype.hasOwnProperty.call(cell.fields, ks)) {
+        if (!valLeqEb(cell.fields[ks])) return false;
+        if (!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(ks))) continue;
+      }
+      if (cell.nullProto) {
+        if (!valLeqEb(concrete(undefined, undefined, null))) return false;
+        continue;
+      }
+      const ps = cellProtos(cell);
+      for (let pi = 0; pi < ps.length; pi++) {
+        if (ps[pi] !== 'builtin:Object.prototype' && ps[pi] !== 'builtin:Array.prototype') return false;
+      }
+      const protoIds = cell.kind === 'Array'
+        ? ['builtin:Array.prototype', 'builtin:Object.prototype']
+        : ['builtin:Object.prototype'];
+      let protoHasDefinite = false;
+      for (let pi = 0; pi < protoIds.length; pi++) {
+        const pc = overlayGet(heap, protoIds[pi]);
+        if (!pc) continue;
+        if (cellHasAccessors(pc) || pc.protoUnknown || cellMeta(pc, 'opaqueSource') ||
+            cellMeta(pc, 'any') || cellMeta(pc, 'widened')) return false;
+        const pcw = cellMeta(pc, 'computedWrite');
+        if (pcw && !keyValueExcludesProp(cellMeta(pc, 'computedWriteKey'), ks, '!' + ks) && !valLeqEb(pcw)) {
+          return false;
+        }
+        if (pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, ks)) {
+          if (!valLeqEb(pc.fields[ks])) return false;
+          if (!(pc.maybeAbsentFields && pc.maybeAbsentFields.has(ks))) {
+            protoHasDefinite = true;
+            break;
+          }
+        }
+      }
+      if (protoHasDefinite) continue;
+      if (ks === 'constructor') {
+        const ctorTn = cell.kind === 'Array' ? 'GlobalArrayCtor' : 'GlobalObjectCtor';
+        if (!valLeqEb(opaque(ctorTn, null, null))) return false;
+        continue;
+      }
+      if (ks === 'prototype') {
+        if (!valLeqEb(concrete(undefined, undefined, null))) return false;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
+function dynIdxLeq(smaller, bigger, db, ignoreAssumptions, smallerState) {
   if (!bigger) return true;
-  if (!smaller) return false;
   if (smaller === bigger) return true;
   for (const k in bigger) {
-    if (!Object.prototype.hasOwnProperty.call(smaller, k)) return false;
-    const es = smaller[k];
     const eb = bigger[k];
+    if (!smaller || !Object.prototype.hasOwnProperty.call(smaller, k)) {
+      if (concreteKeyDynEntrySatisfied(k, eb, smallerState, db, ignoreAssumptions)) continue;
+      return false;
+    }
+    const es = smaller[k];
     if (es === eb) continue;
     if (eb.specialOnly) {
       if (es.partial && !es.specialOnly) return false;
@@ -1833,10 +2019,31 @@ function dynIdxLeq(smaller, bigger, db, ignoreAssumptions) {
         if (es.sameValRegs.indexOf(eb.sameValRegs[i]) === -1) return false;
       }
     }
-    if (eb.coveredObjIds) {
-      if (!es.coveredObjIds || es.coveredObjIds.length < eb.coveredObjIds.length) return false;
+    // When `!es.partial`, `es` unconditionally bounds `o[k] ∈ γ(es.val)` for
+    // every non-throwing concrete receiver of `smaller`, so `eb`'s per-receiver
+    // guard `o ∈ eb.coveredObjIds ⇒ o[k] ∈ γ(eb.val)` is already implied once
+    // `es.val ⊑ eb.val` — even when `bigger` added new receiver variants to
+    // `eb.coveredObjIds` that do not exist in `smaller`.
+    // When `es.partial` is true and `smallerState` is available, any id in
+    // `eb.coveredObjIds` that cannot match any receiver variant of `smallerState`
+    // is vacuously satisfied.
+    if (eb.coveredObjIds && es.partial) {
+      if (!es.coveredObjIds) return false;
+      let smallerObjVal = undefined;
       for (let i = 0; i < eb.coveredObjIds.length; i++) {
-        if (es.coveredObjIds.indexOf(eb.coveredObjIds[i]) === -1) return false;
+        const cid = eb.coveredObjIds[i];
+        if (es.coveredObjIds.indexOf(cid) !== -1) continue;
+        if (smallerObjVal === undefined) {
+          if (smallerState && smallerState.regs && k.startsWith('r:')) {
+            const sep = k.indexOf('\0');
+            smallerObjVal = sep > 2 ? (overlayGet(smallerState.regs, k.slice(2, sep)) || null) : null;
+          } else {
+            smallerObjVal = null;
+          }
+        }
+        if (!smallerObjVal || dynCoveredIdMayMatchVal(cid, smallerObjVal, smallerState && smallerState.heap)) {
+          return false;
+        }
       }
     }
     if (!leq(es.val, eb.val, db, null, ignoreAssumptions)) return false;
@@ -1915,7 +2122,48 @@ function findSpecialStableDynKeys(state, r1, r2, ctx) {
   return hits;
 }
 
-function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs) {
+function matchesDynPart(part, use) {
+  if (!use || !part) return true;
+  if (part.startsWith('r:')) return use.regs.has(part.slice(2));
+  if (part.startsWith('c:')) return !!use.mayBeCell;
+  if (part.startsWith('p:') || part.startsWith('rp:')) {
+    const colon = part.lastIndexOf(':');
+    if (colon === -1) return true;
+    return use.props.has(part.slice(colon + 1));
+  }
+  return true;
+}
+
+function valHasImplicitProtoKey(val) {
+  if (!val || val.kind === V.BOTTOM) return false;
+  if (val.implicitProtoKey) return true;
+  if (val.kind === V.DISJUNCT && Array.isArray(val.variants)) {
+    for (let i = 0; i < val.variants.length; i++) {
+      const vv = val.variants[i];
+      if (vv && vv.implicitProtoKey) return true;
+    }
+  }
+  return false;
+}
+
+function hasOpaqueJsonCoveredId(e) {
+  const cov = e && e.coveredObjIds;
+  if (!cov || cov.length === 0) return false;
+  for (let i = 0; i < cov.length; i++) {
+    if (cov[i] === OPAQUE_JSON_COV_ID || cov[i] === OPAQUE_JSON_OR_PROTO_COV_ID) return true;
+  }
+  return false;
+}
+
+function isSinglePlainCoveredObj(e) {
+  if (!e || !Array.isArray(e.coveredObjIds) || e.coveredObjIds.length !== 1) return false;
+  const cid = e.coveredObjIds[0];
+  return typeof cid === 'string' && !cid.startsWith('prim:') && !cid.startsWith('ctor:') &&
+    !cid.startsWith('bm:') && cid !== 'fn:jp' &&
+    cid !== OPAQUE_JSON_COV_ID && cid !== OPAQUE_JSON_OR_PROTO_COV_ID;
+}
+
+function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs, blockRel, stateRegs) {
   if (!dynIdx) return null;
   let next = null;
   let kept = 0;
@@ -1943,11 +2191,29 @@ function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs) {
     let paramSameCount = 0;
     let hasDeadAlias = false;
     let hasDeadSame = false;
+    let hasCallArgSameReg = false;
+    let hasCorrValSameReg = false;
+    let hasPhiSrcSameReg = false;
+    let hasImplicitProtoSameReg = false;
+    const checkLiveSameRole = (sr) => {
+      if (!blockRel) return;
+      if (!hasCallArgSameReg && blockRel.callArgRegs.has(sr)) hasCallArgSameReg = true;
+      if (!hasCorrValSameReg && blockRel.corrValRegs.has(sr)) hasCorrValSameReg = true;
+      if (!hasPhiSrcSameReg && blockRel.phiSrcRegs.has(sr)) hasPhiSrcSameReg = true;
+      if (!hasImplicitProtoSameReg) {
+        if (!stateRegs || valHasImplicitProtoKey(overlayGet(stateRegs, sr))) {
+          hasImplicitProtoSameReg = true;
+        }
+      }
+    };
     const rawAlias = (!e.partial && e.aliasReg != null) ? e.aliasReg : null;
     if (rawAlias != null) {
       const aLive = !!(liveRegs && liveRegs.has(rawAlias));
       const aParam = !!(paramRegs && paramRegs.has(rawAlias));
-      if (aLive) liveSameCount++;
+      if (aLive) {
+        liveSameCount++;
+        checkLiveSameRole(rawAlias);
+      }
       if (aParam) paramSameCount++;
       if (!aLive && !aParam) hasDeadAlias = true;
     }
@@ -1957,7 +2223,10 @@ function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs) {
         if (sr === rawAlias) continue;
         const sLive = !!(liveRegs && liveRegs.has(sr));
         const sParam = !!(paramRegs && paramRegs.has(sr));
-        if (sLive) liveSameCount++;
+        if (sLive) {
+          liveSameCount++;
+          checkLiveSameRole(sr);
+        }
         if (sParam) paramSameCount++;
         if (!sLive && !sParam) hasDeadSame = true;
       }
@@ -1980,6 +2249,51 @@ function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs) {
     }
     if (keep && e.specialOnly && liveSameCount === 0 && paramSameCount === 0) {
       keep = false;
+    }
+    if (keep && blockRel) {
+      const sep = dk.indexOf('\0');
+      if (sep !== -1) {
+        const objPart = dk.slice(0, sep);
+        const keyPart = dk.slice(sep + 1);
+        let needed = false;
+        if (keyPart.startsWith('lit:') || objPart.startsWith('own:')) {
+          needed = true;
+        } else if (rawAlias != null && liveRegs && liveRegs.has(rawAlias)) {
+          needed = true;
+        } else if ((!e.partial || e.specialOnly) && liveSameCount >= 2) {
+          needed = true;
+        } else if (matchesDynPart(objPart, blockRel.idxObj) && matchesDynPart(keyPart, blockRel.idxKey)) {
+          needed = true;
+        } else if (!e.partial && !e.specialOnly && hasCorrValSameReg && matchesDynPart(keyPart, blockRel.corrKey)) {
+          needed = true;
+        } else if ((!e.partial || e.specialOnly) && hasPhiSrcSameReg) {
+          needed = true;
+        } else if ((!e.partial || e.specialOnly) && hasCallArgSameReg) {
+          needed = true;
+        } else if ((!e.partial || e.specialOnly) && liveSameCount >= 1 &&
+            keyPart.startsWith('r:') && blockRel.branchKeyRegs.has(keyPart.slice(2)) &&
+            (hasImplicitProtoSameReg || valHasImplicitProtoKey(e.val))) {
+          needed = true;
+        } else if (!hasOpaqueJsonCoveredId(e)) {
+          if (blockRel.canReachCall) {
+            const isCallPart = (p) => p.startsWith('c:') || p.startsWith('p:') ||
+              p.startsWith('rp:') || (p.startsWith('r:') && blockRel.callArgRegs.has(p.slice(2)));
+            if (isCallPart(keyPart) && (!e.specialOnly || hasCallArgSameReg) &&
+                (isCallPart(objPart) || (!e.partial && !e.specialOnly && hasCallArgSameReg && isSinglePlainCoveredObj(e)))) {
+              needed = true;
+            }
+          }
+          if (!needed && blockRel.canReachReturn && paramRegs) {
+            const isRetPart = (p) => p.startsWith('c:') || p.startsWith('p:') ||
+              p.startsWith('rp:this:') || (p.startsWith('r:') && paramRegs.has(p.slice(2)));
+            if (isRetPart(keyPart) && (!e.specialOnly || paramSameCount > 0) &&
+                (isRetPart(objPart) || (!e.partial && !e.specialOnly && paramSameCount > 0 && isSinglePlainCoveredObj(e)))) {
+              needed = true;
+            }
+          }
+        }
+        if (!needed) keep = false;
+      }
     }
     let outEntry = e;
     if (keep && (hasDeadAlias || hasDeadSame)) {

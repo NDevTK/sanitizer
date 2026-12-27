@@ -1647,7 +1647,10 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         rctx.walk.entryDynIdxHitKeys.add(meta.dynKey);
       }
       const aliasReg = (prevDyn && prevDyn.aliasReg && !meta.partial) ? prevDyn.aliasReg : null;
-      const sameValRegs = (!meta.partial && prevDyn && prevDyn.sameValRegs) ? prevDyn.sameValRegs : null;
+      const prevSame = (!meta.partial && prevDyn && prevDyn.sameValRegs) ? prevDyn.sameValRegs : null;
+      const sameValRegs = (!meta.partial && reg != null && reg !== d.object && reg !== d.key)
+        ? (prevSame ? (prevSame.indexOf(reg) === -1 ? prevSame.concat([reg]) : prevSame) : [reg])
+        : prevSame;
       let nextVal = refinedVal;
       let nextRegs = meta.regs;
       if (aliasReg) {

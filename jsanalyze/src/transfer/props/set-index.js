@@ -994,7 +994,7 @@ function createSetIndex(deps, hooks) {
           cell = Object.freeze({
             kind: 'Object',
             fields: Object.freeze(Object.create(null)),
-            typeName: 'Object',
+            typeName: null,
             origin: null,
           });
           cur = writeHeapCell(cur, targetId, cell);

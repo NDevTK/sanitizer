@@ -230,7 +230,7 @@ function createCells(deps) {
     let cell = prevCell;
     if (!cell) {
       const base = {
-        kind: 'object',
+        kind: (typeof objId === 'string' && objId.startsWith('builtin:')) ? 'Object' : 'object',
         fields: Object.freeze(Object.create(null)),
         typeName: null,
         origin: null,

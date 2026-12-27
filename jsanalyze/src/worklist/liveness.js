@@ -930,6 +930,17 @@ function computeControlRelevant(fn, defs) {
   const blockPhis = new Map();
   const ctrlProps = new Set();
 
+  const NON_WRITABLE_BUILTIN_PROTO_GLOBALS = new Set([
+    'Object', 'Array', 'Number', 'String', 'Boolean', 'Function',
+    'Symbol', 'BigInt', 'RegExp', 'Date', 'Error', 'Map', 'Set',
+    'WeakMap', 'WeakSet', 'Promise', 'ArrayBuffer', 'DataView',
+  ]);
+  const isBuiltinGlobalProtoRead = (d) => {
+    if (!d || d.op !== OP.GET_PROP || d.propName !== 'prototype' || typeof d.object !== 'string') return false;
+    const od = defs.get(d.object);
+    return !!(od && od.op === OP.GET_GLOBAL && NON_WRITABLE_BUILTIN_PROTO_GLOBALS.has(od.name));
+  };
+
   for (const [bid, block] of cfg.blocks) {
     const def = new Set();
     const pDefs = new Set();
@@ -959,7 +970,7 @@ function computeControlRelevant(fn, defs) {
       if (!def.has(r)) s.add(r);
       const d = defs.get(r);
       if (!d || d.op === OP.PHI) continue;
-      if (d.op === OP.GET_PROP && typeof d.propName === 'string') {
+      if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !isBuiltinGlobalProtoRead(d)) {
         ctrlProps.add(d.propName);
       }
       const next = [];
@@ -1005,7 +1016,7 @@ function computeControlRelevant(fn, defs) {
       }
       const d = defs.get(r);
       if (!d || d.op === OP.PHI) continue;
-      if (d.op === OP.GET_PROP && typeof d.propName === 'string') {
+      if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !isBuiltinGlobalProtoRead(d)) {
         ctrlProps.add(d.propName);
       }
       const next = [];
@@ -1623,9 +1634,411 @@ function computeSingleUseReadRegs(cfg, fn) {
   return singleReadOk;
 }
 
+// Compute per-block future-use `state.dynIdx` relevance (`Map<BlockId, Rel>`).
+// An entry `dk = objPart + '\0' + keyPart` can only affect downstream semantics
+// from block `B` if some block reachable from `B` (before the referenced SSA
+// registers are redefined) can consult it via `GET_INDEX`, `refineClosureCellIfRead`,
+// `universalArrGuardLoops`, `SET_INDEX` correlated-copy lookup, `BRANCH`
+// implicit-proto-key refinement, `PHI` aliasing, `CALL`/`NEW` rebinding or
+// identity propagation, or `RETURN` exit rebinding.
+// Strictly iterative fixed point; zero precision loss; cached on `fn._dynBlockRelevance`.
+function computeBlockDynIdxRelevance(fn, defs, universalGuardLoopOfBlock, universalArrGuardLoops) {
+  if (!fn || !fn.cfg || !fn.cfg.blocks || fn.hasDirectEval) return null;
+  if (fn._dynBlockRelevance) return fn._dynBlockRelevance;
+  const cfg = fn.cfg;
+  const blocks = cfg.blocks;
+  const numBlocks = blocks.size;
+  if (numBlocks === 0) {
+    const empty = new Map();
+    fn._dynBlockRelevance = empty;
+    return empty;
+  }
+
+  // Statically over-approximate all possible outputs of `resolveDynRef(state, defs, reg)`
+  // (which peels COPY / unary `+` / single-level uniform PHI / GET_PROP).
+  const peelSimpleStatic = (reg) => {
+    const regs = [];
+    const props = [];
+    let mayBeCell = false;
+    let cur = reg;
+    const seen = new Set();
+    while (typeof cur === 'string' && !seen.has(cur)) {
+      seen.add(cur);
+      regs.push(cur);
+      const d = defs ? defs.get(cur) : null;
+      if (!d) break;
+      if (d.op === OP.COPY && typeof d.src === 'string') {
+        cur = d.src;
+        continue;
+      }
+      if (d.op === OP.UN_OP && d.operator === '+' && typeof d.operand === 'string') {
+        cur = d.operand;
+        continue;
+      }
+      if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !d.superProp && !d.propKind) {
+        props.push(d.propName);
+        if (d.propName === 'v') mayBeCell = true;
+      }
+      break;
+    }
+    return { regs, props, mayBeCell, lastReg: cur };
+  };
+
+  const partCache = new Map();
+  const staticDynParts = (reg) => {
+    if (typeof reg !== 'string') return null;
+    let cached = partCache.get(reg);
+    if (cached !== undefined) return cached;
+    const direct = peelSimpleStatic(reg);
+    const d = defs ? defs.get(direct.lastReg) : null;
+    if (d && d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+      let commonRegs = null;
+      let commonProps = null;
+      let commonCell = true;
+      for (let i = 0; i < d.incoming.length; i++) {
+        const inc = d.incoming[i];
+        if (!inc || typeof inc.value !== 'string') {
+          commonRegs = null;
+          commonProps = null;
+          commonCell = false;
+          break;
+        }
+        const sub = peelSimpleStatic(inc.value);
+        if (i === 0) {
+          commonRegs = sub.regs.slice();
+          commonProps = sub.props.slice();
+          commonCell = sub.mayBeCell;
+        } else {
+          if (commonRegs && commonRegs.length > 0) {
+            commonRegs = commonRegs.filter(r => sub.regs.indexOf(r) !== -1);
+          }
+          if (commonProps && commonProps.length > 0) {
+            commonProps = commonProps.filter(p => sub.props.indexOf(p) !== -1);
+          }
+          if (!sub.mayBeCell) commonCell = false;
+        }
+      }
+      if (commonRegs) {
+        for (let i = 0; i < commonRegs.length; i++) {
+          if (direct.regs.indexOf(commonRegs[i]) === -1) direct.regs.push(commonRegs[i]);
+        }
+      }
+      if (commonProps) {
+        for (let i = 0; i < commonProps.length; i++) {
+          if (direct.props.indexOf(commonProps[i]) === -1) direct.props.push(commonProps[i]);
+        }
+      }
+      if (commonCell) direct.mayBeCell = true;
+    }
+    cached = { regs: direct.regs, props: direct.props, mayBeCell: direct.mayBeCell };
+    partCache.set(reg, cached);
+    return cached;
+  };
+
+  const bidList = new Array(numBlocks);
+  const bidToIdx = new Map();
+  let seq = 0;
+  for (const [bid] of blocks) {
+    bidList[seq] = bid;
+    bidToIdx.set(bid, seq++);
+  }
+
+  const bodyDef = new Array(numBlocks);
+  const phiDef = new Array(numBlocks);
+  const succIdx = new Array(numBlocks);
+  const predIdx = new Array(numBlocks);
+  const rels = new Array(numBlocks);
+
+  const addParts = (target, parts, defSoFar) => {
+    if (!parts) return;
+    for (let i = 0; i < parts.regs.length; i++) {
+      const r = parts.regs[i];
+      if (!defSoFar || !defSoFar.has(r)) target.regs.add(r);
+    }
+    for (let i = 0; i < parts.props.length; i++) {
+      target.props.add(parts.props[i]);
+    }
+    if (parts.mayBeCell) target.mayBeCell = true;
+  };
+
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const bid = bidList[bi];
+    const block = blocks.get(bid);
+    const def = new Set();
+    const pDef = new Set();
+    const rel = {
+      idxObj: { regs: new Set(), props: new Set(), mayBeCell: false },
+      idxKey: { regs: new Set(), props: new Set(), mayBeCell: false },
+      corrKey: { regs: new Set(), props: new Set(), mayBeCell: false },
+      corrValRegs: new Set(),
+      branchKeyRegs: new Set(),
+      callArgRegs: new Set(),
+      phiSrcRegs: new Set(),
+      canReachCall: false,
+      canReachReturn: false,
+    };
+
+    for (let ii = 0; ii < block.instructions.length; ii++) {
+      const instr = block.instructions[ii];
+      if (!instr) continue;
+      if (instr.op === OP.PHI) {
+        if (instr.dest != null) pDef.add(instr.dest);
+        continue;
+      }
+      if (instr.op === OP.GET_INDEX) {
+        addParts(rel.idxObj, staticDynParts(instr.object), def);
+        addParts(rel.idxKey, staticDynParts(instr.key), def);
+      } else if (instr.op === OP.SET_INDEX) {
+        addParts(rel.corrKey, staticDynParts(instr.key), def);
+        if (typeof instr.value === 'string' && !def.has(instr.value)) {
+          rel.corrValRegs.add(instr.value);
+        }
+      } else if (instr.op === OP.CALL) {
+        rel.canReachCall = true;
+        if (typeof instr.thisArg === 'string' && !def.has(instr.thisArg)) {
+          rel.callArgRegs.add(instr.thisArg);
+        }
+        if (instr.args) {
+          for (let ai = 0; ai < instr.args.length; ai++) {
+            const ar = instr.args[ai];
+            if (typeof ar === 'string' && !def.has(ar)) rel.callArgRegs.add(ar);
+          }
+        }
+      } else if (instr.op === OP.NEW) {
+        rel.canReachCall = true;
+        if (instr.args) {
+          for (let ai = 0; ai < instr.args.length; ai++) {
+            const ar = instr.args[ai];
+            if (typeof ar === 'string' && !def.has(ar)) rel.callArgRegs.add(ar);
+          }
+        }
+      }
+      if (instr.dest != null) def.add(instr.dest);
+    }
+
+    if (universalGuardLoopOfBlock && universalArrGuardLoops) {
+      const guardHdrs = universalGuardLoopOfBlock.get(bid);
+      if (guardHdrs) {
+        for (let gi = 0; gi < guardHdrs.length; gi++) {
+          const gm = universalArrGuardLoops.get(guardHdrs[gi]);
+          if (!gm) continue;
+          addParts(rel.idxObj, staticDynParts(gm.arrReg), def);
+          addParts(rel.idxKey, staticDynParts(gm.idxReg), def);
+        }
+      }
+    }
+
+    const term = block.terminator;
+    if (term) {
+      const sliceRoots = [];
+      if (term.op === OP.RETURN) {
+        rel.canReachReturn = true;
+        if (typeof term.value === 'string') {
+          const rd = defs ? defs.get(term.value) : null;
+          if (rd && (rd.op === OP.PHI || (rd.op === OP.UN_OP && rd.operator === '!') ||
+              (rd.op === OP.BIN_OP && (rd.operator === '===' || rd.operator === '!==' ||
+                rd.operator === '==' || rd.operator === '!=' || rd.operator === '<' ||
+                rd.operator === '<=' || rd.operator === '>' || rd.operator === '>=' ||
+                rd.operator === 'in' || rd.operator === 'instanceof')) ||
+              (rd.op === OP.CALL && (rd.methodName === 'has' || rd.methodName === 'includes' ||
+                rd.methodName === 'isArray' || rd.methodName === 'test' ||
+                rd.methodName === 'hasOwn' || rd.methodName === 'hasOwnProperty')))) {
+            sliceRoots.push(term.value);
+          }
+        }
+      } else if (term.op === OP.BRANCH && typeof term.cond === 'string') {
+        sliceRoots.push(term.cond);
+      } else if (term.op === OP.SWITCH) {
+        if (typeof term.discriminant === 'string') sliceRoots.push(term.discriminant);
+        if (term.cases) {
+          for (let ci = 0; ci < term.cases.length; ci++) {
+            if (term.cases[ci] && typeof term.cases[ci].test === 'string') {
+              sliceRoots.push(term.cases[ci].test);
+            }
+          }
+        }
+      }
+      if (sliceRoots.length > 0 && defs) {
+        const seenSlice = new Set(sliceRoots);
+        const stk = sliceRoots.slice();
+        while (stk.length > 0) {
+          const r = stk.pop();
+          if (!def.has(r)) rel.branchKeyRegs.add(r);
+          const d = defs.get(r);
+          if (!d) continue;
+          if (d.op === OP.GET_INDEX) {
+            if (typeof d.key === 'string' && !def.has(d.key)) rel.branchKeyRegs.add(d.key);
+            continue;
+          }
+          const next = [];
+          if (d.op === OP.PHI) {
+            if (d.incoming) {
+              for (let ii = 0; ii < d.incoming.length; ii++) {
+                const inc = d.incoming[ii];
+                if (inc && typeof inc.value === 'string') next.push(inc.value);
+              }
+            }
+          } else if (d.op === OP.UN_OP) {
+            next.push(d.operand);
+          } else if (d.op === OP.BIN_OP) {
+            next.push(d.left, d.right);
+          } else if (d.op === OP.GET_PROP) {
+            next.push(d.object);
+          } else if (d.op === OP.CALL) {
+            next.push(d.callee, d.thisArg);
+            if (d.args) for (let ai = 0; ai < d.args.length; ai++) next.push(d.args[ai]);
+          }
+          for (let ni = 0; ni < next.length; ni++) {
+            const nr = next[ni];
+            if (typeof nr === 'string' && !seenSlice.has(nr)) {
+              seenSlice.add(nr);
+              stk.push(nr);
+            }
+          }
+        }
+      }
+    }
+
+    bodyDef[bi] = def;
+    phiDef[bi] = pDef;
+    rels[bi] = rel;
+
+    const sc = block.succs;
+    if (sc && sc.length > 0) {
+      const sArr = [];
+      for (let si = 0; si < sc.length; si++) {
+        const sIdx = bidToIdx.get(sc[si]);
+        if (sIdx !== undefined) sArr.push(sIdx);
+      }
+      succIdx[bi] = sArr.length > 0 ? sArr : null;
+    } else {
+      succIdx[bi] = null;
+    }
+    const pr = block.preds;
+    if (pr && pr.length > 0) {
+      const pArr = [];
+      for (let pi = 0; pi < pr.length; pi++) {
+        const pIdx = bidToIdx.get(pr[pi]);
+        if (pIdx !== undefined) pArr.push(pIdx);
+      }
+      predIdx[bi] = pArr.length > 0 ? pArr : null;
+    } else {
+      predIdx[bi] = null;
+    }
+  }
+
+  // Seed `phiSrcRegs` for edges feeding successor PHIs (matching `bakePhis` L1411).
+  const liveMap = fn._liveAfterPhis || null;
+  for (let bi = 0; bi < numBlocks; bi++) {
+    const sc = succIdx[bi];
+    if (!sc) continue;
+    const bid = bidList[bi];
+    const def = bodyDef[bi];
+    for (let si = 0; si < sc.length; si++) {
+      const sBid = bidList[sc[si]];
+      const sBlk = blocks.get(sBid);
+      if (!sBlk || !sBlk.instructions) continue;
+      const sLive = liveMap ? liveMap.get(sBid) : null;
+      for (let ii = 0; ii < sBlk.instructions.length; ii++) {
+        const ins = sBlk.instructions[ii];
+        if (!ins || ins.op !== OP.PHI || ins.dest == null) continue;
+        if (sLive && !sLive.has(ins.dest)) continue;
+        if (!ins.incoming) continue;
+        for (let ki = 0; ki < ins.incoming.length; ki++) {
+          const inc = ins.incoming[ki];
+          if (inc && inc.pred === bid && typeof inc.value === 'string' && inc.value !== ins.dest) {
+            if (!def.has(inc.value)) {
+              rels[bi].phiSrcRegs.add(inc.value);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const unionKilledSet = (dst, src, killA, killB) => {
+    let grew = false;
+    for (const r of src) {
+      if ((killA && killA.has(r)) || (killB && killB.has(r))) continue;
+      if (!dst.has(r)) {
+        dst.add(r);
+        grew = true;
+      }
+    }
+    return grew;
+  };
+  const unionProps = (dst, src) => {
+    let grew = false;
+    for (const p of src) {
+      if (!dst.has(p)) {
+        dst.add(p);
+        grew = true;
+      }
+    }
+    return grew;
+  };
+
+  const wl = new Int32Array(numBlocks);
+  const inWl = new Uint8Array(numBlocks);
+  let wlTop = 0;
+  for (let bi = 0; bi < numBlocks; bi++) {
+    wl[wlTop++] = bi;
+    inWl[bi] = 1;
+  }
+  while (wlTop > 0) {
+    const bi = wl[--wlTop];
+    inWl[bi] = 0;
+    const sc = succIdx[bi];
+    if (!sc) continue;
+    const dst = rels[bi];
+    const bDef = bodyDef[bi];
+    let grew = false;
+    for (let si = 0; si < sc.length; si++) {
+      const sIdx = sc[si];
+      const src = rels[sIdx];
+      const sPhiDef = phiDef[sIdx];
+      if (unionKilledSet(dst.idxObj.regs, src.idxObj.regs, sPhiDef, bDef)) grew = true;
+      if (unionProps(dst.idxObj.props, src.idxObj.props)) grew = true;
+      if (src.idxObj.mayBeCell && !dst.idxObj.mayBeCell) { dst.idxObj.mayBeCell = true; grew = true; }
+      if (unionKilledSet(dst.idxKey.regs, src.idxKey.regs, sPhiDef, bDef)) grew = true;
+      if (unionProps(dst.idxKey.props, src.idxKey.props)) grew = true;
+      if (src.idxKey.mayBeCell && !dst.idxKey.mayBeCell) { dst.idxKey.mayBeCell = true; grew = true; }
+      if (unionKilledSet(dst.corrKey.regs, src.corrKey.regs, sPhiDef, bDef)) grew = true;
+      if (unionProps(dst.corrKey.props, src.corrKey.props)) grew = true;
+      if (src.corrKey.mayBeCell && !dst.corrKey.mayBeCell) { dst.corrKey.mayBeCell = true; grew = true; }
+      if (unionKilledSet(dst.corrValRegs, src.corrValRegs, sPhiDef, bDef)) grew = true;
+      if (unionKilledSet(dst.branchKeyRegs, src.branchKeyRegs, sPhiDef, bDef)) grew = true;
+      if (unionKilledSet(dst.callArgRegs, src.callArgRegs, sPhiDef, bDef)) grew = true;
+      if (unionKilledSet(dst.phiSrcRegs, src.phiSrcRegs, sPhiDef, bDef)) grew = true;
+      if (src.canReachCall && !dst.canReachCall) { dst.canReachCall = true; grew = true; }
+      if (src.canReachReturn && !dst.canReachReturn) { dst.canReachReturn = true; grew = true; }
+    }
+    if (grew) {
+      const pr = predIdx[bi];
+      if (pr) {
+        for (let pi = 0; pi < pr.length; pi++) {
+          const pIdx = pr[pi];
+          if (!inWl[pIdx]) {
+            inWl[pIdx] = 1;
+            wl[wlTop++] = pIdx;
+          }
+        }
+      }
+    }
+  }
+
+  const out = new Map();
+  for (let bi = 0; bi < numBlocks; bi++) {
+    out.set(bidList[bi], rels[bi]);
+  }
+  fn._dynBlockRelevance = out;
+  return out;
+}
+
 module.exports = {
   buildDefs,
   computeBlockLiveIn,
+  computeBlockDynIdxRelevance,
   computeControlRelevant,
   computeReversePostorder,
   computeSingleUseReadRegs,

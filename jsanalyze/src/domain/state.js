@@ -1478,7 +1478,7 @@ function gatherWidenStates(a, b, db) {
 function stateLeq(a, b, db) {
   if (!throwsLeq(a.throws, b.throws, db)) return false;
   if (!epochLeq(a.mutationEpoch, b.mutationEpoch)) return false;
-  if (!dynIdxLeq(a.dynIdx, b.dynIdx, db)) return false;
+  if (!dynIdxLeq(a.dynIdx, b.dynIdx, db, false, a)) return false;
   if (!denseRelLeq(a.denseRel, b.denseRel, a)) return false;
   if (a.regs === b.regs && a.heap === b.heap) return true;
   if (a.regs !== b.regs) {

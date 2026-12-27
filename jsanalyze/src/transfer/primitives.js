@@ -731,12 +731,12 @@ function frameHasObjId(frame, id) {
   return false;
 }
 
-function callStackAllowsDeepPeerSlots(callStack) {
+function callStackAllowsDeepPeerSlots(callStack, inLoopBlock) {
   if (!Array.isArray(callStack) || callStack.length === 0) return false;
   for (let i = callStack.length - 1; i >= 0; i--) {
     const fr = callStack[i];
     if (!fr) continue;
-    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop)) return false;
+    if (fr.hasOpaqueArg && (fr.isRecursive || fr.inLoop || inLoopBlock)) return false;
     if (fr.recFixpoint && (fr.recFixpoint.pass > 1 || fr.recFixpoint.cutoffHit)) return false;
   }
   return true;
@@ -990,20 +990,25 @@ function siteObjId(ctx, state, instr, tag) {
       }
       id = picked;
     } else if (hasStack) {
-      const rawHeap = state.heap ? D.overlayWithoutReadLog(state.heap) : null;
-      const maxSlots = callStackAllowsDeepPeerSlots(state.callStack) ? 3 : 1;
-      if (stackHasObjId(state.callStack, baseId, rawHeap)) {
-        for (let slot = 1; slot <= maxSlots; slot++) {
-          const alt = baseId + '~' + slot;
-          if (!stackHasObjId(state.callStack, alt, rawHeap)) {
-            id = alt;
-            break;
+      const inLoopSite = !!(ctx && ctx.step && ctx.step.inLoopBlock);
+      const inAnyLoop = !!(inLoopSite || (top && top.inLoop));
+      const allowDeep = callStackAllowsDeepPeerSlots(state.callStack, inLoopSite);
+      if (allowDeep || !inAnyLoop) {
+        const rawHeap = (allowDeep && state.heap) ? D.overlayWithoutReadLog(state.heap) : null;
+        const maxSlots = allowDeep ? 3 : 1;
+        if (stackHasObjId(state.callStack, baseId, rawHeap)) {
+          for (let slot = 1; slot <= maxSlots; slot++) {
+            const alt = baseId + '~' + slot;
+            if (!stackHasObjId(state.callStack, alt, rawHeap)) {
+              id = alt;
+              break;
+            }
           }
         }
-      }
-      if (ctx) {
-        if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
-        ctx.frame.stackAllocObjIds.add(baseId);
+        if (ctx) {
+          if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
+          ctx.frame.stackAllocObjIds.add(inLoopSite ? ('\x01' + baseId) : baseId);
+        }
       }
     }
   }

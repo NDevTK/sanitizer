@@ -53,18 +53,22 @@ function replayAndRemapCalleeResult(args) {
         if (preCallState) preCallState = invalidateAllCelDomSubtreeHtml(preCallState, null);
       }
       if (se.jsonEscDelta && se.jsonEscDelta.length > 0 && ctx.opaque.jsonEscapedObjIds) {
+        const prevSz = ctx.opaque.jsonEscapedObjIds.size;
         for (let ji = 0; ji < se.jsonEscDelta.length; ji++) {
           const oid = se.jsonEscDelta[ji];
           ctx.opaque.jsonEscapedObjIds.add(oid);
           if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.delete(oid);
         }
+        if (ctx.opaque.jsonEscapedObjIds.size !== prevSz) ctx.opaque.jsonEscapedVer++;
       }
       if (se.jsonProtoEscDelta && se.jsonProtoEscDelta.length > 0 && ctx.opaque.jsonOrProtoEscapedObjIds) {
+        const prevSz = ctx.opaque.jsonOrProtoEscapedObjIds.size;
         for (let ji = 0; ji < se.jsonProtoEscDelta.length; ji++) {
           const oid = se.jsonProtoEscDelta[ji];
           ctx.opaque.jsonOrProtoEscapedObjIds.add(oid);
           if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.delete(oid);
         }
+        if (ctx.opaque.jsonOrProtoEscapedObjIds.size !== prevSz) ctx.opaque.jsonOrProtoEscapedVer++;
       }
       if (se.pwDelta && se.pwDelta.length > 0) {
         if (!ctx.tamper.protoWrites) ctx.tamper.protoWrites = new Map();
