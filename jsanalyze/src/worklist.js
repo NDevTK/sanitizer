@@ -337,7 +337,7 @@ function isPureZeroTrapCallInstr(curState, instr) {
 
 function heapDiffersFromSnapshot(h, prevHeap) {
   if (!h || h === prevHeap) return false;
-  if (prevHeap && prevHeap._mutable && prevHeap.own.size === 0 && h === prevHeap.parent) return false;
+  if (prevHeap && prevHeap._mutable && (!prevHeap.own || prevHeap.own.size === 0) && h === prevHeap.parent) return false;
   return true;
 }
 
@@ -722,7 +722,14 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   // survives join points.
   const blockVariants = new Map();       // BlockId → Variant[]
   const walkHeapReachCache = { enTrie: null, map: new WeakMap() };
-  const takenEdges = new Set();          // `${pred}\0${target}` for executed CFG edges
+  const takenEdgesByPred = new Map();    // pred BlockId → Set<target BlockId>
+  const buildTakenEdgesSet = () => {
+    const out = new Set();
+    for (const [pred, tgts] of takenEdgesByPred) {
+      for (const tgt of tgts) out.add(pred + '\0' + tgt);
+    }
+    return out;
+  };
   // Per-(block, variantIdx) out-state: the state produced after
   // running the block's instructions against that variant's
   // in-state. Used to resolve phis for successors and to collect
@@ -1260,7 +1267,11 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
 
 
   function enqueue(blockId, state, fromBlock) {
-    if (fromBlock != null) takenEdges.add(fromBlock + '\0' + blockId);
+    if (fromBlock != null) {
+      let tgts = takenEdgesByPred.get(fromBlock);
+      if (!tgts) { tgts = new Set(); takenEdgesByPred.set(fromBlock, tgts); }
+      tgts.add(blockId);
+    }
     const target = cfg.blocks.get(blockId);
     let baked = state;
     if (target && fromBlock != null && target.instructions.length > 0 && target.instructions[0].op === OP.PHI) {
@@ -2060,7 +2071,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
       exitVariants,
       exitVariantReturns,
       blockVariants: outBlockVariants,
-      takenEdges,
+      takenEdges: buildTakenEdgesSet(),
       returnValue,
       thrownValue,
       thrownHeap,
@@ -3101,7 +3112,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           exitVariants: [],
           thrownStates: [],
           blockVariants,
-          takenEdges,
+          takenEdges: buildTakenEdgesSet(),
           returnValue: D.bottom(),
           partial: false,
           sliced: true,

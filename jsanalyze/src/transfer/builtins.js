@@ -158,9 +158,15 @@ function createBuiltins(deps) {
   function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
     const cell = D.overlayGet(state.heap, tv.objId);
-    const isBin = !!(cell && BINARY_CELL_KINDS.has(cell.kind));
-    if (isBin || (cell && cell.kind === 'Proxy')) {
-      return handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, isBin);
+    if (cell && cell.kind === 'Proxy') {
+      return handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, false);
+    }
+    if (cell && BINARY_CELL_KINDS.has(cell.kind)) {
+      const binRes = _arrayBinary.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
+      if (binRes && typeof binRes.then === 'function') {
+        return binRes.then((r) => r !== null ? r : finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell));
+      }
+      if (binRes !== null) return binRes;
     }
     if (tv.objId !== 'builtin:Array.prototype' && !isArrayCell(tv, cell)) {
       return null;
@@ -168,14 +174,28 @@ function createBuiltins(deps) {
     return finishArrayInstancesSync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell);
   }
 
-  async function handleObjectReflectAndProtoAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+  function handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
     if (tvBuiltin === 'Object') {
-      const r1 = await _objKeys.handle(ctx, state, instr, effectiveArgs, loc, m);
+      const r1 = _objKeys.handle(ctx, state, instr, effectiveArgs, loc, m);
+      if (r1 && typeof r1.then === 'function') {
+        return r1.then((res1) => {
+          if (res1 !== null) return res1;
+          const r2 = _objProto.handle(ctx, state, instr, effectiveArgs, loc, weak, m);
+          if (r2 && typeof r2.then === 'function') {
+            return r2.then((res2) => res2 !== null ? res2 : _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin));
+          }
+          if (r2 !== null) return r2;
+          return _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+        });
+      }
       if (r1 !== null) return r1;
-      const r2 = await _objProto.handle(ctx, state, instr, effectiveArgs, loc, weak, m);
+      const r2 = _objProto.handle(ctx, state, instr, effectiveArgs, loc, weak, m);
+      if (r2 && typeof r2.then === 'function') {
+        return r2.then((res2) => res2 !== null ? res2 : _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin));
+      }
       if (r2 !== null) return r2;
     }
-    return await _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+    return _objReflect.handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
   }
 
   function runVariantHandler(idx, ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
@@ -190,7 +210,7 @@ function createBuiltins(deps) {
       case 2:
         if (tvBuiltin === 'Object' || tvBuiltin === 'Reflect' ||
             (tvBuiltin === 'Proxy' && m === 'revocable') || OBJECT_REFLECT_METHODS.has(m)) {
-          return handleObjectReflectAndProtoAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
+          return handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
         }
         return null;
       case 3:

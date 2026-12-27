@@ -558,14 +558,49 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   // other or merge, so indexing exact concrete tuples in `list._nmBuckets`
   // (alongside `list._nmWild` for non-concrete entries) preserves 100% exact
   // semantics while avoiding O(N^2) pairwise scans.
-  if (inWidenGen && variantGenList && list.length > 0) {
+  if (inWidenGen && list.length > 0) {
     let anySuperseded = false;
-    for (let si = 0; si < list.length; si++) {
-      if (!list[si]) continue;
-      const exG = si < variantGenList.length ? variantGenList[si] : null;
-      if (exG && isGenStrictlySuperseded(exG, inWidenGen)) {
-        tombstoneSlot(si);
-        anySuperseded = true;
+    if (variantGenList) {
+      for (let si = 0; si < list.length; si++) {
+        if (!list[si]) continue;
+        const exG = si < variantGenList.length ? variantGenList[si] : null;
+        if (exG && isGenStrictlySuperseded(exG, inWidenGen)) {
+          tombstoneSlot(si);
+          anySuperseded = true;
+        }
+      }
+    }
+    if (list._concreteStepBuckets && list._concreteStepBuckets.size > 0) {
+      let widenedHdrs = null;
+      for (const hk in inWidenGen) {
+        const colon = hk.indexOf(':');
+        const hBid = colon >= 0 ? hk.slice(0, colon) : hk;
+        if (!widenedHdrs) widenedHdrs = new Set();
+        widenedHdrs.add(hBid);
+      }
+      if (widenedHdrs) {
+        const np = newState.path;
+        for (const [stepKey, idxs] of list._concreteStepBuckets) {
+          const sc = stepKey.indexOf(':');
+          if (sc < 0) continue;
+          if (stepKey.slice(sc + 1) === '0') continue;
+          if (!widenedHdrs.has(stepKey.slice(0, sc))) continue;
+          let w = 0;
+          for (let bi = 0; bi < idxs.length; bi++) {
+            const si = idxs[bi];
+            const ex = list[si];
+            if (!ex) continue;
+            if (pathImplies(ex.path, np) &&
+                D.liveStateSubsumes(newState, ex, liveRegs, typeDB, true, true, inLoopBlock)) {
+              tombstoneSlot(si);
+              anySuperseded = true;
+            } else {
+              idxs[w++] = si;
+            }
+          }
+          idxs.length = w;
+          if (w === 0) list._concreteStepBuckets.delete(stepKey);
+        }
       }
     }
     if (anySuperseded) {
@@ -661,7 +696,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let newPathAst = undefined;
   let newPathHash = undefined;
   let subCandIndices = candIndices;
-  const usePathBuckets = !candIndices && list.length > BOUNDS.MAX_BLOCK_VARIANTS * 2;
+  let usePathBuckets = !candIndices && list.length > BOUNDS.MAX_BLOCK_VARIANTS * 2;
   if (usePathBuckets) {
     if (!list._pathBuckets) {
       list._pathBuckets = new Map();
@@ -686,12 +721,17 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       newPathHash = newPathAst ? SMT.astHash(newPathAst) : -2;
       npk = newPathHash;
     }
-    const exactB = list._pathBuckets.get(npk) || null;
-    const nullB = (npk !== -1 && list._pathBuckets.get(-1)) || null;
-    if (exactB && nullB) {
-      subCandIndices = exactB.concat(nullB);
+    if (npk === -1) {
+      subCandIndices = null;
+      usePathBuckets = false;
     } else {
-      subCandIndices = exactB || nullB || null;
+      const exactB = list._pathBuckets.get(npk) || null;
+      const nullB = list._pathBuckets.get(-1) || null;
+      if (exactB && nullB) {
+        subCandIndices = exactB.concat(nullB);
+      } else {
+        subCandIndices = exactB || nullB || null;
+      }
     }
   }
   const subCandLen = subCandIndices

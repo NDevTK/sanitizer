@@ -25,23 +25,30 @@ function createObjectProtoMeta(deps, descHelpers) {
     buildDescriptorObj,
   } = descHelpers;
 
-  async function handle(ctx, state, instr, effectiveArgs, loc, weak, m) {
+  function handle(ctx, state, instr, effectiveArgs, loc, weak, m) {
     switch (m) {
         case 'hasOwn': {
           const objArg = unwrapPromiseValue(effectiveArgs[0]);
-          let keyArg = unwrapPromiseValue(effectiveArgs[1]);
-          if (coerceObjectToPrimitive && keyArg &&
-              D.disjunctVariants(keyArg).some(kv => kv && kv.kind === D.V.OBJECT)) {
-            const kr = await coerceObjectToPrimitive(ctx, state, instr, keyArg, 'string', loc);
-            state = kr.state;
-            if (kr.threw) {
-              return { state, value: D.bottom(), threw: true, thrownValue: kr.thrownValue };
-            }
-            keyArg = kr.value;
+          const keyArg0 = unwrapPromiseValue(effectiveArgs[1]);
+          const needsCoerce = !!(coerceObjectToPrimitive && keyArg0 &&
+            D.disjunctVariants(keyArg0).some(kv => kv && kv.kind === D.V.OBJECT));
+          const isProxyObj = !!(objArg && objArg.kind === D.V.OBJECT && objArg.objId &&
+            (() => { const pc = D.overlayGetRaw(state.heap, objArg.objId); return !!(pc && pc.kind === 'Proxy'); })());
+          if (!needsCoerce && !isProxyObj) {
+            const resVal = evalObjectHasKey(state, objArg, keyArg0, false, loc, ctx.typeDB, ctx);
+            return { state, value: resVal || D.opaque([], 'Boolean', loc) };
           }
-          if (objArg && objArg.kind === D.V.OBJECT && objArg.objId) {
-            const pc = D.overlayGetRaw(state.heap, objArg.objId);
-            if (pc && pc.kind === 'Proxy') {
+          return (async () => {
+            let keyArg = keyArg0;
+            if (needsCoerce) {
+              const kr = await coerceObjectToPrimitive(ctx, state, instr, keyArg, 'string', loc);
+              state = kr.state;
+              if (kr.threw) {
+                return { state, value: D.bottom(), threw: true, thrownValue: kr.thrownValue };
+              }
+              keyArg = kr.value;
+            }
+            if (isProxyObj) {
               const chain = resolveProxyChain(state, objArg, 'getOwnPropertyDescriptor');
               if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
                 return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
@@ -73,9 +80,9 @@ function createObjectProtoMeta(deps, descHelpers) {
               }
               return { state, value: acc || D.opaque([], 'Boolean', loc) };
             }
-          }
-          const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc, ctx.typeDB, ctx);
-          return { state, value: resVal || D.opaque([], 'Boolean', loc) };
+            const resVal = evalObjectHasKey(state, objArg, keyArg, false, loc, ctx.typeDB, ctx);
+            return { state, value: resVal || D.opaque([], 'Boolean', loc) };
+          })();
         }
         case 'getPrototypeOf': {
           let arg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
@@ -97,19 +104,21 @@ function createObjectProtoMeta(deps, descHelpers) {
               }
               if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
               if (chain.traps.length > 0 && chain.targets.length === 0) {
-                let trapVal = null;
-                let anyTrapBottom = false;
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
-                  state = r.state;
-                  if (!r.value || r.value.kind === D.V.BOTTOM) { anyTrapBottom = true; continue; }
-                  trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
-                }
-                return {
-                  state,
-                  value: trapVal || (anyTrapBottom ? D.bottom() : D.opaque([], 'Object', loc)),
-                  mayThrow: anyMayThrow,
-                };
+                return (async () => {
+                  let trapVal = null;
+                  let anyTrapBottom = false;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                    state = r.state;
+                    if (!r.value || r.value.kind === D.V.BOTTOM) { anyTrapBottom = true; continue; }
+                    trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+                  }
+                  return {
+                    state,
+                    value: trapVal || (anyTrapBottom ? D.bottom() : D.opaque([], 'Object', loc)),
+                    mayThrow: anyMayThrow,
+                  };
+                })();
               }
               if (chain.targets.length > 0) {
                 arg = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
@@ -338,51 +347,11 @@ function createObjectProtoMeta(deps, descHelpers) {
             return 'other';
           };
           let anyProxyTrapBottom = false;
-          for (let i = 0; i < vars.length; i++) {
-            const vi = vars[i];
-            let p = null;
-            if (vi && vi.kind === D.V.OBJECT && vi.objId) {
-              const vpc = D.overlayGetRaw(state.heap, vi.objId);
-              if (vpc && vpc.kind === 'Proxy') {
-                const chain = resolveProxyChain(state, vi, 'getPrototypeOf');
-                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  anyMayThrow = true;
-                  state = markMayThrow(state);
-                  continue;
-                }
-                if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
-                let thisTrapBottom = false;
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
-                  state = vars.length === 1 ? r.state : D.joinStates(state, r.state, ctx.typeDB);
-                  if (!r.value || r.value.kind === D.V.BOTTOM) {
-                    thisTrapBottom = true;
-                  } else {
-                    p = p ? D.join(p, r.value, ctx.typeDB) : r.value;
-                  }
-                }
-                for (const pt of chain.targets) {
-                  const tp = getProtoSingle(pt);
-                  if (tp && tp.kind !== D.V.BOTTOM) {
-                    p = p ? D.join(p, tp, ctx.typeDB) : tp;
-                  }
-                }
-                if (!p) {
-                  if (thisTrapBottom) {
-                    anyProxyTrapBottom = true;
-                  } else {
-                    anyMayThrow = true;
-                    state = markMayThrow(state);
-                  }
-                  continue;
-                }
-              }
-            }
-            if (p === null) p = getProtoSingle(vi);
+          const recordProtoVar = (vi, p) => {
             if (p && p.kind === D.V.BOTTOM) {
               anyMayThrow = true;
               state = markMayThrow(state);
-              continue;
+              return;
             }
             acc = acc ? D.join(acc, p, ctx.typeDB) : p;
             if (rawGroups) {
@@ -392,59 +361,133 @@ function createObjectProtoMeta(deps, descHelpers) {
               g.argVars.push(vi);
               g.protoVal = g.protoVal ? D.join(g.protoVal, p, ctx.typeDB) : p;
             }
-          }
-          if (!acc || acc.kind === D.V.BOTTOM) {
-            if (anyProxyTrapBottom && !anyMayThrow) {
-              return { state, value: D.bottom() };
-            }
-            return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-          }
-          if (rawGroups && rawGroups.size >= 2 &&
-              instr && Array.isArray(instr.args) && instr.args.length === effectiveArgs.length &&
-              instr.args.length > 0 && typeof instr.args[0] === 'string' &&
-              !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
-              D.getReg(state, instr.args[0]) === arg) {
-            const argReg = instr.args[0];
-            const ordered = [];
-            const pushKey = (k) => {
-              if (rawGroups.has(k)) {
-                ordered.push({ key: k, g: rawGroups.get(k) });
-                rawGroups.delete(k);
+          };
+          const finishGetProto = () => {
+            if (!acc || acc.kind === D.V.BOTTOM) {
+              if (anyProxyTrapBottom && !anyMayThrow) {
+                return { state, value: D.bottom() };
               }
-            };
-            pushKey('null');
-            pushKey('obj:builtin:Object.prototype');
-            for (const [k, g] of rawGroups) {
-              if (ordered.length < 3) {
-                ordered.push({ key: k, g });
-              } else {
-                let tail = ordered.length === 4 ? ordered[3] : null;
-                if (!tail) {
-                  tail = { key: 'other', g: { argVars: [], protoVal: null } };
-                  ordered.push(tail);
+              return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+            }
+            if (rawGroups && rawGroups.size >= 2 &&
+                instr && Array.isArray(instr.args) && instr.args.length === effectiveArgs.length &&
+                instr.args.length > 0 && typeof instr.args[0] === 'string' &&
+                !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+                D.getReg(state, instr.args[0]) === arg) {
+              const argReg = instr.args[0];
+              const ordered = [];
+              const pushKey = (k) => {
+                if (rawGroups.has(k)) {
+                  ordered.push({ key: k, g: rawGroups.get(k) });
+                  rawGroups.delete(k);
                 }
-                for (let ai = 0; ai < g.argVars.length; ai++) tail.g.argVars.push(g.argVars[ai]);
-                tail.g.protoVal = tail.g.protoVal ? D.join(tail.g.protoVal, g.protoVal, ctx.typeDB) : g.protoVal;
+              };
+              pushKey('null');
+              pushKey('obj:builtin:Object.prototype');
+              for (const [k, g] of rawGroups) {
+                if (ordered.length < 3) {
+                  ordered.push({ key: k, g });
+                } else {
+                  let tail = ordered.length === 4 ? ordered[3] : null;
+                  if (!tail) {
+                    tail = { key: 'other', g: { argVars: [], protoVal: null } };
+                    ordered.push(tail);
+                  }
+                  for (let ai = 0; ai < g.argVars.length; ai++) tail.g.argVars.push(g.argVars[ai]);
+                  tail.g.protoVal = tail.g.protoVal ? D.join(tail.g.protoVal, g.protoVal, ctx.typeDB) : g.protoVal;
+                }
+              }
+              if (ordered.length >= 2) {
+                const baseState = D.freezeState(state);
+                const curFn = (ctx && ctx.module && ctx.step.currentFnId)
+                  ? getFunctionById(ctx.module, ctx.step.currentFnId)
+                  : null;
+                const callerDefs = curFn && curFn._defs;
+                const splitOutputs = [];
+                for (let oi = 0; oi < ordered.length; oi++) {
+                  const og = ordered[oi].g;
+                  const gArg = og.argVars.length === 1 ? og.argVars[0] : D.joinMany(og.argVars, ctx.typeDB);
+                  let gSt = D.refineReg(baseState, argReg, gArg);
+                  if (callerDefs) gSt = refineClosureCellIfRead(gSt, callerDefs, argReg, gArg);
+                  splitOutputs.push({ state: gSt, value: og.protoVal, mayThrow: anyMayThrow });
+                }
+                return { state: baseState, value: acc, mayThrow: anyMayThrow, splitOutputs };
               }
             }
-            if (ordered.length >= 2) {
-              const baseState = D.freezeState(state);
-              const curFn = (ctx && ctx.module && ctx.step.currentFnId)
-                ? getFunctionById(ctx.module, ctx.step.currentFnId)
-                : null;
-              const callerDefs = curFn && curFn._defs;
-              const splitOutputs = [];
-              for (let oi = 0; oi < ordered.length; oi++) {
-                const og = ordered[oi].g;
-                const gArg = og.argVars.length === 1 ? og.argVars[0] : D.joinMany(og.argVars, ctx.typeDB);
-                let gSt = D.refineReg(baseState, argReg, gArg);
-                if (callerDefs) gSt = refineClosureCellIfRead(gSt, callerDefs, argReg, gArg);
-                splitOutputs.push({ state: gSt, value: og.protoVal, mayThrow: anyMayThrow });
+            return { state, value: acc, mayThrow: anyMayThrow };
+          };
+          const stepGetProtoVar = (vi) => {
+            let p = null;
+            if (vi && vi.kind === D.V.OBJECT && vi.objId) {
+              const vpc = D.overlayGetRaw(state.heap, vi.objId);
+              if (vpc && vpc.kind === 'Proxy') {
+                const chain = resolveProxyChain(state, vi, 'getPrototypeOf');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  anyMayThrow = true;
+                  state = markMayThrow(state);
+                  return null;
+                }
+                if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
+                if (chain.traps.length > 0) return chain;
+                for (const pt of chain.targets) {
+                  const tp = getProtoSingle(pt);
+                  if (tp && tp.kind !== D.V.BOTTOM) {
+                    p = p ? D.join(p, tp, ctx.typeDB) : tp;
+                  }
+                }
+                if (!p) {
+                  anyMayThrow = true;
+                  state = markMayThrow(state);
+                  return null;
+                }
               }
-              return { state: baseState, value: acc, mayThrow: anyMayThrow, splitOutputs };
+            }
+            if (p === null) p = getProtoSingle(vi);
+            recordProtoVar(vi, p);
+            return null;
+          };
+          for (let i = 0; i < vars.length; i++) {
+            const pendingChain = stepGetProtoVar(vars[i]);
+            if (pendingChain) {
+              return (async () => {
+                let chain = pendingChain;
+                for (let j = i; j < vars.length; j++) {
+                  const vj = vars[j];
+                  if (j > i) chain = stepGetProtoVar(vj);
+                  if (!chain) continue;
+                  let p = null;
+                  let thisTrapBottom = false;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                    state = vars.length === 1 ? r.state : D.joinStates(state, r.state, ctx.typeDB);
+                    if (!r.value || r.value.kind === D.V.BOTTOM) {
+                      thisTrapBottom = true;
+                    } else {
+                      p = p ? D.join(p, r.value, ctx.typeDB) : r.value;
+                    }
+                  }
+                  for (const pt of chain.targets) {
+                    const tp = getProtoSingle(pt);
+                    if (tp && tp.kind !== D.V.BOTTOM) {
+                      p = p ? D.join(p, tp, ctx.typeDB) : tp;
+                    }
+                  }
+                  if (!p) {
+                    if (thisTrapBottom) {
+                      anyProxyTrapBottom = true;
+                    } else {
+                      anyMayThrow = true;
+                      state = markMayThrow(state);
+                    }
+                    continue;
+                  }
+                  recordProtoVar(vj, p);
+                }
+                return finishGetProto();
+              })();
             }
           }
-          return { state, value: acc, mayThrow: anyMayThrow };
+          return finishGetProto();
         }
         case 'setPrototypeOf': {
           const origTarget = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
@@ -488,8 +531,28 @@ function createObjectProtoMeta(deps, descHelpers) {
           };
           const tVars = D.disjunctVariants(origTarget).filter(v => !isDefNullish(v));
           const isMultiTarget = weak || tVars.length > 1;
-          for (let ti = 0; ti < tVars.length; ti++) {
-            let target = tVars[ti];
+          const finishSetProto = () => {
+            const outTgt = tVars.length === 1 ? tVars[0] : (tVars.length > 1 ? D.disjunct(tVars, loc) : D.opaque([], 'Object', loc));
+            return { state, value: outTgt, mayThrow: anyMayThrow };
+          };
+          const applySetProtoTargets = (chain, subWeak) => {
+            for (let ci = 0; ci < chain.targets.length; ci++) {
+              const nextTgt = chain.targets[ci];
+              if (!nextTgt || nextTgt.kind !== D.V.OBJECT || !nextTgt.objId) continue;
+              const ntc = D.overlayGet(state.heap, nextTgt.objId);
+              if (!ntc) continue;
+              if (ntc.nonExtensible) { anyMayThrow = true; state = markMayThrow(state); continue; }
+              const nextCellObj = Object.assign({}, ntc);
+              D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
+              setProtoOpaqueMeta(nextCellObj);
+              if (typeof nextTgt.objId === 'string' && nextTgt.objId.startsWith('builtin:')) {
+                ctx.tamper.builtinProtoTouched = true;
+                ctx.opaque.metaMutated = true;
+              }
+              state = replaceHeapCell(state, nextTgt.objId, Object.freeze(nextCellObj), subWeak);
+            }
+          };
+          const stepSetProtoTarget = (target) => {
             if (target && target.kind === D.V.OPAQUE) {
               if (!ctx.opaque.metaMutated && ctx.profiler) {
                 profilerRecordPrecisionEvent(ctx.profiler, 'opaqueMetaMutated', loc, target, null, 'Object.setPrototypeOf');
@@ -508,18 +571,18 @@ function createObjectProtoMeta(deps, descHelpers) {
             const tgtObjId = (target && target.kind === D.V.OBJECT && target.objId)
               ? target.objId
               : (isFnTgt ? target.fnCell : null);
-            if (!tgtObjId) continue;
+            if (!tgtObjId) return null;
             if (tgtObjId === 'builtin:Object.prototype') {
               // §10.4.7.1 immutable prototype exotic object: SetImmutablePrototype
               // returns false (→ TypeError) unless the new value is the current null.
               if (!(protoSet.size === 1 && protoSet.has(null) && !protoUnknown)) {
                 if (!isMultiTarget && !protoSet.has(null) && !protoUnknown) {
-                  return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  return { threwRes: { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) } };
                 }
                 anyMayThrow = true;
                 state = markMayThrow(state);
               }
-              continue;
+              return null;
             }
             let tc = D.overlayGet(state.heap, tgtObjId);
             if (!tc && isFnTgt) {
@@ -544,40 +607,18 @@ function createObjectProtoMeta(deps, descHelpers) {
             if (tc && tc.kind === 'Proxy') {
               const chain = resolveProxyChain(state, target, 'setPrototypeOf');
               if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                return { threwRes: { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) } };
               }
               if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
-              for (const tr of chain.traps) {
-                const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, proto], loc);
-                state = r.state;
-                const trBool = D.truthiness(r.value);
-                if (trBool === false && !isMultiTarget && chain.traps.length === 1 && chain.targets.length === 0) {
-                  return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                }
-                if (trBool !== true) { anyMayThrow = true; state = markMayThrow(state); }
-              }
-              const subWeak = isMultiTarget || chain.targets.length > 1 || chain.traps.length > 0;
-              for (let ci = 0; ci < chain.targets.length; ci++) {
-                const nextTgt = chain.targets[ci];
-                if (!nextTgt || nextTgt.kind !== D.V.OBJECT || !nextTgt.objId) continue;
-                const ntc = D.overlayGet(state.heap, nextTgt.objId);
-                if (!ntc) continue;
-                if (ntc.nonExtensible) { anyMayThrow = true; state = markMayThrow(state); continue; }
-                const nextCellObj = Object.assign({}, ntc);
-                D.applyProtoSet(nextCellObj, protoSet, protoUnknown);
-                setProtoOpaqueMeta(nextCellObj);
-                if (typeof nextTgt.objId === 'string' && nextTgt.objId.startsWith('builtin:')) {
-                  ctx.tamper.builtinProtoTouched = true;
-                  ctx.opaque.metaMutated = true;
-                }
-                state = replaceHeapCell(state, nextTgt.objId, Object.freeze(nextCellObj), subWeak);
-              }
-              continue;
+              if (chain.traps.length > 0) return { chain };
+              const subWeak = isMultiTarget || chain.targets.length > 1;
+              applySetProtoTargets(chain, subWeak);
+              return null;
             }
             if (tc && tc.nonExtensible) {
               anyMayThrow = true;
               state = markMayThrow(state);
-              continue;
+              return null;
             }
             if (tc) {
               if (typeof tgtObjId === 'string' && tgtObjId.startsWith('builtin:')) {
@@ -589,9 +630,36 @@ function createObjectProtoMeta(deps, descHelpers) {
               setProtoOpaqueMeta(nextCellObj);
               state = replaceHeapCell(state, tgtObjId, Object.freeze(nextCellObj), isMultiTarget);
             }
+            return null;
+          };
+          for (let ti = 0; ti < tVars.length; ti++) {
+            const stepRes = stepSetProtoTarget(tVars[ti]);
+            if (stepRes) {
+              if (stepRes.threwRes) return stepRes.threwRes;
+              return (async () => {
+                let cur = stepRes;
+                for (let tj = ti; tj < tVars.length; tj++) {
+                  if (tj > ti) cur = stepSetProtoTarget(tVars[tj]);
+                  if (!cur) continue;
+                  if (cur.threwRes) return cur.threwRes;
+                  const chain = cur.chain;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, proto], loc);
+                    state = r.state;
+                    const trBool = D.truthiness(r.value);
+                    if (trBool === false && !isMultiTarget && chain.traps.length === 1 && chain.targets.length === 0) {
+                      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    }
+                    if (trBool !== true) { anyMayThrow = true; state = markMayThrow(state); }
+                  }
+                  const subWeak = isMultiTarget || chain.targets.length > 1 || chain.traps.length > 0;
+                  applySetProtoTargets(chain, subWeak);
+                }
+                return finishSetProto();
+              })();
+            }
           }
-          const outTgt = tVars.length === 1 ? tVars[0] : (tVars.length > 1 ? D.disjunct(tVars, loc) : D.opaque([], 'Object', loc));
-          return { state, value: outTgt, mayThrow: anyMayThrow };
+          return finishSetProto();
         }
         case 'create': {
           const proto = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
@@ -645,44 +713,50 @@ function createObjectProtoMeta(deps, descHelpers) {
           const hadObjInLogBeforeCreate = !!(rlBeforeCreate && rlBeforeCreate.has(objId));
           state = writeHeapCell(state, objId, Object.freeze(cellObj));
           const createdRef = D.objectRef(objId, 'Object', loc);
+          const finishCreate = () => {
+            if (wasAbsentBeforeCreate && !hadObjInLogBeforeCreate) {
+              const rlAfter = state.heap && state.heap._readLog;
+              if (rlAfter) {
+                rlAfter.delete(objId);
+                if (rlAfter._full) rlAfter._full.delete(objId);
+                if (rlAfter._fields) rlAfter._fields.delete(objId);
+              }
+            }
+            return { state, value: createdRef, mayThrow: anyMayThrow };
+          };
           if (propsArg && propsArg.kind === D.V.OBJECT && propsArg.objId) {
             const pc = D.overlayGet(state.heap, propsArg.objId);
             if (pc) {
-              const ownRes = await enumerableOwnEntries(ctx, state, propsArg, pc, loc, { includeSymbols: true });
-              state = ownRes.state;
-              if (ownRes.revoked) {
-                return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-              }
-              for (let ei = 0; ei < ownRes.entries.length; ei++) {
-                const ent = ownRes.entries[ei];
-                state = await definePropertyOnTarget(ctx, state, instr, createdRef, ent.key, unwrapPromiseValue(ent.value), loc, false, !!ent.isSymbol);
-                if (D.isDefiniteThrow(state)) {
-                  return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+              return (async () => {
+                const ownRes = await enumerableOwnEntries(ctx, state, propsArg, pc, loc, { includeSymbols: true });
+                state = ownRes.state;
+                if (ownRes.revoked) {
+                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
                 }
-              }
-              const pcAny = D.cellMeta(pc, 'any');
-              const pcCw = D.cellMeta(pc, 'computedWrite');
-              let dynDesc = null;
-              if (pcAny && pcAny.kind !== D.V.BOTTOM) dynDesc = pcAny;
-              if (pcCw && pcCw.kind !== D.V.BOTTOM) dynDesc = dynDesc ? D.join(dynDesc, pcCw, ctx.typeDB) : pcCw;
-              if (dynDesc) {
-                const dynInstr = instr ? Object.assign({}, instr, { args: null }) : instr;
-                state = await defineDynamicPropOnTargets(ctx, state, dynInstr, [createdRef], D.opaque([], 'String', loc), dynDesc, loc);
-                if (D.isDefiniteThrow(state)) {
-                  return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                for (let ei = 0; ei < ownRes.entries.length; ei++) {
+                  const ent = ownRes.entries[ei];
+                  state = await definePropertyOnTarget(ctx, state, instr, createdRef, ent.key, unwrapPromiseValue(ent.value), loc, false, !!ent.isSymbol);
+                  if (D.isDefiniteThrow(state)) {
+                    return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                  }
                 }
-              }
+                const pcAny = D.cellMeta(pc, 'any');
+                const pcCw = D.cellMeta(pc, 'computedWrite');
+                let dynDesc = null;
+                if (pcAny && pcAny.kind !== D.V.BOTTOM) dynDesc = pcAny;
+                if (pcCw && pcCw.kind !== D.V.BOTTOM) dynDesc = dynDesc ? D.join(dynDesc, pcCw, ctx.typeDB) : pcCw;
+                if (dynDesc) {
+                  const dynInstr = instr ? Object.assign({}, instr, { args: null }) : instr;
+                  state = await defineDynamicPropOnTargets(ctx, state, dynInstr, [createdRef], D.opaque([], 'String', loc), dynDesc, loc);
+                  if (D.isDefiniteThrow(state)) {
+                    return { state, value: D.bottom(), threw: true, thrownValue: D.pendingThrown(state) || D.opaque([], 'TypeError', loc) };
+                  }
+                }
+                return finishCreate();
+              })();
             }
           }
-          if (wasAbsentBeforeCreate && !hadObjInLogBeforeCreate) {
-            const rlAfter = state.heap && state.heap._readLog;
-            if (rlAfter) {
-              rlAfter.delete(objId);
-              if (rlAfter._full) rlAfter._full.delete(objId);
-              if (rlAfter._fields) rlAfter._fields.delete(objId);
-            }
-          }
-          return { state, value: createdRef, mayThrow: anyMayThrow };
+          return finishCreate();
         }
         case 'freeze':
         case 'seal':
@@ -713,7 +787,7 @@ function createObjectProtoMeta(deps, descHelpers) {
           const tVars = D.disjunctVariants(target);
           const multiTop = weak || tVars.length > 1;
           let anyMayThrow = false;
-          for (const tgt of tVars) {
+          const stepIntegrityTarget = (tgt) => {
             // ECMA-262 §7.3.15 / §10.1.4: freeze/seal/preventExtensions only modify
             // [[Extensible]], [[Writable]], and [[Configurable]] — never [[Prototype]],
             // own property values, accessors, or Symbol properties.
@@ -723,23 +797,43 @@ function createObjectProtoMeta(deps, descHelpers) {
               if (tc && tc.kind === 'Proxy') {
                 const chain = resolveProxyChain(state, tgt, 'preventExtensions');
                 if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  return { threwRes: { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) } };
                 }
                 if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
-                  state = r.state;
-                  const trBool = D.truthiness(r.value);
-                  if (trBool === false && !multiTop && chain.traps.length === 1 && chain.targets.length === 0) {
-                    return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
-                  }
-                  if (trBool !== true) { anyMayThrow = true; state = markMayThrow(state); }
-                }
-                const multi = multiTop || chain.traps.length + chain.targets.length > 1;
+                if (chain.traps.length > 0) return { chain };
+                const multi = multiTop || chain.targets.length > 1;
                 for (const pt of chain.targets) applyIntegrity(pt, multi);
               } else {
                 applyIntegrity(tgt, multiTop);
               }
+            }
+            return null;
+          };
+          for (let ti = 0; ti < tVars.length; ti++) {
+            const stepRes = stepIntegrityTarget(tVars[ti]);
+            if (stepRes) {
+              if (stepRes.threwRes) return stepRes.threwRes;
+              return (async () => {
+                let cur = stepRes;
+                for (let tj = ti; tj < tVars.length; tj++) {
+                  if (tj > ti) cur = stepIntegrityTarget(tVars[tj]);
+                  if (!cur) continue;
+                  if (cur.threwRes) return cur.threwRes;
+                  const chain = cur.chain;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                    state = r.state;
+                    const trBool = D.truthiness(r.value);
+                    if (trBool === false && !multiTop && chain.traps.length === 1 && chain.targets.length === 0) {
+                      return { state, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    }
+                    if (trBool !== true) { anyMayThrow = true; state = markMayThrow(state); }
+                  }
+                  const multi = multiTop || chain.traps.length + chain.targets.length > 1;
+                  for (const pt of chain.targets) applyIntegrity(pt, multi);
+                }
+                return { state, value: target, mayThrow: anyMayThrow };
+              })();
             }
           }
           return { state, value: target, mayThrow: anyMayThrow };
@@ -751,7 +845,7 @@ function createObjectProtoMeta(deps, descHelpers) {
           if (!arg || arg.kind === D.V.BOTTOM) return { state, value: D.opaque([], 'Boolean', loc) };
           const vars = D.disjunctVariants(arg);
           let acc = null;
-          for (const v of vars) {
+          const stepCheckVar = (v) => {
             let b = null;
             if (isConcreteRegex(v)) {
               b = m === 'isExtensible';
@@ -765,19 +859,11 @@ function createObjectProtoMeta(deps, descHelpers) {
               if (c && c.kind === 'Proxy') {
                 const chain = resolveProxyChain(state, v, 'isExtensible');
                 if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                  return { threwRes: { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) } };
                 }
                 if (chain.revoked) state = markMayThrow(state);
+                if (chain.traps.length > 0) return { chain };
                 let pAcc = null;
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
-                  state = r.state;
-                  const trv = D.truthiness(r.value);
-                  const bv = (m === 'isExtensible' && trv !== null)
-                    ? D.withFormula(D.concrete(trv, 'boolean', loc), SMT.mkConst(trv))
-                    : D.opaque([], 'Boolean', loc);
-                  pAcc = pAcc ? D.join(pAcc, bv) : bv;
-                }
                 for (const pt of chain.targets) {
                   const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGetStruct(state.heap, pt.objId) : null;
                   const tb = ptc ? checkCellIntegrity(ptc, m) : null;
@@ -787,7 +873,7 @@ function createObjectProtoMeta(deps, descHelpers) {
                   pAcc = pAcc ? D.join(pAcc, bv) : bv;
                 }
                 acc = acc ? D.join(acc, pAcc || D.opaque([], 'Boolean', loc)) : (pAcc || D.opaque([], 'Boolean', loc));
-                continue;
+                return null;
               }
               if (c) {
                 b = checkCellIntegrity(c, m);
@@ -797,6 +883,42 @@ function createObjectProtoMeta(deps, descHelpers) {
               ? D.withFormula(D.concrete(b, 'boolean', loc), SMT.mkConst(b))
               : D.opaque([], 'Boolean', loc);
             acc = acc ? D.join(acc, bv) : bv;
+            return null;
+          };
+          for (let vi = 0; vi < vars.length; vi++) {
+            const stepRes = stepCheckVar(vars[vi]);
+            if (stepRes) {
+              if (stepRes.threwRes) return stepRes.threwRes;
+              return (async () => {
+                let cur = stepRes;
+                for (let vj = vi; vj < vars.length; vj++) {
+                  if (vj > vi) cur = stepCheckVar(vars[vj]);
+                  if (!cur) continue;
+                  if (cur.threwRes) return cur.threwRes;
+                  const chain = cur.chain;
+                  let pAcc = null;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                    state = r.state;
+                    const trv = D.truthiness(r.value);
+                    const bv = (m === 'isExtensible' && trv !== null)
+                      ? D.withFormula(D.concrete(trv, 'boolean', loc), SMT.mkConst(trv))
+                      : D.opaque([], 'Boolean', loc);
+                    pAcc = pAcc ? D.join(pAcc, bv) : bv;
+                  }
+                  for (const pt of chain.targets) {
+                    const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGetStruct(state.heap, pt.objId) : null;
+                    const tb = ptc ? checkCellIntegrity(ptc, m) : null;
+                    const bv = tb !== null
+                      ? D.withFormula(D.concrete(tb, 'boolean', loc), SMT.mkConst(tb))
+                      : D.opaque([], 'Boolean', loc);
+                    pAcc = pAcc ? D.join(pAcc, bv) : bv;
+                  }
+                  acc = acc ? D.join(acc, pAcc || D.opaque([], 'Boolean', loc)) : (pAcc || D.opaque([], 'Boolean', loc));
+                }
+                return { state, value: acc || D.opaque([], 'Boolean', loc) };
+              })();
+            }
           }
           return { state, value: acc || D.opaque([], 'Boolean', loc) };
         }
@@ -943,16 +1065,18 @@ function createObjectProtoMeta(deps, descHelpers) {
               }
               if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
               if (chain.traps.length > 0 && chain.targets.length === 0) {
-                let trapVal = null;
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(
-                    ctx, state, instr, tr.trap, tr.handler,
-                    [tr.target, keyVal || D.concrete(keyCands[0], 'string', loc)], loc
-                  );
-                  state = r.state;
-                  trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
-                }
-                return { state, value: trapVal || D.opaque([], 'Object', loc), mayThrow: anyMayThrow };
+                return (async () => {
+                  let trapVal = null;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(
+                      ctx, state, instr, tr.trap, tr.handler,
+                      [tr.target, keyVal || D.concrete(keyCands[0], 'string', loc)], loc
+                    );
+                    state = r.state;
+                    trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+                  }
+                  return { state, value: trapVal || D.opaque([], 'Object', loc), mayThrow: anyMayThrow };
+                })();
               }
               const nextTgt = chain.targets[0];
               c = (nextTgt && nextTgt.kind === D.V.OBJECT && nextTgt.objId)
@@ -1211,7 +1335,25 @@ function createObjectProtoMeta(deps, descHelpers) {
           };
           let proxyTrapDescJoin = null;
           const seenProxyIds = new Set();
-          for (let di = 0; di < dynVars.length; di++) {
+          const pushGopdProxyTargets = (chain) => {
+            for (const pt of chain.targets) {
+              if (pt && pt.kind === D.V.OPAQUE && pt.typeNames && pt.typeNames.size > 1) {
+                for (const tn of pt.typeNames) {
+                  const copy = Object.assign({}, pt);
+                  copy.typeName = tn;
+                  delete copy.typeNames;
+                  dynVars.push(Object.freeze(copy));
+                }
+              } else if (pt && pt.kind !== D.V.BOTTOM) {
+                dynVars.push(pt);
+              }
+            }
+            if (chain.traps.length === 0 && chain.targets.length === 0) {
+              anyUnresolved = true;
+            }
+          };
+          const runGopdDynSync = (startIdx) => {
+          for (let di = startIdx; di < dynVars.length; di++) {
             const dv = dynVars[di];
             if (!dv || dv.kind === D.V.BOTTOM) continue;
             if (dv.kind === D.V.CONCRETE && (dv.value === null || dv.value === undefined)) continue;
@@ -1475,35 +1617,17 @@ function createObjectProtoMeta(deps, descHelpers) {
                 const chain = resolveProxyChain(state, dv, 'getOwnPropertyDescriptor');
                 if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
                   if (dynVars.length === 1) {
-                    return { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+                    return { threwRes: { state, threw: true, thrownValue: D.opaque([], 'TypeError', loc) } };
                   }
                   anyMayThrow = true;
                   state = markMayThrow(state);
                   continue;
                 }
                 if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, keyVal], loc);
-                  state = dynVars.length === 1 ? r.state : D.joinStates(state, r.state, ctx.typeDB);
-                  if (r.value && r.value.kind !== D.V.BOTTOM) {
-                    proxyTrapDescJoin = proxyTrapDescJoin ? D.join(proxyTrapDescJoin, r.value, ctx.typeDB) : r.value;
-                  }
+                if (chain.traps.length > 0) {
+                  return { di, chain };
                 }
-                for (const pt of chain.targets) {
-                  if (pt && pt.kind === D.V.OPAQUE && pt.typeNames && pt.typeNames.size > 1) {
-                    for (const tn of pt.typeNames) {
-                      const copy = Object.assign({}, pt);
-                      copy.typeName = tn;
-                      delete copy.typeNames;
-                      dynVars.push(Object.freeze(copy));
-                    }
-                  } else if (pt && pt.kind !== D.V.BOTTOM) {
-                    dynVars.push(pt);
-                  }
-                }
-                if (chain.traps.length === 0 && chain.targets.length === 0) {
-                  anyUnresolved = true;
-                }
+                pushGopdProxyTargets(chain);
                 continue;
               }
               if (dc) {
@@ -1542,6 +1666,9 @@ function createObjectProtoMeta(deps, descHelpers) {
             }
             anyUnresolved = true;
           }
+          return null;
+          };
+          const finishGopdDyn = () => {
           if (!anyUnresolved) {
             let outVal = null;
             if (descValJoin || anyHasGet || anyHasSet) {
@@ -1595,6 +1722,29 @@ function createObjectProtoMeta(deps, descHelpers) {
             fallbackDesc = D.join(fallbackDesc, proxyTrapDescJoin, ctx.typeDB);
           }
           return { state, value: fallbackDesc, mayThrow: anyMayThrow };
+          };
+          const pausedDyn = runGopdDynSync(0);
+          if (pausedDyn) {
+            if (pausedDyn.threwRes) return pausedDyn.threwRes;
+            return (async () => {
+              let cur = pausedDyn;
+              while (cur) {
+                if (cur.threwRes) return cur.threwRes;
+                const chain = cur.chain;
+                for (const tr of chain.traps) {
+                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target, keyVal], loc);
+                  state = dynVars.length === 1 ? r.state : D.joinStates(state, r.state, ctx.typeDB);
+                  if (r.value && r.value.kind !== D.V.BOTTOM) {
+                    proxyTrapDescJoin = proxyTrapDescJoin ? D.join(proxyTrapDescJoin, r.value, ctx.typeDB) : r.value;
+                  }
+                }
+                pushGopdProxyTargets(chain);
+                cur = runGopdDynSync(cur.di + 1);
+              }
+              return finishGopdDyn();
+            })();
+          }
+          return finishGopdDyn();
         }
         case 'getOwnPropertyDescriptors': {
           const arg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
@@ -1611,6 +1761,7 @@ function createObjectProtoMeta(deps, descHelpers) {
           if (cid) {
             let c = D.overlayGet(state.heap, cid);
             if (c && c.kind === 'Proxy') {
+              return (async () => {
               const origProxy = variants[0];
               const ownChain = resolveProxyChain(state, origProxy, 'ownKeys');
               if (ownChain.revoked && ownChain.traps.length === 0 && ownChain.targets.length === 0) {
@@ -1698,6 +1849,7 @@ function createObjectProtoMeta(deps, descHelpers) {
               if (outSymbols) resCellObj.symbols = Object.freeze(outSymbols);
               state = replaceHeapCell(state, resId, Object.freeze(resCellObj), false);
               return { state, value: D.objectRef(resId, 'Object', loc) };
+              })();
             }
             if (c) {
               const outFields = Object.create(null);
@@ -2064,7 +2216,7 @@ function createObjectProtoMeta(deps, descHelpers) {
           state = replaceHeapCell(state, resId, Object.freeze(resCellObj), false);
           return { state, value: D.objectRef(resId, 'Object', loc) };
         }
-        case 'defineProperty': {
+        case 'defineProperty': return (async () => {
           const target = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const keyVal = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(undefined, undefined, loc);
           const descVal = effectiveArgs.length >= 3 ? unwrapPromiseValue(effectiveArgs[2]) : D.concrete(undefined, undefined, loc);
@@ -2101,8 +2253,8 @@ function createObjectProtoMeta(deps, descHelpers) {
           }
           const outTgt = targetVariants.length === 1 ? targetVariants[0] : (targetVariants.length > 1 ? D.disjunct(targetVariants, loc) : target);
           return { state, value: outTgt, mayThrow: anyMayThrow };
-        }
-        case 'defineProperties': {
+        })();
+        case 'defineProperties': return (async () => {
           const target = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const propsObj = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(undefined, undefined, loc);
           const tgtNonObj = classifyNonObjectThrow(target);
@@ -2148,7 +2300,7 @@ function createObjectProtoMeta(deps, descHelpers) {
           }
           const outTgt = targetVariants.length === 1 ? targetVariants[0] : (targetVariants.length > 1 ? D.disjunct(targetVariants, loc) : target);
           return { state, value: outTgt, mayThrow: anyMayThrow };
-        }
+        })();
       default:
         return null;
     }

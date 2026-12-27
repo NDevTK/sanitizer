@@ -165,7 +165,9 @@ function createCells(deps) {
       return nextDyn === state.dynIdx ? state : D.deriveState(state, { dynIdx: nextDyn });
     }
     if (!state._frozen) {
-      state.heap.own.set(objId, finalCell);
+      let own = state.heap.own;
+      if (!own) { own = new Map(); state.heap.own = own; }
+      own.set(objId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
       if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, existing, finalCell, state.heap);
       if (state.denseRel) state.denseRel = D.invalidateDenseRelForObj(state.denseRel, objId, existing, finalCell);
@@ -211,7 +213,9 @@ function createCells(deps) {
       return nextDyn === state.dynIdx ? state : D.deriveState(state, { dynIdx: nextDyn });
     }
     if (!state._frozen) {
-      state.heap.own.set(objId, tagged);
+      let own = state.heap.own;
+      if (!own) { own = new Map(); state.heap.own = own; }
+      own.set(objId, tagged);
       state.heap._ver = (state.heap._ver || 0) + 1;
       if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, tagged, state.heap);
       if (state.denseRel) state.denseRel = D.invalidateDenseRelForObj(state.denseRel, objId, prevCell, tagged);
@@ -249,7 +253,9 @@ function createCells(deps) {
       return nextDyn === state.dynIdx ? state : D.deriveState(state, { dynIdx: nextDyn });
     }
     if (!state._frozen) {
-      state.heap.own.set(objId, newCell);
+      let own = state.heap.own;
+      if (!own) { own = new Map(); state.heap.own = own; }
+      own.set(objId, newCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
       if (state.dynIdx) state.dynIdx = D.invalidateDynIdxForObj(state.dynIdx, objId, prevCell, newCell, state.heap);
       if (state.denseRel) state.denseRel = D.invalidateDenseRelForObj(state.denseRel, objId, prevCell, newCell);

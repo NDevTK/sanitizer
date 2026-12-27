@@ -729,6 +729,62 @@ const tests = [
       assert(trace.taintFlows.length >= 1, 'for-in tainted accumulation must reach innerHTML');
     },
   },
+  {
+    name: 'lazy overlayChild defers Map allocation until first write and freezes back to parent on read-only path',
+    fn: () => {
+      const base = D.overlayMergeMap(D.overlayEmpty(), new Map([['r1', D.concrete(1, 'number')]]));
+      const child = D.overlayChild(base);
+      assertEqual(child.own, null, 'read-only overlayChild must keep own === null');
+      assertEqual(D.overlayGet(child, 'r1').value, 1);
+      assertEqual(D.overlayHas(child, 'r1'), true);
+      assertEqual(D.overlayHas(child, 'r2'), false);
+      // Unmodified unfreezeState + freezeState preserves parent overlays without allocating Maps.
+      const baseState = D.freezeState(D.setReg(D.unfreezeState(D.createState()), 'r1', D.concrete(1, 'number')));
+      const st0 = D.unfreezeState(baseState);
+      assertEqual(st0.regs.own, null, 'fresh mutable state regs.own must start null');
+      assertEqual(st0.heap.own, null, 'fresh mutable state heap.own must start null');
+      const stUnchanged = D.freezeState(st0);
+      assertEqual(stUnchanged.regs, baseState.regs, 'freezing unmodified regs overlay must return parent');
+      assertEqual(stUnchanged.heap, baseState.heap, 'freezing unmodified heap overlay must return parent');
+      // Writing via setReg lazily allocates regs.own only.
+      const stMut = D.unfreezeState(baseState);
+      const st1 = D.setReg(stMut, 'r2', D.concrete('hi', 'string'));
+      assert(st1.regs.own instanceof Map && st1.regs.own.size === 1, 'setReg must lazily allocate regs.own');
+      assertEqual(st1.heap.own, null, 'setReg must not allocate heap.own');
+      const stF = D.freezeState(st1);
+      assertEqual(D.getReg(stF, 'r1').value, 1);
+      assertEqual(D.getReg(stF, 'r2').value, 'hi');
+    },
+  },
+  {
+    name: 'sync-first Object/Reflect builtins preserve exact results on plain objects and Proxy traps',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const trace = await analyze(`
+        var src = location.hash.slice(1);
+        var proto = { inherited: 'safe' };
+        var obj = Object.create(proto);
+        obj.secret = src;
+        var hasOwn = Object.hasOwn(obj, 'secret') && obj.hasOwnProperty('secret') && !obj.hasOwnProperty('inherited');
+        var isP = proto.isPrototypeOf(obj) && Object.getPrototypeOf(obj) === proto && Reflect.getPrototypeOf(obj) === proto;
+        var desc = Object.getOwnPropertyDescriptor(obj, 'secret');
+        var rDesc = Reflect.getOwnPropertyDescriptor(obj, 'secret');
+        var keys = Object.keys(obj);
+        var vals = Object.values(obj);
+        var p = new Proxy({ k: 'clean' }, {
+          getOwnPropertyDescriptor: function () { return { value: src, enumerable: true, configurable: true, writable: true }; },
+          getPrototypeOf: function () { return proto; },
+        });
+        var pd = Object.getOwnPropertyDescriptor(p, 'k');
+        var pIsP = proto.isPrototypeOf(p);
+        if (hasOwn && isP && pIsP && Reflect.isExtensible(obj) && keys[0] === 'secret') {
+          document.body.innerHTML = desc.value + rDesc.value + vals[0] + pd.value;
+        }
+      `, { z3: false });
+      assertEqual(trace.partial, false);
+      assert(trace.taintFlows.length >= 1, 'taint through sync-first Object/Reflect and Proxy trap must reach innerHTML');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -168,7 +168,7 @@ function createInterproc(deps) {
       return id + ':0';
     }
     let o = heap;
-    while (o && o.own && o.own.size === 0 && o.parent) o = o.parent;
+    while (o && (!o.own || o.own.size === 0) && o.parent) o = o.parent;
     if (!o) return '0';
     let id = idMap.get(o);
     if (id == null) {

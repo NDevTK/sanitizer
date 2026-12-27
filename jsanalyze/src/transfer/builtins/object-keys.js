@@ -22,9 +22,9 @@ function createObjectKeysEntries(deps, descHelpers) {
     isDefNullish, isDefPrimitive, classifyNullishThrow, classifyNonObjectThrow,
   } = descHelpers;
 
-  async function handle(ctx, state, instr, effectiveArgs, loc, m) {
+  function handle(ctx, state, instr, effectiveArgs, loc, m) {
     switch (m) {
-        case 'assign': {
+        case 'assign': return (async () => {
           const target = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const nullishTgt = classifyNullishThrow(target);
           if (nullishTgt === 'definite') {
@@ -180,7 +180,7 @@ function createObjectKeysEntries(deps, descHelpers) {
           }
           const outTgt = targetVariants.length === 1 ? targetVariants[0] : D.disjunct(targetVariants, loc);
           return { state, value: outTgt, mayThrow: nullishTgt === 'may' };
-        }
+        })();
         case 'keys':
         case 'getOwnPropertyNames':
         case 'values':
@@ -238,103 +238,107 @@ function createObjectKeysEntries(deps, descHelpers) {
               }
               if (chain.revoked) { anyMayThrow = true; state = markMayThrow(state); }
               if (chain.traps.length > 0 && chain.targets.length === 0) {
-                let trapVal = null;
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
-                  state = r.state;
-                  trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
-                }
-                if (isKeyListOp) {
-                  return { state, value: trapVal || D.opaque([], 'Array', loc), mayThrow: anyMayThrow };
-                }
-                // `Object.values(proxy)` / `Object.entries(proxy)`: read each key from `ownKeys` via `get` trap / target.
-                const keyVals = [];
-                let exactKeys = true;
-                for (const kv of D.disjunctVariants(trapVal)) {
-                  if (kv && kv.kind === D.V.OBJECT && kv.objId) {
-                    const kc = D.overlayGet(state.heap, kv.objId);
-                    if (kc && isArrayCell(kv, kc)) {
-                      const info = inspectArrayCell(kc);
-                      if (info.exactLen !== null) {
-                        for (let ki = 0; ki < info.exactLen; ki++) {
-                          if (hasOwn(info.fields, String(ki))) keyVals.push(info.fields[String(ki)]);
+                return (async () => {
+                  let trapVal = null;
+                  for (const tr of chain.traps) {
+                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler, [tr.target], loc);
+                    state = r.state;
+                    trapVal = trapVal ? D.join(trapVal, r.value, ctx.typeDB) : r.value;
+                  }
+                  if (isKeyListOp) {
+                    return { state, value: trapVal || D.opaque([], 'Array', loc), mayThrow: anyMayThrow };
+                  }
+                  // `Object.values(proxy)` / `Object.entries(proxy)`: read each key from `ownKeys` via `get` trap / target.
+                  const keyVals = [];
+                  let exactKeys = true;
+                  for (const kv of D.disjunctVariants(trapVal)) {
+                    if (kv && kv.kind === D.V.OBJECT && kv.objId) {
+                      const kc = D.overlayGet(state.heap, kv.objId);
+                      if (kc && isArrayCell(kv, kc)) {
+                        const info = inspectArrayCell(kc);
+                        if (info.exactLen !== null) {
+                          for (let ki = 0; ki < info.exactLen; ki++) {
+                            if (hasOwn(info.fields, String(ki))) keyVals.push(info.fields[String(ki)]);
+                          }
+                        } else {
+                          exactKeys = false;
+                          if (info.joinedElems) keyVals.push(info.joinedElems);
+                        }
+                        continue;
+                      }
+                    }
+                    exactKeys = false;
+                  }
+                  const getChain = resolveProxyChain(state, origProxy, 'get');
+                  const outElems = [];
+                  for (let ki = 0; ki < keyVals.length; ki++) {
+                    const kVal = keyVals[ki];
+                    const kStrs = extractStringCandidates(kVal);
+                    let readVal = null;
+                    for (const tr of getChain.traps) {
+                      const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
+                        [tr.target, kVal, origProxy], loc);
+                      state = r.state;
+                      readVal = readVal ? D.join(readVal, r.value, ctx.typeDB) : r.value;
+                    }
+                    for (const pt of getChain.targets) {
+                      if (kStrs.length > 0) {
+                        for (const ks of kStrs) {
+                          const pv = propLookupForVariant(ctx, state, pt, { propName: ks }, loc);
+                          readVal = readVal ? D.join(readVal, pv, ctx.typeDB) : pv;
                         }
                       } else {
-                        exactKeys = false;
-                        if (info.joinedElems) keyVals.push(info.joinedElems);
-                      }
-                      continue;
-                    }
-                  }
-                  exactKeys = false;
-                }
-                const getChain = resolveProxyChain(state, origProxy, 'get');
-                const outElems = [];
-                for (let ki = 0; ki < keyVals.length; ki++) {
-                  const kVal = keyVals[ki];
-                  const kStrs = extractStringCandidates(kVal);
-                  let readVal = null;
-                  for (const tr of getChain.traps) {
-                    const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
-                      [tr.target, kVal, origProxy], loc);
-                    state = r.state;
-                    readVal = readVal ? D.join(readVal, r.value, ctx.typeDB) : r.value;
-                  }
-                  for (const pt of getChain.targets) {
-                    if (kStrs.length > 0) {
-                      for (const ks of kStrs) {
-                        const pv = propLookupForVariant(ctx, state, pt, { propName: ks }, loc);
+                        const reached = collectReachableHeapTaint(state, [pt]);
+                        const pv = D.opaque(reached.chainIds, null, loc, reached.labels);
                         readVal = readVal ? D.join(readVal, pv, ctx.typeDB) : pv;
                       }
+                    }
+                    const fv = readVal || D.concrete(undefined, undefined, loc);
+                    if (m === 'values') {
+                      outElems.push(fv);
                     } else {
-                      const reached = collectReachableHeapTaint(state, [pt]);
-                      const pv = D.opaque(reached.chainIds, null, loc, reached.labels);
-                      readVal = readVal ? D.join(readVal, pv, ctx.typeDB) : pv;
+                      const pair = allocArrayFromValues(ctx, state, instr, 'ope' + ki, [kVal, fv], 2, loc);
+                      state = pair.state;
+                      outElems.push(pair.ref);
                     }
                   }
-                  const fv = readVal || D.concrete(undefined, undefined, loc);
-                  if (m === 'values') {
-                    outElems.push(fv);
-                  } else {
-                    const pair = allocArrayFromValues(ctx, state, instr, 'ope' + ki, [kVal, fv], 2, loc);
-                    state = pair.state;
-                    outElems.push(pair.ref);
-                  }
-                }
-                const res = allocArrayFromValues(ctx, state, instr, 'opv', outElems, exactKeys ? outElems.length : null, loc);
-                return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
+                  const res = allocArrayFromValues(ctx, state, instr, 'opv', outElems, exactKeys ? outElems.length : null, loc);
+                  return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
+                })();
               }
               if (chain.targets.length > 0) {
                 const getChain = !isKeyListOp ? resolveProxyChain(state, origProxy, 'get') : null;
                 if (getChain && getChain.traps.length > 0) {
-                  // No `ownKeys` trap, but a `get` trap exists: read target's enumerable keys through `get` trap.
-                  const outElems = [];
-                  let exactAll = true;
-                  for (const pt of chain.targets) {
-                    const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
-                    if (!ptc) { exactAll = false; continue; }
-                    const own = await enumerableOwnEntries(ctx, state, pt, ptc, loc, { keysOnly: true });
-                    state = own.state;
-                    for (let ei = 0; ei < own.entries.length; ei++) {
-                      const kVal = D.concrete(own.entries[ei].key, 'string', loc);
-                      let readVal = null;
-                      for (const tr of getChain.traps) {
-                        const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
-                          [tr.target, kVal, origProxy], loc);
-                        state = r.state;
-                        readVal = readVal ? D.join(readVal, r.value, ctx.typeDB) : r.value;
-                      }
-                      const fv = readVal || D.concrete(undefined, undefined, loc);
-                      if (m === 'values') outElems.push(fv);
-                      else {
-                        const pair = allocArrayFromValues(ctx, state, instr, 'opg' + ei, [kVal, fv], 2, loc);
-                        state = pair.state;
-                        outElems.push(pair.ref);
+                  return (async () => {
+                    // No `ownKeys` trap, but a `get` trap exists: read target's enumerable keys through `get` trap.
+                    const outElems = [];
+                    let exactAll = true;
+                    for (const pt of chain.targets) {
+                      const ptc = (pt && pt.kind === D.V.OBJECT && pt.objId) ? D.overlayGet(state.heap, pt.objId) : null;
+                      if (!ptc) { exactAll = false; continue; }
+                      const own = await enumerableOwnEntries(ctx, state, pt, ptc, loc, { keysOnly: true });
+                      state = own.state;
+                      for (let ei = 0; ei < own.entries.length; ei++) {
+                        const kVal = D.concrete(own.entries[ei].key, 'string', loc);
+                        let readVal = null;
+                        for (const tr of getChain.traps) {
+                          const r = await invokeCalleeValue(ctx, state, instr, tr.trap, tr.handler,
+                            [tr.target, kVal, origProxy], loc);
+                          state = r.state;
+                          readVal = readVal ? D.join(readVal, r.value, ctx.typeDB) : r.value;
+                        }
+                        const fv = readVal || D.concrete(undefined, undefined, loc);
+                        if (m === 'values') outElems.push(fv);
+                        else {
+                          const pair = allocArrayFromValues(ctx, state, instr, 'opg' + ei, [kVal, fv], 2, loc);
+                          state = pair.state;
+                          outElems.push(pair.ref);
+                        }
                       }
                     }
-                  }
-                  const res = allocArrayFromValues(ctx, state, instr, 'opv', outElems, exactAll ? outElems.length : null, loc);
-                  return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
+                    const res = allocArrayFromValues(ctx, state, instr, 'opv', outElems, exactAll ? outElems.length : null, loc);
+                    return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
+                  })();
                 }
                 arg = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
               }
@@ -568,15 +572,7 @@ function createObjectKeysEntries(deps, descHelpers) {
             let allVariantsSameKeys = (emptyPrimCount + stringPrimCount) === 0;
             const variantKeyLists = [];
             const keyVariantCount = new Map();
-            for (let ci = 0; ci < resolvedCells.length; ci++) {
-              const c = resolvedCells[ci];
-              const rv = resolvedVals[ci];
-              // Accessor properties are keys too; `values` / `entries`
-              // read them (the getter runs), the key lists do not.
-              const own = await enumerableOwnEntries(ctx, state, rv, c, loc, {
-                includeNonEnumerable: m === 'getOwnPropertyNames',
-                keysOnly: isKeyListOp,
-              });
+            const consumeOwnCell = (c, rv, own) => {
               state = own.state;
               const varKeys = [];
               let sawCtor = false;
@@ -637,7 +633,8 @@ function createObjectKeysEntries(deps, descHelpers) {
               if (cwk) dynKeySrc = dynKeySrc ? D.join(dynKeySrc, cwk) : cwk;
               else if (cw) dynKeySrc = dynKeySrc ? D.join(dynKeySrc, cw) : cw;
               if (D.cellMeta(c, 'widened')) hasUnknownDyn = true;
-            }
+            };
+            const finishAllHeapCells = () => {
             let orderConsistent = allVariantsSameKeys;
             if (!allVariantsSameKeys && !dynSrc && !hasUnknownDyn && keyOrder.length > 0) {
               // Check whether all variants share a single consistent ECMA-262
@@ -1022,6 +1019,33 @@ function createObjectKeysEntries(deps, descHelpers) {
             }
             const res = allocArrayFromValues(ctx, state, instr, ovTag, outItems, exactLen, loc, arrOpts);
             return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
+            };
+            for (let ci = 0; ci < resolvedCells.length; ci++) {
+              const c = resolvedCells[ci];
+              const rv = resolvedVals[ci];
+              // Accessor properties are keys too; `values` / `entries`
+              // read them (the getter runs), the key lists do not.
+              const own = enumerableOwnEntries(ctx, state, rv, c, loc, {
+                includeNonEnumerable: m === 'getOwnPropertyNames',
+                keysOnly: isKeyListOp,
+              });
+              if (own && typeof own.then === 'function') {
+                return (async () => {
+                  consumeOwnCell(c, rv, await own);
+                  for (let ci2 = ci + 1; ci2 < resolvedCells.length; ci2++) {
+                    const c2 = resolvedCells[ci2];
+                    const rv2 = resolvedVals[ci2];
+                    consumeOwnCell(c2, rv2, await enumerableOwnEntries(ctx, state, rv2, c2, loc, {
+                      includeNonEnumerable: m === 'getOwnPropertyNames',
+                      keysOnly: isKeyListOp,
+                    }));
+                  }
+                  return finishAllHeapCells();
+                })();
+              }
+              consumeOwnCell(c, rv, own);
+            }
+            return finishAllHeapCells();
           }
           const reached = collectReachableHeapTaint(state, [arg]);
           let elemVal;
@@ -1118,7 +1142,7 @@ function createObjectKeysEntries(deps, descHelpers) {
           const res = allocArrayFromValues(ctx, state, instr, 'ov', [elemVal], null, loc);
           return { state: res.state, value: res.ref, mayThrow: anyMayThrow };
         }
-        case 'fromEntries': {
+        case 'fromEntries': return (async () => {
           const arg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const primThrow = classifyNonObjectThrow(arg);
           if (primThrow === 'definite') {
@@ -1294,7 +1318,7 @@ function createObjectKeysEntries(deps, descHelpers) {
           if (objLabels.size > 0) ref = D.withLabels(ref, objLabels);
           if (objChainIds.length > 0) ref = D.withAssumptionIds(ref, objChainIds);
           return { state, value: ref, mayThrow: anyMayThrow };
-        }
+        })();
         case 'getOwnPropertySymbols': {
           const arg = effectiveArgs.length > 0
             ? unwrapPromiseValue(effectiveArgs[0])
@@ -1509,7 +1533,7 @@ function createObjectKeysEntries(deps, descHelpers) {
           });
           return anyMayThrow ? { state: res.state, value: res.ref, mayThrow: true } : { state: res.state, value: res.ref };
         }
-        case 'groupBy': {
+        case 'groupBy': return (async () => {
           const itemsArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
           const cb = effectiveArgs.length >= 2 ? effectiveArgs[1] : D.concrete(undefined, undefined, loc);
           const isDefNonIterableGb = (v) => {
@@ -1639,7 +1663,7 @@ function createObjectKeysEntries(deps, descHelpers) {
           if (reached.labels.size > 0) ref = D.withLabels(ref, reached.labels);
           if (reached.chainIds.length > 0) ref = D.withAssumptionIds(ref, reached.chainIds);
           return { state, value: ref };
-        }
+        })();
       default:
         return null;
     }

@@ -919,7 +919,9 @@ function createStateSharingHeap(callerState) {
 function setReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
-    state.regs.own.set(register, value);
+    let own = state.regs.own;
+    if (!own) { own = new Map(); state.regs.own = own; }
+    own.set(register, value);
     if (value && value.refinedProps) state._hasRefProps = true;
     if (state.dynIdx) state.dynIdx = invalidateDynIdxForReg(state.dynIdx, register);
     if (state.denseRel) state.denseRel = invalidateDenseRelForReg(state.denseRel, register);
@@ -949,7 +951,9 @@ function setReg(state, register, value) {
 function refineReg(state, register, value) {
   if (!register) return state;
   if (!state._frozen) {
-    state.regs.own.set(register, value);
+    let own = state.regs.own;
+    if (!own) { own = new Map(); state.regs.own = own; }
+    own.set(register, value);
     if (value && value.refinedProps) state._hasRefProps = true;
     return state;
   }

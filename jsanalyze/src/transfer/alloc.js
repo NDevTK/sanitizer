@@ -68,11 +68,13 @@ function createAlloc(deps) {
       : opaqueVal;
   }
 
-  async function readPlainCellOwnEntries(ctx, state, objVal, cell, loc, opts) {
+  function readPlainCellOwnEntries(ctx, state, objVal, cell, loc, opts) {
     const entries = [];
     if (!cell) return { state, entries };
     const isArr = cell.kind === 'Array' || (objVal && objVal.typeName === 'Array');
     const includeNonEnum = !!(opts && opts.includeNonEnumerable);
+    const keysOnly = !!(opts && opts.keysOnly);
+    const includeSymbols = !!(opts && opts.includeSymbols);
     const seen = new Set();
 
     if (cell.fields) {
@@ -108,6 +110,61 @@ function createAlloc(deps) {
         entries.push({ key: k, value: cell.fields[k] });
       }
     }
+    const needGetterAsync = !keysOnly && !!(
+      (cell.getters && Object.keys(cell.getters).length > 0) ||
+      (includeSymbols && cell.symbolGetters && Object.keys(cell.symbolGetters).length > 0)
+    );
+    if (needGetterAsync) {
+      return readPlainCellOwnEntriesGettersAsync(ctx, state, objVal, cell, loc, opts, entries, seen);
+    }
+    if (cell.getters) {
+      for (const name in cell.getters) {
+        if (seen.has(name)) continue;
+        if (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(name)) continue;
+        seen.add(name);
+        entries.push({ key: name, value: null });
+      }
+    }
+    if (cell.setters) {
+      for (const name in cell.setters) {
+        if (seen.has(name)) continue;
+        if (!includeNonEnum && cell.nonEnum && cell.nonEnum.has(name)) continue;
+        seen.add(name);
+        entries.push({ key: name, value: D.concrete(undefined, undefined, loc) });
+      }
+    }
+    if (includeSymbols) {
+      const seenSym = new Set();
+      if (cell.symbols) {
+        for (const sk in cell.symbols) {
+          if (seenSym.has(sk)) continue;
+          if (!includeNonEnum && cell.nonEnumSymbols && cell.nonEnumSymbols.has(sk)) continue;
+          seenSym.add(sk);
+          entries.push({ key: sk, isSymbol: true, value: cell.symbols[sk] });
+        }
+      }
+      if (cell.symbolGetters) {
+        for (const sk in cell.symbolGetters) {
+          if (seenSym.has(sk)) continue;
+          if (!includeNonEnum && cell.nonEnumSymbols && cell.nonEnumSymbols.has(sk)) continue;
+          seenSym.add(sk);
+          entries.push({ key: sk, isSymbol: true, value: null });
+        }
+      }
+      if (cell.symbolSetters) {
+        for (const sk in cell.symbolSetters) {
+          if (seenSym.has(sk)) continue;
+          if (!includeNonEnum && cell.nonEnumSymbols && cell.nonEnumSymbols.has(sk)) continue;
+          seenSym.add(sk);
+          entries.push({ key: sk, isSymbol: true, value: D.concrete(undefined, undefined, loc) });
+        }
+      }
+    }
+    return { state, entries };
+  }
+
+  async function readPlainCellOwnEntriesGettersAsync(ctx, state, objVal, cell, loc, opts, entries, seen) {
+    const includeNonEnum = !!(opts && opts.includeNonEnumerable);
     if (cell.getters) {
       for (const name in cell.getters) {
         if (seen.has(name)) continue;
@@ -209,18 +266,26 @@ function createAlloc(deps) {
     return res;
   }
 
-  async function enumerableOwnEntries(ctx, state, objVal, cell, loc, opts) {
+  function enumerableOwnEntries(ctx, state, objVal, cell, loc, opts) {
     if (!cell) return { state, entries: [], opaqueSources: [], computedWrite: null };
     if (cell.kind !== 'Proxy') {
-      const res = await readPlainCellOwnEntries(ctx, state, objVal, cell, loc, opts);
-      const op = D.cellMeta(cell, 'opaqueSource');
-      return attachViaToOwnEntriesResult(objVal, {
-        state: res.state,
-        entries: res.entries,
-        opaqueSources: op ? [{ value: op, omit: D.cellMeta(cell, 'restOmit') }] : [],
-        computedWrite: D.cellMeta(cell, 'computedWrite') || null,
-      });
+      const wrapPlain = (res) => {
+        const op = D.cellMeta(cell, 'opaqueSource');
+        return attachViaToOwnEntriesResult(objVal, {
+          state: res.state,
+          entries: res.entries,
+          opaqueSources: op ? [{ value: op, omit: D.cellMeta(cell, 'restOmit') }] : [],
+          computedWrite: D.cellMeta(cell, 'computedWrite') || null,
+        });
+      };
+      const res = readPlainCellOwnEntries(ctx, state, objVal, cell, loc, opts);
+      if (res && typeof res.then === 'function') return res.then(wrapPlain);
+      return wrapPlain(res);
     }
+    return enumerableOwnEntriesProxyAsync(ctx, state, objVal, cell, loc, opts);
+  }
+
+  async function enumerableOwnEntriesProxyAsync(ctx, state, objVal, cell, loc, opts) {
 
     const includeNonEnum = !!(opts && opts.includeNonEnumerable);
     const includeSymbols = !!(opts && opts.includeSymbols);
@@ -1320,7 +1385,9 @@ function createAlloc(deps) {
       return kept > 0 ? Object.freeze(next) : null;
     };
     if (!state._frozen) {
-      state.heap.own.set(targetObjId, finalCell);
+      let own = state.heap.own;
+      if (!own) { own = new Map(); state.heap.own = own; }
+      own.set(targetObjId, finalCell);
       state.heap._ver = (state.heap._ver || 0) + 1;
       if (state.dynIdx) state.dynIdx = nextDynAfterAlloc(state.dynIdx);
       return D.setReg(state, instr.dest, ref);

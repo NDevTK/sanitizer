@@ -995,7 +995,7 @@ function freezeOverlay(overlay) {
   if (overlay._trie !== undefined && !overlay._mutable && (!overlay.own || overlay.own.size === 0)) {
     return overlay;
   }
-  if (overlay._mutable && overlay.own.size === 0 && overlay.parent && overlay.parent._readLog === overlay._readLog) {
+  if (overlay._mutable && (!overlay.own || overlay.own.size === 0) && overlay.parent && overlay.parent._readLog === overlay._readLog) {
     return overlay.parent;
   }
   return makeFrozenOverlay(overlayToTrie(overlay), overlay._readLog);
@@ -1007,14 +1007,14 @@ function createEmptyOverlay() {
 
 function overlayChild(parent) {
   const frozen = freezeOverlay(parent);
-  const ov = { own: new Map(), parent: frozen, _trie: frozen._trie, _ver: 0, _mutable: true };
+  const ov = { own: null, parent: frozen, _trie: frozen._trie, _ver: 0, _mutable: true };
   if (frozen._readLog !== undefined) ov._readLog = frozen._readLog;
   return ov;
 }
 
 function flushMutableOverlayInPlace(overlay) {
   if (!overlay) return EMPTY_FROZEN_OVERLAY;
-  if (overlay._mutable && overlay.own.size > 0) {
+  if (overlay._mutable && overlay.own && overlay.own.size > 0) {
     overlay._trie = trieSetMany(overlay._trie, overlay.own);
     overlay.own.clear();
     overlay.parent = makeFrozenOverlay(overlay._trie, overlay._readLog);
@@ -1134,7 +1134,7 @@ function overlayGetRaw(overlay, key) {
       if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
       return trieGet(o._trie, key);
     }
-    if (o.own.has(key)) return o.own.get(key);
+    if (o.own && o.own.has(key)) return o.own.get(key);
     o = o.parent;
   }
   return undefined;
@@ -1245,7 +1245,7 @@ function overlayGetField(overlay, key, propName) {
       if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
       return trieGet(o._trie, key);
     }
-    if (o.own.has(key)) return o.own.get(key);
+    if (o.own && o.own.has(key)) return o.own.get(key);
     o = o.parent;
   }
   return undefined;
@@ -1272,7 +1272,7 @@ function overlayGetStruct(overlay, key) {
       if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
       return trieGet(o._trie, key);
     }
-    if (o.own.has(key)) return o.own.get(key);
+    if (o.own && o.own.has(key)) return o.own.get(key);
     o = o.parent;
   }
   return undefined;
@@ -1296,7 +1296,7 @@ function overlayGet(overlay, key) {
       if (o.own && o.own.size > 0 && o.own.has(key)) return o.own.get(key);
       return trieGet(o._trie, key);
     }
-    if (o.own.has(key)) return o.own.get(key);
+    if (o.own && o.own.has(key)) return o.own.get(key);
     o = o.parent;
   }
   return undefined;
@@ -1318,7 +1318,7 @@ function overlayHas(overlay, key) {
       if (o.own && o.own.size > 0 && o.own.has(key)) return true;
       return trieHas(o._trie, key);
     }
-    if (o.own.has(key)) return true;
+    if (o.own && o.own.has(key)) return true;
     o = o.parent;
   }
   return false;
@@ -1360,10 +1360,12 @@ function* overlayEntries(overlay) {
       }
       return;
     }
-    for (const [k, v] of o.own) {
-      if (seen.has(k)) continue;
-      seen.add(k);
-      yield [k, v];
+    if (o.own) {
+      for (const [k, v] of o.own) {
+        if (seen.has(k)) continue;
+        seen.add(k);
+        yield [k, v];
+      }
     }
     o = o.parent;
   }
