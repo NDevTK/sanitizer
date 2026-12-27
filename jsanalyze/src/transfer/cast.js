@@ -20,7 +20,46 @@ function createCast(deps) {
     resolveOwnKeyRefToken,
   } = deps;
 
-  async function applyCast(ctx, state, instr) {
+  function applyCast(ctx, state, instr) {
+    const ck = instr.castKind;
+    if (ck === 'await' || ck === 'iterItems' || ck === 'forOfItems' || ck === 'closeIterator') {
+      return applyCastAsync(ctx, state, instr);
+    }
+    const rawSrc = D.getReg(state, instr.source);
+    if (ck === 'withScope') {
+      const loc = instrLoc(ctx, instr);
+      const s = unwrapPromiseValue(rawSrc);
+      if (!s || s.kind === D.V.BOTTOM) return D.setReg(state, instr.dest, D.bottom());
+      const nullThrow = receiverNullishThrowKind(s);
+      if (nullThrow === 'definite') {
+        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+        return D.setReg(state, instr.dest, D.bottom());
+      }
+      if (nullThrow === 'may') state = markMayThrow(state);
+      if (s.kind === D.V.OPAQUE || s.kind === D.V.TOP) {
+        ctx.assumptions.raise(
+          REASONS.UNIMPLEMENTED,
+          'with statement — dynamic scope object is opaque; identifier lookups explore both with-object properties and enclosing scope',
+          loc
+        );
+      }
+      return D.setReg(state, instr.dest, s);
+    }
+    const src = unwrapPromiseValue(rawSrc);
+    if (ck === 'forInKeys') {
+      const loc = instrLoc(ctx, instr);
+      if (src && src.kind === D.V.OBJECT && src.objId) {
+        const pc = D.overlayGet(state.heap, src.objId);
+        if (pc && pc.kind === 'Proxy') {
+          return applyCastAsync(ctx, state, instr);
+        }
+      }
+      return applyForInKeysSync(ctx, state, instr, src, loc);
+    }
+    return D.setReg(state, instr.dest, src);
+  }
+
+  async function applyCastAsync(ctx, state, instr) {
     const rawSrc = D.getReg(state, instr.source);
     if (instr.castKind === 'await') {
       const loc = instrLoc(ctx, instr);
@@ -91,25 +130,6 @@ function createCast(deps) {
         state = markMayThrow(state);
       }
       return D.setReg(state, instr.dest, resolvedJoined || D.concrete(undefined, undefined, loc));
-    }
-    if (instr.castKind === 'withScope') {
-      const loc = instrLoc(ctx, instr);
-      const s = unwrapPromiseValue(rawSrc);
-      if (!s || s.kind === D.V.BOTTOM) return D.setReg(state, instr.dest, D.bottom());
-      const nullThrow = receiverNullishThrowKind(s);
-      if (nullThrow === 'definite') {
-        state = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
-        return D.setReg(state, instr.dest, D.bottom());
-      }
-      if (nullThrow === 'may') state = markMayThrow(state);
-      if (s.kind === D.V.OPAQUE || s.kind === D.V.TOP) {
-        ctx.assumptions.raise(
-          REASONS.UNIMPLEMENTED,
-          'with statement — dynamic scope object is opaque; identifier lookups explore both with-object properties and enclosing scope',
-          loc
-        );
-      }
-      return D.setReg(state, instr.dest, s);
     }
     const src = unwrapPromiseValue(rawSrc);
     if (instr.castKind === 'iterItems') {
@@ -849,13 +869,6 @@ function createCast(deps) {
     }
     if (instr.castKind === 'forInKeys') {
       const loc = instrLoc(ctx, instr);
-      const wrapForInInfo = (fi) => {
-        if (!fi) return null;
-        if (fi.keyLists && fi.keyLists.length > 1) {
-          return D.disjunct(fi.keyLists.map(kl => D.keyList(kl.keys, kl.isArray, loc)), loc);
-        }
-        return D.keyList(fi.keys, fi.isArray, loc);
-      };
       if (src && src.kind === D.V.OBJECT && src.objId) {
         const pc = D.overlayGet(state.heap, src.objId);
         if (pc && pc.kind === 'Proxy') {
@@ -876,14 +889,83 @@ function createCast(deps) {
           if (chain.targets.length > 0) {
             const unwrapped = chain.targets.length === 1 ? chain.targets[0] : D.disjunct(chain.targets, loc);
             const tInfo = forInKeys(state, unwrapped);
-            if (tInfo) return D.setReg(state, instr.dest, wrapForInInfo(tInfo));
+            if (tInfo) return D.setReg(state, instr.dest, wrapForInInfo(tInfo, loc));
           }
         }
       }
-      const info = forInKeys(state, src);
-      if (info) {
-        return D.setReg(state, instr.dest, wrapForInInfo(info));
+      return applyForInKeysSync(ctx, state, instr, src, loc);
+    }
+    if (instr.castKind === 'closeIterator') {
+      const loc = instrLoc(ctx, instr);
+      if (src && src.kind !== D.V.BOTTOM) {
+        const variants = D.disjunctVariants(src);
+        for (let vi = 0; vi < variants.length; vi++) {
+          const v = variants[vi];
+          if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
+          const cell = D.overlayGet(state.heap, v.objId);
+          const iterObj = cell ? D.cellMeta(cell, 'iteratorObj') : null;
+          if (!iterObj || iterObj.kind === D.V.BOTTOM) continue;
+          const iterVars = D.disjunctVariants(iterObj);
+          for (let ii = 0; ii < iterVars.length; ii++) {
+            const iv = iterVars[ii];
+            if (!iv || iv.kind !== D.V.OBJECT || !iv.objId) continue;
+            let retFn = null;
+            const ic = D.overlayGet(state.heap, iv.objId);
+            if (ic && ic.kind === 'Proxy') {
+              const chain = resolveProxyChain(state, iv, 'get');
+              if (chain.revoked) state = markMayThrow(state);
+              for (let ti = 0; ti < chain.traps.length; ti++) {
+                const tr = chain.traps[ti];
+                const trRes = await invokeCalleeValue(
+                  ctx, state, instr, tr.trap, tr.handler,
+                  [tr.target, D.concrete('return', 'string', loc), iv], loc
+                );
+                state = trRes.state;
+                if (trRes.value && trRes.value.kind !== D.V.BOTTOM) {
+                  retFn = retFn ? D.join(retFn, trRes.value, ctx.typeDB) : trRes.value;
+                }
+              }
+              for (let ti = 0; ti < chain.targets.length; ti++) {
+                const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'return' }, loc);
+                if (tv && tv.kind !== D.V.BOTTOM) {
+                  retFn = retFn ? D.join(retFn, tv, ctx.typeDB) : tv;
+                }
+              }
+            } else {
+              retFn = propLookupForVariant(ctx, state, iv, { propName: 'return' }, loc);
+            }
+            if (!retFn || retFn.kind === D.V.BOTTOM ||
+                (retFn.kind === D.V.CONCRETE && retFn.value == null)) {
+              continue;
+            }
+            if (resolveCallableTargets(ctx, state, retFn, loc, null).targets.length > 0) {
+              const r = await invokeCalleeValue(ctx, state, instr, retFn, iv, [], loc);
+              state = r.state;
+              if (instr.forAwait && r.value && r.value.rejectionValue) {
+                state = D.addPendingThrown(state, r.value.rejectionValue, ctx.typeDB);
+              }
+            }
+          }
+        }
       }
+      return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    }
+    return D.setReg(state, instr.dest, src);
+  }
+
+  function wrapForInInfo(fi, loc) {
+    if (!fi) return null;
+    if (fi.keyLists && fi.keyLists.length > 1) {
+      return D.disjunct(fi.keyLists.map(kl => D.keyList(kl.keys, kl.isArray, loc)), loc);
+    }
+    return D.keyList(fi.keys, fi.isArray, loc);
+  }
+
+  function applyForInKeysSync(ctx, state, instr, src, loc) {
+    const info = forInKeys(state, src);
+    if (info) {
+      return D.setReg(state, instr.dest, wrapForInInfo(info, loc));
+    }
       const a = ctx.assumptions.raise(
         REASONS.UNIMPLEMENTED,
         'for-in enumerates property names of an opaque or dynamic object',
@@ -1163,63 +1245,6 @@ function createCast(deps) {
         {}, D.opaque([a.id], 'Array', loc, keyLabels), dynKeysExtra
       ));
       return D.setReg(state, instr.dest, dynKeys);
-    }
-    if (instr.castKind === 'closeIterator') {
-      const loc = instrLoc(ctx, instr);
-      if (src && src.kind !== D.V.BOTTOM) {
-        const variants = D.disjunctVariants(src);
-        for (let vi = 0; vi < variants.length; vi++) {
-          const v = variants[vi];
-          if (!v || v.kind !== D.V.OBJECT || !v.objId) continue;
-          const cell = D.overlayGet(state.heap, v.objId);
-          const iterObj = cell ? D.cellMeta(cell, 'iteratorObj') : null;
-          if (!iterObj || iterObj.kind === D.V.BOTTOM) continue;
-          const iterVars = D.disjunctVariants(iterObj);
-          for (let ii = 0; ii < iterVars.length; ii++) {
-            const iv = iterVars[ii];
-            if (!iv || iv.kind !== D.V.OBJECT || !iv.objId) continue;
-            let retFn = null;
-            const ic = D.overlayGet(state.heap, iv.objId);
-            if (ic && ic.kind === 'Proxy') {
-              const chain = resolveProxyChain(state, iv, 'get');
-              if (chain.revoked) state = markMayThrow(state);
-              for (let ti = 0; ti < chain.traps.length; ti++) {
-                const tr = chain.traps[ti];
-                const trRes = await invokeCalleeValue(
-                  ctx, state, instr, tr.trap, tr.handler,
-                  [tr.target, D.concrete('return', 'string', loc), iv], loc
-                );
-                state = trRes.state;
-                if (trRes.value && trRes.value.kind !== D.V.BOTTOM) {
-                  retFn = retFn ? D.join(retFn, trRes.value, ctx.typeDB) : trRes.value;
-                }
-              }
-              for (let ti = 0; ti < chain.targets.length; ti++) {
-                const tv = propLookupForVariant(ctx, state, chain.targets[ti], { propName: 'return' }, loc);
-                if (tv && tv.kind !== D.V.BOTTOM) {
-                  retFn = retFn ? D.join(retFn, tv, ctx.typeDB) : tv;
-                }
-              }
-            } else {
-              retFn = propLookupForVariant(ctx, state, iv, { propName: 'return' }, loc);
-            }
-            if (!retFn || retFn.kind === D.V.BOTTOM ||
-                (retFn.kind === D.V.CONCRETE && retFn.value == null)) {
-              continue;
-            }
-            if (resolveCallableTargets(ctx, state, retFn, loc, null).targets.length > 0) {
-              const r = await invokeCalleeValue(ctx, state, instr, retFn, iv, [], loc);
-              state = r.state;
-              if (instr.forAwait && r.value && r.value.rejectionValue) {
-                state = D.addPendingThrown(state, r.value.rejectionValue, ctx.typeDB);
-              }
-            }
-          }
-        }
-      }
-      return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
-    }
-    return D.setReg(state, instr.dest, src);
   }
 
   return {

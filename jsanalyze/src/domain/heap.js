@@ -165,6 +165,12 @@ function sameAssumptionIds(a, b) {
   return true;
 }
 
+const _cellFieldParent = new WeakMap();
+
+function getCellFieldParent(fields) {
+  return fields ? (_cellFieldParent.get(fields) || null) : null;
+}
+
 function cellWithMap(cell, mapName, key, value, weak) {
   if (!cell) return cell;
   const prev = cell[mapName];
@@ -195,6 +201,9 @@ function cellWithMap(cell, mapName, key, value, weak) {
     delete next.cwPrototype;
   }
   const frozenNext = Object.freeze(next);
+  if (mapName === 'fields' && prev) {
+    _cellFieldParent.set(frozenNext, { prev, key });
+  }
   if (!droppingCwSpecial && prev) {
     const ph = _valueMapHashMemo.get(prev);
     if (ph) {
@@ -2181,7 +2190,6 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
   }
   const entries = [];
   const keys = [];
-  let seenExtra = null;
   const checkKey = (k, hadPre, hasPost) => {
     const preV = hadPre ? preF[k] : undefined;
     const postV = hasPost ? postF[k] : undefined;
@@ -2193,6 +2201,51 @@ function buildCellFieldDeltaPatch(preCell, postCell) {
     entries.push({ key: k, hasVal: hasPost, val: postV, ma: postM, ao: postA });
     keys.push(k);
   };
+  // O(1) parent-chain fast path: when `postF` was derived from `preF` by <= 16
+  // single-key updates (`cellWithMap` / single-entry delta patches), only the
+  // keys along the chain (plus any changed maybeAbsent/absentOwn flags) can
+  // possibly differ, avoiding O(K) scans of 300+ field module/export objects.
+  let chainKeys = null;
+  if (postF === preF) {
+    chainKeys = [];
+  } else if (postF && preF) {
+    let cur = postF;
+    const ks = [];
+    for (let steps = 0; steps < 16; steps++) {
+      const p = _cellFieldParent.get(cur);
+      if (!p) break;
+      ks.push(p.key);
+      cur = p.prev;
+      if (cur === preF) {
+        chainKeys = ks;
+        break;
+      }
+    }
+  }
+  if (chainKeys !== null) {
+    let seenCand = null;
+    const visitCand = (k) => {
+      if (chainKeys.length > 1 || preMa !== postMa || preAo !== postAo) {
+        if (!seenCand) seenCand = new Set();
+        if (seenCand.has(k)) return;
+        seenCand.add(k);
+      }
+      const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, k));
+      const hasPost = !!(postF && Object.prototype.hasOwnProperty.call(postF, k));
+      checkKey(k, hadPre, hasPost);
+    };
+    for (let i = chainKeys.length - 1; i >= 0; i--) visitCand(chainKeys[i]);
+    if (preMa !== postMa) {
+      if (preMa) for (const k of preMa) visitCand(k);
+      if (postMa) for (const k of postMa) visitCand(k);
+    }
+    if (preAo !== postAo) {
+      if (preAo) for (const k of preAo) visitCand(k);
+      if (postAo) for (const k of postAo) visitCand(k);
+    }
+    return { entries, keys };
+  }
+  let seenExtra = null;
   if (postF) {
     for (const k in postF) {
       if (!Object.prototype.hasOwnProperty.call(postF, k)) continue;
@@ -2382,6 +2435,9 @@ function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
   const out = Object.assign({}, curCell);
   if (nextFields) {
     out.fields = Object.freeze(nextFields);
+    if (curF && delta.entries.length === 1) {
+      _cellFieldParent.set(out.fields, { prev: curF, key: delta.entries[0].key });
+    }
     if (out.copiedFrom) {
       delete out.copiedFrom;
       out.copiedFromBroken = true;
@@ -2460,6 +2516,7 @@ module.exports = {
   cellMapGet,
   cellMeta,
   cellWithMap,
+  getCellFieldParent,
   cellWithMeta,
   cellDeleteMap,
   cellDeleteMeta,

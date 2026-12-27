@@ -1222,7 +1222,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
   let activeTombstoneBlockId = null;
   const onTombstone = (idx) => {
     const bid = activeTombstoneBlockId;
-    suspendedBlocks.delete(makeKey(bid, idx));
+    if (suspendedBlocks.size > 0) suspendedBlocks.delete(makeKey(bid, idx));
     const oList = variantOutStates.get(bid);
     if (oList && idx < oList.length) oList[idx] = null;
     const fList = variantOutFrom.get(bid);
@@ -1230,13 +1230,40 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     const sList = variantConcreteStep.get(bid);
     if (sList && idx < sList.length) sList[idx] = null;
   };
+  const insertOpts = {
+    wideningJoin: false,
+    liveRegs: null,
+    keepDeadRegs: null,
+    exactForInIdxReg: null,
+    noMergeRegs: null,
+    typeDB: ctx.typeDB,
+    ctrlRegs: null,
+    ctrlProps,
+    singleUseReadRegs,
+    latchJoin: false,
+    exactShrinkSpec: null,
+    outerShrinkCand: null,
+    ownLoopPhiRegs: null,
+    entryHeap: entryState.heap,
+    ctrlLengthRegs,
+    diagOut: null,
+    inLoopBlock: false,
+    inExactLoop: false,
+    thresholdsByReg: null,
+    exactConcreteStep: null,
+    bodyConcreteStep: null,
+    heapReachCache: walkHeapReachCache,
+    inWidenGen: null,
+    variantGenList: null,
+    onTombstone,
+  };
 
 
   function enqueue(blockId, state, fromBlock) {
     if (fromBlock != null) takenEdges.add(fromBlock + '\0' + blockId);
     const target = cfg.blocks.get(blockId);
     let baked = state;
-    if (target && fromBlock != null) {
+    if (target && fromBlock != null && target.instructions.length > 0 && target.instructions[0].op === OP.PHI) {
       baked = bakePhis(target, state, fromBlock);
     }
     const isBackEdge = fromBlock != null && backPreds.has(blockId) &&
@@ -1879,33 +1906,25 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
     const isForwardInsert = !isWideningJoin && !latchJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
     activeTombstoneBlockId = blockId;
-    const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, {
-      wideningJoin: isWideningJoin,
-      liveRegs: liveAfterPhis.get(blockId),
-      keepDeadRegs: blockKeepDead,
-      exactForInIdxReg: exactLoopIdxReg,
-      noMergeRegs: blockNoMerge,
-      typeDB: ctx.typeDB,
-      ctrlRegs: ctrlAfterPhis.get(blockId),
-      ctrlProps,
-      singleUseReadRegs,
-      latchJoin,
-      exactShrinkSpec,
-      outerShrinkCand,
-      ownLoopPhiRegs,
-      entryHeap: entryState.heap,
-      ctrlLengthRegs,
-      diagOut: mergeDiag,
-      inLoopBlock,
-      inExactLoop,
-      thresholdsByReg,
-      exactConcreteStep,
-      bodyConcreteStep,
-      heapReachCache: walkHeapReachCache,
-      inWidenGen: isForwardInsert ? currentWidenGen : null,
-      variantGenList: isForwardInsert ? wgList : null,
-      onTombstone,
-    });
+    insertOpts.wideningJoin = isWideningJoin;
+    insertOpts.liveRegs = liveAfterPhis.get(blockId);
+    insertOpts.keepDeadRegs = blockKeepDead;
+    insertOpts.exactForInIdxReg = exactLoopIdxReg;
+    insertOpts.noMergeRegs = blockNoMerge;
+    insertOpts.ctrlRegs = ctrlAfterPhis.get(blockId);
+    insertOpts.latchJoin = latchJoin;
+    insertOpts.exactShrinkSpec = exactShrinkSpec;
+    insertOpts.outerShrinkCand = outerShrinkCand;
+    insertOpts.ownLoopPhiRegs = ownLoopPhiRegs;
+    insertOpts.diagOut = mergeDiag;
+    insertOpts.inLoopBlock = inLoopBlock;
+    insertOpts.inExactLoop = inExactLoop;
+    insertOpts.thresholdsByReg = thresholdsByReg;
+    insertOpts.exactConcreteStep = exactConcreteStep;
+    insertOpts.bodyConcreteStep = bodyConcreteStep;
+    insertOpts.inWidenGen = isForwardInsert ? currentWidenGen : null;
+    insertOpts.variantGenList = isForwardInsert ? wgList : null;
+    const { added, variantIdx, variantCapped } = insertVariant(blockVariants, blockId, stamped, insertOpts);
     activeTombstoneBlockId = null;
     if (!isForwardInsert && variantIdx >= 0) {
       if (isWideningJoin) {
@@ -1985,7 +2004,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
     }
 
     if (added) {
-      suspendedBlocks.delete(makeKey(blockId, variantIdx));
+      if (suspendedBlocks.size > 0) suspendedBlocks.delete(makeKey(blockId, variantIdx));
       if (stepTag) {
         let sList = variantConcreteStep.get(blockId);
         if (!sList) { sList = []; variantConcreteStep.set(blockId, sList); }
@@ -2440,7 +2459,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           for (let vi = 0; vi < curBlkList.length; vi++) if (curBlkList[vi]) curBlkLive++;
         }
         maxIntraBlockSplits = Math.max(1, Math.floor(BOUNDS.MAX_BLOCK_VARIANTS / Math.max(1, curBlkLive)));
-        resumed = suspendedBlocks.get(bKey) || null;
+        resumed = suspendedBlocks.size > 0 ? (suspendedBlocks.get(bKey) || null) : null;
         if (resumed) suspendedBlocks.delete(bKey);
         activeStates = resumed ? resumed.activeStates : [{ state, instrThrew: false, threwRoutedToCheck: false }];
         resumeIi = resumed ? resumed.ii : 0;
@@ -2560,18 +2579,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
           outerSliceNow = ctx.walk.activeSlice;
           const hasOuterSlice = !!outerSliceNow;
-          let outerSliceActive = false;
-          if (outerSliceNow) {
-            const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
-            for (let sc = outerSliceNow; sc; sc = sc.parent) {
-              if (!sc.onlyWhenCallbacks || hasCbs) { outerSliceActive = true; break; }
-            }
-          }
-          const inNestedChildSlice = !!(outerSliceNow && outerSliceNow.isChildSlice);
-          const hasTrueSibling = !inNestedChildSlice && pending.length > 0 &&
-            hasPendingSibling(curWave, topoLevel.get(blockId) || 0, null, blockId);
-          const canArmChild = ctx.walk.inRecPass1 === 0 && hasTrueSibling && (outerSliceActive || budget !== null);
-          const mayNeedSlice = hasOuterSlice || canArmChild;
+          const mayHaveSliceBudget = hasOuterSlice || (ctx.walk.inRecPass1 === 0 && budget !== null);
           // ECMA-262: opaque (JSON-decoded) objects have no heap cell, so a
           // `dynIdx` entry covering them is only valid until an instruction
           // may have written to one — any call / construction / resumption,
@@ -2610,7 +2618,7 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
           }
           ctx.step.preservedOpaqueDynKey = null;
           let canInvoke = false;
-          if (mayNeedSlice) {
+          if (mayHaveSliceBudget) {
             if (op === OP.CALL) {
               if (!pureZeroTrapChecked) {
                 isPureZeroTrapCall = isPureZeroTrapCallInstr(curState, instr);
@@ -2637,6 +2645,20 @@ function createWorklistSession(module, fn, initialState, ctx, opts) {
               }
             } else if (op === OP.IN || op === OP.INSTANCEOF) {
               canInvoke = true;
+            }
+          }
+          let canArmChild = false;
+          if (canInvoke && ctx.walk.inRecPass1 === 0 && pending.length > 0 && !(outerSliceNow && outerSliceNow.isChildSlice)) {
+            let outerSliceActive = false;
+            if (outerSliceNow) {
+              const hasCbs = !!(ctx.events && ctx.events.registeredCallbacks && ctx.events.registeredCallbacks.length > 0);
+              for (let sc = outerSliceNow; sc; sc = sc.parent) {
+                if (!sc.onlyWhenCallbacks || hasCbs) { outerSliceActive = true; break; }
+              }
+            }
+            if ((outerSliceActive || budget !== null) &&
+                hasPendingSibling(curWave, topoLevel.get(blockId) || 0, null, blockId)) {
+              canArmChild = true;
             }
           }
           const shouldArmChild = canInvoke && canArmChild;

@@ -506,9 +506,27 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           return { added: pcChanged, variantIdx: i };
         }
         // Widening grew the variant — replace in place and
-        // re-process. Preserve _fromBlock tag.
-        list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        // re-process. Preserve _fromBlock tag. Also tombstone any
+        // pre-widening peer variants with the same _fromBlock that are
+        // now strictly subsumed by the widened state (e.g. concrete loop
+        // steps superseded once the header widens).
+        const nextW = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        list[i] = nextW;
+        let tombstoned = false;
+        for (let pj = 0; pj < wbArr.length; pj++) {
+          const j = wbArr[pj];
+          if (j === i) continue;
+          const peer = list[j];
+          if (!peer || peer._fromBlock !== existing._fromBlock) continue;
+          if (!outerExactBucketMatches(peer, nextW, newOuterLen)) continue;
+          if (!pathImplies(peer.path, nextW.path)) continue;
+          if (D.liveStateSubsumes(nextW, peer, liveRegs, typeDB, true, true)) {
+            tombstoneSlot(j);
+            tombstoned = true;
+          }
+        }
         if (list._pathBuckets) list._pathBuckets = null;
+        if (tombstoned && list._nmSig !== undefined) list._nmSig = undefined;
         return { added: true, variantIdx: i };
       }
     }
@@ -668,7 +686,13 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       newPathHash = newPathAst ? SMT.astHash(newPathAst) : -2;
       npk = newPathHash;
     }
-    subCandIndices = list._pathBuckets.get(npk) || null;
+    const exactB = list._pathBuckets.get(npk) || null;
+    const nullB = (npk !== -1 && list._pathBuckets.get(-1)) || null;
+    if (exactB && nullB) {
+      subCandIndices = exactB.concat(nullB);
+    } else {
+      subCandIndices = exactB || nullB || null;
+    }
   }
   const subCandLen = subCandIndices
     ? subCandIndices.length
@@ -689,8 +713,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const exAst = newPathAst ? SMT.astOf(exPath) : null;
       sameP = !!(exAst && SMT.astHash(exAst) === newPathHash && SMT.astEquals(exAst, newPathAst));
     }
-    const exCoversNewPath = sameP || (!usePathBuckets && pathImplies(newPath, exPath));
-    const newCoversExPath = sameP || (!usePathBuckets && pathImplies(exPath, newPath));
+    const exCoversNewPath = sameP || (!exPath && !(newPath && newPath.incompatible)) || (!usePathBuckets && pathImplies(newPath, exPath));
+    const newCoversExPath = sameP || (!newPath && !(exPath && exPath.incompatible)) || (!usePathBuckets && pathImplies(exPath, newPath));
     if (newCoversExPath) {
       if (newSubsumesFlags) newSubsumesFlags[ci] = sameP ? 1 : 2;
       else newSubsumesMask |= (1 << ci);
@@ -913,7 +937,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   }
   let capTriggered = bucketLiveCount >= BOUNDS.MAX_BLOCK_VARIANTS;
   let capCrossBucket = false;
-  if (!capTriggered && useNmIndex && (bucketLiveCount >= 2 || (!inExactLoop && noMergeRegs && noMergeRegs.size >= 2))) {
+  if (!capTriggered && useNmIndex && (bucketLiveCount >= 2 || !inExactLoop)) {
     let totalLiveCount = 0;
     for (let li = 0; li < list.length; li++) {
       if (list[li]) totalLiveCount++;

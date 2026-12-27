@@ -17,7 +17,7 @@ function createArrayBinaryBuiltins(deps, helpers) {
     toIntOrZero, normRelIndex, nonCallableKind,
   } = helpers;
 
-  async function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
+  function handle(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
     const cell = D.overlayGet(state.heap, tv.objId);
     if (cell && cell.kind === 'Blob') {
@@ -533,6 +533,115 @@ function createArrayBinaryBuiltins(deps, helpers) {
           if (/^\d+$/.test(k)) allJoined = allJoined ? D.join(allJoined, cell.fields[k]) : cell.fields[k];
         }
         const isInPlace = m === 'reverse' || m === 'sort';
+        const finishTypedArrayMut = (st) => {
+          const nf = Object.create(null);
+          nf.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
+          nf.length = cell.fields.length || D.opaque([], 'Number', loc);
+          nf.byteLength = cell.fields.byteLength || D.opaque([], 'Number', loc);
+          nf.byteOffset = isInPlace ? (cell.fields.byteOffset || D.concrete(0, 'number', loc)) : D.concrete(0, 'number', loc);
+          let outAny = cellAny;
+          if (m === 'with') {
+            const idxArg = unwrapPromiseValue(effectiveArgs[0]);
+            const valArg = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(0, 'number', loc);
+            if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
+              const rawIdx = toIntOrZero(idxArg.value);
+              const idx = rawIdx < 0 ? curLen + rawIdx : rawIdx;
+              if (!Number.isFinite(idx) || idx < 0 || idx >= curLen) {
+                return { state: st, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+              }
+              for (let i = 0; i < curLen; i++) {
+                nf[String(i)] = i === idx
+                  ? valArg
+                  : (hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : (cellAny || D.concrete(0, 'number', loc)));
+              }
+            } else {
+              st = markMayThrow(st);
+              outAny = allJoined ? D.join(allJoined, valArg) : valArg;
+            }
+            allJoined = allJoined ? D.join(allJoined, valArg) : valArg;
+          } else if ((m === 'reverse' || m === 'toReversed') && curLen !== null) {
+            for (let i = 0; i < curLen; i++) {
+              const srcKey = String(curLen - 1 - i);
+              const sv = hasOwn(cell.fields, srcKey) ? cell.fields[srcKey] : (cellAny || D.concrete(0, 'number', loc));
+              nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i))) ? D.join(cell.fields[String(i)], sv) : sv;
+            }
+          } else if ((m === 'sort' || m === 'toSorted') && curLen !== null && curLen <= 256 && !cellAny &&
+                     (!effectiveArgs[0] || effectiveArgs[0].kind === D.V.BOTTOM ||
+                      (effectiveArgs[0].kind === D.V.CONCRETE && effectiveArgs[0].value === undefined))) {
+            const concElems = [];
+            let allConcNum = true;
+            for (let i = 0; i < curLen; i++) {
+              const ev = hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : D.concrete(0, 'number', loc);
+              if (!ev || ev.kind !== D.V.CONCRETE ||
+                  (typeof ev.value !== 'number' && typeof ev.value !== 'bigint')) {
+                allConcNum = false;
+                break;
+              }
+              concElems.push(ev);
+            }
+            if (allConcNum) {
+              concElems.sort((a, b) => {
+                const x = a.value;
+                const y = b.value;
+                if (typeof x === 'bigint' && typeof y === 'bigint') {
+                  return x < y ? -1 : (x > y ? 1 : 0);
+                }
+                const nx = Number(x);
+                const ny = Number(y);
+                if (Number.isNaN(nx) && Number.isNaN(ny)) return 0;
+                if (Number.isNaN(nx)) return 1;
+                if (Number.isNaN(ny)) return -1;
+                if (nx < ny) return -1;
+                if (nx > ny) return 1;
+                if (Object.is(nx, -0) && Object.is(ny, 0)) return -1;
+                if (Object.is(nx, 0) && Object.is(ny, -0)) return 1;
+                return 0;
+              });
+              for (let i = 0; i < curLen; i++) {
+                nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i)))
+                  ? D.join(cell.fields[String(i)], concElems[i])
+                  : concElems[i];
+              }
+            } else if (allJoined) {
+              for (const k in cell.fields) {
+                if (/^\d+$/.test(k)) nf[k] = allJoined;
+              }
+              outAny = allJoined;
+            }
+          } else if (allJoined) {
+            for (const k in cell.fields) {
+              if (/^\d+$/.test(k)) nf[k] = allJoined;
+            }
+            outAny = allJoined;
+          }
+          if (isInPlace) {
+            if (cell.fields.buffer) nf.buffer = cell.fields.buffer;
+            const updates = { fields: nf };
+            if (outAny) updates.meta = { any: outAny };
+            st = replaceHeapCell(st, tv.objId, D.cellPatchMaps(cell, updates), weak);
+            if (allJoined) st = propagateToBackingBuffer(st, cell, tv.objId, allJoined);
+            return { state: st, value: tv };
+          }
+          const newId = siteObjId(ctx, st, instr, 'tac');
+          const abId = siteObjId(ctx, st, instr, 'tacab');
+          const abObj = {
+            kind: 'ArrayBuffer',
+            fields: Object.freeze({ byteLength: nf.byteLength }),
+            typeName: 'ArrayBuffer',
+            origin: loc,
+          };
+          if (allJoined) {
+            abObj.meta = Object.freeze({ any: allJoined, writer: D.concrete(newId, 'string', loc) });
+          }
+          st = writeHeapCell(st, abId, Object.freeze(abObj));
+          nf.buffer = D.objectRef(abId, 'ArrayBuffer', loc, tv.labels);
+          const newObj = {
+            kind: 'TypedArray', fields: Object.freeze(nf), typeName: tv.typeName || 'Uint8Array', origin: loc,
+          };
+          if (outAny) newObj.meta = Object.freeze({ any: outAny });
+          st = writeHeapCell(st, newId, Object.freeze(newObj));
+          return { state: st, value: D.objectRef(newId, tv.typeName || 'Uint8Array', loc, tv.labels) };
+        };
         if (m === 'sort' || m === 'toSorted') {
           const cmp = effectiveArgs[0];
           if (cmp && cmp.kind !== D.V.BOTTOM && !(cmp.kind === D.V.CONCRETE && cmp.value === undefined)) {
@@ -542,118 +651,15 @@ function createArrayBinaryBuiltins(deps, helpers) {
             }
             if (nck === 'may') state = markMayThrow(state);
             if (allJoined && isCallableValue(ctx, cmp)) {
-              const r = await invokeCalleeValue(ctx, state, instr, cmp, D.concrete(undefined, undefined, loc), [allJoined, allJoined], loc);
+              const r = invokeCalleeValue(ctx, state, instr, cmp, D.concrete(undefined, undefined, loc), [allJoined, allJoined], loc);
+              if (r && typeof r.then === 'function') {
+                return r.then((rr) => finishTypedArrayMut(rr.state));
+              }
               state = r.state;
             }
           }
         }
-        const nf = Object.create(null);
-        nf.BYTES_PER_ELEMENT = D.concrete(bpe, 'number', loc);
-        nf.length = cell.fields.length || D.opaque([], 'Number', loc);
-        nf.byteLength = cell.fields.byteLength || D.opaque([], 'Number', loc);
-        nf.byteOffset = isInPlace ? (cell.fields.byteOffset || D.concrete(0, 'number', loc)) : D.concrete(0, 'number', loc);
-        let outAny = cellAny;
-        if (m === 'with') {
-          const idxArg = unwrapPromiseValue(effectiveArgs[0]);
-          const valArg = unwrapPromiseValue(effectiveArgs[1]) || D.concrete(0, 'number', loc);
-          if (curLen !== null && idxArg && idxArg.kind === D.V.CONCRETE && typeof idxArg.value === 'number') {
-            const rawIdx = toIntOrZero(idxArg.value);
-            const idx = rawIdx < 0 ? curLen + rawIdx : rawIdx;
-            if (!Number.isFinite(idx) || idx < 0 || idx >= curLen) {
-              return { state, threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
-            }
-            for (let i = 0; i < curLen; i++) {
-              nf[String(i)] = i === idx
-                ? valArg
-                : (hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : (cellAny || D.concrete(0, 'number', loc)));
-            }
-          } else {
-            state = markMayThrow(state);
-            outAny = allJoined ? D.join(allJoined, valArg) : valArg;
-          }
-          allJoined = allJoined ? D.join(allJoined, valArg) : valArg;
-        } else if ((m === 'reverse' || m === 'toReversed') && curLen !== null) {
-          for (let i = 0; i < curLen; i++) {
-            const srcKey = String(curLen - 1 - i);
-            const sv = hasOwn(cell.fields, srcKey) ? cell.fields[srcKey] : (cellAny || D.concrete(0, 'number', loc));
-            nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i))) ? D.join(cell.fields[String(i)], sv) : sv;
-          }
-        } else if ((m === 'sort' || m === 'toSorted') && curLen !== null && curLen <= 256 && !cellAny &&
-                   (!effectiveArgs[0] || effectiveArgs[0].kind === D.V.BOTTOM ||
-                    (effectiveArgs[0].kind === D.V.CONCRETE && effectiveArgs[0].value === undefined))) {
-          const concElems = [];
-          let allConcNum = true;
-          for (let i = 0; i < curLen; i++) {
-            const ev = hasOwn(cell.fields, String(i)) ? cell.fields[String(i)] : D.concrete(0, 'number', loc);
-            if (!ev || ev.kind !== D.V.CONCRETE ||
-                (typeof ev.value !== 'number' && typeof ev.value !== 'bigint')) {
-              allConcNum = false;
-              break;
-            }
-            concElems.push(ev);
-          }
-          if (allConcNum) {
-            concElems.sort((a, b) => {
-              const x = a.value;
-              const y = b.value;
-              if (typeof x === 'bigint' && typeof y === 'bigint') {
-                return x < y ? -1 : (x > y ? 1 : 0);
-              }
-              const nx = Number(x);
-              const ny = Number(y);
-              if (Number.isNaN(nx) && Number.isNaN(ny)) return 0;
-              if (Number.isNaN(nx)) return 1;
-              if (Number.isNaN(ny)) return -1;
-              if (nx < ny) return -1;
-              if (nx > ny) return 1;
-              if (Object.is(nx, -0) && Object.is(ny, 0)) return -1;
-              if (Object.is(nx, 0) && Object.is(ny, -0)) return 1;
-              return 0;
-            });
-            for (let i = 0; i < curLen; i++) {
-              nf[String(i)] = (isInPlace && weak && hasOwn(cell.fields, String(i)))
-                ? D.join(cell.fields[String(i)], concElems[i])
-                : concElems[i];
-            }
-          } else if (allJoined) {
-            for (const k in cell.fields) {
-              if (/^\d+$/.test(k)) nf[k] = allJoined;
-            }
-            outAny = allJoined;
-          }
-        } else if (allJoined) {
-          for (const k in cell.fields) {
-            if (/^\d+$/.test(k)) nf[k] = allJoined;
-          }
-          outAny = allJoined;
-        }
-        if (isInPlace) {
-          if (cell.fields.buffer) nf.buffer = cell.fields.buffer;
-          const updates = { fields: nf };
-          if (outAny) updates.meta = { any: outAny };
-          state = replaceHeapCell(state, tv.objId, D.cellPatchMaps(cell, updates), weak);
-          if (allJoined) state = propagateToBackingBuffer(state, cell, tv.objId, allJoined);
-          return { state, value: tv };
-        }
-        const newId = siteObjId(ctx, state, instr, 'tac');
-        const abId = siteObjId(ctx, state, instr, 'tacab');
-        const abObj = {
-          kind: 'ArrayBuffer',
-          fields: Object.freeze({ byteLength: nf.byteLength }),
-          typeName: 'ArrayBuffer',
-          origin: loc,
-        };
-        if (allJoined) {
-          abObj.meta = Object.freeze({ any: allJoined, writer: D.concrete(newId, 'string', loc) });
-        }
-        state = writeHeapCell(state, abId, Object.freeze(abObj));
-        nf.buffer = D.objectRef(abId, 'ArrayBuffer', loc, tv.labels);
-        const newObj = {
-          kind: 'TypedArray', fields: Object.freeze(nf), typeName: tv.typeName || 'Uint8Array', origin: loc,
-        };
-        if (outAny) newObj.meta = Object.freeze({ any: outAny });
-        state = writeHeapCell(state, newId, Object.freeze(newObj));
-        return { state, value: D.objectRef(newId, tv.typeName || 'Uint8Array', loc, tv.labels) };
+        return finishTypedArrayMut(state);
       }
     }
 

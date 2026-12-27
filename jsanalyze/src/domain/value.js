@@ -495,6 +495,16 @@ function _dupMergeMap(db) {
   return m;
 }
 
+function _dupMergeStore(db, a, b, res, memo, hasOuterMemo) {
+  if (!hasOuterMemo) {
+    const byA = _dupMergeMap(db);
+    let byB = byA.get(a);
+    if (!byB) { byB = new WeakMap(); byA.set(a, byB); }
+    byB.set(b, res);
+  }
+  return memo ? _pairSet(memo, a, b, res) : res;
+}
+
 // Merge two variants with identical `variantKey` using the declarative
 // Reduced Product Domain so dedup inside `disjunct()` never drops any facet.
 function mergeDuplicateVariant(a, b, db, _memo) {
@@ -506,20 +516,12 @@ function mergeDuplicateVariant(a, b, db, _memo) {
       if (hit !== undefined) return hit;
     }
   }
+  const hasOuterMemo = !!_memo;
   const memo = (a.kind === V.CLOSURE && b.kind === V.CLOSURE) ? (_memo || new Map()) : _memo;
   if (memo) {
     const hit = _pairGet(memo, a, b);
     if (hit !== undefined) return hit;
   }
-  const storeDup = (res) => {
-    if (!_memo) {
-      const byA = _dupMergeMap(db);
-      let byB = byA.get(a);
-      if (!byB) { byB = new WeakMap(); byA.set(a, byB); }
-      byB.set(b, res);
-    }
-    return memo ? _pairSet(memo, a, b, res) : res;
-  };
   if (a.kind === b.kind && a.kind !== V.CLOSURE && a.kind !== V.INTERVAL) {
     let onlyFast = true;
     for (const k in a) {
@@ -546,14 +548,18 @@ function mergeDuplicateVariant(a, b, db, _memo) {
       const aPp = (a._protoPath && a._protoPath.length > 0) ? a._protoPath : null;
       const bPp = (b._protoPath && b._protoPath.length > 0) ? b._protoPath : null;
       const mPp = (mpp && mpp.length > 0) ? mpp : null;
-      if (mp === a.provenance && mIds === aIds && mVia === aVia && mPp === aPp) return storeDup(a);
-      if (mp === b.provenance && mIds === bIds && mVia === bVia && mPp === bPp) return storeDup(b);
+      if (mp === a.provenance && mIds === aIds && mVia === aVia && mPp === aPp) {
+        return _dupMergeStore(db, a, b, a, memo, hasOuterMemo);
+      }
+      if (mp === b.provenance && mIds === bIds && mVia === bVia && mPp === bPp) {
+        return _dupMergeStore(db, a, b, b, memo, hasOuterMemo);
+      }
       const base = Object.assign({}, a);
       base.provenance = mp;
       if (mIds) base.assumptionIds = normalizeAssumptionIds(mIds);
       if (mVia) base._via = mVia;
       if (mPp) base._protoPath = mPp;
-      return storeDup(Object.freeze(base));
+      return _dupMergeStore(db, a, b, Object.freeze(base), memo, hasOuterMemo);
     }
   }
   const joinRec = (x, y) => join(x, y, db, memo);
@@ -565,10 +571,10 @@ function mergeDuplicateVariant(a, b, db, _memo) {
         (facets.fnCell || null) === (a.fnCell || null) &&
         sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
         (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
-      return storeDup(a);
+      return _dupMergeStore(db, a, b, a, memo, hasOuterMemo);
     }
     const base = closure(a.functionId, joinedCaps, facets.provenance, facets.labels, facets.fnCell);
-    return storeDup(attachProductFacets(base, facets));
+    return _dupMergeStore(db, a, b, attachProductFacets(base, facets), memo, hasOuterMemo);
   }
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     const aGeneric = !a.typeName || a.typeName === 'Object' || a.typeName === 'object';
@@ -584,10 +590,10 @@ function mergeDuplicateVariant(a, b, db, _memo) {
         facets.labels === (a.labels || EMPTY_LABELS) &&
         sanitizedForEqual(a.sanitizedFor, carriesFacts(a, facets.labels) ? facets.sanitizedFor : null) &&
         (!facets.assumptionIds || facets.assumptionIds.length === (a.assumptionIds ? a.assumptionIds.length : 0))) {
-      return storeDup(a);
+      return _dupMergeStore(db, a, b, a, memo, hasOuterMemo);
     }
     const base = objectRef(a.objId, pickedType, facets.provenance, facets.labels);
-    return storeDup(attachProductFacets(base, facets));
+    return _dupMergeStore(db, a, b, attachProductFacets(base, facets), memo, hasOuterMemo);
   }
   let base = a;
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
@@ -596,7 +602,7 @@ function mergeDuplicateVariant(a, b, db, _memo) {
       base = Object.freeze(Object.assign({}, base, { isInt: nextIsInt }));
     }
   }
-  return storeDup(attachProductFacets(base, facets));
+  return _dupMergeStore(db, a, b, attachProductFacets(base, facets), memo, hasOuterMemo);
 }
 
 function effectiveFormula(v) {

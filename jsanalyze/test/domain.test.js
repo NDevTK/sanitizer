@@ -578,6 +578,157 @@ const tests = [
       assertEqual(flagsDiffStruct.nonCutoffStructNoCaps, D.frameStructFps(sf3).noCaps);
     },
   },
+  {
+    name: 'deepFreeze memoization: freezes cyclic graphs and nested FrozenSet items while skipping already-frozen subtrees',
+    fn: () => {
+      const { deepFreeze, freezeSet } = require('../src/immutable.js');
+      const leaf = { k: 1 };
+      const shared = { nested: { a: [1, 2], s: new Set(['x']) } };
+      const cyc = { name: 'root', shared, fset: freezeSet([leaf]) };
+      cyc.self = cyc;
+      deepFreeze(cyc);
+      assert(Object.isFrozen(cyc), 'cyclic root must be frozen');
+      assert(Object.isFrozen(shared.nested), 'nested object must be frozen');
+      assert(Object.isFrozen(leaf), 'object inside FrozenSet must be frozen');
+      let threw = false;
+      try { shared.nested.s.add('y'); } catch (_e) { threw = true; }
+      assert(threw, 'Set inside deepFreeze target must become FrozenSet');
+      // Re-invoking on a new outer wrapper pointing to already-deep-frozen `shared`
+      // must freeze the new outer wrapper and its fresh sibling while skipping `shared`.
+      const freshSibling = { v: [10] };
+      const outer = { shared, freshSibling };
+      deepFreeze(outer);
+      assert(Object.isFrozen(outer), 'new outer wrapper must be frozen');
+      assert(Object.isFrozen(freshSibling), 'fresh sibling must be frozen');
+      assert(Object.isFrozen(freshSibling.v), 'fresh sibling array must be frozen');
+    },
+  },
+  {
+    name: 'buildCellFieldDeltaPatch parent-chain fast path matches full-scan across add, overwrite, delete, and flags',
+    fn: () => {
+      let base = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.assign(Object.create(null), { f0: D.concrete(0, 'number'), f1: D.concrete(1, 'number') })),
+        typeName: 'Object',
+        origin: null,
+      });
+      for (let i = 2; i < 40; i++) {
+        base = D.cellWithMap(base, 'fields', 'f' + i, D.concrete(i, 'number'), false);
+      }
+      // 3-hop chain (within parent-chain fast path): add f40, overwrite f5, weak-add f41.
+      let post3 = D.cellWithMap(base, 'fields', 'f40', D.concrete(40, 'number'), false);
+      post3 = D.cellWithMap(post3, 'fields', 'f5', D.concrete(500, 'number'), false);
+      post3 = D.cellWithMap(post3, 'fields', 'f41', D.concrete(41, 'number'), true);
+      const d3 = D.buildCellFieldDeltaPatch(base, post3);
+      assert(d3 !== null, '3-hop delta must succeed');
+      assertEqual(d3.keys.slice().sort().join(','), 'f40,f41,f5');
+      const replayed3 = D.applyCellFieldDeltaPatch(base, d3);
+      assertEqual(replayed3.fields.f40.value, 40);
+      assertEqual(replayed3.fields.f5.value, 500);
+      assertEqual(replayed3.fields.f41.value, 41);
+      assert(replayed3.maybeAbsentFields && replayed3.maybeAbsentFields.has('f41'), 'weak flag must survive delta');
+      // Single-entry delete via applyCellFieldDeltaPatch preserves parent link.
+      const delDelta = { entries: [{ key: 'f1', hasVal: false, val: undefined, ma: false, ao: false }], keys: ['f1'] };
+      const postDel = D.applyCellFieldDeltaPatch(base, delDelta);
+      assert(D.getCellFieldParent(postDel.fields) !== null, 'single-entry delete must record parent link');
+      const dDel = D.buildCellFieldDeltaPatch(base, postDel);
+      assertEqual(dDel.keys.join(','), 'f1');
+      assertEqual(dDel.entries[0].hasVal, false);
+      // 20-hop chain (> 16 hop fallback to full scan) must produce exact keys.
+      let post20 = base;
+      for (let j = 0; j < 20; j++) {
+        post20 = D.cellWithMap(post20, 'fields', 'g' + j, D.concrete(j, 'number'), false);
+      }
+      const d20 = D.buildCellFieldDeltaPatch(base, post20);
+      assertEqual(d20.keys.length, 20);
+    },
+  },
+  {
+    name: 'cmpVariantKeys fast paths match lexicographic variantKey ordering for plain Opaque and Concrete booleans',
+    fn: () => {
+      const { cmpVariantKeys, variantKey } = require('../src/domain/value-core.js');
+      const vals = [
+        D.concrete(false, 'boolean'),
+        D.concrete(true, 'boolean'),
+        D.opaque([], null),
+        D.opaque([], 'String'),
+        D.opaque([], 'Number'),
+        D.opaque([], 'String', null, new Set(['url'])),
+        D.opaque([], 'String', null, new Set(['dom'])),
+        D.opaque([], 'String', null, new Set(['dom', 'url'])),
+        D.opaque([], 'Number', null, new Set(['url'])),
+      ];
+      for (let i = 0; i < vals.length; i++) {
+        for (let j = 0; j < vals.length; j++) {
+          const got = Math.sign(cmpVariantKeys(vals[i], vals[j]));
+          const ka = variantKey(vals[i]);
+          const kb = variantKey(vals[j]);
+          const exp = ka === kb ? 0 : (ka < kb ? -1 : 1);
+          assertEqual(got, exp, 'cmpVariantKeys mismatch for ' + ka + ' vs ' + kb);
+        }
+      }
+    },
+  },
+  {
+    name: 'json-closure per-trie cache replays _readLog full and AUX_META_HAS_NON_WRITABLE reads soundly',
+    fn: () => {
+      const { valueStaysInJsonClosure, valueMayContainExoticStringProto } = require('../src/transfer/props/json-closure.js');
+      const childCell = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.assign(Object.create(null), { x: D.concrete('ok', 'string') })),
+        typeName: 'Object',
+        origin: null,
+      });
+      const rootCell = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.assign(Object.create(null), { nested: D.objectRef('O:child', 'Object') })),
+        typeName: 'Object',
+        origin: null,
+      });
+      const baseHeap = D.overlayMergeMap(D.overlayEmpty(), new Map([
+        ['O:root', rootCell],
+        ['O:child', childCell],
+      ]));
+      const ref1 = D.objectRef('O:root', 'Object');
+      const ref2 = D.objectRef('O:root', 'Object');
+      // Call 1 without readLog warms trie cache.
+      assertEqual(valueStaysInJsonClosure({ heap: baseHeap }, ref1, false), true);
+      assertEqual(valueMayContainExoticStringProto({ heap: baseHeap }, ref1), false);
+      // Call 2 with a fresh readLog (and fresh D.objectRef wrapper) must still record both oids + auxMeta.
+      const rl1 = D.createReadLog();
+      assertEqual(valueStaysInJsonClosure({ heap: D.overlayWithReadLog(baseHeap, rl1) }, ref2, false), true);
+      assert(rl1._full.has('O:root') && rl1._full.has('O:child'), 'first readLog must record O:root and O:child');
+      assert((rl1._auxMeta.get('O:root') & D.AUX_META_HAS_NON_WRITABLE) !== 0, 'first readLog must record auxMeta for O:root');
+      assert((rl1._auxMeta.get('O:child') & D.AUX_META_HAS_NON_WRITABLE) !== 0, 'first readLog must record auxMeta for O:child');
+      // Call 3 with a second distinct readLog must replay the cached entry identically.
+      const rl2 = D.createReadLog();
+      assertEqual(valueStaysInJsonClosure({ heap: D.overlayWithReadLog(baseHeap, rl2) }, D.objectRef('O:root', 'Object'), false), true);
+      assert(rl2._full.has('O:root') && rl2._full.has('O:child'), 'second readLog must replay O:root and O:child');
+      assert((rl2._auxMeta.get('O:root') & D.AUX_META_HAS_NON_WRITABLE) !== 0, 'second readLog must replay auxMeta for O:root');
+      assert((rl2._auxMeta.get('O:child') & D.AUX_META_HAS_NON_WRITABLE) !== 0, 'second readLog must replay auxMeta for O:child');
+    },
+  },
+  {
+    name: 'sync-first for-in, TypedArray.sort, and batched multi-PHI preserves taint and exact results',
+    fn: async () => {
+      const { analyze } = require('../src/index.js');
+      const trace = await analyze(`
+        var src = location.hash.slice(1);
+        var o = { a: src, b: 'safe' };
+        var acc = '', count = 0, last = '';
+        for (var k in o) {
+          acc += o[k];
+          count += 1;
+          last = k;
+        }
+        var u = new Uint8Array([3, 1, 2]);
+        u.sort();
+        document.body.innerHTML = acc;
+      `, { z3: false });
+      assertEqual(trace.partial, false);
+      assert(trace.taintFlows.length >= 1, 'for-in tainted accumulation must reach innerHTML');
+    },
+  },
 ];
 
 module.exports = { tests };

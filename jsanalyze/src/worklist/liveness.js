@@ -1392,28 +1392,59 @@ function computeReversePostorder(cfg) {
 // dest is left unchanged — the target's existing value (if any)
 // is preserved.
 function bakePhis(targetBlock, predState, fromBlock) {
+  const instrs = targetBlock.instructions;
+  if (!instrs || instrs.length === 0 || instrs[0].op !== OP.PHI) return predState;
   let state = predState;
   let phiAliases = null;
-  for (const instr of targetBlock.instructions) {
+  let singleDest = null;
+  let singleVal = null;
+  let batchMap = null;
+  let anyRefProps = false;
+  for (let idx = 0; idx < instrs.length; idx++) {
+    const instr = instrs[idx];
     if (instr.op !== OP.PHI) break;
     let selected = null;
     let selectedSrc = null;
     let srcCount = 0;
-    for (const { pred, value } of instr.incoming) {
-      if (pred !== fromBlock) continue;
-      const v = D.getReg(predState, value);
+    const incoming = instr.incoming;
+    for (let i = 0; i < incoming.length; i++) {
+      const inc = incoming[i];
+      if (inc.pred !== fromBlock) continue;
+      const v = D.getReg(predState, inc.value);
       selected = selected == null ? v : D.join(selected, v);
-      selectedSrc = value;
+      selectedSrc = inc.value;
       srcCount++;
     }
     if (selected != null) {
-      state = D.setReg(state, instr.dest, selected);
+      if (selected && selected.refinedProps) anyRefProps = true;
+      if (batchMap) {
+        batchMap.set(instr.dest, selected);
+      } else if (singleDest === null) {
+        singleDest = instr.dest;
+        singleVal = selected;
+      } else {
+        batchMap = new Map();
+        batchMap.set(singleDest, singleVal);
+        batchMap.set(instr.dest, selected);
+      }
       if (srcCount === 1 && selectedSrc != null && selectedSrc !== instr.dest &&
           predState && (predState.dynIdx || predState.denseRel)) {
         if (!phiAliases) phiAliases = [];
         phiAliases.push([selectedSrc, instr.dest]);
       }
     }
+  }
+  if (batchMap) {
+    if (!state.dynIdx && !state.denseRel && state._frozen) {
+      const nextRegs = D.overlayMergeMap(state.regs, batchMap);
+      if (nextRegs !== state.regs || (anyRefProps && !state._hasRefProps)) {
+        state = D.deriveState(state, { regs: nextRegs, _hasRefProps: !!(state._hasRefProps || anyRefProps) });
+      }
+    } else {
+      for (const [k, v] of batchMap) state = D.setReg(state, k, v);
+    }
+  } else if (singleDest !== null) {
+    state = D.setReg(state, singleDest, singleVal);
   }
   if (phiAliases && state.dynIdx) {
     const preDi = predState.dynIdx;

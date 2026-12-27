@@ -685,10 +685,41 @@ function cmpVariantKeys(a, b) {
     return fa === fb ? 0 : (fa < fb ? -1 : 1);
   } else if (ka === V.CONCRETE) {
     if (Object.is(a.value, b.value) && (a.typeName || '') === (b.typeName || '')) return 0;
+    if (typeof a.value === 'boolean' && typeof b.value === 'boolean' &&
+        a.typeName === 'boolean' && b.typeName === 'boolean') {
+      return a.value ? 1 : -1;
+    }
   } else if (ka === V.INTERVAL) {
     if (a.lo === b.lo && a.hi === b.hi) return 0;
   } else if (ka === V.BOUND_METHOD) {
     if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) return 0;
+  } else if (ka === V.OPAQUE) {
+    if (!a.symbolName && !a.entityId && !a.innerType && !a.domCell && !a.globalName &&
+        !a.boundCall && !a.strPattern && !a.notMatchRe && !a.domHtml && !a.domEmpty &&
+        !a.domMainDoc && !a.domSelfTag && (a.typeName || !(a.typeNames && a.typeNames.size > 0)) &&
+        !b.symbolName && !b.entityId && !b.innerType && !b.domCell && !b.globalName &&
+        !b.boundCall && !b.strPattern && !b.notMatchRe && !b.domHtml && !b.domEmpty &&
+        !b.domMainDoc && !b.domSelfTag && (b.typeName || !(b.typeNames && b.typeNames.size > 0))) {
+      const ta = a.typeName || '';
+      const tb = b.typeName || '';
+      const la = a.labels;
+      const lb = b.labels;
+      const sa = la ? la.size : 0;
+      const sb = lb ? lb.size : 0;
+      if (ta === tb) {
+        if (sa === 0 && sb === 0) return 0;
+        if (la === lb) return 0;
+        if (sa === 0) return -1;
+        if (sb === 0) return 1;
+        if (sa === 1 && sb === 1) {
+          const l0 = la.values().next().value;
+          const l1 = lb.values().next().value;
+          return l0 === l1 ? 0 : (l0 < l1 ? -1 : 1);
+        }
+      } else if (sa === 0 && sb === 0) {
+        return ta < tb ? -1 : 1;
+      }
+    }
   }
   const sa = variantKey(a);
   const sb = variantKey(b);

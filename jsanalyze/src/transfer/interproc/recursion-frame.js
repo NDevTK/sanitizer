@@ -23,6 +23,93 @@ const PRIM_WRAPPER_PROTOS = D.freezeSet([
   'builtin:Symbol.prototype',
 ]);
 const EMPTY_INTRINSIC_SET = D.freezeSet([]);
+const _fieldsFnIdsCache = new WeakMap();
+
+function collectDirectFnIds(v, out) {
+  if (!v) return;
+  if (v.boundCall && v.boundCall.callee) {
+    collectDirectFnIds(v.boundCall.callee, out);
+  }
+  if (v.kind === D.V.CLOSURE && v.functionId) {
+    out.add(v.functionId);
+    return;
+  }
+  if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+    for (let vi = 0; vi < v.variants.length; vi++) {
+      collectDirectFnIds(v.variants[vi], out);
+    }
+  }
+}
+
+function directFnIdsOfValue(v) {
+  if (!v) return null;
+  if (v.kind === D.V.CLOSURE && v.functionId && !(v.boundCall && v.boundCall.callee)) {
+    return [v.functionId];
+  }
+  if (v.kind !== D.V.DISJUNCT && !(v.boundCall && v.boundCall.callee)) return null;
+  const s = new Set();
+  collectDirectFnIds(v, s);
+  return s.size > 0 ? Array.from(s) : null;
+}
+
+function getFieldsFnIds(fields) {
+  if (!fields) return null;
+  const cached = _fieldsFnIdsCache.get(fields);
+  if (cached !== undefined) return cached;
+  // Walk up to 16 single-key parent links from `cellWithMap` / single-entry
+  // delta patches to inherit an already-cached ancestor's fnId list in O(1)
+  // whenever no existing fnId-bearing field was overwritten.
+  let cur = fields;
+  let chain = null;
+  let ancIds = undefined;
+  for (let hops = 0; hops < 16; hops++) {
+    const p = D.getCellFieldParent(cur);
+    if (!p) break;
+    const prevHadKey = Object.prototype.hasOwnProperty.call(p.prev, p.key);
+    if (prevHadKey && directFnIdsOfValue(p.prev[p.key]) !== null) break;
+    if (!chain) chain = [];
+    chain.push({ map: cur, key: p.key });
+    const hit = _fieldsFnIdsCache.get(p.prev);
+    if (hit !== undefined) {
+      ancIds = hit;
+      break;
+    }
+    cur = p.prev;
+  }
+  if (ancIds !== undefined && chain) {
+    let acc = ancIds;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const step = chain[i];
+      const added = Object.prototype.hasOwnProperty.call(step.map, step.key)
+        ? directFnIdsOfValue(step.map[step.key])
+        : null;
+      if (added) {
+        if (!acc) {
+          acc = Object.freeze(added);
+        } else {
+          let next = null;
+          for (let j = 0; j < added.length; j++) {
+            const id = added[j];
+            if (acc.indexOf(id) === -1) {
+              if (!next) next = acc.slice();
+              next.push(id);
+            }
+          }
+          if (next) acc = Object.freeze(next);
+        }
+      }
+      if (Object.isFrozen(step.map)) _fieldsFnIdsCache.set(step.map, acc);
+    }
+    return acc;
+  }
+  const s = new Set();
+  for (const fk in fields) {
+    collectDirectFnIds(fields[fk], s);
+  }
+  const res = s.size > 0 ? Object.freeze(Array.from(s)) : null;
+  if (Object.isFrozen(fields)) _fieldsFnIdsCache.set(fields, res);
+  return res;
+}
 
 function mayContributeIntrinsicId(v) {
   if (!v) return false;
@@ -226,8 +313,9 @@ function buildRecursionFrame(args) {
         return;
       }
       if ((cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') && cell.fields) {
-        for (const fk in cell.fields) {
-          collectFnIdsFromValue(cell.fields[fk], outSet, false);
+        const fids = getFieldsFnIds(cell.fields);
+        if (fids) {
+          for (let fi = 0; fi < fids.length; fi++) outSet.add(fids[fi]);
         }
       }
     }

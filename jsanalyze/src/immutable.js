@@ -65,6 +65,13 @@ function freezeMap(entries, fresh) {
   return new FrozenMap(entries);
 }
 
+// Objects verified to have been deeply frozen by `deepFreeze` (every reachable
+// own data property is frozen and all mutable Set/Map values have been replaced
+// by FrozenSet/FrozenMap). Because frozen own data properties are permanently
+// immutable, skipping already-deep-frozen subtrees is 100% observationally
+// equivalent while avoiding repeated O(N) walks over shared IR/TypeDB/Value DAGs.
+const _deepFrozen = new WeakSet();
+
 // Strictly iterative deep freeze for public output trees (`Trace`, reports, etc.).
 // - Converts mutable `Set`/`Map` properties on unfrozen parents into `FrozenSet`/`FrozenMap`.
 // - Skips accessor descriptors (e.g. lazy `Formula.expr` getters) without triggering them.
@@ -74,24 +81,28 @@ function deepFreeze(root) {
   if (!root || typeof root !== 'object') return root;
   if (root instanceof Set && !(root instanceof FrozenSet)) return freezeSet(root);
   if (root instanceof Map && !(root instanceof FrozenMap)) return freezeMap(root);
+  if (_deepFrozen.has(root)) return root;
 
   const seen = new WeakSet();
+  const completed = [];
   const stack = [root];
   while (stack.length > 0) {
     const cur = stack.pop();
-    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    if (!cur || typeof cur !== 'object' || seen.has(cur) || _deepFrozen.has(cur)) continue;
     seen.add(cur);
 
     if (cur instanceof FrozenSet) {
+      completed.push(cur);
       for (const item of cur) {
-        if (item && typeof item === 'object' && !seen.has(item)) stack.push(item);
+        if (item && typeof item === 'object' && !seen.has(item) && !_deepFrozen.has(item)) stack.push(item);
       }
       continue;
     }
     if (cur instanceof FrozenMap) {
+      completed.push(cur);
       for (const [mk, mv] of cur) {
-        if (mk && typeof mk === 'object' && !seen.has(mk)) stack.push(mk);
-        if (mv && typeof mv === 'object' && !seen.has(mv)) stack.push(mv);
+        if (mk && typeof mk === 'object' && !seen.has(mk) && !_deepFrozen.has(mk)) stack.push(mk);
+        if (mv && typeof mv === 'object' && !seen.has(mv) && !_deepFrozen.has(mv)) stack.push(mv);
       }
       continue;
     }
@@ -107,7 +118,7 @@ function deepFreeze(root) {
           if (v instanceof Set && !(v instanceof FrozenSet)) { v = freezeSet(v); cur[i] = v; }
           else if (v instanceof Map && !(v instanceof FrozenMap)) { v = freezeMap(v); cur[i] = v; }
         }
-        if (v && typeof v === 'object' && !seen.has(v)) stack.push(v);
+        if (v && typeof v === 'object' && !seen.has(v) && !_deepFrozen.has(v)) stack.push(v);
       }
     } else {
       const keys = Object.keys(cur);
@@ -120,11 +131,13 @@ function deepFreeze(root) {
           if (v instanceof Set && !(v instanceof FrozenSet)) { v = freezeSet(v); cur[k] = v; }
           else if (v instanceof Map && !(v instanceof FrozenMap)) { v = freezeMap(v); cur[k] = v; }
         }
-        if (v && typeof v === 'object' && !seen.has(v)) stack.push(v);
+        if (v && typeof v === 'object' && !seen.has(v) && !_deepFrozen.has(v)) stack.push(v);
       }
     }
     if (!frozenAlready) Object.freeze(cur);
+    completed.push(cur);
   }
+  for (let i = 0; i < completed.length; i++) _deepFrozen.add(completed[i]);
   return root;
 }
 

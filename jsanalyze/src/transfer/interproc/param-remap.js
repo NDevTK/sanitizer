@@ -110,6 +110,7 @@ function remapSingleValKeyOwners(v, tokenMap, stripPrefix, hitOut, shrinkEpochOp
 // three tags is an immutable property independent of `tokenMap`/`stripPrefix`.
 const _noKeyOwnerDisjuncts = new WeakSet();
 const _noKeyOwnerCells = new WeakSet();
+const _noKeyOwnerFields = new WeakSet();
 
 function singleValHasKeyOwners(v) {
   return !!(v && v.kind !== D.V.BOTTOM &&
@@ -157,20 +158,49 @@ function valHasAnyKeyOwner(v) {
   return singleValHasKeyOwners(v);
 }
 
+function fieldsHaveNoKeyOwners(fields) {
+  if (!fields) return true;
+  if (_noKeyOwnerFields.has(fields)) return true;
+  let cur = fields;
+  let chain = null;
+  for (let hops = 0; hops < 16; hops++) {
+    const p = D.getCellFieldParent(cur);
+    if (!p) return false;
+    if (Object.prototype.hasOwnProperty.call(cur, p.key) && valHasAnyKeyOwner(cur[p.key])) {
+      return false;
+    }
+    if (!chain) chain = [];
+    chain.push(cur);
+    if (_noKeyOwnerFields.has(p.prev)) {
+      for (let i = 0; i < chain.length; i++) {
+        if (Object.isFrozen(chain[i])) _noKeyOwnerFields.add(chain[i]);
+      }
+      return true;
+    }
+    cur = p.prev;
+  }
+  return false;
+}
+
 function remapCellKeyOwners(cell, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) {
   if (!cell || _noKeyOwnerCells.has(cell)) return cell;
   let newFields = null;
   let sawOwner = false;
-  if (cell.fields) {
+  if (cell.fields && !fieldsHaveNoKeyOwners(cell.fields)) {
+    let fieldsSawOwner = false;
     for (const k in cell.fields) {
       const fv = cell.fields[k];
       if (!valHasAnyKeyOwner(fv)) continue;
       sawOwner = true;
+      fieldsSawOwner = true;
       const nv = remapValKeyOwners(fv, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
       if (nv !== fv) {
         if (!newFields) newFields = Object.assign(Object.create(null), cell.fields);
         newFields[k] = nv;
       }
+    }
+    if (!fieldsSawOwner && Object.isFrozen(cell.fields)) {
+      _noKeyOwnerFields.add(cell.fields);
     }
   }
   let newMeta = null;
@@ -349,9 +379,100 @@ function getValValIds(root) {
   return ids;
 }
 
-const VAL_ID_CELL_MAPS = Object.freeze([
-  'fields', 'meta', 'symbols', 'entries', 'getters', 'setters', 'symbolGetters', 'symbolSetters',
+const VAL_ID_CELL_MAPS_NON_FIELDS = Object.freeze([
+  'meta', 'symbols', 'entries', 'getters', 'setters', 'symbolGetters', 'symbolSetters',
 ]);
+const _fieldsValIdsCache = new WeakMap();
+
+function directValIdsOfField(v) {
+  if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return null;
+  if (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) {
+    return (typeof v.valId === 'string' && v.valId) ? [v.valId] : null;
+  }
+  if (v.kind === D.V.DISJUNCT || v.kind === D.V.CLOSURE) {
+    return getValValIds(v);
+  }
+  return null;
+}
+
+function getFieldsValIdInfo(fields) {
+  if (!fields) return null;
+  const cached = _fieldsValIdsCache.get(fields);
+  if (cached !== undefined) return cached;
+  let cur = fields;
+  let chain = null;
+  let ancInfo = undefined;
+  for (let hops = 0; hops < 16; hops++) {
+    const p = D.getCellFieldParent(cur);
+    if (!p) break;
+    if (!chain) chain = [];
+    chain.push({ map: cur, prev: p.prev, key: p.key });
+    const hit = _fieldsValIdsCache.get(p.prev);
+    if (hit !== undefined) {
+      ancInfo = hit;
+      break;
+    }
+    cur = p.prev;
+  }
+  if (ancInfo !== undefined && chain) {
+    let acc = ancInfo;
+    let valid = true;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const step = chain[i];
+      if (acc && acc.keys.indexOf(step.key) !== -1) {
+        valid = false;
+        break;
+      }
+      const sub = Object.prototype.hasOwnProperty.call(step.map, step.key)
+        ? directValIdsOfField(step.map[step.key])
+        : null;
+      if (sub) {
+        if (!acc) {
+          acc = { ids: sub.slice(), keys: [step.key] };
+        } else {
+          const nextIds = acc.ids.slice();
+          let idSet = nextIds.length > 1 ? new Set(nextIds) : null;
+          for (let j = 0; j < sub.length; j++) {
+            const id = sub[j];
+            if (nextIds.length === 1) {
+              if (nextIds[0] !== id) nextIds.push(id);
+            } else {
+              if (!idSet) idSet = new Set(nextIds);
+              if (!idSet.has(id)) { idSet.add(id); nextIds.push(id); }
+            }
+          }
+          const nextKeys = acc.keys.slice();
+          nextKeys.push(step.key);
+          acc = { ids: nextIds, keys: nextKeys };
+        }
+      }
+      if (Object.isFrozen(step.map)) _fieldsValIdsCache.set(step.map, acc);
+    }
+    if (valid) return acc;
+  }
+  let ids = null;
+  let idSet = null;
+  let keys = null;
+  const addId = (id) => {
+    if (!ids) { ids = [id]; return; }
+    if (ids.length === 1) {
+      if (ids[0] !== id) ids.push(id);
+      return;
+    }
+    if (!idSet) idSet = new Set(ids);
+    if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
+  };
+  for (const k in fields) {
+    const sub = directValIdsOfField(fields[k]);
+    if (!sub) continue;
+    for (let j = 0; j < sub.length; j++) addId(sub[j]);
+    if (!keys) keys = [k];
+    else keys.push(k);
+  }
+  const info = ids ? { ids, keys } : null;
+  if (Object.isFrozen(fields)) _fieldsValIdsCache.set(fields, info);
+  return info;
+}
 
 function getCellValIdInfo(cell) {
   if (!cell || typeof cell !== 'object') return null;
@@ -369,6 +490,17 @@ function getCellValIdInfo(cell) {
     if (!idSet) idSet = new Set(ids);
     if (!idSet.has(id)) { idSet.add(id); ids.push(id); }
   };
+  if (cell.fields) {
+    const fi = getFieldsValIdInfo(cell.fields);
+    if (fi) {
+      for (let j = 0; j < fi.ids.length; j++) addId(fi.ids[j]);
+      slots = new Array(fi.keys.length * 2);
+      for (let j = 0; j < fi.keys.length; j++) {
+        slots[j * 2] = 'fields';
+        slots[j * 2 + 1] = fi.keys[j];
+      }
+    }
+  }
   const scanMap = (mapName, obj) => {
     if (!obj) return;
     for (const k in obj) {
@@ -391,8 +523,8 @@ function getCellValIdInfo(cell) {
       else slots.push(mapName, k);
     }
   };
-  for (let mi = 0; mi < VAL_ID_CELL_MAPS.length; mi++) {
-    const mn = VAL_ID_CELL_MAPS[mi];
+  for (let mi = 0; mi < VAL_ID_CELL_MAPS_NON_FIELDS.length; mi++) {
+    const mn = VAL_ID_CELL_MAPS_NON_FIELDS[mi];
     if (cell[mn]) scanMap(mn, cell[mn]);
   }
   const info = ids ? { ids, slots } : null;
