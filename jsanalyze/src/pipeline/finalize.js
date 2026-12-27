@@ -9,7 +9,7 @@
 'use strict';
 
 const { REASONS } = require('../assumptions.js');
-const { deepFreeze } = require('../immutable.js');
+const { deepFreeze, markDeepFrozen } = require('../immutable.js');
 const D = require('../domain.js');
 const { overlayEntries } = D;
 const SMT = require('../smt.js');
@@ -155,17 +155,30 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   // Function index (`fnId -> { id, name, file, location }`) so consumers
   // can resolve `sink.fnId`, `flow.callStack`, `probes`, and `stats.hotspots`
   // without re-parsing source.
+  const hasInlineOrigin = inlineOrigin && Object.keys(inlineOrigin).length > 0;
+  const remappedLocCache = hasInlineOrigin ? new Map() : null;
+  const resolveFrozenLoc = (rawLoc) => {
+    if (!rawLoc) return null;
+    if (!remappedLocCache) return markDeepFrozen(rawLoc);
+    let cached = remappedLocCache.get(rawLoc);
+    if (!cached) {
+      cached = markDeepFrozen(remapLocation(rawLoc, inlineOrigin));
+      remappedLocCache.set(rawLoc, cached);
+    }
+    return cached;
+  };
+
   for (const fn of module.functions) {
     if (!fn || !fn.id) continue;
     if (!trace.functions[fn.id]) {
       const rawLoc = fn.location || fn.loc || null;
-      const loc = rawLoc ? remapLocation(rawLoc, inlineOrigin) : null;
+      const loc = rawLoc ? resolveFrozenLoc(rawLoc) : null;
       const file = (loc && loc.file) || (inlineOrigin[filename] || filename);
-      trace.functions[fn.id] = Object.freeze({
+      trace.functions[fn.id] = markDeepFrozen({
         id: fn.id,
         name: fn.name || null,
         file,
-        location: loc ? Object.freeze(loc) : null,
+        location: loc,
       });
     }
   }
@@ -173,24 +186,28 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   // Reachability: record reachability across ALL functions in the
   // module (top-level, nested functions, and callbacks), remapping
   // inline-script filenames back to their originating HTML file.
+  const recordReachLoc = (rawLoc, status) => {
+    if (!rawLoc) return;
+    const loc = resolveFrozenLoc(rawLoc);
+    const prev = trace.reachability.get(loc);
+    if (prev === status || prev === 'reachable') return;
+    trace.reachability.set(loc, status);
+  };
+  const reachedBlocksSet = ctx.walk.reachedBlocks;
   for (const fn of module.functions) {
     if (!fn || !fn.cfg) continue;
+    const isTop = fn === module.top;
+    const fnPrefix = fn.id + ':';
     for (const [blockId, block] of fn.cfg.blocks) {
-      const reached = (fn === module.top && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
-        !!(ctx.walk.reachedBlocks && ctx.walk.reachedBlocks.has(fn.id + ':' + blockId));
-      for (const instr of block.instructions) {
-        const rawLoc = module.sourceMap.get(instr._id);
-        if (rawLoc) {
-          const loc = remapLocation(rawLoc, inlineOrigin);
-          trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
-        }
+      const reached = (isTop && result.blockVariants.has(blockId) && result.blockVariants.get(blockId).length > 0) ||
+        !!(reachedBlocksSet && reachedBlocksSet.has(fnPrefix + blockId));
+      const status = reached ? 'reachable' : 'unreachable';
+      const instrs = block.instructions;
+      for (let ii = 0; ii < instrs.length; ii++) {
+        recordReachLoc(module.sourceMap.get(instrs[ii]._id), status);
       }
       if (block.terminator) {
-        const termLoc = module.sourceMap.get(block.terminator._id);
-        if (termLoc) {
-          const loc = remapLocation(termLoc, inlineOrigin);
-          trace.reachability.set(loc, reached ? 'reachable' : 'unreachable');
-        }
+        recordReachLoc(module.sourceMap.get(block.terminator._id), status);
       }
     }
   }
@@ -290,12 +307,12 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
         for (const l of raw.labels) acc.labels.add(l);
       }
     }
-    const projected = Array.from(siteByKey.values()).map((e) => Object.freeze({
+    const projected = Array.from(siteByKey.values()).map((e) => markDeepFrozen({
       fnId: e.fnId,
       op: e.op,
       kind: e.hasData && e.hasControl ? 'both' : (e.hasData ? 'data' : 'control'),
-      labels: Object.freeze(Array.from(e.labels).sort()),
-      location: Object.freeze(e.location),
+      labels: markDeepFrozen(Array.from(e.labels).sort()),
+      location: markDeepFrozen(e.location),
     }));
     projected.sort((a, b) => {
       if (a.location.file !== b.location.file) return a.location.file < b.location.file ? -1 : 1;

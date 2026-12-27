@@ -977,13 +977,14 @@ function siteObjId(ctx, state, instr, tag) {
     if (checkRecv) wantBirthHeap = true;
     const baseId = id;
     const excludeReg = (instr && instr.dest) ? instr.dest : null;
-    const liveAfterFilter = (isFreshCopyTag && ctx && ctx.module && ctx.step && ctx.step.currentFnId &&
+    const blockLiveInfo = (isFreshCopyTag && ctx && ctx.module && ctx.step && ctx.step.currentFnId &&
       ctx.frame && ctx.frame.blockId && instr)
-      ? getLiveAfterInstrFilter(getFunctionById(ctx.module, ctx.step.currentFnId), ctx.frame.blockId, instr)
+      ? getBlockLiveAfterIndex(getFunctionById(ctx.module, ctx.step.currentFnId), ctx.frame.blockId)
       : null;
+    const stopInstrIdx = blockLiveInfo ? blockLiveInfo.instrIdx.get(instr) : undefined;
     const isSlotLive = (cand) => (top && frameHasObjId(top, cand)) ||
       (top && top.usesThis && top.thisVal && receiverReachableHasObjId(state, top.thisVal, cand)) ||
-      (isFreshCopyTag && stateRegsMentionObjId(state, cand, excludeReg, liveAfterFilter));
+      (isFreshCopyTag && stateRegsMentionObjId(state, cand, excludeReg, blockLiveInfo, stopInstrIdx));
     if (checkRecv && isSlotLive(id)) {
       let picked = id + '~3';
       for (let slot = 1; slot <= 3; slot++) {
@@ -1167,30 +1168,37 @@ function regValMentionsObjId(v, objId) {
   return false;
 }
 
-const _liveAfterInstrCache = new WeakMap();
+const _blockLiveAfterCache = new WeakMap();
 
-function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
-  if (!fn || fn.hasDirectEval || !fn._liveAfterPhis || !blockId || !stopInstr) return null;
-  let cached = _liveAfterInstrCache.get(stopInstr);
-  if (cached !== undefined) return cached;
+function getBlockLiveAfterIndex(fn, blockId) {
+  if (!fn || fn.hasDirectEval || !fn._liveAfterPhis || !blockId) return null;
   const blk = fn.cfg && fn.cfg.blocks && fn.cfg.blocks.get(blockId);
-  if (!blk || !Array.isArray(blk.instructions)) {
-    _liveAfterInstrCache.set(stopInstr, null);
-    return null;
+  if (!blk || !Array.isArray(blk.instructions)) return null;
+  let cached = _blockLiveAfterCache.get(blk);
+  if (cached !== undefined) return cached;
+  const ins = blk.instructions;
+  const n = ins.length;
+  const instrIdx = new Map();
+  for (let i = 0; i < n; i++) {
+    if (ins[i]) instrIdx.set(ins[i], i);
   }
-  const idx = blk.instructions.indexOf(stopInstr);
-  if (idx < 0) {
-    _liveAfterInstrCache.set(stopInstr, null);
-    return null;
-  }
-  const live = new Set();
-  const addReg = (r) => { if (typeof r === 'string') live.add(r); };
+  const recorded = new Set();
+  const orderedRegs = [];
+  const orderedLastUse = [];
+  let curIdx = n;
+  const addReg = (r) => {
+    if (typeof r === 'string' && !recorded.has(r)) {
+      recorded.add(r);
+      orderedRegs.push(r);
+      orderedLastUse.push(curIdx);
+    }
+  };
   if (fn._finalSlotRegs) {
     for (const sk in fn._finalSlotRegs) addReg(fn._finalSlotRegs[sk]);
   }
   if (fn._branchPhiRefRegs) {
     const refSet = fn._branchPhiRefRegs.get(blockId);
-    if (refSet) for (const r of refSet) live.add(r);
+    if (refSet) for (const r of refSet) addReg(r);
   }
   const succs = blk.succs || [];
   for (let si = 0; si < succs.length; si++) {
@@ -1216,7 +1224,7 @@ function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
       }
     }
     for (const r of sLive) {
-      if (!sPhiDefs || !sPhiDefs.has(r)) live.add(r);
+      if (!sPhiDefs || !sPhiDefs.has(r)) addReg(r);
     }
   }
   const term = blk.terminator;
@@ -1234,7 +1242,7 @@ function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
       const stk = [rootR];
       while (stk.length > 0) {
         const r = stk.pop();
-        live.add(r);
+        addReg(r);
         const d = fn._defs.get(r);
         if (!d) continue;
         if (d.op === OP.UN_OP) {
@@ -1260,10 +1268,12 @@ function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
       }
     }
   }
-  const ins = blk.instructions;
-  for (let j = idx + 1; j < ins.length; j++) {
+  const seenLb = new Set();
+  const processedChildOf = new Map();
+  for (let j = n - 1; j >= 0; j--) {
     const ci = ins[j];
     if (!ci) continue;
+    curIdx = j;
     addReg(ci.operand);
     addReg(ci.left);
     addReg(ci.right);
@@ -1282,7 +1292,22 @@ function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
     if (ci.args) for (let k = 0; k < ci.args.length; k++) addReg(ci.args[k]);
     if (ci.elements) for (let k = 0; k < ci.elements.length; k++) addReg(ci.elements[k]);
     if (ci.properties) for (const pk in ci.properties) addReg(ci.properties[pk]);
-    if (ci.liveBindings) for (const lk in ci.liveBindings) addReg(ci.liveBindings[lk]);
+    if (ci.liveBindings) {
+      const lb = ci.liveBindings;
+      if (!seenLb.has(lb)) {
+        seenLb.add(lb);
+        const shadowedKeys = processedChildOf.get(lb);
+        if (shadowedKeys !== undefined) {
+          for (let ki = 0; ki < shadowedKeys.length; ki++) addReg(lb[shadowedKeys[ki]]);
+        } else {
+          for (const lk in lb) addReg(lb[lk]);
+        }
+        const proto = Object.getPrototypeOf(lb);
+        if (proto && proto !== Object.prototype && !seenLb.has(proto) && !processedChildOf.has(proto)) {
+          processedChildOf.set(proto, Object.keys(lb));
+        }
+      }
+    }
     if (ci.captures) {
       for (let k = 0; k < ci.captures.length; k++) {
         const cap = ci.captures[k];
@@ -1308,20 +1333,29 @@ function getLiveAfterInstrFilter(fn, blockId, stopInstr) {
     if (ci.spreads) {
       for (let k = 0; k < ci.spreads.length; k++) {
         const sp = ci.spreads[k];
-        if (typeof sp === 'string') live.add(sp);
+        if (typeof sp === 'string') addReg(sp);
         else if (sp) addReg(sp.reg);
       }
     }
   }
-  if (stopInstr.dest != null) live.delete(stopInstr.dest);
-  _liveAfterInstrCache.set(stopInstr, live);
-  return live;
+  cached = {
+    instrIdx,
+    orderedRegs,
+    orderedLastUse: Int32Array.from(orderedLastUse),
+  };
+  _blockLiveAfterCache.set(blk, cached);
+  return cached;
 }
 
-function stateRegsMentionObjId(state, objId, excludeReg, liveFilter) {
+function stateRegsMentionObjId(state, objId, excludeReg, blockLiveInfo, stopInstrIdx) {
   if (!state || !state.regs) return false;
-  if (liveFilter) {
-    for (const reg of liveFilter) {
+  if (blockLiveInfo && stopInstrIdx !== undefined) {
+    const regs = blockLiveInfo.orderedRegs;
+    const lastUse = blockLiveInfo.orderedLastUse;
+    const len = regs.length;
+    for (let k = 0; k < len; k++) {
+      if (lastUse[k] <= stopInstrIdx) break;
+      const reg = regs[k];
       if (excludeReg && reg === excludeReg) continue;
       const v = D.overlayGetRaw(state.regs, reg);
       if (v && regValMentionsObjId(v, objId)) return true;

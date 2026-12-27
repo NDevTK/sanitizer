@@ -141,10 +141,18 @@ function deepFreeze(root) {
   return root;
 }
 
+function markDeepFrozen(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (!Object.isFrozen(obj)) Object.freeze(obj);
+  _deepFrozen.add(obj);
+  return obj;
+}
+
 module.exports = Object.freeze({
   FrozenSet,
   freezeSet,
   FrozenMap,
   freezeMap,
   deepFreeze,
+  markDeepFrozen,
 });

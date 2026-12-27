@@ -166,6 +166,103 @@ const tests = [
       assertEqual(srcLoc.line, 46, 'O(log L) HTML line index must preserve exact inline script line number');
     },
   },
+  {
+    name: 'per-block lastUse liveness preserves live recency slots and drops shadowed liveBindings cleanly',
+    async fn() {
+      // Exercises `getBlockLiveAfterIndex` with chained reassignments creating
+      // nested `liveBindings` prototypes in a single basic block:
+      // - `first` stays live across the second allocation so fresh copy slots
+      //   stay distinct (no cross-contamination between `safeCopy` and `taintCopy`).
+      // - `shadowed` is overwritten before any later read/closure capture so
+      //   shadowed ancestor `liveBindings` never bleed taint into the final value.
+      const code = `
+        function makeCopy(v) { return { val: v }; }
+        let x = location.hash;
+        x = 'safe-1';
+        x = 'safe-2';
+        x = 'safe-3';
+        const readShadowed = () => x;
+        const a = makeCopy('clean');
+        const b = makeCopy(location.search);
+        const keepA = () => a.val;
+        document.getElementById('safe1').innerHTML = readShadowed();
+        document.getElementById('safe2').innerHTML = keepA();
+        document.getElementById('vuln').innerHTML = b.val;
+      `;
+      const tr = await api.analyze(code, { z3: false });
+      assertEqual(tr.partial, false, 'analysis must complete without partial');
+      assertEqual(tr.taintFlows.length, 1, 'only b.val must flow to innerHTML: ' + JSON.stringify(tr.taintFlows.map(f => f.sink)));
+    },
+  },
+  {
+    name: 'dead-cell GC and env-escape diff preserve fresh cells attached to large pre-existing objects (1-hop and >16-hop diffs)',
+    async fn() {
+      // Builds a large pre-existing object (30 fields) and mutates it in two callees:
+      // 1) `attachSingle` writes 1 field (hits the O(1) `getCellFieldParent` 1-hop path)
+      //    with a freshly allocated `{ payload }` cell plus an escaping closure.
+      // 2) `attachMany` writes 20 fields (exceeds the 16-hop chain fast path and exercises
+      //    the full compartment diff fallback) attaching another freshly allocated cell.
+      // Both freshly allocated cells must survive dead-cell GC and carry taint back.
+      const initFields = Array.from({ length: 30 }, (_, i) => 'f' + i + ': "init' + i + '"').join(', ');
+      const manyWrites = Array.from({ length: 20 }, (_, i) => 'host.m' + i + ' = ' + i + ';').join('\n          ');
+      const code = `
+        const host = { ${initFields} };
+        function attachSingle(h, v) {
+          const deadTmp = { unused: v };
+          const liveBox = { payload: v };
+          const secret = v;
+          h.singleBox = liveBox;
+          h.getter = () => secret;
+          return deadTmp.unused ? 'ok' : 'ok';
+        }
+        function attachMany(h, v) {
+          const liveBox2 = { payload: v };
+          ${manyWrites}
+          h.manyBox = liveBox2;
+          return 'ok';
+        }
+        attachSingle(host, location.hash);
+        attachMany(host, location.search);
+        document.getElementById('s1').innerHTML = host.singleBox.payload;
+        document.getElementById('s2').innerHTML = host.getter();
+        document.getElementById('s3').innerHTML = host.manyBox.payload;
+        document.getElementById('clean').innerHTML = host.f0;
+      `;
+      const tr = await api.analyze(code, { z3: false });
+      assertEqual(tr.partial, false, 'analysis must complete without partial');
+      assertEqual(tr.taintFlows.length, 3, 'all 3 attached fresh cells/closures must survive GC while host.f0 stays clean');
+    },
+  },
+  {
+    name: 'trace reachability, functions, and taintSites are deeply frozen and remap inline HTML scripts cleanly',
+    async fn() {
+      const html = '<!doctype html><html><body><script>\n' +
+        'function emit(v) { document.body.innerHTML = v; }\n' +
+        'emit(location.hash);\n' +
+        '</script></body></html>';
+      const tr = await api.analyze({ 'page.html': html }, { z3: false });
+      assertEqual(tr.partial, false, 'HTML analysis must complete without partial');
+      assert(tr.reachability.size > 0, 'trace.reachability must be populated');
+      for (const [loc, status] of tr.reachability) {
+        assert(Object.isFrozen(loc), 'every reachability location key must be frozen');
+        assertEqual(loc.file, 'page.html', 'inline reachability location must remap to page.html');
+        assert(status === 'reachable' || status === 'unreachable', 'valid reachability status');
+      }
+      const fnIds = Object.keys(tr.functions);
+      assert(fnIds.length > 0, 'trace.functions must be populated');
+      for (const id of fnIds) {
+        const entry = tr.functions[id];
+        assert(Object.isFrozen(entry), 'every trace.functions entry must be frozen');
+        if (entry.location) assert(Object.isFrozen(entry.location), 'function location must be frozen');
+      }
+      assert(tr.taintSites.length > 0, 'trace.taintSites must be populated');
+      for (const site of tr.taintSites) {
+        assert(Object.isFrozen(site), 'every taintSite entry must be frozen');
+        assert(Object.isFrozen(site.labels), 'every taintSite.labels array must be frozen');
+        assert(Object.isFrozen(site.location), 'every taintSite.location must be frozen');
+      }
+    },
+  },
 ];
 
 module.exports = { tests };
