@@ -11,7 +11,7 @@ const GEN = require('../../generations.js');
 const RX = require('../../regex.js');
 const SMT = require('../../smt.js');
 const TF = require('../../taint-facts.js');
-const { isStringLikeValue } = require('../operators.js');
+const { isStringLikeValue, computeBinOp } = require('../operators.js');
 const { getFunctionById } = require('../primitives.js');
 const { checkBudget } = require('../../pipeline/context.js');
 
@@ -769,9 +769,47 @@ function createCoercionIter(deps) {
             const src = RX.regexSourceOf(reMeta.value);
             if (src) {
               const s = '/' + (src.pattern || '(?:)') + '/' + (src.flags || '');
-              return storeMemo(st, D.withFormula(D.concrete(s, 'string', loc, reMeta.labels), SMT.mkConst(s)), reMeta._via);
+              const labels = mergeLabelSets(reMeta.labels, effVal.labels);
+              let out = D.withFormula(D.concrete(s, 'string', loc, labels), SMT.mkConst(s));
+              const ids = [];
+              if (reMeta.assumptionIds) for (const id of reMeta.assumptionIds) ids.push(id);
+              if (effVal.assumptionIds) for (const id of effVal.assumptionIds) ids.push(id);
+              if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+              return storeMemo(st, out, D.mergeVia(reMeta._via, effVal._via));
             }
           }
+          const rawSrc = (effCell.fields && hasOwn(effCell.fields, 'source'))
+            ? unwrapPromiseValue(effCell.fields.source) : D.concrete('(?:)', 'string', loc);
+          const rawFlg = (effCell.fields && hasOwn(effCell.fields, 'flags'))
+            ? unwrapPromiseValue(effCell.fields.flags) : D.concrete('', 'string', loc);
+          const hasComplex = (val0) => {
+            if (!val0 || val0.kind === D.V.BOTTOM) return false;
+            const vs = D.disjunctVariants(val0);
+            for (let i = 0; i < vs.length; i++) {
+              const vv = vs[i];
+              if (vv && (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD)) return true;
+            }
+            return false;
+          };
+          if (!hasComplex(rawSrc) && !hasComplex(rawFlg)) {
+            const slash = D.concrete('/', 'string', loc);
+            const db = ctx ? ctx.typeDB : null;
+            let out = computeBinOp('+', slash, rawSrc, loc, db, ctx);
+            out = computeBinOp('+', out, slash, loc, db, ctx);
+            out = computeBinOp('+', out, rawFlg, loc, db, ctx);
+            if (effVal.labels && effVal.labels.size > 0) out = D.withLabels(out, mergeLabelSets(out.labels, effVal.labels));
+            if (effVal.assumptionIds && effVal.assumptionIds.length > 0) {
+              out = D.withAssumptionIds(out, (out.assumptionIds || []).concat(effVal.assumptionIds));
+            }
+            return storeMemo(st, out, D.mergeVia(out._via, effVal._via));
+          }
+          let labels = mergeLabelSets(effVal.labels, rawSrc && rawSrc.labels);
+          labels = mergeLabelSets(labels, rawFlg && rawFlg.labels);
+          const ids = [];
+          if (effVal.assumptionIds) for (const id of effVal.assumptionIds) ids.push(id);
+          if (rawSrc && rawSrc.assumptionIds) for (const id of rawSrc.assumptionIds) ids.push(id);
+          if (rawFlg && rawFlg.assumptionIds) for (const id of rawFlg.assumptionIds) ids.push(id);
+          return storeMemo(st, D.opaque(ids, 'String', loc, labels), D.mergeVia(D.mergeVia(effVal._via, rawSrc && rawSrc._via), rawFlg && rawFlg._via));
         }
         if (effVal.typeName && ERROR_CTORS.has(effVal.typeName) && effCell.fields) {
           const nm = effCell.fields.name && effCell.fields.name.kind === D.V.CONCRETE

@@ -891,9 +891,18 @@ function storeCallSummary(args) {
         projPathKeyForEntry = projRes.projPathKeyForEntry;
       }
       const anyPathAllowed = !exactNoOpFlowReplay && (strictPathInvariant || projPathInvariant);
-      const siteFreeEntry = !exactNoOpFlowReplay && !cachedExitDynIdx && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef;
+      const exitDynHasSiteRef = (() => {
+        if (!cachedExitDynIdx) return false;
+        for (const dk in cachedExitDynIdx) {
+          const de = cachedExitDynIdx[dk];
+          if (!de) continue;
+          if (!de.specialOnly && hasCallScopedRef(de.val)) return true;
+        }
+        return false;
+      })();
+      const siteFreeEntry = !exactNoOpFlowReplay && !exitDynHasSiteRef && effHeapClean && !returnsObjRef && !splitHasHeapOrSiteRef;
       const allocFreeMutator = !!(
-        allocFreeWalk && !exactNoOpFlowReplay && !cachedExitDynIdx &&
+        allocFreeWalk && !exactNoOpFlowReplay && !exitDynHasSiteRef &&
         !freshEnvSnapshot && !splitHasHeapOrSiteRef &&
         (!freshWriteKeys || freshWriteKeys.size === 0) &&
         (!freshThrownWriteKeys || freshThrownWriteKeys.size === 0)
@@ -1131,9 +1140,9 @@ function storeCallSummary(args) {
         // or single-object alloc-free mutators/fluent methods) indexed by the first
         // read canonical cell's field-granular fingerprint so callers at distinct
         // allocation sites and distinct unread shapes share summaries in O(1).
-        const canStructReadOnly = !!(siteFreeEntry);
+        const canStructReadOnly = !!(siteFreeEntry && !cachedExitDynIdx);
         const canStructMutator = !!(
-          !siteFreeEntry && allocFreeMutator &&
+          !siteFreeEntry && allocFreeMutator && !cachedExitDynIdx &&
           !cacheEntry.obsReplayList && !cacheEntry.hoistedRecency &&
           !cacheEntry.hasCanonKeyOwners && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
           (!ctxSideEffects || (!ctxSideEffects.pwDelta && !ctxSideEffects.jsonEscDelta &&
@@ -1386,7 +1395,7 @@ function storeCallSummary(args) {
         returnsObjRef,
         splitHasHeapOrSiteRef,
         anyPathAllowed,
-        siteFreeEntry: siteFreeCtx,
+        siteFreeEntry: siteFreeCtx && !cachedExitDynIdx,
         forInKeyFree,
         needListSlot,
         storeTargetMap,

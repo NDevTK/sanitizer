@@ -23,6 +23,7 @@ const { join, joinMany } = require('./value.js');
 // receiver (see `dynIdxKeyAndMeta` / `dropOpaqueDynIdx`).
 const OPAQUE_JSON_COV_ID = 'opaque:json';
 const OPAQUE_JSON_OR_PROTO_COV_ID = 'opaque:json-or-proto';
+const DYN_IDX_RET_REG = '$ret';
 
 // --- Dynamic computed-index refinement helpers ----------------------------
 //
@@ -2338,9 +2339,130 @@ function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs, blockRel, stateRegs) {
   return kept > 0 ? Object.freeze(next) : null;
 }
 
+function builtinCoercionUntampered(ctx, state) {
+  if (ctx && ctx.tamper) {
+    if (ctx.tamper.builtinProtoTouched) return false;
+    if (ctx.tamper.methodNames && (
+        ctx.tamper.methodNames.has('toString') ||
+        ctx.tamper.methodNames.has('valueOf') ||
+        ctx.tamper.methodNames.has('join') ||
+        ctx.tamper.methodNames.has('Symbol.toPrimitive'))) {
+      return false;
+    }
+  }
+  if (state && state.heap) {
+    const protos = ['builtin:Object.prototype', 'builtin:Array.prototype'];
+    for (let i = 0; i < protos.length; i++) {
+      const pc = overlayGet(state.heap, protos[i]);
+      if (!pc) continue;
+      if (cellMeta(pc, 'any') || cellMeta(pc, 'widened') ||
+          cellMeta(pc, 'opaqueSource') || cellMeta(pc, 'hasDeletedProp') ||
+          cellMeta(pc, 'symToPrimitive') || cellMeta(pc, 'computedWrite')) {
+        return false;
+      }
+      if ((pc.fields && (Object.prototype.hasOwnProperty.call(pc.fields, 'toString') ||
+          Object.prototype.hasOwnProperty.call(pc.fields, 'valueOf') ||
+          Object.prototype.hasOwnProperty.call(pc.fields, 'join'))) ||
+          (pc.getters && (Object.prototype.hasOwnProperty.call(pc.getters, 'toString') ||
+          Object.prototype.hasOwnProperty.call(pc.getters, 'valueOf') ||
+          Object.prototype.hasOwnProperty.call(pc.getters, 'join')))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// ECMA-262 §7.1.19 ToPropertyKey vs §22.1.1.1 String(x):
+// Returns true iff every concrete value represented by `val` has a pure,
+// deterministic `String(x)` equal to `ToPropertyKey(x)` (or is a Symbol, which
+// never matches string keys `'__proto__'`, `'constructor'`, `'prototype'`).
+function isCoercionPureKey(ctx, state, val) {
+  if (!val || val.kind === V.BOTTOM) return false;
+  let untampered = null;
+  const checkUntampered = () => {
+    if (untampered === null) untampered = builtinCoercionUntampered(ctx, state);
+    return untampered;
+  };
+  const jsonClean = !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropCallableWritten || ctx.opaque.jsonTreeMutated));
+  const seenObj = new Set();
+  const work = [val];
+  let sawAny = false;
+  while (work.length > 0) {
+    const cur = work.pop();
+    if (!cur || cur.kind === V.BOTTOM) continue;
+    const vs = disjunctVariants(cur);
+    for (let i = 0; i < vs.length; i++) {
+      const vv = vs[i];
+      if (!vv || vv.kind === V.BOTTOM) continue;
+      sawAny = true;
+      if (vv.kind === V.CONCRETE) {
+        if (vv.value === null || typeof vv.value !== 'object') continue;
+        return false;
+      }
+      if (vv.kind === V.INTERVAL || vv.kind === V.STR_PATTERN) continue;
+      if (vv.kind === V.ONE_OF) {
+        if (Array.isArray(vv.values) && vv.values.length > 0 &&
+            vv.values.every(x => x === null || typeof x !== 'object')) {
+          continue;
+        }
+        return false;
+      }
+      if (vv.kind === V.OPAQUE) {
+        const isSafePrimName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' || tn === 'Symbol';
+        if (vv.typeNames && vv.typeNames.size > 0) {
+          let allPrim = true;
+          for (const tn of vv.typeNames) {
+            if (!isSafePrimName(tn)) { allPrim = false; break; }
+          }
+          if (allPrim) continue;
+        } else if (isSafePrimName(vv.typeName)) {
+          continue;
+        }
+        if (vv.jsonDecoded && jsonClean && checkUntampered()) continue;
+        return false;
+      }
+      if (vv.kind === V.OBJECT && vv.objId && state && state.heap) {
+        if (!checkUntampered()) return false;
+        if (seenObj.has(vv.objId)) continue;
+        seenObj.add(vv.objId);
+        const cell = overlayGet(state.heap, vv.objId);
+        if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object' && cell.kind !== 'Array')) return false;
+        if (cell.protoUnknown || cell.nullProto ||
+            cellMeta(cell, 'opaqueSource') || cellMeta(cell, 'any') ||
+            cellMeta(cell, 'widened') || cellMeta(cell, 'symToPrimitive') ||
+            cellMeta(cell, 'computedWrite')) {
+          return false;
+        }
+        const protos = cellProtos(cell);
+        if (protos.some(p => p !== 'builtin:Object.prototype' && p !== 'builtin:Array.prototype')) return false;
+        if ((cell.fields && (Object.prototype.hasOwnProperty.call(cell.fields, 'toString') ||
+            Object.prototype.hasOwnProperty.call(cell.fields, 'valueOf') ||
+            Object.prototype.hasOwnProperty.call(cell.fields, 'join'))) ||
+            (cell.getters && (Object.prototype.hasOwnProperty.call(cell.getters, 'toString') ||
+            Object.prototype.hasOwnProperty.call(cell.getters, 'valueOf') ||
+            Object.prototype.hasOwnProperty.call(cell.getters, 'join')))) {
+          return false;
+        }
+        if (cell.kind === 'Array' && cell.fields) {
+          for (const fk in cell.fields) {
+            if (fk === 'length') continue;
+            work.push(cell.fields[fk]);
+          }
+        }
+        continue;
+      }
+      return false;
+    }
+  }
+  return sawAny;
+}
+
 module.exports = {
   OPAQUE_JSON_COV_ID,
   OPAQUE_JSON_OR_PROTO_COV_ID,
+  DYN_IDX_RET_REG,
+  isCoercionPureKey,
   DYN_IDX_STD_CTORS,
   keyValueExcludesProp,
   dynIdxKeyAndMeta,

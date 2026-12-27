@@ -14,6 +14,7 @@ const {
 } = require("./refine/core-helpers.js");
 const {
   OBJECT_PROTO_KEY_SET,
+  addGuardFacts,
   fnReturnsParamIndex,
   noteMethodTamper,
   refineClosureCellIfRead,
@@ -553,6 +554,7 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
 }
 
 module.exports = {
+  addGuardFacts,
   refineForBranch,
   refineClosureCellIfRead,
   refineImplicitProtoKeyReads,

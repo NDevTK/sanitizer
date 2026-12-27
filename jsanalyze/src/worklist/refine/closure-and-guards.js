@@ -831,11 +831,21 @@ function refineKeyByExcludedSpecialRead(state, defs, objReg, keyReg, refinedVal,
     return state;
   }
   const keyVal = D.getReg(state, keyReg);
-  if (!keyVal || keyVal.kind === D.V.BOTTOM || keyVal.kind === D.V.CONCRETE || keyVal.kind === D.V.ONE_OF) {
+  if (!keyVal || keyVal.kind === D.V.BOTTOM) {
     return state;
   }
-  const alreadyNoProto = !!(keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__'));
-  const alreadyNoCtor = !!(keyVal.sanitizedFor && keyVal.sanitizedFor.has('!constructor'));
+  const keyIsConc = keyVal.kind === D.V.CONCRETE;
+  const keyIsOneOf = keyVal.kind === D.V.ONE_OF && Array.isArray(keyVal.values);
+  const alreadyNoProto = keyIsConc
+    ? (typeof keyVal.value === 'symbol' || String(keyVal.value) !== '__proto__')
+    : (keyIsOneOf
+      ? !keyVal.values.some(x => typeof x !== 'symbol' && String(x) === '__proto__')
+      : !!(keyVal.sanitizedFor && keyVal.sanitizedFor.has('!__proto__')));
+  const alreadyNoCtor = keyIsConc
+    ? (typeof keyVal.value === 'symbol' || String(keyVal.value) !== 'constructor')
+    : (keyIsOneOf
+      ? !keyVal.values.some(x => typeof x !== 'symbol' && String(x) === 'constructor')
+      : !!(keyVal.sanitizedFor && keyVal.sanitizedFor.has('!constructor')));
   if (alreadyNoProto && alreadyNoCtor) return state;
   const objVal = D.getReg(state, objReg);
   if (!objVal || objVal.kind === D.V.BOTTOM) return state;
@@ -1011,6 +1021,29 @@ function refineKeyByExcludedSpecialRead(state, defs, objReg, keyReg, refinedVal,
   if (excludeProto) facts.push('!__proto__');
   if (excludeCtor) facts.push('!constructor');
   if (facts.length === 0) return state;
+  if (keyIsConc) {
+    const ks = typeof keyVal.value !== 'symbol' ? String(keyVal.value) : null;
+    if ((excludeProto && ks === '__proto__') || (excludeCtor && ks === 'constructor')) {
+      return D.refineReg(state, keyReg, D.bottom());
+    }
+    return state;
+  }
+  if (keyIsOneOf) {
+    const kept = keyVal.values.filter(x => {
+      if (typeof x === 'symbol') return true;
+      const sx = String(x);
+      return !(excludeProto && sx === '__proto__') && !(excludeCtor && sx === 'constructor');
+    });
+    if (kept.length === 0) return D.refineReg(state, keyReg, D.bottom());
+    if (kept.length < keyVal.values.length) {
+      const nextK = kept.length === 1
+        ? D.concrete(kept[0], typeof kept[0], keyVal.provenance, keyVal.labels, keyVal.assumptionIds)
+        : D.oneOf(kept, keyVal.typeName, keyVal.provenance, keyVal.labels);
+      state = D.refineReg(state, keyReg, nextK);
+      state = refineClosureCellIfRead(state, defs, keyReg, nextK);
+    }
+    return state;
+  }
   return addGuardFacts(state, defs, keyReg, D.freezeSet(facts));
 }
 
@@ -1597,7 +1630,50 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
         }
       }
     }
-    return state;
+    let outState = state;
+    if (outState.dynIdx && reg != null) {
+      const di = outState.dynIdx;
+      const matches = [];
+      for (const dk in di) {
+        const e = di[dk];
+        if (!e || (e.partial && !e.specialOnly)) continue;
+        if ((!e.partial && e.aliasReg === reg) || (e.sameValRegs && e.sameValRegs.indexOf(reg) !== -1)) {
+          matches.push(dk);
+        }
+      }
+      for (let mi = 0; mi < matches.length; mi++) {
+        const dk = matches[mi];
+        const curE = outState.dynIdx && outState.dynIdx[dk];
+        if (!curE) continue;
+        if (rctx && rctx.walk && rctx.walk.entryDynIdxKeys && rctx.walk.entryDynIdxKeys.has(dk)) {
+          if (!rctx.walk.entryDynIdxHitKeys) rctx.walk.entryDynIdxHitKeys = new Set();
+          rctx.walk.entryDynIdxHitKeys.add(dk);
+        }
+        const sep = dk.indexOf('\0');
+        if (sep !== -1) {
+          const objPart = dk.slice(0, sep);
+          const keyPart = dk.slice(sep + 1);
+          if (objPart.startsWith('r:') && keyPart.startsWith('r:')) {
+            const objReg = objPart.slice(2);
+            const keyReg = keyPart.slice(2);
+            if (refinedVal && refinedVal.kind === D.V.CONCRETE && refinedVal.value === undefined) {
+              outState = refineKeyNotInheritedSpecial(outState, defs, objReg, keyReg, rctx, true);
+            } else if (D.truthiness(refinedVal) === false) {
+              outState = refineKeyNotInheritedSpecial(outState, defs, objReg, keyReg, rctx, false);
+            }
+            if (refinedVal && refinedVal.kind !== D.V.BOTTOM) {
+              outState = refineKeyByExcludedSpecialRead(outState, defs, objReg, keyReg, refinedVal, rctx);
+            }
+          }
+        }
+        const postE = outState.dynIdx && outState.dynIdx[dk];
+        if (postE && !postE.partial && !postE.specialOnly && refinedVal && refinedVal.kind !== D.V.BOTTOM &&
+            postE.val !== refinedVal && D.leq(refinedVal, postE.val, rctx && rctx.typeDB)) {
+          outState = D.setDynIdx(outState, dk, Object.assign({}, postE, { val: refinedVal }));
+        }
+      }
+    }
+    return outState;
   }
   if (d.op === OP.GET_INDEX && !d.superProp && d.object != null && d.key != null) {
     const rctx = defs._ctx || null;
@@ -1955,6 +2031,26 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
   const exCtor = tokens.has('!constructor');
   const exPrototype = tokens.has('!prototype');
   if (!exProto && !exCtor && !exPrototype) return state;
+  const isExcluded = (v) => !!(v && v.implicitProtoKey && (
+    (exProto && v.implicitProtoKey === '__proto__') ||
+    (exCtor && v.implicitProtoKey === 'constructor') ||
+    (exPrototype && v.implicitProtoKey === 'prototype')
+  ));
+  const pruneVal = (dv) => {
+    if (!dv || dv.kind === D.V.BOTTOM) return dv;
+    if (dv.kind === D.V.DISJUNCT && Array.isArray(dv.variants)) {
+      let dropped = false;
+      const kept = [];
+      for (let vi = 0; vi < dv.variants.length; vi++) {
+        const vv = dv.variants[vi];
+        if (isExcluded(vv)) dropped = true;
+        else kept.push(vv);
+      }
+      if (!dropped) return dv;
+      return kept.length === 0 ? D.bottom() : (kept.length === 1 ? kept[0] : D.disjunct(kept, dv.provenance));
+    }
+    return isExcluded(dv) ? D.bottom() : dv;
+  };
   const byKey = getIndexByKeyMap(defs);
   const intrDeps = byKey ? byKey.get(keyReg) : null;
   let deps = intrDeps;
@@ -1962,10 +2058,12 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
     const rctx = (defs && defs._ctx) || null;
     const wantSuf = '\0r:' + keyReg;
     let extra = null;
+    const dynKeysToPrune = [];
     for (const dk in state.dynIdx) {
       if (!dk.endsWith(wantSuf)) continue;
       const e = state.dynIdx[dk];
       if (!e || (e.partial && !e.specialOnly)) continue;
+      if (!e.partial && !e.specialOnly && e.val) dynKeysToPrune.push(dk);
       const pushDep = (r) => {
         if (r == null) return;
         if (intrDeps && intrDeps.indexOf(r) !== -1) return;
@@ -1981,36 +2079,26 @@ function refineImplicitProtoKeyReads(state, defs, keyReg, tokens) {
         for (let si = 0; si < e.sameValRegs.length; si++) pushDep(e.sameValRegs[si]);
       }
     }
+    for (let pi = 0; pi < dynKeysToPrune.length; pi++) {
+      const dk = dynKeysToPrune[pi];
+      const e = state.dynIdx && state.dynIdx[dk];
+      if (!e || !e.val) continue;
+      const nextEv = pruneVal(e.val);
+      if (nextEv !== e.val) {
+        state = D.setDynIdx(state, dk, Object.assign({}, e, { val: nextEv }));
+      }
+    }
     if (extra) deps = intrDeps ? intrDeps.concat(extra) : extra;
   }
   if (!deps || deps.length === 0) return state;
-  const isExcluded = (v) => !!(v && v.implicitProtoKey && (
-    (exProto && v.implicitProtoKey === '__proto__') ||
-    (exCtor && v.implicitProtoKey === 'constructor') ||
-    (exPrototype && v.implicitProtoKey === 'prototype')
-  ));
   for (let i = 0; i < deps.length; i++) {
     const depReg = deps[i];
     const dv = D.getReg(state, depReg);
     if (!dv || dv.kind === D.V.BOTTOM) continue;
-    if (dv.kind === D.V.DISJUNCT && Array.isArray(dv.variants)) {
-      let dropped = false;
-      const kept = [];
-      for (let vi = 0; vi < dv.variants.length; vi++) {
-        const vv = dv.variants[vi];
-        if (isExcluded(vv)) dropped = true;
-        else kept.push(vv);
-      }
-      if (dropped) {
-        const nextDv = kept.length === 0
-          ? D.bottom()
-          : (kept.length === 1 ? kept[0] : D.disjunct(kept, dv.provenance));
-        state = D.refineReg(state, depReg, nextDv);
-        state = refineClosureCellIfRead(state, defs, depReg, nextDv);
-      }
-    } else if (isExcluded(dv)) {
-      state = D.refineReg(state, depReg, D.bottom());
-      state = refineClosureCellIfRead(state, defs, depReg, D.bottom());
+    const nextDv = pruneVal(dv);
+    if (nextDv !== dv) {
+      state = D.refineReg(state, depReg, nextDv);
+      state = refineClosureCellIfRead(state, defs, depReg, nextDv);
     }
   }
   return state;
@@ -2063,35 +2151,114 @@ function refineStringNotContains(state, defs, strReg, needleVal) {
   return addGuardFacts(state, defs, strReg, facts);
 }
 
+function peelPureStringCoercionReg(ctx, state, defs, reg) {
+  if (!state || !defs || reg == null) return null;
+  const isPureStringCall = (d) => {
+    if (!d || d.op !== OP.CALL || d.calleeName !== 'String' || d.thisArg != null ||
+        !Array.isArray(d.args) || d.args.length !== 1 ||
+        (d.spreadIndices && d.spreadIndices.length > 0)) {
+      return false;
+    }
+    if (calleeIsUserFunction(state, d) || builtinMethodTampered(ctx, state, d)) return false;
+    const cv = d.callee != null ? D.getReg(state, d.callee) : null;
+    if (cv) return !!(cv.kind === D.V.OPAQUE && cv.typeName === 'GlobalStringCtor');
+    if (d.callee != null) {
+      const cDef = defs.get(d.callee);
+      if (cDef && cDef.op === OP.GET_GLOBAL && cDef.name === 'String') {
+        const h = state.heap;
+        if (h && D.overlayGet(h, 'dom:global:String')) return false;
+        const winCell = h && D.overlayGet(h, 'dom:global:window');
+        if (winCell && ((winCell.fields && Object.prototype.hasOwnProperty.call(winCell.fields, 'String')) ||
+            D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'computedWrite'))) {
+          return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  const unwrapToBase = (startReg) => {
+    let r = startReg;
+    let coerced = false;
+    const seen = new Set();
+    while (r != null && !seen.has(r)) {
+      seen.add(r);
+      const d = defs.get(r);
+      if (!d) break;
+      if (d.op === OP.COPY && d.src != null) { r = d.src; continue; }
+      if (isPureStringCall(d)) { r = d.args[0]; coerced = true; continue; }
+      break;
+    }
+    return { baseReg: r, coerced };
+  };
+  const d = defs.get(reg);
+  if (!d) return null;
+  if (isPureStringCall(d)) {
+    const argReg = d.args[0];
+    if (argReg != null && argReg !== reg && D.isCoercionPureKey(ctx, state, D.getReg(state, argReg))) {
+      return argReg;
+    }
+    return null;
+  }
+  if (d.op === OP.PHI && Array.isArray(d.incoming) && d.incoming.length > 0) {
+    let sharedBase = null;
+    let anyCoerced = false;
+    for (let i = 0; i < d.incoming.length; i++) {
+      const inc = d.incoming[i];
+      if (!inc || inc.value == null) return null;
+      const u = unwrapToBase(inc.value);
+      if (u.baseReg == null) return null;
+      if (u.coerced) anyCoerced = true;
+      if (sharedBase === null) sharedBase = u.baseReg;
+      else if (sharedBase !== u.baseReg) return null;
+    }
+    if (sharedBase !== null && sharedBase !== reg) {
+      if (!anyCoerced || D.isCoercionPureKey(ctx, state, D.getReg(state, sharedBase))) {
+        return sharedBase;
+      }
+    }
+  }
+  return null;
+}
+
 function addGuardFacts(state, defs, reg, tokens) {
   const add = tokens instanceof Set ? tokens : new Set(tokens);
   if (add.size === 0) return state;
   let keyExclOnly = null;
+  let keyExclSpecial = null;
   for (const tok of add) {
-    if (tok === '!__proto__' || tok === '!constructor' || tok === '!prototype' ||
-        tok === '!str:__proto__' || tok === '!str:constructor' || tok === '!str:prototype' ||
+    if (tok === '!__proto__' || tok === '!constructor' || tok === '!prototype') {
+      if (!keyExclOnly) keyExclOnly = new Set();
+      if (!keyExclSpecial) keyExclSpecial = new Set();
+      keyExclOnly.add(tok);
+      keyExclSpecial.add(tok);
+    } else if (tok === '!str:__proto__' || tok === '!str:constructor' || tok === '!str:prototype' ||
         tok === '!sub:__proto__' || tok === '!sub:constructor' || tok === '!sub:prototype') {
       if (!keyExclOnly) keyExclOnly = new Set();
       keyExclOnly.add(tok);
     }
   }
-  const applyToAtom = (vv) => {
-    if (!vv || vv.kind === D.V.BOTTOM) return vv;
-    if (vv.labels && vv.labels.size > 0) {
-      return D.withSanitizedFor(vv, TF.unionFacts(add, vv.sanitizedFor));
-    }
-    if (keyExclOnly && (vv.kind === D.V.OPAQUE || vv.kind === D.V.TOP || vv.kind === D.V.STR_PATTERN)) {
-      return D.withSanitizedFor(vv, TF.unionFacts(keyExclOnly, vv.sanitizedFor));
-    }
-    return vv;
-  };
   let curReg = reg;
+  let activeAdd = add;
+  let activeKeyExcl = keyExclOnly;
   const seen = new Set();
   while (curReg != null && !seen.has(curReg)) {
     seen.add(curReg);
+    const stepAdd = activeAdd;
+    const stepKeyExcl = activeKeyExcl;
+    const applyToAtom = (vv) => {
+      if (!vv || vv.kind === D.V.BOTTOM) return vv;
+      if (vv.labels && vv.labels.size > 0) {
+        return D.withSanitizedFor(vv, TF.unionFacts(stepAdd, vv.sanitizedFor));
+      }
+      if (stepKeyExcl && (vv.kind === D.V.OPAQUE || vv.kind === D.V.TOP || vv.kind === D.V.STR_PATTERN)) {
+        return D.withSanitizedFor(vv, TF.unionFacts(stepKeyExcl, vv.sanitizedFor));
+      }
+      return vv;
+    };
     const v = D.getReg(state, curReg);
     const hasTaint = !!(v && v.labels && v.labels.size > 0);
-    if (v && (hasTaint || keyExclOnly)) {
+    if (v && (hasTaint || stepKeyExcl)) {
       let next;
       if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
         next = D.disjunctMap(v, applyToAtom);
@@ -2103,7 +2270,7 @@ function addGuardFacts(state, defs, reg, tokens) {
         state = refineClosureCellIfRead(state, defs, curReg, next);
       }
     }
-    state = refineImplicitProtoKeyReads(state, defs, curReg, add);
+    state = refineImplicitProtoKeyReads(state, defs, curReg, stepAdd);
     // ECMA-262 §22.1.3.23: `String.prototype.slice(p, -q)` on immutable strings
     // is pure and deterministic — if `x.slice(p, -q)` provably excludes special
     // keys `K`, then `x` itself satisfies `sliceExcl(p, q, K)` on this branch.
@@ -2118,9 +2285,9 @@ function addGuardFacts(state, defs, reg, tokens) {
       if (a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'number' && Number.isInteger(a0.value) && a0.value >= 0 &&
           a1 && a1.kind === D.V.CONCRETE && typeof a1.value === 'number' && Number.isInteger(a1.value) && a1.value < 0) {
         const slKeys = [];
-        if (add.has('!__proto__') || add.has('!str:__proto__')) slKeys.push('__proto__');
-        if (add.has('!constructor') || add.has('!str:constructor')) slKeys.push('constructor');
-        if (add.has('!prototype') || add.has('!str:prototype')) slKeys.push('prototype');
+        if (stepAdd.has('!__proto__') || stepAdd.has('!str:__proto__')) slKeys.push('__proto__');
+        if (stepAdd.has('!constructor') || stepAdd.has('!str:constructor')) slKeys.push('constructor');
+        if (stepAdd.has('!prototype') || stepAdd.has('!str:prototype')) slKeys.push('prototype');
         if (slKeys.length > 0) {
           const p = a0.value;
           const q = -a1.value;
@@ -2155,7 +2322,21 @@ function addGuardFacts(state, defs, reg, tokens) {
         }
       }
     }
-    curReg = peelStringIdentityReg(state, defs, curReg);
+    const nextIdentity = peelStringIdentityReg(state, defs, curReg);
+    if (nextIdentity != null) {
+      curReg = nextIdentity;
+      continue;
+    }
+    if (keyExclSpecial) {
+      const nextCoerced = peelPureStringCoercionReg(defs._ctx || null, state, defs, curReg);
+      if (nextCoerced != null) {
+        curReg = nextCoerced;
+        activeAdd = keyExclSpecial;
+        activeKeyExcl = keyExclSpecial;
+        continue;
+      }
+    }
+    curReg = null;
   }
   return state;
 }

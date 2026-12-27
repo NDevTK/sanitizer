@@ -313,6 +313,13 @@ function applyGetGlobal(ctx, state, instr) {
     // `localStorage` has selfSource: 'storage').
     const typeDesc = dbType(db, typeName);
     const selfSource = typeDesc && typeDesc.selfSource;
+    if (!selfSource &&
+        instr.name !== 'window' && instr.name !== 'self' && instr.name !== 'globalThis' &&
+        instr.name !== 'global' && instr.name !== 'document' && instr.name !== 'location' &&
+        instr.name !== 'top' && instr.name !== 'parent' && instr.name !== 'frames') {
+      const overridden = domCellRead(state, 'dom:global:window', instr.name);
+      if (overridden) return D.setReg(state, instr.dest, overridden);
+    }
     if (selfSource) {
       const reason = sourceLabelToReason(selfSource);
       const assumption = ctx.assumptions.raise(

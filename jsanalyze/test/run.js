@@ -90,6 +90,7 @@ const testFiles = [
   'external-scripts.test.js',
   'strict-csp-and-library-tracing.test.js',
   'ecmascript-semantics.test.js',
+  'regexp-json-and-key-guards.test.js',
   'architecture-boundary.test.js',
 ];
 

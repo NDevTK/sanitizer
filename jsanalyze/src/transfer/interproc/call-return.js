@@ -8,7 +8,7 @@
 
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
-const { refineForBranch, refineClosureCellIfRead, refineImplicitProtoKeyReads } = require('../../worklist/refine.js');
+const { addGuardFacts, refineForBranch, refineClosureCellIfRead, refineImplicitProtoKeyReads } = require('../../worklist/refine.js');
 const {
   applyWrittenPatchMap,
   coalesceSplitsForCaller,
@@ -17,6 +17,27 @@ const {
   paramCallabilityTag,
 } = require('./recursion-helpers.js');
 const { reattachCallerKeyTags } = require('./param-remap.js');
+
+function propagateCallerParamKeyExclusions(st, callerDefs, argReg, nv, origArg) {
+  if (!callerDefs) return st;
+  st = refineClosureCellIfRead(st, callerDefs, argReg, nv);
+  let newlyExcl = null;
+  const spKeys = ['__proto__', 'constructor', 'prototype'];
+  for (let si = 0; si < spKeys.length; si++) {
+    const sk = spKeys[si];
+    const tok = '!' + sk;
+    if (D.keyValueExcludesProp(nv, sk, tok) && !D.keyValueExcludesProp(origArg, sk, tok)) {
+      if (!newlyExcl) newlyExcl = [];
+      newlyExcl.push(tok);
+    }
+  }
+  if (newlyExcl) {
+    st = addGuardFacts(st, callerDefs, argReg, D.freezeSet(newlyExcl));
+  } else if (nv && nv.sanitizedFor && nv.sanitizedFor.size > 0) {
+    st = refineImplicitProtoKeyReads(st, callerDefs, argReg, nv.sanitizedFor);
+  }
+  return st;
+}
 
 function buildCallReturn(args) {
   let {
@@ -186,12 +207,7 @@ function buildCallReturn(args) {
               if (add.length > 0) nv = D.withAssumptionIds(nv, (nv.assumptionIds || []).concat(add));
             }
             vs = D.setReg(vs, argReg, nv);
-            if (callerDefs) {
-              vs = refineClosureCellIfRead(vs, callerDefs, argReg, nv);
-              if (nv.sanitizedFor && nv.sanitizedFor.size > 0) {
-                vs = refineImplicitProtoKeyReads(vs, callerDefs, argReg, nv.sanitizedFor);
-              }
-            }
+            vs = propagateCallerParamKeyExclusions(vs, callerDefs, argReg, nv, origArg);
           }
         }
       }
@@ -332,7 +348,19 @@ function buildCallReturnNonCached(args) {
           if (pi === calleeFn.restParamIndex) continue;
           const pv = D.getReg(ev, calleeFn.params[pi]);
           const pLbl = (pv && pv.labels && pv.labels.size > 0) ? Array.from(pv.labels).sort().join(',') : '';
-          const pSan = (pv && pv.sanitizedFor && pv.sanitizedFor.size > 0) ? Array.from(pv.sanitizedFor).sort().join(',') : '';
+          let pSan = '';
+          if (pv && pv.sanitizedFor && pv.sanitizedFor.size > 0) {
+            pSan = Array.from(pv.sanitizedFor).sort().join(',');
+          } else if (pv && pv.kind === D.V.DISJUNCT && Array.isArray(pv.variants)) {
+            const vs = [];
+            for (let vi2 = 0; vi2 < pv.variants.length; vi2++) {
+              const u = pv.variants[vi2];
+              if (u && u.sanitizedFor && u.sanitizedFor.size > 0) {
+                vs.push((u.typeName || u.kind) + ':' + Array.from(u.sanitizedFor).sort().join(','));
+              }
+            }
+            if (vs.length > 0) pSan = vs.sort().join(';');
+          }
           if (pLbl || pSan) pKey += '|s' + pi + '=' + pLbl + '/' + pSan;
         }
       }
@@ -442,12 +470,7 @@ function buildCallReturnNonCached(args) {
               if (add.length > 0) nv = D.withAssumptionIds(nv, (nv.assumptionIds || []).concat(add));
             }
             vs = D.setReg(vs, argReg, nv);
-            if (callerDefs) {
-              vs = refineClosureCellIfRead(vs, callerDefs, argReg, nv);
-              if (nv.sanitizedFor && nv.sanitizedFor.size > 0) {
-                vs = refineImplicitProtoKeyReads(vs, callerDefs, argReg, nv.sanitizedFor);
-              }
-            }
+            vs = propagateCallerParamKeyExclusions(vs, callerDefs, argReg, nv, origArg);
           }
         }
       }
@@ -540,14 +563,13 @@ function buildCallReturnNonCached(args) {
           if (argReg == null || D.getReg(preCallState, argReg) !== effectiveArgs[pi]) continue;
           const curVal = D.getReg(out, argReg);
           if (!curVal || curVal.kind === D.V.BOTTOM) continue;
-          const merged = curVal.sanitizedFor && curVal.sanitizedFor.size > 0
-            ? D.freezeSet([...curVal.sanitizedFor, ...added])
-            : added;
-          const sanVal = D.withSanitizedFor(curVal, merged);
-          out = D.setReg(out, argReg, sanVal);
           if (callerFn && callerFn._defs) {
-            out = refineClosureCellIfRead(out, callerFn._defs, argReg, sanVal);
-            out = refineImplicitProtoKeyReads(out, callerFn._defs, argReg, merged);
+            out = addGuardFacts(out, callerFn._defs, argReg, added);
+          } else {
+            const merged = curVal.sanitizedFor && curVal.sanitizedFor.size > 0
+              ? D.freezeSet([...curVal.sanitizedFor, ...added])
+              : added;
+            out = D.setReg(out, argReg, D.withSanitizedFor(curVal, merged));
           }
         }
       }

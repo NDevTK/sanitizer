@@ -987,6 +987,21 @@ function isSingleAtomNarrowingOf(evAtom, origAtom, db) {
   if (!evAtom || evAtom.kind === D.V.BOTTOM) return true;
   if (!origAtom || origAtom.kind === D.V.BOTTOM) return false;
   if (D.leq(evAtom, origAtom, db, null, true)) return true;
+  if (origAtom.kind === D.V.OPAQUE && (origAtom.formula || origAtom.valId || origAtom.jsonDepth) &&
+      (evAtom.kind === D.V.CONCRETE || evAtom.kind === D.V.ONE_OF ||
+       evAtom.kind === D.V.INTERVAL || evAtom.kind === D.V.STR_PATTERN)) {
+    if (origAtom.labels && origAtom.labels.size > 0) {
+      if (!evAtom.labels) return false;
+      for (const l of origAtom.labels) {
+        if (!evAtom.labels.has(l)) return false;
+      }
+    }
+    const strippedOrig = Object.assign({}, origAtom);
+    delete strippedOrig.formula;
+    delete strippedOrig.valId;
+    delete strippedOrig.jsonDepth;
+    if (D.leq(evAtom, strippedOrig, db, null, true)) return true;
+  }
   if (origAtom.kind === D.V.TOP || (origAtom.kind === D.V.OPAQUE && !origAtom.typeName)) {
     if (origAtom.notNull && evAtom.kind === D.V.CONCRETE && evAtom.value === null) return false;
     if (origAtom.objectOrNull && evAtom.kind === D.V.CONCRETE && evAtom.value !== null) return false;

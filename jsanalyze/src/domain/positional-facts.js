@@ -69,6 +69,8 @@ const C_CSS = 'css';
 const C_CSS_SAFE_HOLES = 'C:safe-holes';
 const C_NO_CSS_RES = 'C:no-res';
 const CSS_NO_RES_CHAR_RE = /[(@\\]/;
+const WHOLE_HTML_DELIMS = Object.freeze(['<', '>', '/']);
+function wholeCharToken(c) { return 'W:!' + c; }
 const C_PATH = 'path';
 const C_COMMAND = 'command';
 
@@ -910,8 +912,12 @@ function litSummary(db, text) {
   const noDocNamed = !sink.hasDocNamed && h.k !== 'unknown' && h.k !== 'plaintext';
   const noOnAttr = !sink.hasOnAttr && h.k !== 'unknown' && h.k !== 'plaintext';
   const noCssRes = !CSS_NO_RES_CHAR_RE.test(text);
+  let wholeMask = 0;
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    if (text.indexOf(WHOLE_HTML_DELIMS[wi]) === -1) wholeMask |= (1 << wi);
+  }
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes });
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes, wholeMask });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -923,6 +929,10 @@ function summaryFromTokens(set) {
   const uTok = findPrefixed(set, U_PREFIX);
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) if (set.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
+  let wholeMask = 0;
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    if (set.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) wholeMask |= (1 << wi);
+  }
   return {
     built: true,
     h: htmlDe(hTok),
@@ -934,6 +944,7 @@ function summaryFromTokens(set) {
     noOnAttr: set.has(H_NO_ON_ATTR),
     cssSafeHoles: set.has(C_CSS_SAFE_HOLES),
     noCssRes: set.has(C_NO_CSS_RES),
+    wholeMask,
   };
 }
 
@@ -986,13 +997,14 @@ function mergeSummaries(x, y) {
       mergedH.k !== 'unknown' && mergedH.k !== 'plaintext'),
     cssSafeHoles: !!(x.built && x.cssSafeHoles && y.built && y.cssSafeHoles),
     noCssRes: !!(x.built && x.noCssRes && y.built && y.noCssRes),
+    wholeMask: (x.built && y.built) ? ((x.wholeMask || 0) & (y.wholeMask || 0)) : 0,
   };
 }
 
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && !(s.wholeMask) && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -1037,6 +1049,11 @@ function summaryTokens(s) {
   if (s.noOnAttr) out.add(H_NO_ON_ATTR);
   if (s.cssSafeHoles) out.add(C_CSS_SAFE_HOLES);
   if (s.noCssRes) out.add(C_NO_CSS_RES);
+  if (s.wholeMask) {
+    for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+      if (s.wholeMask & (1 << wi)) out.add(wholeCharToken(WHOLE_HTML_DELIMS[wi]));
+    }
+  }
   if (s.u !== 'B') {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
@@ -1117,7 +1134,11 @@ function mergePositional(a, b, base, dbArg) {
   const hasUAscii = base.has(U_ASCII);
   const hasCssSafeHoles = base.has(C_CSS_SAFE_HOLES);
   const hasNoCssRes = base.has(C_NO_CSS_RES);
-  if (hTok === null && uTok === null && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes) return base;
+  let baseWholeMask = 0;
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    if (base.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) baseWholeMask |= (1 << wi);
+  }
+  if (hTok === null && uTok === null && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes && baseWholeMask === 0) return base;
   const untaintedVal = la ? b : a;
   const s = trustedSummary(db, untaintedVal);
   const sh = s.built ? htmlSer(s.h) : 'data';
@@ -1129,13 +1150,30 @@ function mergePositional(a, b, base, dbArg) {
   const dropCssSafeHoles = hasCssSafeHoles && !((s.built && s.cssSafeHoles) || untaintedScalar);
   const dropNoCssRes = hasNoCssRes && !((s.built && s.noCssRes) || (untaintedScalar &&
     !(untaintedVal.kind === V.CONCRETE && typeof untaintedVal.value === 'string' && CSS_NO_RES_CHAR_RE.test(untaintedVal.value))));
-  if (!dropH && !dropU && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes) return base;
+  let dropWholeMask = 0;
+  if (baseWholeMask !== 0) {
+    const sWhole = s.built ? (s.wholeMask || 0) : 0;
+    for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+      const bit = 1 << wi;
+      if (!(baseWholeMask & bit)) continue;
+      const ok = !!(sWhole & bit) || (untaintedScalar &&
+        !(untaintedVal.kind === V.CONCRETE && typeof untaintedVal.value === 'string' &&
+          untaintedVal.value.indexOf(WHOLE_HTML_DELIMS[wi]) !== -1));
+      if (!ok) dropWholeMask |= bit;
+    }
+  }
+  if (!dropH && !dropU && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes && dropWholeMask === 0) return base;
   const out = new Set(base);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
   if (dropUAscii) out.delete(U_ASCII);
   if (dropCssSafeHoles) out.delete(C_CSS_SAFE_HOLES);
   if (dropNoCssRes) out.delete(C_NO_CSS_RES);
+  if (dropWholeMask !== 0) {
+    for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+      if (dropWholeMask & (1 << wi)) out.delete(wholeCharToken(WHOLE_HTML_DELIMS[wi]));
+    }
+  }
   return freeze(out);
 }
 
@@ -1149,8 +1187,14 @@ function leqPositional(a, b, dbArg) {
   const bs = b.sanitizedFor || null;
   const bH = bs ? findPrefixed(bs, H_PREFIX) : null;
   const bU = bs ? findPrefixed(bs, U_PREFIX) : null;
+  let bWholeMask = 0;
+  if (bs) {
+    for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+      if (bs.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) bWholeMask |= (1 << wi);
+    }
+  }
   const bUnknownValue = !isLabelled(b) && bH === null && (b.kind === V.OPAQUE || b.kind === V.TOP);
-  if (bH === null && bU === null && !bUnknownValue) return true;
+  if (bH === null && bU === null && bWholeMask === 0 && !bUnknownValue) return true;
   if (!a.sanitizedFor && !carriesText(a)) {
     if (bUnknownValue) return true;
   }
@@ -1160,6 +1204,17 @@ function leqPositional(a, b, dbArg) {
   const su = s.built ? s.u : '0';
   if (bH !== null && !htmlStateLeq(sh, bH)) return false;
   if (bU !== null && bU !== su) return false;
+  if (bWholeMask !== 0) {
+    const sWhole = s.built ? (s.wholeMask || 0) : 0;
+    const untaintedScalar = !s.built && isUntaintedScalarVal(a);
+    for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+      const bit = 1 << wi;
+      if (!(bWholeMask & bit)) continue;
+      const ok = !!(sWhole & bit) || (untaintedScalar &&
+        !(a.kind === V.CONCRETE && typeof a.value === 'string' && a.value.indexOf(WHOLE_HTML_DELIMS[wi]) !== -1));
+      if (!ok) return false;
+    }
+  }
   if (!isLabelled(b)) {
     if (bs && bs.has(H_NO_DOC_NAMED) && !(s.built && s.noDocNamed)) return false;
     if (bs && bs.has(H_NO_ON_ATTR) && !(s.built && s.noOnAttr)) return false;
@@ -1431,7 +1486,7 @@ module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
   T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, C_PATH, C_COMMAND,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,

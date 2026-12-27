@@ -192,7 +192,19 @@ function buildExitSplitSummaries(args, opts) {
           if (pi === calleeFn.restParamIndex) continue;
           const pv = D.getReg(ev, calleeFn.params[pi]);
           const pLbl = (pv && pv.labels && pv.labels.size > 0) ? Array.from(pv.labels).sort().join(',') : '';
-          const pSan = (pv && pv.sanitizedFor && pv.sanitizedFor.size > 0) ? Array.from(pv.sanitizedFor).sort().join(',') : '';
+          let pSan = '';
+          if (pv && pv.sanitizedFor && pv.sanitizedFor.size > 0) {
+            pSan = Array.from(pv.sanitizedFor).sort().join(',');
+          } else if (pv && pv.kind === D.V.DISJUNCT && Array.isArray(pv.variants)) {
+            const vs = [];
+            for (let vi2 = 0; vi2 < pv.variants.length; vi2++) {
+              const u = pv.variants[vi2];
+              if (u && u.sanitizedFor && u.sanitizedFor.size > 0) {
+                vs.push((u.typeName || u.kind) + ':' + Array.from(u.sanitizedFor).sort().join(','));
+              }
+            }
+            if (vs.length > 0) pSan = vs.sort().join(';');
+          }
           if (pLbl || pSan) pKey += '|s' + pi + '=' + pLbl + '/' + pSan;
         }
       }

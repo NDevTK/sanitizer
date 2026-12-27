@@ -6,6 +6,7 @@
 'use strict';
 
 const D = require('../domain.js');
+const RX = require('../regex.js');
 const SMT = require('../smt.js');
 
 // ECMA-262 §7.1.22 ToIndex classification for ArrayBuffer / TypedArray / DataView.
@@ -1095,17 +1096,42 @@ function createConstructEs(deps) {
       }
       state = D.addPendingThrown(state, D.opaque([], 'SyntaxError', loc));
       state = markMayThrow(state);
+      let effPat = patArg;
+      let effFlg = flgArg;
+      const flgAbsent = !effFlg || effFlg.kind === D.V.BOTTOM ||
+        (effFlg.kind === D.V.CONCRETE && effFlg.value === undefined);
+      if (effPat && effPat.kind === D.V.OBJECT && effPat.objId && state && state.heap) {
+        const pc = D.overlayGet(state.heap, effPat.objId);
+        if (pc && pc.kind === 'RegExp') {
+          const pm = D.cellMeta(pc, 'regexVal');
+          const psrc = pm && pm.kind === D.V.CONCRETE && pm.value && typeof pm.value === 'object'
+            ? RX.regexSourceOf(pm.value) : null;
+          if (psrc) {
+            effPat = D.concrete(psrc.pattern || '(?:)', 'string', loc, pm.labels || effPat.labels);
+            if (flgAbsent) effFlg = D.concrete(psrc.flags || '', 'string', loc, pm.labels || effPat.labels);
+          } else if (pc.fields) {
+            if (hasOwn(pc.fields, 'source')) effPat = pc.fields.source;
+            if (flgAbsent && hasOwn(pc.fields, 'flags')) effFlg = pc.fields.flags;
+          }
+        }
+      }
       const reId = siteObjId(ctx, state, instr, 'nre');
       const reFields = Object.create(null);
-      reFields.source = (patArg && patArg.kind !== D.V.BOTTOM &&
-          !(patArg.kind === D.V.CONCRETE && patArg.value === undefined))
-        ? patArg
-        : D.concrete('(?:)', 'string', loc);
-      const hasConcFlags = !flgArg || (flgArg.kind === D.V.CONCRETE && (flgArg.value === undefined || typeof flgArg.value === 'string'));
-      const flgStr = hasConcFlags && flgArg && typeof flgArg.value === 'string' ? flgArg.value : '';
-      reFields.flags = (flgArg && flgArg.kind !== D.V.BOTTOM &&
-          !(flgArg.kind === D.V.CONCRETE && flgArg.value === undefined))
-        ? flgArg
+      if (effPat && effPat.kind === D.V.CONCRETE && effPat.value === '') {
+        let empSrc = D.concrete('(?:)', 'string', loc, effPat.labels);
+        if (effPat.assumptionIds && effPat.assumptionIds.length > 0) empSrc = D.withAssumptionIds(empSrc, effPat.assumptionIds);
+        reFields.source = empSrc;
+      } else {
+        reFields.source = (effPat && effPat.kind !== D.V.BOTTOM &&
+            !(effPat.kind === D.V.CONCRETE && effPat.value === undefined))
+          ? effPat
+          : D.concrete('(?:)', 'string', loc);
+      }
+      const hasConcFlags = !effFlg || (effFlg.kind === D.V.CONCRETE && (effFlg.value === undefined || typeof effFlg.value === 'string'));
+      const flgStr = hasConcFlags && effFlg && typeof effFlg.value === 'string' ? effFlg.value : '';
+      reFields.flags = (effFlg && effFlg.kind !== D.V.BOTTOM &&
+          !(effFlg.kind === D.V.CONCRETE && effFlg.value === undefined))
+        ? effFlg
         : D.concrete('', 'string', loc);
       if (hasConcFlags) {
         reFields.global = D.concrete(flgStr.indexOf('g') !== -1, 'boolean', loc);

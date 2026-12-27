@@ -265,7 +265,7 @@ const ES_CORE_TYPEDB = {
       methods: {
         test:     { args: [{}], returnType: 'Boolean' },
         exec:     { args: [{}], preservesLabelsFromArg: 0, facts: 'substring' },
-        toString: { returnType: 'String' },
+        toString: strR,
         compile:  { returnType: 'RegExp', preservesLabelsFromReceiver: true },
       },
     },

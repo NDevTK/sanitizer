@@ -89,7 +89,7 @@ const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
   T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, C_PATH, C_COMMAND,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary, urlBuilt,
@@ -753,6 +753,7 @@ function concatTrustedPair(db, da, dbb) {
         noOnAttr: true,
         cssSafeHoles: true,
         noCssRes: true,
+        wholeMask: (1 << WHOLE_HTML_DELIMS.length) - 1,
       };
     }
     return TRUSTED_ATOM;
@@ -773,6 +774,13 @@ function concatTrustedPair(db, da, dbb) {
   const noCssRes =
     (da.k === 'lit' ? !CSS_NO_RES_CHAR_RE.test(da.text) : (!!da.num || !!(da.built && da.noCssRes))) &&
     (dbb.k === 'lit' ? !CSS_NO_RES_CHAR_RE.test(dbb.text) : (!!dbb.num || !!(dbb.built && dbb.noCssRes)));
+  const allWholeBits = (1 << WHOLE_HTML_DELIMS.length) - 1;
+  const maskOf = (d, s) => {
+    if (d.k === 'lit') return s && s.built ? (s.wholeMask || 0) : allWholeBits;
+    if (d.num) return allWholeBits;
+    return d.built ? (d.wholeMask || 0) : 0;
+  };
+  const wholeMask = maskOf(da, sa) & maskOf(dbb, sb);
   const holeStaysSafe = (st, contentSet) => {
     if (!contentSet || !st || st.k === 'unknown' || st.k === 'plaintext') return false;
     if (st.k === 'data') return contentSet.has('!<');
@@ -849,7 +857,7 @@ function concatTrustedPair(db, da, dbb) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes };
+  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes, wholeMask };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -1064,6 +1072,18 @@ function concatPair(db, da, dbb) {
   if (pieceNoCssRes(da, ta, fa) && pieceNoCssRes(dbb, tb, fb)) {
     out.add(C_NO_CSS_RES);
   }
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    const ch = WHOLE_HTML_DELIMS[wi];
+    const bit = 1 << wi;
+    const cTok = charToken(ch);
+    const wTok = wholeCharToken(ch);
+    const pieceLacks = (d, isT, f) => {
+      if (isT) return !!(f && ((f.has(T_ATOM) && f.has(cTok)) || f.has(wTok)));
+      if (d.k === 'lit') return d.text.indexOf(ch) === -1;
+      return !!(d.num || (d.built && ((d.wholeMask || 0) & bit)));
+    };
+    if (pieceLacks(da, ta, fa) && pieceLacks(dbb, tb, fb)) out.add(wTok);
+  }
   if (attackerNum || ((!ta || (fa && fa.has(C_PATH))) && (!tb || (fb && fb.has(C_PATH))))) {
     out.add(C_PATH);
   }
@@ -1110,7 +1130,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0) + '|' + (s.wholeMask || 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -1119,7 +1139,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       }
     } else if (d.k === 'trusted') {
       const k = d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0) + '|' + (d.wholeMask || 0))
         : ('T|0|' + (d.num ? 1 : 0));
       if (!seen.has(k)) { seen.add(k); out.push(d); }
     } else {
@@ -1253,11 +1273,22 @@ function concatFacts(db, a, b) {
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
   const dropUAscii = hasUAscii && (dropU || !trusted.built || !trusted.uAscii);
-  if (!dropH && !dropU && !dropUAscii) return attachNonSpecialKeyFacts(acc, addNonSpecial);
+  let dropWholeMask = 0;
+  const tWhole = trusted.built ? (trusted.wholeMask || 0) : 0;
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    const bit = 1 << wi;
+    if (acc.has(wholeCharToken(WHOLE_HTML_DELIMS[wi])) && !(tWhole & bit)) dropWholeMask |= bit;
+  }
+  if (!dropH && !dropU && !dropUAscii && dropWholeMask === 0) return attachNonSpecialKeyFacts(acc, addNonSpecial);
   const out = new Set(acc);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
   if (dropUAscii) out.delete(U_ASCII);
+  if (dropWholeMask !== 0) {
+    for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+      if (dropWholeMask & (1 << wi)) out.delete(wholeCharToken(WHOLE_HTML_DELIMS[wi]));
+    }
+  }
   return attachNonSpecialKeyFacts(freeze(out), addNonSpecial);
 }
 
@@ -1648,17 +1679,45 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
       const vf = factsOfValue(v);
       // Content tokens on a composite (`!T_ATOM`) describe only the tainted
       // slice, not surrounding trusted markup (e.g. `"<x>" + num + "</x>"`).
-      if (vf && vf.size > 0 && vf.has(T_ATOM)) vc = vf;
-    } else if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-      vc = factsFromLiterals([v.value]);
+      // Whole-string `W:!c` tokens are explicitly intersected across every
+      // trusted and tainted piece, so they remain sound for the full string.
+      if (vf && vf.size > 0) {
+        if (vf.has(T_ATOM)) {
+          vc = vf;
+        } else {
+          let wSet = null;
+          for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+            const ch = WHOLE_HTML_DELIMS[wi];
+            if (vf.has(wholeCharToken(ch))) {
+              if (!wSet) wSet = new Set();
+              wSet.add(charToken(ch));
+            }
+          }
+          if (wSet) vc = wSet;
+        }
+      }
+    } else if (v.kind === D.V.CONCRETE && (typeof v.value !== 'object' || v.value === null) && typeof v.value !== 'symbol') {
+      vc = factsFromLiterals([String(v.value)]);
     } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
-        v.values.every(x => typeof x === 'string')) {
-      vc = factsFromLiterals(v.values);
+        v.values.every(x => (typeof x !== 'object' || x === null) && typeof x !== 'symbol')) {
+      vc = factsFromLiterals(v.values.map(x => String(x)));
     } else if (isInertScalar(v)) {
       vc = NUM_ATOM;
     } else {
       const s = trustedSummary(db || DEFAULT_TYPEDB, v);
-      if (s && s.built && s.content && s.content.size > 0) vc = s.content;
+      if (s && s.built) {
+        const hasContent = s.content && s.content.size > 0;
+        const wMask = s.wholeMask || 0;
+        if (hasContent && wMask === 0) {
+          vc = s.content;
+        } else if (hasContent || wMask !== 0) {
+          const combined = hasContent ? new Set(s.content) : new Set();
+          for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+            if (wMask & (1 << wi)) combined.add(charToken(WHOLE_HTML_DELIMS[wi]));
+          }
+          vc = combined;
+        }
+      }
     }
     if (!vc) { rvContent = null; break; }
     if (rvContent === null) {
@@ -1716,6 +1775,54 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
   if (out.size === 0) return null;
   if (facts && !facts.has(T_ATOM)) return freeze(out);
   return closeAtom(out);
+}
+
+// Extract whole-string character-exclusion facts (`!c`, `T_ATOM`) for an
+// untainted value (concrete string, string OneOf, or built summary carrying
+// `wholeMask`), returning null for unknown untainted values.
+function wholeContentFactsOfUntainted(db, v) {
+  if (!v || v.kind === D.V.BOTTOM) return null;
+  if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return factsFromLiterals([v.value]);
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
+      v.values.every(x => typeof x === 'string')) {
+    return factsFromLiterals(v.values);
+  }
+  const s = trustedSummary(db || DEFAULT_TYPEDB, v);
+  if (!s || !s.built || !(s.wholeMask)) return null;
+  const toks = new Set();
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    if (s.wholeMask & (1 << wi)) toks.add(charToken(WHOLE_HTML_DELIMS[wi]));
+  }
+  if (s.content) {
+    for (const t of s.content) if (isContentToken(t)) toks.add(t);
+  }
+  if (toks.size === 0) return null;
+  toks.add(T_ATOM);
+  return freeze(toks);
+}
+
+// Compute untainted positional/wholeMask summary tokens after a global
+// single-character-class replacement on an untainted string.
+function trustedReplaceSummary(db, tvVal, removed, replacements, isGlobal) {
+  const baseFacts = wholeContentFactsOfUntainted(db, tvVal);
+  const rf = replaceFacts(baseFacts, removed, replacements, isGlobal);
+  if (!rf || rf.size === 0) return null;
+  let wholeMask = 0;
+  for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
+    if (rf.has(charToken(WHOLE_HTML_DELIMS[wi]))) wholeMask |= (1 << wi);
+  }
+  if (wholeMask === 0) return null;
+  const content = new Set();
+  for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
+    if (rf.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
+  }
+  return summaryTokens({
+    built: true,
+    h: (wholeMask & 3) === 3 ? HTML_DATA : HTML_UNKNOWN,
+    u: 'B',
+    content,
+    wholeMask,
+  });
 }
 
 function factsFromNegatedRegexValue(reObj) {
@@ -1794,7 +1901,8 @@ module.exports = {
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations
-  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, replaceCallbackFacts, textSerializationFacts,
+  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, replaceCallbackFacts,
+  wholeContentFactsOfUntainted, trustedReplaceSummary, textSerializationFacts,
   // untainted strings
   trustedSummary, summaryTokens, mergePositional, leqPositional, htmlTrusted, HTML_UNKNOWN,
   // sinks

@@ -10,6 +10,7 @@ const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
 const { effectSummaryOf, snapshotEpochs, epochsChanged } = require('../effects.js');
 const { getFunctionById } = require('../primitives.js');
+const { computeBinOp } = require('../operators.js');
 const { checkBudget } = require('../../pipeline/context.js');
 
 function createStringReplaceBuiltins(deps, helpers) {
@@ -136,11 +137,19 @@ function createStringReplaceBuiltins(deps, helpers) {
               }
               let curState = state;
               let outStr = '';
+              let accVal = null;
               let lastEnd = 0;
               let exact = true;
               let outLbls = tv.labels;
               let anyMayThrow = false;
               const undefVal = D.concrete(undefined, undefined, loc);
+              const appendPiece = (piece) => {
+                if (!accVal) {
+                  accVal = piece;
+                } else {
+                  accVal = computeBinOp('+', accVal, piece, loc, ctx.typeDB, ctx);
+                }
+              };
               for (let mi = 0; mi < matches.length; mi++) {
                 const mt = matches[mi];
                 const cbArgs = [
@@ -158,16 +167,40 @@ function createStringReplaceBuiltins(deps, helpers) {
                   return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
                 }
                 if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
-                const rv = r.value;
-                if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') {
+                let rv = r.value;
+                if (rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.DISJUNCT)) {
+                  const cr = await coerceObjectToPrimitive(ctx, curState, instr, rv, 'string', loc);
+                  curState = cr.state;
+                  if (cr.threw || D.isDefiniteThrow(curState)) {
+                    return { state: curState, threw: true, thrownValue: D.pendingThrown(curState) || D.opaque([], 'TypeError', loc) };
+                  }
+                  if (cr.value && cr.value.kind !== D.V.BOTTOM) rv = cr.value;
+                }
+                if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
+                    (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {
                   return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
                 }
+                const preLbls = outLbls;
                 if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
                 if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
                   outStr += src.slice(lastEnd, mt.index) + String(rv.value);
                   lastEnd = mt.index + mt.text.length;
                 } else {
-                  exact = false;
+                  if (exact) {
+                    exact = false;
+                    accVal = D.concrete(outStr, 'string', loc, preLbls);
+                  }
+                  const gap = src.slice(lastEnd, mt.index);
+                  if (gap.length > 0) appendPiece(D.concrete(gap, 'string', loc, tv.labels));
+                  if (rv && rv.kind !== D.V.BOTTOM) {
+                    const piece = (rv.kind === D.V.CONCRETE && typeof rv.value !== 'string')
+                      ? D.concrete(String(rv.value), 'string', loc, rv.labels)
+                      : rv;
+                    appendPiece(piece);
+                  } else {
+                    appendPiece(D.opaque([], 'String', loc, outLbls));
+                  }
+                  lastEnd = mt.index + mt.text.length;
                 }
               }
               if (anyMayThrow) curState = markMayThrow(curState);
@@ -175,7 +208,9 @@ function createStringReplaceBuiltins(deps, helpers) {
                 outStr += src.slice(lastEnd);
                 return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
               }
-              return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+              const tail = src.slice(lastEnd);
+              if (tail.length > 0) appendPiece(D.concrete(tail, 'string', loc, tv.labels));
+              return { state: curState, value: accVal || D.opaque([], 'String', loc, outLbls) };
             })();
           }
         } else if (patReValue && !patReTampered) {
@@ -218,11 +253,19 @@ function createStringReplaceBuiltins(deps, helpers) {
                 reObj.lastIndex = 0;
                 let curState = state;
                 let outStr = '';
+                let accVal = null;
                 let lastEnd = 0;
                 let exact = true;
                 let outLbls = tv.labels;
                 let anyMayThrow = false;
                 const undefVal = D.concrete(undefined, undefined, loc);
+                const appendPiece = (piece) => {
+                  if (!accVal) {
+                    accVal = piece;
+                  } else {
+                    accVal = computeBinOp('+', accVal, piece, loc, ctx.typeDB, ctx);
+                  }
+                };
                 for (let mi = 0; mi < matches.length; mi++) {
                   const mt = matches[mi];
                   const cbArgs = [D.concrete(mt[0], 'string', loc, tv.labels)];
@@ -255,17 +298,40 @@ function createStringReplaceBuiltins(deps, helpers) {
                     return { state: curState, threw: true, thrownValue: r.thrownValue || D.pendingThrown(curState) || D.opaque([], 'Error', loc) };
                   }
                   if (r.mayThrow || D.mayThrow(curState)) anyMayThrow = true;
-                  const rv = r.value;
+                  let rv = r.value;
+                  if (rv && (rv.kind === D.V.OBJECT || rv.kind === D.V.DISJUNCT)) {
+                    const cr = await coerceObjectToPrimitive(ctx, curState, instr, rv, 'string', loc);
+                    curState = cr.state;
+                    if (cr.threw || D.isDefiniteThrow(curState)) {
+                      return { state: curState, threw: true, thrownValue: D.pendingThrown(curState) || D.opaque([], 'TypeError', loc) };
+                    }
+                    if (cr.value && cr.value.kind !== D.V.BOTTOM) rv = cr.value;
+                  }
                   if (rv && ((rv.kind === D.V.CONCRETE && typeof rv.value === 'symbol') ||
                       (rv.kind === D.V.OPAQUE && rv.typeName === 'Symbol'))) {
                     return { state: curState, threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
                   }
+                  const preLbls = outLbls;
                   if (rv && rv.labels) outLbls = mergeLabelSets(outLbls, rv.labels);
                   if (exact && rv && rv.kind === D.V.CONCRETE && typeof rv.value !== 'symbol') {
                     outStr += src.slice(lastEnd, mt.index) + String(rv.value);
                     lastEnd = mt.index + mt[0].length;
                   } else {
-                    exact = false;
+                    if (exact) {
+                      exact = false;
+                      accVal = D.concrete(outStr, 'string', loc, preLbls);
+                    }
+                    const gap = src.slice(lastEnd, mt.index);
+                    if (gap.length > 0) appendPiece(D.concrete(gap, 'string', loc, tv.labels));
+                    if (rv && rv.kind !== D.V.BOTTOM) {
+                      const piece = (rv.kind === D.V.CONCRETE && typeof rv.value !== 'string')
+                        ? D.concrete(String(rv.value), 'string', loc, rv.labels)
+                        : rv;
+                      appendPiece(piece);
+                    } else {
+                      appendPiece(D.opaque([], 'String', loc, outLbls));
+                    }
+                    lastEnd = mt.index + mt[0].length;
                   }
                 }
                 if (anyMayThrow) curState = markMayThrow(curState);
@@ -273,7 +339,9 @@ function createStringReplaceBuiltins(deps, helpers) {
                   outStr += src.slice(lastEnd);
                   return { state: curState, value: D.concrete(outStr, 'string', loc, outLbls) };
                 }
-                return { state: curState, value: D.opaque([], 'String', loc, outLbls) };
+                const tail = src.slice(lastEnd);
+                if (tail.length > 0) appendPiece(D.concrete(tail, 'string', loc, tv.labels));
+                return { state: curState, value: accVal || D.opaque([], 'String', loc, outLbls) };
               })();
             }
           }
@@ -580,7 +648,7 @@ function createStringReplaceBuiltins(deps, helpers) {
             }
             let outFacts = labels.size > 0
               ? TF.replaceFacts(tvFacts, classStr, allRepls, true)
-              : null;
+              : TF.trustedReplaceSummary(ctx.typeDB, tv, classStr, allRepls, true);
             if (preservedExactSan && replNoDollar) outFacts = TF.unionFacts(outFacts, preservedExactSan);
             if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
             return { state: finalState, value: outVal };
@@ -704,7 +772,9 @@ function createStringReplaceBuiltins(deps, helpers) {
       function runCallableReplace(initState) {
         return (async () => {
         let st = initState;
-        const subMatchFacts = tvTainted ? TF.propagate('substring', tvFacts) : null;
+        const subMatchFacts = tvTainted
+          ? TF.propagate('substring', tvFacts)
+          : TF.trustedReplaceSummary(ctx.typeDB, tv, null, [''], false);
         const patMatchFacts = (reOk && patParsed && patParsed.ast && tvTainted)
           ? TF.factsFromRegexNode(patParsed.ast, patParsed.flags)
           : null;
@@ -825,7 +895,8 @@ function createStringReplaceBuiltins(deps, helpers) {
         if (reachedRv.labels && reachedRv.labels.size > 0) outLabels = mergeLabelSets(outLabels, reachedRv.labels);
         for (const id of reachedRv.chainIds) if (outChain.indexOf(id) < 0) outChain.push(id);
         let outVal = D.opaque(outChain, 'String', loc, outLabels);
-        if (outLabels.size > 0 && tvTainted && rv) {
+        if (outLabels.size > 0 && rv) {
+          const effTvFacts = tvTainted ? tvFacts : TF.wholeContentFactsOfUntainted(ctx.typeDB, tv);
           let removedChars = null;
           if (isGlobalReplace && reOk && patParsed && patParsed.ast) {
             const atomCs = RX.globalRemovedCharSet(patParsed.ast, patParsed.flags);
@@ -838,8 +909,10 @@ function createStringReplaceBuiltins(deps, helpers) {
               if (chars.length > 0) removedChars = chars;
             }
           }
-          const cbFacts = TF.replaceCallbackFacts(ctx.typeDB, tvFacts, rv, removedChars, isGlobalReplace);
-          if (cbFacts) outVal = D.withSanitizedFor(outVal, cbFacts);
+          if (effTvFacts || removedChars) {
+            const cbFacts = TF.replaceCallbackFacts(ctx.typeDB, effTvFacts, rv, removedChars, isGlobalReplace);
+            if (cbFacts) outVal = D.withSanitizedFor(outVal, cbFacts);
+          }
         }
         return { state: st, value: outVal };
         })();

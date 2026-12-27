@@ -346,9 +346,22 @@ function createCoreJson(deps, hooks) {
       return cur;
     };
 
+    // ECMA-262 §25.5.2 steps 11-12: the root replacer invocation receives a
+    // fresh wrapper object `{ "": value }` as `this` so `this[key]` resolves
+    // to the original un-toJSONed root value instead of an untyped opaque read.
+    let rootHolder = D.opaque([], 'Object', loc);
+    if (replacer) {
+      const wrapId = siteObjId(ctx, state, instr, 'jsw');
+      const wrapFields = Object.create(null);
+      wrapFields[''] = value;
+      state = writeHeapCell(state, wrapId, Object.freeze({
+        kind: 'Object', fields: Object.freeze(wrapFields), typeName: 'Object', origin: loc,
+      }));
+      rootHolder = D.objectRef(wrapId, 'Object', loc);
+    }
     const stack = [{
       kind: 'visit',
-      holder: D.opaque([], 'Object', loc),
+      holder: rootHolder,
       keyVal: D.concrete('', 'string', loc),
       val: value,
       isRoot: true,

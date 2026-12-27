@@ -201,7 +201,25 @@ function createGetIndex(deps, hooks) {
         }
         if (dynEntry) {
           if (!dynEntry.partial) {
-            let hitSt = D.setReg(state, instr.dest, dynEntry.val);
+            let hitVal = dynEntry.val;
+            if (hitVal && hitVal.kind !== D.V.BOTTOM && key && key.kind !== D.V.BOTTOM) {
+              const isExclImp = (vv) => !!(vv && vv.implicitProtoKey && D.keyValueExcludesProp(key, vv.implicitProtoKey));
+              if (hitVal.kind === D.V.DISJUNCT && Array.isArray(hitVal.variants)) {
+                let dropped = false;
+                const kept = [];
+                for (let vi = 0; vi < hitVal.variants.length; vi++) {
+                  const vv = hitVal.variants[vi];
+                  if (isExclImp(vv)) dropped = true;
+                  else kept.push(vv);
+                }
+                if (dropped) {
+                  hitVal = kept.length === 0 ? D.bottom() : (kept.length === 1 ? kept[0] : D.disjunct(kept, hitVal.provenance));
+                }
+              } else if (isExclImp(hitVal)) {
+                hitVal = D.bottom();
+              }
+            }
+            let hitSt = D.setReg(state, instr.dest, hitVal);
             if (instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
               hitSt = D.addDynIdxSameValReg(hitSt, dk, instr.dest);
             }
@@ -455,14 +473,15 @@ function createGetIndex(deps, hooks) {
       for (let ki = 0; ki < keyVars.length; ki++) {
         const kv = keyVars[ki];
         if (!kv || kv.kind === D.V.BOTTOM) continue;
-        if (kv.kind === D.V.CONCRETE && typeof kv.value === 'string') {
-          if (kv.value === '__proto__' || kv.value === 'constructor' || kv.value === 'prototype') {
+        if (kv.kind === D.V.CONCRETE && (kv.value === null || typeof kv.value !== 'object')) {
+          if (typeof kv.value === 'string' &&
+              (kv.value === '__proto__' || kv.value === 'constructor' || kv.value === 'prototype')) {
             if (keyExplicitSp.indexOf(kv.value) === -1) keyExplicitSp.push(kv.value);
           }
           continue;
         }
         if (kv.kind === D.V.ONE_OF && Array.isArray(kv.values) && kv.values.length > 0 &&
-            kv.values.every(x => typeof x === 'string')) {
+            kv.values.every(x => x === null || typeof x !== 'object')) {
           for (let oi = 0; oi < kv.values.length; oi++) {
             const ov = kv.values[oi];
             if (ov === '__proto__' || ov === 'constructor' || ov === 'prototype') {
@@ -471,10 +490,13 @@ function createGetIndex(deps, hooks) {
           }
           continue;
         }
-        const okStr = kv.kind === D.V.STR_PATTERN ||
-          (kv.kind === D.V.OPAQUE && (kv.typeName === 'String' || kv.typeName === 'string') &&
+        const okPrim = kv.kind === D.V.STR_PATTERN || kv.kind === D.V.INTERVAL ||
+          (kv.kind === D.V.OPAQUE &&
+            (kv.typeName === 'String' || kv.typeName === 'string' ||
+             kv.typeName === 'Number' || kv.typeName === 'Boolean' ||
+             kv.typeName === 'BigInt' || kv.typeName === 'Symbol') &&
             !(kv.typeNames && kv.typeNames.size > 1));
-        if (!okStr) return null;
+        if (!okPrim) return null;
       }
       const resVal = D.getReg(outState, instr.dest);
       if (!resVal || resVal.kind !== D.V.DISJUNCT ||
@@ -494,7 +516,7 @@ function createGetIndex(deps, hooks) {
         }
       }
       if (presentSp.length === 0 || (!hasOther && presentSp.length < 2)) return null;
-      // ECMA-262 §10.1.8: partition primitive String key into exact special
+      // ECMA-262 §10.1.8: partition primitive key into exact special
       // names (`'__proto__'`, `'constructor'`, `'prototype'`) and their
       // complement (`!__proto__`, `!constructor`, `!prototype`) so downstream
       // correlated reads/writes on the same key never mix prototype-escape
@@ -547,16 +569,106 @@ function createGetIndex(deps, hooks) {
             if (rem.length === 0) return D.bottom();
             if (rem.length === kv.values.length) return kv;
             let nv = rem.length === 1
-              ? D.concrete(rem[0], 'string', kv.provenance || loc, kv.labels)
-              : D.oneOf(rem, 'string', kv.provenance || loc, kv.labels);
+              ? D.concrete(rem[0], typeof rem[0], kv.provenance || loc, kv.labels)
+              : D.oneOf(rem, kv.typeName, kv.provenance || loc, kv.labels);
             if (kv.assumptionIds && kv.assumptionIds.length > 0) nv = D.withAssumptionIds(nv, kv.assumptionIds);
             if (kv._via && kv._via.length > 0) nv = D.withVia(nv, kv._via);
             return nv;
           }
-          return D.withSanitizedFor(kv, TF.unionFacts(exclFacts, kv.sanitizedFor));
+          if (kv.kind === D.V.OPAQUE || kv.kind === D.V.STR_PATTERN || kv.kind === D.V.TOP) {
+            return D.withSanitizedFor(kv, TF.unionFacts(exclFacts, kv.sanitizedFor));
+          }
+          return kv;
         });
         if (otherKey && otherKey.kind !== D.V.BOTTOM) {
           let otherState = D.refineReg(baseFrozen, instr.key, otherKey);
+          // Propagate complement key exclusions back through pure `String(x)` /
+          // `Phi(x, String(x))` coercions so later `obj[x]` writes see `!__proto__`
+          // / `!constructor` / `!prototype` even when downstream `p === '__proto__'`
+          // folds to `false` on this pre-split complement branch.
+          if (curFn && curFn._defs) {
+            const defs = curFn._defs;
+            const isPureStrCall = (d) => {
+              if (!d || d.op !== OP.CALL || d.calleeName !== 'String' || d.thisArg != null ||
+                  !Array.isArray(d.args) || d.args.length !== 1 ||
+                  (d.spreadIndices && d.spreadIndices.length > 0)) {
+                return false;
+              }
+              const cv = d.callee != null ? D.getReg(otherState, d.callee) : null;
+              if (cv) return !!(cv.kind === D.V.OPAQUE && cv.typeName === 'GlobalStringCtor');
+              if (d.callee != null) {
+                const cDef = defs.get(d.callee);
+                if (cDef && cDef.op === OP.GET_GLOBAL && cDef.name === 'String') {
+                  const h = otherState.heap;
+                  if (h && D.overlayGet(h, 'dom:global:String')) return false;
+                  const winCell = h && D.overlayGet(h, 'dom:global:window');
+                  if (winCell && ((winCell.fields && hasOwn(winCell.fields, 'String')) ||
+                      D.cellMeta(winCell, 'any') || D.cellMeta(winCell, 'computedWrite'))) {
+                    return false;
+                  }
+                  return true;
+                }
+              }
+              return false;
+            };
+            const unwrapCoerced = (r0) => {
+              let r = r0;
+              let coerced = false;
+              const seen = new Set();
+              while (r != null && !seen.has(r)) {
+                seen.add(r);
+                const d = defs.get(r);
+                if (!d) break;
+                if (d.op === OP.COPY && d.src != null) { r = d.src; continue; }
+                if (isPureStrCall(d)) { r = d.args[0]; coerced = true; continue; }
+                break;
+              }
+              return { baseReg: r, coerced };
+            };
+            let peelReg = instr.key;
+            const peelSeen = new Set([peelReg]);
+            while (peelReg != null) {
+              const pd = defs.get(peelReg);
+              let nextBase = null;
+              if (pd && isPureStrCall(pd)) {
+                const a0 = pd.args[0];
+                if (a0 != null && !peelSeen.has(a0) && D.isCoercionPureKey(ctx, otherState, D.getReg(otherState, a0))) {
+                  nextBase = a0;
+                }
+              } else if (pd && pd.op === OP.PHI && Array.isArray(pd.incoming) && pd.incoming.length > 0) {
+                let shared = null;
+                let anyC = false;
+                for (let ii = 0; ii < pd.incoming.length; ii++) {
+                  const inc = pd.incoming[ii];
+                  if (!inc || inc.value == null) { shared = null; break; }
+                  const u = unwrapCoerced(inc.value);
+                  if (u.baseReg == null) { shared = null; break; }
+                  if (u.coerced) anyC = true;
+                  if (shared === null) shared = u.baseReg;
+                  else if (shared !== u.baseReg) { shared = null; break; }
+                }
+                if (shared !== null && !peelSeen.has(shared) &&
+                    (!anyC || D.isCoercionPureKey(ctx, otherState, D.getReg(otherState, shared)))) {
+                  nextBase = shared;
+                }
+              }
+              if (nextBase == null) break;
+              peelSeen.add(nextBase);
+              const bv = D.getReg(otherState, nextBase);
+              if (bv && bv.kind !== D.V.BOTTOM) {
+                const nbv = D.disjunctMap(bv, (vv) => {
+                  if (!vv || vv.kind === D.V.BOTTOM) return vv;
+                  if ((vv.labels && vv.labels.size > 0) ||
+                      vv.kind === D.V.OPAQUE || vv.kind === D.V.TOP || vv.kind === D.V.STR_PATTERN) {
+                    return D.withSanitizedFor(vv, TF.unionFacts(exclFacts, vv.sanitizedFor));
+                  }
+                  return vv;
+                });
+                if (nbv !== bv) otherState = D.refineReg(otherState, nextBase, nbv);
+              }
+              peelReg = nextBase;
+            }
+          }
           if (singleFormula) {
             for (let si = 0; si < presentSp.length; si++) {
               const neqF = SMT.mkCmp('!==', singleFormula, SMT.mkConst(presentSp[si]));

@@ -126,8 +126,12 @@ function collectFunctionExitSummary(
     }
     return out;
   };
-  const pushExit = (s, rv, copies) => {
-    exitVariants.push(applyExitSlotCopies(s, copies));
+  const pushExit = (s, rv, copies, retReg) => {
+    let outS = applyExitSlotCopies(s, copies);
+    if (!isTopFn && !fn.isAsync && !fn.isGenerator && retReg != null && outS && outS.dynIdx) {
+      outS = D.propagateDynIdxSameVal(outS, retReg, D.DYN_IDX_RET_REG);
+    }
+    exitVariants.push(outS);
     exitVariantReturns.push(rv);
     if (rv && rv.kind !== D.V.BOTTOM) {
       returnValue = returnValue ? D.join(returnValue, rv, typeDB) : rv;
@@ -211,7 +215,7 @@ function collectFunctionExitSummary(
                 const nt = D.getReg(ts, t.value);
                 tv = (nt && nt.kind !== D.V.BOTTOM) ? nt : D.concrete(true, 'boolean', loc, rv.labels);
               }
-              pushExit(D.withPath(ts, tEdge), tv, t.exitSlotCopies);
+              pushExit(D.withPath(ts, tEdge), tv, t.exitSlotCopies, t.value);
             }
             if (!fDead) {
               let fv;
@@ -222,7 +226,7 @@ function collectFunctionExitSummary(
                 const nf = D.getReg(fs, t.value);
                 fv = (nf && nf.kind !== D.V.BOTTOM) ? nf : D.concrete(false, 'boolean', loc, rv.labels);
               }
-              pushExit(D.withPath(fs, fEdge), fv, t.exitSlotCopies);
+              pushExit(D.withPath(fs, fEdge), fv, t.exitSlotCopies, t.value);
             }
             return;
           }
@@ -260,14 +264,14 @@ function collectFunctionExitSummary(
               }
               if (anyRefined && tagSplits.length >= 1) {
                 for (let si = 0; si < tagSplits.length; si++) {
-                  pushExit(tagSplits[si].st, tagSplits[si].val, t.exitSlotCopies);
+                  pushExit(tagSplits[si].st, tagSplits[si].val, t.exitSlotCopies, t.value);
                 }
                 return;
               }
             }
           }
         }
-        pushExit(s, rv, t.exitSlotCopies);
+        pushExit(s, rv, t.exitSlotCopies, t.value);
       });
     }
   }

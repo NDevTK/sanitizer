@@ -41,7 +41,7 @@ function rebindDynIdx(srcDynIdx, fromThisKey, toThisKey, toTrackReg, validThisOb
     let reboundSameVal = null;
     const pushReboundSame = (reg) => {
       if (reg == null || !partMap) return;
-      const mapped = partMap.get('r:' + reg);
+      const mapped = reg === D.DYN_IDX_RET_REG ? partMap.get(D.DYN_IDX_RET_REG) : partMap.get('r:' + reg);
       if (mapped && mapped.trackReg != null) {
         if (!reboundSameVal) reboundSameVal = [];
         if (reboundSameVal.indexOf(mapped.trackReg) === -1) reboundSameVal.push(mapped.trackReg);
@@ -119,10 +119,11 @@ function filterRebindableExitDynIdx(exitDm, calleeFn, calleeThisDynKey, entryDyn
     return true;
   };
   const rebindableSameRegs = (ent) => {
-    if (!paramKeySet || !ent) return null;
+    if (!ent) return null;
     let out = null;
     const push = (r) => {
-      if (r == null || !paramKeySet.has('r:' + r)) return;
+      if (r == null) return;
+      if (r !== D.DYN_IDX_RET_REG && !(paramKeySet && paramKeySet.has('r:' + r))) return;
       if (!out) out = [];
       if (out.indexOf(r) === -1) out.push(r);
     };

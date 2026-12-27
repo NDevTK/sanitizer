@@ -8,6 +8,7 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const RX = require('../../regex.js');
+const { computeBinOp } = require('../operators.js');
 const { createCoreClone } = require('./core-clone.js');
 const { createCoreJson } = require('./core-json.js');
 const { createCorePromise } = require('./core-promise.js');
@@ -16,7 +17,7 @@ const { createCoreGlobals } = require('./core-globals.js');
 function createCoreBuiltins(deps) {
   const {
     ERROR_CTORS,
-    mergeLabelSets, unwrapPromiseValue,
+    hasOwn, mergeLabelSets, unwrapPromiseValue,
     collectReachableHeapTaint,
     coerceObjectToPrimitive, isCallableValue,
   } = deps;
@@ -429,11 +430,50 @@ function createCoreBuiltins(deps) {
           const src = RX.regexSourceOf(rm.value);
           if (src) {
             const s = '/' + (src.pattern || '(?:)') + '/' + (src.flags || '');
-            let out = D.withFormula(D.concrete(s, 'string', loc, rm.labels), SMT.mkConst(s));
-            if (rm.assumptionIds && rm.assumptionIds.length > 0) out = D.withAssumptionIds(out, rm.assumptionIds);
+            const labels = mergeLabelSets(rm.labels, tv.labels);
+            let out = D.withFormula(D.concrete(s, 'string', loc, labels), SMT.mkConst(s));
+            const ids = [];
+            if (rm.assumptionIds) for (const id of rm.assumptionIds) ids.push(id);
+            if (tv.assumptionIds) for (const id of tv.assumptionIds) ids.push(id);
+            if (ids.length > 0) out = D.withAssumptionIds(out, ids);
+            const mv = D.mergeVia(rm._via, tv._via);
+            if (mv && mv.length > 0) out = D.withVia(out, mv);
             return { state, value: out };
           }
         }
+        // Dynamic `new RegExp(pattern, flags)` cell: ECMA-262 §22.2.6.17
+        // produces `'/' + ToString(Get(R, 'source')) + '/' + ToString(Get(R, 'flags'))`.
+        const rawSrc = (bc.fields && hasOwn(bc.fields, 'source'))
+          ? unwrapPromiseValue(bc.fields.source) : D.concrete('(?:)', 'string', loc);
+        const rawFlg = (bc.fields && hasOwn(bc.fields, 'flags'))
+          ? unwrapPromiseValue(bc.fields.flags) : D.concrete('', 'string', loc);
+        const hasComplex = (val) => {
+          if (!val || val.kind === D.V.BOTTOM) return false;
+          const vs = D.disjunctVariants(val);
+          for (let i = 0; i < vs.length; i++) {
+            const vv = vs[i];
+            if (vv && (vv.kind === D.V.OBJECT || vv.kind === D.V.CLOSURE || vv.kind === D.V.BOUND_METHOD)) return true;
+          }
+          return false;
+        };
+        if (!hasComplex(rawSrc) && !hasComplex(rawFlg)) {
+          const slash = D.concrete('/', 'string', loc);
+          const db = ctx ? ctx.typeDB : null;
+          let out = computeBinOp('+', slash, rawSrc, loc, db, ctx);
+          out = computeBinOp('+', out, slash, loc, db, ctx);
+          out = computeBinOp('+', out, rawFlg, loc, db, ctx);
+          if (tv.labels && tv.labels.size > 0) out = D.withLabels(out, mergeLabelSets(out.labels, tv.labels));
+          if (tv.assumptionIds && tv.assumptionIds.length > 0) {
+            out = D.withAssumptionIds(out, (out.assumptionIds || []).concat(tv.assumptionIds));
+          }
+          if (tv._via && tv._via.length > 0) out = D.withVia(out, D.mergeVia(out._via, tv._via));
+          return { state, value: out };
+        }
+        const reached = collectReachableHeapTaint(state, [tv, rawSrc, rawFlg]);
+        let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+        const mv = D.mergeVia(D.mergeVia(tv._via, rawSrc && rawSrc._via), rawFlg && rawFlg._via);
+        if (mv && mv.length > 0) out = D.withVia(out, mv);
+        return { state, value: out };
       }
       const bp = D.cellMeta(bc, 'primitiveValue');
       if (bp && bp.kind !== D.V.BOTTOM) {
@@ -503,6 +543,10 @@ function createCoreBuiltins(deps) {
         }
       }
       return null;
+    }
+    if (m === 'toString' && v && typeof v === 'object') {
+      const src = RX.regexSourceOf(v);
+      if (src) return derive('/' + (src.pattern || '(?:)') + '/' + (src.flags || ''), 'string');
     }
     return null;
   }

@@ -732,7 +732,10 @@ function computeFreshExitSplits(args) {
               if (allEntryStringCtor) {
                 isStringCtor = true;
               } else {
-                const globalStrOverwritten = !!(rawPreCallHeap && D.overlayGet(rawPreCallHeap, 'dom:global:String'));
+                const winCellStr = rawPreCallHeap && D.overlayGet(rawPreCallHeap, 'dom:global:window');
+                const globalStrOverwritten = !!((rawPreCallHeap && D.overlayGet(rawPreCallHeap, 'dom:global:String')) ||
+                  (winCellStr && ((winCellStr.fields && Object.prototype.hasOwnProperty.call(winCellStr.fields, 'String')) ||
+                    D.cellMeta(winCellStr, 'any') || D.cellMeta(winCellStr, 'computedWrite'))));
                 if (!globalStrOverwritten) {
                   for (let pj = ii - 1; pj >= 0; pj--) {
                     if (ins[pj].dest === inst.callee) {

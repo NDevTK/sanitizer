@@ -672,6 +672,11 @@ function createCoreGlobals(deps, hooks) {
         }
         return { state, value: reVal };
       }
+      const ctorCallee = (callee && TDB.builtinNameOf(ctx.typeDB, callee) === 'RegExp')
+        ? callee
+        : D.opaque([], 'GlobalRegExpCtor', loc);
+      const res = await applyConstructValue(ctx, state, instr, ctorCallee, effectiveArgs, loc);
+      if (res) return res;
       return null;
     }
 

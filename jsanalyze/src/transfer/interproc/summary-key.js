@@ -252,6 +252,15 @@ function createSummaryKeyBuilder(deps, hooks) {
         if (!paramToCallerDyn.has(pKey)) paramToCallerDyn.set(pKey, { part: aKey, trackReg: aReg });
       }
     }
+    if (instr && instr.op === OP.CALL && instr.dest != null && instr.callee != null &&
+        !(instr.spreadIndices && instr.spreadIndices.length > 0) &&
+        instr.methodName !== 'call' && instr.methodName !== 'apply') {
+      const calleeRegVal = D.getReg(state, instr.callee);
+      if (calleeRegVal && D.disjunctVariants(calleeRegVal).some(cv => cv && cv.kind === D.V.CLOSURE && cv.functionId === calleeFn.id)) {
+        if (!paramToCallerDyn) paramToCallerDyn = new Map();
+        paramToCallerDyn.set(D.DYN_IDX_RET_REG, { part: 'r:' + instr.dest, trackReg: instr.dest });
+      }
+    }
     let entryKeyOwnerRel = null;
     let entryKeyOwnerTag = '';
     let entryParamSregBindings = null;
