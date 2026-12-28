@@ -223,15 +223,22 @@ function isModuleScriptAttrs(attrs) {
 }
 
 // Per HTML Living Standard §4.12.1.1 and W3C CSP3 §6.1.1, inline `<script>`
-// elements with `type="importmap"` or `type="speculationrules"` are subject
-// to the same `script-src` inline CSP check (`'unsafe-inline'` / nonce / hash)
-// as executable JS scripts, even though they are JSON rather than JS code.
+// elements with `type="importmap"` are subject to the same `script-src`
+// inline CSP check (`'unsafe-inline'` / nonce / hash) as executable JS.
+// `<script type="speculationrules">` uses the dedicated CSP3 keyword
+// `'inline-speculation-rules'` rather than forcing `'unsafe-inline'`.
+function isSpeculationRulesScriptAttrs(attrs) {
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) return false;
+  return String(typeVal).split(';')[0].trim().toLowerCase() === 'speculationrules';
+}
+
 function isCspInlineScriptAttrs(attrs) {
   if (isExecutableScriptAttrs(attrs)) return true;
   const typeVal = findScriptAttrValue(attrs, 'type');
   if (typeVal == null) return false;
   const mime = String(typeVal).split(';')[0].trim().toLowerCase();
-  return mime === 'importmap' || mime === 'speculationrules';
+  return mime === 'importmap';
 }
 
 // The URLs in attribute `attrName` of start tag `tok` that a browser
@@ -973,13 +980,16 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           const scriptUrl = tok.ns === 'svg' ? (attrs.href || attrs['xlink:href']) : attrs.src;
           if (scriptUrl) {
             htmlResources.directives.push({ directive: 'script-src', url: scriptUrl, site, source: srcLabel });
-          } else if (tok.type === 'start' && isCspInlineScriptAttrs(tok.attrs)) {
+          } else if (tok.type === 'start' && (isCspInlineScriptAttrs(tok.attrs) || isSpeculationRulesScriptAttrs(tok.attrs))) {
             let body = '';
             for (let k = ti + 1; k < tokens.length; k++) {
               if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
               if (tokens[k].type === 'text') body += tokens[k].value;
             }
-            if (body.trim().length > 0) htmlResources.hasInlineScript = true;
+            if (body.trim().length > 0) {
+              if (isSpeculationRulesScriptAttrs(tok.attrs)) htmlResources.hasSpeculationRules = true;
+              else htmlResources.hasInlineScript = true;
+            }
           }
         }
       } else if (tag === 'style') {

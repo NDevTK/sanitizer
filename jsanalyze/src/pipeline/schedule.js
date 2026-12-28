@@ -321,15 +321,19 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
           uInit = D.setReg(uInit, pReg, D.opaque([], null, uLoc));
         }
       }
-      if (Array.isArray(ufn.captures) && exitState.regs) {
+      if (Array.isArray(ufn.captures)) {
         for (const cap of ufn.captures) {
           if (!cap || cap.innerReg == null) continue;
-          const outerV = cap.finalOuterReg != null
-            ? D.getReg(exitState, cap.finalOuterReg)
-            : (cap.outerReg != null ? D.getReg(exitState, cap.outerReg) : null);
-          if (outerV && outerV.kind !== D.V.BOTTOM) {
-            uInit = D.setReg(uInit, cap.innerReg, outerV);
-          }
+          const outerV = exitState.regs
+            ? (cap.finalOuterReg != null
+                ? D.getReg(exitState, cap.finalOuterReg)
+                : (cap.outerReg != null ? D.getReg(exitState, cap.outerReg) : null))
+            : null;
+          uInit = D.setReg(
+            uInit,
+            cap.innerReg,
+            (outerV && outerV.kind !== D.V.BOTTOM) ? outerV : D.opaque([], null, uLoc)
+          );
         }
       }
       ctx.calls = [];

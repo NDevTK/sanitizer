@@ -178,13 +178,17 @@ const tests = [
       assertDeepEqual(cspClean['object-src'], ["'none'"],
         'page without <object>/<embed> must still default object-src to none');
 
-      // Inline <script type="speculationrules"> and <script type="importmap"> require script-src unsafe-inline.
+      // Inline <script type="speculationrules"> uses the dedicated CSP3
+      // `'inline-speculation-rules'` keyword rather than forcing `'unsafe-inline'`.
       const specHtml = '<!doctype html><html><head>' +
         '<script type="speculationrules">{"prerender":[{"where":{"href_matches":"/*"}}]}</script>' +
         '</head><body></body></html>';
       const cspSpec = await cspDerive.derive(specHtml, { contextUrl: 'https://app.example/' });
-      assertEqual(cspSpec['report-unsafe-inline-script'], true,
-        'non-empty inline <script type="speculationrules"> must report unsafe-inline-script');
+      assertEqual(cspSpec['report-unsafe-inline-script'], false,
+        'inline <script type="speculationrules"> must NOT force report-unsafe-inline-script');
+      assert(cspSpec['script-src'].includes("'inline-speculation-rules'"),
+        'inline <script type="speculationrules"> must emit inline-speculation-rules in script-src: ' +
+        JSON.stringify(cspSpec['script-src']));
       const dcSpec = domConvert.convertHtmlMarkup(specHtml, 'index.html');
       assertEqual(dcSpec.extractedScripts.length, 0,
         'dom-convert must keep speculationrules JSON verbatim without extracting it as JS');

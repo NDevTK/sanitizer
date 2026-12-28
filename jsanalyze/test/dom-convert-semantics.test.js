@@ -583,14 +583,21 @@ const tests = [
     },
   },
   {
-    name: 'D3: attribute pieces keep setAttribute; unknown ones get character references decoded',
+    name: 'D3: attribute pieces keep setAttribute; exact-inverse escapers unwrap and unknown ones get character references decoded',
     fn: async () => {
       const r = await same('function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"); } ' +
         'var v = "Tom & <Jerry>"; ' +
         'document.getElementById("out").innerHTML = "<p title=\\"" + esc(v) + "\\" data-n=\\"" + (1 + 2) + "\\">x</p>";');
-      assert(/setAttribute\("title", __jsaAttr\(esc\(v\)\)\)/.test(r.code), r.code);
+      assert(/setAttribute\("title", v\)/.test(r.code), 'exact-inverse escaper unwraps without __jsaAttr: ' + r.code);
       assert(/setAttribute\("data-n", 1 \+ 2\)/.test(r.code), 'numbers need no decoding: ' + r.code);
       assert(r.conv.dom.indexOf('title="Tom & <Jerry>"') >= 0, 'not double-escaped: ' + r.conv.dom);
+
+      // Non-escaper / unknown string-returning helper must still decode entities via __jsaAttr.
+      const r2 = await same('function fmt(s) { return s + " &amp; co"; } ' +
+        'var v = "Tom"; ' +
+        'document.getElementById("out").innerHTML = "<p title=\\"" + fmt(v) + "\\">x</p>";');
+      assert(/setAttribute\("title", __jsaAttr\(fmt\(v\)\)\)/.test(r2.code), r2.code);
+      assert(r2.conv.dom.indexOf('title="Tom & co"') >= 0, 'entity decoded: ' + r2.conv.dom);
     },
   },
 

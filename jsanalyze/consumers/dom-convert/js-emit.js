@@ -68,20 +68,46 @@ function createEmitter(fc, opts) {
   };
 }
 
+function htmlEscaperArgSource(fc, esc) {
+  const raw = fc.text(esc.arg);
+  if (esc.coercion === 'nullishEmpty') {
+    const inner = exprNeedsParens(esc.arg) ? '(' + raw + ')' : raw;
+    return '(' + inner + ' ?? "")';
+  }
+  if (esc.coercion === 'falsyEmpty') {
+    const inner = exprNeedsParens(esc.arg) ? '(' + raw + ')' : raw;
+    return '(' + inner + ' || "")';
+  }
+  return raw;
+}
+
+function partExprNeedsParens(part) {
+  if (part.htmlEscaper) {
+    if (part.htmlEscaper.coercion === 'nullishEmpty' || part.htmlEscaper.coercion === 'falsyEmpty') {
+      return false;
+    }
+    return exprNeedsParens(part.htmlEscaper.arg);
+  }
+  return exprNeedsParens(part.node);
+}
+
 function partSource(E, part) {
-  if (part.pre) return part.pre;
+  if (part.pre) {
+    return part.htmlEscaper ? (E.fc.helper('attr') + '(' + part.pre + ')') : part.pre;
+  }
   if (part.tempOf) return part.tempOf.tempName;
+  if (part.htmlEscaper) return htmlEscaperArgSource(E.fc, part.htmlEscaper);
   return E.fc.text(part.node);
 }
 
 // JS expression for a string made of literal and dynamic pieces.
 function mixedValueExpr(E, tpl, parts, wrap) {
-  const fc = E.fc;
   const bits = parts.map((p) => {
     if (p.lit !== undefined) return { lit: true, text: JSON.stringify(p.lit) };
     const part = tpl.dyn[p.dyn];
     let src = partSource(E, part);
     let joinCoerced = false;
+    let addedParens = false;
     if (part.coerce === 'join' && !part.pre && !nonNullProven(part)) {
       const t = part.tempOf ? src : E.temp('__t');
       if (!part.tempOf) E.push('const ' + t + ' = ' + src + ';');
@@ -92,12 +118,12 @@ function mixedValueExpr(E, tpl, parts, wrap) {
     else if (joinCoerced) { /* already string-coerced and parenthesized */ }
     else if (part.hint === 'tostring' && parts.length > 1 && !part.pre) src = 'String(' + src + ')';
     else if (part.hint === 'string' && parts.length > 1) src = '`${' + src + '}`';
-    else if (!part.tempOf && exprNeedsParens(part.node)) src = '(' + src + ')';
-    return { lit: false, text: src, part, joinCoerced };
+    else if (!part.tempOf && !part.pre && partExprNeedsParens(part)) { src = '(' + src + ')'; addedParens = true; }
+    return { lit: false, text: src, part, joinCoerced, addedParens };
   });
   if (bits.length === 1) {
-    if (!bits[0].lit && !wrap && !bits[0].joinCoerced && !bits[0].part.tempOf && bits[0].text[0] === '(') {
-      return fc.text(bits[0].part.node);
+    if (!bits[0].lit && bits[0].addedParens) {
+      return partSource(E, bits[0].part);
     }
     return bits[0].text;
   }
@@ -291,7 +317,7 @@ function emitAttr(E, tpl, v, el, attr) {
     if (part.cls === 'markup') return fc.helper('attr') + '(' + src + ')';
     if (joinCoerced || attr.parts.length === 1) return src;
     if (part.hint === 'string') return '`${' + src + '}`';
-    return (!part.tempOf && !part.pre && exprNeedsParens(part.node)) ? '(' + src + ')' : src;
+    return (!part.tempOf && !part.pre && partExprNeedsParens(part)) ? '(' + src + ')' : src;
   };
   const valueExpr = mixedValueExpr(E, tpl, attr.parts, wrap);
   if (name === 'style') {
@@ -327,6 +353,12 @@ function emitAttr(E, tpl, v, el, attr) {
 }
 
 function nonNullProven(part) {
+  if (part && part.htmlEscaper &&
+      (part.htmlEscaper.coercion === 'nullishEmpty' ||
+       part.htmlEscaper.coercion === 'falsyEmpty' ||
+       part.htmlEscaper.coercion === 'string')) {
+    return true;
+  }
   const sv = part.sv;
   if (!sv) return false;
   if (sv.values) return sv.values.every(x => x !== null && x !== undefined);
@@ -358,7 +390,7 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
             continue;
           }
           const t = E.temp('__t');
-          E.push('const ' + t + ' = ' + fc.text(part.node) + ';');
+          E.push('const ' + t + ' = ' + partSource(E, part) + ';');
           E.push(P + '.appendChild(document.createTextNode(' + t +
             (part.coerce === 'join' ? ' == null' : ' === null') + ' ? "" : ' + t + '));');
           continue;
@@ -570,7 +602,9 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
   }
   if (part.k === 'loop') {
     const arr = fc.text(part.array);
-    const recv = parenthesizeForSlot(part.array, arr, 'member');
+    const recv = part.isArrayFrom
+      ? ('Array.from(' + arr + ')')
+      : parenthesizeForSlot(part.array, arr, 'member');
     const body = sub.body;
     const sepTpl = sub.sepTpl || null;
     const sepFlag = sepTpl ? E.temp('__s') : null;
@@ -584,16 +618,31 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
       targetE.push('} else { ' + sepFlag + ' = true; }');
     };
     if (part.helper) {
-      const a = E.temp('__a');
-      if (!sepFlag) {
-        E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+      if (part.isArrayFrom) {
+        const v = E.temp('__v');
+        const i = E.temp('__i');
+        if (!sepFlag) {
+          E.push(recv + '.forEach((' + v + ', ' + i + ') => { ' + P + '.appendChild(' + body.name + '(' + v + ', ' + i + ')); });');
+        } else {
+          E.push(recv + '.forEach((' + v + ', ' + i + ') => {');
+          E.depth++;
+          emitSepGuard(E);
+          E.push(P + '.appendChild(' + body.name + '(' + v + ', ' + i + '));');
+          E.depth--;
+          E.push('});');
+        }
       } else {
-        E.push(recv + '.forEach((...' + a + ') => {');
-        E.depth++;
-        emitSepGuard(E);
-        E.push(P + '.appendChild(' + body.name + '(...' + a + '));');
-        E.depth--;
-        E.push('});');
+        const a = E.temp('__a');
+        if (!sepFlag) {
+          E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+        } else {
+          E.push(recv + '.forEach((...' + a + ') => {');
+          E.depth++;
+          emitSepGuard(E);
+          E.push(P + '.appendChild(' + body.name + '(...' + a + '));');
+          E.depth--;
+          E.push('});');
+        }
       }
       return;
     }
@@ -1864,7 +1913,7 @@ function twinInsertions(fc, allReplacements) {
       if (twin.state !== 'done' || !twin.used) continue;
       const E = createEmitter(fc, { rootCtx: null, siteNode: fn, sinkName: 'helper ' + twin.binding.name });
       const info = {
-        keepHead: true,
+        keepHead: !twin.binding.isShorthandMethod,
         exprTpl: twin.exprTpl,
         returns: twin.returns,
         returnTail: 'return ' + F + ';',

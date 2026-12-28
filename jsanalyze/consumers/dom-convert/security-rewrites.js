@@ -579,7 +579,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
             sinkProp === 'src' || sinkProp === 'href' ||
             sinkProp === 'action' || sinkProp === 'formaction' ||
             sinkProp === 'formAction' || sinkProp === 'data' ||
-            sinkProp === 'srcset' || sinkProp === 'poster' ||
+            sinkProp === 'srcset' || sinkProp === 'imagesrcset' ||
+            sinkProp === 'imageSrcset' || sinkProp === 'poster' ||
             sinkProp === 'ping' || sinkProp === 'background' || isAnySetAttr
           ));
         const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;

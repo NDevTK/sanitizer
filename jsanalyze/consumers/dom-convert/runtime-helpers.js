@@ -30,7 +30,7 @@ function lineStartsOf(source) {
 
 const URL_ATTRS = new Set([
   'href', 'src', 'action', 'formaction', 'data', 'xlink:href',
-  'srcset', 'poster', 'ping', 'background',
+  'srcset', 'imagesrcset', 'poster', 'ping', 'background',
 ]);
 
 function normalizeAttrName(raw) {
@@ -132,6 +132,13 @@ const JSA_HTML_ALLOWED_TAGS =
 const JSA_HTML_ALLOWED_TAG_SET = Object.freeze(new Set(JSA_HTML_ALLOWED_TAGS.split(' ')));
 const JSA_HTML_GLOBAL_ATTRS =
   'class title lang dir role hidden tabindex translate spellcheck draggable';
+const JSA_SVG_ALLOWED_ATTRS =
+  'viewbox width height x y x1 y1 x2 y2 cx cy r rx ry d points transform ' +
+  'fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linecap ' +
+  'stroke-linejoin stroke-dasharray stroke-dashoffset opacity preserveaspectratio ' +
+  'clip-path clip-rule mask marker-start marker-mid marker-end offset stop-color ' +
+  'stop-opacity gradientunits gradienttransform patternunits spreadmethod ' +
+  'text-anchor dominant-baseline font-family font-size font-weight letter-spacing href';
 
 function isAllowedStaticUrl(val) {
   const norm = normalizeUrlSchemeCandidate(val);
@@ -146,11 +153,11 @@ function isDangerousStaticUrl(val) {
 }
 
 // Attribute-aware static URL safety check: handles multi-URL attributes
-// (`srcset` via WHATWG candidate splitting, `ping` via ASCII-whitespace tokens)
-// alongside single-URL attributes (`href`, `src`, `poster`, `background`, ...).
+// (`srcset` / `imagesrcset` via WHATWG candidate splitting, `ping` via
+// ASCII-whitespace tokens) alongside single-URL attributes.
 function isDangerousStaticAttrUrl(attrName, val) {
   const lower = String(attrName || '').toLowerCase();
-  if (lower === 'srcset') {
+  if (lower === 'srcset' || lower === 'imagesrcset') {
     const urls = html.parseSrcsetUrls(val);
     return urls.some(u => isDangerousStaticUrl(u));
   }
@@ -464,22 +471,68 @@ const RUNTIME_HELPERS = {
       'console.warn("[dom-convert] write() outside of <body> parsing: content appended to <body>");' +
       'if(d.body)d.body.appendChild(f);else if(d.addEventListener)d.addEventListener("DOMContentLoaded",function(){if(d.body)d.body.appendChild(f)},{once:true})}',
   },
-  // Runtime guard for setAttribute / setAttributeNS when the attribute name is
-  // dynamic (e.g. disjunct/oneOf like `cond ? "onclick" : "title"`).
+  // Strict allowlist runtime guard for setAttribute / setAttributeNS when the
+  // attribute name is dynamic (e.g. `cond ? "onclick" : "title"`). Permits
+  // only allowlisted HTML global/per-tag attributes, aria-*/data-*, safe SVG
+  // presentation/geometry attributes, safe CSSOM style declarations (when
+  // untainted), and validated URLs (forcing same-origin http(s): on active-code
+  // elements like script/base/object/embed). Blocks id, name, is, on*, srcdoc,
+  // meta http-equiv, SVG animation targets, raw cssText, and unlisted attrs.
   setAttr: {
     base: '__jsaSetAttr',
     code: 'function %NAME%(e,ns,a,v,isNs,ug,bs){' +
-      'var s=String(a),l=s.toLowerCase(),k=isNs&&l.indexOf(":")>=0?l.slice(l.indexOf(":")+1):l,' +
-      'tn=e&&e.localName?String(e.localName).toLowerCase():"";' +
-      'if(k.slice(0,2)==="on"||k==="srcdoc")return;' +
-      'if(tn==="animate"||tn==="set"||tn==="animatetransform"){' +
-      'if(k==="attributename"&&/^\\s*(?:xlink:)?href\\s*$/i.test(String(v)))return;' +
-      'if((k==="to"||k==="values"||k==="from")&&/^\\s*(?:xlink:)?href\\s*$/i.test(String((e.getAttribute&&(e.getAttribute("attributeName")||e.getAttribute("attributename")))||"")))return}' +
-      'if(k==="style"){if(bs)return;if(e&&e.style)e.style.cssText=String(v);return}' +
-      'if(k==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||l==="xlink:href"||(l.indexOf(":")>=0&&l.slice(l.indexOf(":")+1)==="href")){' +
+      'if(!e)return;' +
+      'var s=String(a),l=s.toLowerCase(),ci0=l.indexOf(":"),k=isNs&&ci0>=0?l.slice(ci0+1):l,' +
+      'tn=String(e.localName||e.tagName||"").toLowerCase(),ens=e.namespaceURI||"";' +
+      'if(tn==="animate"||tn==="set"||tn==="animatetransform"||tn==="discard")return;' +
+      'if(k==="style"){if(bs||!e.style||!e.style.setProperty)return;' +
+      'var dp=String(v).split(";"),di,sc,pk,pv,imp;' +
+      'for(di=0;di<dp.length;di++){sc=dp[di].indexOf(":");if(sc<0)continue;' +
+      'pk=dp[di].slice(0,sc).trim();pv=dp[di].slice(sc+1).trim();' +
+      'imp=/!\\s*important\\s*$/i.test(pv);if(imp)pv=pv.replace(/!\\s*important\\s*$/i,"").trim();' +
+      'pk=pk.slice(0,2)==="--"?pk:pk.toLowerCase();' +
+      'if(/^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/.test(pk)&&/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(pv))e.style.setProperty(pk,pv,imp?"important":"")}' +
+      'return}' +
+      'function mk(x){var m=Object.create(null),r=x.split(" "),i;for(i=0;i<r.length;i++)m[r[i]]=1;return m}' +
+      'var GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
+      'SVGATTR=mk("' + JSA_SVG_ALLOWED_ATTRS + '"),' +
+      'GENURL=mk("href src action formaction poster srcset imagesrcset ping cite"),' +
+      'TATTR={a:mk("href target rel download hreflang type ping referrerpolicy"),' +
+      'area:mk("href target rel download hreflang type ping referrerpolicy alt coords shape"),' +
+      'img:mk("src srcset sizes alt width height loading decoding crossorigin referrerpolicy"),' +
+      'link:mk("href rel as type media sizes imagesrcset imagesizes crossorigin referrerpolicy"),' +
+      'source:mk("src srcset sizes type media width height"),' +
+      'video:mk("src poster controls loop muted preload width height playsinline crossorigin"),' +
+      'audio:mk("src controls loop muted preload crossorigin"),' +
+      'track:mk("src kind srclang label default"),' +
+      'iframe:mk("src width height loading referrerpolicy allow sandbox"),' +
+      'script:mk("src type async defer crossorigin referrerpolicy nomodule integrity"),' +
+      'base:mk("href target"),object:mk("data type width height"),embed:mk("src type width height"),' +
+      'form:mk("action method enctype target novalidate autocomplete rel"),' +
+      'input:mk("type value placeholder disabled readonly required checked multiple min max step pattern maxlength minlength size autocomplete autofocus list formaction formmethod formtarget alt src width height accept"),' +
+      'button:mk("type value disabled formaction formmethod formtarget autofocus"),' +
+      'select:mk("disabled multiple required size autocomplete autofocus"),' +
+      'option:mk("value disabled selected label"),optgroup:mk("disabled label"),' +
+      'textarea:mk("rows cols placeholder disabled readonly required maxlength minlength wrap autocomplete autofocus"),' +
+      'label:mk("for"),fieldset:mk("disabled"),progress:mk("value max"),meter:mk("value min max low high optimum"),' +
+      'td:mk("colspan rowspan headers scope abbr background"),th:mk("colspan rowspan headers scope abbr background"),' +
+      'table:mk("background"),body:mk("background"),col:mk("span"),colgroup:mk("span"),' +
+      'ol:mk("start reversed type"),li:mk("value"),blockquote:mk("cite"),q:mk("cite"),' +
+      'del:mk("cite datetime"),ins:mk("cite datetime"),time:mk("datetime"),data:mk("value"),' +
+      'details:mk("open"),dialog:mk("open"),canvas:mk("width height")};' +
+      'var isAriaData=/^(?:aria-[a-z0-9-]+|data-[a-z0-9_-]+)$/.test(k),ok=false;' +
+      'if(ens==="http://www.w3.org/2000/svg"){ok=!!(GATTR[k]||SVGATTR[k]||l==="xlink:href"||isAriaData)}' +
+      'else if(ens&&ens!=="http://www.w3.org/1999/xhtml"){ok=!!(GATTR[k]||isAriaData)}' +
+      'else{var ta=tn?(Object.prototype.hasOwnProperty.call(TATTR,tn)?TATTR[tn]:null):GENURL;ok=!!(GATTR[k]||(ta&&ta[k])||isAriaData)}' +
+      'if(!ok)return;' +
+      'var isHref=k==="href"||l==="xlink:href"||(ci0>=0&&l.slice(ci0+1)==="href");' +
+      'if((tn==="script"&&(k==="src"||isHref))||(tn==="base"&&isHref)||(tn==="object"&&k==="data")||(tn==="embed"&&k==="src")){' +
+      'var sv=String(v);try{var u=new URL(sv,location.href);if(u.origin!==location.origin||location.origin==="null"||(u.protocol!=="https:"&&u.protocol!=="http:"))return}catch(ex){return}}' +
+      'if(isHref||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||k==="cite"){' +
       'v=ug(v);if(v===undefined)return}' +
       'else if(k==="ping"){var ps=String(v).split(/[\\t\\n\\f\\r ]+/),pi;for(pi=0;pi<ps.length;pi++)if(ps[pi]&&ug(ps[pi])===undefined)return}' +
-      'else if(k==="srcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
+      'else if(k==="srcset"||k==="imagesrcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
+      'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))return;' +
       'if(isNs)e.setAttributeNS(ns,s,v);else e.setAttribute(s,v)}',
   },
   // Scope chain of an inline event handler: element, form owner, document.

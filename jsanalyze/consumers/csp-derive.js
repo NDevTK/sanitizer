@@ -1317,11 +1317,31 @@ function fromTrace(trace, options) {
         } else if (!checkedCustomProp && pn.startsWith('--') && valArg) {
           checkedCustomProp = true;
           // Extract explicit url()/image-set()/src() origins from CSS custom properties
-          // without wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
+          // (both concrete strings and dynamic concat/strPattern variants) without
+          // wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
           const strs = V.concreteStrings(valArg);
           for (const sv of strs.values) {
             if (CSS_RESOURCE_HINT_RE.test(sv)) {
               addCssTextOrigins(sv, m.site, 'dom-style', false, originOpts);
+            }
+          }
+          if (!strs.complete) {
+            let hasDynResourceHint = false;
+            for (const vv of V.variants(valArg)) {
+              if (!vv) continue;
+              const pat = V.concatPattern(vv);
+              if (pat && Array.isArray(pat.literals)) {
+                for (let li = 0; li < pat.literals.length; li++) {
+                  if (CSS_RESOURCE_HINT_RE.test(pat.literals[li])) {
+                    hasDynResourceHint = true;
+                    break;
+                  }
+                }
+              }
+              if (hasDynResourceHint) break;
+            }
+            if (hasDynResourceHint) {
+              addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
             }
           }
         }
@@ -1351,6 +1371,9 @@ function fromTrace(trace, options) {
     if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasSrcdoc || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineScript = true;
     }
+    if (hr.hasSpeculationRules) {
+      scriptSrc.add("'inline-speculation-rules'");
+    }
     if (hr.hasInlineStyle || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineStyle = true;
     }
@@ -1377,6 +1400,7 @@ function fromTrace(trace, options) {
     }
     const cssOptsByBase = new Map();
     const seenInlineStyleCss = new Set();
+    const seenDynCss = new Set();
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
         if (typeof c.css === 'string') {
@@ -1409,9 +1433,15 @@ function fromTrace(trace, options) {
         if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
         if (c.dynamic) {
           const dynLabels = Array.isArray(c.labels) && c.labels.length > 0 ? c.labels : null;
+          const srcTag = (c.source || 'css') + '.dynamic';
+          const siteKey = c.site ? ((c.site.file || '') + ':' + (c.site.pos || 0)) : '';
+          const lblKey = dynLabels ? dynLabels.join(',') : '';
           const pushDyn = (set, key) => {
             set.add('*');
-            const ent = { origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' };
+            const dk = key + '|' + srcTag + '|' + siteKey + '|' + lblKey;
+            if (seenDynCss.has(dk)) return;
+            seenDynCss.add(dk);
+            const ent = { origin: '*', site: c.site, source: srcTag };
             if (dynLabels) ent.labels = dynLabels;
             sources[key].push(ent);
           };

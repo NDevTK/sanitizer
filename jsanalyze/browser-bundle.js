@@ -11324,6 +11324,7 @@ function createInitialTrace(files, activeSolver, contextUrl) {
       scripts: [],
       stylesheets: [],
       hasInlineScript: false,
+      hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
       hasJavascriptUrl: false,
@@ -75840,6 +75841,7 @@ function collectDynamicHtmlWriteResources(trace) {
       directives: [],
       cssTexts: [],
       hasInlineScript: false,
+      hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
       hasJavascriptUrl: false,
@@ -75851,6 +75853,7 @@ function collectDynamicHtmlWriteResources(trace) {
       sourceLabel,
     });
     if (tmpHr.hasInlineScript) hr.hasInlineScript = true;
+    if (tmpHr.hasSpeculationRules) hr.hasSpeculationRules = true;
     if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
     if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
     if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
@@ -75922,6 +75925,7 @@ function collectDynamicHtmlWriteResources(trace) {
     const tmpHr = {
       directives: [],
       cssTexts: [],
+      hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
       hasJavascriptUrl: false,
@@ -75933,6 +75937,7 @@ function collectDynamicHtmlWriteResources(trace) {
       siteOverride: site || null,
       sourceLabel,
     });
+    if (tmpHr.hasSpeculationRules) hr.hasSpeculationRules = true;
     if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
     if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
     if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
@@ -76413,15 +76418,22 @@ function isModuleScriptAttrs(attrs) {
 }
 
 // Per HTML Living Standard §4.12.1.1 and W3C CSP3 §6.1.1, inline `<script>`
-// elements with `type="importmap"` or `type="speculationrules"` are subject
-// to the same `script-src` inline CSP check (`'unsafe-inline'` / nonce / hash)
-// as executable JS scripts, even though they are JSON rather than JS code.
+// elements with `type="importmap"` are subject to the same `script-src`
+// inline CSP check (`'unsafe-inline'` / nonce / hash) as executable JS.
+// `<script type="speculationrules">` uses the dedicated CSP3 keyword
+// `'inline-speculation-rules'` rather than forcing `'unsafe-inline'`.
+function isSpeculationRulesScriptAttrs(attrs) {
+  const typeVal = findScriptAttrValue(attrs, 'type');
+  if (typeVal == null) return false;
+  return String(typeVal).split(';')[0].trim().toLowerCase() === 'speculationrules';
+}
+
 function isCspInlineScriptAttrs(attrs) {
   if (isExecutableScriptAttrs(attrs)) return true;
   const typeVal = findScriptAttrValue(attrs, 'type');
   if (typeVal == null) return false;
   const mime = String(typeVal).split(';')[0].trim().toLowerCase();
-  return mime === 'importmap' || mime === 'speculationrules';
+  return mime === 'importmap';
 }
 
 // The URLs in attribute `attrName` of start tag `tok` that a browser
@@ -77163,13 +77175,16 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           const scriptUrl = tok.ns === 'svg' ? (attrs.href || attrs['xlink:href']) : attrs.src;
           if (scriptUrl) {
             htmlResources.directives.push({ directive: 'script-src', url: scriptUrl, site, source: srcLabel });
-          } else if (tok.type === 'start' && isCspInlineScriptAttrs(tok.attrs)) {
+          } else if (tok.type === 'start' && (isCspInlineScriptAttrs(tok.attrs) || isSpeculationRulesScriptAttrs(tok.attrs))) {
             let body = '';
             for (let k = ti + 1; k < tokens.length; k++) {
               if (tokens[k].type === 'end' && tokens[k].tagName && tokens[k].tagName.toLowerCase() === 'script') break;
               if (tokens[k].type === 'text') body += tokens[k].value;
             }
-            if (body.trim().length > 0) htmlResources.hasInlineScript = true;
+            if (body.trim().length > 0) {
+              if (isSpeculationRulesScriptAttrs(tok.attrs)) htmlResources.hasSpeculationRules = true;
+              else htmlResources.hasInlineScript = true;
+            }
           }
         }
       } else if (tag === 'style') {
@@ -79105,15 +79120,19 @@ async function runUncalledFunctionsPass(module, ctx, exitState, filename) {
           uInit = D.setReg(uInit, pReg, D.opaque([], null, uLoc));
         }
       }
-      if (Array.isArray(ufn.captures) && exitState.regs) {
+      if (Array.isArray(ufn.captures)) {
         for (const cap of ufn.captures) {
           if (!cap || cap.innerReg == null) continue;
-          const outerV = cap.finalOuterReg != null
-            ? D.getReg(exitState, cap.finalOuterReg)
-            : (cap.outerReg != null ? D.getReg(exitState, cap.outerReg) : null);
-          if (outerV && outerV.kind !== D.V.BOTTOM) {
-            uInit = D.setReg(uInit, cap.innerReg, outerV);
-          }
+          const outerV = exitState.regs
+            ? (cap.finalOuterReg != null
+                ? D.getReg(exitState, cap.finalOuterReg)
+                : (cap.outerReg != null ? D.getReg(exitState, cap.outerReg) : null))
+            : null;
+          uInit = D.setReg(
+            uInit,
+            cap.innerReg,
+            (outerV && outerV.kind !== D.V.BOTTOM) ? outerV : D.opaque([], null, uLoc)
+          );
         }
       }
       ctx.calls = [];
@@ -198039,11 +198058,31 @@ function fromTrace(trace, options) {
         } else if (!checkedCustomProp && pn.startsWith('--') && valArg) {
           checkedCustomProp = true;
           // Extract explicit url()/image-set()/src() origins from CSS custom properties
-          // without wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
+          // (both concrete strings and dynamic concat/strPattern variants) without
+          // wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
           const strs = V.concreteStrings(valArg);
           for (const sv of strs.values) {
             if (CSS_RESOURCE_HINT_RE.test(sv)) {
               addCssTextOrigins(sv, m.site, 'dom-style', false, originOpts);
+            }
+          }
+          if (!strs.complete) {
+            let hasDynResourceHint = false;
+            for (const vv of V.variants(valArg)) {
+              if (!vv) continue;
+              const pat = V.concatPattern(vv);
+              if (pat && Array.isArray(pat.literals)) {
+                for (let li = 0; li < pat.literals.length; li++) {
+                  if (CSS_RESOURCE_HINT_RE.test(pat.literals[li])) {
+                    hasDynResourceHint = true;
+                    break;
+                  }
+                }
+              }
+              if (hasDynResourceHint) break;
+            }
+            if (hasDynResourceHint) {
+              addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
             }
           }
         }
@@ -198073,6 +198112,9 @@ function fromTrace(trace, options) {
     if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasSrcdoc || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineScript = true;
     }
+    if (hr.hasSpeculationRules) {
+      scriptSrc.add("'inline-speculation-rules'");
+    }
     if (hr.hasInlineStyle || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineStyle = true;
     }
@@ -198099,6 +198141,7 @@ function fromTrace(trace, options) {
     }
     const cssOptsByBase = new Map();
     const seenInlineStyleCss = new Set();
+    const seenDynCss = new Set();
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
         if (typeof c.css === 'string') {
@@ -198131,9 +198174,15 @@ function fromTrace(trace, options) {
         if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
         if (c.dynamic) {
           const dynLabels = Array.isArray(c.labels) && c.labels.length > 0 ? c.labels : null;
+          const srcTag = (c.source || 'css') + '.dynamic';
+          const siteKey = c.site ? ((c.site.file || '') + ':' + (c.site.pos || 0)) : '';
+          const lblKey = dynLabels ? dynLabels.join(',') : '';
           const pushDyn = (set, key) => {
             set.add('*');
-            const ent = { origin: '*', site: c.site, source: (c.source || 'css') + '.dynamic' };
+            const dk = key + '|' + srcTag + '|' + siteKey + '|' + lblKey;
+            if (seenDynCss.has(dk)) return;
+            seenDynCss.add(dk);
+            const ent = { origin: '*', site: c.site, source: srcTag };
             if (dynLabels) ent.labels = dynLabels;
             sources[key].push(ent);
           };
@@ -207273,23 +207322,426 @@ function matchMapJoin(fc, node) {
   const mapCall = jc.object;
   if (!mapCall || mapCall.type !== 'CallExpression' || mapCall.optional) return null;
   const mc = mapCall.callee;
-  if (!mc || mc.type !== 'MemberExpression' || mc.optional || mc.computed ||
-      AST.memberName(mc) !== 'map') return null;
+  if (!mc || mc.type !== 'MemberExpression' || mc.optional || mc.computed) return null;
+  const mName = AST.memberName(mc);
   const args = mapCall.arguments || [];
-  if (args.length < 1 || args.length > 2) return null;
   if (args.some(a => a.type === 'SpreadElement')) return null;
-  const cb = args[0];
+
+  let isArrayFrom = false;
+  let arrayNode = null;
+  let cb = null;
+  let thisArg = null;
+  if (mName === 'map') {
+    if (args.length < 1 || args.length > 2) return null;
+    arrayNode = mc.object;
+    cb = args[0];
+    thisArg = args[1] || null;
+  } else if (mName === 'from' && mc.object && mc.object.type === 'Identifier' &&
+      mc.object.name === 'Array' && (!fc.scopes || fc.scopes.resolve(mc.object) === null)) {
+    // ECMA-262 §23.1.2.1: Array.from(items, mapfn[, thisArg]).join(sep)
+    if (args.length < 2 || args.length > 3) return null;
+    isArrayFrom = true;
+    arrayNode = args[0];
+    cb = args[1];
+    thisArg = args[2] || null;
+  } else {
+    return null;
+  }
+
   if (AST.isFunctionNode(cb)) {
     if (cb.async || cb.generator) return null;
-    return { k: 'loop', node, array: mc.object, cb, helper: null, thisArg: args[1] || null, sep };
+    if (isArrayFrom) {
+      const ps = cb.params || [];
+      if (ps.length > 2 || ps.some(p => p && p.type === 'RestElement')) return null;
+    }
+    return { k: 'loop', node, array: arrayNode, cb, helper: null, thisArg, sep, isArrayFrom };
   }
-  if (cb.type === 'Identifier' && args.length === 1) {
+  if (cb && cb.type === 'Identifier' && !thisArg) {
     const b = fc.scopes.resolve(cb);
     if (b && AST.isSingleAssignment(b) && b.fnNode && !fc.blacklist.has(b.fnNode)) {
-      return { k: 'loop', node, array: mc.object, cb: null, helper: b, thisArg: null, sep };
+      return { k: 'loop', node, array: arrayNode, cb: null, helper: b, thisArg: null, sep, isArrayFrom };
     }
   }
   return null;
+}
+
+const HTML_ENTITY_LITERAL_RE = /^&(?:#[0-9]{1,7}|#x[0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});$/;
+const ESCAPER_FOLLOWUP_SAFE_CHARS = new Set(['<', '>', '"', "'", '/', '`']);
+
+function getMutatedPropsByBinding(fc) {
+  if (fc.mutatedPropsByBinding) return fc.mutatedPropsByBinding;
+  const map = new Map();
+  fc.mutatedPropsByBinding = map;
+  if (!fc.ast || !fc.scopes) return map;
+  const mark = (idNode, prop) => {
+    if (!idNode || idNode.type !== 'Identifier') return;
+    const b = fc.scopes.resolve(idNode);
+    if (!b) return;
+    let set = map.get(b);
+    if (set === '*') return;
+    if (prop === '*') { map.set(b, '*'); return; }
+    if (!set) { set = new Set(); map.set(b, set); }
+    set.add(prop);
+  };
+  const stack = [fc.ast];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'AssignmentExpression' || n.type === 'UpdateExpression') {
+      const target = n.type === 'AssignmentExpression' ? n.left : n.argument;
+      if (target && target.type === 'MemberExpression' && target.object && target.object.type === 'Identifier') {
+        const pn = AST.memberName(target);
+        mark(target.object, pn != null ? pn : '*');
+      }
+    } else if (n.type === 'UnaryExpression' && n.operator === 'delete' &&
+        n.argument && n.argument.type === 'MemberExpression' &&
+        n.argument.object && n.argument.object.type === 'Identifier') {
+      const pn = AST.memberName(n.argument);
+      mark(n.argument.object, pn != null ? pn : '*');
+    } else if (n.type === 'CallExpression' && n.callee && n.callee.type === 'MemberExpression' &&
+        !n.callee.computed && n.callee.object && n.callee.object.type === 'Identifier' &&
+        n.callee.object.name === 'Object' && fc.scopes.resolve(n.callee.object) === null) {
+      const om = AST.memberName(n.callee);
+      if ((om === 'defineProperty' || om === 'defineProperties' || om === 'assign' || om === 'setPrototypeOf') &&
+          n.arguments && n.arguments[0] && n.arguments[0].type === 'Identifier') {
+        mark(n.arguments[0], '*');
+      }
+    }
+    const keys = Object.keys(n);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === 'parent' || k === 'loc' || k === 'start' || k === 'end') continue;
+      const v = n[k];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let j = 0; j < v.length; j++) if (v[j] && typeof v[j] === 'object') stack.push(v[j]);
+      } else if (typeof v.type === 'string') {
+        stack.push(v);
+      }
+    }
+  }
+  return map;
+}
+
+function isBindingPropMutated(fc, binding, propName) {
+  const map = getMutatedPropsByBinding(fc);
+  const entry = map.get(binding);
+  if (!entry) return false;
+  return entry === '*' || entry.has(propName);
+}
+
+function parseSimpleEscaperRegex(pattern, flags) {
+  if (typeof pattern !== 'string' || typeof flags !== 'string') return null;
+  if (flags.indexOf('g') < 0 || flags.indexOf('i') >= 0) return null;
+  const out = [];
+  const seen = new Set();
+  const add = (ch) => {
+    if (!seen.has(ch)) { seen.add(ch); out.push(ch); }
+  };
+  if (pattern.length === 1) {
+    if (/[.*+?^${}()|[\]\\]/.test(pattern)) return null;
+    add(pattern);
+    return out;
+  }
+  if (pattern.length === 2 && pattern[0] === '\\') {
+    const c = pattern[1];
+    if (/[dDwWsSbBpPkKuUxXc0-9]/.test(c)) return null;
+    add(c);
+    return out;
+  }
+  if (pattern.length >= 3 && pattern[0] === '[' && pattern[pattern.length - 1] === ']') {
+    const body = pattern.slice(1, -1);
+    if (!body || body[0] === '^') return null;
+    for (let i = 0; i < body.length; i++) {
+      let ch = body[i];
+      if (ch === '\\') {
+        if (i + 1 >= body.length) return null;
+        const nx = body[++i];
+        if (/[dDwWsSbBpPkKuUxXc0-9]/.test(nx)) return null;
+        ch = nx;
+      } else if (ch === ']' || ch === '[') {
+        return null;
+      } else if (ch === '-' && i > 0 && i < body.length - 1) {
+        return null;
+      }
+      add(ch);
+    }
+    return out.length > 0 ? out : null;
+  }
+  return null;
+}
+
+function isValidEntityForChar(ent, ch) {
+  if (typeof ent !== 'string' || !HTML_ENTITY_LITERAL_RE.test(ent)) return false;
+  return html.decodeEntities(ent, false) === ch;
+}
+
+function extractSingleReturnExpr(fnNode) {
+  if (!fnNode || !fnNode.body) return null;
+  if (fnNode.body.type !== 'BlockStatement') return fnNode.body;
+  const stmts = fnNode.body.body || [];
+  let ret = null;
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (!s || s.type === 'EmptyStatement') continue;
+    if (ret !== null) return null;
+    if (s.type !== 'ReturnStatement' || !s.argument) return null;
+    ret = s.argument;
+  }
+  return ret;
+}
+
+function verifyEscaperReplacement(fc, repNode, matchedChars) {
+  if (!repNode || !matchedChars || matchedChars.length === 0) return false;
+  if (repNode.type === 'Literal' && typeof repNode.value === 'string') {
+    return matchedChars.length === 1 && isValidEntityForChar(repNode.value, matchedChars[0]);
+  }
+  if (!AST.isFunctionNode(repNode) || repNode.async || repNode.generator) return false;
+  const params = repNode.params || [];
+  if (params.length !== 1 || !params[0] || params[0].type !== 'Identifier') return false;
+  const chName = params[0].name;
+  const bodyExpr = extractSingleReturnExpr(repNode);
+  if (!bodyExpr) return false;
+
+  // Subcase 1: table lookup `map[c]` (or `({ '&': '&amp;', ... })[c]`).
+  if (bodyExpr.type === 'MemberExpression' && bodyExpr.computed && !bodyExpr.optional &&
+      bodyExpr.property && bodyExpr.property.type === 'Identifier' && bodyExpr.property.name === chName) {
+    let objExpr = null;
+    if (bodyExpr.object && bodyExpr.object.type === 'ObjectExpression') {
+      objExpr = bodyExpr.object;
+    } else if (bodyExpr.object && bodyExpr.object.type === 'Identifier' && fc.scopes) {
+      const mb = fc.scopes.resolve(bodyExpr.object);
+      if (mb && AST.isSingleAssignment(mb) && mb.initNode && mb.initNode.type === 'ObjectExpression' &&
+          !getMutatedPropsByBinding(fc).has(mb)) {
+        objExpr = mb.initNode;
+      }
+    }
+    if (!objExpr) return false;
+    const table = Object.create(null);
+    for (const prop of objExpr.properties || []) {
+      if (!prop || prop.type !== 'Property' || prop.kind !== 'init' || prop.computed) return false;
+      let keyStr = null;
+      if (prop.key && prop.key.type === 'Literal' && typeof prop.key.value === 'string') keyStr = prop.key.value;
+      else if (prop.key && prop.key.type === 'Identifier') keyStr = prop.key.name;
+      else return false;
+      if (!prop.value || prop.value.type !== 'Literal' || typeof prop.value.value !== 'string') return false;
+      table[keyStr] = prop.value.value;
+    }
+    for (let i = 0; i < matchedChars.length; i++) {
+      const ch = matchedChars[i];
+      if (!Object.prototype.hasOwnProperty.call(table, ch)) return false;
+      if (!isValidEntityForChar(table[ch], ch)) return false;
+    }
+    return true;
+  }
+
+  // Subcase 2: conditional chain `c === "&" ? "&amp;" : c === "<" ? "&lt;" : ...`.
+  if (bodyExpr.type === 'ConditionalExpression') {
+    const remaining = new Set(matchedChars);
+    let cur = bodyExpr;
+    while (cur && cur.type === 'ConditionalExpression') {
+      const t = cur.test;
+      if (!t || t.type !== 'BinaryExpression' || (t.operator !== '===' && t.operator !== '==')) return false;
+      let litCh = null;
+      if (t.left && t.left.type === 'Identifier' && t.left.name === chName &&
+          t.right && t.right.type === 'Literal' && typeof t.right.value === 'string') {
+        litCh = t.right.value;
+      } else if (t.right && t.right.type === 'Identifier' && t.right.name === chName &&
+          t.left && t.left.type === 'Literal' && typeof t.left.value === 'string') {
+        litCh = t.left.value;
+      } else {
+        return false;
+      }
+      if (!cur.consequent || cur.consequent.type !== 'Literal' || typeof cur.consequent.value !== 'string') {
+        return false;
+      }
+      if (!isValidEntityForChar(cur.consequent.value, litCh)) return false;
+      remaining.delete(litCh);
+      cur = cur.alternate;
+    }
+    if (remaining.size === 0) return true;
+    if (remaining.size === 1 && cur && cur.type === 'Literal' && typeof cur.value === 'string') {
+      for (const only of remaining) return isValidEntityForChar(cur.value, only);
+    }
+    return false;
+  }
+  return false;
+}
+
+function classifyEscaperBase(fc, node, paramName) {
+  if (!node) return null;
+  if (node.type === 'Identifier' && node.name === paramName) return 'raw';
+  if (node.type === 'CallExpression' && !node.optional &&
+      node.callee && node.callee.type === 'Identifier' && node.callee.name === 'String' &&
+      (!fc.scopes || fc.scopes.resolve(node.callee) === null) &&
+      node.arguments && node.arguments.length === 1) {
+    const a0 = node.arguments[0];
+    if (a0 && a0.type === 'Identifier' && a0.name === paramName) return 'string';
+    if (a0 && a0.type === 'LogicalExpression' &&
+        a0.left && a0.left.type === 'Identifier' && a0.left.name === paramName &&
+        a0.right && a0.right.type === 'Literal' && a0.right.value === '') {
+      if (a0.operator === '??') return 'nullishEmpty';
+      if (a0.operator === '||') return 'falsyEmpty';
+    }
+  }
+  if (node.type === 'LogicalExpression' &&
+      node.left && node.left.type === 'Identifier' && node.left.name === paramName &&
+      node.right && node.right.type === 'Literal' && node.right.value === '') {
+    if (node.operator === '??') return 'nullishEmpty';
+    if (node.operator === '||') return 'falsyEmpty';
+  }
+  if (node.type === 'BinaryExpression' && node.operator === '+') {
+    const emptyLeft = node.left && node.left.type === 'Literal' && node.left.value === '';
+    const emptyRight = node.right && node.right.type === 'Literal' && node.right.value === '';
+    const other = emptyLeft ? node.right : (emptyRight ? node.left : null);
+    if (other) {
+      if (other.type === 'Identifier' && other.name === paramName) return 'string';
+      if (other.type === 'LogicalExpression' &&
+          other.left && other.left.type === 'Identifier' && other.left.name === paramName &&
+          other.right && other.right.type === 'Literal' && other.right.value === '') {
+        if (other.operator === '??') return 'nullishEmpty';
+        if (other.operator === '||') return 'falsyEmpty';
+      }
+    }
+  }
+  return null;
+}
+
+function analyzeHtmlEscaperFn(fc, fnNode) {
+  if (!fnNode || !AST.isFunctionNode(fnNode)) return null;
+  const memo = fc.htmlEscaperMemo || (fc.htmlEscaperMemo = new Map());
+  if (memo.has(fnNode)) return memo.get(fnNode);
+  memo.set(fnNode, null);
+  if (fnNode.async || fnNode.generator) return null;
+  const params = fnNode.params || [];
+  if (params.length !== 1 || !params[0] || params[0].type !== 'Identifier') return null;
+  const paramName = params[0].name;
+  const retExpr = extractSingleReturnExpr(fnNode);
+  if (!retExpr) return null;
+
+  const stepsRev = [];
+  let cur = retExpr;
+  while (cur && cur.type === 'CallExpression' && !cur.optional &&
+      cur.callee && cur.callee.type === 'MemberExpression' && !cur.callee.computed && !cur.callee.optional) {
+    const mName = AST.memberName(cur.callee);
+    if ((mName !== 'replace' && mName !== 'replaceAll') || !cur.arguments || cur.arguments.length !== 2) break;
+    stepsRev.push({ method: mName, pat: cur.arguments[0], rep: cur.arguments[1] });
+    cur = cur.callee.object;
+  }
+  if (stepsRev.length === 0) return null;
+  const coercion = classifyEscaperBase(fc, cur, paramName);
+  if (!coercion) return null;
+
+  const covered = new Set();
+  for (let i = stepsRev.length - 1; i >= 0; i--) {
+    const st = stepsRev[i];
+    const isFirst = i === stepsRev.length - 1;
+    let chars = null;
+    if (st.pat && st.pat.type === 'Literal' && st.pat.regex) {
+      chars = parseSimpleEscaperRegex(st.pat.regex.pattern, st.pat.regex.flags);
+    } else if (st.method === 'replaceAll' && st.pat && st.pat.type === 'Literal' &&
+        typeof st.pat.value === 'string' && st.pat.value.length === 1) {
+      chars = [st.pat.value];
+    }
+    if (!chars || chars.length === 0) return null;
+    if (!verifyEscaperReplacement(fc, st.rep, chars)) return null;
+    if (isFirst) {
+      if (chars.indexOf('&') < 0) return null;
+    } else {
+      for (let ci = 0; ci < chars.length; ci++) {
+        if (!ESCAPER_FOLLOWUP_SAFE_CHARS.has(chars[ci])) return null;
+      }
+    }
+    for (let ci = 0; ci < chars.length; ci++) covered.add(chars[ci]);
+  }
+  if (!covered.has('&') || !covered.has('<')) return null;
+  const res = { exactInverse: true, coercion, covered };
+  memo.set(fnNode, res);
+  return res;
+}
+
+function resolveImmutableObjectMethod(fc, memberNode) {
+  if (!fc || !fc.scopes || !memberNode || memberNode.type !== 'MemberExpression' ||
+      memberNode.computed || memberNode.optional ||
+      !memberNode.object || memberNode.object.type !== 'Identifier') {
+    return null;
+  }
+  const b = fc.scopes.resolve(memberNode.object);
+  const propName = AST.memberName(memberNode);
+  if (!b || !propName || !AST.isSingleAssignment(b) || !b.initNode ||
+      b.initNode.type !== 'ObjectExpression' || isBindingPropMutated(fc, b, propName)) {
+    return null;
+  }
+  const props = b.initNode.properties || [];
+  let found = null;
+  let isShorthandMethod = false;
+  for (let i = 0; i < props.length; i++) {
+    const pr = props[i];
+    if (!pr) continue;
+    if (pr.type === 'SpreadElement') { found = null; isShorthandMethod = false; continue; }
+    if (pr.type === 'Property' && pr.kind === 'init' && !pr.computed) {
+      const kn = pr.key && pr.key.type === 'Identifier' ? pr.key.name
+        : (pr.key && pr.key.type === 'Literal' && typeof pr.key.value === 'string' ? pr.key.value : null);
+      if (kn === propName) {
+        found = AST.isFunctionNode(pr.value) ? pr.value : null;
+        isShorthandMethod = !!pr.method;
+      }
+    }
+  }
+  if (!found) return null;
+  return {
+    name: b.name + '_' + propName,
+    fnNode: found,
+    declStmtRoot: b.declarator || b.initNode,
+    isShorthandMethod,
+  };
+}
+
+function fnUsesThisOrSuper(fnNode) {
+  if (!fnNode) return true;
+  const stack = [];
+  if (Array.isArray(fnNode.params)) {
+    for (let i = 0; i < fnNode.params.length; i++) stack.push(fnNode.params[i]);
+  }
+  if (fnNode.body) stack.push(fnNode.body);
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    if (n.type === 'ThisExpression' || n.type === 'Super') return true;
+    if (n !== fnNode && (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression')) continue;
+    const keys = Object.keys(n);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === 'parent' || k === 'loc' || k === 'start' || k === 'end') continue;
+      const v = n[k];
+      if (!v || typeof v !== 'object') continue;
+      if (Array.isArray(v)) {
+        for (let j = 0; j < v.length; j++) if (v[j] && typeof v[j] === 'object') stack.push(v[j]);
+      } else if (typeof v.type === 'string') {
+        stack.push(v);
+      }
+    }
+  }
+  return false;
+}
+
+function matchHtmlEscaperCall(fc, node) {
+  if (!node || node.type !== 'CallExpression' || node.optional) return null;
+  const args = node.arguments || [];
+  if (args.length !== 1 || !args[0] || args[0].type === 'SpreadElement') return null;
+  if (!fc.scopes) return null;
+  let fnNode = null;
+  if (node.callee && node.callee.type === 'Identifier') {
+    const b = fc.scopes.resolve(node.callee);
+    if (b && AST.isSingleAssignment(b) && b.fnNode) fnNode = b.fnNode;
+  } else if (node.callee && node.callee.type === 'MemberExpression') {
+    const m = resolveImmutableObjectMethod(fc, node.callee);
+    if (m) fnNode = m.fnNode;
+  }
+  if (!fnNode) return null;
+  const info = analyzeHtmlEscaperFn(fc, fnNode);
+  if (!info) return null;
+  return { arg: args[0], coercion: info.coercion, covered: info.covered };
 }
 
 function matchArrayLiteralJoin(fc, node) {
@@ -207610,12 +208062,41 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
     }
     if (n.type === 'CallExpression') {
       const aj = matchArrayLiteralJoin(fc, n);
-      if (!aj) return false;
-      if (aj.sep && aj.sep.indexOf('<') >= 0) hasHtmlLit = true;
-      for (let i = 0; i < aj.elements.length; i++) {
-        if (aj.elements[i] != null) stack.push(aj.elements[i]);
+      if (aj) {
+        if (aj.sep && aj.sep.indexOf('<') >= 0) hasHtmlLit = true;
+        for (let i = 0; i < aj.elements.length; i++) {
+          if (aj.elements[i] != null) stack.push(aj.elements[i]);
+        }
+        continue;
       }
-      continue;
+      const esc = matchHtmlEscaperCall(fc, n);
+      if (esc) {
+        stack.push(esc.arg);
+        continue;
+      }
+      if (!n.optional && n.callee && n.callee.type === 'MemberExpression') {
+        const m = resolveImmutableObjectMethod(fc, n.callee);
+        if (m && !fc.blacklist.has(m.fnNode) && !fnUsesThisOrSuper(m.fnNode) &&
+            !(n.arguments || []).some(a => a && a.type === 'SpreadElement')) {
+          const fnBody = m.fnNode.body;
+          const stmts = fnBody && fnBody.type === 'BlockStatement' ? (fnBody.body || []) : null;
+          const simplePure = fnBody && (
+            fnBody.type === 'TemplateLiteral' ||
+            (stmts && stmts.length > 0 && stmts.length <= 4 &&
+              stmts.every(st => st && (st.type === 'VariableDeclaration' || st.type === 'ReturnStatement' || st.type === 'EmptyStatement')) &&
+              stmts[stmts.length - 1] && stmts[stmts.length - 1].type === 'ReturnStatement' &&
+              stmts[stmts.length - 1].argument &&
+              (stmts[stmts.length - 1].argument.type === 'TemplateLiteral' ||
+               (stmts[stmts.length - 1].argument.type === 'BinaryExpression' && stmts[stmts.length - 1].argument.operator === '+')))
+          );
+          if (simplePure) {
+            const args = n.arguments || [];
+            for (let i = 0; i < args.length; i++) if (args[i]) stack.push(args[i]);
+            continue;
+          }
+        }
+      }
+      return false;
     }
     if (n.type === 'Identifier') {
       const rb = fc.scopes.resolve(n);
@@ -207791,11 +208272,19 @@ function flattenHtmlExpr(fc, root, opt) {
     if (structure && node.type === 'CallExpression') {
       const loop = matchMapJoin(fc, node);
       if (loop) { loop.hint = hint; loop.coerce = sub; out.push(loop); continue; }
-      if (!node.optional && node.callee && node.callee.type === 'Identifier') {
-        const b = fc.scopes.resolve(node.callee);
-        if (b && AST.isSingleAssignment(b) && b.fnNode && !fc.blacklist.has(b.fnNode)) {
-          out.push({ k: 'call', node, binding: b, hint, coerce: sub });
-          continue;
+      if (!node.optional && !matchHtmlEscaperCall(fc, node)) {
+        if (node.callee && node.callee.type === 'Identifier') {
+          const b = fc.scopes.resolve(node.callee);
+          if (b && AST.isSingleAssignment(b) && b.fnNode && !fc.blacklist.has(b.fnNode)) {
+            out.push({ k: 'call', node, binding: b, hint, coerce: sub });
+            continue;
+          }
+        } else if (node.callee && node.callee.type === 'MemberExpression') {
+          const m = resolveImmutableObjectMethod(fc, node.callee);
+          if (m && !fc.blacklist.has(m.fnNode) && !fnUsesThisOrSuper(m.fnNode)) {
+            out.push({ k: 'call', node, binding: m, hint, coerce: sub });
+            continue;
+          }
         }
       }
     }
@@ -207876,6 +208365,19 @@ function classifyDyn(fc, part, K) {
   part.sv = sv;
   if (K.tainted && isTaintSensitiveWhere(part.where)) return 'untrusted';
   if (HtmlTemplates.isPlainStatic(sv)) return 'plain';
+  const esc = matchHtmlEscaperCall(fc, part.node);
+  if (esc && part.where) {
+    if (part.where.w === 'data' && esc.covered.has('&') && esc.covered.has('<')) {
+      part.htmlEscaper = esc;
+      return 'plain';
+    }
+    if (part.where.w === 'attr' &&
+        ((part.where.quoted === '"' && esc.covered.has('"')) ||
+         (part.where.quoted === "'" && esc.covered.has("'")))) {
+      part.htmlEscaper = esc;
+      return 'plain';
+    }
+  }
   if (K.tainted) return 'untrusted';
   return 'markup';
 }
@@ -208837,7 +209339,7 @@ function twinFor(fc, binding, tainted, mode) {
     };
     // Where can the twin be declared? Right after the statement that
     // declares the helper, in the same statement list.
-    let stmt = fn;
+    let stmt = binding.declStmtRoot || fn;
     for (;;) {
       const l = fc.scopes.link(stmt);
       const p = l && l.parent;
@@ -209021,20 +209523,46 @@ function createEmitter(fc, opts) {
   };
 }
 
+function htmlEscaperArgSource(fc, esc) {
+  const raw = fc.text(esc.arg);
+  if (esc.coercion === 'nullishEmpty') {
+    const inner = exprNeedsParens(esc.arg) ? '(' + raw + ')' : raw;
+    return '(' + inner + ' ?? "")';
+  }
+  if (esc.coercion === 'falsyEmpty') {
+    const inner = exprNeedsParens(esc.arg) ? '(' + raw + ')' : raw;
+    return '(' + inner + ' || "")';
+  }
+  return raw;
+}
+
+function partExprNeedsParens(part) {
+  if (part.htmlEscaper) {
+    if (part.htmlEscaper.coercion === 'nullishEmpty' || part.htmlEscaper.coercion === 'falsyEmpty') {
+      return false;
+    }
+    return exprNeedsParens(part.htmlEscaper.arg);
+  }
+  return exprNeedsParens(part.node);
+}
+
 function partSource(E, part) {
-  if (part.pre) return part.pre;
+  if (part.pre) {
+    return part.htmlEscaper ? (E.fc.helper('attr') + '(' + part.pre + ')') : part.pre;
+  }
   if (part.tempOf) return part.tempOf.tempName;
+  if (part.htmlEscaper) return htmlEscaperArgSource(E.fc, part.htmlEscaper);
   return E.fc.text(part.node);
 }
 
 // JS expression for a string made of literal and dynamic pieces.
 function mixedValueExpr(E, tpl, parts, wrap) {
-  const fc = E.fc;
   const bits = parts.map((p) => {
     if (p.lit !== undefined) return { lit: true, text: JSON.stringify(p.lit) };
     const part = tpl.dyn[p.dyn];
     let src = partSource(E, part);
     let joinCoerced = false;
+    let addedParens = false;
     if (part.coerce === 'join' && !part.pre && !nonNullProven(part)) {
       const t = part.tempOf ? src : E.temp('__t');
       if (!part.tempOf) E.push('const ' + t + ' = ' + src + ';');
@@ -209045,12 +209573,12 @@ function mixedValueExpr(E, tpl, parts, wrap) {
     else if (joinCoerced) { /* already string-coerced and parenthesized */ }
     else if (part.hint === 'tostring' && parts.length > 1 && !part.pre) src = 'String(' + src + ')';
     else if (part.hint === 'string' && parts.length > 1) src = '`${' + src + '}`';
-    else if (!part.tempOf && exprNeedsParens(part.node)) src = '(' + src + ')';
-    return { lit: false, text: src, part, joinCoerced };
+    else if (!part.tempOf && !part.pre && partExprNeedsParens(part)) { src = '(' + src + ')'; addedParens = true; }
+    return { lit: false, text: src, part, joinCoerced, addedParens };
   });
   if (bits.length === 1) {
-    if (!bits[0].lit && !wrap && !bits[0].joinCoerced && !bits[0].part.tempOf && bits[0].text[0] === '(') {
-      return fc.text(bits[0].part.node);
+    if (!bits[0].lit && bits[0].addedParens) {
+      return partSource(E, bits[0].part);
     }
     return bits[0].text;
   }
@@ -209244,7 +209772,7 @@ function emitAttr(E, tpl, v, el, attr) {
     if (part.cls === 'markup') return fc.helper('attr') + '(' + src + ')';
     if (joinCoerced || attr.parts.length === 1) return src;
     if (part.hint === 'string') return '`${' + src + '}`';
-    return (!part.tempOf && !part.pre && exprNeedsParens(part.node)) ? '(' + src + ')' : src;
+    return (!part.tempOf && !part.pre && partExprNeedsParens(part)) ? '(' + src + ')' : src;
   };
   const valueExpr = mixedValueExpr(E, tpl, attr.parts, wrap);
   if (name === 'style') {
@@ -209280,6 +209808,12 @@ function emitAttr(E, tpl, v, el, attr) {
 }
 
 function nonNullProven(part) {
+  if (part && part.htmlEscaper &&
+      (part.htmlEscaper.coercion === 'nullishEmpty' ||
+       part.htmlEscaper.coercion === 'falsyEmpty' ||
+       part.htmlEscaper.coercion === 'string')) {
+    return true;
+  }
   const sv = part.sv;
   if (!sv) return false;
   if (sv.values) return sv.values.every(x => x !== null && x !== undefined);
@@ -209311,7 +209845,7 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
             continue;
           }
           const t = E.temp('__t');
-          E.push('const ' + t + ' = ' + fc.text(part.node) + ';');
+          E.push('const ' + t + ' = ' + partSource(E, part) + ';');
           E.push(P + '.appendChild(document.createTextNode(' + t +
             (part.coerce === 'join' ? ' == null' : ' === null') + ' ? "" : ' + t + '));');
           continue;
@@ -209523,7 +210057,9 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
   }
   if (part.k === 'loop') {
     const arr = fc.text(part.array);
-    const recv = parenthesizeForSlot(part.array, arr, 'member');
+    const recv = part.isArrayFrom
+      ? ('Array.from(' + arr + ')')
+      : parenthesizeForSlot(part.array, arr, 'member');
     const body = sub.body;
     const sepTpl = sub.sepTpl || null;
     const sepFlag = sepTpl ? E.temp('__s') : null;
@@ -209537,16 +210073,31 @@ function emitSlot(E, tpl, index, P, isRoot, ctxExpr) {
       targetE.push('} else { ' + sepFlag + ' = true; }');
     };
     if (part.helper) {
-      const a = E.temp('__a');
-      if (!sepFlag) {
-        E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+      if (part.isArrayFrom) {
+        const v = E.temp('__v');
+        const i = E.temp('__i');
+        if (!sepFlag) {
+          E.push(recv + '.forEach((' + v + ', ' + i + ') => { ' + P + '.appendChild(' + body.name + '(' + v + ', ' + i + ')); });');
+        } else {
+          E.push(recv + '.forEach((' + v + ', ' + i + ') => {');
+          E.depth++;
+          emitSepGuard(E);
+          E.push(P + '.appendChild(' + body.name + '(' + v + ', ' + i + '));');
+          E.depth--;
+          E.push('});');
+        }
       } else {
-        E.push(recv + '.forEach((...' + a + ') => {');
-        E.depth++;
-        emitSepGuard(E);
-        E.push(P + '.appendChild(' + body.name + '(...' + a + '));');
-        E.depth--;
-        E.push('});');
+        const a = E.temp('__a');
+        if (!sepFlag) {
+          E.push(recv + '.forEach((...' + a + ') => { ' + P + '.appendChild(' + body.name + '(...' + a + ')); });');
+        } else {
+          E.push(recv + '.forEach((...' + a + ') => {');
+          E.depth++;
+          emitSepGuard(E);
+          E.push(P + '.appendChild(' + body.name + '(...' + a + '));');
+          E.depth--;
+          E.push('});');
+        }
       }
       return;
     }
@@ -210817,7 +211368,7 @@ function twinInsertions(fc, allReplacements) {
       if (twin.state !== 'done' || !twin.used) continue;
       const E = createEmitter(fc, { rootCtx: null, siteNode: fn, sinkName: 'helper ' + twin.binding.name });
       const info = {
-        keepHead: true,
+        keepHead: !twin.binding.isShorthandMethod,
         exprTpl: twin.exprTpl,
         returns: twin.returns,
         returnTail: 'return ' + F + ';',
@@ -210920,7 +211471,7 @@ function lineStartsOf(source) {
 
 const URL_ATTRS = new Set([
   'href', 'src', 'action', 'formaction', 'data', 'xlink:href',
-  'srcset', 'poster', 'ping', 'background',
+  'srcset', 'imagesrcset', 'poster', 'ping', 'background',
 ]);
 
 function normalizeAttrName(raw) {
@@ -211022,6 +211573,13 @@ const JSA_HTML_ALLOWED_TAGS =
 const JSA_HTML_ALLOWED_TAG_SET = Object.freeze(new Set(JSA_HTML_ALLOWED_TAGS.split(' ')));
 const JSA_HTML_GLOBAL_ATTRS =
   'class title lang dir role hidden tabindex translate spellcheck draggable';
+const JSA_SVG_ALLOWED_ATTRS =
+  'viewbox width height x y x1 y1 x2 y2 cx cy r rx ry d points transform ' +
+  'fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linecap ' +
+  'stroke-linejoin stroke-dasharray stroke-dashoffset opacity preserveaspectratio ' +
+  'clip-path clip-rule mask marker-start marker-mid marker-end offset stop-color ' +
+  'stop-opacity gradientunits gradienttransform patternunits spreadmethod ' +
+  'text-anchor dominant-baseline font-family font-size font-weight letter-spacing href';
 
 function isAllowedStaticUrl(val) {
   const norm = normalizeUrlSchemeCandidate(val);
@@ -211036,11 +211594,11 @@ function isDangerousStaticUrl(val) {
 }
 
 // Attribute-aware static URL safety check: handles multi-URL attributes
-// (`srcset` via WHATWG candidate splitting, `ping` via ASCII-whitespace tokens)
-// alongside single-URL attributes (`href`, `src`, `poster`, `background`, ...).
+// (`srcset` / `imagesrcset` via WHATWG candidate splitting, `ping` via
+// ASCII-whitespace tokens) alongside single-URL attributes.
 function isDangerousStaticAttrUrl(attrName, val) {
   const lower = String(attrName || '').toLowerCase();
-  if (lower === 'srcset') {
+  if (lower === 'srcset' || lower === 'imagesrcset') {
     const urls = html.parseSrcsetUrls(val);
     return urls.some(u => isDangerousStaticUrl(u));
   }
@@ -211354,22 +211912,68 @@ const RUNTIME_HELPERS = {
       'console.warn("[dom-convert] write() outside of <body> parsing: content appended to <body>");' +
       'if(d.body)d.body.appendChild(f);else if(d.addEventListener)d.addEventListener("DOMContentLoaded",function(){if(d.body)d.body.appendChild(f)},{once:true})}',
   },
-  // Runtime guard for setAttribute / setAttributeNS when the attribute name is
-  // dynamic (e.g. disjunct/oneOf like `cond ? "onclick" : "title"`).
+  // Strict allowlist runtime guard for setAttribute / setAttributeNS when the
+  // attribute name is dynamic (e.g. `cond ? "onclick" : "title"`). Permits
+  // only allowlisted HTML global/per-tag attributes, aria-*/data-*, safe SVG
+  // presentation/geometry attributes, safe CSSOM style declarations (when
+  // untainted), and validated URLs (forcing same-origin http(s): on active-code
+  // elements like script/base/object/embed). Blocks id, name, is, on*, srcdoc,
+  // meta http-equiv, SVG animation targets, raw cssText, and unlisted attrs.
   setAttr: {
     base: '__jsaSetAttr',
     code: 'function %NAME%(e,ns,a,v,isNs,ug,bs){' +
-      'var s=String(a),l=s.toLowerCase(),k=isNs&&l.indexOf(":")>=0?l.slice(l.indexOf(":")+1):l,' +
-      'tn=e&&e.localName?String(e.localName).toLowerCase():"";' +
-      'if(k.slice(0,2)==="on"||k==="srcdoc")return;' +
-      'if(tn==="animate"||tn==="set"||tn==="animatetransform"){' +
-      'if(k==="attributename"&&/^\\s*(?:xlink:)?href\\s*$/i.test(String(v)))return;' +
-      'if((k==="to"||k==="values"||k==="from")&&/^\\s*(?:xlink:)?href\\s*$/i.test(String((e.getAttribute&&(e.getAttribute("attributeName")||e.getAttribute("attributename")))||"")))return}' +
-      'if(k==="style"){if(bs)return;if(e&&e.style)e.style.cssText=String(v);return}' +
-      'if(k==="href"||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||l==="xlink:href"||(l.indexOf(":")>=0&&l.slice(l.indexOf(":")+1)==="href")){' +
+      'if(!e)return;' +
+      'var s=String(a),l=s.toLowerCase(),ci0=l.indexOf(":"),k=isNs&&ci0>=0?l.slice(ci0+1):l,' +
+      'tn=String(e.localName||e.tagName||"").toLowerCase(),ens=e.namespaceURI||"";' +
+      'if(tn==="animate"||tn==="set"||tn==="animatetransform"||tn==="discard")return;' +
+      'if(k==="style"){if(bs||!e.style||!e.style.setProperty)return;' +
+      'var dp=String(v).split(";"),di,sc,pk,pv,imp;' +
+      'for(di=0;di<dp.length;di++){sc=dp[di].indexOf(":");if(sc<0)continue;' +
+      'pk=dp[di].slice(0,sc).trim();pv=dp[di].slice(sc+1).trim();' +
+      'imp=/!\\s*important\\s*$/i.test(pv);if(imp)pv=pv.replace(/!\\s*important\\s*$/i,"").trim();' +
+      'pk=pk.slice(0,2)==="--"?pk:pk.toLowerCase();' +
+      'if(/^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/.test(pk)&&/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(pv))e.style.setProperty(pk,pv,imp?"important":"")}' +
+      'return}' +
+      'function mk(x){var m=Object.create(null),r=x.split(" "),i;for(i=0;i<r.length;i++)m[r[i]]=1;return m}' +
+      'var GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
+      'SVGATTR=mk("' + JSA_SVG_ALLOWED_ATTRS + '"),' +
+      'GENURL=mk("href src action formaction poster srcset imagesrcset ping cite"),' +
+      'TATTR={a:mk("href target rel download hreflang type ping referrerpolicy"),' +
+      'area:mk("href target rel download hreflang type ping referrerpolicy alt coords shape"),' +
+      'img:mk("src srcset sizes alt width height loading decoding crossorigin referrerpolicy"),' +
+      'link:mk("href rel as type media sizes imagesrcset imagesizes crossorigin referrerpolicy"),' +
+      'source:mk("src srcset sizes type media width height"),' +
+      'video:mk("src poster controls loop muted preload width height playsinline crossorigin"),' +
+      'audio:mk("src controls loop muted preload crossorigin"),' +
+      'track:mk("src kind srclang label default"),' +
+      'iframe:mk("src width height loading referrerpolicy allow sandbox"),' +
+      'script:mk("src type async defer crossorigin referrerpolicy nomodule integrity"),' +
+      'base:mk("href target"),object:mk("data type width height"),embed:mk("src type width height"),' +
+      'form:mk("action method enctype target novalidate autocomplete rel"),' +
+      'input:mk("type value placeholder disabled readonly required checked multiple min max step pattern maxlength minlength size autocomplete autofocus list formaction formmethod formtarget alt src width height accept"),' +
+      'button:mk("type value disabled formaction formmethod formtarget autofocus"),' +
+      'select:mk("disabled multiple required size autocomplete autofocus"),' +
+      'option:mk("value disabled selected label"),optgroup:mk("disabled label"),' +
+      'textarea:mk("rows cols placeholder disabled readonly required maxlength minlength wrap autocomplete autofocus"),' +
+      'label:mk("for"),fieldset:mk("disabled"),progress:mk("value max"),meter:mk("value min max low high optimum"),' +
+      'td:mk("colspan rowspan headers scope abbr background"),th:mk("colspan rowspan headers scope abbr background"),' +
+      'table:mk("background"),body:mk("background"),col:mk("span"),colgroup:mk("span"),' +
+      'ol:mk("start reversed type"),li:mk("value"),blockquote:mk("cite"),q:mk("cite"),' +
+      'del:mk("cite datetime"),ins:mk("cite datetime"),time:mk("datetime"),data:mk("value"),' +
+      'details:mk("open"),dialog:mk("open"),canvas:mk("width height")};' +
+      'var isAriaData=/^(?:aria-[a-z0-9-]+|data-[a-z0-9_-]+)$/.test(k),ok=false;' +
+      'if(ens==="http://www.w3.org/2000/svg"){ok=!!(GATTR[k]||SVGATTR[k]||l==="xlink:href"||isAriaData)}' +
+      'else if(ens&&ens!=="http://www.w3.org/1999/xhtml"){ok=!!(GATTR[k]||isAriaData)}' +
+      'else{var ta=tn?(Object.prototype.hasOwnProperty.call(TATTR,tn)?TATTR[tn]:null):GENURL;ok=!!(GATTR[k]||(ta&&ta[k])||isAriaData)}' +
+      'if(!ok)return;' +
+      'var isHref=k==="href"||l==="xlink:href"||(ci0>=0&&l.slice(ci0+1)==="href");' +
+      'if((tn==="script"&&(k==="src"||isHref))||(tn==="base"&&isHref)||(tn==="object"&&k==="data")||(tn==="embed"&&k==="src")){' +
+      'var sv=String(v);try{var u=new URL(sv,location.href);if(u.origin!==location.origin||location.origin==="null"||(u.protocol!=="https:"&&u.protocol!=="http:"))return}catch(ex){return}}' +
+      'if(isHref||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||k==="cite"){' +
       'v=ug(v);if(v===undefined)return}' +
       'else if(k==="ping"){var ps=String(v).split(/[\\t\\n\\f\\r ]+/),pi;for(pi=0;pi<ps.length;pi++)if(ps[pi]&&ug(ps[pi])===undefined)return}' +
-      'else if(k==="srcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
+      'else if(k==="srcset"||k==="imagesrcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
+      'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))return;' +
       'if(isNs)e.setAttributeNS(ns,s,v);else e.setAttribute(s,v)}',
   },
   // Scope chain of an inline event handler: element, form owner, document.
@@ -212012,7 +212616,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
             sinkProp === 'src' || sinkProp === 'href' ||
             sinkProp === 'action' || sinkProp === 'formaction' ||
             sinkProp === 'formAction' || sinkProp === 'data' ||
-            sinkProp === 'srcset' || sinkProp === 'poster' ||
+            sinkProp === 'srcset' || sinkProp === 'imagesrcset' ||
+            sinkProp === 'imageSrcset' || sinkProp === 'poster' ||
             sinkProp === 'ping' || sinkProp === 'background' || isAnySetAttr
           ));
         const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;

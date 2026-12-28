@@ -295,6 +295,7 @@ function createInitialTrace(files, activeSolver, contextUrl) {
       scripts: [],
       stylesheets: [],
       hasInlineScript: false,
+      hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
       hasJavascriptUrl: false,

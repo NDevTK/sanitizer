@@ -657,6 +657,7 @@ function collectDynamicHtmlWriteResources(trace) {
       directives: [],
       cssTexts: [],
       hasInlineScript: false,
+      hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
       hasJavascriptUrl: false,
@@ -668,6 +669,7 @@ function collectDynamicHtmlWriteResources(trace) {
       sourceLabel,
     });
     if (tmpHr.hasInlineScript) hr.hasInlineScript = true;
+    if (tmpHr.hasSpeculationRules) hr.hasSpeculationRules = true;
     if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
     if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
     if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
@@ -739,6 +741,7 @@ function collectDynamicHtmlWriteResources(trace) {
     const tmpHr = {
       directives: [],
       cssTexts: [],
+      hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
       hasJavascriptUrl: false,
@@ -750,6 +753,7 @@ function collectDynamicHtmlWriteResources(trace) {
       siteOverride: site || null,
       sourceLabel,
     });
+    if (tmpHr.hasSpeculationRules) hr.hasSpeculationRules = true;
     if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
     if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
     if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
