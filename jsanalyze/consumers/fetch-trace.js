@@ -1099,13 +1099,32 @@ function parseStringBodyFields(body, bodyValue, headers) {
       } else {
         const fExpr = V.formulaExpr(bv);
         const fPat = fExpr ? SMT.extractConcatPattern(fExpr) : null;
-        if (fPat && Array.isArray(fPat.parts) && fPat.parts.length > 0) {
-          for (let pi = 0; pi < fPat.parts.length; pi++) {
-            combined += typeof fPat.parts[pi] === 'string' ? fPat.parts[pi] : dynTag;
-          }
+        if (typeof fPat === 'string' && fPat) {
+          combined = fPat.replace(/<\*>/g, dynTag);
         }
       }
-      if (!combined || combined.indexOf('=') < 0) continue;
+      if (!combined) continue;
+      const cTrim = combined.trim();
+      if (cTrim.startsWith('{') && cTrim.indexOf(':') > 0) {
+        // Extract top-level `"key": value` entries from a dynamic JSON-like
+        // body pattern (e.g. `JSON.stringify({ a: dyn, b: 1 })` →
+        // `{"a":"<dynamic>","b":1}`) without mutating concrete JSON parsing.
+        const jsonPairRe = /"([^"\\]+)"\s*:\s*("(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|<tainted:[^>]+>|<dynamic>)/g;
+        let jm;
+        let matchedJson = false;
+        while ((jm = jsonPairRe.exec(cTrim)) !== null) {
+          const jk = jm[1];
+          let jv = jm[2];
+          if (jv.length >= 2 && jv[0] === '"' && jv[jv.length - 1] === '"') {
+            jv = jv.slice(1, -1);
+          }
+          if (jk in out) out[jk] = mergeDistinctParts(out[jk], jv, ' | ');
+          else out[jk] = jv;
+          matchedJson = true;
+        }
+        if (matchedJson) continue;
+      }
+      if (combined.indexOf('=') < 0) continue;
       const parts = combined.split('&');
       for (let pi = 0; pi < parts.length; pi++) {
         const part = parts[pi];

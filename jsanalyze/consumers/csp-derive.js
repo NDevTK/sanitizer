@@ -1003,22 +1003,29 @@ function fromTrace(trace, options) {
   }
 
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
-    const t = targetType || '';
     const rawAttr = String(attrName || '').toLowerCase();
     const colonIdx = rawAttr.indexOf(':');
     const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
     const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
       nsUri === 'http://www.w3.org/1999/xlink';
-    const isGenericEl = t === '' || t === 'HTMLElement' || t === 'Element';
 
-    if (attr === 'src') {
-      if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts, () => sameOriginDirectives.add('frame-src'));
-      else if (/Img|Image|Input/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
-      else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site, originOpts);
-      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
-      return;
+    // Collect all concrete element types across `target` variants alongside
+    // `targetType` so a disjunctive receiver (e.g. `HTMLElement | SVGUseElement`)
+    // never hides a specific resource-loading element behind generic `HTMLElement`.
+    const types = [];
+    const seenTypes = new Set();
+    const pushType = (tn) => {
+      if (typeof tn === 'string' && tn && !seenTypes.has(tn)) {
+        seenTypes.add(tn);
+        types.push(tn);
+      }
+    };
+    pushType(targetType);
+    if (target) {
+      for (const tn of V.typeNames(target)) pushType(tn);
     }
+    if (types.length === 0) types.push('');
+
     if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
       return;
@@ -1027,27 +1034,44 @@ function fromTrace(trace, options) {
       addPingValue(val, site);
       return;
     }
-    if (attr === 'href') {
-      if (/Link/i.test(t)) routeLinkHref(val, site, target);
-      else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site, baseUriOriginOpts);
-      else if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (isXlink || /Img|Image|Use/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
-      return;
-    }
-    if (attr === 'data' && /Object/i.test(t)) {
-      addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
-      return;
-    }
-    if ((attr === 'action' || attr === 'formaction') && (isGenericEl || /Form|Input|Button/i.test(t))) {
-      addOrigins(val, formAction, sources['form-action'], site, originOpts);
-      return;
-    }
-    if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
-      addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
-      return;
-    }
-    if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
-      needsUnsafeInlineScript = true;
+
+    const routedDirs = new Set();
+    const routeOnce = (dir, set, list, opts, onSame) => {
+      if (routedDirs.has(dir)) return;
+      routedDirs.add(dir);
+      addOrigins(val, set, list, site, opts, onSame);
+    };
+    let routedLink = false;
+
+    for (let ti = 0; ti < types.length; ti++) {
+      const t = types[ti];
+      const isGenericEl = t === '' || t === 'HTMLElement' || t === 'Element';
+
+      if (attr === 'src') {
+        if (/Script/i.test(t)) routeOnce('script-src', scriptSrc, sources['script-src'], originOpts);
+        else if (/Iframe|Frame/i.test(t)) routeOnce('frame-src', frameSrc, sources['frame-src'], originOpts, () => sameOriginDirectives.add('frame-src'));
+        else if (/Img|Image|Input/i.test(t)) routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+        else if (/Video|Audio|Media|Source|Track/i.test(t)) routeOnce('media-src', mediaSrc, sources['media-src'], originOpts);
+        else if (/Embed/i.test(t)) routeOnce('object-src', objectSrc, sources['object-src'], originOpts, () => sameOriginDirectives.add('object-src'));
+      } else if (attr === 'href') {
+        if (/Link/i.test(t)) {
+          if (!routedLink) { routedLink = true; routeLinkHref(val, site, target); }
+        } else if (/Base/i.test(t)) {
+          routeOnce('base-uri', baseUri, sources['base-uri'], baseUriOriginOpts);
+        } else if (/Script/i.test(t)) {
+          routeOnce('script-src', scriptSrc, sources['script-src'], originOpts);
+        } else if (isXlink || /Img|Image|Use/i.test(t)) {
+          routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+        }
+      } else if (attr === 'data' && /Object/i.test(t)) {
+        routeOnce('object-src', objectSrc, sources['object-src'], originOpts, () => sameOriginDirectives.add('object-src'));
+      } else if ((attr === 'action' || attr === 'formaction') && (isGenericEl || /Form|Input|Button/i.test(t))) {
+        routeOnce('form-action', formAction, sources['form-action'], originOpts);
+      } else if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
+        routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+      } else if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
+        needsUnsafeInlineScript = true;
+      }
     }
   }
 
@@ -1069,17 +1093,24 @@ function fromTrace(trace, options) {
         }
       };
       if (eff.urlArray) {
-        let sawConcreteArr = false;
+        let sawArrElem = false;
         for (const av of V.variants(arg)) {
-          const props = av && av.kind === V.KINDS.OBJECT ? V.props(av) : null;
-          if (!props) continue;
-          const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
-          if (idxs.length > 0) {
-            sawConcreteArr = true;
-            for (let ei = 0; ei < idxs.length; ei++) addNetVal(props[String(idxs[ei])]);
+          if (!av || av.kind !== V.KINDS.OBJECT) continue;
+          const props = V.props(av);
+          if (props) {
+            const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
+            if (idxs.length > 0) {
+              sawArrElem = true;
+              for (let ei = 0; ei < idxs.length; ei++) addNetVal(props[String(idxs[ei])]);
+            }
+          }
+          const widenedElem = V.anyElement(av);
+          if (widenedElem) {
+            sawArrElem = true;
+            addNetVal(widenedElem);
           }
         }
-        if (!sawConcreteArr && arg) {
+        if (!sawArrElem && arg) {
           connectSrc.add('*');
           sources['connect-src'].push({ origin: '*', site: c.site, source: 'cache.addAll.dynamic', labels: V.labels(arg) });
         }

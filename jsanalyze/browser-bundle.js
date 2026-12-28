@@ -4606,7 +4606,7 @@ const BROWSER_PATCH = {
           effect: { kind: 'dom-element-create', tagArg: 0 },
         },
         createElementNS: {
-          returnType: { fromArg: 1, map: { use: 'SVGUseElement' }, default: 'HTMLElement' },
+          returnType: { fromArg: 1, map: { use: 'SVGUseElement', image: 'SVGImageElement' }, default: 'HTMLElement' },
           effect: { kind: 'dom-element-create', tagArg: 1 },
         },
         createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
@@ -6202,6 +6202,12 @@ const BROWSER_PATCH = {
       },
     },
     SVGUseElement: {
+      extends: 'Element',
+      props: {
+        href: { readType: 'String' },
+      },
+    },
+    SVGImageElement: {
       extends: 'Element',
       props: {
         href: { readType: 'String' },
@@ -27297,6 +27303,29 @@ function blobContent(v) {
 }
 
 /**
+ * Extract the projected widened element summary (`anyElement`) of an Array
+ * call-argument snapshot (populated when an array has widened or computed
+ * index writes). Returns a single `Value`, a flat disjunct across variants,
+ * or `null`.
+ * @param {object | null | undefined} v
+ * @returns {object | null}
+ */
+function anyElement(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const found = [];
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur && cur.kind === KINDS.OBJECT && cur.anyElement != null) {
+      found.push(cur.anyElement);
+    }
+  }
+  if (found.length === 0) return null;
+  if (found.length === 1) return found[0];
+  return Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(found) });
+}
+
+/**
  * Read a named own-property snapshot (`name`) across `object` variants of `v`.
  * Returns a single `Value` if one object variant defines `name`, a flat
  * `{ kind: 'disjunct', variants }` if multiple variants define it, or `null`
@@ -27506,6 +27535,10 @@ function projectValue(v) {
           !memo.has(cur.blobContent) && !visiting.has(cur.blobContent)) {
         stack.push({ node: cur.blobContent, phase: 0 });
       }
+      if (cur.anyElement && typeof cur.anyElement === 'object' &&
+          !memo.has(cur.anyElement) && !visiting.has(cur.anyElement)) {
+        stack.push({ node: cur.anyElement, phase: 0 });
+      }
       continue;
     }
 
@@ -27583,6 +27616,11 @@ function projectValue(v) {
       const proj = memo.get(cur.blobContent);
       if (proj !== cur.blobContent) { nextBlob = proj; changed = true; }
     }
+    let nextAnyElem = cur.anyElement;
+    if (cur.anyElement && typeof cur.anyElement === 'object' && memo.has(cur.anyElement)) {
+      const proj = memo.get(cur.anyElement);
+      if (proj !== cur.anyElement) { nextAnyElem = proj; changed = true; }
+    }
 
     if (!changed) {
       memo.set(cur, cur);
@@ -27597,6 +27635,7 @@ function projectValue(v) {
         else if (k === 'resolutionValue') out[k] = nextRes;
         else if (k === 'rejectionValue') out[k] = nextRej;
         else if (k === 'blobContent') out[k] = nextBlob;
+        else if (k === 'anyElement') out[k] = nextAnyElem;
         else out[k] = cur[k];
       }
       memo.set(cur, Object.freeze(out));
@@ -27623,6 +27662,7 @@ module.exports = Object.freeze({
   hasNoCssResources,
   entries,
   blobContent,
+  anyElement,
   prop,
   props,
   isAlwaysCallable,
@@ -102930,13 +102970,30 @@ function createSelectors(deps) {
     return branch.slice(lastBreak + 1).trim();
   }
 
+  // Look up a CSS tag selector across both HTML (`db.tagMap`) and namespaced
+  // SVG/XML elements (`Document.createElementNS.returnType.map`), since CSS
+  // type selectors match elements across namespaces (e.g. `svg use`, `svg image`).
+  function lookupSelectorTagType(db, tag) {
+    if (!db || !tag) return null;
+    if (db.tagMap && Object.prototype.hasOwnProperty.call(db.tagMap, tag)) {
+      return db.tagMap[tag];
+    }
+    const ceNS = db.types && db.types.Document && db.types.Document.methods &&
+      db.types.Document.methods.createElementNS;
+    const nsMap = ceNS && ceNS.returnType && ceNS.returnType.map;
+    if (nsMap && Object.prototype.hasOwnProperty.call(nsMap, tag)) {
+      return nsMap[tag];
+    }
+    return null;
+  }
+
   // Resolve a static CSS selector string to the TypeDB element type
   function resolveDomIndexTagSet(db, tagSet) {
     if (!db || !db.tagMap || !tagSet || tagSet.size === 0) return [];
     const types = [];
     const seen = new Set();
     for (const tag of tagSet) {
-      const mapped = db.tagMap[tag];
+      const mapped = lookupSelectorTagType(db, tag);
       const t = (mapped && dbType(db, mapped)) ? mapped : 'HTMLElement';
       if (!seen.has(t)) {
         seen.add(t);
@@ -102992,7 +103049,7 @@ function createSelectors(deps) {
       // Optional XML namespace prefix (`svg|a`, `*|a`) followed by tag.
       const m = /^(?:(?:[a-zA-Z0-9_-]+|\*)?\|)?([a-zA-Z][a-zA-Z0-9-]*)/.exec(compound);
       if (m) {
-        const mapped = db.tagMap[m[1].toLowerCase()];
+        const mapped = lookupSelectorTagType(db, m[1].toLowerCase());
         if (mapped && dbType(db, mapped)) {
           if (!seenTypes.has(mapped)) {
             seenTypes.add(mapped);
@@ -170878,7 +170935,16 @@ function createCallSites(deps) {
           if (active.has(val.objId)) { fr.deliver(val); continue; }
           const cell = D.overlayGet(state.heap, val.objId);
           const blobContentVal = (cell && cell.kind === 'Blob') ? D.cellMeta(cell, 'blobContent') : null;
-          if (!cell || (!cell.fields && !cell.entries && !blobContentVal)) { fr.deliver(val); continue; }
+          let anyElementVal = null;
+          if (cell && cell.kind === 'Array') {
+            const mAny = D.cellMeta(cell, 'any');
+            const mCW = D.cellMeta(cell, 'computedWrite');
+            if (mAny && mAny.kind !== D.V.BOTTOM) anyElementVal = mAny;
+            if (mCW && mCW.kind !== D.V.BOTTOM) {
+              anyElementVal = anyElementVal ? D.join(anyElementVal, mCW) : mCW;
+            }
+          }
+          if (!cell || (!cell.fields && !cell.entries && !blobContentVal && !anyElementVal)) { fr.deliver(val); continue; }
           active.add(val.objId);
           const isPairKind = cell.kind === 'Headers' || cell.kind === 'FormData' || cell.kind === 'URLSearchParams';
           const fieldKeys = cell.fields ? Object.keys(cell.fields) : [];
@@ -170891,9 +170957,17 @@ function createCallSites(deps) {
             props,
             entries,
             blobContent: null,
+            anyElement: null,
             deliver: fr.deliver,
           };
           stack.push(finishFrame);
+          if (anyElementVal) {
+            stack.push({
+              kind: 'eval',
+              val: anyElementVal,
+              deliver: (snappedVal) => { finishFrame.anyElement = snappedVal; },
+            });
+          }
           if (blobContentVal) {
             stack.push({
               kind: 'eval',
@@ -170949,6 +171023,7 @@ function createCallSites(deps) {
         const extra = { props: Object.freeze(fr.props) };
         if (fr.entries) extra.entries = Object.freeze(fr.entries);
         if (fr.blobContent) extra.blobContent = fr.blobContent;
+        if (fr.anyElement) extra.anyElement = fr.anyElement;
         const out = Object.freeze(Object.assign({}, fr.val, extra));
         cache.set(fr.val.objId, out);
         fr.deliver(out);
@@ -170999,7 +171074,7 @@ function createCallSites(deps) {
         };
         if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
           const joined = D.join(a, b);
-          if (a.props || b.props || a.entries || b.entries || a.blobContent || b.blobContent) {
+          if (a.props || b.props || a.entries || b.entries || a.blobContent || b.blobContent || a.anyElement || b.anyElement) {
             const mergedProps = Object.create(null);
             if (a.props) {
               for (const k in a.props) mergedProps[k] = a.props[k];
@@ -171050,9 +171125,19 @@ function createCallSites(deps) {
               entrySlots,
               blobContent: (a.blobContent && !b.blobContent) ? a.blobContent
                 : ((!a.blobContent && b.blobContent) ? b.blobContent : null),
+              anyElement: (a.anyElement && !b.anyElement) ? a.anyElement
+                : ((!a.anyElement && b.anyElement) ? b.anyElement : null),
               deliver: deliverCached,
             };
             stack.push(finishFrame);
+            if (a.anyElement && b.anyElement) {
+              stack.push({
+                kind: 'join',
+                a: a.anyElement,
+                b: b.anyElement,
+                deliver: (v) => { finishFrame.anyElement = v; },
+              });
+            }
             if (a.blobContent && b.blobContent) {
               stack.push({
                 kind: 'join',
@@ -171091,7 +171176,7 @@ function createCallSites(deps) {
           const nonObj = [];
           for (let i = 0; i < aVars.length + bVars.length; i++) {
             const v = i < aVars.length ? aVars[i] : bVars[i - aVars.length];
-            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries || v.blobContent)) {
+            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries || v.blobContent || v.anyElement)) {
               let g = groups.get(v.objId);
               if (!g) { g = []; groups.set(v.objId, g); }
               g.push(v);
@@ -171157,6 +171242,7 @@ function createCallSites(deps) {
           extra.entries = Object.freeze(mergedEntries);
         }
         if (fr.blobContent) extra.blobContent = fr.blobContent;
+        if (fr.anyElement) extra.anyElement = fr.anyElement;
         fr.deliver(Object.freeze(Object.assign({}, fr.joined, extra)));
       } else if (fr.kind === 'disj_finish') {
         const nonObjJoined = fr.nonObj.length > 0 ? D.joinMany(fr.nonObj) : null;
@@ -189985,22 +190071,29 @@ function fromTrace(trace, options) {
   }
 
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
-    const t = targetType || '';
     const rawAttr = String(attrName || '').toLowerCase();
     const colonIdx = rawAttr.indexOf(':');
     const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
     const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
       nsUri === 'http://www.w3.org/1999/xlink';
-    const isGenericEl = t === '' || t === 'HTMLElement' || t === 'Element';
 
-    if (attr === 'src') {
-      if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (/Iframe|Frame/i.test(t)) addOrigins(val, frameSrc, sources['frame-src'], site, originOpts, () => sameOriginDirectives.add('frame-src'));
-      else if (/Img|Image|Input/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
-      else if (/Video|Audio|Media|Source|Track/i.test(t)) addOrigins(val, mediaSrc, sources['media-src'], site, originOpts);
-      else if (/Embed/i.test(t)) addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
-      return;
+    // Collect all concrete element types across `target` variants alongside
+    // `targetType` so a disjunctive receiver (e.g. `HTMLElement | SVGUseElement`)
+    // never hides a specific resource-loading element behind generic `HTMLElement`.
+    const types = [];
+    const seenTypes = new Set();
+    const pushType = (tn) => {
+      if (typeof tn === 'string' && tn && !seenTypes.has(tn)) {
+        seenTypes.add(tn);
+        types.push(tn);
+      }
+    };
+    pushType(targetType);
+    if (target) {
+      for (const tn of V.typeNames(target)) pushType(tn);
     }
+    if (types.length === 0) types.push('');
+
     if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
       return;
@@ -190009,27 +190102,44 @@ function fromTrace(trace, options) {
       addPingValue(val, site);
       return;
     }
-    if (attr === 'href') {
-      if (/Link/i.test(t)) routeLinkHref(val, site, target);
-      else if (/Base/i.test(t)) addOrigins(val, baseUri, sources['base-uri'], site, baseUriOriginOpts);
-      else if (/Script/i.test(t)) addOrigins(val, scriptSrc, sources['script-src'], site, originOpts);
-      else if (isXlink || /Img|Image|Use/i.test(t)) addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
-      return;
-    }
-    if (attr === 'data' && /Object/i.test(t)) {
-      addOrigins(val, objectSrc, sources['object-src'], site, originOpts, () => sameOriginDirectives.add('object-src'));
-      return;
-    }
-    if ((attr === 'action' || attr === 'formaction') && (isGenericEl || /Form|Input|Button/i.test(t))) {
-      addOrigins(val, formAction, sources['form-action'], site, originOpts);
-      return;
-    }
-    if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
-      addOrigins(val, imgSrc, sources['img-src'], site, originOpts);
-      return;
-    }
-    if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
-      needsUnsafeInlineScript = true;
+
+    const routedDirs = new Set();
+    const routeOnce = (dir, set, list, opts, onSame) => {
+      if (routedDirs.has(dir)) return;
+      routedDirs.add(dir);
+      addOrigins(val, set, list, site, opts, onSame);
+    };
+    let routedLink = false;
+
+    for (let ti = 0; ti < types.length; ti++) {
+      const t = types[ti];
+      const isGenericEl = t === '' || t === 'HTMLElement' || t === 'Element';
+
+      if (attr === 'src') {
+        if (/Script/i.test(t)) routeOnce('script-src', scriptSrc, sources['script-src'], originOpts);
+        else if (/Iframe|Frame/i.test(t)) routeOnce('frame-src', frameSrc, sources['frame-src'], originOpts, () => sameOriginDirectives.add('frame-src'));
+        else if (/Img|Image|Input/i.test(t)) routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+        else if (/Video|Audio|Media|Source|Track/i.test(t)) routeOnce('media-src', mediaSrc, sources['media-src'], originOpts);
+        else if (/Embed/i.test(t)) routeOnce('object-src', objectSrc, sources['object-src'], originOpts, () => sameOriginDirectives.add('object-src'));
+      } else if (attr === 'href') {
+        if (/Link/i.test(t)) {
+          if (!routedLink) { routedLink = true; routeLinkHref(val, site, target); }
+        } else if (/Base/i.test(t)) {
+          routeOnce('base-uri', baseUri, sources['base-uri'], baseUriOriginOpts);
+        } else if (/Script/i.test(t)) {
+          routeOnce('script-src', scriptSrc, sources['script-src'], originOpts);
+        } else if (isXlink || /Img|Image|Use/i.test(t)) {
+          routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+        }
+      } else if (attr === 'data' && /Object/i.test(t)) {
+        routeOnce('object-src', objectSrc, sources['object-src'], originOpts, () => sameOriginDirectives.add('object-src'));
+      } else if ((attr === 'action' || attr === 'formaction') && (isGenericEl || /Form|Input|Button/i.test(t))) {
+        routeOnce('form-action', formAction, sources['form-action'], originOpts);
+      } else if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
+        routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+      } else if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
+        needsUnsafeInlineScript = true;
+      }
     }
   }
 
@@ -190051,17 +190161,24 @@ function fromTrace(trace, options) {
         }
       };
       if (eff.urlArray) {
-        let sawConcreteArr = false;
+        let sawArrElem = false;
         for (const av of V.variants(arg)) {
-          const props = av && av.kind === V.KINDS.OBJECT ? V.props(av) : null;
-          if (!props) continue;
-          const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
-          if (idxs.length > 0) {
-            sawConcreteArr = true;
-            for (let ei = 0; ei < idxs.length; ei++) addNetVal(props[String(idxs[ei])]);
+          if (!av || av.kind !== V.KINDS.OBJECT) continue;
+          const props = V.props(av);
+          if (props) {
+            const idxs = Object.keys(props).filter(k => /^(?:0|[1-9]\d*)$/.test(k)).map(Number).sort((a, b) => a - b);
+            if (idxs.length > 0) {
+              sawArrElem = true;
+              for (let ei = 0; ei < idxs.length; ei++) addNetVal(props[String(idxs[ei])]);
+            }
+          }
+          const widenedElem = V.anyElement(av);
+          if (widenedElem) {
+            sawArrElem = true;
+            addNetVal(widenedElem);
           }
         }
-        if (!sawConcreteArr && arg) {
+        if (!sawArrElem && arg) {
           connectSrc.add('*');
           sources['connect-src'].push({ origin: '*', site: c.site, source: 'cache.addAll.dynamic', labels: V.labels(arg) });
         }
@@ -193100,13 +193217,32 @@ function parseStringBodyFields(body, bodyValue, headers) {
       } else {
         const fExpr = V.formulaExpr(bv);
         const fPat = fExpr ? SMT.extractConcatPattern(fExpr) : null;
-        if (fPat && Array.isArray(fPat.parts) && fPat.parts.length > 0) {
-          for (let pi = 0; pi < fPat.parts.length; pi++) {
-            combined += typeof fPat.parts[pi] === 'string' ? fPat.parts[pi] : dynTag;
-          }
+        if (typeof fPat === 'string' && fPat) {
+          combined = fPat.replace(/<\*>/g, dynTag);
         }
       }
-      if (!combined || combined.indexOf('=') < 0) continue;
+      if (!combined) continue;
+      const cTrim = combined.trim();
+      if (cTrim.startsWith('{') && cTrim.indexOf(':') > 0) {
+        // Extract top-level `"key": value` entries from a dynamic JSON-like
+        // body pattern (e.g. `JSON.stringify({ a: dyn, b: 1 })` →
+        // `{"a":"<dynamic>","b":1}`) without mutating concrete JSON parsing.
+        const jsonPairRe = /"([^"\\]+)"\s*:\s*("(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|<tainted:[^>]+>|<dynamic>)/g;
+        let jm;
+        let matchedJson = false;
+        while ((jm = jsonPairRe.exec(cTrim)) !== null) {
+          const jk = jm[1];
+          let jv = jm[2];
+          if (jv.length >= 2 && jv[0] === '"' && jv[jv.length - 1] === '"') {
+            jv = jv.slice(1, -1);
+          }
+          if (jk in out) out[jk] = mergeDistinctParts(out[jk], jv, ' | ');
+          else out[jk] = jv;
+          matchedJson = true;
+        }
+        if (matchedJson) continue;
+      }
+      if (combined.indexOf('=') < 0) continue;
       const parts = combined.split('&');
       for (let pi = 0; pi < parts.length; pi++) {
         const part = parts[pi];
@@ -198637,6 +198773,7 @@ const {
   lineStartsOf,
   isUrlAttr,
   isEventAttr,
+  JSA_HTML_ALLOWED_TAG_SET,
   RUNTIME_HELPERS,
   helperSource,
 } = require('./runtime-helpers.js');
@@ -200222,8 +200359,9 @@ function buildTemplateCore(fc, parts, K) {
       if (!w || w.w === 'lost') return fail('a dynamic piece falls in a position the HTML tokenizer discards');
       if (w.w === 'tag') return fail('dynamic tag name', 'dynamic-tag-name');
       if (w.w === 'attrname') {
+        const tagLower = String(w.tag || '').toLowerCase();
         if (w.standalone && p.k === 'cond' && p.mode === '?:' &&
-            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase())) {
+            !COND_ATTR_FORBIDDEN_TAGS.has(tagLower)) {
           const prevCh = phStart[i] > 0 ? s1[phStart[i] - 1] : '';
           const afterIdx = phStart[i] + phText(i).length;
           const nextCh = afterIdx < s1.length ? s1[afterIdx] : '';
@@ -200241,6 +200379,15 @@ function buildTemplateCore(fc, parts, K) {
             s2 += phText(i);
             continue;
           }
+        }
+        if (w.standalone && p.k === 'dyn' &&
+            !COND_ATTR_FORBIDDEN_TAGS.has(tagLower) &&
+            JSA_HTML_ALLOWED_TAG_SET.has(tagLower)) {
+          p.where = w;
+          p.form = 'dyn-attrs';
+          p.cls = classifyDyn(fc, p, K);
+          s2 += phText(i);
+          continue;
         }
         return fail('dynamic attribute name', 'dynamic-attribute-name');
       }
@@ -200407,6 +200554,13 @@ function buildTemplateCore(fc, parts, K) {
               altAttrs: altF,
               altDyn: dp.altDyn || [],
             });
+            continue;
+          }
+          if (dp && dp.form === 'dyn-attrs' && a.value === '' && !ns &&
+              JSA_HTML_ALLOWED_TAG_SET.has(String(child.tag || '').toLowerCase())) {
+            placed[idx]++;
+            order.push(idx);
+            el.attrs.push({ dynAttrs: true, index: idx });
             continue;
           }
           bad = fail('dynamic attribute name', 'dynamic-attribute-name');
@@ -201256,6 +201410,8 @@ function evalNodeTreeForEffect(E, tpl, node) {
           } else if (!AST.isPureExpr(a.test)) {
             E.push('void (' + E.fc.text(a.test) + ');');
           }
+        } else if (a.dynAttrs) {
+          evalForEffect(E, tpl, [{ dyn: a.index }]);
         } else {
           evalForEffect(E, tpl, a.parts || []);
         }
@@ -201267,6 +201423,29 @@ function evalNodeTreeForEffect(E, tpl, node) {
 
 function emitAttr(E, tpl, v, el, attr) {
   const fc = E.fc;
+  if (attr.dynAttrs) {
+    const part = tpl.dyn[attr.index];
+    const A = fc.helper('attrs');
+    E.sanitized = true;
+    const src = partSource(E, part);
+    if (!part.reported) {
+      part.reported = true;
+      fc.diag('sanitized-fallback', 'runtime-attribute-fragment', part.node,
+        'standalone dynamic attribute fragment is parsed at run time without HTML parsing; ' +
+        'only allowlisted attributes, URL schemes, and safe CSSOM properties are applied',
+        { sink: E.sinkName, expression: fc.text(part.node).slice(0, 120) });
+    }
+    if (part.coerce === 'join' && !part.tempOf && !part.pre) {
+      const t = E.temp('__t');
+      E.push('const ' + t + ' = ' + src + ';');
+      E.push('if (' + t + ' != null) ' + A + '(' + v + ', ' + t + ');');
+      return;
+    }
+    let value = src;
+    if (!part.tempOf && !part.pre && exprNeedsParens(part.node)) value = '(' + src + ')';
+    E.push(A + '(' + v + ', ' + value + ');');
+    return;
+  }
   if (attr.condAttr) {
     const hasCons = attr.consAttrs.length > 0;
     const hasAlt = attr.altAttrs.length > 0;
@@ -201455,7 +201634,7 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
         continue;
       }
       if (tagLower === 'meta') {
-        const heAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'http-equiv');
+        const heAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && !a.dynAttrs && String(a.name || '').toLowerCase() === 'http-equiv');
         if (heAttr) {
           const heStatic = heAttr.parts.every(p => p.lit !== undefined);
           const heVal = heStatic ? heAttr.parts.map(p => p.lit).join('') : null;
@@ -201471,7 +201650,7 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
         }
       }
       if (tagLower === 'animate' || tagLower === 'set' || tagLower === 'animatetransform') {
-        const anAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'attributename');
+        const anAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && !a.dynAttrs && String(a.name || '').toLowerCase() === 'attributename');
         if (anAttr) {
           const anStatic = anAttr.parts.every(p => p.lit !== undefined);
           const anVal = anStatic ? anAttr.parts.map(p => p.lit).join('') : null;
@@ -201512,7 +201691,8 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
           continue;
         }
         for (const a of n.attrs) {
-          if (!a.condAttr) evalForEffect(E, tpl, a.parts);
+          if (a.dynAttrs) evalForEffect(E, tpl, [{ dyn: a.index }]);
+          else if (!a.condAttr) evalForEffect(E, tpl, a.parts);
         }
         if (css.length > 0) {
           E.push(emitAdoptedStyleSheetCall(css.join(' + '), rootCtxOverride || E.rootCtx || P, fc.fixed ? fc : null));
@@ -202167,7 +202347,7 @@ function convertSinkSite(fc, site, state) {
     return unconverted('unbalanced-write',
       'the written markup opens or closes elements across calls, so it cannot be built as a self-contained fragment');
   }
-  if (isWrite && !tpl.fail && tpl.dyn.some(p => p.k === 'dyn' && p.form === 'slot')) {
+  if (isWrite && !tpl.fail && tpl.dyn.some(p => p.k === 'dyn' && (p.form === 'slot' || p.form === 'dyn-attrs'))) {
     return unconverted('dynamic-write',
       'the written markup contains a value that is not statically known and may itself open or close elements');
   }
@@ -202211,7 +202391,7 @@ function convertSinkSite(fc, site, state) {
     if (!st.fail) guardConcrete = st;
   }
   if (!how) {
-    const runtime = tpl.dyn.some(p => p.k === 'dyn' && p.form === 'slot');
+    const runtime = tpl.dyn.some(p => p.k === 'dyn' && (p.form === 'slot' || p.form === 'dyn-attrs'));
     how = partsAreStatic(parts) ? 'static-dom' : (runtime ? 'dom-with-runtime-fragments' : 'dom');
   }
 
@@ -203124,6 +203304,7 @@ const JSA_HTML_ALLOWED_TAGS =
   'data dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hgroup ' +
   'hr i img ins kbd li main mark nav ol p picture pre q rp rt ruby s samp search section small ' +
   'source span strong sub summary sup table tbody td tfoot th thead time tr track u ul var video wbr';
+const JSA_HTML_ALLOWED_TAG_SET = Object.freeze(new Set(JSA_HTML_ALLOWED_TAGS.split(' ')));
 const JSA_HTML_GLOBAL_ATTRS =
   'class title lang dir role hidden tabindex translate spellcheck draggable';
 
@@ -203381,6 +203562,65 @@ const RUNTIME_HELPERS = {
       'v=p[i].slice(k+1).trim();m=/!\\s*important\\s*$/i.test(v);if(m)v=v.replace(/!\\s*important\\s*$/i,"").trim();' +
       'k=p[i].slice(0,k).trim();if(k)e.style.setProperty(k.slice(0,2)==="--"?k:k.toLowerCase(),v,m?"important":"")}}',
   },
+  // Parse a standalone dynamic attribute fragment (e.g. `width="130" height="100"`)
+  // purely iteratively without HTML parsing, and apply only strictly allowlisted
+  // HTML attributes (matching __jsaHtml's TAGS/GATTR/TATTR/okU allowlist) plus
+  // strictly allowlisted CSSOM style declarations (matching __safeCssVal).
+  attrs: {
+    base: '__applySafeAttrs',
+    code: 'function %NAME%(e,s){' +
+      'if(!e||s==null)return;s=String(s);if(!s)return;' +
+      'function mk(x){var m=Object.create(null),a=x.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
+      'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
+      'TATTR={a:mk("href target rel download hreflang type"),' +
+      'img:mk("src srcset sizes alt width height loading decoding crossorigin referrerpolicy"),' +
+      'source:mk("src srcset sizes type media width height"),' +
+      'video:mk("src poster controls loop muted preload width height playsinline crossorigin"),' +
+      'audio:mk("src controls loop muted preload crossorigin"),' +
+      'track:mk("src kind srclang label default"),' +
+      'td:mk("colspan rowspan headers scope abbr"),th:mk("colspan rowspan headers scope abbr"),' +
+      'col:mk("span"),colgroup:mk("span"),ol:mk("start reversed type"),li:mk("value"),' +
+      'blockquote:mk("cite"),q:mk("cite"),del:mk("cite datetime"),ins:mk("cite datetime"),' +
+      'time:mk("datetime"),data:mk("value"),details:mk("open")};' +
+      'var tn=String(e.localName||e.tagName||"").toLowerCase(),ns=e.namespaceURI;' +
+      'if((ns&&ns!=="http://www.w3.org/1999/xhtml")||!TAGS[tn])return;' +
+      'var ta=Object.prototype.hasOwnProperty.call(TATTR,tn)?TATTR[tn]:null;' +
+      'function okU(u,mode){var vn=String(u).replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
+      'if(/' + RELATIVE_URL_PATTERN_SRC + '/.test(vn))return true;' +
+      'if(mode==="href")return /' + ALLOWED_URL_SCHEME_PATTERN_SRC + '/i.test(vn);' +
+      'if(mode==="media")return /' + ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC + '/i.test(vn)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(vn);' +
+      'return /' + ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC + '/i.test(vn)}' +
+      'function dec(t){return t.indexOf("&")<0?t:t.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));/gi,function(m,hx,dc,nm){' +
+      'if(hx){var c=parseInt(hx,16);return c>0&&c<=0x10ffff?String.fromCodePoint(c):m}' +
+      'if(dc){var d=parseInt(dc,10);return d>0&&d<=0x10ffff?String.fromCodePoint(d):m}' +
+      'nm=nm.toLowerCase();return nm==="amp"?"&":nm==="lt"?"<":nm==="gt"?">":nm==="quot"?"\\"":nm==="apos"?"\'":m})}' +
+      'var i=0,n=s.length,k,v,q,st,ps,j,cu,ok,dp,ci,pk,pv,imp;' +
+      'while(i<n){' +
+      'while(i<n&&/[\\t\\n\\f\\r \\/]/.test(s[i]))i++;' +
+      'if(i>=n||s[i]===">")break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r =\\/>]/.test(s[i]))i++;' +
+      'if(i===st){i++;continue}' +
+      'k=s.slice(st,i).toLowerCase();v="";' +
+      'while(i<n&&/[\\t\\n\\f\\r ]/.test(s[i]))i++;' +
+      'if(i<n&&s[i]==="="){i++;while(i<n&&/[\\t\\n\\f\\r ]/.test(s[i]))i++;' +
+      'if(i<n&&(s[i]==="\\""||s[i]==="\'")){q=s[i++];st=i;while(i<n&&s[i]!==q)i++;v=dec(s.slice(st,i));if(i<n)i++}' +
+      'else{st=i;while(i<n&&!/[\\t\\n\\f\\r >]/.test(s[i]))i++;v=dec(s.slice(st,i))}}' +
+      'if(!k||!/^[a-z][a-z0-9_:-]*$/.test(k))continue;' +
+      'if(k==="style"){if(!e.style||!e.style.setProperty)continue;dp=v.split(";");' +
+      'for(j=0;j<dp.length;j++){ci=dp[j].indexOf(":");if(ci<0)continue;' +
+      'pk=dp[j].slice(0,ci).trim();pv=dp[j].slice(ci+1).trim();' +
+      'imp=/!\\s*important\\s*$/i.test(pv);if(imp)pv=pv.replace(/!\\s*important\\s*$/i,"").trim();' +
+      'pk=pk.slice(0,2)==="--"?pk:pk.toLowerCase();' +
+      'if(/^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/.test(pk)&&/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(pv))e.style.setProperty(pk,pv,imp?"important":"")}continue}' +
+      'if(!GATTR[k]&&!(ta&&ta[k])&&!/^(?:aria-[a-z0-9-]+|data-[a-z0-9_-]+)$/.test(k))continue;' +
+      'if(k==="href"&&!okU(v,"href"))continue;' +
+      'if((k==="src"||k==="poster")&&!okU(v,"media"))continue;' +
+      'if(k==="cite"&&!okU(v,"cite"))continue;' +
+      'if(k==="srcset"){ok=true;ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ok=false;break}}if(!ok)continue}' +
+      'if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))continue;' +
+      'if(!e.hasAttribute||!e.hasAttribute(k))e.setAttribute(k,v)}}',
+  },
   // document.write during parsing inserts at the parser's position: right
   // after the running classic script, and after whatever the same script
   // wrote before (remembered on the script element). Outside that situation
@@ -203457,6 +203697,7 @@ module.exports = {
   VOID_TAGS,
   SVG_HTML_INTEGRATION,
   MATHML_TEXT_INTEGRATION,
+  JSA_HTML_ALLOWED_TAG_SET,
   lineStartsOf,
   SAFE_DATA_IMAGE_RE,
   normalizeAttrName,

@@ -172,6 +172,8 @@ function evalNodeTreeForEffect(E, tpl, node) {
           } else if (!AST.isPureExpr(a.test)) {
             E.push('void (' + E.fc.text(a.test) + ');');
           }
+        } else if (a.dynAttrs) {
+          evalForEffect(E, tpl, [{ dyn: a.index }]);
         } else {
           evalForEffect(E, tpl, a.parts || []);
         }
@@ -183,6 +185,29 @@ function evalNodeTreeForEffect(E, tpl, node) {
 
 function emitAttr(E, tpl, v, el, attr) {
   const fc = E.fc;
+  if (attr.dynAttrs) {
+    const part = tpl.dyn[attr.index];
+    const A = fc.helper('attrs');
+    E.sanitized = true;
+    const src = partSource(E, part);
+    if (!part.reported) {
+      part.reported = true;
+      fc.diag('sanitized-fallback', 'runtime-attribute-fragment', part.node,
+        'standalone dynamic attribute fragment is parsed at run time without HTML parsing; ' +
+        'only allowlisted attributes, URL schemes, and safe CSSOM properties are applied',
+        { sink: E.sinkName, expression: fc.text(part.node).slice(0, 120) });
+    }
+    if (part.coerce === 'join' && !part.tempOf && !part.pre) {
+      const t = E.temp('__t');
+      E.push('const ' + t + ' = ' + src + ';');
+      E.push('if (' + t + ' != null) ' + A + '(' + v + ', ' + t + ');');
+      return;
+    }
+    let value = src;
+    if (!part.tempOf && !part.pre && exprNeedsParens(part.node)) value = '(' + src + ')';
+    E.push(A + '(' + v + ', ' + value + ');');
+    return;
+  }
   if (attr.condAttr) {
     const hasCons = attr.consAttrs.length > 0;
     const hasAlt = attr.altAttrs.length > 0;
@@ -371,7 +396,7 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
         continue;
       }
       if (tagLower === 'meta') {
-        const heAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'http-equiv');
+        const heAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && !a.dynAttrs && String(a.name || '').toLowerCase() === 'http-equiv');
         if (heAttr) {
           const heStatic = heAttr.parts.every(p => p.lit !== undefined);
           const heVal = heStatic ? heAttr.parts.map(p => p.lit).join('') : null;
@@ -387,7 +412,7 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
         }
       }
       if (tagLower === 'animate' || tagLower === 'set' || tagLower === 'animatetransform') {
-        const anAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && String(a.name || '').toLowerCase() === 'attributename');
+        const anAttr = (n.attrs || []).find(a => !a.dropped && !a.condAttr && !a.dynAttrs && String(a.name || '').toLowerCase() === 'attributename');
         if (anAttr) {
           const anStatic = anAttr.parts.every(p => p.lit !== undefined);
           const anVal = anStatic ? anAttr.parts.map(p => p.lit).join('') : null;
@@ -428,7 +453,8 @@ function emitTemplate(E, tpl, parentVar, isRoot, rootCtxOverride) {
           continue;
         }
         for (const a of n.attrs) {
-          if (!a.condAttr) evalForEffect(E, tpl, a.parts);
+          if (a.dynAttrs) evalForEffect(E, tpl, [{ dyn: a.index }]);
+          else if (!a.condAttr) evalForEffect(E, tpl, a.parts);
         }
         if (css.length > 0) {
           E.push(emitAdoptedStyleSheetCall(css.join(' + '), rootCtxOverride || E.rootCtx || P, fc.fixed ? fc : null));
@@ -1083,7 +1109,7 @@ function convertSinkSite(fc, site, state) {
     return unconverted('unbalanced-write',
       'the written markup opens or closes elements across calls, so it cannot be built as a self-contained fragment');
   }
-  if (isWrite && !tpl.fail && tpl.dyn.some(p => p.k === 'dyn' && p.form === 'slot')) {
+  if (isWrite && !tpl.fail && tpl.dyn.some(p => p.k === 'dyn' && (p.form === 'slot' || p.form === 'dyn-attrs'))) {
     return unconverted('dynamic-write',
       'the written markup contains a value that is not statically known and may itself open or close elements');
   }
@@ -1127,7 +1153,7 @@ function convertSinkSite(fc, site, state) {
     if (!st.fail) guardConcrete = st;
   }
   if (!how) {
-    const runtime = tpl.dyn.some(p => p.k === 'dyn' && p.form === 'slot');
+    const runtime = tpl.dyn.some(p => p.k === 'dyn' && (p.form === 'slot' || p.form === 'dyn-attrs'));
     how = partsAreStatic(parts) ? 'static-dom' : (runtime ? 'dom-with-runtime-fragments' : 'dom');
   }
 

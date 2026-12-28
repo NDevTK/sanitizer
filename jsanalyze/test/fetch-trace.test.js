@@ -140,6 +140,32 @@ const tests = [
       assertEqual(fetchSite.queryKeys.join(','), 'fmt,mode,page,q,tag');
     },
   },
+  {
+    name: 'fetch-trace: extracts bodyFields from dynamic form-encoded concat formulas and dynamic JSON object strings',
+    fn: async () => {
+      const code = [
+        'function submitForm(u, n) {',
+        '  fetch("/api/form", { method: "POST", body: "user=" + u + "&role=admin&note=" + n });',
+        '}',
+        'function submitJson(tok) {',
+        '  fetch("/api/json", { method: "POST", body: "{\\"token\\":\\"" + tok + "\\",\\"count\\":3,\\"active\\":true}" });',
+        '}',
+        'window.submitForm = submitForm;',
+        'window.submitJson = submitJson;',
+      ].join('\n');
+      const sites = await ft.trace(code, { z3: false });
+      const formSite = sites.find(s => s.url === '/api/form');
+      assert(formSite && formSite.bodyFields, 'form POST bodyFields extracted');
+      assertEqual(formSite.bodyFields.user, '<dynamic>');
+      assertEqual(formSite.bodyFields.role, 'admin');
+      assertEqual(formSite.bodyFields.note, '<dynamic>');
+      const jsonSite = sites.find(s => s.url === '/api/json');
+      assert(jsonSite && jsonSite.bodyFields, 'dynamic JSON POST bodyFields extracted');
+      assertEqual(jsonSite.bodyFields.token, '<dynamic>');
+      assertEqual(jsonSite.bodyFields.count, '3');
+      assertEqual(jsonSite.bodyFields.active, 'true');
+    },
+  },
 ];
 
 module.exports = { tests };

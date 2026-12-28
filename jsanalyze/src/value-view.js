@@ -393,6 +393,29 @@ function blobContent(v) {
 }
 
 /**
+ * Extract the projected widened element summary (`anyElement`) of an Array
+ * call-argument snapshot (populated when an array has widened or computed
+ * index writes). Returns a single `Value`, a flat disjunct across variants,
+ * or `null`.
+ * @param {object | null | undefined} v
+ * @returns {object | null}
+ */
+function anyElement(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const found = [];
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur && cur.kind === KINDS.OBJECT && cur.anyElement != null) {
+      found.push(cur.anyElement);
+    }
+  }
+  if (found.length === 0) return null;
+  if (found.length === 1) return found[0];
+  return Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(found) });
+}
+
+/**
  * Read a named own-property snapshot (`name`) across `object` variants of `v`.
  * Returns a single `Value` if one object variant defines `name`, a flat
  * `{ kind: 'disjunct', variants }` if multiple variants define it, or `null`
@@ -602,6 +625,10 @@ function projectValue(v) {
           !memo.has(cur.blobContent) && !visiting.has(cur.blobContent)) {
         stack.push({ node: cur.blobContent, phase: 0 });
       }
+      if (cur.anyElement && typeof cur.anyElement === 'object' &&
+          !memo.has(cur.anyElement) && !visiting.has(cur.anyElement)) {
+        stack.push({ node: cur.anyElement, phase: 0 });
+      }
       continue;
     }
 
@@ -679,6 +706,11 @@ function projectValue(v) {
       const proj = memo.get(cur.blobContent);
       if (proj !== cur.blobContent) { nextBlob = proj; changed = true; }
     }
+    let nextAnyElem = cur.anyElement;
+    if (cur.anyElement && typeof cur.anyElement === 'object' && memo.has(cur.anyElement)) {
+      const proj = memo.get(cur.anyElement);
+      if (proj !== cur.anyElement) { nextAnyElem = proj; changed = true; }
+    }
 
     if (!changed) {
       memo.set(cur, cur);
@@ -693,6 +725,7 @@ function projectValue(v) {
         else if (k === 'resolutionValue') out[k] = nextRes;
         else if (k === 'rejectionValue') out[k] = nextRej;
         else if (k === 'blobContent') out[k] = nextBlob;
+        else if (k === 'anyElement') out[k] = nextAnyElem;
         else out[k] = cur[k];
       }
       memo.set(cur, Object.freeze(out));
@@ -719,6 +752,7 @@ module.exports = Object.freeze({
   hasNoCssResources,
   entries,
   blobContent,
+  anyElement,
   prop,
   props,
   isAlwaysCallable,

@@ -20,6 +20,7 @@ const {
   lineStartsOf,
   isUrlAttr,
   isEventAttr,
+  JSA_HTML_ALLOWED_TAG_SET,
   RUNTIME_HELPERS,
   helperSource,
 } = require('./runtime-helpers.js');
@@ -1605,8 +1606,9 @@ function buildTemplateCore(fc, parts, K) {
       if (!w || w.w === 'lost') return fail('a dynamic piece falls in a position the HTML tokenizer discards');
       if (w.w === 'tag') return fail('dynamic tag name', 'dynamic-tag-name');
       if (w.w === 'attrname') {
+        const tagLower = String(w.tag || '').toLowerCase();
         if (w.standalone && p.k === 'cond' && p.mode === '?:' &&
-            !COND_ATTR_FORBIDDEN_TAGS.has(String(w.tag || '').toLowerCase())) {
+            !COND_ATTR_FORBIDDEN_TAGS.has(tagLower)) {
           const prevCh = phStart[i] > 0 ? s1[phStart[i] - 1] : '';
           const afterIdx = phStart[i] + phText(i).length;
           const nextCh = afterIdx < s1.length ? s1[afterIdx] : '';
@@ -1624,6 +1626,15 @@ function buildTemplateCore(fc, parts, K) {
             s2 += phText(i);
             continue;
           }
+        }
+        if (w.standalone && p.k === 'dyn' &&
+            !COND_ATTR_FORBIDDEN_TAGS.has(tagLower) &&
+            JSA_HTML_ALLOWED_TAG_SET.has(tagLower)) {
+          p.where = w;
+          p.form = 'dyn-attrs';
+          p.cls = classifyDyn(fc, p, K);
+          s2 += phText(i);
+          continue;
         }
         return fail('dynamic attribute name', 'dynamic-attribute-name');
       }
@@ -1790,6 +1801,13 @@ function buildTemplateCore(fc, parts, K) {
               altAttrs: altF,
               altDyn: dp.altDyn || [],
             });
+            continue;
+          }
+          if (dp && dp.form === 'dyn-attrs' && a.value === '' && !ns &&
+              JSA_HTML_ALLOWED_TAG_SET.has(String(child.tag || '').toLowerCase())) {
+            placed[idx]++;
+            order.push(idx);
+            el.attrs.push({ dynAttrs: true, index: idx });
             continue;
           }
           bad = fail('dynamic attribute name', 'dynamic-attribute-name');

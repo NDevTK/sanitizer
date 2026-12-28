@@ -440,7 +440,7 @@ const BROWSER_PATCH = {
           effect: { kind: 'dom-element-create', tagArg: 0 },
         },
         createElementNS: {
-          returnType: { fromArg: 1, map: { use: 'SVGUseElement' }, default: 'HTMLElement' },
+          returnType: { fromArg: 1, map: { use: 'SVGUseElement', image: 'SVGImageElement' }, default: 'HTMLElement' },
           effect: { kind: 'dom-element-create', tagArg: 1 },
         },
         createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
@@ -2036,6 +2036,12 @@ const BROWSER_PATCH = {
       },
     },
     SVGUseElement: {
+      extends: 'Element',
+      props: {
+        href: { readType: 'String' },
+      },
+    },
+    SVGImageElement: {
       extends: 'Element',
       props: {
         href: { readType: 'String' },

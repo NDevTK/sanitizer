@@ -1503,6 +1503,61 @@ const tests = [
         'dynamic attribute name inside ternary branch must fail closed');
     },
   },
+  {
+    name: 'dom-convert: standalone dynamic attribute fragments use strict allowlist __applySafeAttrs and preserve fail-closed on dangerous tags',
+    fn: async () => {
+      const src = [
+        'function renderCard(el, img, attrs) {',
+        '  el.innerHTML = `<img src="${img}" alt="logo" ${attrs} />`;',
+        '}',
+        'renderCard(document.getElementById("out"), location.hash.slice(1), location.search.slice(1));',
+      ].join('\n');
+      const res = await dc.convertProjectDetailed({ 'card.js': src }, { z3: false });
+      const out = res.files['card.js'] || '';
+      assert(!out.includes('.innerHTML'), 'standalone dynamic attribute fragment on <img> must convert: ' + out);
+      assert(out.includes('__applySafeAttrs('), 'emits allowlist __applySafeAttrs helper: ' + out);
+      assert(res.diagnostics.some(d => d.kind === 'sanitized-fallback' && d.code === 'runtime-attribute-fragment'),
+        'emits sanitized-fallback:runtime-attribute-fragment diagnostic');
+
+      // Execute the emitted __applySafeAttrs helper against safe and adversarial inputs.
+      const helperMatch = /function __applySafeAttrs[\s\S]*?\n(?=function |const |var |let |renderCard)/.exec(out);
+      assert(helperMatch, 'helper source extractable');
+      const applySafeAttrs = new Function(helperMatch[0] + '; return __applySafeAttrs;')();
+      const setAttrs = Object.create(null);
+      const setStyles = Object.create(null);
+      const fakeImg = {
+        localName: 'img',
+        namespaceURI: 'http://www.w3.org/1999/xhtml',
+        hasAttribute: (k) => Object.prototype.hasOwnProperty.call(setAttrs, k),
+        setAttribute: (k, v) => { setAttrs[k] = v; },
+        style: { setProperty: (k, v, p) => { setStyles[k] = p ? (v + '!' + p) : v; } },
+      };
+      fakeImg.setAttribute('src', 'https://safe.example/orig.png');
+      applySafeAttrs(fakeImg,
+        'width="130" height="100" data-track="ok" aria-label="a &amp; b" ' +
+        'style="background:#fff; width:100px; background-image:url(https://evil.example/x); color:red !important" ' +
+        'onclick="alert(1)" id="clobber" name="clobber" src="javascript:alert(1)" ><script>alert(1)</script>');
+      assertEqual(setAttrs.width, '130');
+      assertEqual(setAttrs.height, '100');
+      assertEqual(setAttrs['data-track'], 'ok');
+      assertEqual(setAttrs['aria-label'], 'a & b');
+      assertEqual(setAttrs.src, 'https://safe.example/orig.png', 'existing static src must not be overwritten');
+      assertEqual(setAttrs.onclick, undefined, 'event handler attribute must be blocked');
+      assertEqual(setAttrs.id, undefined, 'DOM-clobbering id attribute must be blocked');
+      assertEqual(setAttrs.name, undefined, 'DOM-clobbering name attribute must be blocked');
+      assertEqual(setAttrs.style, undefined, 'inline style attribute must never be set via setAttribute');
+      assertEqual(setStyles.background, '#fff');
+      assertEqual(setStyles.width, '100px');
+      assertEqual(setStyles.color, 'red!important');
+      assertEqual(setStyles['background-image'], undefined, 'CSS url() injection must be blocked by token allowlist');
+
+      // Disallowed tags (iframe) must fail closed even for standalone dynamic attribute fragments.
+      const iframeSrc = 'const a = location.hash.slice(1); document.getElementById("out").innerHTML = `<iframe ${a}></iframe>`;';
+      const resIframe = await dc.convertProjectDetailed({ 'frame.js': iframeSrc }, { z3: false });
+      assert(resIframe.diagnostics.some(d => d.kind === 'unconverted' && d.code === 'dynamic-attribute-name'),
+        'disallowed tag <iframe> with dynamic attribute fragment must fail closed');
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -129,6 +129,7 @@ const JSA_HTML_ALLOWED_TAGS =
   'data dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hgroup ' +
   'hr i img ins kbd li main mark nav ol p picture pre q rp rt ruby s samp search section small ' +
   'source span strong sub summary sup table tbody td tfoot th thead time tr track u ul var video wbr';
+const JSA_HTML_ALLOWED_TAG_SET = Object.freeze(new Set(JSA_HTML_ALLOWED_TAGS.split(' ')));
 const JSA_HTML_GLOBAL_ATTRS =
   'class title lang dir role hidden tabindex translate spellcheck draggable';
 
@@ -386,6 +387,65 @@ const RUNTIME_HELPERS = {
       'v=p[i].slice(k+1).trim();m=/!\\s*important\\s*$/i.test(v);if(m)v=v.replace(/!\\s*important\\s*$/i,"").trim();' +
       'k=p[i].slice(0,k).trim();if(k)e.style.setProperty(k.slice(0,2)==="--"?k:k.toLowerCase(),v,m?"important":"")}}',
   },
+  // Parse a standalone dynamic attribute fragment (e.g. `width="130" height="100"`)
+  // purely iteratively without HTML parsing, and apply only strictly allowlisted
+  // HTML attributes (matching __jsaHtml's TAGS/GATTR/TATTR/okU allowlist) plus
+  // strictly allowlisted CSSOM style declarations (matching __safeCssVal).
+  attrs: {
+    base: '__applySafeAttrs',
+    code: 'function %NAME%(e,s){' +
+      'if(!e||s==null)return;s=String(s);if(!s)return;' +
+      'function mk(x){var m=Object.create(null),a=x.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
+      'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
+      'TATTR={a:mk("href target rel download hreflang type"),' +
+      'img:mk("src srcset sizes alt width height loading decoding crossorigin referrerpolicy"),' +
+      'source:mk("src srcset sizes type media width height"),' +
+      'video:mk("src poster controls loop muted preload width height playsinline crossorigin"),' +
+      'audio:mk("src controls loop muted preload crossorigin"),' +
+      'track:mk("src kind srclang label default"),' +
+      'td:mk("colspan rowspan headers scope abbr"),th:mk("colspan rowspan headers scope abbr"),' +
+      'col:mk("span"),colgroup:mk("span"),ol:mk("start reversed type"),li:mk("value"),' +
+      'blockquote:mk("cite"),q:mk("cite"),del:mk("cite datetime"),ins:mk("cite datetime"),' +
+      'time:mk("datetime"),data:mk("value"),details:mk("open")};' +
+      'var tn=String(e.localName||e.tagName||"").toLowerCase(),ns=e.namespaceURI;' +
+      'if((ns&&ns!=="http://www.w3.org/1999/xhtml")||!TAGS[tn])return;' +
+      'var ta=Object.prototype.hasOwnProperty.call(TATTR,tn)?TATTR[tn]:null;' +
+      'function okU(u,mode){var vn=String(u).replace(/[\\t\\n\\r]+/g,"").replace(/^[\\x00-\\x20]+/,"");' +
+      'if(/' + RELATIVE_URL_PATTERN_SRC + '/.test(vn))return true;' +
+      'if(mode==="href")return /' + ALLOWED_URL_SCHEME_PATTERN_SRC + '/i.test(vn);' +
+      'if(mode==="media")return /' + ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC + '/i.test(vn)||/' + SAFE_DATA_IMAGE_PATTERN_SRC + '/i.test(vn);' +
+      'return /' + ALLOWED_MEDIA_URL_SCHEME_PATTERN_SRC + '/i.test(vn)}' +
+      'function dec(t){return t.indexOf("&")<0?t:t.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));/gi,function(m,hx,dc,nm){' +
+      'if(hx){var c=parseInt(hx,16);return c>0&&c<=0x10ffff?String.fromCodePoint(c):m}' +
+      'if(dc){var d=parseInt(dc,10);return d>0&&d<=0x10ffff?String.fromCodePoint(d):m}' +
+      'nm=nm.toLowerCase();return nm==="amp"?"&":nm==="lt"?"<":nm==="gt"?">":nm==="quot"?"\\"":nm==="apos"?"\'":m})}' +
+      'var i=0,n=s.length,k,v,q,st,ps,j,cu,ok,dp,ci,pk,pv,imp;' +
+      'while(i<n){' +
+      'while(i<n&&/[\\t\\n\\f\\r \\/]/.test(s[i]))i++;' +
+      'if(i>=n||s[i]===">")break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r =\\/>]/.test(s[i]))i++;' +
+      'if(i===st){i++;continue}' +
+      'k=s.slice(st,i).toLowerCase();v="";' +
+      'while(i<n&&/[\\t\\n\\f\\r ]/.test(s[i]))i++;' +
+      'if(i<n&&s[i]==="="){i++;while(i<n&&/[\\t\\n\\f\\r ]/.test(s[i]))i++;' +
+      'if(i<n&&(s[i]==="\\""||s[i]==="\'")){q=s[i++];st=i;while(i<n&&s[i]!==q)i++;v=dec(s.slice(st,i));if(i<n)i++}' +
+      'else{st=i;while(i<n&&!/[\\t\\n\\f\\r >]/.test(s[i]))i++;v=dec(s.slice(st,i))}}' +
+      'if(!k||!/^[a-z][a-z0-9_:-]*$/.test(k))continue;' +
+      'if(k==="style"){if(!e.style||!e.style.setProperty)continue;dp=v.split(";");' +
+      'for(j=0;j<dp.length;j++){ci=dp[j].indexOf(":");if(ci<0)continue;' +
+      'pk=dp[j].slice(0,ci).trim();pv=dp[j].slice(ci+1).trim();' +
+      'imp=/!\\s*important\\s*$/i.test(pv);if(imp)pv=pv.replace(/!\\s*important\\s*$/i,"").trim();' +
+      'pk=pk.slice(0,2)==="--"?pk:pk.toLowerCase();' +
+      'if(/^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/.test(pk)&&/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(pv))e.style.setProperty(pk,pv,imp?"important":"")}continue}' +
+      'if(!GATTR[k]&&!(ta&&ta[k])&&!/^(?:aria-[a-z0-9-]+|data-[a-z0-9_-]+)$/.test(k))continue;' +
+      'if(k==="href"&&!okU(v,"href"))continue;' +
+      'if((k==="src"||k==="poster")&&!okU(v,"media"))continue;' +
+      'if(k==="cite"&&!okU(v,"cite"))continue;' +
+      'if(k==="srcset"){ok=true;ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ok=false;break}}if(!ok)continue}' +
+      'if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))continue;' +
+      'if(!e.hasAttribute||!e.hasAttribute(k))e.setAttribute(k,v)}}',
+  },
   // document.write during parsing inserts at the parser's position: right
   // after the running classic script, and after whatever the same script
   // wrote before (remembered on the script element). Outside that situation
@@ -462,6 +522,7 @@ module.exports = {
   VOID_TAGS,
   SVG_HTML_INTEGRATION,
   MATHML_TEXT_INTEGRATION,
+  JSA_HTML_ALLOWED_TAG_SET,
   lineStartsOf,
   SAFE_DATA_IMAGE_RE,
   normalizeAttrName,

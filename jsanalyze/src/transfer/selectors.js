@@ -427,13 +427,30 @@ function createSelectors(deps) {
     return branch.slice(lastBreak + 1).trim();
   }
 
+  // Look up a CSS tag selector across both HTML (`db.tagMap`) and namespaced
+  // SVG/XML elements (`Document.createElementNS.returnType.map`), since CSS
+  // type selectors match elements across namespaces (e.g. `svg use`, `svg image`).
+  function lookupSelectorTagType(db, tag) {
+    if (!db || !tag) return null;
+    if (db.tagMap && Object.prototype.hasOwnProperty.call(db.tagMap, tag)) {
+      return db.tagMap[tag];
+    }
+    const ceNS = db.types && db.types.Document && db.types.Document.methods &&
+      db.types.Document.methods.createElementNS;
+    const nsMap = ceNS && ceNS.returnType && ceNS.returnType.map;
+    if (nsMap && Object.prototype.hasOwnProperty.call(nsMap, tag)) {
+      return nsMap[tag];
+    }
+    return null;
+  }
+
   // Resolve a static CSS selector string to the TypeDB element type
   function resolveDomIndexTagSet(db, tagSet) {
     if (!db || !db.tagMap || !tagSet || tagSet.size === 0) return [];
     const types = [];
     const seen = new Set();
     for (const tag of tagSet) {
-      const mapped = db.tagMap[tag];
+      const mapped = lookupSelectorTagType(db, tag);
       const t = (mapped && dbType(db, mapped)) ? mapped : 'HTMLElement';
       if (!seen.has(t)) {
         seen.add(t);
@@ -489,7 +506,7 @@ function createSelectors(deps) {
       // Optional XML namespace prefix (`svg|a`, `*|a`) followed by tag.
       const m = /^(?:(?:[a-zA-Z0-9_-]+|\*)?\|)?([a-zA-Z][a-zA-Z0-9-]*)/.exec(compound);
       if (m) {
-        const mapped = db.tagMap[m[1].toLowerCase()];
+        const mapped = lookupSelectorTagType(db, m[1].toLowerCase());
         if (mapped && dbType(db, mapped)) {
           if (!seenTypes.has(mapped)) {
             seenTypes.add(mapped);

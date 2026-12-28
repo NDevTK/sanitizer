@@ -106,7 +106,16 @@ function createCallSites(deps) {
           if (active.has(val.objId)) { fr.deliver(val); continue; }
           const cell = D.overlayGet(state.heap, val.objId);
           const blobContentVal = (cell && cell.kind === 'Blob') ? D.cellMeta(cell, 'blobContent') : null;
-          if (!cell || (!cell.fields && !cell.entries && !blobContentVal)) { fr.deliver(val); continue; }
+          let anyElementVal = null;
+          if (cell && cell.kind === 'Array') {
+            const mAny = D.cellMeta(cell, 'any');
+            const mCW = D.cellMeta(cell, 'computedWrite');
+            if (mAny && mAny.kind !== D.V.BOTTOM) anyElementVal = mAny;
+            if (mCW && mCW.kind !== D.V.BOTTOM) {
+              anyElementVal = anyElementVal ? D.join(anyElementVal, mCW) : mCW;
+            }
+          }
+          if (!cell || (!cell.fields && !cell.entries && !blobContentVal && !anyElementVal)) { fr.deliver(val); continue; }
           active.add(val.objId);
           const isPairKind = cell.kind === 'Headers' || cell.kind === 'FormData' || cell.kind === 'URLSearchParams';
           const fieldKeys = cell.fields ? Object.keys(cell.fields) : [];
@@ -119,9 +128,17 @@ function createCallSites(deps) {
             props,
             entries,
             blobContent: null,
+            anyElement: null,
             deliver: fr.deliver,
           };
           stack.push(finishFrame);
+          if (anyElementVal) {
+            stack.push({
+              kind: 'eval',
+              val: anyElementVal,
+              deliver: (snappedVal) => { finishFrame.anyElement = snappedVal; },
+            });
+          }
           if (blobContentVal) {
             stack.push({
               kind: 'eval',
@@ -177,6 +194,7 @@ function createCallSites(deps) {
         const extra = { props: Object.freeze(fr.props) };
         if (fr.entries) extra.entries = Object.freeze(fr.entries);
         if (fr.blobContent) extra.blobContent = fr.blobContent;
+        if (fr.anyElement) extra.anyElement = fr.anyElement;
         const out = Object.freeze(Object.assign({}, fr.val, extra));
         cache.set(fr.val.objId, out);
         fr.deliver(out);
@@ -227,7 +245,7 @@ function createCallSites(deps) {
         };
         if (a.kind === D.V.OBJECT && b.kind === D.V.OBJECT && a.objId === b.objId) {
           const joined = D.join(a, b);
-          if (a.props || b.props || a.entries || b.entries || a.blobContent || b.blobContent) {
+          if (a.props || b.props || a.entries || b.entries || a.blobContent || b.blobContent || a.anyElement || b.anyElement) {
             const mergedProps = Object.create(null);
             if (a.props) {
               for (const k in a.props) mergedProps[k] = a.props[k];
@@ -278,9 +296,19 @@ function createCallSites(deps) {
               entrySlots,
               blobContent: (a.blobContent && !b.blobContent) ? a.blobContent
                 : ((!a.blobContent && b.blobContent) ? b.blobContent : null),
+              anyElement: (a.anyElement && !b.anyElement) ? a.anyElement
+                : ((!a.anyElement && b.anyElement) ? b.anyElement : null),
               deliver: deliverCached,
             };
             stack.push(finishFrame);
+            if (a.anyElement && b.anyElement) {
+              stack.push({
+                kind: 'join',
+                a: a.anyElement,
+                b: b.anyElement,
+                deliver: (v) => { finishFrame.anyElement = v; },
+              });
+            }
             if (a.blobContent && b.blobContent) {
               stack.push({
                 kind: 'join',
@@ -319,7 +347,7 @@ function createCallSites(deps) {
           const nonObj = [];
           for (let i = 0; i < aVars.length + bVars.length; i++) {
             const v = i < aVars.length ? aVars[i] : bVars[i - aVars.length];
-            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries || v.blobContent)) {
+            if (v && v.kind === D.V.OBJECT && v.objId != null && (v.props || v.entries || v.blobContent || v.anyElement)) {
               let g = groups.get(v.objId);
               if (!g) { g = []; groups.set(v.objId, g); }
               g.push(v);
@@ -385,6 +413,7 @@ function createCallSites(deps) {
           extra.entries = Object.freeze(mergedEntries);
         }
         if (fr.blobContent) extra.blobContent = fr.blobContent;
+        if (fr.anyElement) extra.anyElement = fr.anyElement;
         fr.deliver(Object.freeze(Object.assign({}, fr.joined, extra)));
       } else if (fr.kind === 'disj_finish') {
         const nonObjJoined = fr.nonObj.length > 0 ? D.joinMany(fr.nonObj) : null;

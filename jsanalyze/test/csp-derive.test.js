@@ -382,6 +382,27 @@ const tests = [
       assert(!pol['img-src'].includes('https://fake2.example'), 'identifier-prefixed data-src() ignored');
     },
   },
+  {
+    name: 'csp: SVGUseElement/SVGImageElement selectors route href to img-src and Cache.addAll inspects widened array elements',
+    fn: async () => {
+      const code = [
+        'document.querySelector(".theme-icon use").setAttribute("href", "https://icons.example/sprite.svg#sun");',
+        'const svgImg = document.createElementNS("http://www.w3.org/2000/svg", "image");',
+        'svgImg.setAttribute("href", "https://svgimg.example/pic.png");',
+        'function cacheAll(i) {',
+        '  const urls = [];',
+        '  urls[i] = "https://cache-dyn.example/asset.js";',
+        '  caches.open("v1").then(c => c.addAll(urls));',
+        '}',
+        'window.cacheAll = cacheAll;',
+      ].join('\n');
+      const pol = await csp.derive({ 'app.js': code }, { contextUrl: 'https://app.example/', z3: false });
+      assert(pol['img-src'].includes('https://icons.example'), 'SVG <use> selector href routes to img-src');
+      assert(pol['img-src'].includes('https://svgimg.example'), 'SVG <image> createElementNS href routes to img-src');
+      assert(pol['connect-src'].includes('https://cache-dyn.example'), 'Cache.addAll widened element URL routes to connect-src');
+      assert(!pol['connect-src'].includes('*'), 'Cache.addAll with statically known widened origin should not wildcard connect-src');
+    },
+  },
 ];
 
 module.exports = { tests };
