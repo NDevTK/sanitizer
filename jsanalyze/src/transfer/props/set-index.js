@@ -1104,41 +1104,70 @@ function createSetIndex(deps, hooks) {
       return (async () => {
         if (symPromise) cur = await symPromise;
         const seenProxyIds = new Set();
-        for (let ovi = 0; ovi < objVariants.length; ovi++) {
-          const variant = objVariants[ovi];
-          if (!variant) continue;
-          if (!defineOwnOnly && variant.kind === D.V.OBJECT && variant.objId) {
-            const cell = D.overlayGet(cur.heap, variant.objId);
-            if (cell && cell.kind === 'Proxy') {
-              if (seenProxyIds.has(variant.objId)) continue;
-              seenProxyIds.add(variant.objId);
-              const chain = resolveProxyChain(cur, variant, 'set');
-              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                if (objVariants.length === 1) {
-                  return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(cur);
+        let anyNormal = false;
+        let anyThrew = false;
+        let thrownErr = null;
+        let finalized = false;
+        try {
+          for (let ovi = 0; ovi < objVariants.length; ovi++) {
+            const variant = objVariants[ovi];
+            if (!variant) continue;
+            if (!defineOwnOnly && variant.kind === D.V.OBJECT && variant.objId) {
+              const cell = D.overlayGet(cur.heap, variant.objId);
+              if (cell && cell.kind === 'Proxy') {
+                if (seenProxyIds.has(variant.objId)) continue;
+                seenProxyIds.add(variant.objId);
+                const chain = resolveProxyChain(cur, variant, 'set');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  anyThrew = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                  cur = markMayThrow(cur);
+                  continue;
                 }
-                cur = markMayThrow(cur);
+                if (chain.revoked) cur = markMayThrow(cur);
+                const trapKey = toProxyTrapKey(ctx, cur, key, loc);
+                for (const tr of chain.traps) {
+                  ctx.step.instrThrew = false;
+                  const r = await invokeCalleeValue(
+                    ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                    [tr.target, trapKey, val, tr.proxy], loc
+                  );
+                  const tDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+                  ctx.step.instrThrew = false;
+                  if (tDefThrew) {
+                    anyThrew = true;
+                    const pt = D.pendingThrown(r.state);
+                    if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                    cur = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+                  } else {
+                    anyNormal = true;
+                    cur = r.state;
+                  }
+                }
+                for (const tgt of chain.targets) {
+                  const tgtVars = D.disjunctVariants(tgt);
+                  for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
+                }
                 continue;
               }
-              if (chain.revoked) cur = markMayThrow(cur);
-              const trapKey = toProxyTrapKey(ctx, cur, key, loc);
-              for (const tr of chain.traps) {
-                const r = await invokeCalleeValue(
-                  ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                  [tr.target, trapKey, val, tr.proxy], loc
-                );
-                cur = r.state;
-              }
-              for (const tgt of chain.targets) {
-                const tgtVars = D.disjunctVariants(tgt);
-                for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
-              }
-              continue;
             }
+            anyNormal = true;
+            cur = writeUnresolvedVariantSync(cur, variant, undefined);
           }
-          cur = writeUnresolvedVariantSync(cur, variant, undefined);
+          finalized = true;
+          if (anyThrew && !anyNormal) {
+            ctx.step.instrThrew = savedInstrThrew;
+            return markDefiniteThrow(ctx, cur, thrownErr || D.pendingThrown(cur) || D.opaque([], 'TypeError', loc), loc);
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew) cur = D.setMayThrow(D.setDefiniteThrow(cur, preDefinite), true);
+          return finishUnresolvedDynIdx(cur);
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        return finishUnresolvedDynIdx(cur);
       })();
     }
     const baseCorrSrcId = findCorrelatedCopySource(cur);

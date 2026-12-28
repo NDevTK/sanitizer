@@ -1038,6 +1038,18 @@ function tagSpecialFieldImplicitKey(v, pk, loc, typeDB) {
   return out.length === 1 ? out[0] : D.disjunct(out, v.provenance || loc, typeDB);
 }
 
+function isDefinitelyNullishVariant(v) {
+  if (!v) return false;
+  if (v.kind === D.V.CONCRETE) return v.value === null || v.value === undefined;
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    for (let i = 0; i < v.values.length; i++) {
+      if (v.values[i] !== null && v.values[i] !== undefined) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -1058,6 +1070,7 @@ module.exports = Object.freeze({
   cwKeyCouldMatchProp,
   exactStrKey,
   globalVarAliasGap,
+  isDefinitelyNullishVariant,
   isEventHandlerIdlAttr,
   keyDisjointFromPattern,
   narrowComputedWriteForKey,

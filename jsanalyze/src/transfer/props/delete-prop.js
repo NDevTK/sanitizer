@@ -8,6 +8,7 @@
 const D = require('../../domain.js');
 const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
 const {
+  isDefinitelyNullishVariant,
   strPatternOfKey,
   strPatternsCouldOverlap,
 } = require('./helpers.js');
@@ -150,29 +151,58 @@ function createDeleteProp(deps, hooks) {
         if (chain.revoked) state = markMayThrow(state);
         const multi = weak || (chain.traps.length + chain.targets.length > 1);
         let accRes = null;
-        for (const tr of chain.traps) {
-          const trapKey = propKind === 'symbol'
-            ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
-            : D.concrete(propName, 'string', loc);
-          const r = await invokeCalleeValue(
-            ctx, state, instr, tr.trap, tr.handler,
-            [tr.target, trapKey], loc
-          );
-          state = r.state;
-          const trBool = D.truthiness(r.value);
-          const resV = trBool === null
-            ? D.opaque([], 'Boolean', loc)
-            : D.concrete(trBool, 'boolean', loc);
-          if (trBool !== true) state = markMayThrow(state);
-          accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(state);
+        let anyNormal = false;
+        let anyThrew = false;
+        let thrownErr = null;
+        let finalized = false;
+        try {
+          for (const tr of chain.traps) {
+            const trapKey = propKind === 'symbol'
+              ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
+              : D.concrete(propName, 'string', loc);
+            ctx.step.instrThrew = false;
+            const r = await invokeCalleeValue(
+              ctx, state, instr, tr.trap, tr.handler,
+              [tr.target, trapKey], loc
+            );
+            const tDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+            ctx.step.instrThrew = false;
+            if (tDefThrew) {
+              anyThrew = true;
+              const pt = D.pendingThrown(r.state);
+              if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+              state = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+            } else {
+              anyNormal = true;
+              state = r.state;
+              const trBool = D.truthiness(r.value);
+              const resV = trBool === null
+                ? D.opaque([], 'Boolean', loc)
+                : D.concrete(trBool, 'boolean', loc);
+              if (trBool !== true) state = markMayThrow(state);
+              accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+            }
+          }
+          for (const tgt of chain.targets) {
+            anyNormal = true;
+            const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
+            state = dr.state;
+            if (dr.failed) state = markMayThrow(state);
+            accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
+          }
+          finalized = true;
+          if (anyThrew && !anyNormal && !weak) {
+            ctx.step.instrThrew = savedInstrThrew;
+            return { state: markDefiniteThrow(ctx, state, thrownErr || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew) state = D.setMayThrow(D.setDefiniteThrow(state, preDefinite), true);
+          return { state, result: accRes || D.opaque([], 'Boolean', loc) };
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        for (const tgt of chain.targets) {
-          const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
-          state = dr.state;
-          if (dr.failed) state = markMayThrow(state);
-          accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
-        }
-        return { state, result: accRes || D.opaque([], 'Boolean', loc) };
       })();
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
@@ -247,8 +277,7 @@ function createDeleteProp(deps, hooks) {
           const resV = D.opaque([], 'Boolean', loc);
           accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
         }
-      } else if (v && v.kind !== D.V.BOTTOM &&
-          !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
+      } else if (v && v.kind !== D.V.BOTTOM && !isDefinitelyNullishVariant(v)) {
         if (ctx && instr.propKind !== 'symbol' &&
             (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
@@ -410,39 +439,69 @@ function createDeleteProp(deps, hooks) {
         return (async () => {
           let nextState = state;
           let accRes = null;
-          for (const v of variants) {
-            if (v && v.kind === D.V.OBJECT && v.objId) {
-              const vc = D.overlayGet(nextState.heap, v.objId);
-              if (vc && vc.kind === 'Proxy') {
-                const chain = resolveProxyChain(nextState, v, 'deleteProperty');
-                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  if (variants.length === 1) {
-                    const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
-                    return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+          const savedInstrThrew = ctx.step.instrThrew;
+          const preDefinite = D.isDefiniteThrow(nextState);
+          let anyNormal = false;
+          let anyThrew = false;
+          let thrownErr = null;
+          let finalized = false;
+          try {
+            for (const v of variants) {
+              if (v && v.kind === D.V.OBJECT && v.objId) {
+                const vc = D.overlayGet(nextState.heap, v.objId);
+                if (vc && vc.kind === 'Proxy') {
+                  const chain = resolveProxyChain(nextState, v, 'deleteProperty');
+                  if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                    anyThrew = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                    nextState = markMayThrow(nextState);
+                    continue;
                   }
-                  nextState = markMayThrow(nextState);
+                  if (chain.revoked) nextState = markMayThrow(nextState);
+                  const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
+                  for (const tr of chain.traps) {
+                    ctx.step.instrThrew = false;
+                    const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+                    const tDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+                    ctx.step.instrThrew = false;
+                    if (tDefThrew) {
+                      anyThrew = true;
+                      const pt = D.pendingThrown(r.state);
+                      if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                      nextState = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+                      continue;
+                    }
+                    anyNormal = true;
+                    nextState = r.state;
+                    if (!r.value || r.value.kind === D.V.BOTTOM) continue;
+                    const trBool = D.truthiness(r.value);
+                    const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
+                    if (trBool !== true) nextState = markMayThrow(nextState);
+                    accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+                  }
+                  if (chain.targets.length > 0) anyNormal = true;
                   continue;
                 }
-                if (chain.revoked) nextState = markMayThrow(nextState);
-                const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
-                  nextState = r.state;
-                  if (!r.value || r.value.kind === D.V.BOTTOM) continue;
-                  const trBool = D.truthiness(r.value);
-                  const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
-                  if (trBool !== true) nextState = markMayThrow(nextState);
-                  accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
-                }
-                continue;
               }
+              anyNormal = true;
+              nextState = runNonProxyUnknownKey(v, nextState);
             }
-            nextState = runNonProxyUnknownKey(v, nextState);
+            finalized = true;
+            if (anyThrew && !anyNormal) {
+              ctx.step.instrThrew = savedInstrThrew;
+              const st = markDefiniteThrow(ctx, nextState, thrownErr || D.pendingThrown(nextState) || D.opaque([], 'TypeError', loc), loc);
+              return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+            }
+            ctx.step.instrThrew = savedInstrThrew;
+            if (anyThrew) nextState = D.setMayThrow(D.setDefiniteThrow(nextState, preDefinite), true);
+            if (instr.dest != null) {
+              nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
+            }
+            return nextState;
+          } finally {
+            if (!finalized) ctx.step.instrThrew = savedInstrThrew;
           }
-          if (instr.dest != null) {
-            nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
-          }
-          return nextState;
         })();
       }
       let nextState = state;

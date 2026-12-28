@@ -19,6 +19,7 @@ const {
   boundMethodCellKey,
   builtinProtoHasUnknown,
   globalVarAliasGap,
+  isDefinitelyNullishVariant,
   isEventHandlerIdlAttr,
   strPatternMatches,
   strPatternOfKey,
@@ -181,56 +182,96 @@ function createSetProp(deps, hooks) {
     const rvs = D.disjunctVariants(unwrapPromiseValue(receiver));
     const baseWeak = Boolean(forceWeak) || rvs.length > 1;
     let cur = state;
-    for (let ri = 0; ri < rvs.length; ri++) {
-      const rv = rvs[ri];
-      if (!rv) continue;
-      if (rv.kind === D.V.OBJECT && rv.objId) {
-        const rc = D.overlayGetStruct(cur.heap, rv.objId);
-        if (rc && rc.kind === 'Proxy') {
-          const chain = resolveProxyChain(cur, rv, 'defineProperty');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
-          }
-          if (chain.revoked) cur = markMayThrow(cur);
-          const multi = baseWeak || (chain.traps.length + chain.targets.length > 1);
-          if (chain.traps.length > 0) {
-            const descId = siteObjId(
-              ctx, cur,
-              { _id: 'pdef:' + (loc && loc.pos != null ? loc.pos : 0) + ':' + propName },
-              'pdef'
-            );
-            const df = Object.create(null);
-            df.value = val;
-            df.writable = D.concrete(true, 'boolean', loc);
-            df.enumerable = D.concrete(true, 'boolean', loc);
-            df.configurable = D.concrete(true, 'boolean', loc);
-            cur = writeHeapCell(cur, descId, Object.freeze({
-              kind: 'object', fields: Object.freeze(df), typeName: null, origin: loc,
-            }));
-            const descRef = D.objectRef(descId, null, loc);
-            const keyArg = isSymbol
-              ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }))
-              : D.concrete(propName, 'string', loc);
-            for (const tr of chain.traps) {
-              const r = await invokeCalleeValue(
-                ctx, cur, { _id: 'proxy_defineProperty' }, tr.trap, tr.handler,
-                [tr.target, keyArg, descRef], loc
-              );
-              cur = r.state;
-            }
-          }
-          for (const tgt of chain.targets) {
-            cur = await writePropCore(ctx, cur, tgt, propName, val, loc, multi, isSymbol ? 'symbol' : undefined, undefined, true);
-          }
-          continue;
-        }
-        cur = await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true);
-      } else if (((rv.kind === D.V.CLOSURE || rv.boundCall) && rv.fnCell) ||
-                 (rv.kind === D.V.OPAQUE && rv.domCell)) {
-        cur = await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true);
+    const savedInstrThrew = ctx.step.instrThrew;
+    const preDefinite = D.isDefiniteThrow(cur);
+    let anyNormal = false;
+    let anyThrew = false;
+    let thrownErr = null;
+    let finalized = false;
+    const consumeStep = (nextSt) => {
+      const defThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(nextSt)));
+      ctx.step.instrThrew = false;
+      if (defThrew) {
+        anyThrew = true;
+        const pt = D.pendingThrown(nextSt);
+        if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+        cur = D.setMayThrow(D.setDefiniteThrow(nextSt, preDefinite), true);
+      } else {
+        anyNormal = true;
+        cur = nextSt;
       }
+    };
+    try {
+      for (let ri = 0; ri < rvs.length; ri++) {
+        const rv = rvs[ri];
+        if (!rv) continue;
+        if (rv.kind === D.V.OBJECT && rv.objId) {
+          const rc = D.overlayGetStruct(cur.heap, rv.objId);
+          if (rc && rc.kind === 'Proxy') {
+            const chain = resolveProxyChain(cur, rv, 'defineProperty');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              anyThrew = true;
+              const te = D.opaque([], 'TypeError', loc);
+              thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+              cur = markMayThrow(cur);
+              continue;
+            }
+            if (chain.revoked) cur = markMayThrow(cur);
+            const multi = baseWeak || (chain.traps.length + chain.targets.length > 1);
+            if (chain.traps.length > 0) {
+              const descId = siteObjId(
+                ctx, cur,
+                { _id: 'pdef:' + (loc && loc.pos != null ? loc.pos : 0) + ':' + propName },
+                'pdef'
+              );
+              const df = Object.create(null);
+              df.value = val;
+              df.writable = D.concrete(true, 'boolean', loc);
+              df.enumerable = D.concrete(true, 'boolean', loc);
+              df.configurable = D.concrete(true, 'boolean', loc);
+              cur = writeHeapCell(cur, descId, Object.freeze({
+                kind: 'object', fields: Object.freeze(df), typeName: null, origin: loc,
+              }));
+              const descRef = D.objectRef(descId, null, loc);
+              const keyArg = isSymbol
+                ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }))
+                : D.concrete(propName, 'string', loc);
+              for (const tr of chain.traps) {
+                ctx.step.instrThrew = false;
+                const r = await invokeCalleeValue(
+                  ctx, cur, { _id: 'proxy_defineProperty' }, tr.trap, tr.handler,
+                  [tr.target, keyArg, descRef], loc
+                );
+                consumeStep(r.state);
+              }
+            }
+            for (const tgt of chain.targets) {
+              ctx.step.instrThrew = false;
+              consumeStep(await writePropCore(ctx, cur, tgt, propName, val, loc, multi, isSymbol ? 'symbol' : undefined, undefined, true));
+            }
+            continue;
+          }
+          ctx.step.instrThrew = false;
+          consumeStep(await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true));
+        } else if (((rv.kind === D.V.CLOSURE || rv.boundCall) && rv.fnCell) ||
+                   (rv.kind === D.V.OPAQUE && rv.domCell)) {
+          ctx.step.instrThrew = false;
+          consumeStep(await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true));
+        } else {
+          anyNormal = true;
+        }
+      }
+      finalized = true;
+      if (anyThrew && !anyNormal && !forceWeak) {
+        ctx.step.instrThrew = savedInstrThrew;
+        return markDefiniteThrow(ctx, cur, thrownErr || D.pendingThrown(cur) || D.opaque([], 'TypeError', loc), loc);
+      }
+      ctx.step.instrThrew = savedInstrThrew;
+      if (anyThrew) cur = D.setMayThrow(D.setDefiniteThrow(cur, preDefinite), true);
+      return cur;
+    } finally {
+      if (!finalized) ctx.step.instrThrew = savedInstrThrew;
     }
-    return cur;
   }
 
   function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
@@ -239,7 +280,7 @@ function createSetProp(deps, hooks) {
     const effReceiver = receiverVal !== undefined ? unwrapPromiseValue(receiverVal) : null;
     const rawVariants = D.disjunctVariants(obj);
     const nonNullishVariants = (obj && obj.kind === D.V.DISJUNCT)
-      ? rawVariants.filter(v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)))
+      ? rawVariants.filter(v => !isDefinitelyNullishVariant(v))
       : rawVariants;
     if (nonNullishVariants.length !== rawVariants.length) state = markMayThrow(state);
     const variants = nonNullishVariants.length > 0 ? nonNullishVariants : rawVariants;
@@ -471,55 +512,89 @@ function createSetProp(deps, hooks) {
       if (symNeedsAsync) {
         return (async () => {
           let curSt = state;
+          const savedInstrThrew = ctx.step.instrThrew;
+          const preDefinite = D.isDefiniteThrow(curSt);
+          let anyNormal = false;
+          let anyThrew = false;
+          let thrownErr = null;
+          let finalized = false;
+          const consumeStep = (nextSt) => {
+            const defThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(nextSt)));
+            ctx.step.instrThrew = false;
+            if (defThrew) {
+              anyThrew = true;
+              const pt = D.pendingThrown(nextSt);
+              if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+              return D.setMayThrow(D.setDefiniteThrow(nextSt, preDefinite), true);
+            }
+            anyNormal = true;
+            return nextSt;
+          };
           const handledBySetter = new Set();
-          if (!defineOwnOnly) {
-            for (const variant of variants) {
-              const setters = accessorClosures(curSt, variant, 'set', propName, 'symbol');
-              if (setters.length === 0) continue;
-              handledBySetter.add(variant);
-              for (const setter of setters) {
-                const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [val], loc);
-                curSt = r.state;
+          try {
+            if (!defineOwnOnly) {
+              for (const variant of variants) {
+                const setters = accessorClosures(curSt, variant, 'set', propName, 'symbol');
+                if (setters.length === 0) continue;
+                handledBySetter.add(variant);
+                for (const setter of setters) {
+                  ctx.step.instrThrew = false;
+                  const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [val], loc);
+                  curSt = consumeStep(r.state);
+                }
               }
             }
-          }
-          let newState = curSt;
-          for (const variant of variants) {
-            if (handledBySetter.has(variant)) continue;
-            if (variant && variant.kind === D.V.OBJECT && variant.objId) {
-              const cell = D.overlayGet(newState.heap, variant.objId);
-              if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-                const chain = resolveProxyChain(newState, variant, 'set');
-                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  if (variants.length === 1) {
-                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+            let newState = curSt;
+            for (const variant of variants) {
+              if (handledBySetter.has(variant)) continue;
+              if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+                const cell = D.overlayGet(newState.heap, variant.objId);
+                if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+                  const chain = resolveProxyChain(newState, variant, 'set');
+                  if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                    anyThrew = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                    newState = markMayThrow(newState);
+                    continue;
                   }
-                  newState = markMayThrow(newState);
+                  if (chain.revoked) newState = markMayThrow(newState);
+                  const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+                  for (const tr of chain.traps) {
+                    const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
+                    ctx.step.instrThrew = false;
+                    const r = await invokeCalleeValue(
+                      ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                      [tr.target, trapKey, val, effReceiver || tr.proxy], loc
+                    );
+                    newState = consumeStep(r.state);
+                  }
+                  for (const tgt of chain.targets) {
+                    ctx.step.instrThrew = false;
+                    newState = consumeStep(await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant));
+                  }
                   continue;
                 }
-                if (chain.revoked) newState = markMayThrow(newState);
-                const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-                for (const tr of chain.traps) {
-                  const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
-                  const r = await invokeCalleeValue(
-                    ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                    [tr.target, trapKey, val, effReceiver || tr.proxy], loc
-                  );
-                  newState = r.state;
+                if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+                  ctx.step.instrThrew = false;
+                  newState = consumeStep(await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true));
+                  continue;
                 }
-                for (const tgt of chain.targets) {
-                  newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant);
-                }
-                continue;
               }
-              if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-                newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true);
-                continue;
-              }
+              anyNormal = true;
+              newState = writeSymNonSpecialVariant(newState, variant);
             }
-            newState = writeSymNonSpecialVariant(newState, variant);
+            finalized = true;
+            if (anyThrew && !anyNormal && !forceWeak) {
+              ctx.step.instrThrew = savedInstrThrew;
+              return markDefiniteThrow(ctx, newState, thrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc), loc);
+            }
+            ctx.step.instrThrew = savedInstrThrew;
+            if (anyThrew) newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+            return newState;
+          } finally {
+            if (!finalized) ctx.step.instrThrew = savedInstrThrew;
           }
-          return newState;
         })();
       }
       let newState = state;
@@ -625,105 +700,141 @@ function createSetProp(deps, hooks) {
           curSt = coerced.state;
           curVal = coerced.value;
         }
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(curSt);
+        let anyNormal = false;
+        let anyThrew = false;
+        let thrownErr = null;
+        let finalized = false;
+        const consumeStep = (nextSt) => {
+          const defThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(nextSt)));
+          ctx.step.instrThrew = false;
+          if (defThrew) {
+            anyThrew = true;
+            const pt = D.pendingThrown(nextSt);
+            if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+            return D.setMayThrow(D.setDefiniteThrow(nextSt, preDefinite), true);
+          }
+          anyNormal = true;
+          return nextSt;
+        };
         const handledBySetter = new Set();
-        if (!defineOwnOnly && hasFieldSetter) {
+        try {
+          if (!defineOwnOnly && hasFieldSetter) {
+            for (const variant of variants) {
+              const setters = accessorClosures(curSt, variant, 'set', propName, 'field');
+              if (setters.length === 0) continue;
+              if (!setters.mayMiss) handledBySetter.add(variant);
+              for (const setter of setters) {
+                ctx.step.instrThrew = false;
+                const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [curVal], loc);
+                curSt = consumeStep(r.state);
+              }
+            }
+          }
+          if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
+            ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+          }
+          let registeredOnHandler = false;
           for (const variant of variants) {
-            const setters = accessorClosures(curSt, variant, 'set', propName, 'field');
-            if (setters.length === 0) continue;
-            if (!setters.mayMiss) handledBySetter.add(variant);
-            for (const setter of setters) {
-              const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [curVal], loc);
-              curSt = r.state;
-            }
-          }
-        }
-        if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
-          ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
-        }
-        let registeredOnHandler = false;
-        for (const variant of variants) {
-          maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
-          maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
-          recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
-          recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
-          if (isOnPropName && variant) {
-            if (variant.typeNames && variant.typeNames.size > 0) {
-              for (const tn of D.allTypeNames(variant)) {
-                if (canAcceptOnHandlerType(variant, tn)) {
-                  if (maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
-                    registeredOnHandler = true;
+            maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
+            maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
+            recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
+            recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
+            if (isOnPropName && variant) {
+              if (variant.typeNames && variant.typeNames.size > 0) {
+                for (const tn of D.allTypeNames(variant)) {
+                  if (canAcceptOnHandlerType(variant, tn)) {
+                    if (maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
+                      registeredOnHandler = true;
+                    }
                   }
                 }
-              }
-            } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
-              if (maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
-                registeredOnHandler = true;
+              } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
+                if (maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
+                  registeredOnHandler = true;
+                }
               }
             }
           }
-        }
-        curSt = runDomPoolWrites(curSt, curVal);
-        let newState = curSt;
-        for (const variant of variants) {
-          if (handledBySetter.has(variant)) continue;
-          if (variant && variant.kind === D.V.OBJECT) {
-            const cell = typeof propName === 'string'
-              ? D.overlayGetField(newState.heap, variant.objId, propName)
-              : D.overlayGet(newState.heap, variant.objId);
-            if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-              const chain = resolveProxyChain(newState, variant, 'set');
-              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                if (variants.length === 1) {
-                  return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-                }
-                newState = markMayThrow(newState);
-                continue;
-              }
-              if (chain.revoked) newState = markMayThrow(newState);
-              const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-              for (const tr of chain.traps) {
-                const r = await invokeCalleeValue(
-                  ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                  [tr.target, D.concrete(propName, 'string', loc), curVal, effReceiver || tr.proxy], loc
-                );
-                newState = r.state;
-              }
-              if (propName === '__proto__' && chain.traps.length === 0) {
-                const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
-                if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
-                  if (variants.length === 1) {
-                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-                  }
+          curSt = runDomPoolWrites(curSt, curVal);
+          let newState = curSt;
+          for (const variant of variants) {
+            if (handledBySetter.has(variant)) continue;
+            if (variant && variant.kind === D.V.OBJECT) {
+              const cell = typeof propName === 'string'
+                ? D.overlayGetField(newState.heap, variant.objId, propName)
+                : D.overlayGet(newState.heap, variant.objId);
+              if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+                const chain = resolveProxyChain(newState, variant, 'set');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  anyThrew = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
                   newState = markMayThrow(newState);
                   continue;
                 }
-                if (protoChain.revoked) newState = markMayThrow(newState);
-                const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
-                for (const tr of protoChain.traps) {
+                if (chain.revoked) newState = markMayThrow(newState);
+                const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+                for (const tr of chain.traps) {
+                  ctx.step.instrThrew = false;
                   const r = await invokeCalleeValue(
-                    ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
-                    [tr.target, curVal], loc
+                    ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                    [tr.target, D.concrete(propName, 'string', loc), curVal, effReceiver || tr.proxy], loc
                   );
-                  newState = r.state;
+                  newState = consumeStep(r.state);
                 }
-                for (const tgt of protoChain.targets) {
-                  newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, pMulti, undefined, effReceiver || undefined);
+                if (propName === '__proto__' && chain.traps.length === 0) {
+                  const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
+                  if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
+                    anyThrew = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                    newState = markMayThrow(newState);
+                    continue;
+                  }
+                  if (protoChain.revoked) newState = markMayThrow(newState);
+                  const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
+                  for (const tr of protoChain.traps) {
+                    ctx.step.instrThrew = false;
+                    const r = await invokeCalleeValue(
+                      ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
+                      [tr.target, curVal], loc
+                    );
+                    newState = consumeStep(r.state);
+                  }
+                  for (const tgt of protoChain.targets) {
+                    ctx.step.instrThrew = false;
+                    newState = consumeStep(await writePropCore(ctx, newState, tgt, propName, curVal, loc, pMulti, undefined, effReceiver || undefined));
+                  }
+                  continue;
+                }
+                for (const tgt of chain.targets) {
+                  ctx.step.instrThrew = false;
+                  newState = consumeStep(await writePropCore(ctx, newState, tgt, propName, curVal, loc, multi, undefined, effReceiver || variant));
                 }
                 continue;
               }
-              for (const tgt of chain.targets) {
-                newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, multi, undefined, effReceiver || variant);
+              if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+                ctx.step.instrThrew = false;
+                newState = consumeStep(await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, curVal, loc, useWeak, false));
+                continue;
               }
-              continue;
             }
-            if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-              newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, curVal, loc, useWeak, false);
-              continue;
-            }
+            ctx.step.instrThrew = false;
+            newState = consumeStep(writeOrdinaryVariantsSync(newState, curVal, null, registeredOnHandler, [variant]));
           }
-          newState = writeOrdinaryVariantsSync(newState, curVal, null, registeredOnHandler, [variant]);
+          finalized = true;
+          if (anyThrew && !anyNormal && !forceWeak) {
+            ctx.step.instrThrew = savedInstrThrew;
+            return markDefiniteThrow(ctx, newState, thrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc), loc);
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew) newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+          return newState;
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        return newState;
       })();
     }
 

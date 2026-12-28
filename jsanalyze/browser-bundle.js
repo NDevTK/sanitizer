@@ -162496,6 +162496,7 @@ module.exports = Object.freeze({
 const D = require('../../domain.js');
 const { profilerRecordPrecisionEvent } = require('../../pipeline/context.js');
 const {
+  isDefinitelyNullishVariant,
   strPatternOfKey,
   strPatternsCouldOverlap,
 } = require('./helpers.js');
@@ -162638,29 +162639,58 @@ function createDeleteProp(deps, hooks) {
         if (chain.revoked) state = markMayThrow(state);
         const multi = weak || (chain.traps.length + chain.targets.length > 1);
         let accRes = null;
-        for (const tr of chain.traps) {
-          const trapKey = propKind === 'symbol'
-            ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
-            : D.concrete(propName, 'string', loc);
-          const r = await invokeCalleeValue(
-            ctx, state, instr, tr.trap, tr.handler,
-            [tr.target, trapKey], loc
-          );
-          state = r.state;
-          const trBool = D.truthiness(r.value);
-          const resV = trBool === null
-            ? D.opaque([], 'Boolean', loc)
-            : D.concrete(trBool, 'boolean', loc);
-          if (trBool !== true) state = markMayThrow(state);
-          accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(state);
+        let anyNormal = false;
+        let anyThrew = false;
+        let thrownErr = null;
+        let finalized = false;
+        try {
+          for (const tr of chain.traps) {
+            const trapKey = propKind === 'symbol'
+              ? (keyVal || Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName })))
+              : D.concrete(propName, 'string', loc);
+            ctx.step.instrThrew = false;
+            const r = await invokeCalleeValue(
+              ctx, state, instr, tr.trap, tr.handler,
+              [tr.target, trapKey], loc
+            );
+            const tDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+            ctx.step.instrThrew = false;
+            if (tDefThrew) {
+              anyThrew = true;
+              const pt = D.pendingThrown(r.state);
+              if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+              state = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+            } else {
+              anyNormal = true;
+              state = r.state;
+              const trBool = D.truthiness(r.value);
+              const resV = trBool === null
+                ? D.opaque([], 'Boolean', loc)
+                : D.concrete(trBool, 'boolean', loc);
+              if (trBool !== true) state = markMayThrow(state);
+              accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+            }
+          }
+          for (const tgt of chain.targets) {
+            anyNormal = true;
+            const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
+            state = dr.state;
+            if (dr.failed) state = markMayThrow(state);
+            accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
+          }
+          finalized = true;
+          if (anyThrew && !anyNormal && !weak) {
+            ctx.step.instrThrew = savedInstrThrew;
+            return { state: markDefiniteThrow(ctx, state, thrownErr || D.pendingThrown(state) || D.opaque([], 'TypeError', loc), loc), result: D.bottom() };
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew) state = D.setMayThrow(D.setDefiniteThrow(state, preDefinite), true);
+          return { state, result: accRes || D.opaque([], 'Boolean', loc) };
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        for (const tgt of chain.targets) {
-          const dr = deletePropFromObjectCellResult(state, tgt, propName, multi, loc, propKind);
-          state = dr.state;
-          if (dr.failed) state = markMayThrow(state);
-          accRes = accRes ? D.join(accRes, dr.result, ctx.typeDB) : dr.result;
-        }
-        return { state, result: accRes || D.opaque([], 'Boolean', loc) };
       })();
     }
     if (typeof objVal.objId === 'string' && objVal.objId.startsWith('builtin:')) {
@@ -162735,8 +162765,7 @@ function createDeleteProp(deps, hooks) {
           const resV = D.opaque([], 'Boolean', loc);
           accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
         }
-      } else if (v && v.kind !== D.V.BOTTOM &&
-          !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
+      } else if (v && v.kind !== D.V.BOTTOM && !isDefinitelyNullishVariant(v)) {
         if (ctx && instr.propKind !== 'symbol' &&
             (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
               (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
@@ -162898,39 +162927,69 @@ function createDeleteProp(deps, hooks) {
         return (async () => {
           let nextState = state;
           let accRes = null;
-          for (const v of variants) {
-            if (v && v.kind === D.V.OBJECT && v.objId) {
-              const vc = D.overlayGet(nextState.heap, v.objId);
-              if (vc && vc.kind === 'Proxy') {
-                const chain = resolveProxyChain(nextState, v, 'deleteProperty');
-                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  if (variants.length === 1) {
-                    const st = markDefiniteThrow(ctx, nextState, D.opaque([], 'TypeError', loc), loc);
-                    return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+          const savedInstrThrew = ctx.step.instrThrew;
+          const preDefinite = D.isDefiniteThrow(nextState);
+          let anyNormal = false;
+          let anyThrew = false;
+          let thrownErr = null;
+          let finalized = false;
+          try {
+            for (const v of variants) {
+              if (v && v.kind === D.V.OBJECT && v.objId) {
+                const vc = D.overlayGet(nextState.heap, v.objId);
+                if (vc && vc.kind === 'Proxy') {
+                  const chain = resolveProxyChain(nextState, v, 'deleteProperty');
+                  if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                    anyThrew = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                    nextState = markMayThrow(nextState);
+                    continue;
                   }
-                  nextState = markMayThrow(nextState);
+                  if (chain.revoked) nextState = markMayThrow(nextState);
+                  const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
+                  for (const tr of chain.traps) {
+                    ctx.step.instrThrew = false;
+                    const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
+                    const tDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+                    ctx.step.instrThrew = false;
+                    if (tDefThrew) {
+                      anyThrew = true;
+                      const pt = D.pendingThrown(r.state);
+                      if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                      nextState = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+                      continue;
+                    }
+                    anyNormal = true;
+                    nextState = r.state;
+                    if (!r.value || r.value.kind === D.V.BOTTOM) continue;
+                    const trBool = D.truthiness(r.value);
+                    const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
+                    if (trBool !== true) nextState = markMayThrow(nextState);
+                    accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
+                  }
+                  if (chain.targets.length > 0) anyNormal = true;
                   continue;
                 }
-                if (chain.revoked) nextState = markMayThrow(nextState);
-                const trapKey = toProxyTrapKey(ctx, nextState, key, loc);
-                for (const tr of chain.traps) {
-                  const r = await invokeCalleeValue(ctx, nextState, instr, tr.trap, tr.handler, [tr.target, trapKey], loc);
-                  nextState = r.state;
-                  if (!r.value || r.value.kind === D.V.BOTTOM) continue;
-                  const trBool = D.truthiness(r.value);
-                  const resV = trBool === null ? D.opaque([], 'Boolean', loc) : D.concrete(trBool, 'boolean', loc);
-                  if (trBool !== true) nextState = markMayThrow(nextState);
-                  accRes = accRes ? D.join(accRes, resV, ctx.typeDB) : resV;
-                }
-                continue;
               }
+              anyNormal = true;
+              nextState = runNonProxyUnknownKey(v, nextState);
             }
-            nextState = runNonProxyUnknownKey(v, nextState);
+            finalized = true;
+            if (anyThrew && !anyNormal) {
+              ctx.step.instrThrew = savedInstrThrew;
+              const st = markDefiniteThrow(ctx, nextState, thrownErr || D.pendingThrown(nextState) || D.opaque([], 'TypeError', loc), loc);
+              return instr.dest != null ? D.setReg(st, instr.dest, D.bottom()) : st;
+            }
+            ctx.step.instrThrew = savedInstrThrew;
+            if (anyThrew) nextState = D.setMayThrow(D.setDefiniteThrow(nextState, preDefinite), true);
+            if (instr.dest != null) {
+              nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
+            }
+            return nextState;
+          } finally {
+            if (!finalized) ctx.step.instrThrew = savedInstrThrew;
           }
-          if (instr.dest != null) {
-            nextState = D.setReg(nextState, instr.dest, accRes || D.opaque([], 'Boolean', loc));
-          }
-          return nextState;
         })();
       }
       let nextState = state;
@@ -164588,6 +164647,7 @@ const {
   computePropTamperSig,
   cwKeyCouldMatchProp,
   exactStrKey,
+  isDefinitelyNullishVariant,
   keyDisjointFromPattern,
   narrowComputedWriteForKey,
   numericKeyCouldMatchProp,
@@ -165799,9 +165859,7 @@ function createGetIndex(deps, hooks) {
         if (allKs.length === 1) return D.setReg(state, instr.dest, D.concrete(allKs[0], 'string', loc));
         return D.setReg(state, instr.dest, D.oneOf(allKs, 'string', loc));
       }
-      const nonNullish = obj.variants.filter(
-        v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
-      );
+      const nonNullish = obj.variants.filter(v => !isDefinitelyNullishVariant(v));
       const iterVariants = nonNullish.length > 0 ? nonNullish : obj.variants;
       const collected = [];
       let usedDynCovered = false;
@@ -166035,7 +166093,8 @@ function createGetIndex(deps, hooks) {
             curState.effects === giEntryState.effects &&
             curState.assumptionIds === giEntryState.assumptionIds &&
             !D.isDefiniteThrow(curState);
-          const addedMayThrow = pureState && !D.mayThrow(giEntryState) && D.mayThrow(curState);
+          const addedMayThrow = pureState && !D.mayThrow(giEntryState) && D.mayThrow(curState) &&
+            D.pendingThrown(curState) === D.pendingThrown(giEntryState);
           if (pureState && (curState.throws === giEntryState.throws || addedMayThrow)) {
             if (!giHeapMap) {
               giHeapMap = new Map();
@@ -166116,13 +166175,62 @@ function createGetIndex(deps, hooks) {
         if (symBrandRows) symBrandRows.push({ variant, val: tv });
         return true;
       };
+      // Isolate per-variant definite throws: in a disjunctive receiver, only
+      // when every active variant definitely throws is the instruction a
+      // definite throw; a throwing variant alongside a succeeding one yields a
+      // may-throw state while keeping the surviving variants' normal paths.
+      const savedInstrThrew = ctx.step.instrThrew;
+      const preDefinite = D.isDefiniteThrow(newState);
+      let anyVariantNormal = false;
+      let anyVariantThrew = false;
+      let variantThrownErr = null;
+      const consumeVariantStep = (variant, vVia, impBefore, dirBefore, stepSt) => {
+        const vDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(stepSt)));
+        ctx.step.instrThrew = false;
+        if (vDefThrew) {
+          anyVariantThrew = true;
+          const pt = D.pendingThrown(stepSt);
+          if (pt) variantThrownErr = variantThrownErr ? D.join(variantThrownErr, pt, ctx.typeDB) : pt;
+          newState = D.setMayThrow(D.setDefiniteThrow(stepSt, preDefinite), true);
+        } else {
+          anyVariantNormal = true;
+          newState = stepSt;
+          recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+        }
+      };
+      const finalizeDisjunctVariants = () => {
+        ctx.step.idxProtoDedup = prevDedup;
+        if (anyVariantThrew && !anyVariantNormal && iterVariants.length > 0) {
+          ctx.step.instrThrew = savedInstrThrew;
+          if (giSubLog && newState.heap && newState.heap._readLog === giSubLog) {
+            if (giOrigReadLog !== undefined) replayHeapReadLog(giOrigReadLog, giSubLog);
+            newState = D.withHeap(newState, giOrigReadLog !== undefined
+              ? D.overlayWithReadLog(newState.heap, giOrigReadLog)
+              : D.overlayWithoutReadLog(newState.heap));
+          }
+          newState = markDefiniteThrow(
+            ctx,
+            newState,
+            variantThrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc),
+            loc
+          );
+          return D.setReg(newState, instr.dest, D.bottom());
+        }
+        ctx.step.instrThrew = savedInstrThrew;
+        if (anyVariantThrew) {
+          newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+        }
+        return finishDisjunctGetIndex(newState);
+      };
       let handedToAsync = false;
+      let finalized = false;
       try {
         for (let vi = 0; vi < iterVariants.length; vi++) {
           const variant = iterVariants[vi];
           const vVia = (variant && variant._via && variant._via.length > 0) ? variant._via : null;
           const covId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(variant) : null;
           if (covId && dynEntry.coveredObjIds.indexOf(covId) !== -1) {
+            anyVariantNormal = true;
             if (!usedDynCovered || vVia) {
               usedDynCovered = true;
               if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
@@ -166132,7 +166240,10 @@ function createGetIndex(deps, hooks) {
             continue;
           }
           allDynCovered = false;
-          if (tryVariantDenseTail(newState, variant, vVia)) continue;
+          if (tryVariantDenseTail(newState, variant, vVia)) {
+            anyVariantNormal = true;
+            continue;
+          }
           if (dedup && newState.heap !== dedup.heap) {
             dedup.heap = newState.heap;
             dedup.seen.clear();
@@ -166140,18 +166251,20 @@ function createGetIndex(deps, hooks) {
           }
           const impBefore = dedup ? dedup.impreciseBuf.length : 0;
           const dirBefore = dedup ? dedup.directBuf.length : 0;
+          ctx.step.instrThrew = false;
           const stepRes = indexLookupForVariant(ctx, newState, variant, instr, loc, key);
           if (stepRes && typeof stepRes.then === 'function') {
             handedToAsync = true;
             return (async () => {
+              let asyncFinalized = false;
               try {
-                newState = await stepRes;
-                recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+                consumeVariantStep(variant, vVia, impBefore, dirBefore, await stepRes);
                 for (let vj = vi + 1; vj < iterVariants.length; vj++) {
                   const v2 = iterVariants[vj];
                   const v2Via = (v2 && v2._via && v2._via.length > 0) ? v2._via : null;
                   const c2Id = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(v2) : null;
                   if (c2Id && dynEntry.coveredObjIds.indexOf(c2Id) !== -1) {
+                    anyVariantNormal = true;
                     if (!usedDynCovered || v2Via) {
                       usedDynCovered = true;
                       if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
@@ -166161,7 +166274,10 @@ function createGetIndex(deps, hooks) {
                     continue;
                   }
                   allDynCovered = false;
-                  if (tryVariantDenseTail(newState, v2, v2Via)) continue;
+                  if (tryVariantDenseTail(newState, v2, v2Via)) {
+                    anyVariantNormal = true;
+                    continue;
+                  }
                   if (dedup && newState.heap !== dedup.heap) {
                     dedup.heap = newState.heap;
                     dedup.seen.clear();
@@ -166169,22 +166285,29 @@ function createGetIndex(deps, hooks) {
                   }
                   const iB2 = dedup ? dedup.impreciseBuf.length : 0;
                   const dB2 = dedup ? dedup.directBuf.length : 0;
-                  newState = await indexLookupForVariant(ctx, newState, v2, instr, loc, key);
-                  recordVariantOutcome(v2, v2Via, iB2, dB2, newState);
+                  ctx.step.instrThrew = false;
+                  consumeVariantStep(v2, v2Via, iB2, dB2, await indexLookupForVariant(ctx, newState, v2, instr, loc, key));
                 }
+                asyncFinalized = true;
+                return finalizeDisjunctVariants();
               } finally {
-                ctx.step.idxProtoDedup = prevDedup;
+                if (!asyncFinalized) {
+                  ctx.step.idxProtoDedup = prevDedup;
+                  ctx.step.instrThrew = savedInstrThrew;
+                }
               }
-              return finishDisjunctGetIndex(newState);
             })();
           }
-          newState = stepRes;
-          recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+          consumeVariantStep(variant, vVia, impBefore, dirBefore, stepRes);
         }
+        finalized = true;
+        return finalizeDisjunctVariants();
       } finally {
-        if (!handedToAsync) ctx.step.idxProtoDedup = prevDedup;
+        if (!handedToAsync && !finalized) {
+          ctx.step.idxProtoDedup = prevDedup;
+          ctx.step.instrThrew = savedInstrThrew;
+        }
       }
-      return finishDisjunctGetIndex(newState);
     }
     const singleObjVia = (obj && obj._via && obj._via.length > 0) ? obj._via : null;
     const singleCovId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds)
@@ -166481,19 +166604,40 @@ function createGetIndex(deps, hooks) {
           let outState = null;
           let outVal = null;
           const trapKey = toProxyTrapKey(ctx, state, key, loc);
-          for (const tr of chain.traps) {
-            const r = await invokeCalleeValue(
-              ctx, state, instr, tr.trap, tr.handler,
-              [tr.target, trapKey, tr.proxy], loc
-            );
-            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-          }
-          for (const tgt of chain.targets) {
-            const st2 = await indexLookupForVariant(ctx, state, tgt, instr, loc, key);
-            const v2 = D.getReg(st2, instr.dest);
-            outState = outState ? D.joinStates(outState, st2, ctx.typeDB) : st2;
-            outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
+          const savedProxyThrew = ctx.step.instrThrew;
+          const preProxyDef = D.isDefiniteThrow(state);
+          let anyProxyNormal = false;
+          let anyProxyThrew = false;
+          let proxyFinalized = false;
+          try {
+            for (const tr of chain.traps) {
+              ctx.step.instrThrew = false;
+              const r = await invokeCalleeValue(
+                ctx, state, instr, tr.trap, tr.handler,
+                [tr.target, trapKey, tr.proxy], loc
+              );
+              const tDefThrew = !!(ctx.step.instrThrew || (!preProxyDef && D.isDefiniteThrow(r.state)));
+              ctx.step.instrThrew = false;
+              if (tDefThrew) anyProxyThrew = true;
+              else anyProxyNormal = true;
+              outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+            }
+            for (const tgt of chain.targets) {
+              ctx.step.instrThrew = false;
+              const st2 = await indexLookupForVariant(ctx, state, tgt, instr, loc, key);
+              const tDefThrew = !!(ctx.step.instrThrew || (!preProxyDef && D.isDefiniteThrow(st2)));
+              ctx.step.instrThrew = false;
+              if (tDefThrew) anyProxyThrew = true;
+              else anyProxyNormal = true;
+              const v2 = D.getReg(st2, instr.dest);
+              outState = outState ? D.joinStates(outState, st2, ctx.typeDB) : st2;
+              outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
+            }
+            proxyFinalized = true;
+            ctx.step.instrThrew = (anyProxyThrew && !anyProxyNormal) ? true : savedProxyThrew;
+          } finally {
+            if (!proxyFinalized) ctx.step.instrThrew = savedProxyThrew;
           }
           if (outState) {
             return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
@@ -166522,6 +166666,10 @@ function createGetIndex(deps, hooks) {
       }
       if (hasActiveKeyVar && allFiniteKeyVars) {
         const baseSt = D.freezeState(state);
+        const savedKeyThrew = ctx.step.instrThrew;
+        const preKeyDef = D.isDefiniteThrow(baseSt);
+        let anyKeyNormal = false;
+        let anyKeyThrew = false;
         const isPureStep = (st) => !!(st &&
           st.heap === baseSt.heap &&
           st.throws === baseSt.throws &&
@@ -166536,6 +166684,10 @@ function createGetIndex(deps, hooks) {
         let sawAny = false;
         const vals = [];
         const mergeKeyStep = (st) => {
+          const kDefThrew = !!(ctx.step.instrThrew || (!preKeyDef && D.isDefiniteThrow(st)));
+          ctx.step.instrThrew = false;
+          if (kDefThrew) anyKeyThrew = true;
+          else anyKeyNormal = true;
           if (!isPureStep(st)) {
             if (allPure) {
               allPure = false;
@@ -166550,26 +166702,45 @@ function createGetIndex(deps, hooks) {
           const v = D.getReg(st, instr.dest);
           if (v && v.kind !== D.V.BOTTOM) vals.push(v);
         };
-        for (let ki = 0; ki < key.variants.length; ki++) {
-          const kv = key.variants[ki];
-          if (!kv || kv.kind === D.V.BOTTOM) continue;
-          const stepRes = indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv);
-          if (stepRes && typeof stepRes.then === 'function') {
-            return (async () => {
-              mergeKeyStep(await stepRes);
-              for (let kj = ki + 1; kj < key.variants.length; kj++) {
-                const kv2 = key.variants[kj];
-                if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
-                mergeKeyStep(await indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv2));
-              }
-              const targetSt = allPure ? state : (accState || baseSt);
-              return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
-            })();
+        const finishDisjKey = () => {
+          ctx.step.instrThrew = (anyKeyThrew && !anyKeyNormal) ? true : savedKeyThrew;
+          const targetSt = allPure ? state : (accState || baseSt);
+          return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+        };
+        let handedKeyAsync = false;
+        let keyFinalized = false;
+        try {
+          for (let ki = 0; ki < key.variants.length; ki++) {
+            const kv = key.variants[ki];
+            if (!kv || kv.kind === D.V.BOTTOM) continue;
+            ctx.step.instrThrew = false;
+            const stepRes = indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv);
+            if (stepRes && typeof stepRes.then === 'function') {
+              handedKeyAsync = true;
+              return (async () => {
+                let asyncKeyFinalized = false;
+                try {
+                  mergeKeyStep(await stepRes);
+                  for (let kj = ki + 1; kj < key.variants.length; kj++) {
+                    const kv2 = key.variants[kj];
+                    if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
+                    ctx.step.instrThrew = false;
+                    mergeKeyStep(await indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv2));
+                  }
+                  asyncKeyFinalized = true;
+                  return finishDisjKey();
+                } finally {
+                  if (!asyncKeyFinalized) ctx.step.instrThrew = savedKeyThrew;
+                }
+              })();
+            }
+            mergeKeyStep(stepRes);
           }
-          mergeKeyStep(stepRes);
+          keyFinalized = true;
+          return finishDisjKey();
+        } finally {
+          if (!handedKeyAsync && !keyFinalized) ctx.step.instrThrew = savedKeyThrew;
         }
-        const targetSt = allPure ? state : (accState || baseSt);
-        return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
       }
     }
 
@@ -169864,6 +170035,7 @@ const {
   builtinProtoHasUnknownSymbol,
   computePropTamperSig,
   cwKeyCouldMatchProp,
+  isDefinitelyNullishVariant,
   narrowComputedWriteForProp,
   protoRefTypeName,
   replayHeapReadLog,
@@ -170119,7 +170291,7 @@ function createGetProp(deps, hooks) {
     // data-property path below is bit-for-bit what it always was.
     const rawVariants = D.disjunctVariants(obj);
     const nonNullishVariants = (obj && obj.kind === D.V.DISJUNCT)
-      ? rawVariants.filter(v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)))
+      ? rawVariants.filter(v => !isDefinitelyNullishVariant(v))
       : rawVariants;
     const variants = nonNullishVariants.length > 0 ? nonNullishVariants : rawVariants;
     const mayHaveAccessor = !!(ctx && ctx.tamper && ctx.tamper.hasAccessor &&
@@ -170148,99 +170320,125 @@ function createGetProp(deps, hooks) {
       return (async () => {
         let joined = null;
         let newState = state;
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(newState);
         let anyRevokedDefThrow = false;
-        let anyVariantSucceeded = false;
-        for (const variant of variants) {
-          const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
-            ? D.overlayGet(newState.heap, variant.objId)
-            : null;
-          if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
-            const chain = resolveProxyChain(newState, variant, 'get');
-            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-              if (variants.length === 1) {
-                newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-                return D.setReg(newState, instr.dest, D.bottom());
+        let anyVariantNormal = false;
+        let anyVariantThrew = false;
+        let variantThrownErr = null;
+        let finalized = false;
+        const consumeSpecialCall = (r, via) => {
+          const stepDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+          ctx.step.instrThrew = false;
+          if (stepDefThrew) {
+            anyVariantThrew = true;
+            const pt = D.pendingThrown(r.state);
+            if (pt) variantThrownErr = variantThrownErr ? D.join(variantThrownErr, pt, ctx.typeDB) : pt;
+            newState = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+            return;
+          }
+          anyVariantNormal = true;
+          newState = r.state;
+          const v = r.value !== undefined ? r.value : D.concrete(undefined, undefined, loc);
+          if (v && v.kind !== D.V.BOTTOM) {
+            const rv = (via && via.length > 0) ? attachViaIfFlowCarrier(v, via) : v;
+            joined = joined ? D.join(joined, rv) : rv;
+          }
+        };
+        try {
+          for (const variant of variants) {
+            const vc = (variant && variant.kind === D.V.OBJECT && variant.objId)
+              ? D.overlayGet(newState.heap, variant.objId)
+              : null;
+            if (propNs !== 'private' && vc && vc.kind === 'Proxy') {
+              const chain = resolveProxyChain(newState, variant, 'get');
+              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                anyRevokedDefThrow = true;
+                newState = markMayThrow(newState);
+                continue;
               }
-              anyRevokedDefThrow = true;
-              newState = markMayThrow(newState);
-              continue;
-            }
-            anyVariantSucceeded = true;
-            if (chain.revoked) newState = markMayThrow(newState);
-            for (const tr of chain.traps) {
-              const trapKey = propNs === 'symbol'
-                ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: instr.propName }))
-                : D.concrete(instr.propName, 'string', loc);
-              const r = await invokeCalleeValue(
-                ctx, newState, instr, tr.trap, tr.handler,
-                [tr.target, trapKey, tr.proxy], loc
-              );
-              newState = r.state;
-              if (r.value && r.value.kind !== D.V.BOTTOM) {
-                joined = joined ? D.join(joined, r.value) : r.value;
+              if (chain.revoked) newState = markMayThrow(newState);
+              for (const tr of chain.traps) {
+                const trapKey = propNs === 'symbol'
+                  ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: instr.propName }))
+                  : D.concrete(instr.propName, 'string', loc);
+                ctx.step.instrThrew = false;
+                const r = await invokeCalleeValue(
+                  ctx, newState, instr, tr.trap, tr.handler,
+                  [tr.target, trapKey, tr.proxy], loc
+                );
+                consumeSpecialCall(r, null);
               }
-            }
-            for (const tv of chain.targets) {
-              const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
-              if (tGetters.length > 0) {
-                for (const g of tGetters) {
-                  const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
-                  newState = r.state;
-                  const v = r.value || D.concrete(undefined, undefined, loc);
-                  if (v && v.kind !== D.V.BOTTOM) {
-                    const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-                    joined = joined ? D.join(joined, rv) : rv;
+              for (const tv of chain.targets) {
+                const tGetters = accessorClosures(newState, tv, 'get', instr.propName, propNs);
+                if (tGetters.length > 0) {
+                  for (const g of tGetters) {
+                    ctx.step.instrThrew = false;
+                    const r = await invokeAccessor(ctx, newState, g, tv, [], loc);
+                    consumeSpecialCall({ state: r.state, value: r.value || D.concrete(undefined, undefined, loc) }, variant._via);
                   }
-                }
-                if (tGetters.mayMiss) {
+                  if (tGetters.mayMiss) {
+                    anyVariantNormal = true;
+                    const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+                    if (v && v.kind !== D.V.BOTTOM) {
+                      const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
+                      joined = joined ? D.join(joined, rv) : rv;
+                    }
+                  }
+                } else {
+                  anyVariantNormal = true;
                   const v = propLookupForVariant(ctx, newState, tv, instr, loc);
                   if (v && v.kind !== D.V.BOTTOM) {
                     const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                     joined = joined ? D.join(joined, rv) : rv;
                   }
                 }
-              } else {
-                const v = propLookupForVariant(ctx, newState, tv, instr, loc);
+              }
+              continue;
+            }
+            const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
+            if (getters.length > 0) {
+              for (const getter of getters) {
+                ctx.step.instrThrew = false;
+                const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
+                consumeSpecialCall({ state: r.state, value: r.value || D.concrete(undefined, undefined, loc) }, variant._via);
+              }
+              if (getters.mayMiss) {
+                anyVariantNormal = true;
+                const v = propLookupForVariant(ctx, newState, variant, instr, loc);
                 if (v && v.kind !== D.V.BOTTOM) {
                   const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                   joined = joined ? D.join(joined, rv) : rv;
                 }
               }
-            }
-            continue;
-          }
-          anyVariantSucceeded = true;
-          const getters = accessorClosures(newState, variant, 'get', instr.propName, propNs);
-          if (getters.length > 0) {
-            for (const getter of getters) {
-              const r = await invokeAccessor(ctx, newState, getter, variant, [], loc);
-              newState = r.state;
-              const v = r.value || D.concrete(undefined, undefined, loc);
-              if (v && v.kind !== D.V.BOTTOM) {
-                const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-                joined = joined ? D.join(joined, rv) : rv;
-              }
-            }
-            if (getters.mayMiss) {
+            } else {
+              anyVariantNormal = true;
               const v = propLookupForVariant(ctx, newState, variant, instr, loc);
               if (v && v.kind !== D.V.BOTTOM) {
                 const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
                 joined = joined ? D.join(joined, rv) : rv;
               }
             }
-          } else {
-            const v = propLookupForVariant(ctx, newState, variant, instr, loc);
-            if (v && v.kind !== D.V.BOTTOM) {
-              const rv = (variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-              joined = joined ? D.join(joined, rv) : rv;
-            }
           }
+          finalized = true;
+          if (!anyVariantNormal && (anyVariantThrew || anyRevokedDefThrow)) {
+            ctx.step.instrThrew = savedInstrThrew;
+            newState = markDefiniteThrow(
+              ctx,
+              newState,
+              variantThrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc),
+              loc
+            );
+            return D.setReg(newState, instr.dest, D.bottom());
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyVariantThrew || anyRevokedDefThrow) {
+            newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+          }
+          return D.setReg(newState, instr.dest, joined || D.bottom());
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        if (!anyVariantSucceeded && anyRevokedDefThrow) {
-          newState = markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-          return D.setReg(newState, instr.dest, D.bottom());
-        }
-        return D.setReg(newState, instr.dest, joined || D.bottom());
       })();
     }
     let result;
@@ -173157,6 +173355,18 @@ function tagSpecialFieldImplicitKey(v, pk, loc, typeDB) {
   return out.length === 1 ? out[0] : D.disjunct(out, v.provenance || loc, typeDB);
 }
 
+function isDefinitelyNullishVariant(v) {
+  if (!v) return false;
+  if (v.kind === D.V.CONCRETE) return v.value === null || v.value === undefined;
+  if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    for (let i = 0; i < v.values.length; i++) {
+      if (v.values[i] !== null && v.values[i] !== undefined) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -173177,6 +173387,7 @@ module.exports = Object.freeze({
   cwKeyCouldMatchProp,
   exactStrKey,
   globalVarAliasGap,
+  isDefinitelyNullishVariant,
   isEventHandlerIdlAttr,
   keyDisjointFromPattern,
   narrowComputedWriteForKey,
@@ -176253,41 +176464,70 @@ function createSetIndex(deps, hooks) {
       return (async () => {
         if (symPromise) cur = await symPromise;
         const seenProxyIds = new Set();
-        for (let ovi = 0; ovi < objVariants.length; ovi++) {
-          const variant = objVariants[ovi];
-          if (!variant) continue;
-          if (!defineOwnOnly && variant.kind === D.V.OBJECT && variant.objId) {
-            const cell = D.overlayGet(cur.heap, variant.objId);
-            if (cell && cell.kind === 'Proxy') {
-              if (seenProxyIds.has(variant.objId)) continue;
-              seenProxyIds.add(variant.objId);
-              const chain = resolveProxyChain(cur, variant, 'set');
-              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                if (objVariants.length === 1) {
-                  return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(cur);
+        let anyNormal = false;
+        let anyThrew = false;
+        let thrownErr = null;
+        let finalized = false;
+        try {
+          for (let ovi = 0; ovi < objVariants.length; ovi++) {
+            const variant = objVariants[ovi];
+            if (!variant) continue;
+            if (!defineOwnOnly && variant.kind === D.V.OBJECT && variant.objId) {
+              const cell = D.overlayGet(cur.heap, variant.objId);
+              if (cell && cell.kind === 'Proxy') {
+                if (seenProxyIds.has(variant.objId)) continue;
+                seenProxyIds.add(variant.objId);
+                const chain = resolveProxyChain(cur, variant, 'set');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  anyThrew = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                  cur = markMayThrow(cur);
+                  continue;
                 }
-                cur = markMayThrow(cur);
+                if (chain.revoked) cur = markMayThrow(cur);
+                const trapKey = toProxyTrapKey(ctx, cur, key, loc);
+                for (const tr of chain.traps) {
+                  ctx.step.instrThrew = false;
+                  const r = await invokeCalleeValue(
+                    ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                    [tr.target, trapKey, val, tr.proxy], loc
+                  );
+                  const tDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(r.state)));
+                  ctx.step.instrThrew = false;
+                  if (tDefThrew) {
+                    anyThrew = true;
+                    const pt = D.pendingThrown(r.state);
+                    if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+                    cur = D.setMayThrow(D.setDefiniteThrow(r.state, preDefinite), true);
+                  } else {
+                    anyNormal = true;
+                    cur = r.state;
+                  }
+                }
+                for (const tgt of chain.targets) {
+                  const tgtVars = D.disjunctVariants(tgt);
+                  for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
+                }
                 continue;
               }
-              if (chain.revoked) cur = markMayThrow(cur);
-              const trapKey = toProxyTrapKey(ctx, cur, key, loc);
-              for (const tr of chain.traps) {
-                const r = await invokeCalleeValue(
-                  ctx, cur, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                  [tr.target, trapKey, val, tr.proxy], loc
-                );
-                cur = r.state;
-              }
-              for (const tgt of chain.targets) {
-                const tgtVars = D.disjunctVariants(tgt);
-                for (let ti = 0; ti < tgtVars.length; ti++) objVariants.push(tgtVars[ti]);
-              }
-              continue;
             }
+            anyNormal = true;
+            cur = writeUnresolvedVariantSync(cur, variant, undefined);
           }
-          cur = writeUnresolvedVariantSync(cur, variant, undefined);
+          finalized = true;
+          if (anyThrew && !anyNormal) {
+            ctx.step.instrThrew = savedInstrThrew;
+            return markDefiniteThrow(ctx, cur, thrownErr || D.pendingThrown(cur) || D.opaque([], 'TypeError', loc), loc);
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew) cur = D.setMayThrow(D.setDefiniteThrow(cur, preDefinite), true);
+          return finishUnresolvedDynIdx(cur);
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        return finishUnresolvedDynIdx(cur);
       })();
     }
     const baseCorrSrcId = findCorrelatedCopySource(cur);
@@ -176744,6 +176984,7 @@ const {
   boundMethodCellKey,
   builtinProtoHasUnknown,
   globalVarAliasGap,
+  isDefinitelyNullishVariant,
   isEventHandlerIdlAttr,
   strPatternMatches,
   strPatternOfKey,
@@ -176906,56 +177147,96 @@ function createSetProp(deps, hooks) {
     const rvs = D.disjunctVariants(unwrapPromiseValue(receiver));
     const baseWeak = Boolean(forceWeak) || rvs.length > 1;
     let cur = state;
-    for (let ri = 0; ri < rvs.length; ri++) {
-      const rv = rvs[ri];
-      if (!rv) continue;
-      if (rv.kind === D.V.OBJECT && rv.objId) {
-        const rc = D.overlayGetStruct(cur.heap, rv.objId);
-        if (rc && rc.kind === 'Proxy') {
-          const chain = resolveProxyChain(cur, rv, 'defineProperty');
-          if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-            return markDefiniteThrow(ctx, cur, D.opaque([], 'TypeError', loc), loc);
-          }
-          if (chain.revoked) cur = markMayThrow(cur);
-          const multi = baseWeak || (chain.traps.length + chain.targets.length > 1);
-          if (chain.traps.length > 0) {
-            const descId = siteObjId(
-              ctx, cur,
-              { _id: 'pdef:' + (loc && loc.pos != null ? loc.pos : 0) + ':' + propName },
-              'pdef'
-            );
-            const df = Object.create(null);
-            df.value = val;
-            df.writable = D.concrete(true, 'boolean', loc);
-            df.enumerable = D.concrete(true, 'boolean', loc);
-            df.configurable = D.concrete(true, 'boolean', loc);
-            cur = writeHeapCell(cur, descId, Object.freeze({
-              kind: 'object', fields: Object.freeze(df), typeName: null, origin: loc,
-            }));
-            const descRef = D.objectRef(descId, null, loc);
-            const keyArg = isSymbol
-              ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }))
-              : D.concrete(propName, 'string', loc);
-            for (const tr of chain.traps) {
-              const r = await invokeCalleeValue(
-                ctx, cur, { _id: 'proxy_defineProperty' }, tr.trap, tr.handler,
-                [tr.target, keyArg, descRef], loc
-              );
-              cur = r.state;
-            }
-          }
-          for (const tgt of chain.targets) {
-            cur = await writePropCore(ctx, cur, tgt, propName, val, loc, multi, isSymbol ? 'symbol' : undefined, undefined, true);
-          }
-          continue;
-        }
-        cur = await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true);
-      } else if (((rv.kind === D.V.CLOSURE || rv.boundCall) && rv.fnCell) ||
-                 (rv.kind === D.V.OPAQUE && rv.domCell)) {
-        cur = await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true);
+    const savedInstrThrew = ctx.step.instrThrew;
+    const preDefinite = D.isDefiniteThrow(cur);
+    let anyNormal = false;
+    let anyThrew = false;
+    let thrownErr = null;
+    let finalized = false;
+    const consumeStep = (nextSt) => {
+      const defThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(nextSt)));
+      ctx.step.instrThrew = false;
+      if (defThrew) {
+        anyThrew = true;
+        const pt = D.pendingThrown(nextSt);
+        if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+        cur = D.setMayThrow(D.setDefiniteThrow(nextSt, preDefinite), true);
+      } else {
+        anyNormal = true;
+        cur = nextSt;
       }
+    };
+    try {
+      for (let ri = 0; ri < rvs.length; ri++) {
+        const rv = rvs[ri];
+        if (!rv) continue;
+        if (rv.kind === D.V.OBJECT && rv.objId) {
+          const rc = D.overlayGetStruct(cur.heap, rv.objId);
+          if (rc && rc.kind === 'Proxy') {
+            const chain = resolveProxyChain(cur, rv, 'defineProperty');
+            if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+              anyThrew = true;
+              const te = D.opaque([], 'TypeError', loc);
+              thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+              cur = markMayThrow(cur);
+              continue;
+            }
+            if (chain.revoked) cur = markMayThrow(cur);
+            const multi = baseWeak || (chain.traps.length + chain.targets.length > 1);
+            if (chain.traps.length > 0) {
+              const descId = siteObjId(
+                ctx, cur,
+                { _id: 'pdef:' + (loc && loc.pos != null ? loc.pos : 0) + ':' + propName },
+                'pdef'
+              );
+              const df = Object.create(null);
+              df.value = val;
+              df.writable = D.concrete(true, 'boolean', loc);
+              df.enumerable = D.concrete(true, 'boolean', loc);
+              df.configurable = D.concrete(true, 'boolean', loc);
+              cur = writeHeapCell(cur, descId, Object.freeze({
+                kind: 'object', fields: Object.freeze(df), typeName: null, origin: loc,
+              }));
+              const descRef = D.objectRef(descId, null, loc);
+              const keyArg = isSymbol
+                ? Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }))
+                : D.concrete(propName, 'string', loc);
+              for (const tr of chain.traps) {
+                ctx.step.instrThrew = false;
+                const r = await invokeCalleeValue(
+                  ctx, cur, { _id: 'proxy_defineProperty' }, tr.trap, tr.handler,
+                  [tr.target, keyArg, descRef], loc
+                );
+                consumeStep(r.state);
+              }
+            }
+            for (const tgt of chain.targets) {
+              ctx.step.instrThrew = false;
+              consumeStep(await writePropCore(ctx, cur, tgt, propName, val, loc, multi, isSymbol ? 'symbol' : undefined, undefined, true));
+            }
+            continue;
+          }
+          ctx.step.instrThrew = false;
+          consumeStep(await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true));
+        } else if (((rv.kind === D.V.CLOSURE || rv.boundCall) && rv.fnCell) ||
+                   (rv.kind === D.V.OPAQUE && rv.domCell)) {
+          ctx.step.instrThrew = false;
+          consumeStep(await writePropCore(ctx, cur, rv, propName, val, loc, baseWeak, isSymbol ? 'symbol' : undefined, undefined, true));
+        } else {
+          anyNormal = true;
+        }
+      }
+      finalized = true;
+      if (anyThrew && !anyNormal && !forceWeak) {
+        ctx.step.instrThrew = savedInstrThrew;
+        return markDefiniteThrow(ctx, cur, thrownErr || D.pendingThrown(cur) || D.opaque([], 'TypeError', loc), loc);
+      }
+      ctx.step.instrThrew = savedInstrThrew;
+      if (anyThrew) cur = D.setMayThrow(D.setDefiniteThrow(cur, preDefinite), true);
+      return cur;
+    } finally {
+      if (!finalized) ctx.step.instrThrew = savedInstrThrew;
     }
-    return cur;
   }
 
   function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
@@ -176964,7 +177245,7 @@ function createSetProp(deps, hooks) {
     const effReceiver = receiverVal !== undefined ? unwrapPromiseValue(receiverVal) : null;
     const rawVariants = D.disjunctVariants(obj);
     const nonNullishVariants = (obj && obj.kind === D.V.DISJUNCT)
-      ? rawVariants.filter(v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)))
+      ? rawVariants.filter(v => !isDefinitelyNullishVariant(v))
       : rawVariants;
     if (nonNullishVariants.length !== rawVariants.length) state = markMayThrow(state);
     const variants = nonNullishVariants.length > 0 ? nonNullishVariants : rawVariants;
@@ -177196,55 +177477,89 @@ function createSetProp(deps, hooks) {
       if (symNeedsAsync) {
         return (async () => {
           let curSt = state;
+          const savedInstrThrew = ctx.step.instrThrew;
+          const preDefinite = D.isDefiniteThrow(curSt);
+          let anyNormal = false;
+          let anyThrew = false;
+          let thrownErr = null;
+          let finalized = false;
+          const consumeStep = (nextSt) => {
+            const defThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(nextSt)));
+            ctx.step.instrThrew = false;
+            if (defThrew) {
+              anyThrew = true;
+              const pt = D.pendingThrown(nextSt);
+              if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+              return D.setMayThrow(D.setDefiniteThrow(nextSt, preDefinite), true);
+            }
+            anyNormal = true;
+            return nextSt;
+          };
           const handledBySetter = new Set();
-          if (!defineOwnOnly) {
-            for (const variant of variants) {
-              const setters = accessorClosures(curSt, variant, 'set', propName, 'symbol');
-              if (setters.length === 0) continue;
-              handledBySetter.add(variant);
-              for (const setter of setters) {
-                const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [val], loc);
-                curSt = r.state;
+          try {
+            if (!defineOwnOnly) {
+              for (const variant of variants) {
+                const setters = accessorClosures(curSt, variant, 'set', propName, 'symbol');
+                if (setters.length === 0) continue;
+                handledBySetter.add(variant);
+                for (const setter of setters) {
+                  ctx.step.instrThrew = false;
+                  const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [val], loc);
+                  curSt = consumeStep(r.state);
+                }
               }
             }
-          }
-          let newState = curSt;
-          for (const variant of variants) {
-            if (handledBySetter.has(variant)) continue;
-            if (variant && variant.kind === D.V.OBJECT && variant.objId) {
-              const cell = D.overlayGet(newState.heap, variant.objId);
-              if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-                const chain = resolveProxyChain(newState, variant, 'set');
-                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                  if (variants.length === 1) {
-                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
+            let newState = curSt;
+            for (const variant of variants) {
+              if (handledBySetter.has(variant)) continue;
+              if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+                const cell = D.overlayGet(newState.heap, variant.objId);
+                if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+                  const chain = resolveProxyChain(newState, variant, 'set');
+                  if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                    anyThrew = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                    newState = markMayThrow(newState);
+                    continue;
                   }
-                  newState = markMayThrow(newState);
+                  if (chain.revoked) newState = markMayThrow(newState);
+                  const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+                  for (const tr of chain.traps) {
+                    const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
+                    ctx.step.instrThrew = false;
+                    const r = await invokeCalleeValue(
+                      ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                      [tr.target, trapKey, val, effReceiver || tr.proxy], loc
+                    );
+                    newState = consumeStep(r.state);
+                  }
+                  for (const tgt of chain.targets) {
+                    ctx.step.instrThrew = false;
+                    newState = consumeStep(await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant));
+                  }
                   continue;
                 }
-                if (chain.revoked) newState = markMayThrow(newState);
-                const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-                for (const tr of chain.traps) {
-                  const trapKey = Object.freeze(Object.assign({}, D.opaque([], 'Symbol', loc), { symbolName: propName }));
-                  const r = await invokeCalleeValue(
-                    ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                    [tr.target, trapKey, val, effReceiver || tr.proxy], loc
-                  );
-                  newState = r.state;
+                if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+                  ctx.step.instrThrew = false;
+                  newState = consumeStep(await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true));
+                  continue;
                 }
-                for (const tgt of chain.targets) {
-                  newState = await writePropCore(ctx, newState, tgt, propName, val, loc, multi, 'symbol', effReceiver || variant);
-                }
-                continue;
               }
-              if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-                newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, val, loc, useWeak, true);
-                continue;
-              }
+              anyNormal = true;
+              newState = writeSymNonSpecialVariant(newState, variant);
             }
-            newState = writeSymNonSpecialVariant(newState, variant);
+            finalized = true;
+            if (anyThrew && !anyNormal && !forceWeak) {
+              ctx.step.instrThrew = savedInstrThrew;
+              return markDefiniteThrow(ctx, newState, thrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc), loc);
+            }
+            ctx.step.instrThrew = savedInstrThrew;
+            if (anyThrew) newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+            return newState;
+          } finally {
+            if (!finalized) ctx.step.instrThrew = savedInstrThrew;
           }
-          return newState;
         })();
       }
       let newState = state;
@@ -177350,105 +177665,141 @@ function createSetProp(deps, hooks) {
           curSt = coerced.state;
           curVal = coerced.value;
         }
+        const savedInstrThrew = ctx.step.instrThrew;
+        const preDefinite = D.isDefiniteThrow(curSt);
+        let anyNormal = false;
+        let anyThrew = false;
+        let thrownErr = null;
+        let finalized = false;
+        const consumeStep = (nextSt) => {
+          const defThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(nextSt)));
+          ctx.step.instrThrew = false;
+          if (defThrew) {
+            anyThrew = true;
+            const pt = D.pendingThrown(nextSt);
+            if (pt) thrownErr = thrownErr ? D.join(thrownErr, pt, ctx.typeDB) : pt;
+            return D.setMayThrow(D.setDefiniteThrow(nextSt, preDefinite), true);
+          }
+          anyNormal = true;
+          return nextSt;
+        };
         const handledBySetter = new Set();
-        if (!defineOwnOnly && hasFieldSetter) {
+        try {
+          if (!defineOwnOnly && hasFieldSetter) {
+            for (const variant of variants) {
+              const setters = accessorClosures(curSt, variant, 'set', propName, 'field');
+              if (setters.length === 0) continue;
+              if (!setters.mayMiss) handledBySetter.add(variant);
+              for (const setter of setters) {
+                ctx.step.instrThrew = false;
+                const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [curVal], loc);
+                curSt = consumeStep(r.state);
+              }
+            }
+          }
+          if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
+            ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
+          }
+          let registeredOnHandler = false;
           for (const variant of variants) {
-            const setters = accessorClosures(curSt, variant, 'set', propName, 'field');
-            if (setters.length === 0) continue;
-            if (!setters.mayMiss) handledBySetter.add(variant);
-            for (const setter of setters) {
-              const r = await invokeAccessor(ctx, curSt, setter, effReceiver || variant, [curVal], loc);
-              curSt = r.state;
-            }
-          }
-        }
-        if (ctx.walkedHtmlSites && (propName === 'innerHTML' || propName === 'outerHTML')) {
-          ctx.walkedHtmlSites.push({ kind: propName, pos: loc.pos, endPos: loc.endPos, file: loc.file });
-        }
-        let registeredOnHandler = false;
-        for (const variant of variants) {
-          maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
-          maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
-          recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
-          recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
-          if (isOnPropName && variant) {
-            if (variant.typeNames && variant.typeNames.size > 0) {
-              for (const tn of D.allTypeNames(variant)) {
-                if (canAcceptOnHandlerType(variant, tn)) {
-                  if (maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
-                    registeredOnHandler = true;
+            maybeEmitSinkFlowForWrite(ctx, variant, propName, curVal, loc);
+            maybeRecordInnerHtmlAssignment(ctx, variant, propName, curVal, loc);
+            recordDomMutationForWrite(ctx, variant, propName, curVal, loc);
+            recordStringLiteralSetProp(ctx, variant, propName, curVal, loc);
+            if (isOnPropName && variant) {
+              if (variant.typeNames && variant.typeNames.size > 0) {
+                for (const tn of D.allTypeNames(variant)) {
+                  if (canAcceptOnHandlerType(variant, tn)) {
+                    if (maybeRegisterOnEventHandler(ctx, curSt, tn, propName, curVal, loc, variant)) {
+                      registeredOnHandler = true;
+                    }
                   }
                 }
-              }
-            } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
-              if (maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
-                registeredOnHandler = true;
+              } else if (canAcceptOnHandlerType(variant, variant.typeName)) {
+                if (maybeRegisterOnEventHandler(ctx, curSt, variant.typeName, propName, curVal, loc, variant)) {
+                  registeredOnHandler = true;
+                }
               }
             }
           }
-        }
-        curSt = runDomPoolWrites(curSt, curVal);
-        let newState = curSt;
-        for (const variant of variants) {
-          if (handledBySetter.has(variant)) continue;
-          if (variant && variant.kind === D.V.OBJECT) {
-            const cell = typeof propName === 'string'
-              ? D.overlayGetField(newState.heap, variant.objId, propName)
-              : D.overlayGet(newState.heap, variant.objId);
-            if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
-              const chain = resolveProxyChain(newState, variant, 'set');
-              if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
-                if (variants.length === 1) {
-                  return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-                }
-                newState = markMayThrow(newState);
-                continue;
-              }
-              if (chain.revoked) newState = markMayThrow(newState);
-              const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
-              for (const tr of chain.traps) {
-                const r = await invokeCalleeValue(
-                  ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
-                  [tr.target, D.concrete(propName, 'string', loc), curVal, effReceiver || tr.proxy], loc
-                );
-                newState = r.state;
-              }
-              if (propName === '__proto__' && chain.traps.length === 0) {
-                const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
-                if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
-                  if (variants.length === 1) {
-                    return markDefiniteThrow(ctx, newState, D.opaque([], 'TypeError', loc), loc);
-                  }
+          curSt = runDomPoolWrites(curSt, curVal);
+          let newState = curSt;
+          for (const variant of variants) {
+            if (handledBySetter.has(variant)) continue;
+            if (variant && variant.kind === D.V.OBJECT) {
+              const cell = typeof propName === 'string'
+                ? D.overlayGetField(newState.heap, variant.objId, propName)
+                : D.overlayGet(newState.heap, variant.objId);
+              if (!defineOwnOnly && cell && cell.kind === 'Proxy') {
+                const chain = resolveProxyChain(newState, variant, 'set');
+                if (chain.revoked && chain.traps.length === 0 && chain.targets.length === 0) {
+                  anyThrew = true;
+                  const te = D.opaque([], 'TypeError', loc);
+                  thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
                   newState = markMayThrow(newState);
                   continue;
                 }
-                if (protoChain.revoked) newState = markMayThrow(newState);
-                const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
-                for (const tr of protoChain.traps) {
+                if (chain.revoked) newState = markMayThrow(newState);
+                const multi = useWeak || (chain.traps.length + chain.targets.length > 1);
+                for (const tr of chain.traps) {
+                  ctx.step.instrThrew = false;
                   const r = await invokeCalleeValue(
-                    ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
-                    [tr.target, curVal], loc
+                    ctx, newState, { _id: 'proxy_set' }, tr.trap, tr.handler,
+                    [tr.target, D.concrete(propName, 'string', loc), curVal, effReceiver || tr.proxy], loc
                   );
-                  newState = r.state;
+                  newState = consumeStep(r.state);
                 }
-                for (const tgt of protoChain.targets) {
-                  newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, pMulti, undefined, effReceiver || undefined);
+                if (propName === '__proto__' && chain.traps.length === 0) {
+                  const protoChain = resolveProxyChain(newState, variant, 'setPrototypeOf');
+                  if (protoChain.revoked && protoChain.traps.length === 0 && protoChain.targets.length === 0) {
+                    anyThrew = true;
+                    const te = D.opaque([], 'TypeError', loc);
+                    thrownErr = thrownErr ? D.join(thrownErr, te, ctx.typeDB) : te;
+                    newState = markMayThrow(newState);
+                    continue;
+                  }
+                  if (protoChain.revoked) newState = markMayThrow(newState);
+                  const pMulti = useWeak || (protoChain.traps.length + protoChain.targets.length > 1);
+                  for (const tr of protoChain.traps) {
+                    ctx.step.instrThrew = false;
+                    const r = await invokeCalleeValue(
+                      ctx, newState, { _id: 'proxy_set_proto' }, tr.trap, tr.handler,
+                      [tr.target, curVal], loc
+                    );
+                    newState = consumeStep(r.state);
+                  }
+                  for (const tgt of protoChain.targets) {
+                    ctx.step.instrThrew = false;
+                    newState = consumeStep(await writePropCore(ctx, newState, tgt, propName, curVal, loc, pMulti, undefined, effReceiver || undefined));
+                  }
+                  continue;
+                }
+                for (const tgt of chain.targets) {
+                  ctx.step.instrThrew = false;
+                  newState = consumeStep(await writePropCore(ctx, newState, tgt, propName, curVal, loc, multi, undefined, effReceiver || variant));
                 }
                 continue;
               }
-              for (const tgt of chain.targets) {
-                newState = await writePropCore(ctx, newState, tgt, propName, curVal, loc, multi, undefined, effReceiver || variant);
+              if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
+                ctx.step.instrThrew = false;
+                newState = consumeStep(await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, curVal, loc, useWeak, false));
+                continue;
               }
-              continue;
             }
-            if (!defineOwnOnly && effReceiver && effReceiver !== variant) {
-              newState = await defineOwnDataPropOnReceiver(ctx, newState, effReceiver, propName, curVal, loc, useWeak, false);
-              continue;
-            }
+            ctx.step.instrThrew = false;
+            newState = consumeStep(writeOrdinaryVariantsSync(newState, curVal, null, registeredOnHandler, [variant]));
           }
-          newState = writeOrdinaryVariantsSync(newState, curVal, null, registeredOnHandler, [variant]);
+          finalized = true;
+          if (anyThrew && !anyNormal && !forceWeak) {
+            ctx.step.instrThrew = savedInstrThrew;
+            return markDefiniteThrow(ctx, newState, thrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc), loc);
+          }
+          ctx.step.instrThrew = savedInstrThrew;
+          if (anyThrew) newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+          return newState;
+        } finally {
+          if (!finalized) ctx.step.instrThrew = savedInstrThrew;
         }
-        return newState;
       })();
     }
 

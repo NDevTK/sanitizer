@@ -23,6 +23,7 @@ const {
   computePropTamperSig,
   cwKeyCouldMatchProp,
   exactStrKey,
+  isDefinitelyNullishVariant,
   keyDisjointFromPattern,
   narrowComputedWriteForKey,
   numericKeyCouldMatchProp,
@@ -1234,9 +1235,7 @@ function createGetIndex(deps, hooks) {
         if (allKs.length === 1) return D.setReg(state, instr.dest, D.concrete(allKs[0], 'string', loc));
         return D.setReg(state, instr.dest, D.oneOf(allKs, 'string', loc));
       }
-      const nonNullish = obj.variants.filter(
-        v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
-      );
+      const nonNullish = obj.variants.filter(v => !isDefinitelyNullishVariant(v));
       const iterVariants = nonNullish.length > 0 ? nonNullish : obj.variants;
       const collected = [];
       let usedDynCovered = false;
@@ -1470,7 +1469,8 @@ function createGetIndex(deps, hooks) {
             curState.effects === giEntryState.effects &&
             curState.assumptionIds === giEntryState.assumptionIds &&
             !D.isDefiniteThrow(curState);
-          const addedMayThrow = pureState && !D.mayThrow(giEntryState) && D.mayThrow(curState);
+          const addedMayThrow = pureState && !D.mayThrow(giEntryState) && D.mayThrow(curState) &&
+            D.pendingThrown(curState) === D.pendingThrown(giEntryState);
           if (pureState && (curState.throws === giEntryState.throws || addedMayThrow)) {
             if (!giHeapMap) {
               giHeapMap = new Map();
@@ -1551,13 +1551,62 @@ function createGetIndex(deps, hooks) {
         if (symBrandRows) symBrandRows.push({ variant, val: tv });
         return true;
       };
+      // Isolate per-variant definite throws: in a disjunctive receiver, only
+      // when every active variant definitely throws is the instruction a
+      // definite throw; a throwing variant alongside a succeeding one yields a
+      // may-throw state while keeping the surviving variants' normal paths.
+      const savedInstrThrew = ctx.step.instrThrew;
+      const preDefinite = D.isDefiniteThrow(newState);
+      let anyVariantNormal = false;
+      let anyVariantThrew = false;
+      let variantThrownErr = null;
+      const consumeVariantStep = (variant, vVia, impBefore, dirBefore, stepSt) => {
+        const vDefThrew = !!(ctx.step.instrThrew || (!preDefinite && D.isDefiniteThrow(stepSt)));
+        ctx.step.instrThrew = false;
+        if (vDefThrew) {
+          anyVariantThrew = true;
+          const pt = D.pendingThrown(stepSt);
+          if (pt) variantThrownErr = variantThrownErr ? D.join(variantThrownErr, pt, ctx.typeDB) : pt;
+          newState = D.setMayThrow(D.setDefiniteThrow(stepSt, preDefinite), true);
+        } else {
+          anyVariantNormal = true;
+          newState = stepSt;
+          recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+        }
+      };
+      const finalizeDisjunctVariants = () => {
+        ctx.step.idxProtoDedup = prevDedup;
+        if (anyVariantThrew && !anyVariantNormal && iterVariants.length > 0) {
+          ctx.step.instrThrew = savedInstrThrew;
+          if (giSubLog && newState.heap && newState.heap._readLog === giSubLog) {
+            if (giOrigReadLog !== undefined) replayHeapReadLog(giOrigReadLog, giSubLog);
+            newState = D.withHeap(newState, giOrigReadLog !== undefined
+              ? D.overlayWithReadLog(newState.heap, giOrigReadLog)
+              : D.overlayWithoutReadLog(newState.heap));
+          }
+          newState = markDefiniteThrow(
+            ctx,
+            newState,
+            variantThrownErr || D.pendingThrown(newState) || D.opaque([], 'TypeError', loc),
+            loc
+          );
+          return D.setReg(newState, instr.dest, D.bottom());
+        }
+        ctx.step.instrThrew = savedInstrThrew;
+        if (anyVariantThrew) {
+          newState = D.setMayThrow(D.setDefiniteThrow(newState, preDefinite), true);
+        }
+        return finishDisjunctGetIndex(newState);
+      };
       let handedToAsync = false;
+      let finalized = false;
       try {
         for (let vi = 0; vi < iterVariants.length; vi++) {
           const variant = iterVariants[vi];
           const vVia = (variant && variant._via && variant._via.length > 0) ? variant._via : null;
           const covId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(variant) : null;
           if (covId && dynEntry.coveredObjIds.indexOf(covId) !== -1) {
+            anyVariantNormal = true;
             if (!usedDynCovered || vVia) {
               usedDynCovered = true;
               if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
@@ -1567,7 +1616,10 @@ function createGetIndex(deps, hooks) {
             continue;
           }
           allDynCovered = false;
-          if (tryVariantDenseTail(newState, variant, vVia)) continue;
+          if (tryVariantDenseTail(newState, variant, vVia)) {
+            anyVariantNormal = true;
+            continue;
+          }
           if (dedup && newState.heap !== dedup.heap) {
             dedup.heap = newState.heap;
             dedup.seen.clear();
@@ -1575,18 +1627,20 @@ function createGetIndex(deps, hooks) {
           }
           const impBefore = dedup ? dedup.impreciseBuf.length : 0;
           const dirBefore = dedup ? dedup.directBuf.length : 0;
+          ctx.step.instrThrew = false;
           const stepRes = indexLookupForVariant(ctx, newState, variant, instr, loc, key);
           if (stepRes && typeof stepRes.then === 'function') {
             handedToAsync = true;
             return (async () => {
+              let asyncFinalized = false;
               try {
-                newState = await stepRes;
-                recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+                consumeVariantStep(variant, vVia, impBefore, dirBefore, await stepRes);
                 for (let vj = vi + 1; vj < iterVariants.length; vj++) {
                   const v2 = iterVariants[vj];
                   const v2Via = (v2 && v2._via && v2._via.length > 0) ? v2._via : null;
                   const c2Id = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds) ? dynCovId(v2) : null;
                   if (c2Id && dynEntry.coveredObjIds.indexOf(c2Id) !== -1) {
+                    anyVariantNormal = true;
                     if (!usedDynCovered || v2Via) {
                       usedDynCovered = true;
                       if (dynEntry.val && dynEntry.val.kind !== D.V.BOTTOM) {
@@ -1596,7 +1650,10 @@ function createGetIndex(deps, hooks) {
                     continue;
                   }
                   allDynCovered = false;
-                  if (tryVariantDenseTail(newState, v2, v2Via)) continue;
+                  if (tryVariantDenseTail(newState, v2, v2Via)) {
+                    anyVariantNormal = true;
+                    continue;
+                  }
                   if (dedup && newState.heap !== dedup.heap) {
                     dedup.heap = newState.heap;
                     dedup.seen.clear();
@@ -1604,22 +1661,29 @@ function createGetIndex(deps, hooks) {
                   }
                   const iB2 = dedup ? dedup.impreciseBuf.length : 0;
                   const dB2 = dedup ? dedup.directBuf.length : 0;
-                  newState = await indexLookupForVariant(ctx, newState, v2, instr, loc, key);
-                  recordVariantOutcome(v2, v2Via, iB2, dB2, newState);
+                  ctx.step.instrThrew = false;
+                  consumeVariantStep(v2, v2Via, iB2, dB2, await indexLookupForVariant(ctx, newState, v2, instr, loc, key));
                 }
+                asyncFinalized = true;
+                return finalizeDisjunctVariants();
               } finally {
-                ctx.step.idxProtoDedup = prevDedup;
+                if (!asyncFinalized) {
+                  ctx.step.idxProtoDedup = prevDedup;
+                  ctx.step.instrThrew = savedInstrThrew;
+                }
               }
-              return finishDisjunctGetIndex(newState);
             })();
           }
-          newState = stepRes;
-          recordVariantOutcome(variant, vVia, impBefore, dirBefore, newState);
+          consumeVariantStep(variant, vVia, impBefore, dirBefore, stepRes);
         }
+        finalized = true;
+        return finalizeDisjunctVariants();
       } finally {
-        if (!handedToAsync) ctx.step.idxProtoDedup = prevDedup;
+        if (!handedToAsync && !finalized) {
+          ctx.step.idxProtoDedup = prevDedup;
+          ctx.step.instrThrew = savedInstrThrew;
+        }
       }
-      return finishDisjunctGetIndex(newState);
     }
     const singleObjVia = (obj && obj._via && obj._via.length > 0) ? obj._via : null;
     const singleCovId = (dynEntry && !dynEntry.specialOnly && dynEntry.coveredObjIds)
@@ -1916,19 +1980,40 @@ function createGetIndex(deps, hooks) {
           let outState = null;
           let outVal = null;
           const trapKey = toProxyTrapKey(ctx, state, key, loc);
-          for (const tr of chain.traps) {
-            const r = await invokeCalleeValue(
-              ctx, state, instr, tr.trap, tr.handler,
-              [tr.target, trapKey, tr.proxy], loc
-            );
-            outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
-            outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
-          }
-          for (const tgt of chain.targets) {
-            const st2 = await indexLookupForVariant(ctx, state, tgt, instr, loc, key);
-            const v2 = D.getReg(st2, instr.dest);
-            outState = outState ? D.joinStates(outState, st2, ctx.typeDB) : st2;
-            outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
+          const savedProxyThrew = ctx.step.instrThrew;
+          const preProxyDef = D.isDefiniteThrow(state);
+          let anyProxyNormal = false;
+          let anyProxyThrew = false;
+          let proxyFinalized = false;
+          try {
+            for (const tr of chain.traps) {
+              ctx.step.instrThrew = false;
+              const r = await invokeCalleeValue(
+                ctx, state, instr, tr.trap, tr.handler,
+                [tr.target, trapKey, tr.proxy], loc
+              );
+              const tDefThrew = !!(ctx.step.instrThrew || (!preProxyDef && D.isDefiniteThrow(r.state)));
+              ctx.step.instrThrew = false;
+              if (tDefThrew) anyProxyThrew = true;
+              else anyProxyNormal = true;
+              outState = outState ? D.joinStates(outState, r.state, ctx.typeDB) : r.state;
+              outVal = outVal ? D.join(outVal, r.value, ctx.typeDB) : r.value;
+            }
+            for (const tgt of chain.targets) {
+              ctx.step.instrThrew = false;
+              const st2 = await indexLookupForVariant(ctx, state, tgt, instr, loc, key);
+              const tDefThrew = !!(ctx.step.instrThrew || (!preProxyDef && D.isDefiniteThrow(st2)));
+              ctx.step.instrThrew = false;
+              if (tDefThrew) anyProxyThrew = true;
+              else anyProxyNormal = true;
+              const v2 = D.getReg(st2, instr.dest);
+              outState = outState ? D.joinStates(outState, st2, ctx.typeDB) : st2;
+              outVal = outVal ? D.join(outVal, v2, ctx.typeDB) : v2;
+            }
+            proxyFinalized = true;
+            ctx.step.instrThrew = (anyProxyThrew && !anyProxyNormal) ? true : savedProxyThrew;
+          } finally {
+            if (!proxyFinalized) ctx.step.instrThrew = savedProxyThrew;
           }
           if (outState) {
             return D.setReg(outState, instr.dest, outVal || D.concrete(undefined, undefined, loc));
@@ -1957,6 +2042,10 @@ function createGetIndex(deps, hooks) {
       }
       if (hasActiveKeyVar && allFiniteKeyVars) {
         const baseSt = D.freezeState(state);
+        const savedKeyThrew = ctx.step.instrThrew;
+        const preKeyDef = D.isDefiniteThrow(baseSt);
+        let anyKeyNormal = false;
+        let anyKeyThrew = false;
         const isPureStep = (st) => !!(st &&
           st.heap === baseSt.heap &&
           st.throws === baseSt.throws &&
@@ -1971,6 +2060,10 @@ function createGetIndex(deps, hooks) {
         let sawAny = false;
         const vals = [];
         const mergeKeyStep = (st) => {
+          const kDefThrew = !!(ctx.step.instrThrew || (!preKeyDef && D.isDefiniteThrow(st)));
+          ctx.step.instrThrew = false;
+          if (kDefThrew) anyKeyThrew = true;
+          else anyKeyNormal = true;
           if (!isPureStep(st)) {
             if (allPure) {
               allPure = false;
@@ -1985,26 +2078,45 @@ function createGetIndex(deps, hooks) {
           const v = D.getReg(st, instr.dest);
           if (v && v.kind !== D.V.BOTTOM) vals.push(v);
         };
-        for (let ki = 0; ki < key.variants.length; ki++) {
-          const kv = key.variants[ki];
-          if (!kv || kv.kind === D.V.BOTTOM) continue;
-          const stepRes = indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv);
-          if (stepRes && typeof stepRes.then === 'function') {
-            return (async () => {
-              mergeKeyStep(await stepRes);
-              for (let kj = ki + 1; kj < key.variants.length; kj++) {
-                const kv2 = key.variants[kj];
-                if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
-                mergeKeyStep(await indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv2));
-              }
-              const targetSt = allPure ? state : (accState || baseSt);
-              return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
-            })();
+        const finishDisjKey = () => {
+          ctx.step.instrThrew = (anyKeyThrew && !anyKeyNormal) ? true : savedKeyThrew;
+          const targetSt = allPure ? state : (accState || baseSt);
+          return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
+        };
+        let handedKeyAsync = false;
+        let keyFinalized = false;
+        try {
+          for (let ki = 0; ki < key.variants.length; ki++) {
+            const kv = key.variants[ki];
+            if (!kv || kv.kind === D.V.BOTTOM) continue;
+            ctx.step.instrThrew = false;
+            const stepRes = indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv);
+            if (stepRes && typeof stepRes.then === 'function') {
+              handedKeyAsync = true;
+              return (async () => {
+                let asyncKeyFinalized = false;
+                try {
+                  mergeKeyStep(await stepRes);
+                  for (let kj = ki + 1; kj < key.variants.length; kj++) {
+                    const kv2 = key.variants[kj];
+                    if (!kv2 || kv2.kind === D.V.BOTTOM) continue;
+                    ctx.step.instrThrew = false;
+                    mergeKeyStep(await indexLookupForVariant(ctx, baseSt, obj, instr, loc, kv2));
+                  }
+                  asyncKeyFinalized = true;
+                  return finishDisjKey();
+                } finally {
+                  if (!asyncKeyFinalized) ctx.step.instrThrew = savedKeyThrew;
+                }
+              })();
+            }
+            mergeKeyStep(stepRes);
           }
-          mergeKeyStep(stepRes);
+          keyFinalized = true;
+          return finishDisjKey();
+        } finally {
+          if (!handedKeyAsync && !keyFinalized) ctx.step.instrThrew = savedKeyThrew;
         }
-        const targetSt = allPure ? state : (accState || baseSt);
-        return D.setReg(targetSt, instr.dest, vals.length > 0 ? D.joinMany(vals, ctx.typeDB) : D.bottom());
       }
     }
 
