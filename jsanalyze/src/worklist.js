@@ -1067,7 +1067,11 @@ class WorklistSession {
     const byPred = this.takenEdgesByPred;
     if (!byPred) return out;
     for (const [pred, tgts] of byPred) {
-      for (const tgt of tgts) out.add(pred + '\0' + tgt);
+      if (typeof tgts === 'string') {
+        out.add(pred + '\0' + tgts);
+      } else {
+        for (const tgt of tgts) out.add(pred + '\0' + tgt);
+      }
     }
     return out;
   }
@@ -1345,9 +1349,14 @@ class WorklistSession {
     if (fromBlock != null) {
       let byPred = this.takenEdgesByPred;
       if (!byPred) { byPred = new Map(); this.takenEdgesByPred = byPred; }
-      let tgts = byPred.get(fromBlock);
-      if (!tgts) { tgts = new Set(); byPred.set(fromBlock, tgts); }
-      tgts.add(blockId);
+      const prev = byPred.get(fromBlock);
+      if (prev === undefined) {
+        byPred.set(fromBlock, blockId);
+      } else if (typeof prev === 'string') {
+        if (prev !== blockId) byPred.set(fromBlock, new Set([prev, blockId]));
+      } else {
+        prev.add(blockId);
+      }
     }
     const target = cfg.blocks.get(blockId);
     let baked = state;
@@ -2046,12 +2055,15 @@ class WorklistSession {
       : null;
     const inExactLoop = !!(exactForInLoopOfBlock.has(blockId) || exactArrLoopOfBlock.has(blockId) ||
       inExactShrinkBody || (bodyConcreteStep != null) || (exactConcreteStep != null));
-    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs) {
+    const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
+    const blkLiveRegs = liveAfterPhis.get(blockId);
+    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs &&
+        (isJoinOrHeader || D.overlaySize(stamped.regs) > (blkLiveRegs ? blkLiveRegs.size : 0) * 2 + 16)) {
       let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
       if (!baseKeep) {
         if (!fn._blockPruneKeep) fn._blockPruneKeep = new Map();
         baseKeep = new Set();
-        const lSet = liveAfterPhis.get(blockId);
+        const lSet = blkLiveRegs;
         if (lSet) for (const r of lSet) baseKeep.add(r);
         const dlSet = dynLiveAfterPhis.get(blockId);
         if (dlSet && dlSet !== lSet) for (const r of dlSet) baseKeep.add(r);
@@ -2136,7 +2148,6 @@ class WorklistSession {
           if (de.sameValRegs) for (let si = 0; si < de.sameValRegs.length; si++) addDyn(de.sameValRegs[si]);
         }
       }
-      const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
       if (isJoinOrHeader || D.overlaySize(stamped.regs) > keepSet.size * 2 + 16) {
         const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet);
         if (prunedRegs !== stamped.regs) {

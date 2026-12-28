@@ -931,6 +931,51 @@ const tests = [
       assertDeepEqual(stmtTypes('var x = 1\n function toString() {}\n toString();'), ['VariableDeclaration', 'FunctionDeclaration', 'ExpressionStatement']);
     },
   },
+  {
+    name: 'P13: parseForScan single-pass AST reuse preserves RegExp validation, top-level await, and inline-code fallback',
+    fn: async () => {
+      const { parseForScan, hydrateRegExpLiterals } = require('../src/parse.js');
+      const scanned = parseForScan(
+        'import x from "./x.js"; export { y } from "./y.js"; const r = /abc/gi; const d = import("./d.js"); const c = require("./c.js");',
+        'mod.mjs',
+        { sourceType: 'module' }
+      );
+      assertEqual(scanned.error, null, 'valid ES module must parse cleanly');
+      assertEqual(scanned.hasEsSyntax, true, 'must detect ES module syntax');
+      assertEqual(scanned.program._hasInlineCandidate, false, 'no eval/Function/timer string literal');
+      assertDeepEqual(
+        scanned.moduleSpecs.map(s => s.kind + ':' + s.spec),
+        ['es-import:./x.js', 'es-export:./y.js', 'es-dynamic-import:./d.js', 'cjs-require:./c.js']
+      );
+      assertEqual(scanned.regexpLiterals.length, 1, 'must record RegExp literal for deferred compilation');
+      assertEqual(scanned.regexpLiterals[0].node.value.value, null, 'compileRegExp: false defers RegExp compilation');
+      hydrateRegExpLiterals('mod.mjs', scanned.regexpLiterals);
+      assert(scanned.regexpLiterals[0].node.value.value instanceof RegExp, 'hydrateRegExpLiterals must compile RegExp');
+      assertEqual(scanned.regexpLiterals[0].node.value.value.flags, 'gi');
+
+      // Invalid RegExp must NOT fail scan, and hydrateRegExpLiterals must throw exact SyntaxError with file/loc.
+      const badReScan = parseForScan('import a from "./a.js";\nconst r = /(/;', 'badre.mjs', { sourceType: 'module' });
+      assertEqual(badReScan.error, null, 'deferred regex scan must not fail on invalid regex pattern');
+      let reErr = null;
+      try { hydrateRegExpLiterals('badre.mjs', badReScan.regexpLiterals); } catch (e) { reErr = e; }
+      assert(reErr instanceof SyntaxError, 'hydrateRegExpLiterals must throw SyntaxError for invalid regex');
+      assertEqual(reErr.file, 'badre.mjs');
+      assertEqual(reErr.loc.line, 2);
+
+      // End-to-end analyze() through prepare.js AST cache with invalid regex must produce partial trace + warning.
+      const badReTrace = await analyze({ 'a.mjs': 'export const r = /(/;' }, { z3: false });
+      assertEqual(badReTrace.partial, true, 'invalid regex in cached AST must still mark trace partial');
+      assert(badReTrace.warnings.some(w => /Invalid regular expression/.test(w.message)), 'must emit invalid regex warning');
+
+      // Top-level await in ES module + eval("invalid{") retry must not corrupt cached AST.
+      const retryTrace = await analyze({
+        'dep.js': 'export const s = location.hash;',
+        'main.js': 'import { s } from "./dep.js"; const v = await Promise.resolve(s); eval("var = ;"); document.body.innerHTML = v;',
+      }, { z3: false });
+      assertEqual(retryTrace.taintFlows.length, 1, 'cached AST retry after malformed eval literal must still trace flow');
+      assertEqual(retryTrace.partial, false, 'valid top-level await + malformed eval string must analyze cleanly');
+    },
+  },
 ];
 
 module.exports = { tests };

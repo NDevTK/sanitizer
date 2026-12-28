@@ -1231,6 +1231,57 @@ function regValMentionsObjId(v, objId) {
 }
 
 const _blockLiveAfterCache = new WeakMap();
+const _lbFlatRegsCache = new WeakMap();
+
+function getLbFlatRegs(lb) {
+  let hit = _lbFlatRegsCache.get(lb);
+  if (hit !== undefined) return hit;
+  const chain = [];
+  let cur = lb;
+  while (cur && cur !== Object.prototype && !_lbFlatRegsCache.has(cur)) {
+    chain.push(cur);
+    cur = Object.getPrototypeOf(cur);
+  }
+  for (let ci = chain.length - 1; ci >= 0; ci--) {
+    const node = chain[ci];
+    const proto = Object.getPrototypeOf(node);
+    const hasProto = !!(proto && proto !== Object.prototype);
+    const ownKs = Object.keys(node);
+    let arr = null;
+    if (hasProto && _lbFlatRegsCache.has(proto)) {
+      let shadows = false;
+      for (let ki = 0; ki < ownKs.length; ki++) {
+        if (proto[ownKs[ki]] !== undefined) { shadows = true; break; }
+      }
+      if (!shadows) {
+        const pArr = _lbFlatRegsCache.get(proto);
+        arr = pArr.slice();
+        for (let ki = 0; ki < ownKs.length; ki++) {
+          const r = node[ownKs[ki]];
+          if (typeof r === 'string') arr.push(r);
+        }
+      }
+    }
+    if (!arr) {
+      arr = [];
+      const seenKeys = new Set();
+      let p = node;
+      while (p && p !== Object.prototype) {
+        const pks = Object.keys(p);
+        for (let ki = 0; ki < pks.length; ki++) {
+          const k = pks[ki];
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+          const r = p[k];
+          if (typeof r === 'string') arr.push(r);
+        }
+        p = Object.getPrototypeOf(p);
+      }
+    }
+    _lbFlatRegsCache.set(node, arr);
+  }
+  return _lbFlatRegsCache.get(lb);
+}
 
 function getBlockLiveAfterIndex(fn, blockId) {
   if (!fn || fn.hasDirectEval || !fn._liveAfterPhis || !blockId) return null;
@@ -1362,7 +1413,8 @@ function getBlockLiveAfterIndex(fn, blockId) {
         if (shadowedKeys !== undefined) {
           for (let ki = 0; ki < shadowedKeys.length; ki++) addReg(lb[shadowedKeys[ki]]);
         } else {
-          for (const lk in lb) addReg(lb[lk]);
+          const flatRegs = getLbFlatRegs(lb);
+          for (let ri = 0; ri < flatRegs.length; ri++) addReg(flatRegs[ri]);
         }
         const proto = Object.getPrototypeOf(lb);
         if (proto && proto !== Object.prototype && !seenLb.has(proto) && !processedChildOf.has(proto)) {

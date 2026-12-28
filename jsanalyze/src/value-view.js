@@ -544,16 +544,49 @@ function match(v, handlers) {
 // - Iteratively strips private engine implementation fields (`INTERNAL_VALUE_KEYS`)
 //   across nested `disjunct.variants`, snapped object `.props`/`.entries`, and
 //   `resolutionValue`/`rejectionValue` without mutating the input (cycle-safe).
+const _projectedLeafCache = new WeakMap();
+
+function hasInternalKey(obj) {
+  for (const k in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, k) && INTERNAL_VALUE_KEYS.has(k)) return true;
+  }
+  return false;
+}
+
 function projectValue(v) {
   if (!v || typeof v !== 'object' || v.kind === KINDS.BOTTOM) {
     return { kind: KINDS.OPAQUE, assumptionIds: [], provenance: [] };
   }
-  const hasInternal = (obj) => {
-    for (const k of INTERNAL_VALUE_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(obj, k)) return true;
+  if (v.kind === KINDS.TOP) {
+    const cachedTop = _projectedLeafCache.get(v);
+    if (cachedTop !== undefined) return cachedTop;
+    const outTop = Object.freeze({
+      kind: KINDS.OPAQUE,
+      assumptionIds: Array.isArray(v.assumptionIds) ? v.assumptionIds : [],
+      provenance: Array.isArray(v.provenance) ? v.provenance : [],
+      labels: v.labels,
+    });
+    if (Object.isFrozen(v)) _projectedLeafCache.set(v, outTop);
+    return outTop;
+  }
+  if (v.kind !== KINDS.DISJUNCT && !v.props && !v.entries &&
+      !v.resolutionValue && !v.rejectionValue && !v.blobContent && !v.anyElement) {
+    const cachedLeaf = _projectedLeafCache.get(v);
+    if (cachedLeaf !== undefined) return cachedLeaf;
+    let outLeaf = v;
+    if (hasInternalKey(v)) {
+      const stripped = {};
+      for (const k in v) {
+        if (Object.prototype.hasOwnProperty.call(v, k) && !INTERNAL_VALUE_KEYS.has(k)) {
+          stripped[k] = v[k];
+        }
+      }
+      outLeaf = Object.freeze(stripped);
     }
-    return false;
-  };
+    if (Object.isFrozen(v)) _projectedLeafCache.set(v, outLeaf);
+    return outLeaf;
+  }
+  const hasInternal = hasInternalKey;
   const memo = new WeakMap();
   const visiting = new WeakSet();
   const stack = [{ node: v, phase: 0 }];

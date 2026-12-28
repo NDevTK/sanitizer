@@ -337,70 +337,117 @@ function validateModule(module) {
   if (!module || !module.top) {
     throw new Error('ir: module has no top function');
   }
-  const writtenRegs = new Set();
-  for (const fn of module.functions) {
+  const maxRegHint = typeof module.nextRegister === 'number' && module.nextRegister > 0
+    ? module.nextRegister + 16
+    : 64;
+  const writtenRegArr = new Uint8Array(maxRegHint);
+  let writtenRegs = null;
+  const markWrittenReg = (dest) => {
+    if (typeof dest === 'string' && dest.length >= 2 && dest.charCodeAt(0) === 114) {
+      let n = 0;
+      let ok = true;
+      for (let ci = 1; ci < dest.length; ci++) {
+        const d = dest.charCodeAt(ci) - 48;
+        if (d < 0 || d > 9) { ok = false; break; }
+        n = n * 10 + d;
+      }
+      if (ok && n < writtenRegArr.length) {
+        if (writtenRegArr[n]) {
+          throw new Error('ir: SSA violation — register ' + dest + ' written more than once');
+        }
+        writtenRegArr[n] = 1;
+        return;
+      }
+    }
+    if (!writtenRegs) writtenRegs = new Set();
+    if (writtenRegs.has(dest)) {
+      throw new Error('ir: SSA violation — register ' + dest + ' written more than once');
+    }
+    writtenRegs.add(dest);
+  };
+  for (let fi = 0; fi < module.functions.length; fi++) {
+    const fn = module.functions[fi];
     if (!fn.cfg) throw new Error('ir: function ' + fn.id + ' has no cfg');
-    if (!fn.cfg.blocks.has(fn.cfg.entry)) {
+    const blocks = fn.cfg.blocks;
+    if (!blocks.has(fn.cfg.entry)) {
       throw new Error('ir: function ' + fn.id + ' entry block missing: ' + fn.cfg.entry);
     }
-    if (fn.cfg.exit && !fn.cfg.blocks.has(fn.cfg.exit)) {
+    if (fn.cfg.exit && !blocks.has(fn.cfg.exit)) {
       throw new Error('ir: function ' + fn.id + ' exit block missing: ' + fn.cfg.exit);
     }
-    // Membership sets for the edge-symmetry check, built once per block
-    // that is the target of an edge.
-    const predSets = new Map();
+    // Membership sets for the edge-symmetry check, built lazily only for
+    // high-fan-in merge blocks (> 4 predecessors).
+    let predSets = null;
     const hasPred = (succ, predId) => {
+      if (succ.preds.length <= 4) return succ.preds.includes(predId);
+      if (!predSets) predSets = new Map();
       let set = predSets.get(succ.id);
       if (!set) { set = new Set(succ.preds); predSets.set(succ.id, set); }
       return set.has(predId);
     };
-    for (const [blockId, block] of fn.cfg.blocks) {
-      if (!block.terminator || !TERMINATOR_KINDS.has(block.terminator.op)) {
+    for (const [blockId, block] of blocks) {
+      const term = block.terminator;
+      if (!term || !TERMINATOR_KINDS.has(term.op)) {
         throw new Error('ir: block ' + blockId + ' in ' + fn.id + ' has no valid terminator');
       }
       let sawNonPhi = false;
-      for (const instr of block.instructions) {
-        if (!instr.op) throw new Error('ir: instr missing op in ' + blockId);
-        if (TERMINATOR_KINDS.has(instr.op)) {
-          throw new Error('ir: terminator ' + instr.op + ' in middle of block ' + blockId);
+      const instrs = block.instructions;
+      for (let ii = 0; ii < instrs.length; ii++) {
+        const instr = instrs[ii];
+        const op = instr.op;
+        if (!op) throw new Error('ir: instr missing op in ' + blockId);
+        if (TERMINATOR_KINDS.has(op)) {
+          throw new Error('ir: terminator ' + op + ' in middle of block ' + blockId);
         }
-        if (instr.op === OP.PHI) {
+        if (op === OP.PHI) {
           if (sawNonPhi) {
             throw new Error('ir: PHI after non-PHI instruction in ' + blockId + ' of ' + fn.id);
           }
-          for (const inc of instr.incoming || []) {
-            if (!fn.cfg.blocks.has(inc.pred)) {
-              throw new Error('ir: PHI incoming pred ' + inc.pred + ' not in ' + fn.id);
+          const incs = instr.incoming;
+          if (incs) {
+            for (let ki = 0; ki < incs.length; ki++) {
+              const inc = incs[ki];
+              if (!blocks.has(inc.pred)) {
+                throw new Error('ir: PHI incoming pred ' + inc.pred + ' not in ' + fn.id);
+              }
             }
           }
         } else {
           sawNonPhi = true;
         }
         if (instr.dest != null) {
-          if (writtenRegs.has(instr.dest)) {
-            throw new Error('ir: SSA violation — register ' + instr.dest + ' written more than once');
+          markWrittenReg(instr.dest);
+        }
+      }
+      if (term.op === OP.JUMP) {
+        if (term.target && !blocks.has(term.target)) {
+          throw new Error('ir: terminator target ' + term.target + ' in ' + blockId + ' not in ' + fn.id);
+        }
+      } else if (term.op === OP.BRANCH) {
+        if (term.trueTarget && !blocks.has(term.trueTarget)) {
+          throw new Error('ir: terminator target ' + term.trueTarget + ' in ' + blockId + ' not in ' + fn.id);
+        }
+        if (term.falseTarget && !blocks.has(term.falseTarget)) {
+          throw new Error('ir: terminator target ' + term.falseTarget + ' in ' + blockId + ' not in ' + fn.id);
+        }
+      } else if (term.op === OP.SWITCH) {
+        if (term.defaultTarget && !blocks.has(term.defaultTarget)) {
+          throw new Error('ir: terminator target ' + term.defaultTarget + ' in ' + blockId + ' not in ' + fn.id);
+        }
+        const cases = term.cases;
+        if (cases) {
+          for (let ci = 0; ci < cases.length; ci++) {
+            const t = cases[ci].target;
+            if (t && !blocks.has(t)) {
+              throw new Error('ir: terminator target ' + t + ' in ' + blockId + ' not in ' + fn.id);
+            }
           }
-          writtenRegs.add(instr.dest);
         }
       }
-      const term = block.terminator;
-      const targets = [];
-      if (term.op === OP.JUMP && term.target) targets.push(term.target);
-      if (term.op === OP.BRANCH) {
-        if (term.trueTarget) targets.push(term.trueTarget);
-        if (term.falseTarget) targets.push(term.falseTarget);
-      }
-      if (term.op === OP.SWITCH) {
-        if (term.defaultTarget) targets.push(term.defaultTarget);
-        for (const c of term.cases || []) if (c.target) targets.push(c.target);
-      }
-      for (const t of targets) {
-        if (!fn.cfg.blocks.has(t)) {
-          throw new Error('ir: terminator target ' + t + ' in ' + blockId + ' not in ' + fn.id);
-        }
-      }
-      for (const sId of block.succs) {
-        const succ = fn.cfg.blocks.get(sId);
+      const succs = block.succs;
+      for (let si = 0; si < succs.length; si++) {
+        const sId = succs[si];
+        const succ = blocks.get(sId);
         if (!succ) {
           throw new Error('ir: succ ' + sId + ' of ' + blockId + ' not in ' + fn.id);
         }
@@ -408,8 +455,10 @@ function validateModule(module) {
           throw new Error('ir: asymmetric edge ' + blockId + ' -> ' + sId + ' in ' + fn.id);
         }
       }
-      for (const pId of block.preds) {
-        const pred = fn.cfg.blocks.get(pId);
+      const preds = block.preds;
+      for (let pi = 0; pi < preds.length; pi++) {
+        const pId = preds[pi];
+        const pred = blocks.get(pId);
         if (!pred) {
           throw new Error('ir: pred ' + pId + ' of ' + blockId + ' not in ' + fn.id);
         }

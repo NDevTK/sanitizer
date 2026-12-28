@@ -10873,7 +10873,11 @@ class FrozenSet extends Set {
   constructor(iterable) {
     super();
     if (iterable != null) {
-      for (const v of iterable) Set.prototype.add.call(this, v);
+      if (iterable instanceof Set) {
+        iterable.forEach((v) => { Set.prototype.add.call(this, v); });
+      } else {
+        for (const v of iterable) Set.prototype.add.call(this, v);
+      }
     }
     Object.freeze(this);
   }
@@ -10893,7 +10897,11 @@ class FrozenMap extends Map {
   constructor(entries) {
     super();
     if (entries != null) {
-      for (const [k, v] of entries) Map.prototype.set.call(this, k, v);
+      if (entries instanceof Map) {
+        entries.forEach((v, k) => { Map.prototype.set.call(this, k, v); });
+      } else {
+        for (const [k, v] of entries) Map.prototype.set.call(this, k, v);
+      }
     }
     Object.freeze(this);
   }
@@ -11357,7 +11365,7 @@ function createInitialTrace(files, activeSolver, contextUrl) {
 // --- Engine fault-isolation boundaries (exact 3 try/catch sites in src/) ---
 
 // Boundary 1: parse / IR lowering with string-literal inline-code retry.
-function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles, resolvedSpecifiers) {
+function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles, resolvedSpecifiers, parsedAstCache) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || undefined;
   const isNodePlatform = !!(options && options.platform === 'node');
@@ -11388,6 +11396,7 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
           inlineLiterals,
           inlineStats,
           importMap,
+          parsedAstCache,
         });
       } else {
         module = buildModule(workingFiles[filename], filename, {
@@ -11395,6 +11404,7 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
           inlineLiterals,
           inlineStats,
           importMap,
+          parsedAstCache,
         });
       }
     } catch (e) {
@@ -11661,6 +11671,7 @@ async function analyzeInternal(input, options, moduleCache) {
     walkUnits,
     importMap,
     moduleScanCache,
+    parsedAstCache,
   } = await prepareAnalysis(
     files,
     effectiveOptions,
@@ -11787,7 +11798,7 @@ async function analyzeInternal(input, options, moduleCache) {
         } else {
           if (profiler) profiler.cache.moduleMisses++;
           module = buildUnit(
-            unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
+            unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers, parsedAstCache
           );
           if (module !== null && !existing) {
             cacheEntry = { module, busy: true };
@@ -11796,7 +11807,7 @@ async function analyzeInternal(input, options, moduleCache) {
         }
       } else {
         module = buildUnit(
-          unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
+          unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers, parsedAstCache
         );
       }
       if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;
@@ -12908,9 +12919,9 @@ function astHasInlineCandidate(ast) {
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
           const ch = v[i];
-          if (isNode(ch) && childKeys(ch).length > 0) stack.push(ch);
+          if (isNode(ch)) stack.push(ch);
         }
-      } else if (isNode(v) && childKeys(v).length > 0) {
+      } else if (isNode(v)) {
         stack.push(v);
       }
     }
@@ -12931,7 +12942,9 @@ function inlineLiteralCode(asts, opts) {
   const candidateAsts = new Set();
   for (let i = 0; i < asts.length; i++) {
     const ast = asts[i];
-    if (ast && astHasInlineCandidate(ast)) candidateAsts.add(ast);
+    if (!ast) continue;
+    if (ast._hasInlineCandidate === false) continue;
+    if (ast._hasInlineCandidate === true || astHasInlineCandidate(ast)) candidateAsts.add(ast);
   }
   if (candidateAsts.size === 0) return sites;
 
@@ -13360,7 +13373,7 @@ module.exports = { inlineLiteralCode };
 
 'use strict';
 
-const { parseModule, tryParse, locFromNode } = require('./parse.js');
+const { parseModule, tryParse, locFromNode, hydrateRegExpLiterals } = require('./parse.js');
 const { REASONS } = require('./assumptions.js');
 const { aliasGlobalObjectVars } = require('./global-alias.js');   // [engine-model E8]
 const { inlineLiteralCode } = require('./inline-code.js');        // [engine-model E11]
@@ -13458,9 +13471,22 @@ const { lowerExpression } = exprLowering;
 // source cannot blow the call stack. All recursion in the builder
 // bottoms out via tasks pushed onto `_work`.
 
+function takeCachedAst(parsedAstCache, fname, src, sourceType) {
+  if (!parsedAstCache || !fname) return null;
+  const hit = parsedAstCache.get(fname);
+  if (!hit || hit.src !== src || hit.sourceType !== sourceType || !hit.ast) return null;
+  parsedAstCache.delete(fname);
+  if (hit.regexpLiterals && hit.regexpLiterals.length > 0) {
+    hydrateRegExpLiterals(fname, hit.regexpLiterals);
+  }
+  return hit.ast;
+}
+
 function buildModule(source, filename, opts) {
   const isEsMod = !!(opts && opts.sourceType === 'module') || isMjsFilename(filename);
-  const ast = parseModule(source, filename, { sourceType: isEsMod ? 'module' : 'script' });
+  const targetSourceType = isEsMod ? 'module' : 'script';
+  const ast = takeCachedAst(opts && opts.parsedAstCache, filename, source, targetSourceType) ||
+    parseModule(source, filename, { sourceType: targetSourceType });
   const module = createModule(filename || '<anon>');
   // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
   module._inlinedCodeSites = inlineLiteralCode([ast], {
@@ -13471,7 +13497,7 @@ function buildModule(source, filename, opts) {
   module._globalVarNames = aliasGlobalObjectVars([ast]);
   const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
   if (!(inlinedMut && inlinedMut.has(ast))) {
-    module._cleanParsedAsts = [{ source, sourceType: isEsMod ? 'module' : 'script', ast }];
+    module._cleanParsedAsts = [{ source, sourceType: targetSourceType, ast }];
   }
 
   // Top-level program = an implicit function with no params.
@@ -13605,6 +13631,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       end: ast.end,
       loc: ast.loc,
     };
+    if (ast._hasInlineCandidate !== undefined) {
+      syntheticProg._hasInlineCandidate = ast._hasInlineCandidate;
+    }
     return { wrapperNode, syntheticProg };
   };
   const parsedFiles = [];
@@ -13613,7 +13642,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     if (src == null) continue;
     const fileIsCjs = isCjsGroup || !!(cjsFileSet && cjsFileSet.has(fname));
     const isEsMod = !fileIsCjs && (!!opts.isEsModuleGroup || isMjsFilename(fname));
-    const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
+    const targetSourceType = isEsMod ? 'module' : 'script';
+    const ast = takeCachedAst(opts.parsedAstCache, fname, src, targetSourceType) ||
+      parseModule(src, fname, { sourceType: targetSourceType });
     if (fileIsCjs) {
       const wrapped = wrapCjsAst(ast);
       parsedFiles.push({ fname, src, isEsMod: false, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });
@@ -16452,6 +16483,41 @@ const M_BLOCK = 6;    // `{ StatementList }`
 // nodes regardless; and every loop in a step starts with `if (error)`.
 const DEAD_TYPE = Object.freeze({ label: '(error)', keyword: undefined });
 const EOF_TYPE = Object.freeze({ label: 'eof', keyword: undefined });
+const INLINE_CAND_CALLEES = new Set(['eval', 'Function', 'setTimeout', 'setInterval']);
+const INLINE_CAND_GLOBALS = new Set(['window', 'self', 'globalThis']);
+
+function isInlineCandStringNode(n) {
+  if (!n || typeof n !== 'object') return false;
+  if (n.type === 'Literal' && typeof n.value === 'string') return true;
+  if (n.type === 'TemplateLiteral' && n.expressions && n.expressions.length === 0 &&
+      n.quasis && n.quasis.length === 1 && n.quasis[0] && n.quasis[0].value &&
+      typeof n.quasis[0].value.cooked === 'string') {
+    return true;
+  }
+  return false;
+}
+
+function isInlineCandidateCall(callee, args) {
+  if (!args || args.length < 1 || !isInlineCandStringNode(args[0])) return false;
+  if (!callee || typeof callee !== 'object') return false;
+  if (callee.type === 'Identifier') return INLINE_CAND_CALLEES.has(callee.name);
+  if (callee.type === 'MemberExpression' && callee.object &&
+      callee.object.type === 'Identifier' && INLINE_CAND_GLOBALS.has(callee.object.name)) {
+    const p = callee.property;
+    if (!callee.computed) {
+      return !!(p && p.type === 'Identifier' && INLINE_CAND_CALLEES.has(p.name));
+    }
+    if (p && p.type === 'Literal' && typeof p.value === 'string') {
+      return INLINE_CAND_CALLEES.has(p.value);
+    }
+    if (p && p.type === 'TemplateLiteral' && p.expressions && p.expressions.length === 0 &&
+        p.quasis && p.quasis.length === 1 && p.quasis[0] && p.quasis[0].value &&
+        typeof p.quasis[0].value.cooked === 'string') {
+      return INLINE_CAND_CALLEES.has(p.quasis[0].value.cooked);
+    }
+  }
+  return false;
+}
 
 function parse(source, filename, options) {
   const opts = options || {};
@@ -16467,6 +16533,10 @@ function parse(source, filename, options) {
   });
   // When set, every token is appended as the grammar consumes it.
   const sink = opts.tokens ? [] : null;
+  const regexpLiterals = opts.collectRegExpLiterals ? [] : null;
+  const moduleSpecs = opts.collectModuleSpecs ? [] : null;
+  let hasEsSyntax = false;
+  let hasInlineCandidate = false;
 
   let error = null;
 
@@ -17224,6 +17294,9 @@ function parse(source, filename, options) {
   }
 
   function finishCall(f, callee, args, closeTok, optional) {
+    if (!hasInlineCandidate && isInlineCandidateCall(callee, args)) {
+      hasInlineCandidate = true;
+    }
     if (optional) {
       const call = mkCall(callee, args, closeTok);
       call.optional = true;
@@ -17231,6 +17304,24 @@ function parse(source, filename, options) {
     }
     if (f.news !== null && f.news.length > 0) {
       return mkNew(callee, args, f.news.pop(), closeTok);
+    }
+    if (moduleSpecs !== null && callee && callee.type === 'Identifier' && !callee._paren &&
+        (callee.name === 'import' || callee.name === 'require') &&
+        args.length >= 1 && args[0] && args[0].type === 'Literal' &&
+        typeof args[0].value === 'string' && !args[0]._paren) {
+      const a0 = args[0];
+      const isDyn = callee.name === 'import';
+      moduleSpecs.push({
+        spec: a0.value,
+        pos: callee.start,
+        endPos: closeTok.end,
+        specStart: a0.start,
+        specEnd: a0.end,
+        quote: src[a0.start] === "'" ? "'" : '"',
+        isDynamic: isDyn,
+        isRequire: !isDyn,
+        kind: isDyn ? 'es-dynamic-import' : 'cjs-require',
+      });
     }
     return mkCall(callee, args, closeTok);
   }
@@ -17554,6 +17645,9 @@ function parse(source, filename, options) {
         next();
         const node = mkLiteral(t.value, src.slice(t.start, t.end), t);
         node.regex = { pattern: t.value.pattern, flags: t.value.flags };
+        if (regexpLiterals !== null) {
+          regexpLiterals.push({ node, startPos: t.start, startLoc: t.loc.start });
+        }
         val = node;
         return;
       }
@@ -19205,6 +19299,22 @@ function parse(source, filename, options) {
     const source = stringLiteral();
     const attributes = importAttributes();
     const endRef = last;
+    if (moduleSpecs !== null) {
+      hasEsSyntax = true;
+      if (source && typeof source.value === 'string') {
+        moduleSpecs.push({
+          spec: source.value,
+          pos: startTok.start,
+          endPos: source.end,
+          specStart: source.start,
+          specEnd: source.end,
+          quote: src[source.start] === "'" ? "'" : '"',
+          isDynamic: false,
+          isRequire: false,
+          kind: 'es-import',
+        });
+      }
+    }
     return span({
       type: 'ImportDeclaration', specifiers, source, attributes,
     }, startTok, semicolon() || endRef);
@@ -19252,6 +19362,22 @@ function parse(source, filename, options) {
       const source = stringLiteral();
       const attributes = importAttributes();
       const endRef = last;
+      if (moduleSpecs !== null) {
+        hasEsSyntax = true;
+        if (source && typeof source.value === 'string') {
+          moduleSpecs.push({
+            spec: source.value,
+            pos: startTok.start,
+            endPos: source.end,
+            specStart: source.start,
+            specEnd: source.end,
+            quote: src[source.start] === "'" ? "'" : '"',
+            isDynamic: false,
+            isRequire: false,
+            kind: 'es-export',
+          });
+        }
+      }
       val = span({
         type: 'ExportAllDeclaration', source, exported, attributes,
       }, startTok, semicolon() || endRef);
@@ -19294,6 +19420,22 @@ function parse(source, filename, options) {
         }
       }
       const endRef = last;
+      if (moduleSpecs !== null) {
+        hasEsSyntax = true;
+        if (source && typeof source.value === 'string') {
+          moduleSpecs.push({
+            spec: source.value,
+            pos: startTok.start,
+            endPos: source.end,
+            specStart: source.start,
+            specEnd: source.end,
+            quote: src[source.start] === "'" ? "'" : '"',
+            isDynamic: false,
+            isRequire: false,
+            kind: 'es-export',
+          });
+        }
+      }
       val = span({
         type: 'ExportNamedDeclaration', declaration: null, specifiers, source, attributes,
       }, startTok, semicolon() || endRef);
@@ -19309,6 +19451,7 @@ function parse(source, filename, options) {
   function onExportDefault(f, v) {
     frames.pop();
     const endRef = f.isExpression ? (semicolon() || v) : v;
+    if (moduleSpecs !== null) hasEsSyntax = true;
     val = span({ type: 'ExportDefaultDeclaration', declaration: v }, f.startTok, endRef);
   }
   function onExportNamed(f, v) {
@@ -19317,6 +19460,7 @@ function parse(source, filename, options) {
       return fail('Expected a declaration after `export`', v);
     }
     frames.pop();
+    if (moduleSpecs !== null) hasEsSyntax = true;
     val = span({
       type: 'ExportNamedDeclaration', declaration: v, specifiers: [], source: null, attributes: [],
     }, f.startTok, v);
@@ -19379,7 +19523,18 @@ function parse(source, filename, options) {
     fail('Duplicate `__proto__` fields are not allowed in object literals', first);
   }
 
-  if (error !== null) return { program: null, error, tokens: sink, comments: commentsOut };
+  if (error !== null) {
+    return {
+      program: null,
+      sourceType,
+      error,
+      tokens: sink,
+      comments: commentsOut,
+      moduleSpecs,
+      hasEsSyntax,
+      regexpLiterals,
+    };
+  }
   if (sink !== null) sink.push(cur);
   const program = {
     type: 'Program',
@@ -19390,7 +19545,17 @@ function parse(source, filename, options) {
     end: src.length,
   };
   program._jsanalyzeFilename = filename;
-  return { program, error: null, tokens: sink, comments: commentsOut };
+  program._hasInlineCandidate = hasInlineCandidate;
+  return {
+    program,
+    sourceType,
+    error: null,
+    tokens: sink,
+    comments: commentsOut,
+    moduleSpecs,
+    hasEsSyntax,
+    regexpLiterals,
+  };
 }
 
 // --- Parse entry points -----------------------------------------------
@@ -19402,6 +19567,51 @@ function parseModule(source, filename, options) {
   const result = parse(source, filename, options);
   if (result.error !== null) throw result.error;
   return result.program;
+}
+
+// parseForScan: non-throwing single-pass parse that simultaneously builds
+// the Program AST (with deferred RegExp compilation) and collects static
+// ES import/export and dynamic import()/require() specifiers so stage 1
+// (`prepare.js`) and stage 2 (`ir.js`) never parse the same JS file twice.
+function parseForScan(source, filename, options) {
+  return parse(source, filename, Object.assign({}, options, {
+    compileRegExp: false,
+    collectRegExpLiterals: true,
+    collectModuleSpecs: true,
+  }));
+}
+
+// Compile deferred RegExp literals collected by `parseForScan` when an AST is
+// promoted to IR lowering, raising the exact same SyntaxError shape as `lex.js`.
+function hydrateRegExpLiterals(filename, regexpLiterals) {
+  if (!Array.isArray(regexpLiterals) || regexpLiterals.length === 0) return;
+  const fname = filename || '<input>';
+  for (let i = 0; i < regexpLiterals.length; i++) {
+    const entry = regexpLiterals[i];
+    const node = entry && entry.node;
+    if (!node || !node.value || node.value.value !== null) continue;
+    const pattern = node.value.pattern;
+    const flags = node.value.flags;
+    let compiled = null;
+    let ok = false;
+    try {
+      compiled = new RegExp(pattern, flags);
+      ok = true;
+    } finally {
+      if (!ok) {
+        const sl = entry.startLoc || { line: 1, column: 0 };
+        const err = new SyntaxError(
+          fname + ': Invalid regular expression: /' + pattern + '/' + flags +
+          ' (' + sl.line + ':' + sl.column + ')'
+        );
+        err.pos = entry.startPos || 0;
+        err.loc = { line: sl.line, column: sl.column };
+        err.file = fname;
+        throw err;
+      }
+    }
+    node.value.value = compiled;
+  }
 }
 
 // tryParse: non-throwing parse entry point returning Program or null.
@@ -19482,6 +19692,8 @@ function parseAuto(source, filename) {
 
 module.exports = {
   parseModule,
+  parseForScan,
+  hydrateRegExpLiterals,
   tryParse,
   parseAuto,
   locFromNode,
@@ -27902,16 +28114,49 @@ function match(v, handlers) {
 // - Iteratively strips private engine implementation fields (`INTERNAL_VALUE_KEYS`)
 //   across nested `disjunct.variants`, snapped object `.props`/`.entries`, and
 //   `resolutionValue`/`rejectionValue` without mutating the input (cycle-safe).
+const _projectedLeafCache = new WeakMap();
+
+function hasInternalKey(obj) {
+  for (const k in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, k) && INTERNAL_VALUE_KEYS.has(k)) return true;
+  }
+  return false;
+}
+
 function projectValue(v) {
   if (!v || typeof v !== 'object' || v.kind === KINDS.BOTTOM) {
     return { kind: KINDS.OPAQUE, assumptionIds: [], provenance: [] };
   }
-  const hasInternal = (obj) => {
-    for (const k of INTERNAL_VALUE_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(obj, k)) return true;
+  if (v.kind === KINDS.TOP) {
+    const cachedTop = _projectedLeafCache.get(v);
+    if (cachedTop !== undefined) return cachedTop;
+    const outTop = Object.freeze({
+      kind: KINDS.OPAQUE,
+      assumptionIds: Array.isArray(v.assumptionIds) ? v.assumptionIds : [],
+      provenance: Array.isArray(v.provenance) ? v.provenance : [],
+      labels: v.labels,
+    });
+    if (Object.isFrozen(v)) _projectedLeafCache.set(v, outTop);
+    return outTop;
+  }
+  if (v.kind !== KINDS.DISJUNCT && !v.props && !v.entries &&
+      !v.resolutionValue && !v.rejectionValue && !v.blobContent && !v.anyElement) {
+    const cachedLeaf = _projectedLeafCache.get(v);
+    if (cachedLeaf !== undefined) return cachedLeaf;
+    let outLeaf = v;
+    if (hasInternalKey(v)) {
+      const stripped = {};
+      for (const k in v) {
+        if (Object.prototype.hasOwnProperty.call(v, k) && !INTERNAL_VALUE_KEYS.has(k)) {
+          stripped[k] = v[k];
+        }
+      }
+      outLeaf = Object.freeze(stripped);
     }
-    return false;
-  };
+    if (Object.isFrozen(v)) _projectedLeafCache.set(v, outLeaf);
+    return outLeaf;
+  }
+  const hasInternal = hasInternalKey;
   const memo = new WeakMap();
   const visiting = new WeakSet();
   const stack = [{ node: v, phase: 0 }];
@@ -29191,7 +29436,11 @@ class WorklistSession {
     const byPred = this.takenEdgesByPred;
     if (!byPred) return out;
     for (const [pred, tgts] of byPred) {
-      for (const tgt of tgts) out.add(pred + '\0' + tgt);
+      if (typeof tgts === 'string') {
+        out.add(pred + '\0' + tgts);
+      } else {
+        for (const tgt of tgts) out.add(pred + '\0' + tgt);
+      }
     }
     return out;
   }
@@ -29469,9 +29718,14 @@ class WorklistSession {
     if (fromBlock != null) {
       let byPred = this.takenEdgesByPred;
       if (!byPred) { byPred = new Map(); this.takenEdgesByPred = byPred; }
-      let tgts = byPred.get(fromBlock);
-      if (!tgts) { tgts = new Set(); byPred.set(fromBlock, tgts); }
-      tgts.add(blockId);
+      const prev = byPred.get(fromBlock);
+      if (prev === undefined) {
+        byPred.set(fromBlock, blockId);
+      } else if (typeof prev === 'string') {
+        if (prev !== blockId) byPred.set(fromBlock, new Set([prev, blockId]));
+      } else {
+        prev.add(blockId);
+      }
     }
     const target = cfg.blocks.get(blockId);
     let baked = state;
@@ -30170,12 +30424,15 @@ class WorklistSession {
       : null;
     const inExactLoop = !!(exactForInLoopOfBlock.has(blockId) || exactArrLoopOfBlock.has(blockId) ||
       inExactShrinkBody || (bodyConcreteStep != null) || (exactConcreteStep != null));
-    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs) {
+    const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
+    const blkLiveRegs = liveAfterPhis.get(blockId);
+    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs &&
+        (isJoinOrHeader || D.overlaySize(stamped.regs) > (blkLiveRegs ? blkLiveRegs.size : 0) * 2 + 16)) {
       let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
       if (!baseKeep) {
         if (!fn._blockPruneKeep) fn._blockPruneKeep = new Map();
         baseKeep = new Set();
-        const lSet = liveAfterPhis.get(blockId);
+        const lSet = blkLiveRegs;
         if (lSet) for (const r of lSet) baseKeep.add(r);
         const dlSet = dynLiveAfterPhis.get(blockId);
         if (dlSet && dlSet !== lSet) for (const r of dlSet) baseKeep.add(r);
@@ -30260,7 +30517,6 @@ class WorklistSession {
           if (de.sameValRegs) for (let si = 0; si < de.sameValRegs.length; si++) addDyn(de.sameValRegs[si]);
         }
       }
-      const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
       if (isJoinOrHeader || D.overlaySize(stamped.regs) > keepSet.size * 2 + 16) {
         const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet);
         if (prunedRegs !== stamped.regs) {
@@ -69916,70 +70172,117 @@ function validateModule(module) {
   if (!module || !module.top) {
     throw new Error('ir: module has no top function');
   }
-  const writtenRegs = new Set();
-  for (const fn of module.functions) {
+  const maxRegHint = typeof module.nextRegister === 'number' && module.nextRegister > 0
+    ? module.nextRegister + 16
+    : 64;
+  const writtenRegArr = new Uint8Array(maxRegHint);
+  let writtenRegs = null;
+  const markWrittenReg = (dest) => {
+    if (typeof dest === 'string' && dest.length >= 2 && dest.charCodeAt(0) === 114) {
+      let n = 0;
+      let ok = true;
+      for (let ci = 1; ci < dest.length; ci++) {
+        const d = dest.charCodeAt(ci) - 48;
+        if (d < 0 || d > 9) { ok = false; break; }
+        n = n * 10 + d;
+      }
+      if (ok && n < writtenRegArr.length) {
+        if (writtenRegArr[n]) {
+          throw new Error('ir: SSA violation — register ' + dest + ' written more than once');
+        }
+        writtenRegArr[n] = 1;
+        return;
+      }
+    }
+    if (!writtenRegs) writtenRegs = new Set();
+    if (writtenRegs.has(dest)) {
+      throw new Error('ir: SSA violation — register ' + dest + ' written more than once');
+    }
+    writtenRegs.add(dest);
+  };
+  for (let fi = 0; fi < module.functions.length; fi++) {
+    const fn = module.functions[fi];
     if (!fn.cfg) throw new Error('ir: function ' + fn.id + ' has no cfg');
-    if (!fn.cfg.blocks.has(fn.cfg.entry)) {
+    const blocks = fn.cfg.blocks;
+    if (!blocks.has(fn.cfg.entry)) {
       throw new Error('ir: function ' + fn.id + ' entry block missing: ' + fn.cfg.entry);
     }
-    if (fn.cfg.exit && !fn.cfg.blocks.has(fn.cfg.exit)) {
+    if (fn.cfg.exit && !blocks.has(fn.cfg.exit)) {
       throw new Error('ir: function ' + fn.id + ' exit block missing: ' + fn.cfg.exit);
     }
-    // Membership sets for the edge-symmetry check, built once per block
-    // that is the target of an edge.
-    const predSets = new Map();
+    // Membership sets for the edge-symmetry check, built lazily only for
+    // high-fan-in merge blocks (> 4 predecessors).
+    let predSets = null;
     const hasPred = (succ, predId) => {
+      if (succ.preds.length <= 4) return succ.preds.includes(predId);
+      if (!predSets) predSets = new Map();
       let set = predSets.get(succ.id);
       if (!set) { set = new Set(succ.preds); predSets.set(succ.id, set); }
       return set.has(predId);
     };
-    for (const [blockId, block] of fn.cfg.blocks) {
-      if (!block.terminator || !TERMINATOR_KINDS.has(block.terminator.op)) {
+    for (const [blockId, block] of blocks) {
+      const term = block.terminator;
+      if (!term || !TERMINATOR_KINDS.has(term.op)) {
         throw new Error('ir: block ' + blockId + ' in ' + fn.id + ' has no valid terminator');
       }
       let sawNonPhi = false;
-      for (const instr of block.instructions) {
-        if (!instr.op) throw new Error('ir: instr missing op in ' + blockId);
-        if (TERMINATOR_KINDS.has(instr.op)) {
-          throw new Error('ir: terminator ' + instr.op + ' in middle of block ' + blockId);
+      const instrs = block.instructions;
+      for (let ii = 0; ii < instrs.length; ii++) {
+        const instr = instrs[ii];
+        const op = instr.op;
+        if (!op) throw new Error('ir: instr missing op in ' + blockId);
+        if (TERMINATOR_KINDS.has(op)) {
+          throw new Error('ir: terminator ' + op + ' in middle of block ' + blockId);
         }
-        if (instr.op === OP.PHI) {
+        if (op === OP.PHI) {
           if (sawNonPhi) {
             throw new Error('ir: PHI after non-PHI instruction in ' + blockId + ' of ' + fn.id);
           }
-          for (const inc of instr.incoming || []) {
-            if (!fn.cfg.blocks.has(inc.pred)) {
-              throw new Error('ir: PHI incoming pred ' + inc.pred + ' not in ' + fn.id);
+          const incs = instr.incoming;
+          if (incs) {
+            for (let ki = 0; ki < incs.length; ki++) {
+              const inc = incs[ki];
+              if (!blocks.has(inc.pred)) {
+                throw new Error('ir: PHI incoming pred ' + inc.pred + ' not in ' + fn.id);
+              }
             }
           }
         } else {
           sawNonPhi = true;
         }
         if (instr.dest != null) {
-          if (writtenRegs.has(instr.dest)) {
-            throw new Error('ir: SSA violation — register ' + instr.dest + ' written more than once');
+          markWrittenReg(instr.dest);
+        }
+      }
+      if (term.op === OP.JUMP) {
+        if (term.target && !blocks.has(term.target)) {
+          throw new Error('ir: terminator target ' + term.target + ' in ' + blockId + ' not in ' + fn.id);
+        }
+      } else if (term.op === OP.BRANCH) {
+        if (term.trueTarget && !blocks.has(term.trueTarget)) {
+          throw new Error('ir: terminator target ' + term.trueTarget + ' in ' + blockId + ' not in ' + fn.id);
+        }
+        if (term.falseTarget && !blocks.has(term.falseTarget)) {
+          throw new Error('ir: terminator target ' + term.falseTarget + ' in ' + blockId + ' not in ' + fn.id);
+        }
+      } else if (term.op === OP.SWITCH) {
+        if (term.defaultTarget && !blocks.has(term.defaultTarget)) {
+          throw new Error('ir: terminator target ' + term.defaultTarget + ' in ' + blockId + ' not in ' + fn.id);
+        }
+        const cases = term.cases;
+        if (cases) {
+          for (let ci = 0; ci < cases.length; ci++) {
+            const t = cases[ci].target;
+            if (t && !blocks.has(t)) {
+              throw new Error('ir: terminator target ' + t + ' in ' + blockId + ' not in ' + fn.id);
+            }
           }
-          writtenRegs.add(instr.dest);
         }
       }
-      const term = block.terminator;
-      const targets = [];
-      if (term.op === OP.JUMP && term.target) targets.push(term.target);
-      if (term.op === OP.BRANCH) {
-        if (term.trueTarget) targets.push(term.trueTarget);
-        if (term.falseTarget) targets.push(term.falseTarget);
-      }
-      if (term.op === OP.SWITCH) {
-        if (term.defaultTarget) targets.push(term.defaultTarget);
-        for (const c of term.cases || []) if (c.target) targets.push(c.target);
-      }
-      for (const t of targets) {
-        if (!fn.cfg.blocks.has(t)) {
-          throw new Error('ir: terminator target ' + t + ' in ' + blockId + ' not in ' + fn.id);
-        }
-      }
-      for (const sId of block.succs) {
-        const succ = fn.cfg.blocks.get(sId);
+      const succs = block.succs;
+      for (let si = 0; si < succs.length; si++) {
+        const sId = succs[si];
+        const succ = blocks.get(sId);
         if (!succ) {
           throw new Error('ir: succ ' + sId + ' of ' + blockId + ' not in ' + fn.id);
         }
@@ -69987,8 +70290,10 @@ function validateModule(module) {
           throw new Error('ir: asymmetric edge ' + blockId + ' -> ' + sId + ' in ' + fn.id);
         }
       }
-      for (const pId of block.preds) {
-        const pred = fn.cfg.blocks.get(pId);
+      const preds = block.preds;
+      for (let pi = 0; pi < preds.length; pi++) {
+        const pId = preds[pi];
+        const pred = blocks.get(pId);
         if (!pred) {
           throw new Error('ir: pred ' + pId + ' of ' + blockId + ' not in ' + fn.id);
         }
@@ -72322,7 +72627,7 @@ function attachLiveBindings(module, callInstrs) {
   const liveReg = (b) => (!b || b.tdz || b.reg == null) ? null : b.reg;
   const pushLayer = (layers, own, size) => {
     const top = layers.length > 0 ? layers[layers.length - 1].map : null;
-    layers.push({ map: Object.assign(Object.create(top), own), own, size });
+    layers.push({ map: top === null ? own : Object.assign(Object.create(top), own), own, size });
     // Fold while the new layer is more than half the one beneath it.
     while (layers.length >= 2 &&
            layers[layers.length - 1].size * 2 > layers[layers.length - 2].size) {
@@ -72332,7 +72637,7 @@ function attachLiveBindings(module, callInstrs) {
       let mergedSize = 0;
       for (const _ in merged) mergedSize++;
       const below = layers.length > 0 ? layers[layers.length - 1].map : null;
-      layers.push({ map: Object.assign(Object.create(below), merged), own: merged, size: mergedSize });
+      layers.push({ map: below === null ? merged : Object.assign(Object.create(below), merged), own: merged, size: mergedSize });
     }
   };
   const rebuild = (state, prefix, names, frame) => {
@@ -72387,21 +72692,41 @@ function attachLiveBindings(module, callInstrs) {
   // frame's map is extended with the (few) slots of the inner frames;
   // the combination is reused while its parts are unchanged.
   const lastCombined = new Map();           // fnId → { parts, live }
-  for (const entry of callInstrs) {
+  const liveBySnap = new Map();             // scopeSnap → { fnId, live }
+  for (let ci = 0; ci < callInstrs.length; ci++) {
+    const entry = callInstrs[ci];
     if (!entry.scope || !entry.fn) continue;
     const fnId = entry.fn.id;
-    const parts = [];
-    for (const frame of entry.scope.frames) {
-      const live = liveSlotsOfFrame(fnId, frame);
-      if (live) parts.push(live);
+    const snapHit = liveBySnap.get(entry.scope);
+    if (snapHit !== undefined && snapHit.fnId === fnId) {
+      if (snapHit.live) entry.instr.liveBindings = snapHit.live;
+      continue;
     }
-    if (parts.length === 0) continue;
-    if (parts.length === 1) {
-      entry.instr.liveBindings = parts[0];
+    const frames = entry.scope.frames;
+    let firstLive = null;
+    let parts = null;
+    for (let fi = 0; fi < frames.length; fi++) {
+      const live = liveSlotsOfFrame(fnId, frames[fi]);
+      if (!live) continue;
+      if (firstLive === null) {
+        firstLive = live;
+      } else {
+        if (!parts) parts = [firstLive];
+        parts.push(live);
+      }
+    }
+    if (firstLive === null) {
+      liveBySnap.set(entry.scope, { fnId, live: null });
+      continue;
+    }
+    if (!parts) {
+      liveBySnap.set(entry.scope, { fnId, live: firstLive });
+      entry.instr.liveBindings = firstLive;
       continue;
     }
     const prev = lastCombined.get(fnId);
     if (prev && prev.parts.length === parts.length && prev.parts.every((p, i) => p === parts[i])) {
+      liveBySnap.set(entry.scope, { fnId, live: prev.live });
       entry.instr.liveBindings = prev.live;
       continue;
     }
@@ -72410,6 +72735,7 @@ function attachLiveBindings(module, callInstrs) {
       for (const slotKey in parts[i]) combined[slotKey] = parts[i][slotKey];
     }
     lastCombined.set(fnId, { parts, live: combined });
+    liveBySnap.set(entry.scope, { fnId, live: combined });
     entry.instr.liveBindings = combined;
   }
 }
@@ -74344,7 +74670,7 @@ module.exports = {
 'use strict';
 
 const { REASONS } = require('../assumptions.js');
-const { deepFreeze, markDeepFrozen } = require('../immutable.js');
+const { deepFreeze, markDeepFrozen, freezeMap } = require('../immutable.js');
 const D = require('../domain.js');
 const { overlayEntries } = D;
 const SMT = require('../smt.js');
@@ -74494,7 +74820,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const remappedLocCache = hasInlineOrigin ? new Map() : null;
   const resolveFrozenLoc = (rawLoc) => {
     if (!rawLoc) return null;
-    if (!remappedLocCache) return markDeepFrozen(rawLoc);
+    if (!remappedLocCache || !inlineOrigin[rawLoc.file]) return markDeepFrozen(rawLoc);
     let cached = remappedLocCache.get(rawLoc);
     if (!cached) {
       cached = markDeepFrozen(remapLocation(rawLoc, inlineOrigin));
@@ -74521,15 +74847,18 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   // Reachability: record reachability across ALL functions in the
   // module (top-level, nested functions, and callbacks), remapping
   // inline-script filenames back to their originating HTML file.
+  const reachMap = trace.reachability;
+  const srcMap = module.sourceMap;
   const recordReachLoc = (rawLoc, status) => {
     if (!rawLoc) return;
     const loc = resolveFrozenLoc(rawLoc);
-    const prev = trace.reachability.get(loc);
+    const prev = reachMap.get(loc);
     if (prev === status || prev === 'reachable') return;
-    trace.reachability.set(loc, status);
+    reachMap.set(loc, status);
   };
   const reachedBlocksSet = ctx.walk.reachedBlocks;
-  for (const fn of module.functions) {
+  for (let fi = 0; fi < module.functions.length; fi++) {
+    const fn = module.functions[fi];
     if (!fn || !fn.cfg) continue;
     const isTop = fn === module.top;
     const fnPrefix = fn.id + ':';
@@ -74538,11 +74867,19 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
         !!(reachedBlocksSet && reachedBlocksSet.has(fnPrefix + blockId));
       const status = reached ? 'reachable' : 'unreachable';
       const instrs = block.instructions;
+      let lastRawLoc = null;
       for (let ii = 0; ii < instrs.length; ii++) {
-        recordReachLoc(module.sourceMap.get(instrs[ii]._id), status);
+        const rawLoc = srcMap.get(instrs[ii]._id);
+        if (rawLoc && rawLoc !== lastRawLoc) {
+          lastRawLoc = rawLoc;
+          recordReachLoc(rawLoc, status);
+        }
       }
       if (block.terminator) {
-        recordReachLoc(module.sourceMap.get(block.terminator._id), status);
+        const rawLoc = srcMap.get(block.terminator._id);
+        if (rawLoc && rawLoc !== lastRawLoc) {
+          recordReachLoc(rawLoc, status);
+        }
       }
     }
   }
@@ -75311,6 +75648,13 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
     for (const w of trace.warnings) options.logger(w);
   }
 
+  if (trace.reachability instanceof Map) {
+    trace.reachability = markDeepFrozen(freezeMap(trace.reachability));
+  }
+  if (trace.functions && typeof trace.functions === 'object') {
+    markDeepFrozen(trace.functions);
+  }
+
   return deepFreeze(trace);
 }
 
@@ -75332,7 +75676,7 @@ module.exports = {
 'use strict';
 
 const { applyImportMap, resolveRelativeModulePath } = require('../ir.js');
-const { createTokenStream } = require('../parse.js');
+const { createTokenStream, parseForScan } = require('../parse.js');
 const { parseJsonSafe } = require('../json-safe.js');
 const { REASONS } = require('../assumptions.js');
 const { lookupModule } = require('../typedb.js');
@@ -75775,7 +76119,7 @@ function extractCssImports(cssText) {
 const ES_MODULE_KW_RE = /(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/;
 const CJS_REQ_KW_RE = /(?:^|[^A-Za-z0-9_$])require(?![A-Za-z0-9_$])/;
 
-function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
+function scanFileModuleSyntax(src, fn, includeRequire, scanCache, sourceTypeHint) {
   if (!src) return { specs: [], hasEsSyntax: false };
   if (scanCache) {
     const exactKey = (includeRequire ? 'R\0' : 'E\0') + fn;
@@ -75800,6 +76144,37 @@ function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
     const empty = { src, specs: [], hasEsSyntax: false };
     if (scanCache) scanCache.set((includeRequire ? 'R\0' : 'E\0') + fn, empty);
     return empty;
+  }
+  const initialSourceType = sourceTypeHint === 'module' ? 'module' : 'script';
+  let parsed = parseForScan(src, fn, { sourceType: initialSourceType });
+  if (parsed.error !== null && initialSourceType !== 'module' && hasEsKw) {
+    const modParsed = parseForScan(src, fn, { sourceType: 'module' });
+    if (modParsed.error === null && modParsed.program) parsed = modParsed;
+  }
+  if (parsed.error === null && parsed.program) {
+    if (scanCache) {
+      if (!scanCache._parsedAsts) scanCache._parsedAsts = new Map();
+      if (!scanCache._parsedAsts.has(fn)) {
+        scanCache._parsedAsts.set(fn, {
+          src,
+          sourceType: parsed.sourceType,
+          ast: parsed.program,
+          regexpLiterals: parsed.regexpLiterals,
+        });
+      }
+    }
+    const allSpecs = parsed.moduleSpecs || [];
+    const reqEntry = { src, specs: allSpecs, hasEsSyntax: !!parsed.hasEsSyntax };
+    if (scanCache) scanCache.set('R\0' + fn, reqEntry);
+    if (includeRequire) return reqEntry;
+    const esOnly = {
+      src,
+      specs: allSpecs.filter(s => !s.isRequire),
+      hasEsSyntax: !!parsed.hasEsSyntax,
+    };
+    reqEntry.esOnly = esOnly;
+    if (scanCache) scanCache.set('E\0' + fn, esOnly);
+    return esOnly;
   }
   const specs = [];
   let hasEsSyntax = false;
@@ -76006,7 +76381,8 @@ function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
 function scanStaticModuleSpecifiers(src, fn, opts) {
   const includeRequire = !!(opts && opts.includeRequire);
   const scanCache = (opts && opts.scanCache) || null;
-  return scanFileModuleSyntax(src, fn, includeRequire, scanCache).specs;
+  const sourceTypeHint = (opts && opts.sourceTypeHint) || null;
+  return scanFileModuleSyntax(src, fn, includeRequire, scanCache, sourceTypeHint).specs;
 }
 
 function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts, scanCache) {
@@ -77624,6 +78000,16 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // deterministic discovery order) so transitive imports/requires are traced
   // without serializing network round-trips (cycles terminate via `scannedModuleFiles`).
   const isNodePlatform = !!(options && options.platform === 'node');
+  const explicitModule = !!(options && options.sourceType === 'module');
+  const knownModuleFiles = new Set(inlineModuleFiles);
+  for (const hf of Object.keys(htmlModuleGroups)) {
+    const grp = htmlModuleGroups[hf];
+    if (Array.isArray(grp)) {
+      for (let gi = 0; gi < grp.length; gi++) {
+        if (typeof grp[gi] === 'string') knownModuleFiles.add(grp[gi]);
+      }
+    }
+  }
   const moduleScanCache = new Map();
   const resolvedSpecifiers = new Map();
   let hasJsonFiles = !!local.hasJsonFiles;
@@ -77648,7 +78034,12 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
       const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
       if (!hasEsKw && !hasReqKw) continue;
-      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform, scanCache: moduleScanCache });
+      const isModHint = explicitModule || knownModuleFiles.has(fn) || /\.mjs$/i.test(fn);
+      const foundSpecs = scanStaticModuleSpecifiers(src, fn, {
+        includeRequire: isNodePlatform,
+        scanCache: moduleScanCache,
+        sourceTypeHint: isModHint ? 'module' : 'script',
+      });
       for (let si = 0; si < foundSpecs.length; si++) {
         const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
         if (!spec || isDynamic) continue;
@@ -77734,6 +78125,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           hasJsonFiles = true;
         } else {
           if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+          if (!isRequire) knownModuleFiles.add(fetchedKey);
           if (!(fetchedKey in workingFiles)) {
             workingFiles[fetchedKey] = outcome.source;
             moduleScanQueue.push(fetchedKey);
@@ -77844,6 +78236,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     walkUnits,
     importMap,
     moduleScanCache,
+    parsedAstCache: moduleScanCache._parsedAsts || null,
   };
 }
 
@@ -103193,6 +103586,57 @@ function regValMentionsObjId(v, objId) {
 }
 
 const _blockLiveAfterCache = new WeakMap();
+const _lbFlatRegsCache = new WeakMap();
+
+function getLbFlatRegs(lb) {
+  let hit = _lbFlatRegsCache.get(lb);
+  if (hit !== undefined) return hit;
+  const chain = [];
+  let cur = lb;
+  while (cur && cur !== Object.prototype && !_lbFlatRegsCache.has(cur)) {
+    chain.push(cur);
+    cur = Object.getPrototypeOf(cur);
+  }
+  for (let ci = chain.length - 1; ci >= 0; ci--) {
+    const node = chain[ci];
+    const proto = Object.getPrototypeOf(node);
+    const hasProto = !!(proto && proto !== Object.prototype);
+    const ownKs = Object.keys(node);
+    let arr = null;
+    if (hasProto && _lbFlatRegsCache.has(proto)) {
+      let shadows = false;
+      for (let ki = 0; ki < ownKs.length; ki++) {
+        if (proto[ownKs[ki]] !== undefined) { shadows = true; break; }
+      }
+      if (!shadows) {
+        const pArr = _lbFlatRegsCache.get(proto);
+        arr = pArr.slice();
+        for (let ki = 0; ki < ownKs.length; ki++) {
+          const r = node[ownKs[ki]];
+          if (typeof r === 'string') arr.push(r);
+        }
+      }
+    }
+    if (!arr) {
+      arr = [];
+      const seenKeys = new Set();
+      let p = node;
+      while (p && p !== Object.prototype) {
+        const pks = Object.keys(p);
+        for (let ki = 0; ki < pks.length; ki++) {
+          const k = pks[ki];
+          if (seenKeys.has(k)) continue;
+          seenKeys.add(k);
+          const r = p[k];
+          if (typeof r === 'string') arr.push(r);
+        }
+        p = Object.getPrototypeOf(p);
+      }
+    }
+    _lbFlatRegsCache.set(node, arr);
+  }
+  return _lbFlatRegsCache.get(lb);
+}
 
 function getBlockLiveAfterIndex(fn, blockId) {
   if (!fn || fn.hasDirectEval || !fn._liveAfterPhis || !blockId) return null;
@@ -103324,7 +103768,8 @@ function getBlockLiveAfterIndex(fn, blockId) {
         if (shadowedKeys !== undefined) {
           for (let ki = 0; ki < shadowedKeys.length; ki++) addReg(lb[shadowedKeys[ki]]);
         } else {
-          for (const lk in lb) addReg(lb[lk]);
+          const flatRegs = getLbFlatRegs(lb);
+          for (let ri = 0; ri < flatRegs.length; ri++) addReg(flatRegs[ri]);
         }
         const proto = Object.getPrototypeOf(lb);
         if (proto && proto !== Object.prototype && !seenLb.has(proto) && !processedChildOf.has(proto)) {
@@ -180050,42 +180495,24 @@ function computeBlockLiveIn(fn, defs) {
   const branchPhiPredUses = new Map(); // predBlockId -> Set<reg> (for BRANCH short-circuit PHI slices)
   const branchPhiRefRegs = new Map();  // blockId -> Set<reg> (dead operand regs preserved across merges for refineForBranch)
   const blockSliceRoots = new Map();   // blockId -> sliceRoot reg for deferred demand-driven expansion
-  const lbRegsCache = new Map();
-  const getLbRegs = (lb) => {
-    let arr = lbRegsCache.get(lb);
-    if (arr !== undefined) return arr;
-    arr = [];
-    for (const k in lb) {
-      const r = lb[k];
-      if (typeof r === 'string') arr.push(r);
-    }
-    lbRegsCache.set(lb, arr);
-    return arr;
-  };
+  const blockLbs = new Map();
+  const uniqueLbs = new Set();
 
   for (const [bid, block] of cfg.blocks) {
     const use = new Set();
     const def = new Set();
     const pDef = new Set();
     const phis = [];
-    const seenLbInBlock = new Set();
+    let blkLbs = null;
     const addLiveBindingsToUse = (lb) => {
-      if (!lb || seenLbInBlock.has(lb)) return;
-      const proto = Object.getPrototypeOf(lb);
-      if (proto && seenLbInBlock.has(proto)) {
-        seenLbInBlock.add(lb);
-        const ks = Object.keys(lb);
-        for (let ki = 0; ki < ks.length; ki++) {
-          const r = lb[ks[ki]];
-          if (typeof r === 'string' && !def.has(r)) use.add(r);
-        }
-        return;
+      if (!lb) return;
+      if (!blkLbs) {
+        blkLbs = new Set();
+        blockLbs.set(bid, blkLbs);
       }
-      seenLbInBlock.add(lb);
-      const regs = getLbRegs(lb);
-      for (let ri = 0; ri < regs.length; ri++) {
-        const r = regs[ri];
-        if (!def.has(r)) use.add(r);
+      if (!blkLbs.has(lb)) {
+        blkLbs.add(lb);
+        uniqueLbs.add(lb);
       }
     };
 
@@ -180361,10 +180788,85 @@ function computeBlockLiveIn(fn, defs) {
         }
       }
     }
+    if (uniqueLbs.size > 0) {
+      const seenLayer = new Set();
+      for (const lb of uniqueLbs) {
+        let cur = lb;
+        while (cur && cur !== Object.prototype && !seenLayer.has(cur)) {
+          seenLayer.add(cur);
+          const ks = Object.keys(cur);
+          for (let ki = 0; ki < ks.length; ki++) {
+            const r = cur[ks[ki]];
+            if (typeof r === 'string') internReg(r);
+          }
+          cur = Object.getPrototypeOf(cur);
+        }
+      }
+    }
 
     const numRegs = regList.length;
     const words = (numRegs + 31) >>> 5;
     if (words === 0) return { words: 0, regToIdx, regList, liveBits: null, notPhiDefBits: null, edgePhis: null };
+
+    let lbBitsMap = null;
+    if (uniqueLbs.size > 0) {
+      lbBitsMap = new Map();
+      const getLbBits = (lb) => {
+        const hit = lbBitsMap.get(lb);
+        if (hit !== undefined) return hit;
+        const chain = [];
+        let cur = lb;
+        while (cur && cur !== Object.prototype && !lbBitsMap.has(cur)) {
+          chain.push(cur);
+          cur = Object.getPrototypeOf(cur);
+        }
+        for (let ci = chain.length - 1; ci >= 0; ci--) {
+          const node = chain[ci];
+          const proto = Object.getPrototypeOf(node);
+          const hasProto = !!(proto && proto !== Object.prototype);
+          const ownKs = Object.keys(node);
+          let bits = null;
+          if (hasProto && lbBitsMap.has(proto)) {
+            let shadows = false;
+            for (let ki = 0; ki < ownKs.length; ki++) {
+              if (proto[ownKs[ki]] !== undefined) { shadows = true; break; }
+            }
+            if (!shadows) {
+              bits = lbBitsMap.get(proto).slice();
+              for (let ki = 0; ki < ownKs.length; ki++) {
+                const r = node[ownKs[ki]];
+                if (typeof r === 'string') {
+                  const rid = regToIdx.get(r);
+                  if (rid !== undefined) bits[rid >>> 5] |= (1 << (rid & 31));
+                }
+              }
+            }
+          }
+          if (!bits) {
+            bits = new Int32Array(words);
+            const seenKeys = new Set();
+            let p = node;
+            while (p && p !== Object.prototype) {
+              const pks = Object.keys(p);
+              for (let ki = 0; ki < pks.length; ki++) {
+                const k = pks[ki];
+                if (seenKeys.has(k)) continue;
+                seenKeys.add(k);
+                const r = p[k];
+                if (typeof r === 'string') {
+                  const rid = regToIdx.get(r);
+                  if (rid !== undefined) bits[rid >>> 5] |= (1 << (rid & 31));
+                }
+              }
+              p = Object.getPrototypeOf(p);
+            }
+          }
+          lbBitsMap.set(node, bits);
+        }
+        return lbBitsMap.get(lb);
+      };
+      for (const lb of uniqueLbs) getLbBits(lb);
+    }
 
     const liveBits = new Int32Array(numLiveBlocks * words);
     const notDefBits = new Int32Array(numLiveBlocks * words);
@@ -180395,6 +180897,18 @@ function computeBlockLiveIn(fn, defs) {
         for (const r of u) {
           const rid = regToIdx.get(r);
           if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
+        }
+      }
+      if (lbBitsMap) {
+        const lbs = blockLbs.get(bid);
+        if (lbs) {
+          for (const lb of lbs) {
+            const bits = lbBitsMap.get(lb);
+            if (!bits) continue;
+            for (let w = 0; w < words; w++) {
+              liveBits[base + w] |= (bits[w] & notDefBits[base + w]);
+            }
+          }
         }
       }
       const rk = retKeepRegs && retKeepRegs.get(bid);
@@ -183385,6 +183899,24 @@ function isGenStrictlySuperseded(exGen, newGen) {
  * @returns {{ added: boolean, variantIdx: number, variantCapped?: boolean }}
  */
 function insertVariant(blockVariants, blockId, newState, opts) {
+  let list = blockVariants.get(blockId);
+  if (!list || list.length === 0) {
+    if (!list) {
+      list = [newState];
+      blockVariants.set(blockId, list);
+    } else {
+      list.push(newState);
+    }
+    if (opts) {
+      if (opts.bodyConcreteStep && !opts.wideningJoin && !opts.exactForInIdxReg &&
+          !opts.exitJoin && !opts.latchJoin && !opts.exactLatchShrinkSpec &&
+          !opts.exactShrinkSpec && !opts.exactConcreteStep) {
+        list._concreteStepBuckets = new Map([[opts.bodyConcreteStep, [0]]]);
+      }
+      if (opts.variantGenList) opts.variantGenList[0] = opts.inWidenGen || null;
+    }
+    return { added: true, variantIdx: 0 };
+  }
   const {
     wideningJoin = false,
     liveRegs = null,
@@ -183416,11 +183948,6 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     onTombstone = null,
     onTombstoneCtx = null,
   } = opts || {};
-  let list = blockVariants.get(blockId);
-  if (!list) {
-    list = [];
-    blockVariants.set(blockId, list);
-  }
   const tombstoneSlot = (idx) => {
     list[idx] = null;
     if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
@@ -184241,116 +184768,118 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     return { added: true, variantIdx: subsumedIdx };
   }
-  if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
-      list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
-    list._reachCache = new WeakMap();
-    list._reachEntryHeap = entryHeap;
-    list._reachLiveRegs = liveRegs;
-    list._reachKeepDeadRegs = keepDeadRegs;
-  }
-  const mergeOpts = {
-    liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
-    singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
-    reachCache: list._reachCache,
-    heapReachCache,
-  };
-  const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
-  for (let ci = 0; ci < candLen; ci++) {
-    const i = candIndices ? candIndices[ci] : ci;
-    const existing = list[i];
-    if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, mergeOpts);
-    if (!merged) continue;
-    if (diagOut) { diagOut.reason = null; diagOut.key = null; }
-    const mergedPath = D.joinPaths(existing.path, newState.path);
-    const pcChanged = existing.path !== mergedPath &&
-      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-    const seen = new Set(existing.assumptionIds);
-    const mergedIds = existing.assumptionIds.slice();
-    let idsChanged = false;
-    for (const id of newState.assumptionIds) {
-      if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
+  if (candLen > 0) {
+    if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+        list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+      list._reachCache = new WeakMap();
+      list._reachEntryHeap = entryHeap;
+      list._reachLiveRegs = liveRegs;
+      list._reachKeepDeadRegs = keepDeadRegs;
     }
-    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
-    const fromCleared = existing._fromBlock != null && nextFrom === null;
-    if (pcChanged || idsChanged || merged.changed || merged.deadChanged || fromCleared) {
-      list[i] = D.deriveState(existing, {
-        regs: merged.regs,
-        heap: merged.heap,
-        path: mergedPath,
-        throws: merged.throws,
-        mutationEpoch: merged.mutationEpoch,
-        dynIdx: merged.dynIdx,
-        denseRel: merged.denseRel,
-        assumptionIds: Object.freeze(mergedIds),
-        _fromBlock: nextFrom,
-        _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
-      });
-    }
-    if (variantGenList) {
-      variantGenList[i] = mergeWidenGen(i < variantGenList.length ? variantGenList[i] : null, inWidenGen);
-    }
-    // When a complementary-path merge simplified `list[i].path` (e.g.
-    // `(P ∧ C1 ∧ C2) ∨ (P ∧ C1 ∧ ¬C2) → P ∧ C1`), cascade against earlier
-    // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
-    // collapse to `P` regardless of branch arrival order.
-    let activeIdx = i;
-    const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
-    let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
-    let anyCascaded = false;
-    if (pcChanged || (merged.changed && candLen <= BOUNDS.MAX_BLOCK_VARIANTS)) {
-      if (pcChanged && list._pathBuckets) list._pathBuckets = null;
-      let cascaded = true;
-      while (cascaded) {
-        cascaded = false;
-        const cur = list[activeIdx];
-        if (!cur) break;
-        for (let cj = 0; cj < candLen; cj++) {
-          const j = candIndices ? candIndices[cj] : cj;
-          if (j === activeIdx) continue;
-          const peer = list[j];
-          if (!peer) continue;
-          const cm = D.tryMergeVariantStates(peer, cur, cascadeMergeOpts);
-          if (!cm) continue;
-          const cPath = D.joinPaths(peer.path, cur.path);
-          if (cPath !== peer.path && list._pathBuckets) list._pathBuckets = null;
-          const cSeen = new Set(peer.assumptionIds);
-          const cIds = peer.assumptionIds.slice();
-          for (const id of cur.assumptionIds) {
-            if (!cSeen.has(id)) { cSeen.add(id); cIds.push(id); }
+    const mergeOpts = {
+      liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
+      singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
+      reachCache: list._reachCache,
+      heapReachCache,
+    };
+    const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
+    for (let ci = 0; ci < candLen; ci++) {
+      const i = candIndices ? candIndices[ci] : ci;
+      const existing = list[i];
+      if (!existing) continue;
+      const merged = D.tryMergeVariantStates(existing, newState, mergeOpts);
+      if (!merged) continue;
+      if (diagOut) { diagOut.reason = null; diagOut.key = null; }
+      const mergedPath = D.joinPaths(existing.path, newState.path);
+      const pcChanged = existing.path !== mergedPath &&
+        !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+      const seen = new Set(existing.assumptionIds);
+      const mergedIds = existing.assumptionIds.slice();
+      let idsChanged = false;
+      for (const id of newState.assumptionIds) {
+        if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
+      }
+      const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+      const fromCleared = existing._fromBlock != null && nextFrom === null;
+      if (pcChanged || idsChanged || merged.changed || merged.deadChanged || fromCleared) {
+        list[i] = D.deriveState(existing, {
+          regs: merged.regs,
+          heap: merged.heap,
+          path: mergedPath,
+          throws: merged.throws,
+          mutationEpoch: merged.mutationEpoch,
+          dynIdx: merged.dynIdx,
+          denseRel: merged.denseRel,
+          assumptionIds: Object.freeze(mergedIds),
+          _fromBlock: nextFrom,
+          _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
+        });
+      }
+      if (variantGenList) {
+        variantGenList[i] = mergeWidenGen(i < variantGenList.length ? variantGenList[i] : null, inWidenGen);
+      }
+      // When a complementary-path merge simplified `list[i].path` (e.g.
+      // `(P ∧ C1 ∧ C2) ∨ (P ∧ C1 ∧ ¬C2) → P ∧ C1`), cascade against earlier
+      // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
+      // collapse to `P` regardless of branch arrival order.
+      let activeIdx = i;
+      const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
+      let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
+      let anyCascaded = false;
+      if (pcChanged || (merged.changed && candLen <= BOUNDS.MAX_BLOCK_VARIANTS)) {
+        if (pcChanged && list._pathBuckets) list._pathBuckets = null;
+        let cascaded = true;
+        while (cascaded) {
+          cascaded = false;
+          const cur = list[activeIdx];
+          if (!cur) break;
+          for (let cj = 0; cj < candLen; cj++) {
+            const j = candIndices ? candIndices[cj] : cj;
+            if (j === activeIdx) continue;
+            const peer = list[j];
+            if (!peer) continue;
+            const cm = D.tryMergeVariantStates(peer, cur, cascadeMergeOpts);
+            if (!cm) continue;
+            const cPath = D.joinPaths(peer.path, cur.path);
+            if (cPath !== peer.path && list._pathBuckets) list._pathBuckets = null;
+            const cSeen = new Set(peer.assumptionIds);
+            const cIds = peer.assumptionIds.slice();
+            for (const id of cur.assumptionIds) {
+              if (!cSeen.has(id)) { cSeen.add(id); cIds.push(id); }
+            }
+            const cFrom = peer._fromBlock === cur._fromBlock ? peer._fromBlock : null;
+            list[j] = D.deriveState(peer, {
+              regs: cm.regs,
+              heap: cm.heap,
+              path: cPath,
+              throws: cm.throws,
+              mutationEpoch: cm.mutationEpoch,
+              dynIdx: cm.dynIdx,
+              denseRel: cm.denseRel,
+              assumptionIds: Object.freeze(cIds),
+              _fromBlock: cFrom,
+              _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
+            });
+            if (variantGenList) {
+              variantGenList[j] = mergeWidenGen(
+                j < variantGenList.length ? variantGenList[j] : null,
+                activeIdx < variantGenList.length ? variantGenList[activeIdx] : null
+              );
+            }
+            tombstoneSlot(activeIdx);
+            activeIdx = j;
+            anyChanged = true;
+            anyCascaded = true;
+            cascaded = true;
+            break;
           }
-          const cFrom = peer._fromBlock === cur._fromBlock ? peer._fromBlock : null;
-          list[j] = D.deriveState(peer, {
-            regs: cm.regs,
-            heap: cm.heap,
-            path: cPath,
-            throws: cm.throws,
-            mutationEpoch: cm.mutationEpoch,
-            dynIdx: cm.dynIdx,
-            denseRel: cm.denseRel,
-            assumptionIds: Object.freeze(cIds),
-            _fromBlock: cFrom,
-            _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
-          });
-          if (variantGenList) {
-            variantGenList[j] = mergeWidenGen(
-              j < variantGenList.length ? variantGenList[j] : null,
-              activeIdx < variantGenList.length ? variantGenList[activeIdx] : null
-            );
-          }
-          tombstoneSlot(activeIdx);
-          activeIdx = j;
-          anyChanged = true;
-          anyCascaded = true;
-          cascaded = true;
-          break;
         }
       }
+      if (anyCascaded) pruneNmTombstones();
+      // Never re-enqueue a block solely because a DEAD register or audit
+      // assumptionId list changed without changing any semantic value.
+      return { added: anyChanged, variantIdx: activeIdx };
     }
-    if (anyCascaded) pruneNmTombstones();
-    // Never re-enqueue a block solely because a DEAD register or audit
-    // assumptionId list changed without changing any semantic value.
-    return { added: anyChanged, variantIdx: activeIdx };
   }
   // Cap non-exact path-partitioned variants per bucket at
   // `BOUNDS.MAX_BLOCK_VARIANTS` to prevent exponential 2^N blowups on
@@ -184521,6 +185050,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
 // edge. `fromBlock` is null for the initial-state arrival at
 // the function entry.
 function withFromBlock(state, fromBlock) {
+  if (state && state._fromBlock === fromBlock) return state;
   return D.deriveState(state, { _fromBlock: fromBlock });
 }
 

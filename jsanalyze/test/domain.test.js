@@ -601,6 +601,29 @@ const tests = [
       assert(Object.isFrozen(outer), 'new outer wrapper must be frozen');
       assert(Object.isFrozen(freshSibling), 'fresh sibling must be frozen');
       assert(Object.isFrozen(freshSibling.v), 'fresh sibling array must be frozen');
+
+      // FrozenSet(Set) and FrozenMap(Map) fast paths preserve entries and throw on mutation.
+      const { freezeMap } = require('../src/immutable.js');
+      const fsFromSet = freezeSet(new Set(['a', 'b']));
+      assertEqual(Array.from(fsFromSet).join(','), 'a,b');
+      let fsThrew = false;
+      try { fsFromSet.add('c'); } catch (_e) { fsThrew = true; }
+      assert(fsThrew, 'FrozenSet from Set must be immutable');
+      const fmFromMap = freezeMap(new Map([['k1', 1], ['k2', 2]]));
+      assertEqual(fmFromMap.get('k1'), 1);
+      assertEqual(fmFromMap.get('k2'), 2);
+      let fmThrew = false;
+      try { fmFromMap.set('k3', 3); } catch (_e) { fmThrew = true; }
+      assert(fmThrew, 'FrozenMap from Map must be immutable');
+
+      // ValueView.projectValue frozen leaf cache strips internal keys and preserves identity across calls.
+      const ValueView = require('../src/value-view.js');
+      const rawLeaf = Object.freeze(Object.assign({}, D.concrete('hi', 'string'), { _via: ['internal'] }));
+      const p1 = ValueView.projectValue(rawLeaf);
+      const p2 = ValueView.projectValue(rawLeaf);
+      assert(p1 === p2, 'projectValue must memoize identical frozen leaf projections');
+      assertEqual(p1.value, 'hi');
+      assertEqual(Object.prototype.hasOwnProperty.call(p1, '_via'), false, 'internal key must be stripped');
     },
   },
   {

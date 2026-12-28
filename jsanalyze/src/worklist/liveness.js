@@ -126,42 +126,24 @@ function computeBlockLiveIn(fn, defs) {
   const branchPhiPredUses = new Map(); // predBlockId -> Set<reg> (for BRANCH short-circuit PHI slices)
   const branchPhiRefRegs = new Map();  // blockId -> Set<reg> (dead operand regs preserved across merges for refineForBranch)
   const blockSliceRoots = new Map();   // blockId -> sliceRoot reg for deferred demand-driven expansion
-  const lbRegsCache = new Map();
-  const getLbRegs = (lb) => {
-    let arr = lbRegsCache.get(lb);
-    if (arr !== undefined) return arr;
-    arr = [];
-    for (const k in lb) {
-      const r = lb[k];
-      if (typeof r === 'string') arr.push(r);
-    }
-    lbRegsCache.set(lb, arr);
-    return arr;
-  };
+  const blockLbs = new Map();
+  const uniqueLbs = new Set();
 
   for (const [bid, block] of cfg.blocks) {
     const use = new Set();
     const def = new Set();
     const pDef = new Set();
     const phis = [];
-    const seenLbInBlock = new Set();
+    let blkLbs = null;
     const addLiveBindingsToUse = (lb) => {
-      if (!lb || seenLbInBlock.has(lb)) return;
-      const proto = Object.getPrototypeOf(lb);
-      if (proto && seenLbInBlock.has(proto)) {
-        seenLbInBlock.add(lb);
-        const ks = Object.keys(lb);
-        for (let ki = 0; ki < ks.length; ki++) {
-          const r = lb[ks[ki]];
-          if (typeof r === 'string' && !def.has(r)) use.add(r);
-        }
-        return;
+      if (!lb) return;
+      if (!blkLbs) {
+        blkLbs = new Set();
+        blockLbs.set(bid, blkLbs);
       }
-      seenLbInBlock.add(lb);
-      const regs = getLbRegs(lb);
-      for (let ri = 0; ri < regs.length; ri++) {
-        const r = regs[ri];
-        if (!def.has(r)) use.add(r);
+      if (!blkLbs.has(lb)) {
+        blkLbs.add(lb);
+        uniqueLbs.add(lb);
       }
     };
 
@@ -437,10 +419,85 @@ function computeBlockLiveIn(fn, defs) {
         }
       }
     }
+    if (uniqueLbs.size > 0) {
+      const seenLayer = new Set();
+      for (const lb of uniqueLbs) {
+        let cur = lb;
+        while (cur && cur !== Object.prototype && !seenLayer.has(cur)) {
+          seenLayer.add(cur);
+          const ks = Object.keys(cur);
+          for (let ki = 0; ki < ks.length; ki++) {
+            const r = cur[ks[ki]];
+            if (typeof r === 'string') internReg(r);
+          }
+          cur = Object.getPrototypeOf(cur);
+        }
+      }
+    }
 
     const numRegs = regList.length;
     const words = (numRegs + 31) >>> 5;
     if (words === 0) return { words: 0, regToIdx, regList, liveBits: null, notPhiDefBits: null, edgePhis: null };
+
+    let lbBitsMap = null;
+    if (uniqueLbs.size > 0) {
+      lbBitsMap = new Map();
+      const getLbBits = (lb) => {
+        const hit = lbBitsMap.get(lb);
+        if (hit !== undefined) return hit;
+        const chain = [];
+        let cur = lb;
+        while (cur && cur !== Object.prototype && !lbBitsMap.has(cur)) {
+          chain.push(cur);
+          cur = Object.getPrototypeOf(cur);
+        }
+        for (let ci = chain.length - 1; ci >= 0; ci--) {
+          const node = chain[ci];
+          const proto = Object.getPrototypeOf(node);
+          const hasProto = !!(proto && proto !== Object.prototype);
+          const ownKs = Object.keys(node);
+          let bits = null;
+          if (hasProto && lbBitsMap.has(proto)) {
+            let shadows = false;
+            for (let ki = 0; ki < ownKs.length; ki++) {
+              if (proto[ownKs[ki]] !== undefined) { shadows = true; break; }
+            }
+            if (!shadows) {
+              bits = lbBitsMap.get(proto).slice();
+              for (let ki = 0; ki < ownKs.length; ki++) {
+                const r = node[ownKs[ki]];
+                if (typeof r === 'string') {
+                  const rid = regToIdx.get(r);
+                  if (rid !== undefined) bits[rid >>> 5] |= (1 << (rid & 31));
+                }
+              }
+            }
+          }
+          if (!bits) {
+            bits = new Int32Array(words);
+            const seenKeys = new Set();
+            let p = node;
+            while (p && p !== Object.prototype) {
+              const pks = Object.keys(p);
+              for (let ki = 0; ki < pks.length; ki++) {
+                const k = pks[ki];
+                if (seenKeys.has(k)) continue;
+                seenKeys.add(k);
+                const r = p[k];
+                if (typeof r === 'string') {
+                  const rid = regToIdx.get(r);
+                  if (rid !== undefined) bits[rid >>> 5] |= (1 << (rid & 31));
+                }
+              }
+              p = Object.getPrototypeOf(p);
+            }
+          }
+          lbBitsMap.set(node, bits);
+        }
+        return lbBitsMap.get(lb);
+      };
+      for (const lb of uniqueLbs) getLbBits(lb);
+    }
 
     const liveBits = new Int32Array(numLiveBlocks * words);
     const notDefBits = new Int32Array(numLiveBlocks * words);
@@ -471,6 +528,18 @@ function computeBlockLiveIn(fn, defs) {
         for (const r of u) {
           const rid = regToIdx.get(r);
           if (rid !== undefined) liveBits[base + (rid >>> 5)] |= (1 << (rid & 31));
+        }
+      }
+      if (lbBitsMap) {
+        const lbs = blockLbs.get(bid);
+        if (lbs) {
+          for (const lb of lbs) {
+            const bits = lbBitsMap.get(lb);
+            if (!bits) continue;
+            for (let w = 0; w < words; w++) {
+              liveBits[base + w] |= (bits[w] & notDefBits[base + w]);
+            }
+          }
         }
       }
       const rk = retKeepRegs && retKeepRegs.get(bid);

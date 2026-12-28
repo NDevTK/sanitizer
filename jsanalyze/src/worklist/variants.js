@@ -143,6 +143,24 @@ function isGenStrictlySuperseded(exGen, newGen) {
  * @returns {{ added: boolean, variantIdx: number, variantCapped?: boolean }}
  */
 function insertVariant(blockVariants, blockId, newState, opts) {
+  let list = blockVariants.get(blockId);
+  if (!list || list.length === 0) {
+    if (!list) {
+      list = [newState];
+      blockVariants.set(blockId, list);
+    } else {
+      list.push(newState);
+    }
+    if (opts) {
+      if (opts.bodyConcreteStep && !opts.wideningJoin && !opts.exactForInIdxReg &&
+          !opts.exitJoin && !opts.latchJoin && !opts.exactLatchShrinkSpec &&
+          !opts.exactShrinkSpec && !opts.exactConcreteStep) {
+        list._concreteStepBuckets = new Map([[opts.bodyConcreteStep, [0]]]);
+      }
+      if (opts.variantGenList) opts.variantGenList[0] = opts.inWidenGen || null;
+    }
+    return { added: true, variantIdx: 0 };
+  }
   const {
     wideningJoin = false,
     liveRegs = null,
@@ -174,11 +192,6 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     onTombstone = null,
     onTombstoneCtx = null,
   } = opts || {};
-  let list = blockVariants.get(blockId);
-  if (!list) {
-    list = [];
-    blockVariants.set(blockId, list);
-  }
   const tombstoneSlot = (idx) => {
     list[idx] = null;
     if (variantGenList && idx < variantGenList.length) variantGenList[idx] = null;
@@ -999,116 +1012,118 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     }
     return { added: true, variantIdx: subsumedIdx };
   }
-  if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
-      list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
-    list._reachCache = new WeakMap();
-    list._reachEntryHeap = entryHeap;
-    list._reachLiveRegs = liveRegs;
-    list._reachKeepDeadRegs = keepDeadRegs;
-  }
-  const mergeOpts = {
-    liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
-    singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
-    reachCache: list._reachCache,
-    heapReachCache,
-  };
-  const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
-  for (let ci = 0; ci < candLen; ci++) {
-    const i = candIndices ? candIndices[ci] : ci;
-    const existing = list[i];
-    if (!existing) continue;
-    const merged = D.tryMergeVariantStates(existing, newState, mergeOpts);
-    if (!merged) continue;
-    if (diagOut) { diagOut.reason = null; diagOut.key = null; }
-    const mergedPath = D.joinPaths(existing.path, newState.path);
-    const pcChanged = existing.path !== mergedPath &&
-      !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
-    const seen = new Set(existing.assumptionIds);
-    const mergedIds = existing.assumptionIds.slice();
-    let idsChanged = false;
-    for (const id of newState.assumptionIds) {
-      if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
+  if (candLen > 0) {
+    if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+        list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+      list._reachCache = new WeakMap();
+      list._reachEntryHeap = entryHeap;
+      list._reachLiveRegs = liveRegs;
+      list._reachKeepDeadRegs = keepDeadRegs;
     }
-    const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
-    const fromCleared = existing._fromBlock != null && nextFrom === null;
-    if (pcChanged || idsChanged || merged.changed || merged.deadChanged || fromCleared) {
-      list[i] = D.deriveState(existing, {
-        regs: merged.regs,
-        heap: merged.heap,
-        path: mergedPath,
-        throws: merged.throws,
-        mutationEpoch: merged.mutationEpoch,
-        dynIdx: merged.dynIdx,
-        denseRel: merged.denseRel,
-        assumptionIds: Object.freeze(mergedIds),
-        _fromBlock: nextFrom,
-        _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
-      });
-    }
-    if (variantGenList) {
-      variantGenList[i] = mergeWidenGen(i < variantGenList.length ? variantGenList[i] : null, inWidenGen);
-    }
-    // When a complementary-path merge simplified `list[i].path` (e.g.
-    // `(P ∧ C1 ∧ C2) ∨ (P ∧ C1 ∧ ¬C2) → P ∧ C1`), cascade against earlier
-    // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
-    // collapse to `P` regardless of branch arrival order.
-    let activeIdx = i;
-    const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
-    let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
-    let anyCascaded = false;
-    if (pcChanged || (merged.changed && candLen <= BOUNDS.MAX_BLOCK_VARIANTS)) {
-      if (pcChanged && list._pathBuckets) list._pathBuckets = null;
-      let cascaded = true;
-      while (cascaded) {
-        cascaded = false;
-        const cur = list[activeIdx];
-        if (!cur) break;
-        for (let cj = 0; cj < candLen; cj++) {
-          const j = candIndices ? candIndices[cj] : cj;
-          if (j === activeIdx) continue;
-          const peer = list[j];
-          if (!peer) continue;
-          const cm = D.tryMergeVariantStates(peer, cur, cascadeMergeOpts);
-          if (!cm) continue;
-          const cPath = D.joinPaths(peer.path, cur.path);
-          if (cPath !== peer.path && list._pathBuckets) list._pathBuckets = null;
-          const cSeen = new Set(peer.assumptionIds);
-          const cIds = peer.assumptionIds.slice();
-          for (const id of cur.assumptionIds) {
-            if (!cSeen.has(id)) { cSeen.add(id); cIds.push(id); }
+    const mergeOpts = {
+      liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
+      singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
+      reachCache: list._reachCache,
+      heapReachCache,
+    };
+    const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
+    for (let ci = 0; ci < candLen; ci++) {
+      const i = candIndices ? candIndices[ci] : ci;
+      const existing = list[i];
+      if (!existing) continue;
+      const merged = D.tryMergeVariantStates(existing, newState, mergeOpts);
+      if (!merged) continue;
+      if (diagOut) { diagOut.reason = null; diagOut.key = null; }
+      const mergedPath = D.joinPaths(existing.path, newState.path);
+      const pcChanged = existing.path !== mergedPath &&
+        !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+      const seen = new Set(existing.assumptionIds);
+      const mergedIds = existing.assumptionIds.slice();
+      let idsChanged = false;
+      for (const id of newState.assumptionIds) {
+        if (!seen.has(id)) { seen.add(id); mergedIds.push(id); idsChanged = true; }
+      }
+      const nextFrom = existing._fromBlock === newState._fromBlock ? existing._fromBlock : null;
+      const fromCleared = existing._fromBlock != null && nextFrom === null;
+      if (pcChanged || idsChanged || merged.changed || merged.deadChanged || fromCleared) {
+        list[i] = D.deriveState(existing, {
+          regs: merged.regs,
+          heap: merged.heap,
+          path: mergedPath,
+          throws: merged.throws,
+          mutationEpoch: merged.mutationEpoch,
+          dynIdx: merged.dynIdx,
+          denseRel: merged.denseRel,
+          assumptionIds: Object.freeze(mergedIds),
+          _fromBlock: nextFrom,
+          _hasRefProps: !!(existing._hasRefProps || newState._hasRefProps),
+        });
+      }
+      if (variantGenList) {
+        variantGenList[i] = mergeWidenGen(i < variantGenList.length ? variantGenList[i] : null, inWidenGen);
+      }
+      // When a complementary-path merge simplified `list[i].path` (e.g.
+      // `(P ∧ C1 ∧ C2) ∨ (P ∧ C1 ∧ ¬C2) → P ∧ C1`), cascade against earlier
+      // surviving variants (e.g. `P ∧ ¬C1`) so multi-way short-circuit diamonds
+      // collapse to `P` regardless of branch arrival order.
+      let activeIdx = i;
+      const deadPropagate = (keepDeadRegs instanceof Set) && merged.deadChanged;
+      let anyChanged = pcChanged || merged.changed || deadPropagate || fromCleared;
+      let anyCascaded = false;
+      if (pcChanged || (merged.changed && candLen <= BOUNDS.MAX_BLOCK_VARIANTS)) {
+        if (pcChanged && list._pathBuckets) list._pathBuckets = null;
+        let cascaded = true;
+        while (cascaded) {
+          cascaded = false;
+          const cur = list[activeIdx];
+          if (!cur) break;
+          for (let cj = 0; cj < candLen; cj++) {
+            const j = candIndices ? candIndices[cj] : cj;
+            if (j === activeIdx) continue;
+            const peer = list[j];
+            if (!peer) continue;
+            const cm = D.tryMergeVariantStates(peer, cur, cascadeMergeOpts);
+            if (!cm) continue;
+            const cPath = D.joinPaths(peer.path, cur.path);
+            if (cPath !== peer.path && list._pathBuckets) list._pathBuckets = null;
+            const cSeen = new Set(peer.assumptionIds);
+            const cIds = peer.assumptionIds.slice();
+            for (const id of cur.assumptionIds) {
+              if (!cSeen.has(id)) { cSeen.add(id); cIds.push(id); }
+            }
+            const cFrom = peer._fromBlock === cur._fromBlock ? peer._fromBlock : null;
+            list[j] = D.deriveState(peer, {
+              regs: cm.regs,
+              heap: cm.heap,
+              path: cPath,
+              throws: cm.throws,
+              mutationEpoch: cm.mutationEpoch,
+              dynIdx: cm.dynIdx,
+              denseRel: cm.denseRel,
+              assumptionIds: Object.freeze(cIds),
+              _fromBlock: cFrom,
+              _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
+            });
+            if (variantGenList) {
+              variantGenList[j] = mergeWidenGen(
+                j < variantGenList.length ? variantGenList[j] : null,
+                activeIdx < variantGenList.length ? variantGenList[activeIdx] : null
+              );
+            }
+            tombstoneSlot(activeIdx);
+            activeIdx = j;
+            anyChanged = true;
+            anyCascaded = true;
+            cascaded = true;
+            break;
           }
-          const cFrom = peer._fromBlock === cur._fromBlock ? peer._fromBlock : null;
-          list[j] = D.deriveState(peer, {
-            regs: cm.regs,
-            heap: cm.heap,
-            path: cPath,
-            throws: cm.throws,
-            mutationEpoch: cm.mutationEpoch,
-            dynIdx: cm.dynIdx,
-            denseRel: cm.denseRel,
-            assumptionIds: Object.freeze(cIds),
-            _fromBlock: cFrom,
-            _hasRefProps: !!(peer._hasRefProps || cur._hasRefProps),
-          });
-          if (variantGenList) {
-            variantGenList[j] = mergeWidenGen(
-              j < variantGenList.length ? variantGenList[j] : null,
-              activeIdx < variantGenList.length ? variantGenList[activeIdx] : null
-            );
-          }
-          tombstoneSlot(activeIdx);
-          activeIdx = j;
-          anyChanged = true;
-          anyCascaded = true;
-          cascaded = true;
-          break;
         }
       }
+      if (anyCascaded) pruneNmTombstones();
+      // Never re-enqueue a block solely because a DEAD register or audit
+      // assumptionId list changed without changing any semantic value.
+      return { added: anyChanged, variantIdx: activeIdx };
     }
-    if (anyCascaded) pruneNmTombstones();
-    // Never re-enqueue a block solely because a DEAD register or audit
-    // assumptionId list changed without changing any semantic value.
-    return { added: anyChanged, variantIdx: activeIdx };
   }
   // Cap non-exact path-partitioned variants per bucket at
   // `BOUNDS.MAX_BLOCK_VARIANTS` to prevent exponential 2^N blowups on
@@ -1279,6 +1294,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
 // edge. `fromBlock` is null for the initial-state arrival at
 // the function entry.
 function withFromBlock(state, fromBlock) {
+  if (state && state._fromBlock === fromBlock) return state;
   return D.deriveState(state, { _fromBlock: fromBlock });
 }
 

@@ -337,7 +337,7 @@ function createInitialTrace(files, activeSolver, contextUrl) {
 // --- Engine fault-isolation boundaries (exact 3 try/catch sites in src/) ---
 
 // Boundary 1: parse / IR lowering with string-literal inline-code retry.
-function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles, resolvedSpecifiers) {
+function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, jsonFiles, resolvedSpecifiers, parsedAstCache) {
   const filename = unit.name;
   const explicitSourceType = (options && options.sourceType) || undefined;
   const isNodePlatform = !!(options && options.platform === 'node');
@@ -368,6 +368,7 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
           inlineLiterals,
           inlineStats,
           importMap,
+          parsedAstCache,
         });
       } else {
         module = buildModule(workingFiles[filename], filename, {
@@ -375,6 +376,7 @@ function buildUnit(unit, workingFiles, trace, assumptions, options, importMap, j
           inlineLiterals,
           inlineStats,
           importMap,
+          parsedAstCache,
         });
       }
     } catch (e) {
@@ -641,6 +643,7 @@ async function analyzeInternal(input, options, moduleCache) {
     walkUnits,
     importMap,
     moduleScanCache,
+    parsedAstCache,
   } = await prepareAnalysis(
     files,
     effectiveOptions,
@@ -767,7 +770,7 @@ async function analyzeInternal(input, options, moduleCache) {
         } else {
           if (profiler) profiler.cache.moduleMisses++;
           module = buildUnit(
-            unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
+            unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers, parsedAstCache
           );
           if (module !== null && !existing) {
             cacheEntry = { module, busy: true };
@@ -776,7 +779,7 @@ async function analyzeInternal(input, options, moduleCache) {
         }
       } else {
         module = buildUnit(
-          unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers
+          unit, workingFiles, trace, assumptions, effectiveOptions, unitImportMap, jsonFiles, resolvedSpecifiers, parsedAstCache
         );
       }
       if (profiler) profiler.stages.parseIrMs += Date.now() - tIr0;

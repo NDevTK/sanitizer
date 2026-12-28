@@ -12,7 +12,7 @@
 
 'use strict';
 
-const { parseModule, tryParse, locFromNode } = require('./parse.js');
+const { parseModule, tryParse, locFromNode, hydrateRegExpLiterals } = require('./parse.js');
 const { REASONS } = require('./assumptions.js');
 const { aliasGlobalObjectVars } = require('./global-alias.js');   // [engine-model E8]
 const { inlineLiteralCode } = require('./inline-code.js');        // [engine-model E11]
@@ -110,9 +110,22 @@ const { lowerExpression } = exprLowering;
 // source cannot blow the call stack. All recursion in the builder
 // bottoms out via tasks pushed onto `_work`.
 
+function takeCachedAst(parsedAstCache, fname, src, sourceType) {
+  if (!parsedAstCache || !fname) return null;
+  const hit = parsedAstCache.get(fname);
+  if (!hit || hit.src !== src || hit.sourceType !== sourceType || !hit.ast) return null;
+  parsedAstCache.delete(fname);
+  if (hit.regexpLiterals && hit.regexpLiterals.length > 0) {
+    hydrateRegExpLiterals(fname, hit.regexpLiterals);
+  }
+  return hit.ast;
+}
+
 function buildModule(source, filename, opts) {
   const isEsMod = !!(opts && opts.sourceType === 'module') || isMjsFilename(filename);
-  const ast = parseModule(source, filename, { sourceType: isEsMod ? 'module' : 'script' });
+  const targetSourceType = isEsMod ? 'module' : 'script';
+  const ast = takeCachedAst(opts && opts.parsedAstCache, filename, source, targetSourceType) ||
+    parseModule(source, filename, { sourceType: targetSourceType });
   const module = createModule(filename || '<anon>');
   // [engine-model E11] `eval("…")` / `setTimeout("…")` / `Function("…")` of a string literal is code.
   module._inlinedCodeSites = inlineLiteralCode([ast], {
@@ -123,7 +136,7 @@ function buildModule(source, filename, opts) {
   module._globalVarNames = aliasGlobalObjectVars([ast]);
   const inlinedMut = module._inlinedCodeSites && module._inlinedCodeSites.mutatedAsts;
   if (!(inlinedMut && inlinedMut.has(ast))) {
-    module._cleanParsedAsts = [{ source, sourceType: isEsMod ? 'module' : 'script', ast }];
+    module._cleanParsedAsts = [{ source, sourceType: targetSourceType, ast }];
   }
 
   // Top-level program = an implicit function with no params.
@@ -257,6 +270,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       end: ast.end,
       loc: ast.loc,
     };
+    if (ast._hasInlineCandidate !== undefined) {
+      syntheticProg._hasInlineCandidate = ast._hasInlineCandidate;
+    }
     return { wrapperNode, syntheticProg };
   };
   const parsedFiles = [];
@@ -265,7 +281,9 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
     if (src == null) continue;
     const fileIsCjs = isCjsGroup || !!(cjsFileSet && cjsFileSet.has(fname));
     const isEsMod = !fileIsCjs && (!!opts.isEsModuleGroup || isMjsFilename(fname));
-    const ast = parseModule(src, fname, { sourceType: isEsMod ? 'module' : 'script' });
+    const targetSourceType = isEsMod ? 'module' : 'script';
+    const ast = takeCachedAst(opts.parsedAstCache, fname, src, targetSourceType) ||
+      parseModule(src, fname, { sourceType: targetSourceType });
     if (fileIsCjs) {
       const wrapped = wrapCjsAst(ast);
       parsedFiles.push({ fname, src, isEsMod: false, ast, isCjs: true, wrapperNode: wrapped.wrapperNode, syntheticProg: wrapped.syntheticProg });

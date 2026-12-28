@@ -9,7 +9,7 @@
 'use strict';
 
 const { REASONS } = require('../assumptions.js');
-const { deepFreeze, markDeepFrozen } = require('../immutable.js');
+const { deepFreeze, markDeepFrozen, freezeMap } = require('../immutable.js');
 const D = require('../domain.js');
 const { overlayEntries } = D;
 const SMT = require('../smt.js');
@@ -159,7 +159,7 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const remappedLocCache = hasInlineOrigin ? new Map() : null;
   const resolveFrozenLoc = (rawLoc) => {
     if (!rawLoc) return null;
-    if (!remappedLocCache) return markDeepFrozen(rawLoc);
+    if (!remappedLocCache || !inlineOrigin[rawLoc.file]) return markDeepFrozen(rawLoc);
     let cached = remappedLocCache.get(rawLoc);
     if (!cached) {
       cached = markDeepFrozen(remapLocation(rawLoc, inlineOrigin));
@@ -186,15 +186,18 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   // Reachability: record reachability across ALL functions in the
   // module (top-level, nested functions, and callbacks), remapping
   // inline-script filenames back to their originating HTML file.
+  const reachMap = trace.reachability;
+  const srcMap = module.sourceMap;
   const recordReachLoc = (rawLoc, status) => {
     if (!rawLoc) return;
     const loc = resolveFrozenLoc(rawLoc);
-    const prev = trace.reachability.get(loc);
+    const prev = reachMap.get(loc);
     if (prev === status || prev === 'reachable') return;
-    trace.reachability.set(loc, status);
+    reachMap.set(loc, status);
   };
   const reachedBlocksSet = ctx.walk.reachedBlocks;
-  for (const fn of module.functions) {
+  for (let fi = 0; fi < module.functions.length; fi++) {
+    const fn = module.functions[fi];
     if (!fn || !fn.cfg) continue;
     const isTop = fn === module.top;
     const fnPrefix = fn.id + ':';
@@ -203,11 +206,19 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
         !!(reachedBlocksSet && reachedBlocksSet.has(fnPrefix + blockId));
       const status = reached ? 'reachable' : 'unreachable';
       const instrs = block.instructions;
+      let lastRawLoc = null;
       for (let ii = 0; ii < instrs.length; ii++) {
-        recordReachLoc(module.sourceMap.get(instrs[ii]._id), status);
+        const rawLoc = srcMap.get(instrs[ii]._id);
+        if (rawLoc && rawLoc !== lastRawLoc) {
+          lastRawLoc = rawLoc;
+          recordReachLoc(rawLoc, status);
+        }
       }
       if (block.terminator) {
-        recordReachLoc(module.sourceMap.get(block.terminator._id), status);
+        const rawLoc = srcMap.get(block.terminator._id);
+        if (rawLoc && rawLoc !== lastRawLoc) {
+          recordReachLoc(rawLoc, status);
+        }
       }
     }
   }
@@ -974,6 +985,13 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
   // `options.logger(warning)`.
   if (typeof options.logger === 'function') {
     for (const w of trace.warnings) options.logger(w);
+  }
+
+  if (trace.reachability instanceof Map) {
+    trace.reachability = markDeepFrozen(freezeMap(trace.reachability));
+  }
+  if (trace.functions && typeof trace.functions === 'object') {
+    markDeepFrozen(trace.functions);
   }
 
   return deepFreeze(trace);

@@ -2295,7 +2295,7 @@ function attachLiveBindings(module, callInstrs) {
   const liveReg = (b) => (!b || b.tdz || b.reg == null) ? null : b.reg;
   const pushLayer = (layers, own, size) => {
     const top = layers.length > 0 ? layers[layers.length - 1].map : null;
-    layers.push({ map: Object.assign(Object.create(top), own), own, size });
+    layers.push({ map: top === null ? own : Object.assign(Object.create(top), own), own, size });
     // Fold while the new layer is more than half the one beneath it.
     while (layers.length >= 2 &&
            layers[layers.length - 1].size * 2 > layers[layers.length - 2].size) {
@@ -2305,7 +2305,7 @@ function attachLiveBindings(module, callInstrs) {
       let mergedSize = 0;
       for (const _ in merged) mergedSize++;
       const below = layers.length > 0 ? layers[layers.length - 1].map : null;
-      layers.push({ map: Object.assign(Object.create(below), merged), own: merged, size: mergedSize });
+      layers.push({ map: below === null ? merged : Object.assign(Object.create(below), merged), own: merged, size: mergedSize });
     }
   };
   const rebuild = (state, prefix, names, frame) => {
@@ -2360,21 +2360,41 @@ function attachLiveBindings(module, callInstrs) {
   // frame's map is extended with the (few) slots of the inner frames;
   // the combination is reused while its parts are unchanged.
   const lastCombined = new Map();           // fnId → { parts, live }
-  for (const entry of callInstrs) {
+  const liveBySnap = new Map();             // scopeSnap → { fnId, live }
+  for (let ci = 0; ci < callInstrs.length; ci++) {
+    const entry = callInstrs[ci];
     if (!entry.scope || !entry.fn) continue;
     const fnId = entry.fn.id;
-    const parts = [];
-    for (const frame of entry.scope.frames) {
-      const live = liveSlotsOfFrame(fnId, frame);
-      if (live) parts.push(live);
+    const snapHit = liveBySnap.get(entry.scope);
+    if (snapHit !== undefined && snapHit.fnId === fnId) {
+      if (snapHit.live) entry.instr.liveBindings = snapHit.live;
+      continue;
     }
-    if (parts.length === 0) continue;
-    if (parts.length === 1) {
-      entry.instr.liveBindings = parts[0];
+    const frames = entry.scope.frames;
+    let firstLive = null;
+    let parts = null;
+    for (let fi = 0; fi < frames.length; fi++) {
+      const live = liveSlotsOfFrame(fnId, frames[fi]);
+      if (!live) continue;
+      if (firstLive === null) {
+        firstLive = live;
+      } else {
+        if (!parts) parts = [firstLive];
+        parts.push(live);
+      }
+    }
+    if (firstLive === null) {
+      liveBySnap.set(entry.scope, { fnId, live: null });
+      continue;
+    }
+    if (!parts) {
+      liveBySnap.set(entry.scope, { fnId, live: firstLive });
+      entry.instr.liveBindings = firstLive;
       continue;
     }
     const prev = lastCombined.get(fnId);
     if (prev && prev.parts.length === parts.length && prev.parts.every((p, i) => p === parts[i])) {
+      liveBySnap.set(entry.scope, { fnId, live: prev.live });
       entry.instr.liveBindings = prev.live;
       continue;
     }
@@ -2383,6 +2403,7 @@ function attachLiveBindings(module, callInstrs) {
       for (const slotKey in parts[i]) combined[slotKey] = parts[i][slotKey];
     }
     lastCombined.set(fnId, { parts, live: combined });
+    liveBySnap.set(entry.scope, { fnId, live: combined });
     entry.instr.liveBindings = combined;
   }
 }

@@ -8,7 +8,7 @@
 'use strict';
 
 const { applyImportMap, resolveRelativeModulePath } = require('../ir.js');
-const { createTokenStream } = require('../parse.js');
+const { createTokenStream, parseForScan } = require('../parse.js');
 const { parseJsonSafe } = require('../json-safe.js');
 const { REASONS } = require('../assumptions.js');
 const { lookupModule } = require('../typedb.js');
@@ -451,7 +451,7 @@ function extractCssImports(cssText) {
 const ES_MODULE_KW_RE = /(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/;
 const CJS_REQ_KW_RE = /(?:^|[^A-Za-z0-9_$])require(?![A-Za-z0-9_$])/;
 
-function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
+function scanFileModuleSyntax(src, fn, includeRequire, scanCache, sourceTypeHint) {
   if (!src) return { specs: [], hasEsSyntax: false };
   if (scanCache) {
     const exactKey = (includeRequire ? 'R\0' : 'E\0') + fn;
@@ -476,6 +476,37 @@ function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
     const empty = { src, specs: [], hasEsSyntax: false };
     if (scanCache) scanCache.set((includeRequire ? 'R\0' : 'E\0') + fn, empty);
     return empty;
+  }
+  const initialSourceType = sourceTypeHint === 'module' ? 'module' : 'script';
+  let parsed = parseForScan(src, fn, { sourceType: initialSourceType });
+  if (parsed.error !== null && initialSourceType !== 'module' && hasEsKw) {
+    const modParsed = parseForScan(src, fn, { sourceType: 'module' });
+    if (modParsed.error === null && modParsed.program) parsed = modParsed;
+  }
+  if (parsed.error === null && parsed.program) {
+    if (scanCache) {
+      if (!scanCache._parsedAsts) scanCache._parsedAsts = new Map();
+      if (!scanCache._parsedAsts.has(fn)) {
+        scanCache._parsedAsts.set(fn, {
+          src,
+          sourceType: parsed.sourceType,
+          ast: parsed.program,
+          regexpLiterals: parsed.regexpLiterals,
+        });
+      }
+    }
+    const allSpecs = parsed.moduleSpecs || [];
+    const reqEntry = { src, specs: allSpecs, hasEsSyntax: !!parsed.hasEsSyntax };
+    if (scanCache) scanCache.set('R\0' + fn, reqEntry);
+    if (includeRequire) return reqEntry;
+    const esOnly = {
+      src,
+      specs: allSpecs.filter(s => !s.isRequire),
+      hasEsSyntax: !!parsed.hasEsSyntax,
+    };
+    reqEntry.esOnly = esOnly;
+    if (scanCache) scanCache.set('E\0' + fn, esOnly);
+    return esOnly;
   }
   const specs = [];
   let hasEsSyntax = false;
@@ -682,7 +713,8 @@ function scanFileModuleSyntax(src, fn, includeRequire, scanCache) {
 function scanStaticModuleSpecifiers(src, fn, opts) {
   const includeRequire = !!(opts && opts.includeRequire);
   const scanCache = (opts && opts.scanCache) || null;
-  return scanFileModuleSyntax(src, fn, includeRequire, scanCache).specs;
+  const sourceTypeHint = (opts && opts.sourceTypeHint) || null;
+  return scanFileModuleSyntax(src, fn, includeRequire, scanCache, sourceTypeHint).specs;
 }
 
 function extractStaticModuleDeps(filename, source, workingFiles, importMap, resolveOpts, scanCache) {
@@ -2300,6 +2332,16 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
   // deterministic discovery order) so transitive imports/requires are traced
   // without serializing network round-trips (cycles terminate via `scannedModuleFiles`).
   const isNodePlatform = !!(options && options.platform === 'node');
+  const explicitModule = !!(options && options.sourceType === 'module');
+  const knownModuleFiles = new Set(inlineModuleFiles);
+  for (const hf of Object.keys(htmlModuleGroups)) {
+    const grp = htmlModuleGroups[hf];
+    if (Array.isArray(grp)) {
+      for (let gi = 0; gi < grp.length; gi++) {
+        if (typeof grp[gi] === 'string') knownModuleFiles.add(grp[gi]);
+      }
+    }
+  }
   const moduleScanCache = new Map();
   const resolvedSpecifiers = new Map();
   let hasJsonFiles = !!local.hasJsonFiles;
@@ -2324,7 +2366,12 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
       const hasEsKw = src.indexOf('import') >= 0 || src.indexOf('export') >= 0;
       const hasReqKw = isNodePlatform && src.indexOf('require') >= 0;
       if (!hasEsKw && !hasReqKw) continue;
-      const foundSpecs = scanStaticModuleSpecifiers(src, fn, { includeRequire: isNodePlatform, scanCache: moduleScanCache });
+      const isModHint = explicitModule || knownModuleFiles.has(fn) || /\.mjs$/i.test(fn);
+      const foundSpecs = scanStaticModuleSpecifiers(src, fn, {
+        includeRequire: isNodePlatform,
+        scanCache: moduleScanCache,
+        sourceTypeHint: isModHint ? 'module' : 'script',
+      });
       for (let si = 0; si < foundSpecs.length; si++) {
         const { spec, pos: impPos, endPos: impEndPos, isDynamic, isRequire } = foundSpecs[si];
         if (!spec || isDynamic) continue;
@@ -2410,6 +2457,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
           hasJsonFiles = true;
         } else {
           if (!(fetchedKey in files)) files[fetchedKey] = outcome.source;
+          if (!isRequire) knownModuleFiles.add(fetchedKey);
           if (!(fetchedKey in workingFiles)) {
             workingFiles[fetchedKey] = outcome.source;
             moduleScanQueue.push(fetchedKey);
@@ -2520,6 +2568,7 @@ async function prepareAnalysis(files, options, trace, assumptions, externalCache
     walkUnits,
     importMap,
     moduleScanCache,
+    parsedAstCache: moduleScanCache._parsedAsts || null,
   };
 }
 

@@ -15,7 +15,11 @@ class FrozenSet extends Set {
   constructor(iterable) {
     super();
     if (iterable != null) {
-      for (const v of iterable) Set.prototype.add.call(this, v);
+      if (iterable instanceof Set) {
+        iterable.forEach((v) => { Set.prototype.add.call(this, v); });
+      } else {
+        for (const v of iterable) Set.prototype.add.call(this, v);
+      }
     }
     Object.freeze(this);
   }
@@ -35,7 +39,11 @@ class FrozenMap extends Map {
   constructor(entries) {
     super();
     if (entries != null) {
-      for (const [k, v] of entries) Map.prototype.set.call(this, k, v);
+      if (entries instanceof Map) {
+        entries.forEach((v, k) => { Map.prototype.set.call(this, k, v); });
+      } else {
+        for (const [k, v] of entries) Map.prototype.set.call(this, k, v);
+      }
     }
     Object.freeze(this);
   }

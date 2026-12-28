@@ -301,6 +301,41 @@ const M_BLOCK = 6;    // `{ StatementList }`
 // nodes regardless; and every loop in a step starts with `if (error)`.
 const DEAD_TYPE = Object.freeze({ label: '(error)', keyword: undefined });
 const EOF_TYPE = Object.freeze({ label: 'eof', keyword: undefined });
+const INLINE_CAND_CALLEES = new Set(['eval', 'Function', 'setTimeout', 'setInterval']);
+const INLINE_CAND_GLOBALS = new Set(['window', 'self', 'globalThis']);
+
+function isInlineCandStringNode(n) {
+  if (!n || typeof n !== 'object') return false;
+  if (n.type === 'Literal' && typeof n.value === 'string') return true;
+  if (n.type === 'TemplateLiteral' && n.expressions && n.expressions.length === 0 &&
+      n.quasis && n.quasis.length === 1 && n.quasis[0] && n.quasis[0].value &&
+      typeof n.quasis[0].value.cooked === 'string') {
+    return true;
+  }
+  return false;
+}
+
+function isInlineCandidateCall(callee, args) {
+  if (!args || args.length < 1 || !isInlineCandStringNode(args[0])) return false;
+  if (!callee || typeof callee !== 'object') return false;
+  if (callee.type === 'Identifier') return INLINE_CAND_CALLEES.has(callee.name);
+  if (callee.type === 'MemberExpression' && callee.object &&
+      callee.object.type === 'Identifier' && INLINE_CAND_GLOBALS.has(callee.object.name)) {
+    const p = callee.property;
+    if (!callee.computed) {
+      return !!(p && p.type === 'Identifier' && INLINE_CAND_CALLEES.has(p.name));
+    }
+    if (p && p.type === 'Literal' && typeof p.value === 'string') {
+      return INLINE_CAND_CALLEES.has(p.value);
+    }
+    if (p && p.type === 'TemplateLiteral' && p.expressions && p.expressions.length === 0 &&
+        p.quasis && p.quasis.length === 1 && p.quasis[0] && p.quasis[0].value &&
+        typeof p.quasis[0].value.cooked === 'string') {
+      return INLINE_CAND_CALLEES.has(p.quasis[0].value.cooked);
+    }
+  }
+  return false;
+}
 
 function parse(source, filename, options) {
   const opts = options || {};
@@ -316,6 +351,10 @@ function parse(source, filename, options) {
   });
   // When set, every token is appended as the grammar consumes it.
   const sink = opts.tokens ? [] : null;
+  const regexpLiterals = opts.collectRegExpLiterals ? [] : null;
+  const moduleSpecs = opts.collectModuleSpecs ? [] : null;
+  let hasEsSyntax = false;
+  let hasInlineCandidate = false;
 
   let error = null;
 
@@ -1073,6 +1112,9 @@ function parse(source, filename, options) {
   }
 
   function finishCall(f, callee, args, closeTok, optional) {
+    if (!hasInlineCandidate && isInlineCandidateCall(callee, args)) {
+      hasInlineCandidate = true;
+    }
     if (optional) {
       const call = mkCall(callee, args, closeTok);
       call.optional = true;
@@ -1080,6 +1122,24 @@ function parse(source, filename, options) {
     }
     if (f.news !== null && f.news.length > 0) {
       return mkNew(callee, args, f.news.pop(), closeTok);
+    }
+    if (moduleSpecs !== null && callee && callee.type === 'Identifier' && !callee._paren &&
+        (callee.name === 'import' || callee.name === 'require') &&
+        args.length >= 1 && args[0] && args[0].type === 'Literal' &&
+        typeof args[0].value === 'string' && !args[0]._paren) {
+      const a0 = args[0];
+      const isDyn = callee.name === 'import';
+      moduleSpecs.push({
+        spec: a0.value,
+        pos: callee.start,
+        endPos: closeTok.end,
+        specStart: a0.start,
+        specEnd: a0.end,
+        quote: src[a0.start] === "'" ? "'" : '"',
+        isDynamic: isDyn,
+        isRequire: !isDyn,
+        kind: isDyn ? 'es-dynamic-import' : 'cjs-require',
+      });
     }
     return mkCall(callee, args, closeTok);
   }
@@ -1403,6 +1463,9 @@ function parse(source, filename, options) {
         next();
         const node = mkLiteral(t.value, src.slice(t.start, t.end), t);
         node.regex = { pattern: t.value.pattern, flags: t.value.flags };
+        if (regexpLiterals !== null) {
+          regexpLiterals.push({ node, startPos: t.start, startLoc: t.loc.start });
+        }
         val = node;
         return;
       }
@@ -3054,6 +3117,22 @@ function parse(source, filename, options) {
     const source = stringLiteral();
     const attributes = importAttributes();
     const endRef = last;
+    if (moduleSpecs !== null) {
+      hasEsSyntax = true;
+      if (source && typeof source.value === 'string') {
+        moduleSpecs.push({
+          spec: source.value,
+          pos: startTok.start,
+          endPos: source.end,
+          specStart: source.start,
+          specEnd: source.end,
+          quote: src[source.start] === "'" ? "'" : '"',
+          isDynamic: false,
+          isRequire: false,
+          kind: 'es-import',
+        });
+      }
+    }
     return span({
       type: 'ImportDeclaration', specifiers, source, attributes,
     }, startTok, semicolon() || endRef);
@@ -3101,6 +3180,22 @@ function parse(source, filename, options) {
       const source = stringLiteral();
       const attributes = importAttributes();
       const endRef = last;
+      if (moduleSpecs !== null) {
+        hasEsSyntax = true;
+        if (source && typeof source.value === 'string') {
+          moduleSpecs.push({
+            spec: source.value,
+            pos: startTok.start,
+            endPos: source.end,
+            specStart: source.start,
+            specEnd: source.end,
+            quote: src[source.start] === "'" ? "'" : '"',
+            isDynamic: false,
+            isRequire: false,
+            kind: 'es-export',
+          });
+        }
+      }
       val = span({
         type: 'ExportAllDeclaration', source, exported, attributes,
       }, startTok, semicolon() || endRef);
@@ -3143,6 +3238,22 @@ function parse(source, filename, options) {
         }
       }
       const endRef = last;
+      if (moduleSpecs !== null) {
+        hasEsSyntax = true;
+        if (source && typeof source.value === 'string') {
+          moduleSpecs.push({
+            spec: source.value,
+            pos: startTok.start,
+            endPos: source.end,
+            specStart: source.start,
+            specEnd: source.end,
+            quote: src[source.start] === "'" ? "'" : '"',
+            isDynamic: false,
+            isRequire: false,
+            kind: 'es-export',
+          });
+        }
+      }
       val = span({
         type: 'ExportNamedDeclaration', declaration: null, specifiers, source, attributes,
       }, startTok, semicolon() || endRef);
@@ -3158,6 +3269,7 @@ function parse(source, filename, options) {
   function onExportDefault(f, v) {
     frames.pop();
     const endRef = f.isExpression ? (semicolon() || v) : v;
+    if (moduleSpecs !== null) hasEsSyntax = true;
     val = span({ type: 'ExportDefaultDeclaration', declaration: v }, f.startTok, endRef);
   }
   function onExportNamed(f, v) {
@@ -3166,6 +3278,7 @@ function parse(source, filename, options) {
       return fail('Expected a declaration after `export`', v);
     }
     frames.pop();
+    if (moduleSpecs !== null) hasEsSyntax = true;
     val = span({
       type: 'ExportNamedDeclaration', declaration: v, specifiers: [], source: null, attributes: [],
     }, f.startTok, v);
@@ -3228,7 +3341,18 @@ function parse(source, filename, options) {
     fail('Duplicate `__proto__` fields are not allowed in object literals', first);
   }
 
-  if (error !== null) return { program: null, error, tokens: sink, comments: commentsOut };
+  if (error !== null) {
+    return {
+      program: null,
+      sourceType,
+      error,
+      tokens: sink,
+      comments: commentsOut,
+      moduleSpecs,
+      hasEsSyntax,
+      regexpLiterals,
+    };
+  }
   if (sink !== null) sink.push(cur);
   const program = {
     type: 'Program',
@@ -3239,7 +3363,17 @@ function parse(source, filename, options) {
     end: src.length,
   };
   program._jsanalyzeFilename = filename;
-  return { program, error: null, tokens: sink, comments: commentsOut };
+  program._hasInlineCandidate = hasInlineCandidate;
+  return {
+    program,
+    sourceType,
+    error: null,
+    tokens: sink,
+    comments: commentsOut,
+    moduleSpecs,
+    hasEsSyntax,
+    regexpLiterals,
+  };
 }
 
 // --- Parse entry points -----------------------------------------------
@@ -3251,6 +3385,51 @@ function parseModule(source, filename, options) {
   const result = parse(source, filename, options);
   if (result.error !== null) throw result.error;
   return result.program;
+}
+
+// parseForScan: non-throwing single-pass parse that simultaneously builds
+// the Program AST (with deferred RegExp compilation) and collects static
+// ES import/export and dynamic import()/require() specifiers so stage 1
+// (`prepare.js`) and stage 2 (`ir.js`) never parse the same JS file twice.
+function parseForScan(source, filename, options) {
+  return parse(source, filename, Object.assign({}, options, {
+    compileRegExp: false,
+    collectRegExpLiterals: true,
+    collectModuleSpecs: true,
+  }));
+}
+
+// Compile deferred RegExp literals collected by `parseForScan` when an AST is
+// promoted to IR lowering, raising the exact same SyntaxError shape as `lex.js`.
+function hydrateRegExpLiterals(filename, regexpLiterals) {
+  if (!Array.isArray(regexpLiterals) || regexpLiterals.length === 0) return;
+  const fname = filename || '<input>';
+  for (let i = 0; i < regexpLiterals.length; i++) {
+    const entry = regexpLiterals[i];
+    const node = entry && entry.node;
+    if (!node || !node.value || node.value.value !== null) continue;
+    const pattern = node.value.pattern;
+    const flags = node.value.flags;
+    let compiled = null;
+    let ok = false;
+    try {
+      compiled = new RegExp(pattern, flags);
+      ok = true;
+    } finally {
+      if (!ok) {
+        const sl = entry.startLoc || { line: 1, column: 0 };
+        const err = new SyntaxError(
+          fname + ': Invalid regular expression: /' + pattern + '/' + flags +
+          ' (' + sl.line + ':' + sl.column + ')'
+        );
+        err.pos = entry.startPos || 0;
+        err.loc = { line: sl.line, column: sl.column };
+        err.file = fname;
+        throw err;
+      }
+    }
+    node.value.value = compiled;
+  }
 }
 
 // tryParse: non-throwing parse entry point returning Program or null.
@@ -3331,6 +3510,8 @@ function parseAuto(source, filename) {
 
 module.exports = {
   parseModule,
+  parseForScan,
+  hydrateRegExpLiterals,
   tryParse,
   parseAuto,
   locFromNode,

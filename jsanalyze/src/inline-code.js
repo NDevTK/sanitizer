@@ -785,9 +785,9 @@ function astHasInlineCandidate(ast) {
       if (Array.isArray(v)) {
         for (let i = v.length - 1; i >= 0; i--) {
           const ch = v[i];
-          if (isNode(ch) && childKeys(ch).length > 0) stack.push(ch);
+          if (isNode(ch)) stack.push(ch);
         }
-      } else if (isNode(v) && childKeys(v).length > 0) {
+      } else if (isNode(v)) {
         stack.push(v);
       }
     }
@@ -808,7 +808,9 @@ function inlineLiteralCode(asts, opts) {
   const candidateAsts = new Set();
   for (let i = 0; i < asts.length; i++) {
     const ast = asts[i];
-    if (ast && astHasInlineCandidate(ast)) candidateAsts.add(ast);
+    if (!ast) continue;
+    if (ast._hasInlineCandidate === false) continue;
+    if (ast._hasInlineCandidate === true || astHasInlineCandidate(ast)) candidateAsts.add(ast);
   }
   if (candidateAsts.size === 0) return sites;
 
