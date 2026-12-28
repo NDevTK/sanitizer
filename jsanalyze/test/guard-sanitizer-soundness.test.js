@@ -1306,6 +1306,112 @@ const tests = [
       ]);
     },
   },
+
+  // =========================================================================
+  // G17 — ECMA-262 §12.9.4 JS string-literal escaping & indexOf/substring loops
+  // =========================================================================
+  {
+    name: 'G17: JS string-literal lexical context, backslash/quote monoids, and indexOf/substring partition loops certify safe escapes and flag bypasses',
+    fn: async () => {
+      const api = require('../src/index.js');
+      const nodeMustFlow = async (cases) => {
+        for (const [label, src] of cases) {
+          const tr = await api.analyze({ 'app.js': src }, { platform: 'node', z3: false });
+          assertEqual(tr.partial, false, label + ' must complete without partial');
+          assert(tr.taintFlows.length >= 1, 'G17 expected code flow for ' + label);
+        }
+      };
+      const nodeMustNotFlow = async (cases) => {
+        for (const [label, src] of cases) {
+          const tr = await api.analyze({ 'app.js': src }, { platform: 'node', z3: false });
+          assertEqual(tr.partial, false, label + ' must complete without partial');
+          assertEqual(tr.taintFlows.length, 0, 'G17 expected 0 flows for ' + label + ', got ' + tr.taintFlows.length);
+        }
+      };
+
+      const HDR = 'const s = process.argv[2] + ""; ';
+      const LOOP_REM =
+        'function repA(src, find, repl) {' +
+        '  let res = "", rem = src, beg = 0, end = -1;' +
+        '  while ((end = rem.indexOf(find)) > -1) {' +
+        '    res += src.substring(beg, beg + end) + repl;' +
+        '    rem = rem.substring(end + find.length, rem.length);' +
+        '    beg += end + find.length;' +
+        '  }' +
+        '  if (rem.length > 0) res += src.substring(src.length - rem.length, src.length);' +
+        '  return res;' +
+        '} ';
+      const LOOP_POS =
+        'function repB(src, find, repl) {' +
+        '  let res = "", pos = 0, idx;' +
+        '  while ((idx = src.indexOf(find, pos)) !== -1) {' +
+        '    res += src.slice(pos, idx) + repl;' +
+        '    pos = idx + find.length;' +
+        '  }' +
+        '  return res + src.slice(pos);' +
+        '} ';
+
+      await nodeMustNotFlow([
+        ['replaceAll \\ then \' inside single-quoted JS literal',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['replaceAll \\ then " inside double-quoted JS literal',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\\"", "\\\\\\""); new Function("it", \'return it["\' + e + \'"]\');'],
+        ['simultaneous regex /[\\\\\']/g -> \\$& inside single quotes',
+          HDR + 'const e = s.replace(/[\\\\\']/g, "\\\\$&"); new Function("it", "return it[\'" + e + "\']");'],
+        ['callback /[\\\\\']/g escaping both \\ and \'',
+          HDR + 'const e = s.replace(/[\\\\\']/g, c => c === "\\\\" ? "\\\\\\\\" : "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['includes guards rejecting both \\ and \'',
+          HDR + 'if (!s.includes("\\\\") && !s.includes("\'")) new Function("it", "return it[\'" + s + "\']");'],
+        ['Mode A rem-shrinking indexOf/substring loop (\\ then \')',
+          HDR + LOOP_REM + 'const e = repA(repA(s, "\\\\", "\\\\\\\\"), "\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['Mode B pos-cursor indexOf/slice loop (\\ then \')',
+          HDR + LOOP_POS + 'const e = repB(repB(s, "\\\\", "\\\\\\\\"), "\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['Array.prototype.reduce accumulating multiple escaped single-quoted derefs',
+          HDR + LOOP_REM + 'const parts = s.split("/"); const body = parts.reduce((b, p) => b + " && it[\'" + repA(repA(p + "", "\\\\", "\\\\\\\\"), "\'", "\\\\\'") + "\']", "if (it") + ") return it;"; new Function("it", body);'],
+      ]);
+
+      await nodeMustFlow([
+        ['missing backslash escape (only \' escaped)',
+          HDR + 'const e = s.replaceAll("\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['wrong escape order (\' before \\)',
+          HDR + 'const e = s.replaceAll("\'", "\\\\\'").replaceAll("\\\\", "\\\\\\\\"); new Function("it", "return it[\'" + e + "\']");'],
+        ['CVE-2021-23820: only \\ escaped (missing \' escape)',
+          HDR + LOOP_REM + 'const e = repA(s, "\\\\", "\\\\\\\\"); new Function("it", "return it[\'" + e + "\']");'],
+        ['quote mismatch: single-quote escape inside double-quoted literal',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", \'return it["\' + e + \'"]\');'],
+        ['quote mismatch: double-quote escape inside single-quoted literal',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\\"", "\\\\\\""); new Function("it", "return it[\'" + e + "\']");'],
+        ['template literal is NOT protected by single-quote escape',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", "return `" + e + "`");'],
+        ['escaped string in normal code position (outside quotes)',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", "return " + e);'],
+        ['unclosed quote literal never closed back to mode 0',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", "return \'" + e);'],
+        ['regex literal /\'/ ambiguity must not be mistaken for open single quote',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", "const r = /\'/; return " + e + "\'");'],
+        ['line comment with \' must not be mistaken for open single quote',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'"); new Function("it", "// \'" + e + "\'");'],
+        ['non-global replace only escapes first occurrence',
+          HDR + 'const e = s.replace("\\\\", "\\\\\\\\").replace("\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['buggy double-backslash quote replacement (\\\\\' leaves quote unescaped)',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\\\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['cross-branch untainted trailing backslash join breaks js-bs-even',
+          HDR + 'const m = process.argv.length > 3 ? "\\\\" : s.replaceAll("\\\\", "\\\\\\\\"); const e = m.replaceAll("\'", "\\\\\'"); new Function("it", "return \'" + e + "\', \'" + s + "\'");'],
+        ['substring(1) on escaped string can drop leading backslash',
+          HDR + 'const e = s.replaceAll("\\\\", "\\\\\\\\").replaceAll("\'", "\\\\\'").substring(1); new Function("it", "return it[\'" + e + "\']");'],
+        ['trim() on escaped string can strip escaped trailing space leaving odd backslash',
+          HDR + 'const e = s.replace(/[\\\\\' ]/g, "\\\\$&").trim(); new Function("it", "return it[\'" + e + "\']");'],
+        ['buggy indexOf loop copying full source as tail instead of remainder',
+          HDR + 'function badRep(src, find, repl) { let res = "", rem = src, beg = 0, end = -1; while ((end = rem.indexOf(find)) > -1) { res += src.substring(beg, beg + end) + repl; rem = rem.substring(end + find.length, rem.length); beg += end + find.length; } if (rem.length > 0) res += src.substring(0, src.length); return res; } ' +
+          'const e = badRep(badRep(s, "\\\\", "\\\\\\\\"), "\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['buggy indexOf loop with early break skipping remaining occurrences',
+          HDR + 'function badRep2(src, find, repl) { let res = "", pos = 0, idx; while ((idx = src.indexOf(find, pos)) !== -1) { res += src.slice(pos, idx) + repl; pos = idx + find.length; break; } return res + src.slice(pos); } ' +
+          'const e = badRep2(badRep2(s, "\\\\", "\\\\\\\\"), "\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+        ['tampered String.prototype.indexOf disables partition-loop invariant',
+          HDR + LOOP_POS + 'String.prototype.indexOf = function(){ return -1; }; const e = repB(repB(s, "\\\\", "\\\\\\\\"), "\'", "\\\\\'"); new Function("it", "return it[\'" + e + "\']");'],
+      ]);
+    },
+  },
 ];
 
 module.exports = { tests };

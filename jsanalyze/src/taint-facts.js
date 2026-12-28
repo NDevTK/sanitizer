@@ -91,7 +91,8 @@ const {
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
-  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -99,6 +100,7 @@ const {
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
   attrClass, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
+  strHasJsBsEven, strHasJsQuoteEsc, scanJsCodeLiteral,
   isTrustedShellCmdPrefix, splitShellCmdOpenQuote, classifyShellTailLiteral,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
@@ -138,6 +140,7 @@ function closeAtom(tokens) {
     for (let i = 0; i < CHAR_TOKENS.length; i++) set.add(charToken(CHAR_TOKENS[i]));
     set.add(T_WS);
     set.add(C_CODE);
+    set.add(J_PREFIX + '0');
     set.add(C_CODE_PARAM);
     set.add(C_CSS);
     set.add(C_CSS_SAFE_HOLES);
@@ -146,9 +149,17 @@ function closeAtom(tokens) {
     set.add(C_COMMAND);
     set.add(T_SH_DQUOT_ESC);
     set.add(T_SH_WORD);
+    set.add(T_JS_BS_EVEN);
+    set.add(T_JS_SQUOT_ESC);
+    set.add(T_JS_DQUOT_ESC);
   }
   if (set.has(T_IDENT_WS)) {
     set.add(C_CODE_PARAM);
+  }
+  if (set.has(T_JS_IDENT)) {
+    set.add(T_JS_BS_EVEN);
+    set.add(T_JS_SQUOT_ESC);
+    set.add(T_JS_DQUOT_ESC);
   }
   if (set.has(T_PATH_SEG)) {
     set.add(C_PATH);
@@ -158,6 +169,16 @@ function closeAtom(tokens) {
     set.add(C_PATH);
     set.add(T_SH_DQUOT_ESC);
     set.add(T_SH_WORD);
+    set.add(T_JS_BS_EVEN);
+    set.add(T_JS_SQUOT_ESC);
+    set.add(T_JS_DQUOT_ESC);
+  }
+  if (set.has(charToken('\\'))) {
+    set.add(T_JS_BS_EVEN);
+  }
+  if (set.has(T_JS_BS_EVEN)) {
+    if (set.has(charToken("'"))) set.add(T_JS_SQUOT_ESC);
+    if (set.has(charToken('"'))) set.add(T_JS_DQUOT_ESC);
   }
   if (set.has(T_CSS_SAFE)) {
     set.add(C_CSS);
@@ -218,6 +239,9 @@ function factsFromLiterals(literals) {
   let allNum = true;
   let allIdentWs = true;
   let allJsIdent = true;
+  let allJsBsEven = true;
+  let allJsSquotEsc = true;
+  let allJsDquotEsc = true;
   let allPathSeg = true;
   let allShellSafe = true;
   let allCssSafe = true;
@@ -238,6 +262,9 @@ function factsFromLiterals(literals) {
     }
     if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
     if (!JS_IDENT_RE.test(s)) allJsIdent = false;
+    if (allJsBsEven && !strHasJsBsEven(s)) allJsBsEven = false;
+    if (allJsSquotEsc && !strHasJsQuoteEsc(s, "'")) allJsSquotEsc = false;
+    if (allJsDquotEsc && !strHasJsQuoteEsc(s, '"')) allJsDquotEsc = false;
     const trimmed = s.trim();
     if (/[\/\\:\0]|\.\./.test(s) ||
         (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
@@ -256,6 +283,9 @@ function factsFromLiterals(literals) {
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allJsIdent) tokens.add(T_JS_IDENT);
+  if (allJsBsEven) tokens.add(T_JS_BS_EVEN);
+  if (allJsSquotEsc) tokens.add(T_JS_SQUOT_ESC);
+  if (allJsDquotEsc) tokens.add(T_JS_DQUOT_ESC);
   if (allPathSeg) tokens.add(T_PATH_SEG);
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allCssSafe) tokens.add(T_CSS_SAFE);
@@ -548,7 +578,8 @@ function mergeLiteralFactsWithStored(litFacts, stored) {
   let out = null;
   let upgradedUrl = false;
   for (const t of stored) {
-    if (isContentToken(t) && !(storedIsAtom && t === T_ENT)) continue;
+    if ((isContentToken(t) && !(storedIsAtom && t === T_ENT)) ||
+        t === T_JS_BS_EVEN || t === T_JS_SQUOT_ESC || t === T_JS_DQUOT_ESC) continue;
     if (t === T_ATOM) continue;
     if (t.startsWith(U_PREFIX)) {
       const base = out || litFacts;
@@ -565,6 +596,7 @@ function mergeLiteralFactsWithStored(litFacts, stored) {
       }
     }
     if (t.startsWith(H_PREFIX) && findPrefixed(out || litFacts, H_PREFIX) !== null) continue;
+    if (t.startsWith(J_PREFIX) && findPrefixed(out || litFacts, J_PREFIX) !== null) continue;
     if (litFacts.has(t)) continue;
     if (!out) out = new Set(litFacts);
     out.add(t);
@@ -617,6 +649,7 @@ function unionFacts(a, b) {
       }
     }
     if (t.startsWith(H_PREFIX) && findPrefixed(out, H_PREFIX) !== null) continue;
+    if (t.startsWith(J_PREFIX) && findPrefixed(out, J_PREFIX) !== null) continue;
     out.add(t);
   }
   if (upgradedUrl && !b.has(U_ASCII)) out.delete(U_ASCII);
@@ -652,6 +685,8 @@ function trustedOperand(v) {
       h: s.h,
       u: s.u,
       uAscii: !!s.uAscii,
+      js: s.js != null ? s.js : -1,
+      jsEscMask: s.jsEscMask || 0,
       content: s.content,
       noDocNamed: !!s.noDocNamed,
       noOnAttr: !!s.noOnAttr,
@@ -755,6 +790,8 @@ function concatTrustedPair(db, da, dbb) {
         h: HTML_DATA,
         u: '0',
         uAscii: true,
+        js: 0,
+        jsEscMask: 7,
         content: new Set(['!<', '!>', '!"', "!'", '!ws']),
         simple: false,
         noDocNamed: true,
@@ -860,12 +897,32 @@ function concatTrustedPair(db, da, dbb) {
     u = dbb.built ? urlBuilt(u, dbb.u) : urlTrusted(u);
     if (prevAfter === 'B' || urlAfterArbitrary(u) !== prevAfter) uAscii = false;
   }
+  let js = (da.k === 'lit')
+    ? (da.text === '' ? 0 : (sa.built && sa.js != null ? sa.js : -1))
+    : (da.num ? 0 : (da.built && da.js != null ? da.js : -1));
+  if (js >= 0) {
+    if (dbb.k === 'lit') {
+      js = scanJsCodeLiteral(dbb.text, js);
+    } else if (dbb.num) {
+      // Untainted finite number/boolean text preserves JS lexical mode 0/1/2.
+    } else if (js === 0 && dbb.built && dbb.js != null && dbb.js >= 0) {
+      js = dbb.js;
+    } else {
+      js = -1;
+    }
+  }
+  const jsEscOf = (d, s) => {
+    if (d.k === 'lit') return d.text === '' ? 7 : (s && s.built ? (s.jsEscMask || 0) : 0);
+    if (d.num) return 7;
+    return d.built ? (d.jsEscMask || 0) : 0;
+  };
+  const jsEscMask = jsEscOf(da, sa) & jsEscOf(dbb, sb);
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes, wholeMask };
+  return { built: true, h, u, uAscii, js, jsEscMask, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes, wholeMask };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -1052,6 +1109,73 @@ function concatPair(db, da, dbb) {
   } else if (ta && fa && fa.has(J_BIND) && !tb && dbb.k === 'lit' &&
              startsWithJsBindingDeclTail(dbb.text)) {
     out.add(C_CODE);
+    const tailJs = scanJsCodeLiteral(dbb.text, 0);
+    if (tailJs >= 0) out.add(J_PREFIX + tailJs);
+  }
+  const pieceJsBsEven = (d, isT, f) => {
+    if (isT) return !!(f && (f.has(T_JS_BS_EVEN) || (f.has(T_ATOM) && f.has(charToken('\\')))));
+    if (d.k === 'lit') return strHasJsBsEven(d.text);
+    return !!(d.num || (d.built && (d.jsEscMask & 1)));
+  };
+  const pieceJsQuoteEsc = (d, isT, f, q, tok) => {
+    if (isT) return !!(f && (f.has(tok) || (f.has(T_ATOM) && f.has(charToken('\\')) && f.has(charToken(q)))));
+    if (d.k === 'lit') return strHasJsQuoteEsc(d.text, q);
+    return !!(d.num || (d.built && (d.jsEscMask & (q === "'" ? 2 : 4))));
+  };
+  if (pieceJsBsEven(da, ta, fa) && pieceJsBsEven(dbb, tb, fb)) out.add(T_JS_BS_EVEN);
+  if (pieceJsQuoteEsc(da, ta, fa, "'", T_JS_SQUOT_ESC) && pieceJsQuoteEsc(dbb, tb, fb, "'", T_JS_SQUOT_ESC)) {
+    out.add(T_JS_SQUOT_ESC);
+  }
+  if (pieceJsQuoteEsc(da, ta, fa, '"', T_JS_DQUOT_ESC) && pieceJsQuoteEsc(dbb, tb, fb, '"', T_JS_DQUOT_ESC)) {
+    out.add(T_JS_DQUOT_ESC);
+  }
+  // ECMA-262 §12.9.4 JS string-literal lexical automaton (`J:st:<0|1|2>`):
+  // tracks whether a string parsed from normal JS code (`0`) enters/stays in
+  // `'...'` (`1`) or `"..."` (`2`) across escaped tainted interpolations and
+  // closes back to normal code (`0` -> `C_CODE`).
+  {
+    let jState = -1;
+    if (da.k === 'lit') {
+      const sa = da._litSum || litSummary(db, da.text);
+      jState = da.text === '' ? 0 : (sa.built && sa.js != null ? sa.js : -1);
+    } else if (da.k === 'trusted') {
+      jState = da.num ? 0 : (da.built && da.js != null ? da.js : -1);
+    } else if (fa) {
+      const jt = findPrefixed(fa, J_PREFIX);
+      if (jt === '0' || jt === '1' || jt === '2') jState = jt.charCodeAt(0) - 48;
+    }
+    if (jState >= 0) {
+      if (dbb.k === 'lit') {
+        jState = scanJsCodeLiteral(dbb.text, jState);
+      } else if (dbb.k === 'trusted') {
+        if (dbb.num) {
+          // Untainted finite number/boolean text preserves JS lexical mode 0/1/2.
+        } else if (jState === 0 && dbb.built && dbb.js != null && dbb.js >= 0) {
+          jState = dbb.js;
+        } else {
+          jState = -1;
+        }
+      } else if (tb) {
+        if (jState === 0) {
+          if (fb && fb.has(C_CODE)) {
+            const jtB = findPrefixed(fb, J_PREFIX);
+            jState = (jtB === '0' || jtB === '1' || jtB === '2') ? (jtB.charCodeAt(0) - 48) : -1;
+          } else {
+            jState = -1;
+          }
+        } else if (jState === 1) {
+          if (!pieceJsQuoteEsc(dbb, true, fb, "'", T_JS_SQUOT_ESC)) jState = -1;
+        } else if (jState === 2) {
+          if (!pieceJsQuoteEsc(dbb, true, fb, '"', T_JS_DQUOT_ESC)) jState = -1;
+        }
+      }
+    }
+    if (jState === 0) {
+      out.add(J_PREFIX + '0');
+      out.add(C_CODE);
+    } else if (jState === 1 || jState === 2) {
+      out.add(J_PREFIX + jState);
+    }
   }
   const pieceIdentWs = (d, isT, f) => {
     if (isT) return !!(f && f.has(C_CODE_PARAM));
@@ -1170,7 +1294,10 @@ function litTrustedContentMask(s) {
 
 function litAtomViolationKey(litText) {
   const bindLead = endsWithJsBindingDeclKeyword(litText) ? 1 : 0;
-  if (/[<>"'`:\/\\=]/.test(litText)) return 'M:' + bindLead;
+  const jsEsc = (strHasJsBsEven(litText) ? 1 : 0) |
+    (strHasJsQuoteEsc(litText, "'") ? 2 : 0) |
+    (strHasJsQuoteEsc(litText, '"') ? 4 : 0);
+  if (/[<>"'`:\/\\=]/.test(litText)) return 'M:' + bindLead + ':' + jsEsc;
   let mask = 0;
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
     if (litText.indexOf(CHAR_TOKENS[i]) !== -1) mask |= (1 << i);
@@ -1183,7 +1310,7 @@ function litAtomViolationKey(litText) {
   const cssSafe = CSS_SAFE_VALUE_RE.test(litText) ? 1 : 0;
   const jsIdent = JS_IDENT_RE.test(litText) ? 1 : 0;
   const amp = litText.indexOf('&') !== -1 ? 1 : 0;
-  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + jsIdent + ':' + bindLead + ':' + amp;
+  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + jsIdent + ':' + bindLead + ':' + amp + ':' + jsEsc;
 }
 
 function dedupLeftDescriptors(db, das, hasTaintedRight) {
@@ -1195,7 +1322,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0) + '|' + (s.wholeMask || 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + (s.js != null ? s.js : -1) + '|' + (s.jsEscMask || 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0) + '|' + (s.wholeMask || 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -1204,7 +1331,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       }
     } else if (d.k === 'trusted') {
       const k = d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0) + '|' + (d.wholeMask || 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + (d.js != null ? d.js : -1) + '|' + (d.jsEscMask || 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0) + '|' + (d.wholeMask || 0))
         : ('T|0|' + (d.num ? 1 : 0));
       if (!seen.has(k)) { seen.add(k); out.push(d); }
     } else {
@@ -1227,7 +1354,7 @@ function prepareRightDescriptors(db, dbs) {
     } else if (d.k === 'trusted') {
       const wrapKey = d.wrap ? ('|W:' + d.wrap.prefix + '\u0000' + d.wrap.suffix) : '';
       const k = (d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + (d.js != null ? d.js : -1) + '|' + (d.jsEscMask || 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
         : ('T|0|' + (d.num ? 1 : 0))) + wrapKey;
       if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
     } else {
@@ -1312,11 +1439,15 @@ function concatFacts(db, a, b) {
   }
   let acc;            // undefined = no tainted pair seen yet
   let trusted = null; // merged summary of the untainted pairs
+  let trustedOnlyEmpty = true;
   for (let i = 0; i < das.length; i++) {
     for (let j = 0; j < dbs.length; j++) {
       const r = concatPair(db, das[i], dbs[j]);
       if (r === null) return attachNonSpecialKeyFacts(null, addNonSpecial);
       if (!(r instanceof Set)) {
+        if (!(das[i].k === 'lit' && das[i].text === '' && dbs[j].k === 'lit' && dbs[j].text === '')) {
+          trustedOnlyEmpty = false;
+        }
         trusted = trusted === null ? r.trusted : mergeSummaries(trusted, r.trusted);
         continue;
       }
@@ -1332,11 +1463,21 @@ function concatFacts(db, a, b) {
   // kept only if they share it.
   const hTok = findPrefixed(acc, H_PREFIX);
   const uTok = findPrefixed(acc, U_PREFIX);
+  const jTok = findPrefixed(acc, J_PREFIX);
+  const accJsEscMask = (acc.has(T_JS_BS_EVEN) ? 1 : 0) |
+    (acc.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+    (acc.has(T_JS_DQUOT_ESC) ? 4 : 0);
   const hasUAscii = acc.has(U_ASCII);
   const sh = trusted.built ? htmlSer(trusted.h) : 'data';
   const su = trusted.built ? trusted.u : '0';
+  const sj = trusted.built
+    ? ((trusted.js != null && trusted.js >= 0) ? String(trusted.js) : null)
+    : (trustedOnlyEmpty ? '0' : null);
+  const tJsEscMask = trusted.built ? (trusted.jsEscMask || 0) : (trustedOnlyEmpty ? 7 : 0);
+  const dropJsEscMask = accJsEscMask & ~tJsEscMask;
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
+  const dropJ = jTok !== null && jTok !== sj;
   const dropUAscii = hasUAscii && (dropU || !trusted.built || !trusted.uAscii);
   let dropWholeMask = 0;
   const tWhole = trusted.built ? (trusted.wholeMask || 0) : 0;
@@ -1344,10 +1485,14 @@ function concatFacts(db, a, b) {
     const bit = 1 << wi;
     if (acc.has(wholeCharToken(WHOLE_HTML_DELIMS[wi])) && !(tWhole & bit)) dropWholeMask |= bit;
   }
-  if (!dropH && !dropU && !dropUAscii && dropWholeMask === 0) return attachNonSpecialKeyFacts(acc, addNonSpecial);
+  if (!dropH && !dropU && !dropJ && dropJsEscMask === 0 && !dropUAscii && dropWholeMask === 0) return attachNonSpecialKeyFacts(acc, addNonSpecial);
   const out = new Set(acc);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
+  if (dropJ) out.delete(J_PREFIX + jTok);
+  if (dropJsEscMask & 1) out.delete(T_JS_BS_EVEN);
+  if (dropJsEscMask & 2) out.delete(T_JS_SQUOT_ESC);
+  if (dropJsEscMask & 4) out.delete(T_JS_DQUOT_ESC);
   if (dropUAscii) out.delete(U_ASCII);
   if (dropWholeMask !== 0) {
     for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
@@ -1535,6 +1680,7 @@ function propagate(mode, facts) {
   if (mode === 'trim') {
     const content = new Set();
     for (const t of facts) if (isContentToken(t)) content.add(t);
+    if (facts.has(T_JS_BS_EVEN)) content.add(T_JS_BS_EVEN);
     const ust = findPrefixed(facts, U_PREFIX);
     const keepUrl = ust !== null && facts.has(U_ASCII);
     if (keepUrl) {
@@ -1564,6 +1710,9 @@ function propagate(mode, facts) {
     if (!facts.has(T_ATOM)) return null;
     const content = new Set();
     for (const t of facts) if (isContentToken(t)) content.add(t);
+    if (facts.has(T_JS_BS_EVEN)) content.add(T_JS_BS_EVEN);
+    if (facts.has(T_JS_SQUOT_ESC)) content.add(T_JS_SQUOT_ESC);
+    if (facts.has(T_JS_DQUOT_ESC)) content.add(T_JS_DQUOT_ESC);
     return closeAtom(content);
   }
   if (mode === 'substring') {
@@ -1601,18 +1750,22 @@ const ESCAPABLE_PUNCT = '&<>"\'`=/';
 // (a string of single characters) by trusted replacement text.
 //   replacements: string[]  the possible replacement texts
 //   global:       every occurrence is replaced (not just the first)
+//   literalRepl:  true when replacements are inserted verbatim (no `$&`/`$1`
+//                 substitution, e.g. manual `indexOf`/`substring` loops)
 // Pass `removed = null` for a pattern that is not "a set of single
 // characters": then nothing is known to be removed.
-function replaceFacts(facts, removed, replacements, global) {
+function replaceFacts(facts, removed, replacements, global, literalRepl) {
   facts = storedFacts(facts);
   const has = (t) => !!(facts && facts.has(t));
   const repls = Array.isArray(replacements) ? replacements : null;
   if (!repls) return null;
   // `$&`, `$1`, … re-insert matched (attacker-derived) text: nothing is
-  // known to be removed then.
+  // known to be removed then (unless replacements are inserted verbatim).
   let hasDollar = false;
-  for (let i = 0; i < repls.length; i++) {
-    if (repls[i].indexOf('$') !== -1) { removed = null; hasDollar = true; break; }
+  if (!literalRepl) {
+    for (let i = 0; i < repls.length; i++) {
+      if (repls[i].indexOf('$') !== -1) { removed = null; hasDollar = true; break; }
+    }
   }
   const replHas = (ch) => {
     for (let i = 0; i < repls.length; i++) if (repls[i].indexOf(ch) !== -1) return true;
@@ -1648,6 +1801,26 @@ function replaceFacts(facts, removed, replacements, global) {
   if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
   if (has(T_CSS_SAFE) && !hasDollar && repls.every(r => CSS_SAFE_VALUE_RE.test(r))) out.add(T_CSS_SAFE);
   if (has(T_JS_IDENT) && !hasDollar && repls.every(r => JS_IDENT_RE.test(r))) out.add(T_JS_IDENT);
+  // ECMA-262 §12.9.4 JS backslash/quote-escaping monoids:
+  if (!hasDollar && removed !== null && repls.length > 0) {
+    const remHasBs = removed.indexOf('\\') !== -1;
+    const bsSafeIn = has(T_JS_BS_EVEN) || has(charToken('\\'));
+    if (((global && remHasBs) || (!remHasBs && bsSafeIn)) && repls.every(strHasJsBsEven)) {
+      out.add(T_JS_BS_EVEN);
+    }
+    const remHasSq = removed.indexOf("'") !== -1;
+    if (((!remHasBs && bsSafeIn && (has(charToken("'")) || (global && remHasSq))) ||
+         (global && remHasBs && remHasSq)) &&
+        repls.every(r => strHasJsQuoteEsc(r, "'"))) {
+      out.add(T_JS_SQUOT_ESC);
+    }
+    const remHasDq = removed.indexOf('"') !== -1;
+    if (((!remHasBs && bsSafeIn && (has(charToken('"')) || (global && remHasDq))) ||
+         (global && remHasBs && remHasDq)) &&
+        repls.every(r => strHasJsQuoteEsc(r, '"'))) {
+      out.add(T_JS_DQUOT_ESC);
+    }
+  }
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
@@ -1768,7 +1941,19 @@ function backslashEscapeReplaceFacts(facts, patParsed, replStr) {
     }
     return true;
   };
+  const coversJsQuote = (q) => {
+    const qCp = q.charCodeAt(0);
+    if (prefixSet && (RX.csHas(prefixSet, 0x5C) || RX.csHas(prefixSet, qCp))) return false;
+    const bsOk = RX.csHas(escapedSet, 0x5C) || has(charToken('\\')) || has(T_JS_BS_EVEN);
+    const qOk = RX.csHas(escapedSet, qCp) || has(charToken(q));
+    return bsOk && qOk;
+  };
   const out = new Set();
+  if (RX.csSize(escapedSet) === 1 && RX.csHas(escapedSet, 0x5C) && !(prefixSet && RX.csHas(prefixSet, 0x5C))) {
+    out.add(T_JS_BS_EVEN);
+  }
+  if (coversJsQuote("'")) out.add(T_JS_SQUOT_ESC);
+  if (coversJsQuote('"')) out.add(T_JS_DQUOT_ESC);
   if (coversAll(SH_DQUOT_META_CHARS)) {
     out.add(T_SH_DQUOT_ESC);
   }
@@ -2050,7 +2235,8 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_IDENT_WS, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
   // URL automaton
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,

@@ -2222,6 +2222,27 @@ function refineStringNotContains(state, defs, strReg, needleVal) {
       facts.add('!str:' + sk);
     }
   }
+  if (needle.length === 1 && TF.CHAR_TOKENS.indexOf(needle) !== -1) {
+    if (!facts) facts = new Set();
+    facts.add(TF.charToken(needle));
+    // Only close with `T_ATOM` when no tainted variant is already a composite
+    // string carrying non-whole-string content tokens from an inner piece.
+    const vs = D.disjunctVariants(strVal);
+    let anyCompositeTainted = false;
+    for (let i = 0; i < vs.length; i++) {
+      const vv = vs[i];
+      if (vv && vv.labels && vv.labels.size > 0 && vv.sanitizedFor && !vv.sanitizedFor.has(TF.T_ATOM)) {
+        anyCompositeTainted = true;
+        break;
+      }
+    }
+    if (!anyCompositeTainted) {
+      const closed = TF.closeAtom(facts);
+      if (closed) facts = closed;
+    } else if (needle === '\\') {
+      facts.add(TF.T_JS_BS_EVEN);
+    }
+  }
   if (!facts) return state;
   return addGuardFacts(state, defs, strReg, facts);
 }

@@ -291,6 +291,7 @@ function isPrimitiveStringValue(v) {
     const vv = vs[i];
     if (!vv || vv.kind === D.V.BOTTOM) continue;
     if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+    if (vv.kind === D.V.STR_PATTERN) continue;
     if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
     if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
         vv.values.every(x => typeof x === 'string')) continue;
@@ -478,7 +479,194 @@ function narrowCharScannerOnExit(hdrBid, scMeta, state, isZeroIterExit, env) {
   return nextState;
 }
 
+function stringProtoIndexOfTampered(heap) {
+  if (!heap) return false;
+  const sp = D.overlayGet(heap, 'builtin:String.prototype');
+  if (!sp || !sp.fields) return false;
+  const methods = ['indexOf', 'substring', 'slice'];
+  for (let i = 0; i < methods.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(sp.fields, methods[i])) return true;
+  }
+  return false;
+}
+
+function narrowIndexOfReplaceOnExit(ioMeta, state, typeDB) {
+  if (!state || !state.regs) return state;
+  if (stringProtoIndexOfTampered(state.heap)) return state;
+  const srcV = D.getReg(state, ioMeta.srcReg);
+  if (!isPrimitiveStringValue(srcV)) return state;
+  const findV = D.getReg(state, ioMeta.findReg);
+  if (!findV || findV.kind !== D.V.CONCRETE || typeof findV.value !== 'string' ||
+      findV.value.length === 0 || TF.isLabelled(findV)) {
+    return state;
+  }
+  const replV = D.getReg(state, ioMeta.replReg);
+  if (!replV || TF.isLabelled(replV)) return state;
+  let repls = null;
+  if (replV.kind === D.V.CONCRETE && typeof replV.value === 'string') {
+    repls = [replV.value];
+  } else if (replV.kind === D.V.ONE_OF && Array.isArray(replV.values) && replV.values.length > 0 &&
+      replV.values.every(x => typeof x === 'string')) {
+    repls = replV.values;
+  }
+  if (!repls) return state;
+
+  const srcVars = D.disjunctVariants(srcV);
+  let anyTaintedSrc = false;
+  let allSrcAtom = true;
+  let commonSrcFacts = null;
+  let commonBroken = false;
+  for (let i = 0; i < srcVars.length; i++) {
+    const vv = srcVars[i];
+    if (!vv || vv.kind === D.V.BOTTOM) continue;
+    let vf = null;
+    if (TF.isLabelled(vv)) {
+      anyTaintedSrc = true;
+      vf = TF.factsOfValue(vv);
+      if (vf && !vf.has(TF.T_ATOM)) allSrcAtom = false;
+    } else {
+      vf = TF.wholeContentFactsOfUntainted(typeDB, vv);
+    }
+    if (!vf || vf.size === 0) {
+      commonSrcFacts = null;
+      commonBroken = true;
+    } else if (!commonBroken) {
+      if (commonSrcFacts === null) {
+        commonSrcFacts = new Set(vf);
+      } else {
+        for (const t of Array.from(commonSrcFacts)) {
+          if (!vf.has(t)) commonSrcFacts.delete(t);
+        }
+        if (commonSrcFacts.size === 0) {
+          commonSrcFacts = null;
+          commonBroken = true;
+        }
+      }
+    }
+  }
+  if (!anyTaintedSrc) return state;
+
+  const find = findV.value;
+  const removed = find.length === 1 ? find : null;
+  const resFacts = TF.replaceFacts(commonSrcFacts, removed, repls, true, true);
+
+  // Suffix `tail` starts either at index 0 or immediately after an occurrence of
+  // `find`, and satisfies `tail.indexOf(find) === -1`.
+  const tailSet = new Set();
+  const sub = commonSrcFacts ? TF.propagate('substring', commonSrcFacts) : null;
+  if (sub) {
+    for (const t of sub) tailSet.add(t);
+  }
+  if (find.length === 1 && TF.CHAR_TOKENS.indexOf(find) !== -1) {
+    tailSet.add(TF.charToken(find));
+  }
+  // Splitting immediately after a character `!== '\\'` never bisects a maximal
+  // run of backslashes, so `T_JS_BS_EVEN` is exact on every post-split suffix.
+  if (commonSrcFacts && commonSrcFacts.has(TF.T_JS_BS_EVEN) && find[find.length - 1] !== '\\') {
+    tailSet.add(TF.T_JS_BS_EVEN);
+  }
+  const SPECIAL_KEYS = ['__proto__', 'constructor', 'prototype'];
+  for (let si = 0; si < SPECIAL_KEYS.length; si++) {
+    const sk = SPECIAL_KEYS[si];
+    if (sk.indexOf(find) !== -1) {
+      tailSet.add('!sub:' + sk);
+      tailSet.add('!' + sk);
+      tailSet.add('!str:' + sk);
+    }
+  }
+  if (tailSet.has(TF.charToken('\\'))) tailSet.add(TF.T_JS_BS_EVEN);
+  if (tailSet.has(TF.T_JS_BS_EVEN)) {
+    if (tailSet.has(TF.charToken("'"))) tailSet.add(TF.T_JS_SQUOT_ESC);
+    if (tailSet.has(TF.charToken('"'))) tailSet.add(TF.T_JS_DQUOT_ESC);
+  }
+  const tailFacts = tailSet.size > 0
+    ? (allSrcAtom ? TF.closeAtom(tailSet) : D.freezeSet(tailSet))
+    : null;
+
+  const untaintedJsEscOf = (f) => {
+    if (!f || f.size === 0) return null;
+    const s = new Set();
+    if (f.has(TF.T_JS_BS_EVEN)) s.add(TF.T_JS_BS_EVEN);
+    if (f.has(TF.T_JS_SQUOT_ESC)) s.add(TF.T_JS_SQUOT_ESC);
+    if (f.has(TF.T_JS_DQUOT_ESC)) s.add(TF.T_JS_DQUOT_ESC);
+    return s.size > 0 ? D.freezeSet(s) : null;
+  };
+  let nextState = state;
+  if (resFacts && resFacts.size > 0) {
+    const curRes = D.getReg(nextState, ioMeta.resReg);
+    if (curRes && curRes.kind !== D.V.BOTTOM) {
+      const untaintedResEsc = untaintedJsEscOf(resFacts);
+      const updatedRes = D.disjunctMap(curRes, (vv) => {
+        if (!vv || vv.kind === D.V.BOTTOM) return vv;
+        if (TF.isLabelled(vv)) {
+          return D.withSanitizedFor(vv, TF.unionFacts(resFacts, vv.sanitizedFor));
+        }
+        if (untaintedResEsc && vv.kind === D.V.OPAQUE && vv.typeName === 'String') {
+          return D.withSanitizedFor(vv, TF.unionFacts(untaintedResEsc, vv.sanitizedFor));
+        }
+        return vv;
+      });
+      if (updatedRes !== curRes) nextState = D.setReg(nextState, ioMeta.resReg, updatedRes);
+    }
+  }
+  if (tailFacts && tailFacts.size > 0) {
+    const curCar = D.getReg(nextState, ioMeta.carrierReg);
+    if (curCar && curCar.kind !== D.V.BOTTOM) {
+      const updatedCar = ioMeta.mode === 'rem'
+        ? D.disjunctMap(curCar, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            if (TF.isLabelled(vv)) {
+              return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            }
+            if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') {
+              return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            }
+            return vv;
+          })
+        : D.disjunctMap(curCar, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            return D.withSanitizedFor(vv, vv.sanitizedFor ? TF.unionFacts(tailFacts, vv.sanitizedFor) : tailFacts);
+          });
+      if (updatedCar !== curCar) nextState = D.setReg(nextState, ioMeta.carrierReg, updatedCar);
+    }
+  }
+  return nextState;
+}
+
+function extractIndexOfTailFacts(carrierVal, mode) {
+  if (!carrierVal || carrierVal.kind === D.V.BOTTOM) return null;
+  const vs = D.disjunctVariants(carrierVal);
+  if (vs.length === 0) return null;
+  let common = null;
+  for (let i = 0; i < vs.length; i++) {
+    const vv = vs[i];
+    if (!vv || vv.kind === D.V.BOTTOM) continue;
+    let vf = null;
+    if (mode === 'pos') {
+      vf = vv.sanitizedFor;
+    } else if (TF.isLabelled(vv)) {
+      vf = TF.factsOfValue(vv);
+    } else if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') {
+      vf = TF.factsFromLiterals([vv.value]);
+    } else if (vv.kind === D.V.OPAQUE && vv.typeName === 'String' && vv.sanitizedFor) {
+      vf = vv.sanitizedFor;
+    }
+    if (!vf || vf.size === 0) return null;
+    if (common === null) {
+      common = new Set(vf);
+    } else {
+      for (const t of Array.from(common)) {
+        if (!vf.has(t)) common.delete(t);
+      }
+      if (common.size === 0) return null;
+    }
+  }
+  return common && common.size > 0 ? D.freezeSet(common) : null;
+}
+
 module.exports = {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
+  narrowIndexOfReplaceOnExit,
+  extractIndexOfTailFacts,
 };

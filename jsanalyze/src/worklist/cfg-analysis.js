@@ -1204,6 +1204,345 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  // General `indexOf` + `substring`/`slice` global-replace partition loop detector.
+  // Recognizes both canonical side-effect-free idioms:
+  //   * Mode A (`rem`-shrinking):
+  //       `let res = '', rem = src, [beg = 0];`
+  //       `while ((end = rem.indexOf(find)) > -1) {`
+  //       `  res += chunk + repl; rem = rem.substring(end + find.length[, rem.length]); [beg += end + find.length;]`
+  //       `}`
+  //       where `chunk` is `rem.substring/slice(0, end)` or `src.substring/slice(beg, beg + end)`.
+  //   * Mode B (`pos`-cursor):
+  //       `let res = '', pos = 0;`
+  //       `while ((idx = src.indexOf(find, pos)) !== -1) {`
+  //       `  res += src.substring/slice(pos, idx) + repl; pos = idx + find.length;`
+  //       `}`
+  // Strictly verifies single exit at `!(found)` (no `break` edges), loop-invariant
+  // `src`/`find`/`repl`, zero mutations/unknown calls inside the loop body, exact
+  // partition advancement `end + find.length`, and exact post-exit tail slices.
+  const indexOfReplaceLoops = new Map();      // hdrBid -> metadata
+  const indexOfReplaceTailSlices = new Map(); // instrId -> { hdrBid, carrierReg, mode }
+  {
+    const getConstNum = (r) => {
+      const d = defs.get(r);
+      if (!d) return null;
+      if (d.op === OP.CONST && typeof d.value === 'number') return d.value;
+      if (d.op === OP.UN_OP && d.operator === '-') {
+        const o = defs.get(d.operand);
+        if (o && o.op === OP.CONST && typeof o.value === 'number') return -o.value;
+      }
+      return null;
+    };
+    const isLenOf = (r, objReg) => {
+      const d = defs.get(r);
+      return !!(d && d.op === OP.GET_PROP && d.propName === 'length' && d.object === objReg);
+    };
+    const matchReg = (r, pat) => (typeof pat === 'function' ? pat(r) : r === pat);
+    const isPairSum = (r, a, b) => {
+      const d = defs.get(r);
+      if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return false;
+      return (matchReg(d.left, a) && matchReg(d.right, b)) ||
+             (matchReg(d.left, b) && matchReg(d.right, a));
+    };
+    const isTripleSum = (r, a, b, c) => {
+      const d = defs.get(r);
+      if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return false;
+      return (matchReg(d.left, a) && isPairSum(d.right, b, c)) ||
+             (matchReg(d.right, a) && isPairSum(d.left, b, c)) ||
+             (matchReg(d.left, b) && isPairSum(d.right, a, c)) ||
+             (matchReg(d.right, b) && isPairSum(d.left, a, c)) ||
+             (matchReg(d.left, c) && isPairSum(d.right, a, b)) ||
+             (matchReg(d.right, c) && isPairSum(d.left, a, b));
+    };
+    const hasSpread = (ins) => !!(ins.spreadAt != null || (ins.spreadIndices && ins.spreadIndices.length > 0));
+    const isSliceMethod = (m) => m === 'substring' || m === 'slice';
+
+    for (const [bid, bPreds] of backPreds) {
+      if (!bPreds || bPreds.size === 0 || charScannerLoops.has(bid)) continue;
+      const hdrBlk = cfg.blocks.get(bid);
+      const hTerm = hdrBlk && hdrBlk.terminator;
+      if (!hTerm || hTerm.op !== OP.BRANCH || hTerm.cond == null) continue;
+      const loopBlocks = loopBlocksOfHeader.get(bid);
+      if (!loopBlocks) continue;
+      if (!loopBlocks.has(hTerm.trueTarget) || loopBlocks.has(hTerm.falseTarget)) continue;
+      const exitBid = hTerm.falseTarget;
+      const exitBlk = cfg.blocks.get(exitBid);
+      if (!exitBlk || !Array.isArray(exitBlk.preds) || exitBlk.preds.length !== 1 ||
+          exitBlk.preds[0] !== bid) continue;
+
+      // Verify loop condition is `idxCall > -1` / `>= 0` / `!== -1` / `!= -1` (or flipped).
+      const condDef = defs.get(hTerm.cond);
+      if (!condDef || condDef.op !== OP.BIN_OP) continue;
+      let idxCallReg = null;
+      const cop = condDef.operator;
+      if ((cop === '>' && getConstNum(condDef.right) === -1) ||
+          (cop === '>=' && getConstNum(condDef.right) === 0) ||
+          ((cop === '!==' || cop === '!=') && getConstNum(condDef.right) === -1)) {
+        idxCallReg = condDef.left;
+      } else if ((cop === '<' && getConstNum(condDef.left) === -1) ||
+                 (cop === '<=' && getConstNum(condDef.left) === 0) ||
+                 ((cop === '!==' || cop === '!=') && getConstNum(condDef.left) === -1)) {
+        idxCallReg = condDef.right;
+      }
+      if (idxCallReg == null || regDefBlock.get(idxCallReg) !== bid) continue;
+      const idxCallDef = defs.get(idxCallReg);
+      if (!idxCallDef || idxCallDef.op !== OP.CALL || idxCallDef.methodName !== 'indexOf' ||
+          idxCallDef.thisArg == null || !Array.isArray(idxCallDef.args) || hasSpread(idxCallDef)) {
+        continue;
+      }
+
+      // Require every instruction inside `loopBlocks` to be side-effect-free string/index math.
+      let bodyPure = true;
+      for (const lb of loopBlocks) {
+        const lBlk = cfg.blocks.get(lb);
+        const insList = lBlk && lBlk.instructions;
+        if (!insList) continue;
+        for (let ii = 0; ii < insList.length; ii++) {
+          const ins = insList[ii];
+          const op = ins.op;
+          if (op === OP.PHI || op === OP.CONST || op === OP.COPY ||
+              op === OP.UN_OP || op === OP.BIN_OP) continue;
+          if (op === OP.GET_PROP &&
+              (ins.propName === 'indexOf' || ins.propName === 'substring' ||
+               ins.propName === 'slice' || ins.propName === 'length')) continue;
+          if (op === OP.CALL && !hasSpread(ins) &&
+              (ins.methodName === 'indexOf' || ins.methodName === 'substring' ||
+               ins.methodName === 'slice')) continue;
+          bodyPure = false;
+          break;
+        }
+        if (!bodyPure) break;
+      }
+      if (!bodyPure) continue;
+
+      const isLoopInv = (r) => r != null && !loopBlocks.has(regDefBlock.get(r));
+      const hdrPhiByDest = new Map();
+      for (let ii = 0; ii < hdrBlk.instructions.length; ii++) {
+        const ins = hdrBlk.instructions[ii];
+        if (ins.op === OP.PHI && ins.dest != null && Array.isArray(ins.incoming)) {
+          hdrPhiByDest.set(ins.dest, ins);
+        }
+      }
+
+      let mode = null;
+      let srcReg = null;
+      let findReg = null;
+      let remReg = null;
+      let begReg = null;
+      let posReg = null;
+
+      if (idxCallDef.args.length === 1) {
+        // Mode A (`rem`-shrinking): `end = rem.indexOf(find)`.
+        const candRem = idxCallDef.thisArg;
+        const candFind = idxCallDef.args[0];
+        const remPhi = hdrPhiByDest.get(candRem);
+        if (!remPhi || !isLoopInv(candFind)) continue;
+        const isFindLen = (r) => isLenOf(r, candFind);
+        let initSrc = null;
+        let remOk = true;
+        let sawFwd = false;
+        let sawBack = false;
+        for (let ii = 0; ii < remPhi.incoming.length; ii++) {
+          const inc = remPhi.incoming[ii];
+          if (bPreds.has(inc.pred)) {
+            sawBack = true;
+            const rd = defs.get(inc.value);
+            if (!rd || rd.op !== OP.CALL || !isSliceMethod(rd.methodName) ||
+                rd.thisArg !== candRem || !Array.isArray(rd.args) || hasSpread(rd) ||
+                rd.args.length < 1 || rd.args.length > 2 ||
+                !isPairSum(rd.args[0], idxCallReg, isFindLen) ||
+                (rd.args.length === 2 && !isLenOf(rd.args[1], candRem))) {
+              remOk = false;
+              break;
+            }
+          } else {
+            sawFwd = true;
+            if (!isLoopInv(inc.value)) { remOk = false; break; }
+            if (initSrc === null) initSrc = inc.value;
+            else if (initSrc !== inc.value) { remOk = false; break; }
+          }
+        }
+        if (!remOk || !sawFwd || !sawBack || initSrc == null) continue;
+        mode = 'rem';
+        srcReg = initSrc;
+        findReg = candFind;
+        remReg = candRem;
+        // Optional parallel cursor `beg` (init 0, step `beg + end + find.length`).
+        for (const [pDest, phi] of hdrPhiByDest) {
+          if (pDest === remReg) continue;
+          let bOk = true;
+          let bFwd = false;
+          let bBack = false;
+          for (let ii = 0; ii < phi.incoming.length; ii++) {
+            const inc = phi.incoming[ii];
+            if (bPreds.has(inc.pred)) {
+              bBack = true;
+              if (!isTripleSum(inc.value, pDest, idxCallReg, isFindLen)) { bOk = false; break; }
+            } else {
+              bFwd = true;
+              if (getConstNum(inc.value) !== 0) { bOk = false; break; }
+            }
+          }
+          if (bOk && bFwd && bBack) { begReg = pDest; break; }
+        }
+      } else if (idxCallDef.args.length === 2) {
+        // Mode B (`pos`-cursor): `idx = src.indexOf(find, pos)`.
+        const candSrc = idxCallDef.thisArg;
+        const candFind = idxCallDef.args[0];
+        const candPos = idxCallDef.args[1];
+        const posPhi = hdrPhiByDest.get(candPos);
+        if (!posPhi || !isLoopInv(candSrc) || !isLoopInv(candFind)) continue;
+        const isFindLen = (r) => isLenOf(r, candFind);
+        let pOk = true;
+        let sawFwd = false;
+        let sawBack = false;
+        for (let ii = 0; ii < posPhi.incoming.length; ii++) {
+          const inc = posPhi.incoming[ii];
+          if (bPreds.has(inc.pred)) {
+            sawBack = true;
+            if (!isPairSum(inc.value, idxCallReg, isFindLen)) { pOk = false; break; }
+          } else {
+            sawFwd = true;
+            if (getConstNum(inc.value) !== 0) { pOk = false; break; }
+          }
+        }
+        if (!pOk || !sawFwd || !sawBack) continue;
+        mode = 'pos';
+        srcReg = candSrc;
+        findReg = candFind;
+        posReg = candPos;
+      } else {
+        continue;
+      }
+
+      const isChunkCall = (r) => {
+        const d = defs.get(r);
+        if (!d || d.op !== OP.CALL || !isSliceMethod(d.methodName) ||
+            !Array.isArray(d.args) || d.args.length !== 2 || hasSpread(d)) {
+          return false;
+        }
+        if (mode === 'rem') {
+          if (d.thisArg === remReg && getConstNum(d.args[0]) === 0 && d.args[1] === idxCallReg) {
+            return true;
+          }
+          if (begReg != null && d.thisArg === srcReg &&
+              d.args[0] === begReg && isPairSum(d.args[1], begReg, idxCallReg)) {
+            return true;
+          }
+          return false;
+        }
+        return d.thisArg === srcReg && d.args[0] === posReg && d.args[1] === idxCallReg;
+      };
+      const extractStepRepl = (r, resDest) => {
+        const d = defs.get(r);
+        if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return null;
+        const ld = defs.get(d.left);
+        if (ld && ld.op === OP.BIN_OP && ld.operator === '+' &&
+            ld.left === resDest && isChunkCall(ld.right)) {
+          return d.right;
+        }
+        if (d.left === resDest) {
+          const rd = defs.get(d.right);
+          if (rd && rd.op === OP.BIN_OP && rd.operator === '+' && isChunkCall(rd.left)) {
+            return rd.right;
+          }
+        }
+        return null;
+      };
+
+      let matchedRes = null;
+      let matchedRepl = null;
+      for (const [pDest, phi] of hdrPhiByDest) {
+        if (pDest === remReg || pDest === begReg || pDest === posReg) continue;
+        let rOk = true;
+        let sawFwd = false;
+        let sawBack = false;
+        let candRepl = null;
+        for (let ii = 0; ii < phi.incoming.length; ii++) {
+          const inc = phi.incoming[ii];
+          if (bPreds.has(inc.pred)) {
+            sawBack = true;
+            const stepRepl = extractStepRepl(inc.value, pDest);
+            if (!stepRepl || !isLoopInv(stepRepl)) { rOk = false; break; }
+            if (candRepl === null) candRepl = stepRepl;
+            else if (candRepl !== stepRepl) { rOk = false; break; }
+          } else {
+            sawFwd = true;
+            const iv = defs.get(inc.value);
+            if (!(iv && iv.op === OP.CONST && iv.value === '')) { rOk = false; break; }
+          }
+        }
+        if (rOk && sawFwd && sawBack && candRepl != null) {
+          matchedRes = pDest;
+          matchedRepl = candRepl;
+          break;
+        }
+      }
+      if (matchedRes == null || matchedRepl == null) continue;
+
+      const carrierReg = mode === 'rem' ? remReg : posReg;
+      const meta = {
+        hdrBid: bid,
+        exitBid,
+        mode,
+        srcReg,
+        findReg,
+        replReg: matchedRepl,
+        resReg: matchedRes,
+        remReg,
+        begReg,
+        posReg,
+        carrierReg,
+      };
+      indexOfReplaceLoops.set(bid, meta);
+
+      // Keep loop-invariant inputs and carrier live at the loop header so
+      // `narrowIndexOfReplaceOnExit` always observes them on `bid -> exitBid`.
+      const hdrLive = liveAfterPhis.get(bid);
+      if (hdrLive) {
+        const nextHdrLive = new Set(hdrLive);
+        nextHdrLive.add(srcReg);
+        nextHdrLive.add(findReg);
+        nextHdrLive.add(matchedRepl);
+        nextHdrLive.add(carrierReg);
+        nextHdrLive.add(matchedRes);
+        liveAfterPhis.set(bid, nextHdrLive);
+      }
+
+      // Locate post-exit tail slices `src.substring/slice(tailStart[, src.length])`.
+      const isTailStart = (r) => {
+        if (mode === 'pos') return r === posReg;
+        if (begReg != null && r === begReg) return true;
+        const d = defs.get(r);
+        return !!(d && d.op === OP.BIN_OP && d.operator === '-' &&
+          isLenOf(d.left, srcReg) && isLenOf(d.right, remReg));
+      };
+      const postVisited = new Set();
+      const postWork = [exitBid];
+      while (postWork.length > 0) {
+        const pb = postWork.pop();
+        if (postVisited.has(pb) || loopBlocks.has(pb)) continue;
+        postVisited.add(pb);
+        const pBlk = cfg.blocks.get(pb);
+        if (!pBlk) continue;
+        if (pBlk.instructions) {
+          for (let ii = 0; ii < pBlk.instructions.length; ii++) {
+            const ins = pBlk.instructions[ii];
+            if (ins && ins.op === OP.CALL && ins.thisArg === srcReg &&
+                isSliceMethod(ins.methodName) && !hasSpread(ins) &&
+                Array.isArray(ins.args) && ins.args.length >= 1 && ins.args.length <= 2 &&
+                isTailStart(ins.args[0]) &&
+                (ins.args.length === 1 || isLenOf(ins.args[1], srcReg))) {
+              indexOfReplaceTailSlices.set(ins._id, { hdrBid: bid, carrierReg, mode });
+            }
+          }
+        }
+        if (pBlk.succs) {
+          for (let si = 0; si < pBlk.succs.length; si++) postWork.push(pBlk.succs[si]);
+        }
+      }
+    }
+  }
   // Identify pure latch blocks: Phi-only (or empty) blocks whose unconditional
   // jump chain leads directly into a loop back-edge `cur -> hdr`. At runtime,
   // whenever `hdr` is not executing an exact finite `for-in`/`exactArrLoop` step,
@@ -1350,6 +1689,8 @@ function getFnCfgAnalysis(fn, cfg) {
     charScannerTailSlices,
     charScannerEdgeMap,
     charScannerMatchBlocks,
+    indexOfReplaceLoops,
+    indexOfReplaceTailSlices,
     pureBackEdgeLatches,
     singleUseReadRegs,
     allLoopBlocks,

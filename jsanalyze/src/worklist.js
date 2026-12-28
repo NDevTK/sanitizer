@@ -147,6 +147,8 @@ const { collectFunctionExitSummary } = require('./worklist/exit-summary.js');
 const {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
+  narrowIndexOfReplaceOnExit,
+  extractIndexOfTailFacts,
 } = require('./worklist/loop-exit-narrow.js');
 const {
   hasLabels,
@@ -1338,6 +1340,7 @@ class WorklistSession {
       universalArrGuardLoops,
       charScannerLoops,
       charScannerEdgeMap,
+      indexOfReplaceLoops,
       pureBackEdgeLatches,
       allLoopBlocks,
       loopBlocksOfHeader,
@@ -1448,6 +1451,12 @@ class WorklistSession {
           charScannerInitAccs: this.charScannerInitAccs,
           charScannerFlushRepls: this.charScannerFlushRepls,
         });
+      }
+    }
+    if (fromBlock != null && indexOfReplaceLoops.size > 0 && indexOfReplaceLoops.has(fromBlock)) {
+      const ioMeta = indexOfReplaceLoops.get(fromBlock);
+      if (blockId === ioMeta.exitBid) {
+        baked = narrowIndexOfReplaceOnExit(ioMeta, baked, typeDB);
       }
     }
     if (baked.dynIdx) {
@@ -2057,7 +2066,7 @@ class WorklistSession {
       inExactShrinkBody || (bodyConcreteStep != null) || (exactConcreteStep != null));
     const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
     const blkLiveRegs = liveAfterPhis.get(blockId);
-    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs &&
+    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && indexOfReplaceLoops.size === 0 && stamped.regs &&
         (isJoinOrHeader || D.overlaySize(stamped.regs) > (blkLiveRegs ? blkLiveRegs.size : 0) * 2 + 16)) {
       let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
       if (!baseKeep) {
@@ -2542,6 +2551,35 @@ class WorklistSession {
           const updated = D.disjunctMap(resV, (vv) => {
             if (!vv || !TF.isLabelled(vv)) return vv;
             return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+          });
+          if (updated !== resV) out = D.setReg(out, instr.dest, updated);
+        }
+      }
+    }
+    if (cfgInfo.indexOfReplaceTailSlices.size > 0 && instr.dest != null && cfgInfo.indexOfReplaceTailSlices.has(instr._id)) {
+      const tailInfo = cfgInfo.indexOfReplaceTailSlices.get(instr._id);
+      const curCar = D.getReg(out, tailInfo.carrierReg);
+      const tailFacts = extractIndexOfTailFacts(curCar, tailInfo.mode);
+      if (tailFacts && tailFacts.size > 0) {
+        const resV = D.getReg(out, instr.dest);
+        if (resV && resV.kind !== D.V.BOTTOM) {
+          let untaintedEsc = null;
+          if (tailFacts.has(TF.T_JS_BS_EVEN) || tailFacts.has(TF.T_JS_SQUOT_ESC) || tailFacts.has(TF.T_JS_DQUOT_ESC)) {
+            const es = new Set();
+            if (tailFacts.has(TF.T_JS_BS_EVEN)) es.add(TF.T_JS_BS_EVEN);
+            if (tailFacts.has(TF.T_JS_SQUOT_ESC)) es.add(TF.T_JS_SQUOT_ESC);
+            if (tailFacts.has(TF.T_JS_DQUOT_ESC)) es.add(TF.T_JS_DQUOT_ESC);
+            untaintedEsc = D.freezeSet(es);
+          }
+          const updated = D.disjunctMap(resV, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            if (TF.isLabelled(vv)) {
+              return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            }
+            if (untaintedEsc && vv.kind === D.V.OPAQUE && vv.typeName === 'String') {
+              return D.withSanitizedFor(vv, TF.unionFacts(untaintedEsc, vv.sanitizedFor));
+            }
+            return vv;
           });
           if (updated !== resV) out = D.setReg(out, instr.dest, updated);
         }

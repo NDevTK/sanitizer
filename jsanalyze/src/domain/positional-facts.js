@@ -60,6 +60,15 @@ const CSS_SAFE_VALUE_RE = /^[A-Za-z0-9_#.,%+\- ]*$/;
 const T_JS_IDENT = 'js-ident';
 const JS_IDENT_RE = /^[A-Za-z0-9_$]*$/;
 const J_BIND = 'J:bind';
+// ECMA-262 §12.9.4 JS string-literal backslash/quote-escaping monoids and
+// lexical quote-state prefix (`J:st:<0|1|2>`):
+//   * `js-bs-even`: every maximal run of `\` has even length (closed under concat).
+//   * `js-squot-esc`: string tokenizes over `((Σ \ {\, '}) | \c)*` — safe inside `'...'`.
+//   * `js-dquot-esc`: symmetric fact for `"..."`.
+const T_JS_BS_EVEN = 'js-bs-even';
+const T_JS_SQUOT_ESC = 'js-squot-esc';
+const T_JS_DQUOT_ESC = 'js-dquot-esc';
+const J_PREFIX = 'J:st:';
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -933,7 +942,11 @@ function litSummary(db, text) {
     if (text.indexOf(WHOLE_HTML_DELIMS[wi]) === -1) wholeMask |= (1 << wi);
   }
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes, wholeMask });
+  const js = scanJsCodeLiteral(text, 0);
+  const jsEscMask = (strHasJsBsEven(text) ? 1 : 0) |
+    (strHasJsQuoteEsc(text, "'") ? 2 : 0) |
+    (strHasJsQuoteEsc(text, '"') ? 4 : 0);
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, js, jsEscMask, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes, wholeMask });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -941,8 +954,13 @@ function litSummary(db, text) {
 
 function summaryFromTokens(set) {
   const hTok = findPrefixed(set, H_PREFIX);
-  if (hTok === null) return null;
+  const jsEscMask = (set.has(T_JS_BS_EVEN) ? 1 : 0) |
+    (set.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+    (set.has(T_JS_DQUOT_ESC) ? 4 : 0);
+  if (hTok === null && jsEscMask === 0) return null;
   const uTok = findPrefixed(set, U_PREFIX);
+  const jTok = findPrefixed(set, J_PREFIX);
+  const js = (jTok === '0' || jTok === '1' || jTok === '2') ? (jTok.charCodeAt(0) - 48) : -1;
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) if (set.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
   let wholeMask = 0;
@@ -951,9 +969,11 @@ function summaryFromTokens(set) {
   }
   return {
     built: true,
-    h: htmlDe(hTok),
+    h: hTok !== null ? htmlDe(hTok) : HTML_UNKNOWN,
     u: uTok !== null ? uTok : 'B',
     uAscii: set.has(U_ASCII),
+    js,
+    jsEscMask,
     content,
     simple: false,
     noDocNamed: set.has(H_NO_DOC_NAMED),
@@ -985,6 +1005,9 @@ function mergeSummaries(x, y) {
   const yh = y.built ? htmlSer(y.h) : 'data';
   const xu = x.built ? x.u : '0';
   const yu = y.built ? y.u : '0';
+  const xj = (x.built && x.js != null) ? x.js : -1;
+  const yj = (y.built && y.js != null) ? y.js : -1;
+  const jsEscMask = (x.built && y.built) ? ((x.jsEscMask || 0) & (y.jsEscMask || 0)) : 0;
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
     const t = TRUSTED_CONTENT[i];
@@ -1005,6 +1028,8 @@ function mergeSummaries(x, y) {
     h: mergedH,
     u: xu === yu ? xu : 'B',
     uAscii: xu === yu && !!(x.built && x.uAscii) && !!(y.built && y.uAscii),
+    js: (xj >= 0 && xj === yj) ? xj : -1,
+    jsEscMask,
     content,
     simple: false,
     noDocNamed: !!(x.built && x.noDocNamed && y.built && y.noDocNamed &&
@@ -1020,7 +1045,7 @@ function mergeSummaries(x, y) {
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && !(s.wholeMask) && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && !(s.wholeMask) && !(s.jsEscMask) && (s.js == null || s.js < 0) && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -1074,6 +1099,14 @@ function summaryTokens(s) {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
   }
+  if (s.js === 0 || s.js === 1 || s.js === 2) {
+    out.add(J_PREFIX + s.js);
+  }
+  if (s.jsEscMask) {
+    if (s.jsEscMask & 1) out.add(T_JS_BS_EVEN);
+    if (s.jsEscMask & 2) out.add(T_JS_SQUOT_ESC);
+    if (s.jsEscMask & 4) out.add(T_JS_DQUOT_ESC);
+  }
   return freezeSet(out);
 }
 
@@ -1120,6 +1153,35 @@ function isUntaintedScalarVal(v) {
   return false;
 }
 
+function untaintedJsState(val, summary) {
+  if (summary && summary.built) {
+    return (summary.js === 0 || summary.js === 1 || summary.js === 2) ? String(summary.js) : null;
+  }
+  if (!val) return null;
+  if (val.kind === V.CONCRETE && val.value === '') return '0';
+  if (isUntaintedScalarVal(val) && !(val.kind === V.CONCRETE && typeof val.value === 'string') &&
+      !(val.kind === V.ONE_OF && Array.isArray(val.values) && val.values.some(x => typeof x === 'string'))) {
+    return '0';
+  }
+  return null;
+}
+
+function untaintedJsEscMask(val, summary) {
+  if (summary && summary.built) return summary.jsEscMask || 0;
+  if (!val) return 0;
+  if (val.kind === V.CONCRETE && val.value === '') return 7;
+  if (isUntaintedScalarVal(val) && !(val.kind === V.CONCRETE && typeof val.value === 'string') &&
+      !(val.kind === V.ONE_OF && Array.isArray(val.values) && val.values.some(x => typeof x === 'string'))) {
+    return 7;
+  }
+  if (val.sanitizedFor) {
+    return (val.sanitizedFor.has(T_JS_BS_EVEN) ? 1 : 0) |
+      (val.sanitizedFor.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+      (val.sanitizedFor.has(T_JS_DQUOT_ESC) ? 4 : 0);
+  }
+  return 0;
+}
+
 // Imported directly by `domain/product.js`: computes the
 // `sanitizedFor` of the merge of `a` and `b`, given `base`, the
 // domain's own merge of the taint facts.
@@ -1147,6 +1209,10 @@ function mergePositional(a, b, base, dbArg) {
   if (!base) return base;
   const hTok = findPrefixed(base, H_PREFIX);
   const uTok = findPrefixed(base, U_PREFIX);
+  const jTok = findPrefixed(base, J_PREFIX);
+  const baseJsEscMask = (base.has(T_JS_BS_EVEN) ? 1 : 0) |
+    (base.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+    (base.has(T_JS_DQUOT_ESC) ? 4 : 0);
   const hasUAscii = base.has(U_ASCII);
   const hasCssSafeHoles = base.has(C_CSS_SAFE_HOLES);
   const hasNoCssRes = base.has(C_NO_CSS_RES);
@@ -1154,13 +1220,17 @@ function mergePositional(a, b, base, dbArg) {
   for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
     if (base.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) baseWholeMask |= (1 << wi);
   }
-  if (hTok === null && uTok === null && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes && baseWholeMask === 0) return base;
+  if (hTok === null && uTok === null && jTok === null && baseJsEscMask === 0 && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes && baseWholeMask === 0) return base;
   const untaintedVal = la ? b : a;
   const s = trustedSummary(db, untaintedVal);
   const sh = s.built ? htmlSer(s.h) : 'data';
   const su = s.built ? s.u : '0';
+  const sj = jTok !== null ? untaintedJsState(untaintedVal, s) : null;
+  const sJsEscMask = baseJsEscMask !== 0 ? untaintedJsEscMask(untaintedVal, s) : 0;
+  const dropJsEscMask = baseJsEscMask & ~sJsEscMask;
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
+  const dropJ = jTok !== null && jTok !== sj;
   const dropUAscii = hasUAscii && (dropU || !s.built || !s.uAscii);
   const untaintedScalar = !s.built && isUntaintedScalarVal(untaintedVal);
   const dropCssSafeHoles = hasCssSafeHoles && !((s.built && s.cssSafeHoles) || untaintedScalar);
@@ -1178,10 +1248,14 @@ function mergePositional(a, b, base, dbArg) {
       if (!ok) dropWholeMask |= bit;
     }
   }
-  if (!dropH && !dropU && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes && dropWholeMask === 0) return base;
+  if (!dropH && !dropU && !dropJ && dropJsEscMask === 0 && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes && dropWholeMask === 0) return base;
   const out = new Set(base);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
+  if (dropJ) out.delete(J_PREFIX + jTok);
+  if (dropJsEscMask & 1) out.delete(T_JS_BS_EVEN);
+  if (dropJsEscMask & 2) out.delete(T_JS_SQUOT_ESC);
+  if (dropJsEscMask & 4) out.delete(T_JS_DQUOT_ESC);
   if (dropUAscii) out.delete(U_ASCII);
   if (dropCssSafeHoles) out.delete(C_CSS_SAFE_HOLES);
   if (dropNoCssRes) out.delete(C_NO_CSS_RES);
@@ -1203,14 +1277,18 @@ function leqPositional(a, b, dbArg) {
   const bs = b.sanitizedFor || null;
   const bH = bs ? findPrefixed(bs, H_PREFIX) : null;
   const bU = bs ? findPrefixed(bs, U_PREFIX) : null;
+  const bJ = bs ? findPrefixed(bs, J_PREFIX) : null;
+  const bJsEscMask = bs
+    ? ((bs.has(T_JS_BS_EVEN) ? 1 : 0) | (bs.has(T_JS_SQUOT_ESC) ? 2 : 0) | (bs.has(T_JS_DQUOT_ESC) ? 4 : 0))
+    : 0;
   let bWholeMask = 0;
   if (bs) {
     for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
       if (bs.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) bWholeMask |= (1 << wi);
     }
   }
-  const bUnknownValue = !isLabelled(b) && bH === null && (b.kind === V.OPAQUE || b.kind === V.TOP);
-  if (bH === null && bU === null && bWholeMask === 0 && !bUnknownValue) return true;
+  const bUnknownValue = !isLabelled(b) && bH === null && bJsEscMask === 0 && (b.kind === V.OPAQUE || b.kind === V.TOP);
+  if (bH === null && bU === null && bJ === null && bJsEscMask === 0 && bWholeMask === 0 && !bUnknownValue) return true;
   if (!a.sanitizedFor && !carriesText(a)) {
     if (bUnknownValue) return true;
   }
@@ -1220,6 +1298,8 @@ function leqPositional(a, b, dbArg) {
   const su = s.built ? s.u : '0';
   if (bH !== null && !htmlStateLeq(sh, bH)) return false;
   if (bU !== null && bU !== su) return false;
+  if (bJ !== null && bJ !== untaintedJsState(a, s)) return false;
+  if (bJsEscMask !== 0 && (bJsEscMask & ~untaintedJsEscMask(a, s)) !== 0) return false;
   if (bWholeMask !== 0) {
     const sWhole = s.built ? (s.wholeMask || 0) : 0;
     const untaintedScalar = !s.built && isUntaintedScalarVal(a);
@@ -1498,6 +1578,82 @@ function startsWithJsBindingDeclTail(text) {
   return typeof text === 'string' && JS_BIND_TAIL_RE.test(text);
 }
 
+// True iff every maximal run of `\` in `s` has even length (`((Σ \ {\}) | \\)*`).
+function strHasJsBsEven(s) {
+  if (typeof s !== 'string') return false;
+  let run = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') run++;
+    else { if (run & 1) return false; run = 0; }
+  }
+  return (run & 1) === 0;
+}
+
+// True iff `s` tokenizes over `((Σ \ {\, q}) | \c)*`, so every quote `q` is
+// preceded by an odd run of `\` and any trailing `\` run is even (safe inside
+// a JS string literal delimited by `q`).
+function strHasJsQuoteEsc(s, q) {
+  if (typeof s !== 'string') return false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      if (i + 1 >= s.length) return false;
+      i++;
+    } else if (ch === q) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ECMA-262 §12.9.4 conservative JS lexical scanner over trusted literal text.
+// `startMode`: 0=normal code, 1=inside `'...'`, 2=inside `"..."`.
+// Returns the resulting mode (`0`, `1`, or `2`), or `-1` conservatively on any
+// ambiguous or open construct (template literal `` ` ``, standalone `/` that
+// could start a RegExp literal, unescaped `\` in normal mode, trailing unpaired
+// `\` or unescaped LF/CR inside a string literal, or unterminated comment).
+function scanJsCodeLiteral(text, startMode) {
+  if (typeof text !== 'string' || (startMode !== 0 && startMode !== 1 && startMode !== 2)) return -1;
+  let mode = startMode; // 0=normal, 1=squot, 2=dquot, 4=lineComment, 5=blockComment
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const ch = text[i];
+    if (mode === 0) {
+      if (ch === "'") mode = 1;
+      else if (ch === '"') mode = 2;
+      else if (ch === '`' || ch === '\\') return -1;
+      else if (ch === '/') {
+        if (i + 1 < n && text[i + 1] === '/') { mode = 4; i++; }
+        else if (i + 1 < n && text[i + 1] === '*') { mode = 5; i++; }
+        else return -1;
+      }
+    } else if (mode === 1) {
+      if (ch === '\\') {
+        if (i + 1 >= n) return -1;
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        return -1;
+      } else if (ch === "'") {
+        mode = 0;
+      }
+    } else if (mode === 2) {
+      if (ch === '\\') {
+        if (i + 1 >= n) return -1;
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        return -1;
+      } else if (ch === '"') {
+        mode = 0;
+      }
+    } else if (mode === 4) {
+      if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') mode = 0;
+    } else if (mode === 5) {
+      if (ch === '*' && i + 1 < n && text[i + 1] === '/') { mode = 0; i++; }
+    }
+  }
+  return (mode === 0 || mode === 1 || mode === 2) ? mode : -1;
+}
+
 // POSIX /bin/sh (§2.2, §2.3) lexical scanner over a trusted concrete command
 // fragment. Returns `{ mode, sawWord, endedInSpace }` (mode 0=unquoted,
 // 1=single-quoted, 2=double-quoted), or `null` if the fragment contains
@@ -1598,7 +1754,8 @@ module.exports = Object.freeze({
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
-  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -1606,6 +1763,7 @@ module.exports = Object.freeze({
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
   attrClass, valueClassFor, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
+  strHasJsBsEven, strHasJsQuoteEsc, scanJsCodeLiteral,
   isTrustedShellCmdPrefix, splitShellCmdOpenQuote, classifyShellTailLiteral,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,

@@ -62,12 +62,20 @@ const tests = [
           label + ' concrete JS must parse and call alert(1): ' + concrete);
       }
 
-      // Proper backslash-before-quote escaper must short-circuit via JS context oracle.
-      const { poc: safePoc } = await singlePoc(
-        `const h = location.hash.slice(1).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"'); eval('var s = "' + h + '";');`
+      // Proper backslash-before-quote escaper is statically proved inert (0 flows).
+      const safeTrace = await analyze(
+        `const h = location.hash.slice(1).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"'); eval('var s = "' + h + '";');`,
+        { z3: false }
       );
-      assertEqual(safePoc.verdict, 'unsolvable', 'proper \\\\ then " escaper has no executing PoC');
-      assertEqual(safePoc.attempt, null, 'JS context oracle must short-circuit before Z3 attempts');
+      assertEqual(safeTrace.taintFlows.length, 0, 'proper \\\\ then " escaper is statically proved inert (0 flows)');
+
+      // Template-literal backtick/dollar stripper is conservatively flagged statically
+      // and proven unsolvable by the JS context oracle.
+      const { poc: safePoc } = await singlePoc(
+        'const h = location.hash.slice(1).replace(/`/g, "").replace(/\\$/g, ""); eval("var s = `" + h + "`;");'
+      );
+      assertEqual(safePoc.verdict, 'unsolvable', 'template-literal stripper has no executing PoC');
+      assertEqual(safePoc.attempt, null, 'JS context oracle must reject all breakout attempts');
       assertEqual(safePoc.witness, null, 'unsolvable JS escaper must carry no witness');
       assert(/JS context oracle/.test(safePoc.note), 'note must cite JS context oracle: ' + safePoc.note);
     },
@@ -255,14 +263,14 @@ const tests = [
 
       const res = await sandbox.__runAllConsumers(presets['eval-and-svg'].files);
       assert(!res.partial, 'eval-and-svg preset completes without partial warnings');
-      // Expect 4 findings: 3 eval calls (2 synthesised + 1 unsolvable proper escaper) + 1 URL.hostname bypass.
-      // Safe Object.hasOwn/ALLOWED[raw]/startsWith("https://") must produce 0 findings!
-      assertEqual(res.taint.findings.length, 4,
-        'eval-and-svg should find exactly 4 flows (got ' + res.taint.findings.length + ')');
+      // Expect 3 real exploitable findings: 2 vulnerable eval calls (dquote-breakout +
+      // dquote-bs-bypass) + 1 URL.hostname bypass. Proper \\ then " escaper, Object.hasOwn,
+      // ALLOWED[raw], and startsWith("https://") all produce 0 findings!
+      assertEqual(res.taint.findings.length, 3,
+        'eval-and-svg should find exactly 3 flows (got ' + res.taint.findings.length + ')');
       const attempts = res.taint.findings.map(f => f.poc && (f.poc.attempt || f.poc.verdict));
       assert(attempts.includes('dquote-breakout'), 'includes dquote-breakout: ' + JSON.stringify(attempts));
       assert(attempts.includes('dquote-bs-bypass'), 'includes dquote-bs-bypass: ' + JSON.stringify(attempts));
-      assert(attempts.includes('unsolvable'), 'includes unsolvable proper escaper: ' + JSON.stringify(attempts));
       assert(attempts.includes('javascript-url-authority'), 'includes javascript-url-authority bypass: ' + JSON.stringify(attempts));
       assert(res.convertedFiles['eval-demo.js'] &&
         res.convertedFiles['eval-demo.js'].includes('createElementNS("http://www.w3.org/2000/svg", "svg")') &&

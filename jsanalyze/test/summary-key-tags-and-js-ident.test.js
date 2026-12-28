@@ -123,7 +123,7 @@ const tests = [
         ['inside unclosed string literal', `
           const name = process.argv[2];
           if (!/^[a-zA-Z_$][0-9a-zA-Z_$]*$/.test(name)) throw new Error('bad');
-          new Function("'hello; var " + name + " = 1;'");
+          new Function("'hello; var " + name + " = 1;");
         `],
         ['inside block comment', `
           const name = process.argv[2];

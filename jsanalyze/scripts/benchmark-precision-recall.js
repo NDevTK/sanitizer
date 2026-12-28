@@ -3565,6 +3565,56 @@ const CORPUS_CASES = [
       return hit ? null : 'expected command sink flow when attacker controls position-0 command name';
     },
   },
+  // 50. Node CJS json-ptr 2.0.0 vs 2.1.0 — CVE-2021-23820 (unescaped single quote in compilePointerDereference new Function body)
+  {
+    id: 'cve-node-json-ptr-2.0.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'json-ptr',
+    pkgJson: { name: 'json-ptr', version: '2.0.0', main: 'index.js' },
+    pkgFiles: {
+      'index.js': 'cve-ab/json-ptr-2.0.0.js',
+      'pointer.js': 'cve-ab/json-ptr-2.0.0-pointer.js',
+      'types.js': 'cve-ab/json-ptr-2.0.0-types.js',
+      'util.js': 'cve-ab/json-ptr-2.0.0-util.js',
+    },
+    deps: { tslib: 'cve-ab/tslib-1.14.1.js' },
+    appJs: 'const { JsonPointer } = require("json-ptr"); const data = { a: 1 }; JsonPointer.get(data, process.argv[2]);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'node_modules/json-ptr/util.js'
+      );
+      return hit ? null : 'expected code sink flow in json-ptr 2.0.0 util.js (CVE-2021-23820)';
+    },
+  },
+  {
+    id: 'cve-node-json-ptr-2.1.0-patch',
+    mode: 'node-cjs',
+    pkgName: 'json-ptr',
+    pkgJson: { name: 'json-ptr', version: '2.1.0', main: 'index.js' },
+    pkgFiles: {
+      'index.js': 'cve-ab/json-ptr-2.1.0.js',
+      'pointer.js': 'cve-ab/json-ptr-2.1.0-pointer.js',
+      'types.js': 'cve-ab/json-ptr-2.1.0-types.js',
+      'util.js': 'cve-ab/json-ptr-2.1.0-util.js',
+    },
+    deps: { tslib: 'cve-ab/tslib-1.14.1.js' },
+    appJs: 'const { JsonPointer } = require("json-ptr"); const data = { a: 1 }; JsonPointer.get(data, process.argv[2]);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/json-ptr/util.js' &&
+        c.callee && c.callee.calleeName === 'Function'
+      );
+      return hit ? null : 'json-ptr 2.1.0 did not reach new Function in compilePointerDereference (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -4950,6 +5000,53 @@ const CORPUS_ORACLE_PAIRS = [
       }
       if (p.status !== 0 || p.stderr !== '' || p.stdout !== payload) {
         return 'shell-quote 1.7.3 did not escape backtick payload cleanly in /bin/sh: ' + JSON.stringify(p);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-json-ptr',
+    bundles: [
+      'cve-ab/json-ptr-2.0.0.js', 'cve-ab/json-ptr-2.0.0-pointer.js',
+      'cve-ab/json-ptr-2.0.0-types.js', 'cve-ab/json-ptr-2.0.0-util.js',
+      'cve-ab/json-ptr-2.1.0.js', 'cve-ab/json-ptr-2.1.0-pointer.js',
+      'cve-ab/json-ptr-2.1.0-types.js', 'cve-ab/json-ptr-2.1.0-util.js',
+      'cve-ab/tslib-1.14.1.js',
+    ],
+    run(cacheDir) {
+      const payload = "/']),(globalThis.__jsonPtrPwn='PWNED'),({}['";
+      const tslib = fs.readFileSync(path.join(cacheDir, 'cve-ab/tslib-1.14.1.js'), 'utf8');
+      const runVer = (ver) => {
+        const ctx = vm.createContext({ console });
+        const modules = {
+          tslib,
+          './types': fs.readFileSync(path.join(cacheDir, `cve-ab/json-ptr-${ver}-types.js`), 'utf8'),
+          './util': fs.readFileSync(path.join(cacheDir, `cve-ab/json-ptr-${ver}-util.js`), 'utf8'),
+          './pointer': fs.readFileSync(path.join(cacheDir, `cve-ab/json-ptr-${ver}-pointer.js`), 'utf8'),
+          'json-ptr': fs.readFileSync(path.join(cacheDir, `cve-ab/json-ptr-${ver}.js`), 'utf8'),
+        };
+        return vm.runInContext(`
+          const srcs = ${JSON.stringify(modules)};
+          const cache = Object.create(null);
+          function req(id) {
+            if (cache[id]) return cache[id].exports;
+            const m = { exports: {} };
+            cache[id] = m;
+            new Function('require', 'module', 'exports', srcs[id])(req, m, m.exports);
+            return m.exports;
+          }
+          const { JsonPointer } = req('json-ptr');
+          JsonPointer.get({ a: 1 }, ${JSON.stringify(payload)});
+          globalThis.__jsonPtrPwn || null;
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer('2.0.0');
+      const p = runVer('2.1.0');
+      if (v !== 'PWNED') {
+        return 'json-ptr 2.0.0 did not execute injected code in compilePointerDereference: ' + JSON.stringify(v);
+      }
+      if (p !== null) {
+        return 'json-ptr 2.1.0 unexpectedly executed injected code in V8: ' + JSON.stringify(p);
       }
       return null;
     },

@@ -21776,7 +21776,8 @@ const {
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
-  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -21784,6 +21785,7 @@ const {
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
   attrClass, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
+  strHasJsBsEven, strHasJsQuoteEsc, scanJsCodeLiteral,
   isTrustedShellCmdPrefix, splitShellCmdOpenQuote, classifyShellTailLiteral,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
@@ -21823,6 +21825,7 @@ function closeAtom(tokens) {
     for (let i = 0; i < CHAR_TOKENS.length; i++) set.add(charToken(CHAR_TOKENS[i]));
     set.add(T_WS);
     set.add(C_CODE);
+    set.add(J_PREFIX + '0');
     set.add(C_CODE_PARAM);
     set.add(C_CSS);
     set.add(C_CSS_SAFE_HOLES);
@@ -21831,9 +21834,17 @@ function closeAtom(tokens) {
     set.add(C_COMMAND);
     set.add(T_SH_DQUOT_ESC);
     set.add(T_SH_WORD);
+    set.add(T_JS_BS_EVEN);
+    set.add(T_JS_SQUOT_ESC);
+    set.add(T_JS_DQUOT_ESC);
   }
   if (set.has(T_IDENT_WS)) {
     set.add(C_CODE_PARAM);
+  }
+  if (set.has(T_JS_IDENT)) {
+    set.add(T_JS_BS_EVEN);
+    set.add(T_JS_SQUOT_ESC);
+    set.add(T_JS_DQUOT_ESC);
   }
   if (set.has(T_PATH_SEG)) {
     set.add(C_PATH);
@@ -21843,6 +21854,16 @@ function closeAtom(tokens) {
     set.add(C_PATH);
     set.add(T_SH_DQUOT_ESC);
     set.add(T_SH_WORD);
+    set.add(T_JS_BS_EVEN);
+    set.add(T_JS_SQUOT_ESC);
+    set.add(T_JS_DQUOT_ESC);
+  }
+  if (set.has(charToken('\\'))) {
+    set.add(T_JS_BS_EVEN);
+  }
+  if (set.has(T_JS_BS_EVEN)) {
+    if (set.has(charToken("'"))) set.add(T_JS_SQUOT_ESC);
+    if (set.has(charToken('"'))) set.add(T_JS_DQUOT_ESC);
   }
   if (set.has(T_CSS_SAFE)) {
     set.add(C_CSS);
@@ -21903,6 +21924,9 @@ function factsFromLiterals(literals) {
   let allNum = true;
   let allIdentWs = true;
   let allJsIdent = true;
+  let allJsBsEven = true;
+  let allJsSquotEsc = true;
+  let allJsDquotEsc = true;
   let allPathSeg = true;
   let allShellSafe = true;
   let allCssSafe = true;
@@ -21923,6 +21947,9 @@ function factsFromLiterals(literals) {
     }
     if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
     if (!JS_IDENT_RE.test(s)) allJsIdent = false;
+    if (allJsBsEven && !strHasJsBsEven(s)) allJsBsEven = false;
+    if (allJsSquotEsc && !strHasJsQuoteEsc(s, "'")) allJsSquotEsc = false;
+    if (allJsDquotEsc && !strHasJsQuoteEsc(s, '"')) allJsDquotEsc = false;
     const trimmed = s.trim();
     if (/[\/\\:\0]|\.\./.test(s) ||
         (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
@@ -21941,6 +21968,9 @@ function factsFromLiterals(literals) {
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allJsIdent) tokens.add(T_JS_IDENT);
+  if (allJsBsEven) tokens.add(T_JS_BS_EVEN);
+  if (allJsSquotEsc) tokens.add(T_JS_SQUOT_ESC);
+  if (allJsDquotEsc) tokens.add(T_JS_DQUOT_ESC);
   if (allPathSeg) tokens.add(T_PATH_SEG);
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allCssSafe) tokens.add(T_CSS_SAFE);
@@ -22233,7 +22263,8 @@ function mergeLiteralFactsWithStored(litFacts, stored) {
   let out = null;
   let upgradedUrl = false;
   for (const t of stored) {
-    if (isContentToken(t) && !(storedIsAtom && t === T_ENT)) continue;
+    if ((isContentToken(t) && !(storedIsAtom && t === T_ENT)) ||
+        t === T_JS_BS_EVEN || t === T_JS_SQUOT_ESC || t === T_JS_DQUOT_ESC) continue;
     if (t === T_ATOM) continue;
     if (t.startsWith(U_PREFIX)) {
       const base = out || litFacts;
@@ -22250,6 +22281,7 @@ function mergeLiteralFactsWithStored(litFacts, stored) {
       }
     }
     if (t.startsWith(H_PREFIX) && findPrefixed(out || litFacts, H_PREFIX) !== null) continue;
+    if (t.startsWith(J_PREFIX) && findPrefixed(out || litFacts, J_PREFIX) !== null) continue;
     if (litFacts.has(t)) continue;
     if (!out) out = new Set(litFacts);
     out.add(t);
@@ -22302,6 +22334,7 @@ function unionFacts(a, b) {
       }
     }
     if (t.startsWith(H_PREFIX) && findPrefixed(out, H_PREFIX) !== null) continue;
+    if (t.startsWith(J_PREFIX) && findPrefixed(out, J_PREFIX) !== null) continue;
     out.add(t);
   }
   if (upgradedUrl && !b.has(U_ASCII)) out.delete(U_ASCII);
@@ -22337,6 +22370,8 @@ function trustedOperand(v) {
       h: s.h,
       u: s.u,
       uAscii: !!s.uAscii,
+      js: s.js != null ? s.js : -1,
+      jsEscMask: s.jsEscMask || 0,
       content: s.content,
       noDocNamed: !!s.noDocNamed,
       noOnAttr: !!s.noOnAttr,
@@ -22440,6 +22475,8 @@ function concatTrustedPair(db, da, dbb) {
         h: HTML_DATA,
         u: '0',
         uAscii: true,
+        js: 0,
+        jsEscMask: 7,
         content: new Set(['!<', '!>', '!"', "!'", '!ws']),
         simple: false,
         noDocNamed: true,
@@ -22545,12 +22582,32 @@ function concatTrustedPair(db, da, dbb) {
     u = dbb.built ? urlBuilt(u, dbb.u) : urlTrusted(u);
     if (prevAfter === 'B' || urlAfterArbitrary(u) !== prevAfter) uAscii = false;
   }
+  let js = (da.k === 'lit')
+    ? (da.text === '' ? 0 : (sa.built && sa.js != null ? sa.js : -1))
+    : (da.num ? 0 : (da.built && da.js != null ? da.js : -1));
+  if (js >= 0) {
+    if (dbb.k === 'lit') {
+      js = scanJsCodeLiteral(dbb.text, js);
+    } else if (dbb.num) {
+      // Untainted finite number/boolean text preserves JS lexical mode 0/1/2.
+    } else if (js === 0 && dbb.built && dbb.js != null && dbb.js >= 0) {
+      js = dbb.js;
+    } else {
+      js = -1;
+    }
+  }
+  const jsEscOf = (d, s) => {
+    if (d.k === 'lit') return d.text === '' ? 7 : (s && s.built ? (s.jsEscMask || 0) : 0);
+    if (d.num) return 7;
+    return d.built ? (d.jsEscMask || 0) : 0;
+  };
+  const jsEscMask = jsEscOf(da, sa) & jsEscOf(dbb, sb);
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
     const t = TRUSTED_CONTENT[i];
     if ((!sa.built || sa.content.has(t)) && (!sb.built || sb.content.has(t))) content.add(t);
   }
-  return { built: true, h, u, uAscii, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes, wholeMask };
+  return { built: true, h, u, uAscii, js, jsEscMask, content, simple: false, noDocNamed, noOnAttr, cssSafeHoles, noCssRes, wholeMask };
 }
 
 // Facts of `a + b` for one pair of operand alternatives. Returns a token
@@ -22737,6 +22794,73 @@ function concatPair(db, da, dbb) {
   } else if (ta && fa && fa.has(J_BIND) && !tb && dbb.k === 'lit' &&
              startsWithJsBindingDeclTail(dbb.text)) {
     out.add(C_CODE);
+    const tailJs = scanJsCodeLiteral(dbb.text, 0);
+    if (tailJs >= 0) out.add(J_PREFIX + tailJs);
+  }
+  const pieceJsBsEven = (d, isT, f) => {
+    if (isT) return !!(f && (f.has(T_JS_BS_EVEN) || (f.has(T_ATOM) && f.has(charToken('\\')))));
+    if (d.k === 'lit') return strHasJsBsEven(d.text);
+    return !!(d.num || (d.built && (d.jsEscMask & 1)));
+  };
+  const pieceJsQuoteEsc = (d, isT, f, q, tok) => {
+    if (isT) return !!(f && (f.has(tok) || (f.has(T_ATOM) && f.has(charToken('\\')) && f.has(charToken(q)))));
+    if (d.k === 'lit') return strHasJsQuoteEsc(d.text, q);
+    return !!(d.num || (d.built && (d.jsEscMask & (q === "'" ? 2 : 4))));
+  };
+  if (pieceJsBsEven(da, ta, fa) && pieceJsBsEven(dbb, tb, fb)) out.add(T_JS_BS_EVEN);
+  if (pieceJsQuoteEsc(da, ta, fa, "'", T_JS_SQUOT_ESC) && pieceJsQuoteEsc(dbb, tb, fb, "'", T_JS_SQUOT_ESC)) {
+    out.add(T_JS_SQUOT_ESC);
+  }
+  if (pieceJsQuoteEsc(da, ta, fa, '"', T_JS_DQUOT_ESC) && pieceJsQuoteEsc(dbb, tb, fb, '"', T_JS_DQUOT_ESC)) {
+    out.add(T_JS_DQUOT_ESC);
+  }
+  // ECMA-262 §12.9.4 JS string-literal lexical automaton (`J:st:<0|1|2>`):
+  // tracks whether a string parsed from normal JS code (`0`) enters/stays in
+  // `'...'` (`1`) or `"..."` (`2`) across escaped tainted interpolations and
+  // closes back to normal code (`0` -> `C_CODE`).
+  {
+    let jState = -1;
+    if (da.k === 'lit') {
+      const sa = da._litSum || litSummary(db, da.text);
+      jState = da.text === '' ? 0 : (sa.built && sa.js != null ? sa.js : -1);
+    } else if (da.k === 'trusted') {
+      jState = da.num ? 0 : (da.built && da.js != null ? da.js : -1);
+    } else if (fa) {
+      const jt = findPrefixed(fa, J_PREFIX);
+      if (jt === '0' || jt === '1' || jt === '2') jState = jt.charCodeAt(0) - 48;
+    }
+    if (jState >= 0) {
+      if (dbb.k === 'lit') {
+        jState = scanJsCodeLiteral(dbb.text, jState);
+      } else if (dbb.k === 'trusted') {
+        if (dbb.num) {
+          // Untainted finite number/boolean text preserves JS lexical mode 0/1/2.
+        } else if (jState === 0 && dbb.built && dbb.js != null && dbb.js >= 0) {
+          jState = dbb.js;
+        } else {
+          jState = -1;
+        }
+      } else if (tb) {
+        if (jState === 0) {
+          if (fb && fb.has(C_CODE)) {
+            const jtB = findPrefixed(fb, J_PREFIX);
+            jState = (jtB === '0' || jtB === '1' || jtB === '2') ? (jtB.charCodeAt(0) - 48) : -1;
+          } else {
+            jState = -1;
+          }
+        } else if (jState === 1) {
+          if (!pieceJsQuoteEsc(dbb, true, fb, "'", T_JS_SQUOT_ESC)) jState = -1;
+        } else if (jState === 2) {
+          if (!pieceJsQuoteEsc(dbb, true, fb, '"', T_JS_DQUOT_ESC)) jState = -1;
+        }
+      }
+    }
+    if (jState === 0) {
+      out.add(J_PREFIX + '0');
+      out.add(C_CODE);
+    } else if (jState === 1 || jState === 2) {
+      out.add(J_PREFIX + jState);
+    }
   }
   const pieceIdentWs = (d, isT, f) => {
     if (isT) return !!(f && f.has(C_CODE_PARAM));
@@ -22855,7 +22979,10 @@ function litTrustedContentMask(s) {
 
 function litAtomViolationKey(litText) {
   const bindLead = endsWithJsBindingDeclKeyword(litText) ? 1 : 0;
-  if (/[<>"'`:\/\\=]/.test(litText)) return 'M:' + bindLead;
+  const jsEsc = (strHasJsBsEven(litText) ? 1 : 0) |
+    (strHasJsQuoteEsc(litText, "'") ? 2 : 0) |
+    (strHasJsQuoteEsc(litText, '"') ? 4 : 0);
+  if (/[<>"'`:\/\\=]/.test(litText)) return 'M:' + bindLead + ':' + jsEsc;
   let mask = 0;
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
     if (litText.indexOf(CHAR_TOKENS[i]) !== -1) mask |= (1 << i);
@@ -22868,7 +22995,7 @@ function litAtomViolationKey(litText) {
   const cssSafe = CSS_SAFE_VALUE_RE.test(litText) ? 1 : 0;
   const jsIdent = JS_IDENT_RE.test(litText) ? 1 : 0;
   const amp = litText.indexOf('&') !== -1 ? 1 : 0;
-  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + jsIdent + ':' + bindLead + ':' + amp;
+  return mask + ':' + ws + ':' + num + ':' + cssSafe + ':' + jsIdent + ':' + bindLead + ':' + amp + ':' + jsEsc;
 }
 
 function dedupLeftDescriptors(db, das, hasTaintedRight) {
@@ -22880,7 +23007,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       const s = litSummary(db, d.text);
       const isEmpty = d.text === '' ? 'E' : 'N';
       const baseKey = s.built
-        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0) + '|' + (s.wholeMask || 0))
+        ? ('L|' + isEmpty + '|' + htmlSer(s.h) + '|' + s.u + '|' + (s.uAscii ? 1 : 0) + '|' + (s.js != null ? s.js : -1) + '|' + (s.jsEscMask || 0) + '|' + litTrustedContentMask(s) + '|' + (s.noDocNamed ? 1 : 0) + '|' + (s.noOnAttr ? 1 : 0) + '|' + (s.noCssRes ? 1 : 0) + '|' + (s.wholeMask || 0))
         : ('L|' + isEmpty + '|0');
       const k = hasTaintedRight ? (baseKey + '|' + litAtomViolationKey(d.text)) : baseKey;
       if (!seen.has(k)) {
@@ -22889,7 +23016,7 @@ function dedupLeftDescriptors(db, das, hasTaintedRight) {
       }
     } else if (d.k === 'trusted') {
       const k = d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0) + '|' + (d.wholeMask || 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + (d.js != null ? d.js : -1) + '|' + (d.jsEscMask || 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0) + '|' + (d.wholeMask || 0))
         : ('T|0|' + (d.num ? 1 : 0));
       if (!seen.has(k)) { seen.add(k); out.push(d); }
     } else {
@@ -22912,7 +23039,7 @@ function prepareRightDescriptors(db, dbs) {
     } else if (d.k === 'trusted') {
       const wrapKey = d.wrap ? ('|W:' + d.wrap.prefix + '\u0000' + d.wrap.suffix) : '';
       const k = (d.built
-        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
+        ? ('T|1|' + htmlSer(d.h) + '|' + d.u + '|' + (d.uAscii ? 1 : 0) + '|' + (d.js != null ? d.js : -1) + '|' + (d.jsEscMask || 0) + '|' + litTrustedContentMask(d) + '|' + (d.noDocNamed ? 1 : 0) + '|' + (d.noOnAttr ? 1 : 0))
         : ('T|0|' + (d.num ? 1 : 0))) + wrapKey;
       if (!seenTrusted.has(k)) { seenTrusted.add(k); out.push(d); }
     } else {
@@ -22997,11 +23124,15 @@ function concatFacts(db, a, b) {
   }
   let acc;            // undefined = no tainted pair seen yet
   let trusted = null; // merged summary of the untainted pairs
+  let trustedOnlyEmpty = true;
   for (let i = 0; i < das.length; i++) {
     for (let j = 0; j < dbs.length; j++) {
       const r = concatPair(db, das[i], dbs[j]);
       if (r === null) return attachNonSpecialKeyFacts(null, addNonSpecial);
       if (!(r instanceof Set)) {
+        if (!(das[i].k === 'lit' && das[i].text === '' && dbs[j].k === 'lit' && dbs[j].text === '')) {
+          trustedOnlyEmpty = false;
+        }
         trusted = trusted === null ? r.trusted : mergeSummaries(trusted, r.trusted);
         continue;
       }
@@ -23017,11 +23148,21 @@ function concatFacts(db, a, b) {
   // kept only if they share it.
   const hTok = findPrefixed(acc, H_PREFIX);
   const uTok = findPrefixed(acc, U_PREFIX);
+  const jTok = findPrefixed(acc, J_PREFIX);
+  const accJsEscMask = (acc.has(T_JS_BS_EVEN) ? 1 : 0) |
+    (acc.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+    (acc.has(T_JS_DQUOT_ESC) ? 4 : 0);
   const hasUAscii = acc.has(U_ASCII);
   const sh = trusted.built ? htmlSer(trusted.h) : 'data';
   const su = trusted.built ? trusted.u : '0';
+  const sj = trusted.built
+    ? ((trusted.js != null && trusted.js >= 0) ? String(trusted.js) : null)
+    : (trustedOnlyEmpty ? '0' : null);
+  const tJsEscMask = trusted.built ? (trusted.jsEscMask || 0) : (trustedOnlyEmpty ? 7 : 0);
+  const dropJsEscMask = accJsEscMask & ~tJsEscMask;
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
+  const dropJ = jTok !== null && jTok !== sj;
   const dropUAscii = hasUAscii && (dropU || !trusted.built || !trusted.uAscii);
   let dropWholeMask = 0;
   const tWhole = trusted.built ? (trusted.wholeMask || 0) : 0;
@@ -23029,10 +23170,14 @@ function concatFacts(db, a, b) {
     const bit = 1 << wi;
     if (acc.has(wholeCharToken(WHOLE_HTML_DELIMS[wi])) && !(tWhole & bit)) dropWholeMask |= bit;
   }
-  if (!dropH && !dropU && !dropUAscii && dropWholeMask === 0) return attachNonSpecialKeyFacts(acc, addNonSpecial);
+  if (!dropH && !dropU && !dropJ && dropJsEscMask === 0 && !dropUAscii && dropWholeMask === 0) return attachNonSpecialKeyFacts(acc, addNonSpecial);
   const out = new Set(acc);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
+  if (dropJ) out.delete(J_PREFIX + jTok);
+  if (dropJsEscMask & 1) out.delete(T_JS_BS_EVEN);
+  if (dropJsEscMask & 2) out.delete(T_JS_SQUOT_ESC);
+  if (dropJsEscMask & 4) out.delete(T_JS_DQUOT_ESC);
   if (dropUAscii) out.delete(U_ASCII);
   if (dropWholeMask !== 0) {
     for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
@@ -23220,6 +23365,7 @@ function propagate(mode, facts) {
   if (mode === 'trim') {
     const content = new Set();
     for (const t of facts) if (isContentToken(t)) content.add(t);
+    if (facts.has(T_JS_BS_EVEN)) content.add(T_JS_BS_EVEN);
     const ust = findPrefixed(facts, U_PREFIX);
     const keepUrl = ust !== null && facts.has(U_ASCII);
     if (keepUrl) {
@@ -23249,6 +23395,9 @@ function propagate(mode, facts) {
     if (!facts.has(T_ATOM)) return null;
     const content = new Set();
     for (const t of facts) if (isContentToken(t)) content.add(t);
+    if (facts.has(T_JS_BS_EVEN)) content.add(T_JS_BS_EVEN);
+    if (facts.has(T_JS_SQUOT_ESC)) content.add(T_JS_SQUOT_ESC);
+    if (facts.has(T_JS_DQUOT_ESC)) content.add(T_JS_DQUOT_ESC);
     return closeAtom(content);
   }
   if (mode === 'substring') {
@@ -23286,18 +23435,22 @@ const ESCAPABLE_PUNCT = '&<>"\'`=/';
 // (a string of single characters) by trusted replacement text.
 //   replacements: string[]  the possible replacement texts
 //   global:       every occurrence is replaced (not just the first)
+//   literalRepl:  true when replacements are inserted verbatim (no `$&`/`$1`
+//                 substitution, e.g. manual `indexOf`/`substring` loops)
 // Pass `removed = null` for a pattern that is not "a set of single
 // characters": then nothing is known to be removed.
-function replaceFacts(facts, removed, replacements, global) {
+function replaceFacts(facts, removed, replacements, global, literalRepl) {
   facts = storedFacts(facts);
   const has = (t) => !!(facts && facts.has(t));
   const repls = Array.isArray(replacements) ? replacements : null;
   if (!repls) return null;
   // `$&`, `$1`, … re-insert matched (attacker-derived) text: nothing is
-  // known to be removed then.
+  // known to be removed then (unless replacements are inserted verbatim).
   let hasDollar = false;
-  for (let i = 0; i < repls.length; i++) {
-    if (repls[i].indexOf('$') !== -1) { removed = null; hasDollar = true; break; }
+  if (!literalRepl) {
+    for (let i = 0; i < repls.length; i++) {
+      if (repls[i].indexOf('$') !== -1) { removed = null; hasDollar = true; break; }
+    }
   }
   const replHas = (ch) => {
     for (let i = 0; i < repls.length; i++) if (repls[i].indexOf(ch) !== -1) return true;
@@ -23333,6 +23486,26 @@ function replaceFacts(facts, removed, replacements, global) {
   if (has(T_SHELL_SAFE) && !hasDollar && repls.every(r => /^[A-Za-z0-9_]*$/.test(r))) out.add(T_SHELL_SAFE);
   if (has(T_CSS_SAFE) && !hasDollar && repls.every(r => CSS_SAFE_VALUE_RE.test(r))) out.add(T_CSS_SAFE);
   if (has(T_JS_IDENT) && !hasDollar && repls.every(r => JS_IDENT_RE.test(r))) out.add(T_JS_IDENT);
+  // ECMA-262 §12.9.4 JS backslash/quote-escaping monoids:
+  if (!hasDollar && removed !== null && repls.length > 0) {
+    const remHasBs = removed.indexOf('\\') !== -1;
+    const bsSafeIn = has(T_JS_BS_EVEN) || has(charToken('\\'));
+    if (((global && remHasBs) || (!remHasBs && bsSafeIn)) && repls.every(strHasJsBsEven)) {
+      out.add(T_JS_BS_EVEN);
+    }
+    const remHasSq = removed.indexOf("'") !== -1;
+    if (((!remHasBs && bsSafeIn && (has(charToken("'")) || (global && remHasSq))) ||
+         (global && remHasBs && remHasSq)) &&
+        repls.every(r => strHasJsQuoteEsc(r, "'"))) {
+      out.add(T_JS_SQUOT_ESC);
+    }
+    const remHasDq = removed.indexOf('"') !== -1;
+    if (((!remHasBs && bsSafeIn && (has(charToken('"')) || (global && remHasDq))) ||
+         (global && remHasBs && remHasDq)) &&
+        repls.every(r => strHasJsQuoteEsc(r, '"'))) {
+      out.add(T_JS_DQUOT_ESC);
+    }
+  }
   // Exact non-substring preservation for special property-key exclusions:
   // if `x !== K` and every literal replacement `r` (without `$` substitution)
   // is non-empty and not a substring of `K`, then `x.replace(pat, r)` equals
@@ -23453,7 +23626,19 @@ function backslashEscapeReplaceFacts(facts, patParsed, replStr) {
     }
     return true;
   };
+  const coversJsQuote = (q) => {
+    const qCp = q.charCodeAt(0);
+    if (prefixSet && (RX.csHas(prefixSet, 0x5C) || RX.csHas(prefixSet, qCp))) return false;
+    const bsOk = RX.csHas(escapedSet, 0x5C) || has(charToken('\\')) || has(T_JS_BS_EVEN);
+    const qOk = RX.csHas(escapedSet, qCp) || has(charToken(q));
+    return bsOk && qOk;
+  };
   const out = new Set();
+  if (RX.csSize(escapedSet) === 1 && RX.csHas(escapedSet, 0x5C) && !(prefixSet && RX.csHas(prefixSet, 0x5C))) {
+    out.add(T_JS_BS_EVEN);
+  }
+  if (coversJsQuote("'")) out.add(T_JS_SQUOT_ESC);
+  if (coversJsQuote('"')) out.add(T_JS_DQUOT_ESC);
   if (coversAll(SH_DQUOT_META_CHARS)) {
     out.add(T_SH_DQUOT_ESC);
   }
@@ -23735,7 +23920,8 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_IDENT_WS, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
   // URL automaton
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -28516,6 +28702,8 @@ const { collectFunctionExitSummary } = require('./worklist/exit-summary.js');
 const {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
+  narrowIndexOfReplaceOnExit,
+  extractIndexOfTailFacts,
 } = require('./worklist/loop-exit-narrow.js');
 const {
   hasLabels,
@@ -29707,6 +29895,7 @@ class WorklistSession {
       universalArrGuardLoops,
       charScannerLoops,
       charScannerEdgeMap,
+      indexOfReplaceLoops,
       pureBackEdgeLatches,
       allLoopBlocks,
       loopBlocksOfHeader,
@@ -29817,6 +30006,12 @@ class WorklistSession {
           charScannerInitAccs: this.charScannerInitAccs,
           charScannerFlushRepls: this.charScannerFlushRepls,
         });
+      }
+    }
+    if (fromBlock != null && indexOfReplaceLoops.size > 0 && indexOfReplaceLoops.has(fromBlock)) {
+      const ioMeta = indexOfReplaceLoops.get(fromBlock);
+      if (blockId === ioMeta.exitBid) {
+        baked = narrowIndexOfReplaceOnExit(ioMeta, baked, typeDB);
       }
     }
     if (baked.dynIdx) {
@@ -30426,7 +30621,7 @@ class WorklistSession {
       inExactShrinkBody || (bodyConcreteStep != null) || (exactConcreteStep != null));
     const isJoinOrHeader = isBackEdge || !!(target && target.preds && target.preds.length > 1);
     const blkLiveRegs = liveAfterPhis.get(blockId);
-    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs &&
+    if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && indexOfReplaceLoops.size === 0 && stamped.regs &&
         (isJoinOrHeader || D.overlaySize(stamped.regs) > (blkLiveRegs ? blkLiveRegs.size : 0) * 2 + 16)) {
       let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
       if (!baseKeep) {
@@ -30911,6 +31106,35 @@ class WorklistSession {
           const updated = D.disjunctMap(resV, (vv) => {
             if (!vv || !TF.isLabelled(vv)) return vv;
             return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+          });
+          if (updated !== resV) out = D.setReg(out, instr.dest, updated);
+        }
+      }
+    }
+    if (cfgInfo.indexOfReplaceTailSlices.size > 0 && instr.dest != null && cfgInfo.indexOfReplaceTailSlices.has(instr._id)) {
+      const tailInfo = cfgInfo.indexOfReplaceTailSlices.get(instr._id);
+      const curCar = D.getReg(out, tailInfo.carrierReg);
+      const tailFacts = extractIndexOfTailFacts(curCar, tailInfo.mode);
+      if (tailFacts && tailFacts.size > 0) {
+        const resV = D.getReg(out, instr.dest);
+        if (resV && resV.kind !== D.V.BOTTOM) {
+          let untaintedEsc = null;
+          if (tailFacts.has(TF.T_JS_BS_EVEN) || tailFacts.has(TF.T_JS_SQUOT_ESC) || tailFacts.has(TF.T_JS_DQUOT_ESC)) {
+            const es = new Set();
+            if (tailFacts.has(TF.T_JS_BS_EVEN)) es.add(TF.T_JS_BS_EVEN);
+            if (tailFacts.has(TF.T_JS_SQUOT_ESC)) es.add(TF.T_JS_SQUOT_ESC);
+            if (tailFacts.has(TF.T_JS_DQUOT_ESC)) es.add(TF.T_JS_DQUOT_ESC);
+            untaintedEsc = D.freezeSet(es);
+          }
+          const updated = D.disjunctMap(resV, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            if (TF.isLabelled(vv)) {
+              return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            }
+            if (untaintedEsc && vv.kind === D.V.OPAQUE && vv.typeName === 'String') {
+              return D.withSanitizedFor(vv, TF.unionFacts(untaintedEsc, vv.sanitizedFor));
+            }
+            return vv;
           });
           if (updated !== resV) out = D.setReg(out, instr.dest, updated);
         }
@@ -42093,6 +42317,15 @@ const CSS_SAFE_VALUE_RE = /^[A-Za-z0-9_#.,%+\- ]*$/;
 const T_JS_IDENT = 'js-ident';
 const JS_IDENT_RE = /^[A-Za-z0-9_$]*$/;
 const J_BIND = 'J:bind';
+// ECMA-262 §12.9.4 JS string-literal backslash/quote-escaping monoids and
+// lexical quote-state prefix (`J:st:<0|1|2>`):
+//   * `js-bs-even`: every maximal run of `\` has even length (closed under concat).
+//   * `js-squot-esc`: string tokenizes over `((Σ \ {\, '}) | \c)*` — safe inside `'...'`.
+//   * `js-dquot-esc`: symmetric fact for `"..."`.
+const T_JS_BS_EVEN = 'js-bs-even';
+const T_JS_SQUOT_ESC = 'js-squot-esc';
+const T_JS_DQUOT_ESC = 'js-dquot-esc';
+const J_PREFIX = 'J:st:';
 const T_ENT = '&ent';
 const T_ATOM = 'atom';
 const T_MARKUP = 'markup';
@@ -42966,7 +43199,11 @@ function litSummary(db, text) {
     if (text.indexOf(WHOLE_HTML_DELIMS[wi]) === -1) wholeMask |= (1 << wi);
   }
   const ur = urlRunAscii('0', true, text);
-  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes, wholeMask });
+  const js = scanJsCodeLiteral(text, 0);
+  const jsEscMask = (strHasJsBsEven(text) ? 1 : 0) |
+    (strHasJsQuoteEsc(text, "'") ? 2 : 0) |
+    (strHasJsQuoteEsc(text, '"') ? 4 : 0);
+  s = Object.freeze({ built: true, h, u: ur.u, uAscii: ur.ascii, js, jsEscMask, content: freezeSet(content), simple, noDocNamed, noOnAttr, cssSafeHoles: true, noCssRes, wholeMask });
   if (memo.size >= MAX_LIT_MEMO) memo.clear();
   memo.set(text, s);
   return s;
@@ -42974,8 +43211,13 @@ function litSummary(db, text) {
 
 function summaryFromTokens(set) {
   const hTok = findPrefixed(set, H_PREFIX);
-  if (hTok === null) return null;
+  const jsEscMask = (set.has(T_JS_BS_EVEN) ? 1 : 0) |
+    (set.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+    (set.has(T_JS_DQUOT_ESC) ? 4 : 0);
+  if (hTok === null && jsEscMask === 0) return null;
   const uTok = findPrefixed(set, U_PREFIX);
+  const jTok = findPrefixed(set, J_PREFIX);
+  const js = (jTok === '0' || jTok === '1' || jTok === '2') ? (jTok.charCodeAt(0) - 48) : -1;
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) if (set.has(TRUSTED_CONTENT[i])) content.add(TRUSTED_CONTENT[i]);
   let wholeMask = 0;
@@ -42984,9 +43226,11 @@ function summaryFromTokens(set) {
   }
   return {
     built: true,
-    h: htmlDe(hTok),
+    h: hTok !== null ? htmlDe(hTok) : HTML_UNKNOWN,
     u: uTok !== null ? uTok : 'B',
     uAscii: set.has(U_ASCII),
+    js,
+    jsEscMask,
     content,
     simple: false,
     noDocNamed: set.has(H_NO_DOC_NAMED),
@@ -43018,6 +43262,9 @@ function mergeSummaries(x, y) {
   const yh = y.built ? htmlSer(y.h) : 'data';
   const xu = x.built ? x.u : '0';
   const yu = y.built ? y.u : '0';
+  const xj = (x.built && x.js != null) ? x.js : -1;
+  const yj = (y.built && y.js != null) ? y.js : -1;
+  const jsEscMask = (x.built && y.built) ? ((x.jsEscMask || 0) & (y.jsEscMask || 0)) : 0;
   const content = new Set();
   for (let i = 0; i < TRUSTED_CONTENT.length; i++) {
     const t = TRUSTED_CONTENT[i];
@@ -43038,6 +43285,8 @@ function mergeSummaries(x, y) {
     h: mergedH,
     u: xu === yu ? xu : 'B',
     uAscii: xu === yu && !!(x.built && x.uAscii) && !!(y.built && y.uAscii),
+    js: (xj >= 0 && xj === yj) ? xj : -1,
+    jsEscMask,
     content,
     simple: false,
     noDocNamed: !!(x.built && x.noDocNamed && y.built && y.noDocNamed &&
@@ -43053,7 +43302,7 @@ function mergeSummaries(x, y) {
 const _trustedSummaryMemo = new WeakMap(); // db (or NO_DB_KEY) -> WeakMap(value -> summary)
 
 function isTopSummary(s) {
-  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && !(s.wholeMask) && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
+  return !!(s && s.built && !s.simple && !s.noDocNamed && !s.noOnAttr && !s.cssSafeHoles && !s.noCssRes && !(s.wholeMask) && !(s.jsEscMask) && (s.js == null || s.js < 0) && s.h === HTML_UNKNOWN && s.u === 'B' && s.content.size === 0);
 }
 
 // Summary of an untainted Value (iterative over Disjunct variants).
@@ -43107,6 +43356,14 @@ function summaryTokens(s) {
     out.add(U_PREFIX + s.u);
     if (s.uAscii) out.add(U_ASCII);
   }
+  if (s.js === 0 || s.js === 1 || s.js === 2) {
+    out.add(J_PREFIX + s.js);
+  }
+  if (s.jsEscMask) {
+    if (s.jsEscMask & 1) out.add(T_JS_BS_EVEN);
+    if (s.jsEscMask & 2) out.add(T_JS_SQUOT_ESC);
+    if (s.jsEscMask & 4) out.add(T_JS_DQUOT_ESC);
+  }
   return freezeSet(out);
 }
 
@@ -43153,6 +43410,35 @@ function isUntaintedScalarVal(v) {
   return false;
 }
 
+function untaintedJsState(val, summary) {
+  if (summary && summary.built) {
+    return (summary.js === 0 || summary.js === 1 || summary.js === 2) ? String(summary.js) : null;
+  }
+  if (!val) return null;
+  if (val.kind === V.CONCRETE && val.value === '') return '0';
+  if (isUntaintedScalarVal(val) && !(val.kind === V.CONCRETE && typeof val.value === 'string') &&
+      !(val.kind === V.ONE_OF && Array.isArray(val.values) && val.values.some(x => typeof x === 'string'))) {
+    return '0';
+  }
+  return null;
+}
+
+function untaintedJsEscMask(val, summary) {
+  if (summary && summary.built) return summary.jsEscMask || 0;
+  if (!val) return 0;
+  if (val.kind === V.CONCRETE && val.value === '') return 7;
+  if (isUntaintedScalarVal(val) && !(val.kind === V.CONCRETE && typeof val.value === 'string') &&
+      !(val.kind === V.ONE_OF && Array.isArray(val.values) && val.values.some(x => typeof x === 'string'))) {
+    return 7;
+  }
+  if (val.sanitizedFor) {
+    return (val.sanitizedFor.has(T_JS_BS_EVEN) ? 1 : 0) |
+      (val.sanitizedFor.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+      (val.sanitizedFor.has(T_JS_DQUOT_ESC) ? 4 : 0);
+  }
+  return 0;
+}
+
 // Imported directly by `domain/product.js`: computes the
 // `sanitizedFor` of the merge of `a` and `b`, given `base`, the
 // domain's own merge of the taint facts.
@@ -43180,6 +43466,10 @@ function mergePositional(a, b, base, dbArg) {
   if (!base) return base;
   const hTok = findPrefixed(base, H_PREFIX);
   const uTok = findPrefixed(base, U_PREFIX);
+  const jTok = findPrefixed(base, J_PREFIX);
+  const baseJsEscMask = (base.has(T_JS_BS_EVEN) ? 1 : 0) |
+    (base.has(T_JS_SQUOT_ESC) ? 2 : 0) |
+    (base.has(T_JS_DQUOT_ESC) ? 4 : 0);
   const hasUAscii = base.has(U_ASCII);
   const hasCssSafeHoles = base.has(C_CSS_SAFE_HOLES);
   const hasNoCssRes = base.has(C_NO_CSS_RES);
@@ -43187,13 +43477,17 @@ function mergePositional(a, b, base, dbArg) {
   for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
     if (base.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) baseWholeMask |= (1 << wi);
   }
-  if (hTok === null && uTok === null && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes && baseWholeMask === 0) return base;
+  if (hTok === null && uTok === null && jTok === null && baseJsEscMask === 0 && !hasUAscii && !hasCssSafeHoles && !hasNoCssRes && baseWholeMask === 0) return base;
   const untaintedVal = la ? b : a;
   const s = trustedSummary(db, untaintedVal);
   const sh = s.built ? htmlSer(s.h) : 'data';
   const su = s.built ? s.u : '0';
+  const sj = jTok !== null ? untaintedJsState(untaintedVal, s) : null;
+  const sJsEscMask = baseJsEscMask !== 0 ? untaintedJsEscMask(untaintedVal, s) : 0;
+  const dropJsEscMask = baseJsEscMask & ~sJsEscMask;
   const dropH = hTok !== null && hTok !== sh;
   const dropU = uTok !== null && uTok !== su;
+  const dropJ = jTok !== null && jTok !== sj;
   const dropUAscii = hasUAscii && (dropU || !s.built || !s.uAscii);
   const untaintedScalar = !s.built && isUntaintedScalarVal(untaintedVal);
   const dropCssSafeHoles = hasCssSafeHoles && !((s.built && s.cssSafeHoles) || untaintedScalar);
@@ -43211,10 +43505,14 @@ function mergePositional(a, b, base, dbArg) {
       if (!ok) dropWholeMask |= bit;
     }
   }
-  if (!dropH && !dropU && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes && dropWholeMask === 0) return base;
+  if (!dropH && !dropU && !dropJ && dropJsEscMask === 0 && !dropUAscii && !dropCssSafeHoles && !dropNoCssRes && dropWholeMask === 0) return base;
   const out = new Set(base);
   if (dropH) out.delete(H_PREFIX + hTok);
   if (dropU) out.delete(U_PREFIX + uTok);
+  if (dropJ) out.delete(J_PREFIX + jTok);
+  if (dropJsEscMask & 1) out.delete(T_JS_BS_EVEN);
+  if (dropJsEscMask & 2) out.delete(T_JS_SQUOT_ESC);
+  if (dropJsEscMask & 4) out.delete(T_JS_DQUOT_ESC);
   if (dropUAscii) out.delete(U_ASCII);
   if (dropCssSafeHoles) out.delete(C_CSS_SAFE_HOLES);
   if (dropNoCssRes) out.delete(C_NO_CSS_RES);
@@ -43236,14 +43534,18 @@ function leqPositional(a, b, dbArg) {
   const bs = b.sanitizedFor || null;
   const bH = bs ? findPrefixed(bs, H_PREFIX) : null;
   const bU = bs ? findPrefixed(bs, U_PREFIX) : null;
+  const bJ = bs ? findPrefixed(bs, J_PREFIX) : null;
+  const bJsEscMask = bs
+    ? ((bs.has(T_JS_BS_EVEN) ? 1 : 0) | (bs.has(T_JS_SQUOT_ESC) ? 2 : 0) | (bs.has(T_JS_DQUOT_ESC) ? 4 : 0))
+    : 0;
   let bWholeMask = 0;
   if (bs) {
     for (let wi = 0; wi < WHOLE_HTML_DELIMS.length; wi++) {
       if (bs.has(wholeCharToken(WHOLE_HTML_DELIMS[wi]))) bWholeMask |= (1 << wi);
     }
   }
-  const bUnknownValue = !isLabelled(b) && bH === null && (b.kind === V.OPAQUE || b.kind === V.TOP);
-  if (bH === null && bU === null && bWholeMask === 0 && !bUnknownValue) return true;
+  const bUnknownValue = !isLabelled(b) && bH === null && bJsEscMask === 0 && (b.kind === V.OPAQUE || b.kind === V.TOP);
+  if (bH === null && bU === null && bJ === null && bJsEscMask === 0 && bWholeMask === 0 && !bUnknownValue) return true;
   if (!a.sanitizedFor && !carriesText(a)) {
     if (bUnknownValue) return true;
   }
@@ -43253,6 +43555,8 @@ function leqPositional(a, b, dbArg) {
   const su = s.built ? s.u : '0';
   if (bH !== null && !htmlStateLeq(sh, bH)) return false;
   if (bU !== null && bU !== su) return false;
+  if (bJ !== null && bJ !== untaintedJsState(a, s)) return false;
+  if (bJsEscMask !== 0 && (bJsEscMask & ~untaintedJsEscMask(a, s)) !== 0) return false;
   if (bWholeMask !== 0) {
     const sWhole = s.built ? (s.wholeMask || 0) : 0;
     const untaintedScalar = !s.built && isUntaintedScalarVal(a);
@@ -43531,6 +43835,82 @@ function startsWithJsBindingDeclTail(text) {
   return typeof text === 'string' && JS_BIND_TAIL_RE.test(text);
 }
 
+// True iff every maximal run of `\` in `s` has even length (`((Σ \ {\}) | \\)*`).
+function strHasJsBsEven(s) {
+  if (typeof s !== 'string') return false;
+  let run = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') run++;
+    else { if (run & 1) return false; run = 0; }
+  }
+  return (run & 1) === 0;
+}
+
+// True iff `s` tokenizes over `((Σ \ {\, q}) | \c)*`, so every quote `q` is
+// preceded by an odd run of `\` and any trailing `\` run is even (safe inside
+// a JS string literal delimited by `q`).
+function strHasJsQuoteEsc(s, q) {
+  if (typeof s !== 'string') return false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      if (i + 1 >= s.length) return false;
+      i++;
+    } else if (ch === q) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ECMA-262 §12.9.4 conservative JS lexical scanner over trusted literal text.
+// `startMode`: 0=normal code, 1=inside `'...'`, 2=inside `"..."`.
+// Returns the resulting mode (`0`, `1`, or `2`), or `-1` conservatively on any
+// ambiguous or open construct (template literal `` ` ``, standalone `/` that
+// could start a RegExp literal, unescaped `\` in normal mode, trailing unpaired
+// `\` or unescaped LF/CR inside a string literal, or unterminated comment).
+function scanJsCodeLiteral(text, startMode) {
+  if (typeof text !== 'string' || (startMode !== 0 && startMode !== 1 && startMode !== 2)) return -1;
+  let mode = startMode; // 0=normal, 1=squot, 2=dquot, 4=lineComment, 5=blockComment
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const ch = text[i];
+    if (mode === 0) {
+      if (ch === "'") mode = 1;
+      else if (ch === '"') mode = 2;
+      else if (ch === '`' || ch === '\\') return -1;
+      else if (ch === '/') {
+        if (i + 1 < n && text[i + 1] === '/') { mode = 4; i++; }
+        else if (i + 1 < n && text[i + 1] === '*') { mode = 5; i++; }
+        else return -1;
+      }
+    } else if (mode === 1) {
+      if (ch === '\\') {
+        if (i + 1 >= n) return -1;
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        return -1;
+      } else if (ch === "'") {
+        mode = 0;
+      }
+    } else if (mode === 2) {
+      if (ch === '\\') {
+        if (i + 1 >= n) return -1;
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        return -1;
+      } else if (ch === '"') {
+        mode = 0;
+      }
+    } else if (mode === 4) {
+      if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') mode = 0;
+    } else if (mode === 5) {
+      if (ch === '*' && i + 1 < n && text[i + 1] === '/') { mode = 0; i++; }
+    }
+  }
+  return (mode === 0 || mode === 1 || mode === 2) ? mode : -1;
+}
+
 // POSIX /bin/sh (§2.2, §2.3) lexical scanner over a trusted concrete command
 // fragment. Returns `{ mode, sawWord, endedInSpace }` (mode 0=unquoted,
 // 1=single-quoted, 2=double-quoted), or `null` if the fragment contains
@@ -43631,7 +44011,8 @@ module.exports = Object.freeze({
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
-  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
+  T_JS_IDENT, JS_IDENT_RE, J_BIND, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
@@ -43639,6 +44020,7 @@ module.exports = Object.freeze({
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
   attrClass, valueClassFor, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
+  strHasJsBsEven, strHasJsQuoteEsc, scanJsCodeLiteral,
   isTrustedShellCmdPrefix, splitShellCmdOpenQuote, classifyShellTailLiteral,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
@@ -179680,6 +180062,345 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  // General `indexOf` + `substring`/`slice` global-replace partition loop detector.
+  // Recognizes both canonical side-effect-free idioms:
+  //   * Mode A (`rem`-shrinking):
+  //       `let res = '', rem = src, [beg = 0];`
+  //       `while ((end = rem.indexOf(find)) > -1) {`
+  //       `  res += chunk + repl; rem = rem.substring(end + find.length[, rem.length]); [beg += end + find.length;]`
+  //       `}`
+  //       where `chunk` is `rem.substring/slice(0, end)` or `src.substring/slice(beg, beg + end)`.
+  //   * Mode B (`pos`-cursor):
+  //       `let res = '', pos = 0;`
+  //       `while ((idx = src.indexOf(find, pos)) !== -1) {`
+  //       `  res += src.substring/slice(pos, idx) + repl; pos = idx + find.length;`
+  //       `}`
+  // Strictly verifies single exit at `!(found)` (no `break` edges), loop-invariant
+  // `src`/`find`/`repl`, zero mutations/unknown calls inside the loop body, exact
+  // partition advancement `end + find.length`, and exact post-exit tail slices.
+  const indexOfReplaceLoops = new Map();      // hdrBid -> metadata
+  const indexOfReplaceTailSlices = new Map(); // instrId -> { hdrBid, carrierReg, mode }
+  {
+    const getConstNum = (r) => {
+      const d = defs.get(r);
+      if (!d) return null;
+      if (d.op === OP.CONST && typeof d.value === 'number') return d.value;
+      if (d.op === OP.UN_OP && d.operator === '-') {
+        const o = defs.get(d.operand);
+        if (o && o.op === OP.CONST && typeof o.value === 'number') return -o.value;
+      }
+      return null;
+    };
+    const isLenOf = (r, objReg) => {
+      const d = defs.get(r);
+      return !!(d && d.op === OP.GET_PROP && d.propName === 'length' && d.object === objReg);
+    };
+    const matchReg = (r, pat) => (typeof pat === 'function' ? pat(r) : r === pat);
+    const isPairSum = (r, a, b) => {
+      const d = defs.get(r);
+      if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return false;
+      return (matchReg(d.left, a) && matchReg(d.right, b)) ||
+             (matchReg(d.left, b) && matchReg(d.right, a));
+    };
+    const isTripleSum = (r, a, b, c) => {
+      const d = defs.get(r);
+      if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return false;
+      return (matchReg(d.left, a) && isPairSum(d.right, b, c)) ||
+             (matchReg(d.right, a) && isPairSum(d.left, b, c)) ||
+             (matchReg(d.left, b) && isPairSum(d.right, a, c)) ||
+             (matchReg(d.right, b) && isPairSum(d.left, a, c)) ||
+             (matchReg(d.left, c) && isPairSum(d.right, a, b)) ||
+             (matchReg(d.right, c) && isPairSum(d.left, a, b));
+    };
+    const hasSpread = (ins) => !!(ins.spreadAt != null || (ins.spreadIndices && ins.spreadIndices.length > 0));
+    const isSliceMethod = (m) => m === 'substring' || m === 'slice';
+
+    for (const [bid, bPreds] of backPreds) {
+      if (!bPreds || bPreds.size === 0 || charScannerLoops.has(bid)) continue;
+      const hdrBlk = cfg.blocks.get(bid);
+      const hTerm = hdrBlk && hdrBlk.terminator;
+      if (!hTerm || hTerm.op !== OP.BRANCH || hTerm.cond == null) continue;
+      const loopBlocks = loopBlocksOfHeader.get(bid);
+      if (!loopBlocks) continue;
+      if (!loopBlocks.has(hTerm.trueTarget) || loopBlocks.has(hTerm.falseTarget)) continue;
+      const exitBid = hTerm.falseTarget;
+      const exitBlk = cfg.blocks.get(exitBid);
+      if (!exitBlk || !Array.isArray(exitBlk.preds) || exitBlk.preds.length !== 1 ||
+          exitBlk.preds[0] !== bid) continue;
+
+      // Verify loop condition is `idxCall > -1` / `>= 0` / `!== -1` / `!= -1` (or flipped).
+      const condDef = defs.get(hTerm.cond);
+      if (!condDef || condDef.op !== OP.BIN_OP) continue;
+      let idxCallReg = null;
+      const cop = condDef.operator;
+      if ((cop === '>' && getConstNum(condDef.right) === -1) ||
+          (cop === '>=' && getConstNum(condDef.right) === 0) ||
+          ((cop === '!==' || cop === '!=') && getConstNum(condDef.right) === -1)) {
+        idxCallReg = condDef.left;
+      } else if ((cop === '<' && getConstNum(condDef.left) === -1) ||
+                 (cop === '<=' && getConstNum(condDef.left) === 0) ||
+                 ((cop === '!==' || cop === '!=') && getConstNum(condDef.left) === -1)) {
+        idxCallReg = condDef.right;
+      }
+      if (idxCallReg == null || regDefBlock.get(idxCallReg) !== bid) continue;
+      const idxCallDef = defs.get(idxCallReg);
+      if (!idxCallDef || idxCallDef.op !== OP.CALL || idxCallDef.methodName !== 'indexOf' ||
+          idxCallDef.thisArg == null || !Array.isArray(idxCallDef.args) || hasSpread(idxCallDef)) {
+        continue;
+      }
+
+      // Require every instruction inside `loopBlocks` to be side-effect-free string/index math.
+      let bodyPure = true;
+      for (const lb of loopBlocks) {
+        const lBlk = cfg.blocks.get(lb);
+        const insList = lBlk && lBlk.instructions;
+        if (!insList) continue;
+        for (let ii = 0; ii < insList.length; ii++) {
+          const ins = insList[ii];
+          const op = ins.op;
+          if (op === OP.PHI || op === OP.CONST || op === OP.COPY ||
+              op === OP.UN_OP || op === OP.BIN_OP) continue;
+          if (op === OP.GET_PROP &&
+              (ins.propName === 'indexOf' || ins.propName === 'substring' ||
+               ins.propName === 'slice' || ins.propName === 'length')) continue;
+          if (op === OP.CALL && !hasSpread(ins) &&
+              (ins.methodName === 'indexOf' || ins.methodName === 'substring' ||
+               ins.methodName === 'slice')) continue;
+          bodyPure = false;
+          break;
+        }
+        if (!bodyPure) break;
+      }
+      if (!bodyPure) continue;
+
+      const isLoopInv = (r) => r != null && !loopBlocks.has(regDefBlock.get(r));
+      const hdrPhiByDest = new Map();
+      for (let ii = 0; ii < hdrBlk.instructions.length; ii++) {
+        const ins = hdrBlk.instructions[ii];
+        if (ins.op === OP.PHI && ins.dest != null && Array.isArray(ins.incoming)) {
+          hdrPhiByDest.set(ins.dest, ins);
+        }
+      }
+
+      let mode = null;
+      let srcReg = null;
+      let findReg = null;
+      let remReg = null;
+      let begReg = null;
+      let posReg = null;
+
+      if (idxCallDef.args.length === 1) {
+        // Mode A (`rem`-shrinking): `end = rem.indexOf(find)`.
+        const candRem = idxCallDef.thisArg;
+        const candFind = idxCallDef.args[0];
+        const remPhi = hdrPhiByDest.get(candRem);
+        if (!remPhi || !isLoopInv(candFind)) continue;
+        const isFindLen = (r) => isLenOf(r, candFind);
+        let initSrc = null;
+        let remOk = true;
+        let sawFwd = false;
+        let sawBack = false;
+        for (let ii = 0; ii < remPhi.incoming.length; ii++) {
+          const inc = remPhi.incoming[ii];
+          if (bPreds.has(inc.pred)) {
+            sawBack = true;
+            const rd = defs.get(inc.value);
+            if (!rd || rd.op !== OP.CALL || !isSliceMethod(rd.methodName) ||
+                rd.thisArg !== candRem || !Array.isArray(rd.args) || hasSpread(rd) ||
+                rd.args.length < 1 || rd.args.length > 2 ||
+                !isPairSum(rd.args[0], idxCallReg, isFindLen) ||
+                (rd.args.length === 2 && !isLenOf(rd.args[1], candRem))) {
+              remOk = false;
+              break;
+            }
+          } else {
+            sawFwd = true;
+            if (!isLoopInv(inc.value)) { remOk = false; break; }
+            if (initSrc === null) initSrc = inc.value;
+            else if (initSrc !== inc.value) { remOk = false; break; }
+          }
+        }
+        if (!remOk || !sawFwd || !sawBack || initSrc == null) continue;
+        mode = 'rem';
+        srcReg = initSrc;
+        findReg = candFind;
+        remReg = candRem;
+        // Optional parallel cursor `beg` (init 0, step `beg + end + find.length`).
+        for (const [pDest, phi] of hdrPhiByDest) {
+          if (pDest === remReg) continue;
+          let bOk = true;
+          let bFwd = false;
+          let bBack = false;
+          for (let ii = 0; ii < phi.incoming.length; ii++) {
+            const inc = phi.incoming[ii];
+            if (bPreds.has(inc.pred)) {
+              bBack = true;
+              if (!isTripleSum(inc.value, pDest, idxCallReg, isFindLen)) { bOk = false; break; }
+            } else {
+              bFwd = true;
+              if (getConstNum(inc.value) !== 0) { bOk = false; break; }
+            }
+          }
+          if (bOk && bFwd && bBack) { begReg = pDest; break; }
+        }
+      } else if (idxCallDef.args.length === 2) {
+        // Mode B (`pos`-cursor): `idx = src.indexOf(find, pos)`.
+        const candSrc = idxCallDef.thisArg;
+        const candFind = idxCallDef.args[0];
+        const candPos = idxCallDef.args[1];
+        const posPhi = hdrPhiByDest.get(candPos);
+        if (!posPhi || !isLoopInv(candSrc) || !isLoopInv(candFind)) continue;
+        const isFindLen = (r) => isLenOf(r, candFind);
+        let pOk = true;
+        let sawFwd = false;
+        let sawBack = false;
+        for (let ii = 0; ii < posPhi.incoming.length; ii++) {
+          const inc = posPhi.incoming[ii];
+          if (bPreds.has(inc.pred)) {
+            sawBack = true;
+            if (!isPairSum(inc.value, idxCallReg, isFindLen)) { pOk = false; break; }
+          } else {
+            sawFwd = true;
+            if (getConstNum(inc.value) !== 0) { pOk = false; break; }
+          }
+        }
+        if (!pOk || !sawFwd || !sawBack) continue;
+        mode = 'pos';
+        srcReg = candSrc;
+        findReg = candFind;
+        posReg = candPos;
+      } else {
+        continue;
+      }
+
+      const isChunkCall = (r) => {
+        const d = defs.get(r);
+        if (!d || d.op !== OP.CALL || !isSliceMethod(d.methodName) ||
+            !Array.isArray(d.args) || d.args.length !== 2 || hasSpread(d)) {
+          return false;
+        }
+        if (mode === 'rem') {
+          if (d.thisArg === remReg && getConstNum(d.args[0]) === 0 && d.args[1] === idxCallReg) {
+            return true;
+          }
+          if (begReg != null && d.thisArg === srcReg &&
+              d.args[0] === begReg && isPairSum(d.args[1], begReg, idxCallReg)) {
+            return true;
+          }
+          return false;
+        }
+        return d.thisArg === srcReg && d.args[0] === posReg && d.args[1] === idxCallReg;
+      };
+      const extractStepRepl = (r, resDest) => {
+        const d = defs.get(r);
+        if (!d || d.op !== OP.BIN_OP || d.operator !== '+') return null;
+        const ld = defs.get(d.left);
+        if (ld && ld.op === OP.BIN_OP && ld.operator === '+' &&
+            ld.left === resDest && isChunkCall(ld.right)) {
+          return d.right;
+        }
+        if (d.left === resDest) {
+          const rd = defs.get(d.right);
+          if (rd && rd.op === OP.BIN_OP && rd.operator === '+' && isChunkCall(rd.left)) {
+            return rd.right;
+          }
+        }
+        return null;
+      };
+
+      let matchedRes = null;
+      let matchedRepl = null;
+      for (const [pDest, phi] of hdrPhiByDest) {
+        if (pDest === remReg || pDest === begReg || pDest === posReg) continue;
+        let rOk = true;
+        let sawFwd = false;
+        let sawBack = false;
+        let candRepl = null;
+        for (let ii = 0; ii < phi.incoming.length; ii++) {
+          const inc = phi.incoming[ii];
+          if (bPreds.has(inc.pred)) {
+            sawBack = true;
+            const stepRepl = extractStepRepl(inc.value, pDest);
+            if (!stepRepl || !isLoopInv(stepRepl)) { rOk = false; break; }
+            if (candRepl === null) candRepl = stepRepl;
+            else if (candRepl !== stepRepl) { rOk = false; break; }
+          } else {
+            sawFwd = true;
+            const iv = defs.get(inc.value);
+            if (!(iv && iv.op === OP.CONST && iv.value === '')) { rOk = false; break; }
+          }
+        }
+        if (rOk && sawFwd && sawBack && candRepl != null) {
+          matchedRes = pDest;
+          matchedRepl = candRepl;
+          break;
+        }
+      }
+      if (matchedRes == null || matchedRepl == null) continue;
+
+      const carrierReg = mode === 'rem' ? remReg : posReg;
+      const meta = {
+        hdrBid: bid,
+        exitBid,
+        mode,
+        srcReg,
+        findReg,
+        replReg: matchedRepl,
+        resReg: matchedRes,
+        remReg,
+        begReg,
+        posReg,
+        carrierReg,
+      };
+      indexOfReplaceLoops.set(bid, meta);
+
+      // Keep loop-invariant inputs and carrier live at the loop header so
+      // `narrowIndexOfReplaceOnExit` always observes them on `bid -> exitBid`.
+      const hdrLive = liveAfterPhis.get(bid);
+      if (hdrLive) {
+        const nextHdrLive = new Set(hdrLive);
+        nextHdrLive.add(srcReg);
+        nextHdrLive.add(findReg);
+        nextHdrLive.add(matchedRepl);
+        nextHdrLive.add(carrierReg);
+        nextHdrLive.add(matchedRes);
+        liveAfterPhis.set(bid, nextHdrLive);
+      }
+
+      // Locate post-exit tail slices `src.substring/slice(tailStart[, src.length])`.
+      const isTailStart = (r) => {
+        if (mode === 'pos') return r === posReg;
+        if (begReg != null && r === begReg) return true;
+        const d = defs.get(r);
+        return !!(d && d.op === OP.BIN_OP && d.operator === '-' &&
+          isLenOf(d.left, srcReg) && isLenOf(d.right, remReg));
+      };
+      const postVisited = new Set();
+      const postWork = [exitBid];
+      while (postWork.length > 0) {
+        const pb = postWork.pop();
+        if (postVisited.has(pb) || loopBlocks.has(pb)) continue;
+        postVisited.add(pb);
+        const pBlk = cfg.blocks.get(pb);
+        if (!pBlk) continue;
+        if (pBlk.instructions) {
+          for (let ii = 0; ii < pBlk.instructions.length; ii++) {
+            const ins = pBlk.instructions[ii];
+            if (ins && ins.op === OP.CALL && ins.thisArg === srcReg &&
+                isSliceMethod(ins.methodName) && !hasSpread(ins) &&
+                Array.isArray(ins.args) && ins.args.length >= 1 && ins.args.length <= 2 &&
+                isTailStart(ins.args[0]) &&
+                (ins.args.length === 1 || isLenOf(ins.args[1], srcReg))) {
+              indexOfReplaceTailSlices.set(ins._id, { hdrBid: bid, carrierReg, mode });
+            }
+          }
+        }
+        if (pBlk.succs) {
+          for (let si = 0; si < pBlk.succs.length; si++) postWork.push(pBlk.succs[si]);
+        }
+      }
+    }
+  }
   // Identify pure latch blocks: Phi-only (or empty) blocks whose unconditional
   // jump chain leads directly into a loop back-edge `cur -> hdr`. At runtime,
   // whenever `hdr` is not executing an exact finite `for-in`/`exactArrLoop` step,
@@ -179826,6 +180547,8 @@ function getFnCfgAnalysis(fn, cfg) {
     charScannerTailSlices,
     charScannerEdgeMap,
     charScannerMatchBlocks,
+    indexOfReplaceLoops,
+    indexOfReplaceTailSlices,
     pureBackEdgeLatches,
     singleUseReadRegs,
     allLoopBlocks,
@@ -182952,6 +183675,7 @@ function isPrimitiveStringValue(v) {
     const vv = vs[i];
     if (!vv || vv.kind === D.V.BOTTOM) continue;
     if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+    if (vv.kind === D.V.STR_PATTERN) continue;
     if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
     if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
         vv.values.every(x => typeof x === 'string')) continue;
@@ -183139,9 +183863,196 @@ function narrowCharScannerOnExit(hdrBid, scMeta, state, isZeroIterExit, env) {
   return nextState;
 }
 
+function stringProtoIndexOfTampered(heap) {
+  if (!heap) return false;
+  const sp = D.overlayGet(heap, 'builtin:String.prototype');
+  if (!sp || !sp.fields) return false;
+  const methods = ['indexOf', 'substring', 'slice'];
+  for (let i = 0; i < methods.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(sp.fields, methods[i])) return true;
+  }
+  return false;
+}
+
+function narrowIndexOfReplaceOnExit(ioMeta, state, typeDB) {
+  if (!state || !state.regs) return state;
+  if (stringProtoIndexOfTampered(state.heap)) return state;
+  const srcV = D.getReg(state, ioMeta.srcReg);
+  if (!isPrimitiveStringValue(srcV)) return state;
+  const findV = D.getReg(state, ioMeta.findReg);
+  if (!findV || findV.kind !== D.V.CONCRETE || typeof findV.value !== 'string' ||
+      findV.value.length === 0 || TF.isLabelled(findV)) {
+    return state;
+  }
+  const replV = D.getReg(state, ioMeta.replReg);
+  if (!replV || TF.isLabelled(replV)) return state;
+  let repls = null;
+  if (replV.kind === D.V.CONCRETE && typeof replV.value === 'string') {
+    repls = [replV.value];
+  } else if (replV.kind === D.V.ONE_OF && Array.isArray(replV.values) && replV.values.length > 0 &&
+      replV.values.every(x => typeof x === 'string')) {
+    repls = replV.values;
+  }
+  if (!repls) return state;
+
+  const srcVars = D.disjunctVariants(srcV);
+  let anyTaintedSrc = false;
+  let allSrcAtom = true;
+  let commonSrcFacts = null;
+  let commonBroken = false;
+  for (let i = 0; i < srcVars.length; i++) {
+    const vv = srcVars[i];
+    if (!vv || vv.kind === D.V.BOTTOM) continue;
+    let vf = null;
+    if (TF.isLabelled(vv)) {
+      anyTaintedSrc = true;
+      vf = TF.factsOfValue(vv);
+      if (vf && !vf.has(TF.T_ATOM)) allSrcAtom = false;
+    } else {
+      vf = TF.wholeContentFactsOfUntainted(typeDB, vv);
+    }
+    if (!vf || vf.size === 0) {
+      commonSrcFacts = null;
+      commonBroken = true;
+    } else if (!commonBroken) {
+      if (commonSrcFacts === null) {
+        commonSrcFacts = new Set(vf);
+      } else {
+        for (const t of Array.from(commonSrcFacts)) {
+          if (!vf.has(t)) commonSrcFacts.delete(t);
+        }
+        if (commonSrcFacts.size === 0) {
+          commonSrcFacts = null;
+          commonBroken = true;
+        }
+      }
+    }
+  }
+  if (!anyTaintedSrc) return state;
+
+  const find = findV.value;
+  const removed = find.length === 1 ? find : null;
+  const resFacts = TF.replaceFacts(commonSrcFacts, removed, repls, true, true);
+
+  // Suffix `tail` starts either at index 0 or immediately after an occurrence of
+  // `find`, and satisfies `tail.indexOf(find) === -1`.
+  const tailSet = new Set();
+  const sub = commonSrcFacts ? TF.propagate('substring', commonSrcFacts) : null;
+  if (sub) {
+    for (const t of sub) tailSet.add(t);
+  }
+  if (find.length === 1 && TF.CHAR_TOKENS.indexOf(find) !== -1) {
+    tailSet.add(TF.charToken(find));
+  }
+  // Splitting immediately after a character `!== '\\'` never bisects a maximal
+  // run of backslashes, so `T_JS_BS_EVEN` is exact on every post-split suffix.
+  if (commonSrcFacts && commonSrcFacts.has(TF.T_JS_BS_EVEN) && find[find.length - 1] !== '\\') {
+    tailSet.add(TF.T_JS_BS_EVEN);
+  }
+  const SPECIAL_KEYS = ['__proto__', 'constructor', 'prototype'];
+  for (let si = 0; si < SPECIAL_KEYS.length; si++) {
+    const sk = SPECIAL_KEYS[si];
+    if (sk.indexOf(find) !== -1) {
+      tailSet.add('!sub:' + sk);
+      tailSet.add('!' + sk);
+      tailSet.add('!str:' + sk);
+    }
+  }
+  if (tailSet.has(TF.charToken('\\'))) tailSet.add(TF.T_JS_BS_EVEN);
+  if (tailSet.has(TF.T_JS_BS_EVEN)) {
+    if (tailSet.has(TF.charToken("'"))) tailSet.add(TF.T_JS_SQUOT_ESC);
+    if (tailSet.has(TF.charToken('"'))) tailSet.add(TF.T_JS_DQUOT_ESC);
+  }
+  const tailFacts = tailSet.size > 0
+    ? (allSrcAtom ? TF.closeAtom(tailSet) : D.freezeSet(tailSet))
+    : null;
+
+  const untaintedJsEscOf = (f) => {
+    if (!f || f.size === 0) return null;
+    const s = new Set();
+    if (f.has(TF.T_JS_BS_EVEN)) s.add(TF.T_JS_BS_EVEN);
+    if (f.has(TF.T_JS_SQUOT_ESC)) s.add(TF.T_JS_SQUOT_ESC);
+    if (f.has(TF.T_JS_DQUOT_ESC)) s.add(TF.T_JS_DQUOT_ESC);
+    return s.size > 0 ? D.freezeSet(s) : null;
+  };
+  let nextState = state;
+  if (resFacts && resFacts.size > 0) {
+    const curRes = D.getReg(nextState, ioMeta.resReg);
+    if (curRes && curRes.kind !== D.V.BOTTOM) {
+      const untaintedResEsc = untaintedJsEscOf(resFacts);
+      const updatedRes = D.disjunctMap(curRes, (vv) => {
+        if (!vv || vv.kind === D.V.BOTTOM) return vv;
+        if (TF.isLabelled(vv)) {
+          return D.withSanitizedFor(vv, TF.unionFacts(resFacts, vv.sanitizedFor));
+        }
+        if (untaintedResEsc && vv.kind === D.V.OPAQUE && vv.typeName === 'String') {
+          return D.withSanitizedFor(vv, TF.unionFacts(untaintedResEsc, vv.sanitizedFor));
+        }
+        return vv;
+      });
+      if (updatedRes !== curRes) nextState = D.setReg(nextState, ioMeta.resReg, updatedRes);
+    }
+  }
+  if (tailFacts && tailFacts.size > 0) {
+    const curCar = D.getReg(nextState, ioMeta.carrierReg);
+    if (curCar && curCar.kind !== D.V.BOTTOM) {
+      const updatedCar = ioMeta.mode === 'rem'
+        ? D.disjunctMap(curCar, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            if (TF.isLabelled(vv)) {
+              return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            }
+            if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') {
+              return D.withSanitizedFor(vv, TF.unionFacts(tailFacts, vv.sanitizedFor));
+            }
+            return vv;
+          })
+        : D.disjunctMap(curCar, (vv) => {
+            if (!vv || vv.kind === D.V.BOTTOM) return vv;
+            return D.withSanitizedFor(vv, vv.sanitizedFor ? TF.unionFacts(tailFacts, vv.sanitizedFor) : tailFacts);
+          });
+      if (updatedCar !== curCar) nextState = D.setReg(nextState, ioMeta.carrierReg, updatedCar);
+    }
+  }
+  return nextState;
+}
+
+function extractIndexOfTailFacts(carrierVal, mode) {
+  if (!carrierVal || carrierVal.kind === D.V.BOTTOM) return null;
+  const vs = D.disjunctVariants(carrierVal);
+  if (vs.length === 0) return null;
+  let common = null;
+  for (let i = 0; i < vs.length; i++) {
+    const vv = vs[i];
+    if (!vv || vv.kind === D.V.BOTTOM) continue;
+    let vf = null;
+    if (mode === 'pos') {
+      vf = vv.sanitizedFor;
+    } else if (TF.isLabelled(vv)) {
+      vf = TF.factsOfValue(vv);
+    } else if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') {
+      vf = TF.factsFromLiterals([vv.value]);
+    } else if (vv.kind === D.V.OPAQUE && vv.typeName === 'String' && vv.sanitizedFor) {
+      vf = vv.sanitizedFor;
+    }
+    if (!vf || vf.size === 0) return null;
+    if (common === null) {
+      common = new Set(vf);
+    } else {
+      for (const t of Array.from(common)) {
+        if (!vf.has(t)) common.delete(t);
+      }
+      if (common.size === 0) return null;
+    }
+  }
+  return common && common.size > 0 ? D.freezeSet(common) : null;
+}
+
 module.exports = {
   narrowValidatedArrayOnExit,
   narrowCharScannerOnExit,
+  narrowIndexOfReplaceOnExit,
+  extractIndexOfTailFacts,
 };
 
   };
@@ -191434,6 +192345,27 @@ function refineStringNotContains(state, defs, strReg, needleVal) {
       facts.add('!sub:' + sk);
       facts.add('!' + sk);
       facts.add('!str:' + sk);
+    }
+  }
+  if (needle.length === 1 && TF.CHAR_TOKENS.indexOf(needle) !== -1) {
+    if (!facts) facts = new Set();
+    facts.add(TF.charToken(needle));
+    // Only close with `T_ATOM` when no tainted variant is already a composite
+    // string carrying non-whole-string content tokens from an inner piece.
+    const vs = D.disjunctVariants(strVal);
+    let anyCompositeTainted = false;
+    for (let i = 0; i < vs.length; i++) {
+      const vv = vs[i];
+      if (vv && vv.labels && vv.labels.size > 0 && vv.sanitizedFor && !vv.sanitizedFor.has(TF.T_ATOM)) {
+        anyCompositeTainted = true;
+        break;
+      }
+    }
+    if (!anyCompositeTainted) {
+      const closed = TF.closeAtom(facts);
+      if (closed) facts = closed;
+    } else if (needle === '\\') {
+      facts.add(TF.T_JS_BS_EVEN);
     }
   }
   if (!facts) return state;

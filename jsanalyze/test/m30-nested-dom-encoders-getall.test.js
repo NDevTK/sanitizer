@@ -58,13 +58,12 @@ const tests = [
   {
     name: 'M30: encodeURIComponent and encodeURI exact SMT modeling distinguishes safe double-quoted/template slots from single-quoted bypasses',
     async fn() {
-      // 1. Double-quoted eval with encodeURIComponent -> provably inert (unsolvable)
+      // 1. Double-quoted eval with encodeURIComponent -> statically proved inert (0 flows)
       const r1 = await taintReport.analyze(
         'eval("var x = \\"" + encodeURIComponent(location.hash.slice(1)) + "\\"");',
         CTX
       );
-      assertEqual(r1.flows.length, 1, 'double-quoted eval emits 1 candidate flow');
-      assertEqual(r1.flows[0].poc.verdict, 'unsolvable', 'double-quoted encodeURIComponent must be proven unsolvable');
+      assertEqual(r1.flows.length, 0, 'double-quoted encodeURIComponent eval is statically proved inert (0 flows)');
 
       // 2. Template-literal eval with encodeURIComponent -> provably inert (unsolvable)
       const r2 = await taintReport.analyze(
@@ -221,15 +220,13 @@ const tests = [
         mode: 'precise',
       });
       assertEqual(res.partial, false, 'preset completes without partial warnings');
-      // 4 findings: single-quoted eval (synthesised), double-quoted eval (unsolvable),
+      // 3 real exploitable findings: single-quoted eval (synthesised),
       // encodeURI location.href (synthesised), URLSearchParams.getAll('tag')[0] (synthesised).
-      // Safe <a href="/search?q=..."> yields 0 findings!
-      assertEqual(res.taint.findings.length, 4,
-        'nested-dom-encoders preset should find 4 flows, got ' + res.taint.findings.length);
+      // Safe double-quoted encodeURIComponent eval and <a href="/search?q=..."> yield 0 findings!
+      assertEqual(res.taint.findings.length, 3,
+        'nested-dom-encoders preset should find 3 flows, got ' + res.taint.findings.length);
       const synthesised = res.taint.findings.filter(f => f.poc && f.poc.verdict === 'synthesised');
-      const unsolvable = res.taint.findings.filter(f => f.poc && f.poc.verdict === 'unsolvable');
-      assertEqual(synthesised.length, 3, '3 flows should have synthesised PoCs');
-      assertEqual(unsolvable.length, 1, '1 flow (double-quoted encodeURIComponent eval) should be unsolvable');
+      assertEqual(synthesised.length, 3, 'all 3 flows should have synthesised PoCs');
       for (const f of synthesised) {
         assert(typeof f.poc.exploitUrl === 'string' && f.poc.exploitUrl.startsWith('https://example.com/'),
           'every synthesised URL-delivered finding exposes exploitUrl: ' + JSON.stringify(f.poc));
