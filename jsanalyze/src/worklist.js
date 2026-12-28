@@ -1229,6 +1229,46 @@ class WorklistSession {
     this.pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: keepSeq != null ? keepSeq : ++this.enqueueSeq, waitLoopHdr });
   }
 
+  // Advance a paused top-level session across a budget-sliced `<script>`
+  // boundary straight to `targetBlockId` (the next script's post-boundary
+  // merge block), preserving accumulated heap/global state while clearing
+  // unfinished blocks from the sliced script and soundly seeding any
+  // uninitialized PHI destinations on `targetBlockId`.
+  advanceToBlock(targetBlockId, seedState) {
+    this.pending.length = 0;
+    this.queuedItems.clear();
+    if (this.suspendedBlocks) this.suspendedBlocks.clear();
+    if (this.loopPendingCount) this.loopPendingCount.clear();
+    const target = this.cfg && this.cfg.blocks ? this.cfg.blocks.get(targetBlockId) : null;
+    if (!target || !seedState) return false;
+    let next = D.deriveState(D.clearThrows(seedState), { _fromBlock: null });
+    const instrs = target.instructions || [];
+    const loc = (this.module && this.module.name)
+      ? { file: this.module.name, line: 0, col: 0, pos: 0 }
+      : null;
+    for (let i = 0; i < instrs.length; i++) {
+      const ins = instrs[i];
+      if (!ins || ins.op !== OP.PHI) break;
+      if (ins.dest == null) continue;
+      let joined = D.bottom();
+      const inc = ins.incoming || [];
+      for (let j = 0; j < inc.length; j++) {
+        const iv = inc[j] && inc[j].value != null ? D.getReg(next, inc[j].value) : null;
+        if (iv && iv.kind !== D.V.BOTTOM) {
+          joined = joined.kind === D.V.BOTTOM ? iv : D.join(joined, iv, this.typeDB);
+        }
+      }
+      if (joined.kind === D.V.BOTTOM) {
+        joined = D.opaque([], null, loc);
+      }
+      next = D.setReg(next, ins.dest, joined);
+    }
+    const frozen = D.freezeState(next);
+    this.latestState = frozen;
+    this.enqueue(targetBlockId, frozen, null);
+    return true;
+  }
+
   hasPendingSibling(maxWave, maxTopoLevel, excludeLoopHdr, excludeBlockId) {
     const pending = this.pending;
     const topoLevel = this.cfgInfo.topoLevel;
@@ -2672,6 +2712,7 @@ class WorklistSession {
           deadlineMs: sliceOpts.deadlineMs != null ? sliceOpts.deadlineMs : null,
           totalStepLimit: sliceOpts.totalStepLimit != null ? sliceOpts.totalStepLimit : null,
           onlyWhenCallbacks: !!sliceOpts.onlyWhenCallbacks,
+          stopAtBlockId: sliceOpts.stopAtBlockId || null,
           parent: savedActiveSlice,
         }
       : savedActiveSlice;
@@ -2689,6 +2730,7 @@ class WorklistSession {
       savedInvalidated,
       budgetHit: false,
       sliceHit: false,
+      stoppedAtBlock: false,
       walkRes: null,
     };
 
@@ -2793,6 +2835,11 @@ class WorklistSession {
           break;
         }
         const item = this.dequeueVariant();
+        if (ownSlice && ownSlice.stopAtBlockId && item.blockId === ownSlice.stopAtBlockId) {
+          this.repushItem(item.blockId, item.variantIdx, item.wave, item.key, item.waitLoopHdr, item.seq);
+          stepCtx.stoppedAtBlock = true;
+          break;
+        }
         blockId = item.blockId;
         variantIdx = item.variantIdx;
         curWave = item.wave;
@@ -3629,7 +3676,7 @@ class WorklistSession {
       if (brPause) return brPause;
     }
 
-    if (stepCtx.sliceHit && !stepCtx.budgetHit && pending.length > 0) {
+    if ((stepCtx.sliceHit || stepCtx.stoppedAtBlock) && !stepCtx.budgetHit && pending.length > 0) {
       stepCtx.walkRes = {
         exitState: this.entryState,
         exitVariants: [],
@@ -3638,7 +3685,8 @@ class WorklistSession {
         takenEdges: this.buildTakenEdgesSet(),
         returnValue: D.bottom(),
         partial: false,
-        sliced: true,
+        sliced: !!stepCtx.sliceHit,
+        stoppedAtBlock: !!stepCtx.stoppedAtBlock,
         done: false,
         liveState: this.latestState,
         _actId: this.actId,

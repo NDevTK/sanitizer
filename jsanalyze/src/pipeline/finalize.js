@@ -936,7 +936,10 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
 
   if (trace.partial) {
     const reasons = [];
-    if (budgetState && budgetState.exceeded) reasons.push('budget-exceeded');
+    if ((budgetState && budgetState.exceeded) ||
+        trace.assumptions.some(a => a && a.reason === REASONS.BUDGET_EXCEEDED)) {
+      reasons.push('budget-exceeded');
+    }
     if (trace.rejectedAssumptions.length > 0) reasons.push('rejected-assumptions');
     if (trace.warnings.length > 0) reasons.push('engine-warning');
     let budgetInfo = null;

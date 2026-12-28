@@ -1140,16 +1140,74 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
-      if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
-          va.kind === V.ONE_OF || vb.kind === V.ONE_OF ||
-          isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
-      const unconstrained = samePath &&
+      const unconstrained = (samePath || isCompPaths()) &&
         !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(vb, existing.path, incoming.path);
-      if (!unconstrained) {
-        if (!sameTopFormula(va, vb)) return false;
-        const joinedF = join(va, vb);
-        if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+      const isStrAccPair = () => {
+        if (!unconstrained) return false;
+        if (!sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+        const extractPrefix = (root) => {
+          let pfx = null;
+          const stk = [root];
+          while (stk.length > 0) {
+            const u = stk.pop();
+            if (!u || u.kind === V.BOTTOM) continue;
+            if (u.kind === V.DISJUNCT && Array.isArray(u.variants)) {
+              for (let vi = 0; vi < u.variants.length; vi++) stk.push(u.variants[vi]);
+              continue;
+            }
+            let curPfx = null;
+            if (u.kind === V.CONCRETE && typeof u.value === 'string') {
+              curPfx = u.value;
+            } else if (u.kind === V.ONE_OF && Array.isArray(u.values) && u.values.length > 0) {
+              for (let oi = 0; oi < u.values.length; oi++) {
+                if (typeof u.values[oi] !== 'string') return '';
+                const s = u.values[oi];
+                if (curPfx === null) curPfx = s;
+                else {
+                  let k = 0;
+                  const m = Math.min(curPfx.length, s.length);
+                  while (k < m && curPfx.charCodeAt(k) === s.charCodeAt(k)) k++;
+                  curPfx = curPfx.slice(0, k);
+                }
+              }
+            } else if (u.kind === V.STR_PATTERN && u.pattern && typeof u.pattern.prefix === 'string') {
+              curPfx = u.pattern.prefix;
+            } else if (u.kind === V.OPAQUE && u.typeName === 'String' &&
+                !(u.typeNames && u.typeNames.size > 1) &&
+                !u.domCell && !u.boundCall && !u._promiseBox &&
+                u.strPattern && typeof u.strPattern.prefix === 'string') {
+              curPfx = u.strPattern.prefix;
+            } else {
+              return '';
+            }
+            if (!curPfx) return '';
+            if (pfx === null) pfx = curPfx;
+            else {
+              let k = 0;
+              const m = Math.min(pfx.length, curPfx.length);
+              while (k < m && pfx.charCodeAt(k) === curPfx.charCodeAt(k)) k++;
+              pfx = pfx.slice(0, k);
+              if (!pfx) return '';
+            }
+          }
+          return pfx || '';
+        };
+        const pa = extractPrefix(va);
+        if (!pa) return false;
+        const pb = extractPrefix(vb);
+        if (!pb) return false;
+        return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
+      };
+      if (!isStrAccPair()) {
+        if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
+            va.kind === V.ONE_OF || vb.kind === V.ONE_OF ||
+            isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
+        if (!(samePath && unconstrained)) {
+          if (!sameTopFormula(va, vb)) return false;
+          const joinedF = join(va, vb);
+          if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+        }
       }
     }
     if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {

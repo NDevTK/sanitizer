@@ -860,6 +860,7 @@ async function analyzeInternal(input, options, moduleCache) {
         if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
       }
       if (result === null) continue;
+      if (result.partial) trace.partial = true;
 
       globalNextFlowId = ctx.nextFlowId;
       if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;

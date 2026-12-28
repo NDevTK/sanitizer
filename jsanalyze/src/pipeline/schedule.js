@@ -922,13 +922,71 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       completed: ctx.walk.callbackProgress ? ctx.walk.callbackProgress.completed : 0,
       remaining: (ctx.events.registeredCallbacks || []).length,
     };
+    const scriptRegions = (module.top && Array.isArray(module.top.scriptRegions) &&
+      module.top.scriptRegions.length >= 2 && topBudget)
+      ? module.top.scriptRegions
+      : null;
+    let anyScriptSliced = false;
     ctx.walk.inTopLevelWalk = true;
     ctx.walk.activeTopScriptFile = null;
     let pausedTopScriptFile = null;
     try {
       checkAborted(ctx.signal);
-      result = await stepWorklistSession(topSession, reserveSlice);
-      pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+      if (scriptRegions) {
+        const topDeadlineMs = topBudget.timeoutMs != null
+          ? (topBudget.startedAt + Math.floor(topBudget.timeoutMs * TOP_CALLBACK_RESERVE_FRACTION))
+          : null;
+        const topStepLimit = topBudget.stepLimit != null
+          ? Math.max(1, Math.floor(topBudget.stepLimit * TOP_CALLBACK_RESERVE_FRACTION))
+          : null;
+        for (let si = 0; si < scriptRegions.length; si++) {
+          if (ctx.budget && ctx.budget.exceeded) break;
+          checkAborted(ctx.signal);
+          const reg = scriptRegions[si];
+          const remScripts = scriptRegions.length - si;
+          if (si < scriptRegions.length - 1) {
+            const nowMs = Date.now();
+            const remMs = topDeadlineMs != null ? Math.max(0, topDeadlineMs - nowMs) : null;
+            const curSteps = ctx.budget ? (ctx.budget.steps || 0) : 0;
+            const remSteps = topStepLimit != null ? Math.max(0, topStepLimit - curSteps) : null;
+            const scriptSlice = {
+              deadlineMs: remMs != null
+                ? (nowMs + Math.max(1, Math.min(remMs, Math.max(50, Math.floor(remMs / remScripts)))))
+                : null,
+              totalStepLimit: remSteps != null
+                ? (curSteps + Math.max(1, Math.floor(remSteps / remScripts)))
+                : null,
+              stopAtBlockId: reg.afterBlockId,
+            };
+            result = await stepWorklistSession(topSession, scriptSlice);
+            pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+            if (result && result.stoppedAtBlock) {
+              continue;
+            }
+            if (result && result.sliced) {
+              anyScriptSliced = true;
+              ctx.assumptions.raise(
+                REASONS.BUDGET_EXCEEDED,
+                'classic script ' + reg.filename + ' exceeded its fair per-script budget slice; ' +
+                'advancing to subsequent scripts so later page code is not starved',
+                { file: reg.filename || filename, line: 0, col: 0, pos: 0 }
+              );
+              const liveTop = D.freezeState(
+                ctx.walk.liveTopState || result.liveState || topSession.getLatestState() || initialState
+              );
+              topSession.advanceToBlock(reg.afterBlockId, liveTop);
+              continue;
+            }
+            break;
+          } else {
+            result = await stepWorklistSession(topSession, reserveSlice);
+            pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+          }
+        }
+      } else {
+        result = await stepWorklistSession(topSession, reserveSlice);
+        pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+      }
     } finally {
       ctx.walk.inTopLevelWalk = false;
       ctx.walk.activeTopScriptFile = null;
@@ -956,6 +1014,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         ctx.walk.inTopLevelWalk = false;
         ctx.walk.activeTopScriptFile = null;
       }
+    }
+    if (anyScriptSliced && result && !result.partial) {
+      result = Object.assign({}, result, { partial: true });
     }
     if (result.thrownStates && result.thrownStates.length > 0) {
       const topEnd = jobEndState(result, typeDB);

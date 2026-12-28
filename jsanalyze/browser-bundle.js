@@ -11889,6 +11889,7 @@ async function analyzeInternal(input, options, moduleCache) {
         if (unitBudget.exceeded) unitBudgetExceedings.push(unitBudget.exceeded);
       }
       if (result === null) continue;
+      if (result.partial) trace.partial = true;
 
       globalNextFlowId = ctx.nextFlowId;
       if (ctx.nextSymId > globalNextSymId) globalNextSymId = ctx.nextSymId;
@@ -29801,6 +29802,46 @@ class WorklistSession {
     this.pushHeapItem({ keyStr, blockId, variantIdx, wave, key: wtoKey, seq: keepSeq != null ? keepSeq : ++this.enqueueSeq, waitLoopHdr });
   }
 
+  // Advance a paused top-level session across a budget-sliced `<script>`
+  // boundary straight to `targetBlockId` (the next script's post-boundary
+  // merge block), preserving accumulated heap/global state while clearing
+  // unfinished blocks from the sliced script and soundly seeding any
+  // uninitialized PHI destinations on `targetBlockId`.
+  advanceToBlock(targetBlockId, seedState) {
+    this.pending.length = 0;
+    this.queuedItems.clear();
+    if (this.suspendedBlocks) this.suspendedBlocks.clear();
+    if (this.loopPendingCount) this.loopPendingCount.clear();
+    const target = this.cfg && this.cfg.blocks ? this.cfg.blocks.get(targetBlockId) : null;
+    if (!target || !seedState) return false;
+    let next = D.deriveState(D.clearThrows(seedState), { _fromBlock: null });
+    const instrs = target.instructions || [];
+    const loc = (this.module && this.module.name)
+      ? { file: this.module.name, line: 0, col: 0, pos: 0 }
+      : null;
+    for (let i = 0; i < instrs.length; i++) {
+      const ins = instrs[i];
+      if (!ins || ins.op !== OP.PHI) break;
+      if (ins.dest == null) continue;
+      let joined = D.bottom();
+      const inc = ins.incoming || [];
+      for (let j = 0; j < inc.length; j++) {
+        const iv = inc[j] && inc[j].value != null ? D.getReg(next, inc[j].value) : null;
+        if (iv && iv.kind !== D.V.BOTTOM) {
+          joined = joined.kind === D.V.BOTTOM ? iv : D.join(joined, iv, this.typeDB);
+        }
+      }
+      if (joined.kind === D.V.BOTTOM) {
+        joined = D.opaque([], null, loc);
+      }
+      next = D.setReg(next, ins.dest, joined);
+    }
+    const frozen = D.freezeState(next);
+    this.latestState = frozen;
+    this.enqueue(targetBlockId, frozen, null);
+    return true;
+  }
+
   hasPendingSibling(maxWave, maxTopoLevel, excludeLoopHdr, excludeBlockId) {
     const pending = this.pending;
     const topoLevel = this.cfgInfo.topoLevel;
@@ -31244,6 +31285,7 @@ class WorklistSession {
           deadlineMs: sliceOpts.deadlineMs != null ? sliceOpts.deadlineMs : null,
           totalStepLimit: sliceOpts.totalStepLimit != null ? sliceOpts.totalStepLimit : null,
           onlyWhenCallbacks: !!sliceOpts.onlyWhenCallbacks,
+          stopAtBlockId: sliceOpts.stopAtBlockId || null,
           parent: savedActiveSlice,
         }
       : savedActiveSlice;
@@ -31261,6 +31303,7 @@ class WorklistSession {
       savedInvalidated,
       budgetHit: false,
       sliceHit: false,
+      stoppedAtBlock: false,
       walkRes: null,
     };
 
@@ -31365,6 +31408,11 @@ class WorklistSession {
           break;
         }
         const item = this.dequeueVariant();
+        if (ownSlice && ownSlice.stopAtBlockId && item.blockId === ownSlice.stopAtBlockId) {
+          this.repushItem(item.blockId, item.variantIdx, item.wave, item.key, item.waitLoopHdr, item.seq);
+          stepCtx.stoppedAtBlock = true;
+          break;
+        }
         blockId = item.blockId;
         variantIdx = item.variantIdx;
         curWave = item.wave;
@@ -32201,7 +32249,7 @@ class WorklistSession {
       if (brPause) return brPause;
     }
 
-    if (stepCtx.sliceHit && !stepCtx.budgetHit && pending.length > 0) {
+    if ((stepCtx.sliceHit || stepCtx.stoppedAtBlock) && !stepCtx.budgetHit && pending.length > 0) {
       stepCtx.walkRes = {
         exitState: this.entryState,
         exitVariants: [],
@@ -32210,7 +32258,8 @@ class WorklistSession {
         takenEdges: this.buildTakenEdgesSet(),
         returnValue: D.bottom(),
         partial: false,
-        sliced: true,
+        sliced: !!stepCtx.sliceHit,
+        stoppedAtBlock: !!stepCtx.stoppedAtBlock,
         done: false,
         liveState: this.latestState,
         _actId: this.actId,
@@ -48738,16 +48787,74 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (!labelsEqual(va, vb) || !sanitizedForEqualModuloAutoNonSpecial(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
     if (hasFormulaRec(va) || hasFormulaRec(vb)) {
-      if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
-          va.kind === V.ONE_OF || vb.kind === V.ONE_OF ||
-          isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
-      const unconstrained = samePath &&
+      const unconstrained = (samePath || isCompPaths()) &&
         !hasPathConstrainedFormula(va, existing.path, incoming.path) &&
         !hasPathConstrainedFormula(vb, existing.path, incoming.path);
-      if (!unconstrained) {
-        if (!sameTopFormula(va, vb)) return false;
-        const joinedF = join(va, vb);
-        if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+      const isStrAccPair = () => {
+        if (!unconstrained) return false;
+        if (!sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) return false;
+        const extractPrefix = (root) => {
+          let pfx = null;
+          const stk = [root];
+          while (stk.length > 0) {
+            const u = stk.pop();
+            if (!u || u.kind === V.BOTTOM) continue;
+            if (u.kind === V.DISJUNCT && Array.isArray(u.variants)) {
+              for (let vi = 0; vi < u.variants.length; vi++) stk.push(u.variants[vi]);
+              continue;
+            }
+            let curPfx = null;
+            if (u.kind === V.CONCRETE && typeof u.value === 'string') {
+              curPfx = u.value;
+            } else if (u.kind === V.ONE_OF && Array.isArray(u.values) && u.values.length > 0) {
+              for (let oi = 0; oi < u.values.length; oi++) {
+                if (typeof u.values[oi] !== 'string') return '';
+                const s = u.values[oi];
+                if (curPfx === null) curPfx = s;
+                else {
+                  let k = 0;
+                  const m = Math.min(curPfx.length, s.length);
+                  while (k < m && curPfx.charCodeAt(k) === s.charCodeAt(k)) k++;
+                  curPfx = curPfx.slice(0, k);
+                }
+              }
+            } else if (u.kind === V.STR_PATTERN && u.pattern && typeof u.pattern.prefix === 'string') {
+              curPfx = u.pattern.prefix;
+            } else if (u.kind === V.OPAQUE && u.typeName === 'String' &&
+                !(u.typeNames && u.typeNames.size > 1) &&
+                !u.domCell && !u.boundCall && !u._promiseBox &&
+                u.strPattern && typeof u.strPattern.prefix === 'string') {
+              curPfx = u.strPattern.prefix;
+            } else {
+              return '';
+            }
+            if (!curPfx) return '';
+            if (pfx === null) pfx = curPfx;
+            else {
+              let k = 0;
+              const m = Math.min(pfx.length, curPfx.length);
+              while (k < m && pfx.charCodeAt(k) === curPfx.charCodeAt(k)) k++;
+              pfx = pfx.slice(0, k);
+              if (!pfx) return '';
+            }
+          }
+          return pfx || '';
+        };
+        const pa = extractPrefix(va);
+        if (!pa) return false;
+        const pb = extractPrefix(vb);
+        if (!pb) return false;
+        return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
+      };
+      if (!isStrAccPair()) {
+        if (va.kind === V.CONCRETE || vb.kind === V.CONCRETE ||
+            va.kind === V.ONE_OF || vb.kind === V.ONE_OF ||
+            isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
+        if (!(samePath && unconstrained)) {
+          if (!sameTopFormula(va, vb)) return false;
+          const joinedF = join(va, vb);
+          if (!valuePreservesSymFormula(va, joinedF) || !valuePreservesSymFormula(vb, joinedF)) return false;
+        }
       }
     }
     if (hasObjectRefRec(va) && hasObjectRefRec(vb)) {
@@ -52990,111 +53097,83 @@ const _fpRootCacheNoAsm = new WeakMap();
 const _fpRootCacheNoForm = new WeakMap();
 const _fpRootCacheNoAsmNoForm = new WeakMap();
 
-// Pure-JS FIPS 180-4 SHA-256 (base64url) over an injective UTF-16 encoding
-// (`c < 0x80` -> 1 byte; `c >= 0x80` -> 3 bytes with high-bit tag `0x80..0x8F`)
-// used to Merkle-compress large `valueFingerprint` nodes. Guarantees every
-// node's fingerprint is <= 96 characters regardless of closure/disjunct DAG
-// depth (preventing exponential ConsString blowup on large module bundles)
-// with zero semantic cross-run state and zero runtime dependencies.
-const SHA256_K = Object.freeze([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
+// Fast deterministic 128-bit hash (MurmurHash3-x86-128 over UTF-16 code units,
+// base64url) used to Merkle-compress large `valueFingerprint` nodes. Guarantees
+// every node's fingerprint stays <= 96 characters regardless of closure/disjunct
+// DAG depth (preventing exponential ConsString blowup on large bundles) with
+// zero per-call buffer allocation and zero mutable cross-run state.
 const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-const _shaW = new Int32Array(64);
-const _shaDigest = new Uint8Array(32);
-let _shaBuf = new Uint8Array(2048);
 
-function sha256B64(str) {
+function rotl32(x, r) {
+  return (x << r) | (x >>> (32 - r));
+}
+
+function fmix32(h) {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function hash128B64(str) {
   const n = str.length;
-  let byteLen = 0;
-  for (let i = 0; i < n; i++) {
-    byteLen += str.charCodeAt(i) < 0x80 ? 1 : 3;
+  let h1 = 0x243f6a88 | 0;
+  let h2 = 0x85a308d3 | 0;
+  let h3 = 0x13198a2e | 0;
+  let h4 = 0x03707344 | 0;
+  const c1 = 0x239b961b | 0;
+  const c2 = 0xab0e9789 | 0;
+  const c3 = 0x38b34ae5 | 0;
+  const c4 = 0xa1e38b93 | 0;
+  let i = 0;
+  const end8 = n - 7;
+  while (i < end8) {
+    let k1 = (str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16)) | 0;
+    let k2 = (str.charCodeAt(i + 2) | (str.charCodeAt(i + 3) << 16)) | 0;
+    let k3 = (str.charCodeAt(i + 4) | (str.charCodeAt(i + 5) << 16)) | 0;
+    let k4 = (str.charCodeAt(i + 6) | (str.charCodeAt(i + 7) << 16)) | 0;
+    i += 8;
+    k1 = Math.imul(k1, c1); k1 = rotl32(k1, 15); k1 = Math.imul(k1, c2);
+    h1 ^= k1; h1 = rotl32(h1, 19); h1 = (h1 + h2) | 0; h1 = (Math.imul(h1, 5) + 0x561ccd1b) | 0;
+    k2 = Math.imul(k2, c2); k2 = rotl32(k2, 16); k2 = Math.imul(k2, c3);
+    h2 ^= k2; h2 = rotl32(h2, 17); h2 = (h2 + h3) | 0; h2 = (Math.imul(h2, 5) + 0x0bcaa747) | 0;
+    k3 = Math.imul(k3, c3); k3 = rotl32(k3, 17); k3 = Math.imul(k3, c4);
+    h3 ^= k3; h3 = rotl32(h3, 15); h3 = (h3 + h4) | 0; h3 = (Math.imul(h3, 5) + 0x96cd1c35) | 0;
+    k4 = Math.imul(k4, c4); k4 = rotl32(k4, 18); k4 = Math.imul(k4, c1);
+    h4 ^= k4; h4 = rotl32(h4, 13); h4 = (h4 + h1) | 0; h4 = (Math.imul(h4, 5) + 0x32ac3b17) | 0;
   }
-  const totalLen = ((byteLen + 9 + 63) & ~63);
-  if (totalLen > _shaBuf.length) {
-    let cap = _shaBuf.length;
-    while (cap < totalLen) cap <<= 1;
-    _shaBuf = new Uint8Array(cap);
+  const rem = n - i;
+  if (rem > 0) {
+    let t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    if (rem > 6) t4 = str.charCodeAt(i + 6);
+    if (rem > 5) t3 = (str.charCodeAt(i + 4) | (str.charCodeAt(i + 5) << 16)) | 0;
+    else if (rem > 4) t3 = str.charCodeAt(i + 4);
+    if (rem > 3) t2 = (str.charCodeAt(i + 2) | (str.charCodeAt(i + 3) << 16)) | 0;
+    else if (rem > 2) t2 = str.charCodeAt(i + 2);
+    if (rem > 1) t1 = (str.charCodeAt(i) | (str.charCodeAt(i + 1) << 16)) | 0;
+    else t1 = str.charCodeAt(i);
+    if (rem > 6) { t4 = Math.imul(t4, c4); t4 = rotl32(t4, 18); t4 = Math.imul(t4, c1); h4 ^= t4; }
+    if (rem > 4) { t3 = Math.imul(t3, c3); t3 = rotl32(t3, 17); t3 = Math.imul(t3, c4); h3 ^= t3; }
+    if (rem > 2) { t2 = Math.imul(t2, c2); t2 = rotl32(t2, 16); t2 = Math.imul(t2, c3); h2 ^= t2; }
+    t1 = Math.imul(t1, c1); t1 = rotl32(t1, 15); t1 = Math.imul(t1, c2); h1 ^= t1;
   }
-  const buf = _shaBuf;
-  let p = 0;
-  for (let i = 0; i < n; i++) {
-    const c = str.charCodeAt(i);
-    if (c < 0x80) {
-      buf[p++] = c;
-    } else {
-      buf[p++] = 0x80 | (c >>> 12);
-      buf[p++] = (c >>> 6) & 0x3f;
-      buf[p++] = c & 0x3f;
-    }
-  }
-  buf[p++] = 0x80;
-  const padEnd = totalLen - 8;
-  for (let i = p; i < padEnd; i++) buf[i] = 0;
-  const hiBits = Math.floor(byteLen / 0x20000000) >>> 0;
-  const loBits = (byteLen << 3) >>> 0;
-  buf[totalLen - 8] = (hiBits >>> 24) & 0xff;
-  buf[totalLen - 7] = (hiBits >>> 16) & 0xff;
-  buf[totalLen - 6] = (hiBits >>> 8) & 0xff;
-  buf[totalLen - 5] = hiBits & 0xff;
-  buf[totalLen - 4] = (loBits >>> 24) & 0xff;
-  buf[totalLen - 3] = (loBits >>> 16) & 0xff;
-  buf[totalLen - 2] = (loBits >>> 8) & 0xff;
-  buf[totalLen - 1] = loBits & 0xff;
-
-  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  const W = _shaW;
-  for (let off = 0; off < totalLen; off += 64) {
-    for (let i = 0; i < 16; i++) {
-      const j = off + (i << 2);
-      W[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
-    }
-    for (let i = 16; i < 64; i++) {
-      const w15 = W[i - 15];
-      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
-      const w2 = W[i - 2];
-      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
-      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
-    }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-    for (let i = 0; i < 64; i++) {
-      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + SHA256_K[i] + W[i]) | 0;
-      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) | 0;
-      h = g; g = f; f = e; e = (d + t1) | 0;
-      d = c; c = b; b = a; a = (t1 + t2) | 0;
-    }
-    h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
-    h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
-  }
-  const digest = _shaDigest;
-  digest[0] = (h0 >>> 24) & 0xff; digest[1] = (h0 >>> 16) & 0xff; digest[2] = (h0 >>> 8) & 0xff; digest[3] = h0 & 0xff;
-  digest[4] = (h1 >>> 24) & 0xff; digest[5] = (h1 >>> 16) & 0xff; digest[6] = (h1 >>> 8) & 0xff; digest[7] = h1 & 0xff;
-  digest[8] = (h2 >>> 24) & 0xff; digest[9] = (h2 >>> 16) & 0xff; digest[10] = (h2 >>> 8) & 0xff; digest[11] = h2 & 0xff;
-  digest[12] = (h3 >>> 24) & 0xff; digest[13] = (h3 >>> 16) & 0xff; digest[14] = (h3 >>> 8) & 0xff; digest[15] = h3 & 0xff;
-  digest[16] = (h4 >>> 24) & 0xff; digest[17] = (h4 >>> 16) & 0xff; digest[18] = (h4 >>> 8) & 0xff; digest[19] = h4 & 0xff;
-  digest[20] = (h5 >>> 24) & 0xff; digest[21] = (h5 >>> 16) & 0xff; digest[22] = (h5 >>> 8) & 0xff; digest[23] = h5 & 0xff;
-  digest[24] = (h6 >>> 24) & 0xff; digest[25] = (h6 >>> 16) & 0xff; digest[26] = (h6 >>> 8) & 0xff; digest[27] = h6 & 0xff;
-  digest[28] = (h7 >>> 24) & 0xff; digest[29] = (h7 >>> 16) & 0xff; digest[30] = (h7 >>> 8) & 0xff; digest[31] = h7 & 0xff;
-  let res = '';
-  for (let i = 0; i < 30; i += 3) {
-    const tri = (digest[i] << 16) | (digest[i + 1] << 8) | digest[i + 2];
-    res += B64URL[(tri >>> 18) & 63] + B64URL[(tri >>> 12) & 63] + B64URL[(tri >>> 6) & 63] + B64URL[tri & 63];
-  }
-  const rem = (digest[30] << 8) | digest[31];
-  res += B64URL[(rem >>> 10) & 63] + B64URL[(rem >>> 4) & 63] + B64URL[(rem << 2) & 63];
-  return res;
+  const lenMix = (n << 1) | 0;
+  h1 ^= lenMix; h2 ^= lenMix; h3 ^= lenMix; h4 ^= lenMix;
+  h1 = (h1 + h2) | 0; h1 = (h1 + h3) | 0; h1 = (h1 + h4) | 0;
+  h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
+  h1 = fmix32(h1); h2 = fmix32(h2); h3 = fmix32(h3); h4 = fmix32(h4);
+  h1 = (h1 + h2) | 0; h1 = (h1 + h3) | 0; h1 = (h1 + h4) | 0;
+  h2 = (h2 + h1) | 0; h3 = (h3 + h1) | 0; h4 = (h4 + h1) | 0;
+  const u1 = h1 >>> 0, u2 = h2 >>> 0, u3 = h3 >>> 0, u4 = h4 >>> 0;
+  return B64URL[(u1 >>> 26) & 63] + B64URL[(u1 >>> 20) & 63] + B64URL[(u1 >>> 14) & 63] +
+    B64URL[(u1 >>> 8) & 63] + B64URL[(u1 >>> 2) & 63] + B64URL[((u1 & 3) << 4) | (u2 >>> 28)] +
+    B64URL[(u2 >>> 22) & 63] + B64URL[(u2 >>> 16) & 63] + B64URL[(u2 >>> 10) & 63] +
+    B64URL[(u2 >>> 4) & 63] + B64URL[((u2 & 15) << 2) | (u3 >>> 30)] + B64URL[(u3 >>> 24) & 63] +
+    B64URL[(u3 >>> 18) & 63] + B64URL[(u3 >>> 12) & 63] + B64URL[(u3 >>> 6) & 63] +
+    B64URL[u3 & 63] + B64URL[(u4 >>> 26) & 63] + B64URL[(u4 >>> 20) & 63] +
+    B64URL[(u4 >>> 14) & 63] + B64URL[(u4 >>> 8) & 63] + B64URL[(u4 >>> 2) & 63] +
+    B64URL[(u4 & 3) << 4];
 }
 
 // Strictly iterative value fingerprint for C3 summary cache and D7 recursion guard.
@@ -53104,7 +53183,7 @@ function sha256B64(str) {
 // which is consulted only at top-level entry (never for interior back-edges)
 // so output is bit-for-bit identical to a fresh traversal from `root`.
 // Any node whose raw descriptor exceeds 96 characters is Merkle-compressed with
-// SHA-256 (`#H:<base64url>`) so fingerprint size stays O(1) at arbitrary depth.
+// a 128-bit digest (`#H:<base64url>`) so fingerprint size stays O(1) at arbitrary depth.
 function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
   const k = v.kind;
   const labelPart = (v.labels && v.labels.size > 0)
@@ -53193,7 +53272,7 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
       out = String(k) + metaPart;
       break;
   }
-  return out.length > 96 ? ('#H:' + sha256B64(out)) : out;
+  return out.length > 96 ? ('#H:' + hash128B64(out)) : out;
 }
 
 function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
@@ -53334,7 +53413,7 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
       const parts = v.variants.map(fpOf).sort();
       out = 'D[' + parts.join('|') + ']' + metaPart + formPart;
     }
-    if (out.length > 96) out = '#H:' + sha256B64(out);
+    if (out.length > 96) out = '#H:' + hash128B64(out);
     memo.set(v, out);
     if (sawCycle) {
       hasBackEdge.add(v);
@@ -66780,6 +66859,16 @@ function createControlFlow(hooks) {
     const mergeBlock = createBlock(ctx.module);
     ctx.blocks.set(mergeBlock.id, mergeBlock);
 
+    if (handler === SCRIPT_BOUNDARY_HANDLER && ctx.fn) {
+      if (!ctx.fn.scriptRegions) ctx.fn.scriptRegions = [];
+      ctx.fn.scriptRegions.push({
+        filename: ctx.filename || '<script>',
+        entryBlockId: tryBlock.id,
+        catchBlockId: catchBlock ? catchBlock.id : null,
+        afterBlockId: mergeBlock.id,
+      });
+    }
+
     // Define a zero-assumption sentinel register in `predBlock` for
     // implicit catch Phi edges; `applyOpaqueInstr(isCatchParam)` resolves
     // actual runtime/interprocedural thrown values from `state.throws.pending`
@@ -76120,7 +76209,10 @@ async function finalizeTrace(trace, options, activeSolver, assumptions, accept, 
 
   if (trace.partial) {
     const reasons = [];
-    if (budgetState && budgetState.exceeded) reasons.push('budget-exceeded');
+    if ((budgetState && budgetState.exceeded) ||
+        trace.assumptions.some(a => a && a.reason === REASONS.BUDGET_EXCEEDED)) {
+      reasons.push('budget-exceeded');
+    }
     if (trace.rejectedAssumptions.length > 0) reasons.push('rejected-assumptions');
     if (trace.warnings.length > 0) reasons.push('engine-warning');
     let budgetInfo = null;
@@ -79721,13 +79813,71 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
       completed: ctx.walk.callbackProgress ? ctx.walk.callbackProgress.completed : 0,
       remaining: (ctx.events.registeredCallbacks || []).length,
     };
+    const scriptRegions = (module.top && Array.isArray(module.top.scriptRegions) &&
+      module.top.scriptRegions.length >= 2 && topBudget)
+      ? module.top.scriptRegions
+      : null;
+    let anyScriptSliced = false;
     ctx.walk.inTopLevelWalk = true;
     ctx.walk.activeTopScriptFile = null;
     let pausedTopScriptFile = null;
     try {
       checkAborted(ctx.signal);
-      result = await stepWorklistSession(topSession, reserveSlice);
-      pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+      if (scriptRegions) {
+        const topDeadlineMs = topBudget.timeoutMs != null
+          ? (topBudget.startedAt + Math.floor(topBudget.timeoutMs * TOP_CALLBACK_RESERVE_FRACTION))
+          : null;
+        const topStepLimit = topBudget.stepLimit != null
+          ? Math.max(1, Math.floor(topBudget.stepLimit * TOP_CALLBACK_RESERVE_FRACTION))
+          : null;
+        for (let si = 0; si < scriptRegions.length; si++) {
+          if (ctx.budget && ctx.budget.exceeded) break;
+          checkAborted(ctx.signal);
+          const reg = scriptRegions[si];
+          const remScripts = scriptRegions.length - si;
+          if (si < scriptRegions.length - 1) {
+            const nowMs = Date.now();
+            const remMs = topDeadlineMs != null ? Math.max(0, topDeadlineMs - nowMs) : null;
+            const curSteps = ctx.budget ? (ctx.budget.steps || 0) : 0;
+            const remSteps = topStepLimit != null ? Math.max(0, topStepLimit - curSteps) : null;
+            const scriptSlice = {
+              deadlineMs: remMs != null
+                ? (nowMs + Math.max(1, Math.min(remMs, Math.max(50, Math.floor(remMs / remScripts)))))
+                : null,
+              totalStepLimit: remSteps != null
+                ? (curSteps + Math.max(1, Math.floor(remSteps / remScripts)))
+                : null,
+              stopAtBlockId: reg.afterBlockId,
+            };
+            result = await stepWorklistSession(topSession, scriptSlice);
+            pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+            if (result && result.stoppedAtBlock) {
+              continue;
+            }
+            if (result && result.sliced) {
+              anyScriptSliced = true;
+              ctx.assumptions.raise(
+                REASONS.BUDGET_EXCEEDED,
+                'classic script ' + reg.filename + ' exceeded its fair per-script budget slice; ' +
+                'advancing to subsequent scripts so later page code is not starved',
+                { file: reg.filename || filename, line: 0, col: 0, pos: 0 }
+              );
+              const liveTop = D.freezeState(
+                ctx.walk.liveTopState || result.liveState || topSession.getLatestState() || initialState
+              );
+              topSession.advanceToBlock(reg.afterBlockId, liveTop);
+              continue;
+            }
+            break;
+          } else {
+            result = await stepWorklistSession(topSession, reserveSlice);
+            pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+          }
+        }
+      } else {
+        result = await stepWorklistSession(topSession, reserveSlice);
+        pausedTopScriptFile = ctx.walk.activeTopScriptFile;
+      }
     } finally {
       ctx.walk.inTopLevelWalk = false;
       ctx.walk.activeTopScriptFile = null;
@@ -79755,6 +79905,9 @@ async function runUnitFixpoint(module, ctx, options, filename, unitRootFiles, wa
         ctx.walk.inTopLevelWalk = false;
         ctx.walk.activeTopScriptFile = null;
       }
+    }
+    if (anyScriptSliced && result && !result.partial) {
+      result = Object.assign({}, result, { partial: true });
     }
     if (result.thrownStates && result.thrownStates.length > 0) {
       const topEnd = jobEndState(result, typeDB);

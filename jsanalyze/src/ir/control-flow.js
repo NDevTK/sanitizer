@@ -1552,6 +1552,16 @@ function createControlFlow(hooks) {
     const mergeBlock = createBlock(ctx.module);
     ctx.blocks.set(mergeBlock.id, mergeBlock);
 
+    if (handler === SCRIPT_BOUNDARY_HANDLER && ctx.fn) {
+      if (!ctx.fn.scriptRegions) ctx.fn.scriptRegions = [];
+      ctx.fn.scriptRegions.push({
+        filename: ctx.filename || '<script>',
+        entryBlockId: tryBlock.id,
+        catchBlockId: catchBlock ? catchBlock.id : null,
+        afterBlockId: mergeBlock.id,
+      });
+    }
+
     // Define a zero-assumption sentinel register in `predBlock` for
     // implicit catch Phi edges; `applyOpaqueInstr(isCatchParam)` resolves
     // actual runtime/interprocedural thrown values from `state.throws.pending`
