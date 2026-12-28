@@ -211,12 +211,15 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       // resolved URL's concrete prefix is known (absolute prefix, or relative
       // prefix resolved against a concrete base URL).
       let lockedHrefPrefix = null;
+      let resolvedFromRawPref = false;
       if (staticPref) {
         if (/^(?:(?:data|blob|filesystem|mediastream):|(?:https?|wss?|ftp):\/\/[^/?#\\@\u0000-\u0020]+[/?#])/i.test(staticPref)) {
           lockedHrefPrefix = staticPref;
+          resolvedFromRawPref = true;
         } else if (concreteBaseOrigin && concreteBaseDir) {
           if (staticPref.length >= 2 && staticPref[0] === '/' && staticPref[1] !== '/' && staticPref[1] !== '\\') {
             lockedHrefPrefix = concreteBaseOrigin + staticPref;
+            resolvedFromRawPref = true;
           } else if (staticPref[0] === '?' || staticPref[0] === '#') {
             lockedHrefPrefix = concreteBaseDir;
           } else if (staticPref[0] !== '/' && staticPref[0] !== '\\') {
@@ -228,8 +231,30 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
       }
       if (lockedHrefPrefix) {
+        const isSafeUrlTail = (s) => typeof s === 'string' && s.length > 0 &&
+          /^[\x21-\x7e]+$/.test(s) && !/[\\<>"{}|^`]/.test(s) &&
+          !/(?:^|\/)\.{1,2}(?:\/|[?#]|$)/.test(s);
+        let hrefSuffix = '';
+        let hrefExactParts = null;
+        if (resolvedFromRawPref && rawPat) {
+          if (isSafeUrlTail(rawPat.suffix)) hrefSuffix = rawPat.suffix;
+          if (Array.isArray(rawPat.exactParts) && rawPat.exactParts.length >= 2 &&
+              typeof rawPat.exactParts[0] === 'string' && rawPat.exactParts[0] === staticPref) {
+            let allTailsSafe = true;
+            for (let pi = 1; pi < rawPat.exactParts.length; pi++) {
+              const seg = rawPat.exactParts[pi];
+              if (seg !== null && !isSafeUrlTail(seg)) { allTailsSafe = false; break; }
+            }
+            if (allTailsSafe) {
+              hrefExactParts = Object.freeze([lockedHrefPrefix].concat(rawPat.exactParts.slice(1)));
+            }
+          }
+        }
+        const patObj = hrefExactParts
+          ? { prefix: lockedHrefPrefix, suffix: hrefSuffix, exactParts: hrefExactParts }
+          : { prefix: lockedHrefPrefix, suffix: hrefSuffix };
         hrefVal = Object.freeze(Object.assign({}, hrefVal, {
-          strPattern: Object.freeze({ prefix: lockedHrefPrefix, suffix: '' }),
+          strPattern: Object.freeze(patObj),
         }));
       }
       // Relative-path / http(s)-prefix URL scheme soundness:

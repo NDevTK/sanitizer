@@ -24142,7 +24142,14 @@ function applyGetGlobal(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   if (instr.isImportMeta) {
     const metaId = siteObjId(ctx, state, instr, 'imeta');
-    const urlStr = instr.moduleFile || '';
+    const rawFile = instr.moduleFile || '';
+    let urlStr = rawFile;
+    if (rawFile && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawFile) &&
+        ctx && typeof ctx.contextUrl === 'string' && ctx.contextUrl &&
+        typeof URL === 'function' && typeof URL.canParse === 'function' &&
+        URL.canParse(rawFile, ctx.contextUrl)) {
+      urlStr = new URL(rawFile, ctx.contextUrl).href;
+    }
     const metaFields = Object.freeze({
       url: D.withFormula(D.concrete(urlStr, 'string', loc), SMT.mkConst(urlStr)),
     });
@@ -75434,6 +75441,10 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
         }
       }
       const tag = tok.tagName ? tok.tagName.toLowerCase() : '';
+      if (!hf.isFragment && attrs.id && tag) {
+        if (!htmlResources.tagById) htmlResources.tagById = Object.create(null);
+        if (!(attrs.id in htmlResources.tagById)) htmlResources.tagById[attrs.id] = tag;
+      }
       if (tag === 'script') {
         if (!hf.isFragment) {
           // An SVG <script> is loaded from (xlink:)href, not src.
@@ -83689,6 +83700,40 @@ function extractConcatParts(formulaOrExpr) {
         }
       }
       continue;
+    }
+    if (n.op === 'js.urlHref' && Array.isArray(n.args) && n.args.length === 1) {
+      stack.push(n.args[0]);
+      continue;
+    }
+    // Unwrap `new URL(raw, base)` resolution `ite(isRootRel, str.++(baseOrigin, raw),
+    //   ite(or(hasScheme, isProtoRel), raw, str.++(baseDir, raw)))` when `raw`'s
+    // static leading prefix decides the resolution branch unambiguously.
+    if (n.op === 'ite' && Array.isArray(n.args) && n.args.length === 3) {
+      const elseNode = n.args[2];
+      if (elseNode && elseNode.op === 'ite' && Array.isArray(elseNode.args) && elseNode.args.length === 3) {
+        const rawNode = elseNode.args[1];
+        const rawPref = extractStaticPrefix(rawNode);
+        if (rawPref) {
+          const cleaned = rawPref.replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+/, '');
+          if (cleaned) {
+            if (/^(?:(?:data|blob|filesystem|mediastream):|(?:https?|wss?|ftp):\/\/[^/?#\\@]+[/?#])/i.test(cleaned)) {
+              stack.push(rawNode);
+              continue;
+            }
+            if (cleaned.length >= 2 && cleaned[0] === '/' && cleaned[1] !== '/' && cleaned[1] !== '\\') {
+              stack.push(n.args[1]);
+              continue;
+            }
+            if (cleaned[0] !== '/' && cleaned[0] !== '\\') {
+              const ns = cleaned.search(/[^A-Za-z0-9+.-]/);
+              if (ns >= 0 && cleaned[ns] !== ':' && cleaned[ns] !== '\\') {
+                stack.push(elseNode.args[2]);
+                continue;
+              }
+            }
+          }
+        }
+      }
     }
     if (n.op === 'str.++' && Array.isArray(n.args)) {
       for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
@@ -128676,12 +128721,15 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
       // resolved URL's concrete prefix is known (absolute prefix, or relative
       // prefix resolved against a concrete base URL).
       let lockedHrefPrefix = null;
+      let resolvedFromRawPref = false;
       if (staticPref) {
         if (/^(?:(?:data|blob|filesystem|mediastream):|(?:https?|wss?|ftp):\/\/[^/?#\\@\u0000-\u0020]+[/?#])/i.test(staticPref)) {
           lockedHrefPrefix = staticPref;
+          resolvedFromRawPref = true;
         } else if (concreteBaseOrigin && concreteBaseDir) {
           if (staticPref.length >= 2 && staticPref[0] === '/' && staticPref[1] !== '/' && staticPref[1] !== '\\') {
             lockedHrefPrefix = concreteBaseOrigin + staticPref;
+            resolvedFromRawPref = true;
           } else if (staticPref[0] === '?' || staticPref[0] === '#') {
             lockedHrefPrefix = concreteBaseDir;
           } else if (staticPref[0] !== '/' && staticPref[0] !== '\\') {
@@ -128693,8 +128741,30 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
       }
       if (lockedHrefPrefix) {
+        const isSafeUrlTail = (s) => typeof s === 'string' && s.length > 0 &&
+          /^[\x21-\x7e]+$/.test(s) && !/[\\<>"{}|^`]/.test(s) &&
+          !/(?:^|\/)\.{1,2}(?:\/|[?#]|$)/.test(s);
+        let hrefSuffix = '';
+        let hrefExactParts = null;
+        if (resolvedFromRawPref && rawPat) {
+          if (isSafeUrlTail(rawPat.suffix)) hrefSuffix = rawPat.suffix;
+          if (Array.isArray(rawPat.exactParts) && rawPat.exactParts.length >= 2 &&
+              typeof rawPat.exactParts[0] === 'string' && rawPat.exactParts[0] === staticPref) {
+            let allTailsSafe = true;
+            for (let pi = 1; pi < rawPat.exactParts.length; pi++) {
+              const seg = rawPat.exactParts[pi];
+              if (seg !== null && !isSafeUrlTail(seg)) { allTailsSafe = false; break; }
+            }
+            if (allTailsSafe) {
+              hrefExactParts = Object.freeze([lockedHrefPrefix].concat(rawPat.exactParts.slice(1)));
+            }
+          }
+        }
+        const patObj = hrefExactParts
+          ? { prefix: lockedHrefPrefix, suffix: hrefSuffix, exactParts: hrefExactParts }
+          : { prefix: lockedHrefPrefix, suffix: hrefSuffix };
         hrefVal = Object.freeze(Object.assign({}, hrefVal, {
-          strPattern: Object.freeze({ prefix: lockedHrefPrefix, suffix: '' }),
+          strPattern: Object.freeze(patObj),
         }));
       }
       // Relative-path / http(s)-prefix URL scheme soundness:
@@ -192578,7 +192648,6 @@ function fromTrace(trace, options) {
     }
   }
   for (const m of trace.domMutations || []) {
-    if (!/Link/i.test(m.targetType || '')) continue;
     if (m.category === 'property-set' && (m.kind === 'rel' || m.kind === 'as')) {
       recordLinkAttr(m.target, m.kind, m.args && m.args[0]);
     } else if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
@@ -192695,6 +192764,67 @@ function fromTrace(trace, options) {
     hasLegacyHtmlWrite = true;
   }
 
+  const TAG_TO_WEBIDL_TYPE = Object.freeze({
+    script: 'HTMLScriptElement',
+    iframe: 'HTMLIFrameElement',
+    frame: 'HTMLFrameElement',
+    img: 'HTMLImageElement',
+    image: 'SVGImageElement',
+    input: 'HTMLInputElement',
+    video: 'HTMLVideoElement',
+    audio: 'HTMLAudioElement',
+    source: 'HTMLSourceElement',
+    track: 'HTMLTrackElement',
+    embed: 'HTMLEmbedElement',
+    object: 'HTMLObjectElement',
+    link: 'HTMLLinkElement',
+    base: 'HTMLBaseElement',
+    form: 'HTMLFormElement',
+    button: 'HTMLButtonElement',
+    use: 'SVGUseElement',
+  });
+
+  function pushInferredTypesFromTarget(target, pushType) {
+    if (!target || typeof target !== 'object') return;
+    const tagById = trace.htmlResources && trace.htmlResources.tagById;
+    for (const tv of V.variants(target)) {
+      if (!tv || typeof tv !== 'object') continue;
+      if (typeof tv.domSelfTag === 'string' && tv.domSelfTag) {
+        const mapped = TAG_TO_WEBIDL_TYPE[tv.domSelfTag.toLowerCase()];
+        if (mapped) pushType(mapped);
+      }
+      const dc = tv.domCell;
+      if (typeof dc !== 'string') continue;
+      const idM = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(dc);
+      if (idM && tagById && Object.prototype.hasOwnProperty.call(tagById, idM[1])) {
+        const mapped = TAG_TO_WEBIDL_TYPE[tagById[idM[1]]];
+        if (mapped) pushType(mapped);
+        continue;
+      }
+      const qsM = /^dom:(?:[A-Za-z]*\.?)?querySelector\((.*)\)$/.exec(dc);
+      if (qsM) {
+        const selList = qsM[1].split(',');
+        for (let si = 0; si < selList.length; si++) {
+          const branch = selList[si].trim();
+          if (!branch) continue;
+          // Extract the rightmost compound selector's leading type selector.
+          const lastSeg = branch.split(/[\s>+~]+/).pop() || '';
+          const tagM = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(lastSeg);
+          if (tagM) {
+            const mapped = TAG_TO_WEBIDL_TYPE[tagM[1].toLowerCase()];
+            if (mapped) pushType(mapped);
+          } else if (tagById) {
+            const idSelM = /^#([A-Za-z0-9_-]+)/.exec(lastSeg);
+            if (idSelM && Object.prototype.hasOwnProperty.call(tagById, idSelM[1])) {
+              const mapped = TAG_TO_WEBIDL_TYPE[tagById[idSelM[1]]];
+              if (mapped) pushType(mapped);
+            }
+          }
+        }
+      }
+    }
+  }
+
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
     const rawAttr = String(attrName || '').toLowerCase();
     const colonIdx = rawAttr.indexOf(':');
@@ -192716,6 +192846,7 @@ function fromTrace(trace, options) {
     pushType(targetType);
     if (target) {
       for (const tn of V.typeNames(target)) pushType(tn);
+      pushInferredTypesFromTarget(target, pushType);
     }
     if (types.length === 0) types.push('');
 
@@ -206594,6 +206725,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // Assignment / call nodes by source span + single-pass candidate collection
   // so large files are never walked 8 separate times when sinks are absent.
   const nodeBySpan = new Map();
+  const withSpans = [];
   const evalFuncNodes = [];
   const docWriteNodes = [];
   const libHtmlNodes = [];
@@ -206604,6 +206736,10 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   let hasStyleCreateCall = false;
   AST.traverse(fc.ast, (node) => {
     const t = node.type;
+    if (t === 'WithStatement' && node.body) {
+      withSpans.push([node.body.start, node.body.end]);
+      return;
+    }
     if (t === 'AssignmentExpression') {
       nodeBySpan.set(node.start + ':' + node.end, node);
       const lhs = node.left;
@@ -207645,21 +207781,82 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
-  // Run Stage A innermost-first so nested security rewrites compose via `fc.innerReps`.
-  secOps.sort((a, b) => (b.start - a.start) || (a.end - b.end) || (a.priority - b.priority));
-  for (const op of secOps) op.run();
+  const inWith = (pos) => {
+    for (let wi = 0; wi < withSpans.length; wi++) {
+      if (pos >= withSpans[wi][0] && pos < withSpans[wi][1]) return true;
+    }
+    return false;
+  };
 
-  // eval / Function in code the engine did not walk.
+  // Priority 4: Unwalked global `eval(...)` / `Function(...)` / `new Function(...)`.
+  // When the callee identifier is unshadowed (`fc.scopes.resolve(cal) === null`)
+  // and not inside a `with` statement, block dynamic arguments identically to
+  // walked sites and classify pure-literal arguments as `static-eval` /
+  // `static-function-constructor`.
   for (let ei = 0; ei < evalFuncNodes.length; ei++) {
     const node = evalFuncNodes[ei];
     if (inHelper(node.start)) continue;
     const cal = node.callee;
     if (fc.scopes.resolve(cal) !== null) continue;
     if (node.type === 'NewExpression' && cal.name !== 'Function') continue;
-    if (callBySpan[node.start + ':' + node.end]) continue;
-    fc.diag('unconverted', 'unanalysed-code-evaluation', node,
-      cal.name + ' call in code the analysis did not reach was left unchanged', { sink: cal.name });
+    const spanKey = node.start + ':' + node.end;
+    if (callBySpan[spanKey]) continue;
+    secOps.push({
+      start: node.start,
+      end: node.end,
+      priority: 4,
+      run() {
+        if (handledSinkSpans.has(spanKey) || callBySpan[spanKey]) return;
+        if (inWith(node.start)) {
+          fc.diag('unconverted', 'unanalysed-code-evaluation', node,
+            cal.name + ' call in code the analysis did not reach was left unchanged', { sink: cal.name });
+          return;
+        }
+        const args = Array.isArray(node.arguments) ? node.arguments : [];
+        const span = { start: node.start, end: node.end };
+        const repSpan = exprSpanOf(span);
+        const mark = fc.diagnostics.length;
+        if (cal.name === 'eval') {
+          if (args.length === 0) return;
+          if (args[0] && args[0].type !== 'SpreadElement' && HtmlTemplates.isPureStringLiteral(args[0]) !== null) {
+            fc.diag('unconverted', 'static-eval', span,
+              'eval of a constant string left unchanged: it still needs \'unsafe-eval\' under a Content-Security-Policy',
+              { sink: 'eval' });
+            return;
+          }
+          handledSinkSpans.add(spanKey);
+          fc.diag('blocked', 'eval', span, 'eval with a dynamic argument removed (evaluates to undefined)', { sink: 'eval' });
+          pushSecRep({
+            start: repSpan.start,
+            end: repSpan.end,
+            replacement: '/* [blocked: eval with dynamic argument] */ void 0',
+            blocksAll: true,
+          }, mark);
+          return;
+        }
+        const allLiteral = args.every(a => a && a.type !== 'SpreadElement' && HtmlTemplates.isPureStringLiteral(a) !== null);
+        if (allLiteral) {
+          fc.diag('unconverted', 'static-function-constructor', span,
+            'Function constructor with constant source left unchanged: it still needs \'unsafe-eval\'',
+            { sink: 'Function' });
+          return;
+        }
+        handledSinkSpans.add(spanKey);
+        fc.diag('blocked', 'function-constructor', span,
+          'Function constructor with a dynamic argument replaced by an empty function', { sink: 'Function' });
+        pushSecRep({
+          start: repSpan.start,
+          end: repSpan.end,
+          replacement: '/* [blocked: Function constructor with dynamic argument] */ (function(){})',
+          blocksAll: true,
+        }, mark);
+      },
+    });
   }
+
+  // Run Stage A innermost-first so nested security rewrites compose via `fc.innerReps`.
+  secOps.sort((a, b) => (b.start - a.start) || (a.end - b.end) || (a.priority - b.priority));
+  for (const op of secOps) op.run();
 
   // --- Stage B: Self-contained `HTMLStyleElement` injections (TypeDB-driven) ---
   // Derive `styleCreateSpans`, `textNodeCreateSpans`, `domAppendSpans`, and
@@ -208004,11 +208201,24 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     const node = libHtmlNodes[li];
     if (inHelper(node.start)) continue;
     const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
-    if (lit === null || /[<&]/.test(lit)) {
-      fc.diag('unconverted', 'library-html-call', node,
-        '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
-        { sink: '.html()' });
+    if (lit !== null && !/[<&]/.test(lit)) continue;
+    const traced = callBySpan[node.start + ':' + node.end] || null;
+    if (traced && traced.args && traced.args.length >= 1) {
+      const arg0 = traced.args[0];
+      const strs = V.concreteStrings(arg0);
+      if (strs.complete && strs.values.length > 0 && strs.values.every(s => !/[<&]/.test(s))) {
+        continue;
+      }
+      const vars = V.variants(arg0);
+      if (vars.length > 0 && vars.every(vr =>
+        vr && vr.kind === 'concrete' &&
+        (vr.value === null || vr.value === undefined || typeof vr.value === 'number' || typeof vr.value === 'boolean'))) {
+        continue;
+      }
     }
+    fc.diag('unconverted', 'library-html-call', node,
+      '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
+      { sink: '.html()' });
   }
   for (let ci = 0; ci < computedHtmlAssigns.length; ci++) {
     const { node, name: m } = computedHtmlAssigns[ci];

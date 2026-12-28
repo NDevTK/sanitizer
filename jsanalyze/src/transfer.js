@@ -286,7 +286,14 @@ function applyGetGlobal(ctx, state, instr) {
   const loc = instrLoc(ctx, instr);
   if (instr.isImportMeta) {
     const metaId = siteObjId(ctx, state, instr, 'imeta');
-    const urlStr = instr.moduleFile || '';
+    const rawFile = instr.moduleFile || '';
+    let urlStr = rawFile;
+    if (rawFile && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawFile) &&
+        ctx && typeof ctx.contextUrl === 'string' && ctx.contextUrl &&
+        typeof URL === 'function' && typeof URL.canParse === 'function' &&
+        URL.canParse(rawFile, ctx.contextUrl)) {
+      urlStr = new URL(rawFile, ctx.contextUrl).href;
+    }
     const metaFields = Object.freeze({
       url: D.withFormula(D.concrete(urlStr, 'string', loc), SMT.mkConst(urlStr)),
     });

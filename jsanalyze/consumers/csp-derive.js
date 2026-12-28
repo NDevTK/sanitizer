@@ -885,7 +885,6 @@ function fromTrace(trace, options) {
     }
   }
   for (const m of trace.domMutations || []) {
-    if (!/Link/i.test(m.targetType || '')) continue;
     if (m.category === 'property-set' && (m.kind === 'rel' || m.kind === 'as')) {
       recordLinkAttr(m.target, m.kind, m.args && m.args[0]);
     } else if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
@@ -1002,6 +1001,67 @@ function fromTrace(trace, options) {
     hasLegacyHtmlWrite = true;
   }
 
+  const TAG_TO_WEBIDL_TYPE = Object.freeze({
+    script: 'HTMLScriptElement',
+    iframe: 'HTMLIFrameElement',
+    frame: 'HTMLFrameElement',
+    img: 'HTMLImageElement',
+    image: 'SVGImageElement',
+    input: 'HTMLInputElement',
+    video: 'HTMLVideoElement',
+    audio: 'HTMLAudioElement',
+    source: 'HTMLSourceElement',
+    track: 'HTMLTrackElement',
+    embed: 'HTMLEmbedElement',
+    object: 'HTMLObjectElement',
+    link: 'HTMLLinkElement',
+    base: 'HTMLBaseElement',
+    form: 'HTMLFormElement',
+    button: 'HTMLButtonElement',
+    use: 'SVGUseElement',
+  });
+
+  function pushInferredTypesFromTarget(target, pushType) {
+    if (!target || typeof target !== 'object') return;
+    const tagById = trace.htmlResources && trace.htmlResources.tagById;
+    for (const tv of V.variants(target)) {
+      if (!tv || typeof tv !== 'object') continue;
+      if (typeof tv.domSelfTag === 'string' && tv.domSelfTag) {
+        const mapped = TAG_TO_WEBIDL_TYPE[tv.domSelfTag.toLowerCase()];
+        if (mapped) pushType(mapped);
+      }
+      const dc = tv.domCell;
+      if (typeof dc !== 'string') continue;
+      const idM = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(dc);
+      if (idM && tagById && Object.prototype.hasOwnProperty.call(tagById, idM[1])) {
+        const mapped = TAG_TO_WEBIDL_TYPE[tagById[idM[1]]];
+        if (mapped) pushType(mapped);
+        continue;
+      }
+      const qsM = /^dom:(?:[A-Za-z]*\.?)?querySelector\((.*)\)$/.exec(dc);
+      if (qsM) {
+        const selList = qsM[1].split(',');
+        for (let si = 0; si < selList.length; si++) {
+          const branch = selList[si].trim();
+          if (!branch) continue;
+          // Extract the rightmost compound selector's leading type selector.
+          const lastSeg = branch.split(/[\s>+~]+/).pop() || '';
+          const tagM = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(lastSeg);
+          if (tagM) {
+            const mapped = TAG_TO_WEBIDL_TYPE[tagM[1].toLowerCase()];
+            if (mapped) pushType(mapped);
+          } else if (tagById) {
+            const idSelM = /^#([A-Za-z0-9_-]+)/.exec(lastSeg);
+            if (idSelM && Object.prototype.hasOwnProperty.call(tagById, idSelM[1])) {
+              const mapped = TAG_TO_WEBIDL_TYPE[tagById[idSelM[1]]];
+              if (mapped) pushType(mapped);
+            }
+          }
+        }
+      }
+    }
+  }
+
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
     const rawAttr = String(attrName || '').toLowerCase();
     const colonIdx = rawAttr.indexOf(':');
@@ -1023,6 +1083,7 @@ function fromTrace(trace, options) {
     pushType(targetType);
     if (target) {
       for (const tn of V.typeNames(target)) pushType(tn);
+      pushInferredTypesFromTarget(target, pushType);
     }
     if (types.length === 0) types.push('');
 

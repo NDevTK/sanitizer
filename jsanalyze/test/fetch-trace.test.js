@@ -166,6 +166,30 @@ const tests = [
       assertEqual(jsonSite.bodyFields.active, 'true');
     },
   },
+  {
+    name: 'fetch-trace: unwraps js.urlHref and statically-decidable new URL(raw, base) patterns preserving suffixes and query keys',
+    fn: async () => {
+      const code = [
+        'function loadAd(slot) {',
+        '  fetch(new URL("https://srv.example.net/ads/" + slot + ".json?fmt=1"));',
+        '}',
+        'function loadItem(id) {',
+        '  fetch(new URL("/items/" + id + "/meta.json?v=2", "https://api.example.net/app/"));',
+        '}',
+        'window.loadAd = loadAd;',
+        'window.loadItem = loadItem;',
+      ].join('\n');
+      const sites = await ft.trace(code, { z3: false });
+      const adSite = sites.find(s => s.urlPattern && s.urlPattern.includes('srv.example.net'));
+      assert(adSite, 'ad fetch discovered: ' + JSON.stringify(sites));
+      assertEqual(adSite.urlPattern, 'https://srv.example.net/ads/<*>.json?fmt=1');
+      assertEqual(adSite.queryKeys.join(','), 'fmt');
+      const itemSite = sites.find(s => s.urlPattern && s.urlPattern.includes('api.example.net'));
+      assert(itemSite, 'item fetch discovered: ' + JSON.stringify(sites));
+      assertEqual(itemSite.urlPattern, 'https://api.example.net/items/<*>/meta.json?v=2');
+      assertEqual(itemSite.queryKeys.join(','), 'v');
+    },
+  },
 ];
 
 module.exports = { tests };

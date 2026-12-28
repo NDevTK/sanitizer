@@ -51,6 +51,40 @@ function extractConcatParts(formulaOrExpr) {
       }
       continue;
     }
+    if (n.op === 'js.urlHref' && Array.isArray(n.args) && n.args.length === 1) {
+      stack.push(n.args[0]);
+      continue;
+    }
+    // Unwrap `new URL(raw, base)` resolution `ite(isRootRel, str.++(baseOrigin, raw),
+    //   ite(or(hasScheme, isProtoRel), raw, str.++(baseDir, raw)))` when `raw`'s
+    // static leading prefix decides the resolution branch unambiguously.
+    if (n.op === 'ite' && Array.isArray(n.args) && n.args.length === 3) {
+      const elseNode = n.args[2];
+      if (elseNode && elseNode.op === 'ite' && Array.isArray(elseNode.args) && elseNode.args.length === 3) {
+        const rawNode = elseNode.args[1];
+        const rawPref = extractStaticPrefix(rawNode);
+        if (rawPref) {
+          const cleaned = rawPref.replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+/, '');
+          if (cleaned) {
+            if (/^(?:(?:data|blob|filesystem|mediastream):|(?:https?|wss?|ftp):\/\/[^/?#\\@]+[/?#])/i.test(cleaned)) {
+              stack.push(rawNode);
+              continue;
+            }
+            if (cleaned.length >= 2 && cleaned[0] === '/' && cleaned[1] !== '/' && cleaned[1] !== '\\') {
+              stack.push(n.args[1]);
+              continue;
+            }
+            if (cleaned[0] !== '/' && cleaned[0] !== '\\') {
+              const ns = cleaned.search(/[^A-Za-z0-9+.-]/);
+              if (ns >= 0 && cleaned[ns] !== ':' && cleaned[ns] !== '\\') {
+                stack.push(elseNode.args[2]);
+                continue;
+              }
+            }
+          }
+        }
+      }
+    }
     if (n.op === 'str.++' && Array.isArray(n.args)) {
       for (let i = n.args.length - 1; i >= 0; i--) stack.push(n.args[i]);
       continue;

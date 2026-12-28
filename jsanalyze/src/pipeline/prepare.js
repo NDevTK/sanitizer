@@ -931,6 +931,10 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
         }
       }
       const tag = tok.tagName ? tok.tagName.toLowerCase() : '';
+      if (!hf.isFragment && attrs.id && tag) {
+        if (!htmlResources.tagById) htmlResources.tagById = Object.create(null);
+        if (!(attrs.id in htmlResources.tagById)) htmlResources.tagById[attrs.id] = tag;
+      }
       if (tag === 'script') {
         if (!hf.isFragment) {
           // An SVG <script> is loaded from (xlink:)href, not src.

@@ -1256,6 +1256,27 @@ const tests = [
       assertEqual(second.code, res.code, 'array-literal join conversion is idempotent');
     },
   },
+  {
+    name: 'unwalked global eval/Function with dynamic args are blocked outside WithStatement, and markup-free traced .html() calls suppress library-html-call',
+    fn: async () => {
+      // Unwalked dynamic eval / new Function must be blocked (not left unconverted).
+      const unwalked = await convert(
+        'function unused(expr, body) { if (false) { var a = eval(expr); var f = new Function("x", body); return [a, f]; } }'
+      );
+      assert(has(unwalked.diagnostics, 'blocked', 'eval'), kinds(unwalked.diagnostics));
+      assert(has(unwalked.diagnostics, 'blocked', 'function-constructor'), kinds(unwalked.diagnostics));
+      assert(!has(unwalked.diagnostics, 'unconverted', 'unanalysed-code-evaluation'), kinds(unwalked.diagnostics));
+      assert(!/\beval\(/.test(unwalked.code) && !/new Function\(/.test(unwalked.code), unwalked.code);
+
+      // Inside `with (obj)` in unwalked code, `eval` may resolve to `obj.eval`, so keep conservative diagnostic.
+      const inWith = await convert('function unusedWith(obj, x) { if (false) { with (obj) { eval(x); } } }');
+      assert(has(inWith.diagnostics, 'unconverted', 'unanalysed-code-evaluation'), kinds(inWith.diagnostics));
+
+      // Traced `.html(plainVar)` with provably markup-free concrete string suppresses `library-html-call`.
+      const safeLib = await convert('var $ = window.jq; var label = "hello world"; $("#out").html(label);');
+      assert(!has(safeLib.diagnostics, 'unconverted', 'library-html-call'), kinds(safeLib.diagnostics));
+    },
+  },
 ];
 
 module.exports = { tests };

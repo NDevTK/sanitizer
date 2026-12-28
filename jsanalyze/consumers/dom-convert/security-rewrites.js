@@ -251,6 +251,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   // Assignment / call nodes by source span + single-pass candidate collection
   // so large files are never walked 8 separate times when sinks are absent.
   const nodeBySpan = new Map();
+  const withSpans = [];
   const evalFuncNodes = [];
   const docWriteNodes = [];
   const libHtmlNodes = [];
@@ -261,6 +262,10 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
   let hasStyleCreateCall = false;
   AST.traverse(fc.ast, (node) => {
     const t = node.type;
+    if (t === 'WithStatement' && node.body) {
+      withSpans.push([node.body.start, node.body.end]);
+      return;
+    }
     if (t === 'AssignmentExpression') {
       nodeBySpan.set(node.start + ':' + node.end, node);
       const lhs = node.left;
@@ -1302,21 +1307,82 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     });
   }
 
-  // Run Stage A innermost-first so nested security rewrites compose via `fc.innerReps`.
-  secOps.sort((a, b) => (b.start - a.start) || (a.end - b.end) || (a.priority - b.priority));
-  for (const op of secOps) op.run();
+  const inWith = (pos) => {
+    for (let wi = 0; wi < withSpans.length; wi++) {
+      if (pos >= withSpans[wi][0] && pos < withSpans[wi][1]) return true;
+    }
+    return false;
+  };
 
-  // eval / Function in code the engine did not walk.
+  // Priority 4: Unwalked global `eval(...)` / `Function(...)` / `new Function(...)`.
+  // When the callee identifier is unshadowed (`fc.scopes.resolve(cal) === null`)
+  // and not inside a `with` statement, block dynamic arguments identically to
+  // walked sites and classify pure-literal arguments as `static-eval` /
+  // `static-function-constructor`.
   for (let ei = 0; ei < evalFuncNodes.length; ei++) {
     const node = evalFuncNodes[ei];
     if (inHelper(node.start)) continue;
     const cal = node.callee;
     if (fc.scopes.resolve(cal) !== null) continue;
     if (node.type === 'NewExpression' && cal.name !== 'Function') continue;
-    if (callBySpan[node.start + ':' + node.end]) continue;
-    fc.diag('unconverted', 'unanalysed-code-evaluation', node,
-      cal.name + ' call in code the analysis did not reach was left unchanged', { sink: cal.name });
+    const spanKey = node.start + ':' + node.end;
+    if (callBySpan[spanKey]) continue;
+    secOps.push({
+      start: node.start,
+      end: node.end,
+      priority: 4,
+      run() {
+        if (handledSinkSpans.has(spanKey) || callBySpan[spanKey]) return;
+        if (inWith(node.start)) {
+          fc.diag('unconverted', 'unanalysed-code-evaluation', node,
+            cal.name + ' call in code the analysis did not reach was left unchanged', { sink: cal.name });
+          return;
+        }
+        const args = Array.isArray(node.arguments) ? node.arguments : [];
+        const span = { start: node.start, end: node.end };
+        const repSpan = exprSpanOf(span);
+        const mark = fc.diagnostics.length;
+        if (cal.name === 'eval') {
+          if (args.length === 0) return;
+          if (args[0] && args[0].type !== 'SpreadElement' && HtmlTemplates.isPureStringLiteral(args[0]) !== null) {
+            fc.diag('unconverted', 'static-eval', span,
+              'eval of a constant string left unchanged: it still needs \'unsafe-eval\' under a Content-Security-Policy',
+              { sink: 'eval' });
+            return;
+          }
+          handledSinkSpans.add(spanKey);
+          fc.diag('blocked', 'eval', span, 'eval with a dynamic argument removed (evaluates to undefined)', { sink: 'eval' });
+          pushSecRep({
+            start: repSpan.start,
+            end: repSpan.end,
+            replacement: '/* [blocked: eval with dynamic argument] */ void 0',
+            blocksAll: true,
+          }, mark);
+          return;
+        }
+        const allLiteral = args.every(a => a && a.type !== 'SpreadElement' && HtmlTemplates.isPureStringLiteral(a) !== null);
+        if (allLiteral) {
+          fc.diag('unconverted', 'static-function-constructor', span,
+            'Function constructor with constant source left unchanged: it still needs \'unsafe-eval\'',
+            { sink: 'Function' });
+          return;
+        }
+        handledSinkSpans.add(spanKey);
+        fc.diag('blocked', 'function-constructor', span,
+          'Function constructor with a dynamic argument replaced by an empty function', { sink: 'Function' });
+        pushSecRep({
+          start: repSpan.start,
+          end: repSpan.end,
+          replacement: '/* [blocked: Function constructor with dynamic argument] */ (function(){})',
+          blocksAll: true,
+        }, mark);
+      },
+    });
   }
+
+  // Run Stage A innermost-first so nested security rewrites compose via `fc.innerReps`.
+  secOps.sort((a, b) => (b.start - a.start) || (a.end - b.end) || (a.priority - b.priority));
+  for (const op of secOps) op.run();
 
   // --- Stage B: Self-contained `HTMLStyleElement` injections (TypeDB-driven) ---
   // Derive `styleCreateSpans`, `textNodeCreateSpans`, `domAppendSpans`, and
@@ -1661,11 +1727,24 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     const node = libHtmlNodes[li];
     if (inHelper(node.start)) continue;
     const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
-    if (lit === null || /[<&]/.test(lit)) {
-      fc.diag('unconverted', 'library-html-call', node,
-        '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
-        { sink: '.html()' });
+    if (lit !== null && !/[<&]/.test(lit)) continue;
+    const traced = callBySpan[node.start + ':' + node.end] || null;
+    if (traced && traced.args && traced.args.length >= 1) {
+      const arg0 = traced.args[0];
+      const strs = V.concreteStrings(arg0);
+      if (strs.complete && strs.values.length > 0 && strs.values.every(s => !/[<&]/.test(s))) {
+        continue;
+      }
+      const vars = V.variants(arg0);
+      if (vars.length > 0 && vars.every(vr =>
+        vr && vr.kind === 'concrete' &&
+        (vr.value === null || vr.value === undefined || typeof vr.value === 'number' || typeof vr.value === 'boolean'))) {
+        continue;
+      }
     }
+    fc.diag('unconverted', 'library-html-call', node,
+      '.html(…) call left unchanged: library HTML sink (the receiver is not a DOM node the converter can rewrite)',
+      { sink: '.html()' });
   }
   for (let ci = 0; ci < computedHtmlAssigns.length; ci++) {
     const { node, name: m } = computedHtmlAssigns[ci];

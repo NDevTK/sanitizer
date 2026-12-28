@@ -403,6 +403,30 @@ const tests = [
       assert(!pol['connect-src'].includes('*'), 'Cache.addAll with statically known widened origin should not wildcard connect-src');
     },
   },
+  {
+    name: 'csp: resolves relative import.meta.url against contextUrl, routes generic getElementById/querySelector tags, and tracks rel on generic links',
+    fn: async () => {
+      const files = {
+        'index.html': '<!doctype html><html><body><img id="hero"><iframe id="frame" class="embed"></iframe><link id="pre"><script type="module" src="assets/app.js"></script></body></html>',
+        'assets/app.js': [
+          'const chunkUrl = new URL("./chunk.js", import.meta.url).href;',
+          'const s = document.createElement("script");',
+          's.src = chunkUrl;',
+          'document.getElementById("hero").setAttribute("src", "https://img-id.example/a.png");',
+          'document.querySelector("iframe.embed").setAttribute("src", "https://frame-qs.example/e");',
+          'const pre = document.getElementById("pre");',
+          'pre.setAttribute("rel", "preconnect");',
+          'pre.setAttribute("href", "https://preconnect.example/");',
+        ].join('\n'),
+      };
+      const pol = await csp.derive(files, { contextUrl: 'https://app.example/index.html', z3: false });
+      assert(pol['script-src'].includes("'self'") && !pol['script-src'].includes('*'),
+        'relative import.meta.url locks script-src to self without wildcard: ' + JSON.stringify(pol['script-src']));
+      assert(pol['img-src'].includes('https://img-id.example'), 'getElementById("hero") routes src to img-src via tagById');
+      assert(pol['frame-src'].includes('https://frame-qs.example'), 'querySelector("iframe.embed") routes src to frame-src');
+      assert(!pol['style-src'].includes('https://preconnect.example'), 'rel=preconnect on generic <link> must not pollute style-src');
+    },
+  },
 ];
 
 module.exports = { tests };
