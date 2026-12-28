@@ -28,6 +28,22 @@ const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
 const T_PATH_SEG = 'path-seg';
 const T_SHELL_SAFE = 'shell-safe';
+// POSIX /bin/sh (§2.2) word-quoting & escaping facts:
+//   * `sh-dquot-esc`: every `"`, `\`, `$`, and `` ` `` is backslash-escaped
+//     with even preceding backslashes (safe inside `"..."`).
+//   * `sh-word`: a single complete POSIX shell word with zero unquoted
+//     operators, redirections, whitespace/IFS, expansions, or open quotes
+//     (safe in argument position after a trusted command word + whitespace).
+//   * `S:sq` / `S:dq` / `S:csq` / `S:cdq` / `S:arg` / `S:arg-sp`:
+//     intermediate lexical states across concatenation (`+`, `Array.join`).
+const T_SH_DQUOT_ESC = 'sh-dquot-esc';
+const T_SH_WORD = 'sh-word';
+const SH_SQUOT_OPEN = 'S:sq';
+const SH_DQUOT_OPEN = 'S:dq';
+const SH_CMD_SQUOT_OPEN = 'S:csq';
+const SH_CMD_DQUOT_OPEN = 'S:cdq';
+const SH_ARG_END = 'S:arg';
+const SH_ARG_SPACE = 'S:arg-sp';
 // Strict W3C CSS Syntax Level 3 token-safe value alphabet: ASCII letters,
 // digits, `_`, `#`, `.`, `,`, `%`, `+`, `-`, and ASCII space (U+0020).
 // Forbids `(`, `)`, `:`, `;`, `{`, `}`, `@`, `\`, `/`, `*`, `"`, `'`,
@@ -1482,9 +1498,106 @@ function startsWithJsBindingDeclTail(text) {
   return typeof text === 'string' && JS_BIND_TAIL_RE.test(text);
 }
 
+// POSIX /bin/sh (§2.2, §2.3) lexical scanner over a trusted concrete command
+// fragment. Returns `{ mode, sawWord, endedInSpace }` (mode 0=unquoted,
+// 1=single-quoted, 2=double-quoted), or `null` if the fragment contains
+// unquoted/double-quoted command substitution (`` ` ``, `$(`, `${`), an
+// unquoted `#` comment introducer, or a trailing unescaped backslash.
+function scanPosixShellLiteral(text, startSawWord) {
+  if (typeof text !== 'string') return null;
+  const n = text.length;
+  let mode = 0;
+  let sawWord = !!startSawWord;
+  let endedInSpace = false;
+  let atWordStart = !startSawWord;
+  for (let i = 0; i < n; i++) {
+    const ch = text[i];
+    if (mode === 0) {
+      if (ch === ' ' || ch === '\t') {
+        endedInSpace = true;
+        atWordStart = true;
+      } else if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')' ||
+                 ch === '<' || ch === '>' || ch === '\n' || ch === '\r') {
+        sawWord = false;
+        endedInSpace = false;
+        atWordStart = true;
+      } else if (ch === '#') {
+        if (atWordStart) return null;
+        sawWord = true;
+        endedInSpace = false;
+      } else if (ch === '`') {
+        return null;
+      } else if (ch === '$' && i + 1 < n && (text[i + 1] === '(' || text[i + 1] === '{')) {
+        return null;
+      } else if (ch === '\\') {
+        if (i + 1 >= n) return null;
+        i++;
+        sawWord = true;
+        endedInSpace = false;
+        atWordStart = false;
+      } else if (ch === "'") {
+        mode = 1;
+        sawWord = true;
+        endedInSpace = false;
+        atWordStart = false;
+      } else if (ch === '"') {
+        mode = 2;
+        sawWord = true;
+        endedInSpace = false;
+        atWordStart = false;
+      } else {
+        sawWord = true;
+        endedInSpace = false;
+        atWordStart = false;
+      }
+    } else if (mode === 1) {
+      if (ch === "'") mode = 0;
+    } else {
+      if (ch === '\\') {
+        if (i + 1 >= n) return null;
+        i++;
+      } else if (ch === '`') {
+        return null;
+      } else if (ch === '$' && i + 1 < n && (text[i + 1] === '(' || text[i + 1] === '{')) {
+        return null;
+      } else if (ch === '"') {
+        mode = 0;
+      }
+    }
+  }
+  return { mode, sawWord, endedInSpace };
+}
+
+function isTrustedShellCmdPrefix(text) {
+  const r = scanPosixShellLiteral(text, false);
+  return !!(r && r.mode === 0 && r.sawWord && r.endedInSpace);
+}
+
+function splitShellCmdOpenQuote(text) {
+  if (typeof text !== 'string' || text.length < 2) return null;
+  const last = text[text.length - 1];
+  if (last === "'" && isTrustedShellCmdPrefix(text.slice(0, -1))) return 'squot';
+  if (last === '"' && isTrustedShellCmdPrefix(text.slice(0, -1))) return 'dquot';
+  return null;
+}
+
+function classifyShellTailLiteral(text, afterSpace) {
+  if (typeof text !== 'string') return null;
+  if (text.length === 0) return afterSpace ? 'space' : 'end';
+  if (!afterSpace && text[0] !== ' ' && text[0] !== '\t') return null;
+  const r = scanPosixShellLiteral(text, true);
+  if (!r || r.mode !== 0) return null;
+  if (r.sawWord && r.endedInSpace) return 'space';
+  if (r.sawWord) return 'end';
+  return 'closed';
+}
+
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE,
+  T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
+  SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
+  T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
@@ -1493,6 +1606,7 @@ module.exports = Object.freeze({
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe, htmlValueHasNoDocNamed, htmlValueHasNoIdOrName, htmlValueHasNoOnAttrs,
   attrClass, valueClassFor, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
+  isTrustedShellCmdPrefix, splitShellCmdOpenQuote, classifyShellTailLiteral,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional, leqPositional, htmlTrusted,

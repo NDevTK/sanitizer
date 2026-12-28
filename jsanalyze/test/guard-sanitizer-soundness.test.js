@@ -1247,6 +1247,65 @@ const tests = [
       ]);
     },
   },
+
+  // =========================================================================
+  // G16 — POSIX /bin/sh word-quoting & capture-group backslash-escape soundness
+  // =========================================================================
+  {
+    name: 'G16: POSIX /bin/sh word-quoting and global capture-group backslash-escape transducer certify safe arguments while flagging bypasses',
+    fn: async () => {
+      const api = require('../src/index.js');
+      const nodeMustFlow = async (cases) => {
+        for (const [label, src] of cases) {
+          const tr = await api.analyze({ 'app.js': src }, { platform: 'node', z3: false });
+          assertEqual(tr.partial, false, label + ' must complete without partial');
+          assert(tr.taintFlows.length >= 1, 'G16 expected command flow for ' + label);
+        }
+      };
+      const nodeMustNotFlow = async (cases) => {
+        for (const [label, src] of cases) {
+          const tr = await api.analyze({ 'app.js': src }, { platform: 'node', z3: false });
+          assertEqual(tr.partial, false, label + ' must complete without partial');
+          assertEqual(tr.taintFlows.length, 0, 'G16 expected 0 flows for ' + label + ', got ' + tr.taintFlows.length);
+        }
+      };
+
+      const HDR = 'const cp = require("node:child_process"); const a = process.argv[2]; ';
+      await nodeMustNotFlow([
+        ['POSIX single-quoted arg with !\' guard',
+          HDR + "if (!/'/.test(a)) cp.execSync(\"echo '\" + a + \"'\");"],
+        ['POSIX double-quoted arg escaping ", \\, $, `',
+          HDR + 'cp.execSync(\'echo "\' + a.replace(/(["\\\\$`])/g, "\\\\$1") + \'"\');'],
+        ['POSIX unquoted bareword with !ws/!\'/!" and disjoint [A-Za-z]: prefix',
+          HDR + 'if (!/["\'\\s]/.test(a)) cp.execSync("echo " + a.replace(/([A-Za-z]:)?([#!"$&\'()*,:;<=>?@\\[\\\\\\]^`{|}])/g, "$1\\\\$2"));'],
+        ['multi-argument quote() via Array.prototype.join(" ")',
+          HDR + 'function q(s){ if (!/\'/.test(s)) return "\'" + s.replace(/([\'\\\\])/g, "\\\\$1") + "\'"; return \'"\' + s.replace(/(["\\\\$`!])/g, "\\\\$1") + \'"\'; } ' +
+          'cp.execSync(["git", "log", "-n", "5", q(a), q(process.argv[3])].join(" "));'],
+      ]);
+      await nodeMustFlow([
+        ['CVE-2021-42740 [A-z]: prefix includes backtick and backslash',
+          HDR + 'if (!/["\'\\s]/.test(a)) cp.execSync("echo " + a.replace(/([A-z]:)?([#!"$&\'()*,:;<=>?@\\[\\\\\\]^`{|}])/g, "$1\\\\$2"));'],
+        ['quoted word in command-name position (position 0)',
+          HDR + 'cp.execSync(\'"\' + a.replace(/(["\\\\$`])/g, "\\\\$1") + \'"\');'],
+        ['quoted word after command separator ;',
+          HDR + 'cp.execSync(\'echo hi; "\' + a.replace(/(["\\\\$`])/g, "\\\\$1") + \'"\');'],
+        ['quoted word after redirection operator >',
+          HDR + 'cp.execSync(\'echo hi > "\' + a.replace(/(["\\\\$`])/g, "\\\\$1") + \'"\');'],
+        ['double-quoted arg missing backtick escape',
+          HDR + 'cp.execSync(\'echo "\' + a.replace(/(["\\\\$])/g, "\\\\$1") + \'"\');'],
+        ['double-quoted arg missing backslash escape',
+          HDR + 'cp.execSync(\'echo "\' + a.replace(/(["$`])/g, "\\\\$1") + \'"\');'],
+        ['double-quoted arg missing $ escape',
+          HDR + 'cp.execSync(\'echo "\' + a.replace(/(["\\\\`])/g, "\\\\$1") + \'"\');'],
+        ['bareword without !ws guard allows newline/space injection',
+          HDR + 'cp.execSync("echo " + a.replace(/([A-Za-z]:)?([#!"$&\'()*,:;<=>?@\\[\\\\\\]^`{|}])/g, "$1\\\\$2"));'],
+        ['single-quoted arg without !\' guard',
+          HDR + "cp.execSync(\"echo '\" + a + \"'\");"],
+        ['unclosed double-quote trusted prefix',
+          HDR + 'cp.execSync(\'echo "hi \' + \'"\' + a.replace(/(["\\\\$`])/g, "\\\\$1") + \'"\');'],
+      ]);
+    },
+  },
 ];
 
 module.exports = { tests };

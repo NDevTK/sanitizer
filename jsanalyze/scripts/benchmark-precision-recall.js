@@ -36,6 +36,7 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const cp = require('child_process');
 const api = require('../index.js');
 const { cspDerive, domConvert, taintReport } = api.security;
 
@@ -3513,6 +3514,57 @@ const CORPUS_CASES = [
       return hit ? null : 'eta 2.0.0 renderFile did not reach compile() (vacuous)';
     },
   },
+  // 49. Node CJS shell-quote 1.7.2 vs 1.7.3 — CVE-2021-42740 ([A-z] char range includes backtick/backslash, enabling /bin/sh command substitution)
+  {
+    id: 'cve-node-shell-quote-1.7.2-vuln',
+    mode: 'node-cjs',
+    pkgName: 'shell-quote',
+    bundle: 'cve-ab/shell-quote-1.7.2.js',
+    appJs: 'const cp = require("node:child_process"); const { quote } = require("shell-quote"); cp.execSync(quote(["echo", process.argv[2]]));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via shell-quote 1.7.2 (CVE-2021-42740)';
+    },
+  },
+  {
+    id: 'cve-node-shell-quote-1.7.3-patch',
+    mode: 'node-cjs',
+    pkgName: 'shell-quote',
+    bundle: 'cve-ab/shell-quote-1.7.3.js',
+    appJs: 'const cp = require("node:child_process"); const { quote } = require("shell-quote"); cp.execSync(quote(["echo", process.argv[2]]));',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'quote');
+      return hit ? null : 'app.js did not invoke shell-quote.quote (vacuous)';
+    },
+  },
+  {
+    id: 'cve-node-shell-quote-1.7.3-cmdpos-vuln',
+    mode: 'node-cjs',
+    pkgName: 'shell-quote',
+    bundle: 'cve-ab/shell-quote-1.7.3.js',
+    // Attacker controls command name (position 0): quoting cannot prevent executing an arbitrary binary.
+    appJs: 'const cp = require("node:child_process"); const { quote } = require("shell-quote"); cp.execSync(quote([process.argv[2]]));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow when attacker controls position-0 command name';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -4871,6 +4923,33 @@ const CORPUS_ORACLE_PAIRS = [
       if (v.pwn !== 42) return 'eta 1.14.2 did not execute injected varName code via renderFile in V8';
       if (p.pwn !== null || p.rendered !== '<p>Alice</p>' || p.err !== null) {
         return 'eta 2.0.0 did not ignore attacker varName or failed to render safely in V8: ' + JSON.stringify(p);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-shell-quote',
+    bundles: ['cve-ab/shell-quote-1.7.2.js', 'cve-ab/shell-quote-1.7.3.js'],
+    run(cacheDir) {
+      const payload = '`:`echo$IFS+CVE_2021_42740_RCE+``::';
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        const cmd = vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports.quote(['echo', ${JSON.stringify(payload)}]);
+        `, ctx, { timeout: 3000 });
+        const r = cp.spawnSync('/bin/sh', ['-c', cmd], { encoding: 'utf8', timeout: 3000 });
+        return { cmd, status: r.status, stdout: (r.stdout || '').trim(), stderr: (r.stderr || '').trim() };
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (!v.stderr.includes(':+CVE_2021_42740_RCE+:') || v.stdout === payload) {
+        return 'shell-quote 1.7.2 did not execute nested backtick command substitution in /bin/sh: ' + JSON.stringify(v);
+      }
+      if (p.status !== 0 || p.stderr !== '' || p.stdout !== payload) {
+        return 'shell-quote 1.7.3 did not escape backtick payload cleanly in /bin/sh: ' + JSON.stringify(p);
       }
       return null;
     },

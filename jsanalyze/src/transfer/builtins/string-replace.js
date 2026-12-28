@@ -756,6 +756,10 @@ function createStringReplaceBuiltins(deps, helpers) {
       if (replIsCleanString && replArg.value.indexOf('$') !== -1 && (tvTainted || preservedExactSan) &&
           tv.kind !== D.V.CONCRETE && (patIsString || reOk)) {
         let outFacts = tvTainted ? TF.replaceFacts(tvFacts, null, [replArg.value], false) : null;
+        if (tvTainted && reOk && patParsed && patParsed.flags && patParsed.flags.g && !patReTampered) {
+          const escFacts = TF.backslashEscapeReplaceFacts(tvFacts, patParsed, replArg.value);
+          if (escFacts) outFacts = TF.unionFacts(outFacts, escFacts);
+        }
         if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
         const outVal = D.withSanitizedFor(
           D.opaque(tv.assumptionIds ? tv.assumptionIds.slice() : [], 'String', loc, tv.labels),

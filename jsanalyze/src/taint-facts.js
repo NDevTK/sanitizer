@@ -87,7 +87,10 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE, T_CSS_SAFE, CSS_SAFE_VALUE_RE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE,
+  T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
+  SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
+  T_CSS_SAFE, CSS_SAFE_VALUE_RE,
   T_JS_IDENT, JS_IDENT_RE, J_BIND, T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_CSS_SAFE_HOLES, C_NO_CSS_RES, CSS_NO_RES_CHAR_RE, WHOLE_HTML_DELIMS, wholeCharToken, C_PATH, C_COMMAND,
   freeze, isLabelled,
@@ -96,6 +99,7 @@ const {
   HTML_DATA, HTML_UNKNOWN, htmlRun, htmlHole, htmlSer, htmlDe,
   attrClass, dropTokensViolatedBy,
   endsWithJsBindingDeclKeyword, startsWithJsBindingDeclTail,
+  isTrustedShellCmdPrefix, splitShellCmdOpenQuote, classifyShellTailLiteral,
   TRUSTED_CONTENT, TRUSTED_ATOM,
   litSummary, summaryFromTokens, mergeSummaries, trustedSummary, summaryTokens,
   mergePositional: _mergePositional, leqPositional: _leqPositional, htmlTrusted,
@@ -140,6 +144,8 @@ function closeAtom(tokens) {
     set.add(C_NO_CSS_RES);
     set.add(C_PATH);
     set.add(C_COMMAND);
+    set.add(T_SH_DQUOT_ESC);
+    set.add(T_SH_WORD);
   }
   if (set.has(T_IDENT_WS)) {
     set.add(C_CODE_PARAM);
@@ -150,6 +156,8 @@ function closeAtom(tokens) {
   if (set.has(T_SHELL_SAFE)) {
     set.add(C_COMMAND);
     set.add(C_PATH);
+    set.add(T_SH_DQUOT_ESC);
+    set.add(T_SH_WORD);
   }
   if (set.has(T_CSS_SAFE)) {
     set.add(C_CSS);
@@ -1090,6 +1098,63 @@ function concatPair(db, da, dbb) {
   if (attackerNum || ((!ta || (fa && fa.has(C_COMMAND))) && (!tb || (fb && fb.has(C_COMMAND))))) {
     out.add(C_COMMAND);
   }
+  // POSIX /bin/sh (§2.2) word-quoting & argument-position C_COMMAND transitions:
+  //   * Single-quoted word (`'...'`) when inner atom provably has `!'`.
+  //   * Double-quoted word (`"..."`) when inner atom provably has `sh-dquot-esc`.
+  //   * Trusted command word + whitespace (`echo `) followed by a `sh-word`
+  //     (and optional subsequent whitespace + `sh-word` / safe tail literals)
+  //     cannot inject shell operators, redirections, expansions, or choose the
+  //     executable name.
+  if (!ta && da.k === 'lit' && tb && bIsAtom && fb) {
+    if (da.text === "'" && fb.has(charToken("'"))) {
+      out.add(SH_SQUOT_OPEN);
+    } else if (da.text === '"' && fb.has(T_SH_DQUOT_ESC)) {
+      out.add(SH_DQUOT_OPEN);
+    } else {
+      const openQ = splitShellCmdOpenQuote(da.text);
+      if (openQ === 'squot' && fb.has(charToken("'"))) {
+        out.add(SH_CMD_SQUOT_OPEN);
+      } else if (openQ === 'dquot' && fb.has(T_SH_DQUOT_ESC)) {
+        out.add(SH_CMD_DQUOT_OPEN);
+      }
+    }
+  }
+  if (ta && fa && !tb && dbb.k === 'lit') {
+    if (fa.has(SH_SQUOT_OPEN) && dbb.text === "'") {
+      out.add(T_SH_WORD);
+    } else if (fa.has(SH_DQUOT_OPEN) && dbb.text === '"') {
+      out.add(T_SH_WORD);
+    } else if (fa.has(SH_CMD_SQUOT_OPEN) && dbb.text.length >= 1 && dbb.text[0] === "'") {
+      const tailKind = classifyShellTailLiteral(dbb.text.slice(1), false);
+      if (tailKind) {
+        out.add(C_COMMAND);
+        if (tailKind === 'space') out.add(SH_ARG_SPACE);
+        else if (tailKind === 'end') out.add(SH_ARG_END);
+      }
+    } else if (fa.has(SH_CMD_DQUOT_OPEN) && dbb.text.length >= 1 && dbb.text[0] === '"') {
+      const tailKind = classifyShellTailLiteral(dbb.text.slice(1), false);
+      if (tailKind) {
+        out.add(C_COMMAND);
+        if (tailKind === 'space') out.add(SH_ARG_SPACE);
+        else if (tailKind === 'end') out.add(SH_ARG_END);
+      }
+    }
+  }
+  if (!ta && da.k === 'lit' && tb && fb && fb.has(T_SH_WORD) && isTrustedShellCmdPrefix(da.text)) {
+    out.add(C_COMMAND);
+    out.add(SH_ARG_END);
+  } else if (ta && fa && fa.has(C_COMMAND) && fa.has(SH_ARG_SPACE) && tb && fb && fb.has(T_SH_WORD)) {
+    out.add(C_COMMAND);
+    out.add(SH_ARG_END);
+  } else if (ta && fa && fa.has(C_COMMAND) && (fa.has(SH_ARG_END) || fa.has(SH_ARG_SPACE)) &&
+             !tb && dbb.k === 'lit') {
+    const tailKind = classifyShellTailLiteral(dbb.text, fa.has(SH_ARG_SPACE));
+    if (tailKind) {
+      out.add(C_COMMAND);
+      if (tailKind === 'space') out.add(SH_ARG_SPACE);
+      else if (tailKind === 'end') out.add(SH_ARG_END);
+    }
+  }
   return freeze(out);
 }
 
@@ -1623,6 +1688,104 @@ function replaceFacts(facts, removed, replacements, global) {
   return closeAtom(out);
 }
 
+const SH_DQUOT_META_CHARS = '"\\$`';
+const SH_UNQUOTED_META_CHARS = '|&;()<>$`"\'\\!#*?[]{}=';
+const SH_WS_CHECK_CHARS = '\t\n\x0b\f\r ';
+
+function singleCharNodeSet(root, flags) {
+  let acc = null;
+  const stack = [root];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (!n) return null;
+    if (n.type === 'group') {
+      stack.push(n.body);
+      continue;
+    }
+    if (n.type === 'alt' && Array.isArray(n.alts) && n.alts.length > 0) {
+      for (let i = 0; i < n.alts.length; i++) stack.push(n.alts[i]);
+      continue;
+    }
+    const cs = RX.atomSet(n, flags);
+    if (!cs) return null;
+    acc = acc ? RX.csUnion(acc, cs) : cs;
+  }
+  return acc;
+}
+
+// Facts after a global simultaneous backslash-escape replacement matching one
+// of the exact ECMA-262 §22.2.5.11 forms:
+//   * `/C/g`         -> `'\\$&'`
+//   * `/(C)/g`       -> `'\\$1'`
+//   * `/(P)?(C)/g`   -> `'$1\\$2'`  (optional prefix `P` with alphabet `alpha(P)`)
+// Every character `ch` in a target metacharacter set `M` (including `\`) is
+// guaranteed to be matched by `C` and emitted as `\ch` iff `ch` is either in
+// `C` or provably absent in the input `facts`, AND `alpha(P)` (when present)
+// is completely disjoint from `M`.
+function backslashEscapeReplaceFacts(facts, patParsed, replStr) {
+  if (!patParsed || !patParsed.ok || !patParsed.ast || !patParsed.flags ||
+      !patParsed.flags.g || patParsed.flags.y || typeof replStr !== 'string') {
+    return null;
+  }
+  const ast = patParsed.ast;
+  const flags = patParsed.flags;
+  if (RX.containsKind(ast, 'assert') || RX.containsKind(ast, 'look') || RX.containsKind(ast, 'backref')) {
+    return null;
+  }
+  let escapedSet = null;
+  let prefixSet = null;
+  if (replStr === '\\$&') {
+    escapedSet = singleCharNodeSet(ast, flags);
+  } else if (replStr === '\\$1') {
+    if (ast.type !== 'group' || ast.index !== 1) return null;
+    escapedSet = singleCharNodeSet(ast.body, flags);
+  } else if (replStr === '$1\\$2') {
+    if (ast.type !== 'seq' || !Array.isArray(ast.items) || ast.items.length !== 2) return null;
+    const it0 = ast.items[0];
+    const it1 = ast.items[1];
+    const optGroup1 =
+      (it0 && it0.type === 'quant' && it0.min === 0 && it0.body && it0.body.type === 'group' && it0.body.index === 1) ||
+      (it0 && it0.type === 'group' && it0.index === 1 && it0.body && it0.body.type === 'quant' && it0.body.min === 0);
+    if (!optGroup1 || !it1 || it1.type !== 'group' || it1.index !== 2) return null;
+    prefixSet = RX.alphabet(it0, flags);
+    if (prefixSet === null) return null;
+    escapedSet = singleCharNodeSet(it1.body, flags);
+  } else {
+    return null;
+  }
+  if (!escapedSet || escapedSet.length === 0) return null;
+
+  facts = storedFacts(facts);
+  const has = (t) => !!(facts && facts.has(t));
+  const coversAll = (chars) => {
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      const cp = ch.charCodeAt(0);
+      if (prefixSet && RX.csHas(prefixSet, cp)) return false;
+      const inEsc = RX.csHas(escapedSet, cp);
+      const alreadyAbsent = CHAR_TOKENS.indexOf(ch) !== -1 && has(charToken(ch));
+      if (!inEsc && !alreadyAbsent) return false;
+    }
+    return true;
+  };
+  const out = new Set();
+  if (coversAll(SH_DQUOT_META_CHARS)) {
+    out.add(T_SH_DQUOT_ESC);
+  }
+  if (has(T_WS) && coversAll(SH_UNQUOTED_META_CHARS)) {
+    let prefixHasWs = false;
+    if (prefixSet) {
+      for (let i = 0; i < SH_WS_CHECK_CHARS.length; i++) {
+        if (RX.csHas(prefixSet, SH_WS_CHECK_CHARS.charCodeAt(i))) { prefixHasWs = true; break; }
+      }
+    }
+    if (!prefixHasWs) out.add(T_SH_WORD);
+  }
+  if (out.size === 0) return null;
+  if (facts && !facts.has(T_ATOM)) return freeze(out);
+  return closeAtom(out);
+}
+
 // Facts of a tainted value serialised as the text content of an element
 // and read back as markup (`el.textContent = s; el.innerHTML`): the HTML
 // serialiser escapes `&`, `<`, `>` (and nothing else).
@@ -1901,7 +2064,7 @@ module.exports = {
   // values
   factsOfValue, unionFacts, isLabelled,
   // operations
-  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, replaceCallbackFacts,
+  concatFacts, concatAllFacts, joinFacts, propagate, replaceFacts, backslashEscapeReplaceFacts, replaceCallbackFacts,
   wholeContentFactsOfUntainted, trustedReplaceSummary, textSerializationFacts,
   // untainted strings
   trustedSummary, summaryTokens, mergePositional, leqPositional, htmlTrusted, HTML_UNKNOWN,
