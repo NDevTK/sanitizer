@@ -28,10 +28,11 @@ const {
   valueCanIntroduceCustomProto,
 } = require('./json-closure.js');
 const { recordProtoPollutionWrite } = require('./proto-provenance.js');
+const { materializeSafeTemplateString } = require('../detached-dom.js');
 
 function createSetProp(deps, hooks) {
   const {
-    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
+    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domExactClearChildren, domExactSetChildren, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
     builtinInstanceTypeOfCtor, closureDefaultProtoId, isIntrinsicGetterOnlyProp
@@ -1479,6 +1480,13 @@ function createSetProp(deps, hooks) {
               const dh = D.domHtmlFromValue(val);
               newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
               if (!dh) newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
+              D.noteAuxMetaRead(newState.heap, writeDomCell, D.AUX_META_IS_SUMMARY);
+              const ec = D.overlayGet(newState.heap, writeDomCell);
+              if (!useWeak && !(ec && ec.isSummary) && materializeSafeTemplateString(val) !== null) {
+                newState = domExactSetChildren(newState, writeDomCell, 'H', loc);
+              } else {
+                newState = domExactClearChildren(newState, writeDomCell);
+              }
             } else if (propName === 'outerHTML') {
               newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
             }
@@ -1510,6 +1518,13 @@ function createSetProp(deps, hooks) {
               (propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
             if (isTrackedDomSubtreeCell(writeDomCell)) {
               newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc, ctx);
+              D.noteAuxMetaRead(newState.heap, writeDomCell, D.AUX_META_IS_SUMMARY);
+              const ec = D.overlayGet(newState.heap, writeDomCell);
+              if (!useWeak && !(ec && ec.isSummary)) {
+                newState = domExactSetChildren(newState, writeDomCell, '', loc);
+              } else {
+                newState = domExactClearChildren(newState, writeDomCell);
+              }
             }
             let isRawTextElem = !!(
               (variant.typeName && RAW_TEXT_DOM_TYPES.has(variant.typeName)) ||

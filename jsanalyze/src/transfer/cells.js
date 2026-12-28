@@ -1263,8 +1263,27 @@ function createCells(deps) {
   function clearDomSubtreeMeta(state, cellId) {
     D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
     const c = D.overlayGet(state.heap, cellId);
-    if (!c || !c.meta || !hasOwn(c.meta, 'domSubtreeHtml')) return state;
-    return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
+    if (!c || !c.meta) return state;
+    const hasDh = hasOwn(c.meta, 'domSubtreeHtml');
+    const hasDec = hasOwn(c.meta, 'domExactChildren');
+    if (!hasDh && !hasDec) return state;
+    let nextCell = c;
+    if (hasDh) nextCell = D.cellDeleteMeta(nextCell, 'domSubtreeHtml');
+    if (hasDec) nextCell = D.cellDeleteMeta(nextCell, 'domExactChildren');
+    return replaceHeapCell(state, cellId, nextCell, false);
+  }
+
+  function domExactClearChildren(state, cellId) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
+    const c = D.overlayGet(state.heap, cellId);
+    if (!c || !c.meta || !hasOwn(c.meta, 'domExactChildren')) return state;
+    return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domExactChildren'), false);
+  }
+
+  function domExactSetChildren(state, cellId, listStr, loc) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    return writeHeapMeta(state, cellId, 'domExactChildren', D.concrete(listStr, 'string', loc));
   }
 
   function invalidateAllCelDomSubtreeHtml(state, ctx, loc) {
@@ -1276,7 +1295,7 @@ function createCells(deps) {
     const toClear = [];
     D.overlayForEach(rawHeap, (cell, key) => {
       if (isTrackedDomSubtreeCell(key) && cell && cell.meta &&
-          (hasOwn(cell.meta, 'domSubtreeHtml') || !hasOwn(cell.meta, 'domChildCleared'))) {
+          (hasOwn(cell.meta, 'domSubtreeHtml') || hasOwn(cell.meta, 'domExactChildren') || !hasOwn(cell.meta, 'domChildCleared'))) {
         toClear.push(key);
       }
     });
@@ -1296,7 +1315,7 @@ function createCells(deps) {
     const toClear = [];
     D.overlayForEach(rawHeap, (cell, key) => {
       if (isTrackedDomSubtreeCell(key) && cell && cell.meta && cell.meta.attachedToDoc &&
-          (hasOwn(cell.meta, 'domSubtreeHtml') || !hasOwn(cell.meta, 'domChildCleared'))) {
+          (hasOwn(cell.meta, 'domSubtreeHtml') || hasOwn(cell.meta, 'domExactChildren') || !hasOwn(cell.meta, 'domChildCleared'))) {
         toClear.push(key);
       }
     });
@@ -1397,17 +1416,30 @@ function createCells(deps) {
     return state;
   }
 
-  function domSubtreeInitCell(state, cellId, loc) {
+  function domSubtreeInitCell(state, cellId, loc, tagName) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
     const existing = D.overlayGet(state.heap, cellId);
     if (existing) {
-      D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_IS_SUMMARY);
-      if (!existing.isSummary) {
-        state = replaceHeapCell(state, cellId, Object.freeze(Object.assign({}, existing, { isSummary: true })), false);
+      D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_IS_SUMMARY | D.AUX_META_DOM_SUBTREE);
+      let nextCell = existing;
+      let changed = false;
+      if (!nextCell.isSummary) {
+        nextCell = Object.freeze(Object.assign({}, nextCell, { isSummary: true }));
+        changed = true;
       }
+      if (nextCell.meta && hasOwn(nextCell.meta, 'domExactChildren')) {
+        nextCell = D.cellDeleteMeta(nextCell, 'domExactChildren');
+        changed = true;
+      }
+      if (changed) state = replaceHeapCell(state, cellId, nextCell, false);
       return state;
     }
-    return writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(D.EMPTY_DOM_HTML, loc));
+    state = writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(D.EMPTY_DOM_HTML, loc));
+    state = writeHeapMeta(state, cellId, 'domExactChildren', D.concrete('', 'string', loc));
+    if (typeof tagName === 'string' && tagName.length > 0) {
+      state = writeHeapMeta(state, cellId, 'domExactTag', D.concrete(tagName.toLowerCase(), 'string', loc));
+    }
+    return state;
   }
 
   function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
@@ -2548,6 +2580,8 @@ function createCells(deps) {
     domSubtreeMutateCell,
     domSubtreeClearChild,
     domSubtreeLinkChild,
+    domExactClearChildren,
+    domExactSetChildren,
     readTrackedDomSubtreeHtml,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,

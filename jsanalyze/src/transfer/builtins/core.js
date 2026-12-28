@@ -289,6 +289,9 @@ function createCoreBuiltins(deps) {
     }
 
     if (tvBuiltin === 'Date') {
+      if (m === 'now') {
+        return { state, value: D.interval(0, 8640000000000000, loc, undefined, true) };
+      }
       if (m === 'parse') {
         const arg0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         if (arg0 && arg0.kind === D.V.CONCRETE &&

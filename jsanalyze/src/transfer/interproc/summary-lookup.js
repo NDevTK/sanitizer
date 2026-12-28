@@ -392,7 +392,8 @@ function lookupCallSummary(args) {
           const mb = cb[mName];
           if (ma === mb) continue;
           const isMeta = mName === 'meta' && (skipDh || skipNw);
-          const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+          const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+            k === 'domExactChildren' || k === 'domExactTag';
           if (!ma || !mb) {
             const m = ma || mb;
             for (const k in m) {

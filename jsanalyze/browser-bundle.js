@@ -25467,6 +25467,7 @@ const {
   'domAttrFallbackRead', 'domCellSyncAttrWrite', 'domCellDeleteAttr',
   'canonicalDomCell', 'isTrackedDomSubtreeCell', 'domSubtreeInitCell',
   'domSubtreeMutateCell', 'domSubtreeClearChild', 'domSubtreeLinkChild',
+  'domExactClearChildren', 'domExactSetChildren',
   'readTrackedDomSubtreeHtml', 'domHtmlOfNodeValue',
   'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
   'isDetachedCelCell', 'markDomDocDirty',
@@ -25516,6 +25517,7 @@ const {
   'domPoolKindOfProp', 'domPoolWrite', 'domStateFallbackRead',
   'domCellSyncDatasetWrite', 'domCellDeleteDatasetKey',
   'isTrackedDomSubtreeCell', 'domSubtreeMutateCell', 'domSubtreeClearChild',
+  'domExactClearChildren', 'domExactSetChildren',
   'readTrackedDomSubtreeHtml', 'invalidateAllCelDomSubtreeHtml', 'invalidateAttachedCelDomSubtreeHtml',
   'staticDomAttrsForDomCell', 'markDomAttrsDirty',
   'resolveProxyChain', 'maybeRegisterOnEventHandler', 'replaceHeapCell',
@@ -34444,6 +34446,33 @@ function domHtmlFromValue(val) {
           v.typeName === 'Undefined' || v.typeName === 'Null') {
         continue;
       }
+      if (v.strPattern && Array.isArray(v.strPattern.exactParts) &&
+          Array.isArray(v.strPattern.exactHoleSyms) &&
+          v.strPattern.exactParts.length === v.strPattern.exactHoleSyms.length) {
+        const parts = v.strPattern.exactParts;
+        const syms = v.strPattern.exactHoleSyms;
+        let ok = true;
+        let rebuilt = '';
+        for (let pi = 0; pi < parts.length; pi++) {
+          const part = parts[pi];
+          if (typeof part === 'string') {
+            if (pi + 1 < parts.length && parts[pi + 1] === null && /<[a-z0-9-]*$/i.test(part)) {
+              ok = false;
+              break;
+            }
+            rebuilt += part;
+          } else if (part === null && typeof syms[pi] === 'string' && /^d\d+$/.test(syms[pi])) {
+            rebuilt += '0';
+          } else {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          if (rebuilt.indexOf('<') !== -1) collectLiteralStartTags(rebuilt, tags);
+          continue;
+        }
+      }
       const pieces = extractConcatPiecesForRefutation(v);
       if (!pieces) return null;
       for (let pi = 0; pi < pieces.length; pi++) {
@@ -39838,6 +39867,24 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
         delete nextMeta.domSubtreeHtml;
       }
     }
+    if (hasOwnProp(cell.meta, 'domExactChildren')) {
+      const bothDec = hasOwnProp(a.meta, 'domExactChildren') && hasOwnProp(b.meta, 'domExactChildren') &&
+        cell.meta.domExactChildren && cell.meta.domExactChildren.kind === V.CONCRETE &&
+        typeof cell.meta.domExactChildren.value === 'string';
+      if (!bothDec) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.domExactChildren;
+      }
+    }
+    if (hasOwnProp(cell.meta, 'domExactTag')) {
+      const bothDet = hasOwnProp(a.meta, 'domExactTag') && hasOwnProp(b.meta, 'domExactTag') &&
+        cell.meta.domExactTag && cell.meta.domExactTag.kind === V.CONCRETE &&
+        typeof cell.meta.domExactTag.value === 'string';
+      if (!bothDet) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.domExactTag;
+      }
+    }
     if (hasOwnProp(cell.meta, 'cwSpecialTracked')) {
       const aCwOk = !hasOwnProp(a.meta, 'computedWrite') || hasOwnProp(a.meta, 'cwSpecialTracked');
       const bCwOk = !hasOwnProp(b.meta, 'computedWrite') || hasOwnProp(b.meta, 'cwSpecialTracked');
@@ -40374,6 +40421,12 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
       if (mb && hasOwnProp(mb, 'domSubtreeHtml') && (!ma || !hasOwnProp(ma, 'domSubtreeHtml'))) {
         return false;
       }
+      if (mb && hasOwnProp(mb, 'domExactChildren') && (!ma || !hasOwnProp(ma, 'domExactChildren'))) {
+        return false;
+      }
+      if (mb && hasOwnProp(mb, 'domExactTag') && (!ma || !hasOwnProp(ma, 'domExactTag'))) {
+        return false;
+      }
       if (mb) {
         for (const f in mb) {
           if (f.startsWith('sk:') && (!ma || !hasOwnProp(ma, f))) return false;
@@ -40381,7 +40434,8 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
       }
       if (ma && ma !== mb) {
         for (const f in ma) {
-          if ((f === 'splitSource' || f === 'splitSep' || f === 'domSubtreeHtml' || f.startsWith('sk:')) &&
+          if ((f === 'splitSource' || f === 'splitSep' || f === 'domSubtreeHtml' ||
+               f === 'domExactChildren' || f === 'domExactTag' || f.startsWith('sk:')) &&
               (!mb || !hasOwnProp(mb, f))) {
             continue;
           }
@@ -40584,14 +40638,17 @@ function cwCopiedFromEquivForCache(ca, cb) {
 }
 
 function isDomSubtreeAuxMetaKey(k) {
-  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+    k === 'domExactChildren' || k === 'domExactTag';
 }
 
 function hasAnyDomSubtreeAuxMeta(m) {
   return !!(m && (
     Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml') ||
     Object.prototype.hasOwnProperty.call(m, 'domChildCleared') ||
-    Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')
+    Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren') ||
+    Object.prototype.hasOwnProperty.call(m, 'domExactChildren') ||
+    Object.prototype.hasOwnProperty.call(m, 'domExactTag')
   ));
 }
 
@@ -40735,6 +40792,18 @@ function metaMapHashFiltered(m, auxMetaMask) {
       count--;
       h1 = (h1 - mapEntryHash1('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
       h2 = (h2 - mapEntryHash2('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domExactChildren')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domExactChildren', m.domExactChildren)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domExactChildren', m.domExactChildren)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domExactTag')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domExactTag', m.domExactTag)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domExactTag', m.domExactTag)) >>> 0;
       changed = true;
     }
   }
@@ -43904,7 +43973,25 @@ function mergeStrPattern(a, b, mode) {
   }
 
   const exactWrap = !!(spa.exactWrap && spb.exactWrap && pa === pb && sa === sb && (prefix || suffix));
-  if (!prefix && !suffix && !contains && exactLength === undefined && minLength === undefined && maxLength === undefined) {
+  let exactParts = null;
+  let exactHoleSyms = null;
+  if (mode !== 'widen' && Array.isArray(spa.exactParts) && Array.isArray(spb.exactParts) &&
+      Array.isArray(spa.exactHoleSyms) && Array.isArray(spb.exactHoleSyms) &&
+      spa.exactParts.length === spb.exactParts.length &&
+      spa.exactHoleSyms.length === spb.exactHoleSyms.length) {
+    let sameExact = true;
+    for (let i = 0; i < spa.exactParts.length; i++) {
+      if (spa.exactParts[i] !== spb.exactParts[i] || spa.exactHoleSyms[i] !== spb.exactHoleSyms[i]) {
+        sameExact = false;
+        break;
+      }
+    }
+    if (sameExact) {
+      exactParts = spa.exactParts;
+      exactHoleSyms = spa.exactHoleSyms;
+    }
+  }
+  if (!prefix && !suffix && !contains && exactLength === undefined && minLength === undefined && maxLength === undefined && !exactHoleSyms) {
     return null;
   }
   const out = { prefix, suffix };
@@ -43913,6 +44000,10 @@ function mergeStrPattern(a, b, mode) {
   if (exactLength !== undefined) out.exactLength = exactLength;
   if (minLength !== undefined) out.minLength = minLength;
   if (maxLength !== undefined) out.maxLength = maxLength;
+  if (exactParts && exactHoleSyms) {
+    out.exactParts = exactParts;
+    out.exactHoleSyms = exactHoleSyms;
+  }
   return Object.freeze(out);
 }
 
@@ -43940,10 +44031,12 @@ function strPatternLeq(a, b) {
   const bs = spb.suffix || '';
   const hasBContains = !!(spb.contains && (Array.isArray(spb.contains) ? spb.contains.length > 0 : spb.contains.size > 0));
   const hasBLen = spb.exactLength !== undefined || spb.minLength !== undefined || spb.maxLength !== undefined;
-  if (!bp && !bs && !hasBContains && !hasBLen) return true;
+  const hasBExactSyms = !!(Array.isArray(spb.exactHoleSyms) && spb.exactHoleSyms.length > 0);
+  if (!bp && !bs && !hasBContains && !hasBLen && !hasBExactSyms) return true;
 
   const spa = a && a.strPattern;
   if (!spa) {
+    if (hasBExactSyms) return false;
     if (a && a.kind === V.CONCRETE && typeof a.value === 'string') {
       return stringSatisfiesStrPattern(a.value, spb);
     }
@@ -43956,6 +44049,19 @@ function strPatternLeq(a, b) {
     return false;
   }
   if (spa === spb) return true;
+  if (hasBExactSyms) {
+    if (!Array.isArray(spa.exactParts) || !Array.isArray(spb.exactParts) ||
+        !Array.isArray(spa.exactHoleSyms) ||
+        spa.exactParts.length !== spb.exactParts.length ||
+        spa.exactHoleSyms.length !== spb.exactHoleSyms.length) {
+      return false;
+    }
+    for (let i = 0; i < spb.exactParts.length; i++) {
+      if (spa.exactParts[i] !== spb.exactParts[i] || spa.exactHoleSyms[i] !== spb.exactHoleSyms[i]) {
+        return false;
+      }
+    }
+  }
   const ap = spa.prefix || '';
   const as = spa.suffix || '';
   if (spb.exactWrap && (!spa.exactWrap || ap !== bp || as !== bs)) return false;
@@ -45585,8 +45691,10 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
   domEmpty: makeMustFlagFacet('domEmpty'),
+  domExactLen: makeIdentityFacet('domExactLen', 'opaque', true),
   domMainDoc: makeMustFlagFacet('domMainDoc'),
   domSelfTag: makeIdentityFacet('domSelfTag', 'opaque', true),
+  validDateNow: makeMustFlagFacet('validDateNow'),
 
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
@@ -46001,8 +46109,10 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.noStringProto && !SEMANTIC_FACETS.noStringProto.leq(a, b)) return false;
     if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
     if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
+    if (b.domExactLen && !SEMANTIC_FACETS.domExactLen.leq(a, b)) return false;
     if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;
     if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
+    if (b.validDateNow && !SEMANTIC_FACETS.validDateNow.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;
@@ -46924,6 +47034,7 @@ function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
     mk === 'domChildCleared' || mk === 'domSubtreeChildren' ||
+    mk === 'domExactChildren' || mk === 'domExactTag' ||
     (isArr && mk === 'writer') ||
     (isSummaryAcc && (mk.startsWith('key:') || mk === 'namedKey'))
   );
@@ -47744,7 +47855,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
           mk !== 'hasHoles' && mk !== 'writer' && mk !== 'cwSpecialTracked' &&
           mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
-          mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' && !isKeyMeta &&
+          mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' &&
+          mk !== 'domExactChildren' && mk !== 'domExactTag' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }
@@ -51259,6 +51371,14 @@ function strPatternKey(sp) {
     if (sp.minLength !== undefined) k += '\x02>' + sp.minLength;
     if (sp.maxLength !== undefined) k += '\x02<' + sp.maxLength;
   }
+  if (Array.isArray(sp.exactHoleSyms) && sp.exactHoleSyms.length > 0 && Array.isArray(sp.exactParts)) {
+    k += '\x03';
+    for (let i = 0; i < sp.exactParts.length; i++) {
+      if (i > 0) k += '\x1f';
+      const p = sp.exactParts[i];
+      k += typeof p === 'string' ? ('s:' + p) : ('h:' + (sp.exactHoleSyms[i] || '*'));
+    }
+  }
   return k;
 }
 
@@ -51297,8 +51417,10 @@ function singleVariantKey(v) {
           : '') +
         (v.domHtml ? ':DH[' + v.domHtml.key + ']' : '') +
         (v.domEmpty ? ':DE' : '') +
+        (v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '') +
         (v.domMainDoc ? ':DM' : '') +
-        (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '');
+        (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '') +
+        (v.validDateNow ? ':VDN' : '');
       if (v.labels && v.labels.size > 0) {
         return base + ':L[' + (v.labels.size === 1 ? v.labels.values().next().value : Array.from(v.labels).sort().join(',')) + ']';
       }
@@ -51398,10 +51520,12 @@ function cmpVariantKeys(a, b) {
   } else if (ka === V.OPAQUE) {
     if (!a.symbolName && !a.entityId && !a.innerType && !a.domCell && !a.globalName &&
         !a.boundCall && !a.strPattern && !a.notMatchRe && !a.domHtml && !a.domEmpty &&
-        !a.domMainDoc && !a.domSelfTag && (a.typeName || !(a.typeNames && a.typeNames.size > 0)) &&
+        a.domExactLen == null && !a.domMainDoc && !a.domSelfTag && !a.validDateNow &&
+        (a.typeName || !(a.typeNames && a.typeNames.size > 0)) &&
         !b.symbolName && !b.entityId && !b.innerType && !b.domCell && !b.globalName &&
         !b.boundCall && !b.strPattern && !b.notMatchRe && !b.domHtml && !b.domEmpty &&
-        !b.domMainDoc && !b.domSelfTag && (b.typeName || !(b.typeNames && b.typeNames.size > 0))) {
+        b.domExactLen == null && !b.domMainDoc && !b.domSelfTag && !b.validDateNow &&
+        (b.typeName || !(b.typeNames && b.typeNames.size > 0))) {
       const ta = a.typeName || '';
       const tb = b.typeName || '';
       const la = a.labels;
@@ -51643,9 +51767,11 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
         : '';
       const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
       const dePart = v.domEmpty ? ':DE' : '';
+      const dlPart = v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '';
       const dmPart = v.domMainDoc ? ':DM' : '';
       const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + metaPart + formPart;
+      const vdnPart = v.validDateNow ? ':VDN' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + metaPart + formPart;
       break;
     }
     case V.OBJECT: {
@@ -51787,9 +51913,11 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
         : '';
       const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
       const dePart = v.domEmpty ? ':DE' : '';
+      const dlPart = v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '';
       const dmPart = v.domMainDoc ? ':DM' : '';
       const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
+      const vdnPart = v.validDateNow ? ':VDN' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + resPart + rejPart + metaPart + formPart;
     } else if (k === V.CLOSURE) {
       const capPart = (v.captures && v.captures.length > 0)
         ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'
@@ -52184,7 +52312,7 @@ function isUntypedSubsumingOpaque(v, sub) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.objectOrNull
+    !v.objectOrNull && v.domExactLen == null && !v.validDateNow
   );
 }
 
@@ -52195,7 +52323,8 @@ function isPrimSubsumingOpaque(v, primType, allowStrPattern, sub) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     (allowStrPattern || !v.strPattern) &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
+    v.domExactLen == null && !v.validDateNow
   );
 }
 
@@ -52519,6 +52648,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         !b.entityId && !b.domCell && !b.globalName &&
         !b.jsonDecoded && !b.jsonDepth && !b.notArray && !b.noStringProto &&
         !b.freshRandom && !b.freshExpando && !b.keyDerive && !b.staticDataUrl &&
+        b.domExactLen == null && !b.validDateNow &&
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }
@@ -53916,7 +54046,7 @@ function isPureSubsumablePrim(v) {
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
     !v.notArray && !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-    !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
+    !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -53935,7 +54065,7 @@ function isPureNotArrayUntypedOpaque(v) {
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
     !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-    !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
+    !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -55337,7 +55467,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
 }
 
 function isStringPatternOpaque(v) {
@@ -55346,7 +55476,7 @@ function isStringPatternOpaque(v) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
 }
 
 function commonStringPatternOfValues(vals) {
@@ -55450,9 +55580,11 @@ function attachWidenKeyAndVia(val, a, b) {
   const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
   const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
   const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
+  const mDl = val && val.kind === V.OPAQUE ? SEMANTIC_FACETS.domExactLen.merge(a, b) : null;
   const mDm = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domMainDoc.merge(a, b);
   const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
-  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDm && !mDst) return val;
+  const mVdn = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.validDateNow.merge(a, b);
+  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDl && !mDm && !mDst && !mVdn) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -55470,8 +55602,10 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mEmp) ex.execMatchPrefix = mEmp;
   if (mDh) ex.domHtml = mDh;
   if (mDe) ex.domEmpty = true;
+  if (mDl != null) ex.domExactLen = mDl;
   if (mDm) ex.domMainDoc = true;
   if (mDst) ex.domSelfTag = mDst;
+  if (mVdn) ex.validDateNow = true;
   return Object.freeze(Object.assign({}, val, ex));
 }
 
@@ -57231,7 +57365,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf && !pv.keyFresh &&
         !pv.singletonKeyId && !pv.keyDerive && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
-        !pv.domHtml && !pv.domEmpty && !pv.domMainDoc && !pv.domSelfTag) {
+        !pv.domHtml && !pv.domEmpty && pv.domExactLen == null && !pv.domMainDoc && !pv.domSelfTag && !pv.validDateNow) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {
       out.push(pv);
@@ -73067,6 +73201,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     seenSingletonKeyIds: new Set(),
     multiSingletonKeyIds: new Set(),
     singletonKeyPatterns: new Map(),
+    nextExactHoleId: 0,
     rootHeapIds: new WeakMap(),
     rootHeapIdSeq: 0,
     heapIdMap: new WeakMap(),
@@ -88871,8 +89006,27 @@ function createCells(deps) {
   function clearDomSubtreeMeta(state, cellId) {
     D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
     const c = D.overlayGet(state.heap, cellId);
-    if (!c || !c.meta || !hasOwn(c.meta, 'domSubtreeHtml')) return state;
-    return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domSubtreeHtml'), false);
+    if (!c || !c.meta) return state;
+    const hasDh = hasOwn(c.meta, 'domSubtreeHtml');
+    const hasDec = hasOwn(c.meta, 'domExactChildren');
+    if (!hasDh && !hasDec) return state;
+    let nextCell = c;
+    if (hasDh) nextCell = D.cellDeleteMeta(nextCell, 'domSubtreeHtml');
+    if (hasDec) nextCell = D.cellDeleteMeta(nextCell, 'domExactChildren');
+    return replaceHeapCell(state, cellId, nextCell, false);
+  }
+
+  function domExactClearChildren(state, cellId) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_DOM_SUBTREE);
+    const c = D.overlayGet(state.heap, cellId);
+    if (!c || !c.meta || !hasOwn(c.meta, 'domExactChildren')) return state;
+    return replaceHeapCell(state, cellId, D.cellDeleteMeta(c, 'domExactChildren'), false);
+  }
+
+  function domExactSetChildren(state, cellId, listStr, loc) {
+    if (!isTrackedDomSubtreeCell(cellId)) return state;
+    return writeHeapMeta(state, cellId, 'domExactChildren', D.concrete(listStr, 'string', loc));
   }
 
   function invalidateAllCelDomSubtreeHtml(state, ctx, loc) {
@@ -88884,7 +89038,7 @@ function createCells(deps) {
     const toClear = [];
     D.overlayForEach(rawHeap, (cell, key) => {
       if (isTrackedDomSubtreeCell(key) && cell && cell.meta &&
-          (hasOwn(cell.meta, 'domSubtreeHtml') || !hasOwn(cell.meta, 'domChildCleared'))) {
+          (hasOwn(cell.meta, 'domSubtreeHtml') || hasOwn(cell.meta, 'domExactChildren') || !hasOwn(cell.meta, 'domChildCleared'))) {
         toClear.push(key);
       }
     });
@@ -88904,7 +89058,7 @@ function createCells(deps) {
     const toClear = [];
     D.overlayForEach(rawHeap, (cell, key) => {
       if (isTrackedDomSubtreeCell(key) && cell && cell.meta && cell.meta.attachedToDoc &&
-          (hasOwn(cell.meta, 'domSubtreeHtml') || !hasOwn(cell.meta, 'domChildCleared'))) {
+          (hasOwn(cell.meta, 'domSubtreeHtml') || hasOwn(cell.meta, 'domExactChildren') || !hasOwn(cell.meta, 'domChildCleared'))) {
         toClear.push(key);
       }
     });
@@ -89005,17 +89159,30 @@ function createCells(deps) {
     return state;
   }
 
-  function domSubtreeInitCell(state, cellId, loc) {
+  function domSubtreeInitCell(state, cellId, loc, tagName) {
     if (!isTrackedDomSubtreeCell(cellId)) return state;
     const existing = D.overlayGet(state.heap, cellId);
     if (existing) {
-      D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_IS_SUMMARY);
-      if (!existing.isSummary) {
-        state = replaceHeapCell(state, cellId, Object.freeze(Object.assign({}, existing, { isSummary: true })), false);
+      D.noteAuxMetaRead(state.heap, cellId, D.AUX_META_IS_SUMMARY | D.AUX_META_DOM_SUBTREE);
+      let nextCell = existing;
+      let changed = false;
+      if (!nextCell.isSummary) {
+        nextCell = Object.freeze(Object.assign({}, nextCell, { isSummary: true }));
+        changed = true;
       }
+      if (nextCell.meta && hasOwn(nextCell.meta, 'domExactChildren')) {
+        nextCell = D.cellDeleteMeta(nextCell, 'domExactChildren');
+        changed = true;
+      }
+      if (changed) state = replaceHeapCell(state, cellId, nextCell, false);
       return state;
     }
-    return writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(D.EMPTY_DOM_HTML, loc));
+    state = writeHeapMeta(state, cellId, 'domSubtreeHtml', makeDomSubtreeMetaVal(D.EMPTY_DOM_HTML, loc));
+    state = writeHeapMeta(state, cellId, 'domExactChildren', D.concrete('', 'string', loc));
+    if (typeof tagName === 'string' && tagName.length > 0) {
+      state = writeHeapMeta(state, cellId, 'domExactTag', D.concrete(tagName.toLowerCase(), 'string', loc));
+    }
+    return state;
   }
 
   function domSubtreeMutateCell(state, cellId, dh, mode, weak, loc, ctx) {
@@ -90156,6 +90323,8 @@ function createCells(deps) {
     domSubtreeMutateCell,
     domSubtreeClearChild,
     domSubtreeLinkChild,
+    domExactClearChildren,
+    domExactSetChildren,
     readTrackedDomSubtreeHtml,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
@@ -93402,6 +93571,964 @@ module.exports = { createConstruct };
 
   };
 
+  __modules["src/transfer/detached-dom.js"] = function (module, exports, require, __id) {
+// transfer/detached-dom.js — WHATWG HTML5 + Selectors Level 4 static evaluator
+// for tracked freshly-created DOM element subtrees (`cel:`).
+//
+// Evaluates concrete (and safe-digit symbolic-congruent) CSS selectors over
+// detached/tracked `createElement(...)` subtrees populated by `innerHTML`,
+// `textContent`, `setAttribute`, reflected IDL attributes, and `appendChild`.
+//
+// Design invariants:
+//   - Pure functions over immutable state/values; zero dependency on transfer.js.
+//   - Strictly iterative (explicit work stacks); zero try/catch clauses.
+//   - Strictly conservative: any unmodeled selector construct, dynamic write,
+//     foreign child, summary cell, or ambiguous symbolic comparison returns
+//     `null`, falling back to the standard opaque `NodeList` / `Element`.
+
+'use strict';
+
+const D = require('../domain.js');
+const { parse: parseHtml } = require('../html/tree-builder.js');
+
+// HTML Living Standard §4.16.2: attributes whose values are matched ASCII
+// case-insensitively in HTML documents when no `s`/`i` flag is specified.
+const HTML_CI_ATTRS = D.freezeSet([
+  'accept', 'accept-charset', 'align', 'alink', 'axis', 'bgcolor', 'charset',
+  'checked', 'clear', 'codetype', 'color', 'compact', 'declare', 'defer',
+  'dir', 'direction', 'disabled', 'enctype', 'face', 'frame', 'hreflang',
+  'http-equiv', 'lang', 'language', 'link', 'media', 'method', 'multiple',
+  'nohref', 'noresize', 'noshade', 'nowrap', 'readonly', 'rel', 'rev',
+  'rules', 'scope', 'scrolling', 'selected', 'shape', 'target', 'text',
+  'type', 'valign', 'valuetype', 'vlink',
+]);
+
+// HTML Living Standard §4.16.3: elements that can match `:enabled`/`:disabled`.
+const DISABLEABLE_TAGS = D.freezeSet([
+  'button', 'input', 'select', 'textarea', 'optgroup', 'option', 'fieldset',
+]);
+
+// HTML Living Standard §4.10.16: form-associated elements disabled by an
+// ancestor `<fieldset disabled>` (excluding descendants of its first `<legend>`).
+const FIELDSET_DISABLEABLE_TAGS = D.freezeSet([
+  'button', 'input', 'select', 'textarea',
+]);
+
+// HTML Living Standard §2.6.1: reflected boolean IDL attributes.
+const BOOLEAN_IDL_ATTRS = D.freezeSet([
+  'disabled', 'checked', 'selected', 'multiple', 'readonly', 'required',
+  'hidden', 'open',
+]);
+
+// HTML Living Standard §2.6.1: reflected string IDL properties -> content attrs.
+const STRING_IDL_TO_ATTR = Object.freeze(Object.assign(Object.create(null), {
+  id: 'id',
+  name: 'name',
+  type: 'type',
+  className: 'class',
+  href: 'href',
+  src: 'src',
+  value: 'value',
+  title: 'title',
+  lang: 'lang',
+  dir: 'dir',
+}));
+
+const SYM_TOKEN_PREFIX = 'jsaD';
+const SYM_TOKEN_TEST_RE = /jsaD\d+z/;
+const SYM_TOKEN_RE = /jsaD\d+z/g;
+const ASCII_WS_RE = /[ \t\n\r\f]/;
+const ASCII_WS_SPLIT_RE = /[ \t\n\r\f]+/;
+
+function asciiLower(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    out += (c >= 65 && c <= 90) ? String.fromCharCode(c + 32) : s[i];
+  }
+  return out;
+}
+
+function isCssWs(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isHexCode(code) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+function isIdentStartCode(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code >= 128;
+}
+
+function isIdentCode(code) {
+  return isIdentStartCode(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function skipWs(s, pos) {
+  let sawWs = false;
+  while (pos < s.length) {
+    if (isCssWs(s[pos])) { sawWs = true; pos++; continue; }
+    if (s[pos] === '/' && s[pos + 1] === '*') {
+      const end = s.indexOf('*/', pos + 2);
+      pos = end === -1 ? s.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return { pos, sawWs };
+}
+
+function readEscape(s, pos) {
+  if (pos + 1 >= s.length) return null;
+  const next = s[pos + 1];
+  if (next === '\n' || next === '\r' || next === '\f') return null;
+  if (isHexCode(s.charCodeAt(pos + 1))) {
+    let j = pos + 1;
+    while (j < s.length && j < pos + 7 && isHexCode(s.charCodeAt(j))) j++;
+    const cp = parseInt(s.slice(pos + 1, j), 16);
+    if (j < s.length && isCssWs(s[j])) {
+      if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+      else j++;
+    }
+    const ch = (cp === 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+      ? '\uFFFD' : String.fromCodePoint(cp);
+    return { ch, end: j };
+  }
+  return { ch: next, end: pos + 2 };
+}
+
+function readIdent(s, pos) {
+  if (pos >= s.length) return null;
+  let out = '';
+  let j = pos;
+  if (s[j] === '-') {
+    out += '-';
+    j++;
+    if (j >= s.length) return null;
+    if (s[j] === '-') {
+      out += '-';
+      j++;
+    } else if (s[j] === '\\') {
+      const esc = readEscape(s, j);
+      if (!esc) return null;
+      out += esc.ch;
+      j = esc.end;
+    } else if (isIdentStartCode(s.charCodeAt(j))) {
+      out += s[j++];
+    } else {
+      return null;
+    }
+  } else if (s[j] === '\\') {
+    const esc = readEscape(s, j);
+    if (!esc) return null;
+    out += esc.ch;
+    j = esc.end;
+  } else if (isIdentStartCode(s.charCodeAt(j))) {
+    out += s[j++];
+  } else {
+    return null;
+  }
+  while (j < s.length) {
+    if (s[j] === '\\') {
+      const esc = readEscape(s, j);
+      if (!esc) return null;
+      out += esc.ch;
+      j = esc.end;
+    } else if (isIdentCode(s.charCodeAt(j))) {
+      out += s[j++];
+    } else {
+      break;
+    }
+  }
+  return { value: out, end: j };
+}
+
+function readString(s, pos) {
+  const q = s[pos];
+  if (q !== '"' && q !== '\'') return null;
+  let out = '';
+  let j = pos + 1;
+  while (j < s.length) {
+    const ch = s[j];
+    if (ch === q) return { value: out, end: j + 1 };
+    if (ch === '\n' || ch === '\r' || ch === '\f') return null;
+    if (ch === '\\') {
+      if (j + 1 >= s.length) return null;
+      const n = s[j + 1];
+      if (n === '\r' && s[j + 2] === '\n') { j += 3; continue; }
+      if (n === '\n' || n === '\r' || n === '\f') { j += 2; continue; }
+      const esc = readEscape(s, j);
+      if (!esc) return null;
+      out += esc.ch;
+      j = esc.end;
+      continue;
+    }
+    out += ch;
+    j++;
+  }
+  return null;
+}
+
+function findMatchingParen(s, openPos) {
+  let depth = 1;
+  let j = openPos + 1;
+  while (j < s.length && depth > 0) {
+    const ch = s[j];
+    if (ch === '"' || ch === '\'') {
+      const st = readString(s, j);
+      if (!st) return -1;
+      j = st.end;
+      continue;
+    }
+    if (ch === '\\') {
+      const esc = readEscape(s, j);
+      if (!esc) return -1;
+      j = esc.end;
+      continue;
+    }
+    if (ch === '/' && s[j + 1] === '*') {
+      const end = s.indexOf('*/', j + 2);
+      j = end === -1 ? s.length : end + 2;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return j;
+    }
+    j++;
+  }
+  return -1;
+}
+
+const SUPPORTED_SIMPLE_PSEUDOS = D.freezeSet([
+  'checked', 'disabled', 'enabled', 'empty', 'first-child', 'last-child', 'only-child', 'root',
+]);
+
+// Parse a CSS selector list into an AST iteratively (explicit work stack for
+// `:not(...)`, `:is(...)`, `:where(...)`). Returns `null` on any syntax error
+// or unsupported selector construct (conservative fallback).
+function parseSelectorList(selectorStr) {
+  if (typeof selectorStr !== 'string') return null;
+  const rootHolder = { list: null };
+  const work = [{ src: selectorStr, assign: (list) => { rootHolder.list = list; } }];
+
+  while (work.length > 0) {
+    const job = work.pop();
+    const s = job.src;
+    let pos = skipWs(s, 0).pos;
+    if (pos >= s.length) return null;
+    const complexList = [];
+
+    while (true) {
+      pos = skipWs(s, pos).pos;
+      if (pos >= s.length || s[pos] === ',') return null;
+      const compounds = [];
+      const combinators = [];
+
+      while (true) {
+        const simples = [];
+        // Optional type selector (`*` or ident). Reject namespace prefixes (`|`).
+        if (s[pos] === '*') {
+          if (s[pos + 1] === '|') return null;
+          simples.push({ kind: 'universal' });
+          pos++;
+        } else if (s[pos] === '|') {
+          return null;
+        } else {
+          const ti = readIdent(s, pos);
+          if (ti) {
+            if (s[ti.end] === '|') return null;
+            simples.push({ kind: 'tag', tag: asciiLower(ti.value) });
+            pos = ti.end;
+          }
+        }
+
+        while (pos < s.length) {
+          const ch = s[pos];
+          if (ch === '#') {
+            const id = readIdent(s, pos + 1);
+            if (!id) return null;
+            simples.push({ kind: 'id', value: id.value });
+            pos = id.end;
+            continue;
+          }
+          if (ch === '.') {
+            const cls = readIdent(s, pos + 1);
+            if (!cls) return null;
+            simples.push({ kind: 'class', value: cls.value });
+            pos = cls.end;
+            continue;
+          }
+          if (ch === '[') {
+            pos = skipWs(s, pos + 1).pos;
+            const an = readIdent(s, pos);
+            if (!an) return null;
+            if (s[an.end] === '|' && s[an.end + 1] !== '=') return null;
+            const attrName = asciiLower(an.value);
+            pos = skipWs(s, an.end).pos;
+            if (pos >= s.length) return null;
+            if (s[pos] === ']') {
+              simples.push({ kind: 'attr', name: attrName, op: null, value: null, flag: null });
+              pos++;
+              continue;
+            }
+            let op = null;
+            if (s[pos] === '=') { op = '='; pos++; }
+            else if ((s[pos] === '~' || s[pos] === '|' || s[pos] === '^' || s[pos] === '$' || s[pos] === '*') && s[pos + 1] === '=') {
+              op = s.slice(pos, pos + 2);
+              pos += 2;
+            } else {
+              return null;
+            }
+            pos = skipWs(s, pos).pos;
+            if (pos >= s.length) return null;
+            let val = null;
+            if (s[pos] === '"' || s[pos] === '\'') {
+              const st = readString(s, pos);
+              if (!st) return null;
+              val = st.value;
+              pos = st.end;
+            } else {
+              const iv = readIdent(s, pos);
+              if (!iv) return null;
+              val = iv.value;
+              pos = iv.end;
+            }
+            pos = skipWs(s, pos).pos;
+            let flag = null;
+            if (pos < s.length && (s[pos] === 'i' || s[pos] === 'I' || s[pos] === 's' || s[pos] === 'S')) {
+              const nextCh = s[pos + 1];
+              if (nextCh === ']' || isCssWs(nextCh) || (nextCh === '/' && s[pos + 2] === '*')) {
+                flag = (s[pos] === 'i' || s[pos] === 'I') ? 'i' : 's';
+                pos = skipWs(s, pos + 1).pos;
+              }
+            }
+            if (pos >= s.length || s[pos] !== ']') return null;
+            pos++;
+            simples.push({ kind: 'attr', name: attrName, op, value: val, flag });
+            continue;
+          }
+          if (ch === ':') {
+            if (s[pos + 1] === ':') return null; // pseudo-elements never match elements
+            const pn = readIdent(s, pos + 1);
+            if (!pn) return null;
+            const pName = asciiLower(pn.value);
+            pos = pn.end;
+            if (s[pos] === '(') {
+              const closeP = findMatchingParen(s, pos);
+              if (closeP === -1) return null;
+              const innerSrc = s.slice(pos + 1, closeP);
+              pos = closeP + 1;
+              if (pName === 'not' || pName === 'is' || pName === 'where') {
+                const node = { kind: 'funcPseudo', name: pName, list: null };
+                simples.push(node);
+                work.push({ src: innerSrc, assign: (list) => { node.list = list; } });
+              } else {
+                return null;
+              }
+            } else {
+              if (!SUPPORTED_SIMPLE_PSEUDOS.has(pName)) return null;
+              simples.push({ kind: 'pseudo', name: pName });
+            }
+            continue;
+          }
+          break;
+        }
+
+        if (simples.length === 0) return null;
+        compounds.push(simples);
+
+        const ws = skipWs(s, pos);
+        pos = ws.pos;
+        if (pos >= s.length || s[pos] === ',') break;
+        if (s[pos] === '>' || s[pos] === '+' || s[pos] === '~') {
+          combinators.push(s[pos]);
+          pos = skipWs(s, pos + 1).pos;
+          if (pos >= s.length || s[pos] === ',') return null;
+          continue;
+        }
+        if (ws.sawWs) {
+          combinators.push(' ');
+          continue;
+        }
+        return null;
+      }
+
+      complexList.push({ compounds, combinators });
+      if (pos >= s.length) break;
+      if (s[pos] === ',') { pos++; continue; }
+      return null;
+    }
+
+    job.assign(complexList);
+  }
+  return rootHolder.list;
+}
+
+// Selectors Level 4 §6.3: `[attr^=""]`, `[attr$=""]`, `[attr*=""]`, `[attr~=""]`,
+// and `[attr~="a b"]` (value containing ASCII whitespace) NEVER match any element
+// in any DOM tree. Returns `true` iff every top-level complex selector contains
+// such an unsatisfiable attribute matcher (ignoring negated `:not(...)`).
+function isEmptyAttrSelectorList(selectorStr) {
+  const list = parseSelectorList(selectorStr);
+  if (!list || list.length === 0) return false;
+  for (let i = 0; i < list.length; i++) {
+    const cx = list[i];
+    let unsat = false;
+    for (let ci = 0; ci < cx.compounds.length && !unsat; ci++) {
+      const simples = cx.compounds[ci];
+      for (let si = 0; si < simples.length; si++) {
+        const sm = simples[si];
+        if (sm.kind !== 'attr' || !sm.op) continue;
+        if ((sm.op === '^=' || sm.op === '$=' || sm.op === '*=') && sm.value === '') {
+          unsat = true;
+          break;
+        }
+        if (sm.op === '~=' && (sm.value === '' || ASCII_WS_RE.test(sm.value))) {
+          unsat = true;
+          break;
+        }
+      }
+    }
+    if (!unsat) return false;
+  }
+  return true;
+}
+
+// Materialize a concrete string or a safe-digit symbolic template (`strPattern`
+// with `exactParts` + `exactHoleSyms` where every non-literal hole is a single
+// untainted safe-digit integer token `d<N>`) into a canonical string with
+// ASCII identifier placeholders `jsaD<N>z`.
+function materializeSafeTemplateString(val) {
+  if (!val || val.kind === D.V.BOTTOM) return null;
+  if (val.kind === D.V.CONCRETE && typeof val.value === 'string') {
+    return { text: val.value, syms: null };
+  }
+  if (val.kind === D.V.OPAQUE && val.typeName === 'String' &&
+      !(val.labels && val.labels.size > 0) &&
+      val.strPattern && Array.isArray(val.strPattern.exactParts) &&
+      Array.isArray(val.strPattern.exactHoleSyms) &&
+      val.strPattern.exactParts.length === val.strPattern.exactHoleSyms.length) {
+    const parts = val.strPattern.exactParts;
+    const hSyms = val.strPattern.exactHoleSyms;
+    let out = '';
+    const syms = new Set();
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (typeof p === 'string') {
+        if (p.indexOf(SYM_TOKEN_PREFIX) !== -1) return null;
+        out += p;
+      } else {
+        const tok = hSyms[i];
+        if (typeof tok !== 'string' || !/^d\d+$/.test(tok)) return null;
+        const placeholder = SYM_TOKEN_PREFIX + tok.slice(1) + 'z';
+        out += placeholder;
+        syms.add(placeholder);
+      }
+    }
+    return { text: out, syms: syms.size > 0 ? syms : null };
+  }
+  return null;
+}
+
+function hasSymToken(s) {
+  return typeof s === 'string' && s.indexOf(SYM_TOKEN_PREFIX) !== -1 && SYM_TOKEN_TEST_RE.test(s);
+}
+
+// Strip all symbolic-digit placeholders (`jsaD<N>z`) and ASCII digit runs `[0-9]+`
+// to obtain the invariant non-digit skeleton. Two strings with different non-digit
+// skeletons can NEVER be equal for any instantiation of `jsaD<N>z ∈ [0-9]+`.
+function nonDigitSkeleton(s) {
+  return s.replace(SYM_TOKEN_RE, '').replace(/[0-9]+/g, '');
+}
+
+// Tri-state comparison (`true`, `false`, or `null` = unknown) for `a === b`
+// where `a` and/or `b` may contain symbolic ASCII-digit placeholders `jsaD<N>z`.
+function compareSymEq(a, b) {
+  if (a === b) return true;
+  const aHas = hasSymToken(a);
+  const bHas = hasSymToken(b);
+  if (!aHas && !bHas) return false;
+  if (nonDigitSkeleton(a) !== nonDigitSkeleton(b)) return false;
+  // Literal prefix before first symbolic token/digit must also match.
+  const firstSymOrDigit = (s) => {
+    const m = /jsaD\d+z|[0-9]/.exec(s);
+    return m ? m.index : s.length;
+  };
+  const ai = firstSymOrDigit(a);
+  const bi = firstSymOrDigit(b);
+  if (a.slice(0, ai) !== b.slice(0, bi)) return false;
+  return null;
+}
+
+// Tri-state attribute matcher per Selectors Level 4 §6.3 with sound symbolic-digit handling.
+function matchAttrValue(attrVal, op, selVal, caseInsensitive) {
+  if (op === null) return true;
+  const a = caseInsensitive ? asciiLower(attrVal) : attrVal;
+  const b = caseInsensitive ? asciiLower(selVal) : selVal;
+  if (op === '^=' || op === '$=' || op === '*=') {
+    if (b === '') return false;
+    if (op === '^=') {
+      if (a.startsWith(b)) return true;
+      if (!hasSymToken(a) && !hasSymToken(b)) return false;
+      return null;
+    }
+    if (op === '$=') {
+      if (a.endsWith(b)) return true;
+      if (!hasSymToken(a) && !hasSymToken(b)) return false;
+      return null;
+    }
+    if (a.indexOf(b) !== -1) return true;
+    if (!hasSymToken(a) && !hasSymToken(b)) return false;
+    return null;
+  }
+  if (op === '~=') {
+    if (b === '' || ASCII_WS_RE.test(b)) return false;
+    const trimmed = a.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, '');
+    if (trimmed === '') return false;
+    const toks = trimmed.split(ASCII_WS_SPLIT_RE);
+    let anyUnknown = false;
+    for (let i = 0; i < toks.length; i++) {
+      const cmp = compareSymEq(toks[i], b);
+      if (cmp === true) return true;
+      if (cmp === null) anyUnknown = true;
+    }
+    return anyUnknown ? null : false;
+  }
+  if (op === '=') {
+    return compareSymEq(a, b);
+  }
+  if (op === '|=') {
+    const eq = compareSymEq(a, b);
+    if (eq === true) return true;
+    if (a.startsWith(b + '-')) return true;
+    if (!hasSymToken(a) && !hasSymToken(b)) return false;
+    return null;
+  }
+  return null;
+}
+
+function isElementDisabled(el) {
+  if (!el || !DISABLEABLE_TAGS.has(el.tag)) return false;
+  if (Object.prototype.hasOwnProperty.call(el.attrs, 'disabled')) return true;
+  if (el.tag === 'option') {
+    let p = el.parent;
+    while (p) {
+      if (p.tag === 'optgroup' && Object.prototype.hasOwnProperty.call(p.attrs, 'disabled')) {
+        return true;
+      }
+      p = p.parent;
+    }
+    return false;
+  }
+  if (FIELDSET_DISABLEABLE_TAGS.has(el.tag)) {
+    let cur = el;
+    let p = el.parent;
+    while (p) {
+      if (p.tag === 'fieldset' && Object.prototype.hasOwnProperty.call(p.attrs, 'disabled')) {
+        // HTML §4.10.16: descendants of the fieldset's FIRST `<legend>` child
+        // are exempt from being disabled by that fieldset.
+        let firstLegend = null;
+        for (let i = 0; i < p.children.length; i++) {
+          if (p.children[i].type === 'element' && p.children[i].tag === 'legend') {
+            firstLegend = p.children[i];
+            break;
+          }
+        }
+        if (firstLegend !== cur) {
+          let insideFirstLegend = false;
+          if (firstLegend) {
+            let up = cur;
+            while (up && up !== p) {
+              if (up === firstLegend) { insideFirstLegend = true; break; }
+              up = up.parent;
+            }
+          }
+          if (!insideFirstLegend) return true;
+        }
+      }
+      cur = p;
+      p = p.parent;
+    }
+    if (cur && cur.mayBeUnderDisabledFieldset) return null;
+  }
+  return false;
+}
+
+function isElementChecked(el) {
+  if (!el) return false;
+  if (el.tag === 'option') {
+    return Object.prototype.hasOwnProperty.call(el.attrs, 'selected');
+  }
+  if (el.tag === 'input') {
+    const t = Object.prototype.hasOwnProperty.call(el.attrs, 'type')
+      ? asciiLower(el.attrs.type) : 'text';
+    if (t === 'checkbox' || t === 'radio') {
+      return Object.prototype.hasOwnProperty.call(el.attrs, 'checked');
+    }
+  }
+  return false;
+}
+
+function isElementEmpty(el) {
+  for (let i = 0; i < el.children.length; i++) {
+    const c = el.children[i];
+    if (c.type === 'element') return false;
+    if (c.type === 'text' && c.data && c.data.length > 0) return false;
+  }
+  return true;
+}
+
+function elementSiblingInfo(el) {
+  const p = el.parent;
+  if (!p) return { prevEl: null, isFirst: true, isLast: true };
+  let firstEl = null;
+  let lastEl = null;
+  let prevEl = null;
+  for (let i = 0; i < p.children.length; i++) {
+    const c = p.children[i];
+    if (c.type !== 'element') continue;
+    if (!firstEl) firstEl = c;
+    if (c === el) prevEl = lastEl;
+    lastEl = c;
+  }
+  return { prevEl, isFirst: firstEl === el, isLast: lastEl === el };
+}
+
+// Iterative tri-state selector-list matcher (`true` / `false` / `null`).
+function matchesSelectorList(el, rootNode, selectorList) {
+  const evalSimple = (target, sm) => {
+    switch (sm.kind) {
+      case 'universal': return true;
+      case 'tag': return target.tag === sm.tag;
+      case 'id':
+        if (!Object.prototype.hasOwnProperty.call(target.attrs, 'id')) return false;
+        return compareSymEq(target.attrs.id, sm.value);
+      case 'class':
+        if (!Object.prototype.hasOwnProperty.call(target.attrs, 'class')) return false;
+        return matchAttrValue(target.attrs.class, '~=', sm.value, false);
+      case 'attr': {
+        if (!Object.prototype.hasOwnProperty.call(target.attrs, sm.name)) return false;
+        if (sm.op === null) return true;
+        const ci = sm.flag === 'i' ? true : (sm.flag === 's' ? false : HTML_CI_ATTRS.has(sm.name));
+        return matchAttrValue(target.attrs[sm.name], sm.op, sm.value, ci);
+      }
+      case 'pseudo': {
+        switch (sm.name) {
+          case 'checked': return isElementChecked(target);
+          case 'disabled': return isElementDisabled(target);
+          case 'enabled': {
+            if (!DISABLEABLE_TAGS.has(target.tag)) return false;
+            const dis = isElementDisabled(target);
+            return dis === null ? null : !dis;
+          }
+          case 'empty': return isElementEmpty(target);
+          case 'root': return target === rootNode ? (rootNode.mayHaveParent ? null : true) : false;
+          case 'first-child': return target === rootNode && rootNode.mayHaveParent ? null : elementSiblingInfo(target).isFirst;
+          case 'last-child': return target === rootNode && rootNode.mayHaveParent ? null : elementSiblingInfo(target).isLast;
+          case 'only-child': {
+            if (target === rootNode && rootNode.mayHaveParent) return null;
+            const info = elementSiblingInfo(target);
+            return info.isFirst && info.isLast;
+          }
+          default: return null;
+        }
+      }
+      case 'funcPseudo': {
+        const inner = evalList(target, sm.list);
+        if (inner === null) return null;
+        return sm.name === 'not' ? !inner : inner;
+      }
+      default:
+        return null;
+    }
+  };
+
+  const evalCompound = (target, simples) => {
+    let anyUnknown = false;
+    for (let i = 0; i < simples.length; i++) {
+      const r = evalSimple(target, simples[i]);
+      if (r === false) return false;
+      if (r === null) anyUnknown = true;
+    }
+    return anyUnknown ? null : true;
+  };
+
+  const evalComplex = (target, cx) => {
+    const lastIdx = cx.compounds.length - 1;
+    const head = evalCompound(target, cx.compounds[lastIdx]);
+    if (head === false) return false;
+    if (lastIdx === 0) return head;
+    // Iterative backtracking over combinator chain (right-to-left).
+    // Per WHATWG DOM §4.2.6, selector matching walks ancestors up to and
+    // including `rootNode` (and beyond into any outer parent if attached).
+    const frames = [{ node: target, ci: lastIdx - 1, comb: cx.combinators[lastIdx - 1], hadUnknown: head === null }];
+    let anyUnknown = false;
+    while (frames.length > 0) {
+      const fr = frames.pop();
+      const comb = fr.comb;
+      const nextCi = fr.ci;
+      const candidates = [];
+      if (comb === '>') {
+        if (fr.node.parent) {
+          candidates.push(fr.node.parent);
+        } else if (fr.node === rootNode && rootNode.mayHaveParent) {
+          anyUnknown = true;
+        }
+      } else if (comb === ' ') {
+        let p = fr.node.parent;
+        while (p) {
+          candidates.push(p);
+          p = p.parent;
+        }
+        if (rootNode.mayHaveParent) anyUnknown = true;
+      } else if (comb === '+') {
+        if (fr.node === rootNode && rootNode.mayHaveParent) {
+          anyUnknown = true;
+        } else {
+          const prev = elementSiblingInfo(fr.node).prevEl;
+          if (prev) candidates.push(prev);
+        }
+      } else if (comb === '~') {
+        if (fr.node === rootNode && rootNode.mayHaveParent) {
+          anyUnknown = true;
+        } else {
+          const p = fr.node.parent;
+          if (p) {
+            for (let i = 0; i < p.children.length; i++) {
+              const c = p.children[i];
+              if (c === fr.node) break;
+              if (c.type === 'element') candidates.push(c);
+            }
+          }
+        }
+      }
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        const m = evalCompound(cand, cx.compounds[nextCi]);
+        if (m === false) continue;
+        const unk = fr.hadUnknown || m === null;
+        if (nextCi === 0) {
+          if (!unk) return true;
+          anyUnknown = true;
+        } else {
+          frames.push({ node: cand, ci: nextCi - 1, comb: cx.combinators[nextCi - 1], hadUnknown: unk });
+        }
+      }
+    }
+    return anyUnknown ? null : false;
+  };
+
+  const evalList = (target, list) => {
+    if (!list || list.length === 0) return null;
+    let anyUnknown = false;
+    for (let i = 0; i < list.length; i++) {
+      const r = evalComplex(target, list[i]);
+      if (r === true) return true;
+      if (r === null) anyUnknown = true;
+    }
+    return anyUnknown ? null : false;
+  };
+
+  return evalList(el, selectorList);
+}
+
+// Build an exact DOM element tree for a tracked non-summary `cel:` cell from
+// `state.heap`. Returns `{ root }` or `null` if any child/attribute is dynamic,
+// summary-widened, foreign, or cyclic.
+function buildExactDetachedTree(state, rootCellId, fallbackTag) {
+  if (!state || !state.heap || typeof rootCellId !== 'string') return null;
+
+  const readCellAttrs = (cell) => {
+    const attrs = Object.create(null);
+    if (!cell || !cell.fields) return attrs;
+    if (cell.maybeAbsentFields && cell.maybeAbsentFields.size > 0) {
+      for (const maf of cell.maybeAbsentFields) {
+        if (maf.startsWith('attr:') || maf === 'innerHTML' || maf === 'textContent' || maf === 'innerText' ||
+            BOOLEAN_IDL_ATTRS.has(maf) || Object.prototype.hasOwnProperty.call(STRING_IDL_TO_ATTR, maf)) {
+          return null;
+        }
+      }
+    }
+    const seenAttrKeys = new Set();
+    for (const fk in cell.fields) {
+      if (!fk.startsWith('attr:')) continue;
+      const fv = cell.fields[fk];
+      if (!fv || fv.kind === D.V.BOTTOM) continue;
+      const attrName = asciiLower(fk.slice(5));
+      seenAttrKeys.add(attrName);
+      if (fv.kind === D.V.CONCRETE && (fv.value === null || fv.value === undefined)) {
+        delete attrs[attrName];
+        continue;
+      }
+      const mat = materializeSafeTemplateString(fv);
+      if (!mat) return null;
+      attrs[attrName] = mat.text;
+    }
+    for (const fk in cell.fields) {
+      if (fk.startsWith('attr:') || fk === 'innerHTML' || fk === 'textContent' || fk === 'innerText' || fk === 'outerHTML') continue;
+      const fv = cell.fields[fk];
+      if (!fv || fv.kind === D.V.BOTTOM) continue;
+      if (BOOLEAN_IDL_ATTRS.has(fk)) {
+        const tr = D.truthiness(fv);
+        if (tr === null) return null;
+        if (seenAttrKeys.has(fk)) {
+          if (Object.prototype.hasOwnProperty.call(attrs, fk) !== tr) return null;
+        } else if (tr) {
+          attrs[fk] = '';
+        }
+      } else if (Object.prototype.hasOwnProperty.call(STRING_IDL_TO_ATTR, fk)) {
+        const mapped = STRING_IDL_TO_ATTR[fk];
+        const mat = materializeSafeTemplateString(fv);
+        if (!mat) return null;
+        if (seenAttrKeys.has(mapped)) {
+          if (!Object.prototype.hasOwnProperty.call(attrs, mapped) || attrs[mapped] !== mat.text) return null;
+        } else {
+          attrs[mapped] = mat.text;
+        }
+      }
+    }
+    return attrs;
+  };
+
+  const convertParsedChildren = (parsedNodes, parentEl) => {
+    const out = [];
+    const stack = [{ srcList: parsedNodes, dstList: out, parent: parentEl, idx: 0 }];
+    while (stack.length > 0) {
+      const fr = stack[stack.length - 1];
+      if (fr.idx >= fr.srcList.length) { stack.pop(); continue; }
+      const n = fr.srcList[fr.idx++];
+      if (!n) continue;
+      if (n.type === 'text') {
+        fr.dstList.push({ type: 'text', data: n.data || '', parent: fr.parent });
+      } else if (n.type === 'element') {
+        const attrs = Object.create(null);
+        if (n.attrs) {
+          for (const k in n.attrs) attrs[asciiLower(k)] = String(n.attrs[k]);
+        }
+        const el = {
+          type: 'element',
+          tag: asciiLower(n.tag || ''),
+          attrs,
+          children: [],
+          parent: fr.parent,
+        };
+        fr.dstList.push(el);
+        if (Array.isArray(n.children) && n.children.length > 0) {
+          stack.push({ srcList: n.children, dstList: el.children, parent: el, idx: 0 });
+        }
+      }
+    }
+    return out;
+  };
+
+  const visitedCells = new Set();
+  const rootEl = {
+    type: 'element',
+    tag: asciiLower(fallbackTag || 'div'),
+    attrs: Object.create(null),
+    children: [],
+    parent: null,
+    mayHaveParent: false,
+    mayBeUnderDisabledFieldset: false,
+  };
+  const cellStack = [{ cellId: rootCellId, el: rootEl, isRoot: true }];
+
+  while (cellStack.length > 0) {
+    const cur = cellStack.pop();
+    if (visitedCells.has(cur.cellId)) return null;
+    visitedCells.add(cur.cellId);
+    D.noteAuxMetaRead(state.heap, cur.cellId, D.AUX_META_DOM_SUBTREE);
+    const cell = D.overlayGet(state.heap, cur.cellId);
+    if (!cell || cell.isSummary) return null;
+    const meta = cell.meta;
+    if (!meta || meta.hasForeignChild || meta.domChildCleared || meta.any || meta.widened || meta.computedWrite) {
+      return null;
+    }
+    const exactChildrenVal = meta.domExactChildren;
+    if (!exactChildrenVal || exactChildrenVal.kind !== D.V.CONCRETE || typeof exactChildrenVal.value !== 'string') {
+      return null;
+    }
+    if (cur.isRoot) {
+      if (meta.attachedToDoc || meta.domParentCell) cur.el.mayHaveParent = true;
+      if ((meta.attachedToDoc && !meta.attachedDirectToDocRoot) || meta.domParentCell) {
+        cur.el.mayBeUnderDisabledFieldset = true;
+      }
+    }
+    const tagMeta = meta.domExactTag;
+    if (tagMeta && tagMeta.kind === D.V.CONCRETE && typeof tagMeta.value === 'string') {
+      cur.el.tag = asciiLower(tagMeta.value);
+    } else if (!cur.isRoot) {
+      return null;
+    }
+    const attrs = readCellAttrs(cell);
+    if (!attrs) return null;
+    cur.el.attrs = attrs;
+
+    const rawList = exactChildrenVal.value;
+    if (rawList === '') continue;
+    const entries = rawList.split('\n');
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i];
+      if (!ent) continue;
+      if (ent === 'H') {
+        const htmlField = cell.fields && cell.fields.innerHTML;
+        const mat = materializeSafeTemplateString(htmlField);
+        if (!mat) return null;
+        const parsed = parseHtml(mat.text, { context: cur.el.tag || 'div' });
+        if (!parsed || !Array.isArray(parsed.children)) return null;
+        const kids = convertParsedChildren(parsed.children, cur.el);
+        for (let ki = 0; ki < kids.length; ki++) cur.el.children.push(kids[ki]);
+      } else if (ent.startsWith('C:')) {
+        const cid = ent.slice(2);
+        const childEl = { type: 'element', tag: 'div', attrs: Object.create(null), children: [], parent: cur.el };
+        cur.el.children.push(childEl);
+        cellStack.push({ cellId: cid, el: childEl, isRoot: false });
+      } else {
+        return null;
+      }
+    }
+  }
+  return rootEl;
+}
+
+// Evaluate a selector string (possibly containing `jsaD<N>z` symbolic-digit
+// tokens) against an exact detached DOM tree rooted at `rootEl`.
+// Returns `{ count, tags }` or `null` (conservative fallback).
+function evaluateSelectorOnDetachedTree(rootEl, selectorStr) {
+  if (!rootEl) return null;
+  const list = parseSelectorList(selectorStr);
+  if (!list) return null;
+
+  // Iterative pre-order walk over strict descendants of `rootEl`.
+  const matchedTags = [];
+  const stack = [];
+  for (let i = rootEl.children.length - 1; i >= 0; i--) {
+    if (rootEl.children[i].type === 'element') stack.push(rootEl.children[i]);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop();
+    const res = matchesSelectorList(el, rootEl, list);
+    if (res === null) return null;
+    if (res === true) matchedTags.push(el.tag);
+    for (let i = el.children.length - 1; i >= 0; i--) {
+      if (el.children[i].type === 'element') stack.push(el.children[i]);
+    }
+  }
+  return { count: matchedTags.length, tags: matchedTags };
+}
+
+module.exports = Object.freeze({
+  isEmptyAttrSelectorList,
+  materializeSafeTemplateString,
+  buildExactDetachedTree,
+  evaluateSelectorOnDetachedTree,
+});
+
+  };
+
   __modules["src/transfer/effects.js"] = function (module, exports, require, __id) {
 // transfer/effects.js — explicit per-function transitive EffectSummary and
 // structured `ctx` epoch snapshots.
@@ -94899,6 +96026,10 @@ function createEvalOps(deps) {
 
     if (op === 'void') {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    }
+    if (op === '+' && operand && operand.kind === D.V.OPAQUE && operand.validDateNow &&
+        opLabels.size === 0 && !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      return D.setReg(state, instr.dest, attachUnOpMeta(D.interval(0, 8640000000000000, loc, undefined, true)));
     }
     if (operand && operand.kind === D.V.INTERVAL) {
       if (op === '+') {
@@ -98346,6 +99477,11 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // counter's lattice value collapsed, triggering
   // imprecise-index downstream even for concrete-bound
   // loops.
+  if (op === '*' && a && b && !tainted && !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched) &&
+      ((a.kind === D.V.CONCRETE && a.value === 1 && b.kind === D.V.OPAQUE && b.validDateNow) ||
+       (b.kind === D.V.CONCRETE && b.value === 1 && a.kind === D.V.OPAQUE && a.validDateNow))) {
+    return attach(D.interval(0, 8640000000000000, loc, undefined, true));
+  }
   if (a && b && (a.kind === D.V.INTERVAL || a.kind === D.V.CONCRETE) &&
       (b.kind === D.V.INTERVAL || b.kind === D.V.CONCRETE)) {
     const aIsNumericLike = (a.kind === D.V.CONCRETE && typeof a.value === 'number') ||
@@ -98694,37 +99830,80 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       (aConc !== null && bConc === null && isSingleHoleOperand(b)) ||
       (bConc !== null && aConc === null && isSingleHoleOperand(a))
     ));
-    const exactPartsOf = (v, vConc) => {
-      if (vConc !== null) return vConc.length > 0 ? [vConc] : [];
+    const exactPartsAndSymsOf = (v, vConc) => {
+      if (vConc !== null) {
+        return vConc.length > 0 ? { parts: [vConc], syms: [null] } : { parts: [], syms: [] };
+      }
       if (!v) return null;
-      if (v.kind === D.V.INTERVAL) return [null];
+      if (v.kind === D.V.INTERVAL) {
+        // ECMA-262 §21.4.1.1: non-negative integer timestamp interval [0, 8.64e15]
+        // from `Date.now()` / `1 * new Date()` / `+new Date()` always formats as
+        // pure ASCII digits `/^[0-9]+$/` and receives a fresh symbolic hole token.
+        if (v.isInt !== false && v.lo === 0 && v.hi === 8640000000000000 &&
+            !(v.labels && v.labels.size > 0) && ctx && ctx.alloc) {
+          const sym = 'd' + (++ctx.alloc.nextExactHoleId);
+          return { parts: [null], syms: [sym] };
+        }
+        return { parts: [null], syms: [null] };
+      }
       if (v.kind === D.V.OPAQUE) {
-        if (v.strPattern && Array.isArray(v.strPattern.exactParts)) return v.strPattern.exactParts;
-        if (!v.strPattern) return [null];
+        if (v.strPattern && Array.isArray(v.strPattern.exactParts)) {
+          const ps = v.strPattern.exactParts;
+          const ss = Array.isArray(v.strPattern.exactHoleSyms) && v.strPattern.exactHoleSyms.length === ps.length
+            ? v.strPattern.exactHoleSyms
+            : null;
+          return { parts: ps, syms: ss };
+        }
+        if (!v.strPattern) return { parts: [null], syms: [null] };
       }
       return null;
     };
     let exactParts = null;
+    let exactHoleSyms = null;
     {
-      const ap = exactPartsOf(a, aConc);
-      const bp = exactPartsOf(b, bConc);
-      if (ap && bp && (pre || suf || contains)) {
+      const apObj = exactPartsAndSymsOf(a, aConc);
+      const bpObj = exactPartsAndSymsOf(b, bConc);
+      if (apObj && bpObj && (pre || suf || contains)) {
         const comb = [];
-        const pushPart = (p) => {
+        const combSyms = [];
+        const pushPart = (p, s) => {
           if (p === '') return;
           if (typeof p === 'string') {
             if (comb.length > 0 && typeof comb[comb.length - 1] === 'string') {
               comb[comb.length - 1] += p;
             } else {
               comb.push(p);
+              combSyms.push(null);
             }
           } else if (comb.length === 0 || comb[comb.length - 1] !== null) {
             comb.push(null);
+            combSyms.push(typeof s === 'string' ? s : null);
+          } else {
+            combSyms[combSyms.length - 1] = null;
           }
         };
-        for (let i = 0; i < ap.length; i++) pushPart(ap[i]);
-        for (let i = 0; i < bp.length; i++) pushPart(bp[i]);
-        if (comb.length > 0) exactParts = Object.freeze(comb);
+        const ap = apObj.parts;
+        const asy = apObj.syms;
+        for (let i = 0; i < ap.length; i++) pushPart(ap[i], asy ? asy[i] : null);
+        const bp = bpObj.parts;
+        const bsy = bpObj.syms;
+        for (let i = 0; i < bp.length; i++) pushPart(bp[i], bsy ? bsy[i] : null);
+        if (comb.length > 0) {
+          exactParts = Object.freeze(comb);
+          if (!(val.labels && val.labels.size > 0)) {
+            let hasAnySym = false;
+            let allHolesHaveSym = true;
+            for (let i = 0; i < comb.length; i++) {
+              if (comb[i] === null) {
+                if (typeof combSyms[i] === 'string') hasAnySym = true;
+                else { allHolesHaveSym = false; break; }
+              }
+            }
+            if (hasAnySym && allHolesHaveSym) {
+              exactHoleSyms = Object.freeze(combSyms);
+            }
+          }
+        }
       }
     }
     const isFresh = !(val.labels && val.labels.size > 0) &&
@@ -98837,6 +100016,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         if (exactWrap) sp.exactWrap = true;
         if (contains) sp.contains = contains;
         if (exactParts) sp.exactParts = exactParts;
+        if (exactHoleSyms) sp.exactHoleSyms = exactHoleSyms;
         patch.strPattern = Object.freeze(sp);
       }
       if (isFresh) patch.freshExpando = true;
@@ -104167,6 +105347,12 @@ const { REASONS } = require('../assumptions.js');
 const { compileDynamicFunction } = require('../ir.js');
 const { formulaOf, applySmtCallOp } = require('./operators.js');
 const { cwKeyCouldMatchProp } = require('./props/helpers.js');
+const {
+  isEmptyAttrSelectorList,
+  materializeSafeTemplateString,
+  buildExactDetachedTree,
+  evaluateSelectorOnDetachedTree,
+} = require('./detached-dom.js');
 
 function createTypedbCalls(deps) {
   const {
@@ -104205,6 +105391,8 @@ function createTypedbCalls(deps) {
     domSubtreeMutateCell,
     domSubtreeClearChild,
     domSubtreeLinkChild,
+    domExactClearChildren,
+    domExactSetChildren,
     readTrackedDomSubtreeHtml,
     domHtmlOfNodeValue,
     invalidateAllCelDomSubtreeHtml,
@@ -104797,9 +105985,10 @@ function createTypedbCalls(deps) {
     });
     let returnType = TDB.resolveReturnType(desc, argStrings);
 
-    const collectConcreteSelectorStrings = (argVal) => {
+    const collectSelectorCandidates = (argVal) => {
       if (!argVal || argVal.kind === D.V.BOTTOM) return null;
       const out = [];
+      let hasSym = false;
       const vs = D.disjunctVariants(unwrapPromiseValue(argVal));
       for (let i = 0; i < vs.length; i++) {
         const v = vs[i];
@@ -104810,10 +105999,13 @@ function createTypedbCalls(deps) {
             v.values.every(x => typeof x === 'string')) {
           for (let j = 0; j < v.values.length; j++) out.push(v.values[j]);
         } else {
-          return null;
+          const mat = materializeSafeTemplateString(v);
+          if (!mat) return null;
+          out.push(mat.text);
+          if (mat.hasSym) hasSym = true;
         }
       }
-      return out.length > 0 ? out : null;
+      return out.length > 0 ? { strings: out, hasSym } : null;
     };
 
     // Selector, HTML-schema, & tag-name narrowing for DOM queries:
@@ -104822,25 +106014,30 @@ function createTypedbCalls(deps) {
     let multiReturnTypes = null;
     let inferredInnerTypes = null;
     let staticDocQueryEmpty = false;
+    let detachedExactLen = null;
     let selMayThrow = false;
     const isSelectorApiCall =
       callName === 'querySelector' || callName === 'querySelectorAll' ||
       callName === 'closest' || callName === 'matches' ||
       callName === 'webkitMatchesSelector' || callName === 'msMatchesSelector';
     if (isSelectorApiCall && argValues.length >= 1) {
-      const selStrings = collectConcreteSelectorStrings(argValues[0]);
-      if (selStrings) {
+      const selInfo = collectSelectorCandidates(argValues[0]);
+      if (selInfo) {
+        const selStrings = selInfo.strings;
+        const selHasSym = selInfo.hasSym;
         const validSelStrings = [];
         for (let si = 0; si < selStrings.length; si++) {
-          if (isValidCssSelectorList(selStrings[si])) {
-            validSelStrings.push(selStrings[si]);
+          const s = selStrings[si];
+          const syntaxProbe = selHasSym ? s.replace(/jsaD\d+z/g, '0') : s;
+          if (isValidCssSelectorList(syntaxProbe)) {
+            validSelStrings.push(s);
           } else {
             selMayThrow = true;
           }
         }
         // WHATWG DOM §1.3 / Selectors Level 4 §3 ("parse a selector"):
         // an invalid CSS selector throws `DOMException("SyntaxError")`.
-        if (validSelStrings.length === 0) {
+        if (!selHasSym && validSelStrings.length === 0) {
           return {
             definiteThrow: true,
             thrownValue: D.opaque([], 'DOMException', loc),
@@ -104849,15 +106046,11 @@ function createTypedbCalls(deps) {
             callName,
           };
         }
-        if (callName === 'querySelector' || callName === 'querySelectorAll') {
-          const parsedList = [];
-          let allParsed = true;
-          for (let si = 0; si < validSelStrings.length; si++) {
-            const parsed = extractRequiredTopLevelSelectorPredicates(validSelStrings[si]);
-            if (!parsed) { allParsed = false; break; }
-            parsedList.push(parsed);
-          }
-          if (allParsed && isStaticDocQueryEmpty(ctx, state, thisValue, parsedList)) {
+        if ((callName === 'querySelector' || callName === 'querySelectorAll') &&
+            validSelStrings.length > 0 && validSelStrings.length === selStrings.length) {
+          // Selectors Level 4 §6.3: `[attr^=""]`, `[attr$=""]`, `[attr*=""]`,
+          // `[attr~=""]`, and `[attr~="a b"]` never match any element in any DOM.
+          if (validSelStrings.every(s => isEmptyAttrSelectorList(s))) {
             if (callName === 'querySelector') {
               const out = { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
               if (selMayThrow) {
@@ -104867,6 +106060,62 @@ function createTypedbCalls(deps) {
               return out;
             }
             staticDocQueryEmpty = true;
+          }
+          if (!staticDocQueryEmpty && !selHasSym) {
+            const parsedList = [];
+            let allParsed = true;
+            for (let si = 0; si < validSelStrings.length; si++) {
+              const parsed = extractRequiredTopLevelSelectorPredicates(validSelStrings[si]);
+              if (!parsed) { allParsed = false; break; }
+              parsedList.push(parsed);
+            }
+            if (allParsed && isStaticDocQueryEmpty(ctx, state, thisValue, parsedList)) {
+              if (callName === 'querySelector') {
+                const out = { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
+                if (selMayThrow) {
+                  out.mayThrow = true;
+                  out.thrownValue = D.opaque([], 'DOMException', loc);
+                }
+                return out;
+              }
+              staticDocQueryEmpty = true;
+            }
+          }
+          // WHATWG HTML5 + Selectors Level 4 exact evaluation on tracked `cel:` subtrees.
+          if (!staticDocQueryEmpty && thisValue && thisValue.kind === D.V.OPAQUE &&
+              typeof thisValue.domCell === 'string' && isTrackedDomSubtreeCell(thisValue.domCell)) {
+            const detTree = buildExactDetachedTree(state, thisValue.domCell, thisValue.domSelfTag);
+            if (detTree) {
+              let allEvaluated = true;
+              let commonCount = null;
+              const matchedTagSet = new Set();
+              for (let si = 0; si < validSelStrings.length; si++) {
+                const ev = evaluateSelectorOnDetachedTree(detTree, validSelStrings[si]);
+                if (!ev) { allEvaluated = false; break; }
+                if (commonCount === null) commonCount = ev.count;
+                else if (commonCount !== ev.count) commonCount = -1;
+                for (let ti = 0; ti < ev.tags.length; ti++) matchedTagSet.add(ev.tags[ti]);
+              }
+              if (allEvaluated) {
+                if (commonCount === 0) {
+                  if (callName === 'querySelector') {
+                    const out = { value: D.concrete(null, 'null', loc), desc, chainIds: [], callName };
+                    if (selMayThrow) {
+                      out.mayThrow = true;
+                      out.thrownValue = D.opaque([], 'DOMException', loc);
+                    }
+                    return out;
+                  }
+                  staticDocQueryEmpty = true;
+                } else if (callName === 'querySelectorAll' && commonCount > 0) {
+                  detachedExactLen = commonCount;
+                  if (matchedTagSet.size === 1) {
+                    const singleTagTypes = resolveDomIndexTagSet(db, matchedTagSet);
+                    if (singleTagTypes.length === 1) inferredInnerTypes = singleTagTypes;
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -105200,6 +106449,15 @@ function createTypedbCalls(deps) {
     }
 
     let result = D.opaque(chainIds, returnType, loc, resultLabels);
+    if (isConstruct && resolved.targetType === 'GlobalDateCtor' && argValues.length === 0 &&
+        resultLabels.size === 0 && result.kind === D.V.OPAQUE) {
+      result = Object.freeze(Object.assign({}, result, { validDateNow: true }));
+    }
+    if ((callName === 'getTime' || callName === 'valueOf') && returnType === 'Number' &&
+        thisValue && thisValue.kind === D.V.OPAQUE && thisValue.validDateNow &&
+        resultLabels.size === 0 && !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      result = D.interval(0, 8640000000000000, loc, undefined, true);
+    }
     if (resultSanitizedFor && resultLabels.size > 0) {
       result = D.withSanitizedFor(result, resultSanitizedFor);
     }
@@ -105483,6 +106741,9 @@ function createTypedbCalls(deps) {
     }
     if (staticDocQueryEmpty && result && result.kind === D.V.OPAQUE && !result.domEmpty) {
       result = Object.freeze(Object.assign({}, result, { domEmpty: true }));
+    } else if (typeof detachedExactLen === 'number' && detachedExactLen >= 1 &&
+        result && result.kind === D.V.OPAQUE && !result.domEmpty) {
+      result = Object.freeze(Object.assign({}, result, { domExactLen: detachedExactLen }));
     }
 
     if (desc.smtOp) {
@@ -105568,7 +106829,7 @@ function createTypedbCalls(deps) {
     if (resultVal && resultVal.kind === D.V.OPAQUE && resultVal.domCell &&
         (callName === 'createElement' || callName === 'createElementNS' ||
          callName === 'createDocumentFragment')) {
-      state = domSubtreeInitCell(state, resultVal.domCell, loc);
+      state = domSubtreeInitCell(state, resultVal.domCell, loc, resultVal.domSelfTag || null);
     }
     const isUnattachedDetachedParent = (st, pv) => {
       if (!pv || pv.kind !== D.V.OPAQUE || typeof pv.domCell !== 'string') return false;
@@ -105654,6 +106915,37 @@ function createTypedbCalls(deps) {
       }
       return writeHeapField(st, 'dom:__attrsDirty', 'extDocAdopted', D.concrete(true, 'boolean', loc));
     };
+    const clearExactOnParentVal = (st, targetV) => {
+      if (!targetV || targetV.kind === D.V.BOTTOM) return st;
+      const vs = D.disjunctVariants(targetV);
+      for (let i = 0; i < vs.length; i++) {
+        const v = vs[i];
+        if (!v || v.kind !== D.V.OPAQUE || typeof v.domCell !== 'string') continue;
+        if (isTrackedDomSubtreeCell(v.domCell)) {
+          st = domExactClearChildren(st, v.domCell);
+        } else if (v.domCell.endsWith('.classList')) {
+          const ownerCell = v.domCell.slice(0, -'.classList'.length);
+          if (isTrackedDomSubtreeCell(ownerCell)) st = domExactClearChildren(st, ownerCell);
+        } else if (v.domCell.startsWith('celchild:cel:')) {
+          st = domExactClearChildren(st, v.domCell.slice('celchild:'.length));
+        }
+      }
+      return st;
+    };
+    const clearExactOnCelParents = (st, cellId) => {
+      if (!isTrackedDomSubtreeCell(cellId)) return st;
+      const cc = D.overlayGet(st.heap, cellId);
+      const pVal = cc && cc.meta ? cc.meta.domParentCell : null;
+      if (!pVal || pVal.kind === D.V.BOTTOM) return st;
+      if (pVal.kind === D.V.CONCRETE && typeof pVal.value === 'string') {
+        return domExactClearChildren(st, pVal.value);
+      }
+      if (pVal.kind === D.V.ONE_OF && pVal.typeName === 'string' && Array.isArray(pVal.values)) {
+        for (let i = 0; i < pVal.values.length; i++) st = domExactClearChildren(st, pVal.values[i]);
+        return st;
+      }
+      return invalidateAllCelDomSubtreeHtml(st, ctx, loc);
+    };
     if (callName === 'adoptNode' && thisValue) {
       state = markExtDocAdoptedIfNeeded(state, thisValue, argValues.length >= 1 ? [argValues[0]] : null);
     }
@@ -105664,14 +106956,30 @@ function createTypedbCalls(deps) {
       const childDh = domHtmlOfNodeValue(state, inserted);
       const pVars = D.disjunctVariants(thisValue);
       const weak = pVars.length > 1;
+      const insVars = D.disjunctVariants(inserted).filter(
+        v => v && v.kind !== D.V.BOTTOM && !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
+      );
+      let insertedIsUnattachedSingleCel = false;
+      if (insVars.length === 1 && insVars[0].kind === D.V.OPAQUE &&
+          typeof insVars[0].domCell === 'string' && isTrackedDomSubtreeCell(insVars[0].domCell)) {
+        const ic = D.overlayGet(state.heap, insVars[0].domCell);
+        if (!(ic && ic.meta && (ic.meta.attachedToDoc || ic.meta.domParentCell))) {
+          insertedIsUnattachedSingleCel = true;
+        }
+      }
       for (let pi = 0; pi < pVars.length; pi++) {
         const pv = pVars[pi];
         if (!pv || pv.kind === D.V.BOTTOM ||
             (pv.kind === D.V.CONCRETE && (pv.value === null || pv.value === undefined))) continue;
         const parentAttached = !isUnattachedDetachedParent(state, pv);
-        state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
+        const isDocRootParent = pv.kind === D.V.OPAQUE && (
+          pv.domCell === 'dom:Document.documentElement' ||
+          pv.domCell === 'dom:Document.head' ||
+          pv.domCell === 'dom:Document.body'
+        );
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
+            state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
             state = domSubtreeMutateCell(state, pv.domCell, childDh, childDh ? 'append' : 'clear', weak, loc, ctx);
             if (!childDh) {
               state = domSubtreeClearChild(state, pv.domCell, loc, ctx);
@@ -105680,6 +106988,7 @@ function createTypedbCalls(deps) {
             for (let ci = 0; ci < cVars.length; ci++) {
               const cv = cVars[ci];
               if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
+                state = clearExactOnCelParents(state, cv.domCell);
                 state = domSubtreeLinkChild(state, pv.domCell, cv.domCell, loc);
               } else if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' &&
                   cv.domCell.startsWith('celchild:cel:')) {
@@ -105690,9 +106999,30 @@ function createTypedbCalls(deps) {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
               }
             }
+            if (callName === 'appendChild' && !weak && insVars.length === 1 &&
+                insVars[0].kind === D.V.OPAQUE && typeof insVars[0].domCell === 'string' &&
+                isTrackedDomSubtreeCell(insVars[0].domCell) && insVars[0].domCell !== pv.domCell) {
+              D.noteAuxMetaRead(state.heap, pv.domCell, D.AUX_META_DOM_SUBTREE | D.AUX_META_IS_SUMMARY);
+              const pc = D.overlayGet(state.heap, pv.domCell);
+              const curExact = pc && !pc.isSummary && pc.meta ? pc.meta.domExactChildren : null;
+              if (curExact && curExact.kind === D.V.CONCRETE && typeof curExact.value === 'string') {
+                const entry = 'C:' + insVars[0].domCell;
+                const prevParts = curExact.value === '' ? [] : curExact.value.split('\n');
+                if (prevParts.indexOf(entry) === -1) {
+                  const nextList = curExact.value === '' ? entry : (curExact.value + '\n' + entry);
+                  state = domExactSetChildren(state, pv.domCell, nextList, loc);
+                } else {
+                  state = domExactClearChildren(state, pv.domCell);
+                }
+              }
+            } else {
+              state = domExactClearChildren(state, pv.domCell);
+            }
           } else if (pv.domCell.startsWith('celchild:')) {
+            state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
             if (pv.domCell.startsWith('celchild:cel:')) {
               const rootId = pv.domCell.slice('celchild:'.length);
+              state = domExactClearChildren(state, rootId);
               if (!childDh || childDh.tags.size > 0) {
                 state = domSubtreeClearChild(state, rootId, loc, ctx);
               } else {
@@ -105700,6 +107030,7 @@ function createTypedbCalls(deps) {
                 for (let ci = 0; ci < cVars.length; ci++) {
                   const cv = cVars[ci];
                   if (cv && cv.kind === D.V.OPAQUE && cv.domCell && isTrackedDomSubtreeCell(cv.domCell)) {
+                    state = clearExactOnCelParents(state, cv.domCell);
                     state = domSubtreeLinkChild(state, rootId, cv.domCell, loc);
                   } else if (cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' &&
                       cv.domCell.startsWith('celchild:cel:')) {
@@ -105710,13 +107041,39 @@ function createTypedbCalls(deps) {
             } else {
               state = invalidateAllCelDomSubtreeHtml(state, ctx, loc);
             }
-          } else if (!childDh || childDh.tags.size > 0) {
-            state = invalidateAttachedCelDomSubtreeHtml(state, loc, ctx);
+          } else {
+            // Invalidate already-attached cel: subtrees BEFORE marking a freshly
+            // attached single cel: child as attachedToDoc, and skip invalidation
+            // altogether when appending a fresh unattached cel: directly onto
+            // documentElement/head/body (which cannot mutate any other cel:).
+            if ((!childDh || childDh.tags.size > 0) &&
+                !(isDocRootParent && insertedIsUnattachedSingleCel)) {
+              state = invalidateAttachedCelDomSubtreeHtml(state, loc, ctx);
+            }
+            for (let ci = 0; ci < insVars.length; ci++) {
+              if (insVars[ci].kind === D.V.OPAQUE && typeof insVars[ci].domCell === 'string') {
+                state = clearExactOnCelParents(state, insVars[ci].domCell);
+              }
+            }
+            state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
           }
         } else if (pv.kind === D.V.OPAQUE && !pv.domCell &&
             (!pv.typeName || D.typeChainIncludes(db, pv.typeName, 'Node'))) {
           if (!childDh || childDh.tags.size > 0) {
             state = invalidateAllCelDomSubtreeHtml(state, ctx, loc);
+          }
+          state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
+        } else {
+          state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
+        }
+      }
+    } else if (callName === 'removeChild' && thisValue) {
+      state = clearExactOnParentVal(state, thisValue);
+      if (argValues.length >= 1) {
+        const rv = D.disjunctVariants(argValues[0]);
+        for (let i = 0; i < rv.length; i++) {
+          if (rv[i] && rv[i].kind === D.V.OPAQUE && typeof rv[i].domCell === 'string') {
+            state = clearExactOnCelParents(state, rv[i].domCell);
           }
         }
       }
@@ -105757,6 +107114,10 @@ function createTypedbCalls(deps) {
         }
         if (pv.kind === D.V.OPAQUE && pv.domCell) {
           if (isTrackedDomSubtreeCell(pv.domCell)) {
+            state = domExactClearChildren(state, pv.domCell);
+            if (callName === 'before' || callName === 'after' || callName === 'replaceWith') {
+              state = clearExactOnCelParents(state, pv.domCell);
+            }
             if (callName === 'insertAdjacentHTML' && argValues.length >= 2) {
               const adjDh = D.domHtmlFromValue(argValues[1]);
               state = domSubtreeMutateCell(state, pv.domCell, adjDh, adjDh ? 'append' : 'clear', weak, loc, ctx);
@@ -105817,6 +107178,8 @@ function createTypedbCalls(deps) {
           }
         }
         if (field.startsWith('attr:')) state = domPoolWrite(ctx, state, field.toLowerCase(), written);
+      } else {
+        state = clearExactOnParentVal(state, thisValue);
       }
     }
     if (desc.domStateDelete && thisValue) {
@@ -105840,6 +107203,8 @@ function createTypedbCalls(deps) {
             state = domCellDeleteAttr(state, vDomCell, attrName, weak, loc, db);
           }
         }
+      } else {
+        state = clearExactOnParentVal(state, thisValue);
       }
     }
     if (callName === 'toggleAttribute' || callName === 'setAttributeNode' || callName === 'setAttributeNodeNS' ||
@@ -105847,14 +107212,24 @@ function createTypedbCalls(deps) {
         callName === 'removeNamedItem' || callName === 'removeNamedItemNS' ||
         callName === 'setProperty' || callName === 'removeProperty') {
       state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
+      state = clearExactOnParentVal(state, thisValue);
     } else if ((callName === 'add' || callName === 'remove' || callName === 'toggle' || callName === 'replace') &&
         thisValue && D.disjunctVariants(thisValue).some(v => v && v.typeName === 'DOMTokenList')) {
       state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
+      state = clearExactOnParentVal(state, thisValue);
     } else if (callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe' ||
         callName === 'replaceChildren' || callName === 'replaceWith' || callName === 'replaceChild' ||
         callName === 'write' || callName === 'writeln' || callName === 'open' || callName === 'execCommand' ||
         (callName === 'remove' && thisValue && D.disjunctVariants(thisValue).some(v =>
           v && v.kind === D.V.OPAQUE && v.typeName && D.typeChainIncludes(db, v.typeName, 'Node')))) {
+      if (callName === 'remove' && thisValue) {
+        const remVars = D.disjunctVariants(thisValue);
+        for (let ri = 0; ri < remVars.length; ri++) {
+          if (remVars[ri] && remVars[ri].kind === D.V.OPAQUE && typeof remVars[ri].domCell === 'string') {
+            state = clearExactOnCelParents(state, remVars[ri].domCell);
+          }
+        }
+      }
       const allDetachedCel = thisValue && D.disjunctVariants(thisValue).every(v =>
         v && v.kind === D.V.OPAQUE && typeof v.domCell === 'string' &&
         (isDetachedCelCell(state, v.domCell) || v.domCell.startsWith('celdoc:')));
@@ -116013,6 +117388,9 @@ function createCoreBuiltins(deps) {
     }
 
     if (tvBuiltin === 'Date') {
+      if (m === 'now') {
+        return { state, value: D.interval(0, 8640000000000000, loc, undefined, true) };
+      }
       if (m === 'parse') {
         const arg0 = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
         if (arg0 && arg0.kind === D.V.CONCRETE &&
@@ -139552,6 +140930,7 @@ function runCalleeWalkAndFixpoint(args) {
   const channelMsgBefore = activeResume ? activeResume.startChannelMsg : (ctx.epochs.channelMsg || 0);
   const generatorMetaBefore = activeResume ? activeResume.startGeneratorMeta : (ctx.epochs.generatorMeta || 0);
   const currentScriptReadsBefore = activeResume ? activeResume.startCurrentScriptReads : (ctx.walk.currentScriptReads || 0);
+  const exactHoleIdBefore = activeResume ? activeResume.startExactHoleId : (ctx.alloc.nextExactHoleId || 0);
   let calleeFreshArgsIds = null;
   let calleeHitEntryDynKeys = null;
   let calleeUnaliasedObjIds = null;
@@ -139849,6 +141228,7 @@ function runCalleeWalkAndFixpoint(args) {
             startChannelMsg: channelMsgBefore,
             startGeneratorMeta: generatorMetaBefore,
             startCurrentScriptReads: currentScriptReadsBefore,
+            startExactHoleId: exactHoleIdBefore,
             pathKey,
             cacheArgsFp,
             ownRecFixpoint,
@@ -141296,7 +142676,7 @@ function runCalleeWalkAndFixpoint(args) {
   const allocFreeWalk = (ctx.epochs.siteAlloc || 0) === siteAllocBefore;
   const forInKeyFreeWalk = (ctx.epochs.forInKeyUsed || 0) === forInKeyUsedBefore;
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeDeadGcObjIds, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
   });
   if (canPromoteOwnRec) {
     const headObsReplayList = (!ancestorCutoffsClean && Array.isArray(passCacheHitList))
@@ -150591,7 +151971,8 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     const mb = cb[mName];
     if (ma === mb) continue;
     const isMeta = mName === 'meta' && (skipDh || skipNw);
-    const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+    const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+      k === 'domExactChildren' || k === 'domExactTag';
     if (!ma || !mb) {
       if (!isMeta) return false;
       const m = ma || mb;
@@ -152002,7 +153383,8 @@ function lookupCallSummary(args) {
           const mb = cb[mName];
           if (ma === mb) continue;
           const isMeta = mName === 'meta' && (skipDh || skipNw);
-          const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+          const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+            k === 'domExactChildren' || k === 'domExactTag';
           if (!ma || !mb) {
             const m = ma || mb;
             for (const k in m) {
@@ -154683,7 +156065,7 @@ function checkProjectedPathInvariance(opts) {
                 const m = rc[mName];
                 if (!m) continue;
                 for (const fk in m) {
-                  if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren')) || (skipNw && fk === 'hasNonWritable'))) {
+                  if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren' || fk === 'domExactChildren' || fk === 'domExactTag')) || (skipNw && fk === 'hasNonWritable'))) {
                     continue;
                   }
                   dropInputValSyms(m[fk]);
@@ -154708,7 +156090,7 @@ function checkProjectedPathInvariance(opts) {
                   for (let k = 0; k < fns.length; k++) dropInputValSyms(m[fns[k]]);
                 } else {
                   for (const fk in m) {
-                    if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren')) || (skipNw && fk === 'hasNonWritable'))) {
+                    if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren' || fk === 'domExactChildren' || fk === 'domExactTag')) || (skipNw && fk === 'hasNonWritable'))) {
                       continue;
                     }
                     dropInputValSyms(m[fk]);
@@ -157528,6 +158910,9 @@ function createGetIndexOpaque(deps, hooks) {
       if (obj.domEmpty && /^\d+$/.test(keyStr)) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
+      if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
+        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      }
       if (obj.typeName === 'NamedNodeMap' && obj.domCell && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
         const baseCell = obj.domCell.endsWith('.attributes') ? obj.domCell.slice(0, -'.attributes'.length) : null;
         if (baseCell) {
@@ -157547,7 +158932,9 @@ function createGetIndexOpaque(deps, hooks) {
       if (elemType && /^\d+$/.test(keyStr) &&
           !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
         let elemVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
-        if (isWebIdlCollection && !isWebIdlKeyInBounds(key)) {
+        const inExactDomBounds = typeof obj.domExactLen === 'number' &&
+          /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
+        if (isWebIdlCollection && !inExactDomBounds && !isWebIdlKeyInBounds(key)) {
           elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
         }
         return D.setReg(state, instr.dest, elemVal);
@@ -157601,6 +158988,8 @@ function createGetIndexOpaque(deps, hooks) {
         let v;
         if (obj.domEmpty && /^\d+$/.test(keyStr)) {
           v = D.concrete(undefined, undefined, loc);
+        } else if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
+          v = D.concrete(undefined, undefined, loc);
         } else if (staticAttrsOneOf && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
           const idx = Number(keyStr);
           v = idx < staticAttrsOneOf.length
@@ -157611,7 +159000,9 @@ function createGetIndexOpaque(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         } else if (elemType && /^\d+$/.test(keyStr)) {
           v = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
-          if (isWebIdlCollection && !webIdlOneOfInBounds) {
+          const inExactDomBounds = typeof obj.domExactLen === 'number' &&
+            /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
+          if (isWebIdlCollection && !inExactDomBounds && !webIdlOneOfInBounds) {
             v = D.join(v, D.concrete(undefined, undefined, loc), ctx.typeDB);
           }
         } else {
@@ -157624,6 +159015,9 @@ function createGetIndexOpaque(deps, hooks) {
       if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
     }
     if (obj.domEmpty && isDefinitelyNumberVal(key)) {
+      return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    }
+    if (typeof obj.domExactLen === 'number' && key && key.kind === D.V.INTERVAL && key.lo >= obj.domExactLen) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
     // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static
@@ -162140,6 +163534,11 @@ function createGetPropOpaque(deps, hooks) {
       if (obj.domEmpty) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
+      } else if (typeof obj.domExactLen === 'number') {
+        if (instr.propName === 'length') return D.concrete(obj.domExactLen, 'number', loc);
+        if (/^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) >= obj.domExactLen) {
+          return D.concrete(undefined, undefined, loc);
+        }
       }
       // WHATWG DOM §4.9: static HTML attributes for unique-id and currentScript
       // elements whose attributes have not been dynamically mutated in `state.heap`.
@@ -162220,6 +163619,11 @@ function createGetPropOpaque(deps, hooks) {
           let uniqueTag = (obj.domSelfTag && obj.domSelfTag.charCodeAt(0) !== 35)
             ? obj.domSelfTag
             : uniqueTagForElementType(db, obj.typeName);
+          if (!uniqueTag && obj.domCell === 'dom:Document.documentElement') {
+            uniqueTag = 'html';
+          } else if (!uniqueTag && obj.domCell === 'dom:Document.head') {
+            uniqueTag = 'head';
+          }
           if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
             const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
             if (m) {
@@ -169495,10 +170899,11 @@ const {
   valueCanIntroduceCustomProto,
 } = require('./json-closure.js');
 const { recordProtoPollutionWrite } = require('./proto-provenance.js');
+const { materializeSafeTemplateString } = require('../detached-dom.js');
 
 function createSetProp(deps, hooks) {
   const {
-    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
+    RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domExactClearChildren, domExactSetChildren, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
   } = deps;
   const {
     builtinInstanceTypeOfCtor, closureDefaultProtoId, isIntrinsicGetterOnlyProp
@@ -170946,6 +172351,13 @@ function createSetProp(deps, hooks) {
               const dh = D.domHtmlFromValue(val);
               newState = domSubtreeMutateCell(newState, writeDomCell, dh, dh ? 'replace' : 'clear', useWeak, loc, ctx);
               if (!dh) newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
+              D.noteAuxMetaRead(newState.heap, writeDomCell, D.AUX_META_IS_SUMMARY);
+              const ec = D.overlayGet(newState.heap, writeDomCell);
+              if (!useWeak && !(ec && ec.isSummary) && materializeSafeTemplateString(val) !== null) {
+                newState = domExactSetChildren(newState, writeDomCell, 'H', loc);
+              } else {
+                newState = domExactClearChildren(newState, writeDomCell);
+              }
             } else if (propName === 'outerHTML') {
               newState = domSubtreeClearChild(newState, writeDomCell, loc, ctx);
             }
@@ -170977,6 +172389,13 @@ function createSetProp(deps, hooks) {
               (propName === 'textContent' || propName === 'innerText') && val && val.kind !== D.V.BOTTOM) {
             if (isTrackedDomSubtreeCell(writeDomCell)) {
               newState = domSubtreeMutateCell(newState, writeDomCell, D.EMPTY_DOM_HTML, 'replace', useWeak, loc, ctx);
+              D.noteAuxMetaRead(newState.heap, writeDomCell, D.AUX_META_IS_SUMMARY);
+              const ec = D.overlayGet(newState.heap, writeDomCell);
+              if (!useWeak && !(ec && ec.isSummary)) {
+                newState = domExactSetChildren(newState, writeDomCell, '', loc);
+              } else {
+                newState = domExactClearChildren(newState, writeDomCell);
+              }
             }
             let isRawTextElem = !!(
               (variant.typeName && RAW_TEXT_DOM_TYPES.has(variant.typeName)) ||

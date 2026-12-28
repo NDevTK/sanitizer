@@ -558,6 +558,14 @@ function strPatternKey(sp) {
     if (sp.minLength !== undefined) k += '\x02>' + sp.minLength;
     if (sp.maxLength !== undefined) k += '\x02<' + sp.maxLength;
   }
+  if (Array.isArray(sp.exactHoleSyms) && sp.exactHoleSyms.length > 0 && Array.isArray(sp.exactParts)) {
+    k += '\x03';
+    for (let i = 0; i < sp.exactParts.length; i++) {
+      if (i > 0) k += '\x1f';
+      const p = sp.exactParts[i];
+      k += typeof p === 'string' ? ('s:' + p) : ('h:' + (sp.exactHoleSyms[i] || '*'));
+    }
+  }
   return k;
 }
 
@@ -596,8 +604,10 @@ function singleVariantKey(v) {
           : '') +
         (v.domHtml ? ':DH[' + v.domHtml.key + ']' : '') +
         (v.domEmpty ? ':DE' : '') +
+        (v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '') +
         (v.domMainDoc ? ':DM' : '') +
-        (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '');
+        (v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '') +
+        (v.validDateNow ? ':VDN' : '');
       if (v.labels && v.labels.size > 0) {
         return base + ':L[' + (v.labels.size === 1 ? v.labels.values().next().value : Array.from(v.labels).sort().join(',')) + ']';
       }
@@ -697,10 +707,12 @@ function cmpVariantKeys(a, b) {
   } else if (ka === V.OPAQUE) {
     if (!a.symbolName && !a.entityId && !a.innerType && !a.domCell && !a.globalName &&
         !a.boundCall && !a.strPattern && !a.notMatchRe && !a.domHtml && !a.domEmpty &&
-        !a.domMainDoc && !a.domSelfTag && (a.typeName || !(a.typeNames && a.typeNames.size > 0)) &&
+        a.domExactLen == null && !a.domMainDoc && !a.domSelfTag && !a.validDateNow &&
+        (a.typeName || !(a.typeNames && a.typeNames.size > 0)) &&
         !b.symbolName && !b.entityId && !b.innerType && !b.domCell && !b.globalName &&
         !b.boundCall && !b.strPattern && !b.notMatchRe && !b.domHtml && !b.domEmpty &&
-        !b.domMainDoc && !b.domSelfTag && (b.typeName || !(b.typeNames && b.typeNames.size > 0))) {
+        b.domExactLen == null && !b.domMainDoc && !b.domSelfTag && !b.validDateNow &&
+        (b.typeName || !(b.typeNames && b.typeNames.size > 0))) {
       const ta = a.typeName || '';
       const tb = b.typeName || '';
       const la = a.labels;
@@ -942,9 +954,11 @@ function formatLeafValueFingerprint(v, ignoreAssumptions, ignoreFormulas) {
         : '';
       const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
       const dePart = v.domEmpty ? ':DE' : '';
+      const dlPart = v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '';
       const dmPart = v.domMainDoc ? ':DM' : '';
       const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + metaPart + formPart;
+      const vdnPart = v.validDateNow ? ':VDN' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + metaPart + formPart;
       break;
     }
     case V.OBJECT: {
@@ -1086,9 +1100,11 @@ function valueFingerprint(root, ignoreAssumptions, ignoreFormulas) {
         : '';
       const dhPart = v.domHtml ? ':DH[' + v.domHtml.key + ']' : '';
       const dePart = v.domEmpty ? ':DE' : '';
+      const dlPart = v.domExactLen != null ? ':DL[' + v.domExactLen + ']' : '';
       const dmPart = v.domMainDoc ? ':DM' : '';
       const dstPart = v.domSelfTag ? ':DST[' + v.domSelfTag + ']' : '';
-      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dmPart + dstPart + idsPart + resPart + rejPart + metaPart + formPart;
+      const vdnPart = v.validDateNow ? ':VDN' : '';
+      out = 'O:' + (v.typeName || '?') + tnPart + entPart + symPart + innerPart + etPart + cellPart + gnPart + spPart + skPart + kdPart + jpPart + nnPart + oonPart + naPart + ipkPart + vidPart + sePart + nmrPart + dhPart + dePart + dlPart + dmPart + dstPart + vdnPart + idsPart + resPart + rejPart + metaPart + formPart;
     } else if (k === V.CLOSURE) {
       const capPart = (v.captures && v.captures.length > 0)
         ? ':C[' + v.captures.map(c => (c ? (c.innerReg + captureEnvIdsFp(c) + '=' + fpOf(c.value)) : '_')).join(',') + ']'

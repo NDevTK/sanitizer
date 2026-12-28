@@ -200,6 +200,9 @@ function createGetIndexOpaque(deps, hooks) {
       if (obj.domEmpty && /^\d+$/.test(keyStr)) {
         return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
       }
+      if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
+        return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+      }
       if (obj.typeName === 'NamedNodeMap' && obj.domCell && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
         const baseCell = obj.domCell.endsWith('.attributes') ? obj.domCell.slice(0, -'.attributes'.length) : null;
         if (baseCell) {
@@ -219,7 +222,9 @@ function createGetIndexOpaque(deps, hooks) {
       if (elemType && /^\d+$/.test(keyStr) &&
           !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
         let elemVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
-        if (isWebIdlCollection && !isWebIdlKeyInBounds(key)) {
+        const inExactDomBounds = typeof obj.domExactLen === 'number' &&
+          /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
+        if (isWebIdlCollection && !inExactDomBounds && !isWebIdlKeyInBounds(key)) {
           elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
         }
         return D.setReg(state, instr.dest, elemVal);
@@ -273,6 +278,8 @@ function createGetIndexOpaque(deps, hooks) {
         let v;
         if (obj.domEmpty && /^\d+$/.test(keyStr)) {
           v = D.concrete(undefined, undefined, loc);
+        } else if (typeof obj.domExactLen === 'number' && /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) >= obj.domExactLen) {
+          v = D.concrete(undefined, undefined, loc);
         } else if (staticAttrsOneOf && /^(?:0|[1-9]\d*)$/.test(keyStr)) {
           const idx = Number(keyStr);
           v = idx < staticAttrsOneOf.length
@@ -283,7 +290,9 @@ function createGetIndexOpaque(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         } else if (elemType && /^\d+$/.test(keyStr)) {
           v = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
-          if (isWebIdlCollection && !webIdlOneOfInBounds) {
+          const inExactDomBounds = typeof obj.domExactLen === 'number' &&
+            /^(?:0|[1-9]\d*)$/.test(keyStr) && Number(keyStr) < obj.domExactLen;
+          if (isWebIdlCollection && !inExactDomBounds && !webIdlOneOfInBounds) {
             v = D.join(v, D.concrete(undefined, undefined, loc), ctx.typeDB);
           }
         } else {
@@ -296,6 +305,9 @@ function createGetIndexOpaque(deps, hooks) {
       if (collected.length > 0) return D.setReg(state, instr.dest, D.joinMany(collected, ctx.typeDB));
     }
     if (obj.domEmpty && isDefinitelyNumberVal(key)) {
+      return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
+    }
+    if (typeof obj.domExactLen === 'number' && key && key.kind === D.V.INTERVAL && key.lo >= obj.domExactLen) {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
     // WHATWG DOM §4.9: numeric/Interval indexing (`attrs[i]`) on a static

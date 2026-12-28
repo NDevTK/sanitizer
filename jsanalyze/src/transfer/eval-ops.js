@@ -594,6 +594,10 @@ function createEvalOps(deps) {
     if (op === 'void') {
       return D.setReg(state, instr.dest, D.concrete(undefined, undefined, loc));
     }
+    if (op === '+' && operand && operand.kind === D.V.OPAQUE && operand.validDateNow &&
+        opLabels.size === 0 && !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched)) {
+      return D.setReg(state, instr.dest, attachUnOpMeta(D.interval(0, 8640000000000000, loc, undefined, true)));
+    }
     if (operand && operand.kind === D.V.INTERVAL) {
       if (op === '+') {
         return setNumericPlusAlias(state, operand);

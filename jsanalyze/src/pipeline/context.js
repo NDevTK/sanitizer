@@ -1225,6 +1225,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     seenSingletonKeyIds: new Set(),
     multiSingletonKeyIds: new Set(),
     singletonKeyPatterns: new Map(),
+    nextExactHoleId: 0,
     rootHeapIds: new WeakMap(),
     rootHeapIdSeq: 0,
     heapIdMap: new WeakMap(),

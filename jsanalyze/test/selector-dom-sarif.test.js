@@ -151,6 +151,162 @@ const tests = [
         'anchor href PoC should synthesize javascript: URI, got:\n' + rep.flows[0].poc.reproducer);
     },
   },
+
+  {
+    name: 'Selectors Level 4 §6.3: empty-value substring/whitespace attribute selectors never match any DOM',
+    async fn() {
+      const code = [
+        'const h = location.hash;',
+        'if (document.querySelectorAll("[data-x^=\'\']").length) document.body.innerHTML = h;',
+        'if (document.querySelectorAll("[data-x$=\'\']").length) document.body.innerHTML = h;',
+        'if (document.querySelectorAll("[data-x*=\'\']").length) document.body.innerHTML = h;',
+        'if (document.querySelectorAll("[data-x~=\'\']").length) document.body.innerHTML = h;',
+        'if (document.querySelectorAll("[data-x~=\'a b\']").length) document.body.innerHTML = h;',
+        'if (document.querySelector("[data-x^=\'\']") !== null) document.body.innerHTML = h;',
+      ].join('\n');
+      const trace = await analyze(code);
+      assertEqual(trace.taintFlows.length, 0);
+    },
+  },
+
+  {
+    name: 'Detached DOM Selectors Level 4: case sensitivity, :checked, :enabled/:disabled + fieldset first-legend rule',
+    async fn() {
+      const code = [
+        'const h = location.hash;',
+        'const fs = document.createElement("fieldset");',
+        'fs.innerHTML = "<legend><input id=\'in-first\'></legend><legend><input id=\'in-second\'></legend><a href=\'\' disabled=\'disabled\'></a><select disabled=\'disabled\'><option selected=\'\'></option></select>";',
+        'const inp = document.createElement("input");',
+        'inp.setAttribute("type", "hidden");',
+        'fs.appendChild(inp).setAttribute("name", "D");',
+        // HTML §4.16.2: `name` is case-sensitive, `type` is ASCII case-insensitive.
+        'if (fs.querySelectorAll("[name=d]").length !== 0) document.body.innerHTML = h;',
+        'if (fs.querySelectorAll("[name=D]").length !== 1) document.body.innerHTML = h;',
+        'if (fs.querySelectorAll("[type=HIDDEN]").length !== 1) document.body.innerHTML = h;',
+        'if (fs.querySelectorAll(":checked").length !== 1) document.body.innerHTML = h;',
+        // Before disabling fieldset: in-first, in-second, option, hidden-inp are enabled (4); select is disabled (1).
+        'if (fs.querySelectorAll(":enabled").length !== 4) document.body.innerHTML = h;',
+        'if (fs.querySelectorAll(":disabled").length !== 1) document.body.innerHTML = h;',
+        // Ancestor combinator includes rootNode itself (`fieldset > select`).
+        'if (fs.querySelectorAll("fieldset > select").length !== 1) document.body.innerHTML = h;',
+        // After disabling fieldset: first-legend input stays enabled; second-legend input, select, hidden-inp are disabled (3).
+        'document.documentElement.appendChild(fs).disabled = true;',
+        'if (fs.querySelectorAll(":disabled").length !== 3) document.body.innerHTML = h;',
+        'if (fs.querySelectorAll(":enabled").length !== 2) document.body.innerHTML = h;',
+      ].join('\n');
+      const trace = await analyze(code);
+      assertEqual(trace.taintFlows.length, 0);
+    },
+  },
+
+  {
+    name: 'Detached DOM symbolic timestamp congruence: same Date value matches; distinct calls stay conservatively unknown',
+    async fn() {
+      // Same symbolic timestamp `S = "sizzle" + 1 * new Date()` used in both innerHTML and selector.
+      const sameCode = [
+        'const C = document, a = C.documentElement;',
+        'const S = "sizzle" + 1 * new Date();',
+        'function ce(fn) {',
+        '  const e = C.createElement("fieldset");',
+        '  try { return !!fn(e); } catch (err) { return false; }',
+        '  finally { if (e.parentNode) e.parentNode.removeChild(e); }',
+        '}',
+        'const v = [];',
+        'ce(function(e) {',
+        '  let t;',
+        '  a.appendChild(e).innerHTML = "<a id=\'" + S + "\'></a><select id=\'" + S + "-\\r\\\\\' msallowcapture=\'\'><option selected=\'\'></option></select>";',
+        '  e.querySelectorAll("[msallowcapture^=\'\']").length && v.push("ms");',
+        '  e.querySelectorAll("[selected]").length || v.push("sel");',
+        '  e.querySelectorAll("[id~=" + S + "-]").length || v.push("idtilde");',
+        '  (t = C.createElement("input")).setAttribute("name", "");',
+        '  e.appendChild(t);',
+        '  e.querySelectorAll("[name=\'\']").length || v.push("name");',
+        '  e.querySelectorAll(":checked").length || v.push("checked");',
+        '  e.querySelectorAll("a#" + S + "+*").length || v.push("adj");',
+        '  e.querySelectorAll("\\\\\\f");',
+        '  v.push("esc");',
+        '});',
+        'if (v.length > 0) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      const sameTrace = await analyze(sameCode);
+      assertEqual(sameTrace.taintFlows.length, 0);
+
+      // Distinct `Date.now()` calls (including via a helper function) must NOT alias.
+      const distinctDirect = [
+        'const s1 = "id" + Date.now();',
+        'const s2 = "id" + Date.now();',
+        'const e = document.createElement("div");',
+        'e.innerHTML = "<a id=\'" + s1 + "\'></a>";',
+        'if (e.querySelectorAll("a#" + s2).length === 1) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      const distinctDirectTrace = await analyze(distinctDirect);
+      assertEqual(distinctDirectTrace.taintFlows.length, 1);
+
+      const distinctHelper = [
+        'function mk() { return "id" + Date.now(); }',
+        'const s1 = mk();',
+        'const s2 = mk();',
+        'const e = document.createElement("div");',
+        'e.innerHTML = "<a id=\'" + s1 + "\'></a>";',
+        'if (e.querySelectorAll("a#" + s2).length === 1) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      const distinctHelperTrace = await analyze(distinctHelper);
+      assertEqual(distinctHelperTrace.taintFlows.length, 1);
+    },
+  },
+
+  {
+    name: 'Detached DOM mutations and attached ancestor combinators invalidate conservatively (zero false negatives)',
+    async fn() {
+      // Dynamic setAttribute invalidates exact tree -> branch remains reachable.
+      const dynAttr = [
+        'const e = document.createElement("div");',
+        'const c = document.createElement("span");',
+        'e.appendChild(c);',
+        'c.setAttribute(location.search.slice(1), "1");',
+        'if (e.querySelectorAll("[data-k]").length > 0) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(dynAttr)).taintFlows.length, 1);
+
+      // removeChild invalidates exact tree -> `length === 0` remains reachable.
+      const remChild = [
+        'const e = document.createElement("div");',
+        'const c = document.createElement("span");',
+        'e.appendChild(c);',
+        'e.removeChild(c);',
+        'if (e.querySelectorAll("span").length === 0) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(remChild)).taintFlows.length, 1);
+
+      // Attached ancestor combinator (`html span`) must not falsely conclude 0 matches.
+      const attachedAnc = [
+        'const e = document.createElement("div");',
+        'e.innerHTML = "<span></span>";',
+        'document.documentElement.appendChild(e);',
+        'if (e.querySelectorAll("html span").length > 0) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(attachedAnc)).taintFlows.length, 1);
+    },
+  },
+
+  {
+    name: 'HTML §3.1.3: main HTMLDocument documentElement.nodeName is HTML and isXML(document) folds to false',
+    async fn() {
+      const files = {
+        'index.html': '<!doctype html><html><head></head><body><script src="app.js"></script></body></html>',
+        'app.js': [
+          'if (document.documentElement.nodeName !== "HTML") document.body.innerHTML = location.hash;',
+          'if (document.head.nodeName !== "HEAD") document.body.innerHTML = location.hash;',
+          'const t = document.namespaceURI;',
+          'const n = (document.ownerDocument || document).documentElement;',
+          'const isXml = !/HTML$/i.test(t || (n && n.nodeName) || "HTML");',
+          'if (isXml) document.body.innerHTML = location.hash;',
+        ].join('\n'),
+      };
+      const trace = await analyze(files);
+      assertEqual(trace.taintFlows.length, 0);
+    },
+  },
 ];
 
 module.exports = { tests };

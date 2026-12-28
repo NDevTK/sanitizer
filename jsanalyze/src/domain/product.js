@@ -1074,7 +1074,25 @@ function mergeStrPattern(a, b, mode) {
   }
 
   const exactWrap = !!(spa.exactWrap && spb.exactWrap && pa === pb && sa === sb && (prefix || suffix));
-  if (!prefix && !suffix && !contains && exactLength === undefined && minLength === undefined && maxLength === undefined) {
+  let exactParts = null;
+  let exactHoleSyms = null;
+  if (mode !== 'widen' && Array.isArray(spa.exactParts) && Array.isArray(spb.exactParts) &&
+      Array.isArray(spa.exactHoleSyms) && Array.isArray(spb.exactHoleSyms) &&
+      spa.exactParts.length === spb.exactParts.length &&
+      spa.exactHoleSyms.length === spb.exactHoleSyms.length) {
+    let sameExact = true;
+    for (let i = 0; i < spa.exactParts.length; i++) {
+      if (spa.exactParts[i] !== spb.exactParts[i] || spa.exactHoleSyms[i] !== spb.exactHoleSyms[i]) {
+        sameExact = false;
+        break;
+      }
+    }
+    if (sameExact) {
+      exactParts = spa.exactParts;
+      exactHoleSyms = spa.exactHoleSyms;
+    }
+  }
+  if (!prefix && !suffix && !contains && exactLength === undefined && minLength === undefined && maxLength === undefined && !exactHoleSyms) {
     return null;
   }
   const out = { prefix, suffix };
@@ -1083,6 +1101,10 @@ function mergeStrPattern(a, b, mode) {
   if (exactLength !== undefined) out.exactLength = exactLength;
   if (minLength !== undefined) out.minLength = minLength;
   if (maxLength !== undefined) out.maxLength = maxLength;
+  if (exactParts && exactHoleSyms) {
+    out.exactParts = exactParts;
+    out.exactHoleSyms = exactHoleSyms;
+  }
   return Object.freeze(out);
 }
 
@@ -1110,10 +1132,12 @@ function strPatternLeq(a, b) {
   const bs = spb.suffix || '';
   const hasBContains = !!(spb.contains && (Array.isArray(spb.contains) ? spb.contains.length > 0 : spb.contains.size > 0));
   const hasBLen = spb.exactLength !== undefined || spb.minLength !== undefined || spb.maxLength !== undefined;
-  if (!bp && !bs && !hasBContains && !hasBLen) return true;
+  const hasBExactSyms = !!(Array.isArray(spb.exactHoleSyms) && spb.exactHoleSyms.length > 0);
+  if (!bp && !bs && !hasBContains && !hasBLen && !hasBExactSyms) return true;
 
   const spa = a && a.strPattern;
   if (!spa) {
+    if (hasBExactSyms) return false;
     if (a && a.kind === V.CONCRETE && typeof a.value === 'string') {
       return stringSatisfiesStrPattern(a.value, spb);
     }
@@ -1126,6 +1150,19 @@ function strPatternLeq(a, b) {
     return false;
   }
   if (spa === spb) return true;
+  if (hasBExactSyms) {
+    if (!Array.isArray(spa.exactParts) || !Array.isArray(spb.exactParts) ||
+        !Array.isArray(spa.exactHoleSyms) ||
+        spa.exactParts.length !== spb.exactParts.length ||
+        spa.exactHoleSyms.length !== spb.exactHoleSyms.length) {
+      return false;
+    }
+    for (let i = 0; i < spb.exactParts.length; i++) {
+      if (spa.exactParts[i] !== spb.exactParts[i] || spa.exactHoleSyms[i] !== spb.exactHoleSyms[i]) {
+        return false;
+      }
+    }
+  }
   const ap = spa.prefix || '';
   const as = spa.suffix || '';
   if (spb.exactWrap && (!spa.exactWrap || ap !== bp || as !== bs)) return false;
@@ -2755,8 +2792,10 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
   domEmpty: makeMustFlagFacet('domEmpty'),
+  domExactLen: makeIdentityFacet('domExactLen', 'opaque', true),
   domMainDoc: makeMustFlagFacet('domMainDoc'),
   domSelfTag: makeIdentityFacet('domSelfTag', 'opaque', true),
+  validDateNow: makeMustFlagFacet('validDateNow'),
 
   _promiseBox:          makeIdentityFacet('_promiseBox', 'meta-only', false),
   _promiseResolveToken: makeIdentityFacet('_promiseResolveToken', 'meta-only', false),
@@ -3171,8 +3210,10 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
     if (b.noStringProto && !SEMANTIC_FACETS.noStringProto.leq(a, b)) return false;
     if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
     if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
+    if (b.domExactLen && !SEMANTIC_FACETS.domExactLen.leq(a, b)) return false;
     if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;
     if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
+    if (b.validDateNow && !SEMANTIC_FACETS.validDateNow.leq(a, b)) return false;
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;

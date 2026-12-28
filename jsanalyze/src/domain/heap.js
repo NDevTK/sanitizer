@@ -1103,6 +1103,24 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
         delete nextMeta.domSubtreeHtml;
       }
     }
+    if (hasOwnProp(cell.meta, 'domExactChildren')) {
+      const bothDec = hasOwnProp(a.meta, 'domExactChildren') && hasOwnProp(b.meta, 'domExactChildren') &&
+        cell.meta.domExactChildren && cell.meta.domExactChildren.kind === V.CONCRETE &&
+        typeof cell.meta.domExactChildren.value === 'string';
+      if (!bothDec) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.domExactChildren;
+      }
+    }
+    if (hasOwnProp(cell.meta, 'domExactTag')) {
+      const bothDet = hasOwnProp(a.meta, 'domExactTag') && hasOwnProp(b.meta, 'domExactTag') &&
+        cell.meta.domExactTag && cell.meta.domExactTag.kind === V.CONCRETE &&
+        typeof cell.meta.domExactTag.value === 'string';
+      if (!bothDet) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.domExactTag;
+      }
+    }
     if (hasOwnProp(cell.meta, 'cwSpecialTracked')) {
       const aCwOk = !hasOwnProp(a.meta, 'computedWrite') || hasOwnProp(a.meta, 'cwSpecialTracked');
       const bCwOk = !hasOwnProp(b.meta, 'computedWrite') || hasOwnProp(b.meta, 'cwSpecialTracked');
@@ -1639,6 +1657,12 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
       if (mb && hasOwnProp(mb, 'domSubtreeHtml') && (!ma || !hasOwnProp(ma, 'domSubtreeHtml'))) {
         return false;
       }
+      if (mb && hasOwnProp(mb, 'domExactChildren') && (!ma || !hasOwnProp(ma, 'domExactChildren'))) {
+        return false;
+      }
+      if (mb && hasOwnProp(mb, 'domExactTag') && (!ma || !hasOwnProp(ma, 'domExactTag'))) {
+        return false;
+      }
       if (mb) {
         for (const f in mb) {
           if (f.startsWith('sk:') && (!ma || !hasOwnProp(ma, f))) return false;
@@ -1646,7 +1670,8 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
       }
       if (ma && ma !== mb) {
         for (const f in ma) {
-          if ((f === 'splitSource' || f === 'splitSep' || f === 'domSubtreeHtml' || f.startsWith('sk:')) &&
+          if ((f === 'splitSource' || f === 'splitSep' || f === 'domSubtreeHtml' ||
+               f === 'domExactChildren' || f === 'domExactTag' || f.startsWith('sk:')) &&
               (!mb || !hasOwnProp(mb, f))) {
             continue;
           }
@@ -1849,14 +1874,17 @@ function cwCopiedFromEquivForCache(ca, cb) {
 }
 
 function isDomSubtreeAuxMetaKey(k) {
-  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+  return k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+    k === 'domExactChildren' || k === 'domExactTag';
 }
 
 function hasAnyDomSubtreeAuxMeta(m) {
   return !!(m && (
     Object.prototype.hasOwnProperty.call(m, 'domSubtreeHtml') ||
     Object.prototype.hasOwnProperty.call(m, 'domChildCleared') ||
-    Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren')
+    Object.prototype.hasOwnProperty.call(m, 'domSubtreeChildren') ||
+    Object.prototype.hasOwnProperty.call(m, 'domExactChildren') ||
+    Object.prototype.hasOwnProperty.call(m, 'domExactTag')
   ));
 }
 
@@ -2000,6 +2028,18 @@ function metaMapHashFiltered(m, auxMetaMask) {
       count--;
       h1 = (h1 - mapEntryHash1('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
       h2 = (h2 - mapEntryHash2('domSubtreeChildren', m.domSubtreeChildren)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domExactChildren')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domExactChildren', m.domExactChildren)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domExactChildren', m.domExactChildren)) >>> 0;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(m, 'domExactTag')) {
+      count--;
+      h1 = (h1 - mapEntryHash1('domExactTag', m.domExactTag)) >>> 0;
+      h2 = (h2 - mapEntryHash2('domExactTag', m.domExactTag)) >>> 0;
       changed = true;
     }
   }

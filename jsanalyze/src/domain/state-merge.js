@@ -769,6 +769,7 @@ function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
     mk === 'domChildCleared' || mk === 'domSubtreeChildren' ||
+    mk === 'domExactChildren' || mk === 'domExactTag' ||
     (isArr && mk === 'writer') ||
     (isSummaryAcc && (mk.startsWith('key:') || mk === 'namedKey'))
   );
@@ -1589,7 +1590,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
           mk !== 'hasHoles' && mk !== 'writer' && mk !== 'cwSpecialTracked' &&
           mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
-          mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' && !isKeyMeta &&
+          mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' &&
+          mk !== 'domExactChildren' && mk !== 'domExactTag' && !isKeyMeta &&
           (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb))) {
         noConcreteDiff = false;
       }

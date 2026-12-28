@@ -331,6 +331,11 @@ function createGetPropOpaque(deps, hooks) {
       if (obj.domEmpty) {
         if (instr.propName === 'length') return D.concrete(0, 'number', loc);
         if (/^\d+$/.test(instr.propName)) return D.concrete(undefined, undefined, loc);
+      } else if (typeof obj.domExactLen === 'number') {
+        if (instr.propName === 'length') return D.concrete(obj.domExactLen, 'number', loc);
+        if (/^(?:0|[1-9]\d*)$/.test(instr.propName) && Number(instr.propName) >= obj.domExactLen) {
+          return D.concrete(undefined, undefined, loc);
+        }
       }
       // WHATWG DOM §4.9: static HTML attributes for unique-id and currentScript
       // elements whose attributes have not been dynamically mutated in `state.heap`.
@@ -411,6 +416,11 @@ function createGetPropOpaque(deps, hooks) {
           let uniqueTag = (obj.domSelfTag && obj.domSelfTag.charCodeAt(0) !== 35)
             ? obj.domSelfTag
             : uniqueTagForElementType(db, obj.typeName);
+          if (!uniqueTag && obj.domCell === 'dom:Document.documentElement') {
+            uniqueTag = 'html';
+          } else if (!uniqueTag && obj.domCell === 'dom:Document.head') {
+            uniqueTag = 'head';
+          }
           if (!uniqueTag && obj.domCell && ctx.htmlDomIndex && ctx.htmlDomIndex.byId) {
             const m = /^dom:(?:[A-Za-z]*\.?)?getElementById\(([^()]+)\)$/.exec(obj.domCell);
             if (m) {

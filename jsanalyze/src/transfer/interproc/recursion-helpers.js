@@ -969,7 +969,8 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     const mb = cb[mName];
     if (ma === mb) continue;
     const isMeta = mName === 'meta' && (skipDh || skipNw);
-    const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren';
+    const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
+      k === 'domExactChildren' || k === 'domExactTag';
     if (!ma || !mb) {
       if (!isMeta) return false;
       const m = ma || mb;

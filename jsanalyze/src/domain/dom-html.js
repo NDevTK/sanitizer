@@ -264,6 +264,33 @@ function domHtmlFromValue(val) {
           v.typeName === 'Undefined' || v.typeName === 'Null') {
         continue;
       }
+      if (v.strPattern && Array.isArray(v.strPattern.exactParts) &&
+          Array.isArray(v.strPattern.exactHoleSyms) &&
+          v.strPattern.exactParts.length === v.strPattern.exactHoleSyms.length) {
+        const parts = v.strPattern.exactParts;
+        const syms = v.strPattern.exactHoleSyms;
+        let ok = true;
+        let rebuilt = '';
+        for (let pi = 0; pi < parts.length; pi++) {
+          const part = parts[pi];
+          if (typeof part === 'string') {
+            if (pi + 1 < parts.length && parts[pi + 1] === null && /<[a-z0-9-]*$/i.test(part)) {
+              ok = false;
+              break;
+            }
+            rebuilt += part;
+          } else if (part === null && typeof syms[pi] === 'string' && /^d\d+$/.test(syms[pi])) {
+            rebuilt += '0';
+          } else {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          if (rebuilt.indexOf('<') !== -1) collectLiteralStartTags(rebuilt, tags);
+          continue;
+        }
+      }
       const pieces = extractConcatPiecesForRefutation(v);
       if (!pieces) return null;
       for (let pi = 0; pi < pieces.length; pi++) {

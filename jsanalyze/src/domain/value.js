@@ -720,7 +720,7 @@ function isPureSubsumablePrim(v) {
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
     !v.notArray && !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-    !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
+    !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -739,7 +739,7 @@ function isPureNotArrayUntypedOpaque(v) {
     !v.refinedProps && !v.implicitProtoKey && !v.valId && !v.hasOwnMeta &&
     !v.noStringProto && !v.objectOrNull && !v.notNull && v.jsonDepth == null &&
     !v.sliceExcl && !v.execMatchPrefix && !v.notMatchRe &&
-    !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag &&
+    !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow &&
     !v.resolutionValue && !v.rejectionValue && !v.freshExpando && !v.freshRandom
   );
 }
@@ -2141,7 +2141,7 @@ function isPlainPrimitiveOpaque(v, typeName) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.strPattern && !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
 }
 
 function isStringPatternOpaque(v) {
@@ -2150,7 +2150,7 @@ function isStringPatternOpaque(v) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     !v.formula && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && !v.domMainDoc && !v.domSelfTag);
+    !v.jsonDecoded && !v.jsonOrProto && !v.domHtml && !v.domEmpty && v.domExactLen == null && !v.domMainDoc && !v.domSelfTag && !v.validDateNow);
 }
 
 function commonStringPatternOfValues(vals) {
@@ -2254,9 +2254,11 @@ function attachWidenKeyAndVia(val, a, b) {
   const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
   const mDh = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domHtml.merge(a, b);
   const mDe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domEmpty.merge(a, b);
+  const mDl = val && val.kind === V.OPAQUE ? SEMANTIC_FACETS.domExactLen.merge(a, b) : null;
   const mDm = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domMainDoc.merge(a, b);
   const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
-  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDm && !mDst) return val;
+  const mVdn = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.validDateNow.merge(a, b);
+  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDl && !mDm && !mDst && !mVdn) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -2274,8 +2276,10 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mEmp) ex.execMatchPrefix = mEmp;
   if (mDh) ex.domHtml = mDh;
   if (mDe) ex.domEmpty = true;
+  if (mDl != null) ex.domExactLen = mDl;
   if (mDm) ex.domMainDoc = true;
   if (mDst) ex.domSelfTag = mDst;
+  if (mVdn) ex.validDateNow = true;
   return Object.freeze(Object.assign({}, val, ex));
 }
 
@@ -4035,7 +4039,7 @@ function coercePropertyKeyForMeta(key, loc, db) {
         !pv.strPattern && !pv.formula && !pv.resolutionValue && !pv.rejectionValue &&
         !pv.boundCall && !pv.refinedProps && !pv.ownKeyOf && !pv.forInOf && !pv.keyFresh &&
         !pv.singletonKeyId && !pv.keyDerive && !pv.implicitProtoKey && !pv.valId && !pv.jsonDecoded && !pv.jsonOrProto &&
-        !pv.domHtml && !pv.domEmpty && !pv.domMainDoc && !pv.domSelfTag) {
+        !pv.domHtml && !pv.domEmpty && pv.domExactLen == null && !pv.domMainDoc && !pv.domSelfTag && !pv.validDateNow) {
       foldedStr = foldedStr ? join(foldedStr, pv, db) : pv;
     } else {
       out.push(pv);

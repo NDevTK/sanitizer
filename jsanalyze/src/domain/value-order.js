@@ -254,7 +254,7 @@ function isUntypedSubsumingOpaque(v, sub) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType && !v.strPattern &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
     !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
-    !v.objectOrNull
+    !v.objectOrNull && v.domExactLen == null && !v.validDateNow
   );
 }
 
@@ -265,7 +265,8 @@ function isPrimSubsumingOpaque(v, primType, allowStrPattern, sub) {
     !v.entityId && !v.domCell && !v.globalName && !v.innerType &&
     (allowStrPattern || !v.strPattern) &&
     formulaCompatibleForLeq(sub, v) && !v.resolutionValue && !v.rejectionValue &&
-    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom
+    !v.boundCall && !v.singletonKeyId && !v.keyDerive && !v.valId && !v.freshExpando && !v.freshRandom &&
+    v.domExactLen == null && !v.validDateNow
   );
 }
 
@@ -589,6 +590,7 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         !b.entityId && !b.domCell && !b.globalName &&
         !b.jsonDecoded && !b.jsonDepth && !b.notArray && !b.noStringProto &&
         !b.freshRandom && !b.freshExpando && !b.keyDerive && !b.staticDataUrl &&
+        b.domExactLen == null && !b.validDateNow &&
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }

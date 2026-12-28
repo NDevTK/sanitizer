@@ -1145,6 +1145,11 @@ function computeBinOp(op, a, b, loc, db, ctx) {
   // counter's lattice value collapsed, triggering
   // imprecise-index downstream even for concrete-bound
   // loops.
+  if (op === '*' && a && b && !tainted && !(ctx && ctx.tamper && ctx.tamper.builtinProtoTouched) &&
+      ((a.kind === D.V.CONCRETE && a.value === 1 && b.kind === D.V.OPAQUE && b.validDateNow) ||
+       (b.kind === D.V.CONCRETE && b.value === 1 && a.kind === D.V.OPAQUE && a.validDateNow))) {
+    return attach(D.interval(0, 8640000000000000, loc, undefined, true));
+  }
   if (a && b && (a.kind === D.V.INTERVAL || a.kind === D.V.CONCRETE) &&
       (b.kind === D.V.INTERVAL || b.kind === D.V.CONCRETE)) {
     const aIsNumericLike = (a.kind === D.V.CONCRETE && typeof a.value === 'number') ||
@@ -1493,37 +1498,80 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       (aConc !== null && bConc === null && isSingleHoleOperand(b)) ||
       (bConc !== null && aConc === null && isSingleHoleOperand(a))
     ));
-    const exactPartsOf = (v, vConc) => {
-      if (vConc !== null) return vConc.length > 0 ? [vConc] : [];
+    const exactPartsAndSymsOf = (v, vConc) => {
+      if (vConc !== null) {
+        return vConc.length > 0 ? { parts: [vConc], syms: [null] } : { parts: [], syms: [] };
+      }
       if (!v) return null;
-      if (v.kind === D.V.INTERVAL) return [null];
+      if (v.kind === D.V.INTERVAL) {
+        // ECMA-262 §21.4.1.1: non-negative integer timestamp interval [0, 8.64e15]
+        // from `Date.now()` / `1 * new Date()` / `+new Date()` always formats as
+        // pure ASCII digits `/^[0-9]+$/` and receives a fresh symbolic hole token.
+        if (v.isInt !== false && v.lo === 0 && v.hi === 8640000000000000 &&
+            !(v.labels && v.labels.size > 0) && ctx && ctx.alloc) {
+          const sym = 'd' + (++ctx.alloc.nextExactHoleId);
+          return { parts: [null], syms: [sym] };
+        }
+        return { parts: [null], syms: [null] };
+      }
       if (v.kind === D.V.OPAQUE) {
-        if (v.strPattern && Array.isArray(v.strPattern.exactParts)) return v.strPattern.exactParts;
-        if (!v.strPattern) return [null];
+        if (v.strPattern && Array.isArray(v.strPattern.exactParts)) {
+          const ps = v.strPattern.exactParts;
+          const ss = Array.isArray(v.strPattern.exactHoleSyms) && v.strPattern.exactHoleSyms.length === ps.length
+            ? v.strPattern.exactHoleSyms
+            : null;
+          return { parts: ps, syms: ss };
+        }
+        if (!v.strPattern) return { parts: [null], syms: [null] };
       }
       return null;
     };
     let exactParts = null;
+    let exactHoleSyms = null;
     {
-      const ap = exactPartsOf(a, aConc);
-      const bp = exactPartsOf(b, bConc);
-      if (ap && bp && (pre || suf || contains)) {
+      const apObj = exactPartsAndSymsOf(a, aConc);
+      const bpObj = exactPartsAndSymsOf(b, bConc);
+      if (apObj && bpObj && (pre || suf || contains)) {
         const comb = [];
-        const pushPart = (p) => {
+        const combSyms = [];
+        const pushPart = (p, s) => {
           if (p === '') return;
           if (typeof p === 'string') {
             if (comb.length > 0 && typeof comb[comb.length - 1] === 'string') {
               comb[comb.length - 1] += p;
             } else {
               comb.push(p);
+              combSyms.push(null);
             }
           } else if (comb.length === 0 || comb[comb.length - 1] !== null) {
             comb.push(null);
+            combSyms.push(typeof s === 'string' ? s : null);
+          } else {
+            combSyms[combSyms.length - 1] = null;
           }
         };
-        for (let i = 0; i < ap.length; i++) pushPart(ap[i]);
-        for (let i = 0; i < bp.length; i++) pushPart(bp[i]);
-        if (comb.length > 0) exactParts = Object.freeze(comb);
+        const ap = apObj.parts;
+        const asy = apObj.syms;
+        for (let i = 0; i < ap.length; i++) pushPart(ap[i], asy ? asy[i] : null);
+        const bp = bpObj.parts;
+        const bsy = bpObj.syms;
+        for (let i = 0; i < bp.length; i++) pushPart(bp[i], bsy ? bsy[i] : null);
+        if (comb.length > 0) {
+          exactParts = Object.freeze(comb);
+          if (!(val.labels && val.labels.size > 0)) {
+            let hasAnySym = false;
+            let allHolesHaveSym = true;
+            for (let i = 0; i < comb.length; i++) {
+              if (comb[i] === null) {
+                if (typeof combSyms[i] === 'string') hasAnySym = true;
+                else { allHolesHaveSym = false; break; }
+              }
+            }
+            if (hasAnySym && allHolesHaveSym) {
+              exactHoleSyms = Object.freeze(combSyms);
+            }
+          }
+        }
       }
     }
     const isFresh = !(val.labels && val.labels.size > 0) &&
@@ -1636,6 +1684,7 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         if (exactWrap) sp.exactWrap = true;
         if (contains) sp.contains = contains;
         if (exactParts) sp.exactParts = exactParts;
+        if (exactHoleSyms) sp.exactHoleSyms = exactHoleSyms;
         patch.strPattern = Object.freeze(sp);
       }
       if (isFresh) patch.freshExpando = true;
