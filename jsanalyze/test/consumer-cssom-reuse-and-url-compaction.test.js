@@ -287,6 +287,117 @@ const tests = [
       }
     },
   },
+  {
+    name: 'strPattern.contains preserves ordered segments across Disjunct+Opaque concat/join without losing path/query markers',
+    async fn() {
+      const src = `
+        const p = new URLSearchParams(location.search);
+        const zone = p.get('z') ? 'ZONE_A' : (p.get('y') ? 'ZONE_B' : p.get('dyn'));
+        let u = 'https://srv.example/ads/' + zone + '.json?segment=placement:site';
+        const fwd = p.get('fwd');
+        const cap = p.get('cap');
+        if (fwd) u += '&forwardedip=' + fwd;
+        if (cap) u += '&freqcap=' + cap;
+        fetch(u);
+      `;
+      const trace = await api.analyze(src, { z3: false });
+      const sites = fetchTrace.fromTrace(trace);
+      assertEqual(sites.length, 1, 'expected 1 fetch site');
+      const parts = sites[0].urlPattern.split(' | ');
+      for (const part of parts) {
+        assert(part.includes('.json?segment=placement:site'),
+          'every disjunct URL pattern must preserve .json?segment=placement:site: ' + sites[0].urlPattern);
+      }
+
+      // Order-reversal soundness check: two branches with reversed segments must
+      // never claim an impossible left-to-right ordering (`alpha<*>beta`).
+      const revSrc = `
+        const q = new URLSearchParams(location.search);
+        const x = q.get('x') || '';
+        const u = q.get('flip')
+          ? ('https://ord.example/' + x + 'beta' + x + 'alpha' + x)
+          : ('https://ord.example/' + x + 'alpha' + x + 'beta' + x);
+        fetch(u + '&end=' + x);
+      `;
+      const revTrace = await api.analyze(revSrc, { z3: false });
+      const revSites = fetchTrace.fromTrace(revTrace);
+      assertEqual(revSites.length, 1, 'expected 1 reversed-order fetch site');
+      assert(!revSites[0].urlPattern.includes('alpha<*>beta<*>&end='),
+        'reversed-order branches must not claim alpha always precedes beta: ' + revSites[0].urlPattern);
+    },
+  },
+  {
+    name: 'fetchTrace performs lossless 2-3 entry subset compaction without over-approximating correlated params',
+    async fn() {
+      const src = `
+        const p = new URLSearchParams(location.search);
+        // 2-entry exact subset: base?a=1 | base?a=1&b=<*> -> base?a=1[&b=<*>]
+        const b = p.get('b');
+        let u2 = 'https://api.example/v1?a=1';
+        if (b) u2 += '&b=' + b;
+        fetch(u2);
+
+        // 3-entry exact subset: {?a=1, ?a=1&b=x, ?a=1&b=y} -> ?a=1[&b=x|y]
+        let u3 = 'https://api.example/v2?a=1';
+        if (p.get('m') === 'x') u3 += '&b=x';
+        else if (p.get('m') === 'y') u3 += '&b=y';
+        fetch(u3);
+
+        // Correlated 2-entry group: ?a=1 | ?a=2&b=3 MUST NOT over-approximate to ?a=1|2[&b=3]
+        const uCorr = p.get('c') ? 'https://api.example/v3?a=1' : 'https://api.example/v3?a=2&b=3';
+        fetch(uCorr);
+
+        // Disjoint-key 2-entry group: ?a=1 | ?b=2 MUST NOT compact into [?a=1][&b=2]
+        const uDisj = p.get('d') ? 'https://api.example/v4?a=1' : 'https://api.example/v4?b=2';
+        fetch(uDisj);
+      `;
+      const trace = await api.analyze(src, { z3: false });
+      const sites = fetchTrace.fromTrace(trace);
+      assertEqual(sites.length, 4, 'expected 4 fetch sites');
+
+      assertEqual(sites[0].urlPattern, 'https://api.example/v1?a=1[&b=<*>]',
+        '2-entry subset should compact losslessly');
+      assert(sites[1].urlPattern === 'https://api.example/v2?a=1[&b=x|y]' ||
+             sites[1].urlPattern === 'https://api.example/v2?a=1[&b=y|x]',
+        '3-entry single-optional subset should compact losslessly: ' + sites[1].urlPattern);
+      assert(sites[2].urlPattern.includes(' | ') &&
+             sites[2].urlPattern.includes('https://api.example/v3?a=1') &&
+             sites[2].urlPattern.includes('https://api.example/v3?a=2&b=3'),
+        'correlated 2-entry query URLs must not over-approximate: ' + sites[2].urlPattern);
+      assert(sites[3].urlPattern.includes(' | ') &&
+             sites[3].urlPattern.includes('https://api.example/v4?a=1') &&
+             sites[3].urlPattern.includes('https://api.example/v4?b=2'),
+        'disjoint-key 2-entry query URLs must remain pipe-separated: ' + sites[3].urlPattern);
+    },
+  },
+  {
+    name: 'dynamic <style> HTML writes deduplicate identical cssTexts across variants while merging taint labels',
+    async fn() {
+      const src = `
+        const p = new URLSearchParams(location.search);
+        const css = '.box { color: red; }';
+        let markup = '<style>' + css + '</style><span>a</span>';
+        if (p.get('v1')) markup = '<style>' + css + '</style><span>b</span>';
+        if (p.get('v2')) markup = '<style>' + css + '</style><span>c</span>';
+        document.body.innerHTML = markup;
+
+        let dynCss = '<style>body { background: ' + location.hash + '; }</style><i>1</i>';
+        if (p.get('v3')) dynCss = '<style>body { background: ' + document.cookie + '; }</style><i>2</i>';
+        document.head.innerHTML = dynCss;
+      `;
+      const trace = await api.analyze(src, { z3: false });
+      const staticMatches = trace.htmlResources.cssTexts.filter(c => c.css === '.box { color: red; }');
+      assertEqual(staticMatches.length, 1,
+        'identical static <style> across disjunct HTML variants must deduplicate to 1 entry: ' + JSON.stringify(staticMatches));
+
+      const dynMatches = trace.htmlResources.cssTexts.filter(c => c.dynamic && c.css.includes('background:'));
+      assertEqual(dynMatches.length, 1,
+        'identical dynamic <style> template at same site must deduplicate to 1 entry: ' + JSON.stringify(dynMatches));
+      const labels = dynMatches[0].labels || [];
+      assert(labels.includes('url') && labels.includes('cookie'),
+        'deduplicated dynamic cssText must merge taint labels from all variants: ' + JSON.stringify(labels));
+    },
+  },
 ];
 
 module.exports = { tests };

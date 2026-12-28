@@ -580,12 +580,17 @@ function patternSubsumes(broader, narrower) {
   return true;
 }
 
-function factorQueryGroup(base, hashPart, entries) {
+function factorQueryGroup(base, hashPart, entries, strictExact) {
   const paramOrder = [];
   const paramMap = new Map();
   let anyQuery = false;
   let hasWildcardParam = false;
+  const uniqueRaw = strictExact ? new Set() : null;
   for (let i = 0; i < entries.length; i++) {
+    if (uniqueRaw) {
+      if (uniqueRaw.has(entries[i].raw)) return null;
+      uniqueRaw.add(entries[i].raw);
+    }
     const q = entries[i].query;
     if (q === null) continue;
     anyQuery = true;
@@ -607,7 +612,7 @@ function factorQueryGroup(base, hashPart, entries) {
       seenInVariant.add(key);
       let rec = paramMap.get(key);
       if (!rec) {
-        rec = { key, count: 0, hasEq: false, values: new Set() };
+        rec = { key, count: 0, hasEq: false, hasNoEq: false, values: new Set() };
         paramMap.set(key, rec);
         paramOrder.push(rec);
       }
@@ -615,6 +620,8 @@ function factorQueryGroup(base, hashPart, entries) {
       if (hasEq) {
         rec.hasEq = true;
         rec.values.add(val);
+      } else {
+        rec.hasNoEq = true;
       }
     }
   }
@@ -645,12 +652,38 @@ function factorQueryGroup(base, hashPart, entries) {
   };
   const required = [];
   const optional = [];
+  const requiredRecs = [];
+  const optionalRecs = [];
   for (let i = 0; i < paramOrder.length; i++) {
     const rec = paramOrder[i];
-    if (rec.count === entries.length) required.push(renderPair(rec));
-    else optional.push(renderPair(rec));
+    if (rec.count === entries.length) {
+      required.push(renderPair(rec));
+      requiredRecs.push(rec);
+    } else {
+      optional.push(renderPair(rec));
+      optionalRecs.push(rec);
+    }
   }
   if (hasWildcardParam) optional.push('<*>');
+  if (strictExact) {
+    // Lossless subset compaction for 2-3 entries: require no wildcard param,
+    // exactly one optional param, identical single value on every required
+    // param, and exact cardinality `1 + optValues === entries.length` so the
+    // factored pattern represents the exact same URL set as the input entries.
+    if (hasWildcardParam || optionalRecs.length !== 1) return null;
+    for (let i = 0; i < requiredRecs.length; i++) {
+      const r = requiredRecs[i];
+      if (r.hasEq && r.hasNoEq) return null;
+      if (r.hasEq && r.values.size !== 1) return null;
+    }
+    const opt = optionalRecs[0];
+    if (opt.hasEq && opt.hasNoEq) return null;
+    const optChoices = opt.hasEq ? opt.values.size : 1;
+    if (opt.hasEq && opt.values.has('<*>') && optChoices > 1) return null;
+    if (optChoices > 2 || opt.count !== optChoices || (1 + optChoices) !== entries.length) {
+      return null;
+    }
+  }
   let out = base;
   if (required.length > 0) {
     out += '?' + required.join('&');
@@ -664,7 +697,7 @@ function factorQueryGroup(base, hashPart, entries) {
 }
 
 function compactUrlPatternParts(parts) {
-  if (parts.length < 4) return parts;
+  if (parts.length < 2) return parts;
   const groups = new Map();
   const order = [];
   for (let i = 0; i < parts.length; i++) {
@@ -699,8 +732,11 @@ function compactUrlPatternParts(parts) {
       emit(item.raw);
       continue;
     }
-    if (item.entries.length >= 4) {
-      const factored = factorQueryGroup(item.base, item.hashPart, item.entries);
+    if (item.entries.length >= 2) {
+      const factored = factorQueryGroup(
+        item.base, item.hashPart, item.entries,
+        item.entries.length < 4
+      );
       if (factored) {
         emit(factored);
         continue;

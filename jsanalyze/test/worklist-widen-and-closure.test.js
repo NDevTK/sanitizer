@@ -430,6 +430,63 @@ const tests = [
         'tainted thrown values must remain tracked through try/catch (1 flow)');
     },
   },
+  {
+    name: 'multi-unit profiler separates same-fnId functions from different files in hotspots and callEdges',
+    fn: async () => {
+      const files = {
+        'page1.html': '<!doctype html><html><body><script src="a.js"></script></body></html>',
+        'page2.html': '<!doctype html><html><body><script src="b.js"></script></body></html>',
+        'a.js': 'function alphaHelper(x) { return x + 1; } window._a = alphaHelper(1) + alphaHelper(2);',
+        'b.js': 'function betaHelper(x) { return x * 2; } window._b = betaHelper(3) + betaHelper(4);',
+      };
+      const trace = await api.analyze(files, { z3: false, profile: true });
+      const hs = trace.stats.hotspots;
+      const aFn = hs.find(h => h.file === 'a.js' && h.name === 'alphaHelper');
+      const bFn = hs.find(h => h.file === 'b.js' && h.name === 'betaHelper');
+      assert(aFn && bFn, 'both files must have separate hotspot entries despite sharing fnId: ' + JSON.stringify(hs.map(h => h.file + ':' + h.fnId + ':' + h.name)));
+      assertEqual(aFn.fnId, bFn.fnId, 'both unit helpers should share the same per-unit fnId');
+      assert(aFn.calls >= 1 && bFn.calls >= 1, 'both separate hotspots must record calls');
+      const edges = trace.stats.callEdges;
+      assert(edges.some(e => e.calleeName === 'alphaHelper') && edges.some(e => e.calleeName === 'betaHelper'),
+        'callEdges must preserve distinct entries for same-fnId callees in different files');
+    },
+  },
+  {
+    name: 'dead-register dynIdx entries do not block variant merging while live dynIdx reads stay sound',
+    fn: async () => {
+      const code = `
+        const bag = { a: '1', b: '2', c: '3', d: '4', e: '5', f: '6' };
+        let sum = '';
+        if (Math.random() > 0.5) { const k1 = Math.random() > 0.5 ? 'a' : 'b'; sum += bag[k1]; }
+        if (Math.random() > 0.5) { const k2 = Math.random() > 0.5 ? 'b' : 'c'; sum += bag[k2]; }
+        if (Math.random() > 0.5) { const k3 = Math.random() > 0.5 ? 'c' : 'd'; sum += bag[k3]; }
+        if (Math.random() > 0.5) { const k4 = Math.random() > 0.5 ? 'd' : 'e'; sum += bag[k4]; }
+        if (Math.random() > 0.5) { const k5 = Math.random() > 0.5 ? 'e' : 'f'; sum += bag[k5]; }
+        if (Math.random() > 0.5) { const k6 = Math.random() > 0.5 ? 'f' : 'a'; sum += bag[k6]; }
+        document.getElementById('out').textContent = sum;
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(trace.partial, false, 'sequential dead-key dynamic reads must converge');
+      assertEqual(trace.taintFlows.length, 0, 'textContent sink must report 0 flows');
+      assert(trace.stats.worklist.maxVariantsAtBlock <= 4,
+        'dead-register dynIdx entries must not explode variants; got maxVariants=' +
+        trace.stats.worklist.maxVariantsAtBlock);
+
+      const liveCode = `
+        const bag = {};
+        const k = location.search.slice(1);
+        if (Math.random() > 0.5) {
+          bag[k] = location.hash;
+        } else {
+          bag[k] = 'safe';
+        }
+        document.getElementById('out').innerHTML = bag[k];
+      `;
+      const liveTrace = await api.analyze(liveCode, { z3: false });
+      assertEqual(liveTrace.taintFlows.length, 1,
+        'live dynIdx key read must still report taint flow (1 flow)');
+    },
+  },
 ];
 
 module.exports = { tests };

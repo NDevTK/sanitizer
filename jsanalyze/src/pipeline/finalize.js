@@ -600,6 +600,32 @@ function collectDynamicHtmlWriteResources(trace) {
     const d = hr.directives[i];
     if (d) seenDirKeys.add(d.directive + '|' + d.url + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : ''));
   }
+  const seenCssMap = new Map();
+  const cssDedupKey = (entry) => (
+    (entry.site ? (entry.site.file + ':' + entry.site.pos) : '') + '|' +
+    (entry.source || '') + '|' + (entry.dynamic ? '1' : '0') + '|' + entry.css
+  );
+  const pushUniqueCssText = (entry) => {
+    if (!entry || typeof entry.css !== 'string') return;
+    const ck = cssDedupKey(entry);
+    const prev = seenCssMap.get(ck);
+    if (!prev) {
+      seenCssMap.set(ck, entry);
+      hr.cssTexts.push(entry);
+    } else if (entry.labels && entry.labels.length > 0) {
+      if (!prev.labels) {
+        prev.labels = entry.labels.slice();
+      } else {
+        for (let li = 0; li < entry.labels.length; li++) {
+          if (prev.labels.indexOf(entry.labels[li]) < 0) prev.labels.push(entry.labels[li]);
+        }
+      }
+    }
+  };
+  for (let i = 0; i < hr.cssTexts.length; i++) {
+    const c = hr.cssTexts[i];
+    if (c && typeof c.css === 'string') seenCssMap.set(cssDedupKey(c), c);
+  }
   const ingestDynamicTemplate = (parts, isFragment, site, sourceLabel, srcVal, patExact) => {
     if (!Array.isArray(parts) || parts.length === 0) return;
     let hasHtmlTag = false;
@@ -670,7 +696,7 @@ function collectDynamicHtmlWriteResources(trace) {
       const c = tmpHr.cssTexts[i];
       if (!c || typeof c.css !== 'string') continue;
       if (c.css.indexOf(DYN_HTML_SLOT) < 0) {
-        hr.cssTexts.push(c);
+        pushUniqueCssText(c);
       } else {
         const segs = c.css.split(DYN_HTML_SLOT);
         let slotInFetch = false;
@@ -692,10 +718,41 @@ function collectDynamicHtmlWriteResources(trace) {
         };
         if (!safeCssSlots || slotInFetch) {
           outCss.dynamic = true;
-          if (srcLabels.length > 0) outCss.labels = srcLabels;
+          if (srcLabels.length > 0) outCss.labels = srcLabels.slice();
         }
-        hr.cssTexts.push(outCss);
+        pushUniqueCssText(outCss);
       }
+    }
+  };
+  const ingestConcreteHtml = (file, tokens, isFragment, site, sourceLabel) => {
+    const tmpHr = {
+      directives: [],
+      cssTexts: [],
+      hasInlineStyle: false,
+      hasInlineHandler: false,
+      hasJavascriptUrl: false,
+      hasSrcdoc: false,
+      hasDynamicHtmlWrite: false,
+    };
+    collectHtmlResources(file, tokens, tmpHr, {
+      isFragment,
+      siteOverride: site || null,
+      sourceLabel,
+    });
+    if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
+    if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
+    if (tmpHr.hasJavascriptUrl) hr.hasJavascriptUrl = true;
+    if (tmpHr.hasSrcdoc) hr.hasSrcdoc = true;
+    for (let i = 0; i < tmpHr.directives.length; i++) {
+      const d = tmpHr.directives[i];
+      if (!d) continue;
+      const dk = d.directive + '|' + d.url + '|' + (d.site ? (d.site.file + ':' + d.site.pos) : '');
+      if (seenDirKeys.has(dk)) continue;
+      seenDirKeys.add(dk);
+      hr.directives.push(d);
+    }
+    for (let i = 0; i < tmpHr.cssTexts.length; i++) {
+      pushUniqueCssText(tmpHr.cssTexts[i]);
     }
   };
   const ingestHtmlValue = (val, isFragment, site, sourceLabel, preTokenizedStr, preTokens) => {
@@ -712,11 +769,7 @@ function collectDynamicHtmlWriteResources(trace) {
         const tokens = (preTokens && preTokenizedStr === x && isFragment)
           ? preTokens
           : HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
-        collectHtmlResources(file, tokens, hr, {
-          isFragment,
-          siteOverride: site || null,
-          sourceLabel,
-        });
+        ingestConcreteHtml(file, tokens, isFragment, site, sourceLabel);
       }
       return;
     }
@@ -732,11 +785,7 @@ function collectDynamicHtmlWriteResources(trace) {
           const x = vPrims.values[i];
           if (typeof x !== 'string' || !x) continue;
           const tokens = HTML.tokenize(x, { context: isFragment ? 'div' : '#document' });
-          collectHtmlResources(file, tokens, hr, {
-            isFragment,
-            siteOverride: site || null,
-            sourceLabel,
-          });
+          ingestConcreteHtml(file, tokens, isFragment, site, sourceLabel);
         }
         continue;
       }
@@ -770,14 +819,14 @@ function collectDynamicHtmlWriteResources(trace) {
         if (prims.complete) {
           for (let i = 0; i < prims.values.length; i++) {
             if (typeof prims.values[i] === 'string' && prims.values[i].trim()) {
-              hr.cssTexts.push({ css: prims.values[i], site: ih.location || null, source: 'dom-style-el' });
+              pushUniqueCssText({ css: prims.values[i], site: ih.location || null, source: 'dom-style-el' });
             }
           }
         } else {
           hr.cssTexts.push({ css: '', dynamic: true, value: val, site: ih.location || null, source: 'dom-style-el' });
         }
       } else {
-        hr.cssTexts.push({ css: '', dynamic: true, site: ih.location || null, source: 'dom-style-el' });
+        pushUniqueCssText({ css: '', dynamic: true, site: ih.location || null, source: 'dom-style-el' });
       }
       continue;
     }

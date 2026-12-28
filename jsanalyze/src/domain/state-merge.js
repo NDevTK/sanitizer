@@ -856,10 +856,30 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let diffPending = false;
   let diffMetaScalar = false;
   let diffThrowsMay = false;
+  const isDynEntryDead = (dk, entry) => {
+    if (!liveRegs || keepDeadRegs) return false;
+    const nul = dk.indexOf('\0');
+    if (nul < 0) return false;
+    const p1 = dk.slice(0, nul);
+    const p2 = dk.slice(nul + 1);
+    const dead1 = p1.startsWith('r:') && !liveRegs.has(p1.slice(2));
+    const dead2 = p2.startsWith('r:') && !liveRegs.has(p2.slice(2));
+    if (!dead1 && !dead2) return false;
+    if (entry) {
+      if (entry.aliasReg && liveRegs.has(entry.aliasReg)) return false;
+      if (entry.sameValRegs) {
+        for (let i = 0; i < entry.sameValRegs.length; i++) {
+          if (liveRegs.has(entry.sameValRegs[i])) return false;
+        }
+      }
+    }
+    return true;
+  };
   const extraDynKeySatisfied = (srcDyn, dstDyn, dstState) => {
     if (!srcDyn) return true;
     for (const k in srcDyn) {
       if (!dstDyn || !Object.prototype.hasOwnProperty.call(dstDyn, k)) {
+        if (isDynEntryDead(k, srcDyn[k])) continue;
         if (!concreteKeyDynEntrySatisfied(k, srcDyn[k], dstState, typeDB, false)) return false;
       }
     }
@@ -2028,44 +2048,71 @@ function tryMergeVariantStates(existing, incoming, opts) {
   let dynChanged = false;
   if (existing.dynIdx !== incoming.dynIdx) {
     const joinedD = joinDynIdx(existing.dynIdx, incoming.dynIdx, join, null);
-    const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, null) ||
-      !dynIdxLeq(existing.dynIdx, incoming.dynIdx, null);
-    if (dynDiffers) {
-      let allowMultiDyn = false;
-      if (totalDiffs >= 1 && samePath && canMultiMerge() &&
-          (sameDynIdxKeys(joinedD, existing.dynIdx) ||
-            extraDynKeySatisfied(existing.dynIdx, joinedD, incoming))) {
-        allowMultiDyn = true;
-        for (const dk in existing.dynIdx) {
-          const ea = existing.dynIdx[dk];
-          const eb = incoming.dynIdx && Object.prototype.hasOwnProperty.call(incoming.dynIdx, dk)
-            ? incoming.dynIdx[dk]
-            : null;
-          if (!eb) continue;
-          if (ea === eb) continue;
-          const ej = joinedD && Object.prototype.hasOwnProperty.call(joinedD, dk) ? joinedD[dk] : null;
-          if (!ej) { allowMultiDyn = false; break; }
-          if (ej.specialOnly) continue;
-          if (!ea.val || !eb.val) { allowMultiDyn = false; break; }
-          if (hasCallabilityConflict(ea.val, eb.val, typeDB) ||
-              hasSpecialProtoKeyConflict(ea.val, eb.val) ||
-              !labelsEqual(ea.val, eb.val) ||
-              !sanitizedForEqual(ea.val.sanitizedFor, eb.val.sanitizedFor) ||
-              (hasClosureRec(ea.val) && hasClosureRec(eb.val)) ||
-              hasPathConstrainedFormula(ea.val, existing.path, incoming.path) ||
-              hasPathConstrainedFormula(eb.val, existing.path, incoming.path) ||
-              (hasObjectRefRec(ea.val) && hasObjectRefRec(eb.val) &&
-                !(leq(ea.val, eb.val) || leq(eb.val, ea.val)) &&
-                !sameObjRefSigSet(ea.val, eb.val) &&
-                !plainDataObjectRefsMergeable(ea.val, eb.val, existing.heap, incoming.heap, ctrlProps, typeDB))) {
-            allowMultiDyn = false;
-            break;
+    let liveDynDiffers = false;
+    const exD = existing.dynIdx;
+    const inD = incoming.dynIdx;
+    if (exD) {
+      for (const dk in exD) {
+        const ea = exD[dk];
+        const eb = inD && Object.prototype.hasOwnProperty.call(inD, dk) ? inD[dk] : null;
+        if (ea === eb) continue;
+        if (isDynEntryDead(dk, ea) && (!eb || isDynEntryDead(dk, eb))) continue;
+        if (!eb) { liveDynDiffers = true; break; }
+        const ej = joinedD && Object.prototype.hasOwnProperty.call(joinedD, dk) ? joinedD[dk] : null;
+        if (!ej || ej !== ea || ej !== eb) { liveDynDiffers = true; break; }
+      }
+    }
+    if (!liveDynDiffers && inD) {
+      for (const dk in inD) {
+        if (exD && Object.prototype.hasOwnProperty.call(exD, dk)) continue;
+        if (isDynEntryDead(dk, inD[dk])) continue;
+        liveDynDiffers = true;
+        break;
+      }
+    }
+    if (!liveDynDiffers) {
+      mergedDynIdx = joinedD;
+    } else {
+      const dynDiffers = !dynIdxLeq(joinedD, existing.dynIdx, null) ||
+        !dynIdxLeq(existing.dynIdx, incoming.dynIdx, null);
+      if (dynDiffers) {
+        let allowMultiDyn = false;
+        if (totalDiffs >= 1 && samePath && canMultiMerge() &&
+            (sameDynIdxKeys(joinedD, existing.dynIdx) ||
+              extraDynKeySatisfied(existing.dynIdx, joinedD, incoming))) {
+          allowMultiDyn = true;
+          for (const dk in existing.dynIdx) {
+            const ea = existing.dynIdx[dk];
+            const eb = incoming.dynIdx && Object.prototype.hasOwnProperty.call(incoming.dynIdx, dk)
+              ? incoming.dynIdx[dk]
+              : null;
+            if (!eb) continue;
+            if (ea === eb) continue;
+            if (isDynEntryDead(dk, ea) && isDynEntryDead(dk, eb)) continue;
+            const ej = joinedD && Object.prototype.hasOwnProperty.call(joinedD, dk) ? joinedD[dk] : null;
+            if (!ej) { allowMultiDyn = false; break; }
+            if (ej.specialOnly) continue;
+            if (!ea.val || !eb.val) { allowMultiDyn = false; break; }
+            if (hasCallabilityConflict(ea.val, eb.val, typeDB) ||
+                hasSpecialProtoKeyConflict(ea.val, eb.val) ||
+                !labelsEqual(ea.val, eb.val) ||
+                !sanitizedForEqual(ea.val.sanitizedFor, eb.val.sanitizedFor) ||
+                (hasClosureRec(ea.val) && hasClosureRec(eb.val)) ||
+                hasPathConstrainedFormula(ea.val, existing.path, incoming.path) ||
+                hasPathConstrainedFormula(eb.val, existing.path, incoming.path) ||
+                (hasObjectRefRec(ea.val) && hasObjectRefRec(eb.val) &&
+                  !(leq(ea.val, eb.val) || leq(eb.val, ea.val)) &&
+                  !sameObjRefSigSet(ea.val, eb.val) &&
+                  !plainDataObjectRefsMergeable(ea.val, eb.val, existing.heap, incoming.heap, ctrlProps, typeDB))) {
+              allowMultiDyn = false;
+              break;
+            }
           }
         }
+        if ((totalDiffs >= 1 && !allowMultiDyn) || pcA !== pcB) return reject('dynIdxDiff', null);
+        mergedDynIdx = joinedD;
+        dynChanged = true;
       }
-      if ((totalDiffs >= 1 && !allowMultiDyn) || pcA !== pcB) return reject('dynIdxDiff', null);
-      mergedDynIdx = joinedD;
-      dynChanged = true;
     }
   }
 

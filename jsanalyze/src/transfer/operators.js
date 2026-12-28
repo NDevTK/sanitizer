@@ -1302,29 +1302,144 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       }
       return acc || '';
     };
-    const commonContains = (v) => {
+    const intersectOrderedSegs = (acc, segs) => {
+      if (!acc || acc.length === 0 || !segs || segs.length === 0) return [];
+      const out = [];
+      let bi = 0;
+      let bo = 0;
+      for (let ai = 0; ai < acc.length && bi < segs.length; ai++) {
+        const segA = acc[ai];
+        if (!segA) continue;
+        let matched = false;
+        for (let j = bi; j < segs.length; j++) {
+          const startOff = j === bi ? bo : 0;
+          const idx = segs[j].indexOf(segA, startOff);
+          if (idx >= 0) {
+            out.push(segA);
+            bi = j;
+            bo = idx + segA.length;
+            matched = true;
+            break;
+          }
+        }
+        if (matched) continue;
+        let ao = 0;
+        for (let j = bi; j < segs.length; j++) {
+          if (j === bi && bo > 0) continue;
+          const segB = segs[j];
+          if (!segB) continue;
+          const idx = segA.indexOf(segB, ao);
+          if (idx >= 0) {
+            out.push(segB);
+            ao = idx + segB.length;
+            bi = j + 1;
+            bo = 0;
+          }
+        }
+      }
+      return out;
+    };
+    const commonContains = (v, vPre, vSuf) => {
       if (!v || v.kind === D.V.BOTTOM) return null;
       const vars = D.disjunctVariants(v);
       if (vars.length === 0) return null;
-      let acc = null;
+      const preLen = vPre ? vPre.length : 0;
+      const sufLen = vSuf ? vSuf.length : 0;
+      let firstLcp = null;
+      let firstLcsuf = null;
+      const allSegs = [];
+      let seedIdx = 0;
       for (let i = 0; i < vars.length; i++) {
         const vv = vars[i];
-        const sp = vv && (vv.strPattern || (vv.kind === D.V.STR_PATTERN ? vv.pattern : null));
-        if (!sp || !sp.contains || sp.contains.length === 0) return null;
-        const list = Array.isArray(sp.contains) ? sp.contains : Array.from(sp.contains);
-        if (acc === null) {
-          acc = list;
-        } else {
-          const setB = new Set(list);
-          const next = [];
-          for (let j = 0; j < acc.length; j++) {
-            if (setB.has(acc[j])) next.push(acc[j]);
+        let segs = null;
+        const ps = primStr(vv);
+        if (ps !== null) {
+          const inner = ps.slice(preLen, sufLen > 0 ? ps.length - sufLen : ps.length);
+          if (inner.length > 0) segs = [inner];
+        } else if (vv && vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          let lcpOne = null;
+          let lcsOne = null;
+          let minInnerLen = Number.POSITIVE_INFINITY;
+          for (let oi = 0; oi < vv.values.length; oi++) {
+            const ov = vv.values[oi];
+            if (typeof ov !== 'string' && typeof ov !== 'number' && typeof ov !== 'boolean') {
+              lcpOne = '';
+              lcsOne = '';
+              break;
+            }
+            const os = String(ov);
+            const inner = os.slice(preLen, sufLen > 0 ? os.length - sufLen : os.length);
+            if (inner.length < minInnerLen) minInnerLen = inner.length;
+            lcpOne = lcpOne === null ? inner : lcp2(lcpOne, inner);
+            lcsOne = lcsOne === null ? inner : lcs2(lcsOne, inner);
+            if (!lcpOne && !lcsOne) break;
           }
-          acc = next;
-          if (acc.length === 0) return null;
+          if (lcpOne && lcsOne) {
+            if (lcpOne.length + lcsOne.length <= minInnerLen) segs = [lcpOne, lcsOne];
+            else segs = [lcsOne.length >= lcpOne.length ? lcsOne : lcpOne];
+          } else if (lcpOne) {
+            segs = [lcpOne];
+          } else if (lcsOne) {
+            segs = [lcsOne];
+          }
+        } else {
+          const sp = vv && (vv.strPattern || (vv.kind === D.V.STR_PATTERN ? vv.pattern : null));
+          if (sp) {
+            const s = [];
+            if (sp.prefix && sp.prefix.length > preLen) s.push(sp.prefix.slice(preLen));
+            if (sp.contains && sp.contains.length > 0) {
+              const list = Array.isArray(sp.contains) ? sp.contains : Array.from(sp.contains);
+              for (let ci = 0; ci < list.length; ci++) {
+                if (list[ci]) s.push(list[ci]);
+              }
+            }
+            if (sp.suffix && sp.suffix.length > sufLen && (s.length === 0 || sp.exactWrap)) {
+              s.push(sufLen > 0 ? sp.suffix.slice(0, sp.suffix.length - sufLen) : sp.suffix);
+            }
+            if (s.length > 0) segs = s;
+          }
         }
+        if (!segs || segs.length === 0) return null;
+        allSegs.push(segs);
+        if (segs[0].length < allSegs[seedIdx][0].length) seedIdx = i;
+        firstLcp = firstLcp === null ? segs[0] : lcp2(firstLcp, segs[0]);
+        firstLcsuf = firstLcsuf === null ? segs[0] : lcs2(firstLcsuf, segs[0]);
       }
-      return (acc && acc.length > 0) ? acc : null;
+      let accExact = allSegs[seedIdx];
+      for (let i = 0; i < allSegs.length && accExact.length > 0; i++) {
+        if (i === seedIdx) continue;
+        accExact = intersectOrderedSegs(accExact, allSegs[i]);
+      }
+      if (accExact && accExact.length > 0) {
+        if (firstLcp && firstLcp.length > 0 && !accExact[0].startsWith(firstLcp)) {
+          let nonOverlapping = true;
+          for (let i = 0; i < allSegs.length; i++) {
+            const segs = allSegs[i];
+            if (segs[0].indexOf(accExact[0], firstLcp.length) >= 0) continue;
+            let inTail = false;
+            for (let k = 1; k < segs.length; k++) {
+              if (segs[k].indexOf(accExact[0]) >= 0) { inTail = true; break; }
+            }
+            if (!inTail) { nonOverlapping = false; break; }
+          }
+          if (nonOverlapping) return [firstLcp].concat(accExact);
+        }
+        return accExact;
+      }
+      if (firstLcp && firstLcsuf) {
+        let nonOverlapping = true;
+        for (let i = 0; i < allSegs.length; i++) {
+          if (allSegs[i][0].length < firstLcp.length + firstLcsuf.length) {
+            nonOverlapping = false;
+            break;
+          }
+        }
+        if (nonOverlapping) return [firstLcp, firstLcsuf];
+        return firstLcsuf.length >= firstLcp.length ? [firstLcsuf] : [firstLcp];
+      }
+      if (firstLcp) return [firstLcp];
+      if (firstLcsuf) return [firstLcsuf];
+      return null;
     };
     const aConc = primStr(a);
     const bConc = primStr(b);
@@ -1332,8 +1447,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     const aSuf = commonAffix(a, false);
     const bPre = commonAffix(b, true);
     const bSuf = commonAffix(b, false);
-    const aCont = aConc === null ? commonContains(a) : null;
-    const bCont = bConc === null ? commonContains(b) : null;
+    const aCont = aConc === null ? commonContains(a, aPre, aSuf) : null;
+    const bCont = bConc === null ? commonContains(b, bPre, bSuf) : null;
     const pre = aConc !== null ? (aConc + bPre) : aPre;
     const suf = bConc !== null ? (aSuf + bConc) : bSuf;
     let contains = null;

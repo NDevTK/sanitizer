@@ -516,13 +516,20 @@ function finalizeProbes(collector, remapLocation, inlineOrigin) {
   return Object.freeze(out);
 }
 
+function fnStatKey(fn) {
+  const id = (fn && fn.id) ? fn.id : '<unknown>';
+  const loc = (fn && (fn.location || fn.loc)) || null;
+  const file = (loc && loc.file) || '<unknown>';
+  return file !== '<unknown>' ? (file + ':' + id) : id;
+}
+
 function getOrCreateFnStat(profiler, fn) {
-  const key = (fn && fn.id) ? fn.id : '<unknown>';
+  const key = fnStatKey(fn);
   let st = profiler.byFn.get(key);
   if (!st) {
     const loc = (fn && (fn.location || fn.loc)) || null;
     st = {
-      fnId: key,
+      fnId: (fn && fn.id) ? fn.id : '<unknown>',
       name: (fn && fn.name) || '<anonymous>',
       file: (loc && loc.file) || '<unknown>',
       line: (loc && loc.line) || 0,
@@ -557,7 +564,9 @@ function getOrCreateFnStat(profiler, fn) {
 }
 
 function getOrCreateCallEdge(profiler, parentSt, childSt) {
-  const key = parentSt.fnId + '->' + childSt.fnId;
+  const pk = parentSt.file !== '<unknown>' ? (parentSt.file + ':' + parentSt.fnId) : parentSt.fnId;
+  const ck = childSt.file !== '<unknown>' ? (childSt.file + ':' + childSt.fnId) : childSt.fnId;
+  const key = pk + '->' + ck;
   let edge = profiler.callEdges.get(key);
   if (!edge) {
     edge = {
@@ -733,7 +742,7 @@ function describeCellDiffForProfile(cellId, curCell, cachedCell, fieldNames) {
 
 function profilerNeedsMissDetail(profiler, fn, kind) {
   if (!profiler || !fn) return false;
-  const st = profiler.byFn.get(fn.id);
+  const st = profiler.byFn.get(fnStatKey(fn));
   if (!st) return true;
   if (kind === 'heapCellDiff') return !st.sampleHeapCellDiff;
   if (kind === 'passMetaDiff') return !st.samplePassMetaDiff;
@@ -837,7 +846,7 @@ function profilerRecordStep(profiler, fn, blockId) {
   if (blockId != null && profiler.timeStack.length > 0) {
     profiler.timeStack[profiler.timeStack.length - 1].lastBlockId = blockId;
   }
-  const st = fn ? profiler.byFn.get(fn.id) : null;
+  const st = fn ? profiler.byFn.get(fnStatKey(fn)) : null;
   if (!st) return;
   st.steps++;
   if (blockId != null) {
@@ -847,7 +856,7 @@ function profilerRecordStep(profiler, fn, blockId) {
 }
 
 function profilerRecordBlock(profiler, fn, blockId, liveVariantCount, isWidening, mergeDiag, disjunctWidth, disjunctReg, disjunctVal) {
-  const st = fn ? profiler.byFn.get(fn.id) : null;
+  const st = fn ? profiler.byFn.get(fnStatKey(fn)) : null;
   const dw = typeof disjunctWidth === 'number' ? disjunctWidth : 0;
   if (isWidening) {
     profiler.widenings++;

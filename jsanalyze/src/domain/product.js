@@ -976,15 +976,71 @@ function mergeStrPattern(a, b, mode) {
   }
   const suffix = sufLen > 0 ? sa.slice(sa.length - sufLen) : '';
 
-  // Optional `contains` substring intersection.
+  // Optional `contains` ordered substring intersection.
+  // In join mode, an exact `contains` segment from either side is preserved
+  // when it appears in the other side's `contains`, prefix remainder, or
+  // non-overlapping `exactWrap` suffix in monotone left-to-right order. In
+  // widen mode, only elements of `spa.contains` are retained so ascending
+  // chains remain finite. Emitting only exact elements of `spa.contains` or
+  // `spb.contains` keeps `strPatternLeq` exact so disjuncts with specific
+  // markers (e.g. `&cap=`) are never absorbed by weaker markers (e.g. `&`).
   let contains = null;
-  if (spa.contains && spb.contains) {
-    const bList = Array.isArray(spb.contains) ? spb.contains : Array.from(spb.contains);
-    const bSet = new Set(bList);
-    const inter = [];
-    const aList = Array.isArray(spa.contains) ? spa.contains : Array.from(spa.contains);
-    for (let i = 0; i < aList.length; i++) {
-      if (bSet.has(aList[i])) inter.push(aList[i]);
+  const aList = spa.contains ? (Array.isArray(spa.contains) ? spa.contains : Array.from(spa.contains)) : null;
+  const bList = spb.contains ? (Array.isArray(spb.contains) ? spb.contains : Array.from(spb.contains)) : null;
+  if ((aList && aList.length > 0) || (mode !== 'widen' && bList && bList.length > 0)) {
+    const buildExactMatchers = (p, s, list, exactW) => {
+      const segs = [];
+      if (p.length > preLen) segs.push({ kind: 'affix', text: p.slice(preLen) });
+      if (list) {
+        for (let i = 0; i < list.length; i++) {
+          if (list[i]) segs.push({ kind: 'exact', text: list[i] });
+        }
+      }
+      if (s.length > sufLen && (segs.length === 0 || exactW)) {
+        segs.push({ kind: 'affix', text: sufLen > 0 ? s.slice(0, s.length - sufLen) : s });
+      }
+      return segs;
+    };
+    const matchInSide = (sub, segs, startI, startO) => {
+      for (let j = startI; j < segs.length; j++) {
+        const seg = segs[j];
+        if (seg.kind === 'exact') {
+          if ((j > startI || startO === 0) && seg.text === sub) {
+            return { i: j + 1, o: 0 };
+          }
+        } else {
+          const idx = seg.text.indexOf(sub, j === startI ? startO : 0);
+          if (idx >= 0) return { i: j, o: idx + sub.length };
+        }
+      }
+      return null;
+    };
+    const collectOrdered = (srcList, dstSegs) => {
+      const out = [];
+      let di = 0;
+      let doff = 0;
+      for (let i = 0; i < srcList.length && di < dstSegs.length; i++) {
+        const sub = srcList[i];
+        if (!sub) continue;
+        const m = matchInSide(sub, dstSegs, di, doff);
+        if (m) {
+          out.push(sub);
+          di = m.i;
+          doff = m.o;
+        }
+      }
+      return out;
+    };
+    const bSegs = buildExactMatchers(pb, sb, bList, spb.exactWrap);
+    let inter = (aList && aList.length > 0 && bSegs.length > 0)
+      ? collectOrdered(aList, bSegs)
+      : [];
+    if (mode !== 'widen' && bList && bList.length > 0) {
+      const aSegs = buildExactMatchers(pa, sa, aList, spa.exactWrap);
+      if (aSegs.length > 0) {
+        const fromB = collectOrdered(bList, aSegs);
+        if (fromB.length > inter.length) inter = fromB;
+      }
     }
     if (inter.length > 0) contains = Object.freeze(inter);
   }
