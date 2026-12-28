@@ -30,6 +30,21 @@ const {
 const { recordProtoPollutionWrite } = require('./proto-provenance.js');
 const { materializeSafeTemplateString } = require('../detached-dom.js');
 
+const BUILTIN_PROTO_NATIVE_OBJS = Object.freeze({
+  'builtin:Object.prototype': Object.prototype,
+  'builtin:Array.prototype': Array.prototype,
+  'builtin:Function.prototype': Function.prototype,
+  'builtin:String.prototype': String.prototype,
+  'builtin:Number.prototype': Number.prototype,
+  'builtin:Boolean.prototype': Boolean.prototype,
+  'builtin:RegExp.prototype': RegExp.prototype,
+  'builtin:Error.prototype': Error.prototype,
+  'builtin:Date.prototype': Date.prototype,
+  'builtin:Map.prototype': Map.prototype,
+  'builtin:Set.prototype': Set.prototype,
+  'builtin:Promise.prototype': Promise.prototype,
+});
+
 function createSetProp(deps, hooks) {
   const {
     RAW_TEXT_DOM_TYPES, RAW_TEXT_TAG_NAMES, accessorClosures, classProtoParentId, coerceObjectToPrimitive, coerceTypedArrayWriteVal, dbType, domCellSyncDatasetWrite, domExactClearChildren, domExactSetChildren, domPoolKindOfProp, domPoolWrite, domSubtreeClearChild, domSubtreeMutateCell, emitTaintFlow, formulaForValue, hasOwn, implicitCallInstr, instrLoc, intrinsicDefaultParentId, invalidateAllCelDomSubtreeHtml, invalidateAttachedCelDomSubtreeHtml, invokeAccessor, invokeCalleeValue, isDomMutationType, isDomStateHolder, isTrackedDomSubtreeCell, markDefiniteThrow, markDomAttrsDirty, markEscapedArgsValue, markEscapedObjIds, markMayThrow, materializeProtoTargetCell, maybeEmitSinkFlowForWrite, maybeRecordInnerHtmlAssignment, maybeRegisterOnEventHandler, mergeLabelSets, receiverNullishThrowKind, recordDomMutationForWrite, recordStringLiteralSetProp, recordTaintEscape, replaceHeapCell, resolveCallDescriptor, resolveProxyChain, siteObjId, unwrapPromiseValue, writeHeapCell, writeHeapField, writeHeapMap, writeHeapMeta
@@ -1049,6 +1064,25 @@ function createSetProp(deps, hooks) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
         newState = writeHeapField(newState, variant.objId, propName, writeVal, cellWeak);
+        // ECMA-262 §10.1.9.1 / §17: assigning to an existing intrinsic
+        // non-enumerable property of a built-in prototype (e.g.
+        // `Object.prototype.constructor = x`) preserves `[[Enumerable]]: false`
+        // unless that property was previously deleted or redefined enumerable.
+        if (!defineOwnOnly && typeof variant.objId === 'string' &&
+            propName !== '__proto__' &&
+            hasOwn(BUILTIN_PROTO_NATIVE_OBJS, variant.objId) &&
+            hasOwn(BUILTIN_PROTO_NATIVE_OBJS[variant.objId], propName) &&
+            !Object.prototype.propertyIsEnumerable.call(BUILTIN_PROTO_NATIVE_OBJS[variant.objId], propName) &&
+            !(cell && cell.fields && hasOwn(cell.fields, propName)) &&
+            !(cell && ((cell.deleted && cell.deleted.has(propName)) || D.cellMeta(cell, 'hasDeletedProp')))) {
+          const updatedCell = D.overlayGet(newState.heap, variant.objId);
+          if (updatedCell && !(updatedCell.nonEnum && updatedCell.nonEnum.has(propName))) {
+            const nextNe = updatedCell.nonEnum ? new Set(updatedCell.nonEnum) : new Set();
+            nextNe.add(propName);
+            const nextCell = Object.freeze(Object.assign({}, updatedCell, { nonEnum: D.freezeSet(nextNe) }));
+            newState = replaceHeapCell(newState, variant.objId, nextCell, false);
+          }
+        }
         if (cell && cell.meta && effVal && effVal.kind !== D.V.BOTTOM) {
           for (const mk in cell.meta) {
             if (!mk.startsWith('sk:')) continue;

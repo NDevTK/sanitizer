@@ -3615,6 +3615,63 @@ const CORPUS_CASES = [
       return hit ? null : 'json-ptr 2.1.0 did not reach new Function in compilePointerDereference (vacuous)';
     },
   },
+  // 51. Node CJS merge-deep 3.0.2 vs 3.0.3 — CVE-2020-28281 (constructor.prototype pollution via deep merge across 7 transitive CJS packages)
+  {
+    id: 'cve-node-merge-deep-3.0.2-vuln',
+    mode: 'node-cjs',
+    pkgName: 'merge-deep',
+    pkgJson: { name: 'merge-deep', version: '3.0.2', main: 'index.js' },
+    bundle: 'cve-ab/merge-deep-3.0.2.js',
+    deps: {
+      'arr-union': 'cve-ab/arr-union-3.1.0.js',
+      'clone-deep': 'cve-ab/clone-deep-4.0.1.js',
+      'shallow-clone': 'cve-ab/shallow-clone-3.0.1.js',
+      'kind-of': 'cve-ab/kind-of-6.0.3.js',
+      'is-plain-object': 'cve-ab/is-plain-object-2.0.4.js',
+      'isobject': 'cve-ab/isobject-3.0.1.js',
+    },
+    appJs: 'const cp = require("child_process"); const merge = require("merge-deep"); try { merge({}, JSON.parse(process.argv[2])); } catch (e) {} const cfg = {}; if (cfg.shellCmd) cp.exec(cfg.shellCmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' &&
+        f.sink.location && f.sink.location.file === 'app.js' &&
+        Array.isArray(f.via) && f.via.some(v => v.kind === 'prototype-pollution' && v.target === 'Object.prototype')
+      );
+      return hit ? null : 'expected command sink flow via Object.prototype pollution in merge-deep 3.0.2 (CVE-2020-28281)';
+    },
+  },
+  {
+    id: 'cve-node-merge-deep-3.0.3-patch',
+    mode: 'node-cjs',
+    pkgName: 'merge-deep',
+    pkgJson: { name: 'merge-deep', version: '3.0.3', main: 'index.js' },
+    bundle: 'cve-ab/merge-deep-3.0.3.js',
+    deps: {
+      'arr-union': 'cve-ab/arr-union-3.1.0.js',
+      'clone-deep': 'cve-ab/clone-deep-4.0.1.js',
+      'shallow-clone': 'cve-ab/shallow-clone-3.0.1.js',
+      'kind-of': 'cve-ab/kind-of-6.0.3.js',
+      'is-plain-object': 'cve-ab/is-plain-object-2.0.4.js',
+      'isobject': 'cve-ab/isobject-3.0.1.js',
+    },
+    appJs: 'const cp = require("child_process"); const merge = require("merge-deep"); try { merge({}, JSON.parse(process.argv[2])); } catch (e) {} const cfg = {}; if (cfg.shellCmd) cp.exec(cfg.shellCmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'merge');
+      const guarded = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/merge-deep/index.js' &&
+        c.callee && c.callee.calleeName === 'isValidKey'
+      );
+      return (hit && guarded) ? null : 'app.js did not invoke merge-deep 3.0.3 with isValidKey guard (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -5047,6 +5104,57 @@ const CORPUS_ORACLE_PAIRS = [
       }
       if (p !== null) {
         return 'json-ptr 2.1.0 unexpectedly executed injected code in V8: ' + JSON.stringify(p);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-merge-deep',
+    bundles: [
+      'cve-ab/merge-deep-3.0.2.js', 'cve-ab/merge-deep-3.0.3.js',
+      'cve-ab/arr-union-3.1.0.js', 'cve-ab/clone-deep-4.0.1.js',
+      'cve-ab/shallow-clone-3.0.1.js', 'cve-ab/kind-of-6.0.3.js',
+      'cve-ab/is-plain-object-2.0.4.js', 'cve-ab/isobject-3.0.1.js',
+    ],
+    run(cacheDir) {
+      const shared = {
+        'isobject': fs.readFileSync(path.join(cacheDir, 'cve-ab/isobject-3.0.1.js'), 'utf8'),
+        'is-plain-object': fs.readFileSync(path.join(cacheDir, 'cve-ab/is-plain-object-2.0.4.js'), 'utf8'),
+        'kind-of': fs.readFileSync(path.join(cacheDir, 'cve-ab/kind-of-6.0.3.js'), 'utf8'),
+        'shallow-clone': fs.readFileSync(path.join(cacheDir, 'cve-ab/shallow-clone-3.0.1.js'), 'utf8'),
+        'clone-deep': fs.readFileSync(path.join(cacheDir, 'cve-ab/clone-deep-4.0.1.js'), 'utf8'),
+        'arr-union': fs.readFileSync(path.join(cacheDir, 'cve-ab/arr-union-3.1.0.js'), 'utf8'),
+      };
+      const runVer = (ver) => {
+        const mods = Object.assign({}, shared, {
+          'merge-deep': fs.readFileSync(path.join(cacheDir, `cve-ab/merge-deep-${ver}.js`), 'utf8'),
+        });
+        const ctx = vm.createContext({});
+        return vm.runInContext(`
+          const srcs = ${JSON.stringify(mods)};
+          const cache = Object.create(null);
+          function req(id) {
+            if (cache[id]) return cache[id].exports;
+            const m = { exports: {} };
+            cache[id] = m;
+            new Function('require', 'module', 'exports', srcs[id])(req, m, m.exports);
+            return m.exports;
+          }
+          const merge = req('merge-deep');
+          try {
+            merge({}, JSON.parse('{"constructor":{"prototype":{"shellCmd":"id"}}}'));
+          } catch (e) {}
+          const cfg = {};
+          cfg.shellCmd || null;
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer('3.0.2');
+      const p = runVer('3.0.3');
+      if (v !== 'id') {
+        return 'merge-deep 3.0.2 did not pollute Object.prototype.shellCmd via constructor.prototype: ' + JSON.stringify(v);
+      }
+      if (p !== null) {
+        return 'merge-deep 3.0.3 unexpectedly polluted Object.prototype.shellCmd in V8: ' + JSON.stringify(p);
       }
       return null;
     },

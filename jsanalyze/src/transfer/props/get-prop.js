@@ -1826,10 +1826,12 @@ function createGetProp(deps, hooks) {
           }
         }
         const isTrackedPlainCell = !!(cell &&
-          (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array') &&
+          (cell.kind === 'Object' || cell.kind === 'object' || cell.kind === 'Array' ||
+           cell.kind === 'Boolean' || cell.kind === 'Number' ||
+           (cell.kind === 'String' && !/^\d+$/.test(instr.propName))) &&
           !cell.isDomCell && !cell.builtinBase &&
           !D.cellMeta(cell, 'opaqueSource') && !D.cellMeta(cell, 'urlParamsBacked') &&
-          !D.cellMeta(cell, 'widened'));
+          (((cell.kind === 'Array' || cell.kind === 'String') && !/^\d+$/.test(instr.propName)) || !D.cellMeta(cell, 'widened')));
         const computedW = (!propAbsentOwn && cell) ? D.cellMeta(cell, 'computedWrite') : null;
         if (computedW && computedW.kind !== D.V.BOTTOM &&
             typeof instr.propName === 'string' && instr.propName.length > 0) {

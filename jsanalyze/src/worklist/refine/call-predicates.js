@@ -171,52 +171,55 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
   // defined by the analysed program (a user object with a method that
   // merely shares the name proves nothing). Unknown receiver → no
   // refinement.
-  if (def.op === OP.CALL && curTaken === true && !calleeIsUserFunction(state, def) &&
-      !builtinMethodTampered(ctx, state, def)) {
-    // 1. Regex validation (`re.test(s)` / `re.exec(s)` / `s.match(re)`):
-    let reVal = null;
-    let targetReg = null;
-    if ((def.methodName === 'test' || def.methodName === 'exec') &&
-        def.thisArg != null && def.args && def.args.length >= 1) {
-      reVal = D.getReg(state, def.thisArg);
-      targetReg = def.args[0];
-    } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1 &&
-               isStringReceiver(D.getReg(state, def.thisArg))) {
-      reVal = D.getReg(state, def.args[0]);
-      targetReg = def.thisArg;
-    }
-    if (reVal && targetReg != null && parsedRegexOf(reVal, state)) {
-      const tDef = defs.get(targetReg);
-      if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
-          isSafeUrlProtocolRegex(reVal, state)) {
-        const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, false);
-        if (uState !== state) return uState;
+  if (def.op === OP.CALL && curTaken === true) {
+    const isUserCallee = calleeIsUserFunction(state, def);
+    const isMethodTampered = !isUserCallee && builtinMethodTampered(ctx, state, def);
+    if (!isUserCallee && !isMethodTampered) {
+      // 1. Regex validation (`re.test(s)` / `re.exec(s)` / `s.match(re)`):
+      let reVal = null;
+      let targetReg = null;
+      if ((def.methodName === 'test' || def.methodName === 'exec') &&
+          def.thisArg != null && def.args && def.args.length >= 1) {
+        reVal = D.getReg(state, def.thisArg);
+        targetReg = def.args[0];
+      } else if (def.methodName === 'match' && def.thisArg != null && def.args && def.args.length >= 1 &&
+                 isStringReceiver(D.getReg(state, def.thisArg))) {
+        reVal = D.getReg(state, def.args[0]);
+        targetReg = def.thisArg;
       }
-      const guardFacts = sanitizesForAnchoredRegex(reVal, state);
-      if (guardFacts && guardFacts.length > 0) {
-        const next = addGuardFacts(state, defs, targetReg, guardFacts);
-        if (next !== state) return next;
+      if (reVal && targetReg != null && parsedRegexOf(reVal, state)) {
+        const tDef = defs.get(targetReg);
+        if (tDef && tDef.op === OP.GET_PROP && tDef.propName === 'protocol' &&
+            isSafeUrlProtocolRegex(reVal, state)) {
+          const uState = refineUrlObjectSafeProtocol(state, defs, tDef.object, null, false);
+          if (uState !== state) return uState;
+        }
+        const guardFacts = sanitizesForAnchoredRegex(reVal, state);
+        if (guardFacts && guardFacts.length > 0) {
+          const next = addGuardFacts(state, defs, targetReg, guardFacts);
+          if (next !== state) return next;
+        }
       }
-    }
-    // 2. Prefix check (`s.startsWith(prefix)`): the facts are whatever
-    //    the URL-prefix automaton decides for a string beginning with
-    //    `prefix` and continuing arbitrarily.
-    if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
-      const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
-      const posZero = !posArg ||
-        (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
-      if (posZero) {
-        const prefVal = D.getReg(state, def.args[0]);
-        if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
-            (!prefVal.labels || prefVal.labels.size === 0) &&
-            isStringReceiver(D.getReg(state, def.thisArg))) {
-          const prefixFacts = TF.factsFromUrlPrefixStates(
-            new Set([TF.urlRun('0', prefVal.value)]),
-            TF.urlPrefixIsAscii(prefVal.value)
-          );
-          if (prefixFacts) {
-            const next = addGuardFacts(state, defs, def.thisArg, prefixFacts);
-            if (next !== state) return next;
+      // 2. Prefix check (`s.startsWith(prefix)`): the facts are whatever
+      //    the URL-prefix automaton decides for a string beginning with
+      //    `prefix` and continuing arbitrarily.
+      if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
+        const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
+        const posZero = !posArg ||
+          (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
+        if (posZero) {
+          const prefVal = D.getReg(state, def.args[0]);
+          if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
+              (!prefVal.labels || prefVal.labels.size === 0) &&
+              isStringReceiver(D.getReg(state, def.thisArg))) {
+            const prefixFacts = TF.factsFromUrlPrefixStates(
+              new Set([TF.urlRun('0', prefVal.value)]),
+              TF.urlPrefixIsAscii(prefVal.value)
+            );
+            if (prefixFacts) {
+              const next = addGuardFacts(state, defs, def.thisArg, prefixFacts);
+              if (next !== state) return next;
+            }
           }
         }
       }
@@ -313,11 +316,133 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         return null;
       }
       const opCell = D.overlayGet(state.heap, 'builtin:Object.prototype');
+      const opCwBreaksHasOwn = (() => {
+        if (!opCell) return false;
+        const opCw = D.cellMeta(opCell, 'computedWrite');
+        if (!opCw || D.keyValueExcludesProp(D.cellMeta(opCell, 'computedWriteKey'), 'hasOwnProperty', '!hasOwnProperty')) {
+          return false;
+        }
+        if (!wantTaken) return true;
+        // ECMA-262 §13.3.6.1: if `Object.prototype.hasOwnProperty` were
+        // overwritten by a non-callable value that also has no callable `.call`
+        // property, invoking `Object.prototype.hasOwnProperty.call(...)` or
+        // `obj.hasOwnProperty(...)` definitely throws `TypeError` and can never
+        // return a truthy value. Hence on the truthy (`wantTaken`) branch,
+        // `Object.prototype.hasOwnProperty` must still be the genuine built-in.
+        if (!D.cellMeta(opCell, 'cwCallableTracked')) return true;
+        const opCwCk = D.cellMeta(opCell, 'cwCallableKey');
+        if (opCwCk && opCwCk.kind !== D.V.BOTTOM) return true;
+        if ((opCell.fields && Object.prototype.hasOwnProperty.call(opCell.fields, 'call')) ||
+            (opCell.getters && Object.prototype.hasOwnProperty.call(opCell.getters, 'call'))) return true;
+        const allowedPrimProtos = {
+          'builtin:Object.prototype': true,
+          'builtin:Array.prototype': true,
+          'builtin:Boolean.prototype': true,
+          'builtin:Number.prototype': true,
+          'builtin:String.prototype': true,
+        };
+        const checkedProtos = new Set(['builtin:Object.prototype']);
+        const protoHasCallableCall = (pid) => {
+          if (checkedProtos.has(pid)) return false;
+          checkedProtos.add(pid);
+          const pc = D.overlayGet(state.heap, pid);
+          if (!pc) return false;
+          if ((pc.fields && Object.prototype.hasOwnProperty.call(pc.fields, 'call')) ||
+              (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, 'call')) ||
+              D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+              D.cellMeta(pc, 'hasAccessor')) return true;
+          if (D.cellMeta(pc, 'computedWrite')) {
+            if (!D.cellMeta(pc, 'cwCallableTracked')) return true;
+            const pcCwCk = D.cellMeta(pc, 'cwCallableKey');
+            if (pcCwCk && pcCwCk.kind !== D.V.BOTTOM) return true;
+          }
+          return false;
+        };
+        const visitedIds = new Set();
+        const stack = D.disjunctVariants(opCw).slice();
+        while (stack.length > 0) {
+          const vv = stack.pop();
+          if (!vv || vv.kind === D.V.BOTTOM) continue;
+          if (vv.kind === D.V.CONCRETE) {
+            if (vv.value !== null && (typeof vv.value === 'object' || typeof vv.value === 'function')) return true;
+            continue;
+          }
+          if (vv.kind === D.V.ONE_OF) {
+            if (!Array.isArray(vv.values) || vv.values.some(x => x !== null && (typeof x === 'object' || typeof x === 'function'))) return true;
+            continue;
+          }
+          if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN || vv.kind === D.V.KEY_LIST) continue;
+          if (vv.kind === D.V.OPAQUE) {
+            if (vv.jsonDecoded) continue;
+            if (vv.typeName === 'String' || vv.typeName === 'Number' || vv.typeName === 'Boolean' ||
+                vv.typeName === 'Symbol' || vv.typeName === 'BigInt' || vv.typeName === 'Null' ||
+                vv.typeName === 'Undefined') {
+              continue;
+            }
+            return true;
+          }
+          if (vv.kind === D.V.OBJECT && vv.objId) {
+            if (visitedIds.has(vv.objId)) continue;
+            visitedIds.add(vv.objId);
+            const cc = D.overlayGet(state.heap, vv.objId);
+            if (!cc) return true;
+            if (cc.kind !== 'Object' && cc.kind !== 'object' && cc.kind !== 'Array' &&
+                cc.kind !== 'Boolean' && cc.kind !== 'Number' && cc.kind !== 'String') return true;
+            if (cc.getters || D.cellMeta(cc, 'hasAccessor')) return true;
+            if (cc.kind !== 'Array') {
+              if (D.cellMeta(cc, 'widened')) return true;
+              const anyM = D.cellMeta(cc, 'any');
+              if (anyM && anyM.kind !== D.V.BOTTOM &&
+                  !D.disjunctVariants(anyM).every(p => p && (
+                    (p.kind === D.V.OPAQUE && p.jsonDecoded) ||
+                    (p.kind === D.V.CONCRETE && (p.value === null || (typeof p.value !== 'object' && typeof p.value !== 'function')))
+                  ))) {
+                return true;
+              }
+            }
+            const oSrc = D.cellMeta(cc, 'opaqueSource');
+            if (oSrc && oSrc.kind !== D.V.BOTTOM &&
+                !D.disjunctVariants(oSrc).every(p => p && p.kind === D.V.OPAQUE && p.jsonDecoded)) {
+              return true;
+            }
+            if (cc.fields && Object.prototype.hasOwnProperty.call(cc.fields, 'call')) return true;
+            if (D.cellMeta(cc, 'computedWrite')) {
+              if (!D.cellMeta(cc, 'cwCallableTracked')) return true;
+              const ccCwCk = D.cellMeta(cc, 'cwCallableKey');
+              if (ccCwCk && ccCwCk.kind !== D.V.BOTTOM) return true;
+            }
+            if (cc.protoUnknown) {
+              const po = D.cellMeta(cc, 'protoOpaque');
+              if (!po || po.kind === D.V.BOTTOM) return true;
+              const pVars = D.disjunctVariants(po);
+              for (let pvi = 0; pvi < pVars.length; pvi++) {
+                const pv = pVars[pvi];
+                if (!pv || pv.kind === D.V.BOTTOM) continue;
+                if (pv.kind === D.V.OPAQUE && pv.jsonDecoded) continue;
+                if (pv.kind === D.V.OBJECT && pv.objId) { stack.push(pv); continue; }
+                return true;
+              }
+            }
+            const cps = D.cellProtos(cc);
+            for (let pi = 0; pi < cps.length; pi++) {
+              const pid = cps[pi];
+              if (pid === null) continue;
+              if (allowedPrimProtos[pid]) {
+                if (protoHasCallableCall(pid)) return true;
+              } else {
+                stack.push(D.objectRef(pid, 'Object', null));
+              }
+            }
+            continue;
+          }
+          return true;
+        }
+        return false;
+      })();
       if (opCell && ((opCell.fields && Object.prototype.hasOwnProperty.call(opCell.fields, 'hasOwnProperty')) ||
           (opCell.getters && Object.prototype.hasOwnProperty.call(opCell.getters, 'hasOwnProperty')) ||
           (opCell.deleted && opCell.deleted.has('hasOwnProperty')) ||
-          (D.cellMeta(opCell, 'computedWrite') &&
-            !D.keyValueExcludesProp(D.cellMeta(opCell, 'computedWriteKey'), 'hasOwnProperty', '!hasOwnProperty')) ||
+          opCwBreaksHasOwn ||
           D.cellMeta(opCell, 'any'))) {
         return null;
       }
@@ -534,35 +659,36 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
     let hasOwnObjReg = null;
     let hasOwnKeyReg = null;
     let hasOwnIsDirectMethod = false;
-    if (def.methodName === 'hasOwn' && def.thisArg != null && def.args && def.args.length >= 2) {
+    if (!isUserCallee && !isMethodTampered && def.methodName === 'hasOwn' && def.thisArg != null && def.args && def.args.length >= 2) {
       const recvVal = D.getReg(state, def.thisArg);
       if (TDB.builtinNameOf(db, recvVal) === 'Object') {
         hasOwnObjReg = def.args[0];
         hasOwnKeyReg = def.args[1];
       }
-    } else if (def.methodName === 'hasOwnProperty' && def.thisArg != null && def.args && def.args.length >= 1) {
+    } else if (!isUserCallee && !isMethodTampered && def.methodName === 'hasOwnProperty' && def.thisArg != null && def.args && def.args.length >= 1) {
       hasOwnObjReg = def.thisArg;
       hasOwnKeyReg = def.args[0];
       hasOwnIsDirectMethod = true;
-    } else if (def.methodName === 'call' && def.thisArg != null && def.args && def.args.length >= 2) {
+    } else if (!isUserCallee && !isMethodTampered && def.methodName === 'call' && def.thisArg != null && def.args && def.args.length >= 2) {
       const fnDef = defs.get(def.thisArg);
       const fnVal = D.getReg(state, def.thisArg);
       const isHasOwnBound = !!(fnVal && fnVal.kind === D.V.BOUND_METHOD &&
         fnVal.ownerType === 'Object' && fnVal.methodName === 'hasOwnProperty');
       const isHasOwnProp = !!(fnDef && fnDef.op === OP.GET_PROP && fnDef.propName === 'hasOwnProperty' &&
         !(fnVal && D.disjunctVariants(fnVal).some(v => v && v.kind === D.V.CLOSURE)));
-      if ((isHasOwnBound || isHasOwnProp) && !builtinMethodTampered(ctx, state, def)) {
+      if (isHasOwnBound || isHasOwnProp) {
         hasOwnObjReg = def.args[0];
         hasOwnKeyReg = def.args[1];
       }
     } else if (def.callee != null && def.args && def.args.length >= 2) {
       const cVal = D.getReg(state, def.callee);
       const bc = cVal && cVal.boundCall;
-      if (bc && bc.target && bc.target.kind === D.V.BOUND_METHOD &&
+      if (!isUserCallee && !isMethodTampered &&
+          bc && bc.target && bc.target.kind === D.V.BOUND_METHOD &&
           bc.target.ownerType === 'Function' && bc.target.methodName === 'call' &&
           bc.thisArg && bc.thisArg.kind === D.V.BOUND_METHOD &&
           bc.thisArg.ownerType === 'Object' && bc.thisArg.methodName === 'hasOwnProperty' &&
-          (!bc.args || bc.args.length === 0) && !builtinMethodTampered(ctx, state, def)) {
+          (!bc.args || bc.args.length === 0)) {
         hasOwnObjReg = def.args[0];
         hasOwnKeyReg = def.args[1];
       } else {
@@ -698,8 +824,8 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
                   for (let ti = 0; ti < ownTokens.length; ti++) {
                     if (!merged.has(ownTokens[ti])) { merged.add(ownTokens[ti]); added = true; }
                   }
-                  if (!added) return v;
-                  return Object.freeze(Object.assign({}, v, { ownKeyOf: D.freezeSet(merged) }));
+                  if (!added && v.keyFresh) return v;
+                  return Object.freeze(Object.assign({}, v, { ownKeyOf: D.freezeSet(merged), keyFresh: true }));
                 };
                 const nextKey = curKey.kind === D.V.DISJUNCT && Array.isArray(curKey.variants)
                   ? D.disjunct(curKey.variants.map(addToksToVar), curKey.provenance)
@@ -881,7 +1007,8 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       if (nextState !== state) return nextState;
     }
     // 4. Collection membership allowlist (`arr.includes(x)` / `set.has(x)` / `map.has(x)`):
-    if ((def.methodName === 'includes' || def.methodName === 'has') &&
+    if (!isUserCallee && !isMethodTampered &&
+        (def.methodName === 'includes' || def.methodName === 'has') &&
         def.thisArg != null && def.args && def.args.length >= 1) {
       const recvVal = D.getReg(state, def.thisArg);
       const allowed = extractExactConcreteCollectionValues(state, recvVal, def.methodName);

@@ -362,7 +362,7 @@ function cellSpecialCwForProp(cell, propName) {
 
 const CW_SPECIAL_TRACKED_TRUE = D.concrete(true, 'boolean');
 
-function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx, writeMayBeCallable) {
+function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx, writeMayBeCallable, callableKeyOverride) {
   const prevCw = cell ? D.cellMeta(cell, 'computedWrite') : null;
   const effKey = (keyMetaVal && keyMetaVal.kind !== D.V.BOTTOM)
     ? keyMetaVal
@@ -390,8 +390,9 @@ function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ct
   if (canTrackCallable && typeof writeMayBeCallable === 'boolean') {
     patch.cwCallableTracked = CW_SPECIAL_TRACKED_TRUE;
     if (writeMayBeCallable) {
+      const ckIn = (callableKeyOverride && callableKeyOverride.kind !== D.V.BOTTOM) ? callableKeyOverride : effKey;
       const prevCk = cell ? D.cellMeta(cell, 'cwCallableKey') : null;
-      patch.cwCallableKey = prevCk ? D.join(prevCk, effKey, typeDB) : effKey;
+      patch.cwCallableKey = prevCk ? D.join(prevCk, ckIn, typeDB) : ckIn;
     }
   }
   if (cell && cell.meta && writeVal && writeVal.kind !== D.V.BOTTOM) {
@@ -862,6 +863,66 @@ function replayHeapReadLog(dst, src) {
   }
 }
 
+function isCallableCwTypeName(tn) {
+  return tn === 'Function' || (typeof tn === 'string' &&
+    (tn.endsWith('Ctor') || tn === 'GlobalNumber' || tn === 'GlobalBoolean' || tn === 'GlobalBigInt'));
+}
+
+function isDefinitelyCallableCwVariant(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return true;
+  if (v.kind === D.V.OBJECT && (v.typeName === 'Function' ||
+      (typeof v.objId === 'string' && (v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype')))) {
+    return true;
+  }
+  if (v.kind === D.V.OPAQUE && isCallableCwTypeName(v.typeName) && !(v.typeNames && v.typeNames.size > 1)) {
+    return true;
+  }
+  return false;
+}
+
+function stripCallableVariantsFromCw(effCw, loc, nonCallableJsonTypes) {
+  const kept = [];
+  const vars = D.disjunctVariants(effCw);
+  for (let vi = 0; vi < vars.length; vi++) {
+    const v = vars[vi];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (isDefinitelyCallableCwVariant(v)) continue;
+    if (v.kind === D.V.OPAQUE) {
+      if (v.typeNames && v.typeNames.size > 1) {
+        let hasCallableTn = false;
+        for (const tn of v.typeNames) {
+          if (isCallableCwTypeName(tn)) { hasCallableTn = true; break; }
+        }
+        if (hasCallableTn) {
+          const remTns = [];
+          for (const tn of v.typeNames) {
+            if (!isCallableCwTypeName(tn)) remTns.push(tn);
+          }
+          if (remTns.length === 0) continue;
+          const nextPrimary = (v.typeName && !isCallableCwTypeName(v.typeName) && remTns.indexOf(v.typeName) !== -1)
+            ? v.typeName
+            : (remTns.length === 1 ? remTns[0] : null);
+          const stripped = Object.assign({}, v, { typeName: nextPrimary });
+          delete stripped.typeNames;
+          kept.push(remTns.length === 1
+            ? Object.freeze(stripped)
+            : D.withTypeNames(Object.freeze(stripped), remTns));
+          continue;
+        }
+      }
+      if (nonCallableJsonTypes && !v.typeName && !(v.typeNames && v.typeNames.size > 0) &&
+          v.jsonOrProto && !v.jsonDecoded) {
+        kept.push(D.withTypeNames(v, nonCallableJsonTypes));
+        continue;
+      }
+    }
+    kept.push(v);
+  }
+  if (kept.length === 0) return null;
+  return kept.length === 1 ? kept[0] : D.disjunct(kept, effCw.provenance || loc);
+}
+
 function narrowComputedWriteForProp(cell, cw, propName, loc, nonCallableJsonTypes) {
   if (!cw || cw.kind === D.V.BOTTOM) return null;
   if (typeof propName !== 'string' || propName.length === 0) return null;
@@ -877,44 +938,8 @@ function narrowComputedWriteForProp(cell, cw, propName, loc, nonCallableJsonType
     const cwCk = D.cellMeta(cell, 'cwCallableKey');
     const propMayBeCallable = !!(cwCk && cwCk.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(cwCk, propName));
     if (!propMayBeCallable) {
-      const kept = [];
-      const vars = D.disjunctVariants(effCw);
-      for (let vi = 0; vi < vars.length; vi++) {
-        const v = vars[vi];
-        if (!v || v.kind === D.V.BOTTOM) continue;
-        if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) continue;
-        if (v.kind === D.V.OBJECT && (v.typeName === 'Function' ||
-            (typeof v.objId === 'string' && (v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype')))) {
-          continue;
-        }
-        if (v.kind === D.V.OPAQUE) {
-          if (v.typeName === 'Function' && !(v.typeNames && v.typeNames.size > 1)) continue;
-          if (v.typeNames && v.typeNames.size > 1 && v.typeNames.has('Function')) {
-            const remTns = [];
-            for (const tn of v.typeNames) {
-              if (tn !== 'Function') remTns.push(tn);
-            }
-            if (remTns.length === 0) continue;
-            const nextPrimary = (v.typeName && v.typeName !== 'Function' && remTns.indexOf(v.typeName) !== -1)
-              ? v.typeName
-              : (remTns.length === 1 ? remTns[0] : null);
-            const stripped = Object.assign({}, v, { typeName: nextPrimary });
-            delete stripped.typeNames;
-            kept.push(remTns.length === 1
-              ? Object.freeze(stripped)
-              : D.withTypeNames(Object.freeze(stripped), remTns));
-            continue;
-          }
-          if (nonCallableJsonTypes && !v.typeName && !(v.typeNames && v.typeNames.size > 0) &&
-              v.jsonOrProto && !v.jsonDecoded) {
-            kept.push(D.withTypeNames(v, nonCallableJsonTypes));
-            continue;
-          }
-        }
-        kept.push(v);
-      }
-      if (kept.length === 0) return null;
-      effCw = kept.length === 1 ? kept[0] : D.disjunct(kept, effCw.provenance || loc);
+      effCw = stripCallableVariantsFromCw(effCw, loc, nonCallableJsonTypes);
+      if (!effCw) return null;
     }
   }
   const cf = cell && cell.cwCopiedFrom;
@@ -935,6 +960,82 @@ function narrowComputedWriteForProp(cell, cw, propName, loc, nonCallableJsonType
     }
   }
   return effCw;
+}
+
+function narrowComputedWriteForKey(cell, cw, keyVal, loc, nonCallableJsonTypes) {
+  if (!cw || cw.kind === D.V.BOTTOM) return null;
+  if (!cell || !D.cellMeta(cell, 'cwCallableTracked')) return cw;
+  const cwCk = D.cellMeta(cell, 'cwCallableKey');
+  if (!cwCk || cwCk.kind === D.V.BOTTOM) {
+    return stripCallableVariantsFromCw(cw, loc, nonCallableJsonTypes);
+  }
+  const cwVars = D.disjunctVariants(cwCk);
+  if (cwVars.length === 0) return cw;
+  const matchedKeys = new Set();
+  for (let i = 0; i < cwVars.length; i++) {
+    const cv = cwVars[i];
+    if (!cv || cv.kind === D.V.BOTTOM) continue;
+    if (cv.kind === D.V.CONCRETE && (cv.value === null || (typeof cv.value !== 'object' && typeof cv.value !== 'function' && typeof cv.value !== 'symbol'))) {
+      const sk = String(cv.value);
+      if (cwKeyCouldMatchProp(keyVal, sk)) matchedKeys.add(sk);
+      continue;
+    }
+    if (cv.kind === D.V.ONE_OF && Array.isArray(cv.values) && cv.values.length > 0 &&
+        cv.values.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function' && typeof x !== 'symbol'))) {
+      for (let oi = 0; oi < cv.values.length; oi++) {
+        const sk = String(cv.values[oi]);
+        if (cwKeyCouldMatchProp(keyVal, sk)) matchedKeys.add(sk);
+      }
+      continue;
+    }
+    return cw;
+  }
+  if (matchedKeys.size === 0) {
+    return stripCallableVariantsFromCw(cw, loc, nonCallableJsonTypes);
+  }
+  if (matchedKeys.size === 1) {
+    const only = matchedKeys.values().next().value;
+    if (only === 'constructor' || only === '__proto__' || only === 'prototype') {
+      const vars = D.disjunctVariants(cw);
+      let changed = false;
+      const out = [];
+      for (let vi = 0; vi < vars.length; vi++) {
+        const v = vars[vi];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (isDefinitelyCallableCwVariant(v) && (v.kind === D.V.OPAQUE || v.kind === D.V.OBJECT) && v.implicitProtoKey !== only) {
+          out.push(Object.freeze(Object.assign({}, v, { implicitProtoKey: only })));
+          changed = true;
+        } else {
+          out.push(v);
+        }
+      }
+      if (!changed) return cw;
+      return out.length === 1 ? out[0] : D.disjunct(out, cw.provenance || loc);
+    }
+  }
+  return cw;
+}
+
+function tagSpecialFieldImplicitKey(v, pk, loc, typeDB) {
+  if (!v || v.kind === D.V.BOTTOM ||
+      (pk !== 'constructor' && pk !== '__proto__' && pk !== 'prototype')) {
+    return v;
+  }
+  const vars = D.disjunctVariants(v);
+  let changed = false;
+  const out = [];
+  for (let i = 0; i < vars.length; i++) {
+    const vv = vars[i];
+    if (!vv || vv.kind === D.V.BOTTOM) continue;
+    if ((vv.kind === D.V.OBJECT || vv.kind === D.V.OPAQUE) && vv.implicitProtoKey !== pk) {
+      out.push(Object.freeze(Object.assign({}, vv, { implicitProtoKey: pk })));
+      changed = true;
+    } else {
+      out.push(vv);
+    }
+  }
+  if (!changed) return v;
+  return out.length === 1 ? out[0] : D.disjunct(out, v.provenance || loc, typeDB);
 }
 
 module.exports = Object.freeze({
@@ -959,6 +1060,7 @@ module.exports = Object.freeze({
   globalVarAliasGap,
   isEventHandlerIdlAttr,
   keyDisjointFromPattern,
+  narrowComputedWriteForKey,
   narrowComputedWriteForProp,
   numericKeyCouldMatchProp,
   opaqueWriteKeysDisjoint,
@@ -968,6 +1070,7 @@ module.exports = Object.freeze({
   strPatternMatches,
   strPatternOfKey,
   strPatternsCouldOverlap,
+  tagSpecialFieldImplicitKey,
   uniqueTagForElementType,
   uwCellsEquivForQueries,
 });

@@ -843,6 +843,20 @@ const JSON_DECODED_TYPE_NAMES = freezeSet([
   'Object', 'Array', 'String', 'Number', 'Boolean', 'null',
 ]);
 
+// Bitmask of built-in callable value kinds that may have been written to an
+// own property inside the `jsonOrProto` closure.
+const JSON_CALLABLE_KIND = Object.freeze({
+  Object: 1,
+  Array: 2,
+  Function: 4,
+  String: 8,
+  Number: 16,
+  Boolean: 32,
+  Method: 64,
+  Other: 128,
+  ALL: 255,
+});
+
 function isPlainJsTypeName(tn) {
   return typeof tn === 'string' && PLAIN_JS_OPAQUE_TYPES.has(tn);
 }
@@ -3434,6 +3448,7 @@ module.exports = {
   // Reduced product registry & combinators
   SEMANTIC_FACETS,
   JSON_DEPTH_MAX,
+  JSON_CALLABLE_KIND,
   mkJsonDepth,
   viaStepKey,
   mergeVia,

@@ -82,6 +82,7 @@ module.exports = {
   // Reduced Product Domain & covariant nominal type sets
   SEMANTIC_FACETS: product.SEMANTIC_FACETS,
   JSON_DEPTH_MAX: product.JSON_DEPTH_MAX,
+  JSON_CALLABLE_KIND: product.JSON_CALLABLE_KIND,
   mkJsonDepth: product.mkJsonDepth,
   EMPTY_TYPE_NAMES: product.EMPTY_TYPE_NAMES,
   allTypeNames: product.allTypeNames,

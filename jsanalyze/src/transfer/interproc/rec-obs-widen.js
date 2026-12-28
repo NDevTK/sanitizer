@@ -7,12 +7,14 @@
 
 const D = require('../../domain.js');
 const { cwKeyCouldMatchProp } = require('../props/helpers.js');
+const { valueMayBeCallable } = require('../props/json-closure.js');
 
 function createRecPassObs() {
   return {
     ret: null,
     argWrites: new Map(),
     argWriteKeys: new Map(),
+    argCallableWriteKeys: new Map(),
     argWriteTargetOids: new Map(),
     argProtoMutated: new Map(),
     argSymMutated: new Map(),
@@ -50,6 +52,7 @@ function cloneRecPassObs(obs) {
     ret: obs.ret,
     argWrites: new Map(obs.argWrites),
     argWriteKeys: new Map(obs.argWriteKeys),
+    argCallableWriteKeys: new Map(obs.argCallableWriteKeys || []),
     argWriteTargetOids,
     argProtoMutated,
     argSymMutated,
@@ -73,7 +76,16 @@ function mergeRecPassObs(dst, src, typeDB) {
   }
   for (const [pi, kv] of src.argWriteKeys) {
     const pk = dst.argWriteKeys.get(pi);
-    dst.argWriteKeys.set(pi, pk ? D.join(pk, kv, typeDB) : kv);
+    if (kv === null || pk === null) dst.argWriteKeys.set(pi, null);
+    else dst.argWriteKeys.set(pi, pk ? D.join(pk, kv, typeDB) : kv);
+  }
+  if (src.argCallableWriteKeys) {
+    if (!dst.argCallableWriteKeys) dst.argCallableWriteKeys = new Map();
+    for (const [pi, ck] of src.argCallableWriteKeys) {
+      const pck = dst.argCallableWriteKeys.get(pi);
+      if (ck === null || pck === null) dst.argCallableWriteKeys.set(pi, null);
+      else dst.argCallableWriteKeys.set(pi, pck ? D.join(pck, ck, typeDB) : ck);
+    }
   }
   if (src.argWriteTargetOids) {
     if (!dst.argWriteTargetOids) dst.argWriteTargetOids = new Map();
@@ -252,6 +264,9 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
       let written = null;
       let writtenKey = null;
       let wroteDynKeyUnknown = false;
+      let callableKey = null;
+      let callableKeyUnknown = false;
+      const exitStateRef = exitHeap ? { heap: exitHeap } : null;
       if (postC.fields) {
         for (const k in postC.fields) {
           if (postC.kind === 'Array' && k === 'length') continue;
@@ -261,6 +276,9 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
             written = written ? D.join(written, postV, typeDB) : postV;
             const kv = D.concrete(k, 'string', postC.origin);
             writtenKey = writtenKey ? D.join(writtenKey, kv, typeDB) : kv;
+            if (valueMayBeCallable(exitStateRef, postV)) {
+              callableKey = callableKey ? D.join(callableKey, kv, typeDB) : kv;
+            }
           }
         }
       }
@@ -278,6 +296,20 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
               } else {
                 wroteDynKeyUnknown = true;
               }
+              if (valueMayBeCallable(exitStateRef, postM)) {
+                if (postC.meta.cwCallableTracked) {
+                  const cCk = postC.meta.cwCallableKey;
+                  if (cCk && cCk.kind !== D.V.BOTTOM) {
+                    callableKey = callableKey ? D.join(callableKey, cCk, typeDB) : cCk;
+                  }
+                } else if (cwk && cwk.kind !== D.V.BOTTOM) {
+                  callableKey = callableKey ? D.join(callableKey, cwk, typeDB) : cwk;
+                } else {
+                  callableKeyUnknown = true;
+                }
+              }
+            } else if (valueMayBeCallable(exitStateRef, postM)) {
+              callableKeyUnknown = true;
             }
           }
         }
@@ -296,6 +328,14 @@ function recordRecPassObservation(obs, preHeap, exitHeap, thisVal, args, retVal,
           } else if (writtenKey && obs.argWriteKeys.get(pi) !== null) {
             const prevK = obs.argWriteKeys.get(pi);
             obs.argWriteKeys.set(pi, prevK ? D.join(prevK, writtenKey, typeDB) : writtenKey);
+          }
+        }
+        if (obs.argCallableWriteKeys && (callableKeyUnknown || callableKey)) {
+          if (callableKeyUnknown) {
+            obs.argCallableWriteKeys.set(pi, null);
+          } else if (obs.argCallableWriteKeys.get(pi) !== null) {
+            const prevCk = obs.argCallableWriteKeys.get(pi);
+            obs.argCallableWriteKeys.set(pi, prevCk ? D.join(prevCk, callableKey, typeDB) : callableKey);
           }
         }
         if (exitHeap) collectRecReachableCells(written, exitHeap, obs.cells, typeDB);
@@ -422,6 +462,21 @@ function recSummarySubsumes(obs, prevSummary, typeDB, diag) {
       return false;
     }
   }
+  if (obs.argCallableWriteKeys) {
+    for (const [pi, ck] of obs.argCallableWriteKeys) {
+      if (!prevSummary.argCallableWriteKeys || !prevSummary.argCallableWriteKeys.has(pi)) {
+        if (diag) diag.reason = 'argCallableWriteKey:' + pi;
+        return false;
+      }
+      const pck = prevSummary.argCallableWriteKeys.get(pi);
+      if (pck !== null) {
+        if (ck === null || !D.leq(ck, pck, typeDB, null, true)) {
+          if (diag) diag.reason = 'argCallableWriteKey:' + pi;
+          return false;
+        }
+      }
+    }
+  }
   if (obs.argProtoMutated) {
     for (const [pi, pm] of obs.argProtoMutated) {
       const prevPm = prevSummary.argProtoMutated && prevSummary.argProtoMutated.get(pi);
@@ -510,6 +565,16 @@ function widenRecSummary(prev, obs, typeDB, widenState) {
     for (const [pi, k] of obs.argWriteKeys) {
       if (k === null || argWriteKeys.get(pi) === null) argWriteKeys.set(pi, null);
       else argWriteKeys.set(pi, combineVal(argWriteKeys.get(pi), k));
+    }
+  }
+  const argCallableWriteKeys = new Map();
+  if (prev.argCallableWriteKeys) {
+    for (const [pi, k] of prev.argCallableWriteKeys) argCallableWriteKeys.set(pi, k);
+  }
+  if (obs.argCallableWriteKeys) {
+    for (const [pi, k] of obs.argCallableWriteKeys) {
+      if (k === null || argCallableWriteKeys.get(pi) === null) argCallableWriteKeys.set(pi, null);
+      else argCallableWriteKeys.set(pi, combineVal(argCallableWriteKeys.get(pi), k));
     }
   }
   const argProtoMutated = new Map();
@@ -779,6 +844,7 @@ function widenRecSummary(prev, obs, typeDB, widenState) {
     ret,
     argWrites,
     argWriteKeys,
+    argCallableWriteKeys,
     argWriteTargetOids,
     argProtoMutated,
     argSymMutated,

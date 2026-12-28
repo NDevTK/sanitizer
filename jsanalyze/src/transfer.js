@@ -1090,70 +1090,85 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
           const bKey = 'M:' + (unkJp ? 'J' : '') + (unkGen ? 'G' : '') + ':' + (specVal ? calleeBucketKey(specVal) : '');
           return { bKey, specVal, unkJp, unkGen };
         };
-        for (let vi = 0; vi < thisValue.variants.length; vi++) {
-          const tv = thisValue.variants[vi];
-          if (!tv || tv.kind === D.V.BOTTOM) continue;
-          if (receiverHasGetterOrProxy(tv)) { canCorrelate = false; break; }
-          if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
-            throwingThis.push(tv);
-            continue;
-          }
-          const rawTvCallee = propLookupForVariant(ctx, state, tv, {
-            object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
-          }, loc);
-          if (!rawTvCallee || rawTvCallee.kind === D.V.BOTTOM ||
-              isDefinitelyNotCallable(ctx, state, instr, rawTvCallee, tv)) {
-            throwingThis.push(tv);
-            continue;
-          }
-          const stripped = stripNonCallableVariants(rawTvCallee, tv);
-          if (stripped.hadNonCallable) throwingThis.push(tv);
-          const tvCallee = stripped.callee;
-          if (!tvCallee) continue;
-          const splitU = splitUnknownCallables(tvCallee);
-          if (splitU) {
-            let candidates = bucketMap.get(splitU.bKey);
+        const prevCorrDedup = ctx && ctx.step ? ctx.step.propProtoDedup : null;
+        if (ctx && ctx.step && thisValue.variants.length >= 4) {
+          ctx.step.propProtoDedup = {
+            heap: state.heap,
+            propName: instr.methodName,
+            mapName: 'fields',
+            loc,
+            builtinProto: new Map(),
+            protoChain: new Map(),
+          };
+        }
+        try {
+          for (let vi = 0; vi < thisValue.variants.length; vi++) {
+            const tv = thisValue.variants[vi];
+            if (!tv || tv.kind === D.V.BOTTOM) continue;
+            if (receiverHasGetterOrProxy(tv)) { canCorrelate = false; break; }
+            if (tv.kind === D.V.CONCRETE && (tv.value === null || tv.value === undefined)) {
+              throwingThis.push(tv);
+              continue;
+            }
+            const rawTvCallee = propLookupForVariant(ctx, state, tv, {
+              object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
+            }, loc);
+            if (!rawTvCallee || rawTvCallee.kind === D.V.BOTTOM ||
+                isDefinitelyNotCallable(ctx, state, instr, rawTvCallee, tv)) {
+              throwingThis.push(tv);
+              continue;
+            }
+            const stripped = stripNonCallableVariants(rawTvCallee, tv);
+            if (stripped.hadNonCallable) throwingThis.push(tv);
+            const tvCallee = stripped.callee;
+            if (!tvCallee) continue;
+            const splitU = splitUnknownCallables(tvCallee);
+            if (splitU) {
+              let candidates = bucketMap.get(splitU.bKey);
+              let placed = false;
+              if (candidates) {
+                for (let bi = 0; bi < candidates.length; bi++) {
+                  const cand = candidates[bi];
+                  if (cand._splitU &&
+                      ((!cand._splitU.specVal && !splitU.specVal) ||
+                       (cand._splitU.specVal && splitU.specVal && sameCallee(cand._splitU.specVal, splitU.specVal)))) {
+                    if (splitU.unkJp) cand._splitU.unkJp = mergeUnknownGroup(cand._splitU.unkJp, splitU.unkJp, true);
+                    if (splitU.unkGen) cand._splitU.unkGen = mergeUnknownGroup(cand._splitU.unkGen, splitU.unkGen, false);
+                    cand.receivers.push(tv);
+                    placed = true;
+                    break;
+                  }
+                }
+              }
+              if (!placed) {
+                const entry = { callee: null, receivers: [tv], _splitU: splitU };
+                buckets.push(entry);
+                if (!candidates) { candidates = [entry]; bucketMap.set(splitU.bKey, candidates); }
+                else candidates.push(entry);
+              }
+              continue;
+            }
+            const bKey = calleeBucketKey(tvCallee);
+            let candidates = bucketMap.get(bKey);
             let placed = false;
             if (candidates) {
               for (let bi = 0; bi < candidates.length; bi++) {
-                const cand = candidates[bi];
-                if (cand._splitU &&
-                    ((!cand._splitU.specVal && !splitU.specVal) ||
-                     (cand._splitU.specVal && splitU.specVal && sameCallee(cand._splitU.specVal, splitU.specVal)))) {
-                  if (splitU.unkJp) cand._splitU.unkJp = mergeUnknownGroup(cand._splitU.unkJp, splitU.unkJp, true);
-                  if (splitU.unkGen) cand._splitU.unkGen = mergeUnknownGroup(cand._splitU.unkGen, splitU.unkGen, false);
-                  cand.receivers.push(tv);
+                if (!candidates[bi]._splitU && sameCallee(candidates[bi].callee, tvCallee)) {
+                  candidates[bi].receivers.push(tv);
                   placed = true;
                   break;
                 }
               }
             }
             if (!placed) {
-              const entry = { callee: null, receivers: [tv], _splitU: splitU };
+              const entry = { callee: tvCallee, receivers: [tv] };
               buckets.push(entry);
-              if (!candidates) { candidates = [entry]; bucketMap.set(splitU.bKey, candidates); }
+              if (!candidates) { candidates = [entry]; bucketMap.set(bKey, candidates); }
               else candidates.push(entry);
             }
-            continue;
           }
-          const bKey = calleeBucketKey(tvCallee);
-          let candidates = bucketMap.get(bKey);
-          let placed = false;
-          if (candidates) {
-            for (let bi = 0; bi < candidates.length; bi++) {
-              if (!candidates[bi]._splitU && sameCallee(candidates[bi].callee, tvCallee)) {
-                candidates[bi].receivers.push(tv);
-                placed = true;
-                break;
-              }
-            }
-          }
-          if (!placed) {
-            const entry = { callee: tvCallee, receivers: [tv] };
-            buckets.push(entry);
-            if (!candidates) { candidates = [entry]; bucketMap.set(bKey, candidates); }
-            else candidates.push(entry);
-          }
+        } finally {
+          if (ctx && ctx.step) ctx.step.propProtoDedup = prevCorrDedup;
         }
         for (let bi = 0; bi < buckets.length; bi++) {
           const bk = buckets[bi];

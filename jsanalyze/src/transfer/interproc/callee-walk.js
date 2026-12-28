@@ -1563,6 +1563,7 @@ function runCalleeWalkAndFixpoint(args) {
         const postVal = D.overlayGetRaw(postH, dk);
         const isFreshLocal = canReclaimFresh && preVal === undefined && postVal &&
           !dk.startsWith('builtin:') && !dk.startsWith('dom:') && !dk.startsWith('env:') &&
+          !dk.startsWith('cjs_mod:') && !dk.startsWith('cjs_exp:') && !dk.startsWith('cjs_json:') &&
           !dk.startsWith('O:fn:') && !dk.startsWith('O:bfn:') && !dk.startsWith('O:cls:') &&
           !dk.endsWith(':proto') &&
           postVal.kind !== 'ClosureCell' && postVal.kind !== 'Env' && postVal.kind !== 'Generator' &&

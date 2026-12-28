@@ -460,7 +460,7 @@ function handleRecursionCutoff(args) {
   // or deep-clone/extend helpers `extend({}, src)`).
   const recEff = effectSummaryOf(ctx, calleeFn);
   if (recEff && recEff.mutatesHeap && argObjIds.size > 0) {
-    const applyEmptyAccWrite = (oid, writeVal, writeKeyVal, protoMut, symMut) => {
+    const applyEmptyAccWrite = (oid, writeVal, writeKeyVal, protoMut, symMut, callableKeyVal) => {
       if (typeof oid === 'string' && oid.startsWith('builtin:')) return false;
       const c = D.overlayGet(state.heap, oid);
       if (!c || c.frozen) return false;
@@ -534,7 +534,9 @@ function handleRecursionCutoff(args) {
           });
           if (keyMayBeNonIdx) {
             const keyMeta = D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB);
-            const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx, valueMayBeCallable(state, writeVal));
+            const ckMeta = (callableKeyVal && callableKeyVal.kind !== D.V.BOTTOM)
+              ? D.coercePropertyKeyForMeta(callableKeyVal, loc, ctx.typeDB) : undefined;
+            const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx, valueMayBeCallable(state, writeVal), ckMeta);
             nc = D.cellPatchMaps(nc, { meta: cwPatch });
           }
         }
@@ -550,7 +552,9 @@ function handleRecursionCutoff(args) {
         if (writeVal) {
           const keyMeta = (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM)
             ? D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB) : null;
-          const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx, valueMayBeCallable(state, writeVal));
+          const ckMeta = (callableKeyVal && callableKeyVal.kind !== D.V.BOTTOM)
+            ? D.coercePropertyKeyForMeta(callableKeyVal, loc, ctx.typeDB) : undefined;
+          const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx, valueMayBeCallable(state, writeVal), ckMeta);
           nc = D.cellPatchMaps(nc, { meta: cwPatch });
         }
         nc = applySymDelta(applyProtoDelta(nc));
@@ -581,7 +585,7 @@ function handleRecursionCutoff(args) {
     };
     if (cutoffNeedsUnderApprox) {
       forEachMutableArgOid((pi, oid) => {
-        if (applyEmptyAccWrite(oid, null, null, null, null)) { rf.cutoffUsedArgObj = true; return false; }
+        if (applyEmptyAccWrite(oid, null, null, null, null, undefined)) { rf.cutoffUsedArgObj = true; return false; }
       });
     } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
       forEachMutableArgOid((pi, oid) => {
@@ -623,22 +627,24 @@ function handleRecursionCutoff(args) {
           matSm = { syms: matSyms, anySymbol: matAnySym };
         }
         if (!seenKinds || !seenKinds.has(normKind)) {
-          applyEmptyAccWrite(oid, recTaint, null, matPm, matSm);
+          applyEmptyAccWrite(oid, recTaint, null, matPm, matSm, undefined);
         } else if ((cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) || matPm || matSm) {
           let matVal = null;
           let wk = null;
+          let cwk = undefined;
           if (cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) {
             const matW = materializeRecSummaryVal(state, cutoffSummary.argWrites.get(pi), cutoffSummary.cells, recChain, reached.labels);
             state = matW.state;
             matVal = matW.value;
             wk = cutoffSummary.argWriteKeys ? cutoffSummary.argWriteKeys.get(pi) : null;
+            cwk = cutoffSummary.argCallableWriteKeys ? cutoffSummary.argCallableWriteKeys.get(pi) : undefined;
           }
-          applyEmptyAccWrite(oid, matVal, wk || null, matPm, matSm);
+          applyEmptyAccWrite(oid, matVal, wk || null, matPm, matSm, cwk);
         }
       });
     } else {
       forEachMutableArgOid((pi, oid) => {
-        applyEmptyAccWrite(oid, recTaint, null, null, null);
+        applyEmptyAccWrite(oid, recTaint, null, null, null, undefined);
       });
     }
   }

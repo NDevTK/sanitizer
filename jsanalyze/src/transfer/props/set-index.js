@@ -50,7 +50,7 @@ function createSetIndex(deps, hooks) {
   // singleton keys (`sk:*`), `computedWrite` / `computedWriteKey`, and untracked
   // alias tracking stay sound across `o[k] = v`, `Object.defineProperty`,
   // `Reflect.set`, and `Object.assign`.
-  function recordDynamicOpaqueWrite(ctx, state, variant, key, val, loc, isSingleDomTarget, defineOwnOnly) {
+  function recordDynamicOpaqueWrite(ctx, state, variant, key, val, loc, isSingleDomTarget, defineOwnOnly, isCtorSelfCopy) {
     if (!variant || (variant.kind !== D.V.OPAQUE && variant.kind !== D.V.BOUND_METHOD) || !val || val.kind === D.V.BOTTOM) return state;
     if (variant.kind === D.V.BOUND_METHOD) {
       if (ctx) {
@@ -179,16 +179,82 @@ function createSetIndex(deps, hooks) {
         !(ctx && ctx.alloc && ctx.alloc.multiSingletonKeyIds.has(key.singletonKeyId)))
         ? key.singletonKeyId : null;
       const dcell = D.overlayGet(cur.heap, writeDomCell);
-      const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(cur, val));
-      if (ctx && ctx.profiler) {
-        profilerRecordComputedWrite(ctx.profiler, 'computedWrite', writeDomCell, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+      let effectiveCwVal = val;
+      let skipDomCw = false;
+      let extraCtorFields = null;
+      let extraCtorMa = null;
+      if (isCtorSelfCopy && globalBuiltinCell && writeDomCell === globalBuiltinCell &&
+          !defineOwnOnly && !(ctx && ctx.opaque.metaMutated)) {
+        const dcellClean = !dcell || (!dcell.getters && !dcell.setters && !D.cellMeta(dcell, 'hasAccessor') &&
+          !dcell.protoUnknown && D.cellProtos(dcell).length === 0);
+        const fpCell = D.overlayGet(cur.heap, 'builtin:Function.prototype');
+        const opCell = D.overlayGet(cur.heap, 'builtin:Object.prototype');
+        const protoClean = (pc, allowObjProto) => !pc || (
+          !pc.getters && !pc.setters && !D.cellMeta(pc, 'hasAccessor') &&
+          !D.cellMeta(pc, 'any') && !D.cellMeta(pc, 'widened') && !D.cellMeta(pc, 'opaqueSource') &&
+          !pc.protoUnknown &&
+          D.cellProtos(pc).every(p => p === null || (allowObjProto && p === 'builtin:Object.prototype'))
+        );
+        if (dcellClean && protoClean(fpCell, true) && protoClean(opCell, false)) {
+          // ECMA-262 §10.1.8 / §10.1.9: `Ctor[k] = Ctor[k]` on a built-in
+          // constructor whose `[[Prototype]]` chain is `Function.prototype ->
+          // Object.prototype -> null` leaves own properties unchanged and for
+          // any non-own key `k` outside concrete prototype properties can only
+          // write values inherited from `Function.prototype` / `Object.prototype`
+          // `computedWrite` (or `undefined`), never `Ctor`'s own properties
+          // (such as `Object.prototype` or `Function`).
+          const selfMayBeUndef = D.disjunctVariants(val).some(vv => {
+            if (!vv || vv.kind === D.V.TOP) return true;
+            if (vv.kind === D.V.CONCRETE) return vv.value === undefined;
+            if (vv.kind === D.V.ONE_OF) return Array.isArray(vv.values) && vv.values.indexOf(undefined) !== -1;
+            if (vv.kind === D.V.OPAQUE) {
+              if (vv.typeNames && vv.typeNames.size > 0) return vv.typeNames.has('Undefined');
+              return !vv.typeName || vv.typeName === 'Undefined';
+            }
+            return false;
+          });
+          let inhCw = selfMayBeUndef ? D.concrete(undefined, undefined, loc) : null;
+          const fpCw = fpCell ? D.cellMeta(fpCell, 'computedWrite') : null;
+          if (fpCw && fpCw.kind !== D.V.BOTTOM) inhCw = inhCw ? D.join(inhCw, fpCw, ctx ? ctx.typeDB : null) : fpCw;
+          const opCw = opCell ? D.cellMeta(opCell, 'computedWrite') : null;
+          if (opCw && opCw.kind !== D.V.BOTTOM) inhCw = inhCw ? D.join(inhCw, opCw, ctx ? ctx.typeDB : null) : opCw;
+          const protoCells = [fpCell, opCell];
+          for (let pci = 0; pci < protoCells.length; pci++) {
+            const pc = protoCells[pci];
+            if (!pc || !pc.fields) continue;
+            for (const fk in pc.fields) {
+              if (!cwKeyCouldMatchProp(key, fk)) continue;
+              if (dcell && dcell.fields && hasOwn(dcell.fields, fk)) continue;
+              const pv = pc.fields[fk];
+              if (!pv || pv.kind === D.V.BOTTOM) continue;
+              if (!extraCtorFields) extraCtorFields = Object.create(null);
+              extraCtorFields[fk] = extraCtorFields[fk] ? D.join(extraCtorFields[fk], pv, ctx ? ctx.typeDB : null) : pv;
+              if (!extraCtorMa) extraCtorMa = new Set(dcell && dcell.maybeAbsentFields ? dcell.maybeAbsentFields : null);
+              extraCtorMa.add(fk);
+            }
+          }
+          if (inhCw) effectiveCwVal = inhCw;
+          else skipDomCw = true;
+        }
       }
-      if (writeSkId && isSingleDomTarget) {
-        cwMetaPatch['sk:' + writeSkId] = val;
+      if (!skipDomCw || extraCtorFields) {
+        const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
+        const cwMetaPatch = !skipDomCw
+          ? buildComputedWriteMetaPatch(dcell, effectiveCwVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(cur, effectiveCwVal))
+          : null;
+        if (cwMetaPatch && ctx && ctx.profiler) {
+          profilerRecordComputedWrite(ctx.profiler, 'computedWrite', writeDomCell, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
+        }
+        if (cwMetaPatch && writeSkId && isSingleDomTarget) {
+          cwMetaPatch['sk:' + writeSkId] = effectiveCwVal;
+        }
+        const baseDomCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: variant.typeName || 'Object', isDomCell: true, origin: loc });
+        const patchMap = {};
+        if (cwMetaPatch) patchMap.meta = cwMetaPatch;
+        if (extraCtorFields) patchMap.fields = extraCtorFields;
+        const extraPatch = extraCtorMa ? { maybeAbsentFields: D.freezeSet(extraCtorMa) } : undefined;
+        cur = replaceHeapCell(cur, writeDomCell, D.cellPatchMaps(baseDomCell, patchMap, extraPatch), false);
       }
-      const baseDomCell = dcell || Object.freeze({ kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: variant.typeName || 'Object', isDomCell: true, origin: loc });
-      cur = replaceHeapCell(cur, writeDomCell, D.cellPatchMaps(baseDomCell, { meta: cwMetaPatch }), false);
       if (isTrackedDomSubtreeCell(writeDomCell) &&
           (cwKeyCouldMatchProp(key, 'innerHTML') || cwKeyCouldMatchProp(key, 'outerHTML'))) {
         cur = domSubtreeClearChild(cur, writeDomCell, loc, ctx);
@@ -514,6 +580,23 @@ function createSetIndex(deps, hooks) {
       }
       return null;
     };
+    const findCorrelatedCtorCopySource = (st, typeName) => {
+      if (!st || !st.dynIdx || !instr || instr.key == null || instr.value == null || !typeName) return false;
+      const kRefCopy = resolveDynRef(ctx, st, instr.key);
+      if (!kRefCopy || !kRefCopy.key) return false;
+      const kSuffix = '\0' + kRefCopy.key;
+      const wantCid = 'ctor:' + typeName;
+      for (const dk in st.dynIdx) {
+        if (!dk.endsWith(kSuffix)) continue;
+        const de = st.dynIdx[dk];
+        if (!de || de.partial || de.specialOnly) continue;
+        if (!Array.isArray(de.sameValRegs) || de.sameValRegs.indexOf(instr.value) === -1) continue;
+        if (Array.isArray(de.coveredObjIds) && de.coveredObjIds.length === 1 && de.coveredObjIds[0] === wantCid) {
+          return true;
+        }
+      }
+      return false;
+    };
     const canAcceptOnForOpaque = (v) => {
       if (!v || v.kind !== D.V.OPAQUE) return false;
       const checkTn = (tn) => {
@@ -604,6 +687,30 @@ function createSetIndex(deps, hooks) {
         const cellId = (v.kind === D.V.OBJECT && v.objId)
           ? v.objId
           : (((v.kind === D.V.CLOSURE || v.boundCall) && v.fnCell) ? v.fnCell : null);
+        if (!defineOwnOnly && !hasProtoKey && cellId === 'builtin:Object.prototype' &&
+            corrSrcIdCache === 'builtin:Object.prototype') {
+          const bpSelfCell = D.overlayGet(cur.heap, cellId);
+          const bpSelfClean = !bpSelfCell || (
+            !bpSelfCell.frozen && !bpSelfCell.nonExtensible &&
+            !(bpSelfCell.nonWritable && bpSelfCell.nonWritable.size > 0) &&
+            !bpSelfCell.setters && !bpSelfCell.getters &&
+            !D.cellMeta(bpSelfCell, 'hasAccessor') &&
+            !bpSelfCell.protoUnknown && D.cellProtos(bpSelfCell).every(p => p === null)
+          );
+          if (bpSelfClean) {
+            const selfMayBeUndef = D.disjunctVariants(val).some(vv => {
+              if (!vv || vv.kind === D.V.TOP) return true;
+              if (vv.kind === D.V.CONCRETE) return vv.value === undefined;
+              if (vv.kind === D.V.ONE_OF) return Array.isArray(vv.values) && vv.values.indexOf(undefined) !== -1;
+              if (vv.kind === D.V.OPAQUE) {
+                if (vv.typeNames && vv.typeNames.size > 0) return vv.typeNames.has('Undefined');
+                return !vv.typeName || vv.typeName === 'Undefined';
+              }
+              return false;
+            });
+            if (!selfMayBeUndef) continue;
+          }
+        }
         if (!defineOwnOnly && !hasProtoKey && cellId && !String(cellId).startsWith('builtin:')) {
           const cell = D.overlayGet(cur.heap, cellId);
           if (!cell || (cell.kind !== 'Proxy' && cell.kind !== 'Array' && cell.kind !== 'URL' &&
@@ -1054,7 +1161,9 @@ function createSetIndex(deps, hooks) {
         if (!keyIsNumeric && variant.typeName) {
           maybeEmitDynamicDomWriteSink(ctx, variant, val, loc, '<dynamic>');
         }
-        return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget);
+        const isCtorSelf = !!(variant.typeName && variant.typeName.startsWith('Global') &&
+          findCorrelatedCtorCopySource(cur, variant.typeName));
+        return recordDynamicOpaqueWrite(ctx, cur, variant, key, val, loc, isSingleDomTarget, defineOwnOnly, isCtorSelf);
       }
       const isFnDynTarget = (variant.kind === D.V.CLOSURE || !!variant.boundCall) && !!variant.fnCell;
       if (variant.kind !== D.V.OBJECT && !isFnDynTarget) return cur;
@@ -1213,19 +1322,34 @@ function createSetIndex(deps, hooks) {
             fk => hasOwn(corrSrcCell.fields, fk) && cell.fields[fk] === corrSrcCell.fields[fk] &&
               !(corrSrcCell.maybeAbsentFields && corrSrcCell.maybeAbsentFields.has(fk))
           )));
-        const skipComputedWrite = (isDirectSelfCopy && keyProvenOwnOfTarget) ||
+        const selfValMayBeUndef = isDirectSelfCopy && D.disjunctVariants(val).some(vv => {
+          if (!vv || vv.kind === D.V.TOP) return true;
+          if (vv.kind === D.V.CONCRETE) return vv.value === undefined;
+          if (vv.kind === D.V.ONE_OF) return Array.isArray(vv.values) && vv.values.indexOf(undefined) !== -1;
+          if (vv.kind === D.V.OPAQUE) {
+            if (vv.typeNames && vv.typeNames.size > 0) return vv.typeNames.has('Undefined');
+            return !vv.typeName || vv.typeName === 'Undefined';
+          }
+          return false;
+        });
+        const isNullProtoSelfCopy = !!(isDirectSelfCopy &&
+          (targetId === 'builtin:Object.prototype' || (cell.nullProto && !cell.protoUnknown)));
+        const skipComputedWrite = (isDirectSelfCopy && (keyProvenOwnOfTarget || (isNullProtoSelfCopy && !selfValMayBeUndef))) ||
           (isRoundTripCopy && !valMayBeUndef && keyProvenOwnOfSrc);
         if (skipComputedWrite) {
           // ECMA-262 §10.1.8 / §10.1.9: on an ordinary object with no
           // accessors/non-writable fields, `obj[k] = obj[k]` (or `obj[k] = sub[k]`
           // where every own property of `sub` equals `obj`'s current snapshot)
-          // for a proven own key `k` cannot alter any existing property or add
-          // a new own property.
+          // for a proven own key `k` — or for any non-`undefined` value read
+          // from a `null`-prototype object (where every non-own read yields
+          // `undefined`) — cannot alter any existing property or add a new own
+          // property.
           if (!defineOwnOnly) {
             cur = applyDynamicProtoSetter(ctx, cur, variant, cell, key, val, loc, isFnDynTarget ? targetId : null);
           }
         } else {
-          const effWriteVal = (isRoundTripCopy && valMayBeUndef) ? D.concrete(undefined, undefined, loc) : val;
+          const effWriteVal = ((isRoundTripCopy && valMayBeUndef) || (isNullProtoSelfCopy && selfValMayBeUndef))
+            ? D.concrete(undefined, undefined, loc) : val;
           let nf = null;
           if (!preserveExistingFields) {
             const writeKeyPat = strPatternOfKey(key);
@@ -1334,7 +1458,7 @@ function createSetIndex(deps, hooks) {
             if (!isTypedArr || taKeyMayBeNonIdx) {
               const prevCw = D.cellMeta(cell, 'computedWrite');
               const keyMetaVal = getKeyMetaVal();
-              const cwWriteVal = preserveExistingFields ? val : effWriteVal;
+              const cwWriteVal = (preserveExistingFields && !isNullProtoSelfCopy) ? val : effWriteVal;
               const cwCorrSrcValid = !!(corrSrcId && corrSrcId !== targetId && corrSrcCell && corrSrcCell.fields &&
                 corrSrcCell.kind !== 'Proxy' && !corrSrcCell.getters && !D.cellMeta(corrSrcCell, 'hasAccessor'));
               const cwCorrSrcProtos = cwCorrSrcValid ? D.cellProtos(corrSrcCell) : null;

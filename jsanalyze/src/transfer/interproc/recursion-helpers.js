@@ -61,14 +61,22 @@ function getDestEqTestedLiterals(fn, destReg) {
         }
       }
     }
+    const useCounts = new Map();
+    const bumpUse = (r) => {
+      if (typeof r === 'string') useCounts.set(r, (useCounts.get(r) || 0) + 1);
+    };
     const ensureEntry = (r) => {
       let e = cache.get(r);
-      if (!e) { e = { lits: new Set(), hasTruthTest: false, hasLooseEq: false }; cache.set(r, e); }
+      if (!e) { e = { lits: new Set(), hasTruthTest: false, hasLooseEq: false, litTargets: null }; cache.set(r, e); }
       return e;
     };
     const markDisq = (r) => {
-      if (typeof r === 'string') disq.add(r);
+      if (typeof r === 'string') {
+        disq.add(r);
+        bumpUse(r);
+      }
     };
+    const eqTests = [];
     for (const [, block] of fn.cfg.blocks) {
       if (!block) continue;
       if (block.instructions) {
@@ -90,14 +98,22 @@ function getDestEqTestedLiterals(fn, destReg) {
               const rConst = constVals.has(ins.right);
               if (rConst && !lConst && typeof ins.left === 'string') {
                 const e = ensureEntry(ins.left);
-                e.lits.add(constVals.get(ins.right));
+                const lit = constVals.get(ins.right);
+                e.lits.add(lit);
                 if (op === '==' || op === '!=') e.hasLooseEq = true;
+                bumpUse(ins.left);
+                bumpUse(ins.right);
+                eqTests.push({ reg: ins.left, lit, eqDest: ins.dest, block, op });
                 continue;
               }
               if (lConst && !rConst && typeof ins.right === 'string') {
                 const e = ensureEntry(ins.right);
-                e.lits.add(constVals.get(ins.left));
+                const lit = constVals.get(ins.left);
+                e.lits.add(lit);
                 if (op === '==' || op === '!=') e.hasLooseEq = true;
+                bumpUse(ins.left);
+                bumpUse(ins.right);
+                eqTests.push({ reg: ins.right, lit, eqDest: ins.dest, block, op });
                 continue;
               }
             }
@@ -108,6 +124,7 @@ function getDestEqTestedLiterals(fn, destReg) {
           if (ins.op === OP.UN_OP) {
             if (ins.operator === '!' && typeof ins.operand === 'string') {
               ensureEntry(ins.operand).hasTruthTest = true;
+              bumpUse(ins.operand);
             } else {
               markDisq(ins.operand);
             }
@@ -195,12 +212,119 @@ function getDestEqTestedLiterals(fn, destReg) {
       if (term) {
         if (term.op === OP.BRANCH && typeof term.cond === 'string') {
           ensureEntry(term.cond).hasTruthTest = true;
+          bumpUse(term.cond);
         } else if ((term.op === OP.RETURN || term.op === OP.THROW) && typeof term.value === 'string') {
           markDisq(term.value);
         }
       }
     }
     for (const r of disq) cache.delete(r);
+    if (eqTests.length >= 2) {
+      const resolveFallthrough = (startId) => {
+        let cur = startId;
+        const seen = new Set();
+        while (cur != null && !seen.has(cur)) {
+          seen.add(cur);
+          const b = fn.cfg.blocks.get(cur);
+          if (!b || (b.instructions && b.instructions.length > 0)) break;
+          if (!b.terminator || b.terminator.op !== OP.JUMP || b.terminator.target == null) break;
+          cur = b.terminator.target;
+        }
+        return cur;
+      };
+      const isPureEqDispatchBlock = (blk, reg) => {
+        if (!blk || !blk.terminator || blk.terminator.op !== OP.BRANCH) return false;
+        const ins = blk.instructions || [];
+        for (let ii = 0; ii < ins.length; ii++) {
+          const ci = ins[ii];
+          if (!ci) continue;
+          if (ci.op === OP.CONST) continue;
+          if (ci.op === OP.BIN_OP && ci.operator === '===' && (ci.left === reg || ci.right === reg)) continue;
+          return false;
+        }
+        return true;
+      };
+      const byReg = new Map();
+      for (let ti = 0; ti < eqTests.length; ti++) {
+        const t = eqTests[ti];
+        const e = cache.get(t.reg);
+        if (!e || e.hasLooseEq) continue;
+        let arr = byReg.get(t.reg);
+        if (!arr) { arr = []; byReg.set(t.reg, arr); }
+        arr.push(t);
+      }
+      for (const [reg, tests] of byReg) {
+        if (tests.length < 2) continue;
+        const e = cache.get(reg);
+        const litToTest = new Map();
+        let dupLit = null;
+        for (let ti = 0; ti < tests.length; ti++) {
+          const t = tests[ti];
+          if (t.op !== '===' || !t.eqDest || useCounts.get(t.eqDest) !== 1 ||
+              !t.block || !t.block.terminator || t.block.terminator.op !== OP.BRANCH ||
+              t.block.terminator.cond !== t.eqDest) {
+            if (!dupLit) dupLit = new Set();
+            dupLit.add(t.lit);
+            continue;
+          }
+          if (litToTest.has(t.lit)) {
+            if (!dupLit) dupLit = new Set();
+            dupLit.add(t.lit);
+            continue;
+          }
+          const effTarget = resolveFallthrough(t.block.terminator.trueTarget);
+          const targetBlk = effTarget != null ? fn.cfg.blocks.get(effTarget) : null;
+          if (!targetBlk || (targetBlk.instructions && targetBlk.instructions.length > 0 && targetBlk.instructions[0].op === OP.PHI)) {
+            continue;
+          }
+          litToTest.set(t.lit, { effTarget, block: t.block });
+        }
+        if (dupLit) {
+          for (const dl of dupLit) litToTest.delete(dl);
+        }
+        const byTarget = new Map();
+        for (const [lit, info] of litToTest) {
+          let grp = byTarget.get(info.effTarget);
+          if (!grp) { grp = []; byTarget.set(info.effTarget, grp); }
+          grp.push({ lit, block: info.block });
+        }
+        for (const [effTarget, grp] of byTarget) {
+          if (grp.length < 2) continue;
+          // Verify all grouped tests lie on a pure strict-equality dispatch chain
+          // (no side-effecting case expressions between them).
+          const grpBlocks = new Set(grp.map(g => g.block.id));
+          let chainOk = false;
+          for (let gi = 0; gi < grp.length; gi++) {
+            let cur = grp[gi].block;
+            let matched = 0;
+            const visited = new Set();
+            let pureChain = true;
+            while (cur && !visited.has(cur.id)) {
+              visited.add(cur.id);
+              if (grpBlocks.has(cur.id)) {
+                matched++;
+                if (matched === grp.length) break;
+              }
+              if (matched > 0 && cur !== grp[gi].block && !isPureEqDispatchBlock(cur, reg)) {
+                pureChain = false;
+                break;
+              }
+              const ft = cur.terminator && cur.terminator.op === OP.BRANCH ? cur.terminator.falseTarget : null;
+              cur = ft != null ? fn.cfg.blocks.get(ft) : null;
+            }
+            if (pureChain && matched === grp.length) {
+              chainOk = true;
+              break;
+            }
+          }
+          if (!chainOk) continue;
+          if (!e.litTargets) e.litTargets = new Map();
+          for (let gi = 0; gi < grp.length; gi++) {
+            e.litTargets.set(grp[gi].lit, effTarget);
+          }
+        }
+      }
+    }
     fn._destEqLitMap = cache;
   }
   const entry = cache.get(destReg);
@@ -221,6 +345,11 @@ function coalesceSplitsForCaller(splits, callerFn, destReg, preCallHeap, typeDB)
     }
     return false;
   };
+  const sharedTargetOf = (primVal) => {
+    if (!spec.litTargets) return null;
+    const t = spec.litTargets.get(primVal);
+    return t !== undefined ? t : null;
+  };
   const out = [];
   const otherBuckets = new Map();
   let mergedAny = false;
@@ -228,7 +357,7 @@ function coalesceSplitsForCaller(splits, callerFn, destReg, preCallHeap, typeDB)
     const sp = splits[i];
     const vs = sp && sp.state;
     const vv = sp && sp.value;
-    let canMergeOther = false;
+    let bucketKind = null;
     let truthTag = '*';
     const sameHeap = !!vs && (
       vs.heap === preCallHeap ||
@@ -241,35 +370,62 @@ function coalesceSplitsForCaller(splits, callerFn, destReg, preCallHeap, typeDB)
       if (vv.kind === D.V.CONCRETE &&
           (vv.value === null || (typeof vv.value !== 'object' && typeof vv.value !== 'function'))) {
         if (!matchesTestedLit(vv.value)) {
-          canMergeOther = true;
+          bucketKind = 'O';
           if (spec.hasTruthTest) truthTag = Boolean(vv.value) ? 'T' : 'F';
+        } else {
+          const st = sharedTargetOf(vv.value);
+          if (st !== null) {
+            bucketKind = 'T:' + st;
+            if (spec.hasTruthTest) truthTag = Boolean(vv.value) ? 'T' : 'F';
+          }
         }
       } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
         let allUnmatched = true;
+        let commonTarget = undefined;
         let sharedTruth = null;
+        let truthOk = true;
         for (let vi = 0; vi < vv.values.length; vi++) {
           const x = vv.values[vi];
-          if ((x !== null && (typeof x === 'object' || typeof x === 'function')) || matchesTestedLit(x)) {
+          if (x !== null && (typeof x === 'object' || typeof x === 'function')) {
             allUnmatched = false;
+            commonTarget = null;
             break;
+          }
+          if (matchesTestedLit(x)) {
+            allUnmatched = false;
+            const st = sharedTargetOf(x);
+            if (st === null) {
+              commonTarget = null;
+            } else if (commonTarget === undefined) {
+              commonTarget = st;
+            } else if (commonTarget !== st) {
+              commonTarget = null;
+            }
+          } else {
+            commonTarget = null;
           }
           if (spec.hasTruthTest) {
             const bt = Boolean(x);
             if (sharedTruth === null) sharedTruth = bt;
-            else if (sharedTruth !== bt) { allUnmatched = false; break; }
+            else if (sharedTruth !== bt) { truthOk = false; break; }
           }
         }
-        if (allUnmatched) {
-          canMergeOther = true;
-          if (spec.hasTruthTest) truthTag = sharedTruth ? 'T' : 'F';
+        if (truthOk) {
+          if (allUnmatched) {
+            bucketKind = 'O';
+            if (spec.hasTruthTest) truthTag = sharedTruth ? 'T' : 'F';
+          } else if (commonTarget != null) {
+            bucketKind = 'T:' + commonTarget;
+            if (spec.hasTruthTest) truthTag = sharedTruth ? 'T' : 'F';
+          }
         }
       }
     }
-    if (!canMergeOther) {
+    if (!bucketKind) {
       out.push(sp);
       continue;
     }
-    const bKey = truthTag + '\x01' + (D.mayThrow(vs) ? 'MT' : 'NT');
+    const bKey = bucketKind + '\x01' + truthTag + '\x01' + (D.mayThrow(vs) ? 'MT' : 'NT');
     const prevIdx = otherBuckets.get(bKey);
     if (prevIdx !== undefined) {
       mergedAny = true;

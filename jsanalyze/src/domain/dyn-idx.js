@@ -6,7 +6,7 @@
 'use strict';
 
 const { overlayGet, overlayGetRaw, noteAuxMetaRead, AUX_META_HAS_NON_WRITABLE } = require('./hamt.js');
-const { V } = require('./product.js');
+const { V, freezeSet, JSON_CALLABLE_KIND } = require('./product.js');
 const { cellMeta, cellProtos } = require('./heap.js');
 const {
   bottom,
@@ -15,9 +15,14 @@ const {
   objectRef,
   interval,
   disjunctVariants,
+  withTypeNames,
 } = require('./value-core.js');
 const { leq } = require('./value-order.js');
 const { join, joinMany } = require('./value.js');
+
+const NON_CALLABLE_JSON_OR_PROTO_TYPES = freezeSet(new Set([
+  'Object', 'Array', 'String', 'Number', 'Boolean', 'null', 'undefined',
+]));
 
 // `dynIdx` coverage id standing for every JSON-decoded opaque Object/Array
 // receiver (see `dynIdxKeyAndMeta` / `dropOpaqueDynIdx`).
@@ -422,12 +427,25 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
   //    objects retain precise computed-index refinements.
   const ovs = disjunctVariants(objVal);
   if (ovs.length === 0) return null;
+  const isWriteJsonOrProtoObjType = (v) => {
+    if (!v || v.kind !== V.OPAQUE || !v.jsonOrProto || v.jsonDecoded || v.domCell) return false;
+    if (v.typeNames && v.typeNames.size > 1) {
+      let hasObjOrArr = false;
+      for (const tn of v.typeNames) {
+        if (tn === 'Object' || tn === 'Array') { hasObjOrArr = true; continue; }
+        if (tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined') continue;
+        return false;
+      }
+      return hasObjOrArr;
+    }
+    return v.typeName === 'Object' || v.typeName === 'Array';
+  };
   let hasUncoverableWriteJsonOrProto = false;
   if (forWrite) {
     for (let oi = 0; oi < ovs.length; oi++) {
       const wv = ovs[oi];
       if (wv && wv.kind === V.OPAQUE && wv.jsonOrProto && !wv.jsonDecoded && !wv.domCell &&
-          !((wv.typeName === 'Object' || wv.typeName === 'Array') && !(wv.typeNames && wv.typeNames.size > 1))) {
+          !isWriteJsonOrProtoObjType(wv)) {
         hasUncoverableWriteJsonOrProto = true;
         break;
       }
@@ -698,19 +716,21 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
     // except `Array.length` and `String.prototype.length === 0`).
     const isJsonCoveredType = (v, allowFn) => {
       if (v.typeNames && v.typeNames.size > 1) {
+        let hasNonNullish = false;
         for (const tn of v.typeNames) {
+          if (tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined') continue;
           if (tn !== 'Object' && tn !== 'Array' && !(allowFn && tn === 'Function')) return false;
+          hasNonNullish = true;
         }
-        return true;
+        return hasNonNullish;
       }
       return !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
         (allowFn && v.typeName === 'Function');
     };
     const isWriteJsonOrProtoObj = !!(
-      forWrite && !defineOwnOnly && ov.jsonOrProto && !ov.jsonDecoded &&
+      forWrite && !defineOwnOnly &&
       !hasUncoverableWriteJsonOrProto && !keyMayBeProto &&
-      (ov.typeName === 'Object' || ov.typeName === 'Array') &&
-      !(ov.typeNames && ov.typeNames.size > 1) &&
+      isWriteJsonOrProtoObjType(ov) &&
       !(ctx && (ctx.opaque.jsonOrProtoMutated || ctx.opaque.integrityMutated))
     );
     if (ov.kind === V.OPAQUE && (ov.jsonDecoded || (!forWrite && ov.jsonOrProto) || isWriteJsonOrProtoObj) &&
@@ -794,8 +814,8 @@ function dynIdxKeyAndMeta(ctx, state, objVal, keyVal, objRef, keyRef, forWrite, 
         if (forWrite && !defineOwnOnly && extraProtoObjIds.indexOf('@opaqueWrite') === -1) {
           extraProtoObjIds.push('@opaqueWrite');
         }
-        if (!ov.notArray && (!(ov.typeNames && ov.typeNames.size > 1) || ov.typeNames.has('Array'))) hasArray = true;
-        if (isWriteJsonOrProtoObj && ov.typeName === 'Object' &&
+        if (!ov.notArray && (!(ov.typeNames && ov.typeNames.size > 1) || ov.typeNames.has('Array') || ov.typeNames.has('Object'))) hasArray = true;
+        if (isWriteJsonOrProtoObj && (ov.typeName === 'Object' || (ov.typeNames && ov.typeNames.has('Object'))) &&
             !(ov.noStringProto && !(ctx && ctx.opaque.jsonOrProtoExoticWritten))) {
           hasStringProto = true;
         }
@@ -1155,8 +1175,66 @@ function collectOwnObjectValues(state, objVal, db, ctx, keyVal) {
         ctx && !ctx.opaque.metaMutated &&
         (!ctx.opaque.jsonPropMutated || !ctx.opaque.jsonOrProtoMutated)) {
       let jv = opaque(ov.assumptionIds || [], null, ov.provenance, ov.labels);
-      jv = Object.freeze(Object.assign({}, jv, !ctx.opaque.jsonPropMutated ? { jsonDecoded: true } : { jsonOrProto: true }));
-      collected.push(jv);
+      const isPureJson = !ctx.opaque.jsonPropMutated;
+      const markNsp = !isPureJson && !ctx.opaque.jsonOrProtoExoticWritten;
+      jv = Object.freeze(Object.assign({}, jv, isPureJson
+        ? { jsonDecoded: true }
+        : (markNsp ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true })));
+      if (jv.jsonOrProto) {
+        let cMask = 0;
+        if (ctx.opaque.jsonPropCallableWritten) {
+          const ck = ctx.opaque.jsonPropCallableKeys;
+          let mayMatch = true;
+          if (allowedKeys && ck) {
+            mayMatch = false;
+            for (let ki = 0; ki < allowedKeys.length; ki++) {
+              const ak = allowedKeys[ki];
+              if (ck.all ? !(ck.excluded && ck.excluded.has(ak))
+                : ((ck.exact && ck.exact.has(ak)) || (ck.numeric && /^(?:0|[1-9]\d*)$/.test(ak)))) {
+                mayMatch = true;
+                break;
+              }
+            }
+          }
+          if (mayMatch) {
+            cMask = (ck && typeof ck.kinds === 'number') ? ck.kinds : JSON_CALLABLE_KIND.ALL;
+          }
+        }
+        if (cMask === 0) {
+          collected.push(withTypeNames(jv, NON_CALLABLE_JSON_OR_PROTO_TYPES));
+        } else if ((cMask & JSON_CALLABLE_KIND.Other) === 0) {
+          const ckSp = ctx.opaque.jsonPropCallableKeys;
+          const onlySp = (ckSp && !ckSp.all && !ckSp.numeric && ckSp.exact && ckSp.exact.size === 1)
+            ? ckSp.exact.values().next().value
+            : null;
+          const impSp = (onlySp === 'constructor' || onlySp === '__proto__' || onlySp === 'prototype') ? onlySp : null;
+          collected.push(withTypeNames(jv, NON_CALLABLE_JSON_OR_PROTO_TYPES));
+          const ctorBits = [
+            [JSON_CALLABLE_KIND.Object, 'GlobalObjectCtor'],
+            [JSON_CALLABLE_KIND.Array, 'GlobalArrayCtor'],
+            [JSON_CALLABLE_KIND.Function, 'GlobalFunctionCtor'],
+            [JSON_CALLABLE_KIND.String, 'GlobalStringCtor'],
+            [JSON_CALLABLE_KIND.Number, 'GlobalNumber'],
+            [JSON_CALLABLE_KIND.Boolean, 'GlobalBoolean'],
+          ];
+          for (let ci = 0; ci < ctorBits.length; ci++) {
+            if ((cMask & ctorBits[ci][0]) !== 0) {
+              let cv = opaque(ov.assumptionIds || [], ctorBits[ci][1], ov.provenance, ov.labels);
+              if (impSp) cv = Object.freeze(Object.assign({}, cv, { implicitProtoKey: impSp }));
+              collected.push(cv);
+            }
+          }
+          if ((cMask & JSON_CALLABLE_KIND.Method) !== 0) {
+            collected.push(Object.freeze(Object.assign({}, jv, impSp
+              ? { typeName: 'Function', implicitProtoKey: impSp }
+              : { typeName: 'Function' })));
+          }
+        } else {
+          collected.push(jv);
+        }
+      } else {
+        collected.push(jv);
+      }
       continue;
     }
     if (ov.kind !== V.OBJECT || !ov.objId || String(ov.objId).startsWith('builtin:')) return null;
@@ -2325,13 +2403,19 @@ function pruneDeadDynIdx(dynIdx, liveRegs, paramRegs, blockRel, stateRegs) {
     if (!keep) {
       if ((!e.partial || e.specialOnly) && liveSameCount >= 2) {
         keep = true;
-      } else if (!e.partial && !e.specialOnly && paramSameCount > 0) {
+      } else if (!e.partial && !e.specialOnly && Array.isArray(e.coveredObjIds) && e.coveredObjIds.length === 1 &&
+          (paramSameCount > 0 || (liveSameCount >= 1 && (hasCorrValSameReg || hasCallArgSameReg || hasPhiSrcSameReg)))) {
         const sep = dk.indexOf('\0');
         if (sep !== -1) {
           const kp = dk.slice(sep + 1);
-          const keyRebindable = kp.startsWith('c:') || kp.startsWith('p:') ||
-            kp.startsWith('rp:') || (kp.startsWith('r:') && !!(paramRegs && paramRegs.has(kp.slice(2))));
-          if (keyRebindable && Array.isArray(e.coveredObjIds) && e.coveredObjIds.length === 1) {
+          const keyLiveOrRebindable = kp.startsWith('c:') || kp.startsWith('p:') ||
+            kp.startsWith('rp:') ||
+            (kp.startsWith('r:') && (
+              (paramSameCount > 0 && !!(paramRegs && paramRegs.has(kp.slice(2)))) ||
+              (liveSameCount >= 1 && (hasCorrValSameReg || hasCallArgSameReg || hasPhiSrcSameReg) &&
+                !!(liveRegs && liveRegs.has(kp.slice(2))))
+            ));
+          if (keyLiveOrRebindable) {
             keep = true;
           }
         }

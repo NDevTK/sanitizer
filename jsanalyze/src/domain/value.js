@@ -2932,6 +2932,19 @@ function widen(a, b, db, _memo, thresholds) {
       }
       if (plainTypedIdx.length >= 2) {
         const dropped = new Set();
+        const isNonObjFoldBlocked = (sub, sup) => {
+          if (sup.typeName !== 'Object') return false;
+          // Primitives are not JS `Object` instances; folding them into `Object`
+          // corrupts `typeof`. Folding a non-JSON subtype (e.g. `NodeBuffer`) into
+          // a `jsonDecoded`/`jsonOrProto` `Object` drops the closure flag and
+          // widens a non-callable value into a callable arbitrary `Object`.
+          if (sub.typeName === 'String' || sub.typeName === 'Number' ||
+              sub.typeName === 'Boolean' || sub.typeName === 'Symbol' ||
+              sub.typeName === 'BigInt') return true;
+          if ((sup.jsonDecoded && !sub.jsonDecoded) ||
+              (sup.jsonOrProto && !sub.jsonOrProto && !sub.jsonDecoded)) return true;
+          return false;
+        };
         // 1. Fold direct subtypes into an already-present supertype.
         for (let ii = 0; ii < plainTypedIdx.length; ii++) {
           const i = plainTypedIdx[ii];
@@ -2943,6 +2956,7 @@ function widen(a, b, db, _memo, thresholds) {
             if (dropped.has(j)) continue;
             const vj = otherClos[j];
             if (vi.typeName !== vj.typeName &&
+                !isNonObjFoldBlocked(vi, vj) &&
                 typeChainIncludes(db, vi.typeName, vj.typeName) &&
                 labelsLeq(vi, vj)) {
               const facets = mergeProductFacets(vi, vj, 'widen', db, widenRec);
@@ -2954,7 +2968,9 @@ function widen(a, b, db, _memo, thresholds) {
           }
         }
         // 2. Collapse 3+ distinct growing subtypes to their TypeDB LUB while
-        //    preserving every concrete subtype in covariant `typeNames`.
+        //    preserving every concrete subtype in covariant `typeNames` (never
+        //    widening unrelated primitives/non-callable types all the way to
+        //    root `Object`, which would lose `typeof` and non-callability).
         const alive = plainTypedIdx.filter(i => !dropped.has(i));
         const distinctTypes = new Set(alive.map(i => otherClos[i].typeName));
         if (distinctTypes.size >= 3) {
@@ -2972,7 +2988,7 @@ function widen(a, b, db, _memo, thresholds) {
             for (let k = 1; k < alive.length && lub; k++) {
               lub = typeLUB(db, lub, otherClos[alive[k]].typeName);
             }
-            if (lub) {
+            if (lub && lub !== 'Object') {
               let acc = otherClos[alive[0]];
               for (let k = 1; k < alive.length; k++) {
                 const vk = otherClos[alive[k]];
@@ -3223,9 +3239,18 @@ function widen(a, b, db, _memo, thresholds) {
       !a.rejectionValue && !b.rejectionValue && !a.entityId && !b.entityId &&
       !a.boundCall && !b.boundCall) {
     let superType = null;
-    if (typeChainIncludes(db, a.typeName, b.typeName)) superType = b.typeName;
-    else if (typeChainIncludes(db, b.typeName, a.typeName)) superType = a.typeName;
-    if (superType) {
+    let subVal = null;
+    let supVal = null;
+    if (typeChainIncludes(db, a.typeName, b.typeName)) { superType = b.typeName; subVal = a; supVal = b; }
+    else if (typeChainIncludes(db, b.typeName, a.typeName)) { superType = a.typeName; subVal = b; supVal = a; }
+    const blockedObjFold = superType === 'Object' && (
+      subVal.typeName === 'String' || subVal.typeName === 'Number' ||
+      subVal.typeName === 'Boolean' || subVal.typeName === 'Symbol' ||
+      subVal.typeName === 'BigInt' ||
+      (supVal.jsonDecoded && !subVal.jsonDecoded) ||
+      (supVal.jsonOrProto && !subVal.jsonOrProto && !subVal.jsonDecoded)
+    );
+    if (superType && !blockedObjFold) {
       const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
       const base = opaque(facets.assumptionIds || [], superType, facets.provenance, facets.labels);
       return attachProductFacets(base, facets);

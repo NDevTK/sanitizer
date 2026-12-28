@@ -757,6 +757,57 @@ function createBuiltinDispatch(deps, hooks) {
         return { state, value: D.opaque([], 'Boolean', loc) };
       }
     }
+    // ECMA-262 §20.1.3.5 (`Object.prototype.toLocaleString`):
+    // returns `Invoke(this, "toString")`. Throws `TypeError` on `null`/`undefined`.
+    if (effCallee.ownerType === 'Object' && effCallee.methodName === 'toLocaleString' && effThis) {
+      const recv = unwrapPromiseValue(effThis);
+      const rVars = D.disjunctVariants(recv);
+      const nonNullVars = [];
+      let mayThrowLs = false;
+      for (let ri = 0; ri < rVars.length; ri++) {
+        const rv = rVars[ri];
+        if (!rv || rv.kind === D.V.BOTTOM) continue;
+        if (rv.kind === D.V.CONCRETE && (rv.value === null || rv.value === undefined)) {
+          mayThrowLs = true;
+          continue;
+        }
+        nonNullVars.push(rv);
+      }
+      if (nonNullVars.length === 0) {
+        return { state: markMayThrow(state), value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const nextSt = mayThrowLs ? markMayThrow(state) : state;
+      let toStrCallee = null;
+      for (let ri = 0; ri < nonNullVars.length; ri++) {
+        const tsV = propLookupForVariant(ctx, nextSt, nonNullVars[ri], { propName: 'toString' }, loc);
+        if (tsV && tsV.kind !== D.V.BOTTOM) {
+          toStrCallee = toStrCallee ? D.join(toStrCallee, tsV, ctx.typeDB) : tsV;
+        }
+      }
+      if (!toStrCallee || toStrCallee.kind === D.V.BOTTOM) {
+        return { state: markMayThrow(nextSt), value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      const cVars = D.disjunctVariants(toStrCallee);
+      const keptCallees = [];
+      let droppedSelf = false;
+      for (let ci = 0; ci < cVars.length; ci++) {
+        const cv = cVars[ci];
+        if (!cv || cv.kind === D.V.BOTTOM) continue;
+        if (cv.kind === D.V.BOUND_METHOD && cv.ownerType === 'Object' && cv.methodName === 'toLocaleString') {
+          // Direct `toLocaleString -> toLocaleString` cycle diverges with `RangeError`.
+          droppedSelf = true;
+          continue;
+        }
+        keptCallees.push(cv);
+      }
+      const stForCall = droppedSelf ? markMayThrow(nextSt) : nextSt;
+      if (keptCallees.length === 0) {
+        return { state: stForCall, value: D.bottom(), threw: true, thrownValue: D.opaque([], 'RangeError', loc) };
+      }
+      const effToStr = keptCallees.length === 1 ? keptCallees[0] : D.joinMany(keptCallees, ctx.typeDB);
+      const effRecv = nonNullVars.length === 1 ? nonNullVars[0] : D.joinMany(nonNullVars, ctx.typeDB);
+      return invokeCalleeValue(ctx, stForCall, instr, effToStr, effRecv, [], loc);
+    }
     // Any other detached prototype method (`Array.prototype.slice.call(x)`,
     // `String.prototype.trim.call(s)`, `Number.prototype.toFixed.call(n, 2)`,
     // `Function.prototype.bind.call(fn, thisArg)`):

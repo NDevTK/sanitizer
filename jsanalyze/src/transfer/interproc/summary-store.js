@@ -328,6 +328,9 @@ function collectLabelsInRecSummary(sum, outSet) {
   if (sum.argWriteKeys) {
     for (const [, kv] of sum.argWriteKeys) if (kv) roots.push(kv);
   }
+  if (sum.argCallableWriteKeys) {
+    for (const [, kv] of sum.argCallableWriteKeys) if (kv) roots.push(kv);
+  }
   if (sum.argProtoMutated) {
     for (const [, pm] of sum.argProtoMutated) {
       if (pm && pm.protoOpaque) roots.push(pm.protoOpaque);

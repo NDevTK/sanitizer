@@ -794,8 +794,8 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       if (syncHo) return syncHo;
     }
     // --- 4b1b. Object.prototype.propertyIsEnumerable (`obj.propertyIsEnumerable(k)`) ---
-    if (m === 'propertyIsEnumerable' && effectiveArgs.length >= 1) {
-      const keyArg = unwrapPromiseValue(effectiveArgs[0]);
+    if (m === 'propertyIsEnumerable') {
+      const keyArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
       if (tv && tv.kind === D.V.OBJECT && tv.objId) {
         const pc = D.overlayGet(state.heap, tv.objId);
         if (pc && pc.kind === 'Proxy') {
@@ -1025,9 +1025,27 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       return finishIsProto();
     }
     // --- 4b2. Annex B Object.prototype.__defineGetter__ / __defineSetter__ ---
-    if ((m === '__defineGetter__' || m === '__defineSetter__') && effectiveArgs.length >= 2) {
-      const keyVal = unwrapPromiseValue(effectiveArgs[0]);
-      const fnVal = unwrapPromiseValue(effectiveArgs[1]);
+    if (m === '__defineGetter__' || m === '__defineSetter__') {
+      const keyVal = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      const rawFnVal = effectiveArgs.length >= 2 ? unwrapPromiseValue(effectiveArgs[1]) : D.concrete(undefined, undefined, loc);
+      // Annex B §B.2.2.2/.3 step 2: If IsCallable(getter/setter) is false, throw TypeError.
+      const fnVars = D.disjunctVariants(rawFnVal);
+      const callableFnVars = [];
+      let nonCallFn = fnVars.length === 0;
+      for (let fi = 0; fi < fnVars.length; fi++) {
+        const fv = fnVars[fi];
+        if (!fv || fv.kind === D.V.BOTTOM) continue;
+        if (!valueMayBeCallable(state, fv)) {
+          nonCallFn = true;
+          continue;
+        }
+        callableFnVars.push(fv);
+      }
+      if (callableFnVars.length === 0) {
+        return { state: markMayThrow(state), value: D.bottom(), threw: true, thrownValue: D.opaque([], 'TypeError', loc) };
+      }
+      if (nonCallFn) state = markMayThrow(state);
+      const fnVal = callableFnVars.length === 1 ? callableFnVars[0] : D.joinMany(callableFnVars, ctx.typeDB);
       const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
       const keyCands = isSymKey ? [keyVal.symbolName || 'any'] : extractStringCandidates(keyVal);
       const tVars = D.disjunctVariants(tv);
@@ -1082,8 +1100,8 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
       return { state, value: D.concrete(undefined, undefined, loc) };
     }
     // --- 4b3. Annex B Object.prototype.__lookupGetter__ / __lookupSetter__ ---
-    if ((m === '__lookupGetter__' || m === '__lookupSetter__') && effectiveArgs.length >= 1) {
-      const keyVal = unwrapPromiseValue(effectiveArgs[0]);
+    if (m === '__lookupGetter__' || m === '__lookupSetter__') {
+      const keyVal = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
       const isSymKey = !!(keyVal && keyVal.kind === D.V.OPAQUE && keyVal.typeName === 'Symbol');
       const keyCands = isSymKey ? [keyVal.symbolName || 'any'] : extractStringCandidates(keyVal);
       const accMap = m === '__lookupGetter__'

@@ -543,27 +543,37 @@ function scanCellCallableProps(ctx, rawState, cur, loc) {
   if (!ctx || !cur) return;
   if (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated) return;
   if (ctx.opaque.jsonPropCallableKeys && ctx.opaque.jsonPropCallableKeys.all &&
-      !ctx.opaque.jsonPropCallableKeys.excluded) {
+      !ctx.opaque.jsonPropCallableKeys.excluded &&
+      (ctx.opaque.jsonPropCallableKeys.kinds || JSON_CALLABLE_KIND.ALL) === JSON_CALLABLE_KIND.ALL) {
     return;
   }
   if (cur.fields) {
     for (const fk in cur.fields) {
-      if (valueMayBeCallable(rawState, cur.fields[fk])) {
-        recordJsonPropCallableKeys(ctx, D.concrete(fk, 'string', loc));
+      const km = callableKindsMask(rawState, cur.fields[fk]);
+      if (km !== 0) {
+        recordJsonPropCallableKeys(ctx, D.concrete(fk, 'string', loc), km);
       }
     }
   }
   const cAny = D.cellMeta(cur, 'any');
-  if (cAny && valueMayBeCallable(rawState, cAny)) {
-    mergeJsonPropCallableKeysIntoCtx(ctx, cur.kind === 'Array' ? NUMERIC_ONLY_CALLABLE_KEYS : ALL_CALLABLE_KEYS);
+  if (cAny) {
+    const am = callableKindsMask(rawState, cAny);
+    if (am !== 0) {
+      mergeJsonPropCallableKeysIntoCtx(ctx, cur.kind === 'Array'
+        ? Object.freeze({ all: false, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null, kinds: am })
+        : Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null, kinds: am }));
+    }
   }
   const cCw = D.cellMeta(cur, 'computedWrite');
-  if (cCw && valueMayBeCallable(rawState, cCw)) {
-    if (D.cellMeta(cur, 'cwCallableTracked')) {
-      const cCk = D.cellMeta(cur, 'cwCallableKey');
-      if (cCk && cCk.kind !== D.V.BOTTOM) recordJsonPropCallableKeys(ctx, cCk);
-    } else {
-      recordJsonPropCallableKeys(ctx, D.cellMeta(cur, 'computedWriteKey') || null);
+  if (cCw) {
+    const cm = callableKindsMask(rawState, cCw);
+    if (cm !== 0) {
+      if (D.cellMeta(cur, 'cwCallableTracked')) {
+        const cCk = D.cellMeta(cur, 'cwCallableKey');
+        if (cCk && cCk.kind !== D.V.BOTTOM) recordJsonPropCallableKeys(ctx, cCk, cm);
+      } else {
+        recordJsonPropCallableKeys(ctx, D.cellMeta(cur, 'computedWriteKey') || null, cm);
+      }
     }
   }
 }
@@ -944,46 +954,64 @@ function nextJsonDepthForRead(ctx, state, obj, isStrictOwn) {
   return D.mkJsonDepth(nextLo, nextHi);
 }
 
-function valueMayBeCallable(state, val) {
-  if (!val || val.kind === D.V.BOTTOM) return false;
+const JSON_CALLABLE_KIND = D.JSON_CALLABLE_KIND;
+
+function callableKindsMask(state, val) {
+  if (!val || val.kind === D.V.BOTTOM) return 0;
+  let mask = 0;
   const vs = D.disjunctVariants(val);
   for (let i = 0; i < vs.length; i++) {
     const v = vs[i];
     if (!v || v.kind === D.V.BOTTOM) continue;
     if (v.kind === D.V.CONCRETE) {
-      if (typeof v.value === 'function') return true;
+      if (typeof v.value === 'function') return JSON_CALLABLE_KIND.ALL;
       continue;
     }
     if (v.kind === D.V.ONE_OF) {
-      if (Array.isArray(v.values) && v.values.some(x => typeof x === 'function')) return true;
+      if (Array.isArray(v.values) && v.values.some(x => typeof x === 'function')) return JSON_CALLABLE_KIND.ALL;
       continue;
     }
     if (v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN || v.kind === D.V.KEY_LIST) continue;
-    if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall || v.kind === D.V.TOP) return true;
+    if (v.kind === D.V.BOUND_METHOD || v.boundCall) {
+      mask |= JSON_CALLABLE_KIND.Method;
+      continue;
+    }
+    if (v.kind === D.V.CLOSURE || v.kind === D.V.TOP) return JSON_CALLABLE_KIND.ALL;
     if (v.kind === D.V.OPAQUE) {
       if (v.jsonDecoded) continue;
       const tns = (v.typeName || (v.typeNames && v.typeNames.size > 0)) ? D.allTypeNames(v) : null;
       if (tns && tns.size > 0) {
-        let allNonCallable = true;
         for (const tn of tns) {
           if (tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'BigInt' ||
               tn === 'Symbol' || tn === 'Array' || tn === 'RegExp' || tn === 'Date' ||
               tn === 'Map' || tn === 'Set' || tn === 'WeakMap' || tn === 'WeakSet' ||
               tn === 'Promise' || tn === 'ArrayBuffer' || tn === 'DataView' ||
+              tn === 'NodeBuffer' || tn === 'TypedArray' || tn === 'Blob' || tn === 'DOMException' ||
+              tn === 'Int8Array' || tn === 'Uint8Array' || tn === 'Uint8ClampedArray' ||
+              tn === 'Int16Array' || tn === 'Uint16Array' || tn === 'Int32Array' || tn === 'Uint32Array' ||
+              tn === 'Float32Array' || tn === 'Float64Array' || tn === 'BigInt64Array' || tn === 'BigUint64Array' ||
               tn === 'Error' || tn === 'null' || tn === 'undefined' ||
               (v.jsonOrProto && tn === 'Object')) continue;
-          allNonCallable = false;
-          break;
+          if (tn === 'GlobalObjectCtor') { mask |= JSON_CALLABLE_KIND.Object; continue; }
+          if (tn === 'GlobalArrayCtor') { mask |= JSON_CALLABLE_KIND.Array; continue; }
+          if (tn === 'GlobalFunctionCtor') { mask |= JSON_CALLABLE_KIND.Function; continue; }
+          if (tn === 'GlobalStringCtor') { mask |= JSON_CALLABLE_KIND.String; continue; }
+          if (tn === 'GlobalNumber') { mask |= JSON_CALLABLE_KIND.Number; continue; }
+          if (tn === 'GlobalBoolean') { mask |= JSON_CALLABLE_KIND.Boolean; continue; }
+          if (tn === 'Function' && v.jsonOrProto) { mask |= JSON_CALLABLE_KIND.Method; continue; }
+          return JSON_CALLABLE_KIND.ALL;
         }
-        if (allNonCallable) continue;
+        continue;
       }
-      return true;
+      return JSON_CALLABLE_KIND.ALL;
     }
     if (v.kind === D.V.OBJECT && v.objId) {
-      if (v.typeName === 'Function' || v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype') return true;
+      if (v.typeName === 'Function' || v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype') {
+        return JSON_CALLABLE_KIND.ALL;
+      }
       if (v.objId.startsWith('builtin:') && v.objId.endsWith('.prototype')) continue;
       const c = state && state.heap ? D.overlayGetRaw(state.heap, v.objId) : null;
-      if (!c) return true;
+      if (!c) return JSON_CALLABLE_KIND.ALL;
       if (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Array' ||
           c.kind === 'TypedArray' || c.kind === 'Arguments' ||
           c.kind === 'String' || c.kind === 'Number' || c.kind === 'Boolean' ||
@@ -991,11 +1019,15 @@ function valueMayBeCallable(state, val) {
           c.kind === 'Date' || c.kind === 'RegExp' || c.kind === 'Error' || c.kind === 'Promise') {
         continue;
       }
-      return true;
+      return JSON_CALLABLE_KIND.ALL;
     }
-    return true;
+    return JSON_CALLABLE_KIND.ALL;
   }
-  return false;
+  return mask;
+}
+
+function valueMayBeCallable(state, val) {
+  return callableKindsMask(state, val) !== 0;
 }
 
 // Strictly iterative check: true iff `rootVal` or any reachable heap object
@@ -1169,16 +1201,23 @@ function protoCellHasNoExoticStringProto(state, pid) {
 }
 
 const EMPTY_CALLABLE_KEY_SET = D.freezeSet(new Set());
-const ALL_CALLABLE_KEYS = Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null });
-const NUMERIC_ONLY_CALLABLE_KEYS = Object.freeze({ all: false, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null });
+const ALL_CALLABLE_KEYS = Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null, kinds: JSON_CALLABLE_KIND.ALL });
+const NUMERIC_ONLY_CALLABLE_KEYS = Object.freeze({ all: false, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null, kinds: JSON_CALLABLE_KIND.ALL });
 
-function callableKeysFromKeyVal(keyVal) {
+function mkAllCallableKeys(kinds) {
+  return kinds === JSON_CALLABLE_KIND.ALL
+    ? ALL_CALLABLE_KEYS
+    : Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null, kinds });
+}
+
+function callableKeysFromKeyVal(keyVal, kinds) {
+  const kMask = (typeof kinds === 'number' && kinds !== 0) ? kinds : JSON_CALLABLE_KIND.ALL;
   if (typeof keyVal === 'string') {
-    return Object.freeze({ all: false, numeric: false, exact: D.freezeSet(new Set([keyVal])), excluded: null });
+    return Object.freeze({ all: false, numeric: false, exact: D.freezeSet(new Set([keyVal])), excluded: null, kinds: kMask });
   }
-  if (!keyVal || keyVal.kind === D.V.BOTTOM) return ALL_CALLABLE_KEYS;
+  if (!keyVal || keyVal.kind === D.V.BOTTOM) return mkAllCallableKeys(kMask);
   const vars = D.disjunctVariants(keyVal);
-  if (vars.length === 0) return ALL_CALLABLE_KEYS;
+  if (vars.length === 0) return mkAllCallableKeys(kMask);
   const exact = new Set();
   let numeric = false;
   let hasAll = false;
@@ -1231,35 +1270,50 @@ function callableKeysFromKeyVal(keyVal) {
       if (sharedExcl.size === 0) sharedExcl = null;
     }
     return sharedExcl
-      ? Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: D.freezeSet(sharedExcl) })
-      : ALL_CALLABLE_KEYS;
+      ? Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: D.freezeSet(sharedExcl), kinds: kMask })
+      : mkAllCallableKeys(kMask);
   }
-  if (exact.size > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) return ALL_CALLABLE_KEYS;
-  if (exact.size === 0 && numeric) return NUMERIC_ONLY_CALLABLE_KEYS;
-  if (exact.size === 0) return ALL_CALLABLE_KEYS;
-  return Object.freeze({ all: false, numeric, exact: D.freezeSet(exact), excluded: null });
+  if (exact.size > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) return mkAllCallableKeys(kMask);
+  if (exact.size === 0 && numeric) {
+    return kMask === JSON_CALLABLE_KIND.ALL
+      ? NUMERIC_ONLY_CALLABLE_KEYS
+      : Object.freeze({ all: false, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: null, kinds: kMask });
+  }
+  if (exact.size === 0) return mkAllCallableKeys(kMask);
+  return Object.freeze({ all: false, numeric, exact: D.freezeSet(exact), excluded: null, kinds: kMask });
 }
 
 function mergeJsonPropCallableKeys(prev, inc) {
   if (!inc) return { next: prev, changed: false };
   if (!prev) return { next: inc, changed: true };
   if (prev === inc) return { next: prev, changed: false };
-  if (prev.all && !prev.excluded) return { next: prev, changed: false };
-  if (inc.all && !inc.excluded) return { next: ALL_CALLABLE_KEYS, changed: true };
+  const prevKinds = typeof prev.kinds === 'number' ? prev.kinds : JSON_CALLABLE_KIND.ALL;
+  const incKinds = typeof inc.kinds === 'number' ? inc.kinds : JSON_CALLABLE_KIND.ALL;
+  const nextKinds = prevKinds | incKinds;
+  const kindsChanged = nextKinds !== prevKinds;
+  if (prev.all && !prev.excluded) {
+    if (!kindsChanged) return { next: prev, changed: false };
+    return { next: mkAllCallableKeys(nextKinds), changed: true };
+  }
+  if (inc.all && !inc.excluded) {
+    return { next: mkAllCallableKeys(nextKinds), changed: true };
+  }
   if (!prev.all && !inc.all) {
     const nextNum = !!(prev.numeric || inc.numeric);
-    let anyNew = nextNum !== !!prev.numeric;
-    for (const k of inc.exact) {
-      if (!prev.exact.has(k)) { anyNew = true; break; }
+    let anyNew = kindsChanged || (nextNum !== !!prev.numeric);
+    if (!anyNew) {
+      for (const k of inc.exact) {
+        if (!prev.exact.has(k)) { anyNew = true; break; }
+      }
     }
     if (!anyNew) return { next: prev, changed: false };
     const merged = new Set(prev.exact);
     for (const k of inc.exact) merged.add(k);
     if (merged.size > BOUNDS.MAX_EXACT_LOOP_ITERATIONS) {
-      return { next: ALL_CALLABLE_KEYS, changed: true };
+      return { next: mkAllCallableKeys(nextKinds), changed: true };
     }
     return {
-      next: Object.freeze({ all: false, numeric: nextNum, exact: D.freezeSet(merged), excluded: null }),
+      next: Object.freeze({ all: false, numeric: nextNum, exact: D.freezeSet(merged), excluded: null, kinds: nextKinds }),
       changed: true,
     };
   }
@@ -1289,12 +1343,12 @@ function mergeJsonPropCallableKeys(prev, inc) {
   if (prev.all) {
     const sameExcl = (!prev.excluded && !nextExcl) ||
       (prev.excluded && nextExcl && prev.excluded.size === nextExcl.size);
-    if (sameExcl) return { next: prev, changed: false };
+    if (sameExcl && !kindsChanged) return { next: prev, changed: false };
   }
   return {
     next: nextExcl
-      ? Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: D.freezeSet(nextExcl) })
-      : ALL_CALLABLE_KEYS,
+      ? Object.freeze({ all: true, numeric: true, exact: EMPTY_CALLABLE_KEY_SET, excluded: D.freezeSet(nextExcl), kinds: nextKinds })
+      : mkAllCallableKeys(nextKinds),
     changed: true,
   };
 }
@@ -1310,9 +1364,17 @@ function mergeJsonPropCallableKeysIntoCtx(ctx, incoming) {
   }
 }
 
-function recordJsonPropCallableKeys(ctx, keyVal) {
+function recordJsonPropCallableKeys(ctx, keyVal, kinds) {
   if (!ctx || !ctx.opaque) return;
-  mergeJsonPropCallableKeysIntoCtx(ctx, callableKeysFromKeyVal(keyVal));
+  mergeJsonPropCallableKeysIntoCtx(ctx, callableKeysFromKeyVal(keyVal, kinds));
+}
+
+function jsonPropCallableKindsMask(ctx) {
+  if (!ctx || !ctx.opaque || !ctx.opaque.jsonPropCallableWritten) return 0;
+  if (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated) return JSON_CALLABLE_KIND.ALL;
+  const ck = ctx.opaque.jsonPropCallableKeys;
+  if (!ck || typeof ck.kinds !== 'number') return JSON_CALLABLE_KIND.ALL;
+  return ck.kinds;
 }
 
 function jsonPropCallableMayMatchProp(ctx, propName) {
@@ -1406,9 +1468,10 @@ function noteOpaquePropWrite(ctx, state, val, loc, targetVal, keyVal) {
   }
   const rawHeap = (state && state.heap) ? D.overlayWithoutReadLog(state.heap) : null;
   const rawState = (rawHeap && rawHeap !== state.heap) ? { heap: rawHeap } : state;
-  if (tgtMayBeJson && valueMayBeCallable(rawState, val)) {
+  const callableMask = tgtMayBeJson ? callableKindsMask(rawState, val) : 0;
+  if (callableMask !== 0) {
     const firstCallable = !ctx.opaque.jsonPropCallableWritten;
-    recordJsonPropCallableKeys(ctx, keyVal);
+    recordJsonPropCallableKeys(ctx, keyVal, callableMask);
     if (firstCallable && ctx.profiler) {
       profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropCallableWritten', loc, targetVal, keyVal, val);
     }
@@ -1479,12 +1542,54 @@ function noteOpaquePropWrite(ctx, state, val, loc, targetVal, keyVal) {
   }
 }
 
+function jsonPropCallableSingleSpecialKey(ctx) {
+  if (!ctx || !ctx.opaque || !ctx.opaque.jsonPropCallableWritten) return null;
+  if (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated) return null;
+  const ck = ctx.opaque.jsonPropCallableKeys;
+  if (!ck || ck.all || ck.numeric || !ck.exact || ck.exact.size !== 1) return null;
+  const only = ck.exact.values().next().value;
+  return (only === 'constructor' || only === '__proto__' || only === 'prototype') ? only : null;
+}
+
+function narrowJsonOrProtoCallableVal(ctx, baseVal, loc, builtinCtorValue, mask, tagSpecialOwnKey) {
+  if (mask === 0) return D.withTypeNames(baseVal, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+  if ((mask & JSON_CALLABLE_KIND.Other) !== 0) return baseVal;
+  const spKey = tagSpecialOwnKey ? jsonPropCallableSingleSpecialKey(ctx) : null;
+  const parts = [D.withTypeNames(baseVal, NON_CALLABLE_JSON_OR_PROTO_TYPES)];
+  const ctorPairs = [
+    [JSON_CALLABLE_KIND.Object, 'Object'],
+    [JSON_CALLABLE_KIND.Array, 'Array'],
+    [JSON_CALLABLE_KIND.Function, 'Function'],
+    [JSON_CALLABLE_KIND.String, 'String'],
+    [JSON_CALLABLE_KIND.Number, 'Number'],
+    [JSON_CALLABLE_KIND.Boolean, 'Boolean'],
+  ];
+  for (let ci = 0; ci < ctorPairs.length; ci++) {
+    if ((mask & ctorPairs[ci][0]) === 0) continue;
+    let cv = builtinCtorValue(ctx, ctorPairs[ci][1], loc);
+    if (!cv) return baseVal;
+    if (baseVal.labels && baseVal.labels.size > 0) cv = D.withLabels(cv, baseVal.labels);
+    if (baseVal.assumptionIds && baseVal.assumptionIds.length > 0) cv = D.withAssumptionIds(cv, baseVal.assumptionIds);
+    if (spKey) cv = Object.freeze(Object.assign({}, cv, { implicitProtoKey: spKey }));
+    parts.push(cv);
+  }
+  if ((mask & JSON_CALLABLE_KIND.Method) !== 0) {
+    parts.push(Object.freeze(Object.assign({}, baseVal, spKey
+      ? { typeName: 'Function', implicitProtoKey: spKey }
+      : { typeName: 'Function' })));
+  }
+  return D.joinMany(parts, ctx && ctx.typeDB);
+}
+
 module.exports = Object.freeze({
+  JSON_CALLABLE_KIND,
   NON_CALLABLE_JSON_OR_PROTO_TYPES,
   cellHasCustomProtoForMeta,
+  jsonPropCallableKindsMask,
   jsonPropCallableMayMatchKey,
   jsonPropCallableMayMatchProp,
   mergeJsonPropCallableKeysIntoCtx,
+  narrowJsonOrProtoCallableVal,
   nextJsonDepthForRead,
   noteOpaquePropWrite,
   protoCellHasNoExoticStringProto,

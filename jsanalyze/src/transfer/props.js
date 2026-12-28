@@ -18,6 +18,7 @@ const {
   cwKeyCouldMatchProp,
   globalVarAliasGap,
   keyDisjointFromPattern,
+  narrowComputedWriteForProp,
   numericKeyCouldMatchProp,
   readOpaqueWriteSummary,
   strPatternMatches,
@@ -984,8 +985,8 @@ function createProps(deps) {
     const base = D.opaque((po && po.assumptionIds) || [], null, loc, po && po.labels);
     if (!isSymKey && typeof symName === 'string' && symName.length > 0 && poVars.length > 0 &&
         !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonPropMutated)) &&
-        symName !== 'constructor' && symName !== '__proto__' &&
-        !hasOwn(Object.prototype, symName)) {
+        symName !== '__proto__' &&
+        (symName === 'constructor' || !hasOwn(Object.prototype, symName))) {
       let allJsonOrPrim = true;
       let mayBeArr = false;
       let mayBePrim = false;
@@ -1003,7 +1004,7 @@ function createProps(deps) {
         allJsonOrPrim = false;
         break;
       }
-      if (allJsonOrPrim && !(mayBeArr && (symName === 'length' || hasOwn(Array.prototype, symName)))) {
+      if (allJsonOrPrim && (symName === 'constructor' || !(mayBeArr && (symName === 'length' || hasOwn(Array.prototype, symName))))) {
         const db = ctx ? ctx.typeDB : null;
         const cands = ['Object'];
         if (mayBeArr) cands.push('Array');
@@ -1012,7 +1013,10 @@ function createProps(deps) {
         const jdParts = [Object.freeze(Object.assign({}, base, { jsonDecoded: true }))];
         for (let ci = 0; ci < cands.length; ci++) {
           const jt = cands[ci];
-          if (db && (TDB.lookupMethod(db, jt, symName) || TDB.lookupProp(db, jt, symName))) {
+          if (symName === 'constructor') {
+            const cv = builtinCtorValue(ctx, jt, loc);
+            if (cv) jdParts.push(cv);
+          } else if (db && (TDB.lookupMethod(db, jt, symName) || TDB.lookupProp(db, jt, symName))) {
             cleanBuiltins = false;
             break;
           }
@@ -1027,8 +1031,11 @@ function createProps(deps) {
             jdParts.push(tagProtoPollutionRead(ctx, pc.fields[symName], 'builtin:' + jt + '.prototype', symName, loc));
           }
           const pcw = D.cellMeta(pc, 'computedWrite');
-          if (pcw && pcw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), symName)) {
-            jdParts.push(tagProtoPollutionRead(ctx, pcw, 'builtin:' + jt + '.prototype', symName, loc));
+          if (pcw && pcw.kind !== D.V.BOTTOM) {
+            const effPcw = narrowComputedWriteForProp(pc, pcw, symName, loc, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+            if (effPcw) {
+              jdParts.push(tagProtoPollutionRead(ctx, effPcw, 'builtin:' + jt + '.prototype', symName, loc));
+            }
           }
         }
         if (cleanBuiltins) {
@@ -1054,16 +1061,105 @@ function createProps(deps) {
         protoCellHasNoExoticStringProto(state, 'builtin:Number.prototype')
       );
       const jpVal = Object.freeze(Object.assign({}, base, markNspPo ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
+      const protoCellHasNoCallableForSym = (pid, prop) => {
+        const pc = state && state.heap ? D.overlayGet(state.heap, pid) : null;
+        if (!pc) return true;
+        if ((pc.getters && Object.keys(pc.getters).length > 0) ||
+            D.cellMeta(pc, 'hasAccessor') || D.cellMeta(pc, 'any') ||
+            D.cellMeta(pc, 'widened') || D.cellMeta(pc, 'opaqueSource') ||
+            pc.protoUnknown) {
+          return false;
+        }
+        if (D.cellProtos(pc).some(p => p !== null && !(pid !== 'builtin:Object.prototype' && p === 'builtin:Object.prototype'))) {
+          return false;
+        }
+        if (typeof prop === 'string' && prop.length > 0) {
+          if (pc.fields && hasOwn(pc.fields, prop) && valueMayBeCallable(state, pc.fields[prop])) {
+            return false;
+          }
+          const cw = D.cellMeta(pc, 'computedWrite');
+          if (cw && cwKeyCouldMatchProp(D.cellMeta(pc, 'computedWriteKey'), prop)) {
+            if (!D.cellMeta(pc, 'cwCallableTracked')) return false;
+            const cwCk = D.cellMeta(pc, 'cwCallableKey');
+            if (cwCk && cwCk.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(cwCk, prop)) return false;
+          }
+        } else {
+          if (pc.fields) {
+            for (const fk in pc.fields) {
+              if (valueMayBeCallable(state, pc.fields[fk])) return false;
+            }
+          }
+          if (D.cellMeta(pc, 'computedWrite')) {
+            if (!D.cellMeta(pc, 'cwCallableTracked')) return false;
+            const cwCk = D.cellMeta(pc, 'cwCallableKey');
+            if (cwCk && cwCk.kind !== D.V.BOTTOM) return false;
+          }
+        }
+        return true;
+      };
       if (!(ctx && ctx.opaque.metaMutated) && !valueMayBeCallable(state, po) &&
-          protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, false) &&
-          protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, false) &&
-          protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, false) &&
-          protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, false) &&
-          protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, false)) {
+          protoCellHasNoCallableForSym('builtin:Object.prototype', symName) &&
+          protoCellHasNoCallableForSym('builtin:Array.prototype', symName) &&
+          protoCellHasNoCallableForSym('builtin:String.prototype', symName) &&
+          protoCellHasNoCallableForSym('builtin:Number.prototype', symName) &&
+          protoCellHasNoCallableForSym('builtin:Boolean.prototype', symName)) {
         if (typeof symName === 'string' && symName.length > 0 &&
             !KNOWN_JSON_PROTO_PROPS.has(symName) &&
             !jsonPropCallableMayMatchProp(ctx, symName)) {
           return D.withTypeNames(jpVal, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+        }
+        if (symName === 'constructor' && !jsonPropCallableMayMatchProp(ctx, 'constructor')) {
+          const db = ctx ? ctx.typeDB : null;
+          let mayBeArrPo = false;
+          let mayBeStrPo = false;
+          let mayBeNumPo = false;
+          let mayBeBoolPo = false;
+          for (let vi = 0; vi < poVars.length; vi++) {
+            const pv = poVars[vi];
+            if (!pv || pv.kind === D.V.BOTTOM) continue;
+            if (pv.kind === D.V.OPAQUE) {
+              const tns = (pv.typeName || (pv.typeNames && pv.typeNames.size > 0)) ? D.allTypeNames(pv) : null;
+              if (!tns || tns.size === 0) {
+                if (!pv.notArray) mayBeArrPo = true;
+                if (!pv.objectOrNull) { mayBeStrPo = true; mayBeNumPo = true; mayBeBoolPo = true; }
+              } else {
+                if (tns.has('Array') || (tns.has('Object') && !pv.notArray)) mayBeArrPo = true;
+                if (tns.has('String')) mayBeStrPo = true;
+                if (tns.has('Number')) mayBeNumPo = true;
+                if (tns.has('Boolean')) mayBeBoolPo = true;
+              }
+            } else if (pv.kind === D.V.OBJECT && pv.objId) {
+              const vc = state && state.heap ? D.overlayGet(state.heap, pv.objId) : null;
+              if (vc && vc.kind === 'Array') mayBeArrPo = true;
+              else if (vc && vc.kind === 'String') mayBeStrPo = true;
+              else if (vc && vc.kind === 'Number') mayBeNumPo = true;
+              else if (vc && vc.kind === 'Boolean') mayBeBoolPo = true;
+            }
+          }
+          const ctorCands = ['Object'];
+          if (mayBeArrPo) ctorCands.push('Array');
+          if (mayBeStrPo) ctorCands.push('String');
+          if (mayBeNumPo) ctorCands.push('Number');
+          if (mayBeBoolPo) ctorCands.push('Boolean');
+          const ctorParts = [D.withTypeNames(jpVal, NON_CALLABLE_JSON_OR_PROTO_TYPES)];
+          for (let ci = 0; ci < ctorCands.length; ci++) {
+            const jt = ctorCands[ci];
+            const cv = builtinCtorValue(ctx, jt, loc);
+            if (cv) ctorParts.push(cv);
+            const pc = state && state.heap ? D.overlayGet(state.heap, 'builtin:' + jt + '.prototype') : null;
+            if (!pc) continue;
+            if (pc.fields && hasOwn(pc.fields, 'constructor')) {
+              ctorParts.push(tagProtoPollutionRead(ctx, pc.fields.constructor, 'builtin:' + jt + '.prototype', 'constructor', loc));
+            }
+            const pcw = D.cellMeta(pc, 'computedWrite');
+            if (pcw && pcw.kind !== D.V.BOTTOM) {
+              const effPcw = narrowComputedWriteForProp(pc, pcw, 'constructor', loc, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+              if (effPcw) {
+                ctorParts.push(tagProtoPollutionRead(ctx, effPcw, 'builtin:' + jt + '.prototype', 'constructor', loc));
+              }
+            }
+          }
+          return D.joinMany(ctorParts, db);
         }
         if (noSpecialProtoCtor) {
           const nonCallPo = D.withTypeNames(jpVal, NON_CALLABLE_JSON_OR_PROTO_TYPES);
@@ -1076,15 +1172,16 @@ function createProps(deps) {
     return base;
   }
 
-  function pushProtoChainIndexMatches(ctx, state, startIds, key, readPat, out, loc) {
+  function pushProtoChainIndexMatches(ctx, state, startIds, key, readPat, out, loc, enumOnly) {
     const ch = dynamicProtoChainIds(ctx, state, startIds);
     const dedup = ctx && ctx.step.idxProtoDedup && ctx.step.idxProtoDedup.heap === state.heap &&
       ctx.step.idxProtoDedup.key === key ? ctx.step.idxProtoDedup : null;
+    const ePfx = enumOnly ? 'WE:' : 'W:';
     for (let pi = 0; pi < ch.ids.length; pi++) {
       const pid = ch.ids[pi];
       if (dedup) {
-        const dkN = 'W:N:' + pid;
-        const dk = readPat ? ('W:P:' + pid) : dkN;
+        const dkN = ePfx + 'N:' + pid;
+        const dk = readPat ? (ePfx + 'P:' + pid) : dkN;
         if (dedup.seen.has(dkN) || (readPat && dedup.seen.has(dk))) continue;
         dedup.seen.add(dk);
       }
@@ -1092,6 +1189,7 @@ function createProps(deps) {
       if (!pc) continue;
       if (pc.fields) {
         for (const pk in pc.fields) {
+          if (enumOnly && pc.nonEnum && pc.nonEnum.has(pk)) continue;
           if (readPat && !strPatternMatches(readPat, pk)) continue;
           if (!numericKeyCouldMatchProp(key, pk)) continue;
           const fv = pc.fields[pk];
@@ -1110,6 +1208,7 @@ function createProps(deps) {
       }
       if (pc.getters) {
         for (const pk in pc.getters) {
+          if (enumOnly && pc.nonEnum && pc.nonEnum.has(pk)) continue;
           if (readPat && !strPatternMatches(readPat, pk)) continue;
           if (!numericKeyCouldMatchProp(key, pk)) continue;
           out.push(D.opaque([], null, loc));
@@ -1212,9 +1311,9 @@ function createProps(deps) {
           !hasSpecMember && propName !== 'constructor' && propName !== '__proto__') {
         const cw = D.cellMeta(cell, 'computedWrite');
         if (cw && cw.kind !== D.V.BOTTOM) {
-          const cwKey = D.cellMeta(cell, 'computedWriteKey');
-          if (cwKeyCouldMatchProp(cwKey, propName)) {
-            const taggedCw = tagProtoPollutionRead(ctx, cw, protoId, propName, loc);
+          const effCw = narrowComputedWriteForProp(cell, cw, propName, loc, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+          if (effCw) {
+            const taggedCw = tagProtoPollutionRead(ctx, effCw, protoId, propName, loc);
             if (!replaced) return cacheRet(D.join(taggedCw, D.concrete(undefined, undefined, null), db));
             cwPart = taggedCw;
           }
@@ -1263,8 +1362,9 @@ function createProps(deps) {
             }
             if (cc && !specMember && typeof propName === 'string' && propName.length > 0) {
               const ccw = D.cellMeta(cc, 'computedWrite');
-              if (ccw && ccw.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(D.cellMeta(cc, 'computedWriteKey'), propName)) {
-                parts.push(tagProtoPollutionRead(ctx, ccw, cid, propName, loc));
+              if (ccw && ccw.kind !== D.V.BOTTOM) {
+                const effCcw = narrowComputedWriteForProp(cc, ccw, propName, loc, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+                if (effCcw) parts.push(tagProtoPollutionRead(ctx, effCcw, cid, propName, loc));
               }
             }
           }
