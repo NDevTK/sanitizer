@@ -1157,30 +1157,40 @@ function tryMergeVariantStates(existing, incoming, opts) {
     return true;
   };
 
+  const regBlocksMerge = (k, va, vb) => {
+    if (!noMergeRegs || !noMergeRegs.has(k)) return false;
+    if (va && vb && va.kind === V.CONCRETE && vb.kind === V.CONCRETE) return true;
+    if ((va && va.kind === V.KEY_LIST) || (vb && vb.kind === V.KEY_LIST)) return true;
+    return false;
+  };
+
   if (existing.regs !== incoming.regs && liveRegs && liveRegs.size > 0) {
     const ta = overlayToTrie(existing.regs);
     const tb = overlayToTrie(incoming.regs);
     if (ta !== tb) {
-      // Fast O(1) rejection: any differing register in `noMergeRegs` (such as
-      // an exact-finite loop index `idx = 0..N`) forbids merging immediately.
+      // Fast O(1) rejection: any differing concrete exact-loop register in
+      // `noMergeRegs` (such as `idx = 0..N` or `KEY_LIST`) forbids merging
+      // immediately. Once either side widens to an Interval, merging is allowed.
       if (noMergeRegs && noMergeRegs.size > 0) {
         for (const k of noMergeRegs) {
           if (!liveRegs.has(k)) continue;
           const va = trieGet(ta, k) || bottom();
           const vb = trieGet(tb, k) || bottom();
-          if (va !== vb && !valueEquivalentForMerge(va, vb)) return reject('noMergeReg', k, va, vb);
+          if (va !== vb && !valueEquivalentForMerge(va, vb) && regBlocksMerge(k, va, vb)) {
+            return reject('noMergeReg', k, va, vb);
+          }
         }
       }
       const checkLiveRegDiff = (k, va, vb) => {
         if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
-          if (noMergeRegs && noMergeRegs.has(k)) return rejectBool('noMergeReg', k, va, vb);
+          if (regBlocksMerge(k, va, vb)) return rejectBool('noMergeReg', k, va, vb);
           totalDiffs++;
           if (totalDiffs === 1) {
             diffReg = { key: k, va, vb };
           } else {
             if (totalDiffs === 2 && diffReg) {
-              if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+              if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
                   !ctrlRegs ||
                   !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
                 return rejectBool('multiRegDiff', diffReg.key + ',' + k, diffReg.va, diffReg.vb);
@@ -1238,7 +1248,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       return true;
     }
     if (totalDiffs === 2 && diffReg) {
-      if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+      if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
           !ctrlRegs ||
           !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
         return false;
@@ -1292,7 +1302,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
   }
 
   if (totalDiffs === 1 && diffReg) {
-    if (noMergeRegs && noMergeRegs.has(diffReg.key)) return reject('noMergeReg', diffReg.key, diffReg.va, diffReg.vb);
+    if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb)) return reject('noMergeReg', diffReg.key, diffReg.va, diffReg.vb);
     if (!samePath) {
       if (!ctrlRegs || ctrlRegs.has(diffReg.key) || !canJoinNonRelational(diffReg.va, diffReg.vb) || !isCompPaths()) {
         return reject('regPathMismatch', diffReg.key, diffReg.va, diffReg.vb);
@@ -1367,7 +1377,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (totalDiffs === 2) {
       if (diffReg) {
-        if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+        if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
             !ctrlRegs ||
             !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
           return false;

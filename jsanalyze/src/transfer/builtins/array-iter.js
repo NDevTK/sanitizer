@@ -7,6 +7,8 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
 const { checkBudget } = require('../../pipeline/context.js');
 
 function createArrayIterBuiltins(deps, helpers) {
@@ -81,7 +83,10 @@ function createArrayIterBuiltins(deps, helpers) {
           }
           return { revoked: false, exact: allFlatExact };
         };
-        if (info.exactLen !== null) {
+        const canWidenIter = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+        const exactIterTooLarge = info.exactLen !== null &&
+          info.exactLen > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenIter;
+        if (info.exactLen !== null && !exactIterTooLarge) {
           const mapped = [];
           const flatMapped = [];
           let flatExact = true;
@@ -390,11 +395,29 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state: joinedEvery, value: D.opaque([], 'Boolean', loc) };
           }
         }
-        // Imprecise-length array: array may have 0, 1, or many elements —
-        // run fixpoint loop starting from pre-call state so 0-element state
-        // is preserved and multi-iteration state mutations converge soundly.
-        if (info.joinedElems) {
-          const idxVal = D.interval(0, Infinity, loc, undefined, true);
+        // Imprecise-length or > MAX_EXACT_LOOP_ITERATIONS array: run fixpoint
+        // loop starting from pre-call state so 0-element state is preserved
+        // and multi-iteration state mutations converge soundly.
+        let iterElem = info.joinedElems;
+        if (exactIterTooLarge) {
+          if (ctx.assumptions) {
+            ctx.assumptions.raise(
+              REASONS.LOOP_WIDENING,
+              'Array.prototype.' + m + ' over ' + info.exactLen +
+                ' elements widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+                BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+              loc
+            );
+          }
+          if (isFind && info.numKeys.length < info.exactLen) {
+            const undefV = D.concrete(undefined, undefined, loc);
+            iterElem = iterElem ? D.join(iterElem, undefV, ctx.typeDB) : undefV;
+          }
+        }
+        if (iterElem) {
+          const idxVal = exactIterTooLarge
+            ? D.interval(0, info.exactLen - 1, loc, undefined, true)
+            : D.interval(0, Infinity, loc, undefined, true);
           const preIterCell = ((m === 'filter' || m === 'some' || m === 'every') && tv && tv.objId)
             ? D.overlayGet(state.heap, tv.objId) : null;
           let curState = state;
@@ -423,7 +446,7 @@ function createArrayIterBuiltins(deps, helpers) {
               }
               const r = await invokeCalleeValue(
                 ctx, curState, instr, cb, cbThis,
-                [info.joinedElems, idxVal, tv], loc, elemAliasOpts
+                [iterElem, idxVal, tv], loc, elemAliasOpts
               );
               if (filterCanNarrow) {
                 if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
@@ -476,7 +499,12 @@ function createArrayIterBuiltins(deps, helpers) {
           state = curState;
           if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
           if (m === 'map') {
-            const res = allocArrayFromValues(ctx, state, instr, 'am', [rvAcc], null, loc);
+            const res = exactIterTooLarge
+              ? allocArrayFromValues(ctx, state, instr, 'am', [], null, loc, {
+                  lengthVal: D.concrete(info.exactLen, 'number', loc),
+                  anyElem: rvAcc,
+                })
+              : allocArrayFromValues(ctx, state, instr, 'am', [rvAcc], null, loc);
             return { state: res.state, value: res.ref };
           }
           if (m === 'flatMap') {
@@ -489,12 +517,12 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state: res.state, value: res.ref };
           }
           if (m === 'filter') {
-            const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
+            const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : iterElem;
             const res = allocArrayFromValues(ctx, state, instr, 'afl', [keptElem], null, loc);
-            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems && preIterCell && tv && tv.objId) {
+            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== iterElem && preIterCell && tv && tv.objId) {
               D.noteAuxMetaRead(res.state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
             }
-            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems &&
+            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== iterElem &&
                 preIterCell && !preIterCell.isSummary &&
                 tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preIterCell) {
               const resCell = D.overlayGet(res.state.heap, res.ref.objId);
@@ -510,11 +538,14 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state: res.state, value: res.ref };
           }
           if (m === 'find' || m === 'findLast') {
-            const foundElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
+            const foundElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : iterElem;
             return { state, value: D.join(foundElem, D.concrete(undefined, undefined, loc)) };
           }
           if (m === 'findIndex' || m === 'findLastIndex') {
-            return { state, value: D.interval(-1, Infinity, loc, undefined, true) };
+            return {
+              state,
+              value: D.interval(-1, exactIterTooLarge ? (info.exactLen - 1) : Infinity, loc, undefined, true),
+            };
           }
           // ECMA-262 §23.1.3.27 (`some`) & §23.1.3.5 (`every`): when `!arr.some(cb)`
           // or `arr.every(cb)` holds and the callback did not mutate `arr`, every
@@ -621,7 +652,10 @@ function createArrayIterBuiltins(deps, helpers) {
           ? lenField.hi : null;
         const effLen = info.exactLen !== null ? info.exactLen : boundedHi;
         const ma = cell.maybeAbsentFields || null;
-        if (effLen !== null) {
+        const canWidenRed = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+        const exactRedTooLarge = effLen !== null &&
+          effLen > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenRed;
+        if (effLen !== null && !exactRedTooLarge) {
           const isRight = m === 'reduceRight';
           const step = isRight ? -1 : 1;
           let acc = hasInit ? effectiveArgs[1] : null;
@@ -671,10 +705,21 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state, value: acc || D.concrete(undefined, undefined, loc) };
           }
         }
+        if (exactRedTooLarge && ctx.assumptions) {
+          ctx.assumptions.raise(
+            REASONS.LOOP_WIDENING,
+            'Array.prototype.' + m + ' over ' + effLen +
+              ' elements widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+              BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+            loc
+          );
+        }
         if (info.joinedElems) {
           if (!hasInit) state = markMayThrow(state);
           const acc0 = hasInit ? effectiveArgs[1] : info.joinedElems;
-          const idxVal = D.interval(0, Infinity, loc, undefined, true);
+          const idxVal = exactRedTooLarge
+            ? D.interval(0, effLen - 1, loc, undefined, true)
+            : D.interval(0, Infinity, loc, undefined, true);
           let curAcc = acc0;
           let curState = state;
           let iter = 0;

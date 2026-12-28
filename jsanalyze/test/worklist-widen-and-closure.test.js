@@ -530,6 +530,112 @@ const tests = [
         'Object.create(null) store must keep Object.prototype clean and report 0 flows');
     },
   },
+  {
+    name: 'HOF widening over >64 concrete elements raises loop-widening, preserves map length, and propagates taint',
+    fn: async () => {
+      const elems = [];
+      for (let i = 0; i < 90; i++) elems.push(i === 85 ? 'location.hash' : ('"k' + i + '"'));
+      const code = `
+        const arr = [${elems.join(',')}];
+        const mapped = arr.map(function (x, i) { return i + ':' + x; });
+        if (mapped.length === 90) {
+          document.getElementById('out1').innerHTML = mapped[0];
+        }
+        const reduced = arr.reduce(function (acc, x) { return acc + x; }, '');
+        document.getElementById('out2').innerHTML = reduced;
+        const m = new Map();
+        const s = new Set();
+        for (let i = 0; i < 80; i++) {
+          m.set('k' + i, i === 70 ? location.search : 'ok');
+          s.add(i === 70 ? location.search : 'ok');
+        }
+        let mOut = '';
+        m.forEach(function (v) { mOut += v; });
+        document.getElementById('out3').innerHTML = mOut;
+        let sOut = '';
+        s.forEach(function (v) { sOut += v; });
+        document.getElementById('out4').innerHTML = sOut;
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'widened HOF analysis must converge FULL');
+      assert(trace.assumptions.some((a) => a.reason === 'loop-widening'),
+        'widened HOF over >64 elements must raise loop-widening assumption');
+      assertEqual(trace.taintFlows.length, 4,
+        'map (preserving exact length===90), reduce, Map.forEach, and Set.forEach must all propagate taint: ' +
+        JSON.stringify(trace.taintFlows.map((f) => f.sink.prop || f.sink.kind)));
+    },
+  },
+  {
+    name: 'WebIDL indexed collections yield undefined when unguarded and stay defined inside i < col.length loops',
+    fn: async () => {
+      // Unguarded sentinel loop (like jQuery cleanData) must exit and reach the sink,
+      // and unguarded `els[0] || location.hash` must see the undefined fallback.
+      const unguardedCode = `
+        const els = document.querySelectorAll('.item');
+        for (let o = 0, n; void 0 !== (n = els[o]); o++) {
+          n.textContent = 'x';
+        }
+        document.getElementById('after').innerHTML = location.hash;
+        const first = els[0] || location.hash;
+        document.getElementById('fallback').innerHTML = first;
+      `;
+      const unguardedTrace = await api.analyze(unguardedCode, { z3: false });
+      assertEqual(unguardedTrace.partial, false, 'unguarded WebIDL sentinel loop must converge FULL');
+      assertEqual(unguardedTrace.taintFlows.length, 2,
+        'post-sentinel-loop sink and unguarded fallback sink must both be reached');
+
+      // Length-guarded loops (both direct sreg `els[i]` and property-read sprop `elt.attributes[i]`)
+      // must keep indexed elements non-undefined so `else` / `||` fallback sinks are refuted.
+      const guardedCode = `
+        function scan(elt) {
+          const els = document.querySelectorAll('.item');
+          for (let i = 0; i < els.length; i++) {
+            const x = els[i];
+            if (x === undefined) {
+              document.getElementById('bad1').innerHTML = location.hash;
+            }
+          }
+          for (let j = 0; j < elt.attributes.length; j++) {
+            const a = elt.attributes[j];
+            if (a === undefined) {
+              document.getElementById('bad2').innerHTML = location.hash;
+            }
+          }
+        }
+        scan(document.body);
+      `;
+      const guardedTrace = await api.analyze(guardedCode, { z3: false });
+      assertEqual(guardedTrace.partial, false, 'guarded WebIDL loops must converge FULL');
+      assertEqual(guardedTrace.taintFlows.length, 0,
+        'in-bounds WebIDL reads must not spuriously include undefined: ' +
+        JSON.stringify(guardedTrace.taintFlows));
+    },
+  },
+  {
+    name: 'post-widening noMergeRegs allows widened for-in loops to merge without exploding variants',
+    fn: async () => {
+      const code = `
+        function copyAll(src) {
+          const out = {};
+          for (const k in src) {
+            if (k === 'safe') out[k] = 'ok';
+            else out[k] = src[k];
+          }
+          return out;
+        }
+        const obj = JSON.parse(location.hash);
+        const res = copyAll(obj);
+        document.getElementById('out').innerHTML = res.a;
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(trace.partial, false, 'opaque for-in loop must converge FULL');
+      assertEqual(trace.taintFlows.length, 1, 'for-in copy must preserve taint flow');
+      assert(trace.stats.worklist.maxVariantsAtBlock <= 8,
+        'post-widening for-in loop must not explode variants; got maxVariants=' +
+        trace.stats.worklist.maxVariantsAtBlock);
+    },
+  },
 ];
 
 module.exports = { tests };
+

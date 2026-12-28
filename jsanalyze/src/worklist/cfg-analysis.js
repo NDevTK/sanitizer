@@ -471,13 +471,7 @@ function getFnCfgAnalysis(fn, cfg) {
   fn._ctrlRegs = ctrlRegs;
   fn._ctrlOrRetRegs = ctrlOrRetRegs;
   fn._ctrlProps = ctrlProps;
-  let noMergeRegs = null;
-  for (const [, blk] of cfg.blocks) {
-    if (blk._exactForInIdx && blk._exactForInIdx.idxReg) {
-      if (!noMergeRegs) noMergeRegs = new Set();
-      noMergeRegs.add(blk._exactForInIdx.idxReg);
-    }
-  }
+  const noMergeRegs = null;
   // Reverse postorder so blocks are processed in topological-
   // forward order on the first pass.
   const blockOrder = computeReversePostorder(cfg);
@@ -515,7 +509,10 @@ function getFnCfgAnalysis(fn, cfg) {
   // Map every block inside an exact non-`for-of` `for (k in obj)` natural loop
   // to its innermost enclosing loop's `{ keysReg, idxReg }` metadata so plain
   // 1-CFA allocations inside property-copy/deep-extend loops stay distinct per
-  // concrete key `k` without changing heap finiteness.
+  // concrete key `k` without changing heap finiteness. Also scope each
+  // `_exactForInIdx.idxReg` to its natural-loop blocks in `loopNoMergeRegs`
+  // paired with `lenReg` so widened or unbounded `for..in`/`for..of` loops do
+  // not block variant merging.
   const exactForInLoopOfBlock = new Map();
   const exactForInLoopSize = new Map();
   const exactArrLoopOfBlock = new Map();
@@ -540,15 +537,25 @@ function getFnCfgAnalysis(fn, cfg) {
     return loopBlocks;
   };
   for (const [bid, blk] of cfg.blocks) {
-    if (!blk || !blk._exactForInIdx || blk._exactForInIdx.isForOf) continue;
+    if (!blk || !blk._exactForInIdx) continue;
     const loopBlocks = collectNaturalLoopBlocks(bid);
     if (!loopBlocks) continue;
+    const fi = blk._exactForInIdx;
     const sz = loopBlocks.size;
     for (const lb of loopBlocks) {
-      const prevSz = exactForInLoopSize.get(lb);
-      if (prevSz == null || sz < prevSz) {
-        exactForInLoopSize.set(lb, sz);
-        exactForInLoopOfBlock.set(lb, blk._exactForInIdx);
+      if (fi.idxReg) {
+        const lset = liveAfterPhis.get(lb);
+        if (lset && fi.lenReg) lset.add(fi.lenReg);
+        let nm = loopNoMergeRegs.get(lb);
+        if (!nm) { nm = new Map(); loopNoMergeRegs.set(lb, nm); }
+        nm.set(fi.idxReg, fi.lenReg || null);
+      }
+      if (!fi.isForOf) {
+        const prevSz = exactForInLoopSize.get(lb);
+        if (prevSz == null || sz < prevSz) {
+          exactForInLoopSize.set(lb, sz);
+          exactForInLoopOfBlock.set(lb, fi);
+        }
       }
     }
   }

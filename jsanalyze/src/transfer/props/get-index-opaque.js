@@ -9,6 +9,7 @@
 'use strict';
 
 const D = require('../../domain.js');
+const { OP } = require('../../ir.js');
 const {
   KNOWN_BUILTIN_CTOR_PROPS,
   PRIMITIVE_OPAQUE_TYPES,
@@ -107,6 +108,39 @@ function createGetIndexOpaque(deps, hooks) {
       if (carryDomMainDoc) ex.domMainDoc = true;
       return Object.freeze(Object.assign({}, v, ex));
     };
+    const isWebIdlCollection = !!(elemType && !obj.innerType && iteratedElementType(ctx, obj.typeName));
+    const isWebIdlKeyInBounds = (kVal) => {
+      if (!isWebIdlCollection || !instr || instr.object == null || !kVal || kVal.kind === D.V.BOTTOM) return false;
+      const sTok = resolveSummaryArrRegToken(ctx, instr.object, state);
+      const kVars = D.disjunctVariants(kVal);
+      if (sTok && kVars.every(kv => kv && kv.inBoundsOf && inBoundsSetMatchesToken(ctx, kv.inBoundsOf, sTok))) {
+        return true;
+      }
+      const curFn = (ctx && ctx.walk.fnStack && ctx.walk.fnStack.length > 0)
+        ? ctx.walk.fnStack[ctx.walk.fnStack.length - 1]
+        : null;
+      const defs = curFn && curFn._defs;
+      if (defs) {
+        let curR = instr.object;
+        const seenR = new Set();
+        while (curR != null && !seenR.has(curR)) {
+          seenR.add(curR);
+          const rd = defs.get(curR);
+          if (rd && rd.op === OP.COPY && rd.src != null) { curR = rd.src; continue; }
+          if (rd && rd.op === OP.GET_PROP && rd.object != null && typeof rd.propName === 'string') {
+            const ownerTok = resolveSummaryArrRegToken(ctx, rd.object, state);
+            if (ownerTok && ownerTok.startsWith('sreg:')) {
+              const propTok = 'sprop:' + ownerTok.slice(5) + '.' + rd.propName;
+              if (kVars.every(kv => kv && kv.inBoundsOf && inBoundsSetMatchesToken(ctx, kv.inBoundsOf, propTok))) {
+                return true;
+              }
+            }
+          }
+          break;
+        }
+      }
+      return false;
+    };
     // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
     // `o[Symbol.iterator]`): route through propLookupForVariant's symbol
     // namespace identically to OBJECT/CLOSURE/CONCRETE receivers.
@@ -184,8 +218,11 @@ function createGetIndexOpaque(deps, hooks) {
       }
       if (elemType && /^\d+$/.test(keyStr) &&
           !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
-        return D.setReg(state, instr.dest,
-          attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels)));
+        let elemVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+        if (isWebIdlCollection && !isWebIdlKeyInBounds(key)) {
+          elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
+        }
+        return D.setReg(state, instr.dest, elemVal);
       }
       const recvRefTok = (obj.jsonDecoded && instr && instr.object != null)
         ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
@@ -226,6 +263,7 @@ function createGetIndexOpaque(deps, hooks) {
       const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell && obj.domCell.endsWith('.attributes'))
         ? staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length))
         : null;
+      const webIdlOneOfInBounds = isWebIdlKeyInBounds(key);
       const collected = [];
       for (const kv of key.values) {
         const keyStr = String(kv);
@@ -245,6 +283,9 @@ function createGetIndexOpaque(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         } else if (elemType && /^\d+$/.test(keyStr)) {
           v = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+          if (isWebIdlCollection && !webIdlOneOfInBounds) {
+            v = D.join(v, D.concrete(undefined, undefined, loc), ctx.typeDB);
+          }
         } else {
           v = propLookupForVariant(ctx, state, obj, {
             object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey: isOwnOneOf,
@@ -434,6 +475,9 @@ function createGetIndexOpaque(deps, hooks) {
       return D.setReg(state, instr.dest, outVars.length === 1 ? outVars[0] : D.disjunct(outVars, loc));
     }
     let fallbackVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+    if (isWebIdlCollection && !isWebIdlKeyInBounds(key)) {
+      fallbackVal = D.join(fallbackVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
+    }
     if (!elemType && !fallbackVal._keySourceSym) {
       const srcSym = (typeof obj._keySourceSym === 'string' && obj._keySourceSym.length > 0)
         ? obj._keySourceSym

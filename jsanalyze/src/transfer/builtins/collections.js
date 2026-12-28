@@ -6,6 +6,9 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
+const { checkBudget } = require('../../pipeline/context.js');
 
 function createCollectionBuiltins(deps) {
   const {
@@ -824,6 +827,42 @@ function createCollectionBuiltins(deps) {
             if (cb && cb.kind !== D.V.BOTTOM) {
               const info = collectMapEntries(mCell, loc);
               if (info.entries.length > 0) {
+                const canWidenMap = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+                if (info.entries.length > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenMap) {
+                  if (ctx.assumptions) {
+                    ctx.assumptions.raise(
+                      REASONS.LOOP_WIDENING,
+                      'Map.prototype.forEach over ' + info.entries.length +
+                        ' entries widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+                        BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+                      loc
+                    );
+                  }
+                  const joinedK = D.joinMany(info.entries.map(e => e.key), ctx.typeDB);
+                  const joinedV = D.joinMany(info.entries.map(e => e.val), ctx.typeDB);
+                  return (async () => {
+                    let curState = state;
+                    let iter = 0;
+                    const prevInLoopMap = ctx.step.inLoopBlock;
+                    ctx.step.inLoopBlock = true;
+                    try {
+                      while (true) {
+                        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+                        const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [joinedV, joinedK, tv], loc, { discardReturn: true });
+                        const nextState = iter === 0
+                          ? D.joinStates(curState, r.state, ctx.typeDB)
+                          : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                        const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                        curState = nextState;
+                        if (stConv) break;
+                        iter++;
+                      }
+                    } finally {
+                      ctx.step.inLoopBlock = prevInLoopMap;
+                    }
+                    return { state: curState, value: D.concrete(undefined, undefined, loc) };
+                  })();
+                }
                 return (async () => {
                   for (let i = 0; i < info.entries.length; i++) {
                     const e = info.entries[i];
@@ -1047,6 +1086,41 @@ function createCollectionBuiltins(deps) {
             if (cb && cb.kind !== D.V.BOTTOM) {
               const se = collectSetElements(mCell);
               if (se.items.length > 0) {
+                const canWidenSet = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+                if (se.items.length > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenSet) {
+                  if (ctx.assumptions) {
+                    ctx.assumptions.raise(
+                      REASONS.LOOP_WIDENING,
+                      'Set.prototype.forEach over ' + se.items.length +
+                        ' items widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+                        BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+                      loc
+                    );
+                  }
+                  const joinedItem = D.joinMany(se.items, ctx.typeDB);
+                  return (async () => {
+                    let curState = state;
+                    let iter = 0;
+                    const prevInLoopSet = ctx.step.inLoopBlock;
+                    ctx.step.inLoopBlock = true;
+                    try {
+                      while (true) {
+                        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+                        const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [joinedItem, joinedItem, tv], loc, { discardReturn: true });
+                        const nextState = iter === 0
+                          ? D.joinStates(curState, r.state, ctx.typeDB)
+                          : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                        const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                        curState = nextState;
+                        if (stConv) break;
+                        iter++;
+                      }
+                    } finally {
+                      ctx.step.inLoopBlock = prevInLoopSet;
+                    }
+                    return { state: curState, value: D.concrete(undefined, undefined, loc) };
+                  })();
+                }
                 return (async () => {
                   for (let i = 0; i < se.items.length; i++) {
                     const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [se.items[i], se.items[i], tv], loc, { discardReturn: true });

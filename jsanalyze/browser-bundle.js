@@ -47004,30 +47004,40 @@ function tryMergeVariantStates(existing, incoming, opts) {
     return true;
   };
 
+  const regBlocksMerge = (k, va, vb) => {
+    if (!noMergeRegs || !noMergeRegs.has(k)) return false;
+    if (va && vb && va.kind === V.CONCRETE && vb.kind === V.CONCRETE) return true;
+    if ((va && va.kind === V.KEY_LIST) || (vb && vb.kind === V.KEY_LIST)) return true;
+    return false;
+  };
+
   if (existing.regs !== incoming.regs && liveRegs && liveRegs.size > 0) {
     const ta = overlayToTrie(existing.regs);
     const tb = overlayToTrie(incoming.regs);
     if (ta !== tb) {
-      // Fast O(1) rejection: any differing register in `noMergeRegs` (such as
-      // an exact-finite loop index `idx = 0..N`) forbids merging immediately.
+      // Fast O(1) rejection: any differing concrete exact-loop register in
+      // `noMergeRegs` (such as `idx = 0..N` or `KEY_LIST`) forbids merging
+      // immediately. Once either side widens to an Interval, merging is allowed.
       if (noMergeRegs && noMergeRegs.size > 0) {
         for (const k of noMergeRegs) {
           if (!liveRegs.has(k)) continue;
           const va = trieGet(ta, k) || bottom();
           const vb = trieGet(tb, k) || bottom();
-          if (va !== vb && !valueEquivalentForMerge(va, vb)) return reject('noMergeReg', k, va, vb);
+          if (va !== vb && !valueEquivalentForMerge(va, vb) && regBlocksMerge(k, va, vb)) {
+            return reject('noMergeReg', k, va, vb);
+          }
         }
       }
       const checkLiveRegDiff = (k, va, vb) => {
         if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
-          if (noMergeRegs && noMergeRegs.has(k)) return rejectBool('noMergeReg', k, va, vb);
+          if (regBlocksMerge(k, va, vb)) return rejectBool('noMergeReg', k, va, vb);
           totalDiffs++;
           if (totalDiffs === 1) {
             diffReg = { key: k, va, vb };
           } else {
             if (totalDiffs === 2 && diffReg) {
-              if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+              if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
                   !ctrlRegs ||
                   !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
                 return rejectBool('multiRegDiff', diffReg.key + ',' + k, diffReg.va, diffReg.vb);
@@ -47085,7 +47095,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
       return true;
     }
     if (totalDiffs === 2 && diffReg) {
-      if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+      if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
           !ctrlRegs ||
           !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
         return false;
@@ -47139,7 +47149,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
   }
 
   if (totalDiffs === 1 && diffReg) {
-    if (noMergeRegs && noMergeRegs.has(diffReg.key)) return reject('noMergeReg', diffReg.key, diffReg.va, diffReg.vb);
+    if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb)) return reject('noMergeReg', diffReg.key, diffReg.va, diffReg.vb);
     if (!samePath) {
       if (!ctrlRegs || ctrlRegs.has(diffReg.key) || !canJoinNonRelational(diffReg.va, diffReg.vb) || !isCompPaths()) {
         return reject('regPathMismatch', diffReg.key, diffReg.va, diffReg.vb);
@@ -47214,7 +47224,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
     }
     if (totalDiffs === 2) {
       if (diffReg) {
-        if ((noMergeRegs && noMergeRegs.has(diffReg.key)) ||
+        if (regBlocksMerge(diffReg.key, diffReg.va, diffReg.vb) ||
             !ctrlRegs ||
             !canJoinRegInMultiMerge(diffReg.key, diffReg.va, diffReg.vb)) {
           return false;
@@ -106572,6 +106582,8 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
 const { checkBudget } = require('../../pipeline/context.js');
 
 function createArrayIterBuiltins(deps, helpers) {
@@ -106646,7 +106658,10 @@ function createArrayIterBuiltins(deps, helpers) {
           }
           return { revoked: false, exact: allFlatExact };
         };
-        if (info.exactLen !== null) {
+        const canWidenIter = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+        const exactIterTooLarge = info.exactLen !== null &&
+          info.exactLen > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenIter;
+        if (info.exactLen !== null && !exactIterTooLarge) {
           const mapped = [];
           const flatMapped = [];
           let flatExact = true;
@@ -106955,11 +106970,29 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state: joinedEvery, value: D.opaque([], 'Boolean', loc) };
           }
         }
-        // Imprecise-length array: array may have 0, 1, or many elements —
-        // run fixpoint loop starting from pre-call state so 0-element state
-        // is preserved and multi-iteration state mutations converge soundly.
-        if (info.joinedElems) {
-          const idxVal = D.interval(0, Infinity, loc, undefined, true);
+        // Imprecise-length or > MAX_EXACT_LOOP_ITERATIONS array: run fixpoint
+        // loop starting from pre-call state so 0-element state is preserved
+        // and multi-iteration state mutations converge soundly.
+        let iterElem = info.joinedElems;
+        if (exactIterTooLarge) {
+          if (ctx.assumptions) {
+            ctx.assumptions.raise(
+              REASONS.LOOP_WIDENING,
+              'Array.prototype.' + m + ' over ' + info.exactLen +
+                ' elements widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+                BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+              loc
+            );
+          }
+          if (isFind && info.numKeys.length < info.exactLen) {
+            const undefV = D.concrete(undefined, undefined, loc);
+            iterElem = iterElem ? D.join(iterElem, undefV, ctx.typeDB) : undefV;
+          }
+        }
+        if (iterElem) {
+          const idxVal = exactIterTooLarge
+            ? D.interval(0, info.exactLen - 1, loc, undefined, true)
+            : D.interval(0, Infinity, loc, undefined, true);
           const preIterCell = ((m === 'filter' || m === 'some' || m === 'every') && tv && tv.objId)
             ? D.overlayGet(state.heap, tv.objId) : null;
           let curState = state;
@@ -106988,7 +107021,7 @@ function createArrayIterBuiltins(deps, helpers) {
               }
               const r = await invokeCalleeValue(
                 ctx, curState, instr, cb, cbThis,
-                [info.joinedElems, idxVal, tv], loc, elemAliasOpts
+                [iterElem, idxVal, tv], loc, elemAliasOpts
               );
               if (filterCanNarrow) {
                 if (Array.isArray(r.splitOutputs) && r.splitOutputs.length > 0) {
@@ -107041,7 +107074,12 @@ function createArrayIterBuiltins(deps, helpers) {
           state = curState;
           if (m === 'forEach') return { state, value: D.concrete(undefined, undefined, loc) };
           if (m === 'map') {
-            const res = allocArrayFromValues(ctx, state, instr, 'am', [rvAcc], null, loc);
+            const res = exactIterTooLarge
+              ? allocArrayFromValues(ctx, state, instr, 'am', [], null, loc, {
+                  lengthVal: D.concrete(info.exactLen, 'number', loc),
+                  anyElem: rvAcc,
+                })
+              : allocArrayFromValues(ctx, state, instr, 'am', [rvAcc], null, loc);
             return { state: res.state, value: res.ref };
           }
           if (m === 'flatMap') {
@@ -107054,12 +107092,12 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state: res.state, value: res.ref };
           }
           if (m === 'filter') {
-            const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
+            const keptElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : iterElem;
             const res = allocArrayFromValues(ctx, state, instr, 'afl', [keptElem], null, loc);
-            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems && preIterCell && tv && tv.objId) {
+            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== iterElem && preIterCell && tv && tv.objId) {
               D.noteAuxMetaRead(res.state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
             }
-            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== info.joinedElems &&
+            if (filterCanNarrow && filterKeptAcc && filterKeptAcc !== iterElem &&
                 preIterCell && !preIterCell.isSummary &&
                 tv && tv.objId && D.overlayGet(res.state.heap, tv.objId) === preIterCell) {
               const resCell = D.overlayGet(res.state.heap, res.ref.objId);
@@ -107075,11 +107113,14 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state: res.state, value: res.ref };
           }
           if (m === 'find' || m === 'findLast') {
-            const foundElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : info.joinedElems;
+            const foundElem = (filterCanNarrow && filterKeptAcc) ? filterKeptAcc : iterElem;
             return { state, value: D.join(foundElem, D.concrete(undefined, undefined, loc)) };
           }
           if (m === 'findIndex' || m === 'findLastIndex') {
-            return { state, value: D.interval(-1, Infinity, loc, undefined, true) };
+            return {
+              state,
+              value: D.interval(-1, exactIterTooLarge ? (info.exactLen - 1) : Infinity, loc, undefined, true),
+            };
           }
           // ECMA-262 §23.1.3.27 (`some`) & §23.1.3.5 (`every`): when `!arr.some(cb)`
           // or `arr.every(cb)` holds and the callback did not mutate `arr`, every
@@ -107186,7 +107227,10 @@ function createArrayIterBuiltins(deps, helpers) {
           ? lenField.hi : null;
         const effLen = info.exactLen !== null ? info.exactLen : boundedHi;
         const ma = cell.maybeAbsentFields || null;
-        if (effLen !== null) {
+        const canWidenRed = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+        const exactRedTooLarge = effLen !== null &&
+          effLen > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenRed;
+        if (effLen !== null && !exactRedTooLarge) {
           const isRight = m === 'reduceRight';
           const step = isRight ? -1 : 1;
           let acc = hasInit ? effectiveArgs[1] : null;
@@ -107236,10 +107280,21 @@ function createArrayIterBuiltins(deps, helpers) {
             return { state, value: acc || D.concrete(undefined, undefined, loc) };
           }
         }
+        if (exactRedTooLarge && ctx.assumptions) {
+          ctx.assumptions.raise(
+            REASONS.LOOP_WIDENING,
+            'Array.prototype.' + m + ' over ' + effLen +
+              ' elements widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+              BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+            loc
+          );
+        }
         if (info.joinedElems) {
           if (!hasInit) state = markMayThrow(state);
           const acc0 = hasInit ? effectiveArgs[1] : info.joinedElems;
-          const idxVal = D.interval(0, Infinity, loc, undefined, true);
+          const idxVal = exactRedTooLarge
+            ? D.interval(0, effLen - 1, loc, undefined, true)
+            : D.interval(0, Infinity, loc, undefined, true);
           let curAcc = acc0;
           let curState = state;
           let iter = 0;
@@ -110718,6 +110773,9 @@ module.exports = { createArrayStatics };
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
+const BOUNDS = require('../../bounds.js');
+const { REASONS } = require('../../assumptions.js');
+const { checkBudget } = require('../../pipeline/context.js');
 
 function createCollectionBuiltins(deps) {
   const {
@@ -111536,6 +111594,42 @@ function createCollectionBuiltins(deps) {
             if (cb && cb.kind !== D.V.BOTTOM) {
               const info = collectMapEntries(mCell, loc);
               if (info.entries.length > 0) {
+                const canWidenMap = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+                if (info.entries.length > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenMap) {
+                  if (ctx.assumptions) {
+                    ctx.assumptions.raise(
+                      REASONS.LOOP_WIDENING,
+                      'Map.prototype.forEach over ' + info.entries.length +
+                        ' entries widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+                        BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+                      loc
+                    );
+                  }
+                  const joinedK = D.joinMany(info.entries.map(e => e.key), ctx.typeDB);
+                  const joinedV = D.joinMany(info.entries.map(e => e.val), ctx.typeDB);
+                  return (async () => {
+                    let curState = state;
+                    let iter = 0;
+                    const prevInLoopMap = ctx.step.inLoopBlock;
+                    ctx.step.inLoopBlock = true;
+                    try {
+                      while (true) {
+                        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+                        const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [joinedV, joinedK, tv], loc, { discardReturn: true });
+                        const nextState = iter === 0
+                          ? D.joinStates(curState, r.state, ctx.typeDB)
+                          : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                        const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                        curState = nextState;
+                        if (stConv) break;
+                        iter++;
+                      }
+                    } finally {
+                      ctx.step.inLoopBlock = prevInLoopMap;
+                    }
+                    return { state: curState, value: D.concrete(undefined, undefined, loc) };
+                  })();
+                }
                 return (async () => {
                   for (let i = 0; i < info.entries.length; i++) {
                     const e = info.entries[i];
@@ -111759,6 +111853,41 @@ function createCollectionBuiltins(deps) {
             if (cb && cb.kind !== D.V.BOTTOM) {
               const se = collectSetElements(mCell);
               if (se.items.length > 0) {
+                const canWidenSet = ctx.accept == null || ctx.accept.has(REASONS.LOOP_WIDENING);
+                if (se.items.length > BOUNDS.MAX_EXACT_LOOP_ITERATIONS && canWidenSet) {
+                  if (ctx.assumptions) {
+                    ctx.assumptions.raise(
+                      REASONS.LOOP_WIDENING,
+                      'Set.prototype.forEach over ' + se.items.length +
+                        ' items widened (exceeded MAX_EXACT_LOOP_ITERATIONS=' +
+                        BOUNDS.MAX_EXACT_LOOP_ITERATIONS + ')',
+                      loc
+                    );
+                  }
+                  const joinedItem = D.joinMany(se.items, ctx.typeDB);
+                  return (async () => {
+                    let curState = state;
+                    let iter = 0;
+                    const prevInLoopSet = ctx.step.inLoopBlock;
+                    ctx.step.inLoopBlock = true;
+                    try {
+                      while (true) {
+                        if (ctx.budget && checkBudget(ctx.budget, null, null, false)) break;
+                        const r = await invokeCalleeValue(ctx, curState, instr, cb, cbThis, [joinedItem, joinedItem, tv], loc, { discardReturn: true });
+                        const nextState = iter === 0
+                          ? D.joinStates(curState, r.state, ctx.typeDB)
+                          : D.widenStates(curState, r.state, { typeDB: ctx.typeDB });
+                        const stConv = D.stateLeq(nextState, curState, ctx.typeDB);
+                        curState = nextState;
+                        if (stConv) break;
+                        iter++;
+                      }
+                    } finally {
+                      ctx.step.inLoopBlock = prevInLoopSet;
+                    }
+                    return { state: curState, value: D.concrete(undefined, undefined, loc) };
+                  })();
+                }
                 return (async () => {
                   for (let i = 0; i < se.items.length; i++) {
                     const r = await invokeCalleeValue(ctx, state, instr, cb, cbThis, [se.items[i], se.items[i], tv], loc, { discardReturn: true });
@@ -156398,6 +156527,7 @@ module.exports = Object.freeze({
 'use strict';
 
 const D = require('../../domain.js');
+const { OP } = require('../../ir.js');
 const {
   KNOWN_BUILTIN_CTOR_PROPS,
   PRIMITIVE_OPAQUE_TYPES,
@@ -156496,6 +156626,39 @@ function createGetIndexOpaque(deps, hooks) {
       if (carryDomMainDoc) ex.domMainDoc = true;
       return Object.freeze(Object.assign({}, v, ex));
     };
+    const isWebIdlCollection = !!(elemType && !obj.innerType && iteratedElementType(ctx, obj.typeName));
+    const isWebIdlKeyInBounds = (kVal) => {
+      if (!isWebIdlCollection || !instr || instr.object == null || !kVal || kVal.kind === D.V.BOTTOM) return false;
+      const sTok = resolveSummaryArrRegToken(ctx, instr.object, state);
+      const kVars = D.disjunctVariants(kVal);
+      if (sTok && kVars.every(kv => kv && kv.inBoundsOf && inBoundsSetMatchesToken(ctx, kv.inBoundsOf, sTok))) {
+        return true;
+      }
+      const curFn = (ctx && ctx.walk.fnStack && ctx.walk.fnStack.length > 0)
+        ? ctx.walk.fnStack[ctx.walk.fnStack.length - 1]
+        : null;
+      const defs = curFn && curFn._defs;
+      if (defs) {
+        let curR = instr.object;
+        const seenR = new Set();
+        while (curR != null && !seenR.has(curR)) {
+          seenR.add(curR);
+          const rd = defs.get(curR);
+          if (rd && rd.op === OP.COPY && rd.src != null) { curR = rd.src; continue; }
+          if (rd && rd.op === OP.GET_PROP && rd.object != null && typeof rd.propName === 'string') {
+            const ownerTok = resolveSummaryArrRegToken(ctx, rd.object, state);
+            if (ownerTok && ownerTok.startsWith('sreg:')) {
+              const propTok = 'sprop:' + ownerTok.slice(5) + '.' + rd.propName;
+              if (kVars.every(kv => kv && kv.inBoundsOf && inBoundsSetMatchesToken(ctx, kv.inBoundsOf, propTok))) {
+                return true;
+              }
+            }
+          }
+          break;
+        }
+      }
+      return false;
+    };
     // Symbol-keyed read on an Opaque receiver (`o[Symbol.toStringTag]`,
     // `o[Symbol.iterator]`): route through propLookupForVariant's symbol
     // namespace identically to OBJECT/CLOSURE/CONCRETE receivers.
@@ -156573,8 +156736,11 @@ function createGetIndexOpaque(deps, hooks) {
       }
       if (elemType && /^\d+$/.test(keyStr) &&
           !(obj.formula && obj.formula.symName && obj.labels && obj.labels.size > 0 && obj.typeName === 'Array')) {
-        return D.setReg(state, instr.dest,
-          attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels)));
+        let elemVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+        if (isWebIdlCollection && !isWebIdlKeyInBounds(key)) {
+          elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
+        }
+        return D.setReg(state, instr.dest, elemVal);
       }
       const recvRefTok = (obj.jsonDecoded && instr && instr.object != null)
         ? resolveOwnKeyRefToken(ctx, state, instr.object, false)
@@ -156615,6 +156781,7 @@ function createGetIndexOpaque(deps, hooks) {
       const staticAttrsOneOf = (obj.typeName === 'NamedNodeMap' && obj.domCell && obj.domCell.endsWith('.attributes'))
         ? staticDomAttrsForDomCell(ctx, state, obj.domCell.slice(0, -'.attributes'.length))
         : null;
+      const webIdlOneOfInBounds = isWebIdlKeyInBounds(key);
       const collected = [];
       for (const kv of key.values) {
         const keyStr = String(kv);
@@ -156634,6 +156801,9 @@ function createGetIndexOpaque(deps, hooks) {
             : D.concrete(undefined, undefined, loc);
         } else if (elemType && /^\d+$/.test(keyStr)) {
           v = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+          if (isWebIdlCollection && !webIdlOneOfInBounds) {
+            v = D.join(v, D.concrete(undefined, undefined, loc), ctx.typeDB);
+          }
         } else {
           v = propLookupForVariant(ctx, state, obj, {
             object: instr.object, propName: keyStr, dest: instr.dest, isOwnKey: isOwnOneOf,
@@ -156823,6 +156993,9 @@ function createGetIndexOpaque(deps, hooks) {
       return D.setReg(state, instr.dest, outVars.length === 1 ? outVars[0] : D.disjunct(outVars, loc));
     }
     let fallbackVal = attachForInKeySan(D.opaque(obj.assumptionIds, elemType, loc, obj.labels));
+    if (isWebIdlCollection && !isWebIdlKeyInBounds(key)) {
+      fallbackVal = D.join(fallbackVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
+    }
     if (!elemType && !fallbackVal._keySourceSym) {
       const srcSym = (typeof obj._keySourceSym === 'string' && obj._keySourceSym.length > 0)
         ? obj._keySourceSym
@@ -173047,13 +173220,7 @@ function getFnCfgAnalysis(fn, cfg) {
   fn._ctrlRegs = ctrlRegs;
   fn._ctrlOrRetRegs = ctrlOrRetRegs;
   fn._ctrlProps = ctrlProps;
-  let noMergeRegs = null;
-  for (const [, blk] of cfg.blocks) {
-    if (blk._exactForInIdx && blk._exactForInIdx.idxReg) {
-      if (!noMergeRegs) noMergeRegs = new Set();
-      noMergeRegs.add(blk._exactForInIdx.idxReg);
-    }
-  }
+  const noMergeRegs = null;
   // Reverse postorder so blocks are processed in topological-
   // forward order on the first pass.
   const blockOrder = computeReversePostorder(cfg);
@@ -173091,7 +173258,10 @@ function getFnCfgAnalysis(fn, cfg) {
   // Map every block inside an exact non-`for-of` `for (k in obj)` natural loop
   // to its innermost enclosing loop's `{ keysReg, idxReg }` metadata so plain
   // 1-CFA allocations inside property-copy/deep-extend loops stay distinct per
-  // concrete key `k` without changing heap finiteness.
+  // concrete key `k` without changing heap finiteness. Also scope each
+  // `_exactForInIdx.idxReg` to its natural-loop blocks in `loopNoMergeRegs`
+  // paired with `lenReg` so widened or unbounded `for..in`/`for..of` loops do
+  // not block variant merging.
   const exactForInLoopOfBlock = new Map();
   const exactForInLoopSize = new Map();
   const exactArrLoopOfBlock = new Map();
@@ -173116,15 +173286,25 @@ function getFnCfgAnalysis(fn, cfg) {
     return loopBlocks;
   };
   for (const [bid, blk] of cfg.blocks) {
-    if (!blk || !blk._exactForInIdx || blk._exactForInIdx.isForOf) continue;
+    if (!blk || !blk._exactForInIdx) continue;
     const loopBlocks = collectNaturalLoopBlocks(bid);
     if (!loopBlocks) continue;
+    const fi = blk._exactForInIdx;
     const sz = loopBlocks.size;
     for (const lb of loopBlocks) {
-      const prevSz = exactForInLoopSize.get(lb);
-      if (prevSz == null || sz < prevSz) {
-        exactForInLoopSize.set(lb, sz);
-        exactForInLoopOfBlock.set(lb, blk._exactForInIdx);
+      if (fi.idxReg) {
+        const lset = liveAfterPhis.get(lb);
+        if (lset && fi.lenReg) lset.add(fi.lenReg);
+        let nm = loopNoMergeRegs.get(lb);
+        if (!nm) { nm = new Map(); loopNoMergeRegs.set(lb, nm); }
+        nm.set(fi.idxReg, fi.lenReg || null);
+      }
+      if (!fi.isForOf) {
+        const prevSz = exactForInLoopSize.get(lb);
+        if (prevSz == null || sz < prevSz) {
+          exactForInLoopSize.set(lb, sz);
+          exactForInLoopOfBlock.set(lb, fi);
+        }
       }
     }
   }
@@ -187150,25 +187330,35 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           break;
         }
         const rootDef = defs.get(curR);
-        let invariant = !rootDef || rootDef.op === OP.PARAM;
-        if (!invariant && rootDef && rootDef.op !== OP.PHI && blocks instanceof Map && blocks.size > 0) {
-          const entryBlk = blocks.values().next().value;
-          const entryHasPred = !!(entryBlk && Array.isArray(entryBlk.preds) && entryBlk.preds.length > 0);
-          if (entryBlk && !entryHasPred && Array.isArray(entryBlk.instructions)) {
-            for (let ii = 0; ii < entryBlk.instructions.length; ii++) {
-              if (entryBlk.instructions[ii] && entryBlk.instructions[ii].dest === curR) {
-                invariant = true;
-                break;
+        const isRegInvariant = (r, rDef) => {
+          if (!rDef || rDef.op === OP.PARAM) return true;
+          if (rDef.op !== OP.PHI && blocks instanceof Map && blocks.size > 0) {
+            const entryBlk = blocks.values().next().value;
+            const entryHasPred = !!(entryBlk && Array.isArray(entryBlk.preds) && entryBlk.preds.length > 0);
+            if (entryBlk && !entryHasPred && Array.isArray(entryBlk.instructions)) {
+              for (let ii = 0; ii < entryBlk.instructions.length; ii++) {
+                if (entryBlk.instructions[ii] && entryBlk.instructions[ii].dest === r) {
+                  return true;
+                }
               }
             }
           }
-        }
+          return false;
+        };
+        const isOpaqueWebIdlCol = (av) => {
+          if (!av || av.kind !== D.V.OPAQUE || av.innerType || !av.typeName || av.typeName === 'ReadableStream') return false;
+          if (!db || !db.types || !Object.prototype.hasOwnProperty.call(db.types, av.typeName)) return false;
+          const td = db.types[av.typeName];
+          return !!(td && typeof td.iteratesType === 'string');
+        };
+        const invariant = isRegInvariant(curR, rootDef);
         if (invariant && D.disjunctVariants(arrV).some((av) => {
           if (!av) return false;
           if (av.kind === D.V.OPAQUE && av.typeName === 'Array' && av.jsonDecoded && !av.domCell &&
               !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated))) {
             return true;
           }
+          if (isOpaqueWebIdlCol(av)) return true;
           if (av.kind !== D.V.OBJECT || !av.objId) return false;
           const acv = D.overlayGet(st.heap, av.objId);
           if (!(acv && acv.kind === 'Array' && acv.fields && acv.fields.length &&
@@ -187182,6 +187372,21 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
           const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
           if (curFn && actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+        } else if (rootDef && rootDef.op === OP.GET_PROP && rootDef.object != null && typeof rootDef.propName === 'string' &&
+            D.disjunctVariants(arrV).some(isOpaqueWebIdlCol)) {
+          let ownerR = rootDef.object;
+          const seenO = new Set();
+          while (ownerR != null && !seenO.has(ownerR)) {
+            seenO.add(ownerR);
+            const od = defs.get(ownerR);
+            if (od && od.op === OP.COPY && od.src != null) { ownerR = od.src; continue; }
+            break;
+          }
+          if (isRegInvariant(ownerR, defs.get(ownerR))) {
+            const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
+            const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
+            if (curFn && actId != null) boundsTok = 'sprop:' + curFn.id + '#' + actId + ':' + ownerR + '.' + rootDef.propName;
+          }
         }
       }
       if (!boundsTok) return st;

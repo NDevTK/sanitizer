@@ -149,25 +149,35 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           break;
         }
         const rootDef = defs.get(curR);
-        let invariant = !rootDef || rootDef.op === OP.PARAM;
-        if (!invariant && rootDef && rootDef.op !== OP.PHI && blocks instanceof Map && blocks.size > 0) {
-          const entryBlk = blocks.values().next().value;
-          const entryHasPred = !!(entryBlk && Array.isArray(entryBlk.preds) && entryBlk.preds.length > 0);
-          if (entryBlk && !entryHasPred && Array.isArray(entryBlk.instructions)) {
-            for (let ii = 0; ii < entryBlk.instructions.length; ii++) {
-              if (entryBlk.instructions[ii] && entryBlk.instructions[ii].dest === curR) {
-                invariant = true;
-                break;
+        const isRegInvariant = (r, rDef) => {
+          if (!rDef || rDef.op === OP.PARAM) return true;
+          if (rDef.op !== OP.PHI && blocks instanceof Map && blocks.size > 0) {
+            const entryBlk = blocks.values().next().value;
+            const entryHasPred = !!(entryBlk && Array.isArray(entryBlk.preds) && entryBlk.preds.length > 0);
+            if (entryBlk && !entryHasPred && Array.isArray(entryBlk.instructions)) {
+              for (let ii = 0; ii < entryBlk.instructions.length; ii++) {
+                if (entryBlk.instructions[ii] && entryBlk.instructions[ii].dest === r) {
+                  return true;
+                }
               }
             }
           }
-        }
+          return false;
+        };
+        const isOpaqueWebIdlCol = (av) => {
+          if (!av || av.kind !== D.V.OPAQUE || av.innerType || !av.typeName || av.typeName === 'ReadableStream') return false;
+          if (!db || !db.types || !Object.prototype.hasOwnProperty.call(db.types, av.typeName)) return false;
+          const td = db.types[av.typeName];
+          return !!(td && typeof td.iteratesType === 'string');
+        };
+        const invariant = isRegInvariant(curR, rootDef);
         if (invariant && D.disjunctVariants(arrV).some((av) => {
           if (!av) return false;
           if (av.kind === D.V.OPAQUE && av.typeName === 'Array' && av.jsonDecoded && !av.domCell &&
               !(ctx && (ctx.opaque.metaMutated || ctx.opaque.arraySparseMutated))) {
             return true;
           }
+          if (isOpaqueWebIdlCol(av)) return true;
           if (av.kind !== D.V.OBJECT || !av.objId) return false;
           const acv = D.overlayGet(st.heap, av.objId);
           if (!(acv && acv.kind === 'Array' && acv.fields && acv.fields.length &&
@@ -181,6 +191,21 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
           const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
           const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
           if (curFn && actId != null) boundsTok = 'sreg:' + curFn.id + '#' + actId + ':' + curR;
+        } else if (rootDef && rootDef.op === OP.GET_PROP && rootDef.object != null && typeof rootDef.propName === 'string' &&
+            D.disjunctVariants(arrV).some(isOpaqueWebIdlCol)) {
+          let ownerR = rootDef.object;
+          const seenO = new Set();
+          while (ownerR != null && !seenO.has(ownerR)) {
+            seenO.add(ownerR);
+            const od = defs.get(ownerR);
+            if (od && od.op === OP.COPY && od.src != null) { ownerR = od.src; continue; }
+            break;
+          }
+          if (isRegInvariant(ownerR, defs.get(ownerR))) {
+            const curFn = ctx.walk.fnStack[ctx.walk.fnStack.length - 1];
+            const actId = ctx.walk.fnActStack[ctx.walk.fnActStack.length - 1];
+            if (curFn && actId != null) boundsTok = 'sprop:' + curFn.id + '#' + actId + ':' + ownerR + '.' + rootDef.propName;
+          }
         }
       }
       if (!boundsTok) return st;
