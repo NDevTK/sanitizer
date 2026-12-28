@@ -1140,8 +1140,16 @@ function createTypedbCalls(deps) {
       result = Object.freeze(Object.assign({}, result, extra));
     }
 
-    const isDocReceiver = !!(thisValue && (thisValue.typeName === 'Document' ||
-      thisValue.typeName === 'HTMLDocument' || thisValue.typeName === 'XMLDocument'));
+    const docRecvVars = thisValue ? D.disjunctVariants(thisValue).filter(v =>
+      v && v.kind === D.V.OPAQUE && (
+        v.typeName === 'Document' || v.typeName === 'HTMLDocument' || v.typeName === 'XMLDocument'
+      )
+    ) : [];
+    const isDocReceiver = docRecvVars.length > 0;
+    const allMainDocRecv = isDocReceiver && docRecvVars.every(v => v.domCell === 'dom:global:document');
+    const anyMainDocRecv = isDocReceiver && docRecvVars.some(v => v.domCell === 'dom:global:document');
+    const allExtHtmlDocRecv = isDocReceiver && !anyMainDocRecv &&
+      docRecvVars.every(v => typeof v.domCell === 'string' && v.domCell.startsWith('celdoc:html:'));
     if (desc.domIdentity) {
       const cell = domCellKey(desc.domIdentity,
         (thisValue && thisValue.typeName) || resolved.targetType || instr.calleeName || '',
@@ -1154,20 +1162,35 @@ function createTypedbCalls(deps) {
     } else if ((callName === 'createElement' || callName === 'createElementNS') && isDocReceiver) {
       const tagArg = callName === 'createElementNS' ? argStrings[1] : argStrings[0];
       const isRawTag = !tagArg || RAW_TEXT_TAG_NAMES.has(tagArg.toLowerCase());
-      const isMainDoc = !!(thisValue && thisValue.domCell === 'dom:global:document');
-      const cellPrefix = isRawTag ? (isMainDoc ? 'cel:raw:' : 'cel:ext:raw:') : (isMainDoc ? 'cel:' : 'cel:ext:');
-      result = D.withDomCell(result, cellPrefix + siteObjId(ctx, state, instr, 'cel'));
-      if (tagArg) {
-        result = Object.freeze(Object.assign({}, result, { domSelfTag: tagArg.toLowerCase() }));
+      const baseSid = siteObjId(ctx, state, instr, 'cel');
+      const withTag = (val) => tagArg
+        ? Object.freeze(Object.assign({}, val, { domSelfTag: tagArg.toLowerCase() }))
+        : val;
+      if (allMainDocRecv) {
+        result = withTag(D.withDomCell(result, (isRawTag ? 'cel:raw:' : 'cel:') + baseSid));
+      } else if (!anyMainDocRecv) {
+        const extPref = isRawTag ? 'cel:ext:raw:' : (allExtHtmlDocRecv ? 'cel:ext:html:' : 'cel:ext:');
+        result = withTag(D.withDomCell(result, extPref + baseSid));
+      } else {
+        const mainV = withTag(D.withDomCell(result, (isRawTag ? 'cel:raw:' : 'cel:') + baseSid));
+        const extV = withTag(D.withDomCell(result, (isRawTag ? 'cel:ext:raw:' : 'cel:ext:') + baseSid));
+        result = D.disjunct([mainV, extV], loc, db);
       }
     } else if (callName === 'createDocumentFragment' && isDocReceiver) {
-      const isMainDoc = !!(thisValue && thisValue.domCell === 'dom:global:document');
-      result = D.withDomCell(result, (isMainDoc ? 'cel:frag:' : 'cel:ext:frag:') + siteObjId(ctx, state, instr, 'cel'));
-      result = Object.freeze(Object.assign({}, result, { domSelfTag: '#document-fragment' }));
+      const baseSid = siteObjId(ctx, state, instr, 'cel');
+      const withFragTag = (val) => Object.freeze(Object.assign({}, val, { domSelfTag: '#document-fragment' }));
+      if (allMainDocRecv) {
+        result = withFragTag(D.withDomCell(result, 'cel:frag:' + baseSid));
+      } else if (!anyMainDocRecv) {
+        result = withFragTag(D.withDomCell(result, 'cel:ext:frag:' + baseSid));
+      } else {
+        result = D.disjunct([
+          withFragTag(D.withDomCell(result, 'cel:frag:' + baseSid)),
+          withFragTag(D.withDomCell(result, 'cel:ext:frag:' + baseSid)),
+        ], loc, db);
+      }
     } else if (callName === 'createTextNode' && isDocReceiver) {
       const textEx = { domSelfTag: '#text', domHtml: D.EMPTY_DOM_HTML };
-      if (thisValue && thisValue.domCell === 'dom:global:document') textEx.domMainDoc = true;
-      else if (thisValue && typeof thisValue.domCell === 'string' && thisValue.domCell.startsWith('celdoc:')) textEx.domCell = 'celchild:ext:detached';
       const txtArg = argValues[0];
       if (txtArg) {
         const sp = txtArg.kind === D.V.STR_PATTERN
@@ -1184,15 +1207,40 @@ function createTypedbCalls(deps) {
           result = D.withFormula(result, SMT.mkConst(txtArg.value));
         }
       }
-      result = Object.freeze(Object.assign({}, result, textEx));
+      const baseText = Object.freeze(Object.assign({}, result, textEx));
+      if (allMainDocRecv) {
+        result = D.withDomCell(baseText, 'celchar:' + siteObjId(ctx, state, instr, 'cel'));
+      } else if (!anyMainDocRecv) {
+        result = D.withDomCell(baseText, 'celchild:ext:detached');
+      } else {
+        result = D.disjunct([
+          D.withDomCell(baseText, 'celchar:' + siteObjId(ctx, state, instr, 'cel')),
+          D.withDomCell(baseText, 'celchild:ext:detached'),
+        ], loc, db);
+      }
     } else if (callName === 'createComment' && isDocReceiver) {
-      const commentEx = { domSelfTag: '#comment', domHtml: D.EMPTY_DOM_HTML };
-      if (thisValue && thisValue.domCell === 'dom:global:document') commentEx.domMainDoc = true;
-      else if (thisValue && typeof thisValue.domCell === 'string' && thisValue.domCell.startsWith('celdoc:')) commentEx.domCell = 'celchild:ext:detached';
-      result = Object.freeze(Object.assign({}, result, commentEx));
+      const baseComment = Object.freeze(Object.assign({}, result, { domSelfTag: '#comment', domHtml: D.EMPTY_DOM_HTML }));
+      if (allMainDocRecv) {
+        result = D.withDomCell(baseComment, 'celchar:' + siteObjId(ctx, state, instr, 'cel'));
+      } else if (!anyMainDocRecv) {
+        result = D.withDomCell(baseComment, 'celchild:ext:detached');
+      } else {
+        result = D.disjunct([
+          D.withDomCell(baseComment, 'celchar:' + siteObjId(ctx, state, instr, 'cel')),
+          D.withDomCell(baseComment, 'celchild:ext:detached'),
+        ], loc, db);
+      }
     } else if ((callName === 'createHTMLDocument' || callName === 'createDocument' ||
-        callName === 'parseFromString') && returnType === 'Document') {
-      result = D.withDomCell(result, 'celdoc:' + siteObjId(ctx, state, instr, 'cel'));
+        callName === 'parseFromString' || callName === 'parseHTMLUnsafe') && returnType === 'Document') {
+      let docPrefix = 'celdoc:';
+      if (callName === 'createHTMLDocument') {
+        docPrefix = 'celdoc:html:';
+      } else if (callName === 'parseHTMLUnsafe' ||
+          (callName === 'parseFromString' && typeof argStrings[1] === 'string' &&
+           argStrings[1].toLowerCase() === 'text/html')) {
+        docPrefix = 'celdoc:parsed-html:';
+      }
+      result = D.withDomCell(result, docPrefix + siteObjId(ctx, state, instr, 'cel'));
     }
 
     // WHATWG DOM §4.9 / Selectors Level 4 §5.1: the universal selector `*`
@@ -1227,6 +1275,8 @@ function createTypedbCalls(deps) {
     if (callName === 'cloneNode' && thisValue && thisValue.kind === D.V.OPAQUE) {
       const deepArg = argValues.length >= 1 ? argValues[0] : null;
       const isShallow = !deepArg || D.truthiness(deepArg) === false;
+      const isDocClone = thisValue.typeName === 'Document' ||
+        (thisValue.typeName && D.typeChainIncludes(ctx.typeDB, thisValue.typeName, 'Document'));
       const isExtClone = typeof thisValue.domCell === 'string' && (
         thisValue.domCell.startsWith('celdoc:') ||
         thisValue.domCell.startsWith('cel:ext:') ||
@@ -1234,21 +1284,36 @@ function createTypedbCalls(deps) {
         thisValue.domCell === 'celchild:ext:detached' ||
         thisValue.domCell === 'celchild:ext:clone'
       );
-      const cloneEx = { domCell: isExtClone ? 'celchild:ext:clone' : 'celchild:clone' };
-      if (!isExtClone && (
-          thisValue.domMainDoc === true ||
-          thisValue.domCell === 'dom:global:document' ||
+      const cloneEx = isDocClone
+        ? {
+            domCell: (thisValue.domCell === 'dom:global:document' ||
+              (typeof thisValue.domCell === 'string' &&
+               (thisValue.domCell.startsWith('celdoc:html:') || thisValue.domCell.startsWith('celdoc:parsed-html:'))))
+              ? 'celdoc:html:clone'
+              : 'celdoc:clone',
+          }
+        : { domCell: isExtClone ? 'celchild:ext:clone' : 'celchild:clone' };
+      if (!isDocClone && !isExtClone) {
+        let isMainDocSource = thisValue.domMainDoc === true ||
           thisValue.domCell === 'dom:Document.body' ||
           thisValue.domCell === 'dom:Document.head' ||
           thisValue.domCell === 'dom:Document.documentElement' ||
           thisValue.domCell === 'celchild:detached' ||
+          thisValue.domCell === 'celchild:clone' ||
           (typeof thisValue.domCell === 'string' && (
             thisValue.domCell.startsWith('dom:getElementById(') ||
-            thisValue.domCell.startsWith('dom:querySelector(') ||
+            thisValue.domCell.startsWith('dom:querySelector(')
+          ));
+        if (!isMainDocSource && typeof thisValue.domCell === 'string' && (
+            thisValue.domCell.startsWith('celchar:') ||
             (thisValue.domCell.startsWith('cel:') && !thisValue.domCell.startsWith('cel:ext:')) ||
-            (thisValue.domCell.startsWith('celchild:cel:') && !thisValue.domCell.startsWith('celchild:cel:ext:'))
-          )))) {
-        cloneEx.domMainDoc = true;
+            (thisValue.domCell.startsWith('celchild:cel:') && !thisValue.domCell.startsWith('celchild:cel:ext:')))) {
+          const rootCid = thisValue.domCell.startsWith('celchild:')
+            ? thisValue.domCell.slice('celchild:'.length) : thisValue.domCell;
+          const rc = state && state.heap ? D.overlayGet(state.heap, rootCid) : null;
+          if (!(rc && rc.meta && rc.meta.adoptedToExtDoc)) isMainDocSource = true;
+        }
+        if (isMainDocSource) cloneEx.domMainDoc = true;
       }
       if (thisValue.typeName && returnType === 'Node') cloneEx.typeName = thisValue.typeName;
       if (thisValue.domSelfTag) cloneEx.domSelfTag = thisValue.domSelfTag;
@@ -1313,6 +1378,11 @@ function createTypedbCalls(deps) {
         } else if (result && result.kind === D.V.OPAQUE && !result.domCell) {
           const extCell = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted') : null;
           const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
+          const isCelNotExtAdopted = (dc) => {
+            const rootCid = dc.startsWith('celchild:') ? dc.slice('celchild:'.length) : dc;
+            const rc = state && state.heap ? D.overlayGet(state.heap, rootCid) : null;
+            return !(rc && rc.meta && rc.meta.adoptedToExtDoc);
+          };
           if (!extAdopted && qVars.every(qv => qv && qv.kind === D.V.OPAQUE && (
               qv.domMainDoc === true ||
               qv.domCell === 'dom:global:document' ||
@@ -1320,11 +1390,14 @@ function createTypedbCalls(deps) {
               qv.domCell === 'dom:Document.head' ||
               qv.domCell === 'dom:Document.documentElement' ||
               qv.domCell === 'celchild:detached' ||
+              qv.domCell === 'celchild:clone' ||
               (typeof qv.domCell === 'string' && (
                 qv.domCell.startsWith('dom:getElementById(') ||
                 qv.domCell.startsWith('dom:querySelector(') ||
-                (qv.domCell.startsWith('cel:') && !qv.domCell.startsWith('cel:ext:')) ||
-                (qv.domCell.startsWith('celchild:cel:') && !qv.domCell.startsWith('celchild:cel:ext:'))
+                ((qv.domCell.startsWith('celchar:') ||
+                  (qv.domCell.startsWith('cel:') && !qv.domCell.startsWith('cel:ext:')) ||
+                  (qv.domCell.startsWith('celchild:cel:') && !qv.domCell.startsWith('celchild:cel:ext:'))) &&
+                 isCelNotExtAdopted(qv.domCell))
               ))))) {
             result = Object.freeze(Object.assign({}, result, { domMainDoc: true }));
           }
@@ -1341,6 +1414,11 @@ function createTypedbCalls(deps) {
       const extCell = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted') : null;
       const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
       if (!extAdopted) {
+        const isCelNotExtAdopted = (dc) => {
+          const rootCid = dc.startsWith('celchild:') ? dc.slice('celchild:'.length) : dc;
+          const rc = state && state.heap ? D.overlayGet(state.heap, rootCid) : null;
+          return !(rc && rc.meta && rc.meta.adoptedToExtDoc);
+        };
         const rVars = D.disjunctVariants(thisValue).filter(
           v => v && v.kind !== D.V.BOTTOM &&
             !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))
@@ -1352,11 +1430,14 @@ function createTypedbCalls(deps) {
           rv.domCell === 'dom:Document.head' ||
           rv.domCell === 'dom:Document.documentElement' ||
           rv.domCell === 'celchild:detached' ||
+          rv.domCell === 'celchild:clone' ||
           (typeof rv.domCell === 'string' && (
             rv.domCell.startsWith('dom:getElementById(') ||
             rv.domCell.startsWith('dom:querySelector(') ||
-            (rv.domCell.startsWith('cel:') && !rv.domCell.startsWith('cel:ext:')) ||
-            (rv.domCell.startsWith('celchild:cel:') && !rv.domCell.startsWith('celchild:cel:ext:'))
+            ((rv.domCell.startsWith('celchar:') ||
+              (rv.domCell.startsWith('cel:') && !rv.domCell.startsWith('cel:ext:')) ||
+              (rv.domCell.startsWith('celchild:cel:') && !rv.domCell.startsWith('celchild:cel:ext:'))) &&
+             isCelNotExtAdopted(rv.domCell))
           ))
         ));
         if (allMain) {
@@ -1494,10 +1575,15 @@ function createTypedbCalls(deps) {
   function applyCallWrites(ctx, state, thisValue, argValues, desc, loc, callName, resultVal) {
     if (!desc) return state;
     const db = ctx.typeDB;
-    if (resultVal && resultVal.kind === D.V.OPAQUE && resultVal.domCell &&
-        (callName === 'createElement' || callName === 'createElementNS' ||
+    if (resultVal && (callName === 'createElement' || callName === 'createElementNS' ||
          callName === 'createDocumentFragment')) {
-      state = domSubtreeInitCell(state, resultVal.domCell, loc, resultVal.domSelfTag || null);
+      const rvs = D.disjunctVariants(resultVal);
+      for (let ri = 0; ri < rvs.length; ri++) {
+        const rv = rvs[ri];
+        if (rv && rv.kind === D.V.OPAQUE && rv.domCell) {
+          state = domSubtreeInitCell(state, rv.domCell, loc, rv.domSelfTag || null);
+        }
+      }
     }
     const isUnattachedDetachedParent = (st, pv) => {
       if (!pv || pv.kind !== D.V.OPAQUE || typeof pv.domCell !== 'string') return false;
@@ -1512,18 +1598,26 @@ function createTypedbCalls(deps) {
       }
       return false;
     };
-    const isDefinitelyMainDocNode = (v) => !!(v && v.kind === D.V.OPAQUE && (
+    const isCelNotAdoptedToExt = (st, dc) => {
+      const rootCid = dc.startsWith('celchild:') ? dc.slice('celchild:'.length) : dc;
+      const rc = st && st.heap ? D.overlayGet(st.heap, rootCid) : null;
+      return !(rc && rc.meta && rc.meta.adoptedToExtDoc);
+    };
+    const isDefinitelyMainDocNode = (st, v) => !!(v && v.kind === D.V.OPAQUE && (
       v.domMainDoc === true ||
       v.domCell === 'dom:global:document' ||
       v.domCell === 'dom:Document.body' ||
       v.domCell === 'dom:Document.head' ||
       v.domCell === 'dom:Document.documentElement' ||
       v.domCell === 'celchild:detached' ||
+      v.domCell === 'celchild:clone' ||
       (typeof v.domCell === 'string' && (
         v.domCell.startsWith('dom:getElementById(') ||
         v.domCell.startsWith('dom:querySelector(') ||
-        (v.domCell.startsWith('cel:') && !v.domCell.startsWith('cel:ext:')) ||
-        (v.domCell.startsWith('celchild:cel:') && !v.domCell.startsWith('celchild:cel:ext:'))
+        ((v.domCell.startsWith('celchar:') ||
+          (v.domCell.startsWith('cel:') && !v.domCell.startsWith('cel:ext:')) ||
+          (v.domCell.startsWith('celchild:cel:') && !v.domCell.startsWith('celchild:cel:ext:'))) &&
+         isCelNotAdoptedToExt(st, v.domCell))
       ))
     ));
     const isDefinitelyExtOrNonNode = (v) => {
@@ -1547,6 +1641,48 @@ function createTypedbCalls(deps) {
           v.typeName === 'DocumentFragment' || v.typeName === 'ShadowRoot') return true;
       return D.typeChainIncludes(db, v.typeName, 'Node');
     };
+    const collectConcreteStrList = (val) => {
+      if (!val || val.kind === D.V.BOTTOM) return [];
+      const out = [];
+      const vs = D.disjunctVariants(val);
+      for (let i = 0; i < vs.length; i++) {
+        const v = vs[i];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
+          out.push(v.value);
+        } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.every(x => typeof x === 'string')) {
+          for (let j = 0; j < v.values.length; j++) out.push(v.values[j]);
+        } else {
+          return null;
+        }
+      }
+      return out;
+    };
+    const collectCleanDetachedCelClosure = (st, rootCid, outSet) => {
+      const work = [rootCid];
+      const seen = new Set([rootCid]);
+      while (work.length > 0) {
+        const cid = work.pop();
+        const rc = D.overlayGet(st.heap, cid);
+        if (rc && rc.meta && (rc.meta.attachedToDoc || rc.meta.hasForeignMainDocChild)) {
+          return false;
+        }
+        outSet.add(cid);
+        const chVal = rc && rc.meta ? rc.meta.domSubtreeChildren : null;
+        if (chVal && chVal.kind !== D.V.BOTTOM) {
+          const chStrs = collectConcreteStrList(chVal);
+          if (!chStrs) return false;
+          for (let i = 0; i < chStrs.length; i++) {
+            const childId = chStrs[i];
+            if (!seen.has(childId)) {
+              seen.add(childId);
+              work.push(childId);
+            }
+          }
+        }
+      }
+      return true;
+    };
     const markExtDocAdoptedIfNeeded = (st, targetV, childVals) => {
       if (!st || !st.heap || !targetV) return st;
       const curFlag = D.overlayGetField(st.heap, 'dom:__attrsDirty', 'extDocAdopted');
@@ -1562,7 +1698,7 @@ function createTypedbCalls(deps) {
         // call, which already raised OPAQUE_CALL) or plain JS objects must
         // not globally poison `ownerDocument === document`.
         if (!isDomNodeOrDocType(tv)) continue;
-        if (!isDefinitelyMainDocNode(tv)) {
+        if (!isDefinitelyMainDocNode(st, tv)) {
           targetMayBeExt = true;
           break;
         }
@@ -1570,16 +1706,58 @@ function createTypedbCalls(deps) {
       if (!targetMayBeExt) return st;
       if (Array.isArray(childVals) && childVals.length > 0) {
         let childMayBeMain = false;
-        for (let ci = 0; ci < childVals.length && !childMayBeMain; ci++) {
+        let needsGlobalAdopt = false;
+        let perCellAdopted = null;
+        for (let ci = 0; ci < childVals.length && !needsGlobalAdopt; ci++) {
           const cvs = D.disjunctVariants(childVals[ci]);
           for (let vi = 0; vi < cvs.length; vi++) {
-            if (!isDefinitelyExtOrNonNode(cvs[vi])) {
-              childMayBeMain = true;
+            const cv = cvs[vi];
+            if (isDefinitelyExtOrNonNode(cv)) continue;
+            // Mirror the receiver guard above: an untyped opaque value (`O:?`
+            // from an opaque call that already raised OPAQUE_CALL, carrying no
+            // DOM Node type or domCell) must not globally poison main-doc nodes.
+            if (cv && cv.kind === D.V.OPAQUE && !cv.typeName && !cv.domCell && !cv.domMainDoc) continue;
+            childMayBeMain = true;
+            // WHATWG DOM §4.5: adopting a clean detached `cel:` subtree or
+            // leaf `celchar:` CharacterData node into an external document
+            // only changes the node document of that subtree, not unrelated
+            // main-document nodes (`document.body`, `getElementById(...)`).
+            const dc = cv && cv.kind === D.V.OPAQUE && typeof cv.domCell === 'string' ? cv.domCell : null;
+            if (dc && dc.startsWith('celchar:')) {
+              if (!perCellAdopted) perCellAdopted = new Set();
+              perCellAdopted.add(dc);
+              continue;
+            }
+            const cleanRootCid = dc && (
+              (dc.startsWith('cel:') && !dc.startsWith('cel:ext:'))
+                ? dc
+                : ((dc.startsWith('celchild:cel:') && !dc.startsWith('celchild:cel:ext:'))
+                    ? dc.slice('celchild:'.length) : null)
+            );
+            if (cleanRootCid) {
+              if (!perCellAdopted) perCellAdopted = new Set();
+              if (!collectCleanDetachedCelClosure(st, cleanRootCid, perCellAdopted)) {
+                needsGlobalAdopt = true;
+                break;
+              }
+            } else {
+              needsGlobalAdopt = true;
               break;
             }
           }
         }
         if (!childMayBeMain) return st;
+        if (!needsGlobalAdopt && perCellAdopted && perCellAdopted.size > 0) {
+          let nextSt = st;
+          const tVal = D.concrete(true, 'boolean', loc);
+          for (const cid of perCellAdopted) {
+            const prev = D.overlayGet(nextSt.heap, cid);
+            if (!(prev && prev.meta && prev.meta.adoptedToExtDoc)) {
+              nextSt = writeHeapMeta(nextSt, cid, 'adoptedToExtDoc', tVal);
+            }
+          }
+          return nextSt;
+        }
       }
       return writeHeapField(st, 'dom:__attrsDirty', 'extDocAdopted', D.concrete(true, 'boolean', loc));
     };
@@ -1663,8 +1841,11 @@ function createTypedbCalls(deps) {
                 state = domSubtreeLinkChild(state, pv.domCell, cv.domCell.slice('celchild:'.length), loc);
               } else if (cv && cv.kind === D.V.OPAQUE &&
                   cv.typeName !== 'Comment' && cv.typeName !== 'Text' && cv.typeName !== 'CharacterData' &&
-                  !(typeof cv.domCell === 'string' && cv.domCell.startsWith('celchild:'))) {
+                  !(typeof cv.domCell === 'string' && (cv.domCell.startsWith('celchild:') || cv.domCell.startsWith('celchar:')))) {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
+                if (isDomNodeOrDocType(cv)) {
+                  state = writeHeapMeta(state, pv.domCell, 'hasForeignMainDocChild', D.concrete(true, 'boolean', loc));
+                }
               }
             }
             if (callName === 'appendChild' && !weak && insVars.length === 1 &&
@@ -1794,6 +1975,7 @@ function createTypedbCalls(deps) {
               state = domSubtreeClearChild(state, pv.domCell, loc, ctx);
               if (callName !== 'setHTMLUnsafe') {
                 state = writeHeapMeta(state, pv.domCell, 'hasForeignChild', D.concrete(true, 'boolean', loc));
+                state = writeHeapMeta(state, pv.domCell, 'hasForeignMainDocChild', D.concrete(true, 'boolean', loc));
               }
             }
           } else if (pv.domCell.startsWith('celchild:')) {

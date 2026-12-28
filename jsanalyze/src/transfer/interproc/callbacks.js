@@ -1376,7 +1376,28 @@ function createCallbackHelpers(deps, hooks) {
   // a Worker, `window` …) the event is dispatched AT it, so `target`
   // and `srcElement` are the same object. A DOM Node may receive an
   // event bubbling up from a descendant, so those stay unknown.
-  function refineEventParam(ctx, evVal, cb) {
+  function isMainDocEventTargetNode(heap, v) {
+    if (!v || v.kind !== D.V.OPAQUE) return false;
+    if (v.domMainDoc === true) return true;
+    const dc = v.domCell;
+    if (typeof dc !== 'string') return false;
+    if (dc === 'dom:global:document' || dc === 'dom:Document.body' ||
+        dc === 'dom:Document.head' || dc === 'dom:Document.documentElement' ||
+        dc === 'celchild:detached' || dc === 'celchild:clone' ||
+        dc.startsWith('dom:getElementById(') || dc.startsWith('dom:querySelector(')) {
+      return true;
+    }
+    if (dc.startsWith('celchar:') ||
+        (dc.startsWith('cel:') && !dc.startsWith('cel:ext:')) ||
+        (dc.startsWith('celchild:cel:') && !dc.startsWith('celchild:cel:ext:'))) {
+      const rootCid = dc.startsWith('celchild:') ? dc.slice('celchild:'.length) : dc;
+      const rc = heap ? D.overlayGetRaw(heap, rootCid) : null;
+      return !(rc && rc.meta && rc.meta.adoptedToExtDoc);
+    }
+    return false;
+  }
+
+  function refineEventParam(ctx, evVal, cb, heap) {
     if (!evVal || evVal.kind !== D.V.OPAQUE) return evVal;
     const tgt = cb.eventTarget;
     const evTypeVal = cb.eventTypeVal ||
@@ -1392,7 +1413,9 @@ function createCallbackHelpers(deps, hooks) {
     if (tgt) {
       if (!hasOwn(props, 'currentTarget')) props.currentTarget = tgt;
       let canBubbleFromDescendant = false;
-      for (const tv of D.disjunctVariants(tgt)) {
+      const tVars = D.disjunctVariants(tgt);
+      for (let vi = 0; vi < tVars.length; vi++) {
+        const tv = tVars[vi];
         const tn = tv && tv.typeName;
         if (!tn || D.typeChainIncludes(ctx.typeDB, tn, 'Node') || tn === 'Window') {
           canBubbleFromDescendant = true;
@@ -1402,6 +1425,28 @@ function createCallbackHelpers(deps, hooks) {
       if (!canBubbleFromDescendant) {
         if (!hasOwn(props, 'target')) props.target = tgt;
         if (!hasOwn(props, 'srcElement')) props.srcElement = tgt;
+      } else if (heap && tVars.length > 0) {
+        // WHATWG DOM §2.9: an event dispatched to a Node in the main document
+        // tree can only target an inclusive descendant Node in that same
+        // document (or `document` itself for document listeners).
+        const extCell = D.overlayGetRaw(heap, 'dom:__attrsDirty');
+        const extAdopted = !!(extCell && extCell.fields && extCell.fields.extDocAdopted);
+        if (!extAdopted && tVars.every(tv => isMainDocEventTargetNode(heap, tv))) {
+          const includesDoc = tVars.some(tv => tv && tv.domCell === 'dom:global:document');
+          const mainNode = Object.freeze(Object.assign(
+            {},
+            D.opaque(evVal.assumptionIds || [], 'Node', cb.registrationLoc),
+            { domMainDoc: true }
+          ));
+          const mainTgt = includesDoc
+            ? D.disjunct([
+                D.withDomCell(D.opaque(evVal.assumptionIds || [], 'Document', cb.registrationLoc), 'dom:global:document'),
+                mainNode,
+              ], cb.registrationLoc, ctx.typeDB)
+            : mainNode;
+          if (!hasOwn(props, 'target')) props.target = mainTgt;
+          if (!hasOwn(props, 'srcElement')) props.srcElement = mainTgt;
+        }
       }
     }
     return Object.freeze(Object.assign({}, evVal, { refinedProps: Object.freeze(props) }));
@@ -1512,7 +1557,9 @@ function createCallbackHelpers(deps, hooks) {
         continue;
       }
       let pv = D.opaque(aId != null ? [aId] : [], typeName, cb.registrationLoc);
-      if (pi === 0 && (cb.eventTypeVal || (cb.handlerContext && cb.handlerContext.event))) pv = refineEventParam(ctx, pv, cb);
+      if (pi === 0 && (cb.eventTypeVal || (cb.handlerContext && cb.handlerContext.event))) {
+        pv = refineEventParam(ctx, pv, cb, persistedState && persistedState.heap);
+      }
       init = D.setReg(init, paramReg, pv);
     }
     if (cb.registrationPath) init = D.withPath(init, cb.registrationPath);

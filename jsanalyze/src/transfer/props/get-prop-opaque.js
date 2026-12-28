@@ -521,6 +521,17 @@ function createGetPropOpaque(deps, hooks) {
             D.opaque(obj.assumptionIds || [], desc.readType || null, loc, obj.labels),
             'celchild:ext:detached'
           );
+          const isExtHtmlDoc = obj.domCell.startsWith('celdoc:html:');
+          const isExtParsedHtmlDoc = obj.domCell.startsWith('celdoc:parsed-html:');
+          if (isExtHtmlDoc || isExtParsedHtmlDoc) {
+            let extTag = null;
+            if (instr.propName === 'documentElement') extTag = 'html';
+            else if (instr.propName === 'head') extTag = 'head';
+            else if (instr.propName === 'body' && isExtHtmlDoc) extTag = 'body';
+            if (extTag) {
+              dv = Object.freeze(Object.assign({}, dv, { domSelfTag: extTag }));
+            }
+          }
           if (desc.nullable === true) dv = D.disjunct([dv, D.concrete(null, 'null', loc)], loc);
           return dv;
         }
@@ -654,7 +665,9 @@ function createGetPropOpaque(deps, hooks) {
         if (isDownwardChildProp || isSiblingProp) {
           let subDh = null;
           let detachedChildCell = null;
-          if (obj.domCell) {
+          if (isDownwardChildProp && (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment')) {
+            subDh = D.EMPTY_DOM_HTML;
+          } else if (obj.domCell) {
             if (isDownwardChildProp && obj.domCell.startsWith('cel:')) {
               if (isTrackedDomSubtreeCell(obj.domCell)) {
                 subDh = readTrackedDomSubtreeHtml(state, obj);
@@ -677,8 +690,6 @@ function createGetPropOpaque(deps, hooks) {
             }
           } else if (isDownwardChildProp && obj.domHtml) {
             subDh = obj.domHtml;
-          } else if (isDownwardChildProp && (obj.domSelfTag === '#text' || obj.domSelfTag === '#comment')) {
-            subDh = D.EMPTY_DOM_HTML;
           }
           if (subDh) {
             v = Object.freeze(Object.assign({}, v, { domHtml: subDh }));
@@ -709,20 +720,29 @@ function createGetPropOpaque(deps, hooks) {
              instr.propName === 'global' || instr.propName === 'globalThis')) {
           return D.withDomCell(v, 'dom:global:window');
         }
-        const isMainDocNode = (o) => !!(o && o.kind === D.V.OPAQUE && (
-          o.domMainDoc === true ||
-          (o.domCell && (
-            o.domCell === 'dom:Document.body' ||
-            o.domCell === 'dom:Document.head' ||
-            o.domCell === 'dom:Document.documentElement' ||
-            o.domCell === 'celchild:detached' ||
-            o.domCell === 'celchild:clone' ||
-            o.domCell.startsWith('dom:getElementById(') ||
-            o.domCell.startsWith('dom:querySelector(') ||
-            (o.domCell.startsWith('cel:') && !o.domCell.startsWith('cel:ext:')) ||
-            (o.domCell.startsWith('celchild:cel:') && !o.domCell.startsWith('celchild:cel:ext:'))
-          ))
-        ));
+        const isMainDocNode = (o) => {
+          if (!o || o.kind !== D.V.OPAQUE) return false;
+          if (o.domMainDoc === true) return true;
+          const dc = o.domCell;
+          if (typeof dc !== 'string') return false;
+          if (dc === 'dom:Document.body' ||
+              dc === 'dom:Document.head' ||
+              dc === 'dom:Document.documentElement' ||
+              dc === 'celchild:detached' ||
+              dc === 'celchild:clone' ||
+              dc.startsWith('dom:getElementById(') ||
+              dc.startsWith('dom:querySelector(')) {
+            return true;
+          }
+          if (dc.startsWith('celchar:') ||
+              (dc.startsWith('cel:') && !dc.startsWith('cel:ext:')) ||
+              (dc.startsWith('celchild:cel:') && !dc.startsWith('celchild:cel:ext:'))) {
+            const rootCid = dc.startsWith('celchild:') ? dc.slice('celchild:'.length) : dc;
+            const rc = state && state.heap ? D.overlayGet(state.heap, rootCid) : null;
+            return !(rc && rc.meta && rc.meta.adoptedToExtDoc);
+          }
+          return false;
+        };
         const extDocAdoptedCell = state && state.heap
           ? D.overlayGetField(state.heap, 'dom:__attrsDirty', 'extDocAdopted')
           : null;
@@ -733,6 +753,15 @@ function createGetPropOpaque(deps, hooks) {
           }
           if (!extDocAdopted && isMainDocNode(obj)) {
             return D.withDomCell(v, 'dom:global:document');
+          }
+          if (typeof obj.domCell === 'string' &&
+              (obj.domCell.startsWith('cel:ext:html:') || obj.domCell.startsWith('celchild:cel:ext:html:'))) {
+            const extRootCid = obj.domCell.startsWith('celchild:')
+              ? obj.domCell.slice('celchild:'.length) : obj.domCell;
+            const extRc = state && state.heap ? D.overlayGet(state.heap, extRootCid) : null;
+            if (!(extRc && extRc.meta && extRc.meta.attachedToDoc)) {
+              return D.withDomCell(v, 'celdoc:html:ext');
+            }
           }
         }
         // WHATWG DOM §4.2.2 / §4.4: every node reachable via tree traversal
@@ -753,11 +782,15 @@ function createGetPropOpaque(deps, hooks) {
             ], loc);
           }
         }
+        const isDocElementRefProp = instr.propName === 'activeElement' ||
+          instr.propName === 'scrollingElement' ||
+          instr.propName === 'fullscreenElement' ||
+          instr.propName === 'pointerLockElement';
         if (!extDocAdopted && !v.domCell && (
             instr.propName === 'parentElement' || instr.propName === 'offsetParent' ||
-            instr.propName === 'host' || isDownwardChildProp || isSiblingProp)) {
+            instr.propName === 'host' || isDownwardChildProp || isSiblingProp || isDocElementRefProp)) {
           const fromMainDoc = isMainDocNode(obj) ||
-            (obj.domCell === 'dom:global:document' && isDownwardChildProp);
+            (obj.domCell === 'dom:global:document' && (isDownwardChildProp || isDocElementRefProp));
           if (fromMainDoc) {
             v = Object.freeze(Object.assign({}, v, { domMainDoc: true }));
           }

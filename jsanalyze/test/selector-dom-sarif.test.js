@@ -307,6 +307,90 @@ const tests = [
       assertEqual(trace.taintFlows.length, 0);
     },
   },
+
+  {
+    name: 'WHATWG DOM §4.5: adopting a clean detached cel: or celchar: node into an external document does not poison unrelated main-doc ownerDocument',
+    async fn() {
+      const code = [
+        'const extDoc = document.implementation.createHTMLDocument("");',
+        'const d = document.createElement("div");',
+        'const c = document.createComment("x");',
+        'extDoc.body.appendChild(d);',
+        'extDoc.body.appendChild(c);',
+        '// Unrelated main-doc nodes still belong to `document`.',
+        'const kept = document.getElementById("kept");',
+        'if (kept.ownerDocument !== document) document.body.innerHTML = location.hash;',
+        'if (document.body.ownerDocument !== document) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      const trace = await analyze(code);
+      assertEqual(trace.taintFlows.length, 0);
+
+      // Soundness: the adopted detached node `d` itself no longer guarantees `ownerDocument === document`.
+      const adoptedSound = [
+        'const extDoc = document.implementation.createHTMLDocument("");',
+        'const d = document.createElement("div");',
+        'extDoc.body.appendChild(d);',
+        'if (d.ownerDocument !== document) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(adoptedSound)).taintFlows.length, 1);
+
+      // Soundness: adopting a main-doc container holding `getElementById("kept")` invalidates globally.
+      const foreignChildSound = [
+        'const extDoc = document.implementation.createHTMLDocument("");',
+        'const d = document.createElement("div");',
+        'const kept = document.getElementById("kept");',
+        'd.appendChild(kept);',
+        'extDoc.body.appendChild(d);',
+        'if (kept.ownerDocument !== document) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(foreignChildSound)).taintFlows.length, 1);
+    },
+  },
+
+  {
+    name: 'WHATWG DOM §4.5.1: createHTMLDocument and its detached elements preserve HTML documentElement.nodeName === HTML',
+    async fn() {
+      const code = [
+        'const extDoc = document.implementation.createHTMLDocument("");',
+        'if (extDoc.documentElement.nodeName !== "HTML") document.body.innerHTML = location.hash;',
+        'if (extDoc.head.nodeName !== "HEAD") document.body.innerHTML = location.hash;',
+        'const el = extDoc.createElement("div");',
+        'if (el.ownerDocument.documentElement.nodeName !== "HTML") document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(code)).taintFlows.length, 0);
+
+      // Soundness: createDocument (XMLDocument) must NOT assume documentElement.nodeName === "HTML".
+      const xmlDoc = [
+        'const xdoc = document.implementation.createDocument("", "root", null);',
+        'if (xdoc.documentElement.nodeName !== "HTML") document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(xmlDoc)).taintFlows.length, 1);
+    },
+  },
+
+  {
+    name: 'WHATWG DOM §2.9 / HTML: document.activeElement and main-doc Event.target preserve main-document ownerDocument',
+    async fn() {
+      const code = [
+        'if (document.activeElement && document.activeElement.ownerDocument !== document) {',
+        '  document.body.innerHTML = location.hash;',
+        '}',
+        'document.addEventListener("click", function(e) {',
+        '  const doc = e.target.ownerDocument || e.target;',
+        '  if (doc !== document) document.body.innerHTML = location.hash;',
+        '});',
+      ].join('\n');
+      assertEqual((await analyze(code)).taintFlows.length, 0);
+
+      // Soundness: `document.cloneNode(true)` creates a new independent Document,
+      // never a child node of `document`.
+      const clonedDoc = [
+        'const cloned = document.cloneNode(true);',
+        'if (cloned.ownerDocument === null) document.body.innerHTML = location.hash;',
+      ].join('\n');
+      assertEqual((await analyze(clonedDoc)).taintFlows.length, 1);
+    },
+  },
 ];
 
 module.exports = { tests };

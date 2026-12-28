@@ -498,7 +498,35 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
   //     is already definitely truthy so memoization writes don't overwrite
   //     existing exact cache entries. ---
   if (def.op === OP.GET_PROP && typeof def.propName === 'string') {
-    state = refineOwnFieldPresenceByTruthiness(state, D.getReg(state, def.object), def.propName, curTaken);
+    const objVal = D.getReg(state, def.object);
+    state = refineOwnFieldPresenceByTruthiness(state, objVal, def.propName, curTaken);
+    // WHATWG DOM §4.4 (`Node.prototype.ownerDocument`): returns `null` if and
+    // only if `this` is a `Document`; for every non-Document `Node` it returns
+    // that node's non-null `Document` (truthy). Narrow Disjunct receivers across
+    // truthiness branches of `x.ownerDocument` (e.g. `e.ownerDocument || e`).
+    if (def.propName === 'ownerDocument' && db &&
+        objVal && objVal.kind === D.V.DISJUNCT && Array.isArray(objVal.variants)) {
+      const kept = [];
+      for (let vi = 0; vi < objVal.variants.length; vi++) {
+        const v = objVal.variants[vi];
+        if (v && v.kind === D.V.OPAQUE && v.typeName) {
+          const isDoc = v.typeName === 'Document' || D.typeChainIncludes(db, v.typeName, 'Document');
+          if (curTaken && isDoc) continue;
+          if (!curTaken && !isDoc && D.typeChainIncludes(db, v.typeName, 'Node') &&
+              (v.typeName !== 'Node' || v.domMainDoc === true)) {
+            continue;
+          }
+        }
+        kept.push(v);
+      }
+      if (kept.length !== objVal.variants.length) {
+        const narrowedObj = kept.length === 0 ? D.bottom() : D.joinMany(kept, db);
+        if (!(sub && narrowedObj.kind === D.V.BOTTOM)) {
+          state = D.refineReg(state, def.object, narrowedObj);
+          state = refineClosureCellIfRead(state, defs, def.object, narrowedObj);
+        }
+      }
+    }
   }
   if (def.op === OP.GET_INDEX && curTaken === true) {
     const objVal = D.getReg(state, def.object);
