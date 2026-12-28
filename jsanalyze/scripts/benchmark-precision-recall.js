@@ -3316,6 +3316,158 @@ const CORPUS_CASES = [
       return (hit && guardHit) ? null : 'app.js did not invoke just-safe-set 2.2.2 -> prototypeCheck (vacuous)';
     },
   },
+  // 45. Node CJS yargs-parser 18.1.0 vs 18.1.2 — CVE-2020-7608 (CLI dot-path prototype pollution)
+  {
+    id: 'cve-node-yargs-parser-18.1.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'yargs-parser',
+    pkgJson: { name: 'yargs-parser', version: '18.1.0', main: 'index.js' },
+    pkgFiles: {
+      'index.js': 'cve-ab/yargs-parser-18.1.0.js',
+      'lib/tokenize-arg-string.js': 'cve-ab/yargs-parser-18.1.0-tok.js',
+    },
+    deps: {
+      camelcase: 'cve-ab/camelcase-5.3.1.js',
+      decamelize: 'cve-ab/decamelize-1.2.0.js',
+    },
+    appJs: 'const parse = require("yargs-parser"); const cp = require("node:child_process"); parse(["--" + process.argv[2] + "=" + process.argv[3]]); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via yargs-parser 18.1.0 (CVE-2020-7608)';
+    },
+  },
+  {
+    id: 'cve-node-yargs-parser-18.1.2-patch',
+    mode: 'node-cjs',
+    pkgName: 'yargs-parser',
+    pkgJson: { name: 'yargs-parser', version: '18.1.2', main: 'index.js' },
+    pkgFiles: {
+      'index.js': 'cve-ab/yargs-parser-18.1.2.js',
+      'lib/tokenize-arg-string.js': 'cve-ab/yargs-parser-18.1.2-tok.js',
+    },
+    deps: {
+      camelcase: 'cve-ab/camelcase-5.3.1.js',
+      decamelize: 'cve-ab/decamelize-1.2.0.js',
+    },
+    appJs: 'const parse = require("yargs-parser"); const cp = require("node:child_process"); parse(["--" + process.argv[2] + "=" + process.argv[3]]); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'parse');
+      const guardHit = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/yargs-parser/index.js' &&
+        c.callee && c.callee.calleeName === 'sanitizeKey'
+      );
+      return (hit && guardHit) ? null : 'app.js did not invoke yargs-parser 18.1.2 -> sanitizeKey (vacuous)';
+    },
+  },
+  // 46. Node CJS serialize-javascript 3.0.0 vs 3.1.0 — CVE-2020-7660 (escaped placeholder breakout in JS code sink)
+  {
+    id: 'cve-node-serialize-javascript-3.0.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'serialize-javascript',
+    bundle: 'cve-ab/serialize-javascript-3.0.0.js',
+    appJs: 'const serialize = require("serialize-javascript"); const out = serialize({ user: process.argv[2], re: /ok/ }); eval("(" + out + ")");',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected code sink flow via serialize-javascript 3.0.0 (CVE-2020-7660)';
+    },
+  },
+  {
+    id: 'cve-node-serialize-javascript-3.1.0-warn',
+    classification: 'sound-warning',
+    mode: 'node-cjs',
+    pkgName: 'serialize-javascript',
+    bundle: 'cve-ab/serialize-javascript-3.1.0.js',
+    deps: {
+      randombytes: 'cve-ab/randombytes-2.1.0.js',
+    },
+    appJs: 'const serialize = require("serialize-javascript"); const out = serialize({ user: process.argv[2], re: /ok/ }); eval("(" + out + ")");',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected sound-warning code sink flow for serialize-javascript 3.1.0';
+    },
+  },
+  // 47. Node CJS sanitize-url 5.0.2 vs 7.1.1 — CVE-2021-23648 (HTML entity bypass) & unescaped HTML-attribute quote breakout
+  {
+    id: 'cve-node-sanitize-url-5.0.2-vuln',
+    mode: 'node-cjs',
+    pkgName: 'sanitize-url',
+    bundle: 'cve-ab/sanitize-url-5.0.2.js',
+    appJs: 'const http = require("node:http"); const { sanitizeUrl } = require("sanitize-url"); http.createServer((req, res) => { res.end("<a href=\\"" + sanitizeUrl(req.url) + "\\">link</a>"); });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected html sink flow via sanitize-url 5.0.2 (CVE-2021-23648)';
+    },
+  },
+  {
+    id: 'cve-node-sanitize-url-7.1.1-html-attr-vuln',
+    mode: 'node-cjs',
+    pkgName: 'sanitize-url',
+    pkgJson: { name: 'sanitize-url', version: '7.1.1', main: 'index.js' },
+    pkgFiles: {
+      'index.js': 'cve-ab/sanitize-url-7.1.1.js',
+      'constants.js': 'cve-ab/sanitize-url-7.1.1-constants.js',
+    },
+    // Even sanitize-url 7.1.1 returns '/" onclick="alert(1)' verbatim (V8-verified),
+    // so interpolating its output directly into raw HTML `<a href="...">` is a genuine XSS.
+    appJs: 'const http = require("node:http"); const { sanitizeUrl } = require("sanitize-url"); http.createServer((req, res) => { res.end("<a href=\\"" + sanitizeUrl(req.url) + "\\">link</a>"); });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected html sink flow for raw HTML attribute interpolation of sanitize-url 7.1.1';
+    },
+  },
+  {
+    id: 'cve-node-sanitize-url-7.1.1-safe-tn',
+    mode: 'node-cjs',
+    pkgName: 'sanitize-url',
+    pkgJson: { name: 'sanitize-url', version: '7.1.1', main: 'index.js' },
+    pkgFiles: {
+      'index.js': 'cve-ab/sanitize-url-7.1.1.js',
+      'constants.js': 'cve-ab/sanitize-url-7.1.1-constants.js',
+    },
+    appJs: 'const http = require("node:http"); const { sanitizeUrl } = require("sanitize-url"); http.createServer((req, res) => { res.end("<a href=\\"" + sanitizeUrl("https://example.com/docs") + "\\">link</a>"); });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'sanitizeUrl');
+      return hit ? null : 'app.js did not invoke sanitizeUrl (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -4479,6 +4631,161 @@ const CORPUS_ORACLE_PAIRS = [
       const p = runVer(this.bundles[1]);
       if (v.polluted !== 'PWNED') return 'just-safe-set 2.2.1 did not trigger CVE-2021-25943 in V8';
       if (p.polluted !== null) return 'just-safe-set 2.2.2 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-yargs-parser',
+    bundles: [
+      'cve-ab/yargs-parser-18.1.0.js',
+      'cve-ab/yargs-parser-18.1.0-tok.js',
+      'cve-ab/yargs-parser-18.1.2.js',
+      'cve-ab/yargs-parser-18.1.2-tok.js',
+      'cve-ab/camelcase-5.3.1.js',
+      'cve-ab/decamelize-1.2.0.js',
+    ],
+    run(cacheDir) {
+      const camelSrc = fs.readFileSync(path.join(cacheDir, 'cve-ab/camelcase-5.3.1.js'), 'utf8');
+      const decamelSrc = fs.readFileSync(path.join(cacheDir, 'cve-ab/decamelize-1.2.0.js'), 'utf8');
+      const runVer = (mainPath, tokPath) => {
+        const mainSrc = fs.readFileSync(path.join(cacheDir, mainPath), 'utf8');
+        const tokSrc = fs.readFileSync(path.join(cacheDir, tokPath), 'utf8');
+        const ctx = vm.createContext({ console, process: { argv: ['node', 'app.js'] } });
+        return vm.runInContext(`
+          const loadCjs = (code, req) => {
+            const m = { exports: {} };
+            new Function('module', 'exports', 'require', code)(m, m.exports, req);
+            return m.exports;
+          };
+          const camelMod = loadCjs(${JSON.stringify(camelSrc)}, () => ({}));
+          const decamelMod = loadCjs(${JSON.stringify(decamelSrc)}, () => ({}));
+          const tokMod = loadCjs(${JSON.stringify(tokSrc)}, () => ({}));
+          const req = (id) => {
+            if (id === './lib/tokenize-arg-string') return tokMod;
+            if (id === 'camelcase') return camelMod;
+            if (id === 'decamelize') return decamelMod;
+            if (id === 'path') return { basename: s => s, resolve: s => s };
+            if (id === 'util') return { format: s => s };
+            throw new Error('unexpected require: ' + id);
+          };
+          const parse = loadCjs(${JSON.stringify(mainSrc)}, req);
+          parse(['--foo.__proto__.polluted=PWNED']);
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer('cve-ab/yargs-parser-18.1.0.js', 'cve-ab/yargs-parser-18.1.0-tok.js');
+      const p = runVer('cve-ab/yargs-parser-18.1.2.js', 'cve-ab/yargs-parser-18.1.2-tok.js');
+      if (v.polluted !== 'PWNED') return 'yargs-parser 18.1.0 did not trigger CVE-2020-7608 in V8';
+      if (p.polluted !== null) return 'yargs-parser 18.1.2 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-serialize-javascript-3',
+    bundles: [
+      'cve-ab/serialize-javascript-3.0.0.js',
+      'cve-ab/serialize-javascript-3.1.0.js',
+      'cve-ab/randombytes-2.1.0.js',
+    ],
+    run(cacheDir) {
+      const s300 = fs.readFileSync(path.join(cacheDir, 'cve-ab/serialize-javascript-3.0.0.js'), 'utf8');
+      const s310 = fs.readFileSync(path.join(cacheDir, 'cve-ab/serialize-javascript-3.1.0.js'), 'utf8');
+      const ctx300 = vm.createContext({ console });
+      const v300 = vm.runInContext(`
+        Math.random = () => 0.123456789;
+        const m = { exports: {} };
+        new Function('module', 'exports', ${JSON.stringify(s300)})(m, m.exports);
+        const uid = Math.floor(0.123456789 * 0x10000000000).toString(16);
+        const inp = { a: 'x"@__R-' + uid + '-0__@', re: /x/ };
+        const out = m.exports(inp);
+        let brokeOut = false;
+        try { eval('(' + out + ')'); } catch (e) { brokeOut = true; }
+        ({ out, brokeOut });
+      `, ctx300, { timeout: 3000 });
+      const ctx310 = vm.createContext({ console, Buffer });
+      const v310 = vm.runInContext(`
+        const fakeRandomBytes = (n) => Buffer.alloc(n, 7);
+        const m = { exports: {} };
+        new Function('module', 'exports', 'require', ${JSON.stringify(s310)})(m, m.exports, (id) => {
+          if (id === 'randombytes') return fakeRandomBytes;
+          throw new Error('unexpected require: ' + id);
+        });
+        const uid = '7777777777777777';
+        const inp = { a: 'x"@__R-' + uid + '-0__@', re: /x/ };
+        const out = m.exports(inp);
+        let parsedA = null;
+        try { parsedA = eval('(' + out + ')').a; } catch (e) { parsedA = 'ERR:' + e.message; }
+        ({ out, ok: parsedA === inp.a });
+      `, ctx310, { timeout: 3000 });
+      if (!v300.brokeOut) return 'serialize-javascript 3.0.0 did not trigger CVE-2020-7660 escaped-placeholder breakout in V8';
+      if (!v310.ok) return 'serialize-javascript 3.1.0 did not preserve escaped placeholder safely in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-sanitize-url-5-vs-6',
+    bundles: ['cve-ab/sanitize-url-5.0.2.js', 'cve-ab/sanitize-url-6.0.0.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          ({ out: m.exports.sanitizeUrl('&#106;avascript:alert(1)') });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.out !== '&#106;avascript:alert(1)') return 'sanitize-url 5.0.2 did not pass HTML-entity javascript: URI in V8';
+      if (p.out !== 'about:blank') return 'sanitize-url 6.0.0 did not block HTML-entity javascript: URI in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-sanitize-url-6-vs-7',
+    bundles: [
+      'cve-ab/sanitize-url-6.0.0.js',
+      'cve-ab/sanitize-url-7.1.1.js',
+      'cve-ab/sanitize-url-7.1.1-constants.js',
+    ],
+    run(cacheDir) {
+      const s6 = fs.readFileSync(path.join(cacheDir, this.bundles[0]), 'utf8');
+      const s7 = fs.readFileSync(path.join(cacheDir, this.bundles[1]), 'utf8');
+      const c7 = fs.readFileSync(path.join(cacheDir, this.bundles[2]), 'utf8');
+      const ctx6 = vm.createContext({ console });
+      const v6 = vm.runInContext(`
+        const m = { exports: {} };
+        new Function('module', 'exports', ${JSON.stringify(s6)})(m, m.exports);
+        ({
+          nullByte: m.exports.sanitizeUrl('&\\u0000#106;avascript:alert(1)'),
+          namedColon: m.exports.sanitizeUrl('javascript&colon;alert(1)'),
+        });
+      `, ctx6, { timeout: 3000 });
+      const ctx7 = vm.createContext({ console, URL });
+      const v7 = vm.runInContext(`
+        const mc = { exports: {} };
+        new Function('module', 'exports', ${JSON.stringify(c7)})(mc, mc.exports);
+        const m = { exports: {} };
+        new Function('module', 'exports', 'require', ${JSON.stringify(s7)})(m, m.exports, (id) => {
+          if (id === './constants') return mc.exports;
+          throw new Error('unexpected require: ' + id);
+        });
+        ({
+          nullByte: m.exports.sanitizeUrl('&\\u0000#106;avascript:alert(1)'),
+          namedColon: m.exports.sanitizeUrl('javascript&colon;alert(1)'),
+          htmlAttrBreakout: m.exports.sanitizeUrl('/" onclick="alert(1)'),
+        });
+      `, ctx7, { timeout: 3000 });
+      if (v6.nullByte === 'about:blank' || v6.namedColon === 'about:blank') {
+        return 'sanitize-url 6.0.0 unexpectedly blocked null-byte/named-colon bypass in V8';
+      }
+      if (v7.nullByte !== 'about:blank' || v7.namedColon !== 'about:blank') {
+        return 'sanitize-url 7.1.1 did not block null-byte/named-colon bypass in V8';
+      }
+      if (v7.htmlAttrBreakout !== '/" onclick="alert(1)') {
+        return 'sanitize-url 7.1.1 unexpectedly escaped HTML attribute quotes in V8';
+      }
       return null;
     },
   },
