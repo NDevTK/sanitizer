@@ -1609,8 +1609,21 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
   if (opts && (opts.includeProto || opts.includeCustomProto)) {
     if (cell.protoUnknown || cell.classChain) return null;
     const wantObjectProto = !!opts.includeProto;
+    let objectProtoOpen = false;
     const appendObjectProto = () => {
       if (!wantObjectProto) return;
+      const opCell = D.overlayGet(state.heap, 'builtin:Object.prototype');
+      if (opCell) {
+        if (D.cellMeta(opCell, 'any') || D.cellMeta(opCell, 'widened') || D.cellMeta(opCell, 'urlParamsBacked') ||
+            D.cellMeta(opCell, 'opaqueSource') || D.cellMeta(opCell, 'computedWrite') ||
+            opCell.protoUnknown || opCell.classChain) {
+          objectProtoOpen = true;
+          return;
+        }
+        if (opCell.fields || opCell.getters || opCell.setters) {
+          collectCellKeys(opCell);
+        }
+      }
       for (let i = 0; i < OBJECT_PROTO_KEYS.length; i++) {
         const pk = OBJECT_PROTO_KEYS[i];
         if (!shadowed.has(pk)) pushKey(pk);
@@ -1618,7 +1631,10 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
     };
     const startProtos = D.cellProtos(cell);
     if (startProtos.length === 0) {
-      if (!cell.nullProto) appendObjectProto();
+      if (!cell.nullProto) {
+        appendObjectProto();
+        if (objectProtoOpen) return null;
+      }
     } else {
       const work = [];
       const visitedProto = new Set([objVal.objId]);
@@ -1631,6 +1647,7 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
         visitedProto.add(protoId);
         if (protoId === 'builtin:Object.prototype') {
           appendObjectProto();
+          if (objectProtoOpen) return null;
           continue;
         }
         const pCell = D.overlayGet(state.heap, protoId);
@@ -1643,6 +1660,7 @@ function extractExactConcreteObjectKeys(state, objVal, opts) {
         const nextProtos = D.cellProtos(pCell);
         if (nextProtos.length === 0) {
           appendObjectProto();
+          if (objectProtoOpen) return null;
           continue;
         }
         for (let i = 0; i < nextProtos.length; i++) {

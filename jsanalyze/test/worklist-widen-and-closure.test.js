@@ -487,6 +487,49 @@ const tests = [
         'live dynIdx key read must still report taint flow (1 flow)');
     },
   },
+  {
+    name: 'extractExactConcreteObjectKeys and truthiness refinement stay sound when Object.prototype is polluted',
+    fn: async () => {
+      // Mirrors CVE-2023-26136 (tough-cookie MemoryCookieStore): 3-level write
+      // pollutes Object.prototype with an object, then indexed truthiness
+      // (`probe["/polluted"]`) and `in`-operator checks read it on a fresh `{}`.
+      const vulnCode = `
+        const idx = {};
+        const cookie = { domain: location.search.slice(1), path: location.hash.slice(1), key: 'cmd', value: location.hash };
+        if (!idx[cookie.domain]) idx[cookie.domain] = {};
+        if (!idx[cookie.domain][cookie.path]) idx[cookie.domain][cookie.path] = {};
+        idx[cookie.domain][cookie.path][cookie.key] = cookie;
+        const probe = {};
+        if (probe['/polluted'] && probe['/polluted'].cmd) {
+          document.getElementById('out1').innerHTML = probe['/polluted'].cmd.value;
+        }
+        if ('/polluted' in probe && probe['/polluted'] && probe['/polluted'].cmd) {
+          document.getElementById('out2').innerHTML = probe['/polluted'].cmd.value;
+        }
+      `;
+      const vulnTrace = await api.analyze(vulnCode, { z3: false });
+      assertEqual(vulnTrace.taintFlows.length, 2,
+        'indexed truthiness and in-operator checks on polluted Object.prototype must not be falsely refuted: ' +
+        JSON.stringify(vulnTrace.taintFlows));
+
+      // Clean null-proto dictionary (patched MemoryCookieStore `Object.create(null)`)
+      // must NOT pollute Object.prototype and must still refute impossible reads.
+      const safeCode = `
+        const idx = Object.create(null);
+        const cookie = { domain: location.search.slice(1), path: location.hash.slice(1), key: 'cmd', value: location.hash };
+        if (!idx[cookie.domain]) idx[cookie.domain] = {};
+        if (!idx[cookie.domain][cookie.path]) idx[cookie.domain][cookie.path] = {};
+        idx[cookie.domain][cookie.path][cookie.key] = cookie;
+        const probe = {};
+        if (probe['/polluted'] && probe['/polluted'].cmd) {
+          document.getElementById('out1').innerHTML = probe['/polluted'].cmd.value;
+        }
+      `;
+      const safeTrace = await api.analyze(safeCode, { z3: false });
+      assertEqual(safeTrace.taintFlows.length, 0,
+        'Object.create(null) store must keep Object.prototype clean and report 0 flows');
+    },
+  },
 ];
 
 module.exports = { tests };

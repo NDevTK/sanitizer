@@ -439,10 +439,20 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (OBJECT_PROTO_KEY_SET.has(propName)) return curState;
     if (cell.kind === 'Array' && typeof Array.prototype[propName] !== 'undefined') return curState;
     const objProto = D.overlayGetField(curState.heap, 'builtin:Object.prototype', propName);
-    if (objProto && objProto.fields && Object.prototype.hasOwnProperty.call(objProto.fields, propName)) return curState;
+    if (objProto && (D.cellMeta(objProto, 'any') || D.cellMeta(objProto, 'widened') ||
+        D.cellMeta(objProto, 'opaqueSource') || D.cellMeta(objProto, 'computedWrite') ||
+        (objProto.fields && Object.prototype.hasOwnProperty.call(objProto.fields, propName)) ||
+        (objProto.getters && Object.prototype.hasOwnProperty.call(objProto.getters, propName)))) {
+      return curState;
+    }
     if (cell.kind === 'Array') {
       const arrProto = D.overlayGetField(curState.heap, 'builtin:Array.prototype', propName);
-      if (arrProto && arrProto.fields && Object.prototype.hasOwnProperty.call(arrProto.fields, propName)) return curState;
+      if (arrProto && (D.cellMeta(arrProto, 'any') || D.cellMeta(arrProto, 'widened') ||
+          D.cellMeta(arrProto, 'opaqueSource') || D.cellMeta(arrProto, 'computedWrite') ||
+          (arrProto.fields && Object.prototype.hasOwnProperty.call(arrProto.fields, propName)) ||
+          (arrProto.getters && Object.prototype.hasOwnProperty.call(arrProto.getters, propName)))) {
+        return curState;
+      }
     }
     if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName)) return curState;
     if (!Object.prototype.hasOwnProperty.call(cell.fields, propName)) return curState;

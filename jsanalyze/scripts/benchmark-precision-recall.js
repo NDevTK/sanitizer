@@ -3043,6 +3043,279 @@ const CORPUS_CASES = [
       return (hit && normHit) ? null : 'app.js did not invoke property-expr 2.0.3 setter -> normalizePath (vacuous)';
     },
   },
+  // 38. Node CJS tough-cookie 4.1.2 vs 4.1.3 — CVE-2023-26136 (MemoryCookieStore this.idx = {} vs Object.create(null))
+  {
+    id: 'cve-node-tough-cookie-4.1.2-vuln',
+    mode: 'node-cjs',
+    pkgName: 'tough-cookie',
+    bundle: 'cve-ab/tough-cookie-4.1.2-memstore.js',
+    pkgFiles: {
+      'store.js': 'cve-ab/tough-cookie-4.1.2-store.js',
+      'permuteDomain.js': 'cve-ab/tough-cookie-4.1.2-permuteDomain.js',
+      'pathMatch.js': 'cve-ab/tough-cookie-4.1.2-pathMatch.js',
+      'utilHelper.js': 'cve-ab/tough-cookie-4.1.2-utilHelper.js',
+      'pubsuffix-psl.js': 'cve-ab/tough-cookie-4.1.2-pubsuffix-psl.js',
+    },
+    deps: {
+      universalify: 'cve-ab/universalify-0.2.0.js',
+      psl: 'cve-ab/psl-1.9.0.min.js',
+    },
+    appJs: 'const { MemoryCookieStore } = require("tough-cookie"); const cp = require("node:child_process"); const store = new MemoryCookieStore(); store.putCookie({ domain: process.argv[2], path: process.argv[3], key: process.argv[4], value: process.argv[5] }, () => {}); const probe = {}; if (probe["/polluted"] && probe["/polluted"].cmd) cp.execSync(probe["/polluted"].cmd.value);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via tough-cookie 4.1.2 MemoryCookieStore (CVE-2023-26136)';
+    },
+  },
+  {
+    id: 'cve-node-tough-cookie-4.1.3-patch',
+    mode: 'node-cjs',
+    pkgName: 'tough-cookie',
+    bundle: 'cve-ab/tough-cookie-4.1.3-memstore.js',
+    pkgFiles: {
+      'store.js': 'cve-ab/tough-cookie-4.1.3-store.js',
+      'permuteDomain.js': 'cve-ab/tough-cookie-4.1.3-permuteDomain.js',
+      'pathMatch.js': 'cve-ab/tough-cookie-4.1.3-pathMatch.js',
+      'utilHelper.js': 'cve-ab/tough-cookie-4.1.3-utilHelper.js',
+      'pubsuffix-psl.js': 'cve-ab/tough-cookie-4.1.3-pubsuffix-psl.js',
+    },
+    deps: {
+      universalify: 'cve-ab/universalify-0.2.0.js',
+      psl: 'cve-ab/psl-1.9.0.min.js',
+    },
+    appJs: 'const { MemoryCookieStore } = require("tough-cookie"); const cp = require("node:child_process"); const store = new MemoryCookieStore(); store.putCookie({ domain: process.argv[2], path: process.argv[3], key: process.argv[4], value: process.argv[5] }, () => {}); const probe = {}; if (probe["/polluted"] && probe["/polluted"].cmd) cp.execSync(probe["/polluted"].cmd.value);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const putHit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'putCookie');
+      const createHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/tough-cookie/index.js' && c.callee && c.callee.methodName === 'create');
+      const cbHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/tough-cookie/index.js' && c.callee && c.callee.calleeName === 'cb');
+      return (putHit && createHit && cbHit) ? null : 'app.js did not invoke tough-cookie 4.1.3 Object.create(null) + putCookie -> cb (vacuous)';
+    },
+  },
+  // 39. Node CJS json-pointer 0.6.0 vs 0.6.1 — CVE-2021-23820 (RFC 6901 JSON Pointer prototype pollution)
+  {
+    id: 'cve-node-json-pointer-0.6.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'json-pointer',
+    bundle: 'cve-ab/json-pointer-0.6.0.js',
+    deps: { foreach: 'cve-ab/foreach-2.0.5.js' },
+    appJs: 'const ptr = require("json-pointer"); const cp = require("node:child_process"); ptr.set({}, process.argv[2], process.argv[3]); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via json-pointer 0.6.0 set (CVE-2021-23820)';
+    },
+  },
+  {
+    id: 'cve-node-json-pointer-0.6.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'json-pointer',
+    bundle: 'cve-ab/json-pointer-0.6.1.js',
+    deps: { foreach: 'cve-ab/foreach-2.0.5.js' },
+    appJs: 'const ptr = require("json-pointer"); const cp = require("node:child_process"); ptr.set({}, process.argv[2], process.argv[3]); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'set');
+      const parseHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/json-pointer/index.js' && c.callee && c.callee.methodName === 'parse');
+      return (hit && parseHit) ? null : 'app.js did not invoke json-pointer 0.6.1 set -> parse (vacuous)';
+    },
+  },
+  // 40. Node CJS json8-merge-patch 1.0.1 vs 1.0.3 — CVE-2020-7768 (RFC 7396 JSON Merge Patch prototype pollution)
+  {
+    id: 'cve-node-json8-merge-patch-1.0.1-vuln',
+    mode: 'node-cjs',
+    pkgName: 'json8-merge-patch',
+    bundle: 'cve-ab/json8-merge-patch-1.0.1-apply.js',
+    appJs: 'const apply = require("json8-merge-patch"); const cp = require("node:child_process"); apply({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via json8-merge-patch 1.0.1 apply (CVE-2020-7768)';
+    },
+  },
+  {
+    id: 'cve-node-json8-merge-patch-1.0.3-patch',
+    mode: 'node-cjs',
+    pkgName: 'json8-merge-patch',
+    bundle: 'cve-ab/json8-merge-patch-1.0.3-apply.js',
+    appJs: 'const apply = require("json8-merge-patch"); const cp = require("node:child_process"); apply({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'apply');
+      const keysHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/json8-merge-patch/index.js' && c.callee && c.callee.methodName === 'keys');
+      return (hit && keysHit) ? null : 'app.js did not invoke json8-merge-patch 1.0.3 apply -> Object.keys (vacuous)';
+    },
+  },
+  // 41. Node CJS assign-deep 0.4.7 vs 0.4.8 — CVE-2019-10747 (constructor.prototype bypass when only __proto__ was guarded)
+  {
+    id: 'cve-node-assign-deep-0.4.7-vuln',
+    mode: 'node-cjs',
+    pkgName: 'assign-deep',
+    bundle: 'cve-ab/assign-deep-0.4.7.js',
+    deps: {
+      'assign-symbols': 'cve-ab/assign-symbols-1.0.0.js',
+      'is-primitive': 'cve-ab/is-primitive-3.0.1.js',
+      'kind-of': 'cve-ab/kind-of-6.0.3.js',
+    },
+    appJs: 'const assign = require("assign-deep"); const cp = require("node:child_process"); assign({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via assign-deep 0.4.7 constructor.prototype bypass (CVE-2019-10747)';
+    },
+  },
+  {
+    id: 'cve-node-assign-deep-0.4.8-patch',
+    mode: 'node-cjs',
+    pkgName: 'assign-deep',
+    bundle: 'cve-ab/assign-deep-0.4.8.js',
+    deps: {
+      'assign-symbols': 'cve-ab/assign-symbols-1.0.0.js',
+      'is-primitive': 'cve-ab/is-primitive-3.0.1.js',
+      'kind-of': 'cve-ab/kind-of-6.0.3.js',
+    },
+    appJs: 'const assign = require("assign-deep"); const cp = require("node:child_process"); assign({}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'assign');
+      const guardHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/assign-deep/index.js' && c.callee && c.callee.calleeName === 'isValidKey');
+      return (hit && guardHit) ? null : 'app.js did not invoke assign-deep 0.4.8 assign -> isValidKey (vacuous)';
+    },
+  },
+  // 42. Node CJS nestie 1.0.0 vs 1.0.2 — CVE-2021-25947 (nested key expansion prototype pollution)
+  {
+    id: 'cve-node-nestie-1.0.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'nestie',
+    bundle: 'cve-ab/nestie-1.0.0.js',
+    appJs: 'const { nestie } = require("nestie"); const cp = require("node:child_process"); nestie(JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via nestie 1.0.0 (CVE-2021-25947)';
+    },
+  },
+  {
+    id: 'cve-node-nestie-1.0.2-patch',
+    mode: 'node-cjs',
+    pkgName: 'nestie',
+    bundle: 'cve-ab/nestie-1.0.2.js',
+    appJs: 'const { nestie } = require("nestie"); const cp = require("node:child_process"); nestie(JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'nestie');
+      const splitHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/nestie/index.js' && c.callee && c.callee.methodName === 'split');
+      return (hit && splitHit) ? null : 'app.js did not invoke nestie 1.0.2 -> split (vacuous)';
+    },
+  },
+  // 43. Node CJS just-extend 4.0.0 vs 4.1.1 — CVE-2021-25945 (deep extend prototype pollution)
+  {
+    id: 'cve-node-just-extend-4.0.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'just-extend',
+    bundle: 'cve-ab/just-extend-4.0.0.js',
+    appJs: 'const extend = require("just-extend"); const cp = require("node:child_process"); extend(true, {}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via just-extend 4.0.0 (CVE-2021-25945)';
+    },
+  },
+  {
+    id: 'cve-node-just-extend-4.1.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'just-extend',
+    bundle: 'cve-ab/just-extend-4.1.1.js',
+    appJs: 'const extend = require("just-extend"); const cp = require("node:child_process"); extend(true, {}, JSON.parse(process.argv[2])); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'extend');
+      const guardHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/just-extend/index.js' && c.callee && c.callee.calleeName === 'isUnextendable');
+      return (hit && guardHit) ? null : 'app.js did not invoke just-extend 4.1.1 -> isUnextendable (vacuous)';
+    },
+  },
+  // 44. Node CJS just-safe-set 2.2.1 vs 2.2.2 — CVE-2021-25943 (path setter prototype pollution)
+  {
+    id: 'cve-node-just-safe-set-2.2.1-vuln',
+    mode: 'node-cjs',
+    pkgName: 'just-safe-set',
+    bundle: 'cve-ab/just-safe-set-2.2.1.js',
+    appJs: 'const set = require("just-safe-set"); const cp = require("node:child_process"); set({}, process.argv[2], process.argv[3]); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js'
+      );
+      return hit ? null : 'expected command sink flow via just-safe-set 2.2.1 (CVE-2021-25943)';
+    },
+  },
+  {
+    id: 'cve-node-just-safe-set-2.2.2-patch',
+    mode: 'node-cjs',
+    pkgName: 'just-safe-set',
+    bundle: 'cve-ab/just-safe-set-2.2.2.js',
+    appJs: 'const set = require("just-safe-set"); const cp = require("node:child_process"); set({}, process.argv[2], process.argv[3]); const probe = {}; if (probe.cmd) cp.execSync(probe.cmd);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.calleeName === 'set');
+      const guardHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/just-safe-set/index.js' && c.callee && c.callee.calleeName === 'prototypeCheck');
+      return (hit && guardHit) ? null : 'app.js did not invoke just-safe-set 2.2.2 -> prototypeCheck (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -3999,6 +4272,213 @@ const CORPUS_ORACLE_PAIRS = [
       const p = runPair(this.bundles[1]);
       if (v.polluted !== 'PWNED') return 'property-expr 2.0.2 did not trigger CVE-2020-7706 in V8';
       if (p.polluted !== null) return 'property-expr 2.0.3 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-tough-cookie',
+    bundles: [
+      'cve-ab/tough-cookie-4.1.2-memstore.js',
+      'cve-ab/tough-cookie-4.1.2-store.js',
+      'cve-ab/tough-cookie-4.1.2-permuteDomain.js',
+      'cve-ab/tough-cookie-4.1.2-pathMatch.js',
+      'cve-ab/tough-cookie-4.1.2-utilHelper.js',
+      'cve-ab/tough-cookie-4.1.2-pubsuffix-psl.js',
+      'cve-ab/tough-cookie-4.1.3-memstore.js',
+      'cve-ab/tough-cookie-4.1.3-store.js',
+      'cve-ab/tough-cookie-4.1.3-permuteDomain.js',
+      'cve-ab/tough-cookie-4.1.3-pathMatch.js',
+      'cve-ab/tough-cookie-4.1.3-utilHelper.js',
+      'cve-ab/tough-cookie-4.1.3-pubsuffix-psl.js',
+      'cve-ab/universalify-0.2.0.js',
+      'cve-ab/psl-1.9.0.min.js',
+    ],
+    run(cacheDir) {
+      const runVer = (ver) => {
+        const files = {
+          'node_modules/tough-cookie/index.js': fs.readFileSync(path.join(cacheDir, `cve-ab/tough-cookie-${ver}-memstore.js`), 'utf8'),
+          'node_modules/tough-cookie/store.js': fs.readFileSync(path.join(cacheDir, `cve-ab/tough-cookie-${ver}-store.js`), 'utf8'),
+          'node_modules/tough-cookie/permuteDomain.js': fs.readFileSync(path.join(cacheDir, `cve-ab/tough-cookie-${ver}-permuteDomain.js`), 'utf8'),
+          'node_modules/tough-cookie/pathMatch.js': fs.readFileSync(path.join(cacheDir, `cve-ab/tough-cookie-${ver}-pathMatch.js`), 'utf8'),
+          'node_modules/tough-cookie/utilHelper.js': fs.readFileSync(path.join(cacheDir, `cve-ab/tough-cookie-${ver}-utilHelper.js`), 'utf8'),
+          'node_modules/tough-cookie/pubsuffix-psl.js': fs.readFileSync(path.join(cacheDir, `cve-ab/tough-cookie-${ver}-pubsuffix-psl.js`), 'utf8'),
+          'node_modules/universalify/index.js': fs.readFileSync(path.join(cacheDir, 'cve-ab/universalify-0.2.0.js'), 'utf8'),
+          'node_modules/psl/index.js': fs.readFileSync(path.join(cacheDir, 'cve-ab/psl-1.9.0.min.js'), 'utf8'),
+        };
+        const ctx = vm.createContext({ console, Buffer, URL, URLSearchParams, process: { env: {}, argv: ['node', 'app.js'] } });
+        const cache = Object.create(null);
+        const req = (from, spec) => {
+          if (spec === 'util' || spec === 'node:util') return require('util');
+          let target = (spec.startsWith('./') || spec.startsWith('../'))
+            ? path.posix.normalize(path.posix.join(path.posix.dirname(from), spec))
+            : ('node_modules/' + spec + '/index.js');
+          if (!files[target] && files[target + '.js']) target += '.js';
+          if (cache[target]) return cache[target].exports;
+          const mod = { exports: {} };
+          cache[target] = mod;
+          vm.runInContext('(function(require, module, exports){' + files[target] + '\n})', ctx, { filename: target, timeout: 3000 })((s) => req(target, s), mod, mod.exports);
+          return mod.exports;
+        };
+        return vm.runInContext(`(function(require){
+          const { MemoryCookieStore } = require('tough-cookie');
+          const store = new MemoryCookieStore();
+          store.putCookie({ domain: '__proto__', path: '/polluted', key: 'cmd', value: 'PWNED' }, () => {});
+          return { polluted: (({})['/polluted'] && ({})['/polluted'].cmd && ({})['/polluted'].cmd.value) || null };
+        })`, ctx, { timeout: 3000 })((s) => req('app.js', s));
+      };
+      const v = runVer('4.1.2');
+      const p = runVer('4.1.3');
+      if (v.polluted !== 'PWNED') return 'tough-cookie 4.1.2 did not trigger CVE-2023-26136 in V8';
+      if (p.polluted !== null) return 'tough-cookie 4.1.3 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-json-pointer',
+    bundles: ['cve-ab/json-pointer-0.6.0.js', 'cve-ab/json-pointer-0.6.1.js', 'cve-ab/foreach-2.0.5.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const feSrc = fs.readFileSync(path.join(cacheDir, 'cve-ab/foreach-2.0.5.js'), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const mFe = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(feSrc)})(mFe, mFe.exports);
+          const m = { exports: {} };
+          new Function('require', 'module', 'exports', ${JSON.stringify(src)})((s) => s === 'foreach' ? mFe.exports : null, m, m.exports);
+          try { m.exports.set({}, '/__proto__/polluted', 'PWNED'); } catch (e) {}
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'json-pointer 0.6.0 did not trigger CVE-2021-23820 in V8';
+      if (p.polluted !== null) return 'json-pointer 0.6.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-json8-merge-patch',
+    bundles: ['cve-ab/json8-merge-patch-1.0.1-apply.js', 'cve-ab/json8-merge-patch-1.0.3-apply.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          try { m.exports({}, JSON.parse('{"__proto__":{"polluted":"PWNED"}}')); } catch (e) {}
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'json8-merge-patch 1.0.1 did not trigger CVE-2020-7768 in V8';
+      if (p.polluted !== null) return 'json8-merge-patch 1.0.3 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-assign-deep',
+    bundles: [
+      'cve-ab/assign-deep-0.4.7.js',
+      'cve-ab/assign-deep-0.4.8.js',
+      'cve-ab/assign-symbols-1.0.0.js',
+      'cve-ab/is-primitive-3.0.1.js',
+      'cve-ab/kind-of-6.0.3.js',
+    ],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const depSrcs = {
+          'assign-symbols': fs.readFileSync(path.join(cacheDir, 'cve-ab/assign-symbols-1.0.0.js'), 'utf8'),
+          'is-primitive': fs.readFileSync(path.join(cacheDir, 'cve-ab/is-primitive-3.0.1.js'), 'utf8'),
+          'kind-of': fs.readFileSync(path.join(cacheDir, 'cve-ab/kind-of-6.0.3.js'), 'utf8'),
+        };
+        const ctx = vm.createContext({ console, Buffer });
+        return vm.runInContext(`
+          const deps = ${JSON.stringify(depSrcs)};
+          const mods = {};
+          const req = (s) => {
+            if (mods[s]) return mods[s].exports;
+            const dm = { exports: {} };
+            mods[s] = dm;
+            new Function('require', 'module', 'exports', deps[s])(req, dm, dm.exports);
+            return dm.exports;
+          };
+          const m = { exports: {} };
+          new Function('require', 'module', 'exports', ${JSON.stringify(src)})(req, m, m.exports);
+          try { m.exports({}, JSON.parse('{"constructor":{"prototype":{"polluted":"PWNED"}}}')); } catch (e) {}
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'assign-deep 0.4.7 did not trigger CVE-2019-10747 in V8';
+      if (p.polluted !== null) return 'assign-deep 0.4.8 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-nestie',
+    bundles: ['cve-ab/nestie-1.0.0.js', 'cve-ab/nestie-1.0.2.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports.nestie({ '__proto__.polluted': 'PWNED', 'constructor.prototype.polluted2': 'PWNED2' });
+          ({ p1: ({}).polluted || null, p2: ({}).polluted2 || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.p1 !== 'PWNED' || v.p2 !== 'PWNED2') return 'nestie 1.0.0 did not trigger CVE-2021-25947 in V8';
+      if (p.p1 !== null || p.p2 !== null) return 'nestie 1.0.2 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-just-extend',
+    bundles: ['cve-ab/just-extend-4.0.0.js', 'cve-ab/just-extend-4.1.1.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          m.exports(true, {}, JSON.parse('{"__proto__":{"polluted":"PWNED"}}'));
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'just-extend 4.0.0 did not trigger CVE-2021-25945 in V8';
+      if (p.polluted !== null) return 'just-extend 4.1.1 unexpectedly polluted Object.prototype in V8';
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-just-safe-set',
+    bundles: ['cve-ab/just-safe-set-2.2.1.js', 'cve-ab/just-safe-set-2.2.2.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          const m = { exports: {} };
+          new Function('module', 'exports', ${JSON.stringify(src)})(m, m.exports);
+          try { m.exports({}, '__proto__.polluted', 'PWNED'); } catch (e) {}
+          ({ polluted: ({}).polluted || null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.polluted !== 'PWNED') return 'just-safe-set 2.2.1 did not trigger CVE-2021-25943 in V8';
+      if (p.polluted !== null) return 'just-safe-set 2.2.2 unexpectedly polluted Object.prototype in V8';
       return null;
     },
   },
