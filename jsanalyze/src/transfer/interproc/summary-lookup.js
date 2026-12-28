@@ -29,6 +29,8 @@ const { uwCellsEquivForQueries } = require('../props/helpers.js');
 const {
   UNMAPPABLE,
   remapObjIdsInVal,
+  remapObjIdsInCell,
+  remapObjIdsInCellFields,
   remapObjIdsInKeyList,
   remapObjIdsInPatchMap,
   remapObjIdsInFieldPatchMap,
@@ -635,6 +637,27 @@ function lookupCallSummary(args) {
       const tryStructLookup = (targetMap, hasSiteCache, extraOk, findLiveRfOpt) => {
         const sc = getStructCanon();
         if (!sc) return null;
+        let canonRemapMemo = null;
+        let remappedFullCells = null;
+        let remappedFieldCells = null;
+        const getCanonRemappedCell = (ci, kind, fieldNames) => {
+          const rawC = sc.canonCells[ci];
+          if (!rawC) return rawC;
+          if (!canonRemapMemo) canonRemapMemo = new Map();
+          if (kind === 'field') {
+            const fk = ci + '\0' + fieldNames.join('\x01');
+            if (!remappedFieldCells) remappedFieldCells = new Map();
+            else if (remappedFieldCells.has(fk)) return remappedFieldCells.get(fk);
+            const rc = remapObjIdsInCellFields(rawC, fieldNames, sc.oidToCanon, canonRemapMemo);
+            remappedFieldCells.set(fk, rc);
+            return rc;
+          }
+          if (!remappedFullCells) remappedFullCells = new Array(sc.canonCells.length);
+          else if (remappedFullCells[ci] !== undefined) return remappedFullCells[ci];
+          const rc = remapObjIdsInCell(rawC, sc.oidToCanon, canonRemapMemo);
+          remappedFullCells[ci] = rc;
+          return rc;
+        };
         const matchStructEntry = (e, checkProj, requireFkFree) => {
           if (requireFkFree && !e.forInKeyFree) return false;
           if (extraOk && !extraOk(e)) {
@@ -696,7 +719,15 @@ function lookupCallSummary(args) {
               if (!liveRf || !liveRf.headFrame) return false;
               const curHeadHeap = liveRf.headFrame.rootHeap
                 ? D.overlayWithoutReadLog(liveRf.headFrame.rootHeap) : null;
-              const curC = curHeadHeap ? D.overlayGetRaw(curHeadHeap, sc.canonOids[ch.ci]) : undefined;
+              let curC = curHeadHeap ? D.overlayGetRaw(curHeadHeap, sc.canonOids[ch.ci]) : undefined;
+              if (ch.canonRemapped && curC) {
+                if (!canonRemapMemo) canonRemapMemo = new Map();
+                curC = remapObjIdsInCell(curC, sc.oidToCanon, canonRemapMemo);
+                if (curC === UNMAPPABLE) {
+                  if (trackMiss && !missReason) missReason = 'structCutoffHead';
+                  return false;
+                }
+              }
               if (curC !== ch.cell && !D.cellsEquivalentForCache(curC, ch.cell)) {
                 if (trackMiss && !missReason) missReason = 'structCutoffHead';
                 return false;
@@ -706,7 +737,13 @@ function lookupCallSummary(args) {
           for (let ci = 0; ci < sc.canonCells.length; ci++) {
             const spec = e.canonReadSpecs[ci];
             if (!spec) continue;
-            const ca = sc.canonCells[ci];
+            const ca = spec.canonRemapped
+              ? getCanonRemappedCell(ci, spec.kind, spec.fieldNames)
+              : sc.canonCells[ci];
+            if (ca === UNMAPPABLE) {
+              if (trackMiss && !missReason) missReason = 'structCellDiff';
+              return false;
+            }
             const cb = spec.cell;
             if (ca !== cb) {
               const eq = spec.kind === 'field'
@@ -752,7 +789,10 @@ function lookupCallSummary(args) {
               return false;
             }
           }
-          if (!matchSlotReadSnap(e.slotReadSnap)) { if (trackMiss) missReason = 'slotDiff'; return false; }
+          if (!matchSlotReadSnap(e.slotReadSnap, false, e.slotReadSnapCanonRemapped ? sc.oidToCanon : null)) {
+            if (trackMiss) missReason = 'slotDiff';
+            return false;
+          }
           return true;
         };
         const matchStructBucket = (bucket, checkProj, requireFkFree) => {
@@ -761,7 +801,10 @@ function lookupCallSummary(args) {
           if (bucket.byCanon0) {
             for (const cSlot of bucket.byCanon0.values()) {
               if (cSlot.ci >= sc.canonCells.length) continue;
-              const curC = sc.canonCells[cSlot.ci];
+              const curC = cSlot.canonRemapped
+                ? getCanonRemappedCell(cSlot.ci, cSlot.kind, cSlot.fieldNames)
+                : sc.canonCells[cSlot.ci];
+              if (curC === UNMAPPABLE) continue;
               const fp = cSlot.kind === 'field'
                 ? D.cellFieldsCacheFingerprint(curC, cSlot.fieldNames, cSlot.auxMask)
                 : D.cellCacheFingerprint(curC, cSlot.auxMask);

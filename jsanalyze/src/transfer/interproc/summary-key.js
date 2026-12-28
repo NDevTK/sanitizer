@@ -24,6 +24,10 @@ const {
   createStructCanonGetter,
   createAlphaCanonBuilders,
 } = require('./alpha-canon.js');
+const {
+  UNMAPPABLE,
+  remapObjIdsInVal,
+} = require('../construct/ctor-canon.js');
 
 function valueHasHeapHandle(root) {
   if (!root) return false;
@@ -106,12 +110,18 @@ function createSummaryKeyBuilder(deps, hooks) {
       }
       return _capturedKeysCache;
     };
-    const matchSlotReadSnap = (slotSnap, checkFlowMeta) => {
+    const matchSlotReadSnap = (slotSnap, checkFlowMeta, canonOidMap) => {
       if (!slotSnap || slotSnap.length === 0) return true;
       const ck = getCallerCapturedKeys();
+      let remapMemo = null;
       for (let si = 0; si < slotSnap.length; si += 2) {
-        const curVal = lookupCallerLiveSlot(prevLiveSlots, state, callerLiveBindings, callerFinalSlots, ck, slotSnap[si]);
+        let curVal = lookupCallerLiveSlot(prevLiveSlots, state, callerLiveBindings, callerFinalSlots, ck, slotSnap[si]);
         const cachedVal = slotSnap[si + 1];
+        if (canonOidMap && curVal) {
+          if (!remapMemo) remapMemo = new Map();
+          curVal = remapObjIdsInVal(curVal, canonOidMap, remapMemo);
+          if (curVal === UNMAPPABLE) return false;
+        }
         if (curVal !== cachedVal) {
           if (!(curVal && cachedVal && D.equals(curVal, cachedVal))) return false;
           if (checkFlowMeta && valueFlowMetaSig(curVal) !== valueFlowMetaSig(cachedVal)) return false;

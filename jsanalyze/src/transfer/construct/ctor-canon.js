@@ -804,6 +804,92 @@ function remapObjIdsInKeyList(list, idMap) {
   return next || list;
 }
 
+function remapObjIdsInCellFields(cell, fieldNames, idMap, sharedMemo) {
+  if (!cell || typeof cell !== 'object' || !idMap || idMap.size === 0) return cell;
+  if (cell.copiedFrom && idMap.has(cell.copiedFrom.srcId)) return UNMAPPABLE;
+  if (cell.cwCopiedFrom && idMap.has(cell.cwCopiedFrom.srcId)) return UNMAPPABLE;
+  if ((cell.proxyTarget && idMap.has(cell.proxyTarget)) ||
+      (cell.proxyHandler && idMap.has(cell.proxyHandler))) return UNMAPPABLE;
+  if (Array.isArray(cell.classChain)) {
+    for (let i = 0; i < cell.classChain.length; i++) {
+      if (idMap.has(cell.classChain[i])) return UNMAPPABLE;
+    }
+  }
+  if (cell.kind === 'Map' || cell.kind === 'WeakMap' || cell.kind === 'WeakSet') {
+    if (cell.entries) {
+      for (const ek in cell.entries) {
+        if (entryKeyMentionsIdInMap(ek, idMap)) return UNMAPPABLE;
+      }
+    }
+    if (cell.maybeAbsentEntries) {
+      for (const ek of cell.maybeAbsentEntries) {
+        if (entryKeyMentionsIdInMap(ek, idMap)) return UNMAPPABLE;
+      }
+    }
+  }
+
+  let copy = null;
+  const ensureCopy = () => {
+    if (!copy) copy = Object.assign({}, cell);
+    return copy;
+  };
+  if (cell.proto && idMap.has(cell.proto)) {
+    const np = idMap.get(cell.proto);
+    if (np !== cell.proto) ensureCopy().proto = np;
+  }
+  if (cell.protos) {
+    if (typeof cell.protos.has === 'function') {
+      if (setHasAnyIdInMap(cell.protos, idMap)) ensureCopy().protos = remapIdSetByMap(cell.protos, idMap);
+    } else if (Array.isArray(cell.protos)) {
+      let pChg = false;
+      const nextP = new Array(cell.protos.length);
+      for (let i = 0; i < cell.protos.length; i++) {
+        const p = cell.protos[i];
+        const np = idMap.get(p);
+        if (np !== undefined && np !== p) { nextP[i] = np; pChg = true; }
+        else nextP[i] = p;
+      }
+      if (pChg) ensureCopy().protos = Object.freeze(nextP);
+    }
+  }
+  const memo = sharedMemo || new Map();
+  if (cell.fields && Array.isArray(fieldNames) && fieldNames.length > 0) {
+    const flds = cell.fields;
+    let outF = null;
+    for (let fi = 0; fi < fieldNames.length; fi++) {
+      const fk = fieldNames[fi];
+      if (!Object.prototype.hasOwnProperty.call(flds, fk)) continue;
+      const v = flds[fk];
+      const nv = remapObjIdsInVal(v, idMap, memo);
+      if (nv === UNMAPPABLE) return UNMAPPABLE;
+      if (nv !== v) {
+        if (!outF) outF = Object.assign(Object.create(null), flds);
+        outF[fk] = nv;
+      }
+    }
+    if (outF) ensureCopy().fields = Object.freeze(outF);
+  }
+  const maps = D.CELL_VALUE_MAPS;
+  for (let mi = 1; mi < maps.length; mi++) {
+    const mName = maps[mi];
+    const obj = cell[mName];
+    if (!obj) continue;
+    let out = null;
+    for (const k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      const v = obj[k];
+      const nv = remapObjIdsInVal(v, idMap, memo);
+      if (nv === UNMAPPABLE) return UNMAPPABLE;
+      if (nv !== v) {
+        if (!out) out = Object.assign(Object.create(null), obj);
+        out[k] = nv;
+      }
+    }
+    if (out) ensureCopy()[mName] = Object.freeze(out);
+  }
+  return copy ? Object.freeze(copy) : cell;
+}
+
 module.exports = Object.freeze({
   CTOR_THIS_CANON,
   UNMAPPABLE,
@@ -815,6 +901,8 @@ module.exports = Object.freeze({
   remapObjIdInFieldPatchMap,
   remapObjIdInKeyList,
   remapObjIdsInVal,
+  remapObjIdsInCell,
+  remapObjIdsInCellFields,
   remapObjIdsInPatchMap,
   remapObjIdsInFieldPatchMap,
   remapObjIdsInKeyList,

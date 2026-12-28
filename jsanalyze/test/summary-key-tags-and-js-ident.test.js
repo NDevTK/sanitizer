@@ -374,6 +374,85 @@ const tests = [
       assertEqual(tr.taintFlows.length, 2, 'exactly v1 and v2 must flow while s1/s2 remain clean');
     },
   },
+  {
+    name: 'structural summary alpha-renames inter-canonical $A refs inside canonReadSpecs and slotReadSnap across callback mutations',
+    async fn() {
+      const code = `
+        function each(arr, fn) {
+          for (var i = 0; i < arr.length; i++) fn(i, arr[i]);
+          return arr;
+        }
+        function run(seed, extra) {
+          var acc = { total: seed };
+          var hits = 0;
+          each([1, 2], function(i, v) {
+            hits = hits + v;
+            acc.total = acc.total + v;
+          });
+          return acc.total + hits + extra;
+        }
+        var a = run(10, 1);
+        var b = run(10, 2);
+        var c = run(20, 3);
+        var d = run(10, 4);
+        if (a !== 17 || b !== 18 || c !== 29 || d !== 20) {
+          document.getElementById('safe').innerHTML = location.hash;
+        }
+        // Soundness: tainted captured seed must NOT hit a clean structural entry.
+        function runTainted(seed) {
+          var box = { v: seed };
+          each(['a'], function(i, x) { box.v = box.v + x; });
+          return box.v;
+        }
+        var s1 = runTainted('ok');
+        var s2 = runTainted('ok');
+        var v1 = runTainted(location.hash);
+        document.getElementById('clean').innerHTML = s1 + s2;
+        document.getElementById('vuln').innerHTML = v1;
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'inter-canonical callback mutation test must complete cleanly');
+      const eachHot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'each');
+      assert(eachHot && eachHot.hitKinds && eachHot.hitKinds.struct >= 1,
+        'expected structural summary hit on `each` with captured ClosureCell/object slotReadSnap, got ' + JSON.stringify(eachHot && eachHot.hitKinds));
+      assertEqual(tr.taintFlows.length, 1, 'only v1 (tainted seed) must flow; a/b/c/d/s1/s2 must stay exact and clean');
+    },
+  },
+  {
+    name: 'structural summary preserves aliasing soundness for read-only vs mutated Arguments and aliased captured slots',
+    async fn() {
+      const code = `
+        function eachArgs(arr, fn) {
+          for (var i = 0; i < arr.length; i++) fn(i, arr[i]);
+          return arr;
+        }
+        function collectArgs() {
+          var out = { s: '' };
+          var ret = eachArgs(arguments, function(i, v) { out.s = out.s + v; });
+          return out.s + ':' + ret.length;
+        }
+        var r1 = collectArgs('a', 'b');
+        var r2 = collectArgs('a', 'b');
+        var r3 = collectArgs('a', 'b');
+        var r4 = collectArgs('a', location.hash);
+        if (r1 !== 'ab:2' || r2 !== 'ab:2' || r3 !== 'ab:2') {
+          document.getElementById('safe-args').innerHTML = location.hash;
+        }
+        document.getElementById('vuln-args').innerHTML = r4;
+
+        // Soundness: sloppy-mode mutated arguments aliases parameter \`x\`.
+        function mutFirst(a, v) { a[0] = v; return a; }
+        function sloppyAlias(x) {
+          mutFirst(arguments, location.search);
+          return x;
+        }
+        document.getElementById('vuln-sloppy').innerHTML = sloppyAlias('safe');
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'Arguments structural summary test must complete cleanly');
+      assertEqual(tr.taintFlows.length, 2, 'exactly r4 and sloppyAlias must flow; clean r1/r2/r3 must stay exact');
+    },
+  },
 ];
 
 module.exports = { tests };
