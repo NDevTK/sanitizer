@@ -60,17 +60,25 @@ function valHasAnyObjIdRef(root, objId) {
 // Returns `root` unchanged when `fromId` does not appear, or `UNMAPPABLE` if
 // `fromId` appears inside an identity-sensitive side facet (promise box,
 // domCell, fnCell, closure envCell, refinedProps).
-function remapObjIdInVal(root, fromId, toId) {
+function remapObjIdInVal(root, fromId, toId, sharedMemo) {
   if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM || fromId === toId) return root;
-  if (!valHasAnyObjIdRef(root, fromId)) return root;
+  if ((root.kind === D.V.CONCRETE || root.kind === D.V.ONE_OF ||
+       root.kind === D.V.INTERVAL || root.kind === D.V.STR_PATTERN || root.kind === D.V.OPAQUE) &&
+      !root.refinedProps && !root._promiseBox && !root.resolutionValue &&
+      !root.rejectionValue && !root.boundCall && !root.fnCell && !root.domCell &&
+      !root.ownKeyOf && !root.forInOf && !root.inBoundsOf && !root.inBoundsNextOf) {
+    return root;
+  }
   if (root.kind === D.V.OBJECT && !root.refinedProps && !root._promiseBox &&
       !root.resolutionValue && !root.rejectionValue && !root.boundCall &&
       !root.fnCell && !root.domCell && !root.ownKeyOf && !root.forInOf &&
       !root.inBoundsOf && !root.inBoundsNextOf) {
     return root.objId === fromId ? Object.freeze(Object.assign({}, root, { objId: toId })) : root;
   }
+  if (sharedMemo && sharedMemo.has(root)) return sharedMemo.get(root);
+  if (!sharedMemo && !valHasAnyObjIdRef(root, fromId)) return root;
 
-  const memo = new Map();
+  const memo = sharedMemo || new Map();
   const stack = [root];
   const expanded = new Set();
 
@@ -80,29 +88,32 @@ function remapObjIdInVal(root, fromId, toId) {
       stack.pop();
       continue;
     }
-    if (!valHasAnyObjIdRef(v, fromId)) {
-      memo.set(v, v);
+    if ((v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF ||
+         v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN || v.kind === D.V.OPAQUE) &&
+        !v.refinedProps && !v._promiseBox && !v.resolutionValue &&
+        !v.rejectionValue && !v.boundCall && !v.fnCell && !v.domCell &&
+        !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf) {
       stack.pop();
       continue;
     }
-    // Check identity-sensitive facets we intentionally refuse to alpha-rename.
-    if (v.fnCell === fromId || v.domCell === fromId || (v._promiseBox && v._promiseBox.objId === fromId)) {
-      return UNMAPPABLE;
-    }
-    if (v.refinedProps && typeof v.refinedProps === 'object') {
-      for (const pk in v.refinedProps) {
-        if (pk !== '_epoch' && valHasAnyObjIdRef(v.refinedProps[pk], fromId)) return UNMAPPABLE;
-      }
-    }
-    if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-      for (let ci = 0; ci < v.captures.length; ci++) {
-        const cap = v.captures[ci];
-        if (!cap) continue;
-        if (cap.envCellId === fromId || setHasId(cap.envCellIds, fromId)) return UNMAPPABLE;
-      }
-    }
 
     if (!expanded.has(v)) {
+      // Check identity-sensitive facets we intentionally refuse to alpha-rename.
+      if (v.fnCell === fromId || v.domCell === fromId || (v._promiseBox && v._promiseBox.objId === fromId)) {
+        return UNMAPPABLE;
+      }
+      if (v.refinedProps && typeof v.refinedProps === 'object') {
+        for (const pk in v.refinedProps) {
+          if (pk !== '_epoch' && valHasAnyObjIdRef(v.refinedProps[pk], fromId)) return UNMAPPABLE;
+        }
+      }
+      if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+        for (let ci = 0; ci < v.captures.length; ci++) {
+          const cap = v.captures[ci];
+          if (!cap) continue;
+          if (cap.envCellId === fromId || setHasId(cap.envCellIds, fromId)) return UNMAPPABLE;
+        }
+      }
       expanded.add(v);
       let pushed = false;
       const pushChild = (c) => {
@@ -231,7 +242,7 @@ function remapObjIdInVal(root, fromId, toId) {
   return memo.has(root) ? memo.get(root) : root;
 }
 
-function remapObjIdInCell(cell, fromId, toId) {
+function remapObjIdInCell(cell, fromId, toId, sharedMemo) {
   if (!cell || typeof cell !== 'object' || fromId === toId) return cell;
   if (cell.copiedFrom && cell.copiedFrom.srcId === fromId) return UNMAPPABLE;
   if (cell.cwCopiedFrom && cell.cwCopiedFrom.srcId === fromId) return UNMAPPABLE;
@@ -251,6 +262,7 @@ function remapObjIdInCell(cell, fromId, toId) {
       ensureCopy().protos = Object.freeze(cell.protos.map((p) => (p === fromId ? toId : p)));
     }
   }
+  const memo = sharedMemo || new Map();
   const maps = D.CELL_VALUE_MAPS;
   for (let mi = 0; mi < maps.length; mi++) {
     const mName = maps[mi];
@@ -260,7 +272,7 @@ function remapObjIdInCell(cell, fromId, toId) {
     for (const k in obj) {
       if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
       const v = obj[k];
-      const nv = remapObjIdInVal(v, fromId, toId);
+      const nv = remapObjIdInVal(v, fromId, toId, memo);
       if (nv === UNMAPPABLE) return UNMAPPABLE;
       if (nv !== v) {
         if (!out) out = Object.assign(Object.create(null), obj);
@@ -272,15 +284,16 @@ function remapObjIdInCell(cell, fromId, toId) {
   return copy ? Object.freeze(copy) : cell;
 }
 
-function remapObjIdInFieldDelta(delta, fromId, toId) {
+function remapObjIdInFieldDelta(delta, fromId, toId, sharedMemo) {
   if (!delta || !Array.isArray(delta.entries) || fromId === toId) return delta;
+  const memo = sharedMemo || new Map();
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
     if (!e || (!e.hasVal && !e.keyMeta)) continue;
-    const nv = e.hasVal ? remapObjIdInVal(e.val, fromId, toId) : e.val;
+    const nv = e.hasVal ? remapObjIdInVal(e.val, fromId, toId, memo) : e.val;
     if (nv === UNMAPPABLE) return UNMAPPABLE;
-    const nk = e.keyMeta ? remapObjIdInVal(e.keyMeta, fromId, toId) : e.keyMeta;
+    const nk = e.keyMeta ? remapObjIdInVal(e.keyMeta, fromId, toId, memo) : e.keyMeta;
     if (nk === UNMAPPABLE) return UNMAPPABLE;
     if (nv !== e.val || nk !== e.keyMeta) {
       if (!nextEntries) nextEntries = delta.entries.slice();
@@ -295,13 +308,14 @@ function remapObjIdInPatchMap(patch, fromId, toId) {
   if (!patch || patch.size === 0 || fromId === toId) return patch;
   let changed = false;
   const out = new Map();
+  const sharedMemo = new Map();
   for (const [k, cell] of patch) {
     const nk = k === fromId ? toId : k;
     if (nk !== k) {
       if (patch.has(toId)) return UNMAPPABLE;
       changed = true;
     }
-    const nc = remapObjIdInCell(cell, fromId, toId);
+    const nc = remapObjIdInCell(cell, fromId, toId, sharedMemo);
     if (nc === UNMAPPABLE) return UNMAPPABLE;
     if (nc !== cell) changed = true;
     out.set(nk, nc);
@@ -313,13 +327,14 @@ function remapObjIdInFieldPatchMap(fPatch, fromId, toId) {
   if (!fPatch || fPatch.size === 0 || fromId === toId) return fPatch;
   let changed = false;
   const out = new Map();
+  const sharedMemo = new Map();
   for (const [k, delta] of fPatch) {
     const nk = k === fromId ? toId : k;
     if (nk !== k) {
       if (fPatch.has(toId)) return UNMAPPABLE;
       changed = true;
     }
-    const nd = remapObjIdInFieldDelta(delta, fromId, toId);
+    const nd = remapObjIdInFieldDelta(delta, fromId, toId, sharedMemo);
     if (nd === UNMAPPABLE) return UNMAPPABLE;
     if (nd !== delta) changed = true;
     out.set(nk, nd);
@@ -438,8 +453,15 @@ function valHasAnyIdInMap(root, idMap) {
 
 // Single-pass simultaneous DAG remap for an arbitrary `Map<fromId, toId>`.
 // Prevents clobbering on cross-argument swaps (`x.p = y; y.p = x`).
-function remapObjIdsInVal(root, idMap) {
+function remapObjIdsInVal(root, idMap, sharedMemo) {
   if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM || !idMap || idMap.size === 0) return root;
+  if ((root.kind === D.V.CONCRETE || root.kind === D.V.ONE_OF ||
+       root.kind === D.V.INTERVAL || root.kind === D.V.STR_PATTERN || root.kind === D.V.OPAQUE) &&
+      !root.refinedProps && !root._promiseBox && !root.resolutionValue &&
+      !root.rejectionValue && !root.boundCall && !root.fnCell && !root.domCell &&
+      !root.ownKeyOf && !root.forInOf && !root.inBoundsOf && !root.inBoundsNextOf) {
+    return root;
+  }
   if (root.kind === D.V.OBJECT && !root.refinedProps && !root._promiseBox &&
       !root.resolutionValue && !root.rejectionValue && !root.boundCall &&
       !root.fnCell && !root.domCell && !root.ownKeyOf && !root.forInOf &&
@@ -447,11 +469,13 @@ function remapObjIdsInVal(root, idMap) {
     const to = idMap.get(root.objId);
     return (to !== undefined && to !== root.objId) ? Object.freeze(Object.assign({}, root, { objId: to })) : root;
   }
-  if (!valHasAnyIdInMap(root, idMap)) return root;
+  if (sharedMemo && sharedMemo.has(root)) return sharedMemo.get(root);
+  if (!sharedMemo && !valHasAnyIdInMap(root, idMap)) return root;
 
-  const memo = new Map();
+  const memo = sharedMemo || new Map();
   const stack = [root];
   const expanded = new Set();
+  let refinedHasAnyMemo = null;
 
   while (stack.length > 0) {
     const v = stack[stack.length - 1];
@@ -459,29 +483,41 @@ function remapObjIdsInVal(root, idMap) {
       stack.pop();
       continue;
     }
-    if (!valHasAnyIdInMap(v, idMap)) {
-      memo.set(v, v);
+    if ((v.kind === D.V.CONCRETE || v.kind === D.V.ONE_OF ||
+         v.kind === D.V.INTERVAL || v.kind === D.V.STR_PATTERN || v.kind === D.V.OPAQUE) &&
+        !v.refinedProps && !v._promiseBox && !v.resolutionValue &&
+        !v.rejectionValue && !v.boundCall && !v.fnCell && !v.domCell &&
+        !v.ownKeyOf && !v.forInOf && !v.inBoundsOf && !v.inBoundsNextOf) {
       stack.pop();
       continue;
     }
-    if ((v.fnCell && v.kind !== D.V.CLOSURE && idMap.has(v.fnCell)) || (v.domCell && idMap.has(v.domCell)) ||
-        (v._promiseBox && v._promiseBox.objId && idMap.has(v._promiseBox.objId))) {
-      return UNMAPPABLE;
-    }
-    if (v.refinedProps && typeof v.refinedProps === 'object') {
-      for (const pk in v.refinedProps) {
-        if (pk !== '_epoch' && valHasAnyIdInMap(v.refinedProps[pk], idMap)) return UNMAPPABLE;
-      }
-    }
-    if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
-      for (let ci = 0; ci < v.captures.length; ci++) {
-        const cap = v.captures[ci];
-        if (!cap) continue;
-        if (setHasAnyIdInMap(cap.envCellIds, idMap)) return UNMAPPABLE;
-      }
-    }
 
     if (!expanded.has(v)) {
+      if ((v.fnCell && v.kind !== D.V.CLOSURE && idMap.has(v.fnCell)) || (v.domCell && idMap.has(v.domCell)) ||
+          (v._promiseBox && v._promiseBox.objId && idMap.has(v._promiseBox.objId))) {
+        return UNMAPPABLE;
+      }
+      if (v.refinedProps && typeof v.refinedProps === 'object') {
+        if (!refinedHasAnyMemo) refinedHasAnyMemo = new Map();
+        for (const pk in v.refinedProps) {
+          if (pk === '_epoch') continue;
+          const rpv = v.refinedProps[pk];
+          if (!rpv || typeof rpv !== 'object') continue;
+          let hasHit = refinedHasAnyMemo.get(rpv);
+          if (hasHit === undefined) {
+            hasHit = valHasAnyIdInMap(rpv, idMap);
+            refinedHasAnyMemo.set(rpv, hasHit);
+          }
+          if (hasHit) return UNMAPPABLE;
+        }
+      }
+      if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+        for (let ci = 0; ci < v.captures.length; ci++) {
+          const cap = v.captures[ci];
+          if (!cap) continue;
+          if (setHasAnyIdInMap(cap.envCellIds, idMap)) return UNMAPPABLE;
+        }
+      }
       expanded.add(v);
       let pushed = false;
       const pushChild = (c) => {
@@ -629,7 +665,7 @@ function entryKeyMentionsIdInMap(k, idMap) {
   return false;
 }
 
-function remapObjIdsInCell(cell, idMap) {
+function remapObjIdsInCell(cell, idMap, sharedMemo) {
   if (!cell || typeof cell !== 'object' || !idMap || idMap.size === 0) return cell;
   if (cell.copiedFrom && idMap.has(cell.copiedFrom.srcId)) return UNMAPPABLE;
   if (cell.cwCopiedFrom && idMap.has(cell.cwCopiedFrom.srcId)) return UNMAPPABLE;
@@ -677,6 +713,7 @@ function remapObjIdsInCell(cell, idMap) {
       if (pChg) ensureCopy().protos = Object.freeze(nextP);
     }
   }
+  const memo = sharedMemo || new Map();
   const maps = D.CELL_VALUE_MAPS;
   for (let mi = 0; mi < maps.length; mi++) {
     const mName = maps[mi];
@@ -686,7 +723,7 @@ function remapObjIdsInCell(cell, idMap) {
     for (const k in obj) {
       if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
       const v = obj[k];
-      const nv = remapObjIdsInVal(v, idMap);
+      const nv = remapObjIdsInVal(v, idMap, memo);
       if (nv === UNMAPPABLE) return UNMAPPABLE;
       if (nv !== v) {
         if (!out) out = Object.assign(Object.create(null), obj);
@@ -698,15 +735,16 @@ function remapObjIdsInCell(cell, idMap) {
   return copy ? Object.freeze(copy) : cell;
 }
 
-function remapObjIdsInFieldDelta(delta, idMap) {
+function remapObjIdsInFieldDelta(delta, idMap, sharedMemo) {
   if (!delta || !Array.isArray(delta.entries) || !idMap || idMap.size === 0) return delta;
+  const memo = sharedMemo || new Map();
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
     if (!e || (!e.hasVal && !e.keyMeta)) continue;
-    const nv = e.hasVal ? remapObjIdsInVal(e.val, idMap) : e.val;
+    const nv = e.hasVal ? remapObjIdsInVal(e.val, idMap, memo) : e.val;
     if (nv === UNMAPPABLE) return UNMAPPABLE;
-    const nk = e.keyMeta ? remapObjIdsInVal(e.keyMeta, idMap) : e.keyMeta;
+    const nk = e.keyMeta ? remapObjIdsInVal(e.keyMeta, idMap, memo) : e.keyMeta;
     if (nk === UNMAPPABLE) return UNMAPPABLE;
     if (nv !== e.val || nk !== e.keyMeta) {
       if (!nextEntries) nextEntries = delta.entries.slice();
@@ -721,12 +759,13 @@ function remapObjIdsInPatchMap(patch, idMap) {
   if (!patch || patch.size === 0 || !idMap || idMap.size === 0) return patch;
   let changed = false;
   const out = new Map();
+  const sharedMemo = new Map();
   for (const [k, cell] of patch) {
     const rep = idMap.get(k);
     const nk = rep !== undefined ? rep : k;
     if (out.has(nk)) return UNMAPPABLE;
     if (nk !== k) changed = true;
-    const nc = remapObjIdsInCell(cell, idMap);
+    const nc = remapObjIdsInCell(cell, idMap, sharedMemo);
     if (nc === UNMAPPABLE) return UNMAPPABLE;
     if (nc !== cell) changed = true;
     out.set(nk, nc);
@@ -738,12 +777,13 @@ function remapObjIdsInFieldPatchMap(fPatch, idMap) {
   if (!fPatch || fPatch.size === 0 || !idMap || idMap.size === 0) return fPatch;
   let changed = false;
   const out = new Map();
+  const sharedMemo = new Map();
   for (const [k, delta] of fPatch) {
     const rep = idMap.get(k);
     const nk = rep !== undefined ? rep : k;
     if (out.has(nk)) return UNMAPPABLE;
     if (nk !== k) changed = true;
-    const nd = remapObjIdsInFieldDelta(delta, idMap);
+    const nd = remapObjIdsInFieldDelta(delta, idMap, sharedMemo);
     if (nd === UNMAPPABLE) return UNMAPPABLE;
     if (nd !== delta) changed = true;
     out.set(nk, nd);

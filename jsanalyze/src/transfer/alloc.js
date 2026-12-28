@@ -1217,6 +1217,7 @@ function createAlloc(deps) {
       typeName: cellTypeName,
       origin: loc,
     };
+    if (cellObj.kind === 'Proxy' && ctx) ctx.tamper.hasProxy = true;
     if (!meta.opaqueSource && !meta.hasHoles) {
       if (cellObj.kind === 'Array') {
         if (fields.length && fields.length.kind === D.V.CONCRETE &&
@@ -1243,20 +1244,20 @@ function createAlloc(deps) {
     if (hasMeta && Object.keys(meta).length > 0) cellObj.meta = Object.freeze(meta);
     if (hasGetters && Object.keys(getters).length > 0) {
       cellObj.getters = Object.freeze(getters);
-      for (const gk in getters) noteAccessorClosures(ctx, getters[gk]);
+      for (const gk in getters) noteAccessorClosures(ctx, getters[gk], gk, 'field');
     }
     if (hasSetters && Object.keys(setters).length > 0) {
       cellObj.setters = Object.freeze(setters);
-      for (const sk in setters) noteAccessorClosures(ctx, setters[sk]);
+      for (const sk in setters) noteAccessorClosures(ctx, setters[sk], sk, 'field');
     }
     if (hasSymbols && Object.keys(symbols).length > 0) cellObj.symbols = Object.freeze(symbols);
     if (hasSymbolGetters && Object.keys(symbolGetters).length > 0) {
       cellObj.symbolGetters = Object.freeze(symbolGetters);
-      for (const gk in symbolGetters) noteAccessorClosures(ctx, symbolGetters[gk]);
+      for (const gk in symbolGetters) noteAccessorClosures(ctx, symbolGetters[gk], gk, 'symbol');
     }
     if (hasSymbolSetters && Object.keys(symbolSetters).length > 0) {
       cellObj.symbolSetters = Object.freeze(symbolSetters);
-      for (const sk in symbolSetters) noteAccessorClosures(ctx, symbolSetters[sk]);
+      for (const sk in symbolSetters) noteAccessorClosures(ctx, symbolSetters[sk], sk, 'symbol');
     }
     if (allocMeta.protoSet) {
       D.applyProtoSet(cellObj, allocMeta.protoSet, !!allocMeta.protoUnknown);

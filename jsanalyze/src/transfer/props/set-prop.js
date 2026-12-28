@@ -279,7 +279,10 @@ function createSetProp(deps, hooks) {
       const targetMap = DIRECT_MAP_BY_PROP_KIND[propKind];
       if (targetMap.endsWith('Getters') || targetMap.endsWith('Setters') ||
           targetMap === 'getters' || targetMap === 'setters') {
-        noteAccessorClosures(ctx, val);
+        const accNs = (targetMap.indexOf('Symbol') !== -1 || targetMap.startsWith('symbol'))
+          ? 'symbol'
+          : ((targetMap.indexOf('Private') !== -1 || targetMap.startsWith('private')) ? 'private' : 'field');
+        noteAccessorClosures(ctx, val, propName, accNs);
       }
       let newState = state;
       for (const variant of variants) {
@@ -307,13 +310,20 @@ function createSetProp(deps, hooks) {
       return newState;
     }
 
+    const mayHaveAccessorNs = (ns) => !!(ctx && ctx.tamper && ctx.tamper.hasAccessor &&
+      (ctx.tamper.accessorPropWildcard ||
+        (typeof propName === 'string' && ctx.tamper.accessorPropNames.has(ns + '\0' + propName))));
+    const mayHaveProxy = !!(ctx && ctx.tamper && ctx.tamper.hasProxy);
+
     // 3. Private field / accessor write (`obj.#x = val`):
     if (propKind === 'private') {
       let hasPrivSetter = false;
-      for (const variant of variants) {
-        if (accessorClosures(state, variant, 'set', propName, 'private').length > 0) {
-          hasPrivSetter = true;
-          break;
+      if (mayHaveAccessorNs('private')) {
+        for (const variant of variants) {
+          if (accessorClosures(state, variant, 'set', propName, 'private').length > 0) {
+            hasPrivSetter = true;
+            break;
+          }
         }
       }
       const writePrivFieldsSync = (st, handled) => {
@@ -350,15 +360,20 @@ function createSetProp(deps, hooks) {
     if (propKind === 'symbol') {
       let symNeedsAsync = false;
       if (!defineOwnOnly) {
-        for (const variant of variants) {
-          if (accessorClosures(state, variant, 'set', propName, 'symbol').length > 0) {
-            symNeedsAsync = true;
-            break;
-          }
-          if (variant && variant.kind === D.V.OBJECT && variant.objId) {
-            if (effReceiver && effReceiver !== variant) { symNeedsAsync = true; break; }
-            const c = D.overlayGetRaw(state.heap, variant.objId);
-            if (c && c.kind === 'Proxy') { symNeedsAsync = true; break; }
+        const symAcc = mayHaveAccessorNs('symbol');
+        if (symAcc || mayHaveProxy || effReceiver) {
+          for (const variant of variants) {
+            if (symAcc && accessorClosures(state, variant, 'set', propName, 'symbol').length > 0) {
+              symNeedsAsync = true;
+              break;
+            }
+            if (variant && variant.kind === D.V.OBJECT && variant.objId) {
+              if (effReceiver && effReceiver !== variant) { symNeedsAsync = true; break; }
+              if (mayHaveProxy) {
+                const c = D.overlayGetRaw(state.heap, variant.objId);
+                if (c && c.kind === 'Proxy') { symNeedsAsync = true; break; }
+              }
+            }
           }
         }
       }
@@ -549,7 +564,7 @@ function createSetProp(deps, hooks) {
       variants.some(v => v && v.kind === D.V.OPAQUE && v.typeName) &&
       val && D.disjunctVariants(val).some(v => v && v.kind === D.V.OBJECT && v.objId));
     let hasFieldSetter = false;
-    if (!defineOwnOnly) {
+    if (!defineOwnOnly && mayHaveAccessorNs('field')) {
       for (const variant of variants) {
         if (accessorClosures(state, variant, 'set', propName, 'field').length > 0) {
           hasFieldSetter = true;
@@ -573,12 +588,14 @@ function createSetProp(deps, hooks) {
       return variant.kind === D.V.OPAQUE;
     };
     let hasProxyOrEffRecv = false;
-    if (!defineOwnOnly) {
+    if (!defineOwnOnly && (mayHaveProxy || effReceiver)) {
       for (const variant of variants) {
         if (variant && variant.kind === D.V.OBJECT) {
           if (effReceiver && effReceiver !== variant) { hasProxyOrEffRecv = true; break; }
-          const c = D.overlayGetRaw(state.heap, variant.objId);
-          if (c && c.kind === 'Proxy') { hasProxyOrEffRecv = true; break; }
+          if (mayHaveProxy) {
+            const c = D.overlayGetRaw(state.heap, variant.objId);
+            if (c && c.kind === 'Proxy') { hasProxyOrEffRecv = true; break; }
+          }
         }
       }
     }

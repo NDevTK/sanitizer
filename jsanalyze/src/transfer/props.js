@@ -1151,6 +1151,16 @@ function createProps(deps) {
   function lookupUserBuiltinProto(ctx, state, typeName, propName, mapName, loc) {
     if (!ctx || !ctx.tamper.builtinProtoTouched || !typeName || !state || !state.heap) return undefined;
     const targetMap = mapName || 'fields';
+    const dedup = ctx.step && ctx.step.propProtoDedup;
+    const useDedup = !!(dedup && dedup.heap === state.heap &&
+      dedup.propName === propName && dedup.mapName === targetMap && dedup.loc === loc);
+    if (useDedup && dedup.builtinProto.has(typeName)) {
+      return dedup.builtinProto.get(typeName);
+    }
+    const cacheRet = (val) => {
+      if (useDedup) dedup.builtinProto.set(typeName, val);
+      return val;
+    };
     const chain = builtinProtoChain(ctx.typeDB, typeName);
     const db = ctx.typeDB;
     const hasSpecMember = !!(db && typeof propName === 'string' &&
@@ -1162,7 +1172,7 @@ function createProps(deps) {
         : D.overlayGetStruct(state.heap, protoId);
       const hit = D.cellMapGet(cell, targetMap, propName);
       if (hit !== undefined) {
-        return tagProtoPollutionRead(ctx, hit, protoId, propName, loc);
+        return cacheRet(tagProtoPollutionRead(ctx, hit, protoId, propName, loc));
       }
       // ECMA-262 §10.1.8.1: own built-in properties/methods on `chain[i].prototype`
       // (e.g. `Array.prototype.forEach`, `String.prototype.slice`) resolve on
@@ -1173,7 +1183,7 @@ function createProps(deps) {
         const ownSpecOnLink = propName === 'constructor' ||
           !!(ownTd && ((ownTd.methods && hasOwn(ownTd.methods, propName)) ||
                        (ownTd.props && hasOwn(ownTd.props, propName))));
-        if (ownSpecOnLink) return undefined;
+        if (ownSpecOnLink) return cacheRet(undefined);
       }
       const replaced = !!cell && protoId !== 'builtin:Object.prototype' && intrinsicProtoReplaced(ctx, state, protoId);
       let cwPart = null;
@@ -1184,7 +1194,7 @@ function createProps(deps) {
           const cwKey = D.cellMeta(cell, 'computedWriteKey');
           if (cwKeyCouldMatchProp(cwKey, propName)) {
             const taggedCw = tagProtoPollutionRead(ctx, cw, protoId, propName, loc);
-            if (!replaced) return D.join(taggedCw, D.concrete(undefined, undefined, null), db);
+            if (!replaced) return cacheRet(D.join(taggedCw, D.concrete(undefined, undefined, null), db));
             cwPart = taggedCw;
           }
         }
@@ -1249,12 +1259,12 @@ function createProps(deps) {
             parts.push(protoOpaqueReadValue(ctx, state, pos[oi], loc, isSymMap, propName));
           }
         }
-        if (parts.length === 0) return undefined;
+        if (parts.length === 0) return cacheRet(undefined);
         parts.push(D.concrete(undefined, undefined, loc));
-        return D.joinMany(parts, db);
+        return cacheRet(D.joinMany(parts, db));
       }
     }
-    return undefined;
+    return cacheRet(undefined);
   }
 
   // Opaque stand-in for a member of a built-in the TypeDB has no

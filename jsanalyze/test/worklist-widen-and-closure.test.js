@@ -635,7 +635,75 @@ const tests = [
         trace.stats.worklist.maxVariantsAtBlock);
     },
   },
+  {
+    name: 'accessorPropNames and hasProxy fast-path guards still invoke literal, class, defineProperty, and Proxy traps soundly',
+    fn: async () => {
+      const code = `
+        const lit = { get html() { return location.hash; } };
+        document.getElementById('o1').innerHTML = lit.html;
+
+        class Box {
+          get payload() { return location.search; }
+        }
+        document.getElementById('o2').innerHTML = (new Box()).payload;
+
+        const dyn = {};
+        Object.defineProperty(dyn, Math.random() > 0.5 ? 'a' : 'b', {
+          get() { return location.hash; },
+        });
+        document.getElementById('o3').innerHTML = dyn.a;
+
+        const prx = new Proxy({}, {
+          get() { return location.hash; },
+        });
+        document.getElementById('o4').innerHTML = prx.anything;
+
+        const clean = { safe: 'literal' };
+        document.getElementById('o5').innerHTML = clean.safe;
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'accessor and Proxy test must converge FULL');
+      assertEqual(trace.taintFlows.length, 4,
+        'literal getter, class getter, dynamic defineProperty getter, and Proxy get trap must all report flows (clean prop must not): ' +
+        JSON.stringify(trace.taintFlows.map((f) => f.sink.prop || f.sink.kind)));
+    },
+  },
+  {
+    name: 'getProp cache and propProtoDedup preserve prototype-pollution read provenance and read-log soundness across wide disjuncts',
+    fn: async () => {
+      const code = `
+        const d = JSON.parse(location.hash);
+        const target = {};
+        for (const k in d) {
+          if (target[k] && typeof d[k] === 'object') {
+            for (const k2 in d[k]) target[k][k2] = d[k][k2];
+          }
+        }
+        const a = { tag: 1 }, b = { tag: 2 }, c = { tag: 3 }, e = { tag: 4 }, f = { tag: 5 };
+        function pick(n) {
+          if (n === 1) return a;
+          if (n === 2) return b;
+          if (n === 3) return c;
+          if (n === 4) return e;
+          return f;
+        }
+        const wide = pick(Math.floor(Math.random() * 5));
+        function readPolluted(x) { return x.polluted; }
+        const v1 = readPolluted(wide);
+        const v2 = readPolluted(wide);
+        document.getElementById('out1').innerHTML = v1;
+        document.getElementById('out2').innerHTML = v2;
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'wide disjunct polluted GetProp must converge FULL');
+      assertEqual(trace.taintFlows.length, 2,
+        'both polluted reads across wide 5-variant disjunct must preserve taint flows');
+      assert(trace.taintFlows.every((fl) => Array.isArray(fl.via) && fl.via.some((s) => s.kind === 'prototype-pollution')),
+        'cached wide-disjunct GetProp must preserve prototype-pollution via provenance');
+    },
+  },
 ];
 
 module.exports = { tests };
+
 

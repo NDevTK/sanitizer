@@ -292,8 +292,8 @@ function createObjectDescriptors(deps) {
     if (tgt.kind === D.V.OPAQUE && tgt.domCell && !isSymbol && typeof ks === 'string') {
       const descInfo = await extractDescriptorDefinedValue(ctx, state, instr, descVal, loc);
       state = descInfo.state;
-      if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn);
-      if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn);
+      if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn, ks, 'field');
+      if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn, ks, 'field');
       if (descInfo.value && descInfo.value.kind !== D.V.BOTTOM) {
         state = await writePropCore(ctx, state, tgt, ks, descInfo.value, loc, w);
       }
@@ -303,12 +303,14 @@ function createObjectDescriptors(deps) {
     if (tgt.kind === D.V.OPAQUE && tgt.typeName && tgt.typeName.startsWith('Global') && ctx.typeDB) {
       const descInfo = await extractDescriptorDefinedValue(ctx, state, instr, descVal, loc);
       state = descInfo.state;
-      if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn);
-      if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn);
+      const gNs = isSymbol ? 'symbol' : 'field';
+      if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn, ks, gNs);
+      if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn, ks, gNs);
       const tdG = ctx.typeDB.types ? ctx.typeDB.types[tgt.typeName] : null;
       if (tdG && typeof tdG.builtinName === 'string') {
         const gKey = 'dom:global:' + tdG.builtinName;
         if (!descInfo.exactDataDesc) {
+          if (ctx && ctx.tamper) { ctx.tamper.hasAccessor = true; ctx.tamper.accessorPropWildcard = true; }
           const prevG = D.overlayGet(state.heap, gKey) || Object.freeze({
             kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: loc,
           });
@@ -330,8 +332,9 @@ function createObjectDescriptors(deps) {
       if (mayBeJsonTarget) {
         const descInfo = await extractDescriptorDefinedValue(ctx, state, instr, descVal, loc);
         state = descInfo.state;
-        if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn);
-        if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn);
+        const oNs = isSymbol ? 'symbol' : 'field';
+        if (descInfo.getterFn) noteAccessorClosures(ctx, descInfo.getterFn, ks, oNs);
+        if (descInfo.setterFn) noteAccessorClosures(ctx, descInfo.setterFn, ks, oNs);
         const mayBeArrayTarget = !tgt.notArray && (!tgt.typeName || tgt.typeName === 'Array');
         const mayBeSparseArrTarget = !tgt.notArray && (!tgt.typeName || tgt.typeName === 'Object' || tgt.typeName === 'Array');
         if (!descInfo.exactEnumerable) ctx.opaque.nonEnumMutated = true;
@@ -604,13 +607,14 @@ function createObjectDescriptors(deps) {
       mapPatch[valMap] = { [ks]: prevVal !== undefined ? D.join(prevVal, unk) : unk };
       noteOk(null);
     } else if (isAccessor) {
+      const aNs = isSymbol ? 'symbol' : 'field';
       if (!w) mapPatch[valMap] = { [ks]: undefined };
       if (getterFn) {
-        noteAccessorClosures(ctx, getterFn);
+        noteAccessorClosures(ctx, getterFn, ks, aNs);
         mapPatch[getMap] = { [ks]: getterFn };
       }
       if (setterFn) {
-        noteAccessorClosures(ctx, setterFn);
+        noteAccessorClosures(ctx, setterFn, ks, aNs);
         mapPatch[setMap] = { [ks]: setterFn };
       }
     } else if (hasValue) {
@@ -1022,6 +1026,7 @@ function createObjectDescriptors(deps) {
             const prevG = D.overlayGet(state.heap, gKey) || Object.freeze({
               kind: 'Object', fields: Object.freeze(Object.create(null)), typeName: 'Object', origin: loc,
             });
+            if (ctx && ctx.tamper) { ctx.tamper.hasAccessor = true; ctx.tamper.accessorPropWildcard = true; }
             state = replaceHeapCell(state, gKey, D.cellWithMeta(prevG, 'hasAccessor', D.concrete(true, 'boolean', loc)), true);
           }
         }
@@ -1082,6 +1087,7 @@ function createObjectDescriptors(deps) {
           metaPatch.definedOwnProto = D.concrete(true, 'boolean', loc);
         }
         if (!descInfo.exactDataDesc) {
+          if (ctx && ctx.tamper) { ctx.tamper.hasAccessor = true; ctx.tamper.accessorPropWildcard = true; }
           metaPatch.hasAccessor = D.concrete(true, 'boolean', loc);
         }
         if (!descInfo.exactWritableDataDesc) {

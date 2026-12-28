@@ -1270,6 +1270,10 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     mutatedLastIndexRegexes: new Set(),
     accessorSlotKeys: new Set(),
     accessorSlotKeysWildcard: false,
+    hasAccessor: false,
+    accessorPropNames: new Set(),
+    accessorPropWildcard: false,
+    hasProxy: false,
     builtinProtoTouched: false,
     protoWrites: null,
     protoReadCache: null,
@@ -1315,6 +1319,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     hasOwnWrapperSpecs: null,
     toPrimitive: null,
     getIndex: null,
+    getProp: null,
   });
 
   // Sealed whole-program walk, call-stack, generator & summary-tracking tables
@@ -1373,6 +1378,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     inLoopBlock: false,
     preservedOpaqueDynKey: null,
     idxProtoDedup: null,
+    propProtoDedup: null,
     lastAbortYieldAt: Date.now(),
   });
 

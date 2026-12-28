@@ -46,7 +46,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         typeName: pTarget.typeName || null,
         origin: loc,
       }));
-      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
+      if (ctx) {
+        ctx.tamper.accessorSlotKeysWildcard = true;
+        ctx.tamper.hasProxy = true;
+      }
       let proxyRef = D.objectRef(proxyId, pTarget.typeName || null, loc);
       if (pTarget.labels && pTarget.labels.size > 0) proxyRef = D.withLabels(proxyRef, pTarget.labels);
       if (pTarget.assumptionIds && pTarget.assumptionIds.length > 0) proxyRef = D.withAssumptionIds(proxyRef, pTarget.assumptionIds);
@@ -1032,7 +1035,10 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         : (isSymKey ? 'symbolSetters' : 'setters');
       const dataMap = isSymKey ? 'symbols' : 'fields';
       if (fnVal && fnVal.kind !== D.V.BOTTOM && keyCands.length > 0) {
-        noteAccessorClosures(ctx, fnVal);
+        const defNs = isSymKey ? 'symbol' : 'field';
+        for (let ki = 0; ki < keyCands.length; ki++) {
+          noteAccessorClosures(ctx, fnVal, keyCands[ki], defNs);
+        }
         for (const t of tVars) {
           if (t && t.kind === D.V.OPAQUE) {
             if (!ctx.opaque.metaMutated && ctx.profiler) {

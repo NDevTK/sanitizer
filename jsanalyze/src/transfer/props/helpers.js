@@ -795,6 +795,61 @@ function isEventHandlerIdlAttr(ctx, propName) {
   return false;
 }
 
+function computePropTamperSig(ctx) {
+  let pwVer = 0;
+  if (ctx.tamper.protoWrites) {
+    for (const [, list] of ctx.tamper.protoWrites) pwVer += (list._ver || 0);
+  }
+  return (ctx.tamper.epoch || 0) + ':' + pwVer + ':' + (
+    (ctx.tamper.builtinProtoTouched ? 1 : 0) |
+    (ctx.opaque.metaMutated ? 2 : 0) |
+    (ctx.opaque.jsonPropMutated ? 4 : 0) |
+    (ctx.opaque.jsonOrProtoMutated ? 8 : 0) |
+    (ctx.opaque.arraySparseMutated ? 16 : 0) |
+    (ctx.opaque.arrayNonIdxMutated ? 32 : 0) |
+    (ctx.opaque.jsonPropCallableWritten ? 64 : 0) |
+    (ctx.opaque.jsonOrProtoExoticWritten ? 128 : 0) |
+    (ctx.opaque.jsonTreeMutated ? 256 : 0) |
+    (ctx.opaque.jsonPropDeleted ? 512 : 0)
+  );
+}
+
+function replayHeapReadLog(dst, src) {
+  if (!dst || !src) return;
+  for (const id of src) dst.add(id);
+  if (src._full && dst._full) {
+    for (const id of src._full) dst._full.add(id);
+  }
+  if (src._fields && dst._fields) {
+    for (const [id, fset] of src._fields) {
+      let df = dst._fields.get(id);
+      if (!df) { df = new Set(); dst._fields.set(id, df); }
+      for (const f of fset) df.add(f);
+    }
+  }
+  if (src._auxMeta && dst._auxMeta) {
+    for (const [id, bits] of src._auxMeta) {
+      const prev = dst._auxMeta.get(id) || 0;
+      if ((prev | bits) !== prev) dst._auxMeta.set(id, prev | bits);
+    }
+  }
+  if (src._uwQueries && src._uwQueries.length > 0 && !(dst._full && dst._full.has('dom:__untracked_writes__'))) {
+    if (!dst._uwQueries) {
+      dst._uwQueries = [];
+      dst._uwQueryKeys = new Set();
+    }
+    for (let i = 0; i < src._uwQueries.length; i++) {
+      const q = src._uwQueries[i];
+      const dk = q && q.dedupKey;
+      if (dk) {
+        if (dst._uwQueryKeys.has(dk)) continue;
+        dst._uwQueryKeys.add(dk);
+      }
+      dst._uwQueries.push(q);
+    }
+  }
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -810,6 +865,7 @@ module.exports = Object.freeze({
   builtinProtoHasUnknownSymbol,
   builtinProtoHasWriteOpaqueMeta,
   cellSpecialCwForProp,
+  computePropTamperSig,
   cwKeyCouldMatchPat,
   cwKeyCouldMatchProp,
   exactStrKey,
@@ -820,6 +876,7 @@ module.exports = Object.freeze({
   opaqueWriteKeysDisjoint,
   protoRefTypeName,
   readOpaqueWriteSummary,
+  replayHeapReadLog,
   strPatternMatches,
   strPatternOfKey,
   strPatternsCouldOverlap,

@@ -1459,7 +1459,10 @@ function createConstructEs(deps) {
         origin: loc,
       });
       state = writeHeapCell(state, proxyId, pCell);
-      if (ctx) ctx.tamper.accessorSlotKeysWildcard = true;
+      if (ctx) {
+        ctx.tamper.accessorSlotKeysWildcard = true;
+        ctx.tamper.hasProxy = true;
+      }
       let pRef = D.objectRef(proxyId, pType, loc);
       if (pTarget && pTarget.labels && pTarget.labels.size > 0) {
         pRef = D.withLabels(pRef, pTarget.labels);

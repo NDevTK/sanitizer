@@ -17,8 +17,10 @@ const {
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknownSymbol,
   cellSpecialCwForProp,
+  computePropTamperSig,
   cwKeyCouldMatchProp,
   protoRefTypeName,
+  replayHeapReadLog,
 } = require('./helpers.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
 const { createGetPropOpaque } = require('./get-prop-opaque.js');
@@ -301,19 +303,25 @@ function createGetProp(deps, hooks) {
       ? rawVariants.filter(v => !(v && v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)))
       : rawVariants;
     const variants = nonNullishVariants.length > 0 ? nonNullishVariants : rawVariants;
+    const mayHaveAccessor = !!(ctx && ctx.tamper && ctx.tamper.hasAccessor &&
+      (ctx.tamper.accessorPropWildcard ||
+        (typeof instr.propName === 'string' && ctx.tamper.accessorPropNames.has(propNs + '\0' + instr.propName))));
+    const mayHaveProxy = !!(propNs !== 'private' && ctx && ctx.tamper && ctx.tamper.hasProxy);
     let hasSpecial = false;
-    for (const v of variants) {
-      if (accessorClosures(state, v, 'get', instr.propName, propNs).length > 0) {
-        hasSpecial = true;
-        break;
-      }
-      if (propNs !== 'private' && v && v.kind === D.V.OBJECT && v.objId) {
-        const vc = (propNs !== 'symbol' && typeof instr.propName === 'string')
-          ? D.overlayGetField(state.heap, v.objId, instr.propName)
-          : D.overlayGetStruct(state.heap, v.objId);
-        if (vc && vc.kind === 'Proxy') {
+    if (mayHaveAccessor || mayHaveProxy) {
+      for (const v of variants) {
+        if (mayHaveAccessor && accessorClosures(state, v, 'get', instr.propName, propNs).length > 0) {
           hasSpecial = true;
           break;
+        }
+        if (mayHaveProxy && v && v.kind === D.V.OBJECT && v.objId) {
+          const vc = (propNs !== 'symbol' && typeof instr.propName === 'string')
+            ? D.overlayGetField(state.heap, v.objId, instr.propName)
+            : D.overlayGetStruct(state.heap, v.objId);
+          if (vc && vc.kind === 'Proxy') {
+            hasSpecial = true;
+            break;
+          }
         }
       }
     }
@@ -416,7 +424,14 @@ function createGetProp(deps, hooks) {
         return D.setReg(newState, instr.dest, joined || D.bottom());
       })();
     }
-    if (obj && obj.kind === D.V.DISJUNCT && variants.length !== rawVariants.length) {
+    let result;
+    if (variants.length === 0) {
+      result = D.bottom();
+    } else if (variants.length === 1) {
+      const vv = variants[0];
+      const raw = propLookupForVariant(ctx, state, vv, instr, loc);
+      result = (vv && vv._via && vv._via.length > 0) ? attachViaIfFlowCarrier(raw, vv._via) : raw;
+    } else if (variants.length < 4) {
       const vals = [];
       for (let i = 0; i < variants.length; i++) {
         const vv = variants[i];
@@ -425,13 +440,173 @@ function createGetProp(deps, hooks) {
           vals.push((vv && vv._via && vv._via.length > 0) ? attachViaIfFlowCarrier(v, vv._via) : v);
         }
       }
-      const joined = vals.length === 0 ? D.bottom() : (vals.length === 1 ? vals[0] : D.joinMany(vals, ctx ? ctx.typeDB : null));
-      return D.setReg(state, instr.dest, joined);
+      result = vals.length === 0 ? D.bottom() : (vals.length === 1 ? vals[0] : D.joinMany(vals, ctx ? ctx.typeDB : null));
+      return D.setReg(state, instr.dest, result);
+    } else {
+      const canUseGetPropCache = !!(ctx && ctx.caches && !instr.superProp && !instr.isOwnKey &&
+        state.heap && typeof instr.propName === 'string');
+      let gpFrozenHeap = null;
+      let gpHeapTrie = null;
+      let gpTamperSig = null;
+      let gpPropKey = null;
+      let gpHeapMap = null;
+      let gpSubLog = null;
+      let gpL2Key = null;
+      const gpOrigReadLog = state.heap && state.heap._readLog;
+      const computeGetPropL2Key = (val) => {
+        if (!val || val.kind === D.V.BOTTOM) return null;
+        const vs = D.disjunctVariants(val);
+        let extra = '';
+        for (let i = 0; i < vs.length; i++) {
+          const u = vs[i];
+          if (!u) continue;
+          if ((u.ownKeyOf && u.ownKeyOf.size > 0) || (u.forInOf && u.forInOf.size > 0) ||
+              (u.inBoundsOf && u.inBoundsOf.size > 0) || u.keyFresh || u.refinedProps ||
+              u._keySourceSym || u.freshExpando || u.boundCall) {
+            return null;
+          }
+          if (u.kind === D.V.CONCRETE && u.formula) return null;
+          if (u.kind !== D.V.OPAQUE && u.assumptionIds && u.assumptionIds.length > 0) return null;
+          if (u._via && u._via.length > 0) {
+            extra += '\x02' + i + 'v:';
+            for (let vi = 0; vi < u._via.length; vi++) {
+              if (vi > 0) extra += ',';
+              extra += D.viaStepKey(u._via[vi]);
+            }
+          }
+          if (u._protoPath && u._protoPath.length > 0) {
+            extra += '\x02' + i + 'p:' + u._protoPath.join(',');
+          }
+        }
+        return D.valueFingerprint(val, false) + extra;
+      };
+      if (canUseGetPropCache) {
+        const h = state.heap;
+        if (!h._mutable && h._trie && (!h.own || h.own.size === 0)) {
+          gpFrozenHeap = h;
+        } else if (h._mutable && (!h.own || h.own.size === 0) &&
+            h.parent && !h.parent._mutable && h.parent._trie &&
+            (!h.parent.own || h.parent.own.size === 0)) {
+          gpFrozenHeap = h.parent;
+        }
+        gpHeapTrie = gpFrozenHeap ? gpFrozenHeap._trie : null;
+        if (gpHeapTrie) {
+          gpTamperSig = computePropTamperSig(ctx);
+          const hasProtoWrites = !!(ctx.tamper.protoWrites && ctx.tamper.protoWrites.size > 0);
+          const locKey = hasProtoWrites && loc ? ((loc.file || '') + ':' + (loc.pos != null ? loc.pos : '')) : '';
+          gpPropKey = hasProtoWrites
+            ? (propNs + '\0' + instr.propName + '\0' + locKey)
+            : (propNs + '\0' + instr.propName);
+          if (!ctx.caches.getProp) ctx.caches.getProp = new WeakMap();
+          gpHeapMap = ctx.caches.getProp.get(gpHeapTrie);
+          let hit = null;
+          if (gpHeapMap) {
+            const byProp = gpHeapMap.get(gpTamperSig);
+            const byObj = byProp && byProp.get(gpPropKey);
+            if (byObj) {
+              hit = byObj.get(obj) || null;
+              if (!hit && byObj._l2) {
+                gpL2Key = computeGetPropL2Key(obj);
+                if (gpL2Key !== null) {
+                  hit = byObj._l2.get(gpL2Key) || null;
+                  if (hit) byObj.set(obj, hit);
+                }
+              }
+            }
+          }
+          if (hit) {
+            if (gpOrigReadLog !== undefined && hit.readLog) {
+              replayHeapReadLog(gpOrigReadLog, hit.readLog);
+            }
+            return D.setReg(state, instr.dest, hit.val);
+          }
+          gpSubLog = D.createReadLog();
+        }
+      }
+      const workState = gpSubLog
+        ? D.deriveState(state, {
+            heap: D.overlayWithReadLog(gpFrozenHeap, gpSubLog),
+            dynIdx: state.dynIdx,
+            denseRel: state.denseRel,
+          })
+        : state;
+      const gpAsmBefore = gpSubLog && ctx.assumptions && ctx.assumptions.list ? ctx.assumptions.list.length : -1;
+      const gpFlowBefore = gpSubLog ? ((ctx.epochs && ctx.epochs.flowEmit) || 0) : 0;
+      const gpUserInvBefore = gpSubLog ? ((ctx.epochs && ctx.epochs.userInvoke) || 0) : 0;
+      const gpMutBefore = gpSubLog ? ((ctx.epochs && ctx.epochs.mutSeq) || 0) : 0;
+      const gpSymBefore = gpSubLog && ctx.symbols && ctx.symbols.cache ? ctx.symbols.cache.size : -1;
+      const gpReadsBefore = gpSubLog && ctx.walk ? (ctx.walk.currentScriptReads || 0) : 0;
+      const prevPropDedup = ctx && ctx.step ? ctx.step.propProtoDedup : null;
+      if (ctx && ctx.step) {
+        ctx.step.propProtoDedup = {
+          heap: workState.heap,
+          propName: instr.propName,
+          mapName: propNs === 'symbol' ? 'symbols' : 'fields',
+          loc,
+          builtinProto: new Map(),
+          protoChain: new Map(),
+        };
+      }
+      const rawOrder = [];
+      const rawViaMap = new Map();
+      try {
+        for (let i = 0; i < variants.length; i++) {
+          const vv = variants[i];
+          const v = propLookupForVariant(ctx, workState, vv, instr, loc);
+          if (!v || v.kind === D.V.BOTTOM) continue;
+          const vvVia = (vv && vv._via && vv._via.length > 0) ? vv._via : null;
+          if (!rawViaMap.has(v)) {
+            rawViaMap.set(v, vvVia);
+            rawOrder.push(v);
+          } else if (vvVia) {
+            const prevVia = rawViaMap.get(v);
+            if (prevVia !== vvVia) {
+              rawViaMap.set(v, prevVia ? D.mergeVia(prevVia, vvVia) : vvVia);
+            }
+          }
+        }
+      } finally {
+        if (ctx && ctx.step) ctx.step.propProtoDedup = prevPropDedup;
+      }
+      const vals = new Array(rawOrder.length);
+      for (let i = 0; i < rawOrder.length; i++) {
+        const rv = rawOrder[i];
+        const mVia = rawViaMap.get(rv);
+        vals[i] = mVia ? attachViaIfFlowCarrier(rv, mVia) : rv;
+      }
+      result = vals.length === 0 ? D.bottom() : (vals.length === 1 ? vals[0] : D.joinMany(vals, ctx ? ctx.typeDB : null));
+      if (gpSubLog) {
+        if (gpOrigReadLog !== undefined) replayHeapReadLog(gpOrigReadLog, gpSubLog);
+        const asmNow = ctx.assumptions && ctx.assumptions.list ? ctx.assumptions.list.length : -1;
+        const symNow = ctx.symbols && ctx.symbols.cache ? ctx.symbols.cache.size : -1;
+        const readsNow = ctx.walk ? (ctx.walk.currentScriptReads || 0) : 0;
+        const pureGetProp =
+          asmNow === gpAsmBefore &&
+          symNow === gpSymBefore &&
+          readsNow === gpReadsBefore &&
+          ((ctx.epochs && ctx.epochs.flowEmit) || 0) === gpFlowBefore &&
+          ((ctx.epochs && ctx.epochs.userInvoke) || 0) === gpUserInvBefore &&
+          ((ctx.epochs && ctx.epochs.mutSeq) || 0) === gpMutBefore;
+        if (pureGetProp) {
+          if (!gpHeapMap) {
+            gpHeapMap = new Map();
+            ctx.caches.getProp.set(gpHeapTrie, gpHeapMap);
+          }
+          let byProp = gpHeapMap.get(gpTamperSig);
+          if (!byProp) { byProp = new Map(); gpHeapMap.set(gpTamperSig, byProp); }
+          let byObj = byProp.get(gpPropKey);
+          if (!byObj) { byObj = new Map(); byProp.set(gpPropKey, byObj); }
+          const entry = { val: result, readLog: gpSubLog };
+          byObj.set(obj, entry);
+          const l2k = gpL2Key !== null ? gpL2Key : computeGetPropL2Key(obj);
+          if (l2k !== null) {
+            if (!byObj._l2) byObj._l2 = new Map();
+            byObj._l2.set(l2k, entry);
+          }
+        }
+      }
+      return D.setReg(state, instr.dest, result);
     }
-    const result = D.disjunctMap(obj, (variant) => {
-      const v = propLookupForVariant(ctx, state, variant, instr, loc);
-      return (variant && variant._via && variant._via.length > 0) ? attachViaIfFlowCarrier(v, variant._via) : v;
-    });
     let outState = D.setReg(state, instr.dest, result);
     if (instr.propName === 'length' && !instr.propKind && !instr.superProp &&
         obj && obj.kind === D.V.OBJECT && obj.objId && state.heap &&
@@ -517,6 +692,24 @@ function createGetProp(deps, hooks) {
       return { found: false, endsAtNull: false, anyMissedNull: false, anyMissedBuiltin: false };
     }
     const targetMap = mapName || 'fields';
+    const dedup = ctx && ctx.step && ctx.step.propProtoDedup;
+    let dedupKey = null;
+    if (dedup && dedup.heap === state.heap &&
+        dedup.propName === propName && dedup.mapName === targetMap && dedup.loc === loc) {
+      if (startProtos.length === 1) {
+        const p0 = startProtos[0];
+        dedupKey = p0 === null ? '\0null' : (typeof p0 === 'string' ? p0 : '\0other');
+      } else {
+        let dk = '';
+        for (let i = 0; i < startProtos.length; i++) {
+          if (i > 0) dk += '\x01';
+          const pi = startProtos[i];
+          dk += pi === null ? '\0null' : (typeof pi === 'string' ? pi : '\0other');
+        }
+        dedupKey = dk;
+      }
+      if (dedup.protoChain.has(dedupKey)) return dedup.protoChain.get(dedupKey);
+    }
     const db = ctx ? ctx.typeDB : null;
     const visited = new Set();
     const work = [];
@@ -645,13 +838,19 @@ function createGetProp(deps, hooks) {
         anyMissedBuiltin = true;
       }
     }
-    if (anyFound) {
-      const val = anyMissedNull && foundVal
-        ? D.join(foundVal, D.concrete(undefined, undefined, loc), db)
-        : foundVal;
-      return { found: true, value: val, endsAtNull: allEndAtNull, anyMissedNull, anyMissedBuiltin };
-    }
-    return { found: false, endsAtNull: allEndAtNull, anyMissedNull, anyMissedBuiltin };
+    const out = anyFound
+      ? {
+          found: true,
+          value: (anyMissedNull && foundVal)
+            ? D.join(foundVal, D.concrete(undefined, undefined, loc), db)
+            : foundVal,
+          endsAtNull: allEndAtNull,
+          anyMissedNull,
+          anyMissedBuiltin,
+        }
+      : { found: false, endsAtNull: allEndAtNull, anyMissedNull, anyMissedBuiltin };
+    if (dedupKey !== null) dedup.protoChain.set(dedupKey, out);
+    return out;
   }
 
   function closureDefaultProtoId(ctx, obj) {

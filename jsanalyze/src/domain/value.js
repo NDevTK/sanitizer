@@ -605,6 +605,92 @@ function mergeDuplicateVariant(a, b, db, _memo) {
   return _dupMergeStore(db, a, b, attachProductFacets(base, facets), memo, hasOuterMemo);
 }
 
+// N-ary duplicate-variant merge for a bucket of leaves sharing the same
+// `variantKey`: collapses `onlyFast` buckets (differing only in provenance,
+// assumptionIds, `_via`, or `_protoPath`) in a single pass with at most one
+// frozen allocation, falling back to pairwise `mergeDuplicateVariant` otherwise.
+function mergeDuplicateBucket(bucket, db, _memo) {
+  const len = bucket.length;
+  if (len === 1) return bucket[0];
+  if (len === 2) return mergeDuplicateVariant(bucket[0], bucket[1], db, _memo);
+  const a0 = bucket[0];
+  if (a0.kind !== V.CLOSURE && a0.kind !== V.INTERVAL) {
+    let onlyFast = true;
+    const baseKeys = [];
+    for (const k in a0) {
+      if (k === 'provenance' || k === 'assumptionIds' || k === '_via' || k === '_protoPath') continue;
+      baseKeys.push(k);
+    }
+    for (let i = 1; i < len; i++) {
+      const bi = bucket[i];
+      if (bi.kind !== a0.kind) { onlyFast = false; break; }
+      for (let ki = 0; ki < baseKeys.length; ki++) {
+        const k = baseKeys[ki];
+        if (bi[k] !== a0[k]) { onlyFast = false; break; }
+      }
+      if (!onlyFast) break;
+      for (const k in bi) {
+        if (k === 'provenance' || k === 'assumptionIds' || k === '_via' || k === '_protoPath') continue;
+        if (a0[k] !== bi[k]) { onlyFast = false; break; }
+      }
+      if (!onlyFast) break;
+    }
+    if (onlyFast) {
+      let sameProv = true;
+      for (let i = 1; i < len; i++) {
+        if (bucket[i].provenance !== a0.provenance) { sameProv = false; break; }
+      }
+      const mp = sameProv ? a0.provenance : mergeProvenanceMany(bucket);
+      let mIds = (a0.assumptionIds && a0.assumptionIds.length > 0) ? a0.assumptionIds : null;
+      let idsSet = null;
+      for (let i = 1; i < len; i++) {
+        const bIds = bucket[i].assumptionIds;
+        if (!bIds || bIds.length === 0 || bIds === mIds) continue;
+        if (!mIds) { mIds = bIds; continue; }
+        if (!idsSet) idsSet = new Set(mIds);
+        for (let j = 0; j < bIds.length; j++) idsSet.add(bIds[j]);
+      }
+      if (idsSet && idsSet.size !== mIds.length) {
+        const arr = Array.from(idsSet);
+        if (arr.length > 1) arr.sort(cmpIds);
+        mIds = Object.freeze(arr);
+      }
+      let mVia = (a0._via && a0._via.length > 0) ? a0._via : null;
+      for (let i = 1; i < len; i++) {
+        const bv = bucket[i]._via;
+        if (!bv || bv.length === 0 || bv === mVia) continue;
+        mVia = mVia ? mergeVia(mVia, bv) : bv;
+      }
+      let mPp = (a0._protoPath && a0._protoPath.length > 0) ? a0._protoPath : null;
+      for (let i = 1; i < len; i++) {
+        const bp = bucket[i]._protoPath;
+        if (!bp || bp.length === 0 || bp === mPp) continue;
+        mPp = mPp ? mergeProtoPath(mPp, bp) : bp;
+      }
+      for (let i = 0; i < len; i++) {
+        const bi = bucket[i];
+        const biIds = (bi.assumptionIds && bi.assumptionIds.length > 0) ? bi.assumptionIds : null;
+        const biVia = (bi._via && bi._via.length > 0) ? bi._via : null;
+        const biPp = (bi._protoPath && bi._protoPath.length > 0) ? bi._protoPath : null;
+        if (mp === bi.provenance && mIds === biIds && mVia === biVia && mPp === biPp) {
+          return bi;
+        }
+      }
+      const base = Object.assign({}, a0);
+      base.provenance = mp;
+      if (mIds) base.assumptionIds = normalizeAssumptionIds(mIds);
+      if (mVia) base._via = mVia;
+      if (mPp) base._protoPath = mPp;
+      return Object.freeze(base);
+    }
+  }
+  let acc = a0;
+  for (let i = 1; i < len; i++) {
+    acc = mergeDuplicateVariant(acc, bucket[i], db, _memo);
+  }
+  return acc;
+}
+
 function effectiveFormula(v) {
   if (!v || !v.formula) return null;
   if (v.kind === V.CONCRETE && !formulaHasSym(v.formula)) return null;
@@ -987,12 +1073,28 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     }
   }
   if (!unique) {
-    // Iteratively flatten nested Disjuncts and filter Bottom.
+    // Identify the largest canonical Disjunct input so multi-arg joins
+    // (`[acc, r1, ..., rN]`) can short-circuit in O(N) when all incoming
+    // leaves are already present or absorbed, and otherwise bucket by
+    // `variantKey` to sort/merge only the K unique buckets instead of all N leaves.
+    let firstCanonDisj = null;
+    for (let i = 0; i < variants.length; i++) {
+      const vi = variants[i];
+      if (vi && vi.kind === V.DISJUNCT && isCanonicalDisjunct(vi) &&
+          Array.isArray(vi.variants) && vi.variants.length >= 2) {
+        if (!firstCanonDisj || vi.variants.length > firstCanonDisj.variants.length) {
+          firstCanonDisj = vi;
+        }
+      }
+    }
     const flat = [];
     const stack = [];
-    for (let i = variants.length - 1; i >= 0; i--) stack.push(variants[i]);
     const seenDisj = variants.length >= 4 ? new Set() : null;
     const seenLeaf = seenDisj ? new Set() : null;
+    if (seenDisj && firstCanonDisj) seenDisj.add(firstCanonDisj);
+    for (let i = variants.length - 1; i >= 0; i--) {
+      if (variants[i] !== firstCanonDisj) stack.push(variants[i]);
+    }
     let sawTop = null;
     while (stack.length > 0) {
       const v = stack.pop();
@@ -1047,9 +1149,80 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         ? accVal.sanitizedFor : null;
       return finalSan ? withSanitizedFor(t, finalSan) : t;
     }
-    if (flat.length === 0) return BOTTOM_VALUE;
-    if (flat.length === 1) return flat[0];
-    if (flat.length === 2) {
+    const collapseSortedRuns = (arr) => {
+      const n = arr.length;
+      if (n <= 1) return { list: arr, sorted: true };
+      const out = [];
+      let sortedOk = true;
+      let i = 0;
+      while (i < n) {
+        const rep = arr[i];
+        let j = i + 1;
+        while (j < n && (arr[j] === rep || cmpVariantKeys(rep, arr[j]) === 0)) j++;
+        if (j === i + 1) {
+          out.push(rep);
+        } else {
+          // Deduplicate exact reference repeats before merging.
+          let bucket = null;
+          let prev = rep;
+          for (let k = i + 1; k < j; k++) {
+            const ak = arr[k];
+            if (ak === rep || ak === prev) continue;
+            if (!bucket) bucket = [rep];
+            bucket.push(ak);
+            prev = ak;
+          }
+          if (!bucket) {
+            out.push(rep);
+          } else {
+            const merged = bucket.length === 2
+              ? mergeDuplicateVariant(bucket[0], bucket[1], db, _memo)
+              : mergeDuplicateBucket(bucket, db, _memo);
+            if (merged !== rep && cmpVariantKeys(merged, rep) !== 0) sortedOk = false;
+            out.push(merged);
+          }
+        }
+        i = j;
+      }
+      return { list: out, sorted: sortedOk };
+    };
+    if (firstCanonDisj && flat.length === 0) {
+      if (!provenance || provenance === firstCanonDisj.provenance) return firstCanonDisj;
+      unique = firstCanonDisj.variants.slice();
+      alreadySorted = true;
+    } else if (firstCanonDisj && flat.length === 1) {
+      const fv = firstCanonDisj.variants;
+      const x = flat[0];
+      let lo = 0;
+      let hi = fv.length;
+      let hitIdx = -1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const c = cmpVariantKeys(fv[mid], x);
+        if (c === 0) { hitIdx = mid; break; }
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+      }
+      if (hitIdx !== -1) {
+        const merged = mergeDuplicateVariant(fv[hitIdx], x, db, _memo);
+        if (merged === fv[hitIdx] && (!provenance || provenance === firstCanonDisj.provenance)) {
+          return firstCanonDisj;
+        }
+        unique = fv.slice();
+        unique[hitIdx] = merged;
+        alreadySorted = (merged === fv[hitIdx] || cmpVariantKeys(merged, x) === 0);
+      } else {
+        unique = new Array(fv.length + 1);
+        for (let i = 0; i < lo; i++) unique[i] = fv[i];
+        unique[lo] = x;
+        for (let i = lo; i < fv.length; i++) unique[i + 1] = fv[i];
+        alreadySorted = true;
+      }
+    } else if (!firstCanonDisj && flat.length === 0) {
+      return BOTTOM_VALUE;
+    } else if (!firstCanonDisj && flat.length === 1) {
+      return flat[0];
+    } else if (!firstCanonDisj && flat.length === 2) {
       const f0 = flat[0];
       const f1 = flat[1];
       if (f0 === f1) return f0;
@@ -1057,28 +1230,65 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       if (c === 0) return mergeDuplicateVariant(f0, f1, db, _memo);
       unique = c < 0 ? [f0, f1] : [f1, f0];
       alreadySorted = true;
+    } else if (!firstCanonDisj) {
+      flat.sort(cmpVariantKeys);
+      const col = collapseSortedRuns(flat);
+      unique = col.list;
+      alreadySorted = col.sorted;
     } else {
       flat.sort(cmpVariantKeys);
-      unique = [flat[0]];
-      let runRep = flat[0];
-      let lastMerged = flat[0];
+      const col = collapseSortedRuns(flat);
+      let bv = col.list;
+      if (!col.sorted) {
+        bv.sort(cmpVariantKeys);
+        const col2 = collapseSortedRuns(bv);
+        bv = col2.list;
+      }
+      const av = firstCanonDisj.variants;
+      const al = av.length;
+      const bl = bv.length;
+      const out = [];
+      let ia = 0;
+      let ib = 0;
+      let allInA = true;
       let sortedOk = true;
-      for (let i = 1; i < flat.length; i++) {
-        const v = flat[i];
-        if (v === lastMerged || v === runRep) continue;
-        if (cmpVariantKeys(runRep, v) === 0) {
-          const merged = mergeDuplicateVariant(lastMerged, v, db, _memo);
-          if (merged !== lastMerged && merged !== v && cmpVariantKeys(merged, runRep) !== 0) {
-            sortedOk = false;
-          }
-          lastMerged = merged;
-          unique[unique.length - 1] = merged;
+      while (ia < al && ib < bl) {
+        const va = av[ia];
+        const vb = bv[ib];
+        if (va === vb) {
+          out.push(va);
+          ia++;
+          ib++;
         } else {
-          unique.push(v);
-          runRep = v;
-          lastMerged = v;
+          const c = cmpVariantKeys(va, vb);
+          if (c < 0) {
+            out.push(va);
+            ia++;
+          } else if (c > 0) {
+            out.push(vb);
+            allInA = false;
+            ib++;
+          } else {
+            const merged = mergeDuplicateVariant(va, vb, db, _memo);
+            if (merged !== va) {
+              allInA = false;
+              if (merged !== vb && cmpVariantKeys(merged, va) !== 0) sortedOk = false;
+            }
+            out.push(merged);
+            ia++;
+            ib++;
+          }
         }
       }
+      while (ia < al) out.push(av[ia++]);
+      if (ib < bl) {
+        allInA = false;
+        while (ib < bl) out.push(bv[ib++]);
+      }
+      if (allInA && (!provenance || provenance === firstCanonDisj.provenance)) {
+        return firstCanonDisj;
+      }
+      unique = out;
       alreadySorted = sortedOk;
     }
 

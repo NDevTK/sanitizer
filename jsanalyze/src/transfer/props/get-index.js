@@ -18,12 +18,14 @@ const {
   boundMethodCellKey,
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknown,
+  computePropTamperSig,
   cwKeyCouldMatchProp,
   exactStrKey,
   keyDisjointFromPattern,
   numericKeyCouldMatchProp,
   opaqueWriteKeysDisjoint,
   protoRefTypeName,
+  replayHeapReadLog,
   strPatternMatches,
   strPatternOfKey,
 } = require('./helpers.js');
@@ -927,59 +929,6 @@ function createGetIndex(deps, hooks) {
         (getMultiUseRegSet(curFnForSymSplit) && getMultiUseRegSet(curFnForSymSplit).has(instr.object))
       ));
       const symBrandRows = canSymBrandSplit ? [] : null;
-      const computeGetIdxTamperSig = () => {
-        let pwVer = 0;
-        if (ctx.tamper.protoWrites) {
-          for (const [, list] of ctx.tamper.protoWrites) pwVer += (list._ver || 0);
-        }
-        return (ctx.tamper.epoch || 0) + ':' + pwVer + ':' + (
-          (ctx.tamper.builtinProtoTouched ? 1 : 0) |
-          (ctx.opaque.metaMutated ? 2 : 0) |
-          (ctx.opaque.jsonPropMutated ? 4 : 0) |
-          (ctx.opaque.jsonOrProtoMutated ? 8 : 0) |
-          (ctx.opaque.arraySparseMutated ? 16 : 0) |
-          (ctx.opaque.arrayNonIdxMutated ? 32 : 0) |
-          (ctx.opaque.jsonPropCallableWritten ? 64 : 0) |
-          (ctx.opaque.jsonOrProtoExoticWritten ? 128 : 0) |
-          (ctx.opaque.jsonTreeMutated ? 256 : 0) |
-          (ctx.opaque.jsonPropDeleted ? 512 : 0)
-        );
-      };
-      const replayIdxReadLog = (dst, src) => {
-        if (!dst || !src) return;
-        for (const id of src) dst.add(id);
-        if (src._full && dst._full) {
-          for (const id of src._full) dst._full.add(id);
-        }
-        if (src._fields && dst._fields) {
-          for (const [id, fset] of src._fields) {
-            let df = dst._fields.get(id);
-            if (!df) { df = new Set(); dst._fields.set(id, df); }
-            for (const f of fset) df.add(f);
-          }
-        }
-        if (src._auxMeta && dst._auxMeta) {
-          for (const [id, bits] of src._auxMeta) {
-            const prev = dst._auxMeta.get(id) || 0;
-            if ((prev | bits) !== prev) dst._auxMeta.set(id, prev | bits);
-          }
-        }
-        if (src._uwQueries && src._uwQueries.length > 0 && !(dst._full && dst._full.has('dom:__untracked_writes__'))) {
-          if (!dst._uwQueries) {
-            dst._uwQueries = [];
-            dst._uwQueryKeys = new Set();
-          }
-          for (let i = 0; i < src._uwQueries.length; i++) {
-            const q = src._uwQueries[i];
-            const dk = q && q.dedupKey;
-            if (dk) {
-              if (dst._uwQueryKeys.has(dk)) continue;
-              dst._uwQueryKeys.add(dk);
-            }
-            dst._uwQueries.push(q);
-          }
-        }
-      };
       const finishDisjPostSplit = (outSt) => {
         if (allDynCovered && dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
           return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
@@ -1026,7 +975,7 @@ function createGetIndex(deps, hooks) {
         giFrozenHeap = D.overlayFreeze(state.heap);
         giHeapTrie = giFrozenHeap._trie || null;
         if (giHeapTrie) {
-          giTamperSig = computeGetIdxTamperSig();
+          giTamperSig = computePropTamperSig(ctx);
           if (!ctx.caches.getIndex) ctx.caches.getIndex = new WeakMap();
           giHeapMap = ctx.caches.getIndex.get(giHeapTrie);
           let hit = null;
@@ -1051,7 +1000,7 @@ function createGetIndex(deps, hooks) {
           }
           if (hit) {
             if (giOrigReadLog !== undefined && hit.readLog) {
-              replayIdxReadLog(giOrigReadLog, hit.readLog);
+              replayHeapReadLog(giOrigReadLog, hit.readLog);
             }
             allDynCovered = !!hit.allDynCovered;
             let hitSt = hit.addedMayThrow ? markMayThrow(state) : state;
@@ -1153,7 +1102,7 @@ function createGetIndex(deps, hooks) {
         const directJoined = collected.length > 0 ? D.joinMany(collected, ctx.typeDB) : null;
         let storedEntry = null;
         if (giSubLog) {
-          if (giOrigReadLog !== undefined) replayIdxReadLog(giOrigReadLog, giSubLog);
+          if (giOrigReadLog !== undefined) replayHeapReadLog(giOrigReadLog, giSubLog);
           const asmNow = ctx.assumptions && ctx.assumptions.list ? ctx.assumptions.list.length : -1;
           const pureMeta =
             asmNow === giAsmBefore &&
@@ -1711,7 +1660,11 @@ function createGetIndex(deps, hooks) {
       const cell1 = (isNumIdx1 && state.heap) ? D.overlayGetField(state.heap, obj.objId, 'length') : null;
       const keyInBounds1 = isNumIdx1 &&
         isKeyInBoundsForDenseArray(ctx, cell1, obj.objId, instr.object, key, state.heap);
-      const getters = accessorClosures(state, obj, 'get', keyStr, isSymKey ? 'symbol' : 'field');
+      const accNs1 = isSymKey ? 'symbol' : 'field';
+      const mayAcc1 = !!(ctx && ctx.tamper && ctx.tamper.hasAccessor &&
+        (ctx.tamper.accessorPropWildcard ||
+          (typeof keyStr === 'string' && ctx.tamper.accessorPropNames.has(accNs1 + '\0' + keyStr))));
+      const getters = mayAcc1 ? accessorClosures(state, obj, 'get', keyStr, accNs1) : [];
       if (getters.length > 0) {
         return (async () => {
           let joined = null;
@@ -1909,10 +1862,14 @@ function createGetIndex(deps, hooks) {
         if (hasOwn(STD_CLOSED_PROTOS, bpType) && key && key.kind !== D.V.BOTTOM) {
           if (key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
             let hasBpGetter = false;
-            for (let ki = 0; ki < key.values.length; ki++) {
-              if (accessorClosures(state, obj, 'get', String(key.values[ki]), 'field').length > 0) {
-                hasBpGetter = true;
-                break;
+            if (ctx && ctx.tamper && ctx.tamper.hasAccessor) {
+              for (let ki = 0; ki < key.values.length; ki++) {
+                const ks = String(key.values[ki]);
+                if (!ctx.tamper.accessorPropWildcard && !ctx.tamper.accessorPropNames.has('field\0' + ks)) continue;
+                if (accessorClosures(state, obj, 'get', ks, 'field').length > 0) {
+                  hasBpGetter = true;
+                  break;
+                }
               }
             }
             if (hasBpGetter) {
@@ -2228,10 +2185,14 @@ function createGetIndex(deps, hooks) {
         // Case 2: OneOf key.
         if (key && key.kind === D.V.ONE_OF && Array.isArray(key.values)) {
           let hasOneOfGetter = false;
-          for (let ki = 0; ki < key.values.length; ki++) {
-            if (accessorClosures(state, obj, 'get', String(key.values[ki]), 'field').length > 0) {
-              hasOneOfGetter = true;
-              break;
+          if (ctx && ctx.tamper && ctx.tamper.hasAccessor) {
+            for (let ki = 0; ki < key.values.length; ki++) {
+              const ks = String(key.values[ki]);
+              if (!ctx.tamper.accessorPropWildcard && !ctx.tamper.accessorPropNames.has('field\0' + ks)) continue;
+              if (accessorClosures(state, obj, 'get', ks, 'field').length > 0) {
+                hasOneOfGetter = true;
+                break;
+              }
             }
           }
           if (hasOneOfGetter) {

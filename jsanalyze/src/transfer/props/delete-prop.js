@@ -212,7 +212,8 @@ function createDeleteProp(deps, hooks) {
     return replaceHeapCell(state, domCell, D.cellDeleteMeta(dcell, ...delKeys), false);
   }
 
-  function hasProxyVariant(state, variants) {
+  function hasProxyVariant(ctx, state, variants) {
+    if (!ctx || !ctx.tamper || !ctx.tamper.hasProxy) return false;
     for (let i = 0; i < variants.length; i++) {
       const v = variants[i];
       if (v && v.kind === D.V.OBJECT && v.objId) {
@@ -267,7 +268,7 @@ function createDeleteProp(deps, hooks) {
       }
       return { state: nextState, accRes };
     };
-    if (hasProxyVariant(state, variants)) {
+    if (hasProxyVariant(ctx, state, variants)) {
       return (async () => {
         let nextState = state;
         let accRes = null;
@@ -341,7 +342,7 @@ function createDeleteProp(deps, hooks) {
       if (allFinite && names.length > 0) propNames = names;
     }
     const variants = D.disjunctVariants(obj);
-    const hasProxy = hasProxyVariant(state, variants);
+    const hasProxy = hasProxyVariant(ctx, state, variants);
     if (!propNames) {
       const runNonProxyUnknownKey = (v, nextState) => {
         if (v && v.kind === D.V.OBJECT && v.objId) {

@@ -678,8 +678,17 @@ const CONSERVATIVE_SUMMARY = Object.freeze({
 // setter, or Proxy trap so callers that access heap properties (`eff.accessesProps`)
 // keep those live outer lexical slots visible in `ctx.frame.liveSlots` and
 // `effLiveSlotsKey` without copying unrelated slots.
-function noteAccessorClosures(ctx, val) {
-  if (!ctx || ctx.tamper.accessorSlotKeysWildcard || !val) return;
+function noteAccessorClosures(ctx, val, propName, namespace) {
+  if (!ctx) return;
+  if (ctx.tamper) {
+    ctx.tamper.hasAccessor = true;
+    if (typeof propName === 'string' && propName.length > 0 && propName !== 'any') {
+      ctx.tamper.accessorPropNames.add((namespace || 'field') + '\0' + propName);
+    } else {
+      ctx.tamper.accessorPropWildcard = true;
+    }
+  }
+  if (ctx.tamper.accessorSlotKeysWildcard || !val) return;
   const stack = [val];
   const seen = new Set();
   while (stack.length > 0) {
