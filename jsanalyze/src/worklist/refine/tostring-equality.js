@@ -22,6 +22,7 @@ const {
   calleeIsUserFunction,
   refineArrayElementsExclude,
   refineClosureCellIfRead,
+  refineStringContains,
   refineStringNotContains,
 } = require("./closure-and-guards.js");
 const { extractExactConcreteCollectionValues } = require("./allowlists-and-loops.js");
@@ -91,7 +92,8 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
       }
     }
   } else if (!wantEq && refined && refined.kind !== D.V.BOTTOM && (op === '===' || op === '!==') &&
-      ((typeof lit === 'string' && lit.length === 1) || (typeof lit === 'number' && Number.isInteger(lit)))) {
+      ((typeof lit === 'string' && lit.length === 1) ||
+       (typeof lit === 'number' && Number.isInteger(lit) && lit >= 0 && lit <= 0xFFFF))) {
     const rDef = defs.get(varReg);
     const isPrimitiveStringVal = (sv) => {
       if (!sv || sv.kind === D.V.BOTTOM) return false;
@@ -577,21 +579,28 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
         }
       }
     }
-  } else if (wantEq && lit === -1) {
+  } else if (lit === -1) {
     const idxDef = defs.get(varReg);
     if (idxDef && idxDef.op === OP.CALL &&
         (idxDef.methodName === 'indexOf' || idxDef.methodName === 'lastIndexOf') &&
-        idxDef.thisArg != null && idxDef.args && idxDef.args.length === 1 &&
+        idxDef.thisArg != null && idxDef.args && idxDef.args.length >= 1 &&
         !calleeIsUserFunction(state, idxDef) && !builtinMethodTampered(ctx, state, idxDef)) {
-      const excluded = extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName, true);
-      const facts = specialKeyFactsFromExcluded(excluded);
-      if (facts) {
-        state = addGuardFacts(state, defs, idxDef.args[0], facts);
-      } else {
+      if (wantEq && idxDef.args.length === 1) {
+        const excluded = extractExactConcreteCollectionValues(state, D.getReg(state, idxDef.thisArg), idxDef.methodName, true);
+        const facts = specialKeyFactsFromExcluded(excluded);
+        if (facts) {
+          state = addGuardFacts(state, defs, idxDef.args[0], facts);
+        } else {
+          const needle = D.getReg(state, idxDef.args[0]);
+          if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
+            state = refineArrayElementsExclude(state, D.getReg(state, idxDef.thisArg), needle.value);
+            state = refineStringNotContains(state, defs, idxDef.thisArg, needle);
+          }
+        }
+      } else if (!wantEq) {
         const needle = D.getReg(state, idxDef.args[0]);
         if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
-          state = refineArrayElementsExclude(state, D.getReg(state, idxDef.thisArg), needle.value);
-          state = refineStringNotContains(state, defs, idxDef.thisArg, needle);
+          state = refineStringContains(state, defs, idxDef.thisArg, needle);
         }
       }
     }

@@ -2247,6 +2247,32 @@ function refineStringNotContains(state, defs, strReg, needleVal) {
   return addGuardFacts(state, defs, strReg, facts);
 }
 
+// ECMA-262 §22.1.3.7 / §22.1.3.8 / §22.1.3.9: when a definite primitive string
+// `s` contains non-empty concrete substring `needle` (`s.includes(needle)` or
+// `s.indexOf(needle) !== -1` / `>= 0` / `> -1`), `s` cannot equal any special
+// prototype key that does not contain `needle` (e.g. `s.indexOf('~') !== -1`
+// proves `s !== '__proto__'`, `s !== 'constructor'`, `s !== 'prototype'`).
+function refineStringContains(state, defs, strReg, needleVal) {
+  if (strReg == null || !needleVal || needleVal.kind !== D.V.CONCRETE ||
+      typeof needleVal.value !== 'string' || needleVal.value.length === 0) {
+    return state;
+  }
+  const strVal = D.getReg(state, strReg);
+  if (!isDefinitePrimitiveString(strVal)) return state;
+  const needle = needleVal.value;
+  let facts = null;
+  for (let i = 0; i < SPECIAL_KEY_NAMES.length; i++) {
+    const sk = SPECIAL_KEY_NAMES[i];
+    if (sk.indexOf(needle) === -1) {
+      if (!facts) facts = new Set();
+      facts.add('!' + sk);
+      facts.add('!str:' + sk);
+    }
+  }
+  if (!facts) return state;
+  return addGuardFacts(state, defs, strReg, facts);
+}
+
 function peelPureStringCoercionReg(ctx, state, defs, reg) {
   if (!state || !defs || reg == null) return null;
   const isPureStringCall = (d) => {
@@ -2453,6 +2479,7 @@ module.exports = {
   refineClosureCellIfRead,
   refineImplicitProtoKeyReads,
   refineKeyNotInheritedSpecial,
+  refineStringContains,
   refineStringNotContains,
   resolveDynRef,
   strictEqVariantsDisjoint,

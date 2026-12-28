@@ -44,6 +44,8 @@ const {
   setDenseIncInRel,
   setDenseLenRegInRel,
   setDenseTailInRel,
+  setDenseElemInRel,
+  refineDenseRelElemVal,
   aliasDenseRelRegInRel,
   aliasDenseRelPhisInRel,
   joinDenseRel,
@@ -124,6 +126,11 @@ function setDenseLenReg(state, reg, objId, delta) {
 function setDenseTail(state, tailKey, val, watchIds, watchRegs) {
   if (!state || !tailKey || !val) return state;
   return withDenseRelValue(state, setDenseTailInRel(state.denseRel || null, tailKey, val, watchIds, watchRegs));
+}
+
+function setDenseElem(state, elemKey, val, elemRegs, watchIds, isPrev) {
+  if (!state || !elemKey || !val) return state;
+  return withDenseRelValue(state, setDenseElemInRel(state.denseRel || null, elemKey, val, elemRegs, watchIds, isPrev));
 }
 
 function aliasDenseRelReg(state, srcReg, dstReg, preDr) {
@@ -1081,11 +1088,15 @@ function setReg(state, register, value) {
 // register, `state.dynIdx` entries referencing `register` remain sound.
 function refineReg(state, register, value) {
   if (!register) return state;
+  const nextDr = (state.denseRel && (state.denseRel.elem || state.denseRel.prevElem))
+    ? refineDenseRelElemVal(state.denseRel, register, value)
+    : (state.denseRel || null);
   if (!state._frozen) {
     let own = state.regs.own;
     if (!own) { own = new Map(); state.regs.own = own; }
     own.set(register, value);
     if (value && value.refinedProps) state._hasRefProps = true;
+    if (nextDr !== (state.denseRel || null)) state.denseRel = nextDr;
     return state;
   }
   const newRegs = overlaySet(state.regs, register, value);
@@ -1099,7 +1110,7 @@ function refineReg(state, register, value) {
     state.throws || EMPTY_THROWS,
     state.mutationEpoch || null,
     state.dynIdx || null,
-    state.denseRel || null,
+    nextDr,
     !!(state._hasRefProps || (value && value.refinedProps)),
     true,
     undefined
@@ -1371,9 +1382,15 @@ function astBucketHas(bucketMap, node) {
   return false;
 }
 
+function isFalsePath(p) {
+  return !!(p && p.value && p.value.kind === 'bool' && p.value.val === false);
+}
+
 function joinPaths(a, b) {
   if (a == null || b == null) return null;
   if (a === b) return a;
+  if (isFalsePath(a)) return isFalsePath(b) ? (a.witnessOnly ? b : a) : b;
+  if (isFalsePath(b)) return a;
   const astA = SMT.astOf(a);
   const astB = SMT.astOf(b);
   if (astA && astB && SMT.astEquals(astA, astB)) return a;
@@ -1439,6 +1456,8 @@ function joinPaths(a, b) {
 function widenPaths(a, b) {
   if (a == null || b == null) return null;
   if (a === b) return a;
+  if (isFalsePath(a)) return isFalsePath(b) ? (a.witnessOnly ? b : a) : b;
+  if (isFalsePath(b)) return a;
   const astA = SMT.astOf(a);
   const astB = SMT.astOf(b);
   if (astA && astB && SMT.astEquals(astA, astB)) return a;
@@ -1904,6 +1923,7 @@ module.exports = {
   setDenseInc,
   setDenseLenReg,
   setDenseTail,
+  setDenseElem,
   aliasDenseRelReg,
   aliasDenseRelPhis,
   stripKeyFreshFromState,

@@ -1033,7 +1033,8 @@ function applyDenseArrayLenLowerBound(state, arrV, ac, effLo, nextLen) {
       else delete nextCellObj.maybeAbsentFields;
     }
   }
-  return D.withHeap(state, D.overlaySet(state.heap, arrV.objId, Object.freeze(nextCellObj)));
+  const nextHeap = D.overlaySet(state.heap, arrV.objId, Object.freeze(nextCellObj));
+  return D.deriveState(state, { heap: nextHeap, denseRel: state.denseRel });
 }
 
 function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx, db, curReg, origVal, narrowedVal) {

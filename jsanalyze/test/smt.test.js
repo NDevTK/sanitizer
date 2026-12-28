@@ -314,11 +314,16 @@ const tests = [
     name: 'Composability: nested conjunction',
     fn: () => {
       const x = S.mkSym('x');
-      const a = S.mkCmp('===', x, S.mkConst('admin'));
+      const a = S.mkCmp('!==', x, S.mkConst('guest'));
       const b = S.mkCmp('!==', x, S.mkConst(''));
       const both = S.mkAnd(a, b);
-      assertEqual(both.expr, '(and (= |x| "admin") (not (= |x| "")))');
+      assertEqual(both.expr, '(and (not (= |x| "guest")) (not (= |x| "")))');
       assertEqual(both.sorts.x, 'String');
+      // Implied inequality elimination: (= x "admin") ∧ ¬(= x "") ≡ (= x "admin").
+      const eqAdmin = S.mkCmp('===', x, S.mkConst('admin'));
+      const simp = S.mkAnd(eqAdmin, b);
+      assertEqual(simp.expr, '(= |x| "admin")');
+      assertEqual(simp.sorts.x, 'String');
     },
   },
   {

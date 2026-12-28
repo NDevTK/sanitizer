@@ -937,6 +937,38 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
         }
       }
     }
+    const foldElemMap = (map, isPrev) => {
+      if (!map) return;
+      for (const ek in map) {
+        const e = map[ek];
+        if (!e) continue;
+        let hasRecentWatch = false;
+        let hasMutatedOther = false;
+        if (e.watchIds) {
+          for (let wi = 0; wi < e.watchIds.length; wi++) {
+            const wid = e.watchIds[wi];
+            if (wid === recentId) hasRecentWatch = true;
+            else if (D.overlayGetRaw(nextState.heap, wid) !== D.overlayGetRaw(nH, wid)) {
+              hasMutatedOther = true;
+              break;
+            }
+          }
+        }
+        if (hasMutatedOther) continue;
+        const nVal = rewriter.rewriteVal(e.val);
+        const sep = ek.lastIndexOf('\0');
+        const arrId = sep > 0 ? ek.slice(0, sep) : '';
+        const newKey = (arrId === recentId) ? (baseId + ek.slice(sep)) : ek;
+        if (hasRecentWatch || nVal !== e.val || newKey !== ek) {
+          const nWatchIds = hasRecentWatch
+            ? e.watchIds.map((w) => (w === recentId ? baseId : w))
+            : e.watchIds;
+          nextDenseRel = D.setDenseElemInRel(nextDenseRel, newKey, nVal, e.elemRegs, nWatchIds, isPrev);
+        }
+      }
+    };
+    foldElemMap(origDenseRel.elem, false);
+    foldElemMap(origDenseRel.prevElem, true);
   }
   if (nH !== nextState.heap) {
     nextState = D.deriveState(nextState, { heap: nH, dynIdx: ndi, denseRel: nextDenseRel });

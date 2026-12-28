@@ -317,6 +317,36 @@ function createGetIndex(deps, hooks) {
         }
       }
     }
+    // ECMA-262 §10.1.8.1: when reading `arr[idx - 1]` on an unmutated ordinary
+    // Array and `state.denseRel.prevElem` soundly tracks `arr[idx - 1]` from
+    // `idx_next = idx + 1`, return the tracked element directly while logging
+    // heap/prototype reads for summary-cache soundness.
+    if (!instr.superProp && state.denseRel && state.denseRel.prevElem &&
+        typeof instr.key === 'string' && obj && obj.kind === D.V.OBJECT && obj.objId) {
+      const curFnPe = (ctx && ctx.module && ctx.step.currentFnId != null)
+        ? getFunctionById(ctx.module, ctx.step.currentFnId)
+        : null;
+      const defsPe = curFnPe && curFnPe._defs;
+      const keyDefPe = defsPe ? defsPe.get(instr.key) : null;
+      if (keyDefPe && keyDefPe.op === OP.BINOP && keyDefPe.operator === '-' &&
+          typeof keyDefPe.left === 'string' && typeof keyDefPe.right === 'string') {
+        const rhsV = D.getReg(state, keyDefPe.right);
+        if (rhsV && rhsV.kind === D.V.CONCRETE && rhsV.value === 1) {
+          const baseIdxReg = keyDefPe.left;
+          const peKey = obj.objId + '\0' + baseIdxReg;
+          const peEntry = hasOwn(state.denseRel.prevElem, peKey) ? state.denseRel.prevElem[peKey] : null;
+          if (peEntry && peEntry.val && peEntry.val.kind !== D.V.BOTTOM &&
+              D.isPositiveNumVal(D.getReg(state, baseIdxReg)) && state.heap) {
+            D.overlayGet(state.heap, 'builtin:Array.prototype');
+            D.overlayGet(state.heap, 'builtin:Object.prototype');
+            const ocPe = D.overlayGet(state.heap, obj.objId);
+            if (D.isSafeArrayElemCell(state.heap, ocPe, obj.objId)) {
+              return D.setReg(state, instr.dest, peEntry.val);
+            }
+          }
+        }
+      }
+    }
     const splitDisjunctSpecialReceiver = (baseSt, spKeyStr) => {
       if (spKeyStr !== 'constructor' && spKeyStr !== '__proto__' && spKeyStr !== 'prototype') return null;
       const curObj = D.getReg(baseSt, instr.object);
@@ -621,6 +651,27 @@ function createGetIndex(deps, hooks) {
         aliasReg: null,
         sameValRegs: [instr.dest],
       });
+    };
+    const recordDenseArrElemRead = (outState) => {
+      if (!outState || instr.superProp || D.isDefiniteThrow(outState) ||
+          outState.heap !== state.heap || instr.dest == null || instr.key == null ||
+          instr.dest === instr.key || instr.dest === instr.object ||
+          !obj || obj.kind !== D.V.OBJECT || !obj.objId) {
+        return outState;
+      }
+      if (!D.isNonNegativeIntVal(key)) return outState;
+      const resVal = D.getReg(outState, instr.dest);
+      if (!resVal || resVal.kind === D.V.BOTTOM) return outState;
+      const oc = outState.heap ? D.overlayGetRaw(outState.heap, obj.objId) : null;
+      if (!D.isSafeArrayElemCell(outState.heap, oc, obj.objId)) return outState;
+      return D.setDenseElem(
+        outState,
+        obj.objId + '\0' + instr.key,
+        resVal,
+        instr.dest,
+        [obj.objId, 'builtin:Array.prototype', 'builtin:Object.prototype'],
+        false
+      );
     };
     const maybeSplitSpecialProtoKeyRead = (outState) => {
       const protoFnOnly = noSplit === 'protoFnOnly';
@@ -986,7 +1037,11 @@ function createGetIndex(deps, hooks) {
           if (singleFormula) {
             const eqF = SMT.mkCmp('===', singleFormula, SMT.mkConst(sk));
             if (eqF && !eqF.incompatible) {
-              spState = D.withPath(spState, spState.path ? SMT.mkAnd(spState.path, eqF) : eqF);
+              const nextP = spState.path ? SMT.mkAnd(spState.path, eqF) : eqF;
+              if (nextP && nextP.value && nextP.value.kind === 'bool' && nextP.value.val === false) {
+                continue;
+              }
+              spState = D.withPath(spState, nextP);
             }
           }
           const recvSplits = await splitDisjunctSpecialReceiver(spState, sk);
@@ -1108,23 +1163,31 @@ function createGetIndex(deps, hooks) {
               peelReg = nextBase;
             }
           }
+          let otherInfeasible = false;
           if (singleFormula) {
             for (let si = 0; si < presentSp.length; si++) {
               const neqF = SMT.mkCmp('!==', singleFormula, SMT.mkConst(presentSp[si]));
               if (neqF && !neqF.incompatible) {
-                otherState = D.withPath(otherState, otherState.path ? SMT.mkAnd(otherState.path, neqF) : neqF);
+                const nextP = otherState.path ? SMT.mkAnd(otherState.path, neqF) : neqF;
+                if (nextP && nextP.value && nextP.value.kind === 'bool' && nextP.value.val === false) {
+                  otherInfeasible = true;
+                  break;
+                }
+                otherState = D.withPath(otherState, nextP);
               }
             }
           }
-          const prevSplitStates = ctx.step.callSplitStates;
-          ctx.step.callSplitStates = null;
-          otherState = await applyGetIndex(ctx, otherState, instr, 'protoFnOnly');
-          const subSplits = ctx.step.callSplitStates;
-          ctx.step.callSplitStates = prevSplitStates;
-          if (subSplits && subSplits.length > 0) {
-            for (let sbi = 0; sbi < subSplits.length; sbi++) splits.push(subSplits[sbi]);
-          } else {
-            splits.push(otherState);
+          if (!otherInfeasible) {
+            const prevSplitStates = ctx.step.callSplitStates;
+            ctx.step.callSplitStates = null;
+            otherState = await applyGetIndex(ctx, otherState, instr, 'protoFnOnly');
+            const subSplits = ctx.step.callSplitStates;
+            ctx.step.callSplitStates = prevSplitStates;
+            if (subSplits && subSplits.length > 0) {
+              for (let sbi = 0; sbi < subSplits.length; sbi++) splits.push(subSplits[sbi]);
+            } else {
+              splits.push(otherState);
+            }
           }
         }
         if (splits.length >= 2) {
@@ -1575,7 +1638,7 @@ function createGetIndex(deps, hooks) {
       if (dynKeyHit && !dynEntry.partial && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
         hitSt = D.addDynIdxSameValReg(hitSt, dynKeyHit, instr.dest);
       }
-      return hitSt;
+      return recordDenseArrElemRead(hitSt);
     }
     const finishSingleGetIndex = (singleOut) => {
       if (singleObjVia) {
@@ -1586,9 +1649,9 @@ function createGetIndex(deps, hooks) {
       const finishSinglePostSplit = (outSt) => {
         if (dynEntry && dynEntry.specialOnly && dynKeyHit && !D.isDefiniteThrow(outSt) &&
             outSt.heap === state.heap && instr.dest != null && instr.dest !== instr.object && instr.dest !== instr.key) {
-          return D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest);
+          return recordDenseArrElemRead(D.addDynIdxSameValReg(outSt, dynKeyHit, instr.dest));
         }
-        return recordPureDynRead(outSt);
+        return recordDenseArrElemRead(recordPureDynRead(outSt));
       };
       const splitSingle = maybeSplitSpecialProtoKeyRead(singleOut);
       if (splitSingle && typeof splitSingle.then === 'function') {

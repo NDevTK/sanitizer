@@ -43,7 +43,7 @@ const { bottom, disjunctVariants, truthiness } = require('./value-core.js');
 const { leq } = require('./value-order.js');
 const { join } = require('./value.js');
 const { joinDynIdx, dynIdxLeq, concreteKeyDynEntrySatisfied, sameDynIdxKeys } = require('./dyn-idx.js');
-const { joinDenseRel, denseRelLeq } = require('./dense-rel.js');
+const { joinDenseRel, denseRelLeq, prevElemSpecialMask } = require('./dense-rel.js');
 const {
   EMPTY_THROWS,
   collectTopConjunctsAst,
@@ -891,6 +891,10 @@ function tryMergeVariantStates(existing, incoming, opts) {
       !(extraDynKeySatisfied(existing.dynIdx, incoming.dynIdx, incoming) &&
         extraDynKeySatisfied(incoming.dynIdx, existing.dynIdx, existing))) {
     return reject('dynIdxKeys', null);
+  }
+  if (existing.denseRel !== incoming.denseRel &&
+      prevElemSpecialMask(existing.denseRel) !== prevElemSpecialMask(incoming.denseRel)) {
+    return reject('prevElemSpecial', null);
   }
   const pcA = normPathKeyForMerge(existing.path);
   const pcB = normPathKeyForMerge(incoming.path);

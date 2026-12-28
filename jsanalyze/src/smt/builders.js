@@ -309,6 +309,128 @@ function mkAnd(a, b) {
       isNegOf(n.args[0], n.args[1]));
     if (isTautOr(ta) && !isTautOr(tb)) return _mkFormula(tb, sorts, true, { witnessOnly });
     if (isTautOr(tb) && !isTautOr(ta)) return _mkFormula(ta, sorts, true, { witnessOnly });
+    const extractEqTermLit = (node) => {
+      if (!node || node.op !== '=' || !Array.isArray(node.args) || node.args.length !== 2) return null;
+      const a0 = node.args[0];
+      const a1 = node.args[1];
+      const a0Lit = !!(a0 && Object.prototype.hasOwnProperty.call(a0, 'lit'));
+      const a1Lit = !!(a1 && Object.prototype.hasOwnProperty.call(a1, 'lit'));
+      if (a1Lit && !a0Lit) return { term: a0, lit: a1.lit };
+      if (a0Lit && !a1Lit) return { term: a1, lit: a0.lit };
+      return null;
+    };
+    // Exact concrete-literal equality propagation across conjuncts: detects
+    // contradictions (`(= t l1) ∧ (= t l2)` with `l1 ≠ l2`, `(= t l) ∧ ¬(= t l)`,
+    // and `str.contains`/`prefixof`/`suffixof` contradicting `(= t s)`) and
+    // drops strictly implied conjuncts (`¬(= t l2)` when `(= t l1)` with `l1 ≠ l2`,
+    // or satisfied string predicates) without invoking Z3.
+    const simplifyEqLitConjuncts = (conjuncts) => {
+      if (conjuncts.length < 2) return null;
+      let eqMap = null;
+      let dropMask = null;
+      for (let i = 0; i < conjuncts.length; i++) {
+        const pair = extractEqTermLit(conjuncts[i]);
+        if (!pair) continue;
+        if (typeof pair.lit === 'number' && Number.isNaN(pair.lit)) continue;
+        if (!eqMap) eqMap = new Map();
+        const th = astHash(pair.term);
+        let bucket = eqMap.get(th);
+        let found = false;
+        if (bucket) {
+          for (let bi = 0; bi < bucket.length; bi++) {
+            if (astEquals(bucket[bi].term, pair.term)) {
+              if (typeof bucket[bi].lit === typeof pair.lit && bucket[bi].lit !== pair.lit) {
+                return { unsat: true, kept: null };
+              }
+              if (bucket[bi].lit === pair.lit) {
+                if (!dropMask) dropMask = new Uint8Array(conjuncts.length);
+                dropMask[i] = 1;
+              }
+              found = true;
+              break;
+            }
+          }
+        } else {
+          bucket = [];
+          eqMap.set(th, bucket);
+        }
+        if (!found) bucket.push(pair);
+      }
+      if (!eqMap) return null;
+      const lookupLit = (node) => {
+        if (!node) return null;
+        const bucket = eqMap.get(astHash(node));
+        if (!bucket) return null;
+        for (let bi = 0; bi < bucket.length; bi++) {
+          if (astEquals(bucket[bi].term, node)) return bucket[bi];
+        }
+        return null;
+      };
+      for (let i = 0; i < conjuncts.length; i++) {
+        if (dropMask && dropMask[i]) continue;
+        let c = conjuncts[i];
+        if (!c) continue;
+        let negated = false;
+        if (c.op === 'not' && Array.isArray(c.args) && c.args.length === 1) {
+          negated = true;
+          c = c.args[0];
+        }
+        if (!c || !Array.isArray(c.args) || c.args.length !== 2) continue;
+        if (negated && c.op === '=') {
+          const pair = extractEqTermLit(c);
+          if (pair) {
+            const bound = lookupLit(pair.term);
+            if (bound && typeof bound.lit === typeof pair.lit) {
+              if (bound.lit === pair.lit) return { unsat: true, kept: null };
+              if (!dropMask) dropMask = new Uint8Array(conjuncts.length);
+              dropMask[i] = 1;
+            }
+          }
+        } else if (c.op === 'str.contains') {
+          const hay = c.args[0];
+          const ndl = c.args[1];
+          if (ndl && typeof ndl.lit === 'string') {
+            const bound = lookupLit(hay);
+            if (bound && typeof bound.lit === 'string') {
+              const holds = bound.lit.indexOf(ndl.lit) !== -1;
+              if (negated ? holds : !holds) return { unsat: true, kept: null };
+              if (!dropMask) dropMask = new Uint8Array(conjuncts.length);
+              dropMask[i] = 1;
+            }
+          }
+        } else if (c.op === 'str.prefixof') {
+          const pref = c.args[0];
+          const hay = c.args[1];
+          if (pref && typeof pref.lit === 'string') {
+            const bound = lookupLit(hay);
+            if (bound && typeof bound.lit === 'string') {
+              const holds = bound.lit.startsWith(pref.lit);
+              if (negated ? holds : !holds) return { unsat: true, kept: null };
+              if (!dropMask) dropMask = new Uint8Array(conjuncts.length);
+              dropMask[i] = 1;
+            }
+          }
+        } else if (c.op === 'str.suffixof') {
+          const suf = c.args[0];
+          const hay = c.args[1];
+          if (suf && typeof suf.lit === 'string') {
+            const bound = lookupLit(hay);
+            if (bound && typeof bound.lit === 'string') {
+              const holds = bound.lit.endsWith(suf.lit);
+              if (negated ? holds : !holds) return { unsat: true, kept: null };
+              if (!dropMask) dropMask = new Uint8Array(conjuncts.length);
+              dropMask[i] = 1;
+            }
+          }
+        }
+      }
+      if (!dropMask) return null;
+      const kept = [];
+      for (let i = 0; i < conjuncts.length; i++) {
+        if (!dropMask[i]) kept.push(conjuncts[i]);
+      }
+      return { unsat: false, kept };
+    };
     if (ta.op === 'and' || tb.op === 'and') {
       const ca = [];
       const cb = [];
@@ -346,12 +468,27 @@ function mkAnd(a, b) {
         if (!dup) extraB.push(bj);
       }
       if (extraB.length === 0) return _mkFormula(ta, sorts, true, { witnessOnly });
+      const simp = simplifyEqLitConjuncts(ca.concat(extraB));
+      if (simp) {
+        if (simp.unsat) return witnessOnly ? mkWitnessOnly(mkConst(false)) : mkConst(false);
+        let cur = simp.kept[0];
+        for (let k = 1; k < simp.kept.length; k++) {
+          cur = { op: 'and', args: [cur, simp.kept[k]] };
+        }
+        return _mkFormula(cur, sorts, true, { witnessOnly });
+      }
       if (extraB.length < cb.length) {
         let cur = ta;
         for (let j = 0; j < extraB.length; j++) {
           cur = { op: 'and', args: [cur, extraB[j]] };
         }
         return _mkFormula(cur, sorts, true, { witnessOnly });
+      }
+    } else {
+      const simp = simplifyEqLitConjuncts([ta, tb]);
+      if (simp) {
+        if (simp.unsat) return witnessOnly ? mkWitnessOnly(mkConst(false)) : mkConst(false);
+        return _mkFormula(simp.kept[0], sorts, true, { witnessOnly });
       }
     }
   }
@@ -550,11 +687,58 @@ function mkCmp(op, l, r) {
     { formula: r, targetSort },
   ]);
 
-  const la = astOf(l);
-  const ra = astOf(r);
+  let la = astOf(l);
+  let ra = astOf(r);
   if (!incompatible && !witnessOnly && l.expr && l.expr === r.expr) {
     if (op === '==' || op === '===' || op === '<=' || op === '>=') return mkConst(true);
     if (op === '!=' || op === '!==' || op === '<' || op === '>') return mkConst(false);
+  }
+  // Exact SMT-LIB 2.6 / ECMA-262 string-replacement equality reduction:
+  // For non-empty concrete string literals `p`, `r` and concrete `target`:
+  // if `target` does not contain `r`, no replacement can have fired (since
+  // `str.replace` / `str.replace_all` never re-scan replacement text):
+  //   - if `target` contains `p`, `str.replace[_all](s, p, r) === target` is FALSE
+  //   - otherwise, `str.replace[_all](s, p, r) === target` <=> `s === target`.
+  if (!incompatible && isEq && targetSort === 'String') {
+    const unwrapReplaceEq = (node, targetStr) => {
+      let cur = node;
+      let changed = false;
+      while (cur && (cur.op === 'str.replace_all' || cur.op === 'str.replace') &&
+             Array.isArray(cur.args) && cur.args.length === 3) {
+        const pNode = cur.args[1];
+        const rNode = cur.args[2];
+        if (!pNode || typeof pNode.lit !== 'string' || pNode.lit.length === 0) break;
+        if (!rNode || typeof rNode.lit !== 'string' || rNode.lit.length === 0) break;
+        if (targetStr.indexOf(rNode.lit) !== -1) break;
+        if (targetStr.indexOf(pNode.lit) !== -1) return { status: 'false', node: null };
+        cur = cur.args[0];
+        changed = true;
+      }
+      return changed ? { status: 'eq', node: cur } : null;
+    };
+    const isNeq = (op === '!=' || op === '!==');
+    let red = null;
+    let litSide = null;
+    if (ra && typeof ra.lit === 'string' && la && (la.op === 'str.replace_all' || la.op === 'str.replace')) {
+      red = unwrapReplaceEq(la, ra.lit);
+      litSide = 'right';
+    } else if (la && typeof la.lit === 'string' && ra && (ra.op === 'str.replace_all' || ra.op === 'str.replace')) {
+      red = unwrapReplaceEq(ra, la.lit);
+      litSide = 'left';
+    }
+    if (red) {
+      if (red.status === 'false') {
+        const res = mkConst(isNeq);
+        return witnessOnly ? mkWitnessOnly(res) : res;
+      }
+      if (red.node && typeof red.node.lit === 'string') {
+        const targetLit = litSide === 'right' ? ra.lit : la.lit;
+        const res = mkConst(isNeq ? (red.node.lit !== targetLit) : (red.node.lit === targetLit));
+        return witnessOnly ? mkWitnessOnly(res) : res;
+      }
+      if (litSide === 'right') la = red.node;
+      else ra = red.node;
+    }
   }
   if (op === '!=' || op === '!==') {
     return _mkFormula(

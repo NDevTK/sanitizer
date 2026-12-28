@@ -266,6 +266,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   // re-walks and preventing N-way `joinPaths` disjunction blowups.
   if (latchJoin) {
     const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
+    const newPrevMask = D.prevElemSpecialMask(newState.denseRel);
     const widenOpts = (liveRegs || typeDB || thresholdsByReg)
       ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
       : undefined;
@@ -273,6 +274,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const existing = list[i];
       if (!existing) continue;
       if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+      if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
       const joined = D.widenStates(existing, newState, widenOpts);
       const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
         joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
@@ -602,6 +604,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   // cartesian-product cap. See D14.
   if (wideningJoin) {
     const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
+    const newPrevMask = D.prevElemSpecialMask(newState.denseRel);
     const widenOpts = (liveRegs || typeDB || thresholdsByReg)
       ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
       : undefined;
@@ -624,6 +627,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         const existing = list[i];
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
+        if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
         const joined = D.widenStates(existing, newState, widenOpts);
         const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
           joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&

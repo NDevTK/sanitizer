@@ -31,6 +31,7 @@ const {
   peelStringIdentityReg,
   refineArrayElementsExclude,
   refineClosureCellIfRead,
+  refineStringContains,
   refineStringNotContains,
   resolveDynRef,
 } = require("./closure-and-guards.js");
@@ -1014,6 +1015,12 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       const allowed = extractExactConcreteCollectionValues(state, recvVal, def.methodName);
       if (allowed !== null) {
         return refineByConcreteAllowlist(state, defs, def.args[0], allowed);
+      }
+      if (def.methodName === 'includes') {
+        const needle = D.getReg(state, def.args[0]);
+        if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
+          state = refineStringContains(state, defs, def.thisArg, needle);
+        }
       }
     }
   }

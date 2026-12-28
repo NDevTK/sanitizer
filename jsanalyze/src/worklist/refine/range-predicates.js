@@ -15,6 +15,7 @@ const {
   refineArrayElementsExclude,
   refineClosureCellIfRead,
   refineKeyNotInheritedSpecial,
+  refineStringContains,
   refineStringNotContains,
 } = require("./closure-and-guards.js");
 const {
@@ -450,6 +451,12 @@ function refineRangePredicates(state, def, defs, op, taken, db, blocks, ctx) {
         } else {
           const facts = specialKeyFactsFromExcluded(allowed);
           if (facts) state = addGuardFacts(state, defs, idxDef.args[0], facts);
+        }
+      } else if (indexInAllowlist &&
+          !calleeIsUserFunction(state, idxDef) && !builtinMethodTampered(ctx, state, idxDef)) {
+        const needle = D.getReg(state, idxDef.args[0]);
+        if (needle && needle.kind === D.V.CONCRETE && typeof needle.value === 'string') {
+          state = refineStringContains(state, defs, idxDef.thisArg, needle);
         }
       } else if (indexNotInList && idxDef.args.length === 1 &&
           !calleeIsUserFunction(state, idxDef) && !builtinMethodTampered(ctx, state, idxDef)) {

@@ -539,16 +539,26 @@ function createProps(deps) {
   }
 
   // Instance type → the chain of built-in prototypes it inherits from:
-  // the type itself, its TypeDB `extends` ancestors, then `Object`.
+  // the type itself, its TypeDB `extends` ancestors, `Function` for callable /
+  // constructor intrinsics (ECMA-262 §17: built-in functions have
+  // [[Prototype]] = %Function.prototype%), then `Object`.
   function builtinProtoChain(db, typeName) {
     const chain = [];
     const seen = new Set();
     let cur = typeName;
+    let isCallableType = false;
     while (typeof cur === 'string' && cur && !seen.has(cur)) {
       seen.add(cur);
       chain.push(cur);
       const td = dbType(db, cur);
+      if (td && (td.call || td.construct || td.prototypeName)) {
+        isCallableType = true;
+      }
       cur = (td && typeof td.extends === 'string') ? td.extends : null;
+    }
+    if (isCallableType && !seen.has('Function')) {
+      seen.add('Function');
+      chain.push('Function');
     }
     if (!seen.has('Object')) chain.push('Object');
     return chain;
@@ -1300,10 +1310,12 @@ function createProps(deps) {
       // mutating `chain[i].prototype.__proto__` never shadows or deletes them.
       if (targetMap === 'fields' && typeof propName === 'string' && propName.length > 0) {
         const ownTd = db ? dbType(db, chain[i]) : null;
-        const ownSpecOnLink = propName === 'constructor' ||
+        const isCtorLink = !!(ownTd && (ownTd.call || ownTd.construct || ownTd.prototypeName));
+        const ownSpecOnLink = (!isCtorLink && propName === 'constructor') ||
           !!(ownTd && ((ownTd.methods && hasOwn(ownTd.methods, propName)) ||
                        (ownTd.props && hasOwn(ownTd.props, propName))));
-        if (ownSpecOnLink) return cacheRet(undefined);
+        const deletedOnLink = !!(cell && ((cell.deleted && cell.deleted.has(propName)) || D.cellMeta(cell, 'hasDeletedProp')));
+        if (ownSpecOnLink && !deletedOnLink) return cacheRet(undefined);
       }
       const replaced = !!cell && protoId !== 'builtin:Object.prototype' && intrinsicProtoReplaced(ctx, state, protoId);
       let cwPart = null;
