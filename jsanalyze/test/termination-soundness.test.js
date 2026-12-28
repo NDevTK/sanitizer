@@ -1990,6 +1990,105 @@ const tests = [
       assert(arrNonCut <= 5, 'read-only source slot must prevent spurious Array.prototype non-cutoffs; got ' + arrNonCut);
     },
   },
+  {
+    name: 'recursion: boolean-mode separated SCC head caches inner mode independently without polluting outer return type',
+    fn: async () => {
+      const code = `
+        var rpseudo = /^:([a-z]+)(?:\\(([^)]*)\\))?/;
+        var rtag = /^([a-z]+)/;
+        function preFilter(match) {
+          var excess;
+          if (match[2]) {
+            excess = tokenize(match[2], true);
+            if (excess) {
+              match[2] = match[2].slice(0, match[2].length - excess);
+              match[0] = match[0].slice(0, match[0].length - excess);
+            }
+          }
+          return match.slice(0, 3);
+        }
+        function tokenize(selector, parseOnly) {
+          var matched, match, tokens = [], soFar = selector;
+          while (soFar) {
+            matched = false;
+            if ((match = rtag.exec(soFar))) {
+              matched = match.shift();
+              tokens.push(matched);
+              soFar = soFar.slice(matched.length);
+            }
+            if ((match = rpseudo.exec(soFar))) {
+              match = preFilter(match);
+              if (match) {
+                matched = match.shift();
+                tokens.push(matched);
+                soFar = soFar.slice(matched.length);
+              }
+            }
+            if (!matched) break;
+          }
+          return parseOnly ? soFar.length : tokens;
+        }
+        var out1 = tokenize(location.hash ? ':not(' + location.hash + ')' : 'div');
+        var out2 = tokenize(location.search ? ':is(' + location.search + ')' : 'span');
+        if (typeof out1 === 'number') {
+          document.getElementById('out').innerHTML = location.hash;
+        }
+        document.getElementById('safe').textContent = String(out1.length + out2.length);
+      `;
+      const t = await analyze(code, { z3: false, profile: true, budget: { timeoutMs: 12000 } });
+      assertEqual(t.partial, false, 'boolean-mode mutual recursion must converge FULL');
+      assertEqual(t.taintFlows.length, 0, 'outer tokenize(sel) must stay Array and not inherit Number from parseOnly=true');
+      const tokStats = t.stats.hotspots.find(h => h.name === 'tokenize');
+      assert(tokStats && tokStats.summaryHits >= 1, 'inner tokenize(str, true) must be cached and hit directly; got ' + JSON.stringify(tokStats && { hits: tokStats.summaryHits, misses: tokStats.summaryMisses }));
+    },
+  },
+  {
+    name: 'recursion: cross-boolean-mode cutoff soundly merges alternate mode observations without false negatives',
+    fn: async () => {
+      const code = `
+        var flag = location.search.length > 0;
+        function walk(depth, mode) {
+          if (depth <= 0) return mode ? 'safe' : location.hash;
+          if (mode === true) {
+            return walk(depth - 1, false);
+          }
+          if (mode === false) {
+            return walk(depth - 1, flag);
+          }
+          return walk(depth - 1, mode);
+        }
+        document.getElementById('out').innerHTML = walk(location.pathname.length, true);
+      `;
+      const t = await analyze(code, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(t.partial, false, 'cross-boolean-mode recursion must converge FULL');
+      assert(t.taintFlows.length >= 1, 'cross-boolean-mode cutoff must preserve taint returned by the false mode');
+    },
+  },
+  {
+    name: 'recursion: non-empty Array ancestor climbs once when inner mutual call passes a widened/shrunk Array',
+    fn: async () => {
+      const code = `
+        function handleMatch(arr, n) {
+          if (arr[0] === undefined) {
+            document.getElementById('out').innerHTML = location.hash;
+            return;
+          }
+          if (n > 0) loopMutate(n - 1);
+        }
+        function loopMutate(n) {
+          var m = ['a', 'b'];
+          for (var i = 0; i < location.search.length; i++) {
+            m.shift();
+            handleMatch(m, n);
+          }
+        }
+        handleMatch(['first', 'second'], location.pathname.length);
+      `;
+      const t = await analyze(code, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(t.partial, false, 'non-empty-to-widened Array mutual recursion must converge FULL');
+      assert(t.taintFlows.length >= 1, 'widened/shrunk Array transition must explore arr[0] === undefined branch and detect XSS flow');
+    },
+  },
 ];
 
 module.exports = { tests };

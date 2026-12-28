@@ -49326,6 +49326,25 @@ function collectSlotFieldTags(v, slotIdx, heap, out) {
     const c = overlayGetRaw(heap, vv.objId);
     if (!c) continue;
     noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
+    if (c.kind === 'Array') {
+      const isWidenedArr = !!(
+        c.isSummary || cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
+        cellMeta(c, 'any') || cellMeta(c, 'opaqueSource') ||
+        cellMeta(c, 'lengthShrunk') ||
+        (c.maybeAbsentFields && c.maybeAbsentFields.size > 0)
+      );
+      if (isWidenedArr) {
+        out.add(slotIdx + '.@wArr');
+      } else {
+        const lenV = c.fields && c.fields.length;
+        const isNonEmptyArr = !!(lenV && (
+          (lenV.kind === V.CONCRETE && typeof lenV.value === 'number' && lenV.value > 0) ||
+          (lenV.kind === V.INTERVAL && lenV.lo >= 1)
+        ));
+        if (isNonEmptyArr) out.add(slotIdx + '.@neArr');
+      }
+      continue;
+    }
     if (c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
         cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
@@ -49612,6 +49631,14 @@ function callStackContains(state, frame, outFlags) {
         if (outFlags && anyAncRootHeap) outFlags.usedRootHeap = true;
         for (const t of frameFieldTags) {
           if (ancestorFieldTags.has(t)) continue;
+          if (t.endsWith('.@neArr')) continue;
+          if (t.endsWith('.@wArr')) {
+            const slotPrefix = t.slice(0, t.length - 6);
+            if (!ancestorFieldTags.has(slotPrefix + '.@neArr')) continue;
+            hasFreshFieldTag = true;
+            freshFieldTag = t;
+            break;
+          }
           const firstColon = t.indexOf(':');
           if (firstColon > 0) {
             const prefix = t.slice(0, firstColon + 1);
@@ -97268,6 +97295,7 @@ function createInterproc(deps) {
     let argObjIds = null;
     let enclosingSccHead = null;
     let existingRecRoot = null;
+    let cutoffRecRoot = null;
     let recFp;
     let recFpParts;
     let recMemberKey = null;
@@ -97275,7 +97303,7 @@ function createInterproc(deps) {
     let csFlags = null;
     let isStackCutoff = false;
     if (isRecursive || anyStackSccMembers) {
-      ({ activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
+      ({ activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
         buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
@@ -97378,7 +97406,7 @@ function createInterproc(deps) {
           const rCut = handleRecursionCutoff({
             ctx, state: baseSt, calleeFn, calleeVariant, thisValue,
             effArgsForCall: [objPart], loc,
-            argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
+            argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
             collectReachableHeapTaint, markMayThrow,
           });
           const preNonObjSt = arg0Reg != null ? D.refineReg(baseSt, arg0Reg, nonObjPart) : baseSt;
@@ -97458,7 +97486,7 @@ function createInterproc(deps) {
       }
       return handleRecursionCutoff({
         ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
-        argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
+        argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
         collectReachableHeapTaint, markMayThrow,
       });
     }
@@ -141531,6 +141559,11 @@ function runCalleeWalkAndFixpoint(args) {
           thisValue, effectiveArgs, calleeResult.returnValue,
           !!calleeResult.alwaysThrows, ctx.typeDB
         );
+        if (targetHead.headFrame && targetHead.headFrame.funcId === calleeFn.id &&
+            (targetHead.headFrame.argFnKey || '') === (recursionFrame.argFnKey || '') &&
+            targetHead.obs) {
+          mergeRecPassObs(targetHead.obs, mObs, ctx.typeDB);
+        }
         targetHead.obsCount = (targetHead.obsCount || 0) + 1;
       }
     }
@@ -141565,6 +141598,11 @@ function runCalleeWalkAndFixpoint(args) {
         !!calleeResult.alwaysThrows, ctx.typeDB
       );
       if (ownRecFixpoint.obs) mergeRecPassObs(mObs, ownRecFixpoint.obs, ctx.typeDB);
+      if (targetHead.headFrame && targetHead.headFrame.funcId === calleeFn.id &&
+          (targetHead.headFrame.argFnKey || '') === (recursionFrame.argFnKey || '') &&
+          targetHead.obs) {
+        mergeRecPassObs(targetHead.obs, mObs, ctx.typeDB);
+      }
       targetHead.obsCount = (targetHead.obsCount || 0) + 1;
       recordedIntoHeadRf = targetHead;
     }
@@ -141793,6 +141831,7 @@ function runCalleeWalkAndFixpoint(args) {
           rf: sn.rf,
           funcId: sn.funcId,
           argFnKey: sn.argFnKey,
+          argBoolKey: sn.argBoolKey || '',
           pass: sn.rf.pass,
           topFallback: !!sn.rf.topFallback,
           summary: sn.rf.summary,
@@ -141832,6 +141871,7 @@ function runCalleeWalkAndFixpoint(args) {
             rf: fr.recFixpoint,
             funcId: fr.funcId,
             argFnKey: fr.argFnKey || '',
+            argBoolKey: fr.argBoolKey || '',
             pass: fr.recFixpoint.pass,
             topFallback: !!fr.recFixpoint.topFallback,
             summary: fr.recFixpoint.summary,
@@ -149399,7 +149439,9 @@ function handleRecursionCutoff(args) {
   } else if (rootRecFrame && rootRecFrame.recFixpoint) {
     const mutualHead = findMutualRecHeadForCutoff(state.callStack, rootRecFrame);
     if (mutualHead && mutualHead !== rootRecFrame.recFixpoint) {
-      const rootMKey = rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '');
+      const rootMKey = rootRecFrame.argBoolKey
+        ? (rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '') + '|b:' + rootRecFrame.argBoolKey)
+        : (rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || ''));
       rf = delegateSccMember(mutualHead, rootRecFrame.recFixpoint, rootMKey, ctx.typeDB);
       cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(rootMKey) || null) : null;
     } else {
@@ -150868,9 +150910,27 @@ function buildRecursionFrame(args) {
   const argFnPart = argFnIds.size > 0 ? Array.from(argFnIds).sort().join(',') : '';
   const capFnPart = capFnIds.size > 0 ? Array.from(capFnIds).sort().join(',') : '';
   const argFnKey = capFnPart ? (argFnPart + '|c:' + capFnPart) : argFnPart;
-  const recMemberKey = calleeFn.id + '|' + argFnKey;
+  let argBoolKey = '';
+  if (effArgsForCall && effArgsForCall.length > 0) {
+    const bParts = [];
+    const lim = calleeFn.params ? Math.min(effArgsForCall.length, calleeFn.params.length) : effArgsForCall.length;
+    for (let i = 0; i < lim; i++) {
+      if (isArgDeadForRec(i)) continue;
+      const av = effArgsForCall[i];
+      if (av && av.kind === D.V.CONCRETE && typeof av.value === 'boolean') {
+        bParts.push(i + '=' + (av.value ? '1' : '0'));
+      }
+    }
+    if (bParts.length > 0) argBoolKey = bParts.join(',');
+  }
+  const recMemberKey = argBoolKey
+    ? (calleeFn.id + '|' + argFnKey + '|b:' + argBoolKey)
+    : (calleeFn.id + '|' + argFnKey);
   const existingRecRoot = isRecursive
-    ? findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds)
+    ? findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds, argBoolKey, false)
+    : null;
+  const cutoffRecRoot = isRecursive
+    ? (existingRecRoot || findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds, argBoolKey, true))
     : null;
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
   const entryHeapSnap = (!isRecursive && state && state.heap) ? D.overlayFreeze(state.heap) : null;
@@ -150933,6 +150993,7 @@ function buildRecursionFrame(args) {
     argScalars,
     argFnIds,
     argFnKey,
+    argBoolKey,
     capFnIds,
     capScalarMap,
     hasFreshCapScalar,
@@ -150992,7 +151053,7 @@ function buildRecursionFrame(args) {
     });
   }
   if (recursionFrame.recFixpoint) recursionFrame.recFixpoint.headFrame = recursionFrame;
-  return { activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame };
+  return { activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame };
 }
 
 module.exports = { buildRecursionFrame };
@@ -151298,17 +151359,25 @@ function coalesceSplitsForCaller(splits, callerFn, destReg, preCallHeap, typeDB)
 // -> Pass 4 (TOP fallback). Every accepted summary is verified to satisfy
 // F(S) <= S across return values, parameter heap deltas, and reachable cells.
 
-function findOutermostRecFixpointFrame(callStack, funcId, argFnIds, argFnKey, capFnIds) {
+function findOutermostRecFixpointFrame(callStack, funcId, argFnIds, argFnKey, capFnIds, argBoolKey, allowBoolFallback) {
   if (!callStack || callStack.length === 0) return null;
   const wantKey = argFnKey != null ? argFnKey : '';
+  const wantBool = argBoolKey != null ? argBoolKey : '';
   const wantCapSize = capFnIds ? capFnIds.size : 0;
-  let supersetMatch = null;
+  let sameBoolSuperset = null;
+  let crossBoolExact = null;
+  let crossBoolSuperset = null;
   for (let i = 0; i < callStack.length; i++) {
     const f = callStack[i];
     if (!f || f.funcId !== funcId || !f.recFixpoint) continue;
     const fKey = f.argFnKey != null ? f.argFnKey : '';
-    if (fKey === wantKey) return f;
-    if (!supersetMatch) {
+    const sameBool = (f.argBoolKey || '') === wantBool;
+    if (fKey === wantKey) {
+      if (sameBool) return f;
+      if (!crossBoolExact) crossBoolExact = f;
+      continue;
+    }
+    if ((sameBool && !sameBoolSuperset) || (!sameBool && allowBoolFallback !== false && !crossBoolSuperset)) {
       const fCapSize = f.capFnIds ? f.capFnIds.size : 0;
       const capCovers = wantCapSize === 0
         ? (fCapSize === 0)
@@ -151319,10 +151388,15 @@ function findOutermostRecFixpointFrame(callStack, funcId, argFnIds, argFnKey, ca
       const argCovers = wantArgSize === 0
         ? (fArgSize === 0)
         : (fArgSize >= wantArgSize && Array.from(argFnIds).every(id => f.argFnIds.has(id)));
-      if (argCovers && (wantArgSize > 0 || wantCapSize > 0)) supersetMatch = f;
+      if (argCovers && (wantArgSize > 0 || wantCapSize > 0)) {
+        if (sameBool) sameBoolSuperset = f;
+        else crossBoolSuperset = f;
+      }
     }
   }
-  return supersetMatch;
+  if (sameBoolSuperset) return sameBoolSuperset;
+  if (allowBoolFallback === false) return null;
+  return crossBoolExact || crossBoolSuperset;
 }
 
 function resolveEffectiveHeadRf(rf) {
@@ -151406,11 +151480,12 @@ function findMutualRecHeadForCutoff(callStack, rootRecFrame) {
       continue;
     }
     const ancKey = anc.argFnKey != null ? anc.argFnKey : '';
+    const ancBool = anc.argBoolKey || '';
     for (let j = rootIdx + 1; j < callStack.length; j++) {
       const mid = callStack[j];
       if (!mid || mid.funcId !== anc.funcId) continue;
       const midKey = mid.argFnKey != null ? mid.argFnKey : '';
-      if (midKey === ancKey) {
+      if (midKey === ancKey && (mid.argBoolKey || '') === ancBool) {
         return ancHead;
       }
     }
@@ -151509,6 +151584,7 @@ function recFrameBaseSig(sf) {
     (sf.concreteArgsKey || '') + '|' +
     recFrameSlotCoverageSig(sf) + '|' +
     (sf.argFnKey || '') + '|' +
+    (sf.argBoolKey || '') + '|' +
     (Array.isArray(sf.argPrimArrRoles) ? sf.argPrimArrRoles.join(',') : '') + '|' +
     sortedSetSig(sf.argObjIds) + '|' +
     sortedSetSig(sf.argObjSites) + '|' +
@@ -151547,6 +151623,7 @@ function snapshotAncestorRecCutoffs(callStack) {
       rf,
       funcId: f.funcId,
       argFnKey: f.argFnKey || '',
+      argBoolKey: f.argBoolKey || '',
       count: rf.cutoffCount,
       obsCount: rf.obsCount || 0,
       hit: rf.cutoffHit,
@@ -153928,7 +154005,8 @@ function lookupCallSummary(args) {
           for (let ai = 0; ai < state.callStack.length; ai++) {
             const af = state.callStack[ai];
             if (!af || !af.recFixpoint) continue;
-            if (af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey) {
+            if (af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey &&
+                (af.argBoolKey || '') === (h.argBoolKey || '')) {
               return af.recFixpoint;
             }
           }
@@ -154193,7 +154271,9 @@ function lookupCallSummary(args) {
         let liveRf = null;
         for (let ai = 0; ai < state.callStack.length; ai++) {
           const af = state.callStack[ai];
-          if (af && af.recFixpoint && af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey) {
+          if (af && af.recFixpoint && af.funcId === h.funcId &&
+              (af.argFnKey || '') === h.argFnKey &&
+              (af.argBoolKey || '') === (h.argBoolKey || '')) {
             liveRf = af.recFixpoint;
             break;
           }

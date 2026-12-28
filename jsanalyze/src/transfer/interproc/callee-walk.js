@@ -875,6 +875,11 @@ function runCalleeWalkAndFixpoint(args) {
           thisValue, effectiveArgs, calleeResult.returnValue,
           !!calleeResult.alwaysThrows, ctx.typeDB
         );
+        if (targetHead.headFrame && targetHead.headFrame.funcId === calleeFn.id &&
+            (targetHead.headFrame.argFnKey || '') === (recursionFrame.argFnKey || '') &&
+            targetHead.obs) {
+          mergeRecPassObs(targetHead.obs, mObs, ctx.typeDB);
+        }
         targetHead.obsCount = (targetHead.obsCount || 0) + 1;
       }
     }
@@ -909,6 +914,11 @@ function runCalleeWalkAndFixpoint(args) {
         !!calleeResult.alwaysThrows, ctx.typeDB
       );
       if (ownRecFixpoint.obs) mergeRecPassObs(mObs, ownRecFixpoint.obs, ctx.typeDB);
+      if (targetHead.headFrame && targetHead.headFrame.funcId === calleeFn.id &&
+          (targetHead.headFrame.argFnKey || '') === (recursionFrame.argFnKey || '') &&
+          targetHead.obs) {
+        mergeRecPassObs(targetHead.obs, mObs, ctx.typeDB);
+      }
       targetHead.obsCount = (targetHead.obsCount || 0) + 1;
       recordedIntoHeadRf = targetHead;
     }
@@ -1137,6 +1147,7 @@ function runCalleeWalkAndFixpoint(args) {
           rf: sn.rf,
           funcId: sn.funcId,
           argFnKey: sn.argFnKey,
+          argBoolKey: sn.argBoolKey || '',
           pass: sn.rf.pass,
           topFallback: !!sn.rf.topFallback,
           summary: sn.rf.summary,
@@ -1176,6 +1187,7 @@ function runCalleeWalkAndFixpoint(args) {
             rf: fr.recFixpoint,
             funcId: fr.funcId,
             argFnKey: fr.argFnKey || '',
+            argBoolKey: fr.argBoolKey || '',
             pass: fr.recFixpoint.pass,
             topFallback: !!fr.recFixpoint.topFallback,
             summary: fr.recFixpoint.summary,

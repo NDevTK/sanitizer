@@ -375,6 +375,25 @@ function collectSlotFieldTags(v, slotIdx, heap, out) {
     const c = overlayGetRaw(heap, vv.objId);
     if (!c) continue;
     noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
+    if (c.kind === 'Array') {
+      const isWidenedArr = !!(
+        c.isSummary || cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
+        cellMeta(c, 'any') || cellMeta(c, 'opaqueSource') ||
+        cellMeta(c, 'lengthShrunk') ||
+        (c.maybeAbsentFields && c.maybeAbsentFields.size > 0)
+      );
+      if (isWidenedArr) {
+        out.add(slotIdx + '.@wArr');
+      } else {
+        const lenV = c.fields && c.fields.length;
+        const isNonEmptyArr = !!(lenV && (
+          (lenV.kind === V.CONCRETE && typeof lenV.value === 'number' && lenV.value > 0) ||
+          (lenV.kind === V.INTERVAL && lenV.lo >= 1)
+        ));
+        if (isNonEmptyArr) out.add(slotIdx + '.@neArr');
+      }
+      continue;
+    }
     if (c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
         cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
@@ -661,6 +680,14 @@ function callStackContains(state, frame, outFlags) {
         if (outFlags && anyAncRootHeap) outFlags.usedRootHeap = true;
         for (const t of frameFieldTags) {
           if (ancestorFieldTags.has(t)) continue;
+          if (t.endsWith('.@neArr')) continue;
+          if (t.endsWith('.@wArr')) {
+            const slotPrefix = t.slice(0, t.length - 6);
+            if (!ancestorFieldTags.has(slotPrefix + '.@neArr')) continue;
+            hasFreshFieldTag = true;
+            freshFieldTag = t;
+            break;
+          }
           const firstColon = t.indexOf(':');
           if (firstColon > 0) {
             const prefix = t.slice(0, firstColon + 1);

@@ -937,7 +937,8 @@ function lookupCallSummary(args) {
           for (let ai = 0; ai < state.callStack.length; ai++) {
             const af = state.callStack[ai];
             if (!af || !af.recFixpoint) continue;
-            if (af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey) {
+            if (af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey &&
+                (af.argBoolKey || '') === (h.argBoolKey || '')) {
               return af.recFixpoint;
             }
           }
@@ -1202,7 +1203,9 @@ function lookupCallSummary(args) {
         let liveRf = null;
         for (let ai = 0; ai < state.callStack.length; ai++) {
           const af = state.callStack[ai];
-          if (af && af.recFixpoint && af.funcId === h.funcId && (af.argFnKey || '') === h.argFnKey) {
+          if (af && af.recFixpoint && af.funcId === h.funcId &&
+              (af.argFnKey || '') === h.argFnKey &&
+              (af.argBoolKey || '') === (h.argBoolKey || '')) {
             liveRf = af.recFixpoint;
             break;
           }

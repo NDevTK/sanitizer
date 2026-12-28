@@ -710,6 +710,7 @@ function createInterproc(deps) {
     let argObjIds = null;
     let enclosingSccHead = null;
     let existingRecRoot = null;
+    let cutoffRecRoot = null;
     let recFp;
     let recFpParts;
     let recMemberKey = null;
@@ -717,7 +718,7 @@ function createInterproc(deps) {
     let csFlags = null;
     let isStackCutoff = false;
     if (isRecursive || anyStackSccMembers) {
-      ({ activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
+      ({ activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
         buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
@@ -820,7 +821,7 @@ function createInterproc(deps) {
           const rCut = handleRecursionCutoff({
             ctx, state: baseSt, calleeFn, calleeVariant, thisValue,
             effArgsForCall: [objPart], loc,
-            argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
+            argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
             collectReachableHeapTaint, markMayThrow,
           });
           const preNonObjSt = arg0Reg != null ? D.refineReg(baseSt, arg0Reg, nonObjPart) : baseSt;
@@ -900,7 +901,7 @@ function createInterproc(deps) {
       }
       return handleRecursionCutoff({
         ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
-        argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
+        argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
         collectReachableHeapTaint, markMayThrow,
       });
     }

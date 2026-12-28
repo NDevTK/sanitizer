@@ -1060,9 +1060,27 @@ function buildRecursionFrame(args) {
   const argFnPart = argFnIds.size > 0 ? Array.from(argFnIds).sort().join(',') : '';
   const capFnPart = capFnIds.size > 0 ? Array.from(capFnIds).sort().join(',') : '';
   const argFnKey = capFnPart ? (argFnPart + '|c:' + capFnPart) : argFnPart;
-  const recMemberKey = calleeFn.id + '|' + argFnKey;
+  let argBoolKey = '';
+  if (effArgsForCall && effArgsForCall.length > 0) {
+    const bParts = [];
+    const lim = calleeFn.params ? Math.min(effArgsForCall.length, calleeFn.params.length) : effArgsForCall.length;
+    for (let i = 0; i < lim; i++) {
+      if (isArgDeadForRec(i)) continue;
+      const av = effArgsForCall[i];
+      if (av && av.kind === D.V.CONCRETE && typeof av.value === 'boolean') {
+        bParts.push(i + '=' + (av.value ? '1' : '0'));
+      }
+    }
+    if (bParts.length > 0) argBoolKey = bParts.join(',');
+  }
+  const recMemberKey = argBoolKey
+    ? (calleeFn.id + '|' + argFnKey + '|b:' + argBoolKey)
+    : (calleeFn.id + '|' + argFnKey);
   const existingRecRoot = isRecursive
-    ? findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds)
+    ? findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds, argBoolKey, false)
+    : null;
+  const cutoffRecRoot = isRecursive
+    ? (existingRecRoot || findOutermostRecFixpointFrame(state.callStack, calleeFn.id, argFnIds, argFnKey, capFnIds, argBoolKey, true))
     : null;
   const enclosingSccHead = !existingRecRoot ? findEnclosingSccHead(state.callStack, recMemberKey) : null;
   const entryHeapSnap = (!isRecursive && state && state.heap) ? D.overlayFreeze(state.heap) : null;
@@ -1125,6 +1143,7 @@ function buildRecursionFrame(args) {
     argScalars,
     argFnIds,
     argFnKey,
+    argBoolKey,
     capFnIds,
     capScalarMap,
     hasFreshCapScalar,
@@ -1184,7 +1203,7 @@ function buildRecursionFrame(args) {
     });
   }
   if (recursionFrame.recFixpoint) recursionFrame.recFixpoint.headFrame = recursionFrame;
-  return { activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame };
+  return { activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame };
 }
 
 module.exports = { buildRecursionFrame };

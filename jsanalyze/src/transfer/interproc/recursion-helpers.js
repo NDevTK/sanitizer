@@ -296,17 +296,25 @@ function coalesceSplitsForCaller(splits, callerFn, destReg, preCallHeap, typeDB)
 // -> Pass 4 (TOP fallback). Every accepted summary is verified to satisfy
 // F(S) <= S across return values, parameter heap deltas, and reachable cells.
 
-function findOutermostRecFixpointFrame(callStack, funcId, argFnIds, argFnKey, capFnIds) {
+function findOutermostRecFixpointFrame(callStack, funcId, argFnIds, argFnKey, capFnIds, argBoolKey, allowBoolFallback) {
   if (!callStack || callStack.length === 0) return null;
   const wantKey = argFnKey != null ? argFnKey : '';
+  const wantBool = argBoolKey != null ? argBoolKey : '';
   const wantCapSize = capFnIds ? capFnIds.size : 0;
-  let supersetMatch = null;
+  let sameBoolSuperset = null;
+  let crossBoolExact = null;
+  let crossBoolSuperset = null;
   for (let i = 0; i < callStack.length; i++) {
     const f = callStack[i];
     if (!f || f.funcId !== funcId || !f.recFixpoint) continue;
     const fKey = f.argFnKey != null ? f.argFnKey : '';
-    if (fKey === wantKey) return f;
-    if (!supersetMatch) {
+    const sameBool = (f.argBoolKey || '') === wantBool;
+    if (fKey === wantKey) {
+      if (sameBool) return f;
+      if (!crossBoolExact) crossBoolExact = f;
+      continue;
+    }
+    if ((sameBool && !sameBoolSuperset) || (!sameBool && allowBoolFallback !== false && !crossBoolSuperset)) {
       const fCapSize = f.capFnIds ? f.capFnIds.size : 0;
       const capCovers = wantCapSize === 0
         ? (fCapSize === 0)
@@ -317,10 +325,15 @@ function findOutermostRecFixpointFrame(callStack, funcId, argFnIds, argFnKey, ca
       const argCovers = wantArgSize === 0
         ? (fArgSize === 0)
         : (fArgSize >= wantArgSize && Array.from(argFnIds).every(id => f.argFnIds.has(id)));
-      if (argCovers && (wantArgSize > 0 || wantCapSize > 0)) supersetMatch = f;
+      if (argCovers && (wantArgSize > 0 || wantCapSize > 0)) {
+        if (sameBool) sameBoolSuperset = f;
+        else crossBoolSuperset = f;
+      }
     }
   }
-  return supersetMatch;
+  if (sameBoolSuperset) return sameBoolSuperset;
+  if (allowBoolFallback === false) return null;
+  return crossBoolExact || crossBoolSuperset;
 }
 
 function resolveEffectiveHeadRf(rf) {
@@ -404,11 +417,12 @@ function findMutualRecHeadForCutoff(callStack, rootRecFrame) {
       continue;
     }
     const ancKey = anc.argFnKey != null ? anc.argFnKey : '';
+    const ancBool = anc.argBoolKey || '';
     for (let j = rootIdx + 1; j < callStack.length; j++) {
       const mid = callStack[j];
       if (!mid || mid.funcId !== anc.funcId) continue;
       const midKey = mid.argFnKey != null ? mid.argFnKey : '';
-      if (midKey === ancKey) {
+      if (midKey === ancKey && (mid.argBoolKey || '') === ancBool) {
         return ancHead;
       }
     }
@@ -507,6 +521,7 @@ function recFrameBaseSig(sf) {
     (sf.concreteArgsKey || '') + '|' +
     recFrameSlotCoverageSig(sf) + '|' +
     (sf.argFnKey || '') + '|' +
+    (sf.argBoolKey || '') + '|' +
     (Array.isArray(sf.argPrimArrRoles) ? sf.argPrimArrRoles.join(',') : '') + '|' +
     sortedSetSig(sf.argObjIds) + '|' +
     sortedSetSig(sf.argObjSites) + '|' +
@@ -545,6 +560,7 @@ function snapshotAncestorRecCutoffs(callStack) {
       rf,
       funcId: f.funcId,
       argFnKey: f.argFnKey || '',
+      argBoolKey: f.argBoolKey || '',
       count: rf.cutoffCount,
       obsCount: rf.obsCount || 0,
       hit: rf.cutoffHit,

@@ -243,7 +243,9 @@ function handleRecursionCutoff(args) {
   } else if (rootRecFrame && rootRecFrame.recFixpoint) {
     const mutualHead = findMutualRecHeadForCutoff(state.callStack, rootRecFrame);
     if (mutualHead && mutualHead !== rootRecFrame.recFixpoint) {
-      const rootMKey = rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '');
+      const rootMKey = rootRecFrame.argBoolKey
+        ? (rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || '') + '|b:' + rootRecFrame.argBoolKey)
+        : (rootRecFrame.funcId + '|' + (rootRecFrame.argFnKey || ''));
       rf = delegateSccMember(mutualHead, rootRecFrame.recFixpoint, rootMKey, ctx.typeDB);
       cutoffSummary = (rf && rf.sccSummaries) ? (rf.sccSummaries.get(rootMKey) || null) : null;
     } else {
