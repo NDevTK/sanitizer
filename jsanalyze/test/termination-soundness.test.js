@@ -1948,6 +1948,48 @@ const tests = [
       assert(tRoll.taintFlows.length >= 1, 'Unit 2 flow must be detected after rollover');
     },
   },
+  {
+    name: 'termination: variadic arguments deep-merge proves read-only source slot while preserving prototype pollution recall',
+    fn: async () => {
+      const code = `
+        function merge() {
+          var target = arguments[0];
+          var i = 1;
+          var deep = false;
+          if (typeof target === 'boolean') {
+            deep = target;
+            target = arguments[1] || {};
+            i = 2;
+          }
+          if (!target || typeof target !== 'object') target = {};
+          for (; i < arguments.length; i++) {
+            var src = arguments[i];
+            if (!src) continue;
+            for (var k in src) {
+              var prev = target[k];
+              var val = src[k];
+              if (target === val) continue;
+              if (deep && val && typeof val === 'object') {
+                var clone = prev && typeof prev === 'object' ? prev : (Array.isArray(val) ? [] : {});
+                target[k] = merge(deep, clone, val);
+              } else if (val !== undefined) {
+                target[k] = val;
+              }
+            }
+          }
+          return target;
+        }
+        var payload = JSON.parse(location.hash.slice(1));
+        merge(true, {}, payload);
+        document.getElementById('out').innerHTML = ({}).polluted;
+      `;
+      const t = await analyze(code, { z3: false, profile: true, budget: { timeoutMs: 12000 } });
+      assertEqual(t.partial, false, 'variadic arguments deep-merge must converge FULL');
+      assert(t.taintFlows.length >= 1, 'prototype pollution flow through variadic arguments deep-merge must be detected');
+      const arrNonCut = (t.stats.worklist.recNonCutoffReasons && t.stats.worklist.recNonCutoffReasons['freshSite:builtin:Array.prototype']) || 0;
+      assert(arrNonCut <= 5, 'read-only source slot must prevent spurious Array.prototype non-cutoffs; got ' + arrNonCut);
+    },
+  },
 ];
 
 module.exports = { tests };

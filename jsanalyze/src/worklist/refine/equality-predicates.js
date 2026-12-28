@@ -620,7 +620,9 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
             c = D.withSanitizedFor(c, v.sanitizedFor);
           }
           if (v._via && v._via.length > 0) c = D.withVia(c, v._via);
-          if (v._keySourceSym) c = Object.freeze(Object.assign({}, c, { _keySourceSym: v._keySourceSym }));
+          if (v._keySourceSym && litType === 'string' && c.labels && c.labels.size > 0) {
+            c = Object.freeze(Object.assign({}, c, { _keySourceSym: v._keySourceSym }));
+          }
           return c;
         };
         narrowStrictForVal = (val) => {

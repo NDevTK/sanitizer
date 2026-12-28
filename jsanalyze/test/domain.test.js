@@ -785,6 +785,37 @@ const tests = [
       assert(trace.taintFlows.length >= 1, 'taint through sync-first Object/Reflect and Proxy trap must reach innerHTML');
     },
   },
+  {
+    name: 'disjunct: one-sided _protoPath/_keySourceSym and strPattern collapse cleanly while invalid kinds drop metadata',
+    fn: () => {
+      const lbl = new Set(['argv']);
+      // Intervals and untainted non-string primitives never carry _protoPath or _keySourceSym.
+      const ivAll = D.interval(-Infinity, Infinity, true);
+      const ivPos = D.interval(0, Infinity, true);
+      const ivWithPp = D.withProtoPath(ivAll, ['__proto__']);
+      assert(!ivWithPp._protoPath, 'Interval must not carry _protoPath');
+      const ivMerged = D.disjunct([ivAll, ivPos]);
+      assertEqual(ivMerged.kind, 'interval');
+      assertEqual(ivMerged.lo, -Infinity);
+      assertEqual(ivMerged.hi, Infinity);
+
+      // Untyped Opaque(null) carrying _protoPath and _keySourceSym subsumes plain OneOf and strPattern String opaque.
+      const oNull = Object.freeze(Object.assign({}, D.opaque([1], null, null, lbl), {
+        _protoPath: Object.freeze(['__proto__']),
+        _keySourceSym: 'symArgv',
+      }));
+      const falsyOneOf = D.oneOf([false, 0, ''], null, null, lbl);
+      const patStr = Object.freeze(Object.assign({}, D.opaque([2], 'String', null, lbl), {
+        strPattern: Object.freeze({ exactLength: 1 }),
+      }));
+      const folded = D.disjunct([oNull, falsyOneOf, patStr]);
+      assertEqual(folded.kind, 'opaque', 'untyped Opaque(null) must subsume OneOf and strPattern opaque with one-sided metadata');
+      assertEqual(folded.typeName, null);
+      assertEqual(folded._keySourceSym, 'symArgv');
+      assertEqual(folded._protoPath && folded._protoPath[0], '__proto__');
+      assertEqual(folded.assumptionIds.join(','), '1,2');
+    },
+  },
 ];
 
 module.exports = { tests };

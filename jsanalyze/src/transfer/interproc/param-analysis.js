@@ -1056,7 +1056,7 @@ function calleeValMutatesArg(calleeVal, ak) {
 // to a mutating callee or unknown indirect call, and never stored/escaped/returned.
 function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effectiveArgs, _visited) {
   if (pi < 0 || !calleeFn || !calleeFn.cfg || !calleeFn.cfg.blocks ||
-      !Array.isArray(calleeFn.params) || pi >= calleeFn.params.length) {
+      !Array.isArray(calleeFn.params)) {
     return true;
   }
   if (typeof calleeFn.restParamIndex === 'number' && calleeFn.restParamIndex >= 0 &&
@@ -1069,6 +1069,98 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
   if (prevClosures && prevClosures.includes(closureVal || null)) return false;
   const nextVisited = new Map(visited);
   nextVisited.set(visitKey, prevClosures ? prevClosures.concat([closureVal || null]) : [closureVal || null]);
+
+  // Pre-scan for `OP.GET_ARGS` and constant integer/string definitions so
+  // variadic `arguments`-indexing functions (e.g. `extend`, `deep-extend`)
+  // can still prove read-only argument slots soundly when `arguments` itself
+  // never escapes or mutates.
+  const argsRegs = new Set();
+  const constVals = new Map();
+  for (const [, blk] of calleeFn.cfg.blocks) {
+    const instrs = blk.instructions || [];
+    for (let i = 0; i < instrs.length; i++) {
+      const ins = instrs[i];
+      if (ins.op === OP.GET_ARGS && ins.dest != null) {
+        argsRegs.add(ins.dest);
+      } else if (ins.op === OP.CONST && ins.dest != null) {
+        constVals.set(ins.dest, ins.value);
+      }
+    }
+  }
+  if (argsRegs.size === 0 && pi >= calleeFn.params.length) {
+    return false;
+  }
+  const aliasRegs = new Set();
+  if (pi < calleeFn.params.length && calleeFn.params[pi]) {
+    aliasRegs.add(calleeFn.params[pi]);
+  }
+  if (argsRegs.size > 0) {
+    let argPropChanged = true;
+    while (argPropChanged) {
+      argPropChanged = false;
+      for (const [, blk] of calleeFn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          if (ins.op === OP.PHI && ins.dest != null && Array.isArray(ins.incoming)) {
+            for (let j = 0; j < ins.incoming.length; j++) {
+              const iv = ins.incoming[j] && ins.incoming[j].value;
+              if (iv && argsRegs.has(iv) && !argsRegs.has(ins.dest)) {
+                argsRegs.add(ins.dest);
+                argPropChanged = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    const piStr = String(pi);
+    for (const [, blk] of calleeFn.cfg.blocks) {
+      const instrs = blk.instructions || [];
+      for (let i = 0; i < instrs.length; i++) {
+        const ins = instrs[i];
+        if (ins.op === OP.GET_ARGS) continue;
+        if (ins.op === OP.PHI) continue;
+        if (ins.op === OP.GET_PROP && argsRegs.has(ins.object)) {
+          if (ins.propName === 'length') continue;
+          if (typeof ins.propName === 'string' && /^(0|[1-9]\d*)$/.test(ins.propName)) {
+            if (ins.propName === piStr && ins.dest != null) aliasRegs.add(ins.dest);
+            continue;
+          }
+          return true;
+        }
+        if (ins.op === OP.GET_INDEX && argsRegs.has(ins.object)) {
+          if (argsRegs.has(ins.key)) return true;
+          if (constVals.has(ins.key)) {
+            const kv = constVals.get(ins.key);
+            if (kv === pi || kv === piStr) {
+              if (ins.dest != null) aliasRegs.add(ins.dest);
+            }
+            continue;
+          }
+          if (ins.dest != null) aliasRegs.add(ins.dest);
+          continue;
+        }
+        // Any other use of an `arguments` register (mutation, call, spread,
+        // alloc, capture, return, throw, unknown prop) is conservatively mutable.
+        if (argsRegs.has(ins.object) || argsRegs.has(ins.value) || argsRegs.has(ins.key) ||
+            argsRegs.has(ins.callee) || argsRegs.has(ins.thisArg) || argsRegs.has(ins.ctor) ||
+            argsRegs.has(ins.source) || argsRegs.has(ins.left) || argsRegs.has(ins.right) ||
+            argsRegs.has(ins.operand) || argsRegs.has(ins.restSource) ||
+            (Array.isArray(ins.args) && ins.args.some(a => argsRegs.has(a))) ||
+            (Array.isArray(ins.elements) && ins.elements.some(a => argsRegs.has(a))) ||
+            (Array.isArray(ins.captures) && ins.captures.some(c => c && (argsRegs.has(c.outerReg) || argsRegs.has(c.finalOuterReg)))) ||
+            (Array.isArray(ins.spreads) && ins.spreads.some(sp => (typeof sp === 'string' && argsRegs.has(sp)) || (sp && sp.reg && argsRegs.has(sp.reg)))) ||
+            (Array.isArray(ins.entries) && ins.entries.some(e => e && (argsRegs.has(e.valReg) || argsRegs.has(e.keyReg) || argsRegs.has(e.reg))))) {
+          return true;
+        }
+      }
+      const term = blk.terminator;
+      if (term && term.value != null && argsRegs.has(term.value)) return true;
+    }
+    if (aliasRegs.size === 0) return false;
+  }
 
   const eff = effectSummaryOf(ctx, calleeFn);
   const funcRegToId = new Map((eff && eff.staticFuncRegs) ? eff.staticFuncRegs : []);
@@ -1145,7 +1237,6 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
     }
   }
 
-  const aliasRegs = new Set([calleeFn.params[pi]]);
   let propChanged = true;
   while (propChanged) {
     propChanged = false;
@@ -1232,7 +1323,6 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
       const ins = instrs[i];
       switch (ins.op) {
         case OP.GET_ARGS:
-          return true;
         case OP.CONST:
         case OP.GET_GLOBAL:
         case OP.GET_THIS:

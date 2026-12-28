@@ -13,6 +13,8 @@ const {
   isPrimitiveTypeName,
   hasTypeInDB,
   allTypeNames,
+  canCarryProtoPath,
+  canCarryKeySourceSym,
 } = require('./product.js');
 const {
   BOTTOM_VALUE,
@@ -41,8 +43,8 @@ function preserveValueMeta(orig, narrowed) {
     out = withSanitizedFor(out, orig.sanitizedFor);
   }
   if (orig._via && orig._via.length > 0) out = withVia(out, orig._via);
-  if (orig._protoPath && orig._protoPath.length > 0) out = withProtoPath(out, orig._protoPath);
-  if (typeof orig._keySourceSym === 'string' && orig._keySourceSym.length > 0 && !out._keySourceSym) {
+  if (orig._protoPath && orig._protoPath.length > 0 && canCarryProtoPath(out)) out = withProtoPath(out, orig._protoPath);
+  if (typeof orig._keySourceSym === 'string' && orig._keySourceSym.length > 0 && !out._keySourceSym && canCarryKeySourceSym(out)) {
     out = Object.freeze(Object.assign({}, out, { _keySourceSym: orig._keySourceSym }));
   }
   return out;

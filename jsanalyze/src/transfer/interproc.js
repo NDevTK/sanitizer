@@ -718,7 +718,7 @@ function createInterproc(deps) {
     let isStackCutoff = false;
     if (isRecursive || anyStackSccMembers) {
       ({ activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
-        buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
+        buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
       // where receiver `this` did not satisfy well-founded decreasing or finite-table
@@ -950,7 +950,7 @@ function createInterproc(deps) {
     const ensureDeferredRecFrame = () => {
       if (!recursionFrame) {
         ({ enclosingSccHead, existingRecRoot, recMemberKey, recursionFrame } = buildRecursionFrame({
-          buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
+          buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
         }));
       }
       calleeInit = D.pushCallStack(calleeInit, recursionFrame);

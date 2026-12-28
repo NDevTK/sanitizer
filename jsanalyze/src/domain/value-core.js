@@ -21,6 +21,7 @@ const {
   isTruthyOpaqueValue,
   mergeVia,
   mergeProtoPath,
+  canCarryProtoPath,
 } = require('./product.js');
 
 // --- Shared sentinels -----------------------------------------------------
@@ -123,7 +124,7 @@ function collectTaintedVia(value) {
 // Attach `_via` only to tainted values and object/closure carriers so clean
 
 function withProtoPathSingle(v, paths) {
-  if (!v || v.kind === V.BOTTOM || !paths) return v;
+  if (!v || v.kind === V.BOTTOM || !paths || !canCarryProtoPath(v)) return v;
   const arr = Array.isArray(paths) ? paths : [paths];
   if (arr.length === 0) return v;
   const merged = mergeProtoPath(v._protoPath, arr);

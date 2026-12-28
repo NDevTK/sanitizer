@@ -45631,7 +45631,7 @@ const SEMANTIC_FACETS = Object.freeze({
     },
     leq() { return true; },
     attach(out, val) {
-      if (val && val.length > 0) {
+      if (val && val.length > 0 && canCarryProtoPath(out)) {
         if (out._protoPath === val) return false;
         out._protoPath = val;
         return true;
@@ -45660,7 +45660,7 @@ const SEMANTIC_FACETS = Object.freeze({
     },
     leq() { return true; },
     attach(out, val) {
-      if (typeof val === 'string' && val.length > 0) {
+      if (typeof val === 'string' && val.length > 0 && canCarryKeySourceSym(out)) {
         if (out._keySourceSym === val) return false;
         out._keySourceSym = val;
         return true;
@@ -45673,6 +45673,39 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 });
+
+function canCarryProtoPath(v) {
+  if (!v || !v.kind) return false;
+  const k = v.kind;
+  if (k === V.OBJECT || k === V.CLOSURE || k === V.BOUND_METHOD || k === V.TOP) return true;
+  if (k === V.OPAQUE) {
+    const tn = v.typeName;
+    return tn !== 'String' && tn !== 'Number' && tn !== 'Boolean' && tn !== 'BigInt' && tn !== 'Symbol';
+  }
+  return false;
+}
+
+function canCarryKeySourceSym(v) {
+  if (!v || !v.kind) return false;
+  const k = v.kind;
+  if (k === V.OBJECT || k === V.STR_PATTERN || k === V.TOP) return true;
+  if (k === V.OPAQUE) {
+    const tn = v.typeName;
+    if (!tn || tn === 'String' || tn === 'Object' || tn === 'Array') return true;
+    return !!(v.typeNames && (v.typeNames.has('String') || v.typeNames.has('Object') || v.typeNames.has('Array')));
+  }
+  if (k === V.CONCRETE) {
+    return typeof v.value === 'string' && !!(v.labels && v.labels.size > 0);
+  }
+  if (k === V.ONE_OF) {
+    if (!v.labels || v.labels.size === 0 || !Array.isArray(v.values)) return false;
+    for (let i = 0; i < v.values.length; i++) {
+      if (typeof v.values[i] === 'string') return true;
+    }
+    return false;
+  }
+  return false;
+}
 
 const VIA_STEP_KEY_CACHE = new WeakMap();
 const VIA_KEY_SET_CACHE = new WeakMap();
@@ -46110,6 +46143,8 @@ module.exports = {
   viaStepKey,
   mergeVia,
   mergeProtoPath,
+  canCarryProtoPath,
+  canCarryKeySourceSym,
   mergeProductFacets,
   productFacetsLeq,
   attachProductFacets,
@@ -50687,6 +50722,7 @@ const {
   isTruthyOpaqueValue,
   mergeVia,
   mergeProtoPath,
+  canCarryProtoPath,
 } = require('./product.js');
 
 // --- Shared sentinels -----------------------------------------------------
@@ -50789,7 +50825,7 @@ function collectTaintedVia(value) {
 // Attach `_via` only to tainted values and object/closure carriers so clean
 
 function withProtoPathSingle(v, paths) {
-  if (!v || v.kind === V.BOTTOM || !paths) return v;
+  if (!v || v.kind === V.BOTTOM || !paths || !canCarryProtoPath(v)) return v;
   const arr = Array.isArray(paths) ? paths : [paths];
   if (arr.length === 0) return v;
   const merged = mergeProtoPath(v._protoPath, arr);
@@ -52610,6 +52646,8 @@ const {
   isPrimitiveTypeName,
   hasTypeInDB,
   allTypeNames,
+  canCarryProtoPath,
+  canCarryKeySourceSym,
 } = require('./product.js');
 const {
   BOTTOM_VALUE,
@@ -52638,8 +52676,8 @@ function preserveValueMeta(orig, narrowed) {
     out = withSanitizedFor(out, orig.sanitizedFor);
   }
   if (orig._via && orig._via.length > 0) out = withVia(out, orig._via);
-  if (orig._protoPath && orig._protoPath.length > 0) out = withProtoPath(out, orig._protoPath);
-  if (typeof orig._keySourceSym === 'string' && orig._keySourceSym.length > 0 && !out._keySourceSym) {
+  if (orig._protoPath && orig._protoPath.length > 0 && canCarryProtoPath(out)) out = withProtoPath(out, orig._protoPath);
+  if (typeof orig._keySourceSym === 'string' && orig._keySourceSym.length > 0 && !out._keySourceSym && canCarryKeySourceSym(out)) {
     out = Object.freeze(Object.assign({}, out, { _keySourceSym: orig._keySourceSym }));
   }
   return out;
@@ -53197,6 +53235,8 @@ const {
   SEMANTIC_FACETS,
   mergeVia,
   mergeProtoPath,
+  canCarryProtoPath,
+  canCarryKeySourceSym,
   mergeProductFacets,
   attachProductFacets,
 } = require('./product.js');
@@ -53209,13 +53249,11 @@ function isPlainJsTypeNames(typeNames) {
   return true;
 }
 
-function sameProtoAndKeySym(a, b) {
-  if ((a._keySourceSym || null) !== (b._keySourceSym || null)) return false;
-  const pa = a._protoPath;
-  const pb = b._protoPath;
-  if (pa === pb) return true;
-  if (!pa || !pb || pa.length !== pb.length) return false;
-  for (let i = 0; i < pa.length; i++) if (pa[i] !== pb[i]) return false;
+function isCoercedOnlyProtoPath(pp) {
+  if (!pp || pp.length === 0) return false;
+  for (let i = 0; i < pp.length; i++) {
+    if (typeof pp[i] !== 'string' || !pp[i].endsWith(':coerced')) return false;
+  }
   return true;
 }
 const {
@@ -53916,7 +53954,9 @@ function sameLabelsAndSan(a, b) {
   const la = a.labels || EMPTY_LABELS;
   const lb = b.labels || EMPTY_LABELS;
   if (la !== lb && (la.size !== lb.size || !labelsLeq(la, lb))) return false;
-  if (!sameProtoAndKeySym(a, b)) return false;
+  const ka = a._keySourceSym;
+  const kb = b._keySourceSym;
+  if (ka && kb && ka !== kb) return false;
   return sanitizedForEqual(a.sanitizedFor, b.sanitizedFor);
 }
 
@@ -53933,18 +53973,54 @@ function absorbMeta(u, v) {
   const mv = (u._via === v._via) ? u._via : mergeVia(u._via, v._via);
   const uVia = (u._via && u._via.length > 0) ? u._via : null;
   const mVia = (mv && mv.length > 0) ? mv : null;
-  if (mp === u.provenance && (!mi || mi === u.assumptionIds) && mVia === uVia) return u;
-  const patch = {};
-  if (mp !== u.provenance) patch.provenance = mp;
-  if (mi && mi !== u.assumptionIds) patch.assumptionIds = mi;
-  if (mVia !== uVia && mVia) patch._via = mVia;
-  return Object.freeze(Object.assign({}, u, patch));
+  const uPp = (u._protoPath && u._protoPath.length > 0) ? u._protoPath : null;
+  let mPp = uPp;
+  let dropPp = false;
+  if (canCarryProtoPath(u)) {
+    const vPp = (v._protoPath && v._protoPath.length > 0) ? v._protoPath : null;
+    if (isCoercedOnlyProtoPath(uPp) && !vPp && canCarryProtoPath(v)) {
+      mPp = null;
+      dropPp = true;
+    } else if (vPp && vPp !== uPp) {
+      mPp = mergeProtoPath(uPp, vPp);
+    }
+  } else if (uPp) {
+    mPp = null;
+    dropPp = true;
+  }
+  const uKss = (typeof u._keySourceSym === 'string' && u._keySourceSym.length > 0) ? u._keySourceSym : null;
+  let mKss = uKss;
+  let dropKss = false;
+  if (canCarryKeySourceSym(u)) {
+    const vKss = (typeof v._keySourceSym === 'string' && v._keySourceSym.length > 0) ? v._keySourceSym : null;
+    if (vKss && vKss !== uKss) {
+      mKss = uKss ? null : vKss;
+      if (mKss === null && uKss) dropKss = true;
+    }
+  } else if (uKss) {
+    mKss = null;
+    dropKss = true;
+  }
+  if (mp === u.provenance && (!mi || mi === u.assumptionIds) && mVia === uVia &&
+      mPp === uPp && !dropPp && mKss === uKss && !dropKss) {
+    return u;
+  }
+  const copy = Object.assign({}, u);
+  if (mp !== u.provenance) copy.provenance = mp;
+  if (mi && mi !== u.assumptionIds) copy.assumptionIds = mi;
+  if (mVia !== uVia && mVia) copy._via = mVia;
+  if (dropPp) delete copy._protoPath;
+  else if (mPp !== uPp && mPp) copy._protoPath = mPp;
+  if (dropKss) delete copy._keySourceSym;
+  else if (mKss !== uKss && mKss) copy._keySourceSym = mKss;
+  return Object.freeze(copy);
 }
 
-function applyPureMeta(base, template, prov, ids, via) {
+function applyPureMeta(base, template, prov, ids, via, overrideKss) {
   const hasVia = !!(via && via.length > 0);
-  const hasPp = !!(template._protoPath && template._protoPath.length > 0);
-  const hasKss = !!template._keySourceSym;
+  const hasPp = !!(template._protoPath && template._protoPath.length > 0 && canCarryProtoPath(base));
+  const effKss = overrideKss !== undefined ? overrideKss : template._keySourceSym;
+  const hasKss = !!(typeof effKss === 'string' && effKss.length > 0 && canCarryKeySourceSym(base));
   const effFormula = effectiveFormula(template);
   const needPatch = !!(template.jsonDecoded || template.jsonOrProto || template.noStringProto ||
     (template.sanitizedFor && template.sanitizedFor.size > 0) ||
@@ -53958,7 +54034,7 @@ function applyPureMeta(base, template, prov, ids, via) {
   if (ids && ids.length > 0) patch.assumptionIds = normalizeAssumptionIds(ids);
   if (hasVia) patch._via = via;
   if (hasPp) patch._protoPath = template._protoPath;
-  if (hasKss) patch._keySourceSym = template._keySourceSym;
+  if (hasKss) patch._keySourceSym = effKss;
   if (effFormula) patch.formula = effFormula;
   return Object.freeze(Object.assign({}, base, patch));
 }
@@ -54534,6 +54610,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
   }
   const hasPureOpaque = (primOpqUntaintedMask | primOpqTaintedMask | untypedOpqTaintMask | arrayOpqTaintMask | plainTypedOpqTaintMask) !== 0;
   const hasPatAndPlainStr = (patStrTaintMask & plainStrTaintMask) !== 0;
+  const hasPatAndUntyped = (patStrTaintMask & untypedOpqTaintMask) !== 0;
+  const hasPatSubsumer = hasPatAndPlainStr || hasPatAndUntyped;
   const hasNotArrAndArr = (notArrayUntypedTaintMask & arrayOpqTaintMask) !== 0;
   const needSubsumption =
     oneOfCount > 0 ||
@@ -54542,7 +54620,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       ((ivTaintMask & 1) !== 0 && (((concUntaintedMask | primOpqUntaintedMask) & 2) !== 0 || (untypedOpqTaintMask & 1) !== 0)) ||
       ((ivTaintMask & 2) !== 0 && (((concTaintedMask | primOpqTaintedMask) & 2) !== 0 || (untypedOpqTaintMask & 2) !== 0))
     )) ||
-    hasPatAndPlainStr ||
+    hasPatSubsumer ||
     hasNotArrAndArr ||
     dupPrimOpqSameMask ||
     ((primOpqUntaintedMask & concUntaintedMask) !== 0) ||
@@ -54557,7 +54635,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     const notArrayUntypedIdx = hasNotArrAndArr ? [] : null;
     const constrainedOpaqueIdx = ((primOpqUntaintedMask | primOpqTaintedMask | patStrTaintMask) !== 0) ? [] : null;
     const plainStrIdx = hasPatAndPlainStr ? [] : null;
-    const patStrIdx = hasPatAndPlainStr ? [] : null;
+    const patStrIdx = hasPatSubsumer ? [] : null;
     for (let i = 0; i < unique.length; i++) {
       const u = unique[i];
       const uk = u.kind;
@@ -54566,9 +54644,12 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       } else if (uk === V.OPAQUE && !u.entityId && !u.domCell && !u.globalName &&
                  !u.boundCall && !u.innerType) {
         if (isPureSubsumableOpaque(u)) {
-          if (plainStrIdx && u.typeName === 'String') {
-            if (u.strPattern) patStrIdx.push(i);
-            else plainStrIdx.push(i);
+          if (u.typeName === 'String') {
+            if (u.strPattern) {
+              if (patStrIdx) patStrIdx.push(i);
+            } else if (plainStrIdx) {
+              plainStrIdx.push(i);
+            }
           }
           if (pureOpaqueIdx && !u.strPattern && !u.symbolName && isPlainJsTypeNames(u.typeNames)) {
             pureOpaqueIdx.push(i);
@@ -54609,19 +54690,40 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         }
       }
     }
-    if (plainStrIdx && plainStrIdx.length > 0 && patStrIdx.length > 0) {
+    if (patStrIdx && patStrIdx.length > 0) {
       for (let pi = 0; pi < patStrIdx.length; pi++) {
         const i = patStrIdx[pi];
         const v = unique[i];
-        for (let pj = 0; pj < plainStrIdx.length; pj++) {
-          const j = plainStrIdx[pj];
-          if (sameLabelsAndSan(unique[j], v) &&
-              SEMANTIC_FACETS.jsonDecoded.leq(v, unique[j]) &&
-              SEMANTIC_FACETS.jsonOrProto.leq(v, unique[j])) {
-            unique[j] = absorbMeta(unique[j], v);
-            dropped[i] = true;
-            anyChanged = true;
-            break;
+        let matched = false;
+        if (plainStrIdx && plainStrIdx.length > 0) {
+          for (let pj = 0; pj < plainStrIdx.length; pj++) {
+            const j = plainStrIdx[pj];
+            if (dropped[j]) continue;
+            if (sameLabelsAndSan(unique[j], v) &&
+                SEMANTIC_FACETS.jsonDecoded.leq(v, unique[j]) &&
+                SEMANTIC_FACETS.jsonOrProto.leq(v, unique[j])) {
+              unique[j] = absorbMeta(unique[j], v);
+              dropped[i] = true;
+              anyChanged = true;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched && hasPatAndUntyped && pureOpaqueIdx && pureOpaqueIdx.length > 0) {
+          for (let oj = 0; oj < pureOpaqueIdx.length; oj++) {
+            const j = pureOpaqueIdx[oj];
+            if (dropped[j]) continue;
+            const u = unique[j];
+            if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
+            if (sameLabelsAndSan(u, v) &&
+                SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
+                SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
+              unique[j] = absorbMeta(unique[j], v);
+              dropped[i] = true;
+              anyChanged = true;
+              break;
+            }
           }
         }
       }
@@ -54802,6 +54904,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           let prov = base.provenance;
           let ids = base.assumptionIds || null;
           let via = base._via || null;
+          let kss = (typeof base._keySourceSym === 'string' && base._keySourceSym.length > 0) ? base._keySourceSym : null;
+          let kssConflict = false;
           for (let k = 0; k < peers.length; k++) {
             const u = unique[peers[k]];
             if (u.kind === V.CONCRETE) vals.push(u.value);
@@ -54810,14 +54914,19 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
               prov = mergeProvenance({ provenance: prov }, u);
               ids = unionAssumptionIds({ assumptionIds: ids }, u);
               via = mergeVia(via, u._via);
+              const uKss = (typeof u._keySourceSym === 'string' && u._keySourceSym.length > 0) ? u._keySourceSym : null;
+              if (uKss && !kssConflict) {
+                if (kss === null) kss = uKss;
+                else if (kss !== uKss) { kss = null; kssConflict = true; }
+              }
               dropped[peers[k]] = true;
             }
           }
           const mergedType = mk === '*mixed*' ? null : mk;
           const oBase = oneOf(vals, mergedType, prov, base.labels);
           const mergedVal = (oBase.kind === V.ONE_OF && oBase.values.length === 1)
-            ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via)
-            : applyPureMeta(oBase, base, prov, ids, via);
+            ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via, kss)
+            : applyPureMeta(oBase, base, prov, ids, via, kss);
           unique[i] = mergedVal;
           alreadySorted = false;
           anyChanged = true;
@@ -55331,8 +55440,8 @@ function attachWidenKeyAndVia(val, a, b) {
   const mInB = SEMANTIC_FACETS.inBoundsOf.merge(a, b);
   const mInBN = SEMANTIC_FACETS.inBoundsNextOf.merge(a, b);
   const mVia = SEMANTIC_FACETS._via.merge(a, b);
-  const mProtoPath = SEMANTIC_FACETS._protoPath.merge(a, b);
-  const mKeySrc = SEMANTIC_FACETS._keySourceSym.merge(a, b);
+  const mProtoPath = canCarryProtoPath(val) ? SEMANTIC_FACETS._protoPath.merge(a, b) : null;
+  const mKeySrc = canCarryKeySourceSym(val) ? SEMANTIC_FACETS._keySourceSym.merge(a, b) : null;
   const mJd = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonDecoded.merge(a, b);
   const mJDepth = mJd ? SEMANTIC_FACETS.jsonDepth.merge(a, b) : null;
   const mJp = !mJd && val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonOrProto.merge(a, b);
@@ -96036,7 +96145,7 @@ function createInterproc(deps) {
     let isStackCutoff = false;
     if (isRecursive || anyStackSccMembers) {
       ({ activeForInKey, argObjIds, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
-        buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
+        buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
       // where receiver `this` did not satisfy well-founded decreasing or finite-table
@@ -96268,7 +96377,7 @@ function createInterproc(deps) {
     const ensureDeferredRecFrame = () => {
       if (!recursionFrame) {
         ({ enclosingSccHead, existingRecRoot, recMemberKey, recursionFrame } = buildRecursionFrame({
-          buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
+          buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
         }));
       }
       calleeInit = D.pushCallStack(calleeInit, recursionFrame);
@@ -143244,7 +143353,7 @@ function calleeValMutatesArg(calleeVal, ak) {
 // to a mutating callee or unknown indirect call, and never stored/escaped/returned.
 function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effectiveArgs, _visited) {
   if (pi < 0 || !calleeFn || !calleeFn.cfg || !calleeFn.cfg.blocks ||
-      !Array.isArray(calleeFn.params) || pi >= calleeFn.params.length) {
+      !Array.isArray(calleeFn.params)) {
     return true;
   }
   if (typeof calleeFn.restParamIndex === 'number' && calleeFn.restParamIndex >= 0 &&
@@ -143257,6 +143366,98 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
   if (prevClosures && prevClosures.includes(closureVal || null)) return false;
   const nextVisited = new Map(visited);
   nextVisited.set(visitKey, prevClosures ? prevClosures.concat([closureVal || null]) : [closureVal || null]);
+
+  // Pre-scan for `OP.GET_ARGS` and constant integer/string definitions so
+  // variadic `arguments`-indexing functions (e.g. `extend`, `deep-extend`)
+  // can still prove read-only argument slots soundly when `arguments` itself
+  // never escapes or mutates.
+  const argsRegs = new Set();
+  const constVals = new Map();
+  for (const [, blk] of calleeFn.cfg.blocks) {
+    const instrs = blk.instructions || [];
+    for (let i = 0; i < instrs.length; i++) {
+      const ins = instrs[i];
+      if (ins.op === OP.GET_ARGS && ins.dest != null) {
+        argsRegs.add(ins.dest);
+      } else if (ins.op === OP.CONST && ins.dest != null) {
+        constVals.set(ins.dest, ins.value);
+      }
+    }
+  }
+  if (argsRegs.size === 0 && pi >= calleeFn.params.length) {
+    return false;
+  }
+  const aliasRegs = new Set();
+  if (pi < calleeFn.params.length && calleeFn.params[pi]) {
+    aliasRegs.add(calleeFn.params[pi]);
+  }
+  if (argsRegs.size > 0) {
+    let argPropChanged = true;
+    while (argPropChanged) {
+      argPropChanged = false;
+      for (const [, blk] of calleeFn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          if (ins.op === OP.PHI && ins.dest != null && Array.isArray(ins.incoming)) {
+            for (let j = 0; j < ins.incoming.length; j++) {
+              const iv = ins.incoming[j] && ins.incoming[j].value;
+              if (iv && argsRegs.has(iv) && !argsRegs.has(ins.dest)) {
+                argsRegs.add(ins.dest);
+                argPropChanged = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    const piStr = String(pi);
+    for (const [, blk] of calleeFn.cfg.blocks) {
+      const instrs = blk.instructions || [];
+      for (let i = 0; i < instrs.length; i++) {
+        const ins = instrs[i];
+        if (ins.op === OP.GET_ARGS) continue;
+        if (ins.op === OP.PHI) continue;
+        if (ins.op === OP.GET_PROP && argsRegs.has(ins.object)) {
+          if (ins.propName === 'length') continue;
+          if (typeof ins.propName === 'string' && /^(0|[1-9]\d*)$/.test(ins.propName)) {
+            if (ins.propName === piStr && ins.dest != null) aliasRegs.add(ins.dest);
+            continue;
+          }
+          return true;
+        }
+        if (ins.op === OP.GET_INDEX && argsRegs.has(ins.object)) {
+          if (argsRegs.has(ins.key)) return true;
+          if (constVals.has(ins.key)) {
+            const kv = constVals.get(ins.key);
+            if (kv === pi || kv === piStr) {
+              if (ins.dest != null) aliasRegs.add(ins.dest);
+            }
+            continue;
+          }
+          if (ins.dest != null) aliasRegs.add(ins.dest);
+          continue;
+        }
+        // Any other use of an `arguments` register (mutation, call, spread,
+        // alloc, capture, return, throw, unknown prop) is conservatively mutable.
+        if (argsRegs.has(ins.object) || argsRegs.has(ins.value) || argsRegs.has(ins.key) ||
+            argsRegs.has(ins.callee) || argsRegs.has(ins.thisArg) || argsRegs.has(ins.ctor) ||
+            argsRegs.has(ins.source) || argsRegs.has(ins.left) || argsRegs.has(ins.right) ||
+            argsRegs.has(ins.operand) || argsRegs.has(ins.restSource) ||
+            (Array.isArray(ins.args) && ins.args.some(a => argsRegs.has(a))) ||
+            (Array.isArray(ins.elements) && ins.elements.some(a => argsRegs.has(a))) ||
+            (Array.isArray(ins.captures) && ins.captures.some(c => c && (argsRegs.has(c.outerReg) || argsRegs.has(c.finalOuterReg)))) ||
+            (Array.isArray(ins.spreads) && ins.spreads.some(sp => (typeof sp === 'string' && argsRegs.has(sp)) || (sp && sp.reg && argsRegs.has(sp.reg)))) ||
+            (Array.isArray(ins.entries) && ins.entries.some(e => e && (argsRegs.has(e.valReg) || argsRegs.has(e.keyReg) || argsRegs.has(e.reg))))) {
+          return true;
+        }
+      }
+      const term = blk.terminator;
+      if (term && term.value != null && argsRegs.has(term.value)) return true;
+    }
+    if (aliasRegs.size === 0) return false;
+  }
 
   const eff = effectSummaryOf(ctx, calleeFn);
   const funcRegToId = new Map((eff && eff.staticFuncRegs) ? eff.staticFuncRegs : []);
@@ -143333,7 +143534,6 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
     }
   }
 
-  const aliasRegs = new Set([calleeFn.params[pi]]);
   let propChanged = true;
   while (propChanged) {
     propChanged = false;
@@ -143420,7 +143620,6 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
       const ins = instrs[i];
       switch (ins.op) {
         case OP.GET_ARGS:
-          return true;
         case OP.CONST:
         case OP.GET_GLOBAL:
         case OP.GET_THIS:
@@ -148240,7 +148439,7 @@ const {
   findOutermostRecFixpointFrame,
 } = require('./recursion-helpers.js');
 const { createRecPassObs } = require('./rec-obs-widen.js');
-const { getRootFrameReachable } = require('./param-analysis.js');
+const { getRootFrameReachable, canParamBeMutatedAtCall } = require('./param-analysis.js');
 const { effectSummaryOf } = require('../effects.js');
 const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 
@@ -148422,7 +148621,7 @@ function computeNonRecArgIntrinsicIds(entryHeap, thisVal, liveArgs, capSlots) {
 }
 
 function buildRecursionFrame(args) {
-  const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
+  const { buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
   const recFpParts = precomputedRecFpParts || buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
   const recFp = recFpParts.full;
   const recParamsFp = recFpParts.noCaps;
@@ -148704,8 +148903,24 @@ function buildRecursionFrame(args) {
   const intrinsicAtFixpoint = (objId) => {
     if (!isRecursive || !state || !state.heap) return false;
     const cell = D.overlayGetRaw(state.heap, objId);
-    const cw = cell && cell.meta && (cell.meta.computedWrite || cell.meta.any);
+    const cw = cell && cell.meta && cell.meta.computedWrite;
     if (!cw || cw.kind === D.V.BOTTOM) return false;
+    const cwk = cell.meta.computedWriteKey;
+    if (cwk && cwk.kind !== D.V.BOTTOM) {
+      let keyCoversArbitrary = false;
+      const kVars = D.disjunctVariants(cwk);
+      for (let ki = 0; ki < kVars.length; ki++) {
+        const kv = kVars[ki];
+        if (!kv) continue;
+        if (kv.kind === D.V.TOP || (kv.kind === D.V.OPAQUE &&
+            (!kv.typeName || kv.typeName === 'String' || (kv.typeNames && kv.typeNames.has('String'))) &&
+            !kv.strPattern)) {
+          keyCoversArbitrary = true;
+          break;
+        }
+      }
+      if (!keyCoversArbitrary) return false;
+    }
     const info = getRecArgTaintInfo();
     if (!hasOpaqueArg && !info.hasOpaqueCap) return false;
     const needLabels = info.needLabels;
@@ -148731,7 +148946,7 @@ function buildRecursionFrame(args) {
         let sanCovered = !!(commonSan && commonSan.size >= vv.sanitizedFor.size);
         if (sanCovered) {
           for (const tk of vv.sanitizedFor) {
-            if (!tk.startsWith('!str:') || !commonSan.has(tk)) { sanCovered = false; break; }
+            if (!commonSan.has(tk)) { sanCovered = false; break; }
           }
         }
         if (!sanCovered) continue;
@@ -148803,6 +149018,15 @@ function buildRecursionFrame(args) {
       if (ctx.tamper.methodNames.has(mn)) { calleeReadOnlyOnInputs = false; break; }
     }
   }
+  const _slotReadOnlyCache = new Map();
+  const isSlotReadOnly = (slotIdx) => {
+    if (calleeReadOnlyOnInputs) return true;
+    if (typeof slotIdx !== 'number' || slotIdx < 0) return false;
+    if (_slotReadOnlyCache.has(slotIdx)) return _slotReadOnlyCache.get(slotIdx);
+    const ro = !canParamBeMutatedAtCall(ctx, state, calleeFn, calleeVariant || null, slotIdx, effArgsForCall);
+    _slotReadOnlyCache.set(slotIdx, ro);
+    return ro;
+  };
   const isCleanBuiltinCell = (objId) => {
     if (typeof objId !== 'string' || (!objId.startsWith('builtin:') && !objId.startsWith('dom:global:'))) return false;
     if (!state || !state.heap) return true;
@@ -148822,10 +149046,13 @@ function buildRecursionFrame(args) {
     return true;
   };
   const isUntypedOpaque = (u) => !!(u && (u.kind === D.V.TOP || (u.kind === D.V.OPAQUE && !u.typeName)));
-  const isSynthesizedProtoInDisj = (objId, hasOpaquePrim, hasUntypedOpq) => {
+  const isSynthesizedProtoInDisj = (objId, hasOpaquePrim, hasUntypedOpq, slotIdx) => {
     if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
-    if (calleeReadOnlyOnInputs && typeof objId === 'string' && objId.startsWith('builtin:') && isCleanBuiltinCell(objId)) {
-      return true;
+    if (typeof objId === 'string' && objId.startsWith('builtin:') && isCleanBuiltinCell(objId)) {
+      if (calleeReadOnlyOnInputs) return true;
+      if (hasOpaquePrim && objId !== 'builtin:Object.prototype' && isSlotReadOnly(slotIdx)) {
+        return true;
+      }
     }
     if (hasOpaquePrim && PRIM_WRAPPER_PROTOS.has(objId)) return true;
     if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
@@ -148866,7 +149093,7 @@ function buildRecursionFrame(args) {
       const bs = baseObjSite(v.objId);
       if (bs) {
         argObjSites.add(bs);
-        if (!isSynthesizedProtoInDisj(v.objId, false, false) &&
+        if (!isSynthesizedProtoInDisj(v.objId, false, false, slotIdx) &&
             !isSameFnAncestorThisField(v.objId) &&
             !isEmptyOrWidenedContainer(v.objId) && !isIntrinsicSiteAtFixpoint(v.objId)) nonEmptyArgObjSites.add(bs);
       }
@@ -148895,7 +149122,7 @@ function buildRecursionFrame(args) {
           const bs = baseObjSite(vv.objId);
           if (bs) {
             argObjSites.add(bs);
-            if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq) &&
+            if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq, slotIdx) &&
                 !isSameFnAncestorThisField(vv.objId) &&
                 !isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) {
               nonEmptyArgObjSites.add(bs);
@@ -148922,12 +149149,12 @@ function buildRecursionFrame(args) {
     argIntrinsicIds = new Set();
     const seenIntrinsicVals = new Map();
     const seenIntrinsicCells = new Set();
-    collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj) => {
+    collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj, slotIdx) => {
       if (!v) return;
       const pfx = prefix || '';
       if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
         if (v.objId.startsWith('builtin:')) {
-          if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj) && !intrinsicAtFixpoint(v.objId)) {
+          if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj, slotIdx) && !intrinsicAtFixpoint(v.objId)) {
             argIntrinsicIds.add(pfx + v.objId);
           }
           return;
@@ -148944,7 +149171,7 @@ function buildRecursionFrame(args) {
             const ck = pfx + '\0' + v.objId;
             if (!seenIntrinsicCells.has(ck)) {
               seenIntrinsicCells.add(ck);
-              collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj);
+              collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj, slotIdx);
             }
           }
         }
@@ -148972,12 +149199,13 @@ function buildRecursionFrame(args) {
           }
           if (cv) {
             const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
-            collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false);
+            collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false, -1);
           }
         }
       } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-        let seenSet = seenIntrinsicVals.get(pfx);
-        if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
+        const seenKey = pfx + '\0' + (slotIdx == null ? '' : slotIdx);
+        let seenSet = seenIntrinsicVals.get(seenKey);
+        if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(seenKey, seenSet); }
         if (seenSet.has(v)) return;
         seenSet.add(v);
         let hasOpq = !!inOpaqueDisj;
@@ -148994,14 +149222,14 @@ function buildRecursionFrame(args) {
           }
         }
         for (let vi = 0; vi < v.variants.length; vi++) {
-          collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto);
+          collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto, slotIdx);
         }
       }
     };
   }
   if (calleeUsesThis && thisValue) {
     collectArgIdentity(thisValue, -1);
-    if (collectIntrinsicIds) collectIntrinsicIds(thisValue, false, 1, '');
+    if (collectIntrinsicIds) collectIntrinsicIds(thisValue, false, 1, '', false, false, false, -1);
     else if (mayContributeIntrinsicId(thisValue)) lazyIntrinsicThis = thisValue;
   }
   if (effArgsForCall) {
@@ -149009,7 +149237,7 @@ function buildRecursionFrame(args) {
       if (isArgDeadForRec(ai)) continue;
       const av = effArgsForCall[ai];
       collectArgIdentity(av, ai);
-      if (collectIntrinsicIds) collectIntrinsicIds(av, false, 1, '');
+      if (collectIntrinsicIds) collectIntrinsicIds(av, false, 1, '', false, false, false, ai);
       else if (mayContributeIntrinsicId(av)) {
         if (!lazyIntrinsicArgs) lazyIntrinsicArgs = [];
         lazyIntrinsicArgs.push(av);
@@ -187733,7 +187961,9 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
             c = D.withSanitizedFor(c, v.sanitizedFor);
           }
           if (v._via && v._via.length > 0) c = D.withVia(c, v._via);
-          if (v._keySourceSym) c = Object.freeze(Object.assign({}, c, { _keySourceSym: v._keySourceSym }));
+          if (v._keySourceSym && litType === 'string' && c.labels && c.labels.size > 0) {
+            c = Object.freeze(Object.assign({}, c, { _keySourceSym: v._keySourceSym }));
+          }
           return c;
         };
         narrowStrictForVal = (val) => {

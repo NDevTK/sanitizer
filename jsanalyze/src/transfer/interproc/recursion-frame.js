@@ -11,7 +11,7 @@ const {
   findOutermostRecFixpointFrame,
 } = require('./recursion-helpers.js');
 const { createRecPassObs } = require('./rec-obs-widen.js');
-const { getRootFrameReachable } = require('./param-analysis.js');
+const { getRootFrameReachable, canParamBeMutatedAtCall } = require('./param-analysis.js');
 const { effectSummaryOf } = require('../effects.js');
 const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 
@@ -193,7 +193,7 @@ function computeNonRecArgIntrinsicIds(entryHeap, thisVal, liveArgs, capSlots) {
 }
 
 function buildRecursionFrame(args) {
-  const { buildArgsFingerprintParts, calleeFn, calleeInit, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
+  const { buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
   const recFpParts = precomputedRecFpParts || buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
   const recFp = recFpParts.full;
   const recParamsFp = recFpParts.noCaps;
@@ -475,8 +475,24 @@ function buildRecursionFrame(args) {
   const intrinsicAtFixpoint = (objId) => {
     if (!isRecursive || !state || !state.heap) return false;
     const cell = D.overlayGetRaw(state.heap, objId);
-    const cw = cell && cell.meta && (cell.meta.computedWrite || cell.meta.any);
+    const cw = cell && cell.meta && cell.meta.computedWrite;
     if (!cw || cw.kind === D.V.BOTTOM) return false;
+    const cwk = cell.meta.computedWriteKey;
+    if (cwk && cwk.kind !== D.V.BOTTOM) {
+      let keyCoversArbitrary = false;
+      const kVars = D.disjunctVariants(cwk);
+      for (let ki = 0; ki < kVars.length; ki++) {
+        const kv = kVars[ki];
+        if (!kv) continue;
+        if (kv.kind === D.V.TOP || (kv.kind === D.V.OPAQUE &&
+            (!kv.typeName || kv.typeName === 'String' || (kv.typeNames && kv.typeNames.has('String'))) &&
+            !kv.strPattern)) {
+          keyCoversArbitrary = true;
+          break;
+        }
+      }
+      if (!keyCoversArbitrary) return false;
+    }
     const info = getRecArgTaintInfo();
     if (!hasOpaqueArg && !info.hasOpaqueCap) return false;
     const needLabels = info.needLabels;
@@ -502,7 +518,7 @@ function buildRecursionFrame(args) {
         let sanCovered = !!(commonSan && commonSan.size >= vv.sanitizedFor.size);
         if (sanCovered) {
           for (const tk of vv.sanitizedFor) {
-            if (!tk.startsWith('!str:') || !commonSan.has(tk)) { sanCovered = false; break; }
+            if (!commonSan.has(tk)) { sanCovered = false; break; }
           }
         }
         if (!sanCovered) continue;
@@ -574,6 +590,15 @@ function buildRecursionFrame(args) {
       if (ctx.tamper.methodNames.has(mn)) { calleeReadOnlyOnInputs = false; break; }
     }
   }
+  const _slotReadOnlyCache = new Map();
+  const isSlotReadOnly = (slotIdx) => {
+    if (calleeReadOnlyOnInputs) return true;
+    if (typeof slotIdx !== 'number' || slotIdx < 0) return false;
+    if (_slotReadOnlyCache.has(slotIdx)) return _slotReadOnlyCache.get(slotIdx);
+    const ro = !canParamBeMutatedAtCall(ctx, state, calleeFn, calleeVariant || null, slotIdx, effArgsForCall);
+    _slotReadOnlyCache.set(slotIdx, ro);
+    return ro;
+  };
   const isCleanBuiltinCell = (objId) => {
     if (typeof objId !== 'string' || (!objId.startsWith('builtin:') && !objId.startsWith('dom:global:'))) return false;
     if (!state || !state.heap) return true;
@@ -593,10 +618,13 @@ function buildRecursionFrame(args) {
     return true;
   };
   const isUntypedOpaque = (u) => !!(u && (u.kind === D.V.TOP || (u.kind === D.V.OPAQUE && !u.typeName)));
-  const isSynthesizedProtoInDisj = (objId, hasOpaquePrim, hasUntypedOpq) => {
+  const isSynthesizedProtoInDisj = (objId, hasOpaquePrim, hasUntypedOpq, slotIdx) => {
     if (!(activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg))) return false;
-    if (calleeReadOnlyOnInputs && typeof objId === 'string' && objId.startsWith('builtin:') && isCleanBuiltinCell(objId)) {
-      return true;
+    if (typeof objId === 'string' && objId.startsWith('builtin:') && isCleanBuiltinCell(objId)) {
+      if (calleeReadOnlyOnInputs) return true;
+      if (hasOpaquePrim && objId !== 'builtin:Object.prototype' && isSlotReadOnly(slotIdx)) {
+        return true;
+      }
     }
     if (hasOpaquePrim && PRIM_WRAPPER_PROTOS.has(objId)) return true;
     if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
@@ -637,7 +665,7 @@ function buildRecursionFrame(args) {
       const bs = baseObjSite(v.objId);
       if (bs) {
         argObjSites.add(bs);
-        if (!isSynthesizedProtoInDisj(v.objId, false, false) &&
+        if (!isSynthesizedProtoInDisj(v.objId, false, false, slotIdx) &&
             !isSameFnAncestorThisField(v.objId) &&
             !isEmptyOrWidenedContainer(v.objId) && !isIntrinsicSiteAtFixpoint(v.objId)) nonEmptyArgObjSites.add(bs);
       }
@@ -666,7 +694,7 @@ function buildRecursionFrame(args) {
           const bs = baseObjSite(vv.objId);
           if (bs) {
             argObjSites.add(bs);
-            if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq) &&
+            if (!isSynthesizedProtoInDisj(vv.objId, hasOpaquePrim, hasUntypedOpq, slotIdx) &&
                 !isSameFnAncestorThisField(vv.objId) &&
                 !isEmptyOrWidenedContainer(vv.objId) && !isIntrinsicSiteAtFixpoint(vv.objId)) {
               nonEmptyArgObjSites.add(bs);
@@ -693,12 +721,12 @@ function buildRecursionFrame(args) {
     argIntrinsicIds = new Set();
     const seenIntrinsicVals = new Map();
     const seenIntrinsicCells = new Set();
-    collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj) => {
+    collectIntrinsicIds = (v, allowClosureCell, closureDepth, prefix, inOpaqueDisj, inUntypedDisj, inObjProtoDisj, slotIdx) => {
       if (!v) return;
       const pfx = prefix || '';
       if (v.kind === D.V.OBJECT && typeof v.objId === 'string') {
         if (v.objId.startsWith('builtin:')) {
-          if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj) && !intrinsicAtFixpoint(v.objId)) {
+          if (!isSynthesizedProtoInDisj(v.objId, inOpaqueDisj, inUntypedDisj, slotIdx) && !intrinsicAtFixpoint(v.objId)) {
             argIntrinsicIds.add(pfx + v.objId);
           }
           return;
@@ -715,7 +743,7 @@ function buildRecursionFrame(args) {
             const ck = pfx + '\0' + v.objId;
             if (!seenIntrinsicCells.has(ck)) {
               seenIntrinsicCells.add(ck);
-              collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj);
+              collectIntrinsicIds(cell.fields.v, true, closureDepth, pfx, inOpaqueDisj, inUntypedDisj, inObjProtoDisj, slotIdx);
             }
           }
         }
@@ -743,12 +771,13 @@ function buildRecursionFrame(args) {
           }
           if (cv) {
             const slotTok = cap.slotKey ? ('cap[' + cap.slotKey + ']:') : ('cap[' + ci + ']:');
-            collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false);
+            collectIntrinsicIds(cv, true, closureDepth - 1, pfx + slotTok, false, false, false, -1);
           }
         }
       } else if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
-        let seenSet = seenIntrinsicVals.get(pfx);
-        if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(pfx, seenSet); }
+        const seenKey = pfx + '\0' + (slotIdx == null ? '' : slotIdx);
+        let seenSet = seenIntrinsicVals.get(seenKey);
+        if (!seenSet) { seenSet = new Set(); seenIntrinsicVals.set(seenKey, seenSet); }
         if (seenSet.has(v)) return;
         seenSet.add(v);
         let hasOpq = !!inOpaqueDisj;
@@ -765,14 +794,14 @@ function buildRecursionFrame(args) {
           }
         }
         for (let vi = 0; vi < v.variants.length; vi++) {
-          collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto);
+          collectIntrinsicIds(v.variants[vi], allowClosureCell, closureDepth, pfx, hasOpq, hasUnt, hasObjProto, slotIdx);
         }
       }
     };
   }
   if (calleeUsesThis && thisValue) {
     collectArgIdentity(thisValue, -1);
-    if (collectIntrinsicIds) collectIntrinsicIds(thisValue, false, 1, '');
+    if (collectIntrinsicIds) collectIntrinsicIds(thisValue, false, 1, '', false, false, false, -1);
     else if (mayContributeIntrinsicId(thisValue)) lazyIntrinsicThis = thisValue;
   }
   if (effArgsForCall) {
@@ -780,7 +809,7 @@ function buildRecursionFrame(args) {
       if (isArgDeadForRec(ai)) continue;
       const av = effArgsForCall[ai];
       collectArgIdentity(av, ai);
-      if (collectIntrinsicIds) collectIntrinsicIds(av, false, 1, '');
+      if (collectIntrinsicIds) collectIntrinsicIds(av, false, 1, '', false, false, false, ai);
       else if (mayContributeIntrinsicId(av)) {
         if (!lazyIntrinsicArgs) lazyIntrinsicArgs = [];
         lazyIntrinsicArgs.push(av);

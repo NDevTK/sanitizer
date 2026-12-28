@@ -39,6 +39,8 @@ const {
   SEMANTIC_FACETS,
   mergeVia,
   mergeProtoPath,
+  canCarryProtoPath,
+  canCarryKeySourceSym,
   mergeProductFacets,
   attachProductFacets,
 } = require('./product.js');
@@ -51,13 +53,11 @@ function isPlainJsTypeNames(typeNames) {
   return true;
 }
 
-function sameProtoAndKeySym(a, b) {
-  if ((a._keySourceSym || null) !== (b._keySourceSym || null)) return false;
-  const pa = a._protoPath;
-  const pb = b._protoPath;
-  if (pa === pb) return true;
-  if (!pa || !pb || pa.length !== pb.length) return false;
-  for (let i = 0; i < pa.length; i++) if (pa[i] !== pb[i]) return false;
+function isCoercedOnlyProtoPath(pp) {
+  if (!pp || pp.length === 0) return false;
+  for (let i = 0; i < pp.length; i++) {
+    if (typeof pp[i] !== 'string' || !pp[i].endsWith(':coerced')) return false;
+  }
   return true;
 }
 const {
@@ -758,7 +758,9 @@ function sameLabelsAndSan(a, b) {
   const la = a.labels || EMPTY_LABELS;
   const lb = b.labels || EMPTY_LABELS;
   if (la !== lb && (la.size !== lb.size || !labelsLeq(la, lb))) return false;
-  if (!sameProtoAndKeySym(a, b)) return false;
+  const ka = a._keySourceSym;
+  const kb = b._keySourceSym;
+  if (ka && kb && ka !== kb) return false;
   return sanitizedForEqual(a.sanitizedFor, b.sanitizedFor);
 }
 
@@ -775,18 +777,54 @@ function absorbMeta(u, v) {
   const mv = (u._via === v._via) ? u._via : mergeVia(u._via, v._via);
   const uVia = (u._via && u._via.length > 0) ? u._via : null;
   const mVia = (mv && mv.length > 0) ? mv : null;
-  if (mp === u.provenance && (!mi || mi === u.assumptionIds) && mVia === uVia) return u;
-  const patch = {};
-  if (mp !== u.provenance) patch.provenance = mp;
-  if (mi && mi !== u.assumptionIds) patch.assumptionIds = mi;
-  if (mVia !== uVia && mVia) patch._via = mVia;
-  return Object.freeze(Object.assign({}, u, patch));
+  const uPp = (u._protoPath && u._protoPath.length > 0) ? u._protoPath : null;
+  let mPp = uPp;
+  let dropPp = false;
+  if (canCarryProtoPath(u)) {
+    const vPp = (v._protoPath && v._protoPath.length > 0) ? v._protoPath : null;
+    if (isCoercedOnlyProtoPath(uPp) && !vPp && canCarryProtoPath(v)) {
+      mPp = null;
+      dropPp = true;
+    } else if (vPp && vPp !== uPp) {
+      mPp = mergeProtoPath(uPp, vPp);
+    }
+  } else if (uPp) {
+    mPp = null;
+    dropPp = true;
+  }
+  const uKss = (typeof u._keySourceSym === 'string' && u._keySourceSym.length > 0) ? u._keySourceSym : null;
+  let mKss = uKss;
+  let dropKss = false;
+  if (canCarryKeySourceSym(u)) {
+    const vKss = (typeof v._keySourceSym === 'string' && v._keySourceSym.length > 0) ? v._keySourceSym : null;
+    if (vKss && vKss !== uKss) {
+      mKss = uKss ? null : vKss;
+      if (mKss === null && uKss) dropKss = true;
+    }
+  } else if (uKss) {
+    mKss = null;
+    dropKss = true;
+  }
+  if (mp === u.provenance && (!mi || mi === u.assumptionIds) && mVia === uVia &&
+      mPp === uPp && !dropPp && mKss === uKss && !dropKss) {
+    return u;
+  }
+  const copy = Object.assign({}, u);
+  if (mp !== u.provenance) copy.provenance = mp;
+  if (mi && mi !== u.assumptionIds) copy.assumptionIds = mi;
+  if (mVia !== uVia && mVia) copy._via = mVia;
+  if (dropPp) delete copy._protoPath;
+  else if (mPp !== uPp && mPp) copy._protoPath = mPp;
+  if (dropKss) delete copy._keySourceSym;
+  else if (mKss !== uKss && mKss) copy._keySourceSym = mKss;
+  return Object.freeze(copy);
 }
 
-function applyPureMeta(base, template, prov, ids, via) {
+function applyPureMeta(base, template, prov, ids, via, overrideKss) {
   const hasVia = !!(via && via.length > 0);
-  const hasPp = !!(template._protoPath && template._protoPath.length > 0);
-  const hasKss = !!template._keySourceSym;
+  const hasPp = !!(template._protoPath && template._protoPath.length > 0 && canCarryProtoPath(base));
+  const effKss = overrideKss !== undefined ? overrideKss : template._keySourceSym;
+  const hasKss = !!(typeof effKss === 'string' && effKss.length > 0 && canCarryKeySourceSym(base));
   const effFormula = effectiveFormula(template);
   const needPatch = !!(template.jsonDecoded || template.jsonOrProto || template.noStringProto ||
     (template.sanitizedFor && template.sanitizedFor.size > 0) ||
@@ -800,7 +838,7 @@ function applyPureMeta(base, template, prov, ids, via) {
   if (ids && ids.length > 0) patch.assumptionIds = normalizeAssumptionIds(ids);
   if (hasVia) patch._via = via;
   if (hasPp) patch._protoPath = template._protoPath;
-  if (hasKss) patch._keySourceSym = template._keySourceSym;
+  if (hasKss) patch._keySourceSym = effKss;
   if (effFormula) patch.formula = effFormula;
   return Object.freeze(Object.assign({}, base, patch));
 }
@@ -1376,6 +1414,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
   }
   const hasPureOpaque = (primOpqUntaintedMask | primOpqTaintedMask | untypedOpqTaintMask | arrayOpqTaintMask | plainTypedOpqTaintMask) !== 0;
   const hasPatAndPlainStr = (patStrTaintMask & plainStrTaintMask) !== 0;
+  const hasPatAndUntyped = (patStrTaintMask & untypedOpqTaintMask) !== 0;
+  const hasPatSubsumer = hasPatAndPlainStr || hasPatAndUntyped;
   const hasNotArrAndArr = (notArrayUntypedTaintMask & arrayOpqTaintMask) !== 0;
   const needSubsumption =
     oneOfCount > 0 ||
@@ -1384,7 +1424,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       ((ivTaintMask & 1) !== 0 && (((concUntaintedMask | primOpqUntaintedMask) & 2) !== 0 || (untypedOpqTaintMask & 1) !== 0)) ||
       ((ivTaintMask & 2) !== 0 && (((concTaintedMask | primOpqTaintedMask) & 2) !== 0 || (untypedOpqTaintMask & 2) !== 0))
     )) ||
-    hasPatAndPlainStr ||
+    hasPatSubsumer ||
     hasNotArrAndArr ||
     dupPrimOpqSameMask ||
     ((primOpqUntaintedMask & concUntaintedMask) !== 0) ||
@@ -1399,7 +1439,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
     const notArrayUntypedIdx = hasNotArrAndArr ? [] : null;
     const constrainedOpaqueIdx = ((primOpqUntaintedMask | primOpqTaintedMask | patStrTaintMask) !== 0) ? [] : null;
     const plainStrIdx = hasPatAndPlainStr ? [] : null;
-    const patStrIdx = hasPatAndPlainStr ? [] : null;
+    const patStrIdx = hasPatSubsumer ? [] : null;
     for (let i = 0; i < unique.length; i++) {
       const u = unique[i];
       const uk = u.kind;
@@ -1408,9 +1448,12 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       } else if (uk === V.OPAQUE && !u.entityId && !u.domCell && !u.globalName &&
                  !u.boundCall && !u.innerType) {
         if (isPureSubsumableOpaque(u)) {
-          if (plainStrIdx && u.typeName === 'String') {
-            if (u.strPattern) patStrIdx.push(i);
-            else plainStrIdx.push(i);
+          if (u.typeName === 'String') {
+            if (u.strPattern) {
+              if (patStrIdx) patStrIdx.push(i);
+            } else if (plainStrIdx) {
+              plainStrIdx.push(i);
+            }
           }
           if (pureOpaqueIdx && !u.strPattern && !u.symbolName && isPlainJsTypeNames(u.typeNames)) {
             pureOpaqueIdx.push(i);
@@ -1451,19 +1494,40 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
         }
       }
     }
-    if (plainStrIdx && plainStrIdx.length > 0 && patStrIdx.length > 0) {
+    if (patStrIdx && patStrIdx.length > 0) {
       for (let pi = 0; pi < patStrIdx.length; pi++) {
         const i = patStrIdx[pi];
         const v = unique[i];
-        for (let pj = 0; pj < plainStrIdx.length; pj++) {
-          const j = plainStrIdx[pj];
-          if (sameLabelsAndSan(unique[j], v) &&
-              SEMANTIC_FACETS.jsonDecoded.leq(v, unique[j]) &&
-              SEMANTIC_FACETS.jsonOrProto.leq(v, unique[j])) {
-            unique[j] = absorbMeta(unique[j], v);
-            dropped[i] = true;
-            anyChanged = true;
-            break;
+        let matched = false;
+        if (plainStrIdx && plainStrIdx.length > 0) {
+          for (let pj = 0; pj < plainStrIdx.length; pj++) {
+            const j = plainStrIdx[pj];
+            if (dropped[j]) continue;
+            if (sameLabelsAndSan(unique[j], v) &&
+                SEMANTIC_FACETS.jsonDecoded.leq(v, unique[j]) &&
+                SEMANTIC_FACETS.jsonOrProto.leq(v, unique[j])) {
+              unique[j] = absorbMeta(unique[j], v);
+              dropped[i] = true;
+              anyChanged = true;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched && hasPatAndUntyped && pureOpaqueIdx && pureOpaqueIdx.length > 0) {
+          for (let oj = 0; oj < pureOpaqueIdx.length; oj++) {
+            const j = pureOpaqueIdx[oj];
+            if (dropped[j]) continue;
+            const u = unique[j];
+            if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
+            if (sameLabelsAndSan(u, v) &&
+                SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
+                SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
+              unique[j] = absorbMeta(unique[j], v);
+              dropped[i] = true;
+              anyChanged = true;
+              break;
+            }
           }
         }
       }
@@ -1644,6 +1708,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           let prov = base.provenance;
           let ids = base.assumptionIds || null;
           let via = base._via || null;
+          let kss = (typeof base._keySourceSym === 'string' && base._keySourceSym.length > 0) ? base._keySourceSym : null;
+          let kssConflict = false;
           for (let k = 0; k < peers.length; k++) {
             const u = unique[peers[k]];
             if (u.kind === V.CONCRETE) vals.push(u.value);
@@ -1652,14 +1718,19 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
               prov = mergeProvenance({ provenance: prov }, u);
               ids = unionAssumptionIds({ assumptionIds: ids }, u);
               via = mergeVia(via, u._via);
+              const uKss = (typeof u._keySourceSym === 'string' && u._keySourceSym.length > 0) ? u._keySourceSym : null;
+              if (uKss && !kssConflict) {
+                if (kss === null) kss = uKss;
+                else if (kss !== uKss) { kss = null; kssConflict = true; }
+              }
               dropped[peers[k]] = true;
             }
           }
           const mergedType = mk === '*mixed*' ? null : mk;
           const oBase = oneOf(vals, mergedType, prov, base.labels);
           const mergedVal = (oBase.kind === V.ONE_OF && oBase.values.length === 1)
-            ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via)
-            : applyPureMeta(oBase, base, prov, ids, via);
+            ? applyPureMeta(concrete(oBase.values[0], inferTypeName(oBase.values[0]), prov, base.labels), base, prov, ids, via, kss)
+            : applyPureMeta(oBase, base, prov, ids, via, kss);
           unique[i] = mergedVal;
           alreadySorted = false;
           anyChanged = true;
@@ -2173,8 +2244,8 @@ function attachWidenKeyAndVia(val, a, b) {
   const mInB = SEMANTIC_FACETS.inBoundsOf.merge(a, b);
   const mInBN = SEMANTIC_FACETS.inBoundsNextOf.merge(a, b);
   const mVia = SEMANTIC_FACETS._via.merge(a, b);
-  const mProtoPath = SEMANTIC_FACETS._protoPath.merge(a, b);
-  const mKeySrc = SEMANTIC_FACETS._keySourceSym.merge(a, b);
+  const mProtoPath = canCarryProtoPath(val) ? SEMANTIC_FACETS._protoPath.merge(a, b) : null;
+  const mKeySrc = canCarryKeySourceSym(val) ? SEMANTIC_FACETS._keySourceSym.merge(a, b) : null;
   const mJd = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonDecoded.merge(a, b);
   const mJDepth = mJd ? SEMANTIC_FACETS.jsonDepth.merge(a, b) : null;
   const mJp = !mJd && val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonOrProto.merge(a, b);

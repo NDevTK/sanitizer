@@ -2801,7 +2801,7 @@ const SEMANTIC_FACETS = Object.freeze({
     },
     leq() { return true; },
     attach(out, val) {
-      if (val && val.length > 0) {
+      if (val && val.length > 0 && canCarryProtoPath(out)) {
         if (out._protoPath === val) return false;
         out._protoPath = val;
         return true;
@@ -2830,7 +2830,7 @@ const SEMANTIC_FACETS = Object.freeze({
     },
     leq() { return true; },
     attach(out, val) {
-      if (typeof val === 'string' && val.length > 0) {
+      if (typeof val === 'string' && val.length > 0 && canCarryKeySourceSym(out)) {
         if (out._keySourceSym === val) return false;
         out._keySourceSym = val;
         return true;
@@ -2843,6 +2843,39 @@ const SEMANTIC_FACETS = Object.freeze({
     },
   }),
 });
+
+function canCarryProtoPath(v) {
+  if (!v || !v.kind) return false;
+  const k = v.kind;
+  if (k === V.OBJECT || k === V.CLOSURE || k === V.BOUND_METHOD || k === V.TOP) return true;
+  if (k === V.OPAQUE) {
+    const tn = v.typeName;
+    return tn !== 'String' && tn !== 'Number' && tn !== 'Boolean' && tn !== 'BigInt' && tn !== 'Symbol';
+  }
+  return false;
+}
+
+function canCarryKeySourceSym(v) {
+  if (!v || !v.kind) return false;
+  const k = v.kind;
+  if (k === V.OBJECT || k === V.STR_PATTERN || k === V.TOP) return true;
+  if (k === V.OPAQUE) {
+    const tn = v.typeName;
+    if (!tn || tn === 'String' || tn === 'Object' || tn === 'Array') return true;
+    return !!(v.typeNames && (v.typeNames.has('String') || v.typeNames.has('Object') || v.typeNames.has('Array')));
+  }
+  if (k === V.CONCRETE) {
+    return typeof v.value === 'string' && !!(v.labels && v.labels.size > 0);
+  }
+  if (k === V.ONE_OF) {
+    if (!v.labels || v.labels.size === 0 || !Array.isArray(v.values)) return false;
+    for (let i = 0; i < v.values.length; i++) {
+      if (typeof v.values[i] === 'string') return true;
+    }
+    return false;
+  }
+  return false;
+}
 
 const VIA_STEP_KEY_CACHE = new WeakMap();
 const VIA_KEY_SET_CACHE = new WeakMap();
@@ -3280,6 +3313,8 @@ module.exports = {
   viaStepKey,
   mergeVia,
   mergeProtoPath,
+  canCarryProtoPath,
+  canCarryKeySourceSym,
   mergeProductFacets,
   productFacetsLeq,
   attachProductFacets,
