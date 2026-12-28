@@ -236,10 +236,10 @@ function analyzeScopes(ast) {
     const cached = SCOPE_INFO_CACHE.get(ast);
     if (cached) return cached;
   }
-  const parents = new WeakMap();
-  const scopeOfNode = new WeakMap();
-  const resolved = new WeakMap();
-  const declIds = new WeakSet();
+  const parentMap = new Map();
+  const scopeOfNode = new Map();
+  const resolved = new Map();
+  const declIds = new Set();
   const allNames = new Set();
   const unresolved = new Map();
   const bindings = [];
@@ -283,8 +283,8 @@ function analyzeScopes(ast) {
   const stack = [root];
   const pendingIds = [];
   let withDepth = 0;
-  traverse(ast, (node, parent, key, index) => {
-    parents.set(node, { parent, key, index });
+  traverse(ast, (node, parent, key) => {
+    parentMap.set(node, parent);
     const t = node.type;
     if (t === 'Identifier') {
       allNames.add(node.name);
@@ -439,11 +439,45 @@ function analyzeScopes(ast) {
     return null;
   }
 
+  let linkCache = null;
+  function linkOf(node) {
+    if (!parentMap.has(node)) return null;
+    if (linkCache) {
+      const hit = linkCache.get(node);
+      if (hit !== undefined) return hit;
+    }
+    const p = parentMap.get(node);
+    let res;
+    if (!p) {
+      res = { parent: null, key: null, index: -1 };
+    } else {
+      let foundKey = null;
+      let foundIdx = -1;
+      let keys = ESTREE_CHILD_KEYS[p.type];
+      if (keys === undefined) keys = childKeys(p);
+      // Reverse key scan matches traverse's last-visited-key semantics (e.g.
+      // shorthand `{ x }` where `p.key === p.value === node` resolves to `'value'`).
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const k = keys[ki];
+        const ch = p[k];
+        if (ch === node) { foundKey = k; foundIdx = -1; break; }
+        if (Array.isArray(ch)) {
+          const idx = ch.indexOf(node);
+          if (idx !== -1) { foundKey = k; foundIdx = idx; break; }
+        }
+      }
+      res = { parent: p, key: foundKey, index: foundIdx };
+    }
+    if (!linkCache) linkCache = new Map();
+    linkCache.set(node, res);
+    return res;
+  }
+
   function isWriteTarget(node) {
     // Climb through destructuring shapes to the assignment that owns them.
     let cur = node;
     for (;;) {
-      const link = parents.get(cur);
+      const link = linkOf(cur);
       if (!link || !link.parent) return null;
       const p = link.parent;
       if (p.type === 'AssignmentExpression' && link.key === 'left') {
@@ -511,8 +545,7 @@ function analyzeScopes(ast) {
   }
 
   function parentOf(node) {
-    const l = parents.get(node);
-    return l ? l.parent : null;
+    return parentMap.get(node) || null;
   }
   function enclosingFunction(node) {
     for (let p = parentOf(node); p; p = parentOf(p)) {
@@ -539,7 +572,7 @@ function analyzeScopes(ast) {
     resolve: (idNode) => (resolved.has(idNode) ? resolved.get(idNode) : undefined),
     isResolved: (idNode) => resolved.has(idNode),
     lookupFrom: (node, name) => lookup(scopeAt(node), name),
-    link: (node) => parents.get(node) || null,
+    link: linkOf,
     parentOf,
     enclosingFunction,
     scopeAt,

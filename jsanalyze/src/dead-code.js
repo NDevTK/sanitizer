@@ -91,7 +91,20 @@ function computeUnitNodeCounts(tree, points) {
   const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
   if (rootLo >= rootHi) return nodeCounts;
 
-  const claimed = new Uint8Array(points.length);
+  const nPts = points.length;
+  const nextUnclaimed = new Int32Array(nPts + 1);
+  for (let i = 0; i <= nPts; i++) nextUnclaimed[i] = i;
+  const findNext = (idx) => {
+    let r = idx;
+    while (nextUnclaimed[r] !== r) r = nextUnclaimed[r];
+    let c = idx;
+    while (c !== r) {
+      const nxt = nextUnclaimed[c];
+      nextUnclaimed[c] = r;
+      c = nxt;
+    }
+    return r;
+  };
   const dfsNode = [tree];
   const dfsParentFrame = [-1];
   const dfsStop = [1];
@@ -113,11 +126,10 @@ function computeUnitNodeCounts(tree, points) {
       if (node !== tree) {
         let totR = dfsReach[sp];
         let totU = dfsUnreach[sp];
-        for (let pi = lo; pi < hi; pi++) {
-          if (claimed[pi]) continue;
-          claimed[pi] = 1;
+        for (let pi = findNext(lo); pi < hi; pi = findNext(pi)) {
           if (points[pi].reachable) totR++;
           else totU++;
+          nextUnclaimed[pi] = pi + 1;
         }
         if (totR > 0 || totU > 0) {
           if (stop === 1 || STATEMENT_TYPES.has(node.type)) {
@@ -280,11 +292,8 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
   const deadFnBindings = new Set();
   const isInsideCovered = (node) => {
     if (coveredNodeSet.size === 0) return false;
-    for (let cur = node; cur; ) {
+    for (let cur = node; cur; cur = scopeInfo.parentOf(cur)) {
       if (coveredNodeSet.has(cur)) return true;
-      const link = scopeInfo.link(cur);
-      if (!link || !link.parent) break;
-      cur = link.parent;
     }
     return false;
   };
@@ -364,7 +373,7 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
               stSp++;
             }
           }
-          if (node.test) {
+          if (node.test && !LEAF_EXPR_TYPES.has(node.test.type)) {
             stNode[stSp] = node.test;
             stParent[stSp] = node;
             stSp++;
@@ -406,9 +415,9 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
             node.body && isDeadNode(node.body)) {
           pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
           coveredNodeSet.add(node.body);
-          if (node.init) { stNode[stSp] = node.init; stParent[stSp] = node; stSp++; }
-          if (node.test) { stNode[stSp] = node.test; stParent[stSp] = node; stSp++; }
-          if (node.right) { stNode[stSp] = node.right; stParent[stSp] = node; stSp++; }
+          if (node.init && !LEAF_EXPR_TYPES.has(node.init.type)) { stNode[stSp] = node.init; stParent[stSp] = node; stSp++; }
+          if (node.test && !LEAF_EXPR_TYPES.has(node.test.type)) { stNode[stSp] = node.test; stParent[stSp] = node; stSp++; }
+          if (node.right && !LEAF_EXPR_TYPES.has(node.right.type)) { stNode[stSp] = node.right; stParent[stSp] = node; stSp++; }
           continue;
         }
       }
@@ -438,13 +447,13 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
             const c = child[ci];
-            if (c && typeof c === 'object' && typeof c.type === 'string') {
+            if (c && typeof c === 'object' && typeof c.type === 'string' && !LEAF_EXPR_TYPES.has(c.type)) {
               stNode[stSp] = c;
               stParent[stSp] = node;
               stSp++;
             }
           }
-        } else if (typeof child.type === 'string') {
+        } else if (typeof child.type === 'string' && !LEAF_EXPR_TYPES.has(child.type)) {
           stNode[stSp] = child;
           stParent[stSp] = node;
           stSp++;

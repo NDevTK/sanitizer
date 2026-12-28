@@ -44,6 +44,16 @@ const { leq } = require('./value-order.js');
 const { join } = require('./value.js');
 const { joinDynIdx, dynIdxLeq, concreteKeyDynEntrySatisfied, sameDynIdxKeys } = require('./dyn-idx.js');
 const { joinDenseRel, denseRelLeq, prevElemSpecialMask } = require('./dense-rel.js');
+
+// DOM element fields whose distinct concrete/optional values must never be
+// merged across branches on `cel:` cells (tag/link identity, CSP URLs, style,
+// form/DOM-clobbering properties).
+const CEL_IDENTITY_OR_URL_FIELDS = new Set([
+  'tagName', 'nodeName', 'localName', 'type', 'rel', 'as',
+  'href', 'src', 'action', 'formAction', 'srcdoc', 'srcset', 'poster',
+  'data', 'integrity', 'nonce', 'crossOrigin', 'sandbox', 'target', 'style',
+  'value', 'name', 'id',
+]);
 const {
   EMPTY_THROWS,
   collectTopConjunctsAst,
@@ -1733,15 +1743,55 @@ function tryMergeVariantStates(existing, incoming, opts) {
         const fa = ca.fields || EMPTY_FROZEN_OBJ_MAP;
         const fb = cb.fields || EMPTY_FROZEN_OBJ_MAP;
         if (isTrackedCelCell) {
-          if (maybeAbsentDiff || !valueMapEquivalentForMerge(fa, fb)) return failOrDeadCell(k, ca, cb);
+          let labelsOk = true;
+          let noConcreteDiff = true;
+          let anyDiff = maybeAbsentDiff;
           if (!metaEquiv) {
             const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, false, false);
             if (!miRes) return failOrDeadCell(k, ca, cb);
-            if (miRes.anyDiff) {
-              if ((totalDiffs >= 1 || !samePath) && !miRes.labelsOk) return failOrDeadCell(k, ca, cb);
-              const allowAnyPath = !!(miRes.labelsOk && miRes.noConcreteDiff);
-              if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: miRes.labelsOk, noCtrlDiff: true, allowCompPath: miRes.labelsOk, allowAnyPath })) return failOrDeadCell(k, ca, cb);
+            if (miRes.anyDiff) anyDiff = true;
+            if (!miRes.labelsOk) labelsOk = false;
+            if (!miRes.noConcreteDiff) noConcreteDiff = false;
+          }
+          if (fa !== fb) {
+            const checkCelField = (f, hasA, hasB) => {
+              const va = hasA ? (fa[f] || bottom()) : bottom();
+              const vb = hasB ? (fb[f] || bottom()) : bottom();
+              if (hasA && hasB && va === vb) return true;
+              if (hasA && hasB && valueEquivalentForMerge(va, vb)) return true;
+              if (CEL_IDENTITY_OR_URL_FIELDS.has(f)) return false;
+              if (ctrlProps && ctrlProps.has(f)) return false;
+              if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
+              if (hasClosureRec(va) || hasClosureRec(vb)) return false;
+              if ((va && va.strPattern) || (vb && vb.strPattern)) return false;
+              if ((f === 'textContent' || f === 'innerText' || f === 'innerHTML' || f === 'outerHTML') &&
+                  ((va && va.labels && va.labels.size > 0) || (vb && vb.labels && vb.labels.size > 0))) {
+                return false;
+              }
+              if (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+                  !(samePath && (leq(va, vb) || leq(vb, va))) &&
+                  !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) {
+                return false;
+              }
+              if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+                labelsOk = false;
+              }
+              if (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) noConcreteDiff = false;
+              anyDiff = true;
+              return true;
+            };
+            for (const f in fa) {
+              if (!checkCelField(f, true, Object.prototype.hasOwnProperty.call(fb, f))) return failOrDeadCell(k, ca, cb);
             }
+            for (const f in fb) {
+              if (Object.prototype.hasOwnProperty.call(fa, f)) continue;
+              if (!checkCelField(f, false, true)) return failOrDeadCell(k, ca, cb);
+            }
+          }
+          if (anyDiff) {
+            if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDeadCell(k, ca, cb);
+            const allowAnyPath = !!(labelsOk && noConcreteDiff);
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff: true, allowCompPath: labelsOk, allowAnyPath })) return failOrDeadCell(k, ca, cb);
           }
           return true;
         }

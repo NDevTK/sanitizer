@@ -505,11 +505,18 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return matched && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
+    const cacheOneOf = a.values.length >= 4 && b.values.length >= 4;
+    if (cacheOneOf) {
+      const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
+      if (cached !== undefined) return cached;
+    }
+    let ok = true;
     if (a.values !== b.values) {
       const avs = a.values;
       const bvs = b.values;
-      if (avs.length > bvs.length) return false;
-      if (a.typeName === 'string' && b.typeName === 'string' &&
+      if (avs.length > bvs.length) {
+        ok = false;
+      } else if (a.typeName === 'string' && b.typeName === 'string' &&
           (avs.length === 0 || typeof avs[0] === 'string') &&
           (bvs.length === 0 || typeof bvs[0] === 'string')) {
         let ia = 0;
@@ -521,28 +528,30 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
           const sb = bvs[ib];
           if (sa === sb) { ia++; ib++; }
           else if (sb < sa) { ib++; }
-          else return false;
+          else { ok = false; break; }
         }
-        if (ia < al) return false;
+        if (ia < al) ok = false;
       } else if (bvs.length <= 8) {
         for (let i = 0; i < avs.length; i++) {
-          if (!_oneOfHasValue(b, avs[i])) return false;
+          if (!_oneOfHasValue(b, avs[i])) { ok = false; break; }
         }
       } else {
         const bLookup = _getOneOfLookup(b);
         if (bLookup.allStrings && a.typeName === 'string') {
           const bset = bLookup.set;
           for (let i = 0; i < avs.length; i++) {
-            if (!bset.has(avs[i])) return false;
+            if (!bset.has(avs[i])) { ok = false; break; }
           }
         } else {
           for (let i = 0; i < avs.length; i++) {
-            if (!_oneOfHasValue(b, avs[i])) return false;
+            if (!_oneOfHasValue(b, avs[i])) { ok = false; break; }
           }
         }
       }
     }
-    return sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
+    if (ok) ok = sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
+    if (cacheOneOf) _leqCacheSet(db, ignoreAssumptions, a, b, ok);
+    return ok;
   }
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     if (b.isInt !== false && a.isInt === false) return false;
@@ -680,6 +689,21 @@ function equals(a, b) {
         a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
         a.implicitProtoKey === b.implicitProtoKey && a.valId === b.valId) {
       return true;
+    }
+  } else if (ak === V.ONE_OF && bk === V.ONE_OF) {
+    if (a.values.length !== b.values.length) return false;
+    if (a.values === b.values && a.labels === b.labels && a.sanitizedFor === b.sanitizedFor &&
+        !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+        !a.execMatchPrefix && !b.execMatchPrefix && !a.ownKeyOf && !b.ownKeyOf &&
+        !a.forInOf && !b.forInOf && !a.keyFresh && !b.keyFresh) {
+      return true;
+    }
+  } else if (ak === V.OPAQUE && bk === V.OPAQUE) {
+    if ((a.valId || null) !== (b.valId || null) ||
+        (a.domCell || null) !== (b.domCell || null) ||
+        (a.entityId || null) !== (b.entityId || null) ||
+        (a.globalName || null) !== (b.globalName || null)) {
+      return false;
     }
   } else if (ak === V.CLOSURE && bk === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;

@@ -862,10 +862,10 @@ function analyzeScopes(ast) {
     const cached = SCOPE_INFO_CACHE.get(ast);
     if (cached) return cached;
   }
-  const parents = new WeakMap();
-  const scopeOfNode = new WeakMap();
-  const resolved = new WeakMap();
-  const declIds = new WeakSet();
+  const parentMap = new Map();
+  const scopeOfNode = new Map();
+  const resolved = new Map();
+  const declIds = new Set();
   const allNames = new Set();
   const unresolved = new Map();
   const bindings = [];
@@ -909,8 +909,8 @@ function analyzeScopes(ast) {
   const stack = [root];
   const pendingIds = [];
   let withDepth = 0;
-  traverse(ast, (node, parent, key, index) => {
-    parents.set(node, { parent, key, index });
+  traverse(ast, (node, parent, key) => {
+    parentMap.set(node, parent);
     const t = node.type;
     if (t === 'Identifier') {
       allNames.add(node.name);
@@ -1065,11 +1065,45 @@ function analyzeScopes(ast) {
     return null;
   }
 
+  let linkCache = null;
+  function linkOf(node) {
+    if (!parentMap.has(node)) return null;
+    if (linkCache) {
+      const hit = linkCache.get(node);
+      if (hit !== undefined) return hit;
+    }
+    const p = parentMap.get(node);
+    let res;
+    if (!p) {
+      res = { parent: null, key: null, index: -1 };
+    } else {
+      let foundKey = null;
+      let foundIdx = -1;
+      let keys = ESTREE_CHILD_KEYS[p.type];
+      if (keys === undefined) keys = childKeys(p);
+      // Reverse key scan matches traverse's last-visited-key semantics (e.g.
+      // shorthand `{ x }` where `p.key === p.value === node` resolves to `'value'`).
+      for (let ki = keys.length - 1; ki >= 0; ki--) {
+        const k = keys[ki];
+        const ch = p[k];
+        if (ch === node) { foundKey = k; foundIdx = -1; break; }
+        if (Array.isArray(ch)) {
+          const idx = ch.indexOf(node);
+          if (idx !== -1) { foundKey = k; foundIdx = idx; break; }
+        }
+      }
+      res = { parent: p, key: foundKey, index: foundIdx };
+    }
+    if (!linkCache) linkCache = new Map();
+    linkCache.set(node, res);
+    return res;
+  }
+
   function isWriteTarget(node) {
     // Climb through destructuring shapes to the assignment that owns them.
     let cur = node;
     for (;;) {
-      const link = parents.get(cur);
+      const link = linkOf(cur);
       if (!link || !link.parent) return null;
       const p = link.parent;
       if (p.type === 'AssignmentExpression' && link.key === 'left') {
@@ -1137,8 +1171,7 @@ function analyzeScopes(ast) {
   }
 
   function parentOf(node) {
-    const l = parents.get(node);
-    return l ? l.parent : null;
+    return parentMap.get(node) || null;
   }
   function enclosingFunction(node) {
     for (let p = parentOf(node); p; p = parentOf(p)) {
@@ -1165,7 +1198,7 @@ function analyzeScopes(ast) {
     resolve: (idNode) => (resolved.has(idNode) ? resolved.get(idNode) : undefined),
     isResolved: (idNode) => resolved.has(idNode),
     lookupFrom: (node, name) => lookup(scopeAt(node), name),
-    link: (node) => parents.get(node) || null,
+    link: linkOf,
     parentOf,
     enclosingFunction,
     scopeAt,
@@ -3648,7 +3681,20 @@ function computeUnitNodeCounts(tree, points) {
   const rootHi = upperBoundPoint(points, rootLo, points.length, tree.loc.end.line, tree.loc.end.column);
   if (rootLo >= rootHi) return nodeCounts;
 
-  const claimed = new Uint8Array(points.length);
+  const nPts = points.length;
+  const nextUnclaimed = new Int32Array(nPts + 1);
+  for (let i = 0; i <= nPts; i++) nextUnclaimed[i] = i;
+  const findNext = (idx) => {
+    let r = idx;
+    while (nextUnclaimed[r] !== r) r = nextUnclaimed[r];
+    let c = idx;
+    while (c !== r) {
+      const nxt = nextUnclaimed[c];
+      nextUnclaimed[c] = r;
+      c = nxt;
+    }
+    return r;
+  };
   const dfsNode = [tree];
   const dfsParentFrame = [-1];
   const dfsStop = [1];
@@ -3670,11 +3716,10 @@ function computeUnitNodeCounts(tree, points) {
       if (node !== tree) {
         let totR = dfsReach[sp];
         let totU = dfsUnreach[sp];
-        for (let pi = lo; pi < hi; pi++) {
-          if (claimed[pi]) continue;
-          claimed[pi] = 1;
+        for (let pi = findNext(lo); pi < hi; pi = findNext(pi)) {
           if (points[pi].reachable) totR++;
           else totU++;
+          nextUnclaimed[pi] = pi + 1;
         }
         if (totR > 0 || totU > 0) {
           if (stop === 1 || STATEMENT_TYPES.has(node.type)) {
@@ -3837,11 +3882,8 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
   const deadFnBindings = new Set();
   const isInsideCovered = (node) => {
     if (coveredNodeSet.size === 0) return false;
-    for (let cur = node; cur; ) {
+    for (let cur = node; cur; cur = scopeInfo.parentOf(cur)) {
       if (coveredNodeSet.has(cur)) return true;
-      const link = scopeInfo.link(cur);
-      if (!link || !link.parent) break;
-      cur = link.parent;
     }
     return false;
   };
@@ -3921,7 +3963,7 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
               stSp++;
             }
           }
-          if (node.test) {
+          if (node.test && !LEAF_EXPR_TYPES.has(node.test.type)) {
             stNode[stSp] = node.test;
             stParent[stSp] = node;
             stSp++;
@@ -3963,9 +4005,9 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
             node.body && isDeadNode(node.body)) {
           pushFinding('unreachable-branch', null, 'loop body is never executed', reachConfidence, reachBlockingIds, node.body);
           coveredNodeSet.add(node.body);
-          if (node.init) { stNode[stSp] = node.init; stParent[stSp] = node; stSp++; }
-          if (node.test) { stNode[stSp] = node.test; stParent[stSp] = node; stSp++; }
-          if (node.right) { stNode[stSp] = node.right; stParent[stSp] = node; stSp++; }
+          if (node.init && !LEAF_EXPR_TYPES.has(node.init.type)) { stNode[stSp] = node.init; stParent[stSp] = node; stSp++; }
+          if (node.test && !LEAF_EXPR_TYPES.has(node.test.type)) { stNode[stSp] = node.test; stParent[stSp] = node; stSp++; }
+          if (node.right && !LEAF_EXPR_TYPES.has(node.right.type)) { stNode[stSp] = node.right; stParent[stSp] = node; stSp++; }
           continue;
         }
       }
@@ -3995,13 +4037,13 @@ function analyzeUnit(unit, reachIndex, soundness, opts, trace) {
         if (Array.isArray(child)) {
           for (let ci = child.length - 1; ci >= 0; ci--) {
             const c = child[ci];
-            if (c && typeof c === 'object' && typeof c.type === 'string') {
+            if (c && typeof c === 'object' && typeof c.type === 'string' && !LEAF_EXPR_TYPES.has(c.type)) {
               stNode[stSp] = c;
               stParent[stSp] = node;
               stSp++;
             }
           }
-        } else if (typeof child.type === 'string') {
+        } else if (typeof child.type === 'string' && !LEAF_EXPR_TYPES.has(child.type)) {
           stNode[stSp] = child;
           stParent[stSp] = node;
           stSp++;
@@ -21923,10 +21965,38 @@ function factsFromCharSet(charSet) {
   return closeAtom(charSetTokens(charSet));
 }
 
+// Precomputed ASCII bitmask for CHAR_TOKENS (bits 0..9) + WS_CHARS (bit 10).
+const CHAR_MASK_TBL = (() => {
+  const tbl = new Uint16Array(128);
+  for (let i = 0; i < CHAR_TOKENS.length; i++) {
+    const cc = CHAR_TOKENS[i].charCodeAt(0);
+    if (cc < 128) tbl[cc] |= (1 << i);
+  }
+  const wsBit = 1 << CHAR_TOKENS.length;
+  for (let i = 0; i < WS_CHARS.length; i++) {
+    const cc = WS_CHARS.charCodeAt(i);
+    if (cc < 128) tbl[cc] |= wsBit;
+  }
+  return tbl;
+})();
+const BS_MASK_BIT = 1 << CHAR_TOKENS.indexOf('\\');
+const SQUOT_MASK_BIT = 1 << CHAR_TOKENS.indexOf("'");
+const DQUOT_MASK_BIT = 1 << CHAR_TOKENS.indexOf('"');
+const WS_MASK_BIT = 1 << CHAR_TOKENS.length;
+const ALL_CHAR_WS_MASK = (1 << (CHAR_TOKENS.length + 1)) - 1;
+const _factsFromLiteralsArrMemo = new WeakMap();
+const _concreteValFactsMemo = new WeakMap();
+const _oneOfStrFactsMemo = new WeakMap();
+
 // Facts for an atom known to equal one of `literals` (finite allowlist,
 // equality refinement, literal regex alternation).
 function factsFromLiterals(literals) {
   if (!Array.isArray(literals) || literals.length === 0) return null;
+  const isFrozenArr = Object.isFrozen(literals);
+  if (isFrozenArr) {
+    const hit = _factsFromLiteralsArrMemo.get(literals);
+    if (hit !== undefined) return hit;
+  }
   const tokens = new Set();
   let allNum = true;
   let allIdentWs = true;
@@ -21938,40 +22008,71 @@ function factsFromLiterals(literals) {
   let allShellSafe = true;
   let allCssSafe = true;
   let allAscii = true;
-  let present = '';
-  let ws = false;
+  let seenMask = 0;
+  let hasUrlB = false;
   const states = new Set();
   for (let i = 0; i < literals.length; i++) {
     const v = literals[i];
-    const s = String(v);
-    for (let k = 0; k < s.length; k++) {
-      const ch = s[k];
-      if (CHAR_TOKENS.indexOf(ch) !== -1 && present.indexOf(ch) === -1) present += ch;
-      if (WS_CHARS.indexOf(ch) !== -1) ws = true;
+    const s = typeof v === 'string' ? v : String(v);
+    const needJsEsc = allJsBsEven || allJsSquotEsc || allJsDquotEsc;
+    let strMask = 0;
+    if (seenMask !== ALL_CHAR_WS_MASK || needJsEsc) {
+      for (let k = 0; k < s.length; k++) {
+        const cc = s.charCodeAt(k);
+        if (cc < 128) {
+          const b = CHAR_MASK_TBL[cc];
+          if (b) {
+            strMask |= b;
+            seenMask |= b;
+            if (!needJsEsc && seenMask === ALL_CHAR_WS_MASK) break;
+          }
+        }
+      }
     }
-    if (!(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean' && !/^\d+$/.test(s)) {
+    if (allNum && !(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean' && !/^\d+$/.test(s)) {
       allNum = false;
     }
-    if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
-    if (!JS_IDENT_RE.test(s)) allJsIdent = false;
-    if (allJsBsEven && !strHasJsBsEven(s)) allJsBsEven = false;
-    if (allJsSquotEsc && !strHasJsQuoteEsc(s, "'")) allJsSquotEsc = false;
-    if (allJsDquotEsc && !strHasJsQuoteEsc(s, '"')) allJsDquotEsc = false;
-    const trimmed = s.trim();
-    if (/[\/\\:\0]|\.\./.test(s) ||
-        (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
-        (trimmed.length > 0 && (trimmed[0] === '.' || trimmed[trimmed.length - 1] === '.'))) {
-      allPathSeg = false;
+    if (allIdentWs && !/^[\w$\s]*$/.test(s)) allIdentWs = false;
+    if (allJsIdent && !JS_IDENT_RE.test(s)) allJsIdent = false;
+    if (needJsEsc) {
+      if ((strMask & BS_MASK_BIT) !== 0) {
+        if (allJsBsEven && !strHasJsBsEven(s)) allJsBsEven = false;
+        if (allJsSquotEsc && !strHasJsQuoteEsc(s, "'")) allJsSquotEsc = false;
+        if (allJsDquotEsc && !strHasJsQuoteEsc(s, '"')) allJsDquotEsc = false;
+      } else {
+        if (allJsSquotEsc && (strMask & SQUOT_MASK_BIT) !== 0) allJsSquotEsc = false;
+        if (allJsDquotEsc && (strMask & DQUOT_MASK_BIT) !== 0) allJsDquotEsc = false;
+      }
     }
-    if (!/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
-    if (!CSS_SAFE_VALUE_RE.test(s)) allCssSafe = false;
-    if (!urlPrefixIsAscii(s)) allAscii = false;
-    states.add(urlRun('0', s));
+    if (allPathSeg) {
+      if (/[\/\\:\0]|\.\./.test(s) || (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.'))) {
+        allPathSeg = false;
+      } else if (s.length > 0) {
+        const trimmed = s.trim();
+        if (trimmed.length > 0 && (trimmed[0] === '.' || trimmed[trimmed.length - 1] === '.')) {
+          allPathSeg = false;
+        }
+      }
+    }
+    if (allShellSafe && !/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
+    if (allCssSafe && !CSS_SAFE_VALUE_RE.test(s)) allCssSafe = false;
+    if (allAscii && !urlPrefixIsAscii(s)) allAscii = false;
+    if (!hasUrlB) {
+      const st = urlRun('0', s);
+      states.add(st);
+      if (st === 'B') hasUrlB = true;
+    }
+    if (seenMask === ALL_CHAR_WS_MASK && hasUrlB &&
+        !allNum && !allIdentWs && !allJsIdent && !allJsBsEven &&
+        !allJsSquotEsc && !allJsDquotEsc && !allPathSeg &&
+        !allShellSafe && !allCssSafe && !allAscii) {
+      break;
+    }
   }
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
-    if (present.indexOf(CHAR_TOKENS[i]) === -1) tokens.add(charToken(CHAR_TOKENS[i]));
+    if ((seenMask & (1 << i)) === 0) tokens.add(charToken(CHAR_TOKENS[i]));
   }
-  if (!ws) tokens.add(T_WS);
+  if ((seenMask & WS_MASK_BIT) === 0) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allJsIdent) tokens.add(T_JS_IDENT);
@@ -21982,7 +22083,25 @@ function factsFromLiterals(literals) {
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allCssSafe) tokens.add(T_CSS_SAFE);
   if (allAscii) tokens.add(U_ASCII);
-  return closeAtomWithUrlStates(tokens, states);
+  const res = closeAtomWithUrlStates(tokens, states);
+  if (isFrozenArr) _factsFromLiteralsArrMemo.set(literals, res);
+  return res;
+}
+
+function factsOfConcreteStringVal(v) {
+  let hit = _concreteValFactsMemo.get(v);
+  if (hit !== undefined) return hit;
+  hit = factsFromLiterals([String(v.value)]);
+  _concreteValFactsMemo.set(v, hit);
+  return hit;
+}
+
+function factsOfStringifiedOneOfVal(v) {
+  let hit = _oneOfStrFactsMemo.get(v);
+  if (hit !== undefined) return hit;
+  hit = factsFromLiterals(v.values.map(x => String(x)));
+  _oneOfStrFactsMemo.set(v, hit);
+  return hit;
 }
 
 // Collapse the set of URL states a WHOLE string can end in into one
@@ -22310,7 +22429,7 @@ function factsOfValue(v) {
   if (isInertScalar(v)) return NUM_ATOM;
   const stored = storedFacts(v.sanitizedFor);
   if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-    return mergeLiteralFactsWithStored(factsFromLiterals([v.value]), stored);
+    return mergeLiteralFactsWithStored(factsOfConcreteStringVal(v), stored);
   }
   if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
       v.values.every(x => typeof x === 'string')) {
@@ -23737,10 +23856,10 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
         }
       }
     } else if (v.kind === D.V.CONCRETE && (typeof v.value !== 'object' || v.value === null) && typeof v.value !== 'symbol') {
-      vc = factsFromLiterals([String(v.value)]);
+      vc = factsOfConcreteStringVal(v);
     } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
         v.values.every(x => (typeof x !== 'object' || x === null) && typeof x !== 'symbol')) {
-      vc = factsFromLiterals(v.values.map(x => String(x)));
+      vc = factsOfStringifiedOneOfVal(v);
     } else if (isInertScalar(v)) {
       vc = NUM_ATOM;
     } else {
@@ -23822,7 +23941,7 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
 // `wholeMask`), returning null for unknown untainted values.
 function wholeContentFactsOfUntainted(db, v) {
   if (!v || v.kind === D.V.BOTTOM) return null;
-  if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return factsFromLiterals([v.value]);
+  if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return factsOfConcreteStringVal(v);
   if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
       v.values.every(x => typeof x === 'string')) {
     return factsFromLiterals(v.values);
@@ -41854,19 +41973,38 @@ function valueEquivalentForMerge(a, b) {
   return true;
 }
 
+const _valMapEquivCache = new WeakMap();
+const _valMapEquivAsmCache = new WeakMap();
+
 function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
   if (ma === mb) return true;
   if (!ma && !mb) return true;
+  const cacheable = !!(ma && mb && Object.isFrozen(ma) && Object.isFrozen(mb));
+  const rootCache = checkAssumptions ? _valMapEquivAsmCache : _valMapEquivCache;
+  if (cacheable) {
+    const byB = rootCache.get(ma);
+    if (byB) {
+      const hit = byB.get(mb);
+      if (hit !== undefined) return hit;
+    }
+  }
   const ka = ma ? Object.keys(ma) : [];
   const kb = mb ? Object.keys(mb) : [];
-  if (ka.length !== kb.length) return false;
-  for (let i = 0; i < ka.length; i++) {
-    const k = ka[i];
-    if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
-    if (!valueEquivalentForMerge(ma[k], mb[k])) return false;
-    if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) return false;
+  let ok = ka.length === kb.length;
+  if (ok) {
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) { ok = false; break; }
+      if (!valueEquivalentForMerge(ma[k], mb[k])) { ok = false; break; }
+      if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) { ok = false; break; }
+    }
   }
-  return true;
+  if (cacheable) {
+    let byB = rootCache.get(ma);
+    if (!byB) { byB = new WeakMap(); rootCache.set(ma, byB); }
+    byB.set(mb, ok);
+  }
+  return ok;
 }
 
 const AUX_META_DOM_SUBTREE = 1;
@@ -48060,6 +48198,16 @@ const { leq } = require('./value-order.js');
 const { join } = require('./value.js');
 const { joinDynIdx, dynIdxLeq, concreteKeyDynEntrySatisfied, sameDynIdxKeys } = require('./dyn-idx.js');
 const { joinDenseRel, denseRelLeq, prevElemSpecialMask } = require('./dense-rel.js');
+
+// DOM element fields whose distinct concrete/optional values must never be
+// merged across branches on `cel:` cells (tag/link identity, CSP URLs, style,
+// form/DOM-clobbering properties).
+const CEL_IDENTITY_OR_URL_FIELDS = new Set([
+  'tagName', 'nodeName', 'localName', 'type', 'rel', 'as',
+  'href', 'src', 'action', 'formAction', 'srcdoc', 'srcset', 'poster',
+  'data', 'integrity', 'nonce', 'crossOrigin', 'sandbox', 'target', 'style',
+  'value', 'name', 'id',
+]);
 const {
   EMPTY_THROWS,
   collectTopConjunctsAst,
@@ -49749,15 +49897,55 @@ function tryMergeVariantStates(existing, incoming, opts) {
         const fa = ca.fields || EMPTY_FROZEN_OBJ_MAP;
         const fb = cb.fields || EMPTY_FROZEN_OBJ_MAP;
         if (isTrackedCelCell) {
-          if (maybeAbsentDiff || !valueMapEquivalentForMerge(fa, fb)) return failOrDeadCell(k, ca, cb);
+          let labelsOk = true;
+          let noConcreteDiff = true;
+          let anyDiff = maybeAbsentDiff;
           if (!metaEquiv) {
             const miRes = inspectMergeableMeta(ca.meta, cb.meta, false, false, false);
             if (!miRes) return failOrDeadCell(k, ca, cb);
-            if (miRes.anyDiff) {
-              if ((totalDiffs >= 1 || !samePath) && !miRes.labelsOk) return failOrDeadCell(k, ca, cb);
-              const allowAnyPath = !!(miRes.labelsOk && miRes.noConcreteDiff);
-              if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk: miRes.labelsOk, noCtrlDiff: true, allowCompPath: miRes.labelsOk, allowAnyPath })) return failOrDeadCell(k, ca, cb);
+            if (miRes.anyDiff) anyDiff = true;
+            if (!miRes.labelsOk) labelsOk = false;
+            if (!miRes.noConcreteDiff) noConcreteDiff = false;
+          }
+          if (fa !== fb) {
+            const checkCelField = (f, hasA, hasB) => {
+              const va = hasA ? (fa[f] || bottom()) : bottom();
+              const vb = hasB ? (fb[f] || bottom()) : bottom();
+              if (hasA && hasB && va === vb) return true;
+              if (hasA && hasB && valueEquivalentForMerge(va, vb)) return true;
+              if (CEL_IDENTITY_OR_URL_FIELDS.has(f)) return false;
+              if (ctrlProps && ctrlProps.has(f)) return false;
+              if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
+              if (hasClosureRec(va) || hasClosureRec(vb)) return false;
+              if ((va && va.strPattern) || (vb && vb.strPattern)) return false;
+              if ((f === 'textContent' || f === 'innerText' || f === 'innerHTML' || f === 'outerHTML') &&
+                  ((va && va.labels && va.labels.size > 0) || (vb && vb.labels && vb.labels.size > 0))) {
+                return false;
+              }
+              if (hasObjectRefRec(va) && hasObjectRefRec(vb) &&
+                  !(samePath && (leq(va, vb) || leq(vb, va))) &&
+                  !plainDataObjectRefsMergeable(va, vb, existing.heap, incoming.heap, ctrlProps, typeDB)) {
+                return false;
+              }
+              if (!labelsEqual(va, vb) || !sanitizedForEqual(va && va.sanitizedFor, vb && vb.sanitizedFor)) {
+                labelsOk = false;
+              }
+              if (hasConcretePrimDiff(va) || hasConcretePrimDiff(vb)) noConcreteDiff = false;
+              anyDiff = true;
+              return true;
+            };
+            for (const f in fa) {
+              if (!checkCelField(f, true, Object.prototype.hasOwnProperty.call(fb, f))) return failOrDeadCell(k, ca, cb);
             }
+            for (const f in fb) {
+              if (Object.prototype.hasOwnProperty.call(fa, f)) continue;
+              if (!checkCelField(f, false, true)) return failOrDeadCell(k, ca, cb);
+            }
+          }
+          if (anyDiff) {
+            if ((totalDiffs >= 1 || !samePath) && !labelsOk) return failOrDeadCell(k, ca, cb);
+            const allowAnyPath = !!(labelsOk && noConcreteDiff);
+            if (!recordFieldDiff({ cellKey: k, isWholeCell: true, ca, cb, labelsOk, noCtrlDiff: true, allowCompPath: labelsOk, allowAnyPath })) return failOrDeadCell(k, ca, cb);
           }
           return true;
         }
@@ -54441,11 +54629,18 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
     return matched && sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
   }
   if (a.kind === V.ONE_OF && b.kind === V.ONE_OF) {
+    const cacheOneOf = a.values.length >= 4 && b.values.length >= 4;
+    if (cacheOneOf) {
+      const cached = _leqCacheGet(db, ignoreAssumptions, a, b);
+      if (cached !== undefined) return cached;
+    }
+    let ok = true;
     if (a.values !== b.values) {
       const avs = a.values;
       const bvs = b.values;
-      if (avs.length > bvs.length) return false;
-      if (a.typeName === 'string' && b.typeName === 'string' &&
+      if (avs.length > bvs.length) {
+        ok = false;
+      } else if (a.typeName === 'string' && b.typeName === 'string' &&
           (avs.length === 0 || typeof avs[0] === 'string') &&
           (bvs.length === 0 || typeof bvs[0] === 'string')) {
         let ia = 0;
@@ -54457,28 +54652,30 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
           const sb = bvs[ib];
           if (sa === sb) { ia++; ib++; }
           else if (sb < sa) { ib++; }
-          else return false;
+          else { ok = false; break; }
         }
-        if (ia < al) return false;
+        if (ia < al) ok = false;
       } else if (bvs.length <= 8) {
         for (let i = 0; i < avs.length; i++) {
-          if (!_oneOfHasValue(b, avs[i])) return false;
+          if (!_oneOfHasValue(b, avs[i])) { ok = false; break; }
         }
       } else {
         const bLookup = _getOneOfLookup(b);
         if (bLookup.allStrings && a.typeName === 'string') {
           const bset = bLookup.set;
           for (let i = 0; i < avs.length; i++) {
-            if (!bset.has(avs[i])) return false;
+            if (!bset.has(avs[i])) { ok = false; break; }
           }
         } else {
           for (let i = 0; i < avs.length; i++) {
-            if (!_oneOfHasValue(b, avs[i])) return false;
+            if (!_oneOfHasValue(b, avs[i])) { ok = false; break; }
           }
         }
       }
     }
-    return sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
+    if (ok) ok = sanitizedForLeq(a, b, db) && numFacetsLeq(a, b);
+    if (cacheOneOf) _leqCacheSet(db, ignoreAssumptions, a, b, ok);
+    return ok;
   }
   if (a.kind === V.INTERVAL && b.kind === V.INTERVAL) {
     if (b.isInt !== false && a.isInt === false) return false;
@@ -54616,6 +54813,21 @@ function equals(a, b) {
         a.typeName === b.typeName && !a.typeNames && !b.typeNames &&
         a.implicitProtoKey === b.implicitProtoKey && a.valId === b.valId) {
       return true;
+    }
+  } else if (ak === V.ONE_OF && bk === V.ONE_OF) {
+    if (a.values.length !== b.values.length) return false;
+    if (a.values === b.values && a.labels === b.labels && a.sanitizedFor === b.sanitizedFor &&
+        !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+        !a.execMatchPrefix && !b.execMatchPrefix && !a.ownKeyOf && !b.ownKeyOf &&
+        !a.forInOf && !b.forInOf && !a.keyFresh && !b.keyFresh) {
+      return true;
+    }
+  } else if (ak === V.OPAQUE && bk === V.OPAQUE) {
+    if ((a.valId || null) !== (b.valId || null) ||
+        (a.domCell || null) !== (b.domCell || null) ||
+        (a.entityId || null) !== (b.entityId || null) ||
+        (a.globalName || null) !== (b.globalName || null)) {
+      return false;
     }
   } else if (ak === V.CLOSURE && bk === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;

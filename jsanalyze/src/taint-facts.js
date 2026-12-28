@@ -231,10 +231,38 @@ function factsFromCharSet(charSet) {
   return closeAtom(charSetTokens(charSet));
 }
 
+// Precomputed ASCII bitmask for CHAR_TOKENS (bits 0..9) + WS_CHARS (bit 10).
+const CHAR_MASK_TBL = (() => {
+  const tbl = new Uint16Array(128);
+  for (let i = 0; i < CHAR_TOKENS.length; i++) {
+    const cc = CHAR_TOKENS[i].charCodeAt(0);
+    if (cc < 128) tbl[cc] |= (1 << i);
+  }
+  const wsBit = 1 << CHAR_TOKENS.length;
+  for (let i = 0; i < WS_CHARS.length; i++) {
+    const cc = WS_CHARS.charCodeAt(i);
+    if (cc < 128) tbl[cc] |= wsBit;
+  }
+  return tbl;
+})();
+const BS_MASK_BIT = 1 << CHAR_TOKENS.indexOf('\\');
+const SQUOT_MASK_BIT = 1 << CHAR_TOKENS.indexOf("'");
+const DQUOT_MASK_BIT = 1 << CHAR_TOKENS.indexOf('"');
+const WS_MASK_BIT = 1 << CHAR_TOKENS.length;
+const ALL_CHAR_WS_MASK = (1 << (CHAR_TOKENS.length + 1)) - 1;
+const _factsFromLiteralsArrMemo = new WeakMap();
+const _concreteValFactsMemo = new WeakMap();
+const _oneOfStrFactsMemo = new WeakMap();
+
 // Facts for an atom known to equal one of `literals` (finite allowlist,
 // equality refinement, literal regex alternation).
 function factsFromLiterals(literals) {
   if (!Array.isArray(literals) || literals.length === 0) return null;
+  const isFrozenArr = Object.isFrozen(literals);
+  if (isFrozenArr) {
+    const hit = _factsFromLiteralsArrMemo.get(literals);
+    if (hit !== undefined) return hit;
+  }
   const tokens = new Set();
   let allNum = true;
   let allIdentWs = true;
@@ -246,40 +274,71 @@ function factsFromLiterals(literals) {
   let allShellSafe = true;
   let allCssSafe = true;
   let allAscii = true;
-  let present = '';
-  let ws = false;
+  let seenMask = 0;
+  let hasUrlB = false;
   const states = new Set();
   for (let i = 0; i < literals.length; i++) {
     const v = literals[i];
-    const s = String(v);
-    for (let k = 0; k < s.length; k++) {
-      const ch = s[k];
-      if (CHAR_TOKENS.indexOf(ch) !== -1 && present.indexOf(ch) === -1) present += ch;
-      if (WS_CHARS.indexOf(ch) !== -1) ws = true;
+    const s = typeof v === 'string' ? v : String(v);
+    const needJsEsc = allJsBsEven || allJsSquotEsc || allJsDquotEsc;
+    let strMask = 0;
+    if (seenMask !== ALL_CHAR_WS_MASK || needJsEsc) {
+      for (let k = 0; k < s.length; k++) {
+        const cc = s.charCodeAt(k);
+        if (cc < 128) {
+          const b = CHAR_MASK_TBL[cc];
+          if (b) {
+            strMask |= b;
+            seenMask |= b;
+            if (!needJsEsc && seenMask === ALL_CHAR_WS_MASK) break;
+          }
+        }
+      }
     }
-    if (!(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean' && !/^\d+$/.test(s)) {
+    if (allNum && !(typeof v === 'number' && Number.isFinite(v)) && typeof v !== 'boolean' && !/^\d+$/.test(s)) {
       allNum = false;
     }
-    if (!/^[\w$\s]*$/.test(s)) allIdentWs = false;
-    if (!JS_IDENT_RE.test(s)) allJsIdent = false;
-    if (allJsBsEven && !strHasJsBsEven(s)) allJsBsEven = false;
-    if (allJsSquotEsc && !strHasJsQuoteEsc(s, "'")) allJsSquotEsc = false;
-    if (allJsDquotEsc && !strHasJsQuoteEsc(s, '"')) allJsDquotEsc = false;
-    const trimmed = s.trim();
-    if (/[\/\\:\0]|\.\./.test(s) ||
-        (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.')) ||
-        (trimmed.length > 0 && (trimmed[0] === '.' || trimmed[trimmed.length - 1] === '.'))) {
-      allPathSeg = false;
+    if (allIdentWs && !/^[\w$\s]*$/.test(s)) allIdentWs = false;
+    if (allJsIdent && !JS_IDENT_RE.test(s)) allJsIdent = false;
+    if (needJsEsc) {
+      if ((strMask & BS_MASK_BIT) !== 0) {
+        if (allJsBsEven && !strHasJsBsEven(s)) allJsBsEven = false;
+        if (allJsSquotEsc && !strHasJsQuoteEsc(s, "'")) allJsSquotEsc = false;
+        if (allJsDquotEsc && !strHasJsQuoteEsc(s, '"')) allJsDquotEsc = false;
+      } else {
+        if (allJsSquotEsc && (strMask & SQUOT_MASK_BIT) !== 0) allJsSquotEsc = false;
+        if (allJsDquotEsc && (strMask & DQUOT_MASK_BIT) !== 0) allJsDquotEsc = false;
+      }
     }
-    if (!/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
-    if (!CSS_SAFE_VALUE_RE.test(s)) allCssSafe = false;
-    if (!urlPrefixIsAscii(s)) allAscii = false;
-    states.add(urlRun('0', s));
+    if (allPathSeg) {
+      if (/[\/\\:\0]|\.\./.test(s) || (s.length > 0 && (s[0] === '.' || s[s.length - 1] === '.'))) {
+        allPathSeg = false;
+      } else if (s.length > 0) {
+        const trimmed = s.trim();
+        if (trimmed.length > 0 && (trimmed[0] === '.' || trimmed[trimmed.length - 1] === '.')) {
+          allPathSeg = false;
+        }
+      }
+    }
+    if (allShellSafe && !/^[A-Za-z0-9_]*$/.test(s)) allShellSafe = false;
+    if (allCssSafe && !CSS_SAFE_VALUE_RE.test(s)) allCssSafe = false;
+    if (allAscii && !urlPrefixIsAscii(s)) allAscii = false;
+    if (!hasUrlB) {
+      const st = urlRun('0', s);
+      states.add(st);
+      if (st === 'B') hasUrlB = true;
+    }
+    if (seenMask === ALL_CHAR_WS_MASK && hasUrlB &&
+        !allNum && !allIdentWs && !allJsIdent && !allJsBsEven &&
+        !allJsSquotEsc && !allJsDquotEsc && !allPathSeg &&
+        !allShellSafe && !allCssSafe && !allAscii) {
+      break;
+    }
   }
   for (let i = 0; i < CHAR_TOKENS.length; i++) {
-    if (present.indexOf(CHAR_TOKENS[i]) === -1) tokens.add(charToken(CHAR_TOKENS[i]));
+    if ((seenMask & (1 << i)) === 0) tokens.add(charToken(CHAR_TOKENS[i]));
   }
-  if (!ws) tokens.add(T_WS);
+  if ((seenMask & WS_MASK_BIT) === 0) tokens.add(T_WS);
   if (allNum) tokens.add(T_NUM);
   if (allIdentWs) tokens.add(T_IDENT_WS);
   if (allJsIdent) tokens.add(T_JS_IDENT);
@@ -290,7 +349,25 @@ function factsFromLiterals(literals) {
   if (allShellSafe) tokens.add(T_SHELL_SAFE);
   if (allCssSafe) tokens.add(T_CSS_SAFE);
   if (allAscii) tokens.add(U_ASCII);
-  return closeAtomWithUrlStates(tokens, states);
+  const res = closeAtomWithUrlStates(tokens, states);
+  if (isFrozenArr) _factsFromLiteralsArrMemo.set(literals, res);
+  return res;
+}
+
+function factsOfConcreteStringVal(v) {
+  let hit = _concreteValFactsMemo.get(v);
+  if (hit !== undefined) return hit;
+  hit = factsFromLiterals([String(v.value)]);
+  _concreteValFactsMemo.set(v, hit);
+  return hit;
+}
+
+function factsOfStringifiedOneOfVal(v) {
+  let hit = _oneOfStrFactsMemo.get(v);
+  if (hit !== undefined) return hit;
+  hit = factsFromLiterals(v.values.map(x => String(x)));
+  _oneOfStrFactsMemo.set(v, hit);
+  return hit;
 }
 
 // Collapse the set of URL states a WHOLE string can end in into one
@@ -618,7 +695,7 @@ function factsOfValue(v) {
   if (isInertScalar(v)) return NUM_ATOM;
   const stored = storedFacts(v.sanitizedFor);
   if (v.kind === D.V.CONCRETE && typeof v.value === 'string') {
-    return mergeLiteralFactsWithStored(factsFromLiterals([v.value]), stored);
+    return mergeLiteralFactsWithStored(factsOfConcreteStringVal(v), stored);
   }
   if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
       v.values.every(x => typeof x === 'string')) {
@@ -2045,10 +2122,10 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
         }
       }
     } else if (v.kind === D.V.CONCRETE && (typeof v.value !== 'object' || v.value === null) && typeof v.value !== 'symbol') {
-      vc = factsFromLiterals([String(v.value)]);
+      vc = factsOfConcreteStringVal(v);
     } else if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
         v.values.every(x => (typeof x !== 'object' || x === null) && typeof x !== 'symbol')) {
-      vc = factsFromLiterals(v.values.map(x => String(x)));
+      vc = factsOfStringifiedOneOfVal(v);
     } else if (isInertScalar(v)) {
       vc = NUM_ATOM;
     } else {
@@ -2130,7 +2207,7 @@ function replaceCallbackFacts(db, tvFacts, rv, removed, isGlobal) {
 // `wholeMask`), returning null for unknown untainted values.
 function wholeContentFactsOfUntainted(db, v) {
   if (!v || v.kind === D.V.BOTTOM) return null;
-  if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return factsFromLiterals([v.value]);
+  if (v.kind === D.V.CONCRETE && typeof v.value === 'string') return factsOfConcreteStringVal(v);
   if (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.length > 0 &&
       v.values.every(x => typeof x === 'string')) {
     return factsFromLiterals(v.values);

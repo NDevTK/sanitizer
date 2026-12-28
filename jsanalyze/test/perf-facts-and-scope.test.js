@@ -1,0 +1,179 @@
+// perf-facts-and-scope.test.js — focused behavioral tests for Wave 8L-1:
+//   * Bitmask + short-circuiting + WeakMap-memoized factsFromLiterals
+//   * Memoized ONE_OF leq, O(1) ONE_OF/OPAQUE equals fast-paths, and frozen-map
+//     valueMapEquivalentForMerge equivalence
+//   * Sound precision-preserving field merging on tracked `cel:` DOM element
+//     cells (collapses untainted UI branches while preserving DOM-escaper and
+//     tag/URL/identity precision)
+//   * Zero-allocation parentMap + lazy reverse-key link() in ast-scope.js and
+//     O(N) disjoint-set nextUnclaimed point claiming in dead-code.js
+
+'use strict';
+
+const api = require('../src/index.js');
+const taintReport = require('../consumers/taint-report.js');
+const TF = require('../src/taint-facts.js');
+const D = require('../src/domain.js');
+const { assert, assertEqual } = require('./run.js');
+
+const tests = [
+  {
+    name: 'factsFromLiterals bitmask, JS escaping, path-seg, URL states, and frozen memoization',
+    async fn() {
+      // Safe JS identifiers + numeric digits + path segments
+      const fNum = TF.factsFromLiterals(Object.freeze(['123', '456']));
+      assert(fNum && fNum.has('num') && fNum.has('path-seg') && fNum.has('shell-safe') && fNum.has('!ws') && fNum.has('!<'),
+        'numeric strings must carry num, path-seg, shell-safe, !ws, !<');
+
+      // Frozen array memoization returns identical frozen Set
+      const frozenArr = Object.freeze(['alpha_1', 'beta_2']);
+      const f1 = TF.factsFromLiterals(frozenArr);
+      const f2 = TF.factsFromLiterals(frozenArr);
+      assert(f1 === f2, 'frozen literal array must hit WeakMap memo and return identical Set');
+      assert(f1.has('js-ident') && f1.has('js-bs-even') && f1.has('js-squot-esc') && f1.has('js-dquot-esc'),
+        'identifier literals must satisfy all JS escaping facts');
+
+      // Single-quote / double-quote / backslash escaping edge cases
+      const fEscSq = TF.factsFromLiterals(["it\\'s", 'ok']);
+      assert(fEscSq.has('js-squot-esc') && !fEscSq.has('js-bs-even'),
+        "escaped single-quote must satisfy js-squot-esc but not js-bs-even");
+      const fRawSq = TF.factsFromLiterals(["it's", 'ok']);
+      assert(!fRawSq.has('js-squot-esc') && fRawSq.has('js-dquot-esc') && fRawSq.has('js-bs-even'),
+        "unescaped single-quote without backslash must fail js-squot-esc but keep js-dquot-esc and js-bs-even");
+      const fEvenBs = TF.factsFromLiterals(['a\\\\b', 'c']);
+      assert(fEvenBs.has('js-bs-even') && fEvenBs.has('js-squot-esc') && fEvenBs.has('js-dquot-esc'),
+        'even backslash run must satisfy js-bs-even and quote-esc facts');
+      const fTrailBs = TF.factsFromLiterals(['abc\\']);
+      assert(!fTrailBs.has('js-bs-even') && !fTrailBs.has('js-squot-esc') && !fTrailBs.has('js-dquot-esc'),
+        'trailing backslash must falsify js-bs-even, js-squot-esc, and js-dquot-esc');
+
+      // Path segment leading/trailing dot with surrounding whitespace
+      const fDot = TF.factsFromLiterals([' .hidden ']);
+      assert(!fDot.has('path-seg') && !fDot.has('!ws'),
+        'whitespace-padded leading dot must reject path-seg and !ws');
+
+      // URL state 'B' short-circuit + all-char early exit must match exact facts
+      const fAll = TF.factsFromLiterals([
+        'javascript:alert(1)',
+        '<>"\'`&=:/\\ \t\n',
+        'harmless',
+      ]);
+      assert(!fAll.has('!<') && !fAll.has('!>') && !fAll.has('!"') && !fAll.has("!'") &&
+             !fAll.has('!&') && !fAll.has('!`') && !fAll.has('!=') && !fAll.has('!:') &&
+             !fAll.has('!/') && !fAll.has('!\\') && !fAll.has('!ws') && !fAll.has('url'),
+        'all-special + javascript: literals must drop all char tokens, !ws, and url');
+    },
+  },
+  {
+    name: 'ONE_OF leq memoization and OPAQUE/ONE_OF equals fast-paths preserve exact domain order',
+    async fn() {
+      const svgsA = Object.freeze(['<svg id="a1"/>', '<svg id="a2"/>', '<svg id="a3"/>', '<svg id="a4"/>', '<svg id="a5"/>']);
+      const svgsB = Object.freeze(['<svg id="a1"/>', '<svg id="a2"/>', '<svg id="a3"/>', '<svg id="a4"/>', '<svg id="a5"/>', '<svg id="a6"/>']);
+      const vA1 = D.oneOf(svgsA);
+      const vA2 = D.oneOf(svgsA.slice());
+      const vB = D.oneOf(svgsB);
+
+      assert(D.leq(vA1, vB), 'subset OneOf must satisfy leq');
+      assert(D.leq(vA1, vB), 'cached subset OneOf must satisfy leq');
+      assert(!D.leq(vB, vA1), 'superset OneOf must not satisfy leq');
+      assert(!D.leq(vB, vA1), 'cached superset OneOf must not satisfy leq');
+      assert(D.equals(vA1, vA2), 'equal OneOf values with distinct wrappers must satisfy equals');
+      assert(!D.equals(vA1, vB), 'different-length OneOf values must fail equals');
+
+      // Opaque with implied notNull (via typeName:'String') vs explicit notNull:true MUST stay equal.
+      const op1 = D.opaque(null, 'String');
+      const op2 = Object.freeze(Object.assign({}, op1, { notNull: true }));
+      assert(D.leq(op1, op2) && D.leq(op2, op1), 'String opaque implies notNull');
+      assert(D.equals(op1, op2), 'equals(Opaque(String), Opaque(String, notNull:true)) must agree with leq');
+
+      const opVal1 = Object.freeze(Object.assign({}, op1, { valId: 'v1' }));
+      const opVal2 = Object.freeze(Object.assign({}, op1, { valId: 'v2' }));
+      assert(!D.equals(opVal1, opVal2), 'distinct valId opaques must fail equals');
+    },
+  },
+  {
+    name: 'Tracked cel: DOM element merge preserves DOM escaper and identity/URL precision',
+    async fn() {
+      // 1. Untainted DOM attribute/class branches merge cleanly without losing tainted href sink.
+      const r1 = await api.analyze(`
+        const big = location.search === '?big';
+        const el = document.createElement('a');
+        el.className = big ? 'btn btn-lg' : 'btn';
+        el.title = big ? 'Large button' : 'Small button';
+        el.href = location.hash.slice(1);
+        document.body.appendChild(el);
+      `, { z3: false });
+      assertEqual(r1.taintFlows.length, 1, 'tainted href on cel: element must still be reported');
+
+      // 2. DOM escaper (`div.textContent = tainted; return div.innerHTML`) preserves HTML-text
+      //    escaping (`unsolvable` in body text) even when `className` branches on the same cel: cell.
+      const r2 = await taintReport.analyze(`
+        function escapeHtml(s, cls) {
+          const d = document.createElement('div');
+          d.className = cls ? 'a' : 'b';
+          d.textContent = s;
+          return d.innerHTML;
+        }
+        document.body.innerHTML = '<div>' + escapeHtml(location.hash.slice(1), Math.random() > 0.5) + '</div>';
+      `, { contextUrl: 'https://example.com/' });
+      assertEqual(r2.flows.length, 1, 'DOM escaper produces 1 tracked flow');
+      assertEqual(r2.flows[0].poc.verdict, 'unsolvable', 'DOM escaper through textContent -> innerHTML must stay unsolvable in body text');
+
+      // 3. Branch-conditional tainted textContent vs innerHTML must NOT blur taint across branches.
+      const r3 = await api.analyze(`
+        const d = document.createElement('div');
+        if (location.search === '?raw') {
+          d.innerHTML = location.hash.slice(1);
+        } else {
+          d.innerHTML = '<b>safe</b>';
+        }
+        document.body.innerHTML = d.innerHTML;
+      `, { z3: false });
+      assert(r3.taintFlows.length >= 1, 'conditional tainted innerHTML on cel: element must report flow');
+    },
+  },
+  {
+    name: 'ast-scope lazy link() handles shorthand destructuring and deadCode O(N) counts match nested dead branches',
+    async fn() {
+      // Shorthand destructuring assignment `{ x } = obj` must resolve `x` as a write via reverse-key link().
+      const src = 'let x = 1; ({ x } = { x: 2 }); const arr = [10, 20];';
+      const ast = api.ast.parse(src, 'shorthand.js');
+      const scopes = api.ast.analyzeScopes(ast);
+      const bx = scopes.bindings.find(b => b.name === 'x');
+      assert(bx && bx.writes === 1, 'shorthand destructuring assignment `{ x } = ...` must count as 1 write, got ' + (bx && bx.writes));
+      const arrInit = ast.body[2].declarations[0].init;
+      const elemLink = scopes.link(arrInit.elements[1]);
+      assert(elemLink && elemLink.parent === arrInit && elemLink.key === 'elements' && elemLink.index === 1,
+        'lazy link() must recover exact array parent, key, and index');
+      assertEqual(scopes.parentOf(arrInit.elements[0]), arrInit, 'parentOf() must return direct parent');
+
+      // deadCode O(N) disjoint-set point claiming across nested dead/live branches and deeply nested expressions.
+      const trace = await api.analyze(`
+        function live(flag) {
+          let acc = 0;
+          if (false) {
+            acc = (1 + (2 + (3 + (4 + 5))));
+            if (flag) { acc += 10; } else { acc += 20; }
+          } else {
+            acc = (10 + (20 + (30 + 40)));
+          }
+          return acc;
+        }
+        function neverCalled() {
+          const z = 1 + 2;
+          return z * 3;
+        }
+        live(true);
+      `, { z3: false });
+      const dc = api.query.deadCode(trace);
+      assert(dc.unreachableFunctions.some(f => f.name === 'neverCalled'),
+        'deadCode must report unreachable function neverCalled');
+      assert(dc.unreachableStatements.length >= 1,
+        'deadCode must report unreachable consequent of if (false)');
+      assert(!dc.unreachableFunctions.some(f => f.name === 'live'),
+        'deadCode must not mark called function live as unreachable');
+    },
+  },
+];
+
+module.exports = { tests };

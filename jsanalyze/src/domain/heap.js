@@ -1758,19 +1758,38 @@ function valueEquivalentForMerge(a, b) {
   return true;
 }
 
+const _valMapEquivCache = new WeakMap();
+const _valMapEquivAsmCache = new WeakMap();
+
 function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
   if (ma === mb) return true;
   if (!ma && !mb) return true;
+  const cacheable = !!(ma && mb && Object.isFrozen(ma) && Object.isFrozen(mb));
+  const rootCache = checkAssumptions ? _valMapEquivAsmCache : _valMapEquivCache;
+  if (cacheable) {
+    const byB = rootCache.get(ma);
+    if (byB) {
+      const hit = byB.get(mb);
+      if (hit !== undefined) return hit;
+    }
+  }
   const ka = ma ? Object.keys(ma) : [];
   const kb = mb ? Object.keys(mb) : [];
-  if (ka.length !== kb.length) return false;
-  for (let i = 0; i < ka.length; i++) {
-    const k = ka[i];
-    if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) return false;
-    if (!valueEquivalentForMerge(ma[k], mb[k])) return false;
-    if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) return false;
+  let ok = ka.length === kb.length;
+  if (ok) {
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!mb || !Object.prototype.hasOwnProperty.call(mb, k)) { ok = false; break; }
+      if (!valueEquivalentForMerge(ma[k], mb[k])) { ok = false; break; }
+      if (checkAssumptions && !sameAssumptionIds(ma[k], mb[k])) { ok = false; break; }
+    }
   }
-  return true;
+  if (cacheable) {
+    let byB = rootCache.get(ma);
+    if (!byB) { byB = new WeakMap(); rootCache.set(ma, byB); }
+    byB.set(mb, ok);
+  }
+  return ok;
 }
 
 const AUX_META_DOM_SUBTREE = 1;
