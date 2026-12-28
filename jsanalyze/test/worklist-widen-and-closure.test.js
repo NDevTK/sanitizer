@@ -702,6 +702,79 @@ const tests = [
         'cached wide-disjunct GetProp must preserve prototype-pollution via provenance');
     },
   },
+  {
+    name: 'exactLatchJoin collapses intra-iteration branches while preserving variable-step exact array loop precision',
+    fn: async () => {
+      const code = `
+        const src = location.hash;
+        const tokens = ['--flag', '--val', src, '--safe', 'ok'];
+        let outVal = 'init';
+        let safeVal = 'clean';
+        for (let i = 0; i < tokens.length; i++) {
+          const t = tokens[i];
+          let tag = 'other';
+          if (t === '--flag') {
+            tag = 'flag';
+          } else if (t === '--val') {
+            outVal = tokens[i + 1];
+            i++;
+            tag = 'val';
+          } else if (t === '--safe') {
+            safeVal = tokens[i + 1];
+            i++;
+            tag = 'safe';
+          }
+          if (Math.random() > 0.5) {
+            tag = tag + '_a';
+          } else {
+            tag = tag + '_b';
+          }
+        }
+        document.getElementById('o1').innerHTML = outVal;
+        document.getElementById('o2').innerHTML = safeVal;
+      `;
+      const trace = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(trace.partial, false, 'variable-step exact array loop must converge FULL');
+      assertEqual(trace.taintFlows.length, 1,
+        'only outVal (not safeVal) must carry taint across variable-step exact loop; got ' + trace.taintFlows.length);
+      assert(trace.stats.worklist.maxVariantsAtBlock <= 10,
+        'exactLatchJoin must prevent exponential variant blowup across per-iteration branches; got maxVariants=' +
+        trace.stats.worklist.maxVariantsAtBlock);
+    },
+  },
+  {
+    name: 'exactLatchShrinkSpec preserves exactness across variable-length concrete string shrink loops',
+    fn: async () => {
+      const code = `
+        let s = 'ab:cd:ef';
+        let seenColon = false;
+        let parts = 0;
+        while (s.length > 0) {
+          let branch = Math.random() > 0.5 ? 1 : 2;
+          if (s[0] === ':') {
+            seenColon = true;
+            s = s.slice(1);
+          } else if (branch === 1) {
+            parts++;
+            s = s.slice(1);
+          } else {
+            parts += 2;
+            s = s.slice(2);
+          }
+        }
+        if (seenColon) {
+          document.getElementById('o1').innerHTML = location.hash;
+        }
+        if (s.length > 0) {
+          document.getElementById('o2').innerHTML = location.search;
+        }
+      `;
+      const trace = await api.analyze(code, { z3: false });
+      assertEqual(trace.partial, false, 'variable-step concrete string shrink loop must converge FULL');
+      assertEqual(trace.taintFlows.length, 1,
+        'reachable seenColon branch must report 1 flow while unreachable s.length > 0 after loop must report 0');
+    },
+  },
 ];
 
 module.exports = { tests };

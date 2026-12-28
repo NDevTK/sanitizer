@@ -148,6 +148,8 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     liveRegs = null,
     keepDeadRegs = null,
     exactForInIdxReg = null,
+    exactLatchJoin = false,
+    exactLatchShrinkSpec = null,
     noMergeRegs = null,
     typeDB = null,
     ctrlRegs = null,
@@ -296,7 +298,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     const newIdxNum = (newIdxV && newIdxV.kind === D.V.CONCRETE && typeof newIdxV.value === 'number')
       ? newIdxV.value : null;
     if (newIdxNum !== null) {
-      if (list._exactIdxReg !== exactForInIdxReg) {
+      if (list._exactIdxReg !== exactForInIdxReg || list._exactIdxLen !== list.length) {
         const buckets = new Map();
         for (let i = 0; i < list.length; i++) {
           const ex = list[i];
@@ -310,6 +312,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         }
         list._exactIdxReg = exactForInIdxReg;
         list._exactIdxBuckets = buckets;
+        list._exactIdxLen = list.length;
       }
       const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
       const bucket = list._exactIdxBuckets.get(newIdxNum);
@@ -317,7 +320,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         for (let bi = 0; bi < bucket.length; bi++) {
           const i = bucket[bi];
           const existing = list[i];
-          if (!existing || existing._fromBlock !== newState._fromBlock) continue;
+          if (!existing || (!exactLatchJoin && existing._fromBlock !== newState._fromBlock)) continue;
           // Preserve enclosing outer exact-loop indices (`noMergeRegs`) and
           // enclosing concrete string-shrink measures in nested loops so
           // inner iteration `j` from outer step A never collapses with inner
@@ -375,8 +378,92 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       let b = list._exactIdxBuckets.get(newIdxNum);
       if (!b) { b = []; list._exactIdxBuckets.set(newIdxNum, b); }
       b.push(newIdx);
+      list._exactIdxLen = list.length;
       return { added: true, variantIdx: newIdx };
     }
+  }
+  // Exact unconditional pure-latch join for well-founded concrete string-shrink
+  // loops: collapse intra-iteration body branches arriving at the latch with
+  // the SAME concrete shrink measure `len` via exact `D.joinStates` (no widen).
+  if (exactLatchShrinkSpec) {
+    const { cand, len } = exactLatchShrinkSpec;
+    if (!list._exactLatchShrinkBuckets || list._exactLatchShrinkCand !== cand || list._exactLatchShrinkLen !== list.length) {
+      const sb = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const ex = list[i];
+        if (!ex) continue;
+        const m = readShrinkMeasure(ex, cand);
+        if (m === null) continue;
+        let arr = sb.get(m);
+        if (!arr) { arr = []; sb.set(m, arr); }
+        arr.push(i);
+      }
+      list._exactLatchShrinkBuckets = sb;
+      list._exactLatchShrinkCand = cand;
+      list._exactLatchShrinkLen = list.length;
+    }
+    const newOuterLen = outerShrinkCand ? readShrinkMeasure(newState, outerShrinkCand) : null;
+    const sbArr = list._exactLatchShrinkBuckets.get(len);
+    if (sbArr) {
+      for (let bi = 0; bi < sbArr.length; bi++) {
+        const i = sbArr[bi];
+        const existing = list[i];
+        if (!existing) continue;
+        if (readShrinkMeasure(existing, cand) !== len) continue;
+        let outerIdxMatches = true;
+        if (outerShrinkCand && newOuterLen !== null) {
+          if (readShrinkMeasure(existing, outerShrinkCand) !== newOuterLen) outerIdxMatches = false;
+        }
+        if (outerIdxMatches && noMergeRegs) {
+          for (const nmr of noMergeRegs) {
+            const va = D.getReg(existing, nmr);
+            const vb = D.getReg(newState, nmr);
+            if (va !== vb && !D.equals(va, vb)) { outerIdxMatches = false; break; }
+          }
+        }
+        if (!outerIdxMatches) continue;
+        let joined = D.joinStates(existing, newState, typeDB, liveRegs);
+        let deadPropagate = false;
+        if (keepDeadRegs) {
+          const deadMerge = D.mergeDeadRegs(joined, newState, liveRegs, keepDeadRegs);
+          if (deadMerge.changed) {
+            joined = D.deriveState(joined, { regs: deadMerge.regs });
+            deadPropagate = (keepDeadRegs instanceof Set);
+          }
+        }
+        const sameCore = !deadPropagate &&
+          joined.regs === existing.regs && joined.heap === existing.heap &&
+          joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
+          joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel &&
+          joined.path === existing.path;
+        if (sameCore && joined.assumptionIds === existing.assumptionIds &&
+            joined.effects === existing.effects) {
+          return { added: false, variantIdx: i };
+        }
+        if (!deadPropagate && (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB))) {
+          if (joined.assumptionIds !== existing.assumptionIds || joined.effects !== existing.effects ||
+              joined.regs !== existing.regs) {
+            list[i] = D.deriveState(sameCore ? existing : joined, {
+              _fromBlock: existing._fromBlock,
+              regs: joined.regs,
+              assumptionIds: joined.assumptionIds,
+              effects: joined.effects,
+            });
+          }
+          return { added: false, variantIdx: i };
+        }
+        list[i] = D.deriveState(joined, { _fromBlock: existing._fromBlock });
+        if (list._pathBuckets) list._pathBuckets = null;
+        return { added: true, variantIdx: i };
+      }
+    }
+    const newIdx = list.length;
+    list.push(newState);
+    let arr = list._exactLatchShrinkBuckets.get(len);
+    if (!arr) { arr = []; list._exactLatchShrinkBuckets.set(len, arr); }
+    arr.push(newIdx);
+    list._exactLatchShrinkLen = list.length;
+    return { added: true, variantIdx: newIdx };
   }
   // Well-founded concrete string-shrink loop bucketing: at most `initLen`
   // buckets `0 <= len < initLen` (structurally bounded by the materialized

@@ -118,6 +118,53 @@ const tests = [
       assertEqual(loc.file, 'a.js');
     },
   },
+  {
+    name: 'buildModule: simplifyDerivedNotPhis eliminates coupled negated PHI',
+    fn: () => {
+      const m = buildModule(
+        'function f(c, x) { var a, b; if (c) { a = x; b = !x; } else { a = false; b = true; } return [a, b]; }',
+        'not-phi.js'
+      );
+      const fn = m.functions.find(f => f.name === 'f');
+      assert(fn, 'function f exists');
+      let mergeBlock = null;
+      for (const [, b] of fn.cfg.blocks) {
+        if (b.preds.length >= 2 && b.instructions.some(i => i.op === OP.PHI)) {
+          mergeBlock = b;
+          break;
+        }
+      }
+      assert(mergeBlock, 'merge block with PHI exists');
+      const phis = mergeBlock.instructions.filter(i => i.op === OP.PHI);
+      assertEqual(phis.length, 1, 'coupled (a, !a) PHIs should collapse to 1 PHI at merge, got ' + phis.length);
+      const firstNonPhi = mergeBlock.instructions[phis.length];
+      assert(firstNonPhi && firstNonPhi.op === OP.UN_OP && firstNonPhi.operator === '!' && firstNonPhi.operand === phis[0].dest,
+        'rewritten negated PHI must become OP.UN_OP("!", basePhi.dest) immediately after PHIs');
+    },
+  },
+  {
+    name: 'buildModule: simplifyDerivedNotPhis handles 3 alternating boolean PHIs without use-before-def',
+    fn: () => {
+      const m = buildModule(
+        'function g(c) { var a, b, d; if (c) { a = true; b = false; d = true; } else { a = false; b = true; d = false; } return [a, b, d]; }',
+        'not-phi-3.js'
+      );
+      const fn = m.functions.find(f => f.name === 'g');
+      assert(fn, 'function g exists');
+      const defined = new Set(fn.params);
+      for (const [, b] of fn.cfg.blocks) {
+        for (const ins of b.instructions) {
+          if (ins.op === OP.UN_OP && ins.operator === '!') {
+            // Every base operand of a rewritten PHI must already be defined by a kept PHI in this block.
+            const blockPhis = new Set(b.instructions.filter(i => i.op === OP.PHI).map(i => i.dest));
+            assert(blockPhis.has(ins.operand) || defined.has(ins.operand),
+              'rewritten UnOp("!") must reference a defined PHI register, not another rewritten PHI');
+          }
+          if (ins.dest) defined.add(ins.dest);
+        }
+      }
+    },
+  },
 ];
 
 module.exports = { tests };

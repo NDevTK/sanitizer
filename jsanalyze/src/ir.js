@@ -481,11 +481,124 @@ function finalizeModule(module, ctx, entry) {
   delete module._implicitCallSink;   // [engine-model E19] recording is over
   runCaptureFixup(module, ctx);
 
+  // Pure ECMAScript SSA algebraic simplification: a PHI `p` whose every
+  // incoming value is `!q_pred` for a sibling PHI `q` in the same block is
+  // mathematically identical to `UnOp('!', q.dest)` (LogicalNOT is total and
+  // side-effect-free on every JS value). Removing the redundant PHI cuts
+  // coupled boolean control-register pairs (`r`, `!r`) at merge points.
+  simplifyDerivedNotPhis(module);
+
   validateModule(module);
   if (module._globalVarNames && typeof module._globalVarNames.restore === 'function') {
     module._globalVarNames.restore();
   }
   return module;
+}
+
+function simplifyDerivedNotPhis(module) {
+  if (!module || !Array.isArray(module.functions)) return;
+  for (let fi = 0; fi < module.functions.length; fi++) {
+    const fn = module.functions[fi];
+    if (!fn || !fn.cfg || !fn.cfg.blocks) continue;
+    const notArgOf = new Map();
+    const constValOf = new Map();
+    for (const [, block] of fn.cfg.blocks) {
+      const ins = block && block.instructions;
+      if (!Array.isArray(ins)) continue;
+      for (let i = 0; i < ins.length; i++) {
+        const it = ins[i];
+        if (!it || !it.dest) continue;
+        if (it.op === OP.UN_OP && it.operator === '!' && it.operand) {
+          notArgOf.set(it.dest, it.operand);
+        } else if (it.op === OP.CONST) {
+          constValOf.set(it.dest, it.value);
+        }
+      }
+    }
+    if (notArgOf.size === 0 && constValOf.size === 0) continue;
+    for (const [, block] of fn.cfg.blocks) {
+      const ins = block && block.instructions;
+      if (!Array.isArray(ins) || ins.length < 2 || ins[0].op !== OP.PHI || ins[1].op !== OP.PHI) continue;
+      let phiEnd = 0;
+      while (phiEnd < ins.length && ins[phiEnd].op === OP.PHI) phiEnd++;
+      if (phiEnd < 2) continue;
+      const phis = ins.slice(0, phiEnd);
+      const phiMaps = new Array(phiEnd);
+      for (let pi = 0; pi < phiEnd; pi++) {
+        const inc = phis[pi].incoming;
+        if (!Array.isArray(inc) || inc.length < 2) { phiMaps[pi] = null; continue; }
+        let m = new Map();
+        for (let ei = 0; ei < inc.length; ei++) {
+          const pred = inc[ei].pred;
+          if (m.has(pred)) { m = null; break; }
+          m.set(pred, inc[ei].value);
+        }
+        phiMaps[pi] = m;
+      }
+      const replaced = new Map(); // phiIdx -> baseDestReg
+      const referencedAsBase = new Set(); // phiIdx kept as base of a rewrite
+      for (let pi = 0; pi < phiEnd; pi++) {
+        if (referencedAsBase.has(pi)) continue;
+        const pm = phiMaps[pi];
+        if (!pm) continue;
+        let candidate = false;
+        for (const [, pReg] of pm) {
+          if (notArgOf.has(pReg) || (constValOf.has(pReg) && typeof constValOf.get(pReg) === 'boolean')) {
+            candidate = true;
+          } else {
+            candidate = false;
+            break;
+          }
+        }
+        if (!candidate) continue;
+        for (let qi = 0; qi < phiEnd; qi++) {
+          if (qi === pi || replaced.has(qi)) continue;
+          const qm = phiMaps[qi];
+          if (!qm || qm.size !== pm.size) continue;
+          let matched = true;
+          for (const [pred, pReg] of pm) {
+            if (!qm.has(pred)) { matched = false; break; }
+            const qReg = qm.get(pred);
+            if (notArgOf.get(pReg) === qReg) continue;
+            if (constValOf.has(pReg) && typeof constValOf.get(pReg) === 'boolean' &&
+                constValOf.has(qReg)) {
+              const qv = constValOf.get(qReg);
+              if ((qv === null || (typeof qv !== 'object' && typeof qv !== 'function')) &&
+                  (!qv) === constValOf.get(pReg)) {
+                continue;
+              }
+            }
+            matched = false;
+            break;
+          }
+          if (matched) {
+            replaced.set(pi, phis[qi].dest);
+            referencedAsBase.add(qi);
+            break;
+          }
+        }
+      }
+      if (replaced.size === 0) continue;
+      const keptPhis = [];
+      const insertedNot = [];
+      for (let pi = 0; pi < phiEnd; pi++) {
+        const baseDest = replaced.get(pi);
+        if (baseDest !== undefined) {
+          const oldPhi = phis[pi];
+          const newId = module.nextInstrId++;
+          const unop = { _id: newId, op: OP.UN_OP, operator: '!', operand: baseDest, dest: oldPhi.dest };
+          if (module.sourceMap && oldPhi._id !== undefined && module.sourceMap.has(oldPhi._id)) {
+            module.sourceMap.set(newId, module.sourceMap.get(oldPhi._id));
+          }
+          insertedNot.push(unop);
+        } else {
+          keptPhis.push(phis[pi]);
+        }
+      }
+      const nextIns = keptPhis.concat(insertedNot, ins.slice(phiEnd));
+      block.instructions = nextIns;
+    }
+  }
 }
 
 // --- Statement lowering (iterative) -------------------------------------

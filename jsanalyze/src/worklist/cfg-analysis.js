@@ -126,7 +126,7 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
     // resets or unknown steps). Guarantees finite termination within
     // `[minIdx, maxLen]` for concrete arrays and strings (e.g., stride-2 loops
     // and bytecode/parser loops that advance `i++` multiple times per step).
-    const isExactStepByOne = (reg, idxReg, expectedOp) => {
+    const isExactStepByOne = (reg, idxReg, expectedOp, outPhiRegs) => {
       const isPosConst = (r) => {
         const c = defs.get(r);
         if (!c || c.op !== OP.CONST) return false;
@@ -215,7 +215,15 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
         else memo.set(r, (top.addsStep || allStepped) ? 'stepped' : 'zero');
         stack.pop();
       }
-      return memo.get(reg) === 'stepped';
+      if (memo.get(reg) !== 'stepped') return false;
+      if (outPhiRegs) {
+        for (const [r, st] of memo) {
+          if (r === idxReg || (st !== 'zero' && st !== 'stepped')) continue;
+          const d = defs.get(r);
+          if (d && d.op === OP.PHI) outPhiRegs.push(r);
+        }
+      }
+      return true;
     };
 
     // Unwrap IR BigInt dispatch diamond at loop header for `while (l--)`,
@@ -331,11 +339,13 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
         for (const inc of idxPhi.incoming) {
           if (!bPreds.has(inc.pred)) continue;
           sawBack = true;
-          if (isExactStepByOne(inc.value, idxReg, '+')) {
+          const stepPhis = [];
+          if (isExactStepByOne(inc.value, idxReg, '+', stepPhis)) {
             backStepOk = true;
-            if (inc.value !== idxReg) {
+            if (inc.value !== idxReg || stepPhis.length > 0) {
               if (!extraNoMergeRegs) extraNoMergeRegs = [];
-              extraNoMergeRegs.push(inc.value);
+              if (inc.value !== idxReg) extraNoMergeRegs.push(inc.value);
+              for (let spi = 0; spi < stepPhis.length; spi++) extraNoMergeRegs.push(stepPhis[spi]);
             }
             continue;
           }
@@ -389,11 +399,13 @@ function detectExactArrayLoops(cfg, backPreds, defs, liveAfterPhis) {
         for (const inc of idxPhi.incoming) {
           if (bPreds.has(inc.pred)) {
             sawBack = true;
-            if (isExactStepByOne(inc.value, idxReg, '-')) {
+            const stepPhis = [];
+            if (isExactStepByOne(inc.value, idxReg, '-', stepPhis)) {
               backDecOk = true;
-              if (inc.value !== idxReg) {
+              if (inc.value !== idxReg || stepPhis.length > 0) {
                 if (!extraNoMergeRegs) extraNoMergeRegs = [];
-                extraNoMergeRegs.push(inc.value);
+                if (inc.value !== idxReg) extraNoMergeRegs.push(inc.value);
+                for (let spi = 0; spi < stepPhis.length; spi++) extraNoMergeRegs.push(stepPhis[spi]);
               }
             } else {
               backDecOk = false;

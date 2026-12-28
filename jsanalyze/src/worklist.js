@@ -997,6 +997,8 @@ class WorklistSession {
       liveRegs: null,
       keepDeadRegs: null,
       exactForInIdxReg: null,
+      exactLatchJoin: false,
+      exactLatchShrinkSpec: null,
       noMergeRegs: null,
       typeDB: ctx.typeDB,
       ctrlRegs: null,
@@ -1791,16 +1793,27 @@ class WorklistSession {
     }
     let latchJoin = false;
     let latchHdrBid = null;
+    let exactLatchJoin = false;
+    let exactLatchShrinkSpec = null;
     if (!isBackEdge && widenAllowed && pureBackEdgeLatches.has(blockId)) {
       const hdrBid = pureBackEdgeLatches.get(blockId);
       const hdrBlk = cfg.blocks.get(hdrBid);
       let hdrIsExactNow = false;
+      let hdrIdxReg = null;
+      let hdrKeysReg = null;
+      let hdrShrinkLock = null;
+      let hdrShrinkLen = null;
       if (hdrBlk && hdrBlk._exactForInIdx) {
         const iv = D.getReg(baked, hdrBlk._exactForInIdx.idxReg);
         const lv = hdrBlk._exactForInIdx.lenReg ? D.getReg(baked, hdrBlk._exactForInIdx.lenReg) : null;
         if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
             (!hdrBlk._exactForInIdx.lenReg || isBoundedLoopLen(lv))) {
           hdrIsExactNow = true;
+          hdrIdxReg = hdrBlk._exactForInIdx.idxReg;
+          if (!hdrBlk._exactForInIdx.isForOf && hdrBlk._exactForInIdx.keysReg) {
+            const kv = D.getReg(baked, hdrBlk._exactForInIdx.keysReg);
+            if (kv && kv.kind === D.V.KEY_LIST) hdrKeysReg = hdrBlk._exactForInIdx.keysReg;
+          }
         }
       } else if (exactArrLoops.has(hdrBid)) {
         const em = exactArrLoops.get(hdrBid);
@@ -1808,20 +1821,99 @@ class WorklistSession {
         const lv = D.getReg(baked, em.lenReg);
         if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' && isBoundedLoopLen(lv)) {
           hdrIsExactNow = true;
+          hdrIdxReg = em.idxReg;
         }
       } else if (this.shrinkLoopStates && this.shrinkLoopStates.has(hdrBid)) {
         const sls = this.shrinkLoopStates.get(hdrBid);
+        const resolveLatchShrink = (c) => {
+          if (c.kind === 'field') {
+            return { cand: c, len: readShrinkMeasure(baked, c) };
+          }
+          if (c.kind === 'reg' && target && target.terminator &&
+              target.terminator.op === OP.JUMP && hdrBlk) {
+            if (!c._latchCands) c._latchCands = new Map();
+            let lc = c._latchCands.get(blockId);
+            if (lc === undefined) {
+              // Walk deterministic pure OP.JUMP latch chain `blockId -> ... -> hdrBid`
+              // and trace `c.reg` backward through PHI nodes along the chain.
+              const chain = [blockId];
+              const seen = new Set([blockId]);
+              let curId = blockId;
+              let reached = false;
+              while (true) {
+                const cb = cfg.blocks.get(curId);
+                if (!cb || !cb.terminator || cb.terminator.op !== OP.JUMP) break;
+                const nxt = cb.terminator.target;
+                if (nxt === hdrBid) { reached = true; break; }
+                if (!pureBackEdgeLatches.has(nxt) || pureBackEdgeLatches.get(nxt) !== hdrBid || seen.has(nxt)) break;
+                seen.add(nxt);
+                chain.push(nxt);
+                curId = nxt;
+              }
+              let backReg = null;
+              if (reached) {
+                let reg = c.reg;
+                let nextBlk = hdrBlk;
+                for (let ci = chain.length - 1; ci >= 0 && reg; ci--) {
+                  const prevId = chain[ci];
+                  let mapped = reg;
+                  for (let pi = 0; pi < nextBlk.instructions.length; pi++) {
+                    const pins = nextBlk.instructions[pi];
+                    if (!pins || pins.op !== OP.PHI) break;
+                    if (pins.dest === reg && Array.isArray(pins.incoming)) {
+                      mapped = null;
+                      for (let ei = 0; ei < pins.incoming.length; ei++) {
+                        if (pins.incoming[ei].pred === prevId) { mapped = pins.incoming[ei].value; break; }
+                      }
+                      break;
+                    }
+                  }
+                  reg = mapped;
+                  nextBlk = cfg.blocks.get(prevId);
+                }
+                backReg = reg;
+              }
+              lc = backReg ? { kind: 'reg', reg: backReg } : null;
+              c._latchCands.set(blockId, lc);
+            }
+            if (lc) {
+              return { cand: lc, len: readShrinkMeasure(baked, lc) };
+            }
+          }
+          return { cand: null, len: readShrinkMeasure(baked, c) };
+        };
         if (sls.locked) {
           if (!sls.locked.dead && sls.locked.initLen <= MAX_EXACT_ITERS) {
-            const cl = readShrinkMeasure(baked, sls.locked);
-            if (cl !== null && cl >= 0 && cl < sls.locked.initLen) hdrIsExactNow = true;
+            const res = resolveLatchShrink(sls.locked);
+            if (res.len !== null && res.len >= 0 && res.len < sls.locked.initLen) {
+              hdrIsExactNow = true;
+              hdrShrinkLock = res.cand;
+              hdrShrinkLen = res.len;
+            }
           }
         } else {
+          let shrinkHits = 0;
+          let uniqCand = null;
+          let uniqLen = null;
           for (let ci = 0; ci < sls.cands.length; ci++) {
             const c = sls.cands[ci];
             if (c.dead || c.initLen > MAX_EXACT_ITERS) continue;
-            const cl = readShrinkMeasure(baked, c);
-            if (cl !== null && cl >= 0 && cl < c.initLen) { hdrIsExactNow = true; break; }
+            const res = resolveLatchShrink(c);
+            if (res.len !== null && res.len >= 0 && res.len < c.initLen) {
+              hdrIsExactNow = true;
+              if (res.cand) {
+                shrinkHits++;
+                if (shrinkHits === 1) { uniqCand = res.cand; uniqLen = res.len; }
+                if (res.cand.kind === 'reg') {
+                  if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
+                  blockNoMerge.add(res.cand.reg);
+                }
+              }
+            }
+          }
+          if (shrinkHits === 1 && uniqCand && uniqLen !== null) {
+            hdrShrinkLock = uniqCand;
+            hdrShrinkLen = uniqLen;
           }
         }
       }
@@ -1832,6 +1924,16 @@ class WorklistSession {
       if (!hdrIsExactNow) {
         latchJoin = true;
         latchHdrBid = hdrBid;
+      } else if (target && target.terminator && target.terminator.op === OP.JUMP) {
+        if (hdrIdxReg && !exactLoopIdxReg) {
+          exactLoopIdxReg = hdrIdxReg;
+          exactLatchJoin = true;
+          if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
+          blockNoMerge.add(hdrIdxReg);
+          if (hdrKeysReg) blockNoMerge.add(hdrKeysReg);
+        } else if (hdrShrinkLock && hdrShrinkLen !== null && !exactShrinkSpec) {
+          exactLatchShrinkSpec = { cand: hdrShrinkLock, len: hdrShrinkLen };
+        }
       }
     }
     let exitJoin = false;
@@ -1883,14 +1985,27 @@ class WorklistSession {
     }
     const isWideningJoin = isBackEdge && widenAllowed;
     let outerShrinkCand = null;
-    if ((exactLoopIdxReg || latchJoin || isWideningJoin) && this.shrinkLoopStates) {
+    let inExactShrinkBody = false;
+    if (this.shrinkLoopStates) {
       const encHdr = shrinkLoopOfBlock.get(blockId);
-      if (encHdr != null && encHdr !== blockId && (!latchJoin || encHdr !== latchHdrBid)) {
+      if (encHdr != null && encHdr !== blockId) {
         const encSls = this.shrinkLoopStates.get(encHdr);
         if (encSls) {
           if (encSls.locked && !encSls.locked.dead) {
-            outerShrinkCand = encSls.locked;
-          } else if (!encSls.locked) {
+            if (encSls.locked.initLen <= MAX_EXACT_ITERS) {
+              const ecl = readShrinkMeasure(baked, encSls.locked);
+              if (ecl !== null && ecl >= 0 && ecl <= encSls.locked.initLen) {
+                inExactShrinkBody = true;
+                if (!latchJoin && !isWideningJoin && !exactLatchShrinkSpec && encSls.locked.kind === 'reg') {
+                  if (blockNoMerge === noMergeRegs) blockNoMerge = noMergeRegs ? new Set(noMergeRegs) : new Set();
+                  blockNoMerge.add(encSls.locked.reg);
+                }
+              }
+            }
+            if ((exactLoopIdxReg || latchJoin || isWideningJoin) && (!latchJoin || encHdr !== latchHdrBid)) {
+              outerShrinkCand = encSls.locked;
+            }
+          } else if (!encSls.locked && (exactLoopIdxReg || latchJoin || isWideningJoin) && (!latchJoin || encHdr !== latchHdrBid)) {
             for (let ci = 0; ci < encSls.cands.length; ci++) {
               const c = encSls.cands[ci];
               if (c.dead) continue;
@@ -1930,7 +2045,7 @@ class WorklistSession {
       ? stepTag
       : null;
     const inExactLoop = !!(exactForInLoopOfBlock.has(blockId) || exactArrLoopOfBlock.has(blockId) ||
-      (bodyConcreteStep != null) || (exactConcreteStep != null));
+      inExactShrinkBody || (bodyConcreteStep != null) || (exactConcreteStep != null));
     if (!isTopFn && !fn.hasDirectEval && charScannerLoops.size === 0 && stamped.regs) {
       let baseKeep = fn._blockPruneKeep && fn._blockPruneKeep.get(blockId);
       if (!baseKeep) {
@@ -1992,6 +2107,9 @@ class WorklistSession {
       if (exactShrinkSpec && exactShrinkSpec.cand && exactShrinkSpec.cand.kind === 'reg') {
         addDyn(exactShrinkSpec.cand.reg);
       }
+      if (exactLatchShrinkSpec && exactLatchShrinkSpec.cand && exactLatchShrinkSpec.cand.kind === 'reg') {
+        addDyn(exactLatchShrinkSpec.cand.reg);
+      }
       if (outerShrinkCand && outerShrinkCand.kind === 'reg') {
         addDyn(outerShrinkCand.reg);
       }
@@ -2033,13 +2151,15 @@ class WorklistSession {
       wgList = [];
       this.variantWidenGen.set(blockId, wgList);
     }
-    const isForwardInsert = !isWideningJoin && !latchJoin && !exitJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactConcreteStep;
+    const isForwardInsert = !isWideningJoin && !latchJoin && !exitJoin && !exactLoopIdxReg && !exactShrinkSpec && !exactLatchShrinkSpec && !exactConcreteStep;
     this.activeTombstoneBlockId = blockId;
     const insertOpts = this._insertOpts;
     insertOpts.wideningJoin = isWideningJoin;
     insertOpts.liveRegs = liveAfterPhis.get(blockId);
     insertOpts.keepDeadRegs = blockKeepDead;
     insertOpts.exactForInIdxReg = exactLoopIdxReg;
+    insertOpts.exactLatchJoin = exactLatchJoin;
+    insertOpts.exactLatchShrinkSpec = exactLatchShrinkSpec;
     insertOpts.noMergeRegs = blockNoMerge;
     insertOpts.ctrlRegs = ctrlAfterPhis.get(blockId);
     insertOpts.latchJoin = latchJoin;
