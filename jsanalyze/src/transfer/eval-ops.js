@@ -724,13 +724,15 @@ function createEvalOps(deps) {
             if (tn === 'Function') return 'function';
             if (tn === 'Symbol') return 'symbol';
             if (tn === 'BigInt') return 'bigint';
+            if (tn === 'null' || tn === 'Null') return 'object';
+            if (tn === 'undefined' || tn === 'Undefined') return 'undefined';
             if (ctx.typeDB && dbType(ctx.typeDB, tn)) {
               const td = dbType(ctx.typeDB, tn);
               return (td && (td.call || td.construct || td.prototypeName)) ? 'function' : 'object';
             }
             return null;
           };
-          if (v.typeName && v.typeNames && v.typeNames.size > 0) {
+          if (v.typeNames && v.typeNames.size > 0) {
             const tns = D.allTypeNames(v);
             let accT = null;
             let allKnown = tns && tns.size > 0;
@@ -743,8 +745,7 @@ function createEvalOps(deps) {
               }
             }
             if (allKnown && accT) return accT;
-          }
-          if (v.typeName) {
+          } else if (v.typeName) {
             const ts = typeofForTypeName(v.typeName);
             if (ts) return D.concrete(ts, undefined, loc);
           }

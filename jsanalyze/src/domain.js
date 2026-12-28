@@ -66,6 +66,7 @@ module.exports = {
   withSanitizedFor: value.withSanitizedFor,
   mergeSanitizedFor: product.mergeSanitizedFor,
   valueExcludesKey: product.valueExcludesKey,
+  notMatchReExcludesLiteral: product.notMatchReExcludesLiteral,
   withFormula: value.withFormula,
   withAssumptionIds: value.withAssumptionIds,
   withVia: value.withVia,

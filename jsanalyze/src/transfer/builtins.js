@@ -597,6 +597,8 @@ function createBuiltins(deps) {
           nextMeta.any = nextMeta.any ? D.join(nextMeta.any, argAcc, ctx.typeDB) : argAcc;
           delete nextMeta.computedWriteKey;
           delete nextMeta.cwSpecialTracked;
+          delete nextMeta.cwCallableTracked;
+          delete nextMeta.cwCallableKey;
           delete nextMeta.cwCopiedFrom;
         }
       }
@@ -646,7 +648,7 @@ function createBuiltins(deps) {
       (v0.typeNames && v0.typeNames.size > 1) ||
       ((!v0.typeName || (v0.typeName === 'Object' && !v0.notArray)) && (
         (v0.jsonDecoded && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated || ctx.opaque.jsonPropCallableWritten))) ||
-        (v0.jsonOrProto && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
+        ((v0.jsonDecoded || v0.jsonOrProto) && !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)))
       ))
     ));
     if (!canExpandV0) return null;
@@ -724,7 +726,7 @@ function createBuiltins(deps) {
           continue;
         }
         const expandJson = !!(lv.jsonDecoded && jsonTypesClean);
-        const expandJp = !expandJson && !!(lv.jsonOrProto && jsonOrProtoClean);
+        const expandJp = !expandJson && !!((lv.jsonDecoded || lv.jsonOrProto) && jsonOrProtoClean);
         if (expandJson || expandJp) {
           if (!lv.typeName) {
             if (!lv.notArray) {
@@ -735,7 +737,7 @@ function createBuiltins(deps) {
             const co = Object.assign({}, lv, { typeName: 'Object', notArray: true });
             delete co.objectOrNull;
             expandedVariants.push(Object.freeze(co));
-            if (expandJp) {
+            if (expandJp && !lv.jsonDecoded) {
               const cf = Object.assign({}, lv, { typeName: 'Function' });
               delete cf.notArray;
               delete cf.objectOrNull;

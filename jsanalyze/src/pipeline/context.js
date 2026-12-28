@@ -1248,6 +1248,8 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     jsonPropDeletedEpoch: 0,
     jsonPropMutated: false,
     jsonPropCallableWritten: false,
+    jsonPropCallableKeys: null,
+    jsonPropCallableKeysEpoch: 0,
     jsonTreeMutated: false,
     jsonOrProtoMutated: false,
     jsonOrProtoExoticWritten: false,

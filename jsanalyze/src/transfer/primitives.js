@@ -1058,19 +1058,20 @@ function siteObjId(ctx, state, instr, tag) {
       id = picked;
     } else if (hasStack) {
       const inLoopSite = !!(ctx && ctx.step && ctx.step.inLoopBlock);
-      const inAnyLoop = !!(inLoopSite || (top && top.inLoop));
       const allowDeep = callStackAllowsDeepPeerSlots(state.callStack, inLoopSite);
-      if (allowDeep || !inAnyLoop) {
+      if (allowDeep || !inLoopSite) {
         const rawHeap = (allowDeep && state.heap) ? D.overlayWithoutReadLog(state.heap) : null;
         const maxSlots = allowDeep ? 3 : 1;
         if (stackHasObjId(state.callStack, baseId, rawHeap)) {
+          let picked = baseId + '~' + maxSlots;
           for (let slot = 1; slot <= maxSlots; slot++) {
             const alt = baseId + '~' + slot;
             if (!stackHasObjId(state.callStack, alt, rawHeap)) {
-              id = alt;
+              picked = alt;
               break;
             }
           }
+          id = picked;
         }
         if (ctx) {
           if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();

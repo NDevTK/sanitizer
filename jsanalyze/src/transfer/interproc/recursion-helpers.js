@@ -16,10 +16,8 @@ function stackAllocMask(cs, bid, heap) {
   if (!cs || cs.length === 0) return 0;
   const inLoopSite = typeof bid === 'string' && bid.charCodeAt(0) === 1;
   const rawId = inLoopSite ? bid.slice(1) : bid;
-  const top = cs[cs.length - 1];
-  const inAnyLoop = !!(inLoopSite || (top && top.inLoop));
   const allowDeep = callStackAllowsDeepPeerSlots(cs, inLoopSite);
-  if (inAnyLoop && !allowDeep) return 0;
+  if (inLoopSite && !allowDeep) return 0;
   const effHeap = allowDeep ? heap : null;
   if (!stackHasObjId(cs, rawId, effHeap)) return 0;
   const maxSlots = allowDeep ? 3 : 1;
@@ -226,16 +224,18 @@ function coalesceSplitsForCaller(splits, callerFn, destReg, preCallHeap, typeDB)
   const out = [];
   const otherBuckets = new Map();
   let mergedAny = false;
-  const rawPreHeap = preCallHeap ? D.overlayWithoutReadLog(preCallHeap) : null;
   for (let i = 0; i < splits.length; i++) {
     const sp = splits[i];
     const vs = sp && sp.state;
     const vv = sp && sp.value;
     let canMergeOther = false;
     let truthTag = '*';
-    const vsRawHeap = vs && vs.heap ? D.overlayWithoutReadLog(vs.heap) : null;
+    const sameHeap = !!vs && (
+      vs.heap === preCallHeap ||
+      (vs.heap != null && preCallHeap != null && D.overlayEqual(vs.heap, preCallHeap))
+    );
     if (vs && vv && vv.kind !== D.V.BOTTOM &&
-        !D.isDefiniteThrow(vs) && vsRawHeap === rawPreHeap &&
+        !D.isDefiniteThrow(vs) && sameHeap &&
         !(vv.formula && vv.formula.symName) &&
         !(vv._via && vv._via.length > 0)) {
       if (vv.kind === D.V.CONCRETE &&
@@ -630,6 +630,8 @@ function snapshotCtxForRecPass(ctx) {
     opaqueJsonPropDeletedEpoch: ctx.opaque.jsonPropDeletedEpoch || 0,
     opaqueJsonPropMutated: !!ctx.opaque.jsonPropMutated,
     opaqueJsonPropCallableWritten: !!ctx.opaque.jsonPropCallableWritten,
+    opaqueJsonPropCallableKeys: ctx.opaque.jsonPropCallableKeys || null,
+    opaqueJsonPropCallableKeysEpoch: ctx.opaque.jsonPropCallableKeysEpoch || 0,
     opaqueJsonTreeMutated: !!ctx.opaque.jsonTreeMutated,
     opaqueJsonOrProtoMutated: !!ctx.opaque.jsonOrProtoMutated,
     opaqueJsonOrProtoExoticWritten: !!ctx.opaque.jsonOrProtoExoticWritten,
@@ -690,6 +692,8 @@ function rollbackCtxForRecPass(ctx, snap, preserveSideOutputs) {
   ctx.opaque.jsonPropDeletedEpoch = snap.opaqueJsonPropDeletedEpoch || 0;
   if (!snap.opaqueJsonPropMutated) ctx.opaque.jsonPropMutated = false;
   if (!snap.opaqueJsonPropCallableWritten) ctx.opaque.jsonPropCallableWritten = false;
+  ctx.opaque.jsonPropCallableKeys = snap.opaqueJsonPropCallableKeys || null;
+  ctx.opaque.jsonPropCallableKeysEpoch = snap.opaqueJsonPropCallableKeysEpoch || 0;
   if (!snap.opaqueJsonTreeMutated) ctx.opaque.jsonTreeMutated = false;
   if (!snap.opaqueJsonOrProtoMutated) ctx.opaque.jsonOrProtoMutated = false;
   if (!snap.opaqueJsonOrProtoExoticWritten) ctx.opaque.jsonOrProtoExoticWritten = false;

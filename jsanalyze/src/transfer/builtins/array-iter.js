@@ -1088,7 +1088,7 @@ function createArrayIterBuiltins(deps, helpers) {
               }
             }
             const res = allocArrayFromValues(
-              ctx, state, instr, 'as_opq', [], null, loc, { anyElem: elemVal }
+              ctx, state, instr, weak ? 'as' : 'as_opq', [], null, loc, { anyElem: elemVal }
             );
             return { state: speciesMayThrow ? markMayThrow(res.state) : res.state, value: res.ref };
           }
@@ -1099,7 +1099,7 @@ function createArrayIterBuiltins(deps, helpers) {
           }
           if (tv.jsonDecoded && !(ctx && (ctx.opaque.jsonPropMutated || ctx.opaque.arraySparseMutated))) {
             out = Object.freeze(Object.assign({}, out, { jsonDecoded: true }));
-          } else if (tv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
+          } else if ((tv.jsonDecoded || tv.jsonOrProto) && !(ctx && ctx.opaque.jsonOrProtoMutated)) {
             out = Object.freeze(Object.assign({}, out, { jsonOrProto: true }));
           }
           return { state, value: out };

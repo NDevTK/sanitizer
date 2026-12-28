@@ -1173,7 +1173,8 @@ function createCast(deps) {
                   sv.typeName === 'Boolean' || sv.typeName === 'Symbol' ||
                   sv.typeName === 'BigInt') return true;
               if (!sv.typeNames && sv.typeName && hasOwn(BUILTIN_CTOR_GLOBAL_NAMES, sv.typeName)) return true;
-              return !!(sv.jsonDecoded && !(ctx && ctx.opaque.metaMutated));
+              return !!((sv.jsonDecoded || (sv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+                !(ctx && ctx.opaque.metaMutated));
             }
             return false;
           });

@@ -147,9 +147,21 @@ function collectRecReachableCells(rootVal, heap, outCells, typeDB) {
     if (c.fields) {
       for (const k in c.fields) valStack.push(c.fields[k]);
     }
+    if (c.symbols) {
+      for (const sk in c.symbols) valStack.push(c.symbols[sk]);
+    }
     if (c.meta) {
       if (c.meta.any) valStack.push(c.meta.any);
       if (c.meta.computedWrite) valStack.push(c.meta.computedWrite);
+      if (c.meta.protoOpaque) valStack.push(c.meta.protoOpaque);
+      if (c.meta.opaqueSource) valStack.push(c.meta.opaqueSource);
+      if (c.meta.anySymbol) valStack.push(c.meta.anySymbol);
+    }
+    const ps = D.cellProtos(c);
+    for (let pi = 0; pi < ps.length; pi++) {
+      if (typeof ps[pi] === 'string' && !ps[pi].startsWith('builtin:') && !seenOids.has(ps[pi])) {
+        valStack.push(D.objectRef(ps[pi], null, null));
+      }
     }
   }
 }
@@ -668,6 +680,8 @@ function widenRecSummary(prev, obs, typeDB, widenState) {
             delete nextMeta.cwProto;
             delete nextMeta.cwCtor;
             delete nextMeta.cwPrototype;
+            delete nextMeta.cwCallableTracked;
+            delete nextMeta.cwCallableKey;
           }
           const copy = Object.assign({}, nextCell, {
             fields: Object.freeze(nextFields),
@@ -729,6 +743,8 @@ function widenRecSummary(prev, obs, typeDB, widenState) {
           delete nextMeta.cwProto;
           delete nextMeta.cwCtor;
           delete nextMeta.cwPrototype;
+          delete nextMeta.cwCallableTracked;
+          delete nextMeta.cwCallableKey;
         }
         if (needAny) {
           nextMeta.any = combineVal(curAny, awVal);
@@ -809,9 +825,21 @@ function materializeRecSummaryVal(state, val, cells, recChain, extraLabels) {
       if (c.fields) {
         for (const k in c.fields) valStack.push(c.fields[k]);
       }
+      if (c.symbols) {
+        for (const sk in c.symbols) valStack.push(c.symbols[sk]);
+      }
       if (c.meta) {
         if (c.meta.any) valStack.push(c.meta.any);
         if (c.meta.computedWrite) valStack.push(c.meta.computedWrite);
+        if (c.meta.protoOpaque) valStack.push(c.meta.protoOpaque);
+        if (c.meta.opaqueSource) valStack.push(c.meta.opaqueSource);
+        if (c.meta.anySymbol) valStack.push(c.meta.anySymbol);
+      }
+      const ps = D.cellProtos(c);
+      for (let pi = 0; pi < ps.length; pi++) {
+        if (typeof ps[pi] === 'string' && !ps[pi].startsWith('builtin:') && !seenOids.has(ps[pi])) {
+          valStack.push(D.objectRef(ps[pi], null, null));
+        }
       }
     }
   }

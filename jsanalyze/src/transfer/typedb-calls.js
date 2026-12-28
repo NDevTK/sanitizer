@@ -200,6 +200,7 @@ function createTypedbCalls(deps) {
     'Object', 'object', 'Array', 'TypedArray', 'Arguments',
     'Map', 'Set', 'WeakMap', 'WeakSet', 'Date', 'RegExp',
     'Error', 'DOMException', 'Promise', 'Blob', 'ArrayBuffer', 'DataView',
+    'Boolean', 'Number', 'String', 'Symbol', 'BigInt',
   ]);
 
   function isNonCallableValue(state, v) {
@@ -424,6 +425,7 @@ function createTypedbCalls(deps) {
         const jsonProtoSet = new Set(['Object']);
         if (tv.typeNames && tv.typeNames.size > 1) {
           for (const tn of tv.typeNames) {
+            if (tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined') continue;
             jsonProtoSet.add(tn);
             if (tn === 'Object' && !tv.notArray) jsonProtoSet.add('Array');
           }

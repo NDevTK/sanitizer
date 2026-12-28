@@ -12,6 +12,7 @@ const TDB = require('../typedb.js');
 const {
   FN_PROTO_KEYS,
   KNOWN_BUILTIN_CTOR_PROPS,
+  KNOWN_JSON_PROTO_PROPS,
   boundMethodCellKey,
   builtinProtoHasUnknownSymbol,
   cwKeyCouldMatchProp,
@@ -23,7 +24,9 @@ const {
   strPatternOfKey,
 } = require('./props/helpers.js');
 const {
+  NON_CALLABLE_JSON_OR_PROTO_TYPES,
   cellHasCustomProtoForMeta,
+  jsonPropCallableMayMatchProp,
   noteOpaquePropWrite,
   protoCellHasNoExoticStringProto,
   protoCellStaysInJsonClosure,
@@ -767,7 +770,7 @@ function createProps(deps) {
     return key;
   }
 
-  function protoOpaqueReadValue(ctx, state, po, loc, isSymKey, symName) {
+  function protoOpaqueReadValue(ctx, state, po, loc, isSymKey, symName, noSpecialProtoCtor) {
     const poVars = po ? D.disjunctVariants(po) : [];
     const CLOSED_PO_CTORS = {
       GlobalObjectCtor:   { name: 'Object',   inst: 'Object',   numConsts: false },
@@ -1050,7 +1053,25 @@ function createProps(deps) {
         protoCellHasNoExoticStringProto(state, 'builtin:Boolean.prototype') &&
         protoCellHasNoExoticStringProto(state, 'builtin:Number.prototype')
       );
-      return Object.freeze(Object.assign({}, base, markNspPo ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
+      const jpVal = Object.freeze(Object.assign({}, base, markNspPo ? { jsonOrProto: true, noStringProto: true } : { jsonOrProto: true }));
+      if (!(ctx && ctx.opaque.metaMutated) && !valueMayBeCallable(state, po) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, false) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, false) &&
+          protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, false) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, false) &&
+          protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, false)) {
+        if (typeof symName === 'string' && symName.length > 0 &&
+            !KNOWN_JSON_PROTO_PROPS.has(symName) &&
+            !jsonPropCallableMayMatchProp(ctx, symName)) {
+          return D.withTypeNames(jpVal, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+        }
+        if (noSpecialProtoCtor) {
+          const nonCallPo = D.withTypeNames(jpVal, NON_CALLABLE_JSON_OR_PROTO_TYPES);
+          const fnJpPo = Object.freeze(Object.assign({}, D.opaque((po && po.assumptionIds) || [], 'Function', loc, po && po.labels), { jsonOrProto: true }));
+          return D.disjunct([nonCallPo, fnJpPo], loc, ctx ? ctx.typeDB : null);
+        }
+      }
+      return jpVal;
     }
     return base;
   }

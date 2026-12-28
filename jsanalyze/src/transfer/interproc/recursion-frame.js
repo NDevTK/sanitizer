@@ -320,6 +320,29 @@ function buildRecursionFrame(args) {
       }
     }
   };
+  let argHasCallable = false;
+  const valueHasCallableVariant = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vs = D.disjunctVariants(v);
+    for (let vi = 0; vi < vs.length; vi++) {
+      const x = vs[vi];
+      if (!x) continue;
+      if (x.kind === D.V.CLOSURE || x.kind === D.V.BOUND_METHOD || x.kind === D.V.TOP) return true;
+      if (x.kind === D.V.OPAQUE && (x.typeName === 'Function' ||
+          (x.typeNames && x.typeNames.has('Function')) ||
+          (!x.typeName && !(x.typeNames && x.typeNames.size > 0) && !x.jsonDecoded))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (calleeUsesThis && thisValue && valueHasCallableVariant(thisValue)) argHasCallable = true;
+  if (!argHasCallable && effArgsForCall) {
+    for (let ai = 0; ai < effArgsForCall.length; ai++) {
+      if (isArgDeadForRec(ai)) continue;
+      if (valueHasCallableVariant(effArgsForCall[ai])) { argHasCallable = true; break; }
+    }
+  }
   let activeRootFrame = null;
   let activeRootHeap = null;
   let activeRecursiveSameFn = false;
@@ -336,6 +359,14 @@ function buildRecursionFrame(args) {
       if (sf.hasOpaqueArg) activeHasOpaqueArg = true;
     }
   }
+  const isDynSummaryPoolCell = (cell) => {
+    if (!cell || (cell.kind !== 'Object' && cell.kind !== 'object')) return false;
+    if (!(D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'any'))) return false;
+    if (D.cellMeta(cell, 'opaqueSource') && !cell.isSummary) return false;
+    if (cell.fields) { for (const _k in cell.fields) return false; }
+    if (cell.getters) { for (const _k in cell.getters) return false; }
+    return true;
+  };
   const isEmptyOrWidenedContainer = (objId) => {
     if (!state || !state.heap || !objId) return false;
     if (typeof objId === 'string' && objId.startsWith('builtin:')) return false;
@@ -351,9 +382,11 @@ function buildRecursionFrame(args) {
     // occupied the same allocation site) represents recursively constructed
     // state/output (e.g. `new Stack()`, `{}`, `[]`), never a finite decreasing
     // pre-existing input tree node.
+    let rcAtRoot = null;
     if ((activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) && activeRootFrame && activeRootHeap) {
       if (parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
-      if (!D.overlayGetRaw(activeRootHeap, objId) || !getRootFrameReachable(activeRootFrame).has(objId)) {
+      rcAtRoot = D.overlayGetRaw(activeRootHeap, objId);
+      if (!rcAtRoot || !getRootFrameReachable(activeRootFrame).has(objId)) {
         return true;
       }
     }
@@ -365,16 +398,12 @@ function buildRecursionFrame(args) {
     }
     // Dynamically-keyed summary pools (zero static fields/getters, only
     // dynamic `computedWrite`/`any`, e.g. cloned/merged objects populated
-    // via opaque keys) represent unbounded graphs rather than finite
+    // via opaque keys — either in the current heap or already as a summary
+    // pool in `activeRootHeap`) represent unbounded graphs rather than finite
     // decreasing structural-recursion trees.
     if ((activeRecursiveSameFn || (hasOpaqueArg && activeHasOpaqueArg)) &&
-        (c.kind === 'Object' || c.kind === 'object') &&
-        (D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'any')) &&
-        !D.cellMeta(c, 'opaqueSource')) {
-      let hasStaticProp = false;
-      if (c.fields) { for (const _k in c.fields) { hasStaticProp = true; break; } }
-      if (!hasStaticProp && c.getters) { for (const _k in c.getters) { hasStaticProp = true; break; } }
-      if (!hasStaticProp) return true;
+        (isDynSummaryPoolCell(c) || (rcAtRoot && isDynSummaryPoolCell(rcAtRoot)))) {
+      return true;
     }
     if (D.cellMeta(c, 'any') || D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'computedWrite')) return false;
     if (c.kind === 'Object' || c.kind === 'object') {
@@ -627,7 +656,12 @@ function buildRecursionFrame(args) {
       }
     }
     if (hasOpaquePrim && PRIM_WRAPPER_PROTOS.has(objId)) return true;
-    if (hasUntypedOpq && objId === 'builtin:Function.prototype') return true;
+    if (hasUntypedOpq && typeof objId === 'string' && objId.startsWith('builtin:') &&
+        objId.endsWith('.prototype') && objId !== 'builtin:Object.prototype' &&
+        objId !== 'builtin:Array.prototype' &&
+        (objId === 'builtin:Function.prototype' || isCleanBuiltinCell(objId))) {
+      return true;
+    }
     return false;
   };
   const isSameFnAncestorThisField = (objId) => {
@@ -1142,6 +1176,7 @@ function buildRecursionFrame(args) {
     argIntrinsicIds: isRecursive ? argIntrinsicIds : (hasLazyIntrinsicInputs ? null : EMPTY_INTRINSIC_SET),
     argScalars,
     argFnIds,
+    argHasCallable,
     argFnKey,
     argBoolKey,
     capFnIds,

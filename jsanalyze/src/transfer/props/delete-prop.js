@@ -250,8 +250,9 @@ function createDeleteProp(deps, hooks) {
       } else if (v && v.kind !== D.V.BOTTOM &&
           !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
         if (ctx && instr.propKind !== 'symbol' &&
-            (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
-              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
+            (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
+              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
+               v.typeName === 'Function' || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))))) {
           if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
             profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, instr.propName, 'delete-prop');
           }
@@ -390,8 +391,9 @@ function createDeleteProp(deps, hooks) {
             nextState = markDomAttrsDirty(nextState, v, null, false);
           }
         } else if (ctx && !isSymKey && v &&
-            (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
-              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
+            (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
+              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
+               v.typeName === 'Function' || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))))) {
           if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
             profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, key, 'delete-index');
           }
@@ -471,8 +473,9 @@ function createDeleteProp(deps, hooks) {
       } else if (v && v.kind !== D.V.BOTTOM &&
           !(v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined))) {
         if (ctx && !isSymKey &&
-            (v.kind === D.V.TOP || (v.kind === D.V.OPAQUE && !v.domCell &&
-              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array')))) {
+            (v.kind === D.V.TOP || v.kind === D.V.BOUND_METHOD || (v.kind === D.V.OPAQUE && !v.domCell &&
+              (v.jsonDecoded || v.jsonOrProto || !v.typeName || v.typeName === 'Object' || v.typeName === 'Array' ||
+               v.typeName === 'Function' || (typeof v.typeName === 'string' && v.typeName.startsWith('Global')))))) {
           if (!ctx.opaque.jsonPropDeleted && ctx.profiler) {
             profilerRecordPrecisionEvent(ctx.profiler, 'opaqueJsonPropDeleted', loc, v, key, 'delete-index-known');
           }

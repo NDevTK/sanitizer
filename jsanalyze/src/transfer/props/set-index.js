@@ -25,6 +25,7 @@ const {
 const {
   noteOpaquePropWrite,
   valueCanIntroduceCustomProto,
+  valueMayBeCallable,
 } = require('./json-closure.js');
 const { recordProtoPollutionWrite } = require('./proto-provenance.js');
 
@@ -62,7 +63,7 @@ function createSetIndex(deps, hooks) {
       let cur = state;
       const dcell = D.overlayGet(cur.heap, bKey);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(cur, val));
       if (ctx && ctx.profiler) {
         profilerRecordComputedWrite(ctx.profiler, 'computedWrite', bKey, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
       }
@@ -179,7 +180,7 @@ function createSetIndex(deps, hooks) {
         ? key.singletonKeyId : null;
       const dcell = D.overlayGet(cur.heap, writeDomCell);
       const keyMetaVal = D.coercePropertyKeyForMeta(key, loc, ctx ? ctx.typeDB : null);
-      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+      const cwMetaPatch = buildComputedWriteMetaPatch(dcell, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(cur, val));
       if (ctx && ctx.profiler) {
         profilerRecordComputedWrite(ctx.profiler, 'computedWrite', writeDomCell, cwMetaPatch.computedWriteKey, cwMetaPatch.computedWrite, loc);
       }
@@ -1303,7 +1304,7 @@ function createSetIndex(deps, hooks) {
             let arrMeta;
             if (keyMayBeNonArrIdx) {
               const keyMetaVal = getKeyMetaVal();
-              arrMeta = buildComputedWriteMetaPatch(arrBase, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              arrMeta = buildComputedWriteMetaPatch(arrBase, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(cur, val));
               arrMeta.any = nextAny;
               if (ctx && ctx.profiler) {
                 profilerRecordComputedWrite(ctx.profiler, 'computedWrite', targetId, arrMeta.computedWriteKey, arrMeta.computedWrite, loc);
@@ -1370,7 +1371,7 @@ function createSetIndex(deps, hooks) {
                       });
                 }
               }
-              const cwMetaPatch = buildComputedWriteMetaPatch(cell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+              const cwMetaPatch = buildComputedWriteMetaPatch(cell, cwWriteVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(cur, cwWriteVal));
               if (isTypedArr && taNextAny) {
                 cwMetaPatch.any = taNextAny;
               }

@@ -1174,7 +1174,7 @@ function createCollectionBuiltins(deps) {
               if (Object.keys(sEntries).length > 0) cellObj.entries = Object.freeze(sEntries);
               if (Object.keys(sMeta).length > 0) cellObj.meta = Object.freeze(sMeta);
               state = writeHeapCell(state, sid, Object.freeze(cellObj));
-              return D.objectRef(sid, 'Set', loc);
+              return { state, value: D.objectRef(sid, 'Set', loc) };
             };
             if (m === 'isSubsetOf' || m === 'isSupersetOf' || m === 'isDisjointFrom') {
               if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
@@ -1196,25 +1196,25 @@ function createCollectionBuiltins(deps) {
               if (isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
                 const kB = concreteKeys(seB);
                 const kept = seA.items.filter(it => kB.has(concreteKey(it)));
-                return { state, value: allocSet(kept, true, 'seti') };
+                return allocSet(kept, true, 'seti');
               }
               if (isExactConcreteSet(seB)) {
-                return { state, value: allocSet(seB.items, true, 'seti') };
+                return allocSet(seB.items, true, 'seti');
               }
               if (isExactConcreteSet(seA)) {
-                return { state, value: allocSet(seA.items, true, 'seti') };
+                return allocSet(seA.items, true, 'seti');
               }
               const combined = seB ? seA.items.concat(seB.items) : seA.items.slice();
-              return { state, value: allocSet(combined, false, 'seti') };
+              return allocSet(combined, false, 'seti');
             }
             if (m === 'difference') {
               if (seB && isExactConcreteSet(seB)) {
                 const kB = concreteKeys(seB);
                 const kept = seA.items.filter(it =>
                   !(it && it.kind === D.V.CONCRETE && (!it.labels || it.labels.size === 0) && kB.has(concreteKey(it))));
-                return { state, value: allocSet(kept, seA.exact, 'setd') };
+                return allocSet(kept, seA.exact, 'setd');
               }
-              return { state, value: allocSet(seA.items, seA.exact, 'setd') };
+              return allocSet(seA.items, seA.exact, 'setd');
             }
             if (m === 'union' || m === 'symmetricDifference') {
               if (m === 'symmetricDifference' && isExactConcreteSet(seA) && isExactConcreteSet(seB)) {
@@ -1222,16 +1222,16 @@ function createCollectionBuiltins(deps) {
                 const kB = concreteKeys(seB);
                 const symItems = seA.items.filter(it => !kB.has(concreteKey(it)))
                   .concat(seB.items.filter(it => !kA.has(concreteKey(it))));
-                return { state, value: allocSet(symItems, true, 'sets') };
+                return allocSet(symItems, true, 'sets');
               }
               if (seB) {
                 const exact = seA.exact && seB.exact;
-                return { state, value: allocSet(seA.items.concat(seB.items), exact, 'setu') };
+                return allocSet(seA.items.concat(seB.items), exact, 'setu');
               }
               const reached = collectReachableHeapTaint(state, other ? [other] : []);
               const fallback = seA.items.slice();
               if (reached.labels.size > 0) fallback.push(D.opaque(reached.chainIds, null, loc, reached.labels));
-              return { state, value: allocSet(fallback, false, 'setu') };
+              return allocSet(fallback, false, 'setu');
             }
             break;
           }

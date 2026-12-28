@@ -7,6 +7,8 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const RX = require('../../regex.js');
 const { dbType } = require('../primitives.js');
+const { narrowComputedWriteForProp } = require('../props/helpers.js');
+const { NON_CALLABLE_JSON_OR_PROTO_TYPES, valueMayBeCallable } = require('../props/json-closure.js');
 function createObjectKeysEntries(deps, descHelpers) {
   const {
     hasOwn, mergeLabelSets, unwrapPromiseValue, collectReachableHeapTaint,
@@ -114,7 +116,10 @@ function createObjectKeysEntries(deps, descHelpers) {
                         if (tc && tc.fields) {
                           const nf = Object.assign(Object.create(null), tc.fields);
                           for (const k in nf) {
-                            nf[k] = D.join(nf[k], srcCw);
+                            const narrowed = sc.kind !== 'Proxy'
+                              ? narrowComputedWriteForProp(sc, srcCw, k, loc, NON_CALLABLE_JSON_OR_PROTO_TYPES)
+                              : srcCw;
+                            if (narrowed) nf[k] = D.join(nf[k], narrowed);
                           }
                           const prevCw = D.cellMeta(tc, 'computedWrite');
                           const nextCw = prevCw ? D.join(prevCw, srcCw) : srcCw;
@@ -133,6 +138,30 @@ function createObjectKeysEntries(deps, descHelpers) {
                             const keyA = prevCw ? (prevCwKey || D.opaque([], 'String', loc)) : null;
                             const keyB = srcCwKey || D.opaque([], 'String', loc);
                             cwMeta.computedWriteKey = keyA ? D.join(keyA, keyB) : keyB;
+                          }
+                          if (sc.kind !== 'Proxy') {
+                            if ((!prevCw || D.cellMeta(tc, 'cwSpecialTracked')) && D.cellMeta(sc, 'cwSpecialTracked')) {
+                              cwMeta.cwSpecialTracked = D.concrete(true, 'boolean', loc);
+                              for (const smk of ['cwProto', 'cwCtor', 'cwPrototype']) {
+                                const svSpec = D.cellMeta(sc, smk);
+                                const tvSpec = D.cellMeta(tc, smk);
+                                if (svSpec || tvSpec) {
+                                  cwMeta[smk] = (tvSpec && svSpec) ? D.join(tvSpec, svSpec) : (tvSpec || svSpec);
+                                }
+                              }
+                            }
+                            if (!prevCw || D.cellMeta(tc, 'cwCallableTracked')) {
+                              if (D.cellMeta(sc, 'cwCallableTracked')) {
+                                cwMeta.cwCallableTracked = D.concrete(true, 'boolean', loc);
+                                const svCk = D.cellMeta(sc, 'cwCallableKey');
+                                const tvCk = D.cellMeta(tc, 'cwCallableKey');
+                                if (svCk || tvCk) {
+                                  cwMeta.cwCallableKey = (tvCk && svCk) ? D.join(tvCk, svCk) : (tvCk || svCk);
+                                }
+                              } else if (!valueMayBeCallable(state, srcCw)) {
+                                cwMeta.cwCallableTracked = D.concrete(true, 'boolean', loc);
+                              }
+                            }
                           }
                           state = replaceHeapCell(state, tgt.objId, D.cellPatchMaps(tc, {
                             fields: nf,
@@ -1094,7 +1123,9 @@ function createObjectKeysEntries(deps, descHelpers) {
                   return !!(c && (c.kind === 'Object' || c.kind === 'object' || c.kind === 'Function') &&
                     !D.cellMeta(c, 'hasDeletedProp'));
                 }
-                return !!(vv.kind === D.V.OPAQUE && vv.jsonDecoded && !(ctx && ctx.opaque.metaMutated));
+                return !!(vv.kind === D.V.OPAQUE &&
+                  (vv.jsonDecoded || (vv.jsonOrProto && !(ctx && ctx.opaque.jsonOrProtoMutated))) &&
+                  !(ctx && ctx.opaque.metaMutated));
               });
               if (allSafeOwnKeys) {
                 const refTok = resolveOwnKeyRefToken(ctx, state, instr.args[0], true);

@@ -1513,6 +1513,99 @@ const tests = [
       }
     },
   },
+  {
+    name: 'ECMA: new Object()/Set set-methods preserve heap state, Object.prototype.toString handles lowercase null/undefined typeNames, and cwCallableTracked narrows non-callable dynamic writes',
+    async fn() {
+      // 1. new Object() / Object() / Set.{union,intersection,difference,symmetricDifference}
+      //    must return updated heap state with allocated cells intact.
+      const r1 = await analyze([
+        'const o = new Object();',
+        'o.msg = location.hash;',
+        'const s1 = new Set(["safe", location.search]);',
+        'const s2 = new Set(["safe"]);',
+        'const diff = s1.difference(s2);',
+        'const inter = s1.intersection(s2);',
+        'const uni = s2.union(new Set([location.pathname]));',
+        'if (inter.has(location.search)) {',
+        '  // intersection of s1 and concrete {"safe"} only keeps "safe" — dead unless search === "safe"',
+        '}',
+        'for (const v of diff) document.getElementById("a").innerHTML = v;',
+        'for (const v of uni) document.getElementById("b").innerHTML = v;',
+        'document.getElementById("c").innerHTML = o.msg;',
+      ].join('\n'), { z3: false });
+      assertEqual(r1.partial, false);
+      assert(r1.taintFlows.some(f => f.sink.location.line === 11), 'Set.prototype.difference preserves tainted element');
+      assert(r1.taintFlows.some(f => f.sink.location.line === 12), 'Set.prototype.union preserves tainted element');
+      assert(r1.taintFlows.some(f => f.sink.location.line === 13), 'new Object() preserves written field');
+
+      // 2. Object.prototype.toString.call on non-callable jsonOrProto values with
+      //    lowercase null/undefined typeNames must never produce "[object Function]".
+      const r2 = await analyze([
+        'var data = JSON.parse(location.hash.slice(1) || "{}");',
+        'var copy = {};',
+        'for (var k in data) {',
+        '  copy[k] = data[k];',
+        '}',
+        'var tag = Object.prototype.toString.call(copy.x);',
+        'if (tag === "[object Function]") {',
+        '  document.getElementById("dead").innerHTML = location.hash;',
+        '}',
+        'if (tag === "[object Null]" || tag === "[object Undefined]") {',
+        '  document.getElementById("live").innerHTML = location.hash;',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(r2.partial, false);
+      assertEqual(r2.taintFlows.length, 1, 'non-callable jsonOrProto toString excludes [object Function] while keeping Null/Undefined');
+      assertEqual(r2.taintFlows[0].sink.location.line, 11);
+
+      // 3. cwCallableTracked / cwCallableKey: dynamic write of a function to key "fn"
+      //    keeps dst.fn callable while dst.other remains non-callable through get-prop and Object.assign.
+      const r3 = await analyze([
+        'var src = JSON.parse(location.hash.slice(1) || "{}");',
+        'var dst = {};',
+        'for (var k in src) dst[k] = src[k];',
+        'var fnKey = "fn";',
+        'dst[fnKey] = function() { return location.search; };',
+        'var cloned = Object.assign({}, dst);',
+        'if (typeof cloned.other === "function") {',
+        '  document.getElementById("dead").innerHTML = location.hash;',
+        '}',
+        'if (typeof cloned.fn === "function") {',
+        '  document.getElementById("live").innerHTML = cloned.fn();',
+        '}',
+      ].join('\n'), { z3: false });
+      assertEqual(r3.partial, false);
+      assertEqual(r3.taintFlows.length, 1, 'cwCallableTracked narrows Object.assign/get-prop on non-callable key "other" while keeping "fn" callable');
+      assertEqual(r3.taintFlows[0].sink.location.line, 11);
+    },
+  },
+  {
+    name: 'ECMA: polymorphic call dispatch preserves TypeError on non-callables, receiver-callee pairing, and coalesced unknown-callable labels/assumptions',
+    async fn() {
+      const r = await analyze([
+        'var cond = location.hash;',
+        'var objA = { tag: "A", run: function() { return this.tag + ":" + location.search; } };',
+        'var objB = { tag: "B", run: 42 };',
+        'var objC = { tag: "C", run: window.unknownCb1 };',
+        'var objD = { tag: "D", run: window.unknownCb2 };',
+        'var picked = cond === "a" ? objA : cond === "b" ? objB : cond === "c" ? objC : objD;',
+        'var out = "";',
+        'var threw = false;',
+        'try {',
+        '  out = picked.run(location.pathname);',
+        '} catch (e) {',
+        '  if (e instanceof TypeError) threw = true;',
+        '}',
+        'if (threw) document.getElementById("err").innerHTML = location.hash;',
+        'document.getElementById("ok").innerHTML = out;',
+      ].join('\n'), { z3: false });
+      assertEqual(r.partial, false);
+      assert(r.taintFlows.some(f => f.sink.location.line === 14), 'non-callable variant (42) must reach TypeError catch');
+      const okFlow = r.taintFlows.find(f => f.sink.location.line === 15);
+      assert(okFlow, 'callable variants must reach ok sink');
+      assert(okFlow.source.some(s => s.label === 'url'), 'taint from concrete closure and coalesced opaque callees must be preserved');
+    },
+  },
 ];
 
 module.exports = { tests };

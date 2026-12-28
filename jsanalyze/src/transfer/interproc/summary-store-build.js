@@ -1060,6 +1060,8 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
     (!sideEffBefore.opaqueJsonPropDeleted && !!ctx.opaque.jsonPropDeleted);
   const ojpFlipped = !sideEffBefore.opaqueJsonProp && !!ctx.opaque.jsonPropMutated;
   const ojpcFlipped = !sideEffBefore.opaqueJsonPropCallable && !!ctx.opaque.jsonPropCallableWritten;
+  const ojpcKeysChanged = (ctx.opaque.jsonPropCallableKeysEpoch || 0) > (sideEffBefore.opaqueJsonPropCallableKeysEpoch || 0);
+  const opaqueJsonPropCallableKeys = ojpcKeysChanged ? (ctx.opaque.jsonPropCallableKeys || null) : null;
   const ojtFlipped = !sideEffBefore.opaqueJsonTree && !!ctx.opaque.jsonTreeMutated;
   const ojopFlipped = !sideEffBefore.opaqueJsonOrProto && !!ctx.opaque.jsonOrProtoMutated;
   const ojopeFlipped = !sideEffBefore.opaqueJsonOrProtoExotic && !!ctx.opaque.jsonOrProtoExoticWritten;
@@ -1119,7 +1121,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       }
     }
   }
-  if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojpcFlipped || ojtFlipped || ojopFlipped || ojopeFlipped || dsiFlipped ||
+  if (bpFlipped || omFlipped || oiFlipped || oneFlipped || otsFlipped || oanFlipped || oasFlipped || ojpdFlipped || ojpFlipped || ojpcFlipped || ojpcKeysChanged || ojtFlipped || ojopFlipped || ojopeFlipped || dsiFlipped ||
       pwDelta || jsonEscDelta || jsonProtoEscDelta || skDelta || invDelta) {
     return {
       bpTouched: bpFlipped,
@@ -1132,6 +1134,7 @@ function collectCtxSideEffects(ctx, sideEffBefore) {
       opaqueJsonPropDeleted: ojpdFlipped,
       opaqueJsonProp: ojpFlipped,
       opaqueJsonPropCallable: ojpcFlipped,
+      opaqueJsonPropCallableKeys,
       opaqueJsonTree: ojtFlipped,
       opaqueJsonOrProto: ojopFlipped,
       opaqueJsonOrProtoExotic: ojopeFlipped,

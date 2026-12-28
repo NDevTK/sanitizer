@@ -9,6 +9,7 @@ const SMT = require('../../smt.js');
 const RX = require('../../regex.js');
 const { accessorClosures, getFunctionById, intrinsicDefaultParentId, noteArrayLengthShrunk } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
+const { valueMayBeCallable } = require('../props/json-closure.js');
 const { noteAccessorClosures } = require('../effects.js');
 const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 function createObjectDescriptors(deps) {
@@ -1079,7 +1080,7 @@ function createObjectDescriptors(deps) {
           recordProtoPollutionWrite(ctx, tgt.objId, tgt, null, keyVal, tgtDefVal, loc);
         }
         const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
-        const metaPatch = buildComputedWriteMetaPatch(tc, tgtDefVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+        const metaPatch = buildComputedWriteMetaPatch(tc, tgtDefVal, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(state, tgtDefVal));
         if (ctx && ctx.profiler) {
           profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
         }

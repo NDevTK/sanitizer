@@ -948,6 +948,7 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
       if (pureBetween) {
         let canCorrelate = true;
         const buckets = [];
+        const bucketMap = new Map();
         const throwingThis = [];
         const sameCaptures = (a, b) => {
           if (a === b) return true;
@@ -968,7 +969,45 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
             return a.ownerType === b.ownerType && a.methodName === b.methodName &&
               a.namespaceName === b.namespaceName && a.boundThis === b.boundThis;
           }
-          return false;
+          return D.equals(a, b);
+        };
+        const calleeBucketKey = (c) => {
+          if (!c) return '';
+          if (c.kind === D.V.CLOSURE) return 'C:' + (c.functionId || '') + ':' + (c.fnCell || '');
+          if (c.kind === D.V.BOUND_METHOD) {
+            return 'B:' + (c.ownerType || '') + ':' + (c.methodName || '') + ':' + (c.namespaceName || '');
+          }
+          return 'V:' + D.valueFingerprint(c, true);
+        };
+        const stripNonCallableVariants = (cv, tv) => {
+          if (!cv || cv.kind !== D.V.DISJUNCT || !Array.isArray(cv.variants)) {
+            return { callee: cv, hadNonCallable: false };
+          }
+          let kept = null;
+          let hadNonCallable = false;
+          for (let ci = 0; ci < cv.variants.length; ci++) {
+            const v = cv.variants[ci];
+            if (!v || v.kind === D.V.BOTTOM) continue;
+            const nonCall = !v.boundCall && !v._proxyRevokeTarget && !v._promiseResolveToken && !v._promiseRejectToken &&
+              v.kind !== D.V.CLOSURE && v.kind !== D.V.BOUND_METHOD &&
+              !(v.kind === D.V.OPAQUE && v.unknownMemberOf) &&
+              !(v.kind === D.V.OBJECT && v.objId && (v.objId === 'builtin:Function.prototype' ||
+                (state.heap && D.overlayGet(state.heap, v.objId) && D.overlayGet(state.heap, v.objId).kind === 'Proxy'))) &&
+              !TDB.builtinNameOf(ctx.typeDB, v) &&
+              isDefinitelyNotCallable(ctx, state, instr, v, tv);
+            if (nonCall) {
+              hadNonCallable = true;
+              if (!kept) kept = cv.variants.slice(0, ci);
+            } else if (kept) {
+              kept.push(v);
+            }
+          }
+          if (!hadNonCallable) return { callee: cv, hadNonCallable: false };
+          if (!kept || kept.length === 0) return { callee: null, hadNonCallable: true };
+          return {
+            callee: kept.length === 1 ? kept[0] : D.disjunct(kept, cv.provenance),
+            hadNonCallable: true,
+          };
         };
         const receiverHasGetterOrProxy = (tv) => {
           if (!tv || tv.kind !== D.V.OBJECT || !tv.objId || !state.heap) return false;
@@ -989,6 +1028,68 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
           }
           return false;
         };
+        const isPureUnknownCallableSingle = (v) => !!(
+          v && !v.boundCall && !v._proxyRevokeTarget && !v._promiseResolveToken && !v._promiseRejectToken && (
+            v.kind === D.V.TOP || (
+              v.kind === D.V.OPAQUE && !v.unknownMemberOf && !v.jsonDecoded && !v.domCell &&
+              !(v.typeNames && v.typeNames.size > 0) &&
+              !TDB.builtinNameOf(ctx.typeDB, v) &&
+              (!v.typeName || v.typeName === 'Function' || v.typeName === 'Object')
+            )
+          )
+        );
+        const mergeUnknownGroup = (a, b, isJp) => {
+          const aIdSet = new Set();
+          let lblSet = null;
+          let sharedType = undefined;
+          const addFrom = (val) => {
+            if (!val) return;
+            const vs = D.disjunctVariants(val);
+            for (let i = 0; i < vs.length; i++) {
+              const g = vs[i];
+              if (!g) continue;
+              if (g.assumptionIds) {
+                for (let ai = 0; ai < g.assumptionIds.length; ai++) aIdSet.add(g.assumptionIds[ai]);
+              }
+              if (g.labels && g.labels.size > 0) {
+                if (!lblSet) lblSet = new Set();
+                for (const l of g.labels) lblSet.add(l);
+              }
+              const tn = g.typeName || null;
+              if (sharedType === undefined) sharedType = tn;
+              else if (sharedType !== tn) sharedType = null;
+            }
+          };
+          addFrom(a);
+          addFrom(b);
+          let rep = D.opaque(Array.from(aIdSet), sharedType || null, loc, lblSet);
+          if (isJp) rep = Object.freeze(Object.assign({}, rep, { jsonOrProto: true }));
+          return rep;
+        };
+        const splitUnknownCallables = (c) => {
+          const vs = D.disjunctVariants(c);
+          let unkJp = null;
+          let unkGen = null;
+          let specific = null;
+          for (let i = 0; i < vs.length; i++) {
+            const v = vs[i];
+            if (!v || v.kind === D.V.BOTTOM) continue;
+            if (isPureUnknownCallableSingle(v)) {
+              if (v.kind === D.V.OPAQUE && v.jsonOrProto) {
+                unkJp = unkJp ? mergeUnknownGroup(unkJp, v, true) : v;
+              } else {
+                unkGen = unkGen ? mergeUnknownGroup(unkGen, v, false) : v;
+              }
+            } else {
+              if (!specific) specific = [v];
+              else specific.push(v);
+            }
+          }
+          if (!unkJp && !unkGen) return null;
+          const specVal = !specific ? null : (specific.length === 1 ? specific[0] : D.disjunct(specific, c.provenance));
+          const bKey = 'M:' + (unkJp ? 'J' : '') + (unkGen ? 'G' : '') + ':' + (specVal ? calleeBucketKey(specVal) : '');
+          return { bKey, specVal, unkJp, unkGen };
+        };
         for (let vi = 0; vi < thisValue.variants.length; vi++) {
           const tv = thisValue.variants[vi];
           if (!tv || tv.kind === D.V.BOTTOM) continue;
@@ -997,23 +1098,75 @@ async function applyCallDisjunctAsync(ctx, state, instr, callee, thisValue, effe
             throwingThis.push(tv);
             continue;
           }
-          const tvCallee = propLookupForVariant(ctx, state, tv, {
+          const rawTvCallee = propLookupForVariant(ctx, state, tv, {
             object: instr.thisArg, propName: instr.methodName, dest: instr.dest,
           }, loc);
-          if (!tvCallee || tvCallee.kind === D.V.BOTTOM ||
-              isDefinitelyNotCallable(ctx, state, instr, tvCallee, tv)) {
+          if (!rawTvCallee || rawTvCallee.kind === D.V.BOTTOM ||
+              isDefinitelyNotCallable(ctx, state, instr, rawTvCallee, tv)) {
             throwingThis.push(tv);
             continue;
           }
+          const stripped = stripNonCallableVariants(rawTvCallee, tv);
+          if (stripped.hadNonCallable) throwingThis.push(tv);
+          const tvCallee = stripped.callee;
+          if (!tvCallee) continue;
+          const splitU = splitUnknownCallables(tvCallee);
+          if (splitU) {
+            let candidates = bucketMap.get(splitU.bKey);
+            let placed = false;
+            if (candidates) {
+              for (let bi = 0; bi < candidates.length; bi++) {
+                const cand = candidates[bi];
+                if (cand._splitU &&
+                    ((!cand._splitU.specVal && !splitU.specVal) ||
+                     (cand._splitU.specVal && splitU.specVal && sameCallee(cand._splitU.specVal, splitU.specVal)))) {
+                  if (splitU.unkJp) cand._splitU.unkJp = mergeUnknownGroup(cand._splitU.unkJp, splitU.unkJp, true);
+                  if (splitU.unkGen) cand._splitU.unkGen = mergeUnknownGroup(cand._splitU.unkGen, splitU.unkGen, false);
+                  cand.receivers.push(tv);
+                  placed = true;
+                  break;
+                }
+              }
+            }
+            if (!placed) {
+              const entry = { callee: null, receivers: [tv], _splitU: splitU };
+              buckets.push(entry);
+              if (!candidates) { candidates = [entry]; bucketMap.set(splitU.bKey, candidates); }
+              else candidates.push(entry);
+            }
+            continue;
+          }
+          const bKey = calleeBucketKey(tvCallee);
+          let candidates = bucketMap.get(bKey);
           let placed = false;
-          for (let bi = 0; bi < buckets.length; bi++) {
-            if (sameCallee(buckets[bi].callee, tvCallee)) {
-              buckets[bi].receivers.push(tv);
-              placed = true;
-              break;
+          if (candidates) {
+            for (let bi = 0; bi < candidates.length; bi++) {
+              if (!candidates[bi]._splitU && sameCallee(candidates[bi].callee, tvCallee)) {
+                candidates[bi].receivers.push(tv);
+                placed = true;
+                break;
+              }
             }
           }
-          if (!placed) buckets.push({ callee: tvCallee, receivers: [tv] });
+          if (!placed) {
+            const entry = { callee: tvCallee, receivers: [tv] };
+            buckets.push(entry);
+            if (!candidates) { candidates = [entry]; bucketMap.set(bKey, candidates); }
+            else candidates.push(entry);
+          }
+        }
+        for (let bi = 0; bi < buckets.length; bi++) {
+          const bk = buckets[bi];
+          if (bk._splitU) {
+            const parts = [];
+            if (bk._splitU.specVal) {
+              const svs = D.disjunctVariants(bk._splitU.specVal);
+              for (let si = 0; si < svs.length; si++) parts.push(svs[si]);
+            }
+            if (bk._splitU.unkJp) parts.push(bk._splitU.unkJp);
+            if (bk._splitU.unkGen) parts.push(bk._splitU.unkGen);
+            bk.callee = parts.length === 1 ? parts[0] : D.disjunct(parts, callee.provenance);
+          }
         }
         if (canCorrelate && buckets.length === 0 && throwingThis.length > 0) {
           const nextSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
@@ -1719,7 +1872,7 @@ const {
   'valueStaysInJsonClosure', 'protoCellStaysInJsonClosure', 'cellHasCustomProtoForMeta',
   'resolveOwnKeyRefToken', 'resolveSummaryArrRegToken', 'canonicalSregRoot', 'isObjIdDeadGarbage',
   'applyOpaqueCallArgEffects', 'materializeJsonValue', 'emitTaintFlow',
-  'allocChildSym', 'parentScopeFromSym', 'invalidateAllCelDomSubtreeHtml',
+  'allocSourceSym', 'allocChildSym', 'parentScopeFromSym', 'invalidateAllCelDomSubtreeHtml',
 ])));
 
 const {

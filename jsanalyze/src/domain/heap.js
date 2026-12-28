@@ -186,7 +186,8 @@ function cellWithMap(cell, mapName, key, value, weak) {
   const prevVal = hadPrevKey ? prev[key] : undefined;
   const shouldBeAbsent = !!(trackAbsent && (weak || cell.isSummary) && (!hadPrevKey || hadAbsent));
   const droppingCwSpecial = !!(mapName === 'meta' && key === 'computedWrite' &&
-    prev && Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked'));
+    prev && (Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked') ||
+      Object.prototype.hasOwnProperty.call(prev, 'cwCallableTracked')));
   if (shouldBeAbsent === hadAbsent && hadPrevKey && !droppingCwSpecial) {
     if (prevVal === value || (valueEquivalentForMerge(prevVal, value) && sameAssumptionIds(prevVal, value))) {
       return cell;
@@ -199,6 +200,8 @@ function cellWithMap(cell, mapName, key, value, weak) {
     delete next.cwProto;
     delete next.cwCtor;
     delete next.cwPrototype;
+    delete next.cwCallableTracked;
+    delete next.cwCallableKey;
   }
   const frozenNext = Object.freeze(next);
   if (mapName === 'fields' && prev) {
@@ -433,11 +436,14 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
       if (!mapDiff && mName === 'meta' && prev &&
           Object.prototype.hasOwnProperty.call(upd, 'computedWrite') &&
           upd.computedWrite !== undefined &&
-          !Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked') &&
-          (Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked') ||
-           Object.prototype.hasOwnProperty.call(prev, 'cwProto') ||
-           Object.prototype.hasOwnProperty.call(prev, 'cwCtor') ||
-           Object.prototype.hasOwnProperty.call(prev, 'cwPrototype'))) {
+          ((!Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked') &&
+            (Object.prototype.hasOwnProperty.call(prev, 'cwSpecialTracked') ||
+             Object.prototype.hasOwnProperty.call(prev, 'cwProto') ||
+             Object.prototype.hasOwnProperty.call(prev, 'cwCtor') ||
+             Object.prototype.hasOwnProperty.call(prev, 'cwPrototype'))) ||
+           (!Object.prototype.hasOwnProperty.call(upd, 'cwCallableTracked') &&
+            (Object.prototype.hasOwnProperty.call(prev, 'cwCallableTracked') ||
+             Object.prototype.hasOwnProperty.call(prev, 'cwCallableKey'))))) {
         mapDiff = true;
       }
       if (!auxDiff && ao && mName === 'meta' &&
@@ -497,12 +503,17 @@ function cellPatchMaps(cell, mapUpdates, extraCellProps) {
         }
         if (mName === 'meta' &&
             Object.prototype.hasOwnProperty.call(upd, 'computedWrite') &&
-            upd.computedWrite !== undefined &&
-            !Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked')) {
-          delete next.cwSpecialTracked;
-          delete next.cwProto;
-          delete next.cwCtor;
-          delete next.cwPrototype;
+            upd.computedWrite !== undefined) {
+          if (!Object.prototype.hasOwnProperty.call(upd, 'cwSpecialTracked')) {
+            delete next.cwSpecialTracked;
+            delete next.cwProto;
+            delete next.cwCtor;
+            delete next.cwPrototype;
+          }
+          if (!Object.prototype.hasOwnProperty.call(upd, 'cwCallableTracked')) {
+            delete next.cwCallableTracked;
+            delete next.cwCallableKey;
+          }
         }
         if (mName === 'fields' || Object.keys(next).length > 0) {
           out[mName] = Object.freeze(next);
@@ -1132,6 +1143,31 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
         delete nextMeta.cwPrototype;
       }
     }
+    if (hasOwnProp(cell.meta, 'cwCallableTracked')) {
+      const aCwCallOk = !hasOwnProp(a.meta, 'computedWrite') || hasOwnProp(a.meta, 'cwCallableTracked');
+      const bCwCallOk = !hasOwnProp(b.meta, 'computedWrite') || hasOwnProp(b.meta, 'cwCallableTracked');
+      if (!(aCwCallOk && bCwCallOk)) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.cwCallableTracked;
+        delete nextMeta.cwCallableKey;
+      }
+    }
+    if (hasOwnProp(cell.meta, 'computedWriteKey')) {
+      const aCwKeyOk = !hasOwnProp(a.meta, 'computedWrite') || hasOwnProp(a.meta, 'computedWriteKey');
+      const bCwKeyOk = !hasOwnProp(b.meta, 'computedWrite') || hasOwnProp(b.meta, 'computedWriteKey');
+      if (!(aCwKeyOk && bCwKeyOk)) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.computedWriteKey;
+      }
+    }
+    if (hasOwnProp(cell.meta, 'protoOpaque')) {
+      const aUnboundedProto = !!(a.protoUnknown && !(a.meta && hasOwnProp(a.meta, 'protoOpaque')));
+      const bUnboundedProto = !!(b.protoUnknown && !(b.meta && hasOwnProp(b.meta, 'protoOpaque')));
+      if (aUnboundedProto || bUnboundedProto) {
+        if (!nextMeta) nextMeta = Object.assign(Object.create(null), cell.meta);
+        delete nextMeta.protoOpaque;
+      }
+    }
     if (nextMeta) {
       if (Object.keys(nextMeta).length > 0) cell.meta = Object.freeze(nextMeta);
       else delete cell.meta;
@@ -1651,6 +1687,12 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
       const aUnboundedCw = !!(ma && hasOwnProp(ma, 'computedWrite') && !hasOwnProp(ma, 'cwSpecialTracked'));
       const bUnboundedCw = !!(mb && hasOwnProp(mb, 'computedWrite') && !hasOwnProp(mb, 'cwSpecialTracked'));
       if (aUnboundedCw && !bUnboundedCw) return false;
+      const aUnboundedCwCall = !!(ma && hasOwnProp(ma, 'computedWrite') && !hasOwnProp(ma, 'cwCallableTracked'));
+      const bUnboundedCwCall = !!(mb && hasOwnProp(mb, 'computedWrite') && !hasOwnProp(mb, 'cwCallableTracked'));
+      if (aUnboundedCwCall && !bUnboundedCwCall) return false;
+      const aUnboundedCwKey = !!(ma && hasOwnProp(ma, 'computedWrite') && !hasOwnProp(ma, 'computedWriteKey'));
+      const bUnboundedCwKey = !!(mb && hasOwnProp(mb, 'computedWrite') && !hasOwnProp(mb, 'computedWriteKey'));
+      if (aUnboundedCwKey && !bUnboundedCwKey) return false;
       if (mb && (hasOwnProp(mb, 'splitSource') || hasOwnProp(mb, 'splitSep'))) {
         if (!ma || !hasOwnProp(ma, 'splitSource') || !hasOwnProp(ma, 'splitSep')) return false;
       }
@@ -1677,6 +1719,12 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
           }
           if (f === 'protoOpaque' && bUnboundedProto) continue;
           if ((f === 'cwSpecialTracked' || f === 'cwProto' || f === 'cwCtor' || f === 'cwPrototype') && bUnboundedCw) {
+            continue;
+          }
+          if ((f === 'cwCallableTracked' || f === 'cwCallableKey') && bUnboundedCwCall) {
+            continue;
+          }
+          if (f === 'computedWriteKey' && bUnboundedCwKey) {
             continue;
           }
           const va = ma[f] || bottom();

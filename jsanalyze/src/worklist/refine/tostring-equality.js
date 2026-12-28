@@ -390,6 +390,8 @@ function refineSpecialAndToStringEq(state, ctx, defs, varReg, lit, op, wantEq, r
         }
         if (vv.kind === D.V.OPAQUE && !vv.domCell && vv.typeNames && vv.typeNames.size > 1) {
           const tagOfTypeName = (tn) => {
+            if (tn === 'null' || tn === 'Null') return '[object Null]';
+            if (tn === 'undefined' || tn === 'Undefined') return '[object Undefined]';
             if (tn === 'String') {
               return (objTagClean && !(state && state.heap && hasCustomToStringTag(D.overlayGet(state.heap, 'builtin:String.prototype'))))
                 ? '[object String]' : null;

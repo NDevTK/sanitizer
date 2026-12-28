@@ -12,6 +12,7 @@ const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
+const { valueMayBeCallable } = require('../props/json-closure.js');
 const {
   delegateSccMember,
   findMutualRecHeadForCutoff,
@@ -533,7 +534,7 @@ function handleRecursionCutoff(args) {
           });
           if (keyMayBeNonIdx) {
             const keyMeta = D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB);
-            const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx);
+            const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx, valueMayBeCallable(state, writeVal));
             nc = D.cellPatchMaps(nc, { meta: cwPatch });
           }
         }
@@ -549,7 +550,7 @@ function handleRecursionCutoff(args) {
         if (writeVal) {
           const keyMeta = (writeKeyVal && writeKeyVal.kind !== D.V.BOTTOM)
             ? D.coercePropertyKeyForMeta(writeKeyVal, loc, ctx.typeDB) : null;
-          const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx);
+          const cwPatch = buildComputedWriteMetaPatch(nc, writeVal, keyMeta, loc, ctx.typeDB, ctx, valueMayBeCallable(state, writeVal));
           nc = D.cellPatchMaps(nc, { meta: cwPatch });
         }
         nc = applySymDelta(applyProtoDelta(nc));

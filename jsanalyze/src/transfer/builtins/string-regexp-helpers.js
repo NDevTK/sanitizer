@@ -314,7 +314,35 @@ function createStringRegexpHelpers(deps) {
   }
 
   // The concrete regex value object behind an abstract Value, or null.
+  // Also handles a Disjunct whose non-bottom variants all resolve to concrete
+  // RegExp objects with the exact same `pattern` and `flags` (e.g. a RegExp
+  // literal allocated at different call sites in recursion).
   function regexValueOf(v, state) {
+    if (v && v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+      let firstVal = null;
+      let firstSrc = null;
+      let count = 0;
+      for (let i = 0; i < v.variants.length; i++) {
+        const u = v.variants[i];
+        if (!u || u.kind === D.V.BOTTOM) continue;
+        const tgt = resolveRegexTarget(state, u);
+        if (!tgt) return null;
+        if (tgt.cell && tgt.cell.fields && Object.prototype.hasOwnProperty.call(tgt.cell.fields, 'exec')) {
+          return null;
+        }
+        const src = RX.regexSourceOf(tgt.value);
+        if (!src) return null;
+        if (!firstSrc) {
+          firstVal = tgt.value;
+          firstSrc = src;
+        } else {
+          if (src.pattern !== firstSrc.pattern || src.flags !== firstSrc.flags) return null;
+          if (!tgt.objId && tgt.value !== firstVal) return null;
+        }
+        count++;
+      }
+      return count > 0 ? firstVal : null;
+    }
     const tgt = resolveRegexTarget(state, v);
     return tgt ? tgt.value : null;
   }
@@ -323,7 +351,7 @@ function createStringRegexpHelpers(deps) {
   // per ECMA-262, `.test()` / `.exec()` advance or reset `lastIndex` when global
   // or sticky, while `String.prototype.match/replace/replaceAll` reset `lastIndex`
   // to 0 for global regexes and advance/reset it for non-global sticky regexes.
-  function collectRegExpHeapCells(state, v) {
+  function collectRegExpHeapCellsSingle(state, v) {
     if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
     const cell = D.overlayGet(state.heap, v.objId);
     if (!cell) return null;
@@ -341,6 +369,24 @@ function createStringRegexpHelpers(deps) {
       return out.length > 0 ? out : null;
     }
     return null;
+  }
+
+  function collectRegExpHeapCells(state, v) {
+    if (!v) return null;
+    if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants) && v.variants.length > 0) {
+      const out = [];
+      let count = 0;
+      for (let i = 0; i < v.variants.length; i++) {
+        const u = v.variants[i];
+        if (!u || u.kind === D.V.BOTTOM) continue;
+        const sub = collectRegExpHeapCellsSingle(state, u);
+        if (!sub) return null;
+        for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+        count++;
+      }
+      return count > 0 ? out : null;
+    }
+    return collectRegExpHeapCellsSingle(state, v);
   }
 
   function updateRegExpCellLastIndex(ctx, state, reVal, op, weak, loc) {

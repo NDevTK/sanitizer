@@ -1675,22 +1675,77 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     return outState;
   }
-  const cellMayHaveGetterForProp = (st, c, prop) => {
+  const cellMayHaveGetterForProp = (st, rctx, c, prop) => {
     const seen = new Set();
     const stk = [c];
     while (stk.length > 0) {
       const cur = stk.pop();
       if (!cur || seen.has(cur)) continue;
       seen.add(cur);
-      if (cur.kind === 'Proxy' || cur.protoUnknown || D.cellMeta(cur, 'hasAccessor')) return true;
+      if (cur.kind === 'Proxy' || D.cellMeta(cur, 'hasAccessor')) return true;
       if (cur.getters && Object.prototype.hasOwnProperty.call(cur.getters, prop)) return true;
+      if (cur.protoUnknown) {
+        if (prop === '__proto__') return true;
+        const po = D.cellMeta(cur, 'protoOpaque');
+        if (!po || po.kind === D.V.BOTTOM) return true;
+        const metaClean = !(rctx && rctx.opaque && rctx.opaque.metaMutated);
+        const jpClean = metaClean && !(rctx && rctx.opaque && rctx.opaque.jsonOrProtoMutated);
+        const pvs = D.disjunctVariants(po);
+        for (let pi = 0; pi < pvs.length; pi++) {
+          const pv = pvs[pi];
+          if (!pv || pv.kind === D.V.BOTTOM) continue;
+          if (pv.kind === D.V.CONCRETE && pv.value === null) continue;
+          if (pv.kind === D.V.OBJECT && pv.objId) {
+            if (!st.heap) return true;
+            const pc = D.overlayGet(st.heap, pv.objId);
+            if (!pc) {
+              if (pv.objId.startsWith('builtin:') && prop !== '__proto__') continue;
+              return true;
+            }
+            stk.push(pc);
+            continue;
+          }
+          if (pv.kind === D.V.OPAQUE && !pv.domCell &&
+              ((metaClean && pv.jsonDecoded) || (jpClean && pv.jsonOrProto))) {
+            if (st.heap) {
+              const op = D.overlayGet(st.heap, 'builtin:Object.prototype');
+              if (op) stk.push(op);
+              if (!pv.notArray) {
+                const ap = D.overlayGet(st.heap, 'builtin:Array.prototype');
+                if (ap) stk.push(ap);
+              }
+              if (pv.jsonOrProto) {
+                const fp = D.overlayGet(st.heap, 'builtin:Function.prototype');
+                if (fp) stk.push(fp);
+              }
+            }
+            continue;
+          }
+          if (pv.kind === D.V.OPAQUE && !pv.domCell && metaClean &&
+              typeof pv.typeName === 'string' && pv.typeName.startsWith('Global') &&
+              !(pv.typeNames && pv.typeNames.size > 1)) {
+            const gTd = rctx && rctx.typeDB && rctx.typeDB.types && rctx.typeDB.types[pv.typeName];
+            const gCellKey = (gTd && typeof gTd.builtinName === 'string') ? ('dom:global:' + gTd.builtinName) : null;
+            if (st.heap) {
+              const gc = gCellKey ? D.overlayGet(st.heap, gCellKey) : null;
+              if (gc) stk.push(gc);
+              const fp = D.overlayGet(st.heap, 'builtin:Function.prototype');
+              if (fp) stk.push(fp);
+              const op = D.overlayGet(st.heap, 'builtin:Object.prototype');
+              if (op) stk.push(op);
+            }
+            continue;
+          }
+          return true;
+        }
+      }
       const pIds = D.cellProtoIds(cur);
       if (pIds.length > 0 && st.heap) {
         for (let pi = 0; pi < pIds.length; pi++) {
           const pc = D.overlayGet(st.heap, pIds[pi]);
           if (pc) stk.push(pc);
         }
-      } else if (!cur.nullProto && st.heap) {
+      } else if (!cur.nullProto && !cur.protoUnknown && st.heap) {
         const op = D.overlayGet(st.heap, 'builtin:Object.prototype');
         if (op) stk.push(op);
       }
@@ -1711,7 +1766,11 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
     }
     if (v.kind === D.V.OBJECT && v.objId && st.heap) {
       const c = D.overlayGetField(st.heap, v.objId, prop);
-      if (!c || c.kind === 'ClosureCell' || cellMayHaveGetterForProp(st, c, prop)) return v;
+      if (!c) {
+        if (!(v.objId.startsWith('builtin:') && prop !== '__proto__')) return v;
+      } else if (c.kind === 'ClosureCell' || cellMayHaveGetterForProp(st, rctx, c, prop)) {
+        return v;
+      }
       const prevMap = GEN.refinementLive(rctx, v.refinedProps) ? v.refinedProps : null;
       if (prevMap && Object.prototype.hasOwnProperty.call(prevMap, prop) &&
           (prevMap[prop] === val || D.equals(prevMap[prop], val))) {

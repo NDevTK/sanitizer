@@ -816,6 +816,114 @@ const tests = [
       assertEqual(folded.assumptionIds.join(','), '1,2');
     },
   },
+  {
+    name: 'heap cell lattice: joinObject drops computedWriteKey, protoOpaque, and cwCallableTracked against unbounded cells so a <= join and b <= join',
+    fn: () => {
+      const cwVal = D.opaque([], null, null, new Set(['argv']));
+      // 1. computedWriteKey: constrained vs unbounded computedWrite
+      const cKeyed = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze({
+          computedWrite: cwVal,
+          computedWriteKey: D.concrete('foo', 'string'),
+        }),
+      });
+      const cUnboundedKey = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze({
+          computedWrite: cwVal,
+        }),
+      });
+      const jKey1 = D.joinObject(cKeyed, cUnboundedKey, null, null, null, null);
+      const jKey2 = D.joinObject(cUnboundedKey, cKeyed, null, null, null, null);
+      assert(!jKey1.meta.computedWriteKey && !jKey2.meta.computedWriteKey,
+        'joinObject must drop computedWriteKey when either side has unbounded computedWrite');
+      assert(D.objectCellLeq(cKeyed, jKey1, null), 'cKeyed <= join(cKeyed, cUnboundedKey)');
+      assert(D.objectCellLeq(cUnboundedKey, jKey1, null), 'cUnboundedKey <= join(cKeyed, cUnboundedKey)');
+      assert(D.objectCellLeq(cKeyed, jKey2, null), 'cKeyed <= join(cUnboundedKey, cKeyed)');
+      assert(D.objectCellLeq(cUnboundedKey, jKey2, null), 'cUnboundedKey <= join(cUnboundedKey, cKeyed)');
+      assert(!D.objectCellLeq(cUnboundedKey, cKeyed, null), 'unbounded computedWriteKey must NOT be <= keyed');
+
+      // 2. protoOpaque: constrained vs unbounded protoUnknown
+      const cProtoOpq = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.create(null)),
+        protoUnknown: true,
+        meta: Object.freeze({
+          protoOpaque: Object.freeze(Object.assign({}, D.opaque([], null), { jsonDecoded: true })),
+        }),
+      });
+      const cProtoUnb = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.create(null)),
+        protoUnknown: true,
+      });
+      const jProto = D.joinObject(cProtoOpq, cProtoUnb, null, null, null, null);
+      assert(!(jProto.meta && jProto.meta.protoOpaque),
+        'joinObject must drop protoOpaque when joined with unbounded protoUnknown');
+      assert(D.objectCellLeq(cProtoOpq, jProto, null), 'cProtoOpq <= join(cProtoOpq, cProtoUnb)');
+      assert(D.objectCellLeq(cProtoUnb, jProto, null), 'cProtoUnb <= join(cProtoOpq, cProtoUnb)');
+      assert(!D.objectCellLeq(cProtoUnb, cProtoOpq, null), 'unbounded protoUnknown must NOT be <= protoOpaque');
+
+      // 3. cwCallableTracked / cwCallableKey: tracked vs untracked computedWrite
+      const cCallTrk = Object.freeze({
+        kind: 'Object',
+        fields: Object.freeze(Object.create(null)),
+        meta: Object.freeze({
+          computedWrite: cwVal,
+          cwCallableTracked: D.concrete(true, 'boolean'),
+          cwCallableKey: D.concrete('fn', 'string'),
+        }),
+      });
+      const jCall = D.joinObject(cCallTrk, cUnboundedKey, null, null, null, null);
+      assert(!jCall.meta.cwCallableTracked && !jCall.meta.cwCallableKey,
+        'joinObject must drop cwCallableTracked/cwCallableKey against untracked computedWrite');
+      assert(D.objectCellLeq(cCallTrk, jCall, null), 'cCallTrk <= join');
+      assert(D.objectCellLeq(cUnboundedKey, jCall, null), 'cUnboundedKey <= join');
+      assert(!D.objectCellLeq(cUnboundedKey, cCallTrk, null), 'untracked computedWrite must NOT be <= cwCallableTracked');
+    },
+  },
+  {
+    name: 'widen and typeNames: Disj[OneOf, O:String:notMatchRe] is widen-idempotent and join(jsonDecoded, NON_CALLABLE) preserves non-callability',
+    fn: () => {
+      const nmr = Object.freeze({ source: '^$|[^0-9]', flags: '' });
+      assertEqual(D.notMatchReExcludesLiteral(nmr, '__proto__'), true);
+      assertEqual(D.notMatchReExcludesLiteral(nmr, '42'), false);
+
+      const one = D.oneOf(['toString', 'valueOf'], 'string');
+      const numStr = Object.freeze(Object.assign({}, D.opaque([], 'String'), { notMatchRe: nmr }));
+      const disj = D.disjunct([one, numStr]);
+      const wSelf = D.widen(disj, disj);
+      assert(D.equals(wSelf, disj), 'widen(Disj[OneOf, O:String:NMR], self) must be strictly idempotent');
+
+      // Widening with a matching numeric string literal absorbs into the NMR opaque without collapsing.
+      const wNum = D.widen(disj, D.concrete('123', 'string'));
+      assertEqual(wNum.kind, 'disjunct', 'widening with non-excluded numeric literal keeps Disj[OneOf, O:String:NMR]');
+      assert(D.leq(disj, wNum) && D.leq(D.concrete('123', 'string'), wNum), 'widen upper-bound axiom holds');
+
+      // Widening with an excluded literal outside OneOf collapses soundly.
+      const wExcl = D.widen(disj, D.concrete('__proto__', 'string'));
+      assertEqual(wExcl.kind, 'opaque', 'widening with excluded literal outside OneOf must collapse to String opaque');
+      assert(!wExcl.notMatchRe, 'collapsed String opaque must drop notMatchRe');
+      assert(D.leq(disj, wExcl) && D.leq(D.concrete('__proto__', 'string'), wExcl), 'collapsed widen upper-bound axiom holds');
+
+      // Joining untyped jsonDecoded with NON_CALLABLE jsonOrProto preserves non-callability and satisfies leq.
+      const jd = Object.freeze(Object.assign({}, D.opaque([], null, null, new Set(['argv'])), { jsonDecoded: true }));
+      const nonCallTypes = D.freezeSet(new Set(['Object', 'Array', 'String', 'Number', 'Boolean', 'null', 'undefined']));
+      const jpNonCall = D.withTypeNames(
+        Object.freeze(Object.assign({}, D.opaque([], null), { jsonOrProto: true, noStringProto: true })),
+        nonCallTypes
+      );
+      const j = D.join(jd, jpNonCall);
+      assert(j.typeNames && !j.typeNames.has('Function'), 'join(jsonDecoded, NON_CALLABLE) must stay non-callable');
+      assert(j.typeNames.has('Object') && j.typeNames.has('undefined') && j.typeNames.has('null'),
+        'join(jsonDecoded, NON_CALLABLE) must keep full non-callable type set');
+      assert(D.leq(jd, j), 'untyped jsonDecoded <= join(jd, jpNonCall)');
+      assert(D.leq(jpNonCall, j), 'jpNonCall <= join(jd, jpNonCall)');
+    },
+  },
 ];
 
 module.exports = { tests };

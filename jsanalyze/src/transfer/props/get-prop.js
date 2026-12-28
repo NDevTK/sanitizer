@@ -16,13 +16,14 @@ const {
   boundMethodCellKey,
   builtinProtoHasOpaqueMeta,
   builtinProtoHasUnknownSymbol,
-  cellSpecialCwForProp,
   computePropTamperSig,
   cwKeyCouldMatchProp,
+  narrowComputedWriteForProp,
   protoRefTypeName,
   replayHeapReadLog,
 } = require('./helpers.js');
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
+const { NON_CALLABLE_JSON_OR_PROTO_TYPES } = require('./json-closure.js');
 const { createGetPropOpaque } = require('./get-prop-opaque.js');
 
 function createGetProp(deps, hooks) {
@@ -42,37 +43,9 @@ function createGetProp(deps, hooks) {
   const PROMISE_METHODS = new Set(['then', 'catch', 'finally']);
 
   // Narrow a heap cell's `meta.computedWrite` for a concrete `propName` when
-  // `cell.cwCopiedFrom` proves every dynamic write to `cell` was a correlated
-  // copy `dst[k] = src[k]` from a plain source snapshot.
+  // `cell.cwCopiedFrom`, `cwSpecialTracked`, or `cwCallableTracked` restricts it.
   function resolveComputedWriteForProp(cell, cw, propName, loc) {
-    if (!cw || cw.kind === D.V.BOTTOM) return null;
-    if (typeof propName !== 'string' || propName.length === 0) return null;
-    const specCw = cellSpecialCwForProp(cell, propName);
-    let effCw = cw;
-    if (specCw) {
-      if (!specCw.value) return null;
-      effCw = specCw.value;
-    } else if (!cwKeyCouldMatchProp(D.cellMeta(cell, 'computedWriteKey'), propName)) {
-      return null;
-    }
-    const cf = cell && cell.cwCopiedFrom;
-    if (cf && cf.fields) {
-      if (hasOwn(cf.fields, propName)) {
-        const sv = cf.fields[propName];
-        if (!sv || sv.kind === D.V.BOTTOM) return null;
-        const maybeAbs = !!(cf.maybeAbsentFields && cf.maybeAbsentFields.has(propName));
-        if (!maybeAbs || cf.keyOwnOnly) return sv;
-        if (cf.nullProto || D.OBJECT_PROTO_KEYS.indexOf(propName) === -1) {
-          return D.join(sv, D.concrete(undefined, undefined, loc));
-        }
-        return effCw;
-      }
-      if (cf.keyOwnOnly) return null;
-      if (cf.nullProto || D.OBJECT_PROTO_KEYS.indexOf(propName) === -1) {
-        return D.concrete(undefined, undefined, loc);
-      }
-    }
-    return effCw;
+    return narrowComputedWriteForProp(cell, cw, propName, loc, NON_CALLABLE_JSON_OR_PROTO_TYPES);
   }
 
   function applyGetProp(ctx, state, instr) {
@@ -942,9 +915,15 @@ function createGetProp(deps, hooks) {
       }
       return parts.length > 0 ? D.joinMany(parts, ctx.typeDB) : D.bottom();
     }
+    if (obj.kind === D.V.OPAQUE && !(obj.typeNames && obj.typeNames.size > 1) &&
+        (obj.typeName === 'null' || obj.typeName === 'Null' ||
+         obj.typeName === 'undefined' || obj.typeName === 'Undefined')) {
+      return D.bottom();
+    }
     if (obj.kind === D.V.OPAQUE && obj.typeNames && obj.typeNames.size > 1) {
       const parts = [];
       for (const tn of obj.typeNames) {
+        if (tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined') continue;
         const copy = Object.assign({}, obj);
         copy.typeName = tn;
         delete copy.typeNames;
@@ -1741,8 +1720,13 @@ function createGetProp(deps, hooks) {
                   // On Array/TypedArray/Arguments cells, `meta.any` tracks only
                   // numeric index elements, never string property `"constructor"`.
                   const isArrLikeProto = pc.kind === 'Array' || pc.kind === 'TypedArray' || pc.kind === 'Arguments';
-                  if (D.cellMeta(pc, 'opaqueSource') || (!isArrLikeProto && D.cellMeta(pc, 'any'))) {
-                    hasUserCtorProto = true; break;
+                  const pcOs = D.cellMeta(pc, 'opaqueSource');
+                  if (pcOs && pcOs.kind !== D.V.BOTTOM) {
+                    lookupProtoOpaqueCtor(pcOs);
+                  }
+                  const pcAny = !isArrLikeProto ? D.cellMeta(pc, 'any') : null;
+                  if (pcAny && pcAny.kind !== D.V.BOTTOM) {
+                    opaqueProtoCtors.push(pcAny);
                   }
                   if (Array.isArray(pc.classChain) && pc.classChain.length > 0) {
                     const clsId = pc.classChain[pc.classChain.length - 1];

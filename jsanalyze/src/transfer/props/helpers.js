@@ -340,6 +340,7 @@ function cwKeyCouldMatchProp(cwKey, propName) {
         continue;
       }
       if (kv.sanitizedFor && (kv.sanitizedFor.has('!' + propName) || (isDefStr && kv.sanitizedFor.has('!str:' + propName)))) continue;
+      if (isDefStr && kv.notMatchRe && D.notMatchReExcludesLiteral(kv.notMatchRe, propName)) continue;
       if (isDefStr && kv.sanitizedFor && kv.sanitizedFor.has('arr-idx') && !isArrIdxProp) continue;
       if (isDefStr && kv.sanitizedFor && kv.sanitizedFor.has('num') && !isNumProp && propName !== 'true' && propName !== 'false') continue;
       return true;
@@ -361,7 +362,7 @@ function cellSpecialCwForProp(cell, propName) {
 
 const CW_SPECIAL_TRACKED_TRUE = D.concrete(true, 'boolean');
 
-function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx) {
+function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ctx, writeMayBeCallable) {
   const prevCw = cell ? D.cellMeta(cell, 'computedWrite') : null;
   const effKey = (keyMetaVal && keyMetaVal.kind !== D.V.BOTTOM)
     ? keyMetaVal
@@ -383,6 +384,14 @@ function buildComputedWriteMetaPatch(cell, writeVal, keyMetaVal, loc, typeDB, ct
       const mk = SPECIAL_CW_META[propName];
       const prevSpec = cell ? D.cellMeta(cell, mk) : null;
       patch[mk] = prevSpec ? (prevSpec === prevCw ? nextCw : D.join(prevSpec, writeVal, typeDB)) : writeVal;
+    }
+  }
+  const canTrackCallable = !prevCw || !!D.cellMeta(cell, 'cwCallableTracked');
+  if (canTrackCallable && typeof writeMayBeCallable === 'boolean') {
+    patch.cwCallableTracked = CW_SPECIAL_TRACKED_TRUE;
+    if (writeMayBeCallable) {
+      const prevCk = cell ? D.cellMeta(cell, 'cwCallableKey') : null;
+      patch.cwCallableKey = prevCk ? D.join(prevCk, effKey, typeDB) : effKey;
     }
   }
   if (cell && cell.meta && writeVal && writeVal.kind !== D.V.BOTTOM) {
@@ -640,7 +649,7 @@ function cwKeyCouldMatchPat(cwKey, keyPat) {
   return false;
 }
 
-function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat) {
+function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, readPat, excludeFunctionBucket) {
   if (!state.heap) return null;
   let scell;
   if (summaryCellId === 'dom:__untracked_writes__') {
@@ -654,7 +663,8 @@ function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, rea
         objTypeName: objTypeName || null,
         key: key || null,
         readPat: readPat || null,
-        dedupKey: 'r:' + (objTypeName || '*') + '\x02' + keyTag + '\x02' + patTag,
+        excludeFunctionBucket: !!excludeFunctionBucket,
+        dedupKey: 'r:' + (objTypeName || '*') + '\x02' + keyTag + '\x02' + patTag + (excludeFunctionBucket ? '\x02nf' : ''),
       });
     }
     scell = D.overlayGetRaw(state.heap, summaryCellId);
@@ -666,6 +676,7 @@ function readOpaqueWriteSummary(ctx, state, summaryCellId, objTypeName, key, rea
   for (const bk in scell.fields) {
     const sep = bk.indexOf('\0');
     const ut = sep >= 0 ? bk.slice(0, sep) : bk;
+    if (excludeFunctionBucket && (ut === 'Function' || ut.startsWith('Global'))) continue;
     if (ut === '*' || !objTypeName || ut === objTypeName ||
         D.typeChainIncludes(ctx.typeDB, objTypeName, ut) ||
         D.typeChainIncludes(ctx.typeDB, ut, objTypeName)) {
@@ -743,6 +754,7 @@ function uwCellsEquivForQueries(ctx, curCell, cachedCell, queries, checkFlow, va
       if (q.kind === 'bucket') {
         if (ch.bk === q.bucketKey) return false;
       } else if (q.kind === 'read') {
+        if (q.excludeFunctionBucket && (ut === 'Function' || ut.startsWith('Global'))) continue;
         if (ut === '*' || !q.objTypeName || ut === q.objTypeName ||
             D.typeChainIncludes(db, q.objTypeName, ut) ||
             D.typeChainIncludes(db, ut, q.objTypeName)) {
@@ -811,7 +823,7 @@ function computePropTamperSig(ctx) {
     (ctx.opaque.jsonOrProtoExoticWritten ? 128 : 0) |
     (ctx.opaque.jsonTreeMutated ? 256 : 0) |
     (ctx.opaque.jsonPropDeleted ? 512 : 0)
-  );
+  ) + ':' + (ctx.opaque.jsonPropCallableKeysEpoch || 0);
 }
 
 function replayHeapReadLog(dst, src) {
@@ -850,6 +862,81 @@ function replayHeapReadLog(dst, src) {
   }
 }
 
+function narrowComputedWriteForProp(cell, cw, propName, loc, nonCallableJsonTypes) {
+  if (!cw || cw.kind === D.V.BOTTOM) return null;
+  if (typeof propName !== 'string' || propName.length === 0) return null;
+  const specCw = cellSpecialCwForProp(cell, propName);
+  let effCw = cw;
+  if (specCw) {
+    if (!specCw.value) return null;
+    effCw = specCw.value;
+  } else if (!cwKeyCouldMatchProp(D.cellMeta(cell, 'computedWriteKey'), propName)) {
+    return null;
+  }
+  if (D.cellMeta(cell, 'cwCallableTracked')) {
+    const cwCk = D.cellMeta(cell, 'cwCallableKey');
+    const propMayBeCallable = !!(cwCk && cwCk.kind !== D.V.BOTTOM && cwKeyCouldMatchProp(cwCk, propName));
+    if (!propMayBeCallable) {
+      const kept = [];
+      const vars = D.disjunctVariants(effCw);
+      for (let vi = 0; vi < vars.length; vi++) {
+        const v = vars[vi];
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) continue;
+        if (v.kind === D.V.OBJECT && (v.typeName === 'Function' ||
+            (typeof v.objId === 'string' && (v.objId.startsWith('fn:') || v.objId === 'builtin:Function.prototype')))) {
+          continue;
+        }
+        if (v.kind === D.V.OPAQUE) {
+          if (v.typeName === 'Function' && !(v.typeNames && v.typeNames.size > 1)) continue;
+          if (v.typeNames && v.typeNames.size > 1 && v.typeNames.has('Function')) {
+            const remTns = [];
+            for (const tn of v.typeNames) {
+              if (tn !== 'Function') remTns.push(tn);
+            }
+            if (remTns.length === 0) continue;
+            const nextPrimary = (v.typeName && v.typeName !== 'Function' && remTns.indexOf(v.typeName) !== -1)
+              ? v.typeName
+              : (remTns.length === 1 ? remTns[0] : null);
+            const stripped = Object.assign({}, v, { typeName: nextPrimary });
+            delete stripped.typeNames;
+            kept.push(remTns.length === 1
+              ? Object.freeze(stripped)
+              : D.withTypeNames(Object.freeze(stripped), remTns));
+            continue;
+          }
+          if (nonCallableJsonTypes && !v.typeName && !(v.typeNames && v.typeNames.size > 0) &&
+              v.jsonOrProto && !v.jsonDecoded) {
+            kept.push(D.withTypeNames(v, nonCallableJsonTypes));
+            continue;
+          }
+        }
+        kept.push(v);
+      }
+      if (kept.length === 0) return null;
+      effCw = kept.length === 1 ? kept[0] : D.disjunct(kept, effCw.provenance || loc);
+    }
+  }
+  const cf = cell && cell.cwCopiedFrom;
+  if (cf && cf.fields) {
+    if (Object.prototype.hasOwnProperty.call(cf.fields, propName)) {
+      const sv = cf.fields[propName];
+      if (!sv || sv.kind === D.V.BOTTOM) return null;
+      const maybeAbs = !!(cf.maybeAbsentFields && cf.maybeAbsentFields.has(propName));
+      if (!maybeAbs || cf.keyOwnOnly) return sv;
+      if (cf.nullProto || D.OBJECT_PROTO_KEYS.indexOf(propName) === -1) {
+        return D.join(sv, D.concrete(undefined, undefined, loc));
+      }
+      return effCw;
+    }
+    if (cf.keyOwnOnly) return null;
+    if (cf.nullProto || D.OBJECT_PROTO_KEYS.indexOf(propName) === -1) {
+      return D.concrete(undefined, undefined, loc);
+    }
+  }
+  return effCw;
+}
+
 module.exports = Object.freeze({
   CLOSED_ERROR_OPAQUE_TYPES,
   FN_PROTO_KEYS,
@@ -872,6 +959,7 @@ module.exports = Object.freeze({
   globalVarAliasGap,
   isEventHandlerIdlAttr,
   keyDisjointFromPattern,
+  narrowComputedWriteForProp,
   numericKeyCouldMatchProp,
   opaqueWriteKeysDisjoint,
   protoRefTypeName,

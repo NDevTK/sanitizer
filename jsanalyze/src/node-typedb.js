@@ -52,6 +52,9 @@ const NODE_PATCH = {
         error: 'Error',
         '*':   'Event',
       },
+      eventSources: {
+        data: { preservesLabelsFromReceiver: true },
+      },
       methods: {
         read:        { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true },
         pipe:        { returnType: 'NodeWritableStream' },
@@ -491,12 +494,18 @@ const NODE_PATCH = {
     NodeIncomingMessage: {
       extends: 'NodeReadableStream',
       sourceScope: 'call',
+      eventSources: {
+        data: { source: 'network', delivery: 'http-body' },
+      },
       props: {
         url:         { source: 'network', readType: 'String', delivery: 'http-url'    },
         headers:     { source: 'network', readType: 'Object', delivery: 'http-header' },
         rawHeaders:  { source: 'network', readType: 'Array',  delivery: 'http-header' },
         method:      { source: 'network', readType: 'String', delivery: 'http-method' },
         httpVersion: { readType: 'String' },
+      },
+      methods: {
+        read: { returnType: 'NodeBuffer', source: 'network', delivery: 'http-body' },
       },
     },
     NodeServerResponse: {

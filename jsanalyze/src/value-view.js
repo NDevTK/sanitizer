@@ -275,7 +275,7 @@ function concatPattern(v) {
   return null;
 }
 
-const SAFE_SCALAR_OPAQUE_TYPES = new Set(['Number', 'Boolean', 'BigInt', 'Null', 'Undefined']);
+const SAFE_SCALAR_OPAQUE_TYPES = new Set(['Number', 'Boolean', 'BigInt', 'Null', 'Undefined', 'null', 'undefined']);
 const CSS_RES_CHAR_RE = /[(@\\]/;
 
 function hasSanToken(v, token) {

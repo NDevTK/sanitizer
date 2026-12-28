@@ -496,8 +496,22 @@ function createBuiltinDispatch(deps, hooks) {
             if (tn === 'Array' && objTagClean && isJsonOrProto) {
               tagSet.add('[object Array]');
             } else if (tn === 'Object' && objTagClean && isJsonOrProto) {
-              tagSet.add('[object Object]');
-              if (!vr.notArray) tagSet.add('[object Array]');
+              if (vr.jsonOrProto && !vr.jsonDecoded) {
+                if (protoHasToStringTag('builtin:Number.prototype') ||
+                    protoHasToStringTag('builtin:Boolean.prototype') ||
+                    (!vr.noStringProto && protoHasToStringTag('builtin:String.prototype'))) {
+                  ok = false;
+                  break;
+                }
+                tagSet.add('[object Object]');
+                if (!vr.notArray) tagSet.add('[object Array]');
+                if (!vr.noStringProto) tagSet.add('[object String]');
+                tagSet.add('[object Number]');
+                tagSet.add('[object Boolean]');
+              } else {
+                tagSet.add('[object Object]');
+                if (!vr.notArray) tagSet.add('[object Array]');
+              }
             } else if (tn === 'Function' && objTagClean && !protoHasToStringTag('builtin:Function.prototype') &&
                        !(ctx && ctx.opaque.toStringTagMutated)) {
               tagSet.add('[object Function]');
@@ -511,9 +525,9 @@ function createBuiltinDispatch(deps, hooks) {
               tagSet.add('[object BigInt]');
             } else if (tn === 'Symbol' && !objTagMut && !protoHasToStringTag('builtin:Symbol.prototype')) {
               tagSet.add('[object Symbol]');
-            } else if (tn === 'Null') {
+            } else if (tn === 'Null' || tn === 'null') {
               tagSet.add('[object Null]');
-            } else if (tn === 'Undefined') {
+            } else if (tn === 'Undefined' || tn === 'undefined') {
               tagSet.add('[object Undefined]');
             } else {
               ok = false;
@@ -538,12 +552,27 @@ function createBuiltinDispatch(deps, hooks) {
             return true;
           }
           if (vr.typeName === 'Object' && objTagClean) {
-            const v = vr.notArray
-              ? D.concrete('[object Object]', 'string', loc)
-              : D.oneOf(['[object Object]', '[object Array]'], 'string', loc);
-            acc = acc ? D.join(acc, v) : v;
-            addToBucket(vr, v);
-            return true;
+            if (vr.jsonOrProto && !vr.jsonDecoded) {
+              if (!protoHasToStringTag('builtin:Number.prototype') &&
+                  !protoHasToStringTag('builtin:Boolean.prototype') &&
+                  (vr.noStringProto || !protoHasToStringTag('builtin:String.prototype'))) {
+                const tags = ['[object Object]'];
+                if (!vr.notArray) tags.push('[object Array]');
+                if (!vr.noStringProto) tags.push('[object String]');
+                tags.push('[object Number]', '[object Boolean]');
+                const v = D.oneOf(tags, 'string', loc);
+                acc = acc ? D.join(acc, v) : v;
+                addToBucket(vr, v);
+                return true;
+              }
+            } else {
+              const v = vr.notArray
+                ? D.concrete('[object Object]', 'string', loc)
+                : D.oneOf(['[object Object]', '[object Array]'], 'string', loc);
+              acc = acc ? D.join(acc, v) : v;
+              addToBucket(vr, v);
+              return true;
+            }
           }
           if (vr.jsonOrProto && vr.typeName === 'Function' && objTagClean && !protoHasToStringTag('builtin:Function.prototype')) {
             const v = D.concrete('[object Function]', 'string', loc);
@@ -683,6 +712,41 @@ function createBuiltinDispatch(deps, hooks) {
           !(recv.kind === D.V.CONCRETE && (recv.value === null || recv.value === undefined))) {
         return { state, value: recv };
       }
+    }
+    // ECMA-262 §20.4.3.4 (`Symbol.prototype.valueOf`): returns `thisSymbolValue(this)`
+    // (a Symbol primitive) and throws `TypeError` for any non-Symbol receiver.
+    if (effCallee.ownerType === 'Symbol' && effCallee.methodName === 'valueOf' && effThis) {
+      const recv = unwrapPromiseValue(effThis);
+      const rVars = D.disjunctVariants(recv);
+      let mayBeSym = false;
+      let mayThrow = false;
+      const symLabelSet = new Set();
+      const symIds = [];
+      for (let ri = 0; ri < rVars.length; ri++) {
+        const rv = rVars[ri];
+        if (!rv || rv.kind === D.V.BOTTOM) continue;
+        if (rv.kind === D.V.OBJECT && rv.objId) {
+          const rc = D.overlayGetStruct(state.heap, rv.objId);
+          if (rc && rc.kind === 'Symbol') {
+            mayBeSym = true;
+            if (rv.labels) for (const l of rv.labels) symLabelSet.add(l);
+          } else {
+            mayThrow = true;
+          }
+        } else if (rv.kind === D.V.OPAQUE && !rv.jsonDecoded &&
+            (!rv.typeName || rv.typeName === 'Symbol') &&
+            (!rv.typeNames || rv.typeNames.size === 0 || rv.typeNames.has('Symbol'))) {
+          mayBeSym = true;
+          if (rv.labels) for (const l of rv.labels) symLabelSet.add(l);
+          if (rv.assumptionIds) for (const id of rv.assumptionIds) symIds.push(id);
+        } else {
+          mayThrow = true;
+        }
+      }
+      const nextSt = mayThrow ? markMayThrow(state) : state;
+      if (!mayBeSym) return { state: nextSt, value: D.bottom() };
+      const symLabels = symLabelSet.size > 0 ? D.freezeSet(symLabelSet) : D.EMPTY_LABELS;
+      return { state: nextSt, value: D.opaque(symIds, 'Symbol', loc, symLabels) };
     }
     if (effCallee.ownerType === 'Object' && effCallee.methodName === 'hasOwnProperty') {
       const recv = unwrapPromiseValue(effThis);

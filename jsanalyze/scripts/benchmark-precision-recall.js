@@ -3468,6 +3468,51 @@ const CORPUS_CASES = [
       return hit ? null : 'app.js did not invoke sanitizeUrl (vacuous)';
     },
   },
+  // 48. Node CJS eta 1.14.2 vs 2.0.0 — CVE-2022-25967 (renderFile passes user data as config when 3rd arg is callback, enabling varName/RCE in new Function)
+  {
+    id: 'cve-node-eta-1.14.2-vuln',
+    mode: 'node-cjs',
+    pkgName: 'eta',
+    bundle: 'cve-ab/eta-1.14.2.js',
+    appJs: [
+      'const eta = require("eta");',
+      'eta.configure({ views: "/srv/views" });',
+      'const data = JSON.parse(process.argv[2]);',
+      'eta.renderFile("welcome.eta", data, (err, html) => { if (!err) process.stdout.write(html); });',
+    ].join('\n'),
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 35000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' && f.sink.location && f.sink.location.file === 'node_modules/eta/index.js'
+      );
+      return hit ? null : 'expected code sink flow inside node_modules/eta/index.js via eta 1.14.2 (CVE-2022-25967)';
+    },
+  },
+  {
+    id: 'cve-node-eta-2.0.0-patch',
+    mode: 'node-cjs',
+    pkgName: 'eta',
+    bundle: 'cve-ab/eta-2.0.0.js',
+    appJs: [
+      'const eta = require("eta");',
+      'eta.configure({ views: "/srv/views" });',
+      'const data = JSON.parse(process.argv[2]);',
+      'eta.renderFile("welcome.eta", data, (err, html) => { if (!err) process.stdout.write(html); });',
+    ].join('\n'),
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.calls.some(c =>
+        c.callee && c.callee.calleeName === 'compile' && c.site && c.site.file === 'node_modules/eta/index.js'
+      );
+      return hit ? null : 'eta 2.0.0 renderFile did not reach compile() (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -4785,6 +4830,47 @@ const CORPUS_ORACLE_PAIRS = [
       }
       if (v7.htmlAttrBreakout !== '/" onclick="alert(1)') {
         return 'sanitize-url 7.1.1 unexpectedly escaped HTML attribute quotes in V8';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-eta',
+    bundles: ['cve-ab/eta-1.14.2.js', 'cve-ab/eta-2.0.0.js'],
+    run(cacheDir) {
+      const runVer = (bundlePath) => {
+        const src = fs.readFileSync(path.join(cacheDir, bundlePath), 'utf8');
+        const ctx = vm.createContext({ console });
+        return vm.runInContext(`
+          globalThis.__PWN = null;
+          const fakeFs = { existsSync: () => true, readFileSync: () => '<p><%= it.name %></p>' };
+          const fakePath = {
+            resolve: (...xs) => xs.join('/'),
+            dirname: (p) => p.split('/').slice(0, -1).join('/') || '.',
+            extname: (p) => { const i = p.lastIndexOf('.'); return i >= 0 ? p.slice(i) : ''; },
+            join: (...xs) => xs.join('/'),
+          };
+          const m = { exports: {} };
+          new Function('module', 'exports', 'require', ${JSON.stringify(src)})(m, m.exports, (id) => {
+            if (id === 'fs') return fakeFs;
+            if (id === 'path') return fakePath;
+            throw new Error('unexpected require: ' + id);
+          });
+          m.exports.configure({ views: '/srv/views' });
+          const payload = JSON.parse('{"name":"Alice","varName":"it,a,b,c=(globalThis.__PWN=42)"}');
+          let rendered = null;
+          let err = null;
+          try {
+            m.exports.renderFile('welcome.eta', payload, (e, h) => { err = e; rendered = h; });
+          } catch (e) { err = String(e); }
+          ({ pwn: globalThis.__PWN, rendered, err: err ? String(err) : null });
+        `, ctx, { timeout: 3000 });
+      };
+      const v = runVer(this.bundles[0]);
+      const p = runVer(this.bundles[1]);
+      if (v.pwn !== 42) return 'eta 1.14.2 did not execute injected varName code via renderFile in V8';
+      if (p.pwn !== null || p.rendered !== '<p>Alice</p>' || p.err !== null) {
+        return 'eta 2.0.0 did not ignore attacker varName or failed to render safely in V8: ' + JSON.stringify(p);
       }
       return null;
     },

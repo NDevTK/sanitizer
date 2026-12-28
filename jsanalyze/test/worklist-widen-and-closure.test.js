@@ -216,6 +216,10 @@ const tests = [
           document.getElementById('sanitized').innerHTML = safe;
         }
         if (raw === 'ok') {
+          var alphaOnly = coin ? raw : 'default';
+          document.getElementById('alphaGuarded').innerHTML = alphaOnly;
+        }
+        if (raw === '<b>ok</b>') {
           var eqv = coin ? raw : 'default';
           document.getElementById('eqGuarded').innerHTML = eqv;
         }
@@ -224,11 +228,13 @@ const tests = [
       `;
       const trace = await api.analyze(code, { z3: false, budget: { timeoutMs: 10000 } });
       assertEqual(trace.partial, false, 'guarded/unguarded Disjunct merge test must complete cleanly');
-      const eqFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 10);
-      const unguardedFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 13);
       const sanitizedFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 6);
+      const alphaFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 10);
+      const eqFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 14);
+      const unguardedFlow = trace.taintFlows.find(f => f.sink && f.sink.location && f.sink.location.line === 17);
       assertEqual(sanitizedFlow, undefined, 'regex-sanitized Disjunct branch must stay suppressed');
-      assert(eqFlow && eqFlow.pathFormula && eqFlow.pathFormula.expr.includes('"ok"'), 'equality-guarded Disjunct must preserve pathFormula');
+      assertEqual(alphaFlow, undefined, 'raw === "ok" must refute the unsanitized !/^[a-z]+$/ branch and stay suppressed');
+      assert(eqFlow && eqFlow.pathFormula && eqFlow.pathFormula.expr.includes('"<b>ok</b>"'), 'equality-guarded Disjunct must preserve pathFormula');
       assert(eqFlow && eqFlow.valueFormula && eqFlow.valueFormula.expr.includes('Location.hash'), 'equality-guarded Disjunct must preserve valueFormula');
       assert(unguardedFlow && unguardedFlow.valueFormula && unguardedFlow.valueFormula.expr.includes('Location.hash'), 'unguarded Disjunct must preserve valueFormula');
     },

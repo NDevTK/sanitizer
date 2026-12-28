@@ -50,7 +50,12 @@ function isNumericOnlyValue(v) {
     return v.values.every(x => typeof x === 'number' || typeof x === 'boolean' || typeof x === 'bigint');
   }
   if (v.kind === D.V.OPAQUE) {
-    return v.typeName === 'Number' || v.typeName === 'Boolean' || v.typeName === 'BigInt';
+    const isNumTn = (tn) => tn === 'Number' || tn === 'Boolean' || tn === 'BigInt';
+    if (v.typeNames && v.typeNames.size > 0) {
+      for (const tn of v.typeNames) if (!isNumTn(tn)) return false;
+      return true;
+    }
+    return isNumTn(v.typeName);
   }
   return false;
 }
@@ -59,11 +64,18 @@ function isNonNullishOpaque(v) {
   if (!v || v.kind !== D.V.OPAQUE) return false;
   if (v.boundCall || v.strPattern) return true;
   if (D.truthiness(v) === true) return true;
-  const tn = v.typeName;
-  if (!tn || tn === 'HTMLAllCollection') return false;
-  return tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+  const isNonNullishTn = (tn) => !!tn && tn !== 'HTMLAllCollection' && (
+    tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
     tn === 'BigInt' || tn === 'Symbol' || tn === 'Function' ||
-    tn.startsWith('Global');
+    tn.startsWith('Global') || D.isTruthyOpaqueType(tn)
+  );
+  if (v.typeNames && v.typeNames.size > 0) {
+    for (const tn of v.typeNames) {
+      if (!isNonNullishTn(tn)) return false;
+    }
+    return true;
+  }
+  return isNonNullishTn(v.typeName);
 }
 
 // Nullishness check for `a ?? b`:
@@ -560,6 +572,25 @@ function computeBinOp(op, a, b, loc, db, ctx) {
         D.valueExcludesKey(a, '!str:' + b.value)) {
       return attach(D.concrete(op === '!==', 'boolean', loc));
     }
+    const hasNotMatchRe = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return false;
+      if (v.kind === D.V.OPAQUE) return !!(v.notMatchRe && typeof v.notMatchRe.source === 'string');
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let i = 0; i < v.variants.length; i++) {
+          const u = v.variants[i];
+          if (u && u.kind === D.V.OPAQUE && u.notMatchRe && typeof u.notMatchRe.source === 'string') return true;
+        }
+      }
+      return false;
+    };
+    if (a.kind === D.V.CONCRETE && typeof a.value === 'string' && hasNotMatchRe(b) &&
+        D.refineEq(b, a.value).kind === D.V.BOTTOM) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
+    if (b.kind === D.V.CONCRETE && typeof b.value === 'string' && hasNotMatchRe(a) &&
+        D.refineEq(a, b.value).kind === D.V.BOTTOM) {
+      return attach(D.concrete(op === '!==', 'boolean', loc));
+    }
   }
   // Disjunct vs ObjectRef strict equality (`o[u] === Object.prototype`,
   // `x === SENTINEL`): when every variant in the Disjunct is provably a
@@ -809,8 +840,8 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (tn === 'Boolean' || tn === 'boolean') return T_BOOL;
       if (tn === 'BigInt' || tn === 'bigint') return T_BIGINT;
       if (tn === 'Symbol' || tn === 'symbol') return T_SYM;
-      if (tn === 'undefined') return T_UNDEF;
-      if (tn === 'null') return T_NULL;
+      if (tn === 'undefined' || tn === 'Undefined') return T_UNDEF;
+      if (tn === 'null' || tn === 'Null') return T_NULL;
       if (tn === 'Function') return T_FN;
       if (tn === 'Object') return jsonDecoded ? T_OBJ : (T_OBJ | T_FN);
       if (tn === 'Array' || tn === 'RegExp' || tn === 'Date' || tn === 'Map' || tn === 'Set' ||
@@ -895,7 +926,17 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (v.kind === D.V.DISJUNCT) return Array.isArray(v.variants) && v.variants.length > 0 && v.variants.every(isDefNotNull);
       if (v.kind === D.V.CONCRETE) return v.value !== null;
       if (v.kind === D.V.ONE_OF) return Array.isArray(v.values) && v.values.length > 0 && v.values.every(x => x !== null);
-      if (v.kind === D.V.OPAQUE) return !!(v.notNull || v.typeName || v.boundCall || v.domCell || v.strPattern);
+      if (v.kind === D.V.OPAQUE) {
+        if (v.notNull || v.boundCall || v.domCell || v.strPattern) return true;
+        if (v.objectOrNull) return false;
+        if (v.typeNames && v.typeNames.size > 0) {
+          for (const tn of v.typeNames) {
+            if (!tn || tn === 'null' || tn === 'Null' || tn === 'unknown' || tn === 'any') return false;
+          }
+          return true;
+        }
+        return !!(v.typeName && v.typeName !== 'null' && v.typeName !== 'Null' && v.typeName !== 'unknown' && v.typeName !== 'any');
+      }
       return true;
     };
     if ((isNullVal(a) && isDefNotNull(b)) || (isNullVal(b) && isDefNotNull(a))) {

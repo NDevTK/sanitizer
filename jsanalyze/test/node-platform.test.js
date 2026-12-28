@@ -872,6 +872,81 @@ const tests = [
         'resumed CJS module exports must flow process.argv[2] into execSync');
     },
   },
+  {
+    name: 'node platform: http.createServer req.on(data)/req.read() and process.stdin.on(data) deliver stream taint with SMT formula',
+    async fn() {
+      const hasLabel = (f, lbl) => Array.isArray(f.source) && f.source.some(s => s && s.label === lbl);
+      const code = `
+        const http = require('node:http');
+        const cp = require('node:child_process');
+        http.createServer((req, res) => {
+          let body = '';
+          req.on('data', (chunk) => { body += chunk; });
+          req.on('end', () => {
+            if (body) cp.execSync(body);
+          });
+          const pulled = req.read();
+          if (pulled) cp.execFileSync(pulled.toString());
+        });
+        process.stdin.on('data', (buf) => {
+          cp.exec(buf.toString());
+        });
+      `;
+      const tr = await api.analyze({ 'app.js': code }, { platform: 'node', z3: false });
+      assertEqual(tr.partial, false, 'HTTP & stdin stream analysis must converge cleanly');
+      const flows = api.query.taintFlows(tr);
+      assert(flows.some(f => f.sink.kind === 'command' && f.sink.location.line === 8 && hasLabel(f, 'network')),
+        'req.on("data") -> body -> execSync must carry network taint');
+      assert(flows.some(f => f.sink.kind === 'command' && f.sink.location.line === 11 && hasLabel(f, 'network')),
+        'req.read() -> execFileSync must carry network taint');
+      assert(flows.some(f => f.sink.kind === 'command' && f.sink.location.line === 14 && hasLabel(f, 'stdin')),
+        'process.stdin.on("data") -> exec must preserve receiver stdin taint');
+      const netFlow = flows.find(f => f.sink.location.line === 8 && hasLabel(f, 'network'));
+      assert(netFlow && netFlow.valueFormula && /NodeIncomingMessage\.data/.test(netFlow.valueFormula.expr),
+        'req.on("data") must attach a symbolic formula: ' + JSON.stringify(netFlow && netFlow.valueFormula));
+    },
+  },
+  {
+    name: 'node platform: http.createServer JSON.parse into guarded vs unguarded recursive deep-merge converges cleanly',
+    async fn() {
+      const mkApp = (guarded) => `
+        const http = require('node:http');
+        const cp = require('node:child_process');
+        function isObj(v) {
+          return v !== null && typeof v === 'object' && !Array.isArray(v);
+        }
+        function deepMerge(target, src) {
+          for (var k in src) {
+            if (!Object.prototype.hasOwnProperty.call(src, k)) continue;
+            ${guarded ? "if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;" : ''}
+            if (isObj(target[k]) && isObj(src[k])) {
+              deepMerge(target[k], src[k]);
+            } else {
+              target[k] = src[k];
+            }
+          }
+          return target;
+        }
+        http.createServer((req, res) => {
+          let raw = '';
+          req.on('data', (c) => { raw += c; });
+          req.on('end', () => {
+            deepMerge({}, JSON.parse(raw));
+            const clean = {};
+            if (clean.shellCmd) cp.execSync(clean.shellCmd);
+          });
+        });
+      `;
+      const trSafe = await api.analyze({ 'app.js': mkApp(true) }, { platform: 'node', z3: false });
+      assertEqual(trSafe.partial, false, 'guarded HTTP JSON.parse deepMerge must converge cleanly');
+      assertEqual(trSafe.taintFlows.length, 0, 'guarded HTTP deepMerge must not pollute Object.prototype');
+
+      const trVuln = await api.analyze({ 'app.js': mkApp(false) }, { platform: 'node', z3: false });
+      assertEqual(trVuln.partial, false, 'unguarded HTTP JSON.parse deepMerge must converge cleanly');
+      assert(trVuln.taintFlows.some(f => f.sink.kind === 'command'),
+        'unguarded HTTP deepMerge must detect prototype-pollution flow to execSync');
+    },
+  },
 ];
 
 module.exports = { tests };

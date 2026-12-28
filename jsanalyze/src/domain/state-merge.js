@@ -765,6 +765,7 @@ function isMergeableMetaKey(mk, isArr, isSummaryAcc) {
   return (
     mk === 'computedWrite' || mk === 'computedWriteKey' ||
     mk === 'cwSpecialTracked' || mk === 'cwProto' || mk === 'cwCtor' || mk === 'cwPrototype' ||
+    mk === 'cwCallableTracked' || mk === 'cwCallableKey' ||
     mk === 'any' || mk === 'widened' || mk === 'hasDeletedProp' ||
     mk === 'lengthShrunk' || mk === 'hasHoles' ||
     mk === 'domSubtreeHtml' || mk === 'domParentCell' ||
@@ -1547,13 +1548,13 @@ function tryMergeVariantStates(existing, incoming, opts) {
         if (hasA !== hasB) return false;
         return valueEquivalentForMerge(va, vb);
       }
-      if (mk === 'cwSpecialTracked' && hasA !== hasB) {
+      if ((mk === 'cwSpecialTracked' || mk === 'cwCallableTracked') && hasA !== hasB) {
         const missingSideHasUnboundedCw = (hasA && Object.prototype.hasOwnProperty.call(b, 'computedWrite')) ||
           (hasB && Object.prototype.hasOwnProperty.call(a, 'computedWrite'));
         if (missingSideHasUnboundedCw) return false;
       }
       if (valueEquivalentForMerge(va, vb)) return true;
-      const isKeyMeta = mk === 'computedWriteKey' || (isSummaryAcc && mk.startsWith('key:'));
+      const isKeyMeta = mk === 'computedWriteKey' || mk === 'cwCallableKey' || (isSummaryAcc && mk.startsWith('key:'));
       if (hasFormulaRec(va) || hasFormulaRec(vb)) {
         // `computedWriteKey` (and `dom:__untracked_writes__` `key:*`) records
         // a sound over-approximation of written keys for key-exclusion /
@@ -1588,7 +1589,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
         labelsOk = false;
       }
       if (mk !== 'widened' && mk !== 'hasDeletedProp' && mk !== 'lengthShrunk' &&
-          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'cwSpecialTracked' &&
+          mk !== 'hasHoles' && mk !== 'writer' && mk !== 'cwSpecialTracked' && mk !== 'cwCallableTracked' &&
           mk !== 'domSubtreeHtml' && mk !== 'domParentCell' &&
           mk !== 'domChildCleared' && mk !== 'domSubtreeChildren' &&
           mk !== 'domExactChildren' && mk !== 'domExactTag' && !isKeyMeta &&

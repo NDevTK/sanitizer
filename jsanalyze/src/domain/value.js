@@ -43,6 +43,7 @@ const {
   canCarryKeySourceSym,
   mergeProductFacets,
   attachProductFacets,
+  notMatchReAllowsLiteral,
 } = require('./product.js');
 
 function isPlainJsTypeNames(typeNames) {
@@ -1594,7 +1595,8 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
           if (sameLabelsAndSan(u, v) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
-              SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
+              SEMANTIC_FACETS.jsonOrProto.leq(v, u) &&
+              SEMANTIC_FACETS.noStringProto.leq(v, u)) {
             unique[j] = absorbMeta(unique[j], v);
             dropped[i] = true;
             anyChanged = true;
@@ -2249,6 +2251,7 @@ function attachWidenKeyAndVia(val, a, b) {
   const mJd = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonDecoded.merge(a, b);
   const mJDepth = mJd ? SEMANTIC_FACETS.jsonDepth.merge(a, b) : null;
   const mJp = !mJd && val && val.kind === V.OPAQUE && SEMANTIC_FACETS.jsonOrProto.merge(a, b);
+  const mNsp = mJp && SEMANTIC_FACETS.noStringProto.merge(a, b);
   const mSe = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.sliceExcl.merge(a, b);
   const mNmr = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.notMatchRe.merge(a, b);
   const mEmp = val && val.kind === V.INTERVAL && SEMANTIC_FACETS.execMatchPrefix.merge(a, b);
@@ -2258,7 +2261,7 @@ function attachWidenKeyAndVia(val, a, b) {
   const mDm = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domMainDoc.merge(a, b);
   const mDst = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.domSelfTag.merge(a, b);
   const mVdn = val && val.kind === V.OPAQUE && SEMANTIC_FACETS.validDateNow.merge(a, b);
-  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDl && !mDm && !mDst && !mVdn) return val;
+  if (!mOwn && !mForIn && !mKeyFresh && !mInB && !mInBN && !mVia && !mProtoPath && !mKeySrc && !mJd && !mJp && !mNsp && !mSe && !mNmr && !mEmp && !mDh && !mDe && !mDl && !mDm && !mDst && !mVdn) return val;
   const ex = {};
   if (mOwn) ex.ownKeyOf = mOwn;
   if (mForIn) ex.forInOf = mForIn;
@@ -2271,6 +2274,10 @@ function attachWidenKeyAndVia(val, a, b) {
   if (mJd) ex.jsonDecoded = true;
   if (mJDepth !== null) ex.jsonDepth = mJDepth;
   if (mJp) ex.jsonOrProto = true;
+  if (mNsp && (!val.typeName || val.typeName === 'Object' || val.typeName === 'Array' ||
+      (val.typeNames && (val.typeNames.has('Object') || val.typeNames.has('Array'))))) {
+    ex.noStringProto = true;
+  }
   if (mSe) ex.sliceExcl = mSe;
   if (mNmr) ex.notMatchRe = mNmr;
   if (mEmp) ex.execMatchPrefix = mEmp;
@@ -2333,6 +2340,110 @@ function collapseBucketToOpaque(list, opqTypeName, db) {
   return acc;
 }
 
+function tryWidenStringNmrBucket(aList, bList, db, out) {
+  const onlyList = (aList.length === 0 || bList.length === 0)
+    ? (aList.length > 0 ? aList : bList)
+    : null;
+  const srcList = onlyList || aList;
+  let nmr = null;
+  const aFin = [];
+  const aOpq = [];
+  for (let i = 0; i < srcList.length; i++) {
+    const v = srcList[i];
+    if (!v) return false;
+    if ((v.kind === V.CONCRETE && typeof v.value === 'string') ||
+        (v.kind === V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values))) {
+      aFin.push(v);
+    } else if (v.kind === V.OPAQUE && v.notMatchRe && typeof v.notMatchRe.source === 'string') {
+      if (!nmr) {
+        nmr = v.notMatchRe;
+      } else if (v.notMatchRe.source !== nmr.source || (v.notMatchRe.flags || '') !== (nmr.flags || '')) {
+        return false;
+      }
+      aOpq.push(v);
+    } else {
+      return false;
+    }
+  }
+  if (!nmr || aFin.length === 0 || aOpq.length === 0) return false;
+  let finOut = aFin[0];
+  for (let i = 1; i < aFin.length; i++) finOut = join(finOut, aFin[i], db);
+  let opqOut = aOpq[0];
+  for (let i = 1; i < aOpq.length; i++) opqOut = join(opqOut, aOpq[i], db);
+  if (onlyList) {
+    out.push(finOut);
+    out.push(opqOut);
+    return true;
+  }
+  const bFin = [];
+  const bOpq = [];
+  for (let i = 0; i < bList.length; i++) {
+    const v = bList[i];
+    if (!v) return false;
+    if ((v.kind === V.CONCRETE && typeof v.value === 'string') ||
+        (v.kind === V.ONE_OF && v.typeName === 'string' && Array.isArray(v.values))) {
+      bFin.push(v);
+    } else if (v.kind === V.OPAQUE && v.notMatchRe &&
+        v.notMatchRe.source === nmr.source && (v.notMatchRe.flags || '') === (nmr.flags || '')) {
+      bOpq.push(v);
+    } else {
+      return false;
+    }
+  }
+  const aStrSet = new Set();
+  if (finOut.kind === V.CONCRETE) aStrSet.add(finOut.value);
+  else if (finOut.kind === V.ONE_OF && Array.isArray(finOut.values)) {
+    for (let i = 0; i < finOut.values.length; i++) aStrSet.add(finOut.values[i]);
+  } else {
+    return false;
+  }
+  for (let i = 0; i < bFin.length; i++) {
+    const bf = bFin[i];
+    const bVals = bf.kind === V.CONCRETE ? [bf.value] : bf.values;
+    for (let j = 0; j < bVals.length; j++) {
+      const s = bVals[j];
+      if (!aStrSet.has(s) && !notMatchReAllowsLiteral(nmr, s)) return false;
+    }
+  }
+  for (let i = 0; i < bOpq.length; i++) {
+    opqOut = widen(opqOut, bOpq[i], db);
+    if (!opqOut || opqOut.kind !== V.OPAQUE || !opqOut.notMatchRe ||
+        opqOut.notMatchRe.source !== nmr.source || (opqOut.notMatchRe.flags || '') !== (nmr.flags || '')) {
+      return false;
+    }
+  }
+  const absorbFinMeta = (target, src) => {
+    let t = target;
+    const ml = unionLabels(t, src);
+    if (ml && ml !== t.labels) t = Object.freeze(Object.assign({}, t, { labels: ml }));
+    const mids = unionAssumptionIds(t, src);
+    const msan = mergeSanitizedFor(t, src, db);
+    if ((mids && mids !== t.assumptionIds) || msan !== t.sanitizedFor) {
+      t = attachMeta(t, mids, msan);
+    }
+    return t;
+  };
+  for (let i = 0; i < bFin.length; i++) {
+    const bf = bFin[i];
+    const bVals = bf.kind === V.CONCRETE ? [bf.value] : bf.values;
+    let hasInSet = false;
+    let hasOutside = false;
+    for (let j = 0; j < bVals.length; j++) {
+      if (aStrSet.has(bVals[j])) hasInSet = true;
+      else hasOutside = true;
+    }
+    if (hasInSet && !hasOutside) {
+      finOut = join(finOut, bf, db);
+    } else {
+      if (hasInSet) finOut = absorbFinMeta(finOut, bf);
+      if (hasOutside) opqOut = absorbFinMeta(opqOut, bf);
+    }
+  }
+  out.push(finOut);
+  out.push(opqOut);
+  return true;
+}
+
 function widenPrimitiveBucket(aList, bList, opqTypeName, db, out, thresholds) {
   if (aList.length === 0 && bList.length === 0) return;
   if (aList.length > 0 && bList.length > 0) {
@@ -2342,6 +2453,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out, thresholds) {
       if (all[i].kind === V.OPAQUE) { hasOpaque = true; break; }
     }
     if (hasOpaque) {
+      if (opqTypeName === 'String' && tryWidenStringNmrBucket(aList, bList, db, out)) return;
       out.push(collapseBucketToOpaque(all, opqTypeName, db));
       return;
     }
@@ -2370,6 +2482,7 @@ function widenPrimitiveBucket(aList, bList, opqTypeName, db, out, thresholds) {
       if (only[i].kind === V.OPAQUE) { hasOpaque = true; break; }
     }
     if (hasOpaque) {
+      if (opqTypeName === 'String' && tryWidenStringNmrBucket(aList, bList, db, out)) return;
       out.push(collapseBucketToOpaque(only, opqTypeName, db));
       return;
     }
@@ -2399,7 +2512,7 @@ function isWidenIdempotentDisjunct(a, db) {
   const avs = a.variants;
   let ok = true;
   if (Array.isArray(avs) && avs.length > 1) {
-    let nNum = 0, nBig = 0, nStr = 0, nBool = 0;
+    let nNum = 0, nBig = 0, nStr = 0, nStrFin = 0, nStrNmr = 0, nBool = 0;
     let closIds = null;
     let plainTyped = null;
     let namedSymNames = null;
@@ -2414,7 +2527,17 @@ function isWidenIdempotentDisjunct(a, db) {
       if (!v) continue;
       if (isNumSide(v)) { if (++nNum > 1) { ok = false; break; } continue; }
       if (isBigIntSide(v)) { if (++nBig > 1) { ok = false; break; } continue; }
-      if (isStringSide(v)) { if (++nStr > 1) { ok = false; break; } continue; }
+      if (isStringSide(v)) {
+        nStr++;
+        if ((v.kind === V.CONCRETE && typeof v.value === 'string') ||
+            (v.kind === V.ONE_OF && v.typeName === 'string')) {
+          nStrFin++;
+        } else if (v.kind === V.OPAQUE && v.notMatchRe && typeof v.notMatchRe.source === 'string') {
+          nStrNmr++;
+        }
+        if (nStr > 1 && !(nStr === 2 && nStrFin === 1 && nStrNmr === 1)) { ok = false; break; }
+        continue;
+      }
       if (isBoolSide(v)) { if (++nBool > 1) { ok = false; break; } continue; }
       if (v.kind === V.CLOSURE) {
         if (!closIds) closIds = new Set();

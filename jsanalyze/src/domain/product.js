@@ -833,6 +833,14 @@ function withTypeNames(v, names) {
 // Opaques (never DOM/WebIDL host types, `Global*` ctors, or `class:*` types).
 const PLAIN_JS_OPAQUE_TYPES = freezeSet([
   'String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Object', 'Array', 'Function',
+  'null', 'Null', 'undefined', 'Undefined',
+]);
+
+// ECMA-262 §25.5.1: every untyped `jsonDecoded` opaque value belongs strictly
+// to `{ Object, Array, String, Number, Boolean, null }` — never `Function`,
+// `undefined`, `Symbol`, `BigInt`, or exotic host types.
+const JSON_DECODED_TYPE_NAMES = freezeSet([
+  'Object', 'Array', 'String', 'Number', 'Boolean', 'null',
 ]);
 
 function isPlainJsTypeName(tn) {
@@ -867,6 +875,17 @@ function mergeTypeNames(a, b, db) {
     !x.domCell && !x.globalName && !x.entityId && !x.boundCall && !x.innerType);
   if ((isUntypedOpaque(a) && plainAbsorbable(b)) ||
       (isUntypedOpaque(b) && plainAbsorbable(a))) {
+    const unt = isUntypedOpaque(a) ? a : b;
+    const pln = isUntypedOpaque(a) ? b : a;
+    if (unt.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.merge(a, b)) {
+      const tbP = allTypeNames(pln);
+      let allIn = true;
+      for (const t of tbP) if (!JSON_DECODED_TYPE_NAMES.has(t)) { allIn = false; break; }
+      if (allIn) return JSON_DECODED_TYPE_NAMES;
+      const outJ = new Set(JSON_DECODED_TYPE_NAMES);
+      for (const t of tbP) outJ.add(t);
+      return freezeSet(outJ);
+    }
     return EMPTY_TYPE_NAMES;
   }
   if (a && b && a.kind !== V.DISJUNCT && b.kind !== V.DISJUNCT &&
@@ -904,14 +923,26 @@ function mergeTypeNames(a, b, db) {
 //   a ⊑ b iff:
 //     1. Primary type: on OPAQUE, untyped subsumes plain-JS opaques (never
 //        host/DOM types, `Global*`, `class:*`, or named Symbols), untyped is
-//        never subsumed by typed/typeNames-restricted opaques, and
+//        never subsumed by typed/typeNames-restricted opaques (except untyped
+//        `jsonDecoded` whose implicit set is `JSON_DECODED_TYPE_NAMES`), and
 //        a.typeName === b.typeName or typeChainIncludes(db, a.typeName, b.typeName).
 //     2. Covariant set: if `a.typeNames` is present, `a.typeNames ⊆ b.typeNames`.
 function typeNamesLeq(a, b, db) {
   if (a.kind === V.OPAQUE && b.kind === V.OPAQUE) {
     const aUntyped = isUntypedOpaque(a);
     const bUntyped = isUntypedOpaque(b);
-    if (aUntyped) return bUntyped;
+    if (aUntyped) {
+      if (bUntyped) return true;
+      if (a.jsonDecoded && !b.typeName && b.typeNames && b.typeNames.size >= JSON_DECODED_TYPE_NAMES.size &&
+          !a.domCell && !a.globalName && !a.entityId && !a.boundCall && !a.innerType &&
+          !b.domCell && !b.globalName && !b.entityId && !b.boundCall && !b.innerType) {
+        for (const t of JSON_DECODED_TYPE_NAMES) {
+          if (!b.typeNames.has(t)) return false;
+        }
+        return true;
+      }
+      return false;
+    }
     if (bUntyped) {
       return !!(isPlainJsOpaque(a) &&
         !a.domCell && !a.globalName && !a.entityId && !a.boundCall && !a.innerType &&
@@ -1380,6 +1411,54 @@ function mkJsonDepth(lo, hi) {
   return JSON_DEPTH_TABLE[lo][hi];
 }
 
+const _statelessReCache = new Map();
+function parseStatelessRe(source, flags) {
+  const fl = flags || '';
+  if (fl.indexOf('g') !== -1 || fl.indexOf('y') !== -1) return null;
+  const ck = source + '\0' + fl;
+  if (_statelessReCache.has(ck)) return _statelessReCache.get(ck);
+  const parsed = RX.parseRegex(source, fl);
+  const res = (parsed && parsed.ok && parsed.ast) ? parsed : null;
+  if (_statelessReCache.size > 256) _statelessReCache.clear();
+  _statelessReCache.set(ck, res);
+  return res;
+}
+
+function evalStatelessReLiteral(nmRe, literal) {
+  if (!nmRe || typeof nmRe.source !== 'string' || typeof literal !== 'string') return -1;
+  const parsed = parseStatelessRe(nmRe.source, nmRe.flags || '');
+  if (!parsed) return -1;
+  const bm = RX.createBoundedMatcher(parsed, literal, 2000);
+  if (!bm || !bm.ok || !bm.matcher) return -1;
+  return bm.matcher.exec(literal) !== null ? 1 : 0;
+}
+
+function notMatchReExcludesLiteral(nmRe, literal) {
+  return evalStatelessReLiteral(nmRe, literal) === 1;
+}
+
+function notMatchReAllowsLiteral(nmRe, literal) {
+  return evalStatelessReLiteral(nmRe, literal) === 0;
+}
+
+function valueSatisfiesNotMatchRe(v, nmRe) {
+  if (!v || v.kind === V.BOTTOM) return true;
+  if (v.notMatchRe) {
+    return v.notMatchRe === nmRe ||
+      (v.notMatchRe.source === nmRe.source && (v.notMatchRe.flags || '') === (nmRe.flags || ''));
+  }
+  if (v.kind === V.CONCRETE && typeof v.value === 'string') {
+    return notMatchReAllowsLiteral(nmRe, v.value);
+  }
+  if (v.kind === V.ONE_OF && Array.isArray(v.values) && v.values.length > 0) {
+    for (let i = 0; i < v.values.length; i++) {
+      if (typeof v.values[i] !== 'string' || !notMatchReAllowsLiteral(nmRe, v.values[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 const SEMANTIC_FACETS = Object.freeze({
   // Order note: `labels` precedes `sanitizedFor` so `attachProductFacets`
   // evaluates `carriesFacts(out, out.labels)` against the merged label set.
@@ -1687,11 +1766,13 @@ const SEMANTIC_FACETS = Object.freeze({
     kind: 'custom',
     scope: 'opaque',
     merge(a, b) {
-      if (!((a && a.jsonDecoded) || (b && b.jsonDecoded))) return false;
-      const isJsonPrimTypeName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean';
+      const hasJd = (v) => !!(v && (v.jsonDecoded || (v.kind === V.DISJUNCT && Array.isArray(v.variants) && v.variants.some(hasJd))));
+      if (!(hasJd(a) || hasJd(b))) return false;
+      const isJsonPrimTypeName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' || tn === 'null' || tn === 'Null';
       const ok = (v) => {
         if (!v || v.kind === 'bottom') return true;
         if (v.jsonDecoded) return true;
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === 'concrete') {
           return v.value === null || typeof v.value === 'string' ||
             typeof v.value === 'boolean' || typeof v.value === 'number';
@@ -1714,27 +1795,31 @@ const SEMANTIC_FACETS = Object.freeze({
     },
     leq(a, b) {
       if (!b || !b.jsonDecoded) return true;
-      if (!a || a.kind === 'bottom') return true;
-      if (a.jsonDecoded) return true;
-      if (a.kind === 'concrete') {
-        return a.value === null || typeof a.value === 'string' ||
-          typeof a.value === 'boolean' || typeof a.value === 'number';
-      }
-      if (a.kind === 'interval' || a.kind === 'strPattern') return true;
-      if (a.kind === 'oneOf' && Array.isArray(a.values)) {
-        return a.values.every(x => x === null || typeof x === 'string' ||
-          typeof x === 'boolean' || typeof x === 'number');
-      }
-      if (a.kind === 'opaque' && (a.typeName || (a.typeNames && a.typeNames.size > 0))) {
-        const tns = allTypeNames(a);
-        if (tns && tns.size > 0) {
-          for (const tn of tns) {
-            if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean') return false;
-          }
-          return true;
+      const ok = (v) => {
+        if (!v || v.kind === 'bottom') return true;
+        if (v.jsonDecoded) return true;
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === 'concrete') {
+          return v.value === null || typeof v.value === 'string' ||
+            typeof v.value === 'boolean' || typeof v.value === 'number';
         }
-      }
-      return false;
+        if (v.kind === 'interval' || v.kind === 'strPattern') return true;
+        if (v.kind === 'oneOf' && Array.isArray(v.values)) {
+          return v.values.every(x => x === null || typeof x === 'string' ||
+            typeof x === 'boolean' || typeof x === 'number');
+        }
+        if (v.kind === 'opaque' && (v.typeName || (v.typeNames && v.typeNames.size > 0))) {
+          const tns = allTypeNames(v);
+          if (tns && tns.size > 0) {
+            for (const tn of tns) {
+              if (tn !== 'String' && tn !== 'Number' && tn !== 'Boolean' && tn !== 'null' && tn !== 'Null') return false;
+            }
+            return true;
+          }
+        }
+        return false;
+      };
+      return ok(a);
     },
     attach(out, val) {
       if (val) {
@@ -1757,9 +1842,11 @@ const SEMANTIC_FACETS = Object.freeze({
     kind: 'custom',
     scope: 'opaque',
     merge(a, b) {
-      if (!((a && (a.jsonDecoded || a.jsonOrProto)) || (b && (b.jsonDecoded || b.jsonOrProto)))) return false;
+      const hasJp = (v) => !!(v && (v.jsonDecoded || v.jsonOrProto || (v.kind === V.DISJUNCT && Array.isArray(v.variants) && v.variants.some(hasJp))));
+      if (!(hasJp(a) || hasJp(b))) return false;
       const isClosedTypeName = (tn) =>
         tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+        tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined' ||
         tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
         tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
         tn === 'GlobalNumber' || tn === 'GlobalBoolean';
@@ -1776,6 +1863,7 @@ const SEMANTIC_FACETS = Object.freeze({
       const ok = (v) => {
         if (!v || v.kind === 'bottom') return true;
         if (v.jsonDecoded || v.jsonOrProto) return true;
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
         if (v.kind === 'boundMethod') return true;
         if (isClosedBuiltinProtoObj(v)) return true;
         if (v.kind === 'concrete') return isPrimOk(v.value);
@@ -1796,39 +1884,44 @@ const SEMANTIC_FACETS = Object.freeze({
     },
     leq(a, b) {
       if (!b || !b.jsonOrProto) return true;
-      if (!a || a.kind === 'bottom') return true;
-      if (a.jsonDecoded || a.jsonOrProto) return true;
-      if (a.kind === 'boundMethod') return true;
-      if (a.kind === 'object' && (
-        a.objId === 'builtin:Object.prototype' ||
-        a.objId === 'builtin:Array.prototype' ||
-        a.objId === 'builtin:Function.prototype' ||
-        a.objId === 'builtin:String.prototype' ||
-        a.objId === 'builtin:Number.prototype' ||
-        a.objId === 'builtin:Boolean.prototype'
-      )) return true;
       const isPrimOk = (x) => x === null || x === undefined ||
         typeof x === 'string' || typeof x === 'boolean' || typeof x === 'number';
-      if (a.kind === 'concrete') return isPrimOk(a.value);
-      if (a.kind === 'interval' || a.kind === 'strPattern') return true;
-      if (a.kind === 'oneOf' && Array.isArray(a.values)) {
-        return a.values.every(isPrimOk);
-      }
-      if (a.kind === 'opaque' && (a.typeName || (a.typeNames && a.typeNames.size > 0))) {
-        const tns = allTypeNames(a);
-        if (tns && tns.size > 0) {
-          for (const tn of tns) {
-            if (!(tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
-                tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
-                tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
-                tn === 'GlobalNumber' || tn === 'GlobalBoolean')) {
-              return false;
-            }
-          }
-          return true;
+      const ok = (v) => {
+        if (!v || v.kind === 'bottom') return true;
+        if (v.jsonDecoded || v.jsonOrProto) return true;
+        if (v.kind === V.DISJUNCT) return Array.isArray(v.variants) && v.variants.every(ok);
+        if (v.kind === 'boundMethod') return true;
+        if (v.kind === 'object' && (
+          v.objId === 'builtin:Object.prototype' ||
+          v.objId === 'builtin:Array.prototype' ||
+          v.objId === 'builtin:Function.prototype' ||
+          v.objId === 'builtin:String.prototype' ||
+          v.objId === 'builtin:Number.prototype' ||
+          v.objId === 'builtin:Boolean.prototype'
+        )) return true;
+        if (v.kind === 'concrete') return isPrimOk(v.value);
+        if (v.kind === 'interval' || v.kind === 'strPattern') return true;
+        if (v.kind === 'oneOf' && Array.isArray(v.values)) {
+          return v.values.every(isPrimOk);
         }
-      }
-      return false;
+        if (v.kind === 'opaque' && (v.typeName || (v.typeNames && v.typeNames.size > 0))) {
+          const tns = allTypeNames(v);
+          if (tns && tns.size > 0) {
+            for (const tn of tns) {
+              if (!(tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+                  tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined' ||
+                  tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
+                  tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
+                  tn === 'GlobalNumber' || tn === 'GlobalBoolean')) {
+                return false;
+              }
+            }
+            return true;
+          }
+        }
+        return false;
+      };
+      return ok(a);
     },
     attach(out, val) {
       if (val) {
@@ -1851,14 +1944,15 @@ const SEMANTIC_FACETS = Object.freeze({
     kind: 'custom',
     scope: 'opaque',
     merge(a, b) {
-      if (!((a && (a.jsonDecoded || a.jsonOrProto)) || (b && (b.jsonDecoded || b.jsonOrProto)))) return false;
+      const hasJp = (v) => !!(v && (v.jsonDecoded || v.jsonOrProto || (v.kind === V.DISJUNCT && Array.isArray(v.variants) && v.variants.some(hasJp))));
+      if (!(hasJp(a) || hasJp(b))) return false;
       const isNonExoticType = (tn) =>
         tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
         tn === 'BigInt' || tn === 'Symbol' || tn === 'Array' ||
         tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
         tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
         tn === 'GlobalNumber' || tn === 'GlobalBoolean' ||
-        tn === 'null' || tn === 'undefined' ||
+        tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined' ||
         tn === 'RegExp' || tn === 'Date' || tn === 'Map' || tn === 'Set' ||
         tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Promise' || tn === 'Error';
       const isPrimOk = (x) => x === null || x === undefined ||
@@ -1899,7 +1993,7 @@ const SEMANTIC_FACETS = Object.freeze({
         tn === 'Function' || tn === 'GlobalObjectCtor' || tn === 'GlobalArrayCtor' ||
         tn === 'GlobalFunctionCtor' || tn === 'GlobalStringCtor' ||
         tn === 'GlobalNumber' || tn === 'GlobalBoolean' ||
-        tn === 'null' || tn === 'undefined' ||
+        tn === 'null' || tn === 'Null' || tn === 'undefined' || tn === 'Undefined' ||
         tn === 'RegExp' || tn === 'Date' || tn === 'Map' || tn === 'Set' ||
         tn === 'WeakMap' || tn === 'WeakSet' || tn === 'Promise' || tn === 'Error';
       const isPrimOk = (x) => x === null || x === undefined ||
@@ -2530,18 +2624,6 @@ const SEMANTIC_FACETS = Object.freeze({
   // is provably none of `keys` (finite height ≤ 3 keys).
   sliceExcl: (() => {
     const SPECIAL = ['__proto__', 'constructor', 'prototype'];
-    const parsedReCache = new Map();
-    const parseStatelessRe = (source, flags) => {
-      const fl = flags || '';
-      if (fl.indexOf('g') !== -1 || fl.indexOf('y') !== -1) return null;
-      const ck = source + '\0' + fl;
-      if (parsedReCache.has(ck)) return parsedReCache.get(ck);
-      const parsed = RX.parseRegex(source, fl);
-      const res = (parsed && parsed.ok && parsed.ast) ? parsed : null;
-      if (parsedReCache.size > 256) parsedReCache.clear();
-      parsedReCache.set(ck, res);
-      return res;
-    };
     const maxOverlap = (pre, suf) => {
       const lim = Math.min(pre.length, suf.length);
       for (let k = lim; k > 0; k--) {
@@ -2710,17 +2792,17 @@ const SEMANTIC_FACETS = Object.freeze({
     merge(a, b) {
       const na = a && a.notMatchRe;
       const nb = b && b.notMatchRe;
-      if (!na || !nb) return null;
-      if (na === nb) return na;
-      if (na.source === nb.source && na.flags === nb.flags) return na;
+      if (na && nb) {
+        return (na === nb || (na.source === nb.source && (na.flags || '') === (nb.flags || ''))) ? na : null;
+      }
+      if (na && valueSatisfiesNotMatchRe(b, na)) return na;
+      if (nb && valueSatisfiesNotMatchRe(a, nb)) return nb;
       return null;
     },
     leq(a, b) {
       const nb = b && b.notMatchRe;
       if (!nb) return true;
-      const na = a && a.notMatchRe;
-      if (!na) return false;
-      return na === nb || (na.source === nb.source && na.flags === nb.flags);
+      return valueSatisfiesNotMatchRe(a, nb);
     },
     attach(out, val) {
       if (val && typeof val.source === 'string') {
@@ -3324,6 +3406,8 @@ module.exports = {
   KEY_EXCL_TOKS,
   KEY_EXCL_SET,
   valueExcludesKey,
+  notMatchReExcludesLiteral,
+  notMatchReAllowsLiteral,
   carriesFacts,
   freezeSanitizedFor,
   mergeSanitizedFor,

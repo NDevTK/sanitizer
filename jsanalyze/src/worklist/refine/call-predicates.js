@@ -1612,7 +1612,7 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
           }
           const c = D.overlayGet(state.heap, v.objId);
           if (!c) return false;
-          if (c.kind === 'Proxy' || c.nullProto || c.protoUnknown) return true;
+          if (c.kind === 'Proxy' || c.nullProto || c.protoUnknown || c.builtinBase || c.classChain) return true;
           const pIds = D.cellProtoIds(c);
           if (pIds.length === 0) return false;
           const stdProto = 'builtin:' + (v.typeName || c.typeName || 'Object') + '.prototype';
@@ -1678,7 +1678,8 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
         const work = startIds.slice();
         const reachedBuiltins = [];
         const isPrimName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
-          tn === 'BigInt' || tn === 'Symbol' || tn === 'Undefined' || tn === 'Null';
+          tn === 'BigInt' || tn === 'Symbol' || tn === 'Undefined' || tn === 'Null' ||
+          tn === 'undefined' || tn === 'null';
         const targetMatchesFn = builtinMatchesCtor('Function');
         const checkPo = (cObj) => {
           const po = D.cellMeta(cObj, 'protoOpaque');
@@ -1901,7 +1902,8 @@ function refineInAndInstanceof(state, def, defs, op, taken, db, ctx) {
       return 'unknown';
     };
     const isPrimName = (tn) => tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
-      tn === 'BigInt' || tn === 'Symbol' || tn === 'Undefined' || tn === 'Null';
+      tn === 'BigInt' || tn === 'Symbol' || tn === 'Undefined' || tn === 'Null' ||
+      tn === 'undefined' || tn === 'null';
     const evalVar = (ov) => {
       if (!ov || ov.kind === D.V.BOTTOM) return 'false';
       if (ov.kind === D.V.CONCRETE) {

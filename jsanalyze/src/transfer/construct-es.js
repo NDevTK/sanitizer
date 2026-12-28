@@ -493,11 +493,13 @@ function createConstructEs(deps) {
         return D.objectRef(oid, 'Object', loc);
       };
       if (effectiveArgs.length === 0) {
-        return { state, value: allocEmptyObj() };
+        const emptyVal = allocEmptyObj();
+        return { state, value: emptyVal };
       }
       const arg = unwrapPromiseValue(effectiveArgs[0]);
       if (!arg || arg.kind === D.V.BOTTOM) {
-        return { state, value: allocEmptyObj() };
+        const emptyVal = allocEmptyObj();
+        return { state, value: emptyVal };
       }
       const variants = D.disjunctVariants(arg);
       let acc = null;
@@ -590,7 +592,8 @@ function createConstructEs(deps) {
         }
         acc = acc ? D.join(acc, out, ctx.typeDB) : out;
       }
-      return { state, value: acc || allocEmptyObj() };
+      const outVal = acc || allocEmptyObj();
+      return { state, value: outVal };
     }
 
     // Builtin `new String(val?)` (ECMA-262 §22.1.1.1): returns a String Exotic

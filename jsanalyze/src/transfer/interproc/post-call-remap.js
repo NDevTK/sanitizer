@@ -24,6 +24,7 @@ const {
   remapValIdInVal,
   remapValKeyOwners,
 } = require('./param-remap.js');
+const { mergeJsonPropCallableKeysIntoCtx } = require('../props/json-closure.js');
 
 function replayAndRemapCalleeResult(args) {
   let { applyFieldDeltaMapToHeap, cacheHit, calleeFn, calleeInit, calleeResult, closureCaptures, ctx, directArgRegs, effectiveArgs, enclosingSccHead, entryCanonToVid, entryValIdCellKeys, existingRecRoot, invalidateAllCelDomSubtreeHtml, isEmptyOverlayOver, isFpHit, origCallerClosureCaptures, origCallerEffectiveArgs, origCallerThisValue, parentReadLog, preCallHeap, preCallState, rawPreCallHeap, recMemberKey, resolveOwnKeyRefToken, resolveSummaryArrRegToken, state, thisValue } = args;
@@ -45,6 +46,7 @@ function replayAndRemapCalleeResult(args) {
       }
       if (se.opaqueJsonProp) ctx.opaque.jsonPropMutated = true;
       if (se.opaqueJsonPropCallable) ctx.opaque.jsonPropCallableWritten = true;
+      if (se.opaqueJsonPropCallableKeys) mergeJsonPropCallableKeysIntoCtx(ctx, se.opaqueJsonPropCallableKeys);
       if (se.opaqueJsonTree) ctx.opaque.jsonTreeMutated = true;
       if (se.opaqueJsonOrProto) ctx.opaque.jsonOrProtoMutated = true;
       if (se.opaqueJsonOrProtoExotic) ctx.opaque.jsonOrProtoExoticWritten = true;

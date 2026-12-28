@@ -781,6 +781,7 @@ function snapshotEpochs(ctx) {
        (op.toStringTagMutated ? 1024 : 0) |
        (op.arrayNonIdxMutated ? 2048 : 0))
     : 0;
+  const opaqueCallableKeysEpoch = op ? (op.jsonPropCallableKeysEpoch || 0) : 0;
   const jiRef = (ctx.gens && ctx.gens.jobInvalidated) || null;
   const jiSize = jiRef ? jiRef.size : 0;
   const tmRef = (ctx.tamper && ctx.tamper.methodNames) || null;
@@ -795,6 +796,7 @@ function snapshotEpochs(ctx) {
       rec.flowEmitCount === flowEmitCount &&
       rec.builtinProtoTouched === builtinProtoTouched &&
       rec.opaqueBits === opaqueBits &&
+      rec.opaqueCallableKeysEpoch === opaqueCallableKeysEpoch &&
       rec.jiRef === jiRef &&
       rec.jiSize === jiSize &&
       rec.tmRef === tmRef &&
@@ -812,7 +814,8 @@ function snapshotEpochs(ctx) {
     (tamperedMethodsKey ? '|tm=' + tamperedMethodsKey : '') +
     (tamperEpoch ? '|te=' + tamperEpoch : '') +
     (builtinProtoTouched ? '|bp=1' : '') +
-    (opaqueBits ? '|ob=' + opaqueBits : '');
+    (opaqueBits ? '|ob=' + opaqueBits : '') +
+    (opaqueCallableKeysEpoch ? '|ck=' + opaqueCallableKeysEpoch : '');
   const tagMc = mutCount
     ? ((hasPromiseBoxes ? '|pe=' + promiseEpoch : '') +
         (jobInvalidatedKey ? '|inv=' + jobInvalidatedKey : '') +
@@ -820,7 +823,8 @@ function snapshotEpochs(ctx) {
         (tamperEpoch ? '|te=' + tamperEpoch : '') +
         '|mc=' + mutCount +
         (builtinProtoTouched ? '|bp=1' : '') +
-        (opaqueBits ? '|ob=' + opaqueBits : ''))
+        (opaqueBits ? '|ob=' + opaqueBits : '') +
+        (opaqueCallableKeysEpoch ? '|ck=' + opaqueCallableKeysEpoch : ''))
     : tagBase;
   const snap = Object.freeze({
     mutSeq,
@@ -831,6 +835,7 @@ function snapshotEpochs(ctx) {
     flowEmitCount,
     builtinProtoTouched,
     opaqueBits,
+    opaqueCallableKeysEpoch,
     jobInvalidatedKey,
     tamperedMethodsKey,
     _tagBase: tagBase,
@@ -839,7 +844,7 @@ function snapshotEpochs(ctx) {
   if (!rec) {
     rec = {
       mutSeq, mutCount, tamperEpoch, promiseEpoch, hasPromiseBoxes,
-      flowEmitCount, builtinProtoTouched, opaqueBits, jiRef, jiSize, tmRef, tmSize, snap,
+      flowEmitCount, builtinProtoTouched, opaqueBits, opaqueCallableKeysEpoch, jiRef, jiSize, tmRef, tmSize, snap,
     };
     _epochSnapCache.set(ctx, rec);
   } else {
@@ -851,6 +856,7 @@ function snapshotEpochs(ctx) {
     rec.flowEmitCount = flowEmitCount;
     rec.builtinProtoTouched = builtinProtoTouched;
     rec.opaqueBits = opaqueBits;
+    rec.opaqueCallableKeysEpoch = opaqueCallableKeysEpoch;
     rec.jiRef = jiRef;
     rec.jiSize = jiSize;
     rec.tmRef = tmRef;
@@ -869,6 +875,7 @@ function epochsChanged(before, after, opts) {
   if (before.promiseEpoch !== after.promiseEpoch) return true;
   if (before.builtinProtoTouched !== after.builtinProtoTouched) return true;
   if (before.opaqueBits !== after.opaqueBits) return true;
+  if (before.opaqueCallableKeysEpoch !== after.opaqueCallableKeysEpoch) return true;
   if (before.jobInvalidatedKey !== after.jobInvalidatedKey) return true;
   if (before.tamperedMethodsKey !== after.tamperedMethodsKey) return true;
   if (opts && opts.includeFlows && before.flowEmitCount !== after.flowEmitCount) return true;
@@ -884,7 +891,8 @@ function epochCacheTag(ep, includeMutCount) {
     (ep.tamperEpoch ? '|te=' + ep.tamperEpoch : '') +
     (includeMutCount && ep.mutCount ? '|mc=' + ep.mutCount : '') +
     (ep.builtinProtoTouched ? '|bp=1' : '') +
-    (ep.opaqueBits ? '|ob=' + ep.opaqueBits : '');
+    (ep.opaqueBits ? '|ob=' + ep.opaqueBits : '') +
+    (ep.opaqueCallableKeysEpoch ? '|ck=' + ep.opaqueCallableKeysEpoch : '');
 }
 
 module.exports = {

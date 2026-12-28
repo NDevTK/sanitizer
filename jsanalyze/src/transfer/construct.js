@@ -13,6 +13,7 @@ const {
   stateRegsMentionObjId, valueMentionsObjId, cellMentionsObjId, isObjIdDeadGarbage,
 } = require('./primitives.js');
 const { checkBudget, profilerRecordOpaqueCall } = require('../pipeline/context.js');
+const { protoCellStaysInJsonClosure, valueStaysInJsonClosure } = require('./props/json-closure.js');
 const { createSpreadArgs, withSpreadTail, getSpreadTail } = require('./construct/spread-args.js');
 const { createCtorChain } = require('./construct/ctor-chain.js');
 
@@ -360,11 +361,60 @@ function createConstruct(deps) {
         recordCallTaintEscapes(ctx, state, newInstr, loc, ctorValue, null, effectiveArgs,
           unresolvedCalleeReason(ctx, ctorValue), a.id);
       }
-      state = applyOpaqueCallArgEffects(ctx, state, effectiveArgs, a.id, loc);
+      const isJsonProtoCtor = !!(
+        ctorValue && ctorValue.kind === D.V.OPAQUE && ctorValue.jsonOrProto &&
+        !(ctx && (ctx.opaque.metaMutated || ctx.opaque.jsonOrProtoMutated)) &&
+        effectiveArgs.every(av => valueStaysInJsonClosure(state, av, true)) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Object.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Array.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Function.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:String.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Number.prototype', false, true) &&
+        protoCellStaysInJsonClosure(state, 'builtin:Boolean.prototype', false, true)
+      );
+      if (!isJsonProtoCtor) {
+        state = applyOpaqueCallArgEffects(ctx, state, effectiveArgs, a.id, loc);
+      }
       state = markMayThrow(state);
+      let newRet = D.opaque(conservativeChain, 'Object', loc, reachedArgs.labels);
+      if (isJsonProtoCtor) {
+        if (effectiveArgs.length === 0) {
+          // ECMA-262 §20.1.1.1 / §22.1.1.1 / §20.2.1.1: zero-arg construction
+          // of any JSON/proto intrinsic (`Object`, `Array`, `String`, `Number`,
+          // `Boolean`, `Function`) always allocates a fresh instance that never
+          // aliases existing `jsonDecoded`/`jsonOrProto` objects.
+          const njpObjId = siteObjId(ctx, state, instr, 'njp_o');
+          const njpArrId = siteObjId(ctx, state, instr, 'njp_a');
+          state = writeHeapCell(state, njpObjId, Object.freeze({
+            kind: 'Object',
+            fields: Object.freeze(Object.create(null)),
+            typeName: 'Object',
+            origin: loc,
+          }));
+          state = writeHeapCell(state, njpArrId, Object.freeze({
+            kind: 'Array',
+            fields: Object.freeze({ length: D.concrete(0, 'number', loc) }),
+            typeName: 'Array',
+            origin: loc,
+          }));
+          const oRef = D.objectRef(njpObjId, 'Object', loc, reachedArgs.labels);
+          const aRef = D.objectRef(njpArrId, 'Array', loc, reachedArgs.labels);
+          return {
+            state,
+            value: D.disjunct([
+              conservativeChain.length > 0 ? D.withAssumptionIds(oRef, conservativeChain) : oRef,
+              conservativeChain.length > 0 ? D.withAssumptionIds(aRef, conservativeChain) : aRef,
+            ], loc),
+          };
+        }
+        newRet = D.withTypeNames(
+          Object.freeze(Object.assign({}, newRet, { jsonOrProto: true })),
+          ['Object', 'Function']
+        );
+      }
       return {
         state,
-        value: D.opaque(conservativeChain, 'Object', loc, reachedArgs.labels),
+        value: newRet,
       };
     }
 

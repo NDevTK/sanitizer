@@ -2369,8 +2369,11 @@ function createCells(deps) {
       return state;
     }
     // Arbitrary unanalysed code has ambient access to the global `document`
-    // and may insert elements or mutate attributes even with zero arguments.
-    state = markDomDocDirty(state);
+    // (when the platform provides one) and may insert elements or mutate
+    // attributes even with zero arguments.
+    if (!ctx || !ctx.typeDB || !ctx.typeDB.roots || ctx.typeDB.roots.document) {
+      state = markDomDocDirty(state);
+    }
     if (!Array.isArray(roots) || roots.length === 0) {
       return state;
     }

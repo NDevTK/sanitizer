@@ -1227,7 +1227,7 @@ function createArrayMethods(deps, helpers) {
               outMA.add(String(i - s));
             }
           }
-          const srcBaseM = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+          const srcBaseM = (!weak && tv.objId) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
           const sliceTag = srcBaseM ? ('as_' + srcBaseM[1]) : 'as';
           const res = allocArrayFromValues(
             ctx, state, instr, sliceTag, outElems, outElems.length, loc,
@@ -1270,7 +1270,7 @@ function createArrayMethods(deps, helpers) {
               const lengthVal = outLens.length === 1
                 ? D.concrete(outLens[0], 'number', loc)
                 : D.oneOf(outLens, 'number', loc);
-              const srcBaseMb = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+              const srcBaseMb = (!weak && tv.objId) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
               const sliceTagB = srcBaseMb ? ('as_' + srcBaseMb[1]) : 'as';
               const res = allocArrayFromValues(
                 ctx, state, instr, sliceTagB, outElems, null, loc,
@@ -1280,7 +1280,7 @@ function createArrayMethods(deps, helpers) {
             }
           }
         }
-        const srcBaseM2 = tv.objId ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+        const srcBaseM2 = (!weak && tv.objId) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
         const sliceTag2 = srcBaseM2 ? ('as_' + srcBaseM2[1]) : 'as';
         let maxSliceLen = info.exactLen !== null ? info.exactLen : null;
         if (maxSliceLen === null && info.fields && info.fields.length) {

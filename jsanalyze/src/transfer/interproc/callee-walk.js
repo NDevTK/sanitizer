@@ -247,6 +247,7 @@ function runCalleeWalkAndFixpoint(args) {
       opaqueJsonPropDeletedEpoch: ctx.opaque.jsonPropDeletedEpoch || 0,
       opaqueJsonProp: !!ctx.opaque.jsonPropMutated,
       opaqueJsonPropCallable: !!ctx.opaque.jsonPropCallableWritten,
+      opaqueJsonPropCallableKeysEpoch: ctx.opaque.jsonPropCallableKeysEpoch || 0,
       opaqueJsonTree: !!ctx.opaque.jsonTreeMutated,
       opaqueJsonOrProto: !!ctx.opaque.jsonOrProtoMutated,
       opaqueJsonOrProtoExotic: !!ctx.opaque.jsonOrProtoExoticWritten,

@@ -366,7 +366,7 @@ function finiteFieldKindTag(fv) {
   return null;
 }
 
-function collectSlotFieldTags(v, slotIdx, heap, out) {
+function collectSlotFieldTags(v, slotIdx, heap, out, objIdFilter) {
   if (!v || v.kind === V.BOTTOM || !heap) return;
   const vs = (v.kind === V.DISJUNCT && Array.isArray(v.variants)) ? v.variants : [v];
   for (let vi = 0; vi < vs.length; vi++) {
@@ -394,6 +394,7 @@ function collectSlotFieldTags(v, slotIdx, heap, out) {
       }
       continue;
     }
+    if (objIdFilter && !objIdFilter(vv.objId)) continue;
     if (c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
         cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
@@ -407,26 +408,28 @@ function collectSlotFieldTags(v, slotIdx, heap, out) {
   }
 }
 
-function extractFrameFieldTags(frame, heap) {
-  if (frame.argFieldTags) return frame.argFieldTags;
-  const cached = _frameFieldTagsMemo.get(frame);
-  if (cached !== undefined) return cached;
+function extractFrameFieldTags(frame, heap, objIdFilter) {
+  if (!objIdFilter && frame.argFieldTags) return frame.argFieldTags;
+  if (!objIdFilter) {
+    const cached = _frameFieldTagsMemo.get(frame);
+    if (cached !== undefined) return cached;
+  }
   const h = heap || frame.rootHeap;
   if (!h) {
-    _frameFieldTagsMemo.set(frame, null);
+    if (!objIdFilter) _frameFieldTagsMemo.set(frame, null);
     return null;
   }
   const out = new Set();
   if (frame.usesThis && frame.thisVal) {
-    collectSlotFieldTags(frame.thisVal, -1, h, out);
+    collectSlotFieldTags(frame.thisVal, -1, h, out, objIdFilter);
   }
   if (Array.isArray(frame.argVals)) {
     for (let ai = 0; ai < frame.argVals.length; ai++) {
-      collectSlotFieldTags(frame.argVals[ai], ai, h, out);
+      collectSlotFieldTags(frame.argVals[ai], ai, h, out, objIdFilter);
     }
   }
   const res = out.size > 0 ? out : null;
-  _frameFieldTagsMemo.set(frame, res);
+  if (!objIdFilter) _frameFieldTagsMemo.set(frame, res);
   return res;
 }
 
@@ -577,6 +580,8 @@ function callStackContains(state, frame, outFlags) {
   let seenRecursiveSameFn = false;
   let ancestorHasOpaqueArg = false;
   let ancestorHadZeroObjIds = false;
+  let ancestorHadCallableArg = false;
+  let ancestorHadNonCallableArg = false;
   let ancestorHasUnboundedContainer = false;
   let sameRecFp = false;
   let widenedParamsMatch = false;
@@ -608,6 +613,8 @@ function callStackContains(state, frame, outFlags) {
     if (f.isRecursive) seenRecursiveSameFn = true;
     if (f.hasOpaqueArg) ancestorHasOpaqueArg = true;
     if (!f.argObjIds || f.argObjIds.size === 0) ancestorHadZeroObjIds = true;
+    if (f.argHasCallable) ancestorHadCallableArg = true;
+    else ancestorHadNonCallableArg = true;
     if (f.argObjIds && f.argObjIds.size > 0 && f.nonEmptyArgObjSites && f.nonEmptyArgObjSites.size === 0) {
       ancestorHasUnboundedContainer = true;
     }
@@ -665,7 +672,23 @@ function callStackContains(state, frame, outFlags) {
   let freshFieldTag = null;
   if (seenSameFn && !sameRecFp && !widenedParamsMatch &&
       frame.argObjIds && frame.argObjIds.size > 0 && sameFnAncestors) {
-    const frameFieldTags = extractFrameFieldTags(frame, state.heap);
+    let fieldTagObjFilter = null;
+    let strictNewObjTags = false;
+    let rootReachTags = null;
+    if ((seenRecursiveSameFn || (frame.hasOpaqueArg && ancestorHasOpaqueArg)) && rootHeap) {
+      rootReachTags = rootFrame ? getRootFrameReachable(rootFrame) : null;
+      if (outFlags) outFlags.usedRootHeap = true;
+      strictNewObjTags = true;
+      fieldTagObjFilter = (oid) => {
+        if (overlayGetRaw(rootHeap, oid) && (!rootReachTags || rootReachTags.has(oid))) return true;
+        if (ancestorObjSites) {
+          const bs = baseObjSiteForFieldTag(oid);
+          if (bs && ancestorObjSites.has(bs)) return true;
+        }
+        return false;
+      };
+    }
+    const frameFieldTags = extractFrameFieldTags(frame, state.heap, fieldTagObjFilter);
     if (frameFieldTags && frameFieldTags.size > 0) {
       let anyAncRootHeap = false;
       for (let ai = 0; ai < sameFnAncestors.length; ai++) {
@@ -678,6 +701,20 @@ function callStackContains(state, frame, outFlags) {
       }
       if (ancestorFieldTags) {
         if (outFlags && anyAncRootHeap) outFlags.usedRootHeap = true;
+        let rootOnlyTags = null;
+        let ancFieldPrefixes = null;
+        if (strictNewObjTags) {
+          rootOnlyTags = extractFrameFieldTags(
+            frame,
+            state.heap,
+            (oid) => !!(overlayGetRaw(rootHeap, oid) && (!rootReachTags || rootReachTags.has(oid)))
+          );
+          ancFieldPrefixes = new Set();
+          for (const at of ancestorFieldTags) {
+            const ci = at.indexOf(':');
+            if (ci > 0) ancFieldPrefixes.add(at.slice(0, ci + 1));
+          }
+        }
         for (const t of frameFieldTags) {
           if (ancestorFieldTags.has(t)) continue;
           if (t.endsWith('.@neArr')) continue;
@@ -695,6 +732,10 @@ function callStackContains(state, frame, outFlags) {
             if (ancestorFieldTags.has(prefix + 'opaque:')) continue;
             if ((tagKind === 'boolean:true' || tagKind === 'boolean:false') &&
                 ancestorFieldTags.has(prefix + 'boolean')) {
+              continue;
+            }
+            if (strictNewObjTags && !(rootOnlyTags && rootOnlyTags.has(t)) &&
+                !(ancFieldPrefixes && ancFieldPrefixes.has(prefix))) {
               continue;
             }
           }
@@ -743,7 +784,9 @@ function callStackContains(state, frame, outFlags) {
   const hasObjToNonObjDrop = !!(seenSameFn && !ancestorHadZeroObjIds &&
     ancestorObjIds && ancestorObjIds.size > 0 &&
     (!frame.argObjIds || frame.argObjIds.size === 0));
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+  const hasCallableToNonCallableDrop = !!(seenSameFn && !ancestorHadNonCallableArg &&
+    ancestorHadCallableArg && !frame.argHasCallable);
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
     if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -758,7 +801,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress) {
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -926,7 +969,7 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
         if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
         return true;
       }
@@ -938,6 +981,7 @@ function callStackContains(state, frame, outFlags) {
           : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
           : hasScalarToArrayNorm ? 'scalarToArrayNorm'
           : hasObjToNonObjDrop ? 'objToNonObjDrop'
+          : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
           : hasFreshThisProgress ? 'freshThisProgress'
           : 'freshCapScalar';
       }
@@ -949,6 +993,7 @@ function callStackContains(state, frame, outFlags) {
       : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
       : hasObjToNonObjDrop ? 'objToNonObjDrop'
+      : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
       : hasFreshCapFn ? ('freshCapFn:' + freshCapFnId)
       : 'distinctConcreteArgs';
   }

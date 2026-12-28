@@ -9,6 +9,7 @@ const SMT = require('../../smt.js');
 const TDB = require('../../typedb.js');
 const { accessorClosures, materializeProtoTargetCell } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
+const { valueMayBeCallable } = require('../props/json-closure.js');
 const { noteAccessorClosures } = require('../effects.js');
 const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
 function createObjectReflectProto(deps, descHelpers, protoMeta) {
@@ -204,7 +205,7 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
               const tc = D.overlayGet(state.heap, tgt.objId);
               if (tc && !tc.frozen) {
                 const keyMetaVal = D.coercePropertyKeyForMeta(keyVal, loc, ctx ? ctx.typeDB : null);
-                const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx);
+                const metaPatch = buildComputedWriteMetaPatch(tc, val, keyMetaVal, loc, ctx ? ctx.typeDB : null, ctx, valueMayBeCallable(state, val));
                 if (ctx && ctx.profiler) {
                   profilerRecordComputedWrite(ctx.profiler, 'computedWrite', tgt.objId, metaPatch.computedWriteKey, metaPatch.computedWrite, loc);
                 }
@@ -652,8 +653,9 @@ function createObjectReflectProto(deps, descHelpers, protoMeta) {
         } else if (ctx && !isSymKey && target) {
           for (const tv of D.disjunctVariants(target)) {
             if (!tv || tv.kind === D.V.BOTTOM || tv.kind === D.V.OBJECT) continue;
-            if (tv.kind === D.V.TOP || (tv.kind === D.V.OPAQUE && !tv.domCell &&
-                (tv.jsonDecoded || tv.jsonOrProto || !tv.typeName || tv.typeName === 'Object' || tv.typeName === 'Array'))) {
+            if (tv.kind === D.V.TOP || tv.kind === D.V.BOUND_METHOD || (tv.kind === D.V.OPAQUE && !tv.domCell &&
+                (tv.jsonDecoded || tv.jsonOrProto || !tv.typeName || tv.typeName === 'Object' || tv.typeName === 'Array' ||
+                 tv.typeName === 'Function' || (typeof tv.typeName === 'string' && tv.typeName.startsWith('Global'))))) {
               ctx.opaque.jsonPropDeleted = true;
               ctx.opaque.jsonPropDeletedEpoch = (ctx.opaque.jsonPropDeletedEpoch || 0) + 1;
               state = D.stripKeyFreshFromState(state, true);

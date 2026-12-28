@@ -15,6 +15,7 @@ const {
   allTypeNames,
   canCarryProtoPath,
   canCarryKeySourceSym,
+  notMatchReExcludesLiteral,
 } = require('./product.js');
 const {
   BOTTOM_VALUE,
@@ -82,8 +83,28 @@ function refineEq(value, literal) {
       : oneOf(kept, value.typeName, value.provenance, value.labels);
     return preserveValueMeta(value, base);
   }
-  if (literal === null && value.kind === V.OPAQUE && value.notNull) {
-    return BOTTOM_VALUE;
+  if (literal === null && value.kind === V.OPAQUE) {
+    if (value.notNull) return BOTTOM_VALUE;
+    if (value.typeNames && value.typeNames.size > 0) {
+      if (value.typeNames.has('null') || value.typeNames.has('Null')) {
+        return preserveValueMeta(value, concrete(null, 'null', value.provenance, value.labels));
+      }
+      return BOTTOM_VALUE;
+    }
+    if (value.typeName && value.typeName !== 'null' && value.typeName !== 'Null') {
+      return BOTTOM_VALUE;
+    }
+  }
+  if (literal === undefined && value.kind === V.OPAQUE) {
+    if (value.typeNames && value.typeNames.size > 0) {
+      if (value.typeNames.has('undefined') || value.typeNames.has('Undefined')) {
+        return preserveValueMeta(value, concrete(undefined, undefined, value.provenance, value.labels));
+      }
+      return BOTTOM_VALUE;
+    }
+    if (value.typeName && value.typeName !== 'undefined' && value.typeName !== 'Undefined') {
+      return BOTTOM_VALUE;
+    }
   }
   if (literal !== null && value.kind === V.OPAQUE && value.objectOrNull) {
     return BOTTOM_VALUE;
@@ -96,6 +117,7 @@ function refineEq(value, literal) {
       if (value.sanitizedFor && value.sanitizedFor.has('!' + literal)) return BOTTOM_VALUE;
     } else if (value.kind === V.OPAQUE && (value.typeName === 'String' || value.typeName === 'string')) {
       if (value.sanitizedFor && value.sanitizedFor.has('!' + literal)) return BOTTOM_VALUE;
+      if (value.notMatchRe && notMatchReExcludesLiteral(value.notMatchRe, literal)) return BOTTOM_VALUE;
       if (value.strPattern) {
         const sp = value.strPattern;
         if (sp.prefix && !literal.startsWith(sp.prefix)) return BOTTOM_VALUE;
@@ -232,6 +254,30 @@ function refineNeq(value, literal) {
       !(value.typeNames && value.typeNames.size > 1)) {
     return preserveValueMeta(value, concrete(!literal, 'boolean', value.provenance, value.labels));
   }
+  if ((literal === null || literal === undefined) && value.kind === V.OPAQUE &&
+      value.typeNames && value.typeNames.size > 0) {
+    const dropLo = literal === null ? 'null' : 'undefined';
+    const dropHi = literal === null ? 'Null' : 'Undefined';
+    if (value.typeNames.has(dropLo) || value.typeNames.has(dropHi)) {
+      const kept = [];
+      for (const tn of value.typeNames) {
+        if (tn !== dropLo && tn !== dropHi) kept.push(tn);
+      }
+      if (kept.length === 0) return BOTTOM_VALUE;
+      if (kept.length === 1 && (kept[0] === 'null' || kept[0] === 'Null')) {
+        return preserveValueMeta(value, concrete(null, 'null', value.provenance, value.labels));
+      }
+      if (kept.length === 1 && (kept[0] === 'undefined' || kept[0] === 'Undefined')) {
+        return preserveValueMeta(value, concrete(undefined, undefined, value.provenance, value.labels));
+      }
+      const nextPrimary = (value.typeName && kept.indexOf(value.typeName) >= 0) ? value.typeName : kept[0];
+      const copy = Object.assign({}, value, { typeName: nextPrimary });
+      delete copy.typeNames;
+      if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+      if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+      return kept.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), kept);
+    }
+  }
   if (literal === null && value.kind === V.OPAQUE && !value.typeName) {
     if (value.objectOrNull) {
       // ECMA-262 §13.5.3: `typeof x === "object"` AND `x !== null` proves non-null Object.
@@ -243,6 +289,17 @@ function refineNeq(value, literal) {
     if (!value.notNull) {
       return Object.freeze(Object.assign({}, value, { notNull: true }));
     }
+  }
+  if (literal === undefined && value.kind === V.OPAQUE && !value.typeName &&
+      !(value.typeNames && value.typeNames.size > 0) &&
+      value.jsonOrProto && !value.jsonDecoded) {
+    const copy = Object.assign({}, value, { typeName: 'Object' });
+    if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+    if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+    const names = value.notNull
+      ? ['Object', 'String', 'Number', 'Boolean', 'Function']
+      : ['Object', 'String', 'Number', 'Boolean', 'Function', 'null'];
+    return withTypeNames(Object.freeze(copy), names);
   }
   return value;
 }
@@ -352,12 +409,19 @@ function refineByTypeCore(value, typeStr, db, negated) {
         if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
         return names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names);
       }
+      if (value.notNull && keptT.length < JSON_TYPEOF.length) {
+        const names = keptT.map(t => (t === 'object' ? 'Object' : (t === 'string' ? 'String' : (t === 'number' ? 'Number' : 'Boolean'))));
+        const copy = Object.assign({}, value, { typeName: names[0] });
+        if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
+        if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+        return names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names);
+      }
     }
     if (!value.typeName && value.jsonOrProto) {
       const JP_TYPEOF = ['object', 'string', 'number', 'boolean', 'function', 'undefined'];
       const keptT = JP_TYPEOF.filter(matches);
       if (keptT.length === 0) return BOTTOM_VALUE;
-      if (keptT.indexOf('object') === -1) {
+      if (keptT.indexOf('object') === -1 || (value.notNull && keptT.length < JP_TYPEOF.length)) {
         const parts = [];
         const names = [];
         for (let ki = 0; ki < keptT.length; ki++) {
@@ -365,15 +429,20 @@ function refineByTypeCore(value, typeStr, db, negated) {
           if (kt === 'undefined') {
             parts.push(preserveValueMeta(value, concrete(undefined, undefined, value.provenance, value.labels)));
           } else {
-            names.push(kt === 'string' ? 'String' : (kt === 'number' ? 'Number' : (kt === 'boolean' ? 'Boolean' : 'Function')));
+            names.push(
+              kt === 'object' ? 'Object' :
+              (kt === 'string' ? 'String' : (kt === 'number' ? 'Number' : (kt === 'boolean' ? 'Boolean' : 'Function')))
+            );
           }
         }
         if (names.length > 0) {
           const copy = Object.assign({}, value, { typeName: names[0] });
           if (Object.prototype.hasOwnProperty.call(copy, 'notNull')) delete copy.notNull;
-          if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
-          if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
           if (Object.prototype.hasOwnProperty.call(copy, 'objectOrNull')) delete copy.objectOrNull;
+          if (keptT.indexOf('object') === -1) {
+            if (Object.prototype.hasOwnProperty.call(copy, 'notArray')) delete copy.notArray;
+            if (Object.prototype.hasOwnProperty.call(copy, 'noStringProto')) delete copy.noStringProto;
+          }
           parts.push(names.length === 1 ? Object.freeze(copy) : withTypeNames(Object.freeze(copy), names));
         }
         return parts.length === 1 ? parts[0] : disjunct(parts, value.provenance, db);
@@ -470,7 +539,7 @@ function refineInstanceof(value, ctorName, db) {
         if (value.kind === V.OPAQUE && isPrimitiveTypeName(tn)) continue;
         if (typeChainIncludes(db, tn, ctorName)) {
           matched.push(tn);
-        } else if (typeChainIncludes(db, ctorName, tn) || (tn === 'Object' && hasTypeInDB(db, ctorName))) {
+        } else if (value.kind === V.OPAQUE && (typeChainIncludes(db, ctorName, tn) || (tn === 'Object' && hasTypeInDB(db, ctorName)))) {
           canNarrowToCtor = true;
         } else if (!hasTypeInDB(db, tn) || !hasTypeInDB(db, ctorName)) {
           hasUnknown = true;
@@ -488,18 +557,20 @@ function refineInstanceof(value, ctorName, db) {
     }
     if (!value.typeName) return value;
     if (typeChainIncludes(db, value.typeName, ctorName)) return value;
-    if (typeChainIncludes(db, ctorName, value.typeName)) {
-      const narrowed = Object.assign({}, value);
-      narrowed.typeName = ctorName;
-      return Object.freeze(narrowed);
-    }
-    if (value.typeName === 'Object') {
-      if (hasTypeInDB(db, ctorName)) {
+    if (value.kind === V.OPAQUE) {
+      if (typeChainIncludes(db, ctorName, value.typeName)) {
         const narrowed = Object.assign({}, value);
         narrowed.typeName = ctorName;
         return Object.freeze(narrowed);
       }
-      return value;
+      if (value.typeName === 'Object') {
+        if (hasTypeInDB(db, ctorName)) {
+          const narrowed = Object.assign({}, value);
+          narrowed.typeName = ctorName;
+          return Object.freeze(narrowed);
+        }
+        return value;
+      }
     }
     if (!hasTypeInDB(db, value.typeName) || !hasTypeInDB(db, ctorName)) {
       return value;

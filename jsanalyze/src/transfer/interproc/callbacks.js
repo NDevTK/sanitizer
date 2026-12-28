@@ -22,7 +22,7 @@ function createCallbackHelpers(deps, hooks) {
     getAnalyseFunction, iteratedElementTypeForValue, getCapturedSlotKeySet,
     currentEnvCellId, markEscapedArgsValue, applyConstructValue,
     recordSourceDelivery, sourceLabelToReason, resolveCallDescriptor,
-    isDomMutationType, propLookupForVariant, writeHeapMeta,
+    isDomMutationType, propLookupForVariant, writeHeapMeta, allocSourceSym,
   } = deps;
   const {
     buildArgsFingerprint, unwrapBoundCall, wrapPromiseValue,
@@ -608,6 +608,34 @@ function createCallbackHelpers(deps, hooks) {
           const dflt = defaultEventTypeFor(db, tv.typeName, eventName);
           if (dflt) cbParamType = dflt;
         }
+        if (isListenerApi && !cbParamVal && tv && tv.typeName && eventName) {
+          const evSrc = lookupEventSourceFor(db, tv.typeName, eventName);
+          if (evSrc) {
+            if (evSrc.source) {
+              const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+              const a = ctx.assumptions.raise(
+                sourceLabelToReason(evSrc.source),
+                tv.typeName + '.on(' + JSON.stringify(eventName) + ') yields attacker-controlled data (TypeDB source: ' + evSrc.source + ')',
+                loc,
+                { chain: chainIds.length > 0 ? chainIds : undefined }
+              );
+              chainIds.push(a.id);
+              if (evSrc.delivery) recordSourceDelivery(ctx, evSrc.source, evSrc.delivery, a.id);
+              const sym = allocSourceSym
+                ? allocSourceSym(ctx, evSrc.source, loc, tv.typeName + '.' + eventName, 'String', 'call', {
+                    delivery: evSrc.delivery || null,
+                    assumptionId: a.id,
+                  })
+                : null;
+              const evLabels = mergeLabelSets(tv.labels, D.freezeSet([evSrc.source]));
+              const rawVal = D.opaque(chainIds, cbParamType || 'NodeBuffer', loc, evLabels);
+              cbParamVal = sym ? D.withFormula(rawVal, sym) : rawVal;
+            } else if (evSrc.preservesLabelsFromReceiver && tv.labels && tv.labels.size > 0) {
+              cbParamVal = D.opaque(tv.assumptionIds || [], cbParamType || 'NodeBuffer', loc, tv.labels);
+              if (tv.formula) cbParamVal = D.withFormula(cbParamVal, tv.formula);
+            }
+          }
+        }
         const resolvedCb = resolveCallableTargets(ctx, state, cbValue, loc, { listenerObject: isListenerApi });
         if (resolvedCb.unknown) {
           ctx.assumptions.raise(
@@ -702,6 +730,21 @@ function createCallbackHelpers(deps, hooks) {
           : (hasOwn(td.eventTypes, '*') ? td.eventTypes['*'] : null);
         if (et && dbType(db, et)) return et;
         if (et) return null;
+      }
+      cur = td.extends || null;
+    }
+    return null;
+  }
+
+  function lookupEventSourceFor(db, typeName, eventName) {
+    const seen = new Set();
+    let cur = typeName;
+    while (typeof cur === 'string' && cur && !seen.has(cur)) {
+      seen.add(cur);
+      const td = dbType(db, cur);
+      if (!td) return null;
+      if (td.eventSources && eventName != null && hasOwn(td.eventSources, eventName)) {
+        return td.eventSources[eventName];
       }
       cur = td.extends || null;
     }

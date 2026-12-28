@@ -1320,6 +1320,87 @@ function createInterproc(deps) {
     }
     if (unwrapped.kind === D.V.DISJUNCT) {
       state = D.freezeState(state);
+      const nonCallableSynthInstr = {
+        _id: instr._id,
+        calleeName: null,
+        methodName: null,
+        thisArg: null,
+        args: [],
+        spreadAt: null,
+      };
+      const isDirectNonCallableVariant = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return false;
+        if (v.kind === D.V.CLOSURE || v.kind === D.V.BOUND_METHOD || v.boundCall) return false;
+        if (v._proxyRevokeTarget || v._promiseResolveToken || v._promiseRejectToken) return false;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          if (v.objId === 'builtin:Function.prototype') return false;
+          const c = state.heap ? D.overlayGet(state.heap, v.objId) : null;
+          if (c && c.kind === 'Proxy') return false;
+        }
+        if (v.kind === D.V.OPAQUE && v.unknownMemberOf) return false;
+        if (TDB.builtinNameOf(ctx.typeDB, v)) return false;
+        return isDefinitelyNotCallable(ctx, state, nonCallableSynthInstr, v, thisVal);
+      };
+      const isPureUnknownCallableVariant = (v) => !!(
+        v && !v.boundCall && !v._proxyRevokeTarget && !v._promiseResolveToken && !v._promiseRejectToken && (
+          v.kind === D.V.TOP || (
+            v.kind === D.V.OPAQUE && !v.unknownMemberOf && !v.jsonDecoded && !v.domCell &&
+            !(v.typeNames && v.typeNames.size > 0) &&
+            !TDB.builtinNameOf(ctx.typeDB, v) &&
+            (!v.typeName || v.typeName === 'Function' || v.typeName === 'Object')
+          )
+        )
+      );
+      const mergeUnknownCallableGroup = (group, isJp) => {
+        if (group.length === 1) return group[0];
+        const aIdSet = new Set();
+        let lblSet = null;
+        let sharedType = group[0].typeName || null;
+        for (let gi = 0; gi < group.length; gi++) {
+          const g = group[gi];
+          if (g.assumptionIds) {
+            for (let ai = 0; ai < g.assumptionIds.length; ai++) aIdSet.add(g.assumptionIds[ai]);
+          }
+          if (g.labels && g.labels.size > 0) {
+            if (!lblSet) lblSet = new Set();
+            for (const l of g.labels) lblSet.add(l);
+          }
+          if ((g.typeName || null) !== sharedType) sharedType = null;
+        }
+        let rep = D.opaque(Array.from(aIdSet), sharedType, loc, lblSet);
+        if (isJp) rep = Object.freeze(Object.assign({}, rep, { jsonOrProto: true }));
+        return rep;
+      };
+      const callableVariants = [];
+      let unknownGen = null;
+      let unknownJp = null;
+      let sawNonCallableThrow = false;
+      for (let vi = 0; vi < unwrapped.variants.length; vi++) {
+        const v = unwrapped.variants[vi];
+        if (isDirectNonCallableVariant(v)) {
+          sawNonCallableThrow = true;
+        } else if (isPureUnknownCallableVariant(v)) {
+          if (v.kind === D.V.OPAQUE && v.jsonOrProto) {
+            if (!unknownJp) unknownJp = [v];
+            else unknownJp.push(v);
+          } else {
+            if (!unknownGen) unknownGen = [v];
+            else unknownGen.push(v);
+          }
+        } else {
+          callableVariants.push(v);
+        }
+      }
+      if (unknownJp) callableVariants.push(mergeUnknownCallableGroup(unknownJp, true));
+      if (unknownGen) callableVariants.push(mergeUnknownCallableGroup(unknownGen, false));
+      if (callableVariants.length === 0) {
+        if (sawNonCallableThrow) {
+          const throwSt = markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc);
+          ctx.step.instrThrew = true;
+          return { state: throwSt, value: D.bottom() };
+        }
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
       // ECMA-262 §13.3.6.1 polymorphic method dispatch (`recv.m(...)`): when both
       // `thisVal` and `calleeVal` are Disjuncts at a direct method call site,
       // pair each callee variant with only the receiver variant(s) whose
@@ -1350,39 +1431,62 @@ function createInterproc(deps) {
           }
           return false;
         };
-        const tvProps = thisVal.variants.map((tv) => {
+        // Pre-index each receiver variant's looked-up property variants once
+        // so pairing runs in O(T*P + C*T) with O(1) Set lookups instead of
+        // calling `D.variantKey` O(C*T*P) times.
+        const tvPropIdx = thisVal.variants.map((tv) => {
           if (propHasGetterOrProxy(tv)) return null;
           const pv = propLookupForVariant(ctx, state, tv, { propName: mName }, loc);
-          return pv && pv.kind !== D.V.BOTTOM ? D.disjunctVariants(pv) : [];
-        });
-        const calleeMatchesProp = (cv, pvs) => {
-          if (!pvs) return true; // Proxy / getter / Opaque receiver: conservatively matches all callees
-          const ck = D.variantKey(cv);
+          const pvs = pv && pv.kind !== D.V.BOTTOM ? D.disjunctVariants(pv) : [];
+          let hasUntypedOpq = false;
+          let vKeys = null;
+          let closureIds = null;
+          let bmKeys = null;
           for (let pi = 0; pi < pvs.length; pi++) {
-            const pv = pvs[pi];
-            if (!pv || pv.kind === D.V.BOTTOM) continue;
-            if (D.variantKey(pv) === ck) return true;
-            if (cv.kind === D.V.CLOSURE && pv.kind === D.V.CLOSURE && cv.functionId === pv.functionId) return true;
-            if (cv.kind === D.V.BOUND_METHOD && pv.kind === D.V.BOUND_METHOD &&
-                cv.ownerType === pv.ownerType && cv.methodName === pv.methodName) return true;
-            if (pv.kind === D.V.OPAQUE && !pv.typeName && !pv.jsonDecoded) return true;
+            const p = pvs[pi];
+            if (!p || p.kind === D.V.BOTTOM) continue;
+            if (p.kind === D.V.OPAQUE && !p.typeName && !p.jsonDecoded) {
+              hasUntypedOpq = true;
+              break;
+            }
+            if (!vKeys) vKeys = new Set();
+            vKeys.add(D.variantKey(p));
+            if (p.kind === D.V.CLOSURE && p.functionId) {
+              if (!closureIds) closureIds = new Set();
+              closureIds.add(p.functionId);
+            } else if (p.kind === D.V.BOUND_METHOD) {
+              if (!bmKeys) bmKeys = new Set();
+              bmKeys.add((p.ownerType || '') + '\x00' + (p.methodName || ''));
+            }
           }
-          return false;
-        };
-        pairedThisList = unwrapped.variants.map((cv) => {
+          if (hasUntypedOpq) return null;
+          return { vKeys, closureIds, bmKeys };
+        });
+        pairedThisList = callableVariants.map((cv) => {
+          const ck = D.variantKey(cv);
+          const cfid = (cv.kind === D.V.CLOSURE && cv.functionId) ? cv.functionId : null;
+          const cbmk = (cv.kind === D.V.BOUND_METHOD) ? ((cv.ownerType || '') + '\x00' + (cv.methodName || '')) : null;
           const matched = [];
           for (let ti = 0; ti < thisVal.variants.length; ti++) {
-            if (calleeMatchesProp(cv, tvProps[ti])) matched.push(thisVal.variants[ti]);
+            const idx = tvPropIdx[ti];
+            if (!idx ||
+                (idx.vKeys && idx.vKeys.has(ck)) ||
+                (cfid && idx.closureIds && idx.closureIds.has(cfid)) ||
+                (cbmk && idx.bmKeys && idx.bmKeys.has(cbmk))) {
+              matched.push(thisVal.variants[ti]);
+            }
           }
           if (matched.length === 0 || matched.length === thisVal.variants.length) return thisVal;
           return matched.length === 1 ? matched[0] : D.disjunct(matched, thisVal.provenance);
         });
       }
       const savedInstrThrew = ctx.step.instrThrew;
-      let outState = null;
+      let outState = sawNonCallableThrow
+        ? markDefiniteThrow(ctx, state, D.opaque([], 'TypeError', loc), loc)
+        : null;
       let outVal = null;
-      let allThrew = unwrapped.variants.length > 0;
-      let anyThrew = false;
+      let allThrew = true;
+      let anyThrew = sawNonCallableThrow;
       const accumVariant = (r) => {
         if (ctx.step.instrSliced || (r && r.sliced)) {
           ctx.step.instrSliced = true;
@@ -1409,26 +1513,26 @@ function createInterproc(deps) {
           value: allThrew ? D.bottom() : (outVal || D.concrete(undefined, undefined, loc)),
         };
       };
-      for (let vi = 0; vi < unwrapped.variants.length; vi++) {
+      for (let vi = 0; vi < callableVariants.length; vi++) {
         if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
           outVal = D.top(loc);
           allThrew = false;
           break;
         }
-        const variant = unwrapped.variants[vi];
+        const variant = callableVariants[vi];
         const variantThis = pairedThisList ? pairedThisList[vi] : thisVal;
         ctx.step.instrThrew = false;
         const r = invokeCalleeValue(ctx, state, instr, variant, variantThis, args, loc, callOpts);
         if (r && typeof r.then === 'function') {
           return (async () => {
             if (accumVariant(await r)) return { state, value: D.bottom(), sliced: true };
-            for (let vj = vi + 1; vj < unwrapped.variants.length; vj++) {
+            for (let vj = vi + 1; vj < callableVariants.length; vj++) {
               if (ctx.budget && checkBudget(ctx.budget, null, null, false)) {
                 outVal = D.top(loc);
                 allThrew = false;
                 break;
               }
-              const v2 = unwrapped.variants[vj];
+              const v2 = callableVariants[vj];
               const vt2 = pairedThisList ? pairedThisList[vj] : thisVal;
               ctx.step.instrThrew = false;
               if (accumVariant(await invokeCalleeValue(ctx, state, instr, v2, vt2, args, loc, callOpts))) {
