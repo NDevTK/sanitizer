@@ -1121,6 +1121,10 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           : BOUNDS.SPLIT_SYMBOLIC_PIECES;
         const elems = [];
         const maybeAbsent = [];
+        const tvPathRelSeg = !!(sepArg.value === '/' && TF.factsOfValue(tv) && TF.factsOfValue(tv).has(TF.T_PATH_REL_SAFE));
+        const pathRelSegSet = tvPathRelSeg
+          ? D.freezeSet([TF.T_PATH_REL_SAFE, TF.charToken('/'), TF.charToken('\\')])
+          : null;
         for (let i = 0; i < pieceCount; i++) {
           const childSym = allocChildSym(
             ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
@@ -1129,6 +1133,7 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
           let evSan = TF.propagate('substring', TF.factsOfValue(tv));
           if (joinedElemSan) evSan = TF.unionFacts(joinedElemSan, evSan);
+          if (pathRelSegSet) evSan = TF.unionFacts(pathRelSegSet, evSan);
           evSan = addShortKeyExcl(evSan);
           ev = D.withSanitizedFor(ev, evSan);
           if (tvMaxLen !== null) {
@@ -1157,8 +1162,12 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
       }
       if (!sepArg || sepArg.kind === D.V.CONCRETE || sepArg.typeName === 'String' || sepReValue) {
         let elemVal = D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
-        let subFacts = TF.propagate('substring', TF.factsOfValue(tv) || tv.sanitizedFor);
+        const tvF = TF.factsOfValue(tv) || tv.sanitizedFor;
+        let subFacts = TF.propagate('substring', tvF);
         if (joinedElemSan) subFacts = TF.unionFacts(joinedElemSan, subFacts);
+        if (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value === '/' && tvF && tvF.has(TF.T_PATH_REL_SAFE)) {
+          subFacts = TF.unionFacts(D.freezeSet([TF.T_PATH_REL_SAFE, TF.charToken('/'), TF.charToken('\\')]), subFacts);
+        }
         if (tvMaxLen !== null) subFacts = addShortKeyExcl(subFacts);
         if (subFacts) elemVal = D.withSanitizedFor(elemVal, subFacts);
         if (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value === '') {

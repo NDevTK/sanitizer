@@ -28,6 +28,8 @@ const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
 const T_PATH_SEG = 'path-seg';
 const T_PATH_CANON = 'path-canon';
+const T_PATH_ROOT_CLAMPED = 'path-root-clamped';
+const T_PATH_REL_SAFE = 'path-rel-safe';
 const T_SHELL_SAFE = 'shell-safe';
 // POSIX /bin/sh (§2.2) word-quoting & escaping facts:
 //   * `sh-dquot-esc`: every `"`, `\`, `$`, and `` ` `` is backslash-escaped
@@ -506,7 +508,7 @@ function attrSinkIndex(db) {
           if (Object.prototype.hasOwnProperty.call(byAttr, a)) continue;
           let cls = 'c';
           if (desc.sink === 'url' || desc.sink === 'navigation') {
-            cls = desc.exploit === 'url-script' ? 'o'
+            cls = (desc.exploit === 'url-script' || desc.exploit === 'ssrf') ? 'o'
               : (desc.exploit === 'url-javascript-scheme' ? 'u' : 'c');
           } else if (desc.sink === 'css') {
             cls = 's';
@@ -1751,7 +1753,7 @@ function classifyShellTailLiteral(text, afterSpace) {
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_PATH_ROOT_CLAMPED, T_PATH_REL_SAFE, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,

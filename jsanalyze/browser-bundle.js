@@ -6588,6 +6588,12 @@ const BROWSER_PATCH = {
         { name: 'data-script', trigger: 'equals', payload: 'data:text/javascript,alert(1)' },
       ],
     },
+    'ssrf': {
+      attempts: [
+        { name: 'ssrf-metadata', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
+        { name: 'ssrf-loopback', trigger: 'equals', payload: 'http://127.0.0.1/' },
+      ],
+    },
     // eval / new Function / setTimeout(string). Value must be
     // valid JS. Context-specific breakouts handle embedded string
     // literals, template literals, call arguments, comments, and
@@ -15719,6 +15725,40 @@ module.exports = { createTokenizer, PUNCT_TYPES, KEYWORDS };
 
 const { extendTypeDB } = require('./typedb.js');
 const { ES_CORE_TYPEDB, SHARED_WEB_TYPEDB, ES_GLOBAL_PROPS } = require('./es-typedb.js');
+const DEFAULT_TYPE_DB = require('./default-typedb.js');
+
+// Build sink-only HTML/SVG element property descriptors from `DEFAULT_TYPE_DB`
+// so Node.js SSR HTML sinks (`res.end`, `res.write`) run the exact same HTML5
+// attribute-context automaton (`<a href>`, `<script src>`, `<iframe srcdoc>`,
+// `style`, `on*`) without exposing any browser DOM globals in `NODE_TYPE_DB.roots`.
+const NODE_HTML_SINK_TYPES = Object.create(null);
+if (DEFAULT_TYPE_DB && DEFAULT_TYPE_DB.tagMap && DEFAULT_TYPE_DB.types) {
+  for (const tag in DEFAULT_TYPE_DB.tagMap) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_TYPE_DB.tagMap, tag)) continue;
+    const typeName = DEFAULT_TYPE_DB.tagMap[tag];
+    if (!typeName || NODE_HTML_SINK_TYPES[typeName]) continue;
+    const props = Object.create(null);
+    const seen = new Set();
+    let cur = typeName;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const td = DEFAULT_TYPE_DB.types[cur];
+      if (!td) break;
+      if (td.props) {
+        for (const p in td.props) {
+          if (!Object.prototype.hasOwnProperty.call(td.props, p)) continue;
+          if (Object.prototype.hasOwnProperty.call(props, p)) continue;
+          const desc = td.props[p];
+          if (desc && desc.sink) {
+            props[p] = desc.exploit ? { sink: desc.sink, exploit: desc.exploit } : { sink: desc.sink };
+          }
+        }
+      }
+      cur = td.extends || null;
+    }
+    NODE_HTML_SINK_TYPES[typeName] = { props };
+  }
+}
 
 const NODE_FUNCTION_CTOR_DESC = {
   args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }],
@@ -15870,7 +15910,7 @@ const NODE_PATCH = {
         indexOf:         { returnType: 'Number' },
         lastIndexOf:     { returnType: 'Number' },
         includes:        { returnType: 'Boolean' },
-        fill:            { returnType: 'NodeBuffer' },
+        fill:            { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true, preservesLabelsFromArg: 0 },
         swap16:          { returnType: 'NodeBuffer' },
         swap32:          { returnType: 'NodeBuffer' },
         swap64:          { returnType: 'NodeBuffer' },
@@ -15922,7 +15962,7 @@ const NODE_PATCH = {
       },
       methods: {
         from:            { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
-        alloc:           { returnType: 'NodeBuffer' },
+        alloc:           { returnType: 'NodeBuffer', preservesLabelsFromArg: 1 },
         allocUnsafe:     { returnType: 'NodeBuffer' },
         allocUnsafeSlow: { returnType: 'NodeBuffer' },
         concat:          { returnType: 'NodeBuffer', preservesLabelsFromArgs: true },
@@ -16265,14 +16305,14 @@ const NODE_PATCH = {
           returnType: 'NodeHttpServer',
         },
         request: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'http.request', urlArg: 0, initArg: 1 },
         },
         get: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
@@ -16288,14 +16328,14 @@ const NODE_PATCH = {
           returnType: 'NodeHttpServer',
         },
         request: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'https.request', urlArg: 0, initArg: 1 },
         },
         get: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
@@ -16314,8 +16354,8 @@ const NODE_PATCH = {
         join:       { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         resolve:    { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         normalize:  { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-canon' },
-        dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
-        basename:   { returnType: 'String', preservesLabelsFromArg: 0 },
+        dirname:    { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-dirname' },
+        basename:   { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-basename' },
         extname:    { returnType: 'String', preservesLabelsFromArg: 0 },
         relative:   { returnType: 'String', preservesLabelsFromArgs: true },
         format:     { returnType: 'String', preservesLabelsFromArg: 0 },
@@ -16556,13 +16596,13 @@ const NODE_PATCH = {
     'node:buffer':         'NodeBufferModule',
   },
 
-  tagMap: {},
+  tagMap: (DEFAULT_TYPE_DB && DEFAULT_TYPE_DB.tagMap) ? DEFAULT_TYPE_DB.tagMap : {},
   eventMap: {
     data:    'NodeBuffer',
     request: 'NodeIncomingMessage',
     error:   'Error',
   },
-  attrSinks: {},
+  attrSinks: (DEFAULT_TYPE_DB && DEFAULT_TYPE_DB.attrSinks) ? DEFAULT_TYPE_DB.attrSinks : {},
 
   exploits: {
     'shell-command': {
@@ -16594,10 +16634,22 @@ const NODE_PATCH = {
         { name: 'ssrf-internal', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
       ],
     },
+    'ssrf': {
+      attempts: [
+        { name: 'ssrf-metadata', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
+        { name: 'ssrf-loopback', trigger: 'equals', payload: 'http://127.0.0.1/' },
+      ],
+    },
   },
 };
 
-const NODE_TYPE_DB = extendTypeDB(extendTypeDB(ES_CORE_TYPEDB, SHARED_WEB_TYPEDB), NODE_PATCH);
+const NODE_TYPE_DB = extendTypeDB(
+  extendTypeDB(
+    extendTypeDB(ES_CORE_TYPEDB, SHARED_WEB_TYPEDB),
+    { types: NODE_HTML_SINK_TYPES }
+  ),
+  NODE_PATCH
+);
 
 module.exports = NODE_TYPE_DB;
 
@@ -22220,7 +22272,7 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_PATH_ROOT_CLAMPED, T_PATH_REL_SAFE, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
@@ -23796,11 +23848,13 @@ function joinFacts(db, parts, sepValue, exact) {
   let allNum = true;
   let allIdentWs = true;
   let allAtom = true;
+  let allPathRelSeg = !!(sepValue && sepValue.kind === D.V.CONCRETE && sepValue.value === '/' &&
+    (!sepValue.labels || sepValue.labels.size === 0));
   let anyTainted = false;
   let anyBuilt = false;
   let builtContent = null;
   const literalTexts = [];
-  const visit2 = (v) => {
+  const visit2 = (v, isSep) => {
     const ds = describeOperand(norm(v));
     for (let i = 0; i < ds.length; i++) {
       const d = ds[i];
@@ -23815,11 +23869,20 @@ function joinFacts(db, parts, sepValue, exact) {
         if (!(f && f.has(T_NUM))) allNum = false;
         if (!(f && f.has(C_CODE_PARAM))) allIdentWs = false;
         if (!(f && f.has(T_ATOM))) allAtom = false;
+        if (!isSep && !(f && (
+            (f.has(T_PATH_REL_SAFE) && f.has(charToken('/')) && f.has(charToken('\\'))) ||
+            f.has(T_PATH_SEG) || f.has(T_NUM) || f.has(T_SHELL_SAFE)))) {
+          allPathRelSeg = false;
+        }
       } else if (d.k === 'lit') {
         const end = htmlRun(db, HTML_DATA, d.text, null);
         if (end.k !== 'data' || end.fo) allHtml = false;
         if (/[<>"'`\/\\=]/.test(d.text)) allAtom = false;
         if (!/^[\w$\s]*$/.test(d.text)) allIdentWs = false;
+        if (!isSep && (d.text.indexOf('\\') !== -1 || d.text.startsWith('/') ||
+            /(?:^|\/)\.\.(?:\/|$)/.test(d.text))) {
+          allPathRelSeg = false;
+        }
         if (content !== undefined) dropTokensViolatedBy(content, d.text);
         literalTexts.push(d.text);
       } else if (d.built) {
@@ -23827,6 +23890,7 @@ function joinFacts(db, parts, sepValue, exact) {
         if (!(d.h.k === 'data' && !d.h.fo)) allHtml = false;
         allAtom = false;
         allIdentWs = false;
+        if (!isSep) allPathRelSeg = false;
         anyBuilt = true;
         if (builtContent === null) builtContent = new Set(d.content);
         else {
@@ -23835,11 +23899,12 @@ function joinFacts(db, parts, sepValue, exact) {
       } else {
         allAtom = false;
         allIdentWs = false;
+        if (!isSep) allPathRelSeg = false;
       }
     }
   };
-  for (let i = 0; i < parts.length; i++) visit2(parts[i]);
-  if (sepValue) visit2(sepValue);
+  for (let i = 0; i < parts.length; i++) visit2(parts[i], false);
+  if (sepValue) visit2(sepValue, true);
   if (!anyTainted) {
     // Untainted pieces repeated an unknown number of times: a complete
     // fragment only if every piece is one.
@@ -23857,6 +23922,7 @@ function joinFacts(db, parts, sepValue, exact) {
   if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CODE_PARAM); out.add(C_CSS); out.add(C_PATH); out.add(C_COMMAND); }
   if (allIdentWs && out.has(T_IDENT_WS)) out.add(C_CODE_PARAM);
   if (out.has(T_PATH_SEG)) out.add(C_PATH);
+  if (allPathRelSeg) { out.add(C_PATH); out.add(T_PATH_REL_SAFE); out.add(charToken('\\')); }
   if (out.has(T_SHELL_SAFE)) { out.add(C_COMMAND); out.add(C_PATH); }
   if (out.has(T_CSS_SAFE)) out.add(C_CSS);
   return freeze(out);
@@ -23900,16 +23966,40 @@ function carrier(a, b, facts) {
 function propagate(mode, facts) {
   facts = storedFacts(facts);
   if (mode === 'path-join') {
-    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
       return freeze(new Set([C_PATH, T_PATH_CANON]));
     }
     return freeze(new Set([T_PATH_CANON]));
   }
   if (mode === 'path-canon') {
-    if (facts && facts.has(C_PATH)) {
-      return freeze(new Set([C_PATH, T_PATH_CANON]));
+    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_REL_SAFE))) {
+      const s = new Set([C_PATH, T_PATH_CANON]);
+      if (facts.has(T_PATH_REL_SAFE)) { s.add(T_PATH_REL_SAFE); s.add(charToken('\\')); }
+      return freeze(s);
     }
     return freeze(new Set([T_PATH_CANON]));
+  }
+  if (mode === 'path-basename') {
+    // 1-arg POSIX `path.basename(p)` returns a single existing segment of `p`
+    // (or ""). When `p` is proven to contain no `..` segment and no `\\`
+    // (T_PATH_REL_SAFE / T_PATH_ROOT_CLAMPED / T_PATH_SEG / T_NUM / T_SHELL_SAFE),
+    // the resulting segment cannot be `..`, cannot start with `/`, and contains
+    // neither `/` nor `\\`. Raw strings stay unsafe because `basename("..") === ".."`.
+    if (facts && (facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_ROOT_CLAMPED) ||
+        facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+      return freeze(new Set([C_PATH, T_PATH_REL_SAFE, T_PATH_CANON, charToken('/'), charToken('\\')]));
+    }
+    return null;
+  }
+  if (mode === 'path-dirname') {
+    // POSIX `path.dirname(p)` on a relative traversal-free path (`T_PATH_REL_SAFE`)
+    // yields either "." or a strict segment prefix of `p` (never leading `/`,
+    // never `..`, never `\\`). On an absolute `C_PATH` it can climb out of the
+    // prefix (e.g. `dirname("/tmp") === "/"`), so `C_PATH` alone does not survive.
+    if (facts && (facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+      return freeze(new Set([C_PATH, T_PATH_REL_SAFE, T_PATH_CANON, charToken('\\')]));
+    }
+    return null;
   }
   if (!facts || facts.size === 0) return null;
   if (mode === 'identity') return facts;
@@ -24459,7 +24549,7 @@ function requiredClass(db, sinkInfo, targetType) {
   const type = sinkInfo.type;
   const exploit = sinkInfo.exploit || null;
   if (exploit === 'meta-refresh') return [charToken(':')];
-  if ((type === 'url' || type === 'navigation') && exploit === 'url-script') return [C_ORIGIN];
+  if ((type === 'url' || type === 'navigation') && (exploit === 'url-script' || exploit === 'ssrf')) return [C_ORIGIN];
   if (type === 'url' || type === 'navigation') return [C_URL, C_NAV];
   if (type === 'code' && sinkInfo.formalParam) return [C_CODE, C_CODE_PARAM];
   if (type === 'html') {
@@ -24504,7 +24594,7 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_CANON, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_PATH_ROOT_CLAMPED, T_PATH_REL_SAFE, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
   T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH,
   // URL automaton
@@ -44158,6 +44248,8 @@ const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
 const T_PATH_SEG = 'path-seg';
 const T_PATH_CANON = 'path-canon';
+const T_PATH_ROOT_CLAMPED = 'path-root-clamped';
+const T_PATH_REL_SAFE = 'path-rel-safe';
 const T_SHELL_SAFE = 'shell-safe';
 // POSIX /bin/sh (§2.2) word-quoting & escaping facts:
 //   * `sh-dquot-esc`: every `"`, `\`, `$`, and `` ` `` is backslash-escaped
@@ -44636,7 +44728,7 @@ function attrSinkIndex(db) {
           if (Object.prototype.hasOwnProperty.call(byAttr, a)) continue;
           let cls = 'c';
           if (desc.sink === 'url' || desc.sink === 'navigation') {
-            cls = desc.exploit === 'url-script' ? 'o'
+            cls = (desc.exploit === 'url-script' || desc.exploit === 'ssrf') ? 'o'
               : (desc.exploit === 'url-javascript-scheme' ? 'u' : 'c');
           } else if (desc.sink === 'css') {
             cls = 's';
@@ -45881,7 +45973,7 @@ function classifyShellTailLiteral(text, afterSpace) {
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_PATH_ROOT_CLAMPED, T_PATH_REL_SAFE, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
@@ -113085,9 +113177,44 @@ function createTypedbCalls(deps) {
         // Note: decoders (`decodeURIComponent`, `decodeURI`, `atob`)
         // intentionally drop `sanitizedFor` because decoding undoes
         // prior escaping. Canonicalizers (`path.normalize`) establish
-        // `T_PATH_CANON` (preserving `C_PATH` if already proven).
+        // `T_PATH_CANON` (preserving `C_PATH` if already proven), and POSIX
+        // `path.normalize("/" + noBackslash)` establishes `T_PATH_ROOT_CLAMPED`
+        // (anchored at `/` with zero `..` and zero `\` so `path.join(base, x)`
+        // stays strictly inside `base`, while `path.resolve` still rejects it).
         if (desc.facts === 'path-canon' && resultLabels.size > 0) {
           resultSanitizedFor = TF.propagate('path-canon', arg ? TF.factsOfValue(arg) : null);
+          if (resolved.targetType === 'NodePath' && callName === 'normalize' && arg) {
+            const argVars = D.disjunctVariants(arg);
+            let allRootNoBs = argVars.length > 0;
+            for (let vi = 0; vi < argVars.length; vi++) {
+              const av = argVars[vi];
+              if (!av || av.kind === D.V.BOTTOM) continue;
+              if (av.kind === D.V.CONCRETE && typeof av.value === 'string') {
+                if (!av.value.startsWith('/') || av.value.indexOf('\\') !== -1) { allRootNoBs = false; break; }
+              } else {
+                const pre = av.strPattern && typeof av.strPattern.prefix === 'string' ? av.strPattern.prefix : '';
+                const f = TF.factsOfValue(av);
+                if (!pre.startsWith('/') || !f || !f.has(TF.charToken('\\'))) { allRootNoBs = false; break; }
+              }
+            }
+            if (allRootNoBs) {
+              const s = new Set(resultSanitizedFor || []);
+              s.add(TF.T_PATH_ROOT_CLAMPED);
+              s.add(TF.charToken('\\'));
+              resultSanitizedFor = D.freezeSet(s);
+            }
+          }
+        } else if (desc.facts === 'path-basename' && resultLabels.size > 0) {
+          // Only sound when no non-empty `suffix` argument is supplied:
+          // `basename("..foo", "foo") === ".."` can turn a non-`..` segment into `..`.
+          const suffixArg = argValues.length >= 2 ? argValues[1] : null;
+          const noSuffix = !suffixArg ||
+            (suffixArg.kind === D.V.CONCRETE && (suffixArg.value === undefined || suffixArg.value === ''));
+          if (noSuffix) {
+            resultSanitizedFor = TF.propagate('path-basename', arg ? TF.factsOfValue(arg) : null);
+          }
+        } else if (desc.facts === 'path-dirname' && resultLabels.size > 0) {
+          resultSanitizedFor = TF.propagate('path-dirname', arg ? TF.factsOfValue(arg) : null);
         }
       } else if (sanContributors.length > 0 && resultLabels.size > 0) {
         // Intersect `sanitizedFor` across all tainted contributors so
@@ -113118,6 +113245,64 @@ function createTypedbCalls(deps) {
           if ((carrier.sanitizedFor && carrier.sanitizedFor.size > 0) ||
               factMode === 'path-join' || factMode === 'path-canon') {
             resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+          }
+        }
+        // POSIX `path.join(base, ...rest)` where `base` is an untainted
+        // non-root directory (e.g. `"."` or `"/tmp/extract"`, NOT `"/"`) and
+        // every subsequent argument is either untainted safe literal or carries
+        // `T_PATH_ROOT_CLAMPED` / `T_PATH_REL_SAFE` / `C_PATH` / `T_PATH_SEG`
+        // strips leading `/` and produces a path strictly contained under `base`.
+        if (resolved.targetType === 'NodePath' && callName === 'join' &&
+            argValues.length >= 2 && argValues[0] &&
+            argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string' &&
+            (!argValues[0].labels || argValues[0].labels.size === 0)) {
+          const base = argValues[0].value;
+          const isRelSafeBase = base === '.' || base === './' ||
+            (base.length >= 1 && !base.startsWith('/') && base.indexOf('\\') === -1 &&
+             !/(?:^|\/)\.\.(?:\/|$)/.test(base));
+          const isSafeNonRootBase = isRelSafeBase ||
+            (base.length >= 2 && base !== '/' && base.indexOf('\\') === -1 &&
+             !/(?:^|\/)\.\.(?:\/|$)/.test(base));
+          if (isSafeNonRootBase) {
+            let allRestClamped = true;
+            let allRestNoBs = true;
+            for (let ai = 1; ai < argValues.length; ai++) {
+              const av = argValues[ai];
+              if (!av || av.kind === D.V.BOTTOM) { allRestClamped = false; break; }
+              const vars = D.disjunctVariants(av);
+              for (let vi = 0; vi < vars.length; vi++) {
+                const vv = vars[vi];
+                if (!vv || vv.kind === D.V.BOTTOM) continue;
+                if (!vv.labels || vv.labels.size === 0) {
+                  if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string' &&
+                      vv.value.indexOf('\\') === -1 && !/(?:^|\/)\.\.(?:\/|$)/.test(vv.value)) {
+                    continue;
+                  }
+                  allRestClamped = false;
+                  break;
+                }
+                const vf = TF.factsOfValue(vv);
+                if (!vf || !(vf.has(TF.T_PATH_ROOT_CLAMPED) || vf.has(TF.T_PATH_REL_SAFE) ||
+                    vf.has(TF.C_PATH) || vf.has(TF.T_PATH_SEG))) {
+                  allRestClamped = false;
+                  break;
+                }
+                if (!vf.has(TF.charToken('\\')) && !vf.has(TF.T_PATH_ROOT_CLAMPED) &&
+                    !vf.has(TF.T_PATH_REL_SAFE) && !vf.has(TF.T_PATH_SEG) &&
+                    !vf.has(TF.T_NUM) && !vf.has(TF.T_SHELL_SAFE)) {
+                  allRestNoBs = false;
+                }
+              }
+              if (!allRestClamped) break;
+            }
+            if (allRestClamped) {
+              const s = new Set(resultSanitizedFor || []);
+              s.add(TF.C_PATH);
+              s.add(TF.T_PATH_CANON);
+              if (allRestNoBs) s.add(TF.charToken('\\'));
+              if (isRelSafeBase && allRestNoBs) s.add(TF.T_PATH_REL_SAFE);
+              resultSanitizedFor = D.freezeSet(s);
+            }
           }
         }
       }
@@ -134374,6 +134559,10 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           : BOUNDS.SPLIT_SYMBOLIC_PIECES;
         const elems = [];
         const maybeAbsent = [];
+        const tvPathRelSeg = !!(sepArg.value === '/' && TF.factsOfValue(tv) && TF.factsOfValue(tv).has(TF.T_PATH_REL_SAFE));
+        const pathRelSegSet = tvPathRelSeg
+          ? D.freezeSet([TF.T_PATH_REL_SAFE, TF.charToken('/'), TF.charToken('\\')])
+          : null;
         for (let i = 0; i < pieceCount; i++) {
           const childSym = allocChildSym(
             ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
@@ -134382,6 +134571,7 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
           let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
           let evSan = TF.propagate('substring', TF.factsOfValue(tv));
           if (joinedElemSan) evSan = TF.unionFacts(joinedElemSan, evSan);
+          if (pathRelSegSet) evSan = TF.unionFacts(pathRelSegSet, evSan);
           evSan = addShortKeyExcl(evSan);
           ev = D.withSanitizedFor(ev, evSan);
           if (tvMaxLen !== null) {
@@ -134410,8 +134600,12 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
       }
       if (!sepArg || sepArg.kind === D.V.CONCRETE || sepArg.typeName === 'String' || sepReValue) {
         let elemVal = D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels);
-        let subFacts = TF.propagate('substring', TF.factsOfValue(tv) || tv.sanitizedFor);
+        const tvF = TF.factsOfValue(tv) || tv.sanitizedFor;
+        let subFacts = TF.propagate('substring', tvF);
         if (joinedElemSan) subFacts = TF.unionFacts(joinedElemSan, subFacts);
+        if (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value === '/' && tvF && tvF.has(TF.T_PATH_REL_SAFE)) {
+          subFacts = TF.unionFacts(D.freezeSet([TF.T_PATH_REL_SAFE, TF.charToken('/'), TF.charToken('\\')]), subFacts);
+        }
         if (tvMaxLen !== null) subFacts = addShortKeyExcl(subFacts);
         if (subFacts) elemVal = D.withSanitizedFor(elemVal, subFacts);
         if (sepArg && sepArg.kind === D.V.CONCRETE && sepArg.value === '') {

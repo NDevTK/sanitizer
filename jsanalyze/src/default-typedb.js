@@ -2380,6 +2380,12 @@ const BROWSER_PATCH = {
         { name: 'data-script', trigger: 'equals', payload: 'data:text/javascript,alert(1)' },
       ],
     },
+    'ssrf': {
+      attempts: [
+        { name: 'ssrf-metadata', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
+        { name: 'ssrf-loopback', trigger: 'equals', payload: 'http://127.0.0.1/' },
+      ],
+    },
     // eval / new Function / setTimeout(string). Value must be
     // valid JS. Context-specific breakouts handle embedded string
     // literals, template literals, call arguments, comments, and

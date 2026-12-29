@@ -87,7 +87,7 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_PATH_ROOT_CLAMPED, T_PATH_REL_SAFE, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
@@ -1663,11 +1663,13 @@ function joinFacts(db, parts, sepValue, exact) {
   let allNum = true;
   let allIdentWs = true;
   let allAtom = true;
+  let allPathRelSeg = !!(sepValue && sepValue.kind === D.V.CONCRETE && sepValue.value === '/' &&
+    (!sepValue.labels || sepValue.labels.size === 0));
   let anyTainted = false;
   let anyBuilt = false;
   let builtContent = null;
   const literalTexts = [];
-  const visit2 = (v) => {
+  const visit2 = (v, isSep) => {
     const ds = describeOperand(norm(v));
     for (let i = 0; i < ds.length; i++) {
       const d = ds[i];
@@ -1682,11 +1684,20 @@ function joinFacts(db, parts, sepValue, exact) {
         if (!(f && f.has(T_NUM))) allNum = false;
         if (!(f && f.has(C_CODE_PARAM))) allIdentWs = false;
         if (!(f && f.has(T_ATOM))) allAtom = false;
+        if (!isSep && !(f && (
+            (f.has(T_PATH_REL_SAFE) && f.has(charToken('/')) && f.has(charToken('\\'))) ||
+            f.has(T_PATH_SEG) || f.has(T_NUM) || f.has(T_SHELL_SAFE)))) {
+          allPathRelSeg = false;
+        }
       } else if (d.k === 'lit') {
         const end = htmlRun(db, HTML_DATA, d.text, null);
         if (end.k !== 'data' || end.fo) allHtml = false;
         if (/[<>"'`\/\\=]/.test(d.text)) allAtom = false;
         if (!/^[\w$\s]*$/.test(d.text)) allIdentWs = false;
+        if (!isSep && (d.text.indexOf('\\') !== -1 || d.text.startsWith('/') ||
+            /(?:^|\/)\.\.(?:\/|$)/.test(d.text))) {
+          allPathRelSeg = false;
+        }
         if (content !== undefined) dropTokensViolatedBy(content, d.text);
         literalTexts.push(d.text);
       } else if (d.built) {
@@ -1694,6 +1705,7 @@ function joinFacts(db, parts, sepValue, exact) {
         if (!(d.h.k === 'data' && !d.h.fo)) allHtml = false;
         allAtom = false;
         allIdentWs = false;
+        if (!isSep) allPathRelSeg = false;
         anyBuilt = true;
         if (builtContent === null) builtContent = new Set(d.content);
         else {
@@ -1702,11 +1714,12 @@ function joinFacts(db, parts, sepValue, exact) {
       } else {
         allAtom = false;
         allIdentWs = false;
+        if (!isSep) allPathRelSeg = false;
       }
     }
   };
-  for (let i = 0; i < parts.length; i++) visit2(parts[i]);
-  if (sepValue) visit2(sepValue);
+  for (let i = 0; i < parts.length; i++) visit2(parts[i], false);
+  if (sepValue) visit2(sepValue, true);
   if (!anyTainted) {
     // Untainted pieces repeated an unknown number of times: a complete
     // fragment only if every piece is one.
@@ -1724,6 +1737,7 @@ function joinFacts(db, parts, sepValue, exact) {
   if (allNum && out.has(T_NUM)) { out.add(C_CODE); out.add(C_CODE_PARAM); out.add(C_CSS); out.add(C_PATH); out.add(C_COMMAND); }
   if (allIdentWs && out.has(T_IDENT_WS)) out.add(C_CODE_PARAM);
   if (out.has(T_PATH_SEG)) out.add(C_PATH);
+  if (allPathRelSeg) { out.add(C_PATH); out.add(T_PATH_REL_SAFE); out.add(charToken('\\')); }
   if (out.has(T_SHELL_SAFE)) { out.add(C_COMMAND); out.add(C_PATH); }
   if (out.has(T_CSS_SAFE)) out.add(C_CSS);
   return freeze(out);
@@ -1767,16 +1781,40 @@ function carrier(a, b, facts) {
 function propagate(mode, facts) {
   facts = storedFacts(facts);
   if (mode === 'path-join') {
-    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
       return freeze(new Set([C_PATH, T_PATH_CANON]));
     }
     return freeze(new Set([T_PATH_CANON]));
   }
   if (mode === 'path-canon') {
-    if (facts && facts.has(C_PATH)) {
-      return freeze(new Set([C_PATH, T_PATH_CANON]));
+    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_REL_SAFE))) {
+      const s = new Set([C_PATH, T_PATH_CANON]);
+      if (facts.has(T_PATH_REL_SAFE)) { s.add(T_PATH_REL_SAFE); s.add(charToken('\\')); }
+      return freeze(s);
     }
     return freeze(new Set([T_PATH_CANON]));
+  }
+  if (mode === 'path-basename') {
+    // 1-arg POSIX `path.basename(p)` returns a single existing segment of `p`
+    // (or ""). When `p` is proven to contain no `..` segment and no `\\`
+    // (T_PATH_REL_SAFE / T_PATH_ROOT_CLAMPED / T_PATH_SEG / T_NUM / T_SHELL_SAFE),
+    // the resulting segment cannot be `..`, cannot start with `/`, and contains
+    // neither `/` nor `\\`. Raw strings stay unsafe because `basename("..") === ".."`.
+    if (facts && (facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_ROOT_CLAMPED) ||
+        facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+      return freeze(new Set([C_PATH, T_PATH_REL_SAFE, T_PATH_CANON, charToken('/'), charToken('\\')]));
+    }
+    return null;
+  }
+  if (mode === 'path-dirname') {
+    // POSIX `path.dirname(p)` on a relative traversal-free path (`T_PATH_REL_SAFE`)
+    // yields either "." or a strict segment prefix of `p` (never leading `/`,
+    // never `..`, never `\\`). On an absolute `C_PATH` it can climb out of the
+    // prefix (e.g. `dirname("/tmp") === "/"`), so `C_PATH` alone does not survive.
+    if (facts && (facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+      return freeze(new Set([C_PATH, T_PATH_REL_SAFE, T_PATH_CANON, charToken('\\')]));
+    }
+    return null;
   }
   if (!facts || facts.size === 0) return null;
   if (mode === 'identity') return facts;
@@ -2326,7 +2364,7 @@ function requiredClass(db, sinkInfo, targetType) {
   const type = sinkInfo.type;
   const exploit = sinkInfo.exploit || null;
   if (exploit === 'meta-refresh') return [charToken(':')];
-  if ((type === 'url' || type === 'navigation') && exploit === 'url-script') return [C_ORIGIN];
+  if ((type === 'url' || type === 'navigation') && (exploit === 'url-script' || exploit === 'ssrf')) return [C_ORIGIN];
   if (type === 'url' || type === 'navigation') return [C_URL, C_NAV];
   if (type === 'code' && sinkInfo.formalParam) return [C_CODE, C_CODE_PARAM];
   if (type === 'html') {
@@ -2371,7 +2409,7 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_CANON, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_PATH_ROOT_CLAMPED, T_PATH_REL_SAFE, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
   T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
   C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH,
   // URL automaton

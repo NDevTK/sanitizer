@@ -1202,9 +1202,44 @@ function createTypedbCalls(deps) {
         // Note: decoders (`decodeURIComponent`, `decodeURI`, `atob`)
         // intentionally drop `sanitizedFor` because decoding undoes
         // prior escaping. Canonicalizers (`path.normalize`) establish
-        // `T_PATH_CANON` (preserving `C_PATH` if already proven).
+        // `T_PATH_CANON` (preserving `C_PATH` if already proven), and POSIX
+        // `path.normalize("/" + noBackslash)` establishes `T_PATH_ROOT_CLAMPED`
+        // (anchored at `/` with zero `..` and zero `\` so `path.join(base, x)`
+        // stays strictly inside `base`, while `path.resolve` still rejects it).
         if (desc.facts === 'path-canon' && resultLabels.size > 0) {
           resultSanitizedFor = TF.propagate('path-canon', arg ? TF.factsOfValue(arg) : null);
+          if (resolved.targetType === 'NodePath' && callName === 'normalize' && arg) {
+            const argVars = D.disjunctVariants(arg);
+            let allRootNoBs = argVars.length > 0;
+            for (let vi = 0; vi < argVars.length; vi++) {
+              const av = argVars[vi];
+              if (!av || av.kind === D.V.BOTTOM) continue;
+              if (av.kind === D.V.CONCRETE && typeof av.value === 'string') {
+                if (!av.value.startsWith('/') || av.value.indexOf('\\') !== -1) { allRootNoBs = false; break; }
+              } else {
+                const pre = av.strPattern && typeof av.strPattern.prefix === 'string' ? av.strPattern.prefix : '';
+                const f = TF.factsOfValue(av);
+                if (!pre.startsWith('/') || !f || !f.has(TF.charToken('\\'))) { allRootNoBs = false; break; }
+              }
+            }
+            if (allRootNoBs) {
+              const s = new Set(resultSanitizedFor || []);
+              s.add(TF.T_PATH_ROOT_CLAMPED);
+              s.add(TF.charToken('\\'));
+              resultSanitizedFor = D.freezeSet(s);
+            }
+          }
+        } else if (desc.facts === 'path-basename' && resultLabels.size > 0) {
+          // Only sound when no non-empty `suffix` argument is supplied:
+          // `basename("..foo", "foo") === ".."` can turn a non-`..` segment into `..`.
+          const suffixArg = argValues.length >= 2 ? argValues[1] : null;
+          const noSuffix = !suffixArg ||
+            (suffixArg.kind === D.V.CONCRETE && (suffixArg.value === undefined || suffixArg.value === ''));
+          if (noSuffix) {
+            resultSanitizedFor = TF.propagate('path-basename', arg ? TF.factsOfValue(arg) : null);
+          }
+        } else if (desc.facts === 'path-dirname' && resultLabels.size > 0) {
+          resultSanitizedFor = TF.propagate('path-dirname', arg ? TF.factsOfValue(arg) : null);
         }
       } else if (sanContributors.length > 0 && resultLabels.size > 0) {
         // Intersect `sanitizedFor` across all tainted contributors so
@@ -1235,6 +1270,64 @@ function createTypedbCalls(deps) {
           if ((carrier.sanitizedFor && carrier.sanitizedFor.size > 0) ||
               factMode === 'path-join' || factMode === 'path-canon') {
             resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+          }
+        }
+        // POSIX `path.join(base, ...rest)` where `base` is an untainted
+        // non-root directory (e.g. `"."` or `"/tmp/extract"`, NOT `"/"`) and
+        // every subsequent argument is either untainted safe literal or carries
+        // `T_PATH_ROOT_CLAMPED` / `T_PATH_REL_SAFE` / `C_PATH` / `T_PATH_SEG`
+        // strips leading `/` and produces a path strictly contained under `base`.
+        if (resolved.targetType === 'NodePath' && callName === 'join' &&
+            argValues.length >= 2 && argValues[0] &&
+            argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string' &&
+            (!argValues[0].labels || argValues[0].labels.size === 0)) {
+          const base = argValues[0].value;
+          const isRelSafeBase = base === '.' || base === './' ||
+            (base.length >= 1 && !base.startsWith('/') && base.indexOf('\\') === -1 &&
+             !/(?:^|\/)\.\.(?:\/|$)/.test(base));
+          const isSafeNonRootBase = isRelSafeBase ||
+            (base.length >= 2 && base !== '/' && base.indexOf('\\') === -1 &&
+             !/(?:^|\/)\.\.(?:\/|$)/.test(base));
+          if (isSafeNonRootBase) {
+            let allRestClamped = true;
+            let allRestNoBs = true;
+            for (let ai = 1; ai < argValues.length; ai++) {
+              const av = argValues[ai];
+              if (!av || av.kind === D.V.BOTTOM) { allRestClamped = false; break; }
+              const vars = D.disjunctVariants(av);
+              for (let vi = 0; vi < vars.length; vi++) {
+                const vv = vars[vi];
+                if (!vv || vv.kind === D.V.BOTTOM) continue;
+                if (!vv.labels || vv.labels.size === 0) {
+                  if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string' &&
+                      vv.value.indexOf('\\') === -1 && !/(?:^|\/)\.\.(?:\/|$)/.test(vv.value)) {
+                    continue;
+                  }
+                  allRestClamped = false;
+                  break;
+                }
+                const vf = TF.factsOfValue(vv);
+                if (!vf || !(vf.has(TF.T_PATH_ROOT_CLAMPED) || vf.has(TF.T_PATH_REL_SAFE) ||
+                    vf.has(TF.C_PATH) || vf.has(TF.T_PATH_SEG))) {
+                  allRestClamped = false;
+                  break;
+                }
+                if (!vf.has(TF.charToken('\\')) && !vf.has(TF.T_PATH_ROOT_CLAMPED) &&
+                    !vf.has(TF.T_PATH_REL_SAFE) && !vf.has(TF.T_PATH_SEG) &&
+                    !vf.has(TF.T_NUM) && !vf.has(TF.T_SHELL_SAFE)) {
+                  allRestNoBs = false;
+                }
+              }
+              if (!allRestClamped) break;
+            }
+            if (allRestClamped) {
+              const s = new Set(resultSanitizedFor || []);
+              s.add(TF.C_PATH);
+              s.add(TF.T_PATH_CANON);
+              if (allRestNoBs) s.add(TF.charToken('\\'));
+              if (isRelSafeBase && allRestNoBs) s.add(TF.T_PATH_REL_SAFE);
+              resultSanitizedFor = D.freezeSet(s);
+            }
           }
         }
       }

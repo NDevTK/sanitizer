@@ -15,6 +15,40 @@
 
 const { extendTypeDB } = require('./typedb.js');
 const { ES_CORE_TYPEDB, SHARED_WEB_TYPEDB, ES_GLOBAL_PROPS } = require('./es-typedb.js');
+const DEFAULT_TYPE_DB = require('./default-typedb.js');
+
+// Build sink-only HTML/SVG element property descriptors from `DEFAULT_TYPE_DB`
+// so Node.js SSR HTML sinks (`res.end`, `res.write`) run the exact same HTML5
+// attribute-context automaton (`<a href>`, `<script src>`, `<iframe srcdoc>`,
+// `style`, `on*`) without exposing any browser DOM globals in `NODE_TYPE_DB.roots`.
+const NODE_HTML_SINK_TYPES = Object.create(null);
+if (DEFAULT_TYPE_DB && DEFAULT_TYPE_DB.tagMap && DEFAULT_TYPE_DB.types) {
+  for (const tag in DEFAULT_TYPE_DB.tagMap) {
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_TYPE_DB.tagMap, tag)) continue;
+    const typeName = DEFAULT_TYPE_DB.tagMap[tag];
+    if (!typeName || NODE_HTML_SINK_TYPES[typeName]) continue;
+    const props = Object.create(null);
+    const seen = new Set();
+    let cur = typeName;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const td = DEFAULT_TYPE_DB.types[cur];
+      if (!td) break;
+      if (td.props) {
+        for (const p in td.props) {
+          if (!Object.prototype.hasOwnProperty.call(td.props, p)) continue;
+          if (Object.prototype.hasOwnProperty.call(props, p)) continue;
+          const desc = td.props[p];
+          if (desc && desc.sink) {
+            props[p] = desc.exploit ? { sink: desc.sink, exploit: desc.exploit } : { sink: desc.sink };
+          }
+        }
+      }
+      cur = td.extends || null;
+    }
+    NODE_HTML_SINK_TYPES[typeName] = { props };
+  }
+}
 
 const NODE_FUNCTION_CTOR_DESC = {
   args: [{ sink: 'code', severity: 'critical', exploit: 'js-expression' }],
@@ -166,7 +200,7 @@ const NODE_PATCH = {
         indexOf:         { returnType: 'Number' },
         lastIndexOf:     { returnType: 'Number' },
         includes:        { returnType: 'Boolean' },
-        fill:            { returnType: 'NodeBuffer' },
+        fill:            { returnType: 'NodeBuffer', preservesLabelsFromReceiver: true, preservesLabelsFromArg: 0 },
         swap16:          { returnType: 'NodeBuffer' },
         swap32:          { returnType: 'NodeBuffer' },
         swap64:          { returnType: 'NodeBuffer' },
@@ -218,7 +252,7 @@ const NODE_PATCH = {
       },
       methods: {
         from:            { returnType: 'NodeBuffer', preservesLabelsFromArg: 0 },
-        alloc:           { returnType: 'NodeBuffer' },
+        alloc:           { returnType: 'NodeBuffer', preservesLabelsFromArg: 1 },
         allocUnsafe:     { returnType: 'NodeBuffer' },
         allocUnsafeSlow: { returnType: 'NodeBuffer' },
         concat:          { returnType: 'NodeBuffer', preservesLabelsFromArgs: true },
@@ -561,14 +595,14 @@ const NODE_PATCH = {
           returnType: 'NodeHttpServer',
         },
         request: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'http.request', urlArg: 0, initArg: 1 },
         },
         get: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
@@ -584,14 +618,14 @@ const NODE_PATCH = {
           returnType: 'NodeHttpServer',
         },
         request: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'https.request', urlArg: 0, initArg: 1 },
         },
         get: {
-          args: [{ sink: 'url', severity: 'high' }],
+          args: [{ sink: 'url', severity: 'high', exploit: 'ssrf' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
           returnType: 'NodeClientRequest',
@@ -610,8 +644,8 @@ const NODE_PATCH = {
         join:       { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         resolve:    { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         normalize:  { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-canon' },
-        dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
-        basename:   { returnType: 'String', preservesLabelsFromArg: 0 },
+        dirname:    { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-dirname' },
+        basename:   { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-basename' },
         extname:    { returnType: 'String', preservesLabelsFromArg: 0 },
         relative:   { returnType: 'String', preservesLabelsFromArgs: true },
         format:     { returnType: 'String', preservesLabelsFromArg: 0 },
@@ -852,13 +886,13 @@ const NODE_PATCH = {
     'node:buffer':         'NodeBufferModule',
   },
 
-  tagMap: {},
+  tagMap: (DEFAULT_TYPE_DB && DEFAULT_TYPE_DB.tagMap) ? DEFAULT_TYPE_DB.tagMap : {},
   eventMap: {
     data:    'NodeBuffer',
     request: 'NodeIncomingMessage',
     error:   'Error',
   },
-  attrSinks: {},
+  attrSinks: (DEFAULT_TYPE_DB && DEFAULT_TYPE_DB.attrSinks) ? DEFAULT_TYPE_DB.attrSinks : {},
 
   exploits: {
     'shell-command': {
@@ -890,9 +924,21 @@ const NODE_PATCH = {
         { name: 'ssrf-internal', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
       ],
     },
+    'ssrf': {
+      attempts: [
+        { name: 'ssrf-metadata', trigger: 'equals', payload: 'http://169.254.169.254/latest/meta-data/' },
+        { name: 'ssrf-loopback', trigger: 'equals', payload: 'http://127.0.0.1/' },
+      ],
+    },
   },
 };
 
-const NODE_TYPE_DB = extendTypeDB(extendTypeDB(ES_CORE_TYPEDB, SHARED_WEB_TYPEDB), NODE_PATCH);
+const NODE_TYPE_DB = extendTypeDB(
+  extendTypeDB(
+    extendTypeDB(ES_CORE_TYPEDB, SHARED_WEB_TYPEDB),
+    { types: NODE_HTML_SINK_TYPES }
+  ),
+  NODE_PATCH
+);
 
 module.exports = NODE_TYPE_DB;
