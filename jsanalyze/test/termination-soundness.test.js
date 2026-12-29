@@ -2089,6 +2089,84 @@ const tests = [
       assert(t.taintFlows.length >= 1, 'widened/shrunk Array transition must explore arr[0] === undefined branch and detect XSS flow');
     },
   },
+  {
+    name: 'recursion: freshly widened scalar arguments explore base cases soundly without cutting off prematurely',
+    fn: async () => {
+      // 1. Countdown returning an object whose base case holds taint (depth === 0)
+      const tObj = await analyze(`
+        function walk(depth, payload) {
+          const box = { v: depth === 0 ? payload : 'safe' };
+          if (depth > 0) {
+            const inner = walk(depth - 1, payload);
+            document.getElementById('inner').innerHTML = inner.v;
+          }
+          return box;
+        }
+        const top = walk(2, location.hash);
+        document.getElementById('top').innerHTML = top.v;
+      `, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(tObj.partial, false, 'countdown object return must converge FULL');
+      assert(tObj.taintFlows.length >= 1, 'widened countdown must reach depth === 0 base case and report taint flow');
+
+      // 2. Safe control with constant payload must remain 0 flows
+      const tSafe = await analyze(`
+        function walk(depth, x) {
+          const box = { v: depth === 0 ? x : 'safe' };
+          if (depth > 0) {
+            const inner = walk(depth - 1, x);
+            document.getElementById('inner').innerHTML = inner.v;
+          }
+          return box;
+        }
+        const top = walk(2, 'constant');
+        document.getElementById('top').innerHTML = top.v;
+      `, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(tSafe.partial, false, 'safe countdown must converge FULL');
+      assertEqual(tSafe.taintFlows.length, 0, 'safe countdown must produce 0 flows');
+
+      // 3. Deep countdown (1000) with sink exclusively inside depth === 0 base case
+      const tDeep = await analyze(`
+        function walk(depth, payload) {
+          if (depth === 0) {
+            document.getElementById('base').innerHTML = payload;
+            return 'done';
+          }
+          return walk(depth - 1, payload);
+        }
+        walk(1000, location.hash);
+      `, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(tDeep.partial, false, 'deep countdown must terminate via interval widening');
+      assertEqual(tDeep.taintFlows.length, 1, 'deep countdown must detect base-case innerHTML sink');
+
+      // 4. Growing string & oscillating numeric recursion terminate and reach exit branches
+      const tStr = await analyze(`
+        function build(s, payload) {
+          if (s.length > 5) {
+            document.getElementById('out').innerHTML = payload;
+            return s;
+          }
+          return build(s + 'a', payload);
+        }
+        build('x', location.hash);
+      `, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(tStr.partial, false, 'growing string recursion must converge FULL');
+      assertEqual(tStr.taintFlows.length, 1, 'growing string recursion must reach length > 5 sink');
+
+      const tOsc = await analyze(`
+        function osc(n, payload) {
+          if (n === 99) {
+            document.getElementById('out').innerHTML = payload;
+            return 'hit';
+          }
+          if (n > 0) return osc(-n - 1, payload);
+          return osc(-n + 1, payload);
+        }
+        osc(1, location.hash);
+      `, { z3: false, budget: { timeoutMs: 12000 } });
+      assertEqual(tOsc.partial, false, 'oscillating numeric recursion must converge FULL');
+      assertEqual(tOsc.taintFlows.length, 1, 'oscillating numeric recursion must reach n === 99 sink');
+    },
+  },
 ];
 
 module.exports = { tests };

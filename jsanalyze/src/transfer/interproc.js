@@ -529,6 +529,7 @@ function createInterproc(deps) {
     };
     let didWidenAny = false;
     let didWidenNonOpaque = false;
+    let widenedScalarSlots = null;
     if (prevRecFrame && prevRecFrame.argVals) {
       const prevArgs = prevRecFrame.argVals;
       const maxLen = Math.max(prevArgs.length, effectiveArgs ? effectiveArgs.length : 0);
@@ -549,6 +550,8 @@ function createInterproc(deps) {
           const wv = widenScalarPair(pa, ca);
           widenedArgs.push(wv);
           didWidenAny = true;
+          if (!widenedScalarSlots) widenedScalarSlots = [];
+          widenedScalarSlots.push({ ai, wv });
           const wvMadeOpaque = !!(wv && (wv.kind === D.V.OPAQUE || wv.kind === D.V.TOP));
           if (ca.kind !== D.V.OPAQUE && ca.kind !== D.V.TOP &&
               !(ca.kind === D.V.CONCRETE && ca.value === undefined && !wvMadeOpaque)) {
@@ -630,6 +633,28 @@ function createInterproc(deps) {
       if (staticUsedParams && ai < staticUsedParams.length && !staticUsedParams[ai]) return true;
       return false;
     };
+    let hasFreshWidenedScalar = false;
+    if (widenedScalarSlots && state && state.callStack) {
+      for (let wi = 0; wi < widenedScalarSlots.length; wi++) {
+        const slot = widenedScalarSlots[wi];
+        if (isArgDeadForRec(slot.ai)) continue;
+        let ancUnion = null;
+        for (let si = 0; si < state.callStack.length; si++) {
+          const af = state.callStack[si];
+          if (!af || af.funcId !== calleeFn.id) continue;
+          const av = (af.argVals && slot.ai < af.argVals.length)
+            ? af.argVals[slot.ai]
+            : D.concrete(undefined, undefined, loc);
+          if (av && av.kind !== D.V.BOTTOM) {
+            ancUnion = ancUnion ? D.join(ancUnion, av, ctx.typeDB) : av;
+          }
+        }
+        if (!ancUnion || !D.leq(slot.wv, ancUnion, ctx.typeDB, null, true)) {
+          hasFreshWidenedScalar = true;
+          break;
+        }
+      }
+    }
 
     // Alpha-canonicalize any live `valId` tokens present in caller arguments,
     // `this`, captures, or modified heap cells to `$v0, $v1, ...` before
@@ -755,7 +780,7 @@ function createInterproc(deps) {
     let isStackCutoff = false;
     if (isRecursive || anyStackSccMembers) {
       ({ activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
-        buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
+        buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, hasFreshWidenedScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
       if (parentCalledMemberKeys && recMemberKey) parentCalledMemberKeys.add(recMemberKey);
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
@@ -1067,7 +1092,7 @@ function createInterproc(deps) {
     const ensureDeferredRecFrame = () => {
       if (!recursionFrame) {
         ({ enclosingSccHead, existingRecRoot, recMemberKey, recursionFrame } = buildRecursionFrame({
-          buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
+          buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, hasFreshWidenedScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
         }));
         if (parentCalledMemberKeys && recMemberKey) parentCalledMemberKeys.add(recMemberKey);
       }

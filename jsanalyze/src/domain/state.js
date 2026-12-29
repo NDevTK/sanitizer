@@ -870,8 +870,9 @@ function callStackContains(state, frame, outFlags) {
     }
   }
   const hasFreshCapScalar = !!frame.hasFreshCapScalar;
+  const hasFreshWidenedScalar = !!frame.hasFreshWidenedScalar;
   const hasFreshThisProgress = !!frame.hasFreshThisProgress;
-  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshThisProgress) {
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -890,7 +891,7 @@ function callStackContains(state, frame, outFlags) {
     (!frame.argObjIds || frame.argObjIds.size === 0));
   const hasCallableToNonCallableDrop = !!(seenSameFn && !ancestorHadNonCallableArg &&
     ancestorHadCallableArg && !frame.argHasCallable);
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
     if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -905,7 +906,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress) {
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -1075,7 +1076,7 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
         if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
         return true;
       }
@@ -1089,12 +1090,14 @@ function callStackContains(state, frame, outFlags) {
           : hasObjToNonObjDrop ? 'objToNonObjDrop'
           : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
           : hasFreshThisProgress ? 'freshThisProgress'
+          : hasFreshWidenedScalar ? 'freshWidenedScalar'
           : 'freshCapScalar';
       }
     }
   } else if (seenSameFn && outFlags && outFlags.recordReason) {
     outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
       : hasFreshCapScalar ? 'freshCapScalar'
+      : hasFreshWidenedScalar ? 'freshWidenedScalar'
       : hasFreshThisProgress ? 'freshThisProgress'
       : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'

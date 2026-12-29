@@ -193,7 +193,7 @@ function computeNonRecArgIntrinsicIds(entryHeap, thisVal, liveArgs, capSlots) {
 }
 
 function buildRecursionFrame(args) {
-  const { buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
+  const { buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, hasFreshWidenedScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
   const recFpParts = precomputedRecFpParts || buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
   const recFp = recFpParts.full;
   const recParamsFp = recFpParts.noCaps;
@@ -1184,6 +1184,7 @@ function buildRecursionFrame(args) {
     capFnIds,
     capScalarMap,
     hasFreshCapScalar,
+    hasFreshWidenedScalar: !!hasFreshWidenedScalar,
     hasFreshThisProgress,
     multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0)),
     thisProgressKey,

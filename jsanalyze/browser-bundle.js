@@ -53440,8 +53440,9 @@ function callStackContains(state, frame, outFlags) {
     }
   }
   const hasFreshCapScalar = !!frame.hasFreshCapScalar;
+  const hasFreshWidenedScalar = !!frame.hasFreshWidenedScalar;
   const hasFreshThisProgress = !!frame.hasFreshThisProgress;
-  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshThisProgress) {
+  if (sameRecFp && !hasFreshIntrinsic && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -53460,7 +53461,7 @@ function callStackContains(state, frame, outFlags) {
     (!frame.argObjIds || frame.argObjIds.size === 0));
   const hasCallableToNonCallableDrop = !!(seenSameFn && !ancestorHadNonCallableArg &&
     ancestorHadCallableArg && !frame.argHasCallable);
-  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+  if (callSiteMatch && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
     if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -53475,7 +53476,7 @@ function callStackContains(state, frame, outFlags) {
       }
     }
   }
-  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress) {
+  if (widenedParamsMatch && !hasFreshCapFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress) {
     if (outFlags) outFlags.usedRecFp = true;
     return true;
   }
@@ -53645,7 +53646,7 @@ function callStackContains(state, frame, outFlags) {
           if (!ancestorArgFnIds || !ancestorArgFnIds.has(id)) { hasFreshArgFn = true; freshArgFnId = id; break; }
         }
       }
-      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
+      if (!hasFreshScalar && !hasFreshCapFn && !hasFreshArgFn && !hasFreshIntrinsic && !hasScalarToArrayNorm && !hasObjToNonObjDrop && !hasCallableToNonCallableDrop && !hasFreshCapScalar && !hasFreshWidenedScalar && !hasFreshThisProgress && !hasFreshFieldTag) {
         if ((sameRecFp || widenedParamsMatch) && outFlags) outFlags.usedRecFp = true;
         return true;
       }
@@ -53659,12 +53660,14 @@ function callStackContains(state, frame, outFlags) {
           : hasObjToNonObjDrop ? 'objToNonObjDrop'
           : hasCallableToNonCallableDrop ? 'callableToNonCallableDrop'
           : hasFreshThisProgress ? 'freshThisProgress'
+          : hasFreshWidenedScalar ? 'freshWidenedScalar'
           : 'freshCapScalar';
       }
     }
   } else if (seenSameFn && outFlags && outFlags.recordReason) {
     outFlags.nonCutoffReason = hasFreshIntrinsic ? ('freshIntrinsic:' + freshIntrinsicId)
       : hasFreshCapScalar ? 'freshCapScalar'
+      : hasFreshWidenedScalar ? 'freshWidenedScalar'
       : hasFreshThisProgress ? 'freshThisProgress'
       : hasFreshFieldTag ? ('freshFieldTag:' + freshFieldTag)
       : hasScalarToArrayNorm ? 'scalarToArrayNorm'
@@ -101921,6 +101924,7 @@ function createInterproc(deps) {
     };
     let didWidenAny = false;
     let didWidenNonOpaque = false;
+    let widenedScalarSlots = null;
     if (prevRecFrame && prevRecFrame.argVals) {
       const prevArgs = prevRecFrame.argVals;
       const maxLen = Math.max(prevArgs.length, effectiveArgs ? effectiveArgs.length : 0);
@@ -101941,6 +101945,8 @@ function createInterproc(deps) {
           const wv = widenScalarPair(pa, ca);
           widenedArgs.push(wv);
           didWidenAny = true;
+          if (!widenedScalarSlots) widenedScalarSlots = [];
+          widenedScalarSlots.push({ ai, wv });
           const wvMadeOpaque = !!(wv && (wv.kind === D.V.OPAQUE || wv.kind === D.V.TOP));
           if (ca.kind !== D.V.OPAQUE && ca.kind !== D.V.TOP &&
               !(ca.kind === D.V.CONCRETE && ca.value === undefined && !wvMadeOpaque)) {
@@ -102022,6 +102028,28 @@ function createInterproc(deps) {
       if (staticUsedParams && ai < staticUsedParams.length && !staticUsedParams[ai]) return true;
       return false;
     };
+    let hasFreshWidenedScalar = false;
+    if (widenedScalarSlots && state && state.callStack) {
+      for (let wi = 0; wi < widenedScalarSlots.length; wi++) {
+        const slot = widenedScalarSlots[wi];
+        if (isArgDeadForRec(slot.ai)) continue;
+        let ancUnion = null;
+        for (let si = 0; si < state.callStack.length; si++) {
+          const af = state.callStack[si];
+          if (!af || af.funcId !== calleeFn.id) continue;
+          const av = (af.argVals && slot.ai < af.argVals.length)
+            ? af.argVals[slot.ai]
+            : D.concrete(undefined, undefined, loc);
+          if (av && av.kind !== D.V.BOTTOM) {
+            ancUnion = ancUnion ? D.join(ancUnion, av, ctx.typeDB) : av;
+          }
+        }
+        if (!ancUnion || !D.leq(slot.wv, ancUnion, ctx.typeDB, null, true)) {
+          hasFreshWidenedScalar = true;
+          break;
+        }
+      }
+    }
 
     // Alpha-canonicalize any live `valId` tokens present in caller arguments,
     // `this`, captures, or modified heap cells to `$v0, $v1, ...` before
@@ -102147,7 +102175,7 @@ function createInterproc(deps) {
     let isStackCutoff = false;
     if (isRecursive || anyStackSccMembers) {
       ({ activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
-        buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
+        buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, hasFreshWidenedScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
       if (parentCalledMemberKeys && recMemberKey) parentCalledMemberKeys.add(recMemberKey);
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
@@ -102459,7 +102487,7 @@ function createInterproc(deps) {
     const ensureDeferredRecFrame = () => {
       if (!recursionFrame) {
         ({ enclosingSccHead, existingRecRoot, recMemberKey, recursionFrame } = buildRecursionFrame({
-          buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
+          buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, hasFreshWidenedScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
         }));
         if (parentCalledMemberKeys && recMemberKey) parentCalledMemberKeys.add(recMemberKey);
       }
@@ -160449,7 +160477,7 @@ function computeNonRecArgIntrinsicIds(entryHeap, thisVal, liveArgs, capSlots) {
 }
 
 function buildRecursionFrame(args) {
-  const { buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
+  const { buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, hasFreshWidenedScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey, precomputedRecFpParts, prevRecFrame, state, staticUsedParams, thisValue } = args;
   const recFpParts = precomputedRecFpParts || buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
   const recFp = recFpParts.full;
   const recParamsFp = recFpParts.noCaps;
@@ -161440,6 +161468,7 @@ function buildRecursionFrame(args) {
     capFnIds,
     capScalarMap,
     hasFreshCapScalar,
+    hasFreshWidenedScalar: !!hasFreshWidenedScalar,
     hasFreshThisProgress,
     multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0)),
     thisProgressKey,
