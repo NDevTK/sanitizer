@@ -1295,6 +1295,33 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     if (acc) return acc;
   }
+  // Distribute `+` pointwise when one side is a small finite primitive OneOf
+  // (e.g. `(location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host`)
+  // and the other side is non-concrete, preserving exact per-variant prefixes
+  // and SMT formulas instead of collapsing to an over-broad common affix.
+  if (op === '+' && plusIsString && a && b &&
+      ((a.kind === D.V.ONE_OF && b.kind !== D.V.CONCRETE) ||
+       (b.kind === D.V.ONE_OF && a.kind !== D.V.CONCRETE))) {
+    const one = a.kind === D.V.ONE_OF ? a : b;
+    const other = a.kind === D.V.ONE_OF ? b : a;
+    const isLeftOne = a.kind === D.V.ONE_OF;
+    const otherVars = D.disjunctVariants(other);
+    if (Array.isArray(one.values) && one.values.length >= 2 && one.values.length <= 4 &&
+        otherVars.length > 0 && one.values.length * otherVars.length <= 8 &&
+        one.values.every(ov => typeof ov === 'string' || typeof ov === 'number' || typeof ov === 'boolean')) {
+      let acc = null;
+      for (let oi = 0; oi < one.values.length; oi++) {
+        const ov = one.values[oi];
+        let cv = D.concrete(ov, typeof ov, loc, one.labels);
+        if (one.assumptionIds && one.assumptionIds.length > 0) {
+          cv = D.withAssumptionIds(cv, one.assumptionIds);
+        }
+        const part = isLeftOne ? computeBinOp('+', cv, other, loc, db, ctx) : computeBinOp('+', other, cv, loc, db, ctx);
+        acc = acc ? D.join(acc, part) : part;
+      }
+      if (acc) return acc;
+    }
+  }
   // Helper: preserve static string prefix/suffix when concatenating a
   // concrete string (or existing strPattern) with an Opaque value so
   // URL-origin extraction (csp-derive) and URL patterns (fetch-trace)
@@ -1488,6 +1515,58 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (firstLcsuf) return [firstLcsuf];
       return null;
     };
+    const minAffixLen = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vars = D.disjunctVariants(v);
+      if (vars.length === 0) return null;
+      let minLen = Number.POSITIVE_INFINITY;
+      for (let vi = 0; vi < vars.length; vi++) {
+        const vv = vars[vi];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        const ps = primStr(vv);
+        if (ps !== null) {
+          if (ps.length < minLen) minLen = ps.length;
+        } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          for (let oi = 0; oi < vv.values.length; oi++) {
+            const ov = vv.values[oi];
+            if (typeof ov !== 'string' && typeof ov !== 'number' && typeof ov !== 'boolean') return null;
+            const len = String(ov).length;
+            if (len < minLen) minLen = len;
+          }
+        } else {
+          const sp = vv && (vv.strPattern || (vv.kind === D.V.STR_PATTERN ? vv.pattern : null));
+          if (sp && Array.isArray(sp.exactParts)) {
+            let sum = 0;
+            for (let pi = 0; pi < sp.exactParts.length; pi++) {
+              if (typeof sp.exactParts[pi] === 'string') sum += sp.exactParts[pi].length;
+            }
+            if (sum < minLen) minLen = sum;
+          } else if (sp && (sp.exactWrap || (sp.contains && sp.contains.length > 0))) {
+            let sum = (sp.prefix ? sp.prefix.length : 0) + (sp.suffix ? sp.suffix.length : 0);
+            if (sum < minLen) minLen = sum;
+          } else {
+            return null;
+          }
+        }
+      }
+      return Number.isFinite(minLen) ? minLen : null;
+    };
+    const trimOverlapSuffix = (v, vPre, vSuf) => {
+      if (!vSuf || !vPre) return vSuf;
+      const mLen = minAffixLen(v);
+      if (mLen === null) return '';
+      const avail = mLen - vPre.length;
+      if (avail <= 0) return '';
+      return avail >= vSuf.length ? vSuf : vSuf.slice(vSuf.length - avail);
+    };
+    const trimOverlapPrefix = (v, vPre, vSuf) => {
+      if (!vPre || !vSuf) return vPre;
+      const mLen = minAffixLen(v);
+      if (mLen === null) return '';
+      const avail = mLen - vSuf.length;
+      if (avail <= 0) return '';
+      return avail >= vPre.length ? vPre : vPre.slice(0, avail);
+    };
     const aConc = primStr(a);
     const bConc = primStr(b);
     const aPre = commonAffix(a, true);
@@ -1504,7 +1583,9 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     } else if (bConc !== null) {
       contains = aCont ? Object.freeze(aCont.slice()) : null;
     } else {
-      const mid = aSuf + bPre;
+      const aSufMid = trimOverlapSuffix(a, aPre, aSuf);
+      const bPreMid = trimOverlapPrefix(b, bPre, bSuf);
+      const mid = aSufMid + bPreMid;
       if (aCont || mid || bCont) {
         const merged = [];
         const seen = new Set();

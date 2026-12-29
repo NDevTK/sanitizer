@@ -1293,14 +1293,28 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
 //     (WITHOUT `U_ASCII`, and ONLY when `u` was not mutated after construction).
 //
 // A scheme check never establishes an origin fact.
-function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProven) {
+function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProven, litOrigin) {
   const uVal = D.getReg(state, uReg);
   if (!uVal || uVal.typeName !== 'URL') return state;
-  const hrefFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'O' : 'S'), TF.U_ASCII]);
-  const rawFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'Wo' : 'W')]);
+  const isSameOrigin = !!(originProven && !litOrigin);
+  const hrefTokens = [TF.U_PREFIX + (originProven ? 'O' : 'S'), TF.U_ASCII];
+  const rawTokens = [TF.U_PREFIX + (originProven ? 'Wo' : 'W')];
+  if (isSameOrigin) {
+    hrefTokens.push('U:same-origin');
+    rawTokens.push('U:same-origin');
+  }
+  const hrefFacts = TF.closeAtom(hrefTokens);
+  const rawFacts = TF.closeAtom(rawTokens);
+  const sameOriginOnly = isSameOrigin ? D.freezeSet(['U:same-origin']) : null;
   const addFacts = (val, facts) => {
-    if (!val || !val.labels || val.labels.size === 0) return val;
-    return D.withSanitizedFor(val, TF.unionFacts(facts, val.sanitizedFor));
+    if (!val) return val;
+    if (val.labels && val.labels.size > 0) {
+      return D.withSanitizedFor(val, TF.unionFacts(facts, val.sanitizedFor));
+    }
+    if (sameOriginOnly && val.kind === D.V.OPAQUE) {
+      return D.withSanitizedFor(val, TF.unionFacts(sameOriginOnly, val.sanitizedFor));
+    }
+    return val;
   };
   let urlMutated = false;
   if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
@@ -1308,8 +1322,16 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProve
     if (cell && cell.fields) {
       if (D.cellMeta(cell, 'urlMutated')) urlMutated = true;
       const nf = Object.assign(Object.create(null), cell.fields);
-      if (nf.href) nf.href = addFacts(nf.href, hrefFacts);
+      if (nf.href) {
+        nf.href = addFacts(nf.href, hrefFacts);
+        if (litOrigin && nf.href.kind === D.V.OPAQUE && !(nf.href.strPattern && nf.href.strPattern.prefix)) {
+          nf.href = Object.freeze(Object.assign({}, nf.href, {
+            strPattern: Object.freeze({ prefix: litOrigin + '/', suffix: '' }),
+          }));
+        }
+      }
       if (litProtocol) nf.protocol = D.concrete(litProtocol, 'string', cell.origin);
+      if (litOrigin) nf.origin = D.concrete(litOrigin, 'string', cell.origin);
       const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
       state = D.withHeap(state, D.overlaySet(state.heap, uVal.objId, nextCell));
     }

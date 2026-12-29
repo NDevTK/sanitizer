@@ -868,6 +868,27 @@ function projectValue(v, inlineOrigin) {
   return memo.has(v) ? memo.get(v) : v;
 }
 
+// Returns true when every non-bottom variant of `v` carries a taint-facts
+// proof that the URL resolves to the document's own origin (`U:same-origin`,
+// established by `u.origin === location.origin`).
+function isSameOriginProven(v) {
+  if (!v || typeof v !== 'object') return false;
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  let sawAny = false;
+  for (let i = 0; i < vs.length; i++) {
+    const u = vs[i];
+    if (!u || u.kind === KINDS.BOTTOM) continue;
+    sawAny = true;
+    const sf = u.sanitizedFor;
+    const has = sf instanceof Set
+      ? sf.has('U:same-origin')
+      : (Array.isArray(sf) && sf.indexOf('U:same-origin') >= 0);
+    if (!has) return false;
+  }
+  return sawAny;
+}
+
 module.exports = Object.freeze({
   KINDS,
   INTERNAL_VALUE_KEYS: PUBLIC_INTERNAL_VALUE_KEYS,
@@ -883,6 +904,7 @@ module.exports = Object.freeze({
   hasType,
   formulaExpr,
   concatPattern,
+  isSameOriginProven,
   hasSafeCssHoles,
   hasNoCssResources,
   entries,

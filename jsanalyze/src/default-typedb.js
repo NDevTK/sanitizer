@@ -146,8 +146,17 @@ const BROWSER_PATCH = {
       sourceScope: 'call',
       props: {
         result:       { source: 'file',    delivery: 'file-drop'        },
+        readyState:   { readType: 'Number'                              },
+        error:        { readType: 'DOMException', nullable: true        },
         response:     { source: 'network', delivery: 'network-response' },
         responseText: { source: 'network', delivery: 'network-response' },
+      },
+      methods: {
+        readAsDataURL:      { args: [{}] },
+        readAsText:         { args: [{}, {}] },
+        readAsArrayBuffer:  { args: [{}] },
+        readAsBinaryString: { args: [{}] },
+        abort:              {},
       },
     },
     ProgressEvent: {

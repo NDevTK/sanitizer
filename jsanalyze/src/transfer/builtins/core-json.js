@@ -628,6 +628,235 @@ function createCoreJson(deps, hooks) {
     return out.join('');
   }
 
+  // Per ECMA-262 §25.5.2.1 (SerializeJSONProperty), an object property is
+  // guaranteed not to be omitted iff every variant is a JSON-serializable
+  // primitive (string/number/boolean/null) or a plain non-callable Object/Array.
+  function isDefinitelyJsonPresent(state, rawVal) {
+    const v = unwrapPromiseValue(rawVal);
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vars = D.disjunctVariants(v);
+    if (vars.length === 0) return false;
+    for (let i = 0; i < vars.length; i++) {
+      const vv = vars[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE) {
+        if (typeof vv.value === 'string' || typeof vv.value === 'number' ||
+            typeof vv.value === 'boolean' || vv.value === null) continue;
+        return false;
+      }
+      if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) continue;
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+        let allOk = true;
+        for (let oi = 0; oi < vv.values.length; oi++) {
+          const ov = vv.values[oi];
+          if (!(typeof ov === 'string' || typeof ov === 'number' || typeof ov === 'boolean' || ov === null)) {
+            allOk = false;
+            break;
+          }
+        }
+        if (allOk) continue;
+        return false;
+      }
+      if (vv.kind === D.V.OPAQUE) {
+        if (vv.typeName === 'String' || vv.typeName === 'Number' || vv.typeName === 'Boolean') continue;
+        return false;
+      }
+      if (vv.kind === D.V.OBJECT && vv.objId) {
+        const c = D.overlayGet(state.heap, vv.objId);
+        if (c && (c.kind === 'Object' || c.kind === 'object' || isArrayCell(vv, c))) continue;
+        return false;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function isDefinitelyJsonString(rawVal) {
+    const v = unwrapPromiseValue(rawVal);
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vars = D.disjunctVariants(v);
+    if (vars.length === 0) return false;
+    for (let i = 0; i < vars.length; i++) {
+      const vv = vars[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+      if (vv.kind === D.V.STR_PATTERN) continue;
+      if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+          vv.values.every(ov => typeof ov === 'string')) continue;
+      return false;
+    }
+    return true;
+  }
+
+  // Strictly iterative pattern serializer for `JSON.stringify(obj)` when one
+  // or more nested fields are dynamic/tainted. Emits a sound `strPattern`
+  // (`{ prefix, suffix, contains?, exactParts }`) preserving concrete keys,
+  // quotes around known String slots, and constant sibling fields.
+  function serializePatternHeapJson(state, rootVal, propWhitelist, ctx, loc) {
+    const parts = [];
+    const pushLit = (s) => {
+      if (!s) return;
+      if (parts.length > 0 && typeof parts[parts.length - 1] === 'string') {
+        parts[parts.length - 1] += s;
+      } else {
+        parts.push(s);
+      }
+    };
+    const pushHole = () => {
+      if (parts.length === 0 || parts[parts.length - 1] !== null) {
+        parts.push(null);
+      }
+    };
+    const active = new Set();
+    let visited = 0;
+    const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
+    while (stack.length > 0) {
+      const item = stack.pop();
+      if (item.kind === 'emit') { pushLit(item.text); continue; }
+      if (item.kind === 'hole') { pushHole(); continue; }
+      if (item.kind === 'leave') { active.delete(item.objId); pushLit(item.text); continue; }
+      visited++;
+      if (visited > BOUNDS.CONCRETE_JSON_NODES_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_NODES_LIMIT',
+          'JSON.stringify pattern fold exceeded CONCRETE_JSON_NODES_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_NODES_LIMIT + ') — falling back to plain opaque String',
+          loc
+        );
+        return null;
+      }
+      if (item.depth > BOUNDS.CONCRETE_JSON_DEPTH_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_DEPTH_LIMIT',
+          'JSON.stringify pattern fold exceeded CONCRETE_JSON_DEPTH_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_DEPTH_LIMIT + ') — falling back to plain opaque String',
+          loc
+        );
+        return null;
+      }
+      const v = unwrapPromiseValue(item.val);
+      if (!v || v.kind === D.V.BOTTOM) { pushHole(); continue; }
+      if (v.kind === D.V.CONCRETE) {
+        if (v.value === undefined) { pushLit('null'); continue; }
+        if (typeof v.value === 'string' || typeof v.value === 'number' ||
+            typeof v.value === 'boolean' || v.value === null) {
+          pushLit(JSON.stringify(v.value));
+          continue;
+        }
+        return null;
+      }
+      if (v.kind !== D.V.OBJECT || !v.objId) {
+        if (isDefinitelyJsonString(v)) {
+          pushLit('"');
+          pushHole();
+          pushLit('"');
+        } else {
+          pushHole();
+        }
+        continue;
+      }
+      if (active.has(v.objId)) return null;
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (!cell || !cell.fields) { pushHole(); continue; }
+      if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') ||
+          D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'widened') ||
+          D.cellMeta(cell, 'urlParamsBacked')) {
+        if (item.depth === 0) return null;
+        pushHole();
+        continue;
+      }
+      if (isArrayCell(v, cell)) {
+        const info = inspectArrayCell(cell);
+        if (info.exactLen === null || info.numKeys.length !== info.exactLen) {
+          pushLit('[');
+          pushHole();
+          pushLit(']');
+          continue;
+        }
+        active.add(v.objId);
+        pushLit('[');
+        stack.push({ kind: 'leave', objId: v.objId, text: ']' });
+        for (let i = info.exactLen - 1; i >= 0; i--) {
+          const ev = info.fields[String(i)];
+          stack.push({ kind: 'val', val: ev || D.concrete(null, 'null', null), depth: item.depth + 1 });
+          if (i > 0) stack.push({ kind: 'emit', text: ',' });
+        }
+        continue;
+      }
+      if (cell.kind !== 'Object' && cell.kind !== 'object') { pushHole(); continue; }
+      if (cell.getters) {
+        let hasGetter = false;
+        for (const _ in cell.getters) { hasGetter = true; break; }
+        if (hasGetter) { if (item.depth === 0) return null; pushHole(); continue; }
+      }
+      if (cell.setters && !propWhitelist) {
+        let hasSetter = false;
+        for (const _ in cell.setters) { hasSetter = true; break; }
+        if (hasSetter) { if (item.depth === 0) return null; pushHole(); continue; }
+      }
+      const entries = [];
+      if (propWhitelist) {
+        for (const k of propWhitelist) {
+          if (!hasOwn(cell.fields, k)) {
+            if (cell.proto || (Array.isArray(cell.protos) && cell.protos.length > 0)) {
+              if (item.depth === 0) return null;
+              entries.push({ k: null, fv: null, def: false });
+            }
+            continue;
+          }
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (fv && fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          const maybeAbs = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k));
+          const def = !maybeAbs && isDefinitelyJsonPresent(state, fv);
+          entries.push({ k, fv, def });
+        }
+      } else {
+        for (const k in cell.fields) {
+          if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (fv && fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          const maybeAbs = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k));
+          const def = !maybeAbs && isDefinitelyJsonPresent(state, fv);
+          entries.push({ k, fv, def });
+        }
+      }
+      active.add(v.objId);
+      pushLit('{');
+      stack.push({ kind: 'leave', objId: v.objId, text: '}' });
+      const ops = [];
+      let prevDef = false;
+      for (let i = 0; i < entries.length; i++) {
+        const ent = entries[i];
+        if (ent.def) {
+          if (prevDef) ops.push({ kind: 'emit', text: ',' });
+          ops.push({ kind: 'emit', text: JSON.stringify(ent.k) + ':' });
+          ops.push({ kind: 'val', val: ent.fv, depth: item.depth + 1 });
+          prevDef = true;
+        } else {
+          ops.push({ kind: 'hole' });
+        }
+      }
+      for (let i = ops.length - 1; i >= 0; i--) stack.push(ops[i]);
+    }
+    let hasHole = false;
+    let hasLit = false;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === null) hasHole = true;
+      else if (typeof parts[i] === 'string' && parts[i].length > 0) hasLit = true;
+    }
+    if (!hasHole || !hasLit) return null;
+    const prefix = typeof parts[0] === 'string' ? parts[0] : '';
+    const suffix = (parts.length > 1 && typeof parts[parts.length - 1] === 'string') ? parts[parts.length - 1] : '';
+    const mid = [];
+    for (let i = 1; i < parts.length - 1; i++) {
+      if (typeof parts[i] === 'string' && parts[i].length > 0) mid.push(parts[i]);
+    }
+    const pat = { prefix, suffix, exactParts: Object.freeze(parts) };
+    if (mid.length > 0) pat.contains = Object.freeze(mid);
+    return Object.freeze(pat);
+  }
+
   // Strictly iterative materialization of a parsed concrete JSON value into
   // abstract Values and heap cells, preserving taint labels & assumptionIds.
   function materializeJsonValue(ctx, state, instr, root, labels, assumptionIds, loc) {
@@ -778,6 +1007,10 @@ function createCoreJson(deps, hooks) {
       // decoder solver uses a lightweight exact regex automaton (zero nested
       // `str.replace_all` overhead in Z3).
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
+        const jsonPat = serializePatternHeapJson(state, arg, propWhitelist, ctx, loc);
+        if (jsonPat) out = Object.freeze(Object.assign({}, out, { strPattern: jsonPat }));
+      }
       if ((!hasCustomReplacer || propWhitelist !== null) && arg && isStringLikeValue(arg)) {
         const argF = formulaForValue(ctx, arg, loc);
         if (argF && argF.stringResult) {

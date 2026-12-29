@@ -532,6 +532,27 @@ const NODE_PATCH = {
         close:  { callbackArgs: [0], returnType: 'NodeHttpServer' },
       },
     },
+    NodeClientRequest: {
+      extends: 'NodeWritableStream',
+      methods: {
+        write: {
+          args: [{}],
+          returnType: 'Boolean',
+          effect: { kind: 'network-request', transport: 'NodeClientRequest', reqOp: 'write' },
+        },
+        end: {
+          args: [{}],
+          returnType: 'NodeClientRequest',
+          effect: { kind: 'network-request', transport: 'NodeClientRequest', reqOp: 'end' },
+        },
+        setHeader: {
+          args: [{}, {}],
+          effect: { kind: 'network-request', transport: 'NodeClientRequest', reqOp: 'setHeader' },
+        },
+        abort:   {},
+        destroy: {},
+      },
+    },
     NodeHttp: {
       methods: {
         createServer: {
@@ -543,14 +564,14 @@ const NODE_PATCH = {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'http.request', urlArg: 0, initArg: 1 },
         },
         get: {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'http.get', urlArg: 0, initArg: 1 },
         },
       },
@@ -566,14 +587,14 @@ const NODE_PATCH = {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'https.request', urlArg: 0, initArg: 1 },
         },
         get: {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'https.get', urlArg: 0, initArg: 1 },
         },
       },

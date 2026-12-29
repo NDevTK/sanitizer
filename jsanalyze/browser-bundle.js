@@ -4354,8 +4354,17 @@ const BROWSER_PATCH = {
       sourceScope: 'call',
       props: {
         result:       { source: 'file',    delivery: 'file-drop'        },
+        readyState:   { readType: 'Number'                              },
+        error:        { readType: 'DOMException', nullable: true        },
         response:     { source: 'network', delivery: 'network-response' },
         responseText: { source: 'network', delivery: 'network-response' },
+      },
+      methods: {
+        readAsDataURL:      { args: [{}] },
+        readAsText:         { args: [{}, {}] },
+        readAsArrayBuffer:  { args: [{}] },
+        readAsBinaryString: { args: [{}] },
+        abort:              {},
       },
     },
     ProgressEvent: {
@@ -16227,6 +16236,27 @@ const NODE_PATCH = {
         close:  { callbackArgs: [0], returnType: 'NodeHttpServer' },
       },
     },
+    NodeClientRequest: {
+      extends: 'NodeWritableStream',
+      methods: {
+        write: {
+          args: [{}],
+          returnType: 'Boolean',
+          effect: { kind: 'network-request', transport: 'NodeClientRequest', reqOp: 'write' },
+        },
+        end: {
+          args: [{}],
+          returnType: 'NodeClientRequest',
+          effect: { kind: 'network-request', transport: 'NodeClientRequest', reqOp: 'end' },
+        },
+        setHeader: {
+          args: [{}, {}],
+          effect: { kind: 'network-request', transport: 'NodeClientRequest', reqOp: 'setHeader' },
+        },
+        abort:   {},
+        destroy: {},
+      },
+    },
     NodeHttp: {
       methods: {
         createServer: {
@@ -16238,14 +16268,14 @@ const NODE_PATCH = {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'http.request', urlArg: 0, initArg: 1 },
         },
         get: {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'http.get', urlArg: 0, initArg: 1 },
         },
       },
@@ -16261,14 +16291,14 @@ const NODE_PATCH = {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'https.request', urlArg: 0, initArg: 1 },
         },
         get: {
           args: [{ sink: 'url', severity: 'high' }],
           callbackArgs: [1, 2],
           callbackParamTypes: ['NodeIncomingMessage'],
-          returnType: 'NodeWritableStream',
+          returnType: 'NodeClientRequest',
           effect: { kind: 'network-request', transport: 'https.get', urlArg: 0, initArg: 1 },
         },
       },
@@ -29211,6 +29241,27 @@ function projectValue(v, inlineOrigin) {
   return memo.has(v) ? memo.get(v) : v;
 }
 
+// Returns true when every non-bottom variant of `v` carries a taint-facts
+// proof that the URL resolves to the document's own origin (`U:same-origin`,
+// established by `u.origin === location.origin`).
+function isSameOriginProven(v) {
+  if (!v || typeof v !== 'object') return false;
+  const vs = variants(v);
+  if (vs.length === 0) return false;
+  let sawAny = false;
+  for (let i = 0; i < vs.length; i++) {
+    const u = vs[i];
+    if (!u || u.kind === KINDS.BOTTOM) continue;
+    sawAny = true;
+    const sf = u.sanitizedFor;
+    const has = sf instanceof Set
+      ? sf.has('U:same-origin')
+      : (Array.isArray(sf) && sf.indexOf('U:same-origin') >= 0);
+    if (!has) return false;
+  }
+  return sawAny;
+}
+
 module.exports = Object.freeze({
   KINDS,
   INTERNAL_VALUE_KEYS: PUBLIC_INTERNAL_VALUE_KEYS,
@@ -29226,6 +29277,7 @@ module.exports = Object.freeze({
   hasType,
   formulaExpr,
   concatPattern,
+  isSameOriginProven,
   hasSafeCssHoles,
   hasNoCssResources,
   entries,
@@ -90035,11 +90087,11 @@ const BINARY_CELL_KINDS = D.freezeSet([
 
 const WEB_INSTANCE_KINDS = D.freezeSet([
   'Proxy', 'URL', 'URLSearchParams', 'Headers', 'FormData',
-  'Request', 'Response', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
+  'Request', 'Response', 'FileReader', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
 ]);
 
 const WEB_INSTANCE_TYPES = D.freezeSet([
-  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData', 'HTMLCanvasElement',
+  'Request', 'Response', 'FileReader', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData', 'HTMLCanvasElement',
 ]);
 
 const ARRAY_ITER_METHODS = D.freezeSet([
@@ -96538,6 +96590,139 @@ function createConstructWeb(deps) {
     inspectArrayCell, siteObjId, writeHeapCell, materializeCustomIterable,
   } = deps;
 
+  async function constructLiveHeaders(ctx, state, instr, initArg, tag, taintRoots, loc) {
+    const hId = siteObjId(ctx, state, instr, tag);
+    const hEntries = Object.create(null);
+    const lowerToSlot = Object.create(null);
+    const hMeta = Object.create(null);
+    const hMaybeAbsent = new Set();
+    let initTainted = false;
+    const initVars = (initArg && initArg.kind !== D.V.BOTTOM &&
+        !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null)))
+      ? D.disjunctVariants(initArg) : [];
+    const multiInit = initVars.length > 1;
+    const addHeaderEntry = (rawKey, vVal, isMaybeAbsent) => {
+      const lk = rawKey.toLowerCase();
+      const existingSlot = lowerToSlot[lk] || null;
+      const slot = existingSlot || rawKey;
+      if (!existingSlot) lowerToSlot[lk] = slot;
+      if (existingSlot && hEntries[existingSlot]) {
+        const prev = hEntries[existingSlot];
+        if (!multiInit && !isMaybeAbsent && !hMaybeAbsent.has(existingSlot) &&
+            prev.kind === D.V.CONCRETE && typeof prev.value === 'string' &&
+            vVal && vVal.kind === D.V.CONCRETE && typeof vVal.value === 'string') {
+          hEntries[existingSlot] = D.concrete(prev.value + ', ' + vVal.value, 'string', loc,
+            mergeLabelSets(prev.labels, vVal.labels));
+        } else {
+          hEntries[existingSlot] = D.join(prev, vVal);
+        }
+      } else {
+        hEntries[slot] = vVal;
+        if (multiInit || isMaybeAbsent) hMaybeAbsent.add(slot);
+      }
+    };
+    const addPairItem = async (entry) => {
+      if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
+      const ec = D.overlayGet(state.heap, entry.objId);
+      let kVal = null;
+      let vVal = null;
+      if (ec && ec.kind === 'Proxy') {
+        const pm = await materializeCustomIterable(ctx, state, instr, entry, false, loc);
+        if (pm) {
+          state = pm.state;
+          if (pm.exact && pm.items.length >= 2) { kVal = pm.items[0]; vVal = pm.items[1]; }
+          else if (pm.items.length > 0) { vVal = pm.items[0]; }
+        }
+      } else if (ec && ec.fields) {
+        kVal = ec.fields['0'];
+        vVal = ec.fields['1'];
+      }
+      vVal = vVal || D.concrete('', 'string', loc);
+      if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+        addHeaderEntry(String(kVal.value), vVal, false);
+      } else {
+        hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
+        if (kVal) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, kVal) : kVal;
+      }
+    };
+    for (const iv of initVars) {
+      if (!iv || iv.kind === D.V.BOTTOM ||
+          (iv.kind === D.V.CONCRETE && (iv.value === undefined || iv.value === null))) {
+        continue;
+      }
+      if (iv.kind === D.V.OBJECT && iv.objId) {
+        const ic = D.overlayGet(state.heap, iv.objId);
+        if (ic && ic.kind === 'Headers') {
+          if (D.cellMeta(ic, 'tainted')) initTainted = true;
+          const icAny = D.cellMeta(ic, 'any');
+          if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+          const icKeys = D.cellMeta(ic, 'keys');
+          if (icKeys) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, icKeys) : icKeys;
+          if (ic.entries) {
+            for (const k in ic.entries) {
+              const ma = !!(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k));
+              addHeaderEntry(k, ic.entries[k], ma);
+            }
+          }
+        } else if (ic && isArrayCell(iv, ic) && ic.fields) {
+          const icAny = D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource');
+          if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+          for (const idx in ic.fields) {
+            if (!/^\d+$/.test(idx)) continue;
+            await addPairItem(ic.fields[idx]);
+          }
+        } else {
+          const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
+          if (cust) {
+            state = cust.state;
+            for (let ci = 0; ci < cust.items.length; ci++) {
+              await addPairItem(cust.items[ci]);
+            }
+          } else if (ic && ic.fields) {
+            const icAny = D.cellMeta(ic, 'any');
+            const icOpaque = D.cellMeta(ic, 'opaqueSource');
+            const icComputed = D.cellMeta(ic, 'computedWrite');
+            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+            if (icOpaque) hMeta.any = hMeta.any ? D.join(hMeta.any, icOpaque) : icOpaque;
+            if (icComputed) hMeta.any = hMeta.any ? D.join(hMeta.any, icComputed) : icComputed;
+            if (D.cellMeta(ic, 'widened') && !hMeta.any) {
+              hMeta.any = D.opaque([], 'String', loc);
+            }
+            for (const k in ic.fields) {
+              if (ic.nonEnum && ic.nonEnum.has(k)) continue;
+              const ma = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
+              addHeaderEntry(k, ic.fields[k], ma);
+            }
+          } else {
+            initTainted = true;
+          }
+        }
+      } else {
+        initTainted = true;
+      }
+    }
+    if (initTainted) {
+      hMeta.tainted = D.concrete(true, 'boolean', loc);
+    }
+    const hCellObj = {
+      kind: 'Headers',
+      fields: Object.freeze(Object.create(null)),
+      typeName: 'Headers',
+      origin: loc,
+    };
+    if (Object.keys(hEntries).length > 0) hCellObj.entries = Object.freeze(hEntries);
+    if (Object.keys(hMeta).length > 0) hCellObj.meta = Object.freeze(hMeta);
+    if (hMaybeAbsent.size > 0) hCellObj.maybeAbsentEntries = D.freezeSet(hMaybeAbsent);
+    state = writeHeapCell(state, hId, Object.freeze(hCellObj));
+    let hRef = D.objectRef(hId, 'Headers', loc);
+    const reached = taintRoots && taintRoots.length > 0 ? collectReachableHeapTaint(state, taintRoots) : null;
+    if (reached && reached.labels.size > 0) {
+      hRef = D.withLabels(hRef, reached.labels);
+      if (reached.chainIds.length > 0) hRef = D.withAssumptionIds(hRef, reached.chainIds);
+    }
+    return { state, value: hRef };
+  }
+
   async function constructWebBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
     // Builtin `new Blob(parts, options?)` / `new File(parts, name, options?)` —
     // track MIME type and concatenated content formula so `URL.createObjectURL(blob)`
@@ -96720,7 +96905,7 @@ function createConstructWeb(deps) {
       }
       reqFields.url = baseUrl || D.opaque([], 'String', loc);
       reqFields.method = baseMethod || D.concrete('GET', 'string', loc);
-      if (baseHeaders) reqFields.headers = baseHeaders;
+      let rawReqHeaders = baseHeaders || null;
       if (baseBody) reqFields.body = baseBody;
       const isDefVal = (v) => !!(v && v.kind !== D.V.BOTTOM &&
         !(v.kind === D.V.CONCRETE && v.value === undefined));
@@ -96748,9 +96933,14 @@ function createConstructWeb(deps) {
           }
         }
         if (initMethod) reqFields.method = initMethod;
-        if (initHeaders) reqFields.headers = initHeaders;
+        if (initHeaders) rawReqHeaders = initHeaders;
         if (initBody) reqFields.body = initBody;
       }
+      const reqHdrRes = await constructLiveHeaders(
+        ctx, state, instr, rawReqHeaders, 'reqh', rawReqHeaders ? [rawReqHeaders] : [], loc
+      );
+      state = reqHdrRes.state;
+      reqFields.headers = reqHdrRes.value;
       const reqCell = Object.freeze({
         kind: 'Request',
         fields: Object.freeze(reqFields),
@@ -96802,7 +96992,11 @@ function createConstructWeb(deps) {
       }
       resFields.status = statusVal || D.concrete(200, 'number', loc);
       resFields.statusText = statusTextVal || D.concrete('', 'string', loc);
-      if (headersVal) resFields.headers = headersVal;
+      const resHdrRes = await constructLiveHeaders(
+        ctx, state, instr, headersVal, 'resh', headersVal ? [headersVal] : [], loc
+      );
+      state = resHdrRes.state;
+      resFields.headers = resHdrRes.value;
       resFields.ok = (resFields.status.kind === D.V.CONCRETE && typeof resFields.status.value === 'number')
         ? D.withFormula(D.concrete(resFields.status.value >= 200 && resFields.status.value < 300, 'boolean', loc),
             SMT.mkConst(resFields.status.value >= 200 && resFields.status.value < 300))
@@ -96822,6 +97016,25 @@ function createConstructWeb(deps) {
         if (reached.chainIds.length > 0) resRef = D.withAssumptionIds(resRef, reached.chainIds);
       }
       return { state, value: resRef };
+    }
+
+    // Builtin `new FileReader()` — live FileReader cell tracking W3C File API
+    // `readyState` (`0` EMPTY -> `2` DONE on `readAs*`), `error`, and `result`.
+    // Leave `fields.result` unset until a `readAs*` call writes it so direct
+    // `.result` reads on an un-triggered reader still fall through to TypeDB
+    // `FileReader.props.result` (`source: 'file'`).
+    if (ctorValue && (ctorValue.typeName === 'GlobalFileReaderCtor' || ctorValue.globalName === 'FileReader')) {
+      const frId = siteObjId(ctx, state, instr, 'nfr');
+      const frFields = Object.create(null);
+      frFields.readyState = D.concrete(0, 'number', loc);
+      frFields.error = D.concrete(null, 'null', loc);
+      state = writeHeapCell(state, frId, Object.freeze({
+        kind: 'FileReader',
+        fields: Object.freeze(frFields),
+        typeName: 'FileReader',
+        origin: loc,
+      }));
+      return { state, value: D.objectRef(frId, 'FileReader', loc) };
     }
 
     // Builtin `new AbortController()` — live AbortController paired with its
@@ -96892,136 +97105,7 @@ function createConstructWeb(deps) {
     // Builtin `new Headers(init?)` — live case-insensitive header store.
     if (ctorValue && (ctorValue.typeName === 'GlobalHeadersCtor' || ctorValue.globalName === 'Headers')) {
       const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
-      const hId = siteObjId(ctx, state, instr, 'nhdr');
-      const hEntries = Object.create(null);
-      const lowerToSlot = Object.create(null);
-      const hMeta = Object.create(null);
-      const hMaybeAbsent = new Set();
-      let initTainted = false;
-      const initVars = (initArg && initArg.kind !== D.V.BOTTOM &&
-          !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null)))
-        ? D.disjunctVariants(initArg) : [];
-      const multiInit = initVars.length > 1;
-      const addHeaderEntry = (rawKey, vVal, isMaybeAbsent) => {
-        const lk = rawKey.toLowerCase();
-        const existingSlot = lowerToSlot[lk] || null;
-        const slot = existingSlot || rawKey;
-        if (!existingSlot) lowerToSlot[lk] = slot;
-        if (existingSlot && hEntries[existingSlot]) {
-          const prev = hEntries[existingSlot];
-          if (!multiInit && !isMaybeAbsent && !hMaybeAbsent.has(existingSlot) &&
-              prev.kind === D.V.CONCRETE && typeof prev.value === 'string' &&
-              vVal && vVal.kind === D.V.CONCRETE && typeof vVal.value === 'string') {
-            hEntries[existingSlot] = D.concrete(prev.value + ', ' + vVal.value, 'string', loc,
-              mergeLabelSets(prev.labels, vVal.labels));
-          } else {
-            hEntries[existingSlot] = D.join(prev, vVal);
-          }
-        } else {
-          hEntries[slot] = vVal;
-          if (multiInit || isMaybeAbsent) hMaybeAbsent.add(slot);
-        }
-      };
-      const addPairItem = async (entry) => {
-        if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
-        const ec = D.overlayGet(state.heap, entry.objId);
-        let kVal = null;
-        let vVal = null;
-        if (ec && ec.kind === 'Proxy') {
-          const pm = await materializeCustomIterable(ctx, state, instr, entry, false, loc);
-          if (pm) {
-            state = pm.state;
-            if (pm.exact && pm.items.length >= 2) { kVal = pm.items[0]; vVal = pm.items[1]; }
-            else if (pm.items.length > 0) { vVal = pm.items[0]; }
-          }
-        } else if (ec && ec.fields) {
-          kVal = ec.fields['0'];
-          vVal = ec.fields['1'];
-        }
-        vVal = vVal || D.concrete('', 'string', loc);
-        if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
-          addHeaderEntry(String(kVal.value), vVal, false);
-        } else {
-          hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
-          if (kVal) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, kVal) : kVal;
-        }
-      };
-      for (const iv of initVars) {
-        if (!iv || iv.kind === D.V.BOTTOM ||
-            (iv.kind === D.V.CONCRETE && (iv.value === undefined || iv.value === null))) {
-          continue;
-        }
-        if (iv.kind === D.V.OBJECT && iv.objId) {
-          const ic = D.overlayGet(state.heap, iv.objId);
-          if (ic && ic.kind === 'Headers') {
-            if (D.cellMeta(ic, 'tainted')) initTainted = true;
-            const icAny = D.cellMeta(ic, 'any');
-            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-            const icKeys = D.cellMeta(ic, 'keys');
-            if (icKeys) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, icKeys) : icKeys;
-            if (ic.entries) {
-              for (const k in ic.entries) {
-                const ma = !!(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k));
-                addHeaderEntry(k, ic.entries[k], ma);
-              }
-            }
-          } else if (ic && isArrayCell(iv, ic) && ic.fields) {
-            const icAny = D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource');
-            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-            for (const idx in ic.fields) {
-              if (!/^\d+$/.test(idx)) continue;
-              await addPairItem(ic.fields[idx]);
-            }
-          } else {
-            const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
-            if (cust) {
-              state = cust.state;
-              for (let ci = 0; ci < cust.items.length; ci++) {
-                await addPairItem(cust.items[ci]);
-              }
-            } else if (ic && ic.fields) {
-              const icAny = D.cellMeta(ic, 'any');
-              const icOpaque = D.cellMeta(ic, 'opaqueSource');
-              const icComputed = D.cellMeta(ic, 'computedWrite');
-              if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-              if (icOpaque) hMeta.any = hMeta.any ? D.join(hMeta.any, icOpaque) : icOpaque;
-              if (icComputed) hMeta.any = hMeta.any ? D.join(hMeta.any, icComputed) : icComputed;
-              if (D.cellMeta(ic, 'widened') && !hMeta.any) {
-                hMeta.any = D.opaque([], 'String', loc);
-              }
-              for (const k in ic.fields) {
-                if (ic.nonEnum && ic.nonEnum.has(k)) continue;
-                const ma = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
-                addHeaderEntry(k, ic.fields[k], ma);
-              }
-            } else {
-              initTainted = true;
-            }
-          }
-        } else {
-          initTainted = true;
-        }
-      }
-      if (initTainted) {
-        hMeta.tainted = D.concrete(true, 'boolean', loc);
-      }
-      const hCellObj = {
-        kind: 'Headers',
-        fields: Object.freeze(Object.create(null)),
-        typeName: 'Headers',
-        origin: loc,
-      };
-      if (Object.keys(hEntries).length > 0) hCellObj.entries = Object.freeze(hEntries);
-      if (Object.keys(hMeta).length > 0) hCellObj.meta = Object.freeze(hMeta);
-      if (hMaybeAbsent.size > 0) hCellObj.maybeAbsentEntries = D.freezeSet(hMaybeAbsent);
-      state = writeHeapCell(state, hId, Object.freeze(hCellObj));
-      let hRef = D.objectRef(hId, 'Headers', loc);
-      const reached = collectReachableHeapTaint(state, effectiveArgs);
-      if (reached.labels.size > 0) {
-        hRef = D.withLabels(hRef, reached.labels);
-        if (reached.chainIds.length > 0) hRef = D.withAssumptionIds(hRef, reached.chainIds);
-      }
-      return { state, value: hRef };
+      return constructLiveHeaders(ctx, state, instr, initArg, 'nhdr', effectiveArgs, loc);
     }
   
     // Builtin `new FormData(form?)` — empty safe store for 0-arg `new FormData()`,
@@ -104614,6 +104698,33 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     }
     if (acc) return acc;
   }
+  // Distribute `+` pointwise when one side is a small finite primitive OneOf
+  // (e.g. `(location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host`)
+  // and the other side is non-concrete, preserving exact per-variant prefixes
+  // and SMT formulas instead of collapsing to an over-broad common affix.
+  if (op === '+' && plusIsString && a && b &&
+      ((a.kind === D.V.ONE_OF && b.kind !== D.V.CONCRETE) ||
+       (b.kind === D.V.ONE_OF && a.kind !== D.V.CONCRETE))) {
+    const one = a.kind === D.V.ONE_OF ? a : b;
+    const other = a.kind === D.V.ONE_OF ? b : a;
+    const isLeftOne = a.kind === D.V.ONE_OF;
+    const otherVars = D.disjunctVariants(other);
+    if (Array.isArray(one.values) && one.values.length >= 2 && one.values.length <= 4 &&
+        otherVars.length > 0 && one.values.length * otherVars.length <= 8 &&
+        one.values.every(ov => typeof ov === 'string' || typeof ov === 'number' || typeof ov === 'boolean')) {
+      let acc = null;
+      for (let oi = 0; oi < one.values.length; oi++) {
+        const ov = one.values[oi];
+        let cv = D.concrete(ov, typeof ov, loc, one.labels);
+        if (one.assumptionIds && one.assumptionIds.length > 0) {
+          cv = D.withAssumptionIds(cv, one.assumptionIds);
+        }
+        const part = isLeftOne ? computeBinOp('+', cv, other, loc, db, ctx) : computeBinOp('+', other, cv, loc, db, ctx);
+        acc = acc ? D.join(acc, part) : part;
+      }
+      if (acc) return acc;
+    }
+  }
   // Helper: preserve static string prefix/suffix when concatenating a
   // concrete string (or existing strPattern) with an Opaque value so
   // URL-origin extraction (csp-derive) and URL patterns (fetch-trace)
@@ -104807,6 +104918,58 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (firstLcsuf) return [firstLcsuf];
       return null;
     };
+    const minAffixLen = (v) => {
+      if (!v || v.kind === D.V.BOTTOM) return null;
+      const vars = D.disjunctVariants(v);
+      if (vars.length === 0) return null;
+      let minLen = Number.POSITIVE_INFINITY;
+      for (let vi = 0; vi < vars.length; vi++) {
+        const vv = vars[vi];
+        if (!vv || vv.kind === D.V.BOTTOM) continue;
+        const ps = primStr(vv);
+        if (ps !== null) {
+          if (ps.length < minLen) minLen = ps.length;
+        } else if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+          for (let oi = 0; oi < vv.values.length; oi++) {
+            const ov = vv.values[oi];
+            if (typeof ov !== 'string' && typeof ov !== 'number' && typeof ov !== 'boolean') return null;
+            const len = String(ov).length;
+            if (len < minLen) minLen = len;
+          }
+        } else {
+          const sp = vv && (vv.strPattern || (vv.kind === D.V.STR_PATTERN ? vv.pattern : null));
+          if (sp && Array.isArray(sp.exactParts)) {
+            let sum = 0;
+            for (let pi = 0; pi < sp.exactParts.length; pi++) {
+              if (typeof sp.exactParts[pi] === 'string') sum += sp.exactParts[pi].length;
+            }
+            if (sum < minLen) minLen = sum;
+          } else if (sp && (sp.exactWrap || (sp.contains && sp.contains.length > 0))) {
+            let sum = (sp.prefix ? sp.prefix.length : 0) + (sp.suffix ? sp.suffix.length : 0);
+            if (sum < minLen) minLen = sum;
+          } else {
+            return null;
+          }
+        }
+      }
+      return Number.isFinite(minLen) ? minLen : null;
+    };
+    const trimOverlapSuffix = (v, vPre, vSuf) => {
+      if (!vSuf || !vPre) return vSuf;
+      const mLen = minAffixLen(v);
+      if (mLen === null) return '';
+      const avail = mLen - vPre.length;
+      if (avail <= 0) return '';
+      return avail >= vSuf.length ? vSuf : vSuf.slice(vSuf.length - avail);
+    };
+    const trimOverlapPrefix = (v, vPre, vSuf) => {
+      if (!vPre || !vSuf) return vPre;
+      const mLen = minAffixLen(v);
+      if (mLen === null) return '';
+      const avail = mLen - vSuf.length;
+      if (avail <= 0) return '';
+      return avail >= vPre.length ? vPre : vPre.slice(0, avail);
+    };
     const aConc = primStr(a);
     const bConc = primStr(b);
     const aPre = commonAffix(a, true);
@@ -104823,7 +104986,9 @@ function computeBinOp(op, a, b, loc, db, ctx) {
     } else if (bConc !== null) {
       contains = aCont ? Object.freeze(aCont.slice()) : null;
     } else {
-      const mid = aSuf + bPre;
+      const aSufMid = trimOverlapSuffix(a, aPre, aSuf);
+      const bPreMid = trimOverlapPrefix(b, bPre, bSuf);
+      const mid = aSufMid + bPreMid;
       if (aCont || mid || bCont) {
         const merged = [];
         const seen = new Set();
@@ -122738,6 +122903,235 @@ function createCoreJson(deps, hooks) {
     return out.join('');
   }
 
+  // Per ECMA-262 §25.5.2.1 (SerializeJSONProperty), an object property is
+  // guaranteed not to be omitted iff every variant is a JSON-serializable
+  // primitive (string/number/boolean/null) or a plain non-callable Object/Array.
+  function isDefinitelyJsonPresent(state, rawVal) {
+    const v = unwrapPromiseValue(rawVal);
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vars = D.disjunctVariants(v);
+    if (vars.length === 0) return false;
+    for (let i = 0; i < vars.length; i++) {
+      const vv = vars[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE) {
+        if (typeof vv.value === 'string' || typeof vv.value === 'number' ||
+            typeof vv.value === 'boolean' || vv.value === null) continue;
+        return false;
+      }
+      if (vv.kind === D.V.INTERVAL || vv.kind === D.V.STR_PATTERN) continue;
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0) {
+        let allOk = true;
+        for (let oi = 0; oi < vv.values.length; oi++) {
+          const ov = vv.values[oi];
+          if (!(typeof ov === 'string' || typeof ov === 'number' || typeof ov === 'boolean' || ov === null)) {
+            allOk = false;
+            break;
+          }
+        }
+        if (allOk) continue;
+        return false;
+      }
+      if (vv.kind === D.V.OPAQUE) {
+        if (vv.typeName === 'String' || vv.typeName === 'Number' || vv.typeName === 'Boolean') continue;
+        return false;
+      }
+      if (vv.kind === D.V.OBJECT && vv.objId) {
+        const c = D.overlayGet(state.heap, vv.objId);
+        if (c && (c.kind === 'Object' || c.kind === 'object' || isArrayCell(vv, c))) continue;
+        return false;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function isDefinitelyJsonString(rawVal) {
+    const v = unwrapPromiseValue(rawVal);
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vars = D.disjunctVariants(v);
+    if (vars.length === 0) return false;
+    for (let i = 0; i < vars.length; i++) {
+      const vv = vars[i];
+      if (!vv || vv.kind === D.V.BOTTOM) continue;
+      if (vv.kind === D.V.CONCRETE && typeof vv.value === 'string') continue;
+      if (vv.kind === D.V.STR_PATTERN) continue;
+      if (vv.kind === D.V.OPAQUE && vv.typeName === 'String') continue;
+      if (vv.kind === D.V.ONE_OF && Array.isArray(vv.values) && vv.values.length > 0 &&
+          vv.values.every(ov => typeof ov === 'string')) continue;
+      return false;
+    }
+    return true;
+  }
+
+  // Strictly iterative pattern serializer for `JSON.stringify(obj)` when one
+  // or more nested fields are dynamic/tainted. Emits a sound `strPattern`
+  // (`{ prefix, suffix, contains?, exactParts }`) preserving concrete keys,
+  // quotes around known String slots, and constant sibling fields.
+  function serializePatternHeapJson(state, rootVal, propWhitelist, ctx, loc) {
+    const parts = [];
+    const pushLit = (s) => {
+      if (!s) return;
+      if (parts.length > 0 && typeof parts[parts.length - 1] === 'string') {
+        parts[parts.length - 1] += s;
+      } else {
+        parts.push(s);
+      }
+    };
+    const pushHole = () => {
+      if (parts.length === 0 || parts[parts.length - 1] !== null) {
+        parts.push(null);
+      }
+    };
+    const active = new Set();
+    let visited = 0;
+    const stack = [{ kind: 'val', val: rootVal, depth: 0 }];
+    while (stack.length > 0) {
+      const item = stack.pop();
+      if (item.kind === 'emit') { pushLit(item.text); continue; }
+      if (item.kind === 'hole') { pushHole(); continue; }
+      if (item.kind === 'leave') { active.delete(item.objId); pushLit(item.text); continue; }
+      visited++;
+      if (visited > BOUNDS.CONCRETE_JSON_NODES_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_NODES_LIMIT',
+          'JSON.stringify pattern fold exceeded CONCRETE_JSON_NODES_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_NODES_LIMIT + ') — falling back to plain opaque String',
+          loc
+        );
+        return null;
+      }
+      if (item.depth > BOUNDS.CONCRETE_JSON_DEPTH_LIMIT) {
+        BOUNDS.bounded(
+          ctx, REASONS.UNSOLVABLE_MATH, 'CONCRETE_JSON_DEPTH_LIMIT',
+          'JSON.stringify pattern fold exceeded CONCRETE_JSON_DEPTH_LIMIT (' +
+            BOUNDS.CONCRETE_JSON_DEPTH_LIMIT + ') — falling back to plain opaque String',
+          loc
+        );
+        return null;
+      }
+      const v = unwrapPromiseValue(item.val);
+      if (!v || v.kind === D.V.BOTTOM) { pushHole(); continue; }
+      if (v.kind === D.V.CONCRETE) {
+        if (v.value === undefined) { pushLit('null'); continue; }
+        if (typeof v.value === 'string' || typeof v.value === 'number' ||
+            typeof v.value === 'boolean' || v.value === null) {
+          pushLit(JSON.stringify(v.value));
+          continue;
+        }
+        return null;
+      }
+      if (v.kind !== D.V.OBJECT || !v.objId) {
+        if (isDefinitelyJsonString(v)) {
+          pushLit('"');
+          pushHole();
+          pushLit('"');
+        } else {
+          pushHole();
+        }
+        continue;
+      }
+      if (active.has(v.objId)) return null;
+      const cell = D.overlayGet(state.heap, v.objId);
+      if (!cell || !cell.fields) { pushHole(); continue; }
+      if (D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any') ||
+          D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'widened') ||
+          D.cellMeta(cell, 'urlParamsBacked')) {
+        if (item.depth === 0) return null;
+        pushHole();
+        continue;
+      }
+      if (isArrayCell(v, cell)) {
+        const info = inspectArrayCell(cell);
+        if (info.exactLen === null || info.numKeys.length !== info.exactLen) {
+          pushLit('[');
+          pushHole();
+          pushLit(']');
+          continue;
+        }
+        active.add(v.objId);
+        pushLit('[');
+        stack.push({ kind: 'leave', objId: v.objId, text: ']' });
+        for (let i = info.exactLen - 1; i >= 0; i--) {
+          const ev = info.fields[String(i)];
+          stack.push({ kind: 'val', val: ev || D.concrete(null, 'null', null), depth: item.depth + 1 });
+          if (i > 0) stack.push({ kind: 'emit', text: ',' });
+        }
+        continue;
+      }
+      if (cell.kind !== 'Object' && cell.kind !== 'object') { pushHole(); continue; }
+      if (cell.getters) {
+        let hasGetter = false;
+        for (const _ in cell.getters) { hasGetter = true; break; }
+        if (hasGetter) { if (item.depth === 0) return null; pushHole(); continue; }
+      }
+      if (cell.setters && !propWhitelist) {
+        let hasSetter = false;
+        for (const _ in cell.setters) { hasSetter = true; break; }
+        if (hasSetter) { if (item.depth === 0) return null; pushHole(); continue; }
+      }
+      const entries = [];
+      if (propWhitelist) {
+        for (const k of propWhitelist) {
+          if (!hasOwn(cell.fields, k)) {
+            if (cell.proto || (Array.isArray(cell.protos) && cell.protos.length > 0)) {
+              if (item.depth === 0) return null;
+              entries.push({ k: null, fv: null, def: false });
+            }
+            continue;
+          }
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (fv && fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          const maybeAbs = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k));
+          const def = !maybeAbs && isDefinitelyJsonPresent(state, fv);
+          entries.push({ k, fv, def });
+        }
+      } else {
+        for (const k in cell.fields) {
+          if (cell.nonEnum && cell.nonEnum.has(k)) continue;
+          const fv = unwrapPromiseValue(cell.fields[k]);
+          if (fv && fv.kind === D.V.CONCRETE && fv.value === undefined) continue;
+          const maybeAbs = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has(k));
+          const def = !maybeAbs && isDefinitelyJsonPresent(state, fv);
+          entries.push({ k, fv, def });
+        }
+      }
+      active.add(v.objId);
+      pushLit('{');
+      stack.push({ kind: 'leave', objId: v.objId, text: '}' });
+      const ops = [];
+      let prevDef = false;
+      for (let i = 0; i < entries.length; i++) {
+        const ent = entries[i];
+        if (ent.def) {
+          if (prevDef) ops.push({ kind: 'emit', text: ',' });
+          ops.push({ kind: 'emit', text: JSON.stringify(ent.k) + ':' });
+          ops.push({ kind: 'val', val: ent.fv, depth: item.depth + 1 });
+          prevDef = true;
+        } else {
+          ops.push({ kind: 'hole' });
+        }
+      }
+      for (let i = ops.length - 1; i >= 0; i--) stack.push(ops[i]);
+    }
+    let hasHole = false;
+    let hasLit = false;
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === null) hasHole = true;
+      else if (typeof parts[i] === 'string' && parts[i].length > 0) hasLit = true;
+    }
+    if (!hasHole || !hasLit) return null;
+    const prefix = typeof parts[0] === 'string' ? parts[0] : '';
+    const suffix = (parts.length > 1 && typeof parts[parts.length - 1] === 'string') ? parts[parts.length - 1] : '';
+    const mid = [];
+    for (let i = 1; i < parts.length - 1; i++) {
+      if (typeof parts[i] === 'string' && parts[i].length > 0) mid.push(parts[i]);
+    }
+    const pat = { prefix, suffix, exactParts: Object.freeze(parts) };
+    if (mid.length > 0) pat.contains = Object.freeze(mid);
+    return Object.freeze(pat);
+  }
+
   // Strictly iterative materialization of a parsed concrete JSON value into
   // abstract Values and heap cells, preserving taint labels & assumptionIds.
   function materializeJsonValue(ctx, state, instr, root, labels, assumptionIds, loc) {
@@ -122888,6 +123282,10 @@ function createCoreJson(deps, hooks) {
       // decoder solver uses a lightweight exact regex automaton (zero nested
       // `str.replace_all` overhead in Z3).
       let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      if (allowConcreteFold && arg && arg.kind === D.V.OBJECT && arg.objId) {
+        const jsonPat = serializePatternHeapJson(state, arg, propWhitelist, ctx, loc);
+        if (jsonPat) out = Object.freeze(Object.assign({}, out, { strPattern: jsonPat }));
+      }
       if ((!hasCustomReplacer || propWhitelist !== null) && arg && isStringLikeValue(arg)) {
         const argF = formulaForValue(ctx, arg, loc);
         if (argF && argF.stringResult) {
@@ -135987,7 +136385,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         const liveKinds = new Set([
           'URL', 'URLSearchParams', 'Headers', 'FormData',
-          'Request', 'Response', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
+          'Request', 'Response', 'FileReader', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
         ]);
         const webTargets = [];
         for (let ti = 0; ti < chain.targets.length; ti++) {
@@ -136076,6 +136474,93 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             : (m === 'formData' ? 'FormData' : 'Uint8Array'));
         const reached = collectReachableHeapTaint(state, bodyVal ? [bodyVal] : []);
         return { state, value: wrapPromiseValue(D.opaque(reached.chainIds, inner, loc, reached.labels), loc) };
+      }
+
+      // --- 4d3a1. Live FileReader instance methods (W3C File API §8.5) ---
+      if (mCell && (mCell.kind === 'FileReader' || tv.typeName === 'FileReader')) {
+        if (m === 'abort') {
+          const nf = Object.assign(Object.create(null), mCell.fields || {});
+          nf.readyState = weak ? D.opaque([], 'Number', loc) : D.concrete(2, 'number', loc);
+          state = replaceHeapCell(state, tv.objId, Object.freeze(Object.assign({}, mCell, {
+            fields: Object.freeze(nf),
+          })), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (m === 'readAsDataURL' || m === 'readAsText' || m === 'readAsArrayBuffer' || m === 'readAsBinaryString') {
+          const blobArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+          const reached = collectReachableHeapTaint(state, blobArg ? [blobArg] : []);
+          const labs = mergeLabelSets(reached.labels, D.freezeSet(['file']));
+          let resVal = null;
+          if (m === 'readAsArrayBuffer') {
+            resVal = D.opaque(reached.chainIds, 'ArrayBuffer', loc, labs);
+          } else if (m === 'readAsDataURL') {
+            let mimePrefix = '';
+            let singleMime = null;
+            let allHaveMime = true;
+            if (blobArg && blobArg.kind !== D.V.BOTTOM) {
+              const bVars = D.disjunctVariants(blobArg);
+              for (let bi = 0; bi < bVars.length; bi++) {
+                const bv = bVars[bi];
+                if (bv && bv.kind === D.V.OBJECT && bv.objId) {
+                  const bc = D.overlayGet(state.heap, bv.objId);
+                  const bt = bc && bc.kind === 'Blob' ? D.cellMeta(bc, 'blobType') : null;
+                  if (bt && bt.kind === D.V.CONCRETE && typeof bt.value === 'string' && bt.value.length > 0) {
+                    if (singleMime === null) singleMime = bt.value;
+                    else if (singleMime !== bt.value) { allHaveMime = false; break; }
+                  } else {
+                    allHaveMime = false;
+                    break;
+                  }
+                } else {
+                  allHaveMime = false;
+                  break;
+                }
+              }
+            } else {
+              allHaveMime = false;
+            }
+            if (allHaveMime && singleMime) mimePrefix = singleMime + ';base64,';
+            resVal = Object.freeze(Object.assign(
+              {},
+              D.opaque(reached.chainIds, 'String', loc, labs),
+              { strPattern: Object.freeze({ prefix: 'data:' + mimePrefix, suffix: '' }) }
+            ));
+          } else {
+            // readAsText / readAsBinaryString: preserve exact Blob content when available
+            let blobText = null;
+            if (blobArg && blobArg.kind !== D.V.BOTTOM) {
+              const bVars = D.disjunctVariants(blobArg);
+              let allBlobText = bVars.length > 0;
+              for (let bi = 0; bi < bVars.length; bi++) {
+                const bv = bVars[bi];
+                if (bv && bv.kind === D.V.OBJECT && bv.objId) {
+                  const bc = D.overlayGet(state.heap, bv.objId);
+                  const content = bc && bc.kind === 'Blob' ? D.cellMeta(bc, 'blobContent') : null;
+                  if (content) {
+                    blobText = blobText ? D.join(blobText, content) : content;
+                    continue;
+                  }
+                }
+                allBlobText = false;
+                break;
+              }
+              if (allBlobText && blobText) {
+                resVal = D.withLabels(blobText, labs);
+                if (reached.chainIds.length > 0) resVal = D.withAssumptionIds(resVal, reached.chainIds);
+              }
+            }
+            if (!resVal) {
+              resVal = D.opaque(reached.chainIds, 'String', loc, labs);
+            }
+          }
+          const nf = Object.assign(Object.create(null), mCell.fields || {});
+          nf.readyState = weak ? D.opaque([], 'Number', loc) : D.concrete(2, 'number', loc);
+          nf.result = (weak && nf.result) ? D.join(nf.result, resVal) : resVal;
+          state = replaceHeapCell(state, tv.objId, Object.freeze(Object.assign({}, mCell, {
+            fields: Object.freeze(nf),
+          })), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
       }
 
       // --- 4d3a2. Live AbortController / AbortSignal instance methods ---
@@ -197937,14 +198422,28 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
 //     (WITHOUT `U_ASCII`, and ONLY when `u` was not mutated after construction).
 //
 // A scheme check never establishes an origin fact.
-function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProven) {
+function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProven, litOrigin) {
   const uVal = D.getReg(state, uReg);
   if (!uVal || uVal.typeName !== 'URL') return state;
-  const hrefFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'O' : 'S'), TF.U_ASCII]);
-  const rawFacts = TF.closeAtom([TF.U_PREFIX + (originProven ? 'Wo' : 'W')]);
+  const isSameOrigin = !!(originProven && !litOrigin);
+  const hrefTokens = [TF.U_PREFIX + (originProven ? 'O' : 'S'), TF.U_ASCII];
+  const rawTokens = [TF.U_PREFIX + (originProven ? 'Wo' : 'W')];
+  if (isSameOrigin) {
+    hrefTokens.push('U:same-origin');
+    rawTokens.push('U:same-origin');
+  }
+  const hrefFacts = TF.closeAtom(hrefTokens);
+  const rawFacts = TF.closeAtom(rawTokens);
+  const sameOriginOnly = isSameOrigin ? D.freezeSet(['U:same-origin']) : null;
   const addFacts = (val, facts) => {
-    if (!val || !val.labels || val.labels.size === 0) return val;
-    return D.withSanitizedFor(val, TF.unionFacts(facts, val.sanitizedFor));
+    if (!val) return val;
+    if (val.labels && val.labels.size > 0) {
+      return D.withSanitizedFor(val, TF.unionFacts(facts, val.sanitizedFor));
+    }
+    if (sameOriginOnly && val.kind === D.V.OPAQUE) {
+      return D.withSanitizedFor(val, TF.unionFacts(sameOriginOnly, val.sanitizedFor));
+    }
+    return val;
   };
   let urlMutated = false;
   if (uVal.kind === D.V.OBJECT && uVal.objId && state.heap) {
@@ -197952,8 +198451,16 @@ function refineUrlObjectSafeProtocol(state, defs, uReg, litProtocol, originProve
     if (cell && cell.fields) {
       if (D.cellMeta(cell, 'urlMutated')) urlMutated = true;
       const nf = Object.assign(Object.create(null), cell.fields);
-      if (nf.href) nf.href = addFacts(nf.href, hrefFacts);
+      if (nf.href) {
+        nf.href = addFacts(nf.href, hrefFacts);
+        if (litOrigin && nf.href.kind === D.V.OPAQUE && !(nf.href.strPattern && nf.href.strPattern.prefix)) {
+          nf.href = Object.freeze(Object.assign({}, nf.href, {
+            strPattern: Object.freeze({ prefix: litOrigin + '/', suffix: '' }),
+          }));
+        }
+      }
       if (litProtocol) nf.protocol = D.concrete(litProtocol, 'string', cell.origin);
+      if (litOrigin) nf.origin = D.concrete(litOrigin, 'string', cell.origin);
       const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
       state = D.withHeap(state, D.overlaySet(state.heap, uVal.objId, nextCell));
     }
@@ -204859,7 +205366,7 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
     if (varDef.propName === 'protocol' && (lit === 'https:' || lit === 'http:')) {
       state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit, false);
     } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
-      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null, true);
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null, true, lit);
     }
   }
 
@@ -207831,6 +208338,10 @@ function fromTrace(trace, options) {
         else if (/Img|Image|Input/i.test(t)) routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
         else if (/Video|Audio|Media|Source|Track/i.test(t)) routeOnce('media-src', mediaSrc, sources['media-src'], originOpts);
         else if (/Embed/i.test(t)) routeOnce('object-src', objectSrc, sources['object-src'], originOpts, () => sameOriginDirectives.add('object-src'));
+        else if (isGenericEl) {
+          routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+          routeOnce('media-src', mediaSrc, sources['media-src'], originOpts);
+        }
       } else if (attr === 'href') {
         if (/Link/i.test(t)) {
           if (!routedLink) { routedLink = true; routeLinkHref(val, site, target); }
@@ -207864,13 +208375,57 @@ function fromTrace(trace, options) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
-    if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && typeof eff.urlArg === 'number') {
+    if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && !eff.reqOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
+      const defaultNodeProto = (eff.transport === 'https.request' || eff.transport === 'https.get')
+        ? 'https:'
+        : ((eff.transport === 'http.request' || eff.transport === 'http.get') ? 'http:' : null);
       const addNetVal = (nv) => {
         for (const v of V.variants(nv)) {
           if (V.hasType(v, 'Request')) {
             const reqUrl = V.prop(v, 'url');
             addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
+          } else if (defaultNodeProto && v && v.kind === V.KINDS.OBJECT && !V.hasType(v, 'URL')) {
+            const hostVal = V.prop(v, 'host');
+            const hostnameVal = V.prop(v, 'hostname');
+            if (hostVal || hostnameVal) {
+              const protoVal = V.prop(v, 'protocol');
+              const portVal = V.prop(v, 'port');
+              const protoStrs = protoVal ? V.concreteStrings(protoVal) : null;
+              const proto = (protoStrs && protoStrs.complete && protoStrs.values.length === 1)
+                ? protoStrs.values[0] : defaultNodeProto;
+              const hostStrs = hostVal ? V.concreteStrings(hostVal) : null;
+              const hostnameStrs = hostnameVal ? V.concreteStrings(hostnameVal) : null;
+              const portRaw = portVal ? V.asConcrete(portVal) : undefined;
+              const portStr = (typeof portRaw === 'number' && Number.isFinite(portRaw))
+                ? String(portRaw)
+                : (typeof portRaw === 'string' && portRaw ? portRaw : null);
+              let addedNodeOrigin = false;
+              if (hostStrs && hostStrs.complete && hostStrs.values.length > 0) {
+                for (let hi = 0; hi < hostStrs.values.length; hi++) {
+                  const orig = originOf(proto + '//' + hostStrs.values[hi] + '/', originOpts);
+                  if (orig) {
+                    connectSrc.add(orig);
+                    sources['connect-src'].push({ origin: orig, site: c.site, source: 'node.options', labels: V.labels(hostVal) });
+                    addedNodeOrigin = true;
+                  }
+                }
+              } else if (hostnameStrs && hostnameStrs.complete && hostnameStrs.values.length > 0) {
+                for (let hi = 0; hi < hostnameStrs.values.length; hi++) {
+                  const auth = portStr != null ? (hostnameStrs.values[hi] + ':' + portStr) : hostnameStrs.values[hi];
+                  const orig = originOf(proto + '//' + auth + '/', originOpts);
+                  if (orig) {
+                    connectSrc.add(orig);
+                    sources['connect-src'].push({ origin: orig, site: c.site, source: 'node.options', labels: V.labels(hostnameVal) });
+                    addedNodeOrigin = true;
+                  }
+                }
+              }
+              if (!addedNodeOrigin) {
+                connectSrc.add('*');
+                sources['connect-src'].push({ origin: '*', site: c.site, source: 'node.options.dynamic', labels: V.labels(hostVal || hostnameVal || v) });
+              }
+            }
           } else {
             addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
           }
@@ -208332,6 +208887,10 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
               return;
             }
           }
+          if (V.isSameOriginProven(x)) {
+            if (onSameOrigin) onSameOrigin();
+            return;
+          }
           set.add('*');
           sources.push({ origin: '*', site, source: 'strPattern.unlocked', labels: V.labels(x) });
         },
@@ -208364,6 +208923,10 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
               }
               return;
             }
+          }
+          if (V.isSameOriginProven(x)) {
+            if (onSameOrigin) onSameOrigin();
+            return;
           }
           set.add('*');
           sources.push({ origin: '*', site, source: 'opaque', labels: V.labels(x) });
@@ -208572,10 +209135,14 @@ function extractLockedOriginFromFormula(expr, originOpts) {
     if (items.length >= 2 && /^(?:https?|wss?):\/\/$/i.test(items[0].lit) && items[1].sym) {
       const parsedCtx = originOpts && originOpts.parsedContext;
       const schemePrefix = items[0].lit.toLowerCase();
-      if (parsedCtx && /^Location\.host(?:_\d+)?$/.test(items[1].sym) && parsedCtx.host) {
+      if (/^Location\.host(?:_\d+)?$/.test(items[1].sym)) {
         if (items.length === 2 || (items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit))) {
-          const orig = originOf(schemePrefix + parsedCtx.host + '/', originOpts);
-          if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+          if (parsedCtx && parsedCtx.host) {
+            const orig = originOf(schemePrefix + parsedCtx.host + '/', originOpts);
+            if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+          } else {
+            return resolveSelfOrigin('/', originOpts);
+          }
         }
       } else if (parsedCtx && /^Location\.hostname(?:_\d+)?$/.test(items[1].sym) && parsedCtx.hostname) {
         if (items.length === 2 || (items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit))) {
@@ -210025,7 +210592,7 @@ const V = query.value;
 // functions like `function fetch()` or `function Request()` produce zero FPs).
 function matchFetchApi(callInfo) {
   const eff = callInfo && callInfo.resolved && callInfo.resolved.effect;
-  if (!eff || eff.kind !== 'network-request' || eff.xhrOp || eff.wsOp) return null;
+  if (!eff || eff.kind !== 'network-request' || eff.xhrOp || eff.wsOp || eff.reqOp) return null;
   return {
     api: eff.transport || 'fetch',
     urlArgIdx: eff.urlArg,
@@ -210140,10 +210707,61 @@ function fromTrace(t, options) {
   const xhrEpochByOpenCall = new Map();
   const activeXhrEpochsByObjId = new Map();
   const wsBodiesBySiteKey = new Map();
+  const nodeReqBySiteKey = new Map();
   for (const c of networkCalls) {
     const eff = c && c.resolved && c.resolved.effect;
     if (!eff) continue;
     const args = Array.isArray(c.args) ? c.args : [];
+    if (eff.transport === 'NodeClientRequest' && eff.reqOp) {
+      const seenKeys = new Set();
+      for (const tv of V.variants(c.thisArg)) {
+        const provs = tv && Array.isArray(tv.provenance) ? tv.provenance : null;
+        if (!provs) continue;
+        for (let pi = 0; pi < provs.length; pi++) {
+          const p = provs[pi];
+          if (!p || p.pos == null || p.endPos == null) continue;
+          const sk = (p.file || '') + ':' + p.pos + ':' + p.endPos;
+          if (seenKeys.has(sk)) continue;
+          seenKeys.add(sk);
+          let entry = nodeReqBySiteKey.get(sk);
+          if (!entry) {
+            entry = {
+              headers: Object.create(null),
+              lowerKeyToCanon: Object.create(null),
+              bodies: [],
+              extraValues: [],
+            };
+            nodeReqBySiteKey.set(sk, entry);
+          }
+          if (eff.reqOp === 'setHeader') {
+            const kVal = args[0];
+            const vVal = args[1];
+            const kStr = concreteString(kVal);
+            const vStr = formatFieldValue(vVal, true);
+            if (kStr != null && vStr != null) {
+              const lk = kStr.toLowerCase();
+              const canon = entry.lowerKeyToCanon[lk] || kStr;
+              entry.lowerKeyToCanon[lk] = canon;
+              entry.headers[canon] = vStr;
+            }
+            if (kVal) entry.extraValues.push(kVal);
+            if (vVal) entry.extraValues.push(vVal);
+          } else if (eff.reqOp === 'write' || eff.reqOp === 'end') {
+            const payload = args[0];
+            const isCallbackOrNullish = !payload ||
+              payload.kind === V.KINDS.CLOSURE ||
+              payload.kind === V.KINDS.BOUND_METHOD ||
+              V.hasType(payload, 'Function') ||
+              (payload.kind === V.KINDS.CONCRETE && (payload.value === undefined || payload.value === null));
+            if (!isCallbackOrNullish) {
+              if (entry.bodies.indexOf(payload) < 0) entry.bodies.push(payload);
+              entry.extraValues.push(payload);
+            }
+          }
+        }
+      }
+      continue;
+    }
     if (eff.transport === 'WebSocket' && eff.wsOp === 'send') {
       const payload = args[0];
       if (!payload) continue;
@@ -210414,6 +211032,9 @@ function fromTrace(t, options) {
       if (desc.api === 'Beacon') method = 'POST';
 
       const xhrEpoch = desc.api === 'XMLHttpRequest' ? xhrEpochByOpenCall.get(c) : null;
+      const nodeReqEntry = (isNodeHttpApi && c.site)
+        ? nodeReqBySiteKey.get((c.site.file || '') + ':' + c.site.pos + ':' + c.site.endPos)
+        : null;
       let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
       if (effectiveInitArg != null) {
         const h = readInitFieldRaw(effectiveInitArg, 'headers');
@@ -210429,6 +211050,23 @@ function fromTrace(t, options) {
         }
       } else if (xhrEpoch && Object.keys(xhrEpoch.headers).length > 0) {
         headers = Object.assign(Object.create(null), xhrEpoch.headers);
+      }
+      if (nodeReqEntry && Object.keys(nodeReqEntry.headers).length > 0) {
+        const merged = Object.create(null);
+        const lowerToCanon = Object.create(null);
+        if (headers) {
+          for (const hk in headers) {
+            lowerToCanon[hk.toLowerCase()] = hk;
+            merged[hk] = headers[hk];
+          }
+        }
+        for (const hk in nodeReqEntry.headers) {
+          const lk = hk.toLowerCase();
+          const canon = lowerToCanon[lk] || hk;
+          lowerToCanon[lk] = canon;
+          merged[canon] = nodeReqEntry.headers[hk];
+        }
+        headers = merged;
       }
 
       let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
@@ -210450,11 +211088,19 @@ function fromTrace(t, options) {
           bodyValue = makeSyntheticDisjunct(payloads);
         }
       }
+      if (!bodyValue && nodeReqEntry && nodeReqEntry.bodies.length > 0) {
+        bodyValue = nodeReqEntry.bodies.length === 1
+          ? nodeReqEntry.bodies[0]
+          : makeSyntheticDisjunct(nodeReqEntry.bodies);
+      }
       const body = extractBodyString(bodyValue);
       const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
       const assumptionSources = [rawUrlArg, urlValue, effectiveInitArg, bodyValue, c.thisArg, c.callee && c.callee.value];
       if (xhrEpoch && xhrEpoch.extraValues.length > 0) {
         for (let xi = 0; xi < xhrEpoch.extraValues.length; xi++) assumptionSources.push(xhrEpoch.extraValues[xi]);
+      }
+      if (nodeReqEntry && nodeReqEntry.extraValues.length > 0) {
+        for (let xi = 0; xi < nodeReqEntry.extraValues.length; xi++) assumptionSources.push(nodeReqEntry.extraValues[xi]);
       }
       const assumptionIds = collectAssumptionIdsDeep(assumptionSources);
 
@@ -211149,7 +211795,7 @@ function parseStringBodyFields(body, bodyValue, headers) {
       }
     }
     const isFormCt = contentType.indexOf('application/x-www-form-urlencoded') !== -1;
-    if (isFormCt || /^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(trimmed)) {
+    if (body.indexOf(' | ') < 0 && (isFormCt || /^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$/.test(trimmed))) {
       const form = parseFormEncodedString(trimmed);
       if (form) return form;
     }
@@ -211222,10 +211868,20 @@ function parseStringBodyFields(body, bodyValue, headers) {
   return null;
 }
 
-function extractBodyStringVariant(bv) {
+function extractBodyStringVariant(bv, allowOpaqueFallback) {
   if (!bv) return null;
-  const concrete = concreteString(bv);
-  if (concrete != null) return concrete;
+  const strs = V.concreteStrings(bv);
+  if (strs.complete && strs.values.length > 0) {
+    return strs.values.join(' | ');
+  }
+  if (bv.kind === V.KINDS.OPAQUE || bv.kind === V.KINDS.STR_PATTERN) {
+    const pat = extractUrlPatternVariant(bv);
+    const labs = valueLabels(bv);
+    const tag = labs.length > 0 ? '<tainted:' + labs.join(',') + '>' : '<dynamic>';
+    if (pat) return pat.replace(/<\*>/g, tag);
+    if (allowOpaqueFallback) return tag;
+    return null;
+  }
   if (bv.kind !== V.KINDS.OBJECT) return null;
   if (V.hasType(bv, 'URLSearchParams')) {
     const ents = V.entries(bv);
@@ -211269,18 +211925,39 @@ function extractBodyStringVariant(bv) {
 
 function extractBodyString(bodyValue) {
   if (!bodyValue) return null;
-  const concrete = concreteString(bodyValue);
-  if (concrete != null) return concrete;
+  const strs = V.concreteStrings(bodyValue);
+  if (strs.complete && strs.values.length > 0) return strs.values.join(' | ');
   const vs = V.variants(bodyValue);
   if (vs.length > 1) {
-    const parts = [];
+    const firstPass = new Array(vs.length);
+    let anyKnown = false;
     for (let i = 0; i < vs.length; i++) {
-      const s = extractBodyStringVariant(vs[i]);
-      if (s != null && parts.indexOf(s) < 0) parts.push(s);
+      firstPass[i] = extractBodyStringVariant(vs[i], false);
+      if (firstPass[i] != null) anyKnown = true;
+    }
+    if (!anyKnown) return null;
+    const parts = [];
+    const addPiece = (s) => {
+      if (s == null) return;
+      for (const piece of s.split(' | ')) {
+        if (parts.indexOf(piece) < 0) parts.push(piece);
+      }
+    };
+    for (let i = 0; i < vs.length; i++) {
+      if (firstPass[i] != null) {
+        addPiece(firstPass[i]);
+      } else {
+        const vv = vs[i];
+        const isNullishConcrete = vv && vv.kind === V.KINDS.CONCRETE &&
+          (vv.value === undefined || vv.value === null);
+        if (!isNullishConcrete) {
+          addPiece(extractBodyStringVariant(vv, true));
+        }
+      }
     }
     return parts.length > 0 ? parts.join(' | ') : null;
   }
-  return extractBodyStringVariant(vs.length === 1 ? vs[0] : bodyValue);
+  return extractBodyStringVariant(vs.length === 1 ? vs[0] : bodyValue, false);
 }
 
 module.exports = Object.freeze({

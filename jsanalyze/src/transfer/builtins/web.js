@@ -534,7 +534,7 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
         }
         const liveKinds = new Set([
           'URL', 'URLSearchParams', 'Headers', 'FormData',
-          'Request', 'Response', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
+          'Request', 'Response', 'FileReader', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
         ]);
         const webTargets = [];
         for (let ti = 0; ti < chain.targets.length; ti++) {
@@ -623,6 +623,93 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
             : (m === 'formData' ? 'FormData' : 'Uint8Array'));
         const reached = collectReachableHeapTaint(state, bodyVal ? [bodyVal] : []);
         return { state, value: wrapPromiseValue(D.opaque(reached.chainIds, inner, loc, reached.labels), loc) };
+      }
+
+      // --- 4d3a1. Live FileReader instance methods (W3C File API §8.5) ---
+      if (mCell && (mCell.kind === 'FileReader' || tv.typeName === 'FileReader')) {
+        if (m === 'abort') {
+          const nf = Object.assign(Object.create(null), mCell.fields || {});
+          nf.readyState = weak ? D.opaque([], 'Number', loc) : D.concrete(2, 'number', loc);
+          state = replaceHeapCell(state, tv.objId, Object.freeze(Object.assign({}, mCell, {
+            fields: Object.freeze(nf),
+          })), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
+        if (m === 'readAsDataURL' || m === 'readAsText' || m === 'readAsArrayBuffer' || m === 'readAsBinaryString') {
+          const blobArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+          const reached = collectReachableHeapTaint(state, blobArg ? [blobArg] : []);
+          const labs = mergeLabelSets(reached.labels, D.freezeSet(['file']));
+          let resVal = null;
+          if (m === 'readAsArrayBuffer') {
+            resVal = D.opaque(reached.chainIds, 'ArrayBuffer', loc, labs);
+          } else if (m === 'readAsDataURL') {
+            let mimePrefix = '';
+            let singleMime = null;
+            let allHaveMime = true;
+            if (blobArg && blobArg.kind !== D.V.BOTTOM) {
+              const bVars = D.disjunctVariants(blobArg);
+              for (let bi = 0; bi < bVars.length; bi++) {
+                const bv = bVars[bi];
+                if (bv && bv.kind === D.V.OBJECT && bv.objId) {
+                  const bc = D.overlayGet(state.heap, bv.objId);
+                  const bt = bc && bc.kind === 'Blob' ? D.cellMeta(bc, 'blobType') : null;
+                  if (bt && bt.kind === D.V.CONCRETE && typeof bt.value === 'string' && bt.value.length > 0) {
+                    if (singleMime === null) singleMime = bt.value;
+                    else if (singleMime !== bt.value) { allHaveMime = false; break; }
+                  } else {
+                    allHaveMime = false;
+                    break;
+                  }
+                } else {
+                  allHaveMime = false;
+                  break;
+                }
+              }
+            } else {
+              allHaveMime = false;
+            }
+            if (allHaveMime && singleMime) mimePrefix = singleMime + ';base64,';
+            resVal = Object.freeze(Object.assign(
+              {},
+              D.opaque(reached.chainIds, 'String', loc, labs),
+              { strPattern: Object.freeze({ prefix: 'data:' + mimePrefix, suffix: '' }) }
+            ));
+          } else {
+            // readAsText / readAsBinaryString: preserve exact Blob content when available
+            let blobText = null;
+            if (blobArg && blobArg.kind !== D.V.BOTTOM) {
+              const bVars = D.disjunctVariants(blobArg);
+              let allBlobText = bVars.length > 0;
+              for (let bi = 0; bi < bVars.length; bi++) {
+                const bv = bVars[bi];
+                if (bv && bv.kind === D.V.OBJECT && bv.objId) {
+                  const bc = D.overlayGet(state.heap, bv.objId);
+                  const content = bc && bc.kind === 'Blob' ? D.cellMeta(bc, 'blobContent') : null;
+                  if (content) {
+                    blobText = blobText ? D.join(blobText, content) : content;
+                    continue;
+                  }
+                }
+                allBlobText = false;
+                break;
+              }
+              if (allBlobText && blobText) {
+                resVal = D.withLabels(blobText, labs);
+                if (reached.chainIds.length > 0) resVal = D.withAssumptionIds(resVal, reached.chainIds);
+              }
+            }
+            if (!resVal) {
+              resVal = D.opaque(reached.chainIds, 'String', loc, labs);
+            }
+          }
+          const nf = Object.assign(Object.create(null), mCell.fields || {});
+          nf.readyState = weak ? D.opaque([], 'Number', loc) : D.concrete(2, 'number', loc);
+          nf.result = (weak && nf.result) ? D.join(nf.result, resVal) : resVal;
+          state = replaceHeapCell(state, tv.objId, Object.freeze(Object.assign({}, mCell, {
+            fields: Object.freeze(nf),
+          })), weak);
+          return { state, value: D.concrete(undefined, undefined, loc) };
+        }
       }
 
       // --- 4d3a2. Live AbortController / AbortSignal instance methods ---

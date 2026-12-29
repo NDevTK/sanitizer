@@ -1121,6 +1121,10 @@ function fromTrace(trace, options) {
         else if (/Img|Image|Input/i.test(t)) routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
         else if (/Video|Audio|Media|Source|Track/i.test(t)) routeOnce('media-src', mediaSrc, sources['media-src'], originOpts);
         else if (/Embed/i.test(t)) routeOnce('object-src', objectSrc, sources['object-src'], originOpts, () => sameOriginDirectives.add('object-src'));
+        else if (isGenericEl) {
+          routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+          routeOnce('media-src', mediaSrc, sources['media-src'], originOpts);
+        }
       } else if (attr === 'href') {
         if (/Link/i.test(t)) {
           if (!routedLink) { routedLink = true; routeLinkHref(val, site, target); }
@@ -1154,13 +1158,57 @@ function fromTrace(trace, options) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
 
-    if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && typeof eff.urlArg === 'number') {
+    if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && !eff.reqOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
+      const defaultNodeProto = (eff.transport === 'https.request' || eff.transport === 'https.get')
+        ? 'https:'
+        : ((eff.transport === 'http.request' || eff.transport === 'http.get') ? 'http:' : null);
       const addNetVal = (nv) => {
         for (const v of V.variants(nv)) {
           if (V.hasType(v, 'Request')) {
             const reqUrl = V.prop(v, 'url');
             addOrigins(reqUrl || v, connectSrc, sources['connect-src'], c.site, originOpts);
+          } else if (defaultNodeProto && v && v.kind === V.KINDS.OBJECT && !V.hasType(v, 'URL')) {
+            const hostVal = V.prop(v, 'host');
+            const hostnameVal = V.prop(v, 'hostname');
+            if (hostVal || hostnameVal) {
+              const protoVal = V.prop(v, 'protocol');
+              const portVal = V.prop(v, 'port');
+              const protoStrs = protoVal ? V.concreteStrings(protoVal) : null;
+              const proto = (protoStrs && protoStrs.complete && protoStrs.values.length === 1)
+                ? protoStrs.values[0] : defaultNodeProto;
+              const hostStrs = hostVal ? V.concreteStrings(hostVal) : null;
+              const hostnameStrs = hostnameVal ? V.concreteStrings(hostnameVal) : null;
+              const portRaw = portVal ? V.asConcrete(portVal) : undefined;
+              const portStr = (typeof portRaw === 'number' && Number.isFinite(portRaw))
+                ? String(portRaw)
+                : (typeof portRaw === 'string' && portRaw ? portRaw : null);
+              let addedNodeOrigin = false;
+              if (hostStrs && hostStrs.complete && hostStrs.values.length > 0) {
+                for (let hi = 0; hi < hostStrs.values.length; hi++) {
+                  const orig = originOf(proto + '//' + hostStrs.values[hi] + '/', originOpts);
+                  if (orig) {
+                    connectSrc.add(orig);
+                    sources['connect-src'].push({ origin: orig, site: c.site, source: 'node.options', labels: V.labels(hostVal) });
+                    addedNodeOrigin = true;
+                  }
+                }
+              } else if (hostnameStrs && hostnameStrs.complete && hostnameStrs.values.length > 0) {
+                for (let hi = 0; hi < hostnameStrs.values.length; hi++) {
+                  const auth = portStr != null ? (hostnameStrs.values[hi] + ':' + portStr) : hostnameStrs.values[hi];
+                  const orig = originOf(proto + '//' + auth + '/', originOpts);
+                  if (orig) {
+                    connectSrc.add(orig);
+                    sources['connect-src'].push({ origin: orig, site: c.site, source: 'node.options', labels: V.labels(hostnameVal) });
+                    addedNodeOrigin = true;
+                  }
+                }
+              }
+              if (!addedNodeOrigin) {
+                connectSrc.add('*');
+                sources['connect-src'].push({ origin: '*', site: c.site, source: 'node.options.dynamic', labels: V.labels(hostVal || hostnameVal || v) });
+              }
+            }
           } else {
             addOrigins(v, connectSrc, sources['connect-src'], c.site, originOpts);
           }
@@ -1622,6 +1670,10 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
               return;
             }
           }
+          if (V.isSameOriginProven(x)) {
+            if (onSameOrigin) onSameOrigin();
+            return;
+          }
           set.add('*');
           sources.push({ origin: '*', site, source: 'strPattern.unlocked', labels: V.labels(x) });
         },
@@ -1654,6 +1706,10 @@ function addOrigins(rootValue, set, sources, site, originOpts, onSameOrigin) {
               }
               return;
             }
+          }
+          if (V.isSameOriginProven(x)) {
+            if (onSameOrigin) onSameOrigin();
+            return;
           }
           set.add('*');
           sources.push({ origin: '*', site, source: 'opaque', labels: V.labels(x) });
@@ -1862,10 +1918,14 @@ function extractLockedOriginFromFormula(expr, originOpts) {
     if (items.length >= 2 && /^(?:https?|wss?):\/\/$/i.test(items[0].lit) && items[1].sym) {
       const parsedCtx = originOpts && originOpts.parsedContext;
       const schemePrefix = items[0].lit.toLowerCase();
-      if (parsedCtx && /^Location\.host(?:_\d+)?$/.test(items[1].sym) && parsedCtx.host) {
+      if (/^Location\.host(?:_\d+)?$/.test(items[1].sym)) {
         if (items.length === 2 || (items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit))) {
-          const orig = originOf(schemePrefix + parsedCtx.host + '/', originOpts);
-          if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+          if (parsedCtx && parsedCtx.host) {
+            const orig = originOf(schemePrefix + parsedCtx.host + '/', originOpts);
+            if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+          } else {
+            return resolveSelfOrigin('/', originOpts);
+          }
         }
       } else if (parsedCtx && /^Location\.hostname(?:_\d+)?$/.test(items[1].sym) && parsedCtx.hostname) {
         if (items.length === 2 || (items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit))) {

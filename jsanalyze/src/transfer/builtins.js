@@ -36,11 +36,11 @@ const BINARY_CELL_KINDS = D.freezeSet([
 
 const WEB_INSTANCE_KINDS = D.freezeSet([
   'Proxy', 'URL', 'URLSearchParams', 'Headers', 'FormData',
-  'Request', 'Response', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
+  'Request', 'Response', 'FileReader', 'AbortController', 'AbortSignal', 'TrustedTypePolicy',
 ]);
 
 const WEB_INSTANCE_TYPES = D.freezeSet([
-  'Request', 'Response', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData', 'HTMLCanvasElement',
+  'Request', 'Response', 'FileReader', 'TextEncoder', 'URLSearchParams', 'URL', 'Headers', 'FormData', 'HTMLCanvasElement',
 ]);
 
 const ARRAY_ITER_METHODS = D.freezeSet([

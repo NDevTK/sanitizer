@@ -16,6 +16,139 @@ function createConstructWeb(deps) {
     inspectArrayCell, siteObjId, writeHeapCell, materializeCustomIterable,
   } = deps;
 
+  async function constructLiveHeaders(ctx, state, instr, initArg, tag, taintRoots, loc) {
+    const hId = siteObjId(ctx, state, instr, tag);
+    const hEntries = Object.create(null);
+    const lowerToSlot = Object.create(null);
+    const hMeta = Object.create(null);
+    const hMaybeAbsent = new Set();
+    let initTainted = false;
+    const initVars = (initArg && initArg.kind !== D.V.BOTTOM &&
+        !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null)))
+      ? D.disjunctVariants(initArg) : [];
+    const multiInit = initVars.length > 1;
+    const addHeaderEntry = (rawKey, vVal, isMaybeAbsent) => {
+      const lk = rawKey.toLowerCase();
+      const existingSlot = lowerToSlot[lk] || null;
+      const slot = existingSlot || rawKey;
+      if (!existingSlot) lowerToSlot[lk] = slot;
+      if (existingSlot && hEntries[existingSlot]) {
+        const prev = hEntries[existingSlot];
+        if (!multiInit && !isMaybeAbsent && !hMaybeAbsent.has(existingSlot) &&
+            prev.kind === D.V.CONCRETE && typeof prev.value === 'string' &&
+            vVal && vVal.kind === D.V.CONCRETE && typeof vVal.value === 'string') {
+          hEntries[existingSlot] = D.concrete(prev.value + ', ' + vVal.value, 'string', loc,
+            mergeLabelSets(prev.labels, vVal.labels));
+        } else {
+          hEntries[existingSlot] = D.join(prev, vVal);
+        }
+      } else {
+        hEntries[slot] = vVal;
+        if (multiInit || isMaybeAbsent) hMaybeAbsent.add(slot);
+      }
+    };
+    const addPairItem = async (entry) => {
+      if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
+      const ec = D.overlayGet(state.heap, entry.objId);
+      let kVal = null;
+      let vVal = null;
+      if (ec && ec.kind === 'Proxy') {
+        const pm = await materializeCustomIterable(ctx, state, instr, entry, false, loc);
+        if (pm) {
+          state = pm.state;
+          if (pm.exact && pm.items.length >= 2) { kVal = pm.items[0]; vVal = pm.items[1]; }
+          else if (pm.items.length > 0) { vVal = pm.items[0]; }
+        }
+      } else if (ec && ec.fields) {
+        kVal = ec.fields['0'];
+        vVal = ec.fields['1'];
+      }
+      vVal = vVal || D.concrete('', 'string', loc);
+      if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
+        addHeaderEntry(String(kVal.value), vVal, false);
+      } else {
+        hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
+        if (kVal) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, kVal) : kVal;
+      }
+    };
+    for (const iv of initVars) {
+      if (!iv || iv.kind === D.V.BOTTOM ||
+          (iv.kind === D.V.CONCRETE && (iv.value === undefined || iv.value === null))) {
+        continue;
+      }
+      if (iv.kind === D.V.OBJECT && iv.objId) {
+        const ic = D.overlayGet(state.heap, iv.objId);
+        if (ic && ic.kind === 'Headers') {
+          if (D.cellMeta(ic, 'tainted')) initTainted = true;
+          const icAny = D.cellMeta(ic, 'any');
+          if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+          const icKeys = D.cellMeta(ic, 'keys');
+          if (icKeys) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, icKeys) : icKeys;
+          if (ic.entries) {
+            for (const k in ic.entries) {
+              const ma = !!(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k));
+              addHeaderEntry(k, ic.entries[k], ma);
+            }
+          }
+        } else if (ic && isArrayCell(iv, ic) && ic.fields) {
+          const icAny = D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource');
+          if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+          for (const idx in ic.fields) {
+            if (!/^\d+$/.test(idx)) continue;
+            await addPairItem(ic.fields[idx]);
+          }
+        } else {
+          const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
+          if (cust) {
+            state = cust.state;
+            for (let ci = 0; ci < cust.items.length; ci++) {
+              await addPairItem(cust.items[ci]);
+            }
+          } else if (ic && ic.fields) {
+            const icAny = D.cellMeta(ic, 'any');
+            const icOpaque = D.cellMeta(ic, 'opaqueSource');
+            const icComputed = D.cellMeta(ic, 'computedWrite');
+            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
+            if (icOpaque) hMeta.any = hMeta.any ? D.join(hMeta.any, icOpaque) : icOpaque;
+            if (icComputed) hMeta.any = hMeta.any ? D.join(hMeta.any, icComputed) : icComputed;
+            if (D.cellMeta(ic, 'widened') && !hMeta.any) {
+              hMeta.any = D.opaque([], 'String', loc);
+            }
+            for (const k in ic.fields) {
+              if (ic.nonEnum && ic.nonEnum.has(k)) continue;
+              const ma = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
+              addHeaderEntry(k, ic.fields[k], ma);
+            }
+          } else {
+            initTainted = true;
+          }
+        }
+      } else {
+        initTainted = true;
+      }
+    }
+    if (initTainted) {
+      hMeta.tainted = D.concrete(true, 'boolean', loc);
+    }
+    const hCellObj = {
+      kind: 'Headers',
+      fields: Object.freeze(Object.create(null)),
+      typeName: 'Headers',
+      origin: loc,
+    };
+    if (Object.keys(hEntries).length > 0) hCellObj.entries = Object.freeze(hEntries);
+    if (Object.keys(hMeta).length > 0) hCellObj.meta = Object.freeze(hMeta);
+    if (hMaybeAbsent.size > 0) hCellObj.maybeAbsentEntries = D.freezeSet(hMaybeAbsent);
+    state = writeHeapCell(state, hId, Object.freeze(hCellObj));
+    let hRef = D.objectRef(hId, 'Headers', loc);
+    const reached = taintRoots && taintRoots.length > 0 ? collectReachableHeapTaint(state, taintRoots) : null;
+    if (reached && reached.labels.size > 0) {
+      hRef = D.withLabels(hRef, reached.labels);
+      if (reached.chainIds.length > 0) hRef = D.withAssumptionIds(hRef, reached.chainIds);
+    }
+    return { state, value: hRef };
+  }
+
   async function constructWebBuiltin(ctx, state, instr, ctorValue, ctorBuiltin, effectiveArgs, loc) {
     // Builtin `new Blob(parts, options?)` / `new File(parts, name, options?)` —
     // track MIME type and concatenated content formula so `URL.createObjectURL(blob)`
@@ -198,7 +331,7 @@ function createConstructWeb(deps) {
       }
       reqFields.url = baseUrl || D.opaque([], 'String', loc);
       reqFields.method = baseMethod || D.concrete('GET', 'string', loc);
-      if (baseHeaders) reqFields.headers = baseHeaders;
+      let rawReqHeaders = baseHeaders || null;
       if (baseBody) reqFields.body = baseBody;
       const isDefVal = (v) => !!(v && v.kind !== D.V.BOTTOM &&
         !(v.kind === D.V.CONCRETE && v.value === undefined));
@@ -226,9 +359,14 @@ function createConstructWeb(deps) {
           }
         }
         if (initMethod) reqFields.method = initMethod;
-        if (initHeaders) reqFields.headers = initHeaders;
+        if (initHeaders) rawReqHeaders = initHeaders;
         if (initBody) reqFields.body = initBody;
       }
+      const reqHdrRes = await constructLiveHeaders(
+        ctx, state, instr, rawReqHeaders, 'reqh', rawReqHeaders ? [rawReqHeaders] : [], loc
+      );
+      state = reqHdrRes.state;
+      reqFields.headers = reqHdrRes.value;
       const reqCell = Object.freeze({
         kind: 'Request',
         fields: Object.freeze(reqFields),
@@ -280,7 +418,11 @@ function createConstructWeb(deps) {
       }
       resFields.status = statusVal || D.concrete(200, 'number', loc);
       resFields.statusText = statusTextVal || D.concrete('', 'string', loc);
-      if (headersVal) resFields.headers = headersVal;
+      const resHdrRes = await constructLiveHeaders(
+        ctx, state, instr, headersVal, 'resh', headersVal ? [headersVal] : [], loc
+      );
+      state = resHdrRes.state;
+      resFields.headers = resHdrRes.value;
       resFields.ok = (resFields.status.kind === D.V.CONCRETE && typeof resFields.status.value === 'number')
         ? D.withFormula(D.concrete(resFields.status.value >= 200 && resFields.status.value < 300, 'boolean', loc),
             SMT.mkConst(resFields.status.value >= 200 && resFields.status.value < 300))
@@ -300,6 +442,25 @@ function createConstructWeb(deps) {
         if (reached.chainIds.length > 0) resRef = D.withAssumptionIds(resRef, reached.chainIds);
       }
       return { state, value: resRef };
+    }
+
+    // Builtin `new FileReader()` — live FileReader cell tracking W3C File API
+    // `readyState` (`0` EMPTY -> `2` DONE on `readAs*`), `error`, and `result`.
+    // Leave `fields.result` unset until a `readAs*` call writes it so direct
+    // `.result` reads on an un-triggered reader still fall through to TypeDB
+    // `FileReader.props.result` (`source: 'file'`).
+    if (ctorValue && (ctorValue.typeName === 'GlobalFileReaderCtor' || ctorValue.globalName === 'FileReader')) {
+      const frId = siteObjId(ctx, state, instr, 'nfr');
+      const frFields = Object.create(null);
+      frFields.readyState = D.concrete(0, 'number', loc);
+      frFields.error = D.concrete(null, 'null', loc);
+      state = writeHeapCell(state, frId, Object.freeze({
+        kind: 'FileReader',
+        fields: Object.freeze(frFields),
+        typeName: 'FileReader',
+        origin: loc,
+      }));
+      return { state, value: D.objectRef(frId, 'FileReader', loc) };
     }
 
     // Builtin `new AbortController()` — live AbortController paired with its
@@ -370,136 +531,7 @@ function createConstructWeb(deps) {
     // Builtin `new Headers(init?)` — live case-insensitive header store.
     if (ctorValue && (ctorValue.typeName === 'GlobalHeadersCtor' || ctorValue.globalName === 'Headers')) {
       const initArg = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
-      const hId = siteObjId(ctx, state, instr, 'nhdr');
-      const hEntries = Object.create(null);
-      const lowerToSlot = Object.create(null);
-      const hMeta = Object.create(null);
-      const hMaybeAbsent = new Set();
-      let initTainted = false;
-      const initVars = (initArg && initArg.kind !== D.V.BOTTOM &&
-          !(initArg.kind === D.V.CONCRETE && (initArg.value === undefined || initArg.value === null)))
-        ? D.disjunctVariants(initArg) : [];
-      const multiInit = initVars.length > 1;
-      const addHeaderEntry = (rawKey, vVal, isMaybeAbsent) => {
-        const lk = rawKey.toLowerCase();
-        const existingSlot = lowerToSlot[lk] || null;
-        const slot = existingSlot || rawKey;
-        if (!existingSlot) lowerToSlot[lk] = slot;
-        if (existingSlot && hEntries[existingSlot]) {
-          const prev = hEntries[existingSlot];
-          if (!multiInit && !isMaybeAbsent && !hMaybeAbsent.has(existingSlot) &&
-              prev.kind === D.V.CONCRETE && typeof prev.value === 'string' &&
-              vVal && vVal.kind === D.V.CONCRETE && typeof vVal.value === 'string') {
-            hEntries[existingSlot] = D.concrete(prev.value + ', ' + vVal.value, 'string', loc,
-              mergeLabelSets(prev.labels, vVal.labels));
-          } else {
-            hEntries[existingSlot] = D.join(prev, vVal);
-          }
-        } else {
-          hEntries[slot] = vVal;
-          if (multiInit || isMaybeAbsent) hMaybeAbsent.add(slot);
-        }
-      };
-      const addPairItem = async (entry) => {
-        if (!entry || entry.kind !== D.V.OBJECT || !entry.objId) return;
-        const ec = D.overlayGet(state.heap, entry.objId);
-        let kVal = null;
-        let vVal = null;
-        if (ec && ec.kind === 'Proxy') {
-          const pm = await materializeCustomIterable(ctx, state, instr, entry, false, loc);
-          if (pm) {
-            state = pm.state;
-            if (pm.exact && pm.items.length >= 2) { kVal = pm.items[0]; vVal = pm.items[1]; }
-            else if (pm.items.length > 0) { vVal = pm.items[0]; }
-          }
-        } else if (ec && ec.fields) {
-          kVal = ec.fields['0'];
-          vVal = ec.fields['1'];
-        }
-        vVal = vVal || D.concrete('', 'string', loc);
-        if (kVal && kVal.kind === D.V.CONCRETE && kVal.value != null) {
-          addHeaderEntry(String(kVal.value), vVal, false);
-        } else {
-          hMeta.any = hMeta.any ? D.join(hMeta.any, vVal) : vVal;
-          if (kVal) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, kVal) : kVal;
-        }
-      };
-      for (const iv of initVars) {
-        if (!iv || iv.kind === D.V.BOTTOM ||
-            (iv.kind === D.V.CONCRETE && (iv.value === undefined || iv.value === null))) {
-          continue;
-        }
-        if (iv.kind === D.V.OBJECT && iv.objId) {
-          const ic = D.overlayGet(state.heap, iv.objId);
-          if (ic && ic.kind === 'Headers') {
-            if (D.cellMeta(ic, 'tainted')) initTainted = true;
-            const icAny = D.cellMeta(ic, 'any');
-            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-            const icKeys = D.cellMeta(ic, 'keys');
-            if (icKeys) hMeta.keys = hMeta.keys ? D.join(hMeta.keys, icKeys) : icKeys;
-            if (ic.entries) {
-              for (const k in ic.entries) {
-                const ma = !!(ic.maybeAbsentEntries && ic.maybeAbsentEntries.has(k));
-                addHeaderEntry(k, ic.entries[k], ma);
-              }
-            }
-          } else if (ic && isArrayCell(iv, ic) && ic.fields) {
-            const icAny = D.cellMeta(ic, 'any') || D.cellMeta(ic, 'opaqueSource');
-            if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-            for (const idx in ic.fields) {
-              if (!/^\d+$/.test(idx)) continue;
-              await addPairItem(ic.fields[idx]);
-            }
-          } else {
-            const cust = await materializeCustomIterable(ctx, state, instr, iv, false, loc);
-            if (cust) {
-              state = cust.state;
-              for (let ci = 0; ci < cust.items.length; ci++) {
-                await addPairItem(cust.items[ci]);
-              }
-            } else if (ic && ic.fields) {
-              const icAny = D.cellMeta(ic, 'any');
-              const icOpaque = D.cellMeta(ic, 'opaqueSource');
-              const icComputed = D.cellMeta(ic, 'computedWrite');
-              if (icAny) hMeta.any = hMeta.any ? D.join(hMeta.any, icAny) : icAny;
-              if (icOpaque) hMeta.any = hMeta.any ? D.join(hMeta.any, icOpaque) : icOpaque;
-              if (icComputed) hMeta.any = hMeta.any ? D.join(hMeta.any, icComputed) : icComputed;
-              if (D.cellMeta(ic, 'widened') && !hMeta.any) {
-                hMeta.any = D.opaque([], 'String', loc);
-              }
-              for (const k in ic.fields) {
-                if (ic.nonEnum && ic.nonEnum.has(k)) continue;
-                const ma = !!(ic.maybeAbsentFields && ic.maybeAbsentFields.has(k));
-                addHeaderEntry(k, ic.fields[k], ma);
-              }
-            } else {
-              initTainted = true;
-            }
-          }
-        } else {
-          initTainted = true;
-        }
-      }
-      if (initTainted) {
-        hMeta.tainted = D.concrete(true, 'boolean', loc);
-      }
-      const hCellObj = {
-        kind: 'Headers',
-        fields: Object.freeze(Object.create(null)),
-        typeName: 'Headers',
-        origin: loc,
-      };
-      if (Object.keys(hEntries).length > 0) hCellObj.entries = Object.freeze(hEntries);
-      if (Object.keys(hMeta).length > 0) hCellObj.meta = Object.freeze(hMeta);
-      if (hMaybeAbsent.size > 0) hCellObj.maybeAbsentEntries = D.freezeSet(hMaybeAbsent);
-      state = writeHeapCell(state, hId, Object.freeze(hCellObj));
-      let hRef = D.objectRef(hId, 'Headers', loc);
-      const reached = collectReachableHeapTaint(state, effectiveArgs);
-      if (reached.labels.size > 0) {
-        hRef = D.withLabels(hRef, reached.labels);
-        if (reached.chainIds.length > 0) hRef = D.withAssumptionIds(hRef, reached.chainIds);
-      }
-      return { state, value: hRef };
+      return constructLiveHeaders(ctx, state, instr, initArg, 'nhdr', effectiveArgs, loc);
     }
   
     // Builtin `new FormData(form?)` — empty safe store for 0-arg `new FormData()`,

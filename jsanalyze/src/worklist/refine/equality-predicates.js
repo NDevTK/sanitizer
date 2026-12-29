@@ -703,7 +703,7 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
     if (varDef.propName === 'protocol' && (lit === 'https:' || lit === 'http:')) {
       state = refineUrlObjectSafeProtocol(state, defs, varDef.object, lit, false);
     } else if (varDef.propName === 'origin' && /^https?:\/\/[^/?#]+$/i.test(lit)) {
-      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null, true);
+      state = refineUrlObjectSafeProtocol(state, defs, varDef.object, null, true, lit);
     }
   }
 
