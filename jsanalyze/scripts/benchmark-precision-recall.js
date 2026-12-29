@@ -4203,6 +4203,180 @@ const CORPUS_CASES = [
       return opaque === 0 ? null : 'unexpected opaque calls in urijs 1.19.11: ' + opaque;
     },
   },
+  // ---------------------------------------------------------------------------
+  // #62: Node `systeminformation` 5.2.6 vs 5.3.1 (CVE-2021-21315, OS Command Injection)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-node-systeminformation-5.2.6-vuln',
+    mode: 'node-cjs',
+    pkgName: 'systeminformation',
+    pkgJson: { name: 'systeminformation', main: 'lib/internet.js' },
+    pkgFiles: {
+      'lib/internet.js': 'cve-ab/systeminformation-5.2.6-internet.js',
+      'lib/util.js': 'cve-ab/systeminformation-5.2.6-util.js',
+    },
+    appJs: 'const si = require("systeminformation"); si.inetChecksite([process.argv[2]]);',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'command' && f.sink.prop === 'exec.arg0' &&
+        f.sink.location && f.sink.location.file === 'node_modules/systeminformation/lib/internet.js'
+      );
+      return hit ? null : 'expected OS command injection flow into child_process.exec in systeminformation 5.2.6';
+    },
+  },
+  {
+    id: 'cve-node-systeminformation-5.3.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'systeminformation',
+    pkgJson: { name: 'systeminformation', main: 'lib/internet.js' },
+    pkgFiles: {
+      'lib/internet.js': 'cve-ab/systeminformation-5.3.1-internet.js',
+      'lib/util.js': 'cve-ab/systeminformation-5.3.1-util.js',
+    },
+    appJs: 'const si = require("systeminformation"); si.inetChecksite([process.argv[2]]);',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const called = trace.calls.some(c =>
+        c.callee && c.callee.methodName === 'inetChecksite'
+      );
+      const checkedInLib = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/systeminformation/lib/internet.js'
+      );
+      if (!called || !checkedInLib) {
+        return 'systeminformation 5.3.1 did not execute inetChecksite body (vacuous)';
+      }
+      return null;
+    },
+  },
+  // ---------------------------------------------------------------------------
+  // #63: Node `ip` 2.0.0 vs 2.0.1 (CVE-2023-42282, SSRF IP-Filter Bypass)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-node-ip-2.0.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'ip',
+    bundle: 'cve-ab/ip-2.0.0.js',
+    appJs: 'const ip = require("ip"); const http = require("http"); const host = "0177.0.0." + process.argv[2]; if (ip.isPublic(host)) { http.get("http://" + host + "/admin"); }',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'url' && f.sink.prop === 'get.arg0'
+      );
+      return hit ? null : 'expected SSRF flow into http.get via ip 2.0.0 octal loopback bypass (CVE-2023-42282)';
+    },
+  },
+  {
+    id: 'cve-node-ip-2.0.1-patch',
+    mode: 'node-cjs',
+    pkgName: 'ip',
+    bundle: 'cve-ab/ip-2.0.1.js',
+    appJs: 'const ip = require("ip"); const http = require("http"); const host = "0177.0.0." + process.argv[2]; if (ip.isPublic(host)) { http.get("http://" + host + "/admin"); }',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const checked = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/ip/index.js' &&
+        c.callee && (c.callee.methodName === 'isPrivate' || c.callee.methodName === 'test')
+      );
+      return checked ? null : 'ip 2.0.1 did not execute isPrivate validation logic (vacuous)';
+    },
+  },
+  // ---------------------------------------------------------------------------
+  // #64: Browser `validator` 13.15.15 vs 13.15.20 (92KB minified, CVE-2025-56200)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-browser-validator-13.15.15-vuln',
+    bundle: 'cve-ab/validator-13.15.15.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var u = "javascript:alert(" + location.hash.slice(1) + ")@example.com"; if (validator.isURL(u)) { location.href = u; }',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'navigation');
+      return hit ? null : 'expected navigation XSS flow via validator 13.15.15 split("://") bypass (CVE-2025-56200)';
+    },
+  },
+  {
+    id: 'cve-browser-validator-13.15.20-patch',
+    bundle: 'cve-ab/validator-13.15.20.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var u = "javascript:alert(" + location.hash.slice(1) + ")@example.com"; if (validator.isURL(u)) { location.href = u; }',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const matched = trace.calls.some(c =>
+        c.site && c.site.file === 'validator-13.15.20.min.js' &&
+        c.callee && c.callee.methodName === 'match'
+      );
+      return matched ? null : 'validator 13.15.20 did not execute protocol regex match inside isURL (vacuous)';
+    },
+  },
+  // ---------------------------------------------------------------------------
+  // #65: Node Express `send` 0.18.0 vs 0.19.0 (18 real npm deps, CVE-2024-43799)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-node-send-0.18.0-vuln',
+    mode: 'node-cjs',
+    pkgName: 'send',
+    bundle: 'cve-ab/send-0.18.0.js',
+    depDirs: {
+      'node_modules': 'cve-ab/send-deps',
+    },
+    appJs: 'const http = require("http"); const send = require("send"); http.createServer((req, res) => { send(req, req.url, { root: "/srv/public" }).pipe(res); });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'html' && f.sink.prop === 'end.arg0' &&
+        f.sink.location && f.sink.location.file === 'node_modules/send/index.js'
+      );
+      return hit ? null : 'expected Node SSR HTML XSS flow in send 0.18.0 redirect <a href> (CVE-2024-43799)';
+    },
+  },
+  {
+    id: 'cve-node-send-0.19.0-patch',
+    mode: 'node-cjs',
+    pkgName: 'send',
+    bundle: 'cve-ab/send-0.19.0.js',
+    depDirs: {
+      'node_modules': 'cve-ab/send-deps',
+    },
+    appJs: 'const http = require("http"); const send = require("send"); http.createServer((req, res) => { send(req, req.url, { root: "/srv/public" }).pipe(res); });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 30000 },
+    verify: (trace) => {
+      const ended = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/send/index.js' &&
+        c.callee && c.callee.methodName === 'end'
+      );
+      const streamed = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/send/index.js' &&
+        c.callee && c.callee.methodName === 'createReadStream'
+      );
+      if (!ended) return 'send 0.19.0 did not reach res.end(doc) inside redirect() (vacuous)';
+      return streamed ? null : 'send 0.19.0 did not reach fs.createReadStream inside sendFile() (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -6093,6 +6267,187 @@ const CORPUS_ORACLE_PAIRS = [
       return null;
     },
   },
+  {
+    id: 'oracle-cve-node-systeminformation',
+    bundles: [
+      'cve-ab/systeminformation-5.2.6-internet.js',
+      'cve-ab/systeminformation-5.2.6-util.js',
+      'cve-ab/systeminformation-5.3.1-internet.js',
+      'cve-ab/systeminformation-5.3.1-util.js',
+    ],
+    run(cacheDir) {
+      const runVer = (ver) => {
+        const cmds = [];
+        const load = (rel, reqMap) => {
+          const m = { exports: {} };
+          const ctx = vm.createContext({
+            module: m, exports: m.exports,
+            require: (id) => reqMap[id] || require(id),
+            process: { platform: 'linux', env: {}, nextTick: (fn) => fn() },
+            Buffer, console, setTimeout, Promise, URL,
+          });
+          vm.runInContext(fs.readFileSync(path.join(cacheDir, rel), 'utf8'), ctx, { filename: rel, timeout: 2000 });
+          return m.exports;
+        };
+        const fakeCp = {
+          exec: (cmd, opts, cb) => {
+            cmds.push(String(cmd));
+            const fn = typeof opts === 'function' ? opts : cb;
+            if (fn) fn(null, '', '');
+          },
+        };
+        const utilMod = load('cve-ab/systeminformation-' + ver + '-util.js', { child_process: fakeCp });
+        const inetMod = load('cve-ab/systeminformation-' + ver + '-internet.js', { child_process: fakeCp, './util': utilMod });
+        inetMod.inetChecksite(['https://example.com;id'], () => {});
+        return cmds;
+      };
+      const vCmds = runVer('5.2.6');
+      const pCmds = runVer('5.3.1');
+      if (!vCmds.some(c => c.includes(';id'))) {
+        return 'systeminformation 5.2.6 did not pass ;id into child_process.exec in V8: ' + JSON.stringify(vCmds);
+      }
+      if (pCmds.length !== 0) {
+        return 'systeminformation 5.3.1 unexpectedly invoked child_process.exec on array arg in V8: ' + JSON.stringify(pCmds);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-node-ip',
+    bundles: [
+      'cve-ab/ip-2.0.0.js',
+      'cve-ab/ip-2.0.1.js',
+    ],
+    run(cacheDir) {
+      const loadIp = (rel) => {
+        const m = { exports: {} };
+        const ctx = vm.createContext({ module: m, exports: m.exports, require, Buffer, console });
+        vm.runInContext(fs.readFileSync(path.join(cacheDir, rel), 'utf8'), ctx, { filename: rel, timeout: 2000 });
+        return m.exports;
+      };
+      const ip200 = loadIp('cve-ab/ip-2.0.0.js');
+      const ip201 = loadIp('cve-ab/ip-2.0.1.js');
+      if (ip200.isPublic('0177.0.0.1') !== true) {
+        return 'ip 2.0.0 did not classify octal loopback 0177.0.0.1 as public in V8';
+      }
+      if (ip201.isPublic('0177.0.0.1') !== false) {
+        return 'ip 2.0.1 did not reject octal loopback 0177.0.0.1 as non-public in V8';
+      }
+      if (ip201.isPublic('8.8.8.8') !== true) {
+        return 'ip 2.0.1 rejected valid public IP 8.8.8.8 in V8';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-browser-validator',
+    bundles: [
+      'cve-ab/validator-13.15.15.min.js',
+      'cve-ab/validator-13.15.20.min.js',
+    ],
+    run(cacheDir) {
+      const loadVal = (rel) => {
+        const ctx = vm.createContext({ console });
+        vm.runInContext(fs.readFileSync(path.join(cacheDir, rel), 'utf8'), ctx, { filename: rel, timeout: 2000 });
+        return ctx.validator;
+      };
+      const v15 = loadVal('cve-ab/validator-13.15.15.min.js');
+      const v20 = loadVal('cve-ab/validator-13.15.20.min.js');
+      const payload = 'javascript:alert(1)@example.com';
+      if (v15.isURL(payload) !== true) {
+        return 'validator 13.15.15 did not accept javascript:alert(1)@example.com in V8';
+      }
+      if (v20.isURL(payload) !== false) {
+        return 'validator 13.15.20 did not reject javascript:alert(1)@example.com in V8';
+      }
+      if (v20.isURL('https://example.com/a') !== true) {
+        return 'validator 13.15.20 rejected valid https URL in V8';
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-node-send',
+    bundles: [
+      'cve-ab/send-0.18.0.js',
+      'cve-ab/send-0.19.0.js',
+      'cve-ab/send-deps/http-errors/index.js',
+      'cve-ab/send-deps/depd/index.js',
+      'cve-ab/send-deps/escape-html/index.js',
+      'cve-ab/send-deps/encodeurl/index.js',
+    ],
+    run(cacheDir) {
+      const depsRoot = path.join(cacheDir, 'cve-ab', 'send-deps');
+      const runSend = (rel) => {
+        const bodies = [];
+        const fakeFs = {
+          stat: (p, cb) => cb(null, { isDirectory: () => true, size: 0, mtime: new Date(0) }),
+          createReadStream: () => { throw new Error('unexpected stream'); },
+        };
+        const cache = Object.create(null);
+        const builtins = {
+          fs: fakeFs, path: path.posix, stream: require('stream'), util: require('util'),
+          events: require('events'), crypto: require('crypto'), os: require('os'),
+          tty: require('tty'), url: require('url'), zlib: require('zlib'),
+        };
+        const resolveFile = (baseDir, id) => {
+          if (id.startsWith('.') || id.startsWith('/')) {
+            const cand = path.resolve(baseDir, id);
+            if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+            if (fs.existsSync(cand + '.js')) return cand + '.js';
+            if (fs.existsSync(cand + '.json')) return cand + '.json';
+            if (fs.existsSync(path.join(cand, 'index.js'))) return path.join(cand, 'index.js');
+            throw new Error('cannot resolve relative ' + id + ' from ' + baseDir);
+          }
+          const pkgDir = path.join(depsRoot, id);
+          if (fs.existsSync(path.join(pkgDir, 'package.json'))) {
+            const pj = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            const main = pj.main || 'index.js';
+            return resolveFile(pkgDir, main.startsWith('.') ? main : './' + main);
+          }
+          if (fs.existsSync(pkgDir + '.js')) return pkgDir + '.js';
+          if (fs.existsSync(path.join(pkgDir, 'index.js'))) return path.join(pkgDir, 'index.js');
+          throw new Error('cannot resolve pkg ' + id);
+        };
+        const ctx = vm.createContext({ Buffer, console, process, setTimeout, clearTimeout, URL, Uint8Array });
+        const loadMod = (filePath) => {
+          if (cache[filePath]) return cache[filePath].exports;
+          if (filePath.endsWith('.json')) {
+            const v = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            cache[filePath] = { exports: v };
+            return v;
+          }
+          const m = { exports: {} };
+          cache[filePath] = m;
+          const dir = path.dirname(filePath);
+          const localReq = (id) => builtins[id] || loadMod(resolveFile(dir, id));
+          const wrapped = '(function(exports, require, module, __filename, __dirname){\n' + fs.readFileSync(filePath, 'utf8') + '\n})';
+          const fn = vm.runInContext(wrapped, ctx, { filename: filePath, timeout: 2000 });
+          fn(m.exports, localReq, m, filePath, dir);
+          return m.exports;
+        };
+        const send = loadMod(path.join(cacheDir, rel));
+        const req = { url: 'javascript:alert(1)', headers: {} };
+        const res = {
+          headers: {},
+          setHeader(k, v) { this.headers[k] = v; },
+          getHeader(k) { return this.headers[k]; },
+          end(b) { bodies.push(String(b)); },
+        };
+        send(req, 'javascript:alert(1)', { root: '/srv/public' }).pipe(res);
+        return bodies[0] || '';
+      };
+      const htmlVuln = runSend('cve-ab/send-0.18.0.js');
+      const htmlPatch = runSend('cve-ab/send-0.19.0.js');
+      if (!htmlVuln.includes('<a href="javascript:alert(1)/">')) {
+        return 'send 0.18.0 did not render clickable <a href="javascript:..."> redirect in V8: ' + JSON.stringify(htmlVuln);
+      }
+      if (htmlPatch.includes('<a href=')) {
+        return 'send 0.19.0 still rendered <a href=...> redirect in V8: ' + JSON.stringify(htmlPatch);
+      }
+      return null;
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -6250,6 +6605,7 @@ async function main() {
       const bundleList = Array.isArray(c.bundles) ? c.bundles : (c.bundle ? [c.bundle] : []);
       const depEntries = c.deps ? Object.entries(c.deps) : [];
       const depFileEntries = c.depFiles ? Object.entries(c.depFiles) : [];
+      const depDirEntries = c.depDirs ? Object.entries(c.depDirs) : [];
       const pkgFileEntries = c.pkgFiles ? Object.entries(c.pkgFiles) : [];
       let missing = false;
       for (const b of bundleList) {
@@ -6269,6 +6625,14 @@ async function main() {
       if (!missing) {
         for (const [, depPath] of depFileEntries) {
           if (!fs.existsSync(path.join(cacheDir, depPath))) {
+            missing = true;
+            break;
+          }
+        }
+      }
+      if (!missing) {
+        for (const [, depDir] of depDirEntries) {
+          if (!fs.existsSync(path.join(cacheDir, depDir))) {
             missing = true;
             break;
           }
@@ -6314,6 +6678,21 @@ async function main() {
       }
       for (const [mountPath, depPath] of depFileEntries) {
         files[mountPath] = fs.readFileSync(path.join(cacheDir, depPath), 'utf8');
+      }
+      for (const [mountPrefix, depDir] of depDirEntries) {
+        const stack = [[path.join(cacheDir, depDir), mountPrefix]];
+        while (stack.length > 0) {
+          const [diskDir, virtPrefix] = stack.pop();
+          for (const entry of fs.readdirSync(diskDir, { withFileTypes: true })) {
+            if (entry.name.startsWith('.')) continue;
+            const full = path.join(diskDir, entry.name);
+            const vpath = virtPrefix + '/' + entry.name;
+            if (entry.isDirectory()) stack.push([full, vpath]);
+            else if (entry.name.endsWith('.js') || entry.name.endsWith('.json')) {
+              files[vpath] = fs.readFileSync(full, 'utf8');
+            }
+          }
+        }
       }
       if (c.extraFiles) {
         for (const [mountPath, content] of Object.entries(c.extraFiles)) {
