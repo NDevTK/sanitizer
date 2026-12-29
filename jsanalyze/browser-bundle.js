@@ -5207,6 +5207,18 @@ const BROWSER_PATCH = {
     CSSStyleDeclaration: {
       props: {
         cssText:            { sink: 'css', severity: 'medium', exploit: 'css-injection' },
+        background:         { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        backgroundImage:    { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        mask:               { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        maskImage:          { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        cursor:             { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        borderImage:        { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        borderImageSource:  { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        listStyle:          { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        listStyleImage:     { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        filter:             { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        clipPath:           { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        content:            { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
         length:             { readType: 'Number' },
         cssFloat:           { readType: 'String' },
         display:            { readType: 'String' },
@@ -78516,7 +78528,13 @@ function collectDynamicHtmlWriteResources(trace) {
     if (!c || c.reachability === 'unreachable') continue;
     const eff = c.resolved && c.resolved.effect;
     if (!eff || eff.kind !== 'html-write') continue;
-    if (!eff.inlineHtml && eff.method !== 'createContextualFragment') continue;
+    if (!eff.inlineHtml) {
+      if (eff.method !== 'createContextualFragment') continue;
+      if (c.thisArg) {
+        const rv = D.disjunctVariants(c.thisArg);
+        if (rv.length > 0 && rv.every(v => v && v.domCell === 'celrange:inert')) continue;
+      }
+    }
     const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
     const scriptsExecutable = eff.method === 'document.write' || eff.method === 'document.writeln' ||
       eff.method === 'createContextualFragment';
@@ -113094,6 +113112,12 @@ function createTypedbCalls(deps) {
         docPrefix = 'celdoc:parsed-html:';
       }
       result = D.withDomCell(result, docPrefix + siteObjId(ctx, state, instr, 'cel'));
+    } else if (callName === 'createRange' && returnType === 'Range' && thisValue) {
+      const docVars = D.disjunctVariants(thisValue);
+      if (docVars.length > 0 &&
+          docVars.every(v => v && typeof v.domCell === 'string' && v.domCell.startsWith('celdoc:'))) {
+        result = D.withDomCell(result, 'celrange:inert');
+      }
     }
 
     // WHATWG DOM §4.9 / Selectors Level 4 §5.1: the universal selector `*`
@@ -222046,14 +222070,27 @@ const RUNTIME_HELPERS = {
       'return undefined}',
   },
   // UNTRUSTED URL reaching an active-code or base-URL sink (script.src,
-  // base.href, object.data, embed.src): must be same-origin http(s): so an
-  // attacker cannot load cross-origin scripts/plugins or hijack relative URLs.
+  // base.href, object.data, embed.src, Worker, import, addModule): must be
+  // same-origin http(s): so an attacker cannot load cross-origin scripts or
+  // hijack relative URLs.
   origin: {
     base: '__safeOrigin',
     code: 'function %NAME%(url){var s=String(url);try{var u=new URL(s,location.href);' +
       'if(u.origin===location.origin&&location.origin!=="null"&&(u.protocol==="https:"||u.protocol==="http:"))return s}catch(e){}' +
       'if(typeof console!=="undefined"&&console.warn)' +
       'console.warn("[dom-convert] blocked untrusted cross-origin active URL: "+s.slice(0,64));' +
+      'return undefined}',
+  },
+  // UNTRUSTED scheme assigned to `.protocol` (location.protocol, a.protocol,
+  // area.protocol): `new URL("javascript", location.href)` would treat a
+  // scheme-less `"javascript"` string as a relative path with `https:`, so
+  // `.protocol` setters require an explicit http/https protocol allowlist.
+  protocol: {
+    base: '__safeProtocol',
+    code: 'function %NAME%(v){var s=String(v).trim();' +
+      'if(/^https?:?$/i.test(s))return s;' +
+      'if(typeof console!=="undefined"&&console.warn)' +
+      'console.warn("[dom-convert] blocked untrusted URL protocol: "+s.slice(0,64));' +
       'return undefined}',
   },
   // Dynamic URL written into a URL attribute of generated markup: strict
@@ -222086,13 +222123,19 @@ const RUNTIME_HELPERS = {
   // subresources do not fetch before sanitization), sanitize with a strict
   // HTML-namespace tag, attribute, and URL-scheme allowlist using prototype
   // getters/methods (immune to HTMLFormElement DOM clobbering and never
-  // re-serializing), then adopt back into `d`.
+  // re-serializing), then adopt back into `d`. Preserves TrustedHTML inputs
+  // under `require-trusted-types-for 'script'`.
   html: {
     base: '__jsaHtml',
     code: 'function %NAME%(c,h){' +
       'function gp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&o.get)return o.get;p=Object.getPrototypeOf(p)}}' +
       'function mp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&typeof o.value==="function")return o.value;p=Object.getPrototypeOf(p)}}' +
       'function mk(s){var m=Object.create(null),a=s.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'function ss(s){var r=[],i=0,n=s.length,st,u,p;' +
+      'while(i<n){while(i<n&&/[\\t\\n\\f\\r ,]/.test(s[i]))i++;if(i>=n)break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r ]/.test(s[i]))i++;u=s.slice(st,i);' +
+      'if(u[u.length-1]===","){u=u.replace(/,+$/,"");if(u)r.push(u);continue}' +
+      'if(u)r.push(u);p=0;while(i<n){if(s[i]==="(")p++;else if(s[i]===")"&&p>0)p--;else if(s[i]===","&&p===0){i++;break}i++}}return r}' +
       'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
       'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
       'TATTR={a:mk("href target rel download hreflang type"),' +
@@ -222114,7 +222157,8 @@ const RUNTIME_HELPERS = {
       'gOd=gp(Np,"ownerDocument"),gNt=gp(Np,"nodeType"),gPn=gp(Np,"parentNode"),' +
       'gLc=gp(Np,"lastChild"),gPs=gp(Np,"previousSibling"),mRc=mp(Np,"replaceChild"),' +
       'd=(c&&(gOd?gOd.call(c):c.ownerDocument))||document,' +
-      'doc=(d.implementation&&d.implementation.createHTMLDocument)?d.implementation.createHTMLDocument(""):d;' +
+      'imp=(document&&document.implementation)||d.implementation,' +
+      'doc=(imp&&imp.createHTMLDocument)?imp.createHTMLDocument(""):d;' +
       'if(!doc||!doc.createRange)doc=d;' +
       'var pr=doc.createElement("div"),Ep=pr&&Object.getPrototypeOf?Object.getPrototypeOf(pr):null,' +
       'gLn=gp(Ep,"localName"),gNs=gp(Ep,"namespaceURI"),gAt=gp(Ep,"attributes"),' +
@@ -222129,8 +222173,9 @@ const RUNTIME_HELPERS = {
       'var ctx;if(!c||nt(c)!==1){ctx=doc.createElement("div")}else if(doc===d){ctx=c}' +
       'else{var cn=gLn?gLn.call(c):c.localName,cns=gNs?gNs.call(c):c.namespaceURI;' +
       'ctx=(cns&&doc.createElementNS)?doc.createElementNS(cns,cn):doc.createElement(cn||"div")}' +
-      'h=h===null?"":String(h);var r=doc.createRange();r.selectNodeContents(ctx);' +
-      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,ns,k,v,at,al,ai,am,ta,p2,cm,ps,j,cu;' +
+      'if(h===null)h="";else if(!(typeof trustedTypes!=="undefined"&&trustedTypes&&typeof trustedTypes.isHTML==="function"&&trustedTypes.isHTML(h)))h=String(h);' +
+      'var r=doc.createRange();r.selectNodeContents(ctx);' +
+      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,ns,k,v,at,al,ai,am,ta,p2,cm,ps,j;' +
       'while(q.length){n=q.pop();' +
       'if(nt(n)===1){tn=String(gLn?gLn.call(n):n.localName).toLowerCase();' +
       'ns=gNs?gNs.call(n):n.namespaceURI;' +
@@ -222145,7 +222190,7 @@ const RUNTIME_HELPERS = {
       'if(k==="href"){if(!okU(v,"href"))ra(n,a)}' +
       'else if(k==="src"||k==="poster"){if(!okU(v,"media"))ra(n,a)}' +
       'else if(k==="cite"){if(!okU(v,"cite"))ra(n,a)}' +
-      'else if(k==="srcset"){ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ra(n,a);break}}}' +
+      'else if(k==="srcset"){ps=ss(String(v));for(j=0;j<ps.length;j++){if(!okU(ps[j],"media")){ra(n,a);break}}}' +
       'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim())){ra(n,a)}}}' +
       'for(x=gLc?gLc.call(n):n.lastChild;x;x=gPs?gPs.call(x):x.previousSibling)q.push(x)}' +
       'if(doc!==d){if(d.adoptNode)d.adoptNode(f);else if(d.importNode)f=d.importNode(f,true)}' +
@@ -222194,6 +222239,11 @@ const RUNTIME_HELPERS = {
     code: 'function %NAME%(e,s){' +
       'if(!e||s==null)return;s=String(s);if(!s)return;' +
       'function mk(x){var m=Object.create(null),a=x.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'function ss(x){var r=[],i=0,n=x.length,st,u,p;' +
+      'while(i<n){while(i<n&&/[\\t\\n\\f\\r ,]/.test(x[i]))i++;if(i>=n)break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r ]/.test(x[i]))i++;u=x.slice(st,i);' +
+      'if(u[u.length-1]===","){u=u.replace(/,+$/,"");if(u)r.push(u);continue}' +
+      'if(u)r.push(u);p=0;while(i<n){if(x[i]==="(")p++;else if(x[i]===")"&&p>0)p--;else if(x[i]===","&&p===0){i++;break}i++}}return r}' +
       'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
       'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
       'TATTR={a:mk("href target rel download hreflang type"),' +
@@ -222218,7 +222268,7 @@ const RUNTIME_HELPERS = {
       'if(hx){var c=parseInt(hx,16);return c>0&&c<=0x10ffff?String.fromCodePoint(c):m}' +
       'if(dc){var d=parseInt(dc,10);return d>0&&d<=0x10ffff?String.fromCodePoint(d):m}' +
       'nm=nm.toLowerCase();return nm==="amp"?"&":nm==="lt"?"<":nm==="gt"?">":nm==="quot"?"\\"":nm==="apos"?"\'":m})}' +
-      'var i=0,n=s.length,k,v,q,st,ps,j,cu,ok,dp,ci,pk,pv,imp;' +
+      'var i=0,n=s.length,k,v,q,st,ps,j,ok,dp,ci,pk,pv,imp;' +
       'while(i<n){' +
       'while(i<n&&/[\\t\\n\\f\\r \\/]/.test(s[i]))i++;' +
       'if(i>=n||s[i]===">")break;' +
@@ -222240,7 +222290,7 @@ const RUNTIME_HELPERS = {
       'if(k==="href"&&!okU(v,"href"))continue;' +
       'if((k==="src"||k==="poster")&&!okU(v,"media"))continue;' +
       'if(k==="cite"&&!okU(v,"cite"))continue;' +
-      'if(k==="srcset"){ok=true;ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ok=false;break}}if(!ok)continue}' +
+      'if(k==="srcset"){ok=true;ps=ss(String(v));for(j=0;j<ps.length;j++){if(!okU(ps[j],"media")){ok=false;break}}if(!ok)continue}' +
       'if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))continue;' +
       'if(!e.hasAttribute||!e.hasAttribute(k))e.setAttribute(k,v)}}',
   },
@@ -222285,6 +222335,11 @@ const RUNTIME_HELPERS = {
       'if(/^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/.test(pk)&&/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(pv))e.style.setProperty(pk,pv,imp?"important":"")}' +
       'return}' +
       'function mk(x){var m=Object.create(null),r=x.split(" "),i;for(i=0;i<r.length;i++)m[r[i]]=1;return m}' +
+      'function ss(x){var r=[],i=0,n=x.length,st,u,p;' +
+      'while(i<n){while(i<n&&/[\\t\\n\\f\\r ,]/.test(x[i]))i++;if(i>=n)break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r ]/.test(x[i]))i++;u=x.slice(st,i);' +
+      'if(u[u.length-1]===","){u=u.replace(/,+$/,"");if(u)r.push(u);continue}' +
+      'if(u)r.push(u);p=0;while(i<n){if(x[i]==="(")p++;else if(x[i]===")"&&p>0)p--;else if(x[i]===","&&p===0){i++;break}i++}}return r}' +
       'var GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
       'SVGATTR=mk("' + JSA_SVG_ALLOWED_ATTRS + '"),' +
       'GENURL=mk("href src action formaction poster srcset imagesrcset ping cite"),' +
@@ -222322,7 +222377,7 @@ const RUNTIME_HELPERS = {
       'if(isHref||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||k==="cite"){' +
       'v=ug(v);if(v===undefined)return}' +
       'else if(k==="ping"){var ps=String(v).split(/[\\t\\n\\f\\r ]+/),pi;for(pi=0;pi<ps.length;pi++)if(ps[pi]&&ug(ps[pi])===undefined)return}' +
-      'else if(k==="srcset"||k==="imagesrcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
+      'else if(k==="srcset"||k==="imagesrcset"){var cs=ss(String(v)),ci;for(ci=0;ci<cs.length;ci++){if(ug(cs[ci])===undefined)return}}' +
       'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))return;' +
       'if(isNs)e.setAttributeNS(ns,s,v);else e.setAttribute(s,v)}',
   },
@@ -222665,6 +222720,10 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       }
       return;
     }
+    if (t === 'ImportExpression') {
+      nodeBySpan.set(node.start + ':' + node.end, node);
+      return;
+    }
     if (t === 'CallExpression' || t === 'NewExpression') {
       nodeBySpan.set(node.start + ':' + node.end, node);
       const cal = node.callee;
@@ -222723,7 +222782,7 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     for (const kind of Object.keys(RUNTIME_HELPERS)) {
       if (name.indexOf(RUNTIME_HELPERS[kind].base) === 0 && text === helperSource(kind, name, options)) {
         helperRanges.push([b.fnNode.start, b.fnNode.end]);
-        if (kind === 'nav' || kind === 'origin' || kind === 'url' || kind === 'css') helperFns.add(b.fnNode);
+        if (kind === 'nav' || kind === 'origin' || kind === 'protocol' || kind === 'url' || kind === 'css') helperFns.add(b.fnNode);
       }
     }
   }
@@ -222854,6 +222913,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (opts.postDecls && opts.postDecls.length) {
       for (const d of opts.postDecls) decls.push(d);
     }
+    if (opts.rejectedReturn) {
+      return '(()=>{var ' + decls.join(',') + ';if(' + U + '!==undefined)return ' + action(U) + ';return ' + opts.rejectedReturn + '})()';
+    }
     if (opts.wantCallReturn) {
       return '(()=>{var ' + decls.join(',') + ';if(' + U + '!==undefined)return ' + action(U) + '})()';
     }
@@ -222863,6 +222925,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     if (helperKind === 'css') {
       fc.diag('css-guarded', 'untrusted-css-value', span,
         what + ': untrusted CSS value is restricted to safe token characters (no functions, escapes, quotes, or delimiters); other values are rejected with a console warning',
+        { sink: what });
+      return;
+    }
+    if (helperKind === 'protocol') {
+      fc.diag('url-guarded', 'untrusted-protocol', span,
+        what + ': untrusted URL protocol is restricted to http:/https:; other schemes are rejected with a console warning',
         { sink: what });
       return;
     }
@@ -222970,6 +223038,11 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
             sinkProp === 'imageSrcset' || sinkProp === 'poster' ||
             sinkProp === 'ping' || sinkProp === 'background' || isAnySetAttr
           ));
+        const isActiveCodeCall = sinkKind === 'url' && flow.sink.exploit === 'url-script' &&
+          /\.arg\d+$/.test(sinkProp);
+        const isTaintedMetaContent = sinkKind === 'url' && sinkProp === 'content' &&
+          flow.sink.targetType === 'HTMLMetaElement';
+        const isTaintedExecInsertHtml = sinkKind === 'html' && sinkProp === 'execCommand(insertHTML)';
         const isEventSetAttr = sinkKind === 'code' && isAnySetAttr;
         const isTaintedSrcdoc = sinkKind === 'html' &&
           (sinkProp === 'srcdoc' || sinkProp === 'setAttribute(srcdoc)' || sinkProp === 'setAttributeNS(srcdoc)');
@@ -222995,7 +223068,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           !isTaintedStyleBody && !isTaintedStyleSetAttr &&
           !isTaintedCssSetProperty && !isTaintedCssText && !isTaintedCssSheetRule &&
           flow.sink.targetType === 'CSSStyleDeclaration';
-        if (!isNav && !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody &&
+        if (!isNav && !isActiveCodeCall && !isTaintedMetaContent && !isTaintedExecInsertHtml &&
+            !isEventSetAttr && !isTaintedSrcdoc && !isTaintedScriptBody &&
             !isTaintedStyleBody && !isTaintedStyleSetAttr && !isTaintedCssSetProperty &&
             !isTaintedCssText && !isTaintedCssSheetRule && !isTaintedCssPropAssign) return;
 
@@ -223009,12 +223083,17 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         const isAssign = syn.kind === 'assign' && (syn.operator === '=' || syn.operator === '+=');
         const isPlusAssign = syn.kind === 'assign' && syn.operator === '+=';
         const isCall = syn.kind === 'call';
+        const isNew = syn.kind === 'new';
+        const isImport = syn.kind === 'import';
         const repSpan = exprSpanOf(span);
         const mark = fc.diagnostics.length;
 
-        // Case 2a-block: tainted `iframe.srcdoc`, `script.textContent` / `script.append(...)`,
-        // `style.textContent` / `style.append(...)`, `style.cssText`, or `sheet.insertRule(...)` / `replace(...)` / `replaceSync(...)`.
+        // Case 2a-block: tainted `iframe.srcdoc`, `meta.content`, `execCommand("insertHTML", ...)`,
+        // `script.textContent` / `script.append(...)`, `style.textContent` / `style.append(...)`,
+        // `style.cssText`, or `sheet.insertRule(...)` / `replace(...)` / `replaceSync(...)`.
         if ((isTaintedSrcdoc && (isAssign || isCall)) ||
+            (isTaintedMetaContent && isAssign) ||
+            (isTaintedExecInsertHtml && isCall) ||
             (isTaintedScriptBody && (isAssign || isCall)) ||
             (isTaintedStyleBody && (isAssign || isCall)) ||
             (isTaintedCssText && isAssign) ||
@@ -223027,6 +223106,14 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
             repText = '/* [blocked: unsafe dynamic srcdoc] */ void 0';
             code = 'srcdoc';
             msg = 'untrusted srcdoc document removed';
+          } else if (isTaintedMetaContent) {
+            repText = '/* [blocked: untrusted meta content] */ void 0';
+            code = 'untrusted-meta-content';
+            msg = 'untrusted meta content assignment removed';
+          } else if (isTaintedExecInsertHtml) {
+            repText = '/* [blocked: untrusted execCommand insertHTML] */ false';
+            code = 'untrusted-exec-command';
+            msg = 'untrusted document.execCommand("insertHTML", ...) removed';
           } else if (isTaintedStyleBody) {
             repText = '/* [blocked: untrusted dynamic style body] */ void 0';
             code = 'untrusted-style';
@@ -223159,22 +223246,75 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           }
         }
 
-        // Case 2b: call-based navigation (`location.assign(x)`, `location.replace(x)`,
-        // `navigation.navigate(x)`, `window.open(x, ...)`, `open(x, ...)`).
-        if (isNav && isCall && syn.callee && syn.args && syn.args.length >= 1) {
-          if (!movable(span)) {
-            fc.diag('unconverted', 'await-in-expression', span, 'navigation call left unchanged: contains await/yield', { sink: sinkProp });
+        // Case 2b: call/new/import-based URL sinks:
+        // - navigation (`location.assign(x)`, `location.replace(x)`, `navigation.navigate(x)`, `window.open(x, ...)`)
+        // - active code (`new Worker(x)`, `new SharedWorker(x)`, `serviceWorker.register(x)`, `import(x)`, `importScripts(x, ...)`, `worklet.addModule(x)`)
+        if (((isNav && isCall) || (isActiveCodeCall && (isCall || isNew || isImport))) &&
+            (isImport || syn.callee) && syn.args && syn.args.length >= 1) {
+          const callNode = spanNode(span);
+          const rawArgs = isImport
+            ? [callNode && callNode.source, callNode && callNode.options].filter(Boolean)
+            : ((callNode && callNode.arguments) || []);
+          const isImportScripts = isActiveCodeCall && sinkProp.startsWith('importScripts.');
+          if (isImportScripts) {
+            if (rawArgs.some(a => a && a.type === 'SpreadElement')) {
+              fc.diag('unconverted', 'unsupported-sink-syntax', span,
+                'importScripts with spread argument left unchanged', { sink: sinkProp });
+              return;
+            }
+            if (rawArgs.length > 0 && rawArgs.every(a => isGuardedValue(a))) return;
+            if (!movable(span)) {
+              fc.diag('unconverted', 'await-in-expression', span,
+                'importScripts call left unchanged: contains await/yield', { sink: sinkProp });
+              return;
+            }
+            const renderImportScripts = (sliceFn) => {
+              const helperFn = fc.helper('origin');
+              const argTexts = syn.args.map(a => sliceSynExpr(fc, a, sliceFn));
+              const calleeText = sliceSynExpr(fc, syn.callee, sliceFn);
+              const decls = [];
+              const vars = [];
+              const checks = [];
+              for (let i = 0; i < argTexts.length; i++) {
+                const V = fc.fixed('__u' + i);
+                decls.push(V + '=' + helperFn + '(' + argTexts[i] + ')');
+                vars.push(V);
+                checks.push(V + '!==undefined');
+              }
+              return '(()=>{var ' + decls.join(',') + ';if(' + checks.join('&&') + ')' + calleeText + '(' + vars.join(', ') + ')})()';
+            };
+            handledSinkSpans.add(spanKey);
+            guardDiag(span, sliceSynExpr(fc, syn.callee), 'origin');
+            pushSecRep({
+              start: repSpan.start,
+              end: repSpan.end,
+              replacement: renderImportScripts(null),
+              compose: (_childEdits, sliceSpan) => renderImportScripts(sliceSpan),
+            }, mark);
             return;
           }
-          const callNode = spanNode(span);
-          const wantCallReturn = !!(callNode && fc.scopes.link(callNode) && isValueUsed(fc, callNode));
-          const rawArgs = (callNode && callNode.arguments) || [];
+          if (rawArgs[0] && isGuardedValue(rawArgs[0])) return;
+          if (!movable(span)) {
+            fc.diag('unconverted', 'await-in-expression', span,
+              (isActiveCodeCall ? 'active-code URL call' : 'navigation call') + ' left unchanged: contains await/yield',
+              { sink: sinkProp });
+            return;
+          }
+          const helperKind = isActiveCodeCall ? 'origin' : 'nav';
+          const isPromiseActiveCall = isActiveCodeCall && (
+            isImport || sinkProp === 'register.arg0' || sinkProp === 'addModule.arg0'
+          );
+          const wantCallReturn = !!(isNew || isImport || isPromiseActiveCall ||
+            (callNode && fc.scopes.link(callNode) && isValueUsed(fc, callNode)));
+          const rejectedReturn = isPromiseActiveCall
+            ? 'Promise.reject(new TypeError("[dom-convert] blocked untrusted active URL"))'
+            : null;
           const renderNavCall = (sliceFn) => {
             const preDecls = [];
             const postDecls = [];
             const argTexts = syn.args.map(a => sliceSynExpr(fc, a, sliceFn));
-            let calleeText = sliceSynExpr(fc, syn.callee, sliceFn);
-            if (callNode && callNode.callee && callNode.callee.type === 'MemberExpression') {
+            let calleeText = isImport ? 'import' : sliceSynExpr(fc, syn.callee, sliceFn);
+            if (!isImport && callNode && callNode.callee && callNode.callee.type === 'MemberExpression') {
               const objNode = callNode.callee.object;
               const propNode = callNode.callee.property;
               const computed = callNode.callee.computed;
@@ -223206,15 +223346,17 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
               }
             }
             const tailArgs = tailOut.length ? ', ' + tailOut.join(', ') : '';
-            return guardIife(argTexts[0], u => calleeText + '(' + u + tailArgs + ')', {
-              helperKind: 'nav',
+            const invokePrefix = isNew ? 'new ' : '';
+            return guardIife(argTexts[0], u => invokePrefix + calleeText + '(' + u + tailArgs + ')', {
+              helperKind,
               wantCallReturn,
+              rejectedReturn,
               preDecls,
               postDecls,
             });
           };
           handledSinkSpans.add(spanKey);
-          guardDiag(span, sliceSynExpr(fc, syn.callee), 'nav');
+          guardDiag(span, isImport ? 'import' : (isNew ? 'new ' + sliceSynExpr(fc, syn.callee) : sliceSynExpr(fc, syn.callee)), helperKind);
           pushSecRep({
             start: repSpan.start,
             end: repSpan.end,
@@ -223224,12 +223366,12 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           return;
         }
 
-        // Case 2c: assignment (`location.href = rhs`, `location.href += rhs`,
+        // Case 2c: assignment (`location.href = rhs`, `location.protocol = rhs`,
         // `document.querySelector("a").href = rhs`, `el.src = rhs`, `window.location = rhs`,
         // `script.src = rhs`, `base.href = rhs`, or direct CSS property assignment).
         if ((isNav || isTaintedCssPropAssign) && isAssign && syn.left && syn.right) {
           const target = sliceSynExpr(fc, syn.left);
-          if (isNav && !isPlusAssign && syn.rightIsStringLiteral && !isDangerousStaticAttrUrl(sinkProp, syn.rightStringValue)) {
+          if (isNav && sinkProp !== 'protocol' && !isPlusAssign && syn.rightIsStringLiteral && !isDangerousStaticAttrUrl(sinkProp, syn.rightStringValue)) {
             return;
           }
           const n = spanNode(span);
@@ -223246,7 +223388,9 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           const targetType = flow.sink.targetType || '';
           const helperKind = isTaintedCssPropAssign
             ? 'css'
-            : (isActiveCodeUrlSink(targetType, elemTag, sinkProp) ? 'origin' : 'nav');
+            : (sinkProp === 'protocol'
+              ? 'protocol'
+              : (isActiveCodeUrlSink(targetType, elemTag, sinkProp) ? 'origin' : 'nav'));
           const wantAssignValue = !!(n && fc.scopes.link(n) && isValueUsed(fc, n));
           const renderGuardedAssign = (sliceFn) => {
             const preDecls = [];
@@ -224185,6 +224329,28 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
       throw new ConversionRetry('helper declaration was rewritten');
     },
   });
+
+  // Ensure no tainted HTML sink (e.g. DOMParser.parseFromString,
+  // Document.parseHTMLUnsafe, Object.assign(el, { innerHTML })) is silently
+  // left untouched without an explicit `unconverted` diagnostic.
+  const reportedUnhandled = new Set();
+  for (const flow of fileTrace.taintFlows) {
+    if (!flow || !flow.sink || !flow.sink.location) continue;
+    if (flow.sink.kind !== 'html') continue;
+    if (inHelper(flow.sink.location.pos)) continue;
+    const span = { start: flow.sink.location.pos, end: flow.sink.location.endPos };
+    const spanKey = span.start + ':' + span.end;
+    if (reportedUnhandled.has(spanKey) || handledSinkSpans.has(spanKey)) continue;
+    const coveredByEdit = applied.applied.some(e => e && e.start <= span.start && e.end >= span.end);
+    if (coveredByEdit) continue;
+    const alreadyDiag = fc.diagnostics.some(d => d && d.start === span.start && d.end === span.end);
+    if (alreadyDiag) continue;
+    reportedUnhandled.add(spanKey);
+    const sinkLabel = flow.sink.prop || 'html';
+    fc.diag('unconverted', 'unsupported-sink-syntax', span,
+      'untrusted HTML reaches ' + sinkLabel + ' in a syntactic form the converter does not rewrite',
+      { sink: sinkLabel });
+  }
 
   // Runtime helpers go after the directive prologue so `"use strict"` stays
   // a directive.
@@ -226957,12 +227123,12 @@ function findAllHtmlSinkCalls(jsSource, filename, cache, candidateNodes) {
 }
 
 function buildSyntaxSpanRecord(node) {
-  if (node.type === 'CallExpression') {
+  if (node.type === 'CallExpression' || node.type === 'NewExpression') {
     const callee = node.callee;
     const isMember = !!(callee && callee.type === 'MemberExpression' &&
       !callee.computed && callee.property && callee.property.type === 'Identifier');
     return {
-      kind: 'call',
+      kind: node.type === 'NewExpression' ? 'new' : 'call',
       start: node.start,
       end: node.end,
       callee: callee ? { start: callee.start, end: callee.end, isSeq: callee.type === 'SequenceExpression' } : null,
@@ -226971,6 +227137,24 @@ function buildSyntaxSpanRecord(node) {
       args: Array.isArray(node.arguments)
         ? node.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
         : [],
+    };
+  }
+  if (node.type === 'ImportExpression') {
+    const args = [];
+    if (node.source) {
+      args.push({ start: node.source.start, end: node.source.end, isSeq: node.source.type === 'SequenceExpression' });
+    }
+    if (node.options) {
+      args.push({ start: node.options.start, end: node.options.end, isSeq: node.options.type === 'SequenceExpression' });
+    }
+    return {
+      kind: 'import',
+      start: node.start,
+      end: node.end,
+      callee: null,
+      receiver: null,
+      method: 'import',
+      args,
     };
   }
   const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
@@ -226988,13 +227172,17 @@ function buildSyntaxSpanRecord(node) {
 
 // extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan?) —
 // Iterative AST lookup returning exact `{ start, end }` spans for
-// `CallExpression` and `AssignmentExpression` nodes matching the requested
-// `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
-// When the caller already indexed nodes into `nodeBySpan` (`Map<"start:end", Node>`),
-// resolves in O(|wantedSpans|) without walking the AST again.
+// `CallExpression`, `NewExpression`, `ImportExpression`, and `AssignmentExpression`
+// nodes matching the requested `wantedSpans` (Map<number, Set<number>> mapping
+// `pos -> Set<endPos>`). When the caller already indexed nodes into `nodeBySpan`
+// (`Map<"start:end", Node>`), resolves in O(|wantedSpans|) without walking the AST again.
 function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan) {
   const bySpan = Object.create(null);
   if (!wantedSpans || wantedSpans.size === 0) return bySpan;
+  const isSyntaxSpanNode = (n) => !!(n && (
+    n.type === 'CallExpression' || n.type === 'NewExpression' ||
+    n.type === 'ImportExpression' || n.type === 'AssignmentExpression'
+  ));
   if (nodeBySpan && typeof nodeBySpan.get === 'function') {
     for (const [reqStart, endSet] of wantedSpans) {
       for (const reqEnd of endSet) {
@@ -227002,7 +227190,7 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpa
         if (!node && reqEnd > reqStart && jsSource[reqEnd - 1] === ';' && !endSet.has(reqEnd - 1)) {
           node = nodeBySpan.get(reqStart + ':' + (reqEnd - 1));
         }
-        if (node && (node.type === 'CallExpression' || node.type === 'AssignmentExpression')) {
+        if (isSyntaxSpanNode(node)) {
           bySpan[reqStart + ':' + reqEnd] = buildSyntaxSpanRecord(node);
         }
       }
@@ -227017,8 +227205,7 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpa
   while (sp > 0) {
     sp--;
     const node = stack[sp];
-    if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
-        wantedSpans.has(node.start)) {
+    if (isSyntaxSpanNode(node) && wantedSpans.has(node.start)) {
       const endSet = wantedSpans.get(node.start);
       let matchedEnd = null;
       if (endSet.has(node.end)) {

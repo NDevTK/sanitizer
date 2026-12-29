@@ -999,6 +999,18 @@ const BROWSER_PATCH = {
     CSSStyleDeclaration: {
       props: {
         cssText:            { sink: 'css', severity: 'medium', exploit: 'css-injection' },
+        background:         { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        backgroundImage:    { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        mask:               { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        maskImage:          { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        cursor:             { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        borderImage:        { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        borderImageSource:  { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        listStyle:          { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        listStyleImage:     { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        filter:             { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        clipPath:           { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
+        content:            { readType: 'String', sink: 'css', severity: 'low', exploit: 'css-injection' },
         length:             { readType: 'Number' },
         cssFloat:           { readType: 'String' },
         display:            { readType: 'String' },

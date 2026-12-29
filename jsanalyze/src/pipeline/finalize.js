@@ -853,7 +853,13 @@ function collectDynamicHtmlWriteResources(trace) {
     if (!c || c.reachability === 'unreachable') continue;
     const eff = c.resolved && c.resolved.effect;
     if (!eff || eff.kind !== 'html-write') continue;
-    if (!eff.inlineHtml && eff.method !== 'createContextualFragment') continue;
+    if (!eff.inlineHtml) {
+      if (eff.method !== 'createContextualFragment') continue;
+      if (c.thisArg) {
+        const rv = D.disjunctVariants(c.thisArg);
+        if (rv.length > 0 && rv.every(v => v && v.domCell === 'celrange:inert')) continue;
+      }
+    }
     const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
     const scriptsExecutable = eff.method === 'document.write' || eff.method === 'document.writeln' ||
       eff.method === 'createContextualFragment';

@@ -474,12 +474,12 @@ function findAllHtmlSinkCalls(jsSource, filename, cache, candidateNodes) {
 }
 
 function buildSyntaxSpanRecord(node) {
-  if (node.type === 'CallExpression') {
+  if (node.type === 'CallExpression' || node.type === 'NewExpression') {
     const callee = node.callee;
     const isMember = !!(callee && callee.type === 'MemberExpression' &&
       !callee.computed && callee.property && callee.property.type === 'Identifier');
     return {
-      kind: 'call',
+      kind: node.type === 'NewExpression' ? 'new' : 'call',
       start: node.start,
       end: node.end,
       callee: callee ? { start: callee.start, end: callee.end, isSeq: callee.type === 'SequenceExpression' } : null,
@@ -488,6 +488,24 @@ function buildSyntaxSpanRecord(node) {
       args: Array.isArray(node.arguments)
         ? node.arguments.map(a => ({ start: a.start, end: a.end, isSeq: a.type === 'SequenceExpression' }))
         : [],
+    };
+  }
+  if (node.type === 'ImportExpression') {
+    const args = [];
+    if (node.source) {
+      args.push({ start: node.source.start, end: node.source.end, isSeq: node.source.type === 'SequenceExpression' });
+    }
+    if (node.options) {
+      args.push({ start: node.options.start, end: node.options.end, isSeq: node.options.type === 'SequenceExpression' });
+    }
+    return {
+      kind: 'import',
+      start: node.start,
+      end: node.end,
+      callee: null,
+      receiver: null,
+      method: 'import',
+      args,
     };
   }
   const isStrLit = !!(node.right && node.right.type === 'Literal' && typeof node.right.value === 'string');
@@ -505,13 +523,17 @@ function buildSyntaxSpanRecord(node) {
 
 // extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan?) —
 // Iterative AST lookup returning exact `{ start, end }` spans for
-// `CallExpression` and `AssignmentExpression` nodes matching the requested
-// `wantedSpans` (Map<number, Set<number>> mapping `pos -> Set<endPos>`).
-// When the caller already indexed nodes into `nodeBySpan` (`Map<"start:end", Node>`),
-// resolves in O(|wantedSpans|) without walking the AST again.
+// `CallExpression`, `NewExpression`, `ImportExpression`, and `AssignmentExpression`
+// nodes matching the requested `wantedSpans` (Map<number, Set<number>> mapping
+// `pos -> Set<endPos>`). When the caller already indexed nodes into `nodeBySpan`
+// (`Map<"start:end", Node>`), resolves in O(|wantedSpans|) without walking the AST again.
 function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpan) {
   const bySpan = Object.create(null);
   if (!wantedSpans || wantedSpans.size === 0) return bySpan;
+  const isSyntaxSpanNode = (n) => !!(n && (
+    n.type === 'CallExpression' || n.type === 'NewExpression' ||
+    n.type === 'ImportExpression' || n.type === 'AssignmentExpression'
+  ));
   if (nodeBySpan && typeof nodeBySpan.get === 'function') {
     for (const [reqStart, endSet] of wantedSpans) {
       for (const reqEnd of endSet) {
@@ -519,7 +541,7 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpa
         if (!node && reqEnd > reqStart && jsSource[reqEnd - 1] === ';' && !endSet.has(reqEnd - 1)) {
           node = nodeBySpan.get(reqStart + ':' + (reqEnd - 1));
         }
-        if (node && (node.type === 'CallExpression' || node.type === 'AssignmentExpression')) {
+        if (isSyntaxSpanNode(node)) {
           bySpan[reqStart + ':' + reqEnd] = buildSyntaxSpanRecord(node);
         }
       }
@@ -534,8 +556,7 @@ function extractSyntaxSpans(jsSource, filename, astCache, wantedSpans, nodeBySpa
   while (sp > 0) {
     sp--;
     const node = stack[sp];
-    if ((node.type === 'CallExpression' || node.type === 'AssignmentExpression') &&
-        wantedSpans.has(node.start)) {
+    if (isSyntaxSpanNode(node) && wantedSpans.has(node.start)) {
       const endSet = wantedSpans.get(node.start);
       let matchedEnd = null;
       if (endSet.has(node.end)) {

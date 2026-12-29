@@ -259,14 +259,27 @@ const RUNTIME_HELPERS = {
       'return undefined}',
   },
   // UNTRUSTED URL reaching an active-code or base-URL sink (script.src,
-  // base.href, object.data, embed.src): must be same-origin http(s): so an
-  // attacker cannot load cross-origin scripts/plugins or hijack relative URLs.
+  // base.href, object.data, embed.src, Worker, import, addModule): must be
+  // same-origin http(s): so an attacker cannot load cross-origin scripts or
+  // hijack relative URLs.
   origin: {
     base: '__safeOrigin',
     code: 'function %NAME%(url){var s=String(url);try{var u=new URL(s,location.href);' +
       'if(u.origin===location.origin&&location.origin!=="null"&&(u.protocol==="https:"||u.protocol==="http:"))return s}catch(e){}' +
       'if(typeof console!=="undefined"&&console.warn)' +
       'console.warn("[dom-convert] blocked untrusted cross-origin active URL: "+s.slice(0,64));' +
+      'return undefined}',
+  },
+  // UNTRUSTED scheme assigned to `.protocol` (location.protocol, a.protocol,
+  // area.protocol): `new URL("javascript", location.href)` would treat a
+  // scheme-less `"javascript"` string as a relative path with `https:`, so
+  // `.protocol` setters require an explicit http/https protocol allowlist.
+  protocol: {
+    base: '__safeProtocol',
+    code: 'function %NAME%(v){var s=String(v).trim();' +
+      'if(/^https?:?$/i.test(s))return s;' +
+      'if(typeof console!=="undefined"&&console.warn)' +
+      'console.warn("[dom-convert] blocked untrusted URL protocol: "+s.slice(0,64));' +
       'return undefined}',
   },
   // Dynamic URL written into a URL attribute of generated markup: strict
@@ -299,13 +312,19 @@ const RUNTIME_HELPERS = {
   // subresources do not fetch before sanitization), sanitize with a strict
   // HTML-namespace tag, attribute, and URL-scheme allowlist using prototype
   // getters/methods (immune to HTMLFormElement DOM clobbering and never
-  // re-serializing), then adopt back into `d`.
+  // re-serializing), then adopt back into `d`. Preserves TrustedHTML inputs
+  // under `require-trusted-types-for 'script'`.
   html: {
     base: '__jsaHtml',
     code: 'function %NAME%(c,h){' +
       'function gp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&o.get)return o.get;p=Object.getPrototypeOf(p)}}' +
       'function mp(p,k){while(p){var o=Object.getOwnPropertyDescriptor(p,k);if(o&&typeof o.value==="function")return o.value;p=Object.getPrototypeOf(p)}}' +
       'function mk(s){var m=Object.create(null),a=s.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'function ss(s){var r=[],i=0,n=s.length,st,u,p;' +
+      'while(i<n){while(i<n&&/[\\t\\n\\f\\r ,]/.test(s[i]))i++;if(i>=n)break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r ]/.test(s[i]))i++;u=s.slice(st,i);' +
+      'if(u[u.length-1]===","){u=u.replace(/,+$/,"");if(u)r.push(u);continue}' +
+      'if(u)r.push(u);p=0;while(i<n){if(s[i]==="(")p++;else if(s[i]===")"&&p>0)p--;else if(s[i]===","&&p===0){i++;break}i++}}return r}' +
       'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
       'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
       'TATTR={a:mk("href target rel download hreflang type"),' +
@@ -327,7 +346,8 @@ const RUNTIME_HELPERS = {
       'gOd=gp(Np,"ownerDocument"),gNt=gp(Np,"nodeType"),gPn=gp(Np,"parentNode"),' +
       'gLc=gp(Np,"lastChild"),gPs=gp(Np,"previousSibling"),mRc=mp(Np,"replaceChild"),' +
       'd=(c&&(gOd?gOd.call(c):c.ownerDocument))||document,' +
-      'doc=(d.implementation&&d.implementation.createHTMLDocument)?d.implementation.createHTMLDocument(""):d;' +
+      'imp=(document&&document.implementation)||d.implementation,' +
+      'doc=(imp&&imp.createHTMLDocument)?imp.createHTMLDocument(""):d;' +
       'if(!doc||!doc.createRange)doc=d;' +
       'var pr=doc.createElement("div"),Ep=pr&&Object.getPrototypeOf?Object.getPrototypeOf(pr):null,' +
       'gLn=gp(Ep,"localName"),gNs=gp(Ep,"namespaceURI"),gAt=gp(Ep,"attributes"),' +
@@ -342,8 +362,9 @@ const RUNTIME_HELPERS = {
       'var ctx;if(!c||nt(c)!==1){ctx=doc.createElement("div")}else if(doc===d){ctx=c}' +
       'else{var cn=gLn?gLn.call(c):c.localName,cns=gNs?gNs.call(c):c.namespaceURI;' +
       'ctx=(cns&&doc.createElementNS)?doc.createElementNS(cns,cn):doc.createElement(cn||"div")}' +
-      'h=h===null?"":String(h);var r=doc.createRange();r.selectNodeContents(ctx);' +
-      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,ns,k,v,at,al,ai,am,ta,p2,cm,ps,j,cu;' +
+      'if(h===null)h="";else if(!(typeof trustedTypes!=="undefined"&&trustedTypes&&typeof trustedTypes.isHTML==="function"&&trustedTypes.isHTML(h)))h=String(h);' +
+      'var r=doc.createRange();r.selectNodeContents(ctx);' +
+      'var f=r.createContextualFragment(h),q=[f],n,x,i,a,tn,ns,k,v,at,al,ai,am,ta,p2,cm,ps,j;' +
       'while(q.length){n=q.pop();' +
       'if(nt(n)===1){tn=String(gLn?gLn.call(n):n.localName).toLowerCase();' +
       'ns=gNs?gNs.call(n):n.namespaceURI;' +
@@ -358,7 +379,7 @@ const RUNTIME_HELPERS = {
       'if(k==="href"){if(!okU(v,"href"))ra(n,a)}' +
       'else if(k==="src"||k==="poster"){if(!okU(v,"media"))ra(n,a)}' +
       'else if(k==="cite"){if(!okU(v,"cite"))ra(n,a)}' +
-      'else if(k==="srcset"){ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ra(n,a);break}}}' +
+      'else if(k==="srcset"){ps=ss(String(v));for(j=0;j<ps.length;j++){if(!okU(ps[j],"media")){ra(n,a);break}}}' +
       'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim())){ra(n,a)}}}' +
       'for(x=gLc?gLc.call(n):n.lastChild;x;x=gPs?gPs.call(x):x.previousSibling)q.push(x)}' +
       'if(doc!==d){if(d.adoptNode)d.adoptNode(f);else if(d.importNode)f=d.importNode(f,true)}' +
@@ -407,6 +428,11 @@ const RUNTIME_HELPERS = {
     code: 'function %NAME%(e,s){' +
       'if(!e||s==null)return;s=String(s);if(!s)return;' +
       'function mk(x){var m=Object.create(null),a=x.split(" "),i;for(i=0;i<a.length;i++)m[a[i]]=1;return m}' +
+      'function ss(x){var r=[],i=0,n=x.length,st,u,p;' +
+      'while(i<n){while(i<n&&/[\\t\\n\\f\\r ,]/.test(x[i]))i++;if(i>=n)break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r ]/.test(x[i]))i++;u=x.slice(st,i);' +
+      'if(u[u.length-1]===","){u=u.replace(/,+$/,"");if(u)r.push(u);continue}' +
+      'if(u)r.push(u);p=0;while(i<n){if(x[i]==="(")p++;else if(x[i]===")"&&p>0)p--;else if(x[i]===","&&p===0){i++;break}i++}}return r}' +
       'var TAGS=mk("' + JSA_HTML_ALLOWED_TAGS + '"),' +
       'GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
       'TATTR={a:mk("href target rel download hreflang type"),' +
@@ -431,7 +457,7 @@ const RUNTIME_HELPERS = {
       'if(hx){var c=parseInt(hx,16);return c>0&&c<=0x10ffff?String.fromCodePoint(c):m}' +
       'if(dc){var d=parseInt(dc,10);return d>0&&d<=0x10ffff?String.fromCodePoint(d):m}' +
       'nm=nm.toLowerCase();return nm==="amp"?"&":nm==="lt"?"<":nm==="gt"?">":nm==="quot"?"\\"":nm==="apos"?"\'":m})}' +
-      'var i=0,n=s.length,k,v,q,st,ps,j,cu,ok,dp,ci,pk,pv,imp;' +
+      'var i=0,n=s.length,k,v,q,st,ps,j,ok,dp,ci,pk,pv,imp;' +
       'while(i<n){' +
       'while(i<n&&/[\\t\\n\\f\\r \\/]/.test(s[i]))i++;' +
       'if(i>=n||s[i]===">")break;' +
@@ -453,7 +479,7 @@ const RUNTIME_HELPERS = {
       'if(k==="href"&&!okU(v,"href"))continue;' +
       'if((k==="src"||k==="poster")&&!okU(v,"media"))continue;' +
       'if(k==="cite"&&!okU(v,"cite"))continue;' +
-      'if(k==="srcset"){ok=true;ps=String(v).split(",");for(j=0;j<ps.length;j++){cu=ps[j].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&!okU(cu,"media")){ok=false;break}}if(!ok)continue}' +
+      'if(k==="srcset"){ok=true;ps=ss(String(v));for(j=0;j<ps.length;j++){if(!okU(ps[j],"media")){ok=false;break}}if(!ok)continue}' +
       'if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))continue;' +
       'if(!e.hasAttribute||!e.hasAttribute(k))e.setAttribute(k,v)}}',
   },
@@ -498,6 +524,11 @@ const RUNTIME_HELPERS = {
       'if(/^(?:--[a-zA-Z0-9_-]+|[a-z-]+)$/.test(pk)&&/^[a-zA-Z0-9_#.,%+\\- ]+$/.test(pv))e.style.setProperty(pk,pv,imp?"important":"")}' +
       'return}' +
       'function mk(x){var m=Object.create(null),r=x.split(" "),i;for(i=0;i<r.length;i++)m[r[i]]=1;return m}' +
+      'function ss(x){var r=[],i=0,n=x.length,st,u,p;' +
+      'while(i<n){while(i<n&&/[\\t\\n\\f\\r ,]/.test(x[i]))i++;if(i>=n)break;' +
+      'st=i;while(i<n&&!/[\\t\\n\\f\\r ]/.test(x[i]))i++;u=x.slice(st,i);' +
+      'if(u[u.length-1]===","){u=u.replace(/,+$/,"");if(u)r.push(u);continue}' +
+      'if(u)r.push(u);p=0;while(i<n){if(x[i]==="(")p++;else if(x[i]===")"&&p>0)p--;else if(x[i]===","&&p===0){i++;break}i++}}return r}' +
       'var GATTR=mk("' + JSA_HTML_GLOBAL_ATTRS + '"),' +
       'SVGATTR=mk("' + JSA_SVG_ALLOWED_ATTRS + '"),' +
       'GENURL=mk("href src action formaction poster srcset imagesrcset ping cite"),' +
@@ -535,7 +566,7 @@ const RUNTIME_HELPERS = {
       'if(isHref||k==="src"||k==="action"||k==="formaction"||k==="data"||k==="poster"||k==="background"||k==="cite"){' +
       'v=ug(v);if(v===undefined)return}' +
       'else if(k==="ping"){var ps=String(v).split(/[\\t\\n\\f\\r ]+/),pi;for(pi=0;pi<ps.length;pi++)if(ps[pi]&&ug(ps[pi])===undefined)return}' +
-      'else if(k==="srcset"||k==="imagesrcset"){var cs=String(v).split(","),ci;for(ci=0;ci<cs.length;ci++){var cu=cs[ci].replace(/^[\\t\\n\\f\\r ]+/,"").split(/[\\t\\n\\f\\r ]+/)[0];if(cu&&ug(cu)===undefined)return}}' +
+      'else if(k==="srcset"||k==="imagesrcset"){var cs=ss(String(v)),ci;for(ci=0;ci<cs.length;ci++){if(ug(cs[ci])===undefined)return}}' +
       'else if(k==="target"&&!/^_(?:self|blank|parent|top)$/i.test(String(v).trim()))return;' +
       'if(isNs)e.setAttributeNS(ns,s,v);else e.setAttribute(s,v)}',
   },

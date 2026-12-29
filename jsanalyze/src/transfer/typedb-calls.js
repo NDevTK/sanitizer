@@ -1422,6 +1422,12 @@ function createTypedbCalls(deps) {
         docPrefix = 'celdoc:parsed-html:';
       }
       result = D.withDomCell(result, docPrefix + siteObjId(ctx, state, instr, 'cel'));
+    } else if (callName === 'createRange' && returnType === 'Range' && thisValue) {
+      const docVars = D.disjunctVariants(thisValue);
+      if (docVars.length > 0 &&
+          docVars.every(v => v && typeof v.domCell === 'string' && v.domCell.startsWith('celdoc:'))) {
+        result = D.withDomCell(result, 'celrange:inert');
+      }
     }
 
     // WHATWG DOM §4.9 / Selectors Level 4 §5.1: the universal selector `*`
