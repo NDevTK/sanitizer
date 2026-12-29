@@ -147473,6 +147473,7 @@ const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
 const { effectSummaryOf } = require('../effects.js');
 const { getFunctionById } = require('../primitives.js');
+const { cwKeyCouldMatchProp } = require('../props/helpers.js');
 const { buildDefs } = require('../../worklist/liveness.js');
 
 // Static CFG parameter-usage reachability: given incoming arguments for a
@@ -148883,11 +148884,614 @@ function canParamBeMutatedAtCall(ctx, state, calleeFn, closureVal, pi, effective
   return false;
 }
 
+// Sound interprocedural parameter read-property projection: given a call-site
+// argument value `rootParamVal` at parameter index `rootPi` of `rootFn`,
+// returns a finite Set<string> of top-level property names that `rootFn` and
+// its transitive callees may read off that parameter, or `null` (conservative
+// wildcard) whenever dynamic indexing, enumeration, coercion, mutation,
+// escape, or an unresolved indirect call could read arbitrary properties.
+// Strictly iterative over (fn.id, pi) pairs — guaranteed finite without caps.
+function collectParamReadPropsAtCall(ctx, state, rootFn, rootClosure, rootPi, rootParamVal) {
+  if (rootPi < 0 || !rootFn || !rootFn.cfg || !rootFn.cfg.blocks ||
+      !Array.isArray(rootFn.params) || !rootParamVal || rootParamVal.kind === D.V.BOTTOM) {
+    return null;
+  }
+  const heap = state && state.heap ? state.heap : null;
+  if (!heap) return null;
+  // Fast exit: only worth analyzing when `rootParamVal` has at least one plain
+  // Object cell with own fields that projection could actually narrow.
+  let hasPlainObj = false;
+  const rootVars = D.disjunctVariants(rootParamVal);
+  for (let ri = 0; ri < rootVars.length; ri++) {
+    const rv = rootVars[ri];
+    if (rv && rv.kind === D.V.OBJECT && rv.objId) {
+      const c = D.overlayGetRaw(heap, rv.objId);
+      if (c && (c.kind === 'Object' || c.kind === 'object') && c.fields && Object.keys(c.fields).length > 0) {
+        hasPlainObj = true;
+        break;
+      }
+    }
+  }
+  if (!hasPlainObj) return null;
+
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const rootEff = effectSummaryOf(ctx, rootFn);
+  const rootStaticReadOnly = !!(rootEff && !rootEff.mutatesHeap);
+  const typeDB = ctx ? ctx.typeDB : null;
+  let usedHeapLookup = false;
+  const resolvedCallSiteMap = new Map();
+
+  const isClosedPlainCell = (c) => !!(
+    c && c.kind !== 'Proxy' && !c.protoUnknown &&
+    !(c.getters && Object.keys(c.getters).length > 0) &&
+    !D.cellMeta(c, 'opaqueSource') && !D.cellMeta(c, 'any')
+  );
+
+  const resolveImmutableCaptures = (fn, closureVal, outKnownVals, outFuncRegToId, outKnownClosures) => {
+    if (!closureVal || closureVal.kind !== D.V.CLOSURE || !Array.isArray(closureVal.captures)) return;
+    const activeFnIds = new Set();
+    if (state && Array.isArray(state.callStack)) {
+      for (let si = 0; si < state.callStack.length; si++) {
+        const fr = state.callStack[si];
+        if (fr && fr.funcId) activeFnIds.add(fr.funcId);
+      }
+    }
+    if (ctx && ctx.step.currentFnId) activeFnIds.add(ctx.step.currentFnId);
+    for (let ci = 0; ci < closureVal.captures.length; ci++) {
+      const cap = closureVal.captures[ci];
+      if (!cap || cap.boxed || !cap.innerReg) continue;
+      let declFnId = null;
+      if (typeof cap.slotKey === 'string') {
+        const idx = cap.slotKey.indexOf(':');
+        if (idx > 0) declFnId = cap.slotKey.slice(0, idx);
+      }
+      if (declFnId && activeFnIds.has(declFnId)) continue;
+      let cv = null;
+      if (cap.slotKey && (cap.envCellId || (cap.envCellIds && cap.envCellIds.size > 0))) {
+        if (cap.envCellId) {
+          const ec = D.overlayGetRaw(heap, cap.envCellId);
+          if (ec && ec.fields && ec.fields[cap.slotKey] && ec.fields[cap.slotKey].kind !== D.V.BOTTOM) {
+            cv = ec.fields[cap.slotKey];
+          }
+        } else {
+          for (const eid of cap.envCellIds) {
+            const ec = D.overlayGetRaw(heap, eid);
+            const ev = ec && ec.fields && ec.fields[cap.slotKey];
+            if (ev && ev.kind !== D.V.BOTTOM) {
+              cv = cv ? D.join(cv, ev, typeDB) : ev;
+            }
+          }
+        }
+      }
+      if (!cv && cap.value && cap.value.kind !== D.V.BOTTOM) {
+        const declFn = (declFnId && ctx && ctx.module) ? getFunctionById(ctx.module, declFnId) : null;
+        const isMutatedOrHoisted = (cap.finalOuterReg != null && cap.finalOuterReg !== cap.outerReg) ||
+          !!(declFn && declFn._mutatedOrHoistedSlots && cap.slotKey && declFn._mutatedOrHoistedSlots.has(cap.slotKey));
+        if (!isMutatedOrHoisted) cv = cap.value;
+      }
+      if (cv && cv.kind !== D.V.BOTTOM) {
+        if (outKnownVals) outKnownVals.set(cap.innerReg, cv);
+        if (cv.kind === D.V.CLOSURE && cv.functionId) {
+          outFuncRegToId.set(cap.innerReg, cv.functionId);
+          outKnownClosures.set(cap.innerReg, cv);
+        }
+      }
+    }
+  };
+
+  const pureReadProp = (val, propName) => {
+    if (!val || val.kind === D.V.BOTTOM) return null;
+    const vs = D.disjunctVariants(val);
+    const out = [];
+    for (let vi = 0; vi < vs.length; vi++) {
+      const v = vs[vi];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind !== D.V.OBJECT || !v.objId) return null;
+      const seen = new Set();
+      const stack = [v.objId];
+      let foundOnChain = false;
+      while (stack.length > 0) {
+        const curId = stack.pop();
+        if (!curId || seen.has(curId)) continue;
+        seen.add(curId);
+        const c = D.overlayGetRaw(heap, curId);
+        if (!c) {
+          if (curId === 'builtin:Object.prototype') continue;
+          return null;
+        }
+        if (!isClosedPlainCell(c)) return null;
+        const cw = D.cellMeta(c, 'computedWrite');
+        if (cw && cw.kind !== D.V.BOTTOM &&
+            cwKeyCouldMatchProp(D.cellMeta(c, 'computedWriteKey'), propName)) {
+          return null;
+        }
+        if (c.fields && hasOwn.call(c.fields, propName)) {
+          const fv = c.fields[propName];
+          if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
+          foundOnChain = true;
+          continue;
+        }
+        const ps = D.cellProtos(c);
+        if (ps.length > 0) {
+          for (let pi2 = 0; pi2 < ps.length; pi2++) {
+            if (ps[pi2]) stack.push(ps[pi2]);
+          }
+        } else if (!c.nullProto && curId !== 'builtin:Object.prototype') {
+          stack.push(c.kind === 'Array' ? 'builtin:Array.prototype' : 'builtin:Object.prototype');
+        }
+      }
+      if (!foundOnChain) out.push(D.concrete(undefined, undefined, null));
+    }
+    return out.length === 0 ? D.concrete(undefined, undefined, null) : D.joinMany(out, typeDB);
+  };
+
+  const pureReadAllValues = (val) => {
+    if (!val || val.kind === D.V.BOTTOM) return null;
+    const vs = D.disjunctVariants(val);
+    const out = [D.concrete(undefined, undefined, null)];
+    for (let vi = 0; vi < vs.length; vi++) {
+      const v = vs[vi];
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind !== D.V.OBJECT || !v.objId) return null;
+      const c = D.overlayGetRaw(heap, v.objId);
+      if (!isClosedPlainCell(c) || D.cellMeta(c, 'computedWrite')) return null;
+      if (c.fields) {
+        for (const fk in c.fields) {
+          const fv = c.fields[fk];
+          if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
+        }
+      }
+      const seen = new Set([v.objId]);
+      const pStack = D.cellProtos(c).slice();
+      if (pStack.length === 0 && !c.nullProto) {
+        pStack.push(c.kind === 'Array' ? 'builtin:Array.prototype' : 'builtin:Object.prototype');
+      }
+      while (pStack.length > 0) {
+        const pid = pStack.pop();
+        if (!pid || seen.has(pid)) continue;
+        seen.add(pid);
+        const pc = D.overlayGetRaw(heap, pid);
+        if (!pc) {
+          if (pid === 'builtin:Object.prototype') continue;
+          return null;
+        }
+        if (!isClosedPlainCell(pc) || D.cellMeta(pc, 'computedWrite')) return null;
+        if (pc.fields) {
+          for (const fk in pc.fields) {
+            const fv = pc.fields[fk];
+            if (fv && fv.kind !== D.V.BOTTOM) out.push(fv);
+          }
+        }
+        const pps = D.cellProtos(pc);
+        for (let pi2 = 0; pi2 < pps.length; pi2++) {
+          if (pps[pi2]) pStack.push(pps[pi2]);
+        }
+      }
+    }
+    return D.joinMany(out, typeDB);
+  };
+
+  const evalPureGetterClosure = (fn, thisVal) => {
+    if (!fn || !fn.cfg || !fn.cfg.blocks || fn.isAsync || fn.isGenerator || fn.hasDirectEval) {
+      return null;
+    }
+    const entryBlk = fn.cfg.blocks.get(fn.cfg.entry);
+    if (!entryBlk || !entryBlk.terminator || entryBlk.terminator.op !== OP.RETURN) return null;
+    const regs = new Map();
+    const instrs = entryBlk.instructions || [];
+    for (let ii = 0; ii < instrs.length; ii++) {
+      const ins = instrs[ii];
+      if (ins.op === OP.GET_THIS && ins.dest != null) {
+        if (!thisVal) return null;
+        regs.set(ins.dest, thisVal);
+      } else if (ins.op === OP.CONST && ins.dest != null) {
+        regs.set(ins.dest, D.concrete(ins.value, ins.value === null ? 'null' : typeof ins.value, null));
+      } else if (ins.op === OP.COPY && ins.dest != null && regs.has(ins.src)) {
+        regs.set(ins.dest, regs.get(ins.src));
+      } else if (ins.op === OP.GET_PROP && ins.dest != null && !ins.propKind && typeof ins.propName === 'string') {
+        const rv = pureReadProp(regs.get(ins.object), ins.propName);
+        if (!rv) return null;
+        regs.set(ins.dest, rv);
+      } else if (ins.op === OP.GET_INDEX && ins.dest != null) {
+        const rv = pureReadAllValues(regs.get(ins.object));
+        if (!rv) return null;
+        regs.set(ins.dest, rv);
+      } else {
+        return null;
+      }
+    }
+    const retReg = entryBlk.terminator.value;
+    if (retReg == null) return D.concrete(undefined, undefined, null);
+    return regs.get(retReg) || null;
+  };
+
+  const verifyCallGraphNoHeapWrite = () => {
+    if (rootStaticReadOnly) return true;
+    const seenFns = new Set();
+    const fnWork = [{ fn: rootFn, closureVal: rootClosure || null }];
+    while (fnWork.length > 0) {
+      const cur = fnWork.pop();
+      const g = cur.fn;
+      if (!g || !g.cfg || !g.cfg.blocks || g.hasDirectEval || g.isAsync || g.isGenerator) return false;
+      if (seenFns.has(g.id)) continue;
+      seenFns.add(g.id);
+      const gEff = effectSummaryOf(ctx, g);
+      const gFuncReg = new Map((gEff && gEff.staticFuncRegs) ? gEff.staticFuncRegs : []);
+      const gClosures = new Map();
+      resolveImmutableCaptures(g, cur.closureVal, null, gFuncReg, gClosures);
+      for (const [, blk] of g.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        // First ensure no try/catch/finally handler exists anywhere in the
+        // call graph so a block terminating in `OP.THROW` is guaranteed to
+        // unwind out of `rootFn` without resuming normal reads.
+        for (let ii = 0; ii < instrs.length; ii++) {
+          const ins = instrs[ii];
+          if (ins.op === OP.OPAQUE || ins.isCatchParam || ins.savedThrowReg ||
+              ins.savedDefReg || ins.catchFallbackReg) {
+            return false;
+          }
+        }
+        const isUncondThrowBlk = !!(blk.terminator && blk.terminator.op === OP.THROW);
+        if (isUncondThrowBlk) continue;
+        for (let ii = 0; ii < instrs.length; ii++) {
+          const ins = instrs[ii];
+          switch (ins.op) {
+            case OP.SET_PROP:
+            case OP.SET_INDEX:
+            case OP.DELETE_PROP:
+            case OP.DELETE_INDEX:
+            case OP.SET_GLOBAL:
+            case OP.STORE_CELL:
+            case OP.EVAL:
+            case OP.NEW:
+            case OP.AWAIT:
+            case OP.YIELD:
+              return false;
+            case OP.CALL: {
+              const siteTargets = resolvedCallSiteMap.get(ins._id);
+              if (siteTargets && siteTargets.length > 0) {
+                for (let ti = 0; ti < siteTargets.length; ti++) {
+                  fnWork.push(siteTargets[ti]);
+                }
+                break;
+              }
+              if (ins.thisArg == null && gFuncReg.has(ins.callee) && ctx && ctx.module) {
+                const tFn = getFunctionById(ctx.module, gFuncReg.get(ins.callee));
+                if (!tFn) return false;
+                fnWork.push({ fn: tFn, closureVal: gClosures.get(ins.callee) || null });
+                break;
+              }
+              return false;
+            }
+            default:
+              break;
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const readProps = new Set();
+  const visited = new Set();
+  const work = [{ fn: rootFn, closureVal: rootClosure || null, pi: rootPi }];
+
+  while (work.length > 0) {
+    const item = work.pop();
+    const fn = item.fn;
+    const closureVal = item.closureVal;
+    const pi = item.pi;
+    if (!fn || !fn.cfg || !fn.cfg.blocks || !Array.isArray(fn.params)) return null;
+    if (fn.usesArguments || fn.hasDirectEval || fn.isAsync || fn.isGenerator) return null;
+    if (typeof fn.restParamIndex === 'number' && fn.restParamIndex >= 0 && pi >= fn.restParamIndex) return null;
+    if (pi >= fn.params.length) continue;
+
+    const visitKey = fn.id + ':' + pi;
+    if (visited.has(visitKey)) continue;
+    visited.add(visitKey);
+
+    const paramReg = fn.params[pi];
+    if (!paramReg) continue;
+
+    const aliasRegs = new Set([paramReg]);
+    const eff = effectSummaryOf(ctx, fn);
+    const funcRegToId = new Map((eff && eff.staticFuncRegs) ? eff.staticFuncRegs : []);
+    const knownClosures = new Map();
+    const knownVals = new Map();
+    knownVals.set(paramReg, rootParamVal);
+    resolveImmutableCaptures(fn, closureVal, knownVals, funcRegToId, knownClosures);
+
+    // Fixed-point propagation of aliasRegs and pure knownVals derived from
+    // `rootParamVal` / immutable captures (verified heap-read-only at the end
+    // whenever any heap lookup contributed to callee resolution).
+    let propChanged = true;
+    while (propChanged) {
+      propChanged = false;
+      for (const [, blk] of fn.cfg.blocks) {
+        const instrs = blk.instructions || [];
+        for (let i = 0; i < instrs.length; i++) {
+          const ins = instrs[i];
+          if (ins.op === OP.COPY && ins.dest != null && ins.src != null) {
+            if (aliasRegs.has(ins.src) && !aliasRegs.has(ins.dest)) {
+              aliasRegs.add(ins.dest);
+              propChanged = true;
+            }
+            if (knownVals.has(ins.src) && !knownVals.has(ins.dest)) {
+              knownVals.set(ins.dest, knownVals.get(ins.src));
+              propChanged = true;
+            }
+            if (funcRegToId.has(ins.src) && !funcRegToId.has(ins.dest)) {
+              funcRegToId.set(ins.dest, funcRegToId.get(ins.src));
+              if (knownClosures.has(ins.src)) knownClosures.set(ins.dest, knownClosures.get(ins.src));
+              propChanged = true;
+            }
+          } else if (ins.op === OP.PHI && ins.dest != null && Array.isArray(ins.incoming)) {
+            for (let j = 0; j < ins.incoming.length; j++) {
+              const iv = ins.incoming[j] && ins.incoming[j].value;
+              if (iv && aliasRegs.has(iv) && !aliasRegs.has(ins.dest)) {
+                aliasRegs.add(ins.dest);
+                propChanged = true;
+                break;
+              }
+            }
+          } else if (ins.op === OP.GET_PROP && ins.dest != null &&
+              !ins.propKind && typeof ins.propName === 'string' &&
+              knownVals.has(ins.object) && !knownVals.has(ins.dest)) {
+            const pv = pureReadProp(knownVals.get(ins.object), ins.propName);
+            if (pv) {
+              knownVals.set(ins.dest, pv);
+              if (pv.kind === D.V.CLOSURE && pv.functionId) {
+                funcRegToId.set(ins.dest, pv.functionId);
+                knownClosures.set(ins.dest, pv);
+              }
+              propChanged = true;
+            }
+          } else if (ins.op === OP.GET_INDEX && ins.dest != null &&
+              knownVals.has(ins.object) && !aliasRegs.has(ins.object) && !knownVals.has(ins.dest)) {
+            const iv = pureReadAllValues(knownVals.get(ins.object));
+            if (iv) {
+              knownVals.set(ins.dest, iv);
+              propChanged = true;
+            }
+          } else if (ins.op === OP.CALL && ins.dest != null &&
+              !knownVals.has(ins.dest) && !(ins.spreadIndices && ins.spreadIndices.length > 0) &&
+              ins.thisArg != null && knownVals.has(ins.thisArg) && knownVals.has(ins.callee)) {
+            const cVal = knownVals.get(ins.callee);
+            const cVars = D.disjunctVariants(cVal);
+            let allPureGetters = cVars.length > 0;
+            const gOuts = [];
+            const gTargets = [];
+            for (let ci = 0; ci < cVars.length; ci++) {
+              const cv = cVars[ci];
+              if (!cv || cv.kind === D.V.BOTTOM || isDefinitelyNonCallableVal(cv)) continue;
+              if (cv.kind !== D.V.CLOSURE || !cv.functionId || !ctx || !ctx.module) {
+                allPureGetters = false;
+                break;
+              }
+              const gFn = getFunctionById(ctx.module, cv.functionId);
+              const gRes = evalPureGetterClosure(gFn, knownVals.get(ins.thisArg));
+              if (!gRes) { allPureGetters = false; break; }
+              gOuts.push(gRes);
+              gTargets.push({ fn: gFn, closureVal: cv });
+            }
+            if (allPureGetters && gOuts.length > 0) {
+              const joinedG = D.joinMany(gOuts, typeDB);
+              knownVals.set(ins.dest, joinedG);
+              resolvedCallSiteMap.set(ins._id, gTargets);
+              usedHeapLookup = true;
+              propChanged = true;
+            }
+          }
+        }
+      }
+    }
+
+    const instrTouchesAliasOther = (ins) => {
+      if (ins.object && aliasRegs.has(ins.object)) return true;
+      if (ins.value && aliasRegs.has(ins.value)) return true;
+      if (ins.key && aliasRegs.has(ins.key)) return true;
+      if (ins.callee && aliasRegs.has(ins.callee)) return true;
+      if (ins.thisArg && aliasRegs.has(ins.thisArg)) return true;
+      if (ins.ctor && aliasRegs.has(ins.ctor)) return true;
+      if (ins.source && aliasRegs.has(ins.source)) return true;
+      if (ins.src && aliasRegs.has(ins.src)) return true;
+      if (ins.left && aliasRegs.has(ins.left)) return true;
+      if (ins.right && aliasRegs.has(ins.right)) return true;
+      if (ins.operand && aliasRegs.has(ins.operand)) return true;
+      if (ins.restSource && aliasRegs.has(ins.restSource)) return true;
+      if (ins.catchFallbackReg && aliasRegs.has(ins.catchFallbackReg)) return true;
+      if (ins.savedThrowReg && aliasRegs.has(ins.savedThrowReg)) return true;
+      if (ins.savedDefReg && aliasRegs.has(ins.savedDefReg)) return true;
+      if (Array.isArray(ins.args) && ins.args.some(a => aliasRegs.has(a))) return true;
+      if (Array.isArray(ins.elements) && ins.elements.some(a => aliasRegs.has(a))) return true;
+      if (Array.isArray(ins.captures) && ins.captures.some(c => c && (aliasRegs.has(c.outerReg) || aliasRegs.has(c.finalOuterReg)))) return true;
+      if (Array.isArray(ins.spreads) && ins.spreads.some(sp => (typeof sp === 'string' && aliasRegs.has(sp)) || (sp && sp.reg && aliasRegs.has(sp.reg)))) return true;
+      if (Array.isArray(ins.entries) && ins.entries.some(e => e && (aliasRegs.has(e.valReg) || aliasRegs.has(e.keyReg) || aliasRegs.has(e.reg)))) return true;
+      if (ins.fields instanceof Map) {
+        for (const [, fv] of ins.fields) if (aliasRegs.has(fv)) return true;
+      } else if (Array.isArray(ins.fields)) {
+        for (let fi = 0; fi < ins.fields.length; fi++) {
+          if (Array.isArray(ins.fields[fi]) && aliasRegs.has(ins.fields[fi][1])) return true;
+        }
+      }
+      if (ins.properties) {
+        for (const pk in ins.properties) if (aliasRegs.has(ins.properties[pk])) return true;
+      }
+      if (Array.isArray(ins.computed) && ins.computed.some(c => aliasRegs.has(c.keyReg) || aliasRegs.has(c.valReg))) return true;
+      if (Array.isArray(ins.getters) && ins.getters.some(g => Array.isArray(g) && aliasRegs.has(g[1]))) return true;
+      if (Array.isArray(ins.setters) && ins.setters.some(s => Array.isArray(s) && aliasRegs.has(s[1]))) return true;
+      if (Array.isArray(ins.meta) && ins.meta.some(m => Array.isArray(m) && aliasRegs.has(m[1]))) return true;
+      return false;
+    };
+
+    for (const [, blk] of fn.cfg.blocks) {
+      const instrs = blk.instructions || [];
+      for (let i = 0; i < instrs.length; i++) {
+        const ins = instrs[i];
+        switch (ins.op) {
+          case OP.CONST:
+          case OP.GET_GLOBAL:
+          case OP.GET_THIS:
+          case OP.GET_ARGS:
+          case OP.COPY:
+          case OP.PHI:
+            break;
+          case OP.GET_PROP:
+            if (aliasRegs.has(ins.object)) {
+              if (ins.propKind || typeof ins.propName !== 'string') return null;
+              readProps.add(ins.propName);
+            }
+            break;
+          case OP.UN_OP:
+            if (aliasRegs.has(ins.operand)) {
+              if (ins.operator !== '!' && ins.operator !== 'typeof' && ins.operator !== 'void') return null;
+            }
+            break;
+          case OP.BIN_OP:
+            if (aliasRegs.has(ins.left) || aliasRegs.has(ins.right)) {
+              if (ins.operator !== '===' && ins.operator !== '!==') return null;
+            }
+            break;
+          case OP.CAST:
+            if (aliasRegs.has(ins.source) && ins.castKind !== 'bool') return null;
+            if (ins.catchFallbackReg && aliasRegs.has(ins.catchFallbackReg)) return null;
+            break;
+          case OP.CALL: {
+            const usedAsArg = Array.isArray(ins.args) && ins.args.some(a => aliasRegs.has(a));
+            if (!usedAsArg && !aliasRegs.has(ins.callee) && !aliasRegs.has(ins.thisArg)) break;
+            if (aliasRegs.has(ins.callee) || aliasRegs.has(ins.thisArg) ||
+                (ins.spreadIndices && ins.spreadIndices.length > 0)) {
+              return null;
+            }
+            const targets = [];
+            if (ins.thisArg == null && funcRegToId.has(ins.callee) && ctx && ctx.module) {
+              const tFn = getFunctionById(ctx.module, funcRegToId.get(ins.callee));
+              if (!tFn) return null;
+              targets.push({ fn: tFn, closureVal: knownClosures.get(ins.callee) || null });
+            } else if (knownVals.has(ins.callee) && ctx && ctx.module) {
+              usedHeapLookup = true;
+              const cVars = D.disjunctVariants(knownVals.get(ins.callee));
+              for (let ci = 0; ci < cVars.length; ci++) {
+                const cv = cVars[ci];
+                if (!cv || cv.kind === D.V.BOTTOM || isDefinitelyNonCallableVal(cv)) continue;
+                if (cv.kind !== D.V.CLOSURE || !cv.functionId) return null;
+                const tFn = getFunctionById(ctx.module, cv.functionId);
+                if (!tFn) return null;
+                targets.push({ fn: tFn, closureVal: cv });
+              }
+            } else {
+              return null;
+            }
+            resolvedCallSiteMap.set(ins._id, targets);
+            for (let ti = 0; ti < targets.length; ti++) {
+              for (let ak = 0; ak < ins.args.length; ak++) {
+                if (!aliasRegs.has(ins.args[ak])) continue;
+                work.push({ fn: targets[ti].fn, closureVal: targets[ti].closureVal, pi: ak });
+              }
+            }
+            break;
+          }
+          default:
+            if (instrTouchesAliasOther(ins)) return null;
+            break;
+        }
+      }
+      const term = blk.terminator;
+      if (term) {
+        if (term.op === OP.BRANCH) {
+          // Truthiness test on an object never reads properties.
+        } else if (term.value != null && aliasRegs.has(term.value)) {
+          return null;
+        } else if (term.discriminant != null && aliasRegs.has(term.discriminant)) {
+          return null;
+        }
+      }
+    }
+  }
+  if (usedHeapLookup && !verifyCallGraphNoHeapWrite()) return null;
+  return readProps;
+}
+
+// Project an argument value `argVal` to only the values reachable through the
+// statically proven `readProps` Set on plain closed Object variants, keeping
+// direct labels/assumptions and falling back to the full variant whenever any
+// cell or prototype may yield dynamic properties.
+function projectArgTaintRootsByReadProps(state, argVal, readProps, outRoots) {
+  if (!argVal || argVal.kind === D.V.BOTTOM) return;
+  if (!readProps || !state || !state.heap) {
+    outRoots.push(argVal);
+    return;
+  }
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const heap = state.heap;
+  const vs = D.disjunctVariants(argVal);
+  for (let vi = 0; vi < vs.length; vi++) {
+    const v = vs[vi];
+    if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind !== D.V.OBJECT || !v.objId) {
+      outRoots.push(v);
+      continue;
+    }
+    const c = D.overlayGetRaw(heap, v.objId);
+    if (!c || (c.kind !== 'Object' && c.kind !== 'object') || c.protoUnknown ||
+        (c.getters && Object.keys(c.getters).length > 0) ||
+        D.cellMeta(c, 'opaqueSource') || D.cellMeta(c, 'any')) {
+      outRoots.push(v);
+      continue;
+    }
+    if ((v.labels && v.labels.size > 0) || (v.assumptionIds && v.assumptionIds.length > 0)) {
+      outRoots.push(D.opaque(v.assumptionIds || [], null, v.provenance || null, v.labels));
+    }
+    const seenCells = new Set();
+    const stack = [v.objId];
+    while (stack.length > 0) {
+      const curId = stack.pop();
+      if (!curId || seenCells.has(curId)) continue;
+      seenCells.add(curId);
+      const cell = D.overlayGetRaw(heap, curId);
+      if (!cell) continue;
+      if (cell.kind === 'Proxy' || cell.protoUnknown ||
+          (cell.getters && Object.keys(cell.getters).length > 0) ||
+          D.cellMeta(cell, 'opaqueSource') || D.cellMeta(cell, 'any')) {
+        outRoots.push(D.objectRef(curId, cell.typeName || null, cell.origin || null));
+        continue;
+      }
+      const cw = D.cellMeta(cell, 'computedWrite');
+      if (cw && cw.kind !== D.V.BOTTOM) {
+        const cwKey = D.cellMeta(cell, 'computedWriteKey');
+        let cwMatches = false;
+        for (const p of readProps) {
+          if (cwKeyCouldMatchProp(cwKey, p)) { cwMatches = true; break; }
+        }
+        if (cwMatches) outRoots.push(cw);
+      }
+      if (cell.fields) {
+        for (const p of readProps) {
+          if (hasOwn.call(cell.fields, p)) {
+            const fv = cell.fields[p];
+            if (fv && fv.kind !== D.V.BOTTOM) outRoots.push(fv);
+          }
+        }
+      }
+      const ps = D.cellProtos(cell);
+      if (ps.length > 0) {
+        for (let pi = 0; pi < ps.length; pi++) {
+          if (ps[pi]) stack.push(ps[pi]);
+        }
+      } else if (!cell.nullProto && curId !== 'builtin:Object.prototype') {
+        stack.push('builtin:Object.prototype');
+      }
+    }
+  }
+}
+
 module.exports = Object.freeze({
   computeStaticUsedParams,
   getRootFrameReachable,
   isFiniteTableDispatchKey,
   canParamBeMutatedAtCall,
+  collectParamReadPropsAtCall,
+  projectArgTaintRootsByReadProps,
 });
 
   };
@@ -153089,7 +153693,11 @@ const {
   resolveEffectiveHeadRf,
 } = require('./recursion-helpers.js');
 const { materializeRecSummaryVal } = require('./rec-obs-widen.js');
-const { canParamBeMutatedAtCall } = require('./param-analysis.js');
+const {
+  canParamBeMutatedAtCall,
+  collectParamReadPropsAtCall,
+  projectArgTaintRootsByReadProps,
+} = require('./param-analysis.js');
 
 function handleRecursionCutoff(args) {
   let {
@@ -153113,7 +153721,17 @@ function handleRecursionCutoff(args) {
     loc
   );
   if (ctx.alloc && ctx.alloc.recCutoffAssumptionIds) ctx.alloc.recCutoffAssumptionIds.add(a.id);
-  const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
+  const taintRoots = [];
+  if (thisValue) taintRoots.push(thisValue);
+  if (effArgsForCall) {
+    for (let ai = 0; ai < effArgsForCall.length; ai++) {
+      const av = effArgsForCall[ai];
+      if (!av || av.kind === D.V.BOTTOM) continue;
+      const readProps = collectParamReadPropsAtCall(ctx, state, calleeFn, calleeVariant, ai, av);
+      projectArgTaintRootsByReadProps(state, av, readProps, taintRoots);
+    }
+  }
+  const reached = collectReachableHeapTaint(state, taintRoots);
   const recChain = [a.id, ...reached.chainIds];
   const recTaint = D.opaque(recChain, null, loc, reached.labels);
   let retSpec = calleeFn._returnSpec;

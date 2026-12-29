@@ -19,7 +19,11 @@ const {
   resolveEffectiveHeadRf,
 } = require('./recursion-helpers.js');
 const { materializeRecSummaryVal } = require('./rec-obs-widen.js');
-const { canParamBeMutatedAtCall } = require('./param-analysis.js');
+const {
+  canParamBeMutatedAtCall,
+  collectParamReadPropsAtCall,
+  projectArgTaintRootsByReadProps,
+} = require('./param-analysis.js');
 
 function handleRecursionCutoff(args) {
   let {
@@ -43,7 +47,17 @@ function handleRecursionCutoff(args) {
     loc
   );
   if (ctx.alloc && ctx.alloc.recCutoffAssumptionIds) ctx.alloc.recCutoffAssumptionIds.add(a.id);
-  const reached = collectReachableHeapTaint(state, thisValue ? [thisValue, ...effArgsForCall] : effArgsForCall);
+  const taintRoots = [];
+  if (thisValue) taintRoots.push(thisValue);
+  if (effArgsForCall) {
+    for (let ai = 0; ai < effArgsForCall.length; ai++) {
+      const av = effArgsForCall[ai];
+      if (!av || av.kind === D.V.BOTTOM) continue;
+      const readProps = collectParamReadPropsAtCall(ctx, state, calleeFn, calleeVariant, ai, av);
+      projectArgTaintRootsByReadProps(state, av, readProps, taintRoots);
+    }
+  }
+  const reached = collectReachableHeapTaint(state, taintRoots);
   const recChain = [a.id, ...reached.chainIds];
   const recTaint = D.opaque(recChain, null, loc, reached.labels);
   let retSpec = calleeFn._returnSpec;
