@@ -1797,11 +1797,21 @@ function createTypedbCalls(deps) {
       }
       return invalidateAllCelDomSubtreeHtml(st, ctx, loc);
     };
-    if (callName === 'adoptNode' && thisValue) {
+    const thisMayBeDomNode = !!(thisValue && D.disjunctVariants(thisValue).some(v =>
+      v && v.kind === D.V.OPAQUE && (!v.typeName || isDomNodeOrDocType(v))
+    ));
+    const thisMayBeDomDoc = !!((desc && desc.effect && desc.effect.kind === 'html-write') ||
+      (thisValue && D.disjunctVariants(thisValue).some(v =>
+        v && v.kind === D.V.OPAQUE && (
+          !v.typeName || v.typeName === 'Document' || v.typeName === 'HTMLDocument' ||
+          v.typeName === 'XMLDocument' || D.typeChainIncludes(db, v.typeName, 'Document')
+        )
+      )));
+    if (callName === 'adoptNode' && thisMayBeDomDoc) {
       state = markExtDocAdoptedIfNeeded(state, thisValue, argValues.length >= 1 ? [argValues[0]] : null);
     }
     if ((callName === 'appendChild' || callName === 'insertBefore' || callName === 'replaceChild') &&
-        thisValue && argValues.length >= 1) {
+        thisMayBeDomNode && argValues.length >= 1) {
       state = markExtDocAdoptedIfNeeded(state, thisValue, [argValues[0]]);
       const inserted = argValues[0];
       const childDh = domHtmlOfNodeValue(state, inserted);
@@ -1921,7 +1931,7 @@ function createTypedbCalls(deps) {
           state = attachDomSubtreeNamedEffects(state, pv, inserted, parentAttached, loc, ctx);
         }
       }
-    } else if (callName === 'removeChild' && thisValue) {
+    } else if (callName === 'removeChild' && thisMayBeDomNode) {
       state = clearExactOnParentVal(state, thisValue);
       if (argValues.length >= 1) {
         const rv = D.disjunctVariants(argValues[0]);
@@ -1935,7 +1945,7 @@ function createTypedbCalls(deps) {
                 callName === 'append' || callName === 'prepend' ||
                 callName === 'replaceChildren' || callName === 'setHTMLUnsafe' ||
                 callName === 'before' || callName === 'after' || callName === 'replaceWith') &&
-               thisValue) {
+               thisMayBeDomNode) {
       if (callName !== 'insertAdjacentHTML' && callName !== 'setHTMLUnsafe') {
         const insArgs = callName === 'insertAdjacentElement' ? argValues.slice(1) : argValues;
         state = markExtDocAdoptedIfNeeded(state, thisValue, insArgs);
@@ -2062,21 +2072,28 @@ function createTypedbCalls(deps) {
         state = clearExactOnParentVal(state, thisValue);
       }
     }
-    if (callName === 'toggleAttribute' || callName === 'setAttributeNode' || callName === 'setAttributeNodeNS' ||
-        callName === 'removeAttributeNode' || callName === 'setNamedItem' || callName === 'setNamedItemNS' ||
-        callName === 'removeNamedItem' || callName === 'removeNamedItemNS' ||
-        callName === 'setProperty' || callName === 'removeProperty') {
+    const thisMayBeNamedNodeMap = !!(thisValue && D.disjunctVariants(thisValue).some(v =>
+      v && v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'NamedNodeMap')
+    ));
+    const thisMayBeCssStyle = !!(thisValue && D.disjunctVariants(thisValue).some(v =>
+      v && v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'CSSStyleDeclaration')
+    ));
+    if (((callName === 'toggleAttribute' || callName === 'setAttributeNode' ||
+          callName === 'setAttributeNodeNS' || callName === 'removeAttributeNode') && thisMayBeDomNode) ||
+        ((callName === 'setNamedItem' || callName === 'setNamedItemNS' ||
+          callName === 'removeNamedItem' || callName === 'removeNamedItemNS') && thisMayBeNamedNodeMap) ||
+        ((callName === 'setProperty' || callName === 'removeProperty') && thisMayBeCssStyle)) {
       state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
       state = clearExactOnParentVal(state, thisValue);
     } else if ((callName === 'add' || callName === 'remove' || callName === 'toggle' || callName === 'replace') &&
         thisValue && D.disjunctVariants(thisValue).some(v => v && v.typeName === 'DOMTokenList')) {
       state = markDomAttrsDirty(state, thisValue, null, false, null, ctx);
       state = clearExactOnParentVal(state, thisValue);
-    } else if (callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe' ||
-        callName === 'replaceChildren' || callName === 'replaceWith' || callName === 'replaceChild' ||
-        callName === 'write' || callName === 'writeln' || callName === 'open' || callName === 'execCommand' ||
-        (callName === 'remove' && thisValue && D.disjunctVariants(thisValue).some(v =>
-          v && v.kind === D.V.OPAQUE && v.typeName && D.typeChainIncludes(db, v.typeName, 'Node')))) {
+    } else if ((((callName === 'insertAdjacentHTML' || callName === 'setHTMLUnsafe' ||
+                  callName === 'replaceChildren' || callName === 'replaceWith' || callName === 'replaceChild' ||
+                  callName === 'remove') && thisMayBeDomNode) ||
+                ((callName === 'write' || callName === 'writeln' || callName === 'open' ||
+                  callName === 'execCommand') && thisMayBeDomDoc))) {
       if (callName === 'remove' && thisValue) {
         const remVars = D.disjunctVariants(thisValue);
         for (let ri = 0; ri < remVars.length; ri++) {

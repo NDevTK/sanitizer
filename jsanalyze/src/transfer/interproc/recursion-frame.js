@@ -856,7 +856,7 @@ function buildRecursionFrame(args) {
       const cap = closureCaptures[ci];
       if (!cap || cap.innerReg == null) continue;
       const capVal = D.getReg(calleeInit, cap.innerReg);
-      if (!isRecursive && capVal && capVal.kind !== D.V.BOTTOM) {
+      if (capVal && capVal.kind !== D.V.BOTTOM) {
         if (!capVals) capVals = [];
         capVals.push(capVal);
       }

@@ -157,14 +157,31 @@ function uniqueTagForElementType(db, typeName) {
   return byType.get(typeName) || null;
 }
 
-function builtinProtoHasUnknown(state, primType) {
+function builtinProtoHasUnknown(state, primType, db) {
   if (!state || !state.heap) return false;
-  const ids = ['builtin:' + primType + '.prototype', 'builtin:Object.prototype'];
+  const ids = [];
+  const seen = new Set();
+  const pushType = (tn) => {
+    if (!tn || seen.has(tn)) return;
+    seen.add(tn);
+    ids.push('builtin:' + tn + '.prototype');
+  };
+  let cur = primType;
+  if (cur === 'Document') pushType('HTMLDocument');
+  while (cur && !seen.has(cur)) {
+    pushType(cur);
+    const td = db && db.types ? db.types[cur] : null;
+    cur = td && td.extends ? td.extends : null;
+  }
+  pushType('Object');
   for (let i = 0; i < ids.length; i++) {
     const c = D.overlayGetStruct(state.heap, ids[i]);
     if (!c) continue;
     if (D.cellMeta(c, 'any') || D.cellMeta(c, 'widened') ||
-        D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'opaqueSource')) {
+        D.cellMeta(c, 'computedWrite') || D.cellMeta(c, 'opaqueSource') ||
+        D.cellMeta(c, 'hasAccessor') ||
+        (c.getters && Object.keys(c.getters).length > 0) ||
+        c.protoUnknown || c.protos || c.proto !== undefined) {
       return true;
     }
   }

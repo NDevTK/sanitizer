@@ -634,24 +634,27 @@ function siteContextSuffix(state, includeRoot) {
   if (!inCallback && rootCs != null && rootCs !== topCs) {
     cs += '@r' + rootCs;
   }
-  if (!inCallback && !(top && top.isRecursive) && state.callStack.length >= 2) {
+  if (!(top && top.isRecursive) && state.callStack.length >= 2) {
     const parent = state.callStack[state.callStack.length - 2];
-    const parentCs = (parent && !parent.isRecursive && !parent.inLoop &&
+    const parentCs = (parent && !parent.isRecursive &&
       parent.callSiteId != null && !String(parent.callSiteId).startsWith('cb:'))
       ? parent.callSiteId : null;
-    if (parentCs != null && parentCs !== topCs && parentCs !== rootCs) {
+    if (parentCs != null && parentCs !== topCs && (inCallback || parentCs !== rootCs)) {
       cs += '@p' + parentCs;
     }
   }
   // Bounded 1-Object-Sensitivity: inside a non-recursive constructor or method
-  // that reads `this` on a single `new`-allocated receiver (`O:n:...`), propagate
-  // at most ONE receiver-origin tag (`@t:<site>`) to nested internal allocations
-  // (`this.__data__ = new Inner()`, `this.__data__ = []`, `r.push([k, v])`) so
-  // distinct instances (`new Stack()` at S1 vs S2) never alias backing cells
-  // while keeping the abstract heap strictly finite.
-  if (!inCallback && top && !top.isRecursive && top.usesThis &&
+  // that reads `this` on a single `new`- or factory-allocated receiver
+  // (`O:n:...` or `O:a:...`), propagate at most ONE receiver-origin tag
+  // (`@t:<site>`) to nested internal allocations (`this.__data__ = new Inner()`,
+  // `this.__data__ = []`, `u.push([e, t])`) so distinct instances (`new Stack()`
+  // or `T.Callbacks()` at S1 vs S2) never alias backing cells while keeping the
+  // abstract heap strictly finite (at most one `@t:` tag, no `@r` root tag).
+  if (top && !top.widenedRec &&
+      top.usesThis &&
       top.thisVal && top.thisVal.kind === D.V.OBJECT &&
-      typeof top.thisVal.objId === 'string' && top.thisVal.objId.startsWith('O:n:')) {
+      typeof top.thisVal.objId === 'string' &&
+      (top.thisVal.objId.startsWith('O:n:') || top.thisVal.objId.startsWith('O:a:'))) {
     const tid = top.thisVal.objId;
     const tIdx = tid.indexOf('@t:');
     let ownerTag = null;
@@ -661,8 +664,12 @@ function siteContextSuffix(state, includeRoot) {
       if (til !== -1 && (end === -1 || til < end)) end = til;
       ownerTag = end === -1 ? tid.slice(tIdx + 3) : tid.slice(tIdx + 3, end);
     } else {
-      const m = /^O:n:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?/.exec(tid);
-      if (m) ownerTag = m[1] + (m[2] || '') + (m[3] ? '_' + m[3].slice(1) : '');
+      const m = /^O:[na]:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?(?:@r\d+)?(@p\d+)?/.exec(tid);
+      if (m) {
+        ownerTag = m[1] + (m[2] || '') +
+          (m[3] ? '_' + m[3].slice(1) : '') +
+          (m[4] ? '_' + m[4].slice(1) : '');
+      }
     }
     if (ownerTag) cs += '@t:' + ownerTag;
   }
@@ -695,10 +702,10 @@ function siteContextSuffix(state, includeRoot) {
 // Compute the exact subset of the caller's `state.callStack` that `siteObjId` /
 // `currentEnvCellId` inside `calleeFn` (or any transitive callee in `calledFns`)
 // can observe once `calleeFrame` is pushed: `inCallback`, `rootCs`, `parentCs`
-// (caller's top frame only when non-recursive and not in-loop), `allowDeep`,
+// (caller's top frame only when non-recursive), `allowDeep`,
 // `isRecursive`, and non-opaque recursion depths of `calleeFnId`/`calledFns`.
-// Excludes irrelevant caller fields (`callerGrandparent`, `callerThisVal`,
-// in-loop caller site IDs) that previously caused spurious `siteCtxDiff` misses.
+// Excludes irrelevant caller fields (`callerGrandparent`, `callerThisVal`)
+// that previously caused spurious `siteCtxDiff` misses.
 function calleeSiteContextKey(state, calleeFnId, calledFns) {
   if (!state || !state.callStack || state.callStack.length === 0) return '';
   const cs = state.callStack;
@@ -735,11 +742,14 @@ function calleeSiteContextKey(state, calleeFnId, calledFns) {
       }
     }
   }
-  if (inCallback) return (allowDeep ? 'cb|1' : 'cb|0') + (isRec ? '|R' : '');
   const callerTop = cs[len - 1];
-  const parentCs = (!isRec && callerTop && !callerTop.isRecursive && !callerTop.inLoop &&
+  const parentCs = (!isRec && callerTop && !callerTop.isRecursive &&
     callerTop.callSiteId != null && !String(callerTop.callSiteId).startsWith('cb:'))
     ? callerTop.callSiteId : null;
+  if (inCallback) {
+    return 'cb' + (parentCs !== null ? ('|p' + parentCs) : '') +
+      (allowDeep ? '|1' : '|0') + (isRec ? '|R' : '');
+  }
   let key = (rootCs !== null ? ('r' + rootCs) : '') +
     (parentCs !== null && parentCs !== rootCs ? ('|p' + parentCs) : '') +
     (allowDeep ? '|1' : '|0') +
@@ -1017,6 +1027,75 @@ function siteObjId(ctx, state, instr, tag) {
     }
   }
   let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
+  // Bounded 1-Closure-Env Sensitivity: inside a closure that captures a
+  // context-qualified mutable closure cell (`O:cc:...@c...@p...`), tag
+  // internal allocations (`u = []`, `a = []`, `t = [e, ...]`, `arguments`)
+  // with at most ONE capture-cell owner tag (`@e:<site>_<c>_<p>`) from
+  // `top.capVals` so distinct closure instances (`done` vs `fail` vs `ready`,
+  // or distinct factory-created stores/queues) never alias freshly allocated
+  // backing cells when invoked via shared dispatch call sites, while keeping
+  // the abstract heap strictly finite.
+  if (effTag !== 'cc' && id.indexOf('@e:') === -1 &&
+      state && state.callStack && state.callStack.length > 0) {
+    const top = state.callStack[state.callStack.length - 1];
+    if (top && Array.isArray(top.capVals)) {
+      for (let ci = 0; ci < top.capVals.length; ci++) {
+        const cv = top.capVals[ci];
+        if (!cv || cv.kind === D.V.BOTTOM) continue;
+        const cVars = D.disjunctVariants(cv);
+        let firstTag = null;
+        let allMatched = cVars.length > 0;
+        let commonSite = null;
+        let commonP = null;
+        let allSameSite = true;
+        let allSameP = true;
+        let distinctTags = null;
+        for (let vi = 0; vi < cVars.length; vi++) {
+          const v = cVars[vi];
+          if (!v || v.kind !== D.V.OBJECT || typeof v.objId !== 'string' || !v.objId.startsWith('O:cc:')) {
+            allMatched = false;
+            break;
+          }
+          const m = /^O:cc:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?(?:@r\d+)?(@p\d+)?/.exec(v.objId);
+          if (!m || (!m[3] && !m[4])) {
+            allMatched = false;
+            break;
+          }
+          const sitePart = m[1];
+          const pPart = m[4] ? m[4].slice(1) : '';
+          const tagPart = sitePart +
+            (m[3] ? '_' + m[3].slice(1) : '') +
+            (pPart ? '_' + pPart : '');
+          if (firstTag === null) {
+            firstTag = tagPart;
+            commonSite = sitePart;
+            commonP = pPart;
+          } else {
+            if (sitePart !== commonSite) allSameSite = false;
+            if (pPart !== commonP) allSameP = false;
+            if (tagPart !== firstTag) {
+              if (!distinctTags) distinctTags = new Set([firstTag]);
+              distinctTags.add(tagPart);
+            }
+          }
+        }
+        if (allMatched && firstTag) {
+          let envTag;
+          if (!distinctTags) {
+            envTag = firstTag;
+          } else if (distinctTags.size <= 2) {
+            envTag = Array.from(distinctTags).sort().join('+');
+          } else if (allSameSite && allSameP && commonP) {
+            envTag = commonSite + '_' + commonP;
+          } else {
+            envTag = Array.from(distinctTags).sort()[0];
+          }
+          id += '@e:' + envTag;
+          break;
+        }
+      }
+    }
+  }
   // ECMA-262 §10.1.12 / §10.4.2.2: a freshly allocated JS object/array/instance
   // can never alias an existing object already live in any active call frame on
   // `state.callStack` (its incoming args/`this`/closure captures) or stored

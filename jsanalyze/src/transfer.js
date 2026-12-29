@@ -1439,7 +1439,9 @@ function applyCallPostBoundMethod(ctx, state, instr, callee, thisValue, effectiv
       state = applyCallWrites(ctx, state, thisValue, effectiveArgs, tdbDesc, loc, tdbCallName, tdbResult);
     }
     if (tdbMayThrow && tdbThrownAcc) {
-      state = D.addPendingThrown(state, tdbThrownAcc);
+      state = D.addPendingThrown(state, tdbThrownAcc, ctx.typeDB);
+    } else if (!(tdbDesc && tdbDesc.effect && tdbDesc.effect.kind === 'code-eval')) {
+      state = D.addPendingThrown(state, D.opaque([], 'Error', loc), ctx.typeDB);
     }
     state = markMayThrow(state);
     return D.setReg(state, instr.dest, tdbResult);

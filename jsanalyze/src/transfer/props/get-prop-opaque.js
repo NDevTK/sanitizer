@@ -65,6 +65,110 @@ const ELEMENT_ONLY_DOM_MEMBERS = new Set([
 const DOC_NAMED_BY_NAME_TAGS = new Set(['embed', 'form', 'iframe', 'img', 'object']);
 const DOC_NAMED_BY_ID_TAGS = new Set(['object', 'img']);
 
+// WHATWG DOM §4.4 / EventTarget / ECMA-262 Object.prototype members shared by
+// all `Node` subtypes (`Document`, `DocumentFragment`, `ShadowRoot`,
+// `CharacterData`, `Text`, `Comment`).
+const KNOWN_NODE_BASE_IDL_MEMBERS = [
+  ...D.OBJECT_PROTO_KEYS,
+  '__proto__',
+  // EventTarget
+  'addEventListener', 'removeEventListener', 'dispatchEvent', 'when',
+  // Node constants & members
+  'ELEMENT_NODE', 'ATTRIBUTE_NODE', 'TEXT_NODE', 'CDATA_SECTION_NODE',
+  'ENTITY_REFERENCE_NODE', 'ENTITY_NODE', 'PROCESSING_INSTRUCTION_NODE',
+  'COMMENT_NODE', 'DOCUMENT_NODE', 'DOCUMENT_TYPE_NODE',
+  'DOCUMENT_FRAGMENT_NODE', 'NOTATION_NODE',
+  'DOCUMENT_POSITION_DISCONNECTED', 'DOCUMENT_POSITION_PRECEDING',
+  'DOCUMENT_POSITION_FOLLOWING', 'DOCUMENT_POSITION_CONTAINS',
+  'DOCUMENT_POSITION_CONTAINED_BY', 'DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC',
+  'nodeType', 'nodeName', 'baseURI', 'isConnected', 'ownerDocument',
+  'parentNode', 'parentElement', 'childNodes', 'firstChild', 'lastChild',
+  'previousSibling', 'nextSibling', 'nodeValue', 'textContent',
+  'getRootNode', 'hasChildNodes', 'normalize', 'cloneNode', 'isEqualNode',
+  'isSameNode', 'compareDocumentPosition', 'contains', 'lookupPrefix',
+  'lookupNamespaceURI', 'isDefaultNamespace', 'insertBefore', 'appendChild',
+  'replaceChild', 'removeChild',
+];
+
+// WHATWG DOM §4.7 (`DocumentFragment` + `ParentNode` + `NonElementParentNode`).
+// Has no `[LegacyOverrideBuiltIns]` / named property getter.
+const KNOWN_DOCFRAG_IDL_MEMBERS = new Set([
+  ...KNOWN_NODE_BASE_IDL_MEMBERS,
+  'children', 'firstElementChild', 'lastElementChild', 'childElementCount',
+  'prepend', 'append', 'replaceChildren', 'moveBefore',
+  'querySelector', 'querySelectorAll', 'getElementById',
+]);
+
+// WHATWG DOM §4.8 (`ShadowRoot` + `DocumentOrShadowRoot`).
+const KNOWN_SHADOWROOT_IDL_MEMBERS = new Set([
+  ...KNOWN_DOCFRAG_IDL_MEMBERS,
+  'mode', 'delegatesFocus', 'slotAssignment', 'clonable', 'serializable',
+  'host', 'onslotchange', 'innerHTML', 'setHTMLUnsafe', 'getHTML',
+  'customElementRegistry', 'activeElement', 'fullscreenElement',
+  'pictureInPictureElement', 'pointerLockElement', 'styleSheets',
+  'adoptedStyleSheets', 'getAnimations', 'getSelection',
+  'elementFromPoint', 'elementsFromPoint', 'caretPositionFromPoint',
+  'caretRangeFromPoint',
+]);
+
+// WHATWG DOM §4.10–4.12 (`CharacterData`, `Text`, `Comment`, `CDATASection`,
+// `ChildNode`, `NonDocumentTypeChildNode`, `Slottable`).
+const KNOWN_CHARDATA_IDL_MEMBERS = new Set([
+  ...KNOWN_NODE_BASE_IDL_MEMBERS,
+  'before', 'after', 'replaceWith', 'remove',
+  'previousElementSibling', 'nextElementSibling',
+  'data', 'length', 'substringData', 'appendData', 'insertData',
+  'deleteData', 'replaceData',
+  'splitText', 'wholeText', 'assignedSlot',
+]);
+
+// WHATWG DOM §4.5, HTML Living Standard §3.1, CSSOM, Fullscreen, PointerLock,
+// Selection, Picture-in-Picture, View Transitions, Storage Access, Editing,
+// XPath, and legacy Document/HTMLDocument/XMLDocument/Node/EventTarget/Object
+// WebIDL members. Any property outside this set (and outside `on*` / vendor /
+// `aria*`) has no built-in Document IDL definition and can only resolve via
+// own expando writes, prototype writes, or HTML §3.1.3 named elements.
+const KNOWN_DOCUMENT_IDL_MEMBERS = new Set([
+  ...KNOWN_NODE_BASE_IDL_MEMBERS,
+  // Document / HTMLDocument / XMLDocument / DocumentOrShadowRoot / ParentNode / mixins
+  'implementation', 'URL', 'documentURI', 'compatMode', 'characterSet',
+  'charset', 'inputEncoding', 'contentType', 'doctype', 'documentElement',
+  'location', 'domain', 'referrer', 'cookie', 'lastModified', 'readyState',
+  'title', 'dir', 'body', 'head', 'images', 'embeds', 'plugins', 'links',
+  'forms', 'scripts', 'currentScript', 'defaultView', 'designMode', 'hidden',
+  'visibilityState', 'activeElement', 'scrollingElement', 'fullscreenElement',
+  'fullscreenEnabled', 'fullscreen', 'pointerLockElement',
+  'pictureInPictureElement', 'pictureInPictureEnabled', 'styleSheets',
+  'adoptedStyleSheets', 'styleSheetSets', 'selectedStyleSheetSet',
+  'lastStyleSheetSet', 'preferredStyleSheetSet', 'children',
+  'firstElementChild', 'lastElementChild', 'childElementCount', 'fonts',
+  'timeline', 'anchors', 'applets', 'all', 'bgColor', 'fgColor', 'linkColor',
+  'vlinkColor', 'alinkColor', 'documentMode', 'rootElement', 'featurePolicy',
+  'permissionsPolicy', 'fragmentDirective', 'prerendering', 'wasDiscarded',
+  'xmlEncoding', 'xmlStandalone', 'xmlVersion', 'origin',
+  'activeViewTransition', 'popup',
+  // Document methods
+  'getElementsByTagName', 'getElementsByTagNameNS', 'getElementsByClassName',
+  'getElementsByName', 'getElementById', 'querySelector', 'querySelectorAll',
+  'createElement', 'createElementNS', 'createDocumentFragment',
+  'createTextNode', 'createCDATASection', 'createComment',
+  'createProcessingInstruction', 'createAttribute', 'createAttributeNS',
+  'createRange', 'createNodeIterator', 'createTreeWalker', 'createEvent',
+  'createExpression', 'createNSResolver', 'evaluate', 'importNode',
+  'adoptNode', 'open', 'close', 'write', 'writeln', 'clear',
+  'captureEvents', 'releaseEvents', 'execCommand', 'queryCommandEnabled',
+  'queryCommandIndeterm', 'queryCommandState', 'queryCommandSupported',
+  'queryCommandValue', 'hasFocus', 'getSelection', 'elementFromPoint',
+  'elementsFromPoint', 'caretPositionFromPoint', 'caretRangeFromPoint',
+  'getAnimations', 'exitFullscreen', 'exitPointerLock', 'exitPictureInPicture',
+  'hasStorageAccess', 'requestStorageAccess', 'requestStorageAccessFor',
+  'requestStorageAccessForOrigin', 'hasUnpartitionedCookieAccess',
+  'startViewTransition', 'append', 'prepend', 'replaceChildren', 'moveBefore',
+  'enableStyleSheetsForSet', 'registerElement', 'parseHTML',
+  'parseHTMLUnsafe', 'browsingTopics', 'hasPrivateToken',
+  'hasRedemptionRecord',
+]);
+
 function createGetPropOpaque(deps, hooks) {
   const {
     allocChildSym, allocSourceSym, dbRoot, dbType, domCellKey, domCellRead,
@@ -1048,10 +1152,22 @@ function createGetPropOpaque(deps, hooks) {
       // `ShadowRoot`, `CharacterData`, `Text`, `Comment`) do not define
       // Element-only attribute/selector members (`hasAttribute`, `getAttribute`,
       // `matches`, `closest`, etc.), nor query methods absent on their interface.
-      if (!builtinProtoHasUnknown(state, obj.typeName)) {
-        const ownCell = obj.domCell && state && state.heap ? D.overlayGetStruct(state.heap, obj.domCell) : null;
+      if (!builtinProtoHasUnknown(state, obj.typeName, db)) {
+        const ownCellKey = obj.domCell ||
+          (obj.typeName === 'Window' ? 'dom:global:window'
+            : (obj.typeName === 'Document' ? 'dom:global:document' : null));
+        const ownCell = ownCellKey && state && state.heap ? D.overlayGetStruct(state.heap, ownCellKey) : null;
+        const ownCw = ownCell ? D.cellMeta(ownCell, 'computedWrite') : null;
+        const ownCwMayMatch = !!(ownCw && ownCw.kind !== D.V.BOTTOM &&
+          cwKeyCouldMatchProp(D.cellMeta(ownCell, 'computedWriteKey'), instr.propName));
+        const ownCellField = (!obj.domCell && ownCellKey && state && state.heap)
+          ? D.overlayGetField(state.heap, ownCellKey, instr.propName)
+          : null;
         const ownCellUnknown = !!(ownCell && (D.cellMeta(ownCell, 'any') || D.cellMeta(ownCell, 'widened') ||
-          D.cellMeta(ownCell, 'computedWrite') || D.cellMeta(ownCell, 'opaqueSource')));
+          ownCwMayMatch || D.cellMeta(ownCell, 'opaqueSource') ||
+          D.cellMeta(ownCell, 'hasAccessor') ||
+          (ownCell.getters && hasOwn(ownCell.getters, instr.propName)) ||
+          (ownCellField && ownCellField.fields && hasOwn(ownCellField.fields, instr.propName))));
         const hasUntrackedDomWrite = () => {
           const uwSelf = readOpaqueWriteSummary(
             ctx, state, 'dom:__untracked_writes__', obj.typeName,
@@ -1069,13 +1185,26 @@ function createGetPropOpaque(deps, hooks) {
         };
         const isCharData = obj.typeName === 'CharacterData' || obj.typeName === 'Text' ||
           obj.typeName === 'Comment' || obj.domSelfTag === '#text' || obj.domSelfTag === '#comment';
-        const isDocFrag = obj.typeName === 'DocumentFragment' || obj.typeName === 'ShadowRoot';
+        const isShadowRoot = obj.typeName === 'ShadowRoot';
+        const isDocFrag = obj.typeName === 'DocumentFragment' || isShadowRoot ||
+          obj.domSelfTag === '#document-fragment';
         const isNonElMember = ELEMENT_ONLY_DOM_MEMBERS.has(instr.propName);
+        const domIdxClosed = ctx ? ctx.htmlDomIndex : null;
+        const hasUnloadedExtClosed = !!(ctx && ctx.externalScripts &&
+          ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+        const isClosedNonVendorProp = !!(ctx && ctx.closedWorld !== false &&
+          !hasUnloadedExtClosed && !(domIdxClosed && domIdxClosed.hasUnloadedExternalScripts) &&
+          typeof instr.propName === 'string' && instr.propKind !== 'symbol' &&
+          !/^on[a-zA-Z]/.test(instr.propName) &&
+          !/^o[A-Z]/.test(instr.propName) &&
+          !/^(?:webkit|moz|ms|aria)/i.test(instr.propName));
         if (!ownCellUnknown && isDocFrag &&
             (isNonElMember ||
              instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
              instr.propName === 'getElementsByClassName' ||
-             (obj.typeName === 'DocumentFragment' && (instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')))) {
+             (!isShadowRoot && (instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')) ||
+             (isClosedNonVendorProp &&
+              !(isShadowRoot ? KNOWN_SHADOWROOT_IDL_MEMBERS : KNOWN_DOCFRAG_IDL_MEMBERS).has(instr.propName)))) {
           if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
         }
         if (!ownCellUnknown && isCharData &&
@@ -1083,23 +1212,38 @@ function createGetPropOpaque(deps, hooks) {
              instr.propName === 'getElementsByTagName' || instr.propName === 'getElementsByTagNameNS' ||
              instr.propName === 'getElementsByClassName' || instr.propName === 'querySelectorAll' ||
              instr.propName === 'querySelector' || instr.propName === 'getElementById' ||
-             instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe')) {
+             instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe' ||
+             (isClosedNonVendorProp && !KNOWN_CHARDATA_IDL_MEMBERS.has(instr.propName)))) {
           if (!hasUntrackedDomWrite()) return D.concrete(undefined, undefined, loc);
         }
         // HTML §3.1.3 (`Document` `[LegacyOverrideBuiltIns]` named property getter):
-        // fold Element-only members on `Document` to `undefined` ONLY when the
-        // closed-world static HTML document contains no `<embed>`/`<form>`/`<iframe>`/
-        // `<img>`/`<object>` with `name === prop`, no `<object>`/`<img>` with
-        // `id === prop`, and no dynamic DOM mutation has dirtied the document.
+        // Properties absent from the Document/Node/EventTarget/Object WebIDL
+        // surface (and not `on*` / vendor / `aria*`, and not written as own
+        // expandos or on the prototype chain) can ONLY resolve via named HTML
+        // elements (`<embed>`/`<form>`/`<iframe>`/`<img>`/`<object>` by `name`,
+        // or `<object>`/`<img>` by `id`). When the closed-world static HTML
+        // document contains no matching element and no dynamic DOM mutation has
+        // dirtied named elements, the read is `undefined`; when named elements
+        // may exist, HTML §3.1.3 restricts the result to `HTMLElement |
+        // HTMLCollection | Window | undefined` (never a callable `Function`).
+        const isDocElOnlyProp = isNonElMember || instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe';
+        const isDocNonIdlProp = typeof instr.propName === 'string' &&
+          !KNOWN_DOCUMENT_IDL_MEMBERS.has(instr.propName) &&
+          !/^on[a-zA-Z]/.test(instr.propName) &&
+          !/^o[A-Z]/.test(instr.propName) &&
+          !/^(?:webkit|moz|ms|aria)/i.test(instr.propName);
         if (!ownCellUnknown && obj.typeName === 'Document' &&
-            (isNonElMember || instr.propName === 'innerHTML' || instr.propName === 'setHTMLUnsafe') &&
+            (isDocElOnlyProp || isDocNonIdlProp) &&
+            !(obj.labels && obj.labels.size > 0) &&
+            !(typeof obj.domCell === 'string' && obj.domCell.startsWith('celdoc:parsed-html:')) &&
             ctx && ctx.closedWorld !== false) {
           const domIdx = ctx.htmlDomIndex;
           const hasUnloadedExt = !!(ctx.externalScripts &&
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
           if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt) {
-            const dirtyStar = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
-            let clobbered = !!(dirtyStar && dirtyStar.fields && dirtyStar.fields['*']);
+            const dirtyStarCell = state && state.heap ? D.overlayGetField(state.heap, 'dom:__attrsDirty', '*') : null;
+            const dirtyStar = !!(dirtyStarCell && dirtyStarCell.fields && dirtyStarCell.fields['*']);
+            let clobbered = dirtyStar;
             if (!clobbered && state && state.heap) {
               const dirtyNamed = D.overlayGetField(state.heap, 'dom:__attrsDirty', 'named:*');
               if (dirtyNamed && dirtyNamed.fields && dirtyNamed.fields['named:*']) clobbered = true;
@@ -1125,8 +1269,17 @@ function createGetPropOpaque(deps, hooks) {
                 }
               }
             }
-            if (!clobbered && !hasUntrackedDomWrite()) {
-              return D.concrete(undefined, undefined, loc);
+            if (!hasUntrackedDomWrite()) {
+              if (!clobbered) {
+                return D.concrete(undefined, undefined, loc);
+              }
+              const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+              return D.disjunct([
+                D.opaque(chainIds, 'HTMLElement', loc),
+                D.opaque(chainIds, 'HTMLCollection', loc),
+                D.opaque(chainIds, 'Window', loc),
+                D.concrete(undefined, undefined, loc),
+              ], loc, db);
             }
           }
         }
@@ -1149,8 +1302,9 @@ function createGetPropOpaque(deps, hooks) {
           const domIdx = isOnTarget ? ctx.htmlDomIndex : null;
           const hasUnloadedExt = !!(isOnTarget && ctx.externalScripts &&
             ctx.externalScripts.some(es => es && es.status && es.status !== 'fetched'));
+          const winGlobalVarNames = (obj.typeName === 'Window' && ctx.module) ? ctx.module._globalVarNames : null;
           if (domIdx && domIdx.isHtmlDocument && !domIdx.hasUnloadedExternalScripts && !hasUnloadedExt &&
-              !(obj.typeName === 'Window' && globalVarAliasGap(ctx, instr.propName))) {
+              !(winGlobalVarNames && winGlobalVarNames.has(instr.propName))) {
             const propLower = instr.propName.toLowerCase();
             const isLowerOn = instr.propName === propLower;
             const mayHaveNamedProp = obj.typeName === 'Window' || obj.typeName === 'Document' ||
@@ -1186,7 +1340,7 @@ function createGetPropOpaque(deps, hooks) {
               }
             }
             let hasInlineOn = false;
-            if (!clobbered && isLowerOn) {
+            if (isLowerOn) {
               const staticAttrs = obj.domCell ? staticDomAttrsForDomCell(ctx, state, obj.domCell) : null;
               if (staticAttrs) {
                 for (let ai = 0; ai < staticAttrs.length; ai++) {
@@ -1207,10 +1361,25 @@ function createGetPropOpaque(deps, hooks) {
                 }
               }
             }
-            if (!clobbered && !hasInlineOn && !hasUntrackedDomWrite()) {
-              return isLowerOn
-                ? D.disjunct([D.concrete(null, 'null', loc), D.concrete(undefined, undefined, loc)], loc)
-                : D.concrete(undefined, undefined, loc);
+            if (!hasInlineOn && !hasUntrackedDomWrite()) {
+              if (!clobbered) {
+                return isLowerOn
+                  ? D.disjunct([D.concrete(null, 'null', loc), D.concrete(undefined, undefined, loc)], loc)
+                  : D.concrete(undefined, undefined, loc);
+              }
+              const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
+              const parts = [
+                D.opaque(chainIds, 'HTMLElement', loc),
+                D.opaque(chainIds, 'HTMLCollection', loc),
+                D.concrete(undefined, undefined, loc),
+              ];
+              if (obj.typeName === 'Window' || obj.typeName === 'Document') {
+                parts.push(D.opaque(chainIds, 'Window', loc));
+              } else {
+                parts.push(D.opaque(chainIds, 'NodeList', loc));
+              }
+              if (isLowerOn) parts.push(D.concrete(null, 'null', loc));
+              return D.disjunct(parts, loc, db);
             }
           }
         }

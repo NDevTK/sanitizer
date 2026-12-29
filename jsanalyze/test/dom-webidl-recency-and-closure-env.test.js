@@ -1,0 +1,274 @@
+// dom-webidl-recency-and-closure-env.test.js — focused behavioral tests for
+// Wave 8M-1 engine precision & soundness fixes:
+//   1. HTML §3.1.3 / §8.1.7.2 closed-HTML Document & on* non-IDL resolution
+//   2. WHATWG DOM §4.7 / §4.10 DocumentFragment & Text non-IDL resolution
+//   3. WHATWG DOM nodeName/tagName/localName equality narrowing (direct & predicate)
+//   4. WebIDL receiver guarding for XMLHttpRequest.open / FormData.append
+//   5. WebIDL host-method throw typing (Error, non-callable) & WebIDL return/prop types
+//   6. Bounded 1-closure-env (@e:) & 1-object (@t:) factory sensitivity under recursion
+//   7. GET_PROP union variant pruning (Array|Arguments) & ClosureCell branch refinement
+//   8. Recency (#r) exit folding across thrownHeap and thrownStates
+
+'use strict';
+
+const api = require('../index.js');
+const { assert } = require('./run.js');
+
+const tests = [
+  {
+    name: 'HTML §3.1.3: unclobbered and innerHTML-clobbered Document non-IDL and mixed-case on* properties are never callable Functions',
+    async fn() {
+      const html = `<!doctype html><html><body>
+        <div id="out"></div>
+        <script>
+          var bio = new URLSearchParams(location.search).get('bio') || '';
+          if (typeof document.ajaxStart === 'function') {
+            document.ajaxStart();
+          }
+          var pre = document.onajaxError;
+          if (pre && pre.apply) {
+            pre.apply(document, []);
+          }
+          var preW = window.onajaxError;
+          if (preW && preW.apply) {
+            preW.apply(window, []);
+          }
+          document.getElementById('out').innerHTML = bio;
+          if (typeof document.ajaxError === 'function') {
+            document.ajaxError();
+          }
+          if (typeof document.onajaxError === 'function') {
+            document.onajaxError();
+          }
+          if (typeof window.onajaxError === 'function') {
+            window.onajaxError();
+          }
+        </script>
+      </body></html>`;
+      const trace = await api.analyze(html, { profile: true });
+      assert(trace.stats.opaqueCalls.length === 0,
+        'expected 0 opaque calls for non-IDL Document and mixed-case on* checks, got ' + trace.stats.opaqueCalls.length);
+    },
+  },
+  {
+    name: 'HTML §3.1.3: explicit own expando or Node.prototype write on Document is still observed soundly',
+    async fn() {
+      const html = `<!doctype html><html><body>
+        <div id="out"></div>
+        <script>
+          var payload = location.hash;
+          document.customSink = function (v) { document.getElementById('out').innerHTML = v; };
+          if (typeof document.customSink === 'function') {
+            document.customSink(payload);
+          }
+        </script>
+      </body></html>`;
+      const trace = await api.analyze(html);
+      assert(trace.taintFlows.length >= 1, 'explicit document expando function must still be invoked and report taint');
+
+      const protoHtml = `<!doctype html><html><body>
+        <div id="out"></div>
+        <script>
+          var payload = location.hash;
+          Node.prototype.customProtoSink = function (v) { document.getElementById('out').innerHTML = v; };
+          if (typeof document.customProtoSink === 'function') {
+            document.customProtoSink(payload);
+          }
+        </script>
+      </body></html>`;
+      const protoTrace = await api.analyze(protoHtml);
+      assert(protoTrace.taintFlows.length >= 1, 'Node.prototype expando inherited by Document must still be observed');
+    },
+  },
+  {
+    name: 'WHATWG DOM §4.7 / §4.10: DocumentFragment and Text non-IDL properties fold to undefined while observing own expandos',
+    async fn() {
+      const code = `
+        var frag = document.createDocumentFragment();
+        var txt = document.createTextNode('hi');
+        if (typeof frag.crossOrigin === 'function') frag.crossOrigin();
+        if (typeof frag.type === 'function') frag.type();
+        if (typeof txt.crossOrigin === 'function') txt.crossOrigin();
+        frag.customFn = function (x) { document.body.innerHTML = x; };
+        frag.customFn(location.hash);
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.stats.opaqueCalls.length === 0,
+        'DocumentFragment and Text non-IDL reads must not produce opaque calls, got ' + trace.stats.opaqueCalls.length);
+      assert(trace.taintFlows.length >= 1,
+        'explicit expando written on DocumentFragment must still execute and report taint');
+    },
+  },
+  {
+    name: 'WHATWG DOM nodeName/tagName equality narrows Node and prunes DocumentFragment across predicate helpers',
+    async fn() {
+      const code = `
+        function isNodeTag(el, name) {
+          return el.nodeName && el.nodeName.toLowerCase() === name.toLowerCase();
+        }
+        var frag = document.createDocumentFragment();
+        var child = document.body.firstChild;
+        var cur = Math.random() > 0.5 ? frag : child;
+        if (isNodeTag(cur, 'script')) {
+          var co = cur.crossOrigin;
+          if (typeof co === 'function') co();
+          var t = (cur.type || '').slice(0, 5);
+          if (t === 'modul') cur.textContent = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.stats.opaqueCalls.length === 0,
+        'narrowing Node|DocumentFragment via nodeName.toLowerCase() === "script" must eliminate untyped O:? reads');
+      assert(trace.taintFlows.some(f => f.sink && f.sink.kind === 'code'),
+        'narrowed HTMLScriptElement.textContent must be classified as a code sink');
+    },
+  },
+  {
+    name: 'WebIDL receiver guard: XMLHttpRequest.open and FormData.append do not poison DOM named-attribute dirtiness',
+    async fn() {
+      const html = `<!doctype html><html><body>
+        <div id="out"></div>
+        <script>
+          var fd = new FormData();
+          fd.append('k', 'v');
+          var xhr = new XMLHttpRequest();
+          xhr.open('POST', 'https://example.com/api');
+          xhr.send(fd);
+          if (typeof document.customAjaxProp === 'function') {
+            document.customAjaxProp();
+          }
+        </script>
+      </body></html>`;
+      const audit = await api.security.audit(html, { profile: true });
+      assert(audit.trace.stats.opaqueCalls.length === 0,
+        'XMLHttpRequest.open and FormData.append must not dirty DOM attributes or trigger opaque calls');
+      assert(audit.fetches.some(f => f.method === 'POST' && f.url === 'https://example.com/api'),
+        'XMLHttpRequest POST URL must be traced cleanly');
+    },
+  },
+  {
+    name: 'WebIDL host-method throw typing: catch around XHR.send binds Error (non-callable) and setTimeout returns Number',
+    async fn() {
+      const code = `
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', 'https://example.com/data');
+        try {
+          xhr.send();
+        } catch (err) {
+          if (typeof err === 'function') err();
+        }
+        var timerId = window.setTimeout(function () {}, 10);
+        if (typeof timerId !== 'number') {
+          document.body.innerHTML = location.hash;
+        }
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.stats.opaqueCalls.length === 0,
+        'caught WebIDL host-method error must not be callable Function');
+      assert(trace.taintFlows.length === 0,
+        'setTimeout return value must be typed Number so typeof !== "number" branch is pruned');
+    },
+  },
+  {
+    name: 'Bounded 1-closure-env sensitivity keeps distinct factory callback queues isolated under mutual firing',
+    async fn() {
+      const code = `
+        function makeQueue() {
+          var list = [];
+          var queue = [];
+          var firing = false;
+          var idx = -1;
+          function flush() {
+            firing = true;
+            while (queue.length) {
+              var item = queue.shift();
+              while (++idx < list.length) {
+                list[idx](item);
+              }
+              idx = -1;
+            }
+            firing = false;
+          }
+          return {
+            add: function (fn) { list.push(fn); return this; },
+            fire: function (val) {
+              queue.push(val);
+              if (!firing) flush();
+              return this;
+            },
+          };
+        }
+        var safeQ = makeQueue();
+        var unsafeQ = makeQueue();
+        safeQ.add(function (v) { document.body.textContent = v; });
+        unsafeQ.add(function (v) {
+          safeQ.fire('constant-safe');
+          document.body.innerHTML = v;
+        });
+        safeQ.fire(location.hash);
+        unsafeQ.fire('literal-safe');
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.stats.opaqueCalls.length === 0,
+        'ClosureCell ++idx < list.length refinement must avoid out-of-bounds undefined calls');
+      assert(trace.taintFlows.length === 0,
+        'safeQ (tainted -> textContent) and unsafeQ (literal -> innerHTML) must not cross-alias through shared factory closure');
+    },
+  },
+  {
+    name: 'GET_PROP union pruning narrows Disjunct[Array, Arguments] on truthy .slice check',
+    async fn() {
+      const code = `
+        function run(flag) {
+          var t = flag ? [location.hash] : arguments;
+          if (t.slice) {
+            var copy = t.slice();
+            document.body.innerHTML = copy[0];
+          }
+        }
+        run(Math.random() > 0.5);
+      `;
+      const trace = await api.analyze(code, { platform: 'browser', profile: true });
+      assert(trace.stats.opaqueCalls.length === 0,
+        'if (t.slice) on Array|Arguments must prune Arguments and invoke Array.prototype.slice cleanly');
+      assert(trace.taintFlows.length >= 1,
+        'sliced Array element must preserve taint into innerHTML');
+    },
+  },
+  {
+    name: 'Recency (#r) folds cleanly across thrownHeap and thrownStates on repeated calls with try/catch/rethrow',
+    async fn() {
+      const code = `
+        var defaults = { global: true, tag: 'default' };
+        function setup(target, overrides) {
+          for (var k in defaults) target[k] = defaults[k];
+          for (var k2 in overrides) target[k2] = overrides[k2];
+          return target;
+        }
+        var leaked = [];
+        function request(opts) {
+          var d = setup({}, opts);
+          leaked.push(d);
+          try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', 'https://example.com');
+            xhr.send();
+          } catch (e) {
+            if (Math.random() > 0.5) throw e;
+          }
+          if (d.global) {
+            document.body.innerHTML = location.hash;
+          }
+        }
+        for (var i = 0; i < 4; i++) {
+          try { request({ global: false, tag: 'call' + i }); } catch (_e) {}
+        }
+      `;
+      const trace = await api.analyze(code, { platform: 'browser' });
+      assert(trace.taintFlows.length === 0,
+        'folding #r recency across thrownHeap/thrownStates must keep d.global === false on every call');
+    },
+  },
+];
+
+module.exports = { tests };

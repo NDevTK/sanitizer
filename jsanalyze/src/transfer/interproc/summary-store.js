@@ -1658,6 +1658,32 @@ function storeCallSummary(args) {
             const thisOidsFor1Obj = (!allocFreeWalk && !siteFreeCtx && eff && eff.usesThis && thisValue)
               ? (() => { const s = new Set(); collectValObjIds(thisValue, s); return s; })()
               : null;
+            const capOidsForClosureEnv = (!allocFreeWalk && !siteFreeCtx &&
+                Array.isArray(closureCaptures) && closureCaptures.length > 0)
+              ? (() => {
+                  for (let ci = 0; ci < closureCaptures.length; ci++) {
+                    const cap = closureCaptures[ci];
+                    const cv = (cap && cap.innerReg != null) ? D.getReg(calleeInit, cap.innerReg) : null;
+                    if (!cv || cv.kind === D.V.BOTTOM) continue;
+                    const cVars = D.disjunctVariants(cv);
+                    if (cVars.length === 0) continue;
+                    let allCc = true;
+                    const oids = new Set();
+                    for (let vi = 0; vi < cVars.length; vi++) {
+                      const v = cVars[vi];
+                      if (!v || v.kind !== D.V.OBJECT || typeof v.objId !== 'string' ||
+                          !v.objId.startsWith('O:cc:') ||
+                          (v.objId.indexOf('@c') === -1 && v.objId.indexOf('@p') === -1)) {
+                        allCc = false;
+                        break;
+                      }
+                      oids.add(v.objId);
+                    }
+                    if (allCc && oids.size > 0) return oids;
+                  }
+                  return null;
+                })()
+              : null;
             for (let ci = 0; ci < nCanon; ci++) {
               if (pinnedArr[ci]) continue;
               const oid = canonOids[ci];
@@ -1671,7 +1697,11 @@ function storeCallSummary(args) {
                   continue;
                 }
               }
-              if (thisOidsFor1Obj && oid.startsWith('O:n:') && thisOidsFor1Obj.has(oid)) {
+              if (thisOidsFor1Obj && (oid.startsWith('O:n:') || oid.startsWith('O:a:')) && thisOidsFor1Obj.has(oid)) {
+                pinnedArr[ci] = 1;
+                continue;
+              }
+              if (capOidsForClosureEnv && capOidsForClosureEnv.has(oid)) {
                 pinnedArr[ci] = 1;
                 continue;
               }

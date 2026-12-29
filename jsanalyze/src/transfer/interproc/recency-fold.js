@@ -379,6 +379,9 @@ function collectLeakedRecencyIds(ctx, res, recencyAllocs, snap) {
   if (res) {
     checkPendingJobs(res.exitState);
     checkPendingJobs(res.thrownState);
+    if (Array.isArray(res.thrownStates)) {
+      for (let i = 0; i < res.thrownStates.length; i++) checkPendingJobs(res.thrownStates[i]);
+    }
     if (Array.isArray(res.exitVariants)) {
       for (let i = 0; i < res.exitVariants.length; i++) checkPendingJobs(res.exitVariants[i]);
     }
@@ -681,6 +684,29 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
     if (nTS !== res.thrownState) {
       patched = patched || Object.assign({}, res);
       patched.thrownState = nTS;
+    }
+  }
+  if (res.thrownHeap) {
+    const nTH = foldHeapWithMap(res.thrownHeap, exitBaseHeap, foldMap, rewriter, typeDB);
+    if (nTH !== res.thrownHeap) {
+      patched = patched || Object.assign({}, res);
+      patched.thrownHeap = nTH;
+    }
+  }
+  if (Array.isArray(res.thrownStates) && res.thrownStates.length > 0) {
+    let nTs = null;
+    for (let ti = 0; ti < res.thrownStates.length; ti++) {
+      const ts = res.thrownStates[ti];
+      if (!ts) continue;
+      const nT = foldState(ts);
+      if (nT !== ts) {
+        if (!nTs) nTs = res.thrownStates.slice();
+        nTs[ti] = nT;
+      }
+    }
+    if (nTs) {
+      patched = patched || Object.assign({}, res);
+      patched.thrownStates = nTs;
     }
   }
   if (Array.isArray(res.exitVariants) && res.exitVariants.length > 0) {

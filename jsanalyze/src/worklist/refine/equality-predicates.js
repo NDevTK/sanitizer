@@ -120,11 +120,203 @@ function refineTypeofEquality(state, defs, varReg, varValue, varDef, lit, isEq, 
   return state;
 }
 
+function uniqueTagForDomType(db, typeName) {
+  if (!db || !db.tagMap || !typeName) return null;
+  let found = null;
+  for (const tag in db.tagMap) {
+    if (db.tagMap[tag] === typeName) {
+      if (found !== null) return null;
+      found = tag;
+    }
+  }
+  return found;
+}
+
+function domNodeNameProtoUntampered(state, typeName, propName) {
+  if (!state || !state.heap) return true;
+  const protos = [
+    'builtin:Node.prototype',
+    'builtin:Element.prototype',
+    'builtin:HTMLElement.prototype',
+    'builtin:Object.prototype',
+  ];
+  if (typeName && typeName !== 'Node' && typeName !== 'Element' && typeName !== 'HTMLElement') {
+    protos.push('builtin:' + typeName + '.prototype');
+  }
+  for (let i = 0; i < protos.length; i++) {
+    const pid = protos[i];
+    const pc = D.overlayGetStruct(state.heap, pid);
+    if (!pc) continue;
+    if (D.cellMeta(pc, 'any') || D.cellMeta(pc, 'widened') ||
+        D.cellMeta(pc, 'computedWrite') || D.cellMeta(pc, 'opaqueSource') ||
+        D.cellMeta(pc, 'hasAccessor') || pc.protoUnknown) {
+      return false;
+    }
+    if (pc.getters && Object.prototype.hasOwnProperty.call(pc.getters, propName)) return false;
+    const fc = D.overlayGetField(state.heap, pid, propName);
+    if (fc && fc.fields && Object.prototype.hasOwnProperty.call(fc.fields, propName)) return false;
+  }
+  return true;
+}
+
+// WHATWG DOM §4.4 / §4.9: `node.nodeName` / `node.tagName` / `node.localName`
+// equality refinement (`node.nodeName.toLowerCase() === 'script'`,
+// `node.tagName === 'SCRIPT'`, `node.nodeName === '#document-fragment'`).
+// Prunes DOM Node subtypes whose fixed spec name cannot match and narrows
+// generic `Node`/`Element`/`HTMLElement` to the matching WebIDL subtype
+// (`db.tagMap`) with `domSelfTag`, preserving all labels/cells/facets.
+function refineDomNodeNameEquality(state, defs, nodeNameReg, methodName, lit, wantMatch, db) {
+  if (typeof lit !== 'string' || !db || !defs) return state;
+  const nameDef = defs.get(nodeNameReg);
+  if (!nameDef || nameDef.op !== OP.GET_PROP || nameDef.object == null) return state;
+  const propName = nameDef.propName;
+  if (propName !== 'nodeName' && propName !== 'tagName' && propName !== 'localName') return state;
+  const nodeReg = nameDef.object;
+  const nodeVal = D.getReg(state, nodeReg);
+  if (!nodeVal || nodeVal.kind === D.V.BOTTOM) return state;
+  if (methodName === 'toLowerCase' && lit !== lit.toLowerCase()) {
+    return wantMatch ? D.refineReg(state, nodeReg, D.bottom()) : state;
+  }
+  if (methodName === 'toUpperCase' && lit !== lit.toUpperCase()) {
+    return wantMatch ? D.refineReg(state, nodeReg, D.bottom()) : state;
+  }
+  const transformName = (s) => methodName === 'toLowerCase'
+    ? s.toLowerCase()
+    : (methodName === 'toUpperCase' ? s.toUpperCase() : s);
+  const litLower = lit.toLowerCase();
+  const pureAsciiCase = !methodName || (
+    /^[\x00-\x7f]*$/.test(lit) && (
+      methodName === 'toLowerCase'
+        ? lit.indexOf('k') === -1
+        : (lit.indexOf('I') === -1 && lit.indexOf('S') === -1 &&
+           lit.indexOf('FF') === -1 && lit.indexOf('FI') === -1 &&
+           lit.indexOf('FL') === -1 && lit.indexOf('ST') === -1)
+    )
+  );
+  const isNodeType = (tn) => !!(tn && (tn === 'Node' || D.typeChainIncludes(db, tn, 'Node')));
+  const isElementType = (tn) => !!(tn && (tn === 'Element' || D.typeChainIncludes(db, tn, 'Element')));
+
+  const refineAtom = (v) => {
+    if (!v || v.kind !== D.V.OPAQUE || !isNodeType(v.typeName)) return v;
+    if (v.typeNames && v.typeNames.size > 1) return v;
+    if (!domNodeNameProtoUntampered(state, v.typeName, propName)) return v;
+    if (v.domCell && state.heap) {
+      const cell = D.overlayGetStruct(state.heap, v.domCell);
+      if (cell) {
+        if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
+            D.cellMeta(cell, 'computedWrite') || D.cellMeta(cell, 'opaqueSource') ||
+            D.cellMeta(cell, 'hasAccessor') ||
+            (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName))) {
+          return v;
+        }
+        const fc = D.overlayGetField(state.heap, v.domCell, propName);
+        if (fc && fc.fields && Object.prototype.hasOwnProperty.call(fc.fields, propName)) {
+          return v;
+        }
+      }
+    }
+    const isFrag = v.typeName === 'DocumentFragment' || v.typeName === 'ShadowRoot' ||
+      v.domSelfTag === '#document-fragment';
+    const isDoc = v.typeName === 'Document' || D.typeChainIncludes(db, v.typeName, 'Document') ||
+      v.domSelfTag === '#document';
+    const isText = v.typeName === 'Text' || v.domSelfTag === '#text';
+    const isComment = v.typeName === 'Comment' || v.domSelfTag === '#comment';
+    const isCharData = v.typeName === 'CharacterData';
+    const isNonElement = isFrag || isDoc || isText || isComment || isCharData;
+    if (propName === 'tagName' || propName === 'localName') {
+      if (isNonElement) return wantMatch ? D.bottom() : v;
+    }
+    const fixedHashName = isFrag ? '#document-fragment'
+      : (isDoc ? '#document' : (isText ? '#text' : (isComment ? '#comment' : null)));
+    if (fixedHashName) {
+      return (transformName(fixedHashName) === lit) === wantMatch ? v : D.bottom();
+    }
+    if (isCharData) {
+      if (wantMatch && !lit.startsWith('#')) return D.bottom();
+      return v;
+    }
+    const elTag = (v.domSelfTag && v.domSelfTag.charCodeAt(0) !== 35)
+      ? v.domSelfTag.toLowerCase()
+      : uniqueTagForDomType(db, v.typeName);
+    if (elTag) {
+      if (wantMatch) {
+        if (elTag !== litLower) return D.bottom();
+        return v;
+      }
+      if ((methodName === 'toLowerCase' && elTag === lit) ||
+          (methodName === 'toUpperCase' && elTag.toUpperCase() === lit)) {
+        return D.bottom();
+      }
+      return v;
+    }
+    if (!wantMatch) return v;
+    if (litLower.startsWith('#')) {
+      if (propName !== 'nodeName') return D.bottom();
+      if (isElementType(v.typeName)) return D.bottom();
+      if (v.typeName === 'Node') {
+        const specialType = litLower === '#document-fragment' ? 'DocumentFragment'
+          : (litLower === '#text' ? 'Text'
+            : (litLower === '#comment' ? 'Comment'
+              : (litLower === '#document' ? 'Document' : null)));
+        if (specialType && db.types && db.types[specialType]) {
+          const nv = Object.assign({}, v, { typeName: specialType, domSelfTag: litLower });
+          delete nv.typeNames;
+          return Object.freeze(nv);
+        }
+      }
+      return v;
+    }
+    if (/^[a-z][a-z0-9:-]*$/.test(litLower)) {
+      if (v.domHtml && v.domHtml.tags && !v.domHtml.open && !v.domHtml.tags.has(litLower)) {
+        return D.bottom();
+      }
+      if (pureAsciiCase) {
+        const mappedType = (db.tagMap && Object.prototype.hasOwnProperty.call(db.tagMap, litLower))
+          ? db.tagMap[litLower] : null;
+        let nextType = v.typeName;
+        if (v.typeName === 'Node' || v.typeName === 'Element' || v.typeName === 'HTMLElement') {
+          if (mappedType && db.types && db.types[mappedType]) {
+            nextType = mappedType;
+          } else if (v.typeName === 'Node') {
+            nextType = 'Element';
+          }
+        }
+        if (nextType !== v.typeName || v.domSelfTag !== litLower) {
+          const nv = Object.assign({}, v, { typeName: nextType, domSelfTag: litLower });
+          delete nv.typeNames;
+          return Object.freeze(nv);
+        }
+      }
+    }
+    return v;
+  };
+
+  let refinedNode = nodeVal;
+  if (nodeVal.kind === D.V.OPAQUE) {
+    refinedNode = refineAtom(nodeVal);
+  } else if (nodeVal.kind === D.V.DISJUNCT) {
+    let acc = D.bottom();
+    let changed = false;
+    for (let vi = 0; vi < nodeVal.variants.length; vi++) {
+      const vv = nodeVal.variants[vi];
+      const fv = refineAtom(vv);
+      if (fv !== vv) changed = true;
+      if (fv && fv.kind !== D.V.BOTTOM) acc = D.join(acc, fv, db);
+    }
+    if (changed) refinedNode = acc;
+  }
+  if (refinedNode !== nodeVal) {
+    state = D.refineReg(state, nodeReg, refinedNode);
+    state = refineClosureCellIfRead(state, defs, nodeReg, refinedNode);
+  }
+  return state;
+}
+
 // Case-folding / whitespace-trimming equality refinement on finite string
 // sets: `if (k.toLowerCase() === 'x-client') return k;` narrows `k` from
 // `OneOf('X-Client', 'common', ...)` to `'X-Client'` on the true branch
 // (and excludes `'X-Client'` on the false branch).
-function refineStringMethodEquality(state, defs, varDef, lit, isEq, isNeq, taken, ctx) {
+function refineStringMethodEquality(state, defs, varDef, lit, isEq, isNeq, taken, db, ctx) {
   if (calleeIsUserFunction(state, varDef) || builtinMethodTampered(ctx, state, varDef)) return state;
   const srcReg = varDef.thisArg;
   const srcVal = D.getReg(state, srcReg);
@@ -178,6 +370,9 @@ function refineStringMethodEquality(state, defs, varDef, lit, isEq, isNeq, taken
   if (refinedSrc !== srcVal) {
     state = D.refineReg(state, srcReg, refinedSrc);
     state = refineClosureCellIfRead(state, defs, srcReg, refinedSrc);
+  }
+  if (varDef.methodName === 'toLowerCase' || varDef.methodName === 'toUpperCase') {
+    state = refineDomNodeNameEquality(state, defs, srcReg, varDef.methodName, lit, wantMatch, db);
   }
   if ((varDef.methodName === 'toLowerCase' || varDef.methodName === 'toUpperCase') &&
       isStringReceiver(refinedSrc)) {
@@ -515,7 +710,10 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
        varDef.methodName === 'trim' || varDef.methodName === 'trimStart' ||
        varDef.methodName === 'trimLeft' || varDef.methodName === 'trimEnd' ||
        varDef.methodName === 'trimRight')) {
-    state = refineStringMethodEquality(state, defs, varDef, lit, isEq, isNeq, taken, ctx);
+    state = refineStringMethodEquality(state, defs, varDef, lit, isEq, isNeq, taken, db, ctx);
+  } else if (typeof lit === 'string' && varDef && varDef.op === OP.GET_PROP &&
+      (varDef.propName === 'nodeName' || varDef.propName === 'tagName' || varDef.propName === 'localName')) {
+    state = refineDomNodeNameEquality(state, defs, varReg, null, lit, (isEq && taken) || (isNeq && !taken), db);
   }
 
   // Discriminated-union narrowing (`if (c.type === "normal")`, `if (ev.kind !== "err")`,
