@@ -1100,6 +1100,10 @@ function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
+      ownRecFixpoint._obsSnap = null;
+      ownRecFixpoint._sccObsSnap = null;
+      ownRecFixpoint._obsSnapCount = -1;
+      ownRecFixpoint._obsSnapPass = -1;
       ownRecFixpoint.passCache = new Map();
       ownRecFixpoint.promotableEntries = null;
       ownRecFixpoint.passCutoffSubsumeOk = true;
@@ -1258,10 +1262,24 @@ function runCalleeWalkAndFixpoint(args) {
       if (cutoffInc || obsInc) {
         ancestorCutoffsClean = false;
         if (!passCacheHitList) passCacheHitList = [];
+        let obsSnap = null;
         let sccObsSnap = null;
-        if (obsInc && sn.rf.sccObs && sn.rf.sccObs.size > 0) {
-          sccObsSnap = new Map();
-          for (const [mk, mObs] of sn.rf.sccObs) sccObsSnap.set(mk, cloneRecPassObs(mObs));
+        if (obsInc) {
+          const curObsCount = sn.rf.obsCount || 0;
+          if (sn.rf._obsSnapCount === curObsCount && sn.rf._obsSnapPass === sn.rf.pass && sn.rf._obsSnap) {
+            obsSnap = sn.rf._obsSnap;
+            sccObsSnap = sn.rf._sccObsSnap || null;
+          } else {
+            obsSnap = cloneRecPassObs(sn.rf.obs);
+            if (sn.rf.sccObs && sn.rf.sccObs.size > 0) {
+              sccObsSnap = new Map();
+              for (const [mk, mObs] of sn.rf.sccObs) sccObsSnap.set(mk, cloneRecPassObs(mObs));
+            }
+            sn.rf._obsSnap = obsSnap;
+            sn.rf._sccObsSnap = sccObsSnap;
+            sn.rf._obsSnapCount = curObsCount;
+            sn.rf._obsSnapPass = sn.rf.pass;
+          }
         }
         passCacheHitList.push({
           rf: sn.rf,
@@ -1276,7 +1294,7 @@ function runCalleeWalkAndFixpoint(args) {
           sccMembers: sn.rf.sccMembers ? new Set(sn.rf.sccMembers) : null,
           cutoffInc,
           obsInc,
-          obsSnap: obsInc ? cloneRecPassObs(sn.rf.obs) : null,
+          obsSnap,
           sccObsSnap,
           flags: cutoffInc ? {
             hit: sn.rf.cutoffHit,

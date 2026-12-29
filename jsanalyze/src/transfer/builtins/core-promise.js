@@ -261,7 +261,13 @@ function createCorePromise(deps, hooks) {
         const callArgs = effectiveArgs.slice(1);
         const st = getSpreadTail(effectiveArgs);
         if (st) {
-          withSpreadTail(callArgs, st.tail, Math.max(0, st.tailStart - 1), Math.max(0, st.minLen - 1));
+          withSpreadTail(
+            callArgs,
+            st.tail,
+            Math.max(0, st.tailStart - 1),
+            Math.max(0, st.minLen - 1),
+            st.exactMaxLen != null ? Math.max(0, st.exactMaxLen - 1) : undefined
+          );
         }
         return invokeCalleeValue(ctx, state, instr, tv, boundThis, callArgs, loc);
       }

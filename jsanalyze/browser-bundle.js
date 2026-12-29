@@ -25705,11 +25705,20 @@ function applyGetArgs(ctx, state, instr) {
       for (let i = 0; i < spreadTail.tailStart && i < ctx.frame.effectiveArgs.length; i++) {
         fields[String(i)] = ctx.frame.effectiveArgs[i];
       }
-      fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
-      cellObj.meta = Object.freeze({
-        widened: D.concrete(true, 'boolean', loc),
-        any: spreadTail.tail,
-      });
+      if (spreadTail.exactMaxLen != null) {
+        fields.length = D.interval(spreadTail.minLen, spreadTail.exactMaxLen, loc, undefined, true);
+        if (spreadTail.minLen < spreadTail.exactMaxLen) {
+          const ma = new Set();
+          for (let i = spreadTail.minLen; i < spreadTail.exactMaxLen; i++) ma.add(String(i));
+          cellObj.maybeAbsentFields = D.freezeSet(ma);
+        }
+      } else {
+        fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
+        cellObj.meta = Object.freeze({
+          widened: D.concrete(true, 'boolean', loc),
+          any: spreadTail.tail,
+        });
+      }
     } else {
       for (let i = 0; i < ctx.frame.effectiveArgs.length; i++) {
         fields[String(i)] = ctx.frame.effectiveArgs[i];
@@ -96378,16 +96387,41 @@ function createConstructEs(deps) {
         for (let i = 0; i < spreadTail.tailStart && i < effectiveArgs.length; i++) {
           fields[String(i)] = effectiveArgs[i];
         }
-        fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
-        const anyVal = D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
-        const cell = Object.freeze({
+        const cellObj = {
           kind: 'Array',
-          fields: Object.freeze(fields),
-          meta: Object.freeze({ widened: D.concrete(true, 'boolean', loc), any: anyVal }),
           typeName: 'Array',
           origin: loc,
-        });
-        state = writeHeapCell(state, objId, cell);
+        };
+        let mayBeSingleNumCtor = false;
+        if (spreadTail.exactMaxLen != null && spreadTail.minLen <= 1 && spreadTail.exactMaxLen >= 1 && effectiveArgs.length >= 1) {
+          const a0Vars = effectiveArgs[0] ? D.disjunctVariants(effectiveArgs[0]) : [];
+          for (let vi = 0; vi < a0Vars.length; vi++) {
+            const v = a0Vars[vi];
+            if (!v || v.kind === D.V.BOTTOM) continue;
+            if ((v.kind === D.V.CONCRETE && typeof v.value === 'number') ||
+                v.kind === D.V.INTERVAL ||
+                v.kind === D.V.TOP ||
+                (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.some(x => typeof x === 'number')) ||
+                (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Number' || v.typeName === 'any' || (v.typeNames && v.typeNames.has('Number'))))) {
+              mayBeSingleNumCtor = true;
+              break;
+            }
+          }
+        }
+        if (spreadTail.exactMaxLen != null && !mayBeSingleNumCtor) {
+          fields.length = D.interval(spreadTail.minLen, spreadTail.exactMaxLen, loc, undefined, true);
+          if (spreadTail.minLen < spreadTail.exactMaxLen) {
+            const ma = new Set();
+            for (let i = spreadTail.minLen; i < spreadTail.exactMaxLen; i++) ma.add(String(i));
+            cellObj.maybeAbsentFields = D.freezeSet(ma);
+          }
+        } else {
+          fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
+          const anyVal = D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+          cellObj.meta = Object.freeze({ widened: D.concrete(true, 'boolean', loc), any: anyVal });
+        }
+        cellObj.fields = Object.freeze(fields);
+        state = writeHeapCell(state, objId, Object.freeze(cellObj));
         return { state, value: D.objectRef(objId, 'Array', loc) };
       }
       if (effectiveArgs.length === 1) {
@@ -100275,6 +100309,9 @@ function computeModuleEffectSummaries(mod) {
 
     const eff = {
       usesThis: false,
+      observesThis: !!(fn.thisReg != null || fn.hasDirectEval || fn.hasExplicitSuper || fn.isArrow),
+      returnsThis: false,
+      returnsOnlyThis: false,
       readsGlobalHeap: false,
       writesGlobalHeap: false,
       readsClosureSlots: hasNonStaticCapture,
@@ -100298,6 +100335,7 @@ function computeModuleEffectSummaries(mod) {
       let writePropObjs = null;
       let callNewInstrs = null;
       let allocPropInstrs = null;
+      let thisRegs = null;
 
       // Single pass over all instructions in `fn.cfg.blocks`:
       for (const [, blk] of fn.cfg.blocks) {
@@ -100351,6 +100389,12 @@ function computeModuleEffectSummaries(mod) {
             }
           } else if (op === OP.GET_THIS) {
             eff.usesThis = true;
+            if (ins.isNewTarget) {
+              eff.observesThis = true;
+            } else if (ins.dest != null) {
+              if (!thisRegs) thisRegs = new Set();
+              thisRegs.add(ins.dest);
+            }
           } else if (op === OP.SET_GLOBAL) {
             eff.readsGlobalHeap = true;
             eff.writesGlobalHeap = true;
@@ -100529,6 +100573,212 @@ function computeModuleEffectSummaries(mod) {
           }
         }
       }
+      if (!eff.observesThis && thisRegs) {
+        if (allocPropInstrs) {
+          let thisChanged = true;
+          while (thisChanged) {
+            thisChanged = false;
+            for (let i = 0; i < allocPropInstrs.length; i++) {
+              const ins = allocPropInstrs[i];
+              if (thisRegs.has(ins.dest)) continue;
+              if (ins.op === OP.COPY) {
+                const copySrc = ins.src != null ? ins.src : ins.source;
+                if (copySrc != null && thisRegs.has(copySrc)) {
+                  thisRegs.add(ins.dest);
+                  thisChanged = true;
+                }
+              } else if (Array.isArray(ins.incoming) && ins.incoming.length > 0) {
+                let allThis = true;
+                for (let j = 0; j < ins.incoming.length; j++) {
+                  const e = ins.incoming[j];
+                  const incReg = e ? (e.value != null ? e.value : e.reg) : null;
+                  if (incReg == null || !thisRegs.has(incReg)) { allThis = false; break; }
+                }
+                if (allThis) {
+                  thisRegs.add(ins.dest);
+                  thisChanged = true;
+                }
+              }
+            }
+          }
+        }
+        const liveBindingsUseThis = (lb) => {
+          let cur = lb;
+          const seen = new Set();
+          while (cur && cur !== Object.prototype && !seen.has(cur)) {
+            seen.add(cur);
+            const ks = Object.keys(cur);
+            for (let ki = 0; ki < ks.length; ki++) {
+              if (thisRegs.has(cur[ks[ki]])) return true;
+            }
+            cur = Object.getPrototypeOf(cur);
+          }
+          return false;
+        };
+        const instrObservesThis = (ins) => {
+          const op = ins.op;
+          if (op === OP.GET_THIS || op === OP.CONST || op === OP.GET_GLOBAL || op === OP.GET_ARGS) return false;
+          if (op === OP.COPY) {
+            const copySrc = ins.src != null ? ins.src : ins.source;
+            return !thisRegs.has(ins.dest) && thisRegs.has(copySrc);
+          }
+          if (op === OP.PHI) {
+            if (thisRegs.has(ins.dest)) return false;
+            if (Array.isArray(ins.incoming)) {
+              for (let j = 0; j < ins.incoming.length; j++) {
+                const e = ins.incoming[j];
+                const incReg = e ? (e.value != null ? e.value : e.reg) : null;
+                if (incReg != null && thisRegs.has(incReg)) return true;
+              }
+            }
+            return false;
+          }
+          if (op === OP.YIELD) return thisRegs.has(ins.value);
+          if (op === OP.BIN_OP) return thisRegs.has(ins.left) || thisRegs.has(ins.right);
+          if (op === OP.UN_OP) return thisRegs.has(ins.operand);
+          if (op === OP.GET_PROP) return thisRegs.has(ins.object) || thisRegs.has(ins.superFallbackThis);
+          if (op === OP.GET_INDEX) return thisRegs.has(ins.object) || thisRegs.has(ins.key) || thisRegs.has(ins.superFallbackThis);
+          if (op === OP.SET_PROP) return thisRegs.has(ins.object) || thisRegs.has(ins.value);
+          if (op === OP.SET_INDEX) return thisRegs.has(ins.object) || thisRegs.has(ins.key) || thisRegs.has(ins.value);
+          if (op === OP.SET_GLOBAL) return thisRegs.has(ins.value);
+          if (op === OP.DELETE_PROP) return thisRegs.has(ins.object);
+          if (op === OP.DELETE_INDEX) return thisRegs.has(ins.object) || thisRegs.has(ins.key);
+          if (op === OP.ALLOC) {
+            if (ins.entries) {
+              for (let j = 0; j < ins.entries.length; j++) {
+                const e = ins.entries[j];
+                if (e && (thisRegs.has(e.valReg) || thisRegs.has(e.keyReg) || thisRegs.has(e.reg))) return true;
+              }
+            }
+            if (ins.fields) {
+              for (let j = 0; j < ins.fields.length; j++) {
+                const pair = ins.fields[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.getters) {
+              for (let j = 0; j < ins.getters.length; j++) {
+                const pair = ins.getters[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.setters) {
+              for (let j = 0; j < ins.setters.length; j++) {
+                const pair = ins.setters[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.meta) {
+              for (let j = 0; j < ins.meta.length; j++) {
+                const pair = ins.meta[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.spreads) {
+              for (let j = 0; j < ins.spreads.length; j++) {
+                const sp = ins.spreads[j];
+                if (typeof sp === 'string' ? thisRegs.has(sp) : (sp && thisRegs.has(sp.reg))) return true;
+              }
+            }
+            if (ins.computed) {
+              for (let j = 0; j < ins.computed.length; j++) {
+                const pair = ins.computed[j];
+                if (pair && (thisRegs.has(pair.keyReg) || thisRegs.has(pair.valReg))) return true;
+              }
+            }
+            return thisRegs.has(ins.restSource);
+          }
+          if (op === OP.FUNC) {
+            if (ins.captures) {
+              for (let j = 0; j < ins.captures.length; j++) {
+                const c = ins.captures[j];
+                if (c && (thisRegs.has(c.outerReg) || thisRegs.has(c.finalOuterReg))) return true;
+              }
+            }
+            return false;
+          }
+          if (op === OP.CALL) {
+            if (thisRegs.has(ins.callee) || thisRegs.has(ins.thisArg)) return true;
+            if (ins.args) {
+              for (let j = 0; j < ins.args.length; j++) {
+                if (thisRegs.has(ins.args[j])) return true;
+              }
+            }
+            if (ins.liveBindings && liveBindingsUseThis(ins.liveBindings)) return true;
+            return false;
+          }
+          if (op === OP.NEW) {
+            if (thisRegs.has(ins.ctor)) return true;
+            if (ins.args) {
+              for (let j = 0; j < ins.args.length; j++) {
+                if (thisRegs.has(ins.args[j])) return true;
+              }
+            }
+            if (ins.liveBindings && liveBindingsUseThis(ins.liveBindings)) return true;
+            return false;
+          }
+          if (op === OP.CAST) return thisRegs.has(ins.source) || thisRegs.has(ins.catchFallbackReg);
+          if (op === OP.OPAQUE) return thisRegs.has(ins.catchFallbackReg) || thisRegs.has(ins.savedThrowReg) || thisRegs.has(ins.savedDefReg);
+          // Unknown op: conservatively assume `this` may be observed.
+          return true;
+        };
+        let observed = false;
+        let returnCount = 0;
+        let anyReturnsThis = false;
+        let allReturnsThis = true;
+        if (fn._exitSlotFallbackCopies) {
+          for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+            if (thisRegs.has(fn._exitSlotFallbackCopies[ci][1])) { observed = true; break; }
+          }
+        }
+        if (!observed && fn._finalSlotRegs) {
+          for (const k in fn._finalSlotRegs) {
+            if (thisRegs.has(fn._finalSlotRegs[k])) { observed = true; break; }
+          }
+        }
+        for (const [, blk] of fn.cfg.blocks) {
+          if (observed) break;
+          const instrs = blk.instructions;
+          if (instrs) {
+            for (let i = 0; i < instrs.length; i++) {
+              if (instrObservesThis(instrs[i])) { observed = true; break; }
+            }
+          }
+          if (observed) break;
+          const term = blk.terminator;
+          if (!term) continue;
+          if (term.op === OP.RETURN) {
+            returnCount++;
+            if (typeof term.value === 'string' && thisRegs.has(term.value)) {
+              anyReturnsThis = true;
+            } else {
+              allReturnsThis = false;
+            }
+            if (term.exitSlotCopies) {
+              for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+                if (thisRegs.has(term.exitSlotCopies[ci][1])) { observed = true; break; }
+              }
+            }
+          } else if (term.op === OP.THROW) {
+            if (thisRegs.has(term.value)) observed = true;
+          } else if (term.op === OP.BRANCH) {
+            if (thisRegs.has(term.cond)) observed = true;
+          } else if (term.op === OP.SWITCH) {
+            if (thisRegs.has(term.disc)) observed = true;
+            if (!observed && Array.isArray(term.cases)) {
+              for (let ci = 0; ci < term.cases.length; ci++) {
+                const cs = term.cases[ci];
+                if (cs && (thisRegs.has(cs.test) || thisRegs.has(cs.value))) { observed = true; break; }
+              }
+            }
+          } else if (term.op !== OP.JUMP && term.op !== OP.UNREACHABLE) {
+            observed = true;
+          }
+        }
+        eff.observesThis = observed;
+        eff.returnsThis = anyReturnsThis;
+        eff.returnsOnlyThis = !observed && allReturnsThis && returnCount > 0 && !fn.isAsync && !fn.isGenerator;
+      }
     }
 
     eff.staticFuncRegs = funcRegToId;
@@ -100631,6 +100881,9 @@ function computeModuleEffectSummaries(mod) {
 
 const CONSERVATIVE_SUMMARY = Object.freeze({
   usesThis: true,
+  observesThis: true,
+  returnsThis: true,
+  returnsOnlyThis: false,
   readsGlobalHeap: true,
   writesGlobalHeap: true,
   readsClosureSlots: true,
@@ -102289,7 +102542,8 @@ function createInterproc(deps) {
         effectiveArgs,
         origTail.tail,
         origTail.tailStart + prepended,
-        origTail.minLen + prepended
+        origTail.minLen + prepended,
+        origTail.exactMaxLen != null ? origTail.exactMaxLen + prepended : undefined
       );
     }
     return { callee: cur, thisValue: boundThis, args: effectiveArgs };
@@ -102430,9 +102684,11 @@ function createInterproc(deps) {
       const paramReg = calleeFn.params[i];
       let argValue;
       if (spreadTail && i >= spreadTail.tailStart) {
-        argValue = i < spreadTail.minLen
-          ? spreadTail.tail
-          : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+        argValue = spreadTail.exactMaxLen != null
+          ? D.concrete(undefined, undefined, loc)
+          : (i < spreadTail.minLen
+              ? spreadTail.tail
+              : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc)));
       } else {
         argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
       }
@@ -103076,7 +103332,7 @@ function createInterproc(deps) {
         ctx, state, calleeFn, calleeVariant, thisValue,
         effArgsForCall: didWidenAny ? effectiveArgs : effArgsForCall, loc,
         argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
-        collectReachableHeapTaint, markMayThrow, parentExtraAncNeededFns,
+        recursionFrame, collectReachableHeapTaint, markMayThrow, parentExtraAncNeededFns,
       });
     }
     effectiveArgs = effArgsForCall;
@@ -103098,7 +103354,7 @@ function createInterproc(deps) {
       ...summaryMeta,
       activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
       enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state,
+      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state, thisValue,
     });
     if (cacheHit && !recMemberKey && parentCalledUnknownMemberFns) {
       parentCalledUnknownMemberFns.add(calleeFn.id);
@@ -118002,16 +118258,28 @@ function createArrayMethods(deps, helpers) {
           delete nextMeta.splitSep;
           if (Object.keys(nextMeta).length === 0) nextMeta = null;
         }
-        if (info.exactLen !== null) {
-          for (let i = 0; i < effectiveArgs.length; i++) {
+        const stPush = getSpreadTail(effectiveArgs);
+        let nextPushMA = null;
+        if (info.exactLen !== null && (!stPush || stPush.exactMaxLen != null)) {
+          const maxPush = stPush ? stPush.exactMaxLen : effectiveArgs.length;
+          const minPush = stPush ? stPush.minLen : effectiveArgs.length;
+          for (let i = 0; i < maxPush && i < effectiveArgs.length; i++) {
             nf[String(info.exactLen + i)] = effectiveArgs[i];
           }
-          retLen = D.concrete(info.exactLen + effectiveArgs.length, 'number', loc);
+          if (minPush < maxPush) {
+            nextPushMA = cell.maybeAbsentFields ? new Set(cell.maybeAbsentFields) : new Set();
+            for (let i = minPush; i < maxPush; i++) nextPushMA.add(String(info.exactLen + i));
+            retLen = D.interval(info.exactLen + minPush, info.exactLen + maxPush, loc, undefined, true);
+          } else {
+            retLen = D.concrete(info.exactLen + maxPush, 'number', loc);
+          }
         } else {
           const k = effectiveArgs.length;
+          const minK = stPush ? stPush.minLen : k;
+          const maxK = stPush ? (stPush.exactMaxLen != null ? stPush.exactMaxLen : Infinity) : k;
           // ECMA-262 §23.1.3.23: compute sound [oldLo, oldHi] across Concrete,
           // Interval, OneOf, and Disjunct non-negative numeric lengths so
-          // `push` only mutates indices in `[oldLo, oldHi + k - 1]`.
+          // `push` only mutates indices in `[oldLo, oldHi + maxK - 1]`.
           const { lo: oldLo, hi: oldHi } = extractArrayLenBounds(info.fields.length);
           // `push(v0, ..., v_{k-1})` writes ONLY to indices `>= oldLo` and never
           // overwrites or copies lower-index elements (`< oldLo`) into `meta.any`.
@@ -118019,8 +118287,11 @@ function createArrayMethods(deps, helpers) {
           for (let i = 0; i < k; i++) {
             pushedVal = pushedVal ? D.join(pushedVal, effectiveArgs[i], ctx.typeDB) : effectiveArgs[i];
           }
+          if (stPush && stPush.exactMaxLen == null && stPush.tail) {
+            pushedVal = pushedVal ? D.join(pushedVal, stPush.tail, ctx.typeDB) : stPush.tail;
+          }
           if (pushedVal) {
-            const maxWritten = oldHi + k - 1;
+            const maxWritten = oldHi + maxK - 1;
             for (const fk in nf) {
               if (fk === 'length') continue;
               if (/^(?:0|[1-9]\d*)$/.test(fk)) {
@@ -118033,9 +118304,9 @@ function createArrayMethods(deps, helpers) {
             if (oldLo === 0 && !hasOwn(nf, '0')) nf['0'] = pushedVal;
           }
           const newLo = (oldHi === Infinity && D.cellMeta(cell, 'widened'))
-            ? (oldLo >= 1 ? oldLo : (k > 0 ? 1 : 0))
-            : (oldLo + k);
-          retLen = D.interval(newLo, oldHi + k, loc, undefined, true);
+            ? (oldLo >= 1 ? oldLo : (minK > 0 ? 1 : 0))
+            : (oldLo + minK);
+          retLen = D.interval(newLo, oldHi + maxK, loc, undefined, true);
           if (!nextMeta) nextMeta = Object.create(null);
           if (pushedVal) {
             nextMeta.any = nextMeta.any ? D.join(nextMeta.any, pushedVal, ctx.typeDB) : pushedVal;
@@ -118052,6 +118323,7 @@ function createArrayMethods(deps, helpers) {
           typeName: 'Array',
           origin: cell.origin,
         });
+        if (nextPushMA) cellBase.maybeAbsentFields = D.freezeSet(nextPushMA);
         if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
         else delete cellBase.meta;
         const newCell = Object.freeze(cellBase);
@@ -118059,7 +118331,7 @@ function createArrayMethods(deps, helpers) {
         let nextSt = replaceHeapCell(state, tv.objId, newCell, mutWeak);
         // ECMA-262 §23.1.3.23: non-spread `push(v0, ..., v_{k-1})` with `k >= 1`
         // on an ordinary extensible Array guarantees `arr[arr.length - 1] === v_{k-1}`.
-        const hasSpreadPush = !!getSpreadTail(effectiveArgs) ||
+        const hasSpreadPush = !!stPush ||
           !!(instr && instr.spreadIndices && instr.spreadIndices.length > 0);
         if (!hasSpreadPush && effectiveArgs.length >= 1) {
           const lastPushed = effectiveArgs[effectiveArgs.length - 1];
@@ -118500,6 +118772,7 @@ function createArrayMethods(deps, helpers) {
       }
       case 'unshift': {
         const nf = Object.create(null);
+        const stUnshift = getSpreadTail(effectiveArgs);
         const kShift = effectiveArgs.length;
         let retLen;
         let nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : null;
@@ -118509,7 +118782,7 @@ function createArrayMethods(deps, helpers) {
           if (Object.keys(nextMeta).length === 0) nextMeta = null;
         }
         let handledUnshift = false;
-        if (info.exactLen !== null) {
+        if (!stUnshift && info.exactLen !== null) {
           for (const k in info.fields) {
             if (k === 'length') continue;
             if (/^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 0xffffffff) {
@@ -118521,7 +118794,7 @@ function createArrayMethods(deps, helpers) {
           for (let i = 0; i < kShift; i++) nf[String(i)] = effectiveArgs[i];
           retLen = D.concrete(info.exactLen + kShift, 'number', loc);
           handledUnshift = true;
-        } else if (!D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+        } else if (!stUnshift && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
           const lv = info.fields.length;
           if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
             let maxLen = -1, allNonNegInt = true;
@@ -118572,21 +118845,15 @@ function createArrayMethods(deps, helpers) {
           }
         }
         if (!handledUnshift) {
-          if (kShift === 0) {
+          if (kShift === 0 && !stUnshift) {
             return {
               state,
               value: info.fields.length || D.interval(0, Infinity, loc, undefined, true),
             };
           }
-          const flUnshift = info.fields.length;
-          let oldLo = 0;
-          let oldHi = Infinity;
-          if (flUnshift && flUnshift.kind === D.V.INTERVAL && typeof flUnshift.lo === 'number') {
-            oldLo = Math.max(0, flUnshift.lo);
-            oldHi = typeof flUnshift.hi === 'number' && flUnshift.hi >= oldLo ? flUnshift.hi : Infinity;
-          }
+          const { lo: oldLo, hi: oldHi } = extractArrayLenBounds(info.fields.length);
           const nextUnshiftMA = new Set();
-          if (!mutWeak) {
+          if (!mutWeak && !stUnshift) {
             for (const k in info.fields) {
               if (k === 'length' || /^(?:0|[1-9]\d*)$/.test(k)) continue;
               nf[k] = info.fields[k];
@@ -118604,15 +118871,23 @@ function createArrayMethods(deps, helpers) {
             for (let i = 0; i < kShift; i++) {
               acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
             }
+            if (stUnshift && stUnshift.exactMaxLen == null && stUnshift.tail) {
+              acc = acc ? D.join(acc, stUnshift.tail) : stUnshift.tail;
+            }
             if (acc) {
               nf['0'] = acc;
-              if (oldLo === 0) nextUnshiftMA.add('0');
+              if (oldLo === 0 && (!stUnshift || stUnshift.minLen === 0)) nextUnshiftMA.add('0');
             }
-            retLen = D.interval(oldLo, Infinity, loc, undefined, true);
+            const minShift = stUnshift ? stUnshift.minLen : 0;
+            const maxShift = (!mutWeak && stUnshift && stUnshift.exactMaxLen != null) ? stUnshift.exactMaxLen : Infinity;
+            retLen = D.interval(oldLo + minShift, oldHi + maxShift, loc, undefined, true);
           }
           let anyAcc = info.joinedElems || null;
           for (let i = 0; i < kShift; i++) {
             anyAcc = anyAcc ? D.join(anyAcc, effectiveArgs[i]) : effectiveArgs[i];
+          }
+          if (stUnshift && stUnshift.exactMaxLen == null && stUnshift.tail) {
+            anyAcc = anyAcc ? D.join(anyAcc, stUnshift.tail) : stUnshift.tail;
           }
           if (!nextMeta) nextMeta = Object.create(null);
           if (anyAcc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, anyAcc) : anyAcc;
@@ -119442,12 +119717,13 @@ function createArrayMethods(deps, helpers) {
         }
       }
       case 'toSpliced': {
+        const stTsp = getSpreadTail(effectiveArgs);
         const sArg = unwrapPromiseValue(effectiveArgs[0]);
         const dArg = unwrapPromiseValue(effectiveArgs[1]);
         const items = effectiveArgs.slice(2);
         const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
         const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
-        if (info.exactLen !== null && sOk && dOk) {
+        if (!stTsp && info.exactLen !== null && sOk && dOk) {
           const len = info.exactLen;
           const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
           const del = effectiveArgs.length < 2
@@ -119463,16 +119739,20 @@ function createArrayMethods(deps, helpers) {
         }
         let joined = info.joinedElems || null;
         for (const it of items) joined = joined ? D.join(joined, it) : it;
+        if (stTsp && stTsp.exactMaxLen == null && stTsp.tail) {
+          joined = joined ? D.join(joined, stTsp.tail) : stTsp.tail;
+        }
         const res = allocArrayFromValues(ctx, state, instr, 'tsp', joined ? [joined] : [], null, loc);
         return { state: res.state, value: res.ref };
       }
       case 'splice': {
+        const stSp = getSpreadTail(effectiveArgs);
         const sArg = unwrapPromiseValue(effectiveArgs[0]);
         const dArg = unwrapPromiseValue(effectiveArgs[1]);
         const items = effectiveArgs.slice(2);
         const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
         const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
-        if (info.exactLen !== null && sOk && dOk) {
+        if (!stSp && info.exactLen !== null && sOk && dOk) {
           const len = info.exactLen;
           const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
           const del = effectiveArgs.length < 2
@@ -119529,6 +119809,9 @@ function createArrayMethods(deps, helpers) {
         for (const k in info.fields) nf[k] = info.fields[k];
         let acc = info.joinedElems || nf['0'] || null;
         for (const it of items) acc = acc ? D.join(acc, it) : it;
+        if (stSp && stSp.exactMaxLen == null && stSp.tail) {
+          acc = acc ? D.join(acc, stSp.tail) : stSp.tail;
+        }
         if (acc) {
           nf['0'] = acc;
           nextSpliceMA.add('0');
@@ -119551,22 +119834,27 @@ function createArrayMethods(deps, helpers) {
             oldSpLo = Math.min(...flSp.values); oldSpHi = Math.max(...flSp.values);
           }
         }
-        const hasSpreadSp = !!getSpreadTail(effectiveArgs);
+        const hasSpreadSp = !!stSp;
         let dMaxSp = Infinity;
-        if (effectiveArgs.length >= 2 && dArg) {
-          if (dArg.kind === D.V.CONCRETE && typeof dArg.value === 'number') {
-            dMaxSp = Math.max(0, toIntOrZero(dArg.value));
-          } else if (dArg.kind === D.V.CONCRETE && dArg.value === undefined) {
-            dMaxSp = 0;
-          } else if (dArg.kind === D.V.INTERVAL && typeof dArg.hi === 'number' && Number.isFinite(dArg.hi)) {
-            dMaxSp = Math.max(0, Math.floor(dArg.hi));
+        if (!hasSpreadSp || stSp.minLen >= 2) {
+          if (effectiveArgs.length >= 2 && dArg) {
+            if (dArg.kind === D.V.CONCRETE && typeof dArg.value === 'number') {
+              dMaxSp = Math.max(0, toIntOrZero(dArg.value));
+            } else if (dArg.kind === D.V.CONCRETE && dArg.value === undefined) {
+              dMaxSp = 0;
+            } else if (dArg.kind === D.V.INTERVAL && typeof dArg.hi === 'number' && Number.isFinite(dArg.hi)) {
+              dMaxSp = Math.max(0, Math.floor(dArg.hi));
+            }
           }
         }
-        const insCount = items.length;
+        const minInsCount = hasSpreadSp ? Math.max(0, stSp.minLen - 2) : items.length;
+        const maxInsCount = hasSpreadSp
+          ? (stSp.exactMaxLen != null ? Math.max(0, stSp.exactMaxLen - 2) : Infinity)
+          : items.length;
         const nextSpLo = (oldSpLo !== null && Number.isFinite(dMaxSp))
-          ? (Math.max(0, oldSpLo - dMaxSp) + insCount) : 0;
-        const nextSpHi = (oldSpHi !== null && Number.isFinite(oldSpHi) && !hasSpreadSp)
-          ? (oldSpHi + insCount) : Infinity;
+          ? (Math.max(0, oldSpLo - dMaxSp) + minInsCount) : 0;
+        const nextSpHi = (oldSpHi !== null && Number.isFinite(oldSpHi) && Number.isFinite(maxInsCount))
+          ? (oldSpHi + maxInsCount) : Infinity;
         nf.length = D.interval(nextSpLo, nextSpHi, loc, flSp && flSp.labels, true);
         const nextMeta = Object.assign(Object.create(null), cell.meta || null);
         delete nextMeta.splitSource;
@@ -124520,7 +124808,13 @@ function createCorePromise(deps, hooks) {
         const callArgs = effectiveArgs.slice(1);
         const st = getSpreadTail(effectiveArgs);
         if (st) {
-          withSpreadTail(callArgs, st.tail, Math.max(0, st.tailStart - 1), Math.max(0, st.minLen - 1));
+          withSpreadTail(
+            callArgs,
+            st.tail,
+            Math.max(0, st.tailStart - 1),
+            Math.max(0, st.minLen - 1),
+            st.exactMaxLen != null ? Math.max(0, st.exactMaxLen - 1) : undefined
+          );
         }
         return invokeCalleeValue(ctx, state, instr, tv, boundThis, callArgs, loc);
       }
@@ -139613,9 +139907,11 @@ function createCtorChain(deps, helpers) {
         const paramReg = fn.params[i];
         let argValue;
         if (spreadTail && i >= spreadTail.tailStart) {
-          argValue = i < spreadTail.minLen
-            ? spreadTail.tail
-            : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+          argValue = spreadTail.exactMaxLen != null
+            ? D.concrete(undefined, undefined, loc)
+            : (i < spreadTail.minLen
+                ? spreadTail.tail
+                : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc)));
         } else {
           argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
         }
@@ -140893,8 +141189,10 @@ const D = require('../../domain.js');
 // `...rest`, and `arguments` to preserve widened element taint and min length.
 const _spreadTailMeta = new WeakMap();
 
-function withSpreadTail(args, tail, tailStart, minLen) {
-  _spreadTailMeta.set(args, Object.freeze({ tail, tailStart, minLen }));
+function withSpreadTail(args, tail, tailStart, minLen, exactMaxLen) {
+  _spreadTailMeta.set(args, exactMaxLen != null
+    ? Object.freeze({ tail, tailStart, minLen, exactMaxLen })
+    : Object.freeze({ tail, tailStart, minLen }));
   return args;
 }
 
@@ -140927,18 +141225,20 @@ function createSpreadArgs(deps) {
     if (spreadAt.length === 1 && spreadAt[0] === argValues.length - 1) {
       const spreadIdx = spreadAt[0];
       const src = unwrapPromiseValue(argValues[spreadIdx]);
-      if (src && src.kind === D.V.OBJECT && src.objId) {
-        const cell = D.overlayGet(state.heap, src.objId);
-        const isPlainExpandable = !!(
-          cell && cell.kind !== 'Proxy' && cell.fields && !cell.getters && (
-            arrayLike || cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray'
-          )
-        );
-        if (isPlainExpandable) {
+      const trySyncVariant = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return null;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          const cell = D.overlayGet(state.heap, v.objId);
+          const isPlainExpandable = !!(
+            cell && cell.kind !== 'Proxy' && cell.fields && !cell.getters && (
+              arrayLike || cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray'
+            )
+          );
+          if (!isPlainExpandable) return null;
           const info = inspectArrayCell(cell);
-          const via = (src._via && src._via.length > 0) ? src._via : null;
+          const via = (v._via && v._via.length > 0) ? v._via : null;
           if (info.exactLen !== null && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any')) {
-            const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
+            const items = [];
             for (let j = 0; j < info.exactLen; j++) {
               const k = String(j);
               let el = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
@@ -140946,18 +141246,100 @@ function createSpreadArgs(deps) {
                 el = D.join(el, D.concrete(undefined, undefined, loc));
               }
               if (via) el = D.attachViaIfFlowCarrier(el, via);
-              out.push(el);
+              items.push(el);
             }
-            return { state, args: out, threw: false };
+            return { kind: 'exact', items };
           }
           let tail = info.joinedElems || D.cellMeta(cell, 'any') || null;
           if (!tail) tail = D.opaque([], null, loc);
           if (via) tail = D.attachViaIfFlowCarrier(tail, via);
           const loLen = (cell.fields.length && cell.fields.length.kind === D.V.INTERVAL && cell.fields.length.lo > 0)
             ? Math.floor(cell.fields.length.lo) : 0;
+          return { kind: 'widened', prefix: [], tail, minLen: loLen };
+        }
+        return null;
+      };
+      if (src && src.kind !== D.V.DISJUNCT) {
+        const res = trySyncVariant(src);
+        if (res) {
           const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
-          out.push(tail);
-          withSpreadTail(out, tail, spreadIdx, spreadIdx + loLen);
+          if (res.kind === 'exact') {
+            for (let j = 0; j < res.items.length; j++) out.push(res.items[j]);
+            return { state, args: out, threw: false };
+          }
+          out.push(res.tail);
+          withSpreadTail(out, res.tail, spreadIdx, spreadIdx + res.minLen);
+          return { state, args: out, threw: false };
+        }
+      } else if (src && src.kind === D.V.DISJUNCT && Array.isArray(src.variants) && src.variants.length > 0) {
+        const okRes = [];
+        let allSync = true;
+        for (let vi = 0; vi < src.variants.length; vi++) {
+          const r = trySyncVariant(src.variants[vi]);
+          if (!r) { allSync = false; break; }
+          okRes.push(r);
+        }
+        if (allSync && okRes.length > 0) {
+          const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
+          let allExact = true;
+          let minExactLen = Infinity;
+          let maxExactLen = 0;
+          for (let k = 0; k < okRes.length; k++) {
+            if (okRes[k].kind !== 'exact') { allExact = false; break; }
+            const len = okRes[k].items.length;
+            if (len < minExactLen) minExactLen = len;
+            if (len > maxExactLen) maxExactLen = len;
+          }
+          if (allExact) {
+            const undefVal = D.concrete(undefined, undefined, loc);
+            for (let j = 0; j < maxExactLen; j++) {
+              let joined = null;
+              for (let k = 0; k < okRes.length; k++) {
+                const el = j < okRes[k].items.length ? okRes[k].items[j] : undefVal;
+                joined = joined ? D.join(joined, el) : el;
+              }
+              out.push(joined || undefVal);
+            }
+            if (minExactLen < maxExactLen) {
+              withSpreadTail(out, undefVal, spreadIdx + maxExactLen, spreadIdx + minExactLen, spreadIdx + maxExactLen);
+            }
+            return { state, args: out, threw: false };
+          }
+          let sharedPrefix = Infinity;
+          for (let k = 0; k < okRes.length; k++) {
+            const pLen = okRes[k].kind === 'exact' ? okRes[k].items.length : okRes[k].prefix.length;
+            if (pLen < sharedPrefix) sharedPrefix = pLen;
+          }
+          if (!Number.isFinite(sharedPrefix)) sharedPrefix = 0;
+          for (let j = 0; j < sharedPrefix; j++) {
+            let joined = null;
+            for (let k = 0; k < okRes.length; k++) {
+              const el = okRes[k].kind === 'exact' ? okRes[k].items[j] : okRes[k].prefix[j];
+              joined = joined ? D.join(joined, el) : el;
+            }
+            out.push(joined || D.concrete(undefined, undefined, loc));
+          }
+          let vMinRest = Infinity;
+          let restJoined = null;
+          for (let k = 0; k < okRes.length; k++) {
+            const r = okRes[k];
+            if (r.kind === 'exact') {
+              const rem = Math.max(0, r.items.length - sharedPrefix);
+              if (rem < vMinRest) vMinRest = rem;
+              for (let j = sharedPrefix; j < r.items.length; j++) {
+                restJoined = restJoined ? D.join(restJoined, r.items[j]) : r.items[j];
+              }
+            } else {
+              const rem = Math.max(0, r.minLen - sharedPrefix);
+              if (rem < vMinRest) vMinRest = rem;
+              if (r.tail) restJoined = restJoined ? D.join(restJoined, r.tail) : r.tail;
+            }
+          }
+          if (!Number.isFinite(vMinRest)) vMinRest = 0;
+          const tailVal = restJoined || D.concrete(undefined, undefined, loc);
+          const tailStart = out.length;
+          out.push(tailVal);
+          withSpreadTail(out, tailVal, tailStart, tailStart + vMinRest);
           return { state, args: out, threw: false };
         }
       }
@@ -141236,12 +141618,17 @@ function createSpreadArgs(deps) {
       }
       let allExact = true;
       let sharedLen = null;
+      let minExactLen = Infinity;
+      let maxExactLen = 0;
       for (let k = 0; k < okRes.length; k++) {
         if (okRes[k].kind !== 'exact') { allExact = false; break; }
-        if (sharedLen === null) sharedLen = okRes[k].items.length;
-        else if (sharedLen !== okRes[k].items.length) { allExact = false; break; }
+        const len = okRes[k].items.length;
+        if (len < minExactLen) minExactLen = len;
+        if (len > maxExactLen) maxExactLen = len;
+        if (sharedLen === null) sharedLen = len;
+        else if (sharedLen !== len) sharedLen = -1;
       }
-      if (allExact && sharedLen !== null) {
+      if (allExact && sharedLen !== null && sharedLen >= 0) {
         for (let j = 0; j < sharedLen; j++) {
           let joined = null;
           for (let k = 0; k < okRes.length; k++) {
@@ -141254,6 +141641,26 @@ function createSpreadArgs(deps) {
           else addWidened(v, 1);
         }
         continue;
+      }
+      // Single trailing mixed-length exact spread (e.g. `fn.apply(this, undef | [a, b])`
+      // or `fn(...([a] | [a, b]))`): join positionally up to `maxExactLen`, padding
+      // shorter variants with `undefined`, and attach `exactMaxLen` so parameter
+      // positions are never cross-contaminated while `arguments.length` / `...rest`
+      // preserve exact `[minLen, exactMaxLen]` bounds.
+      if (allExact && !hasWidened && i === argValues.length - 1 &&
+          Number.isFinite(minExactLen) && minExactLen < maxExactLen) {
+        const undefVal = D.concrete(undefined, undefined, loc);
+        const baseLen = out.length;
+        for (let j = 0; j < maxExactLen; j++) {
+          let joined = null;
+          for (let k = 0; k < okRes.length; k++) {
+            const el = j < okRes[k].items.length ? okRes[k].items[j] : undefVal;
+            joined = joined ? D.join(joined, el) : el;
+          }
+          out.push(joined || undefVal);
+        }
+        withSpreadTail(out, undefVal, baseLen + maxExactLen, baseLen + minExactLen, baseLen + maxExactLen);
+        return { state, args: out, threw: false };
       }
       // Mixed lengths or widened iterable: preserve any shared exact prefix,
       // then switch into widened-tail mode.
@@ -141308,8 +141715,10 @@ function createSpreadArgs(deps) {
   }
 
   // allocRestArray — create an Array-shaped heap cell keyed by call site.
-  // When `spreadTail` is present, emits a widened Array with `length: [minLen, ∞]`
-  // and `meta.any = spreadTail.tail` after any exact leading elements.
+  // When `spreadTail` is present with `exactMaxLen`, emits a bounded Array
+  // (`length: [restMinLen, restMaxLen]` + `maybeAbsentFields`) without widening.
+  // Otherwise when `spreadTail` is present, emits a widened Array with
+  // `length: [minLen, ∞]` and `meta.any = spreadTail.tail` after exact elements.
   function allocRestArray(ctx, state, instr, values, loc, spreadTail, restIdx) {
     const objId = siteObjId(ctx, state, instr, 'r');
     const fields = Object.create(null);
@@ -141319,6 +141728,26 @@ function createSpreadArgs(deps) {
       const restMinLen = Math.max(0, spreadTail.minLen - rIdx);
       for (let i = 0; i < restTailStart && i < values.length; i++) {
         fields[String(i)] = values[i];
+      }
+      if (spreadTail.exactMaxLen != null) {
+        const restMaxLen = Math.max(0, spreadTail.exactMaxLen - rIdx);
+        fields.length = restMinLen === restMaxLen
+          ? D.concrete(restMaxLen, 'number', loc)
+          : D.interval(restMinLen, restMaxLen, loc, undefined, true);
+        const cellObj = {
+          kind: 'Array',
+          fields: Object.freeze(fields),
+          typeName: 'Array',
+          origin: loc,
+        };
+        if (restMinLen < restMaxLen) {
+          const ma = new Set();
+          for (let i = restMinLen; i < restMaxLen; i++) ma.add(String(i));
+          cellObj.maybeAbsentFields = D.freezeSet(ma);
+        }
+        const cell = Object.freeze(cellObj);
+        const ref = D.objectRef(objId, 'Array', loc);
+        return { objId, cell, ref };
       }
       fields.length = D.interval(restMinLen, Infinity, loc, undefined, true);
       const cell = Object.freeze({
@@ -150935,6 +151364,10 @@ function runCalleeWalkAndFixpoint(args) {
       ownRecFixpoint.sccObs = ownRecFixpoint.sccMembers ? new Map() : null;
       ownRecFixpoint.sccMemberAddedThisPass = false;
       ownRecFixpoint.obsCount = 0;
+      ownRecFixpoint._obsSnap = null;
+      ownRecFixpoint._sccObsSnap = null;
+      ownRecFixpoint._obsSnapCount = -1;
+      ownRecFixpoint._obsSnapPass = -1;
       ownRecFixpoint.passCache = new Map();
       ownRecFixpoint.promotableEntries = null;
       ownRecFixpoint.passCutoffSubsumeOk = true;
@@ -151093,10 +151526,24 @@ function runCalleeWalkAndFixpoint(args) {
       if (cutoffInc || obsInc) {
         ancestorCutoffsClean = false;
         if (!passCacheHitList) passCacheHitList = [];
+        let obsSnap = null;
         let sccObsSnap = null;
-        if (obsInc && sn.rf.sccObs && sn.rf.sccObs.size > 0) {
-          sccObsSnap = new Map();
-          for (const [mk, mObs] of sn.rf.sccObs) sccObsSnap.set(mk, cloneRecPassObs(mObs));
+        if (obsInc) {
+          const curObsCount = sn.rf.obsCount || 0;
+          if (sn.rf._obsSnapCount === curObsCount && sn.rf._obsSnapPass === sn.rf.pass && sn.rf._obsSnap) {
+            obsSnap = sn.rf._obsSnap;
+            sccObsSnap = sn.rf._sccObsSnap || null;
+          } else {
+            obsSnap = cloneRecPassObs(sn.rf.obs);
+            if (sn.rf.sccObs && sn.rf.sccObs.size > 0) {
+              sccObsSnap = new Map();
+              for (const [mk, mObs] of sn.rf.sccObs) sccObsSnap.set(mk, cloneRecPassObs(mObs));
+            }
+            sn.rf._obsSnap = obsSnap;
+            sn.rf._sccObsSnap = sccObsSnap;
+            sn.rf._obsSnapCount = curObsCount;
+            sn.rf._obsSnapPass = sn.rf.pass;
+          }
         }
         passCacheHitList.push({
           rf: sn.rf,
@@ -151111,7 +151558,7 @@ function runCalleeWalkAndFixpoint(args) {
           sccMembers: sn.rf.sccMembers ? new Set(sn.rf.sccMembers) : null,
           cutoffInc,
           obsInc,
-          obsSnap: obsInc ? cloneRecPassObs(sn.rf.obs) : null,
+          obsSnap,
           sccObsSnap,
           flags: cutoffInc ? {
             hit: sn.rf.cutoffHit,
@@ -160340,7 +160787,7 @@ function handleRecursionCutoff(args) {
   let {
     ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
     argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
-    markMayThrow, parentExtraAncNeededFns,
+    recursionFrame, markMayThrow, parentExtraAncNeededFns,
   } = args;
   if (ctx.gens.hasRefinements) {
     let hasRp = !!(thisValue && thisValue.refinedProps);
@@ -160739,6 +161186,17 @@ function handleRecursionCutoff(args) {
       };
       if (subOk && hf.usesThis && !valSubsumed(thisValue, hf.thisVal)) {
         subOk = false;
+      }
+      if (subOk && (hf.capVals || (recursionFrame && recursionFrame.capVals))) {
+        const hCaps = hf.capVals || [];
+        const cCaps = (recursionFrame && recursionFrame.capVals) || [];
+        if (hCaps.length !== cCaps.length) {
+          subOk = false;
+        } else {
+          for (let ci = 0; ci < hCaps.length; ci++) {
+            if (!valSubsumed(cCaps[ci], hCaps[ci])) { subOk = false; break; }
+          }
+        }
       }
       if (subOk) {
         const hArgs = hf.argVals || [];
@@ -163996,7 +164454,7 @@ function createSummaryKeyBuilder(deps, hooks) {
       return true;
     };
     let heapIndependentInputs = !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
-      (!eff.usesThis || !valueHasHeapHandle(thisValue));
+      (!eff.observesThis || !valueHasHeapHandle(thisValue));
     if (heapIndependentInputs && calleeFn.params) {
       for (let i = 0; i < calleeFn.params.length; i++) {
         if (isArgDeadForRec(i)) continue;
@@ -164377,7 +164835,16 @@ function createSummaryKeyBuilder(deps, hooks) {
     // `assumptionIds` across loop iterations still hit the summary cache; any
     // extra caller assumptionIds are merged back onto the cached return/state
     // upon hit so assumption provenance stays intact.
-    const noThisSafe = !eff.usesThis && !calleeFn.hasDirectEval && !calleeFn.isArrow;
+    const fluentReturnThis = !!(
+      thisValue && eff.returnsOnlyThis && !eff.observesThis &&
+      !calleeFn.hasDirectEval && !calleeFn.isArrow && !calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+    );
+    const noThisSafe = (
+      (!eff.usesThis || (!eff.observesThis && !eff.returnsThis) || fluentReturnThis) &&
+      !calleeFn.hasDirectEval && !calleeFn.isArrow &&
+      calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+    );
     const cacheArgsBaseFp = (noThisSafe && thisValue) ? recFpParts.noThis : recFp;
     const extraArgsTag = (elemAliasTag || '') + entryKeyOwnerTag + entrySameValTag;
     const cacheArgsFp = extraArgsTag ? (cacheArgsBaseFp + extraArgsTag) : cacheArgsBaseFp;
@@ -164746,7 +165213,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, recMemberKey, siteCacheKey, siteCacheKeyNoFk, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, recMemberKey, siteCacheKey, siteCacheKeyNoFk, state, thisValue
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -165665,7 +166132,7 @@ function lookupCallSummary(args) {
             const cIdx = stHit.structRemapIndices[ri];
             revMap.set('$A' + cIdx, sc.canonOids[cIdx]);
           }
-          const rRet = remapObjIdsInVal(stHit.returnValue, revMap);
+          const rRet = stHit.returnValue ? remapObjIdsInVal(stHit.returnValue, revMap) : null;
           const rThr = stHit.thrownValue ? remapObjIdsInVal(stHit.thrownValue, revMap) : null;
           const rWP = remapObjIdsInPatchMap(stHit.writtenPatch, revMap);
           const rWFP = remapObjIdsInFieldPatchMap(stHit.writtenFieldPatch, revMap);
@@ -166203,6 +166670,18 @@ function lookupCallSummary(args) {
         thrownValue: nextTV,
         thrownPatch: nextTP,
         thrownFieldPatch: nextTFP,
+        splitSummaries: nextSplits,
+      });
+    }
+    if (calleeResult && calleeResult.returnedRawThis && thisValue) {
+      let nextSplits = calleeResult.splitSummaries;
+      if (Array.isArray(nextSplits)) {
+        nextSplits = nextSplits.map(sb =>
+          (sb && sb.value === null) ? Object.assign({}, sb, { value: thisValue }) : sb
+        );
+      }
+      calleeResult = Object.assign({}, calleeResult, {
+        returnValue: thisValue,
         splitSummaries: nextSplits,
       });
     }
@@ -169799,8 +170278,21 @@ function storeCallSummary(args) {
       unhitEntryDynIdx.push({ key: dk, entry: ent });
     }
   }
+  const fluentReturnThis = !!(
+    eff && eff.returnsOnlyThis && !eff.observesThis &&
+    !calleeFn.hasDirectEval && !calleeFn.isArrow && !calleeFn.isAsync && !calleeFn.isGenerator &&
+    calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+  );
+  const returnedRawThis = !!(
+    fluentReturnThis && thisValue && calleeResult &&
+    calleeResult.returnValue === thisValue
+  );
+  const fluentUnsafeReturn = !!(
+    fluentReturnThis && !returnedRawThis && calleeResult &&
+    calleeResult.returnValue && calleeResult.returnValue.kind !== D.V.BOTTOM
+  );
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
-  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
+  if (cacheAllowed && !fluentUnsafeReturn && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
     const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
     const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
@@ -169833,7 +170325,7 @@ function storeCallSummary(args) {
       freshExitPath !== callerPath &&
       !(callerPath && SMT.astEquals(SMT.astOf(callerPath), SMT.astOf(freshExitPath)))
     );
-    const returnsObjRef = hasCallScopedRef(calleeResult.returnValue);
+    const returnsObjRef = returnedRawThis ? false : hasCallScopedRef(calleeResult.returnValue);
     let splitSummaries = null;
     let splitAllCleanDelta = false;
     let splitHasHeapOrSiteRef = false;
@@ -169863,6 +170355,24 @@ function storeCallSummary(args) {
       skipSplitStore = splitRes.skipSplitStore;
       skipSplitStoreReason = splitRes.skipSplitStoreReason;
       splitExtraFpKeys = splitRes.splitExtraFpKeys;
+      if (!skipSplitStore && returnedRawThis && Array.isArray(splitSummaries)) {
+        let allRawOrBottom = true;
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (!sb || (sb.value !== thisValue && (!sb.value || sb.value.kind !== D.V.BOTTOM))) {
+            allRawOrBottom = false;
+            break;
+          }
+        }
+        if (allRawOrBottom) {
+          splitSummaries = splitSummaries.map(sb =>
+            sb.value === thisValue ? Object.assign({}, sb, { value: null }) : sb
+          );
+        } else {
+          skipSplitStore = true;
+          skipSplitStoreReason = 'fluentSplitThis';
+        }
+      }
     }
     if (!skipSplitStore) {
       let slotReadSnap = null;
@@ -170174,7 +170684,8 @@ function storeCallSummary(args) {
         isPureHit: isPureStore,
         forInKeyFree,
         envSnapshot: freshEnvSnapshot,
-        returnValue: calleeResult.returnValue,
+        returnValue: returnedRawThis ? null : calleeResult.returnValue,
+        returnedRawThis,
         thrownValue: calleeResult.thrownValue || null,
         thrownHeap: effThrownClean ? null : rawThrownHeap,
         exitPath: (anyPathAllowed && !freshStrengthenedPath) ? null : freshExitPath,
@@ -170445,7 +170956,6 @@ function storeCallSummary(args) {
           !thrownHasCallScopedRef && !hasRequiredEntryDynIdx && !hasSaveOnlyFieldChecks &&
           !cachedExitDynIdx && !cacheEntry.exactFlowOnly && !exactNoOpFlowReplay &&
           !cacheEntry.hoistedRecency && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
-          (!cacheEntry.obsReplayList || (siteFreeEntry && !isPassCacheStore)) &&
           (cacheEntry.heapClean || cacheEntry.writtenPatch || cacheEntry.writtenFieldPatch || cacheEntry.deletedKeys)
         );
         if (canStructBase) {
@@ -170815,14 +171325,27 @@ function storeCallSummary(args) {
               }
             }
 
-            let hasPassObs = false;
             let hasPassCutoff = false;
             const pinObsStructIds = (obs) => {
               if (!obs) return;
               if (obs.argWriteTargetOids) {
-                for (const oid of obs.argWriteTargetOids) {
-                  const ci = idxOfCanon(oid);
-                  if (ci >= 0) pinnedArr[ci] = 1;
+                for (const oidSet of obs.argWriteTargetOids.values()) {
+                  if (!oidSet) continue;
+                  for (const oid of oidSet) {
+                    const ci = idxOfCanon(oid);
+                    if (ci >= 0) pinnedArr[ci] = 1;
+                  }
+                }
+              }
+              if (obs.argProtoMutated) {
+                for (const pm of obs.argProtoMutated.values()) {
+                  if (!pm) continue;
+                  if (pm.protoIds) {
+                    for (const oid of pm.protoIds) {
+                      const ci = idxOfCanon(oid);
+                      if (ci >= 0) pinnedArr[ci] = 1;
+                    }
+                  }
                 }
               }
               if (obs.cells) {
@@ -170835,8 +171358,19 @@ function storeCallSummary(args) {
               const obsVals = new Set();
               if (obs.ret) collectValObjIds(obs.ret, obsVals);
               if (obs.argWrites) {
-                for (const m of obs.argWrites.values()) {
-                  if (m) for (const k in m) collectValObjIds(m[k], obsVals);
+                for (const v of obs.argWrites.values()) {
+                  if (v) collectValObjIds(v, obsVals);
+                }
+              }
+              if (obs.argSymMutated) {
+                for (const sm of obs.argSymMutated.values()) {
+                  if (!sm) continue;
+                  if (sm.syms) {
+                    for (const v of sm.syms.values()) {
+                      if (v) collectValObjIds(v, obsVals);
+                    }
+                  }
+                  if (sm.anySymbol) collectValObjIds(sm.anySymbol, obsVals);
                 }
               }
               for (const id of obsVals) {
@@ -170849,7 +171383,6 @@ function storeCallSummary(args) {
                 const h = passCacheHitList[hi];
                 if (!h) continue;
                 if (h.obsInc && (h.obsSnap || h.sccObsSnap)) {
-                  hasPassObs = true;
                   if (h.obsSnap) pinObsStructIds(h.obsSnap);
                   if (h.sccObsSnap) {
                     for (const [, mSnap] of h.sccObsSnap) pinObsStructIds(mSnap);
@@ -170858,73 +171391,89 @@ function storeCallSummary(args) {
                 if (h.cutoffInc) hasPassCutoff = true;
               }
             }
-
-            // Collect all IDs touched by outputs (mutated keys + values in
-            // returnValue, thrownValue, writtenPatch, writtenFieldPatch).
-            const outputIds = new Set();
-            const mutatedKeysSet = new Set();
-            const outSeen = new Set();
-            const outStk = [];
-            const collectOutCell = (cell) => {
-              if (!cell) return;
-              visitCellObjIds(cell, (s) => { for (const id of s) outputIds.add(id); return true; }, (id) => { outputIds.add(id); return true; });
-            };
-            if (cacheEntry.writtenHeapKeys) {
-              for (let wi = 0; wi < cacheEntry.writtenHeapKeys.length; wi++) {
-                const wk = cacheEntry.writtenHeapKeys[wi];
-                outputIds.add(wk);
-                mutatedKeysSet.add(wk);
-              }
-            }
-            if (cacheEntry.deletedKeys) {
-              for (let di = 0; di < cacheEntry.deletedKeys.length; di++) {
-                const dk = cacheEntry.deletedKeys[di];
-                outputIds.add(dk);
-                mutatedKeysSet.add(dk);
-              }
-            }
-            if (cacheEntry.writtenPatch) {
-              for (const [wk, wc] of cacheEntry.writtenPatch) {
-                outputIds.add(wk);
-                mutatedKeysSet.add(wk);
-                collectOutCell(wc);
-              }
-            }
-            if (cacheEntry.writtenFieldPatch) {
-              for (const [wk, delta] of cacheEntry.writtenFieldPatch) {
-                outputIds.add(wk);
-                mutatedKeysSet.add(wk);
-                if (delta && delta.isRecencyJoinDelta && delta.summaryCell) {
-                  collectOutCell(delta.summaryCell);
-                } else if (delta && Array.isArray(delta.entries)) {
-                  for (let ei = 0; ei < delta.entries.length; ei++) {
-                    const ent = delta.entries[ei];
-                    if (!ent) continue;
-                    if (ent.hasVal && ent.val) collectValObjIds(ent.val, outputIds, outSeen, outStk);
-                    if (ent.keyMeta) collectValObjIds(ent.keyMeta, outputIds, outSeen, outStk);
-                  }
+            if (Array.isArray(cacheEntry.obsReplayList)) {
+              for (let oi = 0; oi < cacheEntry.obsReplayList.length; oi++) {
+                const h = cacheEntry.obsReplayList[oi];
+                if (!h || !h.obsInc) continue;
+                if (h.obsSnap) pinObsStructIds(h.obsSnap);
+                if (h.sccObsSnap) {
+                  for (const [, mSnap] of h.sccObsSnap) pinObsStructIds(mSnap);
                 }
               }
             }
-            collectValObjIds(cacheEntry.returnValue, outputIds, outSeen, outStk);
-            if (cacheEntry.thrownValue) collectValObjIds(cacheEntry.thrownValue, outputIds, outSeen, outStk);
 
             // Fold `extraObjIds` into `otherObjIdSets` (pins any canonical ID
             // present in `extraObjIds` so non-canonical reads never alias).
             if (extraObjIds) addOtherSet(extraObjIds);
 
+            let anyUnpinnedEarly = false;
+            for (let ci = 0; ci < nCanon; ci++) {
+              if (!pinnedArr[ci]) { anyUnpinnedEarly = true; break; }
+            }
+
+            // Collect all IDs touched by outputs (mutated keys + values in
+            // returnValue, thrownValue, writtenPatch, writtenFieldPatch).
+            const outputIds = new Set();
+            const mutatedKeysSet = new Set();
+            if (anyUnpinnedEarly) {
+              const outSeen = new Set();
+              const outStk = [];
+              const collectOutCell = (cell) => {
+                if (!cell) return;
+                visitCellObjIds(cell, (s) => { for (const id of s) outputIds.add(id); return true; }, (id) => { outputIds.add(id); return true; });
+              };
+              if (cacheEntry.writtenHeapKeys) {
+                for (let wi = 0; wi < cacheEntry.writtenHeapKeys.length; wi++) {
+                  const wk = cacheEntry.writtenHeapKeys[wi];
+                  outputIds.add(wk);
+                  mutatedKeysSet.add(wk);
+                }
+              }
+              if (cacheEntry.deletedKeys) {
+                for (let di = 0; di < cacheEntry.deletedKeys.length; di++) {
+                  const dk = cacheEntry.deletedKeys[di];
+                  outputIds.add(dk);
+                  mutatedKeysSet.add(dk);
+                }
+              }
+              if (cacheEntry.writtenPatch) {
+                for (const [wk, wc] of cacheEntry.writtenPatch) {
+                  outputIds.add(wk);
+                  mutatedKeysSet.add(wk);
+                  collectOutCell(wc);
+                }
+              }
+              if (cacheEntry.writtenFieldPatch) {
+                for (const [wk, delta] of cacheEntry.writtenFieldPatch) {
+                  outputIds.add(wk);
+                  mutatedKeysSet.add(wk);
+                  if (delta && delta.isRecencyJoinDelta && delta.summaryCell) {
+                    collectOutCell(delta.summaryCell);
+                  } else if (delta && Array.isArray(delta.entries)) {
+                    for (let ei = 0; ei < delta.entries.length; ei++) {
+                      const ent = delta.entries[ei];
+                      if (!ent) continue;
+                      if (ent.hasVal && ent.val) collectValObjIds(ent.val, outputIds, outSeen, outStk);
+                      if (ent.keyMeta) collectValObjIds(ent.keyMeta, outputIds, outSeen, outStk);
+                    }
+                  }
+                }
+              }
+              if (cacheEntry.returnValue) collectValObjIds(cacheEntry.returnValue, outputIds, outSeen, outStk);
+              if (cacheEntry.thrownValue) collectValObjIds(cacheEntry.thrownValue, outputIds, outSeen, outStk);
+            }
+
             const canRemapOutputs = !!(
-              !hasPassObs &&
-              !cacheEntry.obsReplayList &&
+              anyUnpinnedEarly &&
               !cacheEntry.hasCanonKeyOwners &&
               (!ctxSideEffects || (!ctxSideEffects.pwDelta && !ctxSideEffects.jsonEscDelta &&
                 !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta && !ctxSideEffects.invDelta))
             );
-            const thisOidsFor1Obj = (!allocFreeWalk && !siteFreeCtx && eff && eff.usesThis && thisValue)
+            const thisOidsFor1Obj = (anyUnpinnedEarly && !allocFreeWalk && !siteFreeCtx && eff && eff.observesThis && thisValue)
               ? (() => { const s = new Set(); collectValObjIds(thisValue, s); return s; })()
               : null;
             let hasClosureEnvOutput = false;
-            if (!allocFreeWalk && !siteFreeCtx && Array.isArray(closureCaptures) && closureCaptures.length > 0) {
+            if (anyUnpinnedEarly && !allocFreeWalk && !siteFreeCtx && Array.isArray(closureCaptures) && closureCaptures.length > 0) {
               for (const oid of outputIds) {
                 if (typeof oid !== 'string' || oid.indexOf('@e:') === -1) continue;
                 if (walkClosureEnvAllocs === true ||
@@ -171015,7 +171564,7 @@ function storeCallSummary(args) {
                 const ci = remapIndices[ri];
                 fwdMap.set(canonOids[ci], '$A' + ci);
               }
-              const mRet = remapObjIdsInVal(stRet, fwdMap);
+              const mRet = stRet ? remapObjIdsInVal(stRet, fwdMap) : null;
               const mThr = stThr ? remapObjIdsInVal(stThr, fwdMap) : null;
               const mWP = remapObjIdsInPatchMap(stWP, fwdMap);
               const mWFP = remapObjIdsInFieldPatchMap(stWFP, fwdMap);

@@ -69,16 +69,28 @@ function createArrayMethods(deps, helpers) {
           delete nextMeta.splitSep;
           if (Object.keys(nextMeta).length === 0) nextMeta = null;
         }
-        if (info.exactLen !== null) {
-          for (let i = 0; i < effectiveArgs.length; i++) {
+        const stPush = getSpreadTail(effectiveArgs);
+        let nextPushMA = null;
+        if (info.exactLen !== null && (!stPush || stPush.exactMaxLen != null)) {
+          const maxPush = stPush ? stPush.exactMaxLen : effectiveArgs.length;
+          const minPush = stPush ? stPush.minLen : effectiveArgs.length;
+          for (let i = 0; i < maxPush && i < effectiveArgs.length; i++) {
             nf[String(info.exactLen + i)] = effectiveArgs[i];
           }
-          retLen = D.concrete(info.exactLen + effectiveArgs.length, 'number', loc);
+          if (minPush < maxPush) {
+            nextPushMA = cell.maybeAbsentFields ? new Set(cell.maybeAbsentFields) : new Set();
+            for (let i = minPush; i < maxPush; i++) nextPushMA.add(String(info.exactLen + i));
+            retLen = D.interval(info.exactLen + minPush, info.exactLen + maxPush, loc, undefined, true);
+          } else {
+            retLen = D.concrete(info.exactLen + maxPush, 'number', loc);
+          }
         } else {
           const k = effectiveArgs.length;
+          const minK = stPush ? stPush.minLen : k;
+          const maxK = stPush ? (stPush.exactMaxLen != null ? stPush.exactMaxLen : Infinity) : k;
           // ECMA-262 §23.1.3.23: compute sound [oldLo, oldHi] across Concrete,
           // Interval, OneOf, and Disjunct non-negative numeric lengths so
-          // `push` only mutates indices in `[oldLo, oldHi + k - 1]`.
+          // `push` only mutates indices in `[oldLo, oldHi + maxK - 1]`.
           const { lo: oldLo, hi: oldHi } = extractArrayLenBounds(info.fields.length);
           // `push(v0, ..., v_{k-1})` writes ONLY to indices `>= oldLo` and never
           // overwrites or copies lower-index elements (`< oldLo`) into `meta.any`.
@@ -86,8 +98,11 @@ function createArrayMethods(deps, helpers) {
           for (let i = 0; i < k; i++) {
             pushedVal = pushedVal ? D.join(pushedVal, effectiveArgs[i], ctx.typeDB) : effectiveArgs[i];
           }
+          if (stPush && stPush.exactMaxLen == null && stPush.tail) {
+            pushedVal = pushedVal ? D.join(pushedVal, stPush.tail, ctx.typeDB) : stPush.tail;
+          }
           if (pushedVal) {
-            const maxWritten = oldHi + k - 1;
+            const maxWritten = oldHi + maxK - 1;
             for (const fk in nf) {
               if (fk === 'length') continue;
               if (/^(?:0|[1-9]\d*)$/.test(fk)) {
@@ -100,9 +115,9 @@ function createArrayMethods(deps, helpers) {
             if (oldLo === 0 && !hasOwn(nf, '0')) nf['0'] = pushedVal;
           }
           const newLo = (oldHi === Infinity && D.cellMeta(cell, 'widened'))
-            ? (oldLo >= 1 ? oldLo : (k > 0 ? 1 : 0))
-            : (oldLo + k);
-          retLen = D.interval(newLo, oldHi + k, loc, undefined, true);
+            ? (oldLo >= 1 ? oldLo : (minK > 0 ? 1 : 0))
+            : (oldLo + minK);
+          retLen = D.interval(newLo, oldHi + maxK, loc, undefined, true);
           if (!nextMeta) nextMeta = Object.create(null);
           if (pushedVal) {
             nextMeta.any = nextMeta.any ? D.join(nextMeta.any, pushedVal, ctx.typeDB) : pushedVal;
@@ -119,6 +134,7 @@ function createArrayMethods(deps, helpers) {
           typeName: 'Array',
           origin: cell.origin,
         });
+        if (nextPushMA) cellBase.maybeAbsentFields = D.freezeSet(nextPushMA);
         if (nextMeta) cellBase.meta = Object.freeze(nextMeta);
         else delete cellBase.meta;
         const newCell = Object.freeze(cellBase);
@@ -126,7 +142,7 @@ function createArrayMethods(deps, helpers) {
         let nextSt = replaceHeapCell(state, tv.objId, newCell, mutWeak);
         // ECMA-262 §23.1.3.23: non-spread `push(v0, ..., v_{k-1})` with `k >= 1`
         // on an ordinary extensible Array guarantees `arr[arr.length - 1] === v_{k-1}`.
-        const hasSpreadPush = !!getSpreadTail(effectiveArgs) ||
+        const hasSpreadPush = !!stPush ||
           !!(instr && instr.spreadIndices && instr.spreadIndices.length > 0);
         if (!hasSpreadPush && effectiveArgs.length >= 1) {
           const lastPushed = effectiveArgs[effectiveArgs.length - 1];
@@ -567,6 +583,7 @@ function createArrayMethods(deps, helpers) {
       }
       case 'unshift': {
         const nf = Object.create(null);
+        const stUnshift = getSpreadTail(effectiveArgs);
         const kShift = effectiveArgs.length;
         let retLen;
         let nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : null;
@@ -576,7 +593,7 @@ function createArrayMethods(deps, helpers) {
           if (Object.keys(nextMeta).length === 0) nextMeta = null;
         }
         let handledUnshift = false;
-        if (info.exactLen !== null) {
+        if (!stUnshift && info.exactLen !== null) {
           for (const k in info.fields) {
             if (k === 'length') continue;
             if (/^(?:0|[1-9]\d*)$/.test(k) && Number(k) < 0xffffffff) {
@@ -588,7 +605,7 @@ function createArrayMethods(deps, helpers) {
           for (let i = 0; i < kShift; i++) nf[String(i)] = effectiveArgs[i];
           retLen = D.concrete(info.exactLen + kShift, 'number', loc);
           handledUnshift = true;
-        } else if (!D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
+        } else if (!stUnshift && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any') && !D.cellMeta(cell, 'opaqueSource')) {
           const lv = info.fields.length;
           if (lv && lv.kind === D.V.ONE_OF && Array.isArray(lv.values) && lv.values.length > 0) {
             let maxLen = -1, allNonNegInt = true;
@@ -639,21 +656,15 @@ function createArrayMethods(deps, helpers) {
           }
         }
         if (!handledUnshift) {
-          if (kShift === 0) {
+          if (kShift === 0 && !stUnshift) {
             return {
               state,
               value: info.fields.length || D.interval(0, Infinity, loc, undefined, true),
             };
           }
-          const flUnshift = info.fields.length;
-          let oldLo = 0;
-          let oldHi = Infinity;
-          if (flUnshift && flUnshift.kind === D.V.INTERVAL && typeof flUnshift.lo === 'number') {
-            oldLo = Math.max(0, flUnshift.lo);
-            oldHi = typeof flUnshift.hi === 'number' && flUnshift.hi >= oldLo ? flUnshift.hi : Infinity;
-          }
+          const { lo: oldLo, hi: oldHi } = extractArrayLenBounds(info.fields.length);
           const nextUnshiftMA = new Set();
-          if (!mutWeak) {
+          if (!mutWeak && !stUnshift) {
             for (const k in info.fields) {
               if (k === 'length' || /^(?:0|[1-9]\d*)$/.test(k)) continue;
               nf[k] = info.fields[k];
@@ -671,15 +682,23 @@ function createArrayMethods(deps, helpers) {
             for (let i = 0; i < kShift; i++) {
               acc = acc ? D.join(acc, effectiveArgs[i]) : effectiveArgs[i];
             }
+            if (stUnshift && stUnshift.exactMaxLen == null && stUnshift.tail) {
+              acc = acc ? D.join(acc, stUnshift.tail) : stUnshift.tail;
+            }
             if (acc) {
               nf['0'] = acc;
-              if (oldLo === 0) nextUnshiftMA.add('0');
+              if (oldLo === 0 && (!stUnshift || stUnshift.minLen === 0)) nextUnshiftMA.add('0');
             }
-            retLen = D.interval(oldLo, Infinity, loc, undefined, true);
+            const minShift = stUnshift ? stUnshift.minLen : 0;
+            const maxShift = (!mutWeak && stUnshift && stUnshift.exactMaxLen != null) ? stUnshift.exactMaxLen : Infinity;
+            retLen = D.interval(oldLo + minShift, oldHi + maxShift, loc, undefined, true);
           }
           let anyAcc = info.joinedElems || null;
           for (let i = 0; i < kShift; i++) {
             anyAcc = anyAcc ? D.join(anyAcc, effectiveArgs[i]) : effectiveArgs[i];
+          }
+          if (stUnshift && stUnshift.exactMaxLen == null && stUnshift.tail) {
+            anyAcc = anyAcc ? D.join(anyAcc, stUnshift.tail) : stUnshift.tail;
           }
           if (!nextMeta) nextMeta = Object.create(null);
           if (anyAcc) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, anyAcc) : anyAcc;
@@ -1509,12 +1528,13 @@ function createArrayMethods(deps, helpers) {
         }
       }
       case 'toSpliced': {
+        const stTsp = getSpreadTail(effectiveArgs);
         const sArg = unwrapPromiseValue(effectiveArgs[0]);
         const dArg = unwrapPromiseValue(effectiveArgs[1]);
         const items = effectiveArgs.slice(2);
         const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
         const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
-        if (info.exactLen !== null && sOk && dOk) {
+        if (!stTsp && info.exactLen !== null && sOk && dOk) {
           const len = info.exactLen;
           const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
           const del = effectiveArgs.length < 2
@@ -1530,16 +1550,20 @@ function createArrayMethods(deps, helpers) {
         }
         let joined = info.joinedElems || null;
         for (const it of items) joined = joined ? D.join(joined, it) : it;
+        if (stTsp && stTsp.exactMaxLen == null && stTsp.tail) {
+          joined = joined ? D.join(joined, stTsp.tail) : stTsp.tail;
+        }
         const res = allocArrayFromValues(ctx, state, instr, 'tsp', joined ? [joined] : [], null, loc);
         return { state: res.state, value: res.ref };
       }
       case 'splice': {
+        const stSp = getSpreadTail(effectiveArgs);
         const sArg = unwrapPromiseValue(effectiveArgs[0]);
         const dArg = unwrapPromiseValue(effectiveArgs[1]);
         const items = effectiveArgs.slice(2);
         const sOk = !sArg || (sArg.kind === D.V.CONCRETE && (sArg.value === undefined || typeof sArg.value === 'number'));
         const dOk = effectiveArgs.length < 2 || (dArg && dArg.kind === D.V.CONCRETE && (dArg.value === undefined || typeof dArg.value === 'number'));
-        if (info.exactLen !== null && sOk && dOk) {
+        if (!stSp && info.exactLen !== null && sOk && dOk) {
           const len = info.exactLen;
           const s = (!sArg || sArg.value === undefined) ? 0 : normRelIndex(sArg.value, len);
           const del = effectiveArgs.length < 2
@@ -1596,6 +1620,9 @@ function createArrayMethods(deps, helpers) {
         for (const k in info.fields) nf[k] = info.fields[k];
         let acc = info.joinedElems || nf['0'] || null;
         for (const it of items) acc = acc ? D.join(acc, it) : it;
+        if (stSp && stSp.exactMaxLen == null && stSp.tail) {
+          acc = acc ? D.join(acc, stSp.tail) : stSp.tail;
+        }
         if (acc) {
           nf['0'] = acc;
           nextSpliceMA.add('0');
@@ -1618,22 +1645,27 @@ function createArrayMethods(deps, helpers) {
             oldSpLo = Math.min(...flSp.values); oldSpHi = Math.max(...flSp.values);
           }
         }
-        const hasSpreadSp = !!getSpreadTail(effectiveArgs);
+        const hasSpreadSp = !!stSp;
         let dMaxSp = Infinity;
-        if (effectiveArgs.length >= 2 && dArg) {
-          if (dArg.kind === D.V.CONCRETE && typeof dArg.value === 'number') {
-            dMaxSp = Math.max(0, toIntOrZero(dArg.value));
-          } else if (dArg.kind === D.V.CONCRETE && dArg.value === undefined) {
-            dMaxSp = 0;
-          } else if (dArg.kind === D.V.INTERVAL && typeof dArg.hi === 'number' && Number.isFinite(dArg.hi)) {
-            dMaxSp = Math.max(0, Math.floor(dArg.hi));
+        if (!hasSpreadSp || stSp.minLen >= 2) {
+          if (effectiveArgs.length >= 2 && dArg) {
+            if (dArg.kind === D.V.CONCRETE && typeof dArg.value === 'number') {
+              dMaxSp = Math.max(0, toIntOrZero(dArg.value));
+            } else if (dArg.kind === D.V.CONCRETE && dArg.value === undefined) {
+              dMaxSp = 0;
+            } else if (dArg.kind === D.V.INTERVAL && typeof dArg.hi === 'number' && Number.isFinite(dArg.hi)) {
+              dMaxSp = Math.max(0, Math.floor(dArg.hi));
+            }
           }
         }
-        const insCount = items.length;
+        const minInsCount = hasSpreadSp ? Math.max(0, stSp.minLen - 2) : items.length;
+        const maxInsCount = hasSpreadSp
+          ? (stSp.exactMaxLen != null ? Math.max(0, stSp.exactMaxLen - 2) : Infinity)
+          : items.length;
         const nextSpLo = (oldSpLo !== null && Number.isFinite(dMaxSp))
-          ? (Math.max(0, oldSpLo - dMaxSp) + insCount) : 0;
-        const nextSpHi = (oldSpHi !== null && Number.isFinite(oldSpHi) && !hasSpreadSp)
-          ? (oldSpHi + insCount) : Infinity;
+          ? (Math.max(0, oldSpLo - dMaxSp) + minInsCount) : 0;
+        const nextSpHi = (oldSpHi !== null && Number.isFinite(oldSpHi) && Number.isFinite(maxInsCount))
+          ? (oldSpHi + maxInsCount) : Infinity;
         nf.length = D.interval(nextSpLo, nextSpHi, loc, flSp && flSp.labels, true);
         const nextMeta = Object.assign(Object.create(null), cell.meta || null);
         delete nextMeta.splitSource;

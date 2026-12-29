@@ -253,7 +253,8 @@ function createInterproc(deps) {
         effectiveArgs,
         origTail.tail,
         origTail.tailStart + prepended,
-        origTail.minLen + prepended
+        origTail.minLen + prepended,
+        origTail.exactMaxLen != null ? origTail.exactMaxLen + prepended : undefined
       );
     }
     return { callee: cur, thisValue: boundThis, args: effectiveArgs };
@@ -394,9 +395,11 @@ function createInterproc(deps) {
       const paramReg = calleeFn.params[i];
       let argValue;
       if (spreadTail && i >= spreadTail.tailStart) {
-        argValue = i < spreadTail.minLen
-          ? spreadTail.tail
-          : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+        argValue = spreadTail.exactMaxLen != null
+          ? D.concrete(undefined, undefined, loc)
+          : (i < spreadTail.minLen
+              ? spreadTail.tail
+              : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc)));
       } else {
         argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
       }
@@ -1040,7 +1043,7 @@ function createInterproc(deps) {
         ctx, state, calleeFn, calleeVariant, thisValue,
         effArgsForCall: didWidenAny ? effectiveArgs : effArgsForCall, loc,
         argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
-        collectReachableHeapTaint, markMayThrow, parentExtraAncNeededFns,
+        recursionFrame, collectReachableHeapTaint, markMayThrow, parentExtraAncNeededFns,
       });
     }
     effectiveArgs = effArgsForCall;
@@ -1062,7 +1065,7 @@ function createInterproc(deps) {
       ...summaryMeta,
       activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
       enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state,
+      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state, thisValue,
     });
     if (cacheHit && !recMemberKey && parentCalledUnknownMemberFns) {
       parentCalledUnknownMemberFns.add(calleeFn.id);

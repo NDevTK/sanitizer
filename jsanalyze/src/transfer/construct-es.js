@@ -676,16 +676,41 @@ function createConstructEs(deps) {
         for (let i = 0; i < spreadTail.tailStart && i < effectiveArgs.length; i++) {
           fields[String(i)] = effectiveArgs[i];
         }
-        fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
-        const anyVal = D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
-        const cell = Object.freeze({
+        const cellObj = {
           kind: 'Array',
-          fields: Object.freeze(fields),
-          meta: Object.freeze({ widened: D.concrete(true, 'boolean', loc), any: anyVal }),
           typeName: 'Array',
           origin: loc,
-        });
-        state = writeHeapCell(state, objId, cell);
+        };
+        let mayBeSingleNumCtor = false;
+        if (spreadTail.exactMaxLen != null && spreadTail.minLen <= 1 && spreadTail.exactMaxLen >= 1 && effectiveArgs.length >= 1) {
+          const a0Vars = effectiveArgs[0] ? D.disjunctVariants(effectiveArgs[0]) : [];
+          for (let vi = 0; vi < a0Vars.length; vi++) {
+            const v = a0Vars[vi];
+            if (!v || v.kind === D.V.BOTTOM) continue;
+            if ((v.kind === D.V.CONCRETE && typeof v.value === 'number') ||
+                v.kind === D.V.INTERVAL ||
+                v.kind === D.V.TOP ||
+                (v.kind === D.V.ONE_OF && Array.isArray(v.values) && v.values.some(x => typeof x === 'number')) ||
+                (v.kind === D.V.OPAQUE && (!v.typeName || v.typeName === 'Number' || v.typeName === 'any' || (v.typeNames && v.typeNames.has('Number'))))) {
+              mayBeSingleNumCtor = true;
+              break;
+            }
+          }
+        }
+        if (spreadTail.exactMaxLen != null && !mayBeSingleNumCtor) {
+          fields.length = D.interval(spreadTail.minLen, spreadTail.exactMaxLen, loc, undefined, true);
+          if (spreadTail.minLen < spreadTail.exactMaxLen) {
+            const ma = new Set();
+            for (let i = spreadTail.minLen; i < spreadTail.exactMaxLen; i++) ma.add(String(i));
+            cellObj.maybeAbsentFields = D.freezeSet(ma);
+          }
+        } else {
+          fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
+          const anyVal = D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+          cellObj.meta = Object.freeze({ widened: D.concrete(true, 'boolean', loc), any: anyVal });
+        }
+        cellObj.fields = Object.freeze(fields);
+        state = writeHeapCell(state, objId, Object.freeze(cellObj));
         return { state, value: D.objectRef(objId, 'Array', loc) };
       }
       if (effectiveArgs.length === 1) {

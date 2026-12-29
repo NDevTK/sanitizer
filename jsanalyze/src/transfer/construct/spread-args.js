@@ -13,8 +13,10 @@ const D = require('../../domain.js');
 // `...rest`, and `arguments` to preserve widened element taint and min length.
 const _spreadTailMeta = new WeakMap();
 
-function withSpreadTail(args, tail, tailStart, minLen) {
-  _spreadTailMeta.set(args, Object.freeze({ tail, tailStart, minLen }));
+function withSpreadTail(args, tail, tailStart, minLen, exactMaxLen) {
+  _spreadTailMeta.set(args, exactMaxLen != null
+    ? Object.freeze({ tail, tailStart, minLen, exactMaxLen })
+    : Object.freeze({ tail, tailStart, minLen }));
   return args;
 }
 
@@ -47,18 +49,20 @@ function createSpreadArgs(deps) {
     if (spreadAt.length === 1 && spreadAt[0] === argValues.length - 1) {
       const spreadIdx = spreadAt[0];
       const src = unwrapPromiseValue(argValues[spreadIdx]);
-      if (src && src.kind === D.V.OBJECT && src.objId) {
-        const cell = D.overlayGet(state.heap, src.objId);
-        const isPlainExpandable = !!(
-          cell && cell.kind !== 'Proxy' && cell.fields && !cell.getters && (
-            arrayLike || cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray'
-          )
-        );
-        if (isPlainExpandable) {
+      const trySyncVariant = (v) => {
+        if (!v || v.kind === D.V.BOTTOM) return null;
+        if (v.kind === D.V.OBJECT && v.objId) {
+          const cell = D.overlayGet(state.heap, v.objId);
+          const isPlainExpandable = !!(
+            cell && cell.kind !== 'Proxy' && cell.fields && !cell.getters && (
+              arrayLike || cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray'
+            )
+          );
+          if (!isPlainExpandable) return null;
           const info = inspectArrayCell(cell);
-          const via = (src._via && src._via.length > 0) ? src._via : null;
+          const via = (v._via && v._via.length > 0) ? v._via : null;
           if (info.exactLen !== null && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any')) {
-            const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
+            const items = [];
             for (let j = 0; j < info.exactLen; j++) {
               const k = String(j);
               let el = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
@@ -66,18 +70,100 @@ function createSpreadArgs(deps) {
                 el = D.join(el, D.concrete(undefined, undefined, loc));
               }
               if (via) el = D.attachViaIfFlowCarrier(el, via);
-              out.push(el);
+              items.push(el);
             }
-            return { state, args: out, threw: false };
+            return { kind: 'exact', items };
           }
           let tail = info.joinedElems || D.cellMeta(cell, 'any') || null;
           if (!tail) tail = D.opaque([], null, loc);
           if (via) tail = D.attachViaIfFlowCarrier(tail, via);
           const loLen = (cell.fields.length && cell.fields.length.kind === D.V.INTERVAL && cell.fields.length.lo > 0)
             ? Math.floor(cell.fields.length.lo) : 0;
+          return { kind: 'widened', prefix: [], tail, minLen: loLen };
+        }
+        return null;
+      };
+      if (src && src.kind !== D.V.DISJUNCT) {
+        const res = trySyncVariant(src);
+        if (res) {
           const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
-          out.push(tail);
-          withSpreadTail(out, tail, spreadIdx, spreadIdx + loLen);
+          if (res.kind === 'exact') {
+            for (let j = 0; j < res.items.length; j++) out.push(res.items[j]);
+            return { state, args: out, threw: false };
+          }
+          out.push(res.tail);
+          withSpreadTail(out, res.tail, spreadIdx, spreadIdx + res.minLen);
+          return { state, args: out, threw: false };
+        }
+      } else if (src && src.kind === D.V.DISJUNCT && Array.isArray(src.variants) && src.variants.length > 0) {
+        const okRes = [];
+        let allSync = true;
+        for (let vi = 0; vi < src.variants.length; vi++) {
+          const r = trySyncVariant(src.variants[vi]);
+          if (!r) { allSync = false; break; }
+          okRes.push(r);
+        }
+        if (allSync && okRes.length > 0) {
+          const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
+          let allExact = true;
+          let minExactLen = Infinity;
+          let maxExactLen = 0;
+          for (let k = 0; k < okRes.length; k++) {
+            if (okRes[k].kind !== 'exact') { allExact = false; break; }
+            const len = okRes[k].items.length;
+            if (len < minExactLen) minExactLen = len;
+            if (len > maxExactLen) maxExactLen = len;
+          }
+          if (allExact) {
+            const undefVal = D.concrete(undefined, undefined, loc);
+            for (let j = 0; j < maxExactLen; j++) {
+              let joined = null;
+              for (let k = 0; k < okRes.length; k++) {
+                const el = j < okRes[k].items.length ? okRes[k].items[j] : undefVal;
+                joined = joined ? D.join(joined, el) : el;
+              }
+              out.push(joined || undefVal);
+            }
+            if (minExactLen < maxExactLen) {
+              withSpreadTail(out, undefVal, spreadIdx + maxExactLen, spreadIdx + minExactLen, spreadIdx + maxExactLen);
+            }
+            return { state, args: out, threw: false };
+          }
+          let sharedPrefix = Infinity;
+          for (let k = 0; k < okRes.length; k++) {
+            const pLen = okRes[k].kind === 'exact' ? okRes[k].items.length : okRes[k].prefix.length;
+            if (pLen < sharedPrefix) sharedPrefix = pLen;
+          }
+          if (!Number.isFinite(sharedPrefix)) sharedPrefix = 0;
+          for (let j = 0; j < sharedPrefix; j++) {
+            let joined = null;
+            for (let k = 0; k < okRes.length; k++) {
+              const el = okRes[k].kind === 'exact' ? okRes[k].items[j] : okRes[k].prefix[j];
+              joined = joined ? D.join(joined, el) : el;
+            }
+            out.push(joined || D.concrete(undefined, undefined, loc));
+          }
+          let vMinRest = Infinity;
+          let restJoined = null;
+          for (let k = 0; k < okRes.length; k++) {
+            const r = okRes[k];
+            if (r.kind === 'exact') {
+              const rem = Math.max(0, r.items.length - sharedPrefix);
+              if (rem < vMinRest) vMinRest = rem;
+              for (let j = sharedPrefix; j < r.items.length; j++) {
+                restJoined = restJoined ? D.join(restJoined, r.items[j]) : r.items[j];
+              }
+            } else {
+              const rem = Math.max(0, r.minLen - sharedPrefix);
+              if (rem < vMinRest) vMinRest = rem;
+              if (r.tail) restJoined = restJoined ? D.join(restJoined, r.tail) : r.tail;
+            }
+          }
+          if (!Number.isFinite(vMinRest)) vMinRest = 0;
+          const tailVal = restJoined || D.concrete(undefined, undefined, loc);
+          const tailStart = out.length;
+          out.push(tailVal);
+          withSpreadTail(out, tailVal, tailStart, tailStart + vMinRest);
           return { state, args: out, threw: false };
         }
       }
@@ -356,12 +442,17 @@ function createSpreadArgs(deps) {
       }
       let allExact = true;
       let sharedLen = null;
+      let minExactLen = Infinity;
+      let maxExactLen = 0;
       for (let k = 0; k < okRes.length; k++) {
         if (okRes[k].kind !== 'exact') { allExact = false; break; }
-        if (sharedLen === null) sharedLen = okRes[k].items.length;
-        else if (sharedLen !== okRes[k].items.length) { allExact = false; break; }
+        const len = okRes[k].items.length;
+        if (len < minExactLen) minExactLen = len;
+        if (len > maxExactLen) maxExactLen = len;
+        if (sharedLen === null) sharedLen = len;
+        else if (sharedLen !== len) sharedLen = -1;
       }
-      if (allExact && sharedLen !== null) {
+      if (allExact && sharedLen !== null && sharedLen >= 0) {
         for (let j = 0; j < sharedLen; j++) {
           let joined = null;
           for (let k = 0; k < okRes.length; k++) {
@@ -374,6 +465,26 @@ function createSpreadArgs(deps) {
           else addWidened(v, 1);
         }
         continue;
+      }
+      // Single trailing mixed-length exact spread (e.g. `fn.apply(this, undef | [a, b])`
+      // or `fn(...([a] | [a, b]))`): join positionally up to `maxExactLen`, padding
+      // shorter variants with `undefined`, and attach `exactMaxLen` so parameter
+      // positions are never cross-contaminated while `arguments.length` / `...rest`
+      // preserve exact `[minLen, exactMaxLen]` bounds.
+      if (allExact && !hasWidened && i === argValues.length - 1 &&
+          Number.isFinite(minExactLen) && minExactLen < maxExactLen) {
+        const undefVal = D.concrete(undefined, undefined, loc);
+        const baseLen = out.length;
+        for (let j = 0; j < maxExactLen; j++) {
+          let joined = null;
+          for (let k = 0; k < okRes.length; k++) {
+            const el = j < okRes[k].items.length ? okRes[k].items[j] : undefVal;
+            joined = joined ? D.join(joined, el) : el;
+          }
+          out.push(joined || undefVal);
+        }
+        withSpreadTail(out, undefVal, baseLen + maxExactLen, baseLen + minExactLen, baseLen + maxExactLen);
+        return { state, args: out, threw: false };
       }
       // Mixed lengths or widened iterable: preserve any shared exact prefix,
       // then switch into widened-tail mode.
@@ -428,8 +539,10 @@ function createSpreadArgs(deps) {
   }
 
   // allocRestArray — create an Array-shaped heap cell keyed by call site.
-  // When `spreadTail` is present, emits a widened Array with `length: [minLen, ∞]`
-  // and `meta.any = spreadTail.tail` after any exact leading elements.
+  // When `spreadTail` is present with `exactMaxLen`, emits a bounded Array
+  // (`length: [restMinLen, restMaxLen]` + `maybeAbsentFields`) without widening.
+  // Otherwise when `spreadTail` is present, emits a widened Array with
+  // `length: [minLen, ∞]` and `meta.any = spreadTail.tail` after exact elements.
   function allocRestArray(ctx, state, instr, values, loc, spreadTail, restIdx) {
     const objId = siteObjId(ctx, state, instr, 'r');
     const fields = Object.create(null);
@@ -439,6 +552,26 @@ function createSpreadArgs(deps) {
       const restMinLen = Math.max(0, spreadTail.minLen - rIdx);
       for (let i = 0; i < restTailStart && i < values.length; i++) {
         fields[String(i)] = values[i];
+      }
+      if (spreadTail.exactMaxLen != null) {
+        const restMaxLen = Math.max(0, spreadTail.exactMaxLen - rIdx);
+        fields.length = restMinLen === restMaxLen
+          ? D.concrete(restMaxLen, 'number', loc)
+          : D.interval(restMinLen, restMaxLen, loc, undefined, true);
+        const cellObj = {
+          kind: 'Array',
+          fields: Object.freeze(fields),
+          typeName: 'Array',
+          origin: loc,
+        };
+        if (restMinLen < restMaxLen) {
+          const ma = new Set();
+          for (let i = restMinLen; i < restMaxLen; i++) ma.add(String(i));
+          cellObj.maybeAbsentFields = D.freezeSet(ma);
+        }
+        const cell = Object.freeze(cellObj);
+        const ref = D.objectRef(objId, 'Array', loc);
+        return { objId, cell, ref };
       }
       fields.length = D.interval(restMinLen, Infinity, loc, undefined, true);
       const cell = Object.freeze({

@@ -511,11 +511,20 @@ function applyGetArgs(ctx, state, instr) {
       for (let i = 0; i < spreadTail.tailStart && i < ctx.frame.effectiveArgs.length; i++) {
         fields[String(i)] = ctx.frame.effectiveArgs[i];
       }
-      fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
-      cellObj.meta = Object.freeze({
-        widened: D.concrete(true, 'boolean', loc),
-        any: spreadTail.tail,
-      });
+      if (spreadTail.exactMaxLen != null) {
+        fields.length = D.interval(spreadTail.minLen, spreadTail.exactMaxLen, loc, undefined, true);
+        if (spreadTail.minLen < spreadTail.exactMaxLen) {
+          const ma = new Set();
+          for (let i = spreadTail.minLen; i < spreadTail.exactMaxLen; i++) ma.add(String(i));
+          cellObj.maybeAbsentFields = D.freezeSet(ma);
+        }
+      } else {
+        fields.length = D.interval(spreadTail.minLen, Infinity, loc, undefined, true);
+        cellObj.meta = Object.freeze({
+          widened: D.concrete(true, 'boolean', loc),
+          any: spreadTail.tail,
+        });
+      }
     } else {
       for (let i = 0; i < ctx.frame.effectiveArgs.length; i++) {
         fields[String(i)] = ctx.frame.effectiveArgs[i];

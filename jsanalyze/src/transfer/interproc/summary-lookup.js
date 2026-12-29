@@ -39,7 +39,7 @@ const {
 
 function lookupCallSummary(args) {
   const {
-    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, recMemberKey, siteCacheKey, siteCacheKeyNoFk, state
+    allocChildSym, parentScopeFromSym, callerShadowsLiveSlot, isObjIdDeadGarbage, activeForInKey, baseCacheKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed, cacheArgsFp, calleeFn, callerFinalSlots, callerLiveBindings, canParamMask, ctx, enclosingSccHead, entryDynCellChecksByKey, entryDynEntryByKey, entryDynSrcKeyByKey, epochKey, exactFlowOk, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, getAlphaCanon, getCallerCapturedKeys, getStructCanon, heapTag, instr, isRecursive, loc, matchSlotReadSnap, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, pathProjOk, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, recMemberKey, siteCacheKey, siteCacheKeyNoFk, state, thisValue
   } = args;
   let calleeResult = null;
   let cacheHit = false;
@@ -958,7 +958,7 @@ function lookupCallSummary(args) {
             const cIdx = stHit.structRemapIndices[ri];
             revMap.set('$A' + cIdx, sc.canonOids[cIdx]);
           }
-          const rRet = remapObjIdsInVal(stHit.returnValue, revMap);
+          const rRet = stHit.returnValue ? remapObjIdsInVal(stHit.returnValue, revMap) : null;
           const rThr = stHit.thrownValue ? remapObjIdsInVal(stHit.thrownValue, revMap) : null;
           const rWP = remapObjIdsInPatchMap(stHit.writtenPatch, revMap);
           const rWFP = remapObjIdsInFieldPatchMap(stHit.writtenFieldPatch, revMap);
@@ -1496,6 +1496,18 @@ function lookupCallSummary(args) {
         thrownValue: nextTV,
         thrownPatch: nextTP,
         thrownFieldPatch: nextTFP,
+        splitSummaries: nextSplits,
+      });
+    }
+    if (calleeResult && calleeResult.returnedRawThis && thisValue) {
+      let nextSplits = calleeResult.splitSummaries;
+      if (Array.isArray(nextSplits)) {
+        nextSplits = nextSplits.map(sb =>
+          (sb && sb.value === null) ? Object.assign({}, sb, { value: thisValue }) : sb
+        );
+      }
+      calleeResult = Object.assign({}, calleeResult, {
+        returnValue: thisValue,
         splitSummaries: nextSplits,
       });
     }

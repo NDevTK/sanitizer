@@ -171,9 +171,11 @@ function createCtorChain(deps, helpers) {
         const paramReg = fn.params[i];
         let argValue;
         if (spreadTail && i >= spreadTail.tailStart) {
-          argValue = i < spreadTail.minLen
-            ? spreadTail.tail
-            : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc));
+          argValue = spreadTail.exactMaxLen != null
+            ? D.concrete(undefined, undefined, loc)
+            : (i < spreadTail.minLen
+                ? spreadTail.tail
+                : D.join(spreadTail.tail, D.concrete(undefined, undefined, loc)));
         } else {
           argValue = effectiveArgs[i] || D.concrete(undefined, undefined, loc);
         }

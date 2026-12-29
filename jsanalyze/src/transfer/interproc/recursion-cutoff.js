@@ -30,7 +30,7 @@ function handleRecursionCutoff(args) {
   let {
     ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
     argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
-    markMayThrow, parentExtraAncNeededFns,
+    recursionFrame, markMayThrow, parentExtraAncNeededFns,
   } = args;
   if (ctx.gens.hasRefinements) {
     let hasRp = !!(thisValue && thisValue.refinedProps);
@@ -429,6 +429,17 @@ function handleRecursionCutoff(args) {
       };
       if (subOk && hf.usesThis && !valSubsumed(thisValue, hf.thisVal)) {
         subOk = false;
+      }
+      if (subOk && (hf.capVals || (recursionFrame && recursionFrame.capVals))) {
+        const hCaps = hf.capVals || [];
+        const cCaps = (recursionFrame && recursionFrame.capVals) || [];
+        if (hCaps.length !== cCaps.length) {
+          subOk = false;
+        } else {
+          for (let ci = 0; ci < hCaps.length; ci++) {
+            if (!valSubsumed(cCaps[ci], hCaps[ci])) { subOk = false; break; }
+          }
+        }
       }
       if (subOk) {
         const hArgs = hf.argVals || [];

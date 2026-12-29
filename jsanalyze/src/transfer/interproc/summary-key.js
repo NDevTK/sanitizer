@@ -130,7 +130,7 @@ function createSummaryKeyBuilder(deps, hooks) {
       return true;
     };
     let heapIndependentInputs = !eff.readsGlobalHeap && !ctx.tamper.builtinProtoTouched &&
-      (!eff.usesThis || !valueHasHeapHandle(thisValue));
+      (!eff.observesThis || !valueHasHeapHandle(thisValue));
     if (heapIndependentInputs && calleeFn.params) {
       for (let i = 0; i < calleeFn.params.length; i++) {
         if (isArgDeadForRec(i)) continue;
@@ -511,7 +511,16 @@ function createSummaryKeyBuilder(deps, hooks) {
     // `assumptionIds` across loop iterations still hit the summary cache; any
     // extra caller assumptionIds are merged back onto the cached return/state
     // upon hit so assumption provenance stays intact.
-    const noThisSafe = !eff.usesThis && !calleeFn.hasDirectEval && !calleeFn.isArrow;
+    const fluentReturnThis = !!(
+      thisValue && eff.returnsOnlyThis && !eff.observesThis &&
+      !calleeFn.hasDirectEval && !calleeFn.isArrow && !calleeFn.isAsync && !calleeFn.isGenerator &&
+      calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+    );
+    const noThisSafe = (
+      (!eff.usesThis || (!eff.observesThis && !eff.returnsThis) || fluentReturnThis) &&
+      !calleeFn.hasDirectEval && !calleeFn.isArrow &&
+      calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+    );
     const cacheArgsBaseFp = (noThisSafe && thisValue) ? recFpParts.noThis : recFp;
     const extraArgsTag = (elemAliasTag || '') + entryKeyOwnerTag + entrySameValTag;
     const cacheArgsFp = extraArgsTag ? (cacheArgsBaseFp + extraArgsTag) : cacheArgsBaseFp;

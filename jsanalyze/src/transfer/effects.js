@@ -303,6 +303,9 @@ function computeModuleEffectSummaries(mod) {
 
     const eff = {
       usesThis: false,
+      observesThis: !!(fn.thisReg != null || fn.hasDirectEval || fn.hasExplicitSuper || fn.isArrow),
+      returnsThis: false,
+      returnsOnlyThis: false,
       readsGlobalHeap: false,
       writesGlobalHeap: false,
       readsClosureSlots: hasNonStaticCapture,
@@ -326,6 +329,7 @@ function computeModuleEffectSummaries(mod) {
       let writePropObjs = null;
       let callNewInstrs = null;
       let allocPropInstrs = null;
+      let thisRegs = null;
 
       // Single pass over all instructions in `fn.cfg.blocks`:
       for (const [, blk] of fn.cfg.blocks) {
@@ -379,6 +383,12 @@ function computeModuleEffectSummaries(mod) {
             }
           } else if (op === OP.GET_THIS) {
             eff.usesThis = true;
+            if (ins.isNewTarget) {
+              eff.observesThis = true;
+            } else if (ins.dest != null) {
+              if (!thisRegs) thisRegs = new Set();
+              thisRegs.add(ins.dest);
+            }
           } else if (op === OP.SET_GLOBAL) {
             eff.readsGlobalHeap = true;
             eff.writesGlobalHeap = true;
@@ -557,6 +567,212 @@ function computeModuleEffectSummaries(mod) {
           }
         }
       }
+      if (!eff.observesThis && thisRegs) {
+        if (allocPropInstrs) {
+          let thisChanged = true;
+          while (thisChanged) {
+            thisChanged = false;
+            for (let i = 0; i < allocPropInstrs.length; i++) {
+              const ins = allocPropInstrs[i];
+              if (thisRegs.has(ins.dest)) continue;
+              if (ins.op === OP.COPY) {
+                const copySrc = ins.src != null ? ins.src : ins.source;
+                if (copySrc != null && thisRegs.has(copySrc)) {
+                  thisRegs.add(ins.dest);
+                  thisChanged = true;
+                }
+              } else if (Array.isArray(ins.incoming) && ins.incoming.length > 0) {
+                let allThis = true;
+                for (let j = 0; j < ins.incoming.length; j++) {
+                  const e = ins.incoming[j];
+                  const incReg = e ? (e.value != null ? e.value : e.reg) : null;
+                  if (incReg == null || !thisRegs.has(incReg)) { allThis = false; break; }
+                }
+                if (allThis) {
+                  thisRegs.add(ins.dest);
+                  thisChanged = true;
+                }
+              }
+            }
+          }
+        }
+        const liveBindingsUseThis = (lb) => {
+          let cur = lb;
+          const seen = new Set();
+          while (cur && cur !== Object.prototype && !seen.has(cur)) {
+            seen.add(cur);
+            const ks = Object.keys(cur);
+            for (let ki = 0; ki < ks.length; ki++) {
+              if (thisRegs.has(cur[ks[ki]])) return true;
+            }
+            cur = Object.getPrototypeOf(cur);
+          }
+          return false;
+        };
+        const instrObservesThis = (ins) => {
+          const op = ins.op;
+          if (op === OP.GET_THIS || op === OP.CONST || op === OP.GET_GLOBAL || op === OP.GET_ARGS) return false;
+          if (op === OP.COPY) {
+            const copySrc = ins.src != null ? ins.src : ins.source;
+            return !thisRegs.has(ins.dest) && thisRegs.has(copySrc);
+          }
+          if (op === OP.PHI) {
+            if (thisRegs.has(ins.dest)) return false;
+            if (Array.isArray(ins.incoming)) {
+              for (let j = 0; j < ins.incoming.length; j++) {
+                const e = ins.incoming[j];
+                const incReg = e ? (e.value != null ? e.value : e.reg) : null;
+                if (incReg != null && thisRegs.has(incReg)) return true;
+              }
+            }
+            return false;
+          }
+          if (op === OP.YIELD) return thisRegs.has(ins.value);
+          if (op === OP.BIN_OP) return thisRegs.has(ins.left) || thisRegs.has(ins.right);
+          if (op === OP.UN_OP) return thisRegs.has(ins.operand);
+          if (op === OP.GET_PROP) return thisRegs.has(ins.object) || thisRegs.has(ins.superFallbackThis);
+          if (op === OP.GET_INDEX) return thisRegs.has(ins.object) || thisRegs.has(ins.key) || thisRegs.has(ins.superFallbackThis);
+          if (op === OP.SET_PROP) return thisRegs.has(ins.object) || thisRegs.has(ins.value);
+          if (op === OP.SET_INDEX) return thisRegs.has(ins.object) || thisRegs.has(ins.key) || thisRegs.has(ins.value);
+          if (op === OP.SET_GLOBAL) return thisRegs.has(ins.value);
+          if (op === OP.DELETE_PROP) return thisRegs.has(ins.object);
+          if (op === OP.DELETE_INDEX) return thisRegs.has(ins.object) || thisRegs.has(ins.key);
+          if (op === OP.ALLOC) {
+            if (ins.entries) {
+              for (let j = 0; j < ins.entries.length; j++) {
+                const e = ins.entries[j];
+                if (e && (thisRegs.has(e.valReg) || thisRegs.has(e.keyReg) || thisRegs.has(e.reg))) return true;
+              }
+            }
+            if (ins.fields) {
+              for (let j = 0; j < ins.fields.length; j++) {
+                const pair = ins.fields[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.getters) {
+              for (let j = 0; j < ins.getters.length; j++) {
+                const pair = ins.getters[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.setters) {
+              for (let j = 0; j < ins.setters.length; j++) {
+                const pair = ins.setters[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.meta) {
+              for (let j = 0; j < ins.meta.length; j++) {
+                const pair = ins.meta[j];
+                if (Array.isArray(pair) && thisRegs.has(pair[1])) return true;
+              }
+            }
+            if (ins.spreads) {
+              for (let j = 0; j < ins.spreads.length; j++) {
+                const sp = ins.spreads[j];
+                if (typeof sp === 'string' ? thisRegs.has(sp) : (sp && thisRegs.has(sp.reg))) return true;
+              }
+            }
+            if (ins.computed) {
+              for (let j = 0; j < ins.computed.length; j++) {
+                const pair = ins.computed[j];
+                if (pair && (thisRegs.has(pair.keyReg) || thisRegs.has(pair.valReg))) return true;
+              }
+            }
+            return thisRegs.has(ins.restSource);
+          }
+          if (op === OP.FUNC) {
+            if (ins.captures) {
+              for (let j = 0; j < ins.captures.length; j++) {
+                const c = ins.captures[j];
+                if (c && (thisRegs.has(c.outerReg) || thisRegs.has(c.finalOuterReg))) return true;
+              }
+            }
+            return false;
+          }
+          if (op === OP.CALL) {
+            if (thisRegs.has(ins.callee) || thisRegs.has(ins.thisArg)) return true;
+            if (ins.args) {
+              for (let j = 0; j < ins.args.length; j++) {
+                if (thisRegs.has(ins.args[j])) return true;
+              }
+            }
+            if (ins.liveBindings && liveBindingsUseThis(ins.liveBindings)) return true;
+            return false;
+          }
+          if (op === OP.NEW) {
+            if (thisRegs.has(ins.ctor)) return true;
+            if (ins.args) {
+              for (let j = 0; j < ins.args.length; j++) {
+                if (thisRegs.has(ins.args[j])) return true;
+              }
+            }
+            if (ins.liveBindings && liveBindingsUseThis(ins.liveBindings)) return true;
+            return false;
+          }
+          if (op === OP.CAST) return thisRegs.has(ins.source) || thisRegs.has(ins.catchFallbackReg);
+          if (op === OP.OPAQUE) return thisRegs.has(ins.catchFallbackReg) || thisRegs.has(ins.savedThrowReg) || thisRegs.has(ins.savedDefReg);
+          // Unknown op: conservatively assume `this` may be observed.
+          return true;
+        };
+        let observed = false;
+        let returnCount = 0;
+        let anyReturnsThis = false;
+        let allReturnsThis = true;
+        if (fn._exitSlotFallbackCopies) {
+          for (let ci = 0; ci < fn._exitSlotFallbackCopies.length; ci++) {
+            if (thisRegs.has(fn._exitSlotFallbackCopies[ci][1])) { observed = true; break; }
+          }
+        }
+        if (!observed && fn._finalSlotRegs) {
+          for (const k in fn._finalSlotRegs) {
+            if (thisRegs.has(fn._finalSlotRegs[k])) { observed = true; break; }
+          }
+        }
+        for (const [, blk] of fn.cfg.blocks) {
+          if (observed) break;
+          const instrs = blk.instructions;
+          if (instrs) {
+            for (let i = 0; i < instrs.length; i++) {
+              if (instrObservesThis(instrs[i])) { observed = true; break; }
+            }
+          }
+          if (observed) break;
+          const term = blk.terminator;
+          if (!term) continue;
+          if (term.op === OP.RETURN) {
+            returnCount++;
+            if (typeof term.value === 'string' && thisRegs.has(term.value)) {
+              anyReturnsThis = true;
+            } else {
+              allReturnsThis = false;
+            }
+            if (term.exitSlotCopies) {
+              for (let ci = 0; ci < term.exitSlotCopies.length; ci++) {
+                if (thisRegs.has(term.exitSlotCopies[ci][1])) { observed = true; break; }
+              }
+            }
+          } else if (term.op === OP.THROW) {
+            if (thisRegs.has(term.value)) observed = true;
+          } else if (term.op === OP.BRANCH) {
+            if (thisRegs.has(term.cond)) observed = true;
+          } else if (term.op === OP.SWITCH) {
+            if (thisRegs.has(term.disc)) observed = true;
+            if (!observed && Array.isArray(term.cases)) {
+              for (let ci = 0; ci < term.cases.length; ci++) {
+                const cs = term.cases[ci];
+                if (cs && (thisRegs.has(cs.test) || thisRegs.has(cs.value))) { observed = true; break; }
+              }
+            }
+          } else if (term.op !== OP.JUMP && term.op !== OP.UNREACHABLE) {
+            observed = true;
+          }
+        }
+        eff.observesThis = observed;
+        eff.returnsThis = anyReturnsThis;
+        eff.returnsOnlyThis = !observed && allReturnsThis && returnCount > 0 && !fn.isAsync && !fn.isGenerator;
+      }
     }
 
     eff.staticFuncRegs = funcRegToId;
@@ -659,6 +875,9 @@ function computeModuleEffectSummaries(mod) {
 
 const CONSERVATIVE_SUMMARY = Object.freeze({
   usesThis: true,
+  observesThis: true,
+  returnsThis: true,
+  returnsOnlyThis: false,
   readsGlobalHeap: true,
   writesGlobalHeap: true,
   readsClosureSlots: true,

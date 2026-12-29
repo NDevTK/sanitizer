@@ -836,8 +836,21 @@ function storeCallSummary(args) {
       unhitEntryDynIdx.push({ key: dk, entry: ent });
     }
   }
+  const fluentReturnThis = !!(
+    eff && eff.returnsOnlyThis && !eff.observesThis &&
+    !calleeFn.hasDirectEval && !calleeFn.isArrow && !calleeFn.isAsync && !calleeFn.isGenerator &&
+    calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+  );
+  const returnedRawThis = !!(
+    fluentReturnThis && thisValue && calleeResult &&
+    calleeResult.returnValue === thisValue
+  );
+  const fluentUnsafeReturn = !!(
+    fluentReturnThis && !returnedRawThis && calleeResult &&
+    calleeResult.returnValue && calleeResult.returnValue.kind !== D.V.BOTTOM
+  );
   const deltaKeysFor = getDeltaKeys || ((h) => (h && h !== rawPreCallHeap ? D.overlaysDelta(rawPreCallHeap, h).keys : null));
-  if (cacheAllowed && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
+  if (cacheAllowed && !fluentUnsafeReturn && (ancestorCutoffsClean || passCacheStoreRf) && !missingRequiredDynIdx && calleeResult && calleeResult.exitState && !calleeResult.partial && !calleeResult.sliced && !(ctx.budget && ctx.budget.exceeded) && (flowsAfter === flowsBefore || exactNoOpFlowReplay)) {
     const exitDeltaKeySet = isEmptyOverlayOver(rawExitHeap, rawPreCallHeap) ? null : deltaKeysFor(rawExitHeap);
     const rawExitHeapClean = !exitDeltaKeySet || exitDeltaKeySet.size === 0;
     const thrownDeltaKeySet = (!rawThrownHeap || isEmptyOverlayOver(rawThrownHeap, rawPreCallHeap)) ? null : deltaKeysFor(rawThrownHeap);
@@ -870,7 +883,7 @@ function storeCallSummary(args) {
       freshExitPath !== callerPath &&
       !(callerPath && SMT.astEquals(SMT.astOf(callerPath), SMT.astOf(freshExitPath)))
     );
-    const returnsObjRef = hasCallScopedRef(calleeResult.returnValue);
+    const returnsObjRef = returnedRawThis ? false : hasCallScopedRef(calleeResult.returnValue);
     let splitSummaries = null;
     let splitAllCleanDelta = false;
     let splitHasHeapOrSiteRef = false;
@@ -900,6 +913,24 @@ function storeCallSummary(args) {
       skipSplitStore = splitRes.skipSplitStore;
       skipSplitStoreReason = splitRes.skipSplitStoreReason;
       splitExtraFpKeys = splitRes.splitExtraFpKeys;
+      if (!skipSplitStore && returnedRawThis && Array.isArray(splitSummaries)) {
+        let allRawOrBottom = true;
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (!sb || (sb.value !== thisValue && (!sb.value || sb.value.kind !== D.V.BOTTOM))) {
+            allRawOrBottom = false;
+            break;
+          }
+        }
+        if (allRawOrBottom) {
+          splitSummaries = splitSummaries.map(sb =>
+            sb.value === thisValue ? Object.assign({}, sb, { value: null }) : sb
+          );
+        } else {
+          skipSplitStore = true;
+          skipSplitStoreReason = 'fluentSplitThis';
+        }
+      }
     }
     if (!skipSplitStore) {
       let slotReadSnap = null;
@@ -1211,7 +1242,8 @@ function storeCallSummary(args) {
         isPureHit: isPureStore,
         forInKeyFree,
         envSnapshot: freshEnvSnapshot,
-        returnValue: calleeResult.returnValue,
+        returnValue: returnedRawThis ? null : calleeResult.returnValue,
+        returnedRawThis,
         thrownValue: calleeResult.thrownValue || null,
         thrownHeap: effThrownClean ? null : rawThrownHeap,
         exitPath: (anyPathAllowed && !freshStrengthenedPath) ? null : freshExitPath,
@@ -1482,7 +1514,6 @@ function storeCallSummary(args) {
           !thrownHasCallScopedRef && !hasRequiredEntryDynIdx && !hasSaveOnlyFieldChecks &&
           !cachedExitDynIdx && !cacheEntry.exactFlowOnly && !exactNoOpFlowReplay &&
           !cacheEntry.hoistedRecency && !cacheEntry.paramAddedSan && !cacheEntry.paramTruth &&
-          (!cacheEntry.obsReplayList || (siteFreeEntry && !isPassCacheStore)) &&
           (cacheEntry.heapClean || cacheEntry.writtenPatch || cacheEntry.writtenFieldPatch || cacheEntry.deletedKeys)
         );
         if (canStructBase) {
@@ -1852,14 +1883,27 @@ function storeCallSummary(args) {
               }
             }
 
-            let hasPassObs = false;
             let hasPassCutoff = false;
             const pinObsStructIds = (obs) => {
               if (!obs) return;
               if (obs.argWriteTargetOids) {
-                for (const oid of obs.argWriteTargetOids) {
-                  const ci = idxOfCanon(oid);
-                  if (ci >= 0) pinnedArr[ci] = 1;
+                for (const oidSet of obs.argWriteTargetOids.values()) {
+                  if (!oidSet) continue;
+                  for (const oid of oidSet) {
+                    const ci = idxOfCanon(oid);
+                    if (ci >= 0) pinnedArr[ci] = 1;
+                  }
+                }
+              }
+              if (obs.argProtoMutated) {
+                for (const pm of obs.argProtoMutated.values()) {
+                  if (!pm) continue;
+                  if (pm.protoIds) {
+                    for (const oid of pm.protoIds) {
+                      const ci = idxOfCanon(oid);
+                      if (ci >= 0) pinnedArr[ci] = 1;
+                    }
+                  }
                 }
               }
               if (obs.cells) {
@@ -1872,8 +1916,19 @@ function storeCallSummary(args) {
               const obsVals = new Set();
               if (obs.ret) collectValObjIds(obs.ret, obsVals);
               if (obs.argWrites) {
-                for (const m of obs.argWrites.values()) {
-                  if (m) for (const k in m) collectValObjIds(m[k], obsVals);
+                for (const v of obs.argWrites.values()) {
+                  if (v) collectValObjIds(v, obsVals);
+                }
+              }
+              if (obs.argSymMutated) {
+                for (const sm of obs.argSymMutated.values()) {
+                  if (!sm) continue;
+                  if (sm.syms) {
+                    for (const v of sm.syms.values()) {
+                      if (v) collectValObjIds(v, obsVals);
+                    }
+                  }
+                  if (sm.anySymbol) collectValObjIds(sm.anySymbol, obsVals);
                 }
               }
               for (const id of obsVals) {
@@ -1886,7 +1941,6 @@ function storeCallSummary(args) {
                 const h = passCacheHitList[hi];
                 if (!h) continue;
                 if (h.obsInc && (h.obsSnap || h.sccObsSnap)) {
-                  hasPassObs = true;
                   if (h.obsSnap) pinObsStructIds(h.obsSnap);
                   if (h.sccObsSnap) {
                     for (const [, mSnap] of h.sccObsSnap) pinObsStructIds(mSnap);
@@ -1895,73 +1949,89 @@ function storeCallSummary(args) {
                 if (h.cutoffInc) hasPassCutoff = true;
               }
             }
-
-            // Collect all IDs touched by outputs (mutated keys + values in
-            // returnValue, thrownValue, writtenPatch, writtenFieldPatch).
-            const outputIds = new Set();
-            const mutatedKeysSet = new Set();
-            const outSeen = new Set();
-            const outStk = [];
-            const collectOutCell = (cell) => {
-              if (!cell) return;
-              visitCellObjIds(cell, (s) => { for (const id of s) outputIds.add(id); return true; }, (id) => { outputIds.add(id); return true; });
-            };
-            if (cacheEntry.writtenHeapKeys) {
-              for (let wi = 0; wi < cacheEntry.writtenHeapKeys.length; wi++) {
-                const wk = cacheEntry.writtenHeapKeys[wi];
-                outputIds.add(wk);
-                mutatedKeysSet.add(wk);
-              }
-            }
-            if (cacheEntry.deletedKeys) {
-              for (let di = 0; di < cacheEntry.deletedKeys.length; di++) {
-                const dk = cacheEntry.deletedKeys[di];
-                outputIds.add(dk);
-                mutatedKeysSet.add(dk);
-              }
-            }
-            if (cacheEntry.writtenPatch) {
-              for (const [wk, wc] of cacheEntry.writtenPatch) {
-                outputIds.add(wk);
-                mutatedKeysSet.add(wk);
-                collectOutCell(wc);
-              }
-            }
-            if (cacheEntry.writtenFieldPatch) {
-              for (const [wk, delta] of cacheEntry.writtenFieldPatch) {
-                outputIds.add(wk);
-                mutatedKeysSet.add(wk);
-                if (delta && delta.isRecencyJoinDelta && delta.summaryCell) {
-                  collectOutCell(delta.summaryCell);
-                } else if (delta && Array.isArray(delta.entries)) {
-                  for (let ei = 0; ei < delta.entries.length; ei++) {
-                    const ent = delta.entries[ei];
-                    if (!ent) continue;
-                    if (ent.hasVal && ent.val) collectValObjIds(ent.val, outputIds, outSeen, outStk);
-                    if (ent.keyMeta) collectValObjIds(ent.keyMeta, outputIds, outSeen, outStk);
-                  }
+            if (Array.isArray(cacheEntry.obsReplayList)) {
+              for (let oi = 0; oi < cacheEntry.obsReplayList.length; oi++) {
+                const h = cacheEntry.obsReplayList[oi];
+                if (!h || !h.obsInc) continue;
+                if (h.obsSnap) pinObsStructIds(h.obsSnap);
+                if (h.sccObsSnap) {
+                  for (const [, mSnap] of h.sccObsSnap) pinObsStructIds(mSnap);
                 }
               }
             }
-            collectValObjIds(cacheEntry.returnValue, outputIds, outSeen, outStk);
-            if (cacheEntry.thrownValue) collectValObjIds(cacheEntry.thrownValue, outputIds, outSeen, outStk);
 
             // Fold `extraObjIds` into `otherObjIdSets` (pins any canonical ID
             // present in `extraObjIds` so non-canonical reads never alias).
             if (extraObjIds) addOtherSet(extraObjIds);
 
+            let anyUnpinnedEarly = false;
+            for (let ci = 0; ci < nCanon; ci++) {
+              if (!pinnedArr[ci]) { anyUnpinnedEarly = true; break; }
+            }
+
+            // Collect all IDs touched by outputs (mutated keys + values in
+            // returnValue, thrownValue, writtenPatch, writtenFieldPatch).
+            const outputIds = new Set();
+            const mutatedKeysSet = new Set();
+            if (anyUnpinnedEarly) {
+              const outSeen = new Set();
+              const outStk = [];
+              const collectOutCell = (cell) => {
+                if (!cell) return;
+                visitCellObjIds(cell, (s) => { for (const id of s) outputIds.add(id); return true; }, (id) => { outputIds.add(id); return true; });
+              };
+              if (cacheEntry.writtenHeapKeys) {
+                for (let wi = 0; wi < cacheEntry.writtenHeapKeys.length; wi++) {
+                  const wk = cacheEntry.writtenHeapKeys[wi];
+                  outputIds.add(wk);
+                  mutatedKeysSet.add(wk);
+                }
+              }
+              if (cacheEntry.deletedKeys) {
+                for (let di = 0; di < cacheEntry.deletedKeys.length; di++) {
+                  const dk = cacheEntry.deletedKeys[di];
+                  outputIds.add(dk);
+                  mutatedKeysSet.add(dk);
+                }
+              }
+              if (cacheEntry.writtenPatch) {
+                for (const [wk, wc] of cacheEntry.writtenPatch) {
+                  outputIds.add(wk);
+                  mutatedKeysSet.add(wk);
+                  collectOutCell(wc);
+                }
+              }
+              if (cacheEntry.writtenFieldPatch) {
+                for (const [wk, delta] of cacheEntry.writtenFieldPatch) {
+                  outputIds.add(wk);
+                  mutatedKeysSet.add(wk);
+                  if (delta && delta.isRecencyJoinDelta && delta.summaryCell) {
+                    collectOutCell(delta.summaryCell);
+                  } else if (delta && Array.isArray(delta.entries)) {
+                    for (let ei = 0; ei < delta.entries.length; ei++) {
+                      const ent = delta.entries[ei];
+                      if (!ent) continue;
+                      if (ent.hasVal && ent.val) collectValObjIds(ent.val, outputIds, outSeen, outStk);
+                      if (ent.keyMeta) collectValObjIds(ent.keyMeta, outputIds, outSeen, outStk);
+                    }
+                  }
+                }
+              }
+              if (cacheEntry.returnValue) collectValObjIds(cacheEntry.returnValue, outputIds, outSeen, outStk);
+              if (cacheEntry.thrownValue) collectValObjIds(cacheEntry.thrownValue, outputIds, outSeen, outStk);
+            }
+
             const canRemapOutputs = !!(
-              !hasPassObs &&
-              !cacheEntry.obsReplayList &&
+              anyUnpinnedEarly &&
               !cacheEntry.hasCanonKeyOwners &&
               (!ctxSideEffects || (!ctxSideEffects.pwDelta && !ctxSideEffects.jsonEscDelta &&
                 !ctxSideEffects.jsonProtoEscDelta && !ctxSideEffects.skDelta && !ctxSideEffects.invDelta))
             );
-            const thisOidsFor1Obj = (!allocFreeWalk && !siteFreeCtx && eff && eff.usesThis && thisValue)
+            const thisOidsFor1Obj = (anyUnpinnedEarly && !allocFreeWalk && !siteFreeCtx && eff && eff.observesThis && thisValue)
               ? (() => { const s = new Set(); collectValObjIds(thisValue, s); return s; })()
               : null;
             let hasClosureEnvOutput = false;
-            if (!allocFreeWalk && !siteFreeCtx && Array.isArray(closureCaptures) && closureCaptures.length > 0) {
+            if (anyUnpinnedEarly && !allocFreeWalk && !siteFreeCtx && Array.isArray(closureCaptures) && closureCaptures.length > 0) {
               for (const oid of outputIds) {
                 if (typeof oid !== 'string' || oid.indexOf('@e:') === -1) continue;
                 if (walkClosureEnvAllocs === true ||
@@ -2052,7 +2122,7 @@ function storeCallSummary(args) {
                 const ci = remapIndices[ri];
                 fwdMap.set(canonOids[ci], '$A' + ci);
               }
-              const mRet = remapObjIdsInVal(stRet, fwdMap);
+              const mRet = stRet ? remapObjIdsInVal(stRet, fwdMap) : null;
               const mThr = stThr ? remapObjIdsInVal(stThr, fwdMap) : null;
               const mWP = remapObjIdsInPatchMap(stWP, fwdMap);
               const mWFP = remapObjIdsInFieldPatchMap(stWFP, fwdMap);
