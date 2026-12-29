@@ -208242,7 +208242,9 @@ async function convertProjectDetailed(filesOrTrace, options) {
 
   for (const page of htmlPaths) {
     const pageDir = dirOf(page);
-    const result = convertHtmlMarkup(files[page], page, initialReservedNames, usedPaths, htmlTokensByPage.get(page));
+    const result = convertHtmlMarkup(
+      files[page], page, initialReservedNames, usedPaths, htmlTokensByPage.get(page), parseFileOnce
+    );
     for (const d of result.diagnostics || []) report(d);
     pageIds[page] = result.pageIds;
     let anyChange = false;
@@ -208279,6 +208281,8 @@ async function convertProjectDetailed(filesOrTrace, options) {
 
     const pageScriptList = [];
     const orderedTokens = result.tokens;
+    const effectiveScriptDir = result.baseHrefMode === 'same-origin' && typeof result.baseHrefDir === 'string'
+      ? result.baseHrefDir : pageDir;
     let htmlRewrittenForExternal = false;
     for (const tok of orderedTokens) {
       if ((tok.type !== 'start' && tok.type !== 'self') || tok.tagName !== 'script') continue;
@@ -208288,7 +208292,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
         ? (tok.attrs || []).find(a => a.name === 'href' || a.name === 'xlink:href' || a.name === 'src')
         : (tok.attrs || []).find(a => a.name === 'src');
       if (!srcAttr) continue;
-      const resolved = resolveRelativePath(pageDir, srcAttr.value);
+      const resolved = resolveRelativePath(effectiveScriptDir, srcAttr.value);
       if (resolved) {
         noteScriptKind(resolved, html.isModuleScriptAttrs(tok.attrs) ? 'module'
           : ((tok.attrs || []).some(a => a.name === 'async') ? 'async'
@@ -208773,7 +208777,16 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
   }
 
-  const HANDLER_SINK_IDENT_RE = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|createContextualFragment|write|writeln|setAttribute|setAttributeNS|createElement|createElementNS|eval|Function|setTimeout|setInterval|html|cssText|insertRule|replace|replaceSync|srcdoc|href|src|action|formAction|location|open|textContent|innerText|appendChild|append|prepend|replaceChildren|insertBefore|replaceChild|insertAdjacentText)\b/;
+  const HANDLER_SINK_PROPS = new Set([
+    'innerHTML', 'outerHTML', 'insertAdjacentHTML', 'setHTMLUnsafe',
+    'createContextualFragment', 'write', 'writeln', 'setAttribute', 'setAttributeNS',
+    'createElement', 'createElementNS', 'eval', 'Function', 'setTimeout', 'setInterval',
+    'html', 'cssText', 'insertRule', 'replace', 'replaceSync', 'srcdoc',
+    'href', 'src', 'action', 'formAction', 'location', 'open',
+    'textContent', 'innerText', 'appendChild', 'append', 'prepend',
+    'replaceChildren', 'insertBefore', 'replaceChild', 'insertAdjacentText',
+  ]);
+  const HANDLER_SINK_GLOBAL_IDENTS = new Set(['eval', 'Function', 'setTimeout', 'setInterval', 'location', 'open']);
   const isHandlerFileSinkFreeInTrace = (handlerPath, srcTrace, projectExtractedList) => {
     if (!srcTrace || srcTrace.partial) return false;
     const ownerPage = handlersPageByPath[handlerPath];
@@ -208787,24 +208800,58 @@ async function convertProjectDetailed(filesOrTrace, options) {
     if (!tracePageKey) return false;
     const src = currentJs[handlerPath];
     if (typeof src !== 'string') return false;
-    if (HANDLER_SINK_IDENT_RE.test(src)) return false;
-    // Check that no dynamic (non-literal) style.setProperty call exists inside the handlers file.
-    if (src.indexOf('setProperty') >= 0) {
-      const parsed = parseFileOnce(src, handlerPath);
-      if (!parsed || !parsed.ast) return false;
-      let hasDynamicSetProp = false;
-      AST.traverse(parsed.ast, (nd) => {
-        if (hasDynamicSetProp) return;
-        if (nd.type === 'CallExpression' && nd.callee && nd.callee.type === 'MemberExpression' &&
-            !nd.callee.computed && nd.callee.property && nd.callee.property.name === 'setProperty') {
-          const args = Array.isArray(nd.arguments) ? nd.arguments : [];
-          if (!args.every(a => a && a.type === 'Literal' && typeof a.value === 'string')) {
-            hasDynamicSetProp = true;
+    // Inspect the parsed AST of the generated handlers file rather than raw
+    // source text so string literals, comments, `classList.replace(...)`, and
+    // static `style.setProperty("prop", "val")` never spuriously defeat trace reuse.
+    const parsed = parseFileOnce(src, handlerPath);
+    if (!parsed || !parsed.ast) return false;
+    let hasSinkSyntax = false;
+    AST.traverse(parsed.ast, (nd, parent) => {
+      if (hasSinkSyntax || !nd) return;
+      if (nd.type === 'MemberExpression') {
+        if (nd.computed) {
+          if (nd.property && nd.property.type === 'Literal' &&
+              typeof nd.property.value === 'string' && HANDLER_SINK_PROPS.has(nd.property.value)) {
+            hasSinkSyntax = true;
+          } else if (!nd.property || nd.property.type !== 'Literal' || typeof nd.property.value !== 'number') {
+            hasSinkSyntax = true;
           }
+          return;
         }
-      });
-      if (hasDynamicSetProp) return false;
-    }
+        const propName = nd.property && nd.property.name;
+        if (!propName) return;
+        if (propName === 'setProperty') {
+          if (parent && parent.type === 'CallExpression' && parent.callee === nd) {
+            const args = Array.isArray(parent.arguments) ? parent.arguments : [];
+            if (!args.every(a => a && a.type === 'Literal' && typeof a.value === 'string')) {
+              hasSinkSyntax = true;
+            }
+          } else {
+            hasSinkSyntax = true;
+          }
+          return;
+        }
+        if (propName === 'replace' && nd.object && nd.object.type === 'MemberExpression' &&
+            !nd.object.computed && nd.object.property && nd.object.property.name === 'classList') {
+          return;
+        }
+        if (HANDLER_SINK_PROPS.has(propName)) {
+          hasSinkSyntax = true;
+        }
+        return;
+      }
+      if (nd.type === 'Identifier' && HANDLER_SINK_GLOBAL_IDENTS.has(nd.name)) {
+        // Ignore property keys, non-computed member properties, and parameter/declaration names.
+        if (parent) {
+          if (parent.type === 'MemberExpression' && !parent.computed && parent.property === nd) return;
+          if (parent.type === 'Property' && !parent.computed && parent.key === nd) return;
+          if (parent.type === 'VariableDeclarator' && parent.id === nd) return;
+          if ((parent.type === 'FunctionExpression' || parent.type === 'FunctionDeclaration') && parent.id === nd) return;
+        }
+        hasSinkSyntax = true;
+      }
+    });
+    if (hasSinkSyntax) return false;
     const locInExtractedScript = (loc) => {
       if (!loc || loc.file !== tracePageKey) return false;
       const line = loc.line;
@@ -208858,7 +208905,7 @@ async function convertProjectDetailed(filesOrTrace, options) {
     // user-JS file in this project is already represented unmodified in
     // `options.trace.files` — including multi-page HTML projects, same-line
     // extracted inline `<script>` blocks (matched by exact byte span when no
-    // `<iframe srcdoc>` is present), single-string `analyze(html)` traces keyed
+    // executable `<iframe srcdoc>` is present), single-string `analyze(html)` traces keyed
     // under `<input>`, vendored external scripts (including ones whose ES
     // import specifiers were rewritten in Stage 1), and inert or trace-verified
     // sink-free generated `*.handlers.js` files — remapping trace coordinates
@@ -208868,17 +208915,19 @@ async function convertProjectDetailed(filesOrTrace, options) {
     const pendingHandlerChecks = [];
     const skipReuseJs = new Set();
     const pageToks = project.page ? htmlTokensByPage.get(project.page) : null;
-    const hasSrcdoc = !!(pageToks && pageToks.some(tok =>
-      (tok.type === 'start' || tok.type === 'self') &&
-      !tok.inert && !tok.ignored &&
-      tok.tagName === 'iframe' &&
-      Array.isArray(tok.attrs) && tok.attrs.some(a => a.name === 'srcdoc')
-    ));
+    const hasExecutableSrcdoc = !!(pageToks && pageToks.some(tok => {
+      if ((tok.type !== 'start' && tok.type !== 'self') || tok.inert || tok.ignored || tok.tagName !== 'iframe') {
+        return false;
+      }
+      const attr = Array.isArray(tok.attrs) ? tok.attrs.find(a => a.name === 'srcdoc') : null;
+      if (!attr || typeof attr.value !== 'string') return false;
+      return /<script\b|\bon[a-z]+\s*=|javascript:/i.test(attr.value);
+    }));
     let hasSpecEditsInProject = false;
     let canReuseProjectTrace =
       options.trace != null &&
       options.trace.files != null &&
-      !hasSrcdoc;
+      !hasExecutableSrcdoc;
     if (canReuseProjectTrace) {
       for (let pi = 0; pi < project.order.length; pi++) {
         const p = project.order[pi];
@@ -214782,7 +214831,7 @@ function resolveRelativePath(baseDir, ref) {
 // Escapes all interpolated identifiers/properties so generated handler JS
 // is immune to string-breakout code injection, and scopes generated output
 // filenames to `pagePath`'s directory to avoid subdirectory collisions.
-function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, preTokens) {
+function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, preTokens, parseFileOnce) {
   const pageDir = dirOf(pagePath || 'page.html');
   const baseName = baseNameOf(pagePath || 'page.html');
 
@@ -214806,6 +214855,35 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   };
 
   const tokens = Array.isArray(preTokens) ? preTokens : html.tokenize(htmlContent);
+  // HTML5 §4.2.3: the first live `<base href="...">` outside `<template>` and
+  // foreign namespaces sets the document base URL for all relative URLs.
+  let baseHrefMode = 'none'; // 'none' | 'same-origin' | 'external'
+  let baseHrefTok = null;
+  let baseHrefDir = pageDir;
+  for (let bi = 0; bi < tokens.length; bi++) {
+    const bt = tokens[bi];
+    if (!bt || (bt.type !== 'start' && bt.type !== 'self')) continue;
+    if (bt.inert || bt.ignored || bt.ns || bt.tagName !== 'base') continue;
+    const hrefAttr = Array.isArray(bt.attrs) ? bt.attrs.find(a => a && a.name === 'href') : null;
+    if (!hrefAttr || hrefAttr.value == null) continue;
+    const rawBase = String(hrefAttr.value).trim();
+    if (!rawBase) break;
+    baseHrefTok = bt;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(rawBase) || rawBase.startsWith('//')) {
+      if (/^(?:https?:|\/\/)/i.test(rawBase)) baseHrefMode = 'external';
+    } else {
+      const cleanedBase = rawBase.replace(/[?#].*$/, '').replace(/\\/g, '/');
+      const slash = cleanedBase.lastIndexOf('/');
+      const dirPart = slash >= 0 ? cleanedBase.slice(0, slash + 1) : '';
+      const resolvedBaseDir = dirPart ? (resolveRelativePath(pageDir, dirPart) || '') : pageDir.replace(/\/$/, '');
+      const normBaseDir = resolvedBaseDir ? (resolvedBaseDir.endsWith('/') ? resolvedBaseDir : resolvedBaseDir + '/') : '';
+      baseHrefDir = normBaseDir;
+      if (normBaseDir !== pageDir) baseHrefMode = 'same-origin';
+    }
+    break;
+  }
+  const assetHrefOf = (slot) => (baseHrefMode === 'same-origin' ? ('/' + slot.full) : slot.rel);
+
   const pageIds = collectPageElementsFromTokens(tokens, Object.create(null));
   const diagnostics = [];
   let lineStarts = null;
@@ -214989,10 +215067,11 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
           bodyLen: body.length,
         };
       }
+      const scriptHref = assetHrefOf(alloc);
       extractedScripts.push({ name: alloc.full, relName: alloc.rel, content: body, origin });
-      report('converted', 'inline-script', tok, 'inline <script> moved to ' + alloc.rel, { file: alloc.full });
+      report('converted', 'inline-script', tok, 'inline <script> moved to ' + scriptHref, { file: alloc.full });
       const refAttr = inSvg ? 'href' : 'src';
-      tok.attrs.push({ name: refAttr, nameRaw: refAttr, value: alloc.rel, quoted: '"', boolean: false });
+      tok.attrs.push({ name: refAttr, nameRaw: refAttr, value: scriptHref, quoted: '"', boolean: false });
       for (let k = ti + 1; k < closeIdx; k++) {
         tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
       }
@@ -215026,11 +215105,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
         continue;
       }
       const alloc = allocName(baseName, '.css', styleCounter);
+      const styleHref = assetHrefOf(alloc);
       extractedStyles.push({ name: alloc.full, relName: alloc.rel, content: body });
-      report('converted', 'inline-style', tok, 'inline <style> moved to ' + alloc.rel, { file: alloc.full });
+      report('converted', 'inline-style', tok, 'inline <style> moved to ' + styleHref, { file: alloc.full });
       const linkAttrs = [
         { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
-        { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
+        { name: 'href', nameRaw: 'href', value: styleHref, quoted: '"', boolean: false },
       ];
       // HTML5 §4.2.4 / §4.2.6: preserve stylesheet activation & media semantics
       // (`media`, `title`, `disabled`, `blocking`) when converting <style> → <link>.
@@ -215068,6 +215148,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   const handlersSlot = peekName(baseName, '.handlers.js');
   const handlersRel = handlersSlot.rel;
   const handlersFull = handlersSlot.full;
+  const handlersHref = assetHrefOf(handlersSlot);
 
   // Pre-scan existing `id` and `data-handler` values outside <template> so
   // generated selectors never collide with duplicate IDs or pre-existing attributes.
@@ -215106,10 +215187,19 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   // shadowing global `el` in generated IIFE scopes.
   const knownIdents = new Set(reservedIdents || []);
   for (const sc of extractedScripts) {
-    try {
-      const parsed = AST.analyzeScopes(parse(sc.content, sc.name));
-      for (const n of parsed.allNames) knownIdents.add(n);
-    } catch (_) {
+    const cached = typeof parseFileOnce === 'function' ? parseFileOnce(sc.content, sc.name) : null;
+    if (cached && cached.scopes) {
+      for (const n of cached.scopes.allNames) knownIdents.add(n);
+    } else if (cached === null) {
+      try {
+        const parsed = AST.analyzeScopes(parse(sc.content, sc.name));
+        for (const n of parsed.allNames) knownIdents.add(n);
+      } catch (_) {
+        const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+        let m;
+        while ((m = idRe.exec(sc.content)) !== null) knownIdents.add(m[0]);
+      }
+    } else {
       const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
       let m;
       while ((m = idRe.exec(sc.content)) !== null) knownIdents.add(m[0]);
@@ -215520,7 +215610,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     if (usedPaths) usedPaths.add(handlersFull);
     const handlerTokens = [
       { type: 'start', tagName: 'script', tagRaw: 'script',
-        attrs: [{ name: 'src', nameRaw: 'src', value: handlersRel, quoted: '"', boolean: false }] },
+        attrs: [{ name: 'src', nameRaw: 'src', value: handlersHref, quoted: '"', boolean: false }] },
       { type: 'end', tagName: 'script', tagRaw: 'script' },
       { type: 'text', value: '\n' },
     ];
@@ -215566,6 +215656,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     const earlySlot = peekName(baseName, '.handlers.early.js');
     if (usedPaths) usedPaths.add(earlySlot.full);
     const earlyRel = earlySlot.rel;
+    const earlyHref = assetHrefOf(earlySlot);
     early = { name: earlySlot.full, relName: earlyRel, content: EARLY_RECORDER_SOURCE };
     const firstIdx = tokens.indexOf(firstResourceHandlerElem);
     let at = firstIdx >= 0 ? firstIdx : 0;
@@ -215587,8 +215678,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     }
     tokens.splice(at, 0,
       { type: 'start', tagName: 'script', tagRaw: 'script',
-        attrs: [{ name: 'src', nameRaw: 'src', value: earlyRel, quoted: '"', boolean: false }] },
+        attrs: [{ name: 'src', nameRaw: 'src', value: earlyHref, quoted: '"', boolean: false }] },
       { type: 'end', tagName: 'script', tagRaw: 'script' });
+  }
+
+  if (baseHrefMode === 'external' && baseHrefTok &&
+      (extractedScripts.length > 0 || extractedStyles.length > 0 || jsLines.length > 0 || early)) {
+    report('unconverted', 'base-href-external', baseHrefTok,
+      'external <base href> overrides relative URLs of extracted scripts/styles');
   }
 
   return {
@@ -215608,6 +215705,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     diagnostics,
     pageIds,
     tokens,
+    baseHrefMode,
+    baseHrefDir,
   };
 }
 
@@ -215898,22 +215997,31 @@ function emitAdoptedStyleSheetCall(cssExpr, parentExpr, fc) {
     t + '.adoptedStyleSheets=' + t + '.adoptedStyleSheets.concat([' + ss + ']);})();';
 }
 
-// emitStyleSetAttrReplacement(recv, valExpr, concreteVal) — rewrite
+// emitStyleSetAttrReplacement(recv, valExpr, concreteVal, elVar, fc) — rewrite
 // `recv.setAttribute("style", val)` to CSP-safe CSSOM calls (`style.setProperty`
-// for concrete declarations, `style.cssText` for dynamic values), avoiding
-// `style-src-attr` violations under strict `style-src 'self'`.
-function emitStyleSetAttrReplacement(recv, valExpr, concreteVal, elVar) {
+// for concrete declarations, `__jsaStyle(recv, val, 1)` for dynamic values),
+// avoiding `style-src-attr` violations and raw `style.cssText` assignments.
+function emitStyleSetAttrReplacement(recv, valExpr, concreteVal, elVar, fc) {
   const e = elVar || '__e';
   if (typeof concreteVal === 'string') {
     const decls = parseStyleDecls(concreteVal);
-    const stmts = [e + '.style.cssText=""'];
+    const stmts = [e + '.removeAttribute("style")'];
     for (const d of decls) {
       stmts.push(e + '.style.setProperty(' + JSON.stringify(d.prop) + ',' +
         JSON.stringify(d.value) + (d.important ? ',"important"' : '') + ')');
     }
     return '((' + e + ')=>{' + stmts.join(';') + '})(' + recv + ')';
   }
-  return '((' + e + ')=>{' + e + '.style.cssText=String(' + valExpr + ')})(' + recv + ')';
+  if (fc) {
+    return fc.helper('style') + '(' + recv + ',' + valExpr + ',1)';
+  }
+  return '((' + e + ')=>{' + e + '.removeAttribute("style");' +
+    'String(' + valExpr + ').split(";").forEach(function(__d){' +
+    'var __i=__d.indexOf(":");if(__i<0)return;' +
+    'var __k=__d.slice(0,__i).trim(),__v=__d.slice(__i+1).trim();' +
+    'var __m=/!\\s*important\\s*$/i.test(__v);if(__m)__v=__v.replace(/!\\s*important\\s*$/i,"").trim();' +
+    'if(__k)' + e + '.style.setProperty(__k.slice(0,2)==="--"?__k:__k.toLowerCase(),__v,__m?"important":"");' +
+    '})})(' + recv + ')';
 }
 
 
@@ -217260,6 +217368,68 @@ function isUnconditionalDeclBefore(binding, useNode) {
   return false;
 }
 
+function isSimplePureNode(node) {
+  let cur = node;
+  while (cur) {
+    if (cur.type === 'Identifier' || cur.type === 'Literal' || cur.type === 'ThisExpression') return true;
+    if (cur.type === 'MemberExpression' && !cur.computed && !cur.optional) {
+      cur = cur.object;
+      continue;
+    }
+    if (cur.type === 'CallExpression' && !cur.optional &&
+        cur.callee && cur.callee.type === 'MemberExpression' &&
+        !cur.callee.computed && !cur.callee.optional &&
+        cur.callee.object && cur.callee.object.type === 'Identifier' && cur.callee.object.name === 'document' &&
+        cur.callee.property && cur.callee.property.type === 'Identifier' &&
+        (cur.callee.property.name === 'getElementById' || cur.callee.property.name === 'querySelector') &&
+        Array.isArray(cur.arguments) && cur.arguments.length === 1 &&
+        cur.arguments[0] && cur.arguments[0].type === 'Literal' && typeof cur.arguments[0].value === 'string') {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isImmediatelyPrecedingDecl(fc, binding, useNode) {
+  if (!fc || !fc.scopes || !binding || !binding.declarator || !binding.scope || !binding.scope.node || !useNode) {
+    return false;
+  }
+  const sn = binding.scope.node;
+  const body = (sn.type === 'Program' || sn.type === 'BlockStatement')
+    ? sn.body
+    : (sn.body && sn.body.type === 'BlockStatement' ? sn.body.body : null);
+  if (!Array.isArray(body) || body.length < 2) return false;
+  let declIdx = -1;
+  for (let i = 0; i < body.length; i++) {
+    const st = body[i];
+    if (!st || st.type !== 'VariableDeclaration') continue;
+    const decls = st.declarations || [];
+    if (decls.length > 0 && decls[decls.length - 1] === binding.declarator) {
+      declIdx = i;
+      break;
+    }
+  }
+  if (declIdx < 0 || declIdx + 1 >= body.length) return false;
+  const nextStmt = body[declIdx + 1];
+  if (!nextStmt || nextStmt.type !== 'ExpressionStatement' || !nextStmt.expression) return false;
+  if (useNode.start < nextStmt.start || useNode.end > nextStmt.end) return false;
+  const expr = nextStmt.expression;
+  if (expr.type === 'AssignmentExpression') {
+    return isSimplePureNode(expr.left);
+  }
+  if (expr.type === 'CallExpression' && !expr.optional && isSimplePureNode(expr.callee)) {
+    const args = expr.arguments || [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!a) continue;
+      if (useNode.start >= a.start && useNode.end <= a.end) return true;
+      if (!isSimplePureNode(a)) return false;
+    }
+  }
+  return false;
+}
+
 const ATTR_FRAGMENT_LIT_RE = /[A-Za-z_:-]\s*=\s*["']/;
 
 function canInlineHtmlTemplateBinding(fc, binding, useNode) {
@@ -217382,6 +217552,33 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
           n.property && n.property.type === 'Identifier' &&
           LOCATION_READONLY_PROPS.has(n.property.name)) {
         continue;
+      }
+      // Allow non-computed, non-optional property chains rooted at a
+      // single-assignment local/param or `this` (e.g. `item.title`, `user.profile.name`)
+      // when `binding` is declared in the statement immediately preceding
+      // `useNode` with no intervening statements that could mutate the object.
+      if (isImmediatelyPrecedingDecl(fc, binding, useNode)) {
+        let cur = n;
+        let chainOk = true;
+        while (cur && cur.type === 'MemberExpression') {
+          if (cur.computed || cur.optional || !cur.property || cur.property.type !== 'Identifier') {
+            chainOk = false;
+            break;
+          }
+          cur = cur.object;
+        }
+        if (chainOk && cur) {
+          if (cur.type === 'ThisExpression') {
+            continue;
+          }
+          if (cur.type === 'Identifier') {
+            const rb = fc.scopes.resolve(cur);
+            if (rb && AST.isSingleAssignment(rb) &&
+                (rb.kind === 'param' || isUnconditionalDeclBefore(rb, binding.declarator))) {
+              continue;
+            }
+          }
+        }
       }
       return false;
     }
@@ -217956,10 +218153,11 @@ function buildTemplateCore(fc, parts, K) {
   const rootNs = K.chain && K.chain.length ? (K.chain[K.chain.length - 1].ns || null) : null;
   const plan = [];
   let bad = null;
-  const work = [{ kids: parsed.root.children || [], out: plan, ns: rootNs, raw: null }];
+  const work = [{ kids: parsed.root.children || [], idx: 0, out: plan, ns: rootNs, raw: null }];
   while (work.length > 0 && !bad) {
     const fr = work.pop();
-    for (const child of fr.kids) {
+    while (fr.idx < fr.kids.length) {
+      const child = fr.kids[fr.idx++];
       if (!child) continue;
       if (child.type === 'text') {
         if (child.value === '') continue;
@@ -218072,10 +218270,12 @@ function buildTemplateCore(fc, parts, K) {
       fr.out.push(el);
       if (!ns && RAW_TEXT_TAGS.has(child.tag)) el.raw = child.tag;
       else if (ns && (child.tag === 'script' || child.tag === 'style')) el.raw = child.tag;
-      // Depth-first, document order: finish this element before its siblings.
-      const restIdx = fr.kids.indexOf(child) + 1;
-      work.push({ kids: fr.kids.slice(restIdx), out: fr.out, ns: fr.ns, raw: fr.raw });
-      work.push({ kids: child.children || [], out: el.kids, ns: childNsFor(child.tag, ns), raw: el.raw });
+      // Depth-first, document order: finish this element before its remaining siblings.
+      if (fr.idx < fr.kids.length) work.push(fr);
+      const childKids = child.children || [];
+      if (childKids.length > 0) {
+        work.push({ kids: childKids, idx: 0, out: el.kids, ns: childNsFor(child.tag, ns), raw: el.raw });
+      }
       break;
     }
   }
@@ -219782,15 +219982,42 @@ function convertSinkSite(fc, site, state) {
         blocksAll: true,
       };
     }
-    if (isStyleReceiver(site, recvInfo) && tainted) {
-      fc.diag('blocked', 'untrusted-style', node, 'untrusted ' + sinkName + ' on <style> element blocked', { sink: sinkName });
-      return {
-        start: node.start,
-        end: node.end,
-        replacement: '/* [blocked: untrusted style ' + sinkName + '] */ void 0',
-        site: true,
-        blocksAll: true,
-      };
+    if (isStyleReceiver(site, recvInfo)) {
+      if (tainted) {
+        fc.diag('blocked', 'untrusted-style', node, 'untrusted ' + sinkName + ' on <style> element blocked', { sink: sinkName });
+        return {
+          start: node.start,
+          end: node.end,
+          replacement: '/* [blocked: untrusted style ' + sinkName + '] */ void 0',
+          site: true,
+          blocksAll: true,
+        };
+      }
+      if (site.kind !== 'outerHTML' && site.op !== '+=' &&
+          site.htmlNodes && site.htmlNodes.length === 1 && site.recvNode &&
+          (site.kind !== 'insertAdjacentHTML' || site.position === 'afterbegin' || site.position === 'beforeend') &&
+          !AST.usesFunctionContext(site.wholeExpr || node).await &&
+          !AST.usesFunctionContext(site.wholeExpr || node).yield) {
+        const valExpr = fc.text(site.htmlNodes[0]);
+        const recvExpr = fc.text(site.recvNode);
+        let rep;
+        if (needsValue) {
+          const v = fc.fixed('__v');
+          const adopt = emitAdoptedStyleSheetCall('String(' + v + ')', recvExpr, fc);
+          rep = '(()=>{var ' + v + '=' + valExpr + ';' + adopt + 'return ' + v + ';})()';
+        } else {
+          rep = emitAdoptedStyleSheetCall('String(' + valExpr + ')', recvExpr, fc).replace(/;$/, '');
+        }
+        fc.diag('converted', 'style-sheet', node,
+          sinkName + ' on <style> element converted to adoptedStyleSheets',
+          { sink: sinkName, how: 'adopted-stylesheet' });
+        return {
+          start: node.start,
+          end: node.end,
+          replacement: rep,
+          site: true,
+        };
+      }
     }
   }
 
@@ -221083,9 +221310,13 @@ const RUNTIME_HELPERS = {
       'return c==="&"?"&amp;":c==="<"?"&lt;":c===">"?"&gt;":c===\'"\'?"&quot;":"&#39;"})}',
   },
   // Apply a declaration list through the CSSOM (no inline style attribute).
+  // When `r` is truthy (e.g. setAttribute("style", v)), clear existing inline
+  // properties first via removeAttribute/removeProperty instead of cssText.
   style: {
     base: '__jsaStyle',
-    code: 'function %NAME%(e,s){s=String(s);var p=[],c="",q="",d=0,i,h,k,v,m;' +
+    code: 'function %NAME%(e,s,r){if(!e||!e.style)return;' +
+      'if(r){if(e.removeAttribute)e.removeAttribute("style");else while(e.style.length)e.style.removeProperty(e.style[0])}' +
+      's=String(s);var p=[],c="",q="",d=0,i,h,k,v,m;' +
       'for(i=0;i<s.length;i++){h=s[i];' +
       'if(q){c+=h;if(h==="\\\\"&&i+1<s.length)c+=s[++i];else if(h===q)q="";continue}' +
       'if(h==="/"&&s[i+1]==="*"){i+=2;while(i<s.length&&!(s[i]==="*"&&s[i+1]==="/"))i++;if(i<s.length)i++;c+=" ";continue}' +
@@ -222409,7 +222640,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
                   sliceSynExpr(fc, synSet.receiver, sliceFn),
                   sliceSynExpr(fc, synSet.args[valIdx], sliceFn),
                   concreteStyle,
-                  E_VAR
+                  E_VAR,
+                  fc
                 );
                 handledSinkSpans.add(spanKey);
                 fc.diag('converted', 'style-attribute', span,
@@ -222592,7 +222824,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           sliceSynExpr(fc, syn.receiver, sliceFn),
           sliceSynExpr(fc, syn.args[sc.valIdx], sliceFn),
           concreteStyle,
-          E_VAR
+          E_VAR,
+          fc
         );
         handledSinkSpans.add(key);
         fc.diag('converted', 'style-attribute', span,
@@ -223029,6 +223262,13 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
     if (lit !== null && !/[<&]/.test(lit)) continue;
     const traced = callBySpan[node.start + ':' + node.end] || null;
+    if (traced && traced.resolved && traced.resolved.isUserClosure && !traced.resolved.effect) {
+      // Every resolved callee at this call site is an analyzed in-project user
+      // closure (not an opaque external library like jQuery). Any real DOM sink
+      // inside that closure is already converted at its sink site; non-DOM
+      // methods (e.g. a parser's `this.tokenizer.html(src)`) are not HTML sinks.
+      continue;
+    }
     if (traced && traced.args && traced.args.length >= 1) {
       const arg0 = traced.args[0];
       const strs = V.concreteStrings(arg0);

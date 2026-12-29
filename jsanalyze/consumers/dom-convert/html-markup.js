@@ -134,7 +134,7 @@ function resolveRelativePath(baseDir, ref) {
 // Escapes all interpolated identifiers/properties so generated handler JS
 // is immune to string-breakout code injection, and scopes generated output
 // filenames to `pagePath`'s directory to avoid subdirectory collisions.
-function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, preTokens) {
+function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, preTokens, parseFileOnce) {
   const pageDir = dirOf(pagePath || 'page.html');
   const baseName = baseNameOf(pagePath || 'page.html');
 
@@ -158,6 +158,35 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   };
 
   const tokens = Array.isArray(preTokens) ? preTokens : html.tokenize(htmlContent);
+  // HTML5 §4.2.3: the first live `<base href="...">` outside `<template>` and
+  // foreign namespaces sets the document base URL for all relative URLs.
+  let baseHrefMode = 'none'; // 'none' | 'same-origin' | 'external'
+  let baseHrefTok = null;
+  let baseHrefDir = pageDir;
+  for (let bi = 0; bi < tokens.length; bi++) {
+    const bt = tokens[bi];
+    if (!bt || (bt.type !== 'start' && bt.type !== 'self')) continue;
+    if (bt.inert || bt.ignored || bt.ns || bt.tagName !== 'base') continue;
+    const hrefAttr = Array.isArray(bt.attrs) ? bt.attrs.find(a => a && a.name === 'href') : null;
+    if (!hrefAttr || hrefAttr.value == null) continue;
+    const rawBase = String(hrefAttr.value).trim();
+    if (!rawBase) break;
+    baseHrefTok = bt;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(rawBase) || rawBase.startsWith('//')) {
+      if (/^(?:https?:|\/\/)/i.test(rawBase)) baseHrefMode = 'external';
+    } else {
+      const cleanedBase = rawBase.replace(/[?#].*$/, '').replace(/\\/g, '/');
+      const slash = cleanedBase.lastIndexOf('/');
+      const dirPart = slash >= 0 ? cleanedBase.slice(0, slash + 1) : '';
+      const resolvedBaseDir = dirPart ? (resolveRelativePath(pageDir, dirPart) || '') : pageDir.replace(/\/$/, '');
+      const normBaseDir = resolvedBaseDir ? (resolvedBaseDir.endsWith('/') ? resolvedBaseDir : resolvedBaseDir + '/') : '';
+      baseHrefDir = normBaseDir;
+      if (normBaseDir !== pageDir) baseHrefMode = 'same-origin';
+    }
+    break;
+  }
+  const assetHrefOf = (slot) => (baseHrefMode === 'same-origin' ? ('/' + slot.full) : slot.rel);
+
   const pageIds = collectPageElementsFromTokens(tokens, Object.create(null));
   const diagnostics = [];
   let lineStarts = null;
@@ -341,10 +370,11 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
           bodyLen: body.length,
         };
       }
+      const scriptHref = assetHrefOf(alloc);
       extractedScripts.push({ name: alloc.full, relName: alloc.rel, content: body, origin });
-      report('converted', 'inline-script', tok, 'inline <script> moved to ' + alloc.rel, { file: alloc.full });
+      report('converted', 'inline-script', tok, 'inline <script> moved to ' + scriptHref, { file: alloc.full });
       const refAttr = inSvg ? 'href' : 'src';
-      tok.attrs.push({ name: refAttr, nameRaw: refAttr, value: alloc.rel, quoted: '"', boolean: false });
+      tok.attrs.push({ name: refAttr, nameRaw: refAttr, value: scriptHref, quoted: '"', boolean: false });
       for (let k = ti + 1; k < closeIdx; k++) {
         tokens[k] = { type: 'text', value: '', start: 0, end: 0 };
       }
@@ -378,11 +408,12 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
         continue;
       }
       const alloc = allocName(baseName, '.css', styleCounter);
+      const styleHref = assetHrefOf(alloc);
       extractedStyles.push({ name: alloc.full, relName: alloc.rel, content: body });
-      report('converted', 'inline-style', tok, 'inline <style> moved to ' + alloc.rel, { file: alloc.full });
+      report('converted', 'inline-style', tok, 'inline <style> moved to ' + styleHref, { file: alloc.full });
       const linkAttrs = [
         { name: 'rel', nameRaw: 'rel', value: 'stylesheet', quoted: '"', boolean: false },
-        { name: 'href', nameRaw: 'href', value: alloc.rel, quoted: '"', boolean: false },
+        { name: 'href', nameRaw: 'href', value: styleHref, quoted: '"', boolean: false },
       ];
       // HTML5 §4.2.4 / §4.2.6: preserve stylesheet activation & media semantics
       // (`media`, `title`, `disabled`, `blocking`) when converting <style> → <link>.
@@ -420,6 +451,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   const handlersSlot = peekName(baseName, '.handlers.js');
   const handlersRel = handlersSlot.rel;
   const handlersFull = handlersSlot.full;
+  const handlersHref = assetHrefOf(handlersSlot);
 
   // Pre-scan existing `id` and `data-handler` values outside <template> so
   // generated selectors never collide with duplicate IDs or pre-existing attributes.
@@ -458,10 +490,19 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
   // shadowing global `el` in generated IIFE scopes.
   const knownIdents = new Set(reservedIdents || []);
   for (const sc of extractedScripts) {
-    try {
-      const parsed = AST.analyzeScopes(parse(sc.content, sc.name));
-      for (const n of parsed.allNames) knownIdents.add(n);
-    } catch (_) {
+    const cached = typeof parseFileOnce === 'function' ? parseFileOnce(sc.content, sc.name) : null;
+    if (cached && cached.scopes) {
+      for (const n of cached.scopes.allNames) knownIdents.add(n);
+    } else if (cached === null) {
+      try {
+        const parsed = AST.analyzeScopes(parse(sc.content, sc.name));
+        for (const n of parsed.allNames) knownIdents.add(n);
+      } catch (_) {
+        const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+        let m;
+        while ((m = idRe.exec(sc.content)) !== null) knownIdents.add(m[0]);
+      }
+    } else {
       const idRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
       let m;
       while ((m = idRe.exec(sc.content)) !== null) knownIdents.add(m[0]);
@@ -872,7 +913,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     if (usedPaths) usedPaths.add(handlersFull);
     const handlerTokens = [
       { type: 'start', tagName: 'script', tagRaw: 'script',
-        attrs: [{ name: 'src', nameRaw: 'src', value: handlersRel, quoted: '"', boolean: false }] },
+        attrs: [{ name: 'src', nameRaw: 'src', value: handlersHref, quoted: '"', boolean: false }] },
       { type: 'end', tagName: 'script', tagRaw: 'script' },
       { type: 'text', value: '\n' },
     ];
@@ -918,6 +959,7 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     const earlySlot = peekName(baseName, '.handlers.early.js');
     if (usedPaths) usedPaths.add(earlySlot.full);
     const earlyRel = earlySlot.rel;
+    const earlyHref = assetHrefOf(earlySlot);
     early = { name: earlySlot.full, relName: earlyRel, content: EARLY_RECORDER_SOURCE };
     const firstIdx = tokens.indexOf(firstResourceHandlerElem);
     let at = firstIdx >= 0 ? firstIdx : 0;
@@ -939,8 +981,14 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     }
     tokens.splice(at, 0,
       { type: 'start', tagName: 'script', tagRaw: 'script',
-        attrs: [{ name: 'src', nameRaw: 'src', value: earlyRel, quoted: '"', boolean: false }] },
+        attrs: [{ name: 'src', nameRaw: 'src', value: earlyHref, quoted: '"', boolean: false }] },
       { type: 'end', tagName: 'script', tagRaw: 'script' });
+  }
+
+  if (baseHrefMode === 'external' && baseHrefTok &&
+      (extractedScripts.length > 0 || extractedStyles.length > 0 || jsLines.length > 0 || early)) {
+    report('unconverted', 'base-href-external', baseHrefTok,
+      'external <base href> overrides relative URLs of extracted scripts/styles');
   }
 
   return {
@@ -960,6 +1008,8 @@ function convertHtmlMarkup(htmlContent, pagePath, reservedIdents, usedPaths, pre
     diagnostics,
     pageIds,
     tokens,
+    baseHrefMode,
+    baseHrefDir,
   };
 }
 

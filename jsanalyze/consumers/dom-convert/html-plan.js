@@ -119,22 +119,31 @@ function emitAdoptedStyleSheetCall(cssExpr, parentExpr, fc) {
     t + '.adoptedStyleSheets=' + t + '.adoptedStyleSheets.concat([' + ss + ']);})();';
 }
 
-// emitStyleSetAttrReplacement(recv, valExpr, concreteVal) — rewrite
+// emitStyleSetAttrReplacement(recv, valExpr, concreteVal, elVar, fc) — rewrite
 // `recv.setAttribute("style", val)` to CSP-safe CSSOM calls (`style.setProperty`
-// for concrete declarations, `style.cssText` for dynamic values), avoiding
-// `style-src-attr` violations under strict `style-src 'self'`.
-function emitStyleSetAttrReplacement(recv, valExpr, concreteVal, elVar) {
+// for concrete declarations, `__jsaStyle(recv, val, 1)` for dynamic values),
+// avoiding `style-src-attr` violations and raw `style.cssText` assignments.
+function emitStyleSetAttrReplacement(recv, valExpr, concreteVal, elVar, fc) {
   const e = elVar || '__e';
   if (typeof concreteVal === 'string') {
     const decls = parseStyleDecls(concreteVal);
-    const stmts = [e + '.style.cssText=""'];
+    const stmts = [e + '.removeAttribute("style")'];
     for (const d of decls) {
       stmts.push(e + '.style.setProperty(' + JSON.stringify(d.prop) + ',' +
         JSON.stringify(d.value) + (d.important ? ',"important"' : '') + ')');
     }
     return '((' + e + ')=>{' + stmts.join(';') + '})(' + recv + ')';
   }
-  return '((' + e + ')=>{' + e + '.style.cssText=String(' + valExpr + ')})(' + recv + ')';
+  if (fc) {
+    return fc.helper('style') + '(' + recv + ',' + valExpr + ',1)';
+  }
+  return '((' + e + ')=>{' + e + '.removeAttribute("style");' +
+    'String(' + valExpr + ').split(";").forEach(function(__d){' +
+    'var __i=__d.indexOf(":");if(__i<0)return;' +
+    'var __k=__d.slice(0,__i).trim(),__v=__d.slice(__i+1).trim();' +
+    'var __m=/!\\s*important\\s*$/i.test(__v);if(__m)__v=__v.replace(/!\\s*important\\s*$/i,"").trim();' +
+    'if(__k)' + e + '.style.setProperty(__k.slice(0,2)==="--"?__k:__k.toLowerCase(),__v,__m?"important":"");' +
+    '})})(' + recv + ')';
 }
 
 
@@ -1481,6 +1490,68 @@ function isUnconditionalDeclBefore(binding, useNode) {
   return false;
 }
 
+function isSimplePureNode(node) {
+  let cur = node;
+  while (cur) {
+    if (cur.type === 'Identifier' || cur.type === 'Literal' || cur.type === 'ThisExpression') return true;
+    if (cur.type === 'MemberExpression' && !cur.computed && !cur.optional) {
+      cur = cur.object;
+      continue;
+    }
+    if (cur.type === 'CallExpression' && !cur.optional &&
+        cur.callee && cur.callee.type === 'MemberExpression' &&
+        !cur.callee.computed && !cur.callee.optional &&
+        cur.callee.object && cur.callee.object.type === 'Identifier' && cur.callee.object.name === 'document' &&
+        cur.callee.property && cur.callee.property.type === 'Identifier' &&
+        (cur.callee.property.name === 'getElementById' || cur.callee.property.name === 'querySelector') &&
+        Array.isArray(cur.arguments) && cur.arguments.length === 1 &&
+        cur.arguments[0] && cur.arguments[0].type === 'Literal' && typeof cur.arguments[0].value === 'string') {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isImmediatelyPrecedingDecl(fc, binding, useNode) {
+  if (!fc || !fc.scopes || !binding || !binding.declarator || !binding.scope || !binding.scope.node || !useNode) {
+    return false;
+  }
+  const sn = binding.scope.node;
+  const body = (sn.type === 'Program' || sn.type === 'BlockStatement')
+    ? sn.body
+    : (sn.body && sn.body.type === 'BlockStatement' ? sn.body.body : null);
+  if (!Array.isArray(body) || body.length < 2) return false;
+  let declIdx = -1;
+  for (let i = 0; i < body.length; i++) {
+    const st = body[i];
+    if (!st || st.type !== 'VariableDeclaration') continue;
+    const decls = st.declarations || [];
+    if (decls.length > 0 && decls[decls.length - 1] === binding.declarator) {
+      declIdx = i;
+      break;
+    }
+  }
+  if (declIdx < 0 || declIdx + 1 >= body.length) return false;
+  const nextStmt = body[declIdx + 1];
+  if (!nextStmt || nextStmt.type !== 'ExpressionStatement' || !nextStmt.expression) return false;
+  if (useNode.start < nextStmt.start || useNode.end > nextStmt.end) return false;
+  const expr = nextStmt.expression;
+  if (expr.type === 'AssignmentExpression') {
+    return isSimplePureNode(expr.left);
+  }
+  if (expr.type === 'CallExpression' && !expr.optional && isSimplePureNode(expr.callee)) {
+    const args = expr.arguments || [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!a) continue;
+      if (useNode.start >= a.start && useNode.end <= a.end) return true;
+      if (!isSimplePureNode(a)) return false;
+    }
+  }
+  return false;
+}
+
 const ATTR_FRAGMENT_LIT_RE = /[A-Za-z_:-]\s*=\s*["']/;
 
 function canInlineHtmlTemplateBinding(fc, binding, useNode) {
@@ -1603,6 +1674,33 @@ function canInlineHtmlTemplateBinding(fc, binding, useNode) {
           n.property && n.property.type === 'Identifier' &&
           LOCATION_READONLY_PROPS.has(n.property.name)) {
         continue;
+      }
+      // Allow non-computed, non-optional property chains rooted at a
+      // single-assignment local/param or `this` (e.g. `item.title`, `user.profile.name`)
+      // when `binding` is declared in the statement immediately preceding
+      // `useNode` with no intervening statements that could mutate the object.
+      if (isImmediatelyPrecedingDecl(fc, binding, useNode)) {
+        let cur = n;
+        let chainOk = true;
+        while (cur && cur.type === 'MemberExpression') {
+          if (cur.computed || cur.optional || !cur.property || cur.property.type !== 'Identifier') {
+            chainOk = false;
+            break;
+          }
+          cur = cur.object;
+        }
+        if (chainOk && cur) {
+          if (cur.type === 'ThisExpression') {
+            continue;
+          }
+          if (cur.type === 'Identifier') {
+            const rb = fc.scopes.resolve(cur);
+            if (rb && AST.isSingleAssignment(rb) &&
+                (rb.kind === 'param' || isUnconditionalDeclBefore(rb, binding.declarator))) {
+              continue;
+            }
+          }
+        }
       }
       return false;
     }
@@ -2177,10 +2275,11 @@ function buildTemplateCore(fc, parts, K) {
   const rootNs = K.chain && K.chain.length ? (K.chain[K.chain.length - 1].ns || null) : null;
   const plan = [];
   let bad = null;
-  const work = [{ kids: parsed.root.children || [], out: plan, ns: rootNs, raw: null }];
+  const work = [{ kids: parsed.root.children || [], idx: 0, out: plan, ns: rootNs, raw: null }];
   while (work.length > 0 && !bad) {
     const fr = work.pop();
-    for (const child of fr.kids) {
+    while (fr.idx < fr.kids.length) {
+      const child = fr.kids[fr.idx++];
       if (!child) continue;
       if (child.type === 'text') {
         if (child.value === '') continue;
@@ -2293,10 +2392,12 @@ function buildTemplateCore(fc, parts, K) {
       fr.out.push(el);
       if (!ns && RAW_TEXT_TAGS.has(child.tag)) el.raw = child.tag;
       else if (ns && (child.tag === 'script' || child.tag === 'style')) el.raw = child.tag;
-      // Depth-first, document order: finish this element before its siblings.
-      const restIdx = fr.kids.indexOf(child) + 1;
-      work.push({ kids: fr.kids.slice(restIdx), out: fr.out, ns: fr.ns, raw: fr.raw });
-      work.push({ kids: child.children || [], out: el.kids, ns: childNsFor(child.tag, ns), raw: el.raw });
+      // Depth-first, document order: finish this element before its remaining siblings.
+      if (fr.idx < fr.kids.length) work.push(fr);
+      const childKids = child.children || [];
+      if (childKids.length > 0) {
+        work.push({ kids: childKids, idx: 0, out: el.kids, ns: childNsFor(child.tag, ns), raw: el.raw });
+      }
       break;
     }
   }

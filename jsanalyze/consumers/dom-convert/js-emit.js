@@ -1065,15 +1065,42 @@ function convertSinkSite(fc, site, state) {
         blocksAll: true,
       };
     }
-    if (isStyleReceiver(site, recvInfo) && tainted) {
-      fc.diag('blocked', 'untrusted-style', node, 'untrusted ' + sinkName + ' on <style> element blocked', { sink: sinkName });
-      return {
-        start: node.start,
-        end: node.end,
-        replacement: '/* [blocked: untrusted style ' + sinkName + '] */ void 0',
-        site: true,
-        blocksAll: true,
-      };
+    if (isStyleReceiver(site, recvInfo)) {
+      if (tainted) {
+        fc.diag('blocked', 'untrusted-style', node, 'untrusted ' + sinkName + ' on <style> element blocked', { sink: sinkName });
+        return {
+          start: node.start,
+          end: node.end,
+          replacement: '/* [blocked: untrusted style ' + sinkName + '] */ void 0',
+          site: true,
+          blocksAll: true,
+        };
+      }
+      if (site.kind !== 'outerHTML' && site.op !== '+=' &&
+          site.htmlNodes && site.htmlNodes.length === 1 && site.recvNode &&
+          (site.kind !== 'insertAdjacentHTML' || site.position === 'afterbegin' || site.position === 'beforeend') &&
+          !AST.usesFunctionContext(site.wholeExpr || node).await &&
+          !AST.usesFunctionContext(site.wholeExpr || node).yield) {
+        const valExpr = fc.text(site.htmlNodes[0]);
+        const recvExpr = fc.text(site.recvNode);
+        let rep;
+        if (needsValue) {
+          const v = fc.fixed('__v');
+          const adopt = emitAdoptedStyleSheetCall('String(' + v + ')', recvExpr, fc);
+          rep = '(()=>{var ' + v + '=' + valExpr + ';' + adopt + 'return ' + v + ';})()';
+        } else {
+          rep = emitAdoptedStyleSheetCall('String(' + valExpr + ')', recvExpr, fc).replace(/;$/, '');
+        }
+        fc.diag('converted', 'style-sheet', node,
+          sinkName + ' on <style> element converted to adoptedStyleSheets',
+          { sink: sinkName, how: 'adopted-stylesheet' });
+        return {
+          start: node.start,
+          end: node.end,
+          replacement: rep,
+          site: true,
+        };
+      }
     }
   }
 

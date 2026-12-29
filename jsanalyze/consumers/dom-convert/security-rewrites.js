@@ -1110,7 +1110,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
                   sliceSynExpr(fc, synSet.receiver, sliceFn),
                   sliceSynExpr(fc, synSet.args[valIdx], sliceFn),
                   concreteStyle,
-                  E_VAR
+                  E_VAR,
+                  fc
                 );
                 handledSinkSpans.add(spanKey);
                 fc.diag('converted', 'style-attribute', span,
@@ -1293,7 +1294,8 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
           sliceSynExpr(fc, syn.receiver, sliceFn),
           sliceSynExpr(fc, syn.args[sc.valIdx], sliceFn),
           concreteStyle,
-          E_VAR
+          E_VAR,
+          fc
         );
         handledSinkSpans.add(key);
         fc.diag('converted', 'style-attribute', span,
@@ -1730,6 +1732,13 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
     const lit = HtmlTemplates.isPureStringLiteral(node.arguments[0]);
     if (lit !== null && !/[<&]/.test(lit)) continue;
     const traced = callBySpan[node.start + ':' + node.end] || null;
+    if (traced && traced.resolved && traced.resolved.isUserClosure && !traced.resolved.effect) {
+      // Every resolved callee at this call site is an analyzed in-project user
+      // closure (not an opaque external library like jQuery). Any real DOM sink
+      // inside that closure is already converted at its sink site; non-DOM
+      // methods (e.g. a parser's `this.tokenizer.html(src)`) are not HTML sinks.
+      continue;
+    }
     if (traced && traced.args && traced.args.length >= 1) {
       const arg0 = traced.args[0];
       const strs = V.concreteStrings(arg0);

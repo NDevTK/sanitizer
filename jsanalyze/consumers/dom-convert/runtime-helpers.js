@@ -380,9 +380,13 @@ const RUNTIME_HELPERS = {
       'return c==="&"?"&amp;":c==="<"?"&lt;":c===">"?"&gt;":c===\'"\'?"&quot;":"&#39;"})}',
   },
   // Apply a declaration list through the CSSOM (no inline style attribute).
+  // When `r` is truthy (e.g. setAttribute("style", v)), clear existing inline
+  // properties first via removeAttribute/removeProperty instead of cssText.
   style: {
     base: '__jsaStyle',
-    code: 'function %NAME%(e,s){s=String(s);var p=[],c="",q="",d=0,i,h,k,v,m;' +
+    code: 'function %NAME%(e,s,r){if(!e||!e.style)return;' +
+      'if(r){if(e.removeAttribute)e.removeAttribute("style");else while(e.style.length)e.style.removeProperty(e.style[0])}' +
+      's=String(s);var p=[],c="",q="",d=0,i,h,k,v,m;' +
       'for(i=0;i<s.length;i++){h=s[i];' +
       'if(q){c+=h;if(h==="\\\\"&&i+1<s.length)c+=s[++i];else if(h===q)q="";continue}' +
       'if(h==="/"&&s[i+1]==="*"){i+=2;while(i<s.length&&!(s[i]==="*"&&s[i+1]==="/"))i++;if(i<s.length)i++;c+=" ";continue}' +
