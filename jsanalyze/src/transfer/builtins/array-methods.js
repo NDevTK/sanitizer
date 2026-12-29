@@ -488,16 +488,36 @@ function createArrayMethods(deps, helpers) {
         // down to `k - 1`, and shrinks `length` by 1 (floored at 0). Any
         // surviving index `>= nextLo` may now be absent (`undefined`), and
         // when `!mutWeak` any index `>= nextHi` is provably removed.
-        const shifted = info.joinedElems
-          ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc))
-          : D.concrete(undefined, undefined, loc);
         const flShift = info.fields.length;
+        let oldShiftLo = 0;
         let nextShiftLo = 0;
         let nextShiftHi = Infinity;
         if (flShift && flShift.kind === D.V.INTERVAL && typeof flShift.lo === 'number') {
+          oldShiftLo = Math.max(0, flShift.lo);
           nextShiftLo = Math.max(0, flShift.lo - 1);
           nextShiftHi = (!mutWeak && typeof flShift.hi === 'number' && Number.isFinite(flShift.hi))
             ? Math.max(0, flShift.hi - 1) : flShift.hi;
+        }
+        let shifted;
+        if (hasOwn(info.fields, '0') &&
+            !D.cellMeta(cell, 'computedWrite') &&
+            !D.cellMeta(cell, 'opaqueSource') &&
+            !D.cellMeta(cell, 'widened')) {
+          const ma0 = !!(cell.maybeAbsentFields && cell.maybeAbsentFields.has('0'));
+          const cellAny = D.cellMeta(cell, 'any');
+          if (!ma0) {
+            shifted = oldShiftLo >= 1
+              ? info.fields['0']
+              : D.join(info.fields['0'], D.concrete(undefined, undefined, loc), ctx.typeDB);
+          } else if (cellAny && cellAny.kind !== D.V.BOTTOM) {
+            shifted = D.joinMany([info.fields['0'], cellAny, D.concrete(undefined, undefined, loc)], ctx.typeDB);
+          } else {
+            shifted = D.join(info.fields['0'], D.concrete(undefined, undefined, loc), ctx.typeDB);
+          }
+        } else {
+          shifted = info.joinedElems
+            ? D.join(info.joinedElems, D.concrete(undefined, undefined, loc), ctx.typeDB)
+            : D.concrete(undefined, undefined, loc);
         }
         const nfShift = Object.create(null);
         const nextShiftMA = new Set();

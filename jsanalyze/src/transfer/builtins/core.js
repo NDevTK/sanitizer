@@ -20,6 +20,7 @@ function createCoreBuiltins(deps) {
     hasOwn, mergeLabelSets, unwrapPromiseValue,
     collectReachableHeapTaint,
     coerceObjectToPrimitive, isCallableValue,
+    allocArrayFromValues, invokeCalleeValue, replaceHeapCell,
   } = deps;
 
   function isSymbolVal(v) {
@@ -171,6 +172,66 @@ function createCoreBuiltins(deps) {
         acc = acc ? D.join(acc, bv) : bv;
       }
       return { state, value: acc || D.opaque([], 'Boolean', loc) };
+    }
+    // --- 4z2. V8 Error.captureStackTrace(targetObject[, constructorOpt]) ---
+    // Defines `targetObject.stack`. When `Error.prepareStackTrace` is set to a
+    // callable function, invokes `Error.prepareStackTrace(targetObject, callSites)`
+    // with an Array of V8 `CallSite` instances; otherwise stores a `String`.
+    if (tvBuiltin === 'Error' && m === 'captureStackTrace') {
+      const target = effectiveArgs.length >= 1 ? unwrapPromiseValue(effectiveArgs[0]) : null;
+      const writeStackToTarget = (curSt, stackVal) => {
+        if (!target || target.kind === D.V.BOTTOM) return curSt;
+        const tVars = D.disjunctVariants(target).filter(v => v && v.kind === D.V.OBJECT && v.objId);
+        if (tVars.length === 0) return curSt;
+        const mutWeak = weak || tVars.length > 1;
+        let nextSt = curSt;
+        for (let ti = 0; ti < tVars.length; ti++) {
+          const objId = tVars[ti].objId;
+          const cell = D.overlayGet(nextSt.heap, objId);
+          if (!cell) continue;
+          const w = mutWeak || !!cell.isSummary;
+          const prev = cell.fields && hasOwn(cell.fields, 'stack') ? cell.fields.stack : null;
+          const written = (w && prev) ? D.join(prev, stackVal, ctx.typeDB) : stackVal;
+          nextSt = replaceHeapCell(nextSt, objId, D.cellPatchMaps(cell, { fields: { stack: written } }), w);
+        }
+        return nextSt;
+      };
+      const errCell = D.overlayGet(state.heap, 'dom:global:Error');
+      const prepVal = (errCell && errCell.fields && hasOwn(errCell.fields, 'prepareStackTrace'))
+        ? unwrapPromiseValue(errCell.fields.prepareStackTrace)
+        : null;
+      const prepVars = (prepVal && prepVal.kind !== D.V.BOTTOM) ? D.disjunctVariants(prepVal) : [];
+      const callablePreps = [];
+      let hasNonCallablePrep = prepVars.length === 0;
+      for (let pi = 0; pi < prepVars.length; pi++) {
+        const pv = prepVars[pi];
+        if (!pv || pv.kind === D.V.BOTTOM) continue;
+        if (isCallableValue(state, pv)) callablePreps.push(pv);
+        else hasNonCallablePrep = true;
+      }
+      if (callablePreps.length === 0) {
+        const nextSt = writeStackToTarget(state, D.opaque([], 'String', loc));
+        return { state: nextSt, value: D.concrete(undefined, undefined, loc) };
+      }
+      return (async () => {
+        const cs = D.opaque([], 'CallSite', loc);
+        const stkArr = allocArrayFromValues(
+          ctx, state, instr, 'stk', [cs, cs, cs, cs], null, loc,
+          { lengthVal: D.interval(1, Infinity, loc, undefined, true), anyElem: cs, denseUpToLength: true }
+        );
+        let curSt = stkArr.state;
+        let stackVal = hasNonCallablePrep ? D.opaque([], 'String', loc) : null;
+        const targetArg = target || D.concrete(undefined, undefined, loc);
+        for (let pi = 0; pi < callablePreps.length; pi++) {
+          const r = await invokeCalleeValue(ctx, curSt, instr, callablePreps[pi], tv, [targetArg, stkArr.ref], loc);
+          curSt = r.state;
+          if (r.value && r.value.kind !== D.V.BOTTOM) {
+            stackVal = stackVal ? D.join(stackVal, r.value, ctx.typeDB) : r.value;
+          }
+        }
+        curSt = writeStackToTarget(curSt, stackVal || D.opaque([], 'String', loc));
+        return { state: curSt, value: D.concrete(undefined, undefined, loc) };
+      })();
     }
     // --- 5. JSON static methods ---
     if (tvBuiltin === 'JSON') {

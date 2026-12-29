@@ -531,6 +531,29 @@ function factsFromNegatedRegexTest(parsed) {
     }
     return null;
   };
+  const boundaryCovers = (node, anchorKind) => {
+    let hasAnchor = false;
+    let hasSlash = false;
+    let hasBackslash = false;
+    const stack = [node];
+    while (stack.length > 0) {
+      const cur = unwrapGroup(stack.pop());
+      if (!cur) continue;
+      if (cur.type === 'alt' && Array.isArray(cur.alts)) {
+        for (let ai = 0; ai < cur.alts.length; ai++) stack.push(cur.alts[ai]);
+      } else if (cur.type === 'assert' && cur.kind === anchorKind) {
+        hasAnchor = true;
+      } else if (cur.type === 'char') {
+        if (cur.cp === 47) hasSlash = true;
+        else if (cur.cp === 92) hasBackslash = true;
+      } else if (cur.type === 'class' && cur.set) {
+        const eff = cur.negated ? RX.csNegate(cur.set) : cur.set;
+        if (RX.csHas(eff, 47)) hasSlash = true;
+        if (RX.csHas(eff, 92)) hasBackslash = true;
+      }
+    }
+    return hasAnchor && hasSlash && hasBackslash;
+  };
   for (let i = 0; i < alts.length; i++) {
     const alt = alts[i];
     if (!alt || alt.start || alt.end) continue;
@@ -552,6 +575,23 @@ function factsFromNegatedRegexTest(parsed) {
       const lit = exactLiteral(n);
       if (lit === '__proto__' || lit === 'constructor' || lit === 'prototype') {
         excludedTokens.add('!' + lit);
+      } else if (lit === '..') {
+        excludedTokens.add(T_PATH_ROOT_CLAMPED);
+      } else if (n.type === 'seq' && Array.isArray(n.items)) {
+        if (n.items.length === 4) {
+          const d1 = unwrapGroup(n.items[1]);
+          const d2 = unwrapGroup(n.items[2]);
+          if (d1 && d1.type === 'char' && d1.cp === 46 &&
+              d2 && d2.type === 'char' && d2.cp === 46 &&
+              boundaryCovers(n.items[0], 'start') &&
+              boundaryCovers(n.items[3], 'end')) {
+            excludedTokens.add(T_PATH_ROOT_CLAMPED);
+          }
+        } else if (n.items.length === 3 && exactLiteral(n.items[1]) === '..' &&
+            boundaryCovers(n.items[0], 'start') &&
+            boundaryCovers(n.items[2], 'end')) {
+          excludedTokens.add(T_PATH_ROOT_CLAMPED);
+        }
       }
     }
   }
@@ -1800,7 +1840,8 @@ function propagate(mode, facts) {
     // (T_PATH_REL_SAFE / T_PATH_ROOT_CLAMPED / T_PATH_SEG / T_NUM / T_SHELL_SAFE),
     // the resulting segment cannot be `..`, cannot start with `/`, and contains
     // neither `/` nor `\\`. Raw strings stay unsafe because `basename("..") === ".."`.
-    if (facts && (facts.has(T_PATH_REL_SAFE) || facts.has(T_PATH_ROOT_CLAMPED) ||
+    if (facts && (facts.has(T_PATH_REL_SAFE) ||
+        (facts.has(T_PATH_ROOT_CLAMPED) && facts.has(charToken('\\'))) ||
         facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
       return freeze(new Set([C_PATH, T_PATH_REL_SAFE, T_PATH_CANON, charToken('/'), charToken('\\')]));
     }

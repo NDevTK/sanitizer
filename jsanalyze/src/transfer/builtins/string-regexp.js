@@ -837,6 +837,45 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             }
           }
         }
+        // ECMA-262 §22.1.3.22 / §22.1.3.25: `s.slice(s0)` / `s.substring(s0)`
+        // with omitted/undefined `end` and concrete non-negative `s0` shifts
+        // `strPattern.prefix` left by `s0` and preserves `strPattern.suffix`
+        // whenever `s0 <= prefix.length - overlap(prefix, suffix)`.
+        if (a1Undef && tv.strPattern && a0 && a0.kind === D.V.CONCRETE &&
+            typeof a0.value === 'number') {
+          const pre = tv.strPattern.prefix || '';
+          const suf = tv.strPattern.suffix || '';
+          const raw0 = a0.value;
+          const s0 = Number.isNaN(raw0) ? 0 : Math.trunc(raw0);
+          const eff0 = (m === 'substring' && s0 < 0) ? 0 : s0;
+          if (Number.isFinite(eff0) && eff0 >= 0 && (pre.length > 0 || suf.length > 0)) {
+            const lim = Math.min(pre.length, suf.length);
+            let ov = 0;
+            for (let k = lim; k > 0; k--) {
+              if (pre.endsWith(suf.slice(0, k))) { ov = k; break; }
+            }
+            const nPre = eff0 < pre.length ? pre.slice(eff0) : '';
+            const nSuf = (suf.length > 0 && eff0 <= pre.length - ov) ? suf : '';
+            if (nPre || nSuf) {
+              const extraExcl = [];
+              for (let si = 0; si < SPECIAL_SL.length; si++) {
+                const sk = SPECIAL_SL[si];
+                if ((nPre && !sk.startsWith(nPre)) || (nSuf && !sk.endsWith(nSuf))) {
+                  extraExcl.push('!' + sk);
+                }
+              }
+              let sliceF = null;
+              if (tv.formula) {
+                const lenF = SMT.mkLength(tv.formula);
+                if (lenF && !lenF.incompatible) {
+                  const startF = SMT.mkConst(eff0);
+                  sliceF = SMT.mkSubstr(tv.formula, startF, SMT.mkArith('-', lenF, startF));
+                }
+              }
+              return { state, value: buildSliceOpaque({ prefix: nPre, suffix: nSuf }, extraExcl, sliceF) };
+            }
+          }
+        }
       }
       if (m === 'substr' && tv.kind === D.V.OPAQUE &&
           tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
@@ -1125,21 +1164,38 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
         const pathRelSegSet = tvPathRelSeg
           ? D.freezeSet([TF.T_PATH_REL_SAFE, TF.charToken('/'), TF.charToken('\\')])
           : null;
+        const tvPre = (tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0)
+          ? tv.strPattern.prefix : '';
+        const preSepIdx = (tvPre && (limUndef || limPosInt !== null)) ? tvPre.indexOf(sepArg.value) : -1;
         for (let i = 0; i < pieceCount; i++) {
           const childSym = allocChildSym(
             ctx, splitRootName + '.' + i, splitRootName, String(i), 'page',
             { splitIndex: i, splitSep: sepArg.value }
           );
-          let ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
           let evSan = TF.propagate('substring', TF.factsOfValue(tv));
           if (joinedElemSan) evSan = TF.unionFacts(joinedElemSan, evSan);
           if (pathRelSegSet) evSan = TF.unionFacts(pathRelSegSet, evSan);
           evSan = addShortKeyExcl(evSan);
-          ev = D.withSanitizedFor(ev, evSan);
-          if (tvMaxLen !== null) {
-            ev = Object.freeze(Object.assign({}, ev, {
-              strPattern: Object.freeze({ prefix: '', suffix: '', maxLength: tvMaxLen }),
-            }));
+          let ev;
+          if (i === 0 && tvPre && preSepIdx >= 0) {
+            const headStr = tvPre.slice(0, preSepIdx);
+            ev = D.concrete(headStr, 'string', loc, tv.labels);
+            if (tv.assumptionIds && tv.assumptionIds.length > 0) ev = D.withAssumptionIds(ev, tv.assumptionIds);
+            ev = D.withSanitizedFor(ev, evSan);
+            ev = D.withFormula(ev, SMT.mkConst(headStr));
+          } else {
+            ev = D.withFormula(D.opaque(tv.assumptionIds || [], 'String', loc, tv.labels), childSym);
+            ev = D.withSanitizedFor(ev, evSan);
+            if (i === 0 && tvPre && (limUndef || limPosInt !== null)) {
+              const sp0 = tvMaxLen !== null
+                ? { prefix: tvPre, suffix: '', maxLength: tvMaxLen }
+                : { prefix: tvPre, suffix: '' };
+              ev = Object.freeze(Object.assign({}, ev, { strPattern: Object.freeze(sp0) }));
+            } else if (tvMaxLen !== null) {
+              ev = Object.freeze(Object.assign({}, ev, {
+                strPattern: Object.freeze({ prefix: '', suffix: '', maxLength: tvMaxLen }),
+              }));
+            }
           }
           elems.push(ev);
           if (i >= 1) maybeAbsent.push(String(i));
@@ -1185,10 +1241,28 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             elemVal = D.join(elemVal, D.concrete(undefined, undefined, loc), ctx.typeDB);
           }
         }
+        let elem0 = elemVal;
+        if (sepNonEmpty && (limUndef || limPosInt !== null) &&
+            tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
+          const tvPre = tv.strPattern.prefix;
+          const preSepIdx = tvPre.indexOf(sepArg.value);
+          if (preSepIdx >= 0) {
+            const headStr = tvPre.slice(0, preSepIdx);
+            elem0 = D.concrete(headStr, 'string', loc, tv.labels);
+            if (tv.assumptionIds && tv.assumptionIds.length > 0) elem0 = D.withAssumptionIds(elem0, tv.assumptionIds);
+            if (subFacts) elem0 = D.withSanitizedFor(elem0, subFacts);
+            elem0 = D.withFormula(elem0, SMT.mkConst(headStr));
+          } else {
+            const sp0 = tvMaxLen !== null
+              ? { prefix: tvPre, suffix: '', maxLength: tvMaxLen }
+              : { prefix: tvPre, suffix: '' };
+            elem0 = Object.freeze(Object.assign({}, elemVal, { strPattern: Object.freeze(sp0) }));
+          }
+        }
         const splitOpts = (sepNonEmpty && (limUndef || limPosInt !== null))
           ? { lengthVal: D.interval(1, splitMaxPieces !== null ? splitMaxPieces : Infinity, loc, undefined, true), anyElem: elemVal, denseUpToLength: true }
           : { anyElem: elemVal, denseUpToLength: true };
-        const res = allocArrayFromValues(ctx, state, instr, 'spl', [elemVal], null, loc, splitOpts);
+        const res = allocArrayFromValues(ctx, state, instr, 'spl', [elem0], null, loc, splitOpts);
         state = res.state;
         if (sepNonEmpty && limUndef) {
           const sc = D.overlayGet(state.heap, res.ref.objId);

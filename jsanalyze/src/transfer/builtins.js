@@ -205,6 +205,54 @@ function createBuiltins(deps) {
   }
 
   function handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin) {
+    if (tvBuiltin === 'util' && m === 'inherits') {
+      const ctor = effectiveArgs.length >= 1 ? effectiveArgs[0] : null;
+      const superCtor = effectiveArgs.length >= 2 ? effectiveArgs[1] : null;
+      if (!ctor || !superCtor || ctor.kind === D.V.BOTTOM || superCtor.kind === D.V.BOTTOM) {
+        return { state, value: D.concrete(undefined, undefined, loc) };
+      }
+      const lookupProto = (val) => {
+        const vs = D.disjunctVariants(val);
+        let acc = null;
+        for (let i = 0; i < vs.length; i++) {
+          const v = vs[i];
+          if (!v || v.kind === D.V.BOTTOM) continue;
+          const p = propLookupForVariant(ctx, state, v, { propName: 'prototype' }, loc);
+          if (p && p.kind !== D.V.BOTTOM) acc = acc ? D.join(acc, p, ctx.typeDB) : p;
+        }
+        return acc;
+      };
+      const ctorProto = lookupProto(ctor);
+      const superProto = lookupProto(superCtor);
+      let nextState = state;
+      const ctorVars = D.disjunctVariants(ctor);
+      const mutWeak = weak || ctorVars.length > 1;
+      for (let i = 0; i < ctorVars.length; i++) {
+        const cv = ctorVars[i];
+        const cid = (cv && cv.kind === D.V.OBJECT && cv.objId)
+          ? cv.objId
+          : (cv && cv.kind === D.V.CLOSURE && cv.fnId ? 'fn:' + cv.fnId : null);
+        if (!cid) continue;
+        const cCell = D.overlayGet(nextState.heap, cid);
+        if (cCell) {
+          const w = mutWeak || !!cCell.isSummary;
+          const prev = cCell.fields && hasOwn(cCell.fields, 'super_') ? cCell.fields.super_ : null;
+          const written = (w && prev) ? D.join(prev, superCtor, ctx.typeDB) : superCtor;
+          nextState = replaceHeapCell(nextState, cid, D.cellPatchMaps(cCell, { fields: { super_: written } }), w);
+        }
+      }
+      if (!ctorProto || !superProto) {
+        return { state: nextState, value: D.concrete(undefined, undefined, loc) };
+      }
+      const finishInherits = (res) => {
+        if (!res) return { state: nextState, value: D.concrete(undefined, undefined, loc) };
+        if (res.threw) return res;
+        return { state: res.state, value: D.concrete(undefined, undefined, loc) };
+      };
+      const rProto = _objProto.handle(ctx, nextState, instr, [ctorProto, superProto], loc, weak, 'setPrototypeOf');
+      if (rProto && typeof rProto.then === 'function') return rProto.then(finishInherits);
+      return finishInherits(rProto);
+    }
     if (tvBuiltin === 'Object') {
       const r1 = _objKeys.handle(ctx, state, instr, effectiveArgs, loc, m);
       if (r1 && typeof r1.then === 'function') {
@@ -239,6 +287,7 @@ function createBuiltins(deps) {
         return handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m);
       case 2:
         if (tvBuiltin === 'Object' || tvBuiltin === 'Reflect' ||
+            (tvBuiltin === 'util' && m === 'inherits') ||
             (tvBuiltin === 'Proxy' && m === 'revocable') || OBJECT_REFLECT_METHODS.has(m)) {
           return handleObjectReflectAndProto(ctx, state, instr, tv, effectiveArgs, loc, weak, m, tvBuiltin);
         }

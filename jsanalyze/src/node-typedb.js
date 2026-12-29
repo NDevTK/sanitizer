@@ -723,15 +723,22 @@ const NODE_PATCH = {
       },
     },
     NodeEventsModule: {
+      call:      {},
+      construct: { returnType: 'NodeEventEmitter' },
       props: {
         EventEmitter: { readType: 'NodeEventEmitterCtor' },
+        prototype:    { readType: 'NodeEventEmitter' },
       },
       methods: {
         once: { returnType: 'Promise' },
       },
     },
     NodeEventEmitterCtor: {
+      call:      {},
       construct: { returnType: 'NodeEventEmitter' },
+      props: {
+        prototype: { readType: 'NodeEventEmitter' },
+      },
     },
     NodeQueryString: {
       methods: {
@@ -791,6 +798,7 @@ const NODE_PATCH = {
       },
     },
     NodeUtil: {
+      builtinName: 'util',
       props: {
         types:       { readType: 'NodeUtilTypes' },
         TextDecoder: { readType: 'Function' },
@@ -810,9 +818,16 @@ const NODE_PATCH = {
       },
     },
     NodeStream: {
+      call:      {},
+      construct: { returnType: 'NodeEventEmitter' },
       props: {
-        Readable: { readType: 'NodeReadableStream' },
-        Writable: { readType: 'NodeWritableStream' },
+        Stream:      { readType: 'NodeStream' },
+        Readable:    { readType: 'NodeReadableStream' },
+        Writable:    { readType: 'NodeWritableStream' },
+        Duplex:      { readType: 'NodeStream' },
+        Transform:   { readType: 'NodeStream' },
+        PassThrough: { readType: 'NodeStream' },
+        prototype:   { readType: 'NodeEventEmitter' },
       },
       methods: {
         pipeline: { callbackArgs: [2, 3] },

@@ -1312,7 +1312,7 @@ function createTypedbCalls(deps) {
                   allRestClamped = false;
                   break;
                 }
-                if (!vf.has(TF.charToken('\\')) && !vf.has(TF.T_PATH_ROOT_CLAMPED) &&
+                if (!vf.has(TF.charToken('\\')) &&
                     !vf.has(TF.T_PATH_REL_SAFE) && !vf.has(TF.T_PATH_SEG) &&
                     !vf.has(TF.T_NUM) && !vf.has(TF.T_SHELL_SAFE)) {
                   allRestNoBs = false;
