@@ -2697,6 +2697,14 @@ function widen(a, b, db, _memo, thresholds) {
   if (a.kind === V.TOP || b.kind === V.TOP) {
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
   }
+  if (a.kind === V.OPAQUE && b.kind !== V.DISJUNCT &&
+      !a.strPattern && !a.formula && !a.refinedProps && !a.notMatchRe &&
+      !a.sliceExcl && !a.execMatchPrefix && !a.freshExpando &&
+      !a.resolutionValue && !a.rejectionValue && !a.boundCall && !a.entityId &&
+      !a.jsonDecoded && !a.jsonOrProto &&
+      leq(b, a, db, null, false)) {
+    return a;
+  }
 
   // Disjunct widening
   if (a.kind === V.DISJUNCT || b.kind === V.DISJUNCT) {

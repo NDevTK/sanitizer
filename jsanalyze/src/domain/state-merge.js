@@ -1298,14 +1298,32 @@ function tryMergeVariantStates(existing, incoming, opts) {
         truthiness(va) === null && truthiness(vb) === null) {
       return true;
     }
+    const isPlainOpaqueAtom = (v) => !!(
+      v && v.kind === V.OPAQUE && !isFiniteBoolTop(v) &&
+      !v.domCell && !v.boundCall && !v._promiseBox &&
+      !v.strPattern && !v.jsonDecoded && !v.jsonOrProto &&
+      truthiness(v) === null
+    );
+    const isNonDiscriminatingOpaqueDisjunct = (v) => {
+      if (!v || v.kind !== V.DISJUNCT || !Array.isArray(v.variants) || v.variants.length === 0) return false;
+      let hasOpaque = false;
+      for (let i = 0; i < v.variants.length; i++) {
+        const u = v.variants[i];
+        if (!u) return false;
+        if (isPlainOpaqueAtom(u)) { hasOpaque = true; continue; }
+        if (u.kind === V.CONCRETE && u.value === undefined) continue;
+        if (u.kind === V.BOUND_METHOD) continue;
+        return false;
+      }
+      return hasOpaque;
+    };
     if (va && vb) {
       const aLeB = leq(va, vb);
       if (aLeB || leq(vb, va)) {
         const big = aLeB ? vb : va;
-        if ((big.kind === V.OPAQUE && !isFiniteBoolTop(big) &&
-            !big.domCell && !big.boundCall && !big._promiseBox &&
-            !big.strPattern && !big.jsonDecoded && !big.jsonOrProto &&
-            truthiness(big) === null) ||
+        if (isPlainOpaqueAtom(big) ||
+            (isNonDiscriminatingOpaqueDisjunct(big) &&
+             truthiness(va) === null && truthiness(vb) === null) ||
             (big.kind === V.INTERVAL && (!Number.isFinite(big.lo) || !Number.isFinite(big.hi)) &&
             (truthiness(va) === truthiness(vb) ||
              (va.kind === V.INTERVAL && vb.kind === V.INTERVAL &&

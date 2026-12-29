@@ -22,6 +22,46 @@ const BOUNDS = require('../bounds.js');
 //     `BOUNDS.MAX_BLOCK_VARIANTS`) and `added` is true.
 const _pathConjunctsMemo = new WeakMap();
 
+function mergeStateIds(aIds, bIds) {
+  if (!bIds || bIds.length === 0 || aIds === bIds) return aIds;
+  if (!aIds || aIds.length === 0) return bIds;
+  let merged = null;
+  let seen = null;
+  for (let i = 0; i < bIds.length; i++) {
+    const id = bIds[i];
+    if (!seen) {
+      if (aIds.indexOf(id) !== -1) continue;
+      seen = new Set(aIds);
+      merged = aIds.slice();
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      merged.push(id);
+    }
+  }
+  return merged ? Object.freeze(merged) : aIds;
+}
+
+function mergeStateEffects(aEff, bEff) {
+  if (!bEff || bEff.length === 0 || aEff === bEff) return aEff;
+  if (!aEff || aEff.length === 0) return bEff;
+  let merged = null;
+  let seen = null;
+  for (let i = 0; i < bEff.length; i++) {
+    const e = bEff[i];
+    if (!seen) {
+      if (aEff.indexOf(e) !== -1) continue;
+      seen = new Set(aEff);
+      merged = aEff.slice();
+    }
+    if (!seen.has(e)) {
+      seen.add(e);
+      merged.push(e);
+    }
+  }
+  return merged ? Object.freeze(merged) : aEff;
+}
+
 function pathConjunctsOf(p) {
   if (!p) return null;
   const hit = _pathConjunctsMemo.get(p);
@@ -286,6 +326,24 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       }
       if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
       if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
+      if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true)) {
+        const mergedPath = D.widenPaths(existing.path, newState.path);
+        const pcChanged = existing.path !== mergedPath &&
+          !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+        const mergedIds = mergeStateIds(existing.assumptionIds, newState.assumptionIds);
+        const mergedEffects = mergeStateEffects(existing.effects, newState.effects);
+        if (!pcChanged && mergedIds === existing.assumptionIds && mergedEffects === existing.effects) {
+          return { added: false, variantIdx: i };
+        }
+        list[i] = D.deriveState(existing, {
+          _fromBlock: existing._fromBlock,
+          path: mergedPath,
+          assumptionIds: mergedIds,
+          effects: mergedEffects,
+        });
+        if (pcChanged && list._pathBuckets) list._pathBuckets = null;
+        return { added: pcChanged, variantIdx: i };
+      }
       const joined = D.widenStates(existing, newState, widenOpts);
       const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
         joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
@@ -660,6 +718,24 @@ function insertVariant(blockVariants, blockId, newState, opts) {
           }
           return _subDeadCtx;
         };
+        if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, false, getSubDeadCtx())) {
+          const mergedPath = D.widenPaths(existing.path, newState.path);
+          const pcChanged = existing.path !== mergedPath &&
+            !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
+          const mergedIds = mergeStateIds(existing.assumptionIds, newState.assumptionIds);
+          const mergedEffects = mergeStateEffects(existing.effects, newState.effects);
+          if (!pcChanged && mergedIds === existing.assumptionIds && mergedEffects === existing.effects) {
+            return { added: false, variantIdx: i };
+          }
+          list[i] = D.deriveState(existing, {
+            _fromBlock: existing._fromBlock,
+            path: mergedPath,
+            assumptionIds: mergedIds,
+            effects: mergedEffects,
+          });
+          if (pcChanged && list._pathBuckets) list._pathBuckets = null;
+          return { added: pcChanged, variantIdx: i };
+        }
         const joined = D.widenStates(existing, newState, widenOpts);
         const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
           joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&

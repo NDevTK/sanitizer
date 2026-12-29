@@ -579,12 +579,13 @@ function applyCall(ctx, state, instr) {
   const callee = unwrapPromiseValue(D.getReg(state, instr.callee));
   const rawArgValues = instr.args.map(r => D.getReg(state, r));
   if (instr.spreadAt && instr.spreadAt.length > 0) {
-    return (async () => {
-      const spreadRes = await expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
-      state = spreadRes.state;
-      if (spreadRes.threw) return D.setReg(state, instr.dest, D.bottom());
-      return applyCallWithArgs(ctx, state, instr, callee, spreadRes.args, loc);
-    })();
+    const finishSpread = (spreadRes) => {
+      if (spreadRes.threw) return D.setReg(spreadRes.state, instr.dest, D.bottom());
+      return applyCallWithArgs(ctx, spreadRes.state, instr, callee, spreadRes.args, loc);
+    };
+    const expOrP = expandSpreadArgs(ctx, state, instr, rawArgValues, instr.spreadAt, loc);
+    if (expOrP && typeof expOrP.then === 'function') return expOrP.then(finishSpread);
+    return finishSpread(expOrP);
   }
   return applyCallWithArgs(ctx, state, instr, callee, rawArgValues, loc);
 }

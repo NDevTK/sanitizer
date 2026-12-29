@@ -503,6 +503,87 @@ function frameStructFps(sf) {
 
 const _rootFrameReachMemo = new WeakMap();
 
+const _rootFrameCellRefsMemo = new WeakMap();
+
+function getRootFrameCellDirectRefs(cell) {
+  const hit = _rootFrameCellRefsMemo.get(cell);
+  if (hit !== undefined) return hit;
+  let refs = null;
+  let refSet = null;
+  const pushRef = (id) => {
+    if (typeof id !== 'string') return;
+    if (!refs) { refs = [id]; return; }
+    if (!refSet) {
+      if (refs.indexOf(id) !== -1) return;
+      if (refs.length >= 8) {
+        refSet = new Set(refs);
+        refSet.add(id);
+      }
+      refs.push(id);
+      return;
+    }
+    if (!refSet.has(id)) {
+      refSet.add(id);
+      refs.push(id);
+    }
+  };
+  const ps = cellProtos(cell);
+  for (let pi = 0; pi < ps.length; pi++) pushRef(ps[pi]);
+  let valSeen = null;
+  const scanVal = (root) => {
+    if (!root || typeof root !== 'object') return;
+    const rk = root.kind;
+    if (rk !== V.OBJECT && rk !== V.KEY_LIST && rk !== V.CLOSURE && rk !== V.DISJUNCT &&
+        !root.resolutionValue && !root.rejectionValue && !root.boundCall) {
+      return;
+    }
+    if (!valSeen) valSeen = new Set();
+    if (valSeen.has(root)) return;
+    const stk = [root];
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (!cur || typeof cur !== 'object' || valSeen.has(cur)) continue;
+      valSeen.add(cur);
+      const ck = cur.kind;
+      if (ck === V.BOTTOM) continue;
+      if ((ck === V.OBJECT || ck === V.KEY_LIST) && cur.objId) {
+        pushRef(cur.objId);
+      } else if (ck === V.CLOSURE) {
+        if (cur.fnCell) pushRef(cur.fnCell);
+        if (Array.isArray(cur.captures)) {
+          for (let ci = 0; ci < cur.captures.length; ci++) {
+            const cap = cur.captures[ci];
+            if (!cap) continue;
+            if (cap.envCellId) pushRef(cap.envCellId);
+            if (cap.value) stk.push(cap.value);
+          }
+        }
+      } else if (ck === V.DISJUNCT && Array.isArray(cur.variants)) {
+        for (let vi = 0; vi < cur.variants.length; vi++) stk.push(cur.variants[vi]);
+      }
+      if (cur.resolutionValue) stk.push(cur.resolutionValue);
+      if (cur.rejectionValue) stk.push(cur.rejectionValue);
+      if (cur.boundCall) {
+        if (cur.boundCall.target) stk.push(cur.boundCall.target);
+        if (cur.boundCall.thisArg) stk.push(cur.boundCall.thisArg);
+        if (cur.boundCall.boundThis) stk.push(cur.boundCall.boundThis);
+        const ba = cur.boundCall.boundArgs || cur.boundCall.args;
+        if (Array.isArray(ba)) {
+          for (let bi = 0; bi < ba.length; bi++) stk.push(ba[bi]);
+        }
+      }
+    }
+  };
+  for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
+    const cm = cell[CELL_VALUE_MAPS[mi]];
+    if (!cm) continue;
+    for (const fk in cm) scanVal(cm[fk]);
+  }
+  const out = refs ? Object.freeze(refs) : null;
+  if (Object.isFrozen(cell)) _rootFrameCellRefsMemo.set(cell, out);
+  return out;
+}
+
 function getRootFrameReachable(rootFrame) {
   if (!rootFrame || !rootFrame.rootHeap) return null;
   const cached = _rootFrameReachMemo.get(rootFrame);
@@ -569,18 +650,14 @@ function getRootFrameReachable(rootFrame) {
     const oid = work.pop();
     const cell = overlayGetRaw(heap, oid);
     if (!cell || cell.kind === 'Arguments') continue;
-    const ps = cellProtos(cell);
-    for (let pi = 0; pi < ps.length; pi++) {
-      const p = ps[pi];
-      if (typeof p === 'string' && !reach.has(p)) {
-        reach.add(p);
-        work.push(p);
+    const refs = getRootFrameCellDirectRefs(cell);
+    if (!refs) continue;
+    for (let ri = 0; ri < refs.length; ri++) {
+      const refId = refs[ri];
+      if (!reach.has(refId)) {
+        reach.add(refId);
+        work.push(refId);
       }
-    }
-    for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
-      const cm = cell[CELL_VALUE_MAPS[mi]];
-      if (!cm) continue;
-      for (const fk in cm) scanVal(cm[fk]);
     }
   }
   _rootFrameReachMemo.set(rootFrame, reach);

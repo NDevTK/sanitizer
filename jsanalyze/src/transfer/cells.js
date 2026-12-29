@@ -411,7 +411,8 @@ function createCells(deps) {
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId &&
+            PRIM.frameMatchesAllocObjId(state.callStack[ci], objId)) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }
@@ -488,7 +489,8 @@ function createCells(deps) {
     if (existing && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId &&
+            PRIM.frameMatchesAllocObjId(state.callStack[ci], objId)) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }

@@ -269,12 +269,13 @@ function createCorePromise(deps, hooks) {
       if (!arrArg || (arrArg.kind === D.V.CONCRETE && arrArg.value == null)) {
         return invokeCalleeValue(ctx, state, instr, tv, boundThis, [], loc);
       }
-      return (async () => {
-        const exp = await expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
-        state = exp.state;
-        if (exp.threw) return { state, value: D.bottom(), threw: true };
-        return invokeCalleeValue(ctx, state, instr, tv, boundThis, exp.args, loc);
-      })();
+      const finishApply = (exp) => {
+        if (exp.threw) return { state: exp.state, value: D.bottom(), threw: true };
+        return invokeCalleeValue(ctx, exp.state, instr, tv, boundThis, exp.args, loc);
+      };
+      const expOrP = expandSpreadArgs(ctx, state, instr, [arrArg], [0], loc, { arrayLike: true });
+      if (expOrP && typeof expOrP.then === 'function') return expOrP.then(finishApply);
+      return finishApply(expOrP);
     }
 
     // --- 2. Promise.prototype.then / catch / finally value chaining ---

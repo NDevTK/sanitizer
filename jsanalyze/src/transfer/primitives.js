@@ -1434,6 +1434,104 @@ function getCapturedSlotKeySet(ctx) {
   return set;
 }
 
+function frameOwnerTag(top) {
+  if (!top || top.widenedRec || !top.usesThis ||
+      !top.thisVal || top.thisVal.kind !== D.V.OBJECT ||
+      typeof top.thisVal.objId !== 'string' ||
+      (!top.thisVal.objId.startsWith('O:n:') && !top.thisVal.objId.startsWith('O:a:'))) {
+    return null;
+  }
+  const tid = top.thisVal.objId;
+  const tIdx = tid.indexOf('@t:');
+  if (tIdx !== -1) {
+    let end = tid.indexOf('@', tIdx + 3);
+    const til = tid.indexOf('~', tIdx + 3);
+    if (til !== -1 && (end === -1 || til < end)) end = til;
+    return end === -1 ? tid.slice(tIdx + 3) : tid.slice(tIdx + 3, end);
+  }
+  const m = /^O:[na]:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?(?:@r\d+)?(@p\d+)?/.exec(tid);
+  if (!m) return null;
+  return m[1] + (m[2] || '') +
+    (m[3] ? '_' + m[3].slice(1) : '') +
+    (m[4] ? '_' + m[4].slice(1) : '');
+}
+
+function frameEnvTag(top) {
+  if (!top || !Array.isArray(top.capVals)) return null;
+  for (let ci = 0; ci < top.capVals.length; ci++) {
+    const cv = top.capVals[ci];
+    if (!cv || cv.kind === D.V.BOTTOM) continue;
+    const cVars = D.disjunctVariants(cv);
+    let firstTag = null;
+    let allMatched = cVars.length > 0;
+    let commonSite = null;
+    let commonP = null;
+    let allSameSite = true;
+    let allSameP = true;
+    let distinctTags = null;
+    for (let vi = 0; vi < cVars.length; vi++) {
+      const v = cVars[vi];
+      if (!v || v.kind !== D.V.OBJECT || typeof v.objId !== 'string' || !v.objId.startsWith('O:cc:')) {
+        allMatched = false;
+        break;
+      }
+      const m = /^O:cc:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?(?:@r\d+)?(@p\d+)?/.exec(v.objId);
+      if (!m || (!m[3] && !m[4])) {
+        allMatched = false;
+        break;
+      }
+      const sitePart = m[1];
+      const pPart = m[4] ? m[4].slice(1) : '';
+      const tagPart = sitePart +
+        (m[3] ? '_' + m[3].slice(1) : '') +
+        (pPart ? '_' + pPart : '');
+      if (firstTag === null) {
+        firstTag = tagPart;
+        commonSite = sitePart;
+        commonP = pPart;
+      } else {
+        if (sitePart !== commonSite) allSameSite = false;
+        if (pPart !== commonP) allSameP = false;
+        if (tagPart !== firstTag) {
+          if (!distinctTags) distinctTags = new Set([firstTag]);
+          distinctTags.add(tagPart);
+        }
+      }
+    }
+    if (allMatched && firstTag) {
+      if (!distinctTags) return firstTag;
+      if (distinctTags.size <= 2) return Array.from(distinctTags).sort().join('+');
+      if (allSameSite && allSameP && commonP) return commonSite + '_' + commonP;
+      return Array.from(distinctTags).sort()[0];
+    }
+  }
+  return null;
+}
+
+function extractObjIdTag(oid, marker) {
+  if (typeof oid !== 'string') return null;
+  const clean = oid.endsWith('#r') ? oid.slice(0, -2) : oid;
+  const idx = clean.indexOf(marker);
+  if (idx === -1) return null;
+  const start = idx + marker.length;
+  let end = clean.indexOf('@', start);
+  const til = clean.indexOf('~', start);
+  if (til !== -1 && (end === -1 || til < end)) end = til;
+  return end === -1 ? clean.slice(start) : clean.slice(start, end);
+}
+
+// Returns false when `objId` carries a 1-object-sensitivity (`@t:`) or
+// 1-closure-env-sensitivity (`@e:`) owner tag that proves `frame` is a
+// disjoint instance and cannot allocate `objId` directly.
+function frameMatchesAllocObjId(frame, objId) {
+  if (!frame || typeof objId !== 'string') return true;
+  const bidOwner = extractObjIdTag(objId, '@t:');
+  if (bidOwner !== null && frameOwnerTag(frame) !== bidOwner) return false;
+  const bidEnv = extractObjIdTag(objId, '@e:');
+  if (bidEnv !== null && frameEnvTag(frame) !== bidEnv) return false;
+  return true;
+}
+
 function siteContextSuffix(state, includeRoot, ctx) {
   let cs = '';
   if (!state || !state.callStack || state.callStack.length === 0) return cs;
@@ -1475,29 +1573,8 @@ function siteContextSuffix(state, includeRoot, ctx) {
   // `this.__data__ = []`, `u.push([e, t])`) so distinct instances (`new Stack()`
   // or `T.Callbacks()` at S1 vs S2) never alias backing cells while keeping the
   // abstract heap strictly finite (at most one `@t:` tag, no `@r` root tag).
-  if (top && !top.widenedRec &&
-      top.usesThis &&
-      top.thisVal && top.thisVal.kind === D.V.OBJECT &&
-      typeof top.thisVal.objId === 'string' &&
-      (top.thisVal.objId.startsWith('O:n:') || top.thisVal.objId.startsWith('O:a:'))) {
-    const tid = top.thisVal.objId;
-    const tIdx = tid.indexOf('@t:');
-    let ownerTag = null;
-    if (tIdx !== -1) {
-      let end = tid.indexOf('@', tIdx + 3);
-      const til = tid.indexOf('~', tIdx + 3);
-      if (til !== -1 && (end === -1 || til < end)) end = til;
-      ownerTag = end === -1 ? tid.slice(tIdx + 3) : tid.slice(tIdx + 3, end);
-    } else {
-      const m = /^O:[na]:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?(?:@r\d+)?(@p\d+)?/.exec(tid);
-      if (m) {
-        ownerTag = m[1] + (m[2] || '') +
-          (m[3] ? '_' + m[3].slice(1) : '') +
-          (m[4] ? '_' + m[4].slice(1) : '');
-      }
-    }
-    if (ownerTag) cs += '@t:' + ownerTag;
-  }
+  const ownerTag = frameOwnerTag(top);
+  if (ownerTag) cs += '@t:' + ownerTag;
   // Exact concrete recursion-depth sensitivity: when a function recurses
   // with strictly concrete arguments (`!hasOpaqueArg`) outside any active
   // recursion fixpoint (`pass === 1 && !cutoffHit`), distinct active depths
@@ -1923,64 +2000,11 @@ function siteObjId(ctx, state, instr, tag) {
   if (effTag !== 'cc' && id.indexOf('@e:') === -1 &&
       state && state.callStack && state.callStack.length > 0) {
     const top = state.callStack[state.callStack.length - 1];
-    if (top && Array.isArray(top.capVals)) {
-      for (let ci = 0; ci < top.capVals.length; ci++) {
-        const cv = top.capVals[ci];
-        if (!cv || cv.kind === D.V.BOTTOM) continue;
-        const cVars = D.disjunctVariants(cv);
-        let firstTag = null;
-        let allMatched = cVars.length > 0;
-        let commonSite = null;
-        let commonP = null;
-        let allSameSite = true;
-        let allSameP = true;
-        let distinctTags = null;
-        for (let vi = 0; vi < cVars.length; vi++) {
-          const v = cVars[vi];
-          if (!v || v.kind !== D.V.OBJECT || typeof v.objId !== 'string' || !v.objId.startsWith('O:cc:')) {
-            allMatched = false;
-            break;
-          }
-          const m = /^O:cc:(i\d+|u\d+)(#[^@~]+)?(@c\d+)?(?:@r\d+)?(@p\d+)?/.exec(v.objId);
-          if (!m || (!m[3] && !m[4])) {
-            allMatched = false;
-            break;
-          }
-          const sitePart = m[1];
-          const pPart = m[4] ? m[4].slice(1) : '';
-          const tagPart = sitePart +
-            (m[3] ? '_' + m[3].slice(1) : '') +
-            (pPart ? '_' + pPart : '');
-          if (firstTag === null) {
-            firstTag = tagPart;
-            commonSite = sitePart;
-            commonP = pPart;
-          } else {
-            if (sitePart !== commonSite) allSameSite = false;
-            if (pPart !== commonP) allSameP = false;
-            if (tagPart !== firstTag) {
-              if (!distinctTags) distinctTags = new Set([firstTag]);
-              distinctTags.add(tagPart);
-            }
-          }
-        }
-        if (allMatched && firstTag) {
-          let envTag;
-          if (!distinctTags) {
-            envTag = firstTag;
-          } else if (distinctTags.size <= 2) {
-            envTag = Array.from(distinctTags).sort().join('+');
-          } else if (allSameSite && allSameP && commonP) {
-            envTag = commonSite + '_' + commonP;
-          } else {
-            envTag = Array.from(distinctTags).sort()[0];
-          }
-          id += '@e:' + envTag;
-          if (ctx && ctx.walk && ctx.walk.closureEnvAllocLog) {
-            ctx.walk.closureEnvAllocLog.push(id);
-          }
-          break;
-        }
+    const envTag = frameEnvTag(top);
+    if (envTag) {
+      id += '@e:' + envTag;
+      if (ctx && ctx.walk && ctx.walk.closureEnvAllocLog) {
+        ctx.walk.closureEnvAllocLog.push(id);
       }
     }
   }
@@ -2952,6 +2976,7 @@ module.exports = {
   iteratedElementTypeForValue,
   raiseGeneratorThrow,
   getCapturedSlotKeySet,
+  frameMatchesAllocObjId,
   calleeSiteContextKey,
   currentEnvCellId,
   callStackAllowsDeepPeerSlots,

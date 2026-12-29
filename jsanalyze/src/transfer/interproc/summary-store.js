@@ -9,7 +9,7 @@
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const { snapshotEpochs, epochCacheTag } = require('../effects.js');
-const { calleeSiteContextKey, callStackAllowsDeepPeerSlots, recvAllocMask, collectReachableHeapTaintRaw, taintReachFingerprint, isCleanOwnWritableDataProp } = require('../primitives.js');
+const { calleeSiteContextKey, callStackAllowsDeepPeerSlots, recvAllocMask, collectReachableHeapTaintRaw, taintReachFingerprint, isCleanOwnWritableDataProp, frameMatchesAllocObjId } = require('../primitives.js');
 const { profilerRecordSummaryStore, profilerRecordSummaryStoreSkip } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -608,7 +608,10 @@ function preHeapMatchesHeadReads(preHeap, headEntry, ctx, pCallStack) {
       const allocFnId = headEntry.recencyJoinChecks[i + 1];
       if (allocFnId && pCallStack && pCallStack.length > 0) {
         for (let ci = 0; ci < pCallStack.length; ci++) {
-          if (pCallStack[ci] && pCallStack[ci].funcId === allocFnId) return false;
+          if (pCallStack[ci] && pCallStack[ci].funcId === allocFnId &&
+              frameMatchesAllocObjId(pCallStack[ci], bid)) {
+            return false;
+          }
         }
       }
       const rid = bid + '#r';

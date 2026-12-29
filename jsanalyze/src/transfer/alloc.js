@@ -7,7 +7,7 @@
 
 const D = require("../domain.js");
 const SMT = require("../smt.js");
-const { getFunctionById, noteObjectAllocation } = require("./primitives.js");
+const { getFunctionById, noteObjectAllocation, frameMatchesAllocObjId } = require("./primitives.js");
 const { noteAccessorClosures } = require("./effects.js");
 const { tryRolloverRecencyId } = require("./interproc/recency-fold.js");
 
@@ -1273,7 +1273,8 @@ function createAlloc(deps) {
     if (existingCell && ctx && ctx.step.currentFnId && Array.isArray(state.callStack) && state.callStack.length > 1) {
       let seenCur = 0;
       for (let ci = 0; ci < state.callStack.length; ci++) {
-        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId) {
+        if (state.callStack[ci] && state.callStack[ci].funcId === ctx.step.currentFnId &&
+            frameMatchesAllocObjId(state.callStack[ci], objId)) {
           seenCur++;
           if (seenCur > 1) { inRecReentry = true; break; }
         }

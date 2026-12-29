@@ -36,8 +36,56 @@ function createSpreadArgs(deps) {
   // (`materializeCustomIterable`) for custom iterables and Proxies, and
   // attaching WeakMap widened-tail metadata whenever an unknown-length
   // iterable is spread.
-  async function expandSpreadArgs(ctx, state, instr, argValues, spreadAt, loc, opts) {
+  //
+  // Sync-first for single trailing spread of a plain non-Proxy Array/Arguments/
+  // TypedArray (or any plain non-Proxy array-like cell when `opts.arrayLike` is
+  // set) without getters, keeping hot `Function.prototype.apply` and `fn(...a)`
+  // calls on `worklist._driveSync` without allocating microtasks/Promises.
+  function expandSpreadArgs(ctx, state, instr, argValues, spreadAt, loc, opts) {
     if (!spreadAt || spreadAt.length === 0) return { state, args: argValues, threw: false };
+    const arrayLike = !!(opts && opts.arrayLike);
+    if (spreadAt.length === 1 && spreadAt[0] === argValues.length - 1) {
+      const spreadIdx = spreadAt[0];
+      const src = unwrapPromiseValue(argValues[spreadIdx]);
+      if (src && src.kind === D.V.OBJECT && src.objId) {
+        const cell = D.overlayGet(state.heap, src.objId);
+        const isPlainExpandable = !!(
+          cell && cell.kind !== 'Proxy' && cell.fields && !cell.getters && (
+            arrayLike || cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray'
+          )
+        );
+        if (isPlainExpandable) {
+          const info = inspectArrayCell(cell);
+          const via = (src._via && src._via.length > 0) ? src._via : null;
+          if (info.exactLen !== null && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'any')) {
+            const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
+            for (let j = 0; j < info.exactLen; j++) {
+              const k = String(j);
+              let el = hasOwn(info.fields, k) ? info.fields[k] : D.concrete(undefined, undefined, loc);
+              if (cell.maybeAbsentFields && cell.maybeAbsentFields.has(k)) {
+                el = D.join(el, D.concrete(undefined, undefined, loc));
+              }
+              if (via) el = D.attachViaIfFlowCarrier(el, via);
+              out.push(el);
+            }
+            return { state, args: out, threw: false };
+          }
+          let tail = info.joinedElems || D.cellMeta(cell, 'any') || null;
+          if (!tail) tail = D.opaque([], null, loc);
+          if (via) tail = D.attachViaIfFlowCarrier(tail, via);
+          const loLen = (cell.fields.length && cell.fields.length.kind === D.V.INTERVAL && cell.fields.length.lo > 0)
+            ? Math.floor(cell.fields.length.lo) : 0;
+          const out = spreadIdx > 0 ? argValues.slice(0, spreadIdx) : [];
+          out.push(tail);
+          withSpreadTail(out, tail, spreadIdx, spreadIdx + loLen);
+          return { state, args: out, threw: false };
+        }
+      }
+    }
+    return expandSpreadArgsAsync(ctx, state, instr, argValues, spreadAt, loc, opts);
+  }
+
+  async function expandSpreadArgsAsync(ctx, state, instr, argValues, spreadAt, loc, opts) {
     const arrayLike = !!(opts && opts.arrayLike);
     const out = [];
     const spreadSet = new Set(spreadAt);

@@ -117,6 +117,7 @@ function instanceFor(ctx, base, loc) {
     }
   }
   for (let i = 0; i < order.length; i++) g.instances.set(order[i] + INSTANCE_MARK + loc, order[i]);
+  if (order.length > 0) g.cleanLeave = new WeakSet();
   if (table) {
     for (let i = order.length - 1; i >= 0; i--) {
       const b = order[i];
@@ -189,6 +190,10 @@ function instanceFor(ctx, base, loc) {
 // and refinedProps). Returns the same object when nothing changed.
 function mapValueFormulas(root, fmap, ctx) {
   if (!root || typeof root !== 'object') return root;
+  if (!root.formula && root.kind !== D.V.DISJUNCT && root.kind !== D.V.CLOSURE &&
+      !root.resolutionValue && !root.rejectionValue && !root.refinedProps) {
+    return root;
+  }
   const done = new Map();
   const stack = [root];
   while (stack.length > 0) {
@@ -469,13 +474,15 @@ function leaveJob(ctx, entryState, exitState) {
   let heap = exitState.heap;
   const backVal = toBasesForValue(ctx);
   const backPath = toBasesForPath(ctx);
+  const cleanLeave = g.cleanLeave || (g.cleanLeave = new WeakSet());
   for (const id of ids) {
     const cell = D.overlayGetRaw(heap, id);
-    if (!cell) continue;
+    if (!cell || cleanLeave.has(cell)) continue;
     const original = g.renamed.get(cell);
     if (original) { heap = D.overlaySet(heap, id, original); continue; }
     const next = mapCell(cell, () => backVal, ctx);
-    if (next !== cell) heap = D.overlaySet(heap, id, next);
+    if (next === cell) { cleanLeave.add(cell); continue; }
+    heap = D.overlaySet(heap, id, next);
   }
   let out = heap === exitState.heap ? exitState : D.withHeap(exitState, heap);
   if (out.path) {

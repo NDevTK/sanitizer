@@ -1154,6 +1154,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     instances: new Map(),      // instance name -> base name
     cells: new Set(),          // heap cell ids some callback job wrote
     clean: new WeakSet(),      // cell objects known to hold no family symbol
+    cleanLeave: new WeakSet(), // cell objects known to hold no @prev: instance symbol
     renamed: new WeakMap(),    // instantiated cell object -> original cell object
     jobKey: null,
     jobInvalidated: null,

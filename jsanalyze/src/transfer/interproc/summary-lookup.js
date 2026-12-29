@@ -10,7 +10,7 @@ const D = require('../../domain.js');
 const SMT = require('../../smt.js');
 const GEN = require('../../generations.js');
 const { REASONS } = require('../../assumptions.js');
-const { noteArrayLengthShrunk, calleeSiteContextKey, callStackAllowsDeepPeerSlots, findHeapCellMentioningObjId, recvAllocMask, recordRecvAllocCheck, collectReachableHeapTaintRaw, taintReachFingerprint, propagateTaintReachCheckToParent, isCleanOwnWritableDataProp } = require('../primitives.js');
+const { noteArrayLengthShrunk, calleeSiteContextKey, callStackAllowsDeepPeerSlots, findHeapCellMentioningObjId, recvAllocMask, recordRecvAllocCheck, collectReachableHeapTaintRaw, taintReachFingerprint, propagateTaintReachCheckToParent, isCleanOwnWritableDataProp, frameMatchesAllocObjId } = require('../primitives.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerNeedsMissDetail, describeCellDiffForProfile } = require('../../pipeline/context.js');
 const {
   stackAllocMask,
@@ -209,7 +209,7 @@ function lookupCallSummary(args) {
           const allocFnId = e.recencyJoinChecks[ri + 1];
           if (allocFnId && cs && cs.length > 0) {
             for (let ci = 0; ci < cs.length; ci++) {
-              if (cs[ci] && cs[ci].funcId === allocFnId) {
+              if (cs[ci] && cs[ci].funcId === allocFnId && frameMatchesAllocObjId(cs[ci], bid)) {
                 if (trackMiss) {
                   lastGuardReason = 'recencyJoinDiff';
                   if (needGuardDetail) lastGuardDetail = 'recencyJoin:reentry:' + allocFnId;
