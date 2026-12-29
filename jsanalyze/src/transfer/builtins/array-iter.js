@@ -1492,6 +1492,9 @@ function createArrayIterBuiltins(deps, helpers) {
             !D.cellMeta(cell, 'opaqueSource')) {
           const info = inspectArrayCell(cell);
           const cwVal = D.cellMeta(cell, 'computedWrite');
+          if (m === 'forEach' && info.exactLen > 0 && info.exactLen <= 32 && !cwVal) {
+            D.noteAuxMetaRead(state.heap, tv.objId, D.AUX_META_IS_SUMMARY);
+          }
           const canCoalesceArr =
             (info.exactLen === null || info.exactLen > 32) ||
             (m === 'forEach' && info.exactLen > 0 && (!!cwVal || !!cell.isSummary || hasNonConcreteArrElem(info)));

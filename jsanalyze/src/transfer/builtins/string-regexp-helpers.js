@@ -430,6 +430,11 @@ function createStringRegexpHelpers(deps) {
       state = writeHeapField(state, objId, 'lastIndex', finalVal);
       if (allowNoMatchReset && !multiWeak && (op === 'test' || op === 'exec') &&
           (isGlobal === true || isSticky === true) &&
+          finalVal.kind === D.V.INTERVAL) {
+        D.noteAuxMetaRead(state.heap, objId, D.AUX_META_IS_SUMMARY);
+      }
+      if (allowNoMatchReset && !multiWeak && (op === 'test' || op === 'exec') &&
+          (isGlobal === true || isSticky === true) &&
           finalVal.kind === D.V.INTERVAL &&
           !cell.isSummary && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'computedWrite') &&
           !D.cellMeta(cell, 'hasAccessor') &&

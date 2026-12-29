@@ -2090,13 +2090,16 @@ function refineClosureCellIfRead(state, defs, reg, refinedVal) {
             const ccVal = D.getReg(out, ins.object);
             if (ccVal && ccVal.kind === D.V.OBJECT && ccVal.objId && out.heap) {
               const cell = D.overlayGetField(out.heap, ccVal.objId, 'v');
-              if (cell && cell.kind === 'ClosureCell' && !cell.isSummary && cell.fields) {
-                const curV = cell.fields.v;
-                if (!curV || !D.leq(curV, refinedVal)) {
-                  const nf = Object.assign(Object.create(null), cell.fields);
-                  nf.v = refinedVal;
-                  const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
-                  out = D.withHeap(out, D.overlaySet(out.heap, ccVal.objId, nextCell));
+              if (cell && cell.kind === 'ClosureCell' && cell.fields) {
+                D.noteAuxMetaRead(out.heap, ccVal.objId, D.AUX_META_IS_SUMMARY);
+                if (!cell.isSummary) {
+                  const curV = cell.fields.v;
+                  if (!curV || !D.leq(curV, refinedVal)) {
+                    const nf = Object.assign(Object.create(null), cell.fields);
+                    nf.v = refinedVal;
+                    const nextCell = Object.freeze(Object.assign({}, cell, { fields: Object.freeze(nf) }));
+                    out = D.withHeap(out, D.overlaySet(out.heap, ccVal.objId, nextCell));
+                  }
                 }
               }
             }
@@ -2717,6 +2720,7 @@ function resetStatefulRegExpLastIndexOnNoMatch(state, ctx, defs, resReg, expecte
   if (!curCell) return state;
   const meta = ctx.caches.regExpLastIndexCells.get(curCell);
   if (!meta || meta.objId !== reVal.objId || meta.instrId !== callDef._id || meta.op !== m) return state;
+  D.noteAuxMetaRead(state.heap, reVal.objId, D.AUX_META_IS_SUMMARY);
   if (curCell.isSummary || D.cellMeta(curCell, 'widened') || D.cellMeta(curCell, 'computedWrite') ||
       D.cellMeta(curCell, 'hasAccessor') ||
       (curCell.nonWritable && curCell.nonWritable.has('lastIndex')) ||

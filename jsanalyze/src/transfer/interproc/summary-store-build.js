@@ -1296,7 +1296,37 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      const fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? ((rlAux.get(rk) || 0) | D.AUX_META_ARRAY_ANY) : D.AUX_META_ALL);
+      let fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? ((rlAux.get(rk) || 0) | D.AUX_META_ARRAY_ANY) : D.AUX_META_ALL);
+      if (isFullWritten && rc !== undefined && rlAux &&
+          ((rlAux.get(rk) || 0) & D.AUX_META_IS_SUMMARY) === 0 &&
+          !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+        // When `rk` already existed in `rawPreCallHeap`, the walk never
+        // branched on `rc.isSummary`, and every written post-cell already has
+        // `isSummary: true`, replaying the post-cell yields the exact same
+        // `isSummary: true` state whether entry `curCell.isSummary` is false or
+        // true (preventing `isSummary:false->true` miss cascades on reallocated
+        // `O:args:...` and token cells).
+        let allPostSummary = true;
+        if (writtenPatch && writtenPatch.has(rk)) {
+          const wp = writtenPatch.get(rk);
+          if (!wp || !wp.isSummary) allPostSummary = false;
+        }
+        if (allPostSummary && thrownPatch && thrownPatch.has(rk)) {
+          const tp = thrownPatch.get(rk);
+          if (!tp || !tp.isSummary) allPostSummary = false;
+        }
+        if (allPostSummary && splitSummaries) {
+          for (let bi = 0; bi < splitSummaries.length; bi++) {
+            const sb = splitSummaries[bi];
+            if (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1) { allPostSummary = false; break; }
+            if (sb.writtenPatch && sb.writtenPatch.has(rk)) {
+              const sw = sb.writtenPatch.get(rk);
+              if (!sw || !sw.isSummary) { allPostSummary = false; break; }
+            }
+          }
+        }
+        if (allPostSummary) fullAuxMask &= ~D.AUX_META_IS_SUMMARY;
+      }
       if (fullAuxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
       fullSnapArr.push(rk, rc);
       fullSnapMasks.push(fullAuxMask);

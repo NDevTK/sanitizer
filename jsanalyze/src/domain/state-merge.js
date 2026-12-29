@@ -1145,7 +1145,8 @@ function tryMergeVariantStates(existing, incoming, opts) {
         if (sameSigs) return true;
       }
     }
-    if (ctrlRegs && ctrlRegs.has(regKey)) return false;
+    const isCtrlReg = !!(ctrlRegs && ctrlRegs.has(regKey));
+    if (isCtrlReg && !allowCtrlReg) return false;
     const collect = (root, heap, outCells) => {
       const stk = [root];
       let sawObj = false;
@@ -1176,13 +1177,22 @@ function tryMergeVariantStates(existing, incoming, opts) {
           if (!isStdProto) return false;
           c = { kind: 'Object', fields: null, meta: null, _isStdProto: true };
         } else {
-          if (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array') return false;
+          if (c.kind !== 'Object' && c.kind !== 'object' && c.kind !== 'Array' && c.kind !== 'RegExp') return false;
           if (c.getters || c.setters || cellMeta(c, 'hasAccessor') || c.protoUnknown || cellMeta(c, 'protoOpaque')) return false;
           const ps = cellProtos(c);
-          for (let pi = 0; pi < ps.length; pi++) {
-            if (ps[pi] !== null && ps[pi] !== 'builtin:Object.prototype' &&
-                ps[pi] !== 'builtin:Array.prototype') {
-              return false;
+          if (c.kind === 'RegExp') {
+            for (let pi = 0; pi < ps.length; pi++) {
+              if (ps[pi] !== null && ps[pi] !== 'builtin:RegExp.prototype') return false;
+            }
+            const li = c.fields && c.fields.lastIndex;
+            if (li && !(li.kind === V.CONCRETE && li.value === 0)) return false;
+          } else {
+            if (isCtrlReg) return false;
+            for (let pi = 0; pi < ps.length; pi++) {
+              if (ps[pi] !== null && ps[pi] !== 'builtin:Object.prototype' &&
+                  ps[pi] !== 'builtin:Array.prototype') {
+                return false;
+              }
             }
           }
           if (isStdProto) c = Object.assign({ _isStdProto: true }, c);
@@ -1196,6 +1206,13 @@ function tryMergeVariantStates(existing, incoming, opts) {
     const cellsB = [];
     if (!collect(va, existing.heap, cellsA) || !collect(vb, incoming.heap, cellsB)) return false;
     const allCells = cellsA.concat(cellsB);
+    let hasRegExp = false;
+    let hasNonRegExp = false;
+    for (let i = 0; i < allCells.length; i++) {
+      if (allCells[i].kind === 'RegExp') hasRegExp = true;
+      else hasNonRegExp = true;
+    }
+    if (hasRegExp && hasNonRegExp) return false;
     // Require identical joined taint-label sets across user cells (never merge a
     // clean user object/array with a tainted one, nor cells with differing non-empty
     // computedWrite/any taint). Standard Object/Array prototypes are inherited by
@@ -1507,10 +1524,30 @@ function tryMergeVariantStates(existing, incoming, opts) {
           }
         }
       }
+      const isNonCorrelatingPureDataRegDiff = (k, va, vb) => {
+        if (!samePath || !ctrlRegs || ctrlRegs.has(k)) return false;
+        if (!va || !vb || va.kind !== V.OPAQUE || vb.kind !== V.OPAQUE) return false;
+        if (isFiniteBoolTop(va) || isFiniteBoolTop(vb)) return false;
+        if (va.domCell || vb.domCell || va.boundCall || vb.boundCall ||
+            va._promiseBox || vb._promiseBox) return false;
+        if (va.typeName !== vb.typeName || !setsEq(va.typeNames, vb.typeNames)) return false;
+        if (!!va.jsonDecoded !== !!vb.jsonDecoded || !!va.jsonOrProto !== !!vb.jsonOrProto) return false;
+        if (truthiness(va) !== null || truthiness(vb) !== null) return false;
+        if (hasFormulaRec(va) || hasFormulaRec(vb)) return false;
+        if (hasCallabilityConflict(va, vb, typeDB) || hasSpecialProtoKeyConflict(va, vb)) return false;
+        if (!labelsEqual(va, vb) || !sanitizedForEqual(va.sanitizedFor, vb.sanitizedFor)) return false;
+        if (va.strPattern !== vb.strPattern) return false;
+        return true;
+      };
       const checkLiveRegDiff = (k, va, vb) => {
         if (va === vb) return true;
         if (!valueEquivalentForMerge(va, vb)) {
           if (regBlocksMerge(k, va, vb)) return rejectBool('noMergeReg', k, va, vb);
+          if (isNonCorrelatingPureDataRegDiff(k, va, vb)) {
+            if (!extraDiffRegs) extraDiffRegs = [];
+            extraDiffRegs.push({ key: k, va, vb });
+            return true;
+          }
           totalDiffs++;
           if (totalDiffs === 1) {
             diffReg = { key: k, va, vb };
@@ -1937,7 +1974,7 @@ function tryMergeVariantStates(existing, incoming, opts) {
           if (!valueMapEquivalentForMerge(ca[mName], cb[mName])) return failOrDeadCell(k, ca, cb);
         }
         const isPlainDataObj = !isDom && !k.startsWith('builtin:') && !k.startsWith('env:') &&
-          (ca.kind === 'Object' || ca.kind === 'object') &&
+          (ca.kind === 'Object' || ca.kind === 'object' || ca.kind === 'ClosureCell') &&
           !ca.getters && !ca.setters && !cb.getters && !cb.setters;
         const metaEquiv = valueMapEquivalentForMerge(ca.meta, cb.meta);
         const maybeAbsentDiff = !setsEq(ca.maybeAbsentFields, cb.maybeAbsentFields);

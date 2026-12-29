@@ -954,7 +954,7 @@ function isPurePrimitiveKind(val, kind) {
 
 function isPlainTailCell(c, forWrite) {
   if (!c || c.isDomCell) return false;
-  if (c.kind !== 'Object' && c.kind !== 'Array' && c.kind !== 'object') return false;
+  if (c.kind !== 'Object' && c.kind !== 'Array' && c.kind !== 'object' && c.kind !== 'ClosureCell') return false;
   if (c.proto !== undefined || c.protos || c.protoUnknown) return false;
   if (c.getters || D.cellMeta(c, 'proxy')) return false;
   if (forWrite && (c.setters || D.cellMeta(c, 'hasNonWritable'))) return false;
@@ -986,40 +986,73 @@ function computeTailLatchBucketKey(state, tailSpec) {
   const heap = state.heap;
   if (!isProtoCleanForTail(heap, 'builtin:Object.prototype', null)) return null;
   const parts = [];
-  const resolveChain = (reg, propChain) => {
-    let v = D.getReg(state, reg);
+  const resolveChainLeaves = (reg, propChain) => {
+    let cur = [D.getReg(state, reg)];
     for (let i = 0; i < propChain.length; i++) {
-      if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
-      const c = D.overlayGetRaw(heap, v.objId);
-      if (!isPlainTailCell(c, false) || !c.fields ||
-          !Object.prototype.hasOwnProperty.call(c.fields, propChain[i])) {
-        return null;
+      const prop = propChain[i];
+      const next = [];
+      const stepOids = [];
+      const stk = cur.slice();
+      while (stk.length > 0) {
+        const v = stk.pop();
+        if (!v || v.kind === D.V.BOTTOM) continue;
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) stk.push(v.variants[vi]);
+          continue;
+        }
+        if (v.kind !== D.V.OBJECT || !v.objId) return null;
+        const c = D.overlayGetRaw(heap, v.objId);
+        if (!isPlainTailCell(c, false) || !c.fields ||
+            !Object.prototype.hasOwnProperty.call(c.fields, prop)) {
+          return null;
+        }
+        stepOids.push(v.objId);
+        next.push(c.fields[prop]);
       }
-      parts.push(v.objId);
-      v = c.fields[propChain[i]];
+      if (next.length === 0) return null;
+      if (stepOids.length > 1) stepOids.sort();
+      parts.push(stepOids.join(','));
+      cur = next;
     }
-    return v;
+    const leaves = [];
+    const stk = cur.slice();
+    while (stk.length > 0) {
+      const v = stk.pop();
+      if (!v || v.kind === D.V.BOTTOM) continue;
+      if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+        for (let vi = 0; vi < v.variants.length; vi++) stk.push(v.variants[vi]);
+        continue;
+      }
+      leaves.push(v);
+    }
+    return leaves.length > 0 ? leaves : null;
   };
   for (let i = 0; i < tailSpec.calls.length; i++) {
     const tc = tailSpec.calls[i];
-    const recv = resolveChain(tc.reg, tc.propChain);
-    if (!recv) return null;
+    const leaves = resolveChainLeaves(tc.reg, tc.propChain);
+    if (!leaves) return null;
     if (tc.isArrayPush) {
+      if (leaves.length !== 1) return null;
+      const recv = leaves[0];
       if (recv.kind !== D.V.OBJECT || !recv.objId) return null;
       const c = D.overlayGetRaw(heap, recv.objId);
       if (!isPlainTailCell(c, true) || c.kind !== 'Array') return null;
-      if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, 'push')) return null;
-      if (!isProtoCleanForTail(heap, 'builtin:Array.prototype', 'push')) return null;
+      if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, tc.method)) return null;
+      if (!isProtoCleanForTail(heap, 'builtin:Array.prototype', tc.method)) return null;
       parts.push('A:' + recv.objId);
     } else {
-      if (!isPurePrimitiveKind(recv, 'string')) return null;
+      for (let li = 0; li < leaves.length; li++) {
+        if (!isPurePrimitiveKind(leaves[li], 'string')) return null;
+      }
       if (!isProtoCleanForTail(heap, 'builtin:String.prototype', tc.method)) return null;
       parts.push('S');
     }
   }
   for (let i = 0; i < tailSpec.setProps.length; i++) {
     const sp = tailSpec.setProps[i];
-    const target = resolveChain(sp.reg, sp.propChain);
+    const leaves = resolveChainLeaves(sp.reg, sp.propChain);
+    if (!leaves || leaves.length !== 1) return null;
+    const target = leaves[0];
     if (!target || target.kind !== D.V.OBJECT || !target.objId) return null;
     const c = D.overlayGetRaw(heap, target.objId);
     if (!isPlainTailCell(c, true)) return null;
@@ -1028,17 +1061,23 @@ function computeTailLatchBucketKey(state, tailSpec) {
   }
   for (let i = 0; i < tailSpec.getProps.length; i++) {
     const gp = tailSpec.getProps[i];
-    const target = resolveChain(gp.reg, gp.propChain);
-    if (!target) return null;
-    if (target.kind === D.V.OBJECT && target.objId) {
-      const c = D.overlayGetRaw(heap, target.objId);
-      if (!isPlainTailCell(c, false)) return null;
-      parts.push('R:' + target.objId);
-    } else if (isPurePrimitiveKind(target, 'prim')) {
-      parts.push('P');
-    } else {
-      return null;
+    const leaves = resolveChainLeaves(gp.reg, gp.propChain);
+    if (!leaves) return null;
+    const leafTags = [];
+    for (let li = 0; li < leaves.length; li++) {
+      const target = leaves[li];
+      if (target.kind === D.V.OBJECT && target.objId) {
+        const c = D.overlayGetRaw(heap, target.objId);
+        if (!isPlainTailCell(c, false)) return null;
+        leafTags.push('R:' + target.objId);
+      } else if (isPurePrimitiveKind(target, 'prim')) {
+        leafTags.push('P');
+      } else {
+        return null;
+      }
     }
+    if (leafTags.length > 1) leafTags.sort();
+    parts.push(leafTags.join(','));
   }
   return parts.join('|');
 }

@@ -1684,7 +1684,7 @@ function getFnCfgAnalysis(fn, cfg) {
           if (!cDef || cDef.op !== OP.GET_PROP || cDef.object !== it.thisArg || typeof cDef.propName !== 'string') {
             return null;
           }
-          const isArrayPush = cDef.propName === 'push';
+          const isArrayPush = cDef.propName === 'push' || cDef.propName === 'pop';
           if (!isArrayPush && !SAFE_TAIL_STRING_METHODS.has(cDef.propName)) return null;
           const tr = traceLocalChain(it.thisArg, localDefs);
           if (!tr) return null;
