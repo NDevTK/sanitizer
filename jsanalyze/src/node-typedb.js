@@ -317,6 +317,7 @@ const NODE_PATCH = {
         encodeURI:          { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] },
         decodeURI:          { returnType: 'String', preservesLabelsFromArg: 0 },
         escape:             { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] },
+        unescape:           { returnType: 'String', preservesLabelsFromArg: 0 },
         parseInt:           { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
         parseFloat:         { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
         isNaN:              { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
@@ -562,8 +563,8 @@ const NODE_PATCH = {
         win32:     { readType: 'NodePath' },
       },
       methods: {
-        join:       { returnType: 'String', preservesLabelsFromArgs: true },
-        resolve:    { returnType: 'String', preservesLabelsFromArgs: true },
+        join:       { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
+        resolve:    { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         normalize:  { returnType: 'String', preservesLabelsFromArg: 0 },
         dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
         basename:   { returnType: 'String', preservesLabelsFromArg: 0 },

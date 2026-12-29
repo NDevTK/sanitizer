@@ -476,6 +476,7 @@ const ES_CORE_TYPEDB = {
     GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] } },
     GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] } },
     GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] } },
+    GlobalUnescape:           { call: { returnType: 'String', preservesLabelsFromArg: 0 } },
     GlobalParseInt:           { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
     GlobalParseFloat:         { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
     GlobalIsNaN:              { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
@@ -938,6 +939,7 @@ const ES_CORE_TYPEDB = {
     encodeURIComponent:   'GlobalEncodeURIComponent',
     encodeURI:            'GlobalEncodeURI',
     escape:               'GlobalEscape',
+    unescape:             'GlobalUnescape',
     parseInt:             'GlobalParseInt',
     parseFloat:           'GlobalParseFloat',
     isNaN:                'GlobalIsNaN',
@@ -1158,7 +1160,7 @@ const SHARED_WEB_TYPEDB = {
 const GLOBAL_METHOD_SKIP = new Set([
   'eval', 'Function', 'queueMicrotask', 'atob', 'btoa', 'structuredClone',
   'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI',
-  'escape', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+  'escape', 'unescape', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
 ]);
 
 const ES_GLOBAL_PROPS = {};

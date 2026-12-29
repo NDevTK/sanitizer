@@ -1812,6 +1812,12 @@ function propagate(mode, facts) {
     }
     return closeAtom(content);
   }
+  if (mode === 'path-join') {
+    if (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE)) {
+      return freeze(new Set([C_PATH]));
+    }
+    return null;
+  }
   return null;
 }
 

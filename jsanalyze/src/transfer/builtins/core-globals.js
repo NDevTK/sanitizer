@@ -14,6 +14,7 @@ const GLOBAL_BUILTIN_NAMES = D.freezeSet([
   'parseInt', 'parseFloat', 'isNaN', 'isFinite',
   'structuredClone', 'atob', 'btoa',
   'decodeURI', 'decodeURIComponent', 'encodeURI', 'encodeURIComponent',
+  'escape', 'unescape',
   'RegExp', 'Array', 'fetch',
 ]);
 
@@ -21,6 +22,7 @@ const GLOBAL_CALLEE_TYPES = D.freezeSet([
   'GlobalAtob', 'GlobalBtoa',
   'GlobalDecodeURIComponent', 'GlobalDecodeURI',
   'GlobalEncodeURIComponent', 'GlobalEncodeURI',
+  'GlobalEscape', 'GlobalUnescape',
   'GlobalFetch',
 ]);
 
@@ -619,6 +621,37 @@ function createCoreGlobals(deps, hooks) {
         out = D.withFormula(out, SMT.mkApp('js.' + opName, [argF], { stringResult: true }));
       }
       return { state, value: out, mayThrow: true };
+    }
+
+    if ((callee && callee.typeName === 'GlobalEscape') ||
+        (callee && callee.typeName === 'GlobalUnescape') ||
+        ((effectiveName === 'escape' || effectiveName === 'unescape') && isWinThis)) {
+      const isEsc = (callee && callee.typeName === 'GlobalEscape') || effectiveName === 'escape';
+      const rawArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      if (!rawArg || rawArg.kind === D.V.BOTTOM) {
+        return { state, value: D.opaque([], 'String', loc) };
+      }
+      const cr = await coerceToStringArg(ctx, state, instr, rawArg, loc);
+      state = cr.state;
+      if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+      const arg = cr.value;
+      if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+        const resStr = isEsc ? escape(arg.value) : unescape(arg.value);
+        let out = D.concrete(resStr, 'string', loc, arg.labels);
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) {
+          out = D.withAssumptionIds(out, arg.assumptionIds);
+        }
+        if (isEsc && arg.labels && arg.labels.size > 0) {
+          out = D.withSanitizedFor(out, ['@escape']);
+        }
+        return { state, value: out };
+      }
+      const reached = collectReachableHeapTaint(state, arg === rawArg ? [rawArg] : [rawArg, arg]);
+      let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      if (isEsc && reached.labels && reached.labels.size > 0) {
+        out = D.withSanitizedFor(out, ['@escape']);
+      }
+      return { state, value: out };
     }
   
     if ((callee && callee.typeName === 'GlobalBtoa') || (effectiveName === 'btoa' && isWinThis)) {

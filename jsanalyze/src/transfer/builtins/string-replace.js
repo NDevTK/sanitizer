@@ -1023,25 +1023,102 @@ function createStringReplaceBuiltins(deps, helpers) {
         }
       }
 
+      let keepFreshExpando = false;
+      if (tv && tv.freshExpando && !replIsCallable && reOk && patParsed && patParsed.ast &&
+          replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+          !(replArg.labels && replArg.labels.size > 0)) {
+        const expAtomCs = RX.atomSet(patParsed.ast, patParsed.flags);
+        if (expAtomCs !== null) {
+          let matchesDigit = false;
+          for (let cp = 48; cp <= 57; cp++) {
+            if (RX.csHas(expAtomCs, cp)) { matchesDigit = true; break; }
+          }
+          if (!matchesDigit) keepFreshExpando = true;
+        }
+      }
+
+      // Exact prefix advancement for anchored start-of-string quantifier
+      // replacements (`s.replace(/^C+/, repl)` / `s.replace(/^C*/, repl)` without
+      // `/m` or `/y` and with a `$`-free concrete replacement): walk `tvStaticPrefix`
+      // while characters belong to `C`; if a character strictly inside `tvStaticPrefix`
+      // is outside `C`, the match boundary is fixed regardless of the unknown tail.
+      if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.m && !patParsed.flags.y &&
+          !replIsCallable && replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+          replArg.value.indexOf('$') === -1) {
+        let rNode = patParsed.ast;
+        while (rNode && rNode.type === 'group' && !rNode.capture) rNode = rNode.body;
+        if (rNode && rNode.type === 'seq' && rNode.items.length === 2 &&
+            rNode.items[0].type === 'assert' && rNode.items[0].kind === 'start' &&
+            rNode.items[1].type === 'quant' && !rNode.items[1].lazy &&
+            rNode.items[1].max === Infinity && (rNode.items[1].min === 0 || rNode.items[1].min === 1)) {
+          const atomCs = RX.atomSet(rNode.items[1].body, patParsed.flags);
+          if (atomCs !== null) {
+            const uMode = !!(patParsed.flags.u || patParsed.flags.v);
+            let pos = 0;
+            let cnt = 0;
+            let hitEnd = false;
+            while (pos < tvStaticPrefix.length) {
+              if (uMode && pos === tvStaticPrefix.length - 1) {
+                const cu = tvStaticPrefix.charCodeAt(pos);
+                if (cu >= 0xD800 && cu <= 0xDBFF) { hitEnd = true; break; }
+              }
+              const cp = uMode ? tvStaticPrefix.codePointAt(pos) : tvStaticPrefix.charCodeAt(pos);
+              if (!RX.csHas(atomCs, cp)) break;
+              pos += (uMode && cp > 0xFFFF) ? 2 : 1;
+              cnt++;
+            }
+            if (!hitEnd && pos < tvStaticPrefix.length) {
+              if (cnt < rNode.items[1].min) {
+                return { state, value: tv };
+              }
+              const nextPre = replArg.value + tvStaticPrefix.slice(pos);
+              const nextSuf = (tv.strPattern && typeof tv.strPattern.suffix === 'string') ? tv.strPattern.suffix : '';
+              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+              const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+              if (replArg.assumptionIds) {
+                for (const id of replArg.assumptionIds) outChain.push(id);
+              }
+              let outVal = Object.freeze(Object.assign({},
+                D.opaque(outChain, 'String', loc, outLbls),
+                (nextPre || nextSuf) ? { strPattern: Object.freeze({ prefix: nextPre, suffix: nextSuf }) } : {},
+                keepFreshExpando ? { freshExpando: true } : {}
+              ));
+              let outFacts = (outLbls.size > 0 && replIsCleanString)
+                ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
+                : null;
+              if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+              if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);
+              if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
+              return { state, value: outVal };
+            }
+          }
+        }
+      }
+
       // Sound prefix preservation for regex/string replace when the pattern's
-      // mandatory leading literal character cannot appear anywhere inside
-      // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
-      // any match must begin at or after `tvStaticPrefix.length`, so the static
-      // prefix is invariant. Uses `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case
-      // folding (`\u017f` 'ſ', `\u212a` 'K') is exact.
-      if (tvStaticPrefix && reOk && !replIsCallable) {
+      // mandatory leading literal character or character class cannot appear
+      // anywhere inside `tvStaticPrefix` (e.g. stripping `#.*$` or `/[\n\r\t]/g`
+      // from `"https://api.example.com/..." + q`): any match must begin at or
+      // after `tvStaticPrefix.length`, so the static prefix is invariant. Uses
+      // `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case folding is exact.
+      if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.y && !replIsCallable) {
         let firstSet = null;
         if (patParsed.ast.type !== 'alt') {
           const items = patParsed.ast.type === 'seq' ? patParsed.ast.items : [patParsed.ast];
-          if (items.length > 0 && items[0].type === 'char') {
+          if (items.length > 0 && (items[0].type === 'char' || items[0].type === 'class')) {
             firstSet = RX.atomSet(items[0], patParsed.flags);
           }
         }
         if (firstSet !== null) {
           let prefixCanMatch = false;
           if (patParsed.flags.u || patParsed.flags.v) {
-            for (const ch of tvStaticPrefix) {
-              if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+            const lastCu = tvStaticPrefix.charCodeAt(tvStaticPrefix.length - 1);
+            if (lastCu >= 0xD800 && lastCu <= 0xDBFF) {
+              prefixCanMatch = true;
+            } else {
+              for (const ch of tvStaticPrefix) {
+                if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+              }
             }
           } else {
             for (let pi = 0; pi < tvStaticPrefix.length; pi++) {
@@ -1056,9 +1133,10 @@ function createStringReplaceBuiltins(deps, helpers) {
             }
             let outVal = Object.freeze(Object.assign({},
               D.opaque(outChain, 'String', loc, outLbls),
-              { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) }
+              { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) },
+              keepFreshExpando ? { freshExpando: true } : {}
             ));
-            let outFacts = (outLbls.size > 0 && replIsCleanString)
+            let outFacts = (outLbls.size > 0 && replIsCleanString && replArg.value.indexOf('$') === -1)
               ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
               : null;
             if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
@@ -1068,28 +1146,20 @@ function createStringReplaceBuiltins(deps, helpers) {
           }
         }
       }
-      if (tv && tv.freshExpando && !replIsCallable && reOk && patParsed && patParsed.ast &&
-          replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
-          !(replArg.labels && replArg.labels.size > 0)) {
-        const atomCs = RX.atomSet(patParsed.ast, patParsed.flags);
-        if (atomCs !== null) {
-          let matchesDigit = false;
-          for (let cp = 48; cp <= 57; cp++) {
-            if (RX.csHas(atomCs, cp)) { matchesDigit = true; break; }
-          }
-          if (!matchesDigit) {
-            const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-            if (replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
-            const base = D.opaque(outChain, 'String', loc, tv.labels);
-            return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
-          }
-        }
+      if (keepFreshExpando) {
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        const base = D.opaque(outChain, 'String', loc, tv.labels);
+        return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
       }
-      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan) {
+      const cleanReplPreserves = !!(replIsCleanString && replArg.value.indexOf('$') === -1 &&
+        tvTainted && tvFacts && tvFacts.size > 0 && tv.kind !== D.V.CONCRETE &&
+        (patIsString || (reOk && !patReTampered)));
+      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan || cleanReplPreserves) {
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
-        let outFacts = globalCleanRemoved
-          ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], true)
+        let outFacts = (globalCleanRemoved || cleanReplPreserves)
+          ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
           : null;
         if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
         if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);

@@ -816,6 +816,8 @@ const BROWSER_PATCH = {
         decodeURIComponent: { readType: 'GlobalDecodeURIComponent' },
         encodeURI:      { readType: 'GlobalEncodeURI' },
         decodeURI:      { readType: 'GlobalDecodeURI' },
+        escape:         { readType: 'GlobalEscape' },
+        unescape:       { readType: 'GlobalUnescape' },
       }),
       methods: {
         eval: {

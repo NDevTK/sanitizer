@@ -490,6 +490,14 @@ function createCoreBuiltins(deps) {
     if (m === 'valueOf' && (tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
       return { state, value: tv };
     }
+    // ECMA-262 §22.1.3.28 / §22.1.3.32: String.prototype.toString / valueOf
+    // return the primitive String value unchanged (preserving strPattern, formula, facts).
+    if ((m === 'valueOf' || m === 'toString') &&
+        ((tv.kind === D.V.OPAQUE && tv.typeName === 'String' && !(tv.typeNames && tv.typeNames.size > 1)) ||
+         tv.kind === D.V.STR_PATTERN ||
+         (tv.kind === D.V.ONE_OF && tv.typeName === 'string'))) {
+      return { state, value: tv };
+    }
     if (tv.kind === D.V.OPAQUE && tv.typeName === 'Boolean' && !(tv.typeNames && tv.typeNames.size > 1)) {
       if (m === 'valueOf') return { state, value: tv };
       if (m === 'toString') {

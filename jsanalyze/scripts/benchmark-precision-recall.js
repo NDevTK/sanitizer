@@ -3846,6 +3846,195 @@ const CORPUS_CASES = [
       return (cmdHit && fnHijack) ? null : 'expected both command sink (Object.prototype) and Function.prototype.call hijack on multi-op fast-json-patch 3.1.1';
     },
   },
+  // 55. Node CJS squirrelly 8.0.8 vs 9.0.0 — CVE-2021-32819 (Express renderFile settings['view options'] RCE via new Function)
+  {
+    id: 'cve-node-squirrelly-8.0.8-vuln',
+    mode: 'node-cjs',
+    pkgName: 'squirrelly',
+    bundle: 'cve-ab/squirrelly-8.0.8.js',
+    appJs: 'const Sqrl = require("squirrelly"); Sqrl.renderFile("views/index.sqrl", { name: "world", settings: { "view options": { defaultFilter: process.argv[2] } } }, function() {});',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'code' &&
+        f.sink.location && f.sink.location.file === 'node_modules/squirrelly/index.js'
+      );
+      return hit ? null : 'expected code sink flow into Squirrelly 8.0.8 new Function compilation (CVE-2021-32819)';
+    },
+  },
+  {
+    id: 'cve-node-squirrelly-9.0.0-patch',
+    mode: 'node-cjs',
+    pkgName: 'squirrelly',
+    bundle: 'cve-ab/squirrelly-9.0.0.js',
+    appJs: 'const Sqrl = require("squirrelly"); Sqrl.renderFile("views/index.sqrl", { name: "world", settings: { "view options": { defaultFilter: process.argv[2] } } }, function() {});',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const compiled = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/squirrelly/index.js' &&
+        c.resolved && c.resolved.effect && c.resolved.effect.kind === 'code-eval' &&
+        c.resolved.effect.form === 'function-ctor'
+      );
+      return compiled ? null : 'squirrelly 9.0.0 did not reach Function compilation (vacuous)';
+    },
+  },
+  // 56. Node CJS sanitize-filename 1.6.3 + truncate-utf8-bytes 1.0.2 + utf8-byte-length 1.0.4
+  // (3-package CJS chain with Function.prototype.bind + UTF-8 surrogate loop: safe for HTML/URL, still vulnerable for shell command)
+  {
+    id: 'cve-node-sanitize-filename-1.6.3-html-safe',
+    mode: 'node-cjs',
+    pkgName: 'sanitize-filename',
+    bundle: 'cve-ab/sanitize-filename-1.6.3.js',
+    deps: { 'utf8-byte-length': 'cve-ab/utf8-byte-length-1.0.4.js' },
+    depFiles: { 'node_modules/truncate-utf8-bytes/truncate.js': 'cve-ab/truncate-utf8-bytes-1.0.2.js' },
+    extraFiles: {
+      'node_modules/truncate-utf8-bytes/index.js': '"use strict"; var truncate = require("./truncate"); var getLength = require("utf8-byte-length"); module.exports = truncate.bind(null, getLength);',
+    },
+    appJs: 'const http = require("http"); const sanitize = require("sanitize-filename"); http.createServer((req, res) => { const f = sanitize(req.url); res.end("<b>" + f + "</b>"); });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const truncHit = trace.calls.some(c => c.site && c.site.file === 'node_modules/sanitize-filename/index.js' && c.callee && c.callee.calleeName === 'truncate');
+      const endHit = trace.calls.some(c => c.site && c.site.file === 'app.js' && c.callee && c.callee.methodName === 'end');
+      return (truncHit && endHit) ? null : 'sanitize-filename 1.6.3 did not run truncate + res.end (vacuous)';
+    },
+  },
+  {
+    id: 'cve-node-sanitize-filename-1.6.3-raw-html-vuln',
+    mode: 'node-cjs',
+    pkgName: 'sanitize-filename',
+    bundle: 'cve-ab/sanitize-filename-1.6.3.js',
+    deps: { 'utf8-byte-length': 'cve-ab/utf8-byte-length-1.0.4.js' },
+    depFiles: { 'node_modules/truncate-utf8-bytes/truncate.js': 'cve-ab/truncate-utf8-bytes-1.0.2.js' },
+    extraFiles: {
+      'node_modules/truncate-utf8-bytes/index.js': '"use strict"; var truncate = require("./truncate"); var getLength = require("utf8-byte-length"); module.exports = truncate.bind(null, getLength);',
+    },
+    appJs: 'const http = require("http"); require("sanitize-filename"); http.createServer((req, res) => { res.end("<b>" + req.url + "</b>"); });',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'html' && f.sink.location && f.sink.location.file === 'app.js');
+      return hit ? null : 'expected html sink flow on unsanitized req.url';
+    },
+  },
+  {
+    id: 'cve-node-sanitize-filename-1.6.3-cmd-vuln',
+    mode: 'node-cjs',
+    pkgName: 'sanitize-filename',
+    bundle: 'cve-ab/sanitize-filename-1.6.3.js',
+    deps: { 'utf8-byte-length': 'cve-ab/utf8-byte-length-1.0.4.js' },
+    depFiles: { 'node_modules/truncate-utf8-bytes/truncate.js': 'cve-ab/truncate-utf8-bytes-1.0.2.js' },
+    extraFiles: {
+      'node_modules/truncate-utf8-bytes/index.js': '"use strict"; var truncate = require("./truncate"); var getLength = require("utf8-byte-length"); module.exports = truncate.bind(null, getLength);',
+    },
+    // sanitize-filename does not strip shell metacharacters `$(...)` / `;` / `&` (V8-verified).
+    appJs: 'const cp = require("node:child_process"); const sanitize = require("sanitize-filename"); cp.execSync("ls " + sanitize(process.argv[2]));',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'command' && f.sink.location && f.sink.location.file === 'app.js');
+      return hit ? null : 'expected command sink flow through sanitize-filename 1.6.3 (shell metacharacters preserved)';
+    },
+  },
+  // 57. Node CJS url-parse 1.5.7 vs 1.5.10 — CVE-2022-0691 (leading C0 control-character protocol/hostname guard bypass)
+  {
+    id: 'cve-node-url-parse-1.5.7-vuln',
+    mode: 'node-cjs',
+    pkgName: 'url-parse',
+    bundle: 'cve-ab/url-parse-1.5.7.js',
+    deps: {
+      'requires-port': 'cve-ab/requires-port-1.0.0.js',
+      'querystringify': 'cve-ab/querystringify-2.2.0.js',
+    },
+    appJs: 'const http = require("http"); const URLParse = require("url-parse"); const raw = "\\x01javascript:alert(" + process.argv[2]; const u = new URLParse(raw, "https://trusted.example"); if (u.protocol === "https:" && u.hostname === "trusted.example") { http.get(raw); }',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'url' && f.sink.location && f.sink.location.file === 'app.js');
+      const opaque = trace.assumptions.filter(a => a.reason === 'opaque-call').length;
+      if (!hit) return 'expected url sink flow via url-parse 1.5.7 leading C0 control bypass (CVE-2022-0691)';
+      return opaque === 0 ? null : 'unexpected opaque calls in url-parse 1.5.7: ' + opaque;
+    },
+  },
+  {
+    id: 'cve-node-url-parse-1.5.10-patch',
+    mode: 'node-cjs',
+    pkgName: 'url-parse',
+    bundle: 'cve-ab/url-parse-1.5.10.js',
+    deps: {
+      'requires-port': 'cve-ab/requires-port-1.0.0.js',
+      'querystringify': 'cve-ab/querystringify-2.2.0.js',
+    },
+    appJs: 'const http = require("http"); const URLParse = require("url-parse"); const raw = "\\x01javascript:alert(" + process.argv[2]; const u = new URLParse(raw, "https://trusted.example"); if (u.protocol === "https:" && u.hostname === "trusted.example") { http.get(raw); }',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const extracted = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/url-parse/index.js' &&
+        c.callee && c.callee.calleeName === 'extractProtocol'
+      );
+      const opaque = trace.assumptions.filter(a => a.reason === 'opaque-call').length;
+      if (!extracted) return 'url-parse 1.5.10 did not invoke extractProtocol (vacuous)';
+      return opaque === 0 ? null : 'unexpected opaque calls in url-parse 1.5.10: ' + opaque;
+    },
+  },
+  {
+    id: 'cve-node-url-parse-1.5.7-nobase-vuln',
+    mode: 'node-cjs',
+    pkgName: 'url-parse',
+    bundle: 'cve-ab/url-parse-1.5.7.js',
+    deps: {
+      'requires-port': 'cve-ab/requires-port-1.0.0.js',
+      'querystringify': 'cve-ab/querystringify-2.2.0.js',
+    },
+    appJs: 'const http = require("http"); const URLParse = require("url-parse"); const raw = "\\x01javascript:alert(" + process.argv[2]; const u = new URLParse(raw, {}); if (u.protocol === "" || u.protocol === "https:") { http.get(u.href); }',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'url' && f.sink.location && f.sink.location.file === 'app.js');
+      return hit ? null : 'expected url sink flow on u.href via url-parse 1.5.7 empty-protocol C0 bypass';
+    },
+  },
+  {
+    id: 'cve-node-url-parse-1.5.10-nobase-patch',
+    mode: 'node-cjs',
+    pkgName: 'url-parse',
+    bundle: 'cve-ab/url-parse-1.5.10.js',
+    deps: {
+      'requires-port': 'cve-ab/requires-port-1.0.0.js',
+      'querystringify': 'cve-ab/querystringify-2.2.0.js',
+    },
+    appJs: 'const http = require("http"); const URLParse = require("url-parse"); const raw = "\\x01javascript:alert(" + process.argv[2]; const u = new URLParse(raw, {}); if (u.protocol === "" || u.protocol === "https:") { http.get(u.href); }',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 15000 },
+    verify: (trace) => {
+      const extracted = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/url-parse/index.js' &&
+        c.callee && c.callee.calleeName === 'extractProtocol'
+      );
+      return extracted ? null : 'url-parse 1.5.10 did not invoke extractProtocol (vacuous)';
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -5468,6 +5657,127 @@ const CORPUS_ORACLE_PAIRS = [
       return null;
     },
   },
+  {
+    id: 'oracle-cve-squirrelly',
+    bundles: ['cve-ab/squirrelly-8.0.8.js', 'cve-ab/squirrelly-9.0.0.js'],
+    run(cacheDir) {
+      const runVer = (file) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        let pwned = false;
+        const fakeFs = {
+          readFileSync: () => 'Hi {{it.name}}!',
+          readFile: (p, enc, cb) => cb(null, 'Hi {{it.name}}!'),
+        };
+        const mod = { exports: {} };
+        const ctx = vm.createContext({
+          module: mod,
+          exports: mod.exports,
+          console: { log() {}, warn() {}, error() {} },
+          Buffer,
+          process: { cwd: () => '/' },
+          __pwn: () => { pwned = true; return ''; },
+          require: (id) => {
+            if (id === 'fs') return fakeFs;
+            if (id === 'path') return path;
+            throw new Error('unexpected require: ' + id);
+          },
+        });
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        let rendered = null;
+        let err = null;
+        mod.exports.renderFile(
+          'views/index.sqrl',
+          { name: 'world', settings: { 'view options': { defaultFilter: "e')(__pwn()||'')+c.l('F','e" } } },
+          (e, out) => { err = e; rendered = out; }
+        );
+        return { pwned, rendered, err: err && String(err) };
+      };
+      const v = runVer('cve-ab/squirrelly-8.0.8.js');
+      const p = runVer('cve-ab/squirrelly-9.0.0.js');
+      if (!v.pwned || v.err) return 'squirrelly 8.0.8 did not execute defaultFilter payload in V8: ' + JSON.stringify(v);
+      if (p.pwned || p.rendered !== 'Hi world!' || p.err) return 'squirrelly 9.0.0 did not block view options payload in V8: ' + JSON.stringify(p);
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-sanitize-filename',
+    bundles: [
+      'cve-ab/sanitize-filename-1.6.3.js',
+      'cve-ab/truncate-utf8-bytes-1.0.2.js',
+      'cve-ab/utf8-byte-length-1.0.4.js',
+    ],
+    run(cacheDir) {
+      const loadCjs = (file, req) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        const m = { exports: {} };
+        const ctx = vm.createContext({ module: m, exports: m.exports, require: req, Buffer });
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        return m.exports;
+      };
+      const getLen = loadCjs('cve-ab/utf8-byte-length-1.0.4.js', () => { throw new Error('unexpected'); });
+      const truncCore = loadCjs('cve-ab/truncate-utf8-bytes-1.0.2.js', () => { throw new Error('unexpected'); });
+      const trunc = truncCore.bind(null, getLen);
+      const sanitize = loadCjs('cve-ab/sanitize-filename-1.6.3.js', (id) => {
+        if (id === 'truncate-utf8-bytes') return trunc;
+        throw new Error('unexpected require: ' + id);
+      });
+      const htmlOut = sanitize('<img src=x onerror="alert(1)">');
+      if (/[<>"]/.test(htmlOut)) return 'sanitize-filename 1.6.3 failed to strip HTML chars in V8: ' + JSON.stringify(htmlOut);
+      const urlOut = sanitize('javascript:alert(1)');
+      if (urlOut.includes(':')) return 'sanitize-filename 1.6.3 failed to strip colon in V8: ' + JSON.stringify(urlOut);
+      const cmdOut = sanitize('$(id);touch /tmp/pwn');
+      if (!cmdOut.includes('$(id);')) return 'sanitize-filename 1.6.3 unexpectedly stripped shell metacharacters in V8: ' + JSON.stringify(cmdOut);
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-url-parse',
+    bundles: [
+      'cve-ab/url-parse-1.5.7.js',
+      'cve-ab/url-parse-1.5.10.js',
+      'cve-ab/requires-port-1.0.0.js',
+      'cve-ab/querystringify-2.2.0.js',
+    ],
+    run(cacheDir) {
+      const loadCjs = (file, req) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        const m = { exports: {} };
+        const ctx = vm.createContext({ module: m, exports: m.exports, require: req, escape, unescape });
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        return m.exports;
+      };
+      const reqPort = loadCjs('cve-ab/requires-port-1.0.0.js', () => { throw new Error('unexpected'); });
+      const qstr = loadCjs('cve-ab/querystringify-2.2.0.js', () => { throw new Error('unexpected'); });
+      const loadUrlParse = (file) => loadCjs(file, (id) => {
+        if (id === 'requires-port') return reqPort;
+        if (id === 'querystringify') return qstr;
+        throw new Error('unexpected require: ' + id);
+      });
+      const UP7 = loadUrlParse('cve-ab/url-parse-1.5.7.js');
+      const UP10 = loadUrlParse('cve-ab/url-parse-1.5.10.js');
+      const raw = '\x01javascript:alert(1)';
+      const vBase = new UP7(raw, 'https://trusted.example');
+      const pBase = new UP10(raw, 'https://trusted.example');
+      const vNoBase = new UP7(raw, {});
+      const pNoBase = new UP10(raw, {});
+      if (vBase.protocol !== 'https:' || vBase.hostname !== 'trusted.example') {
+        return 'url-parse 1.5.7 did not misparse leading C0 URL with base in V8: ' + JSON.stringify({ protocol: vBase.protocol, hostname: vBase.hostname });
+      }
+      if (new URL(raw, 'https://trusted.example').protocol !== 'javascript:') {
+        return 'WHATWG URL did not strip leading C0 control char into javascript: protocol';
+      }
+      if (pBase.protocol !== 'javascript:') {
+        return 'url-parse 1.5.10 did not extract javascript: protocol with base in V8: ' + JSON.stringify(pBase.protocol);
+      }
+      if (vNoBase.protocol !== '' || new URL(vNoBase.href).protocol !== 'javascript:') {
+        return 'url-parse 1.5.7 without base did not leave empty protocol with javascript: href in V8: ' + JSON.stringify({ protocol: vNoBase.protocol, href: vNoBase.href });
+      }
+      if (pNoBase.protocol !== 'javascript:') {
+        return 'url-parse 1.5.10 without base did not extract javascript: protocol in V8: ' + JSON.stringify(pNoBase.protocol);
+      }
+      return null;
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -5624,6 +5934,7 @@ async function main() {
       const classification = c.classification || (c.expectedMinFlows != null ? 'vuln' : 'safe');
       const bundleList = Array.isArray(c.bundles) ? c.bundles : (c.bundle ? [c.bundle] : []);
       const depEntries = c.deps ? Object.entries(c.deps) : [];
+      const depFileEntries = c.depFiles ? Object.entries(c.depFiles) : [];
       const pkgFileEntries = c.pkgFiles ? Object.entries(c.pkgFiles) : [];
       let missing = false;
       for (const b of bundleList) {
@@ -5634,6 +5945,14 @@ async function main() {
       }
       if (!missing) {
         for (const [, depPath] of depEntries) {
+          if (!fs.existsSync(path.join(cacheDir, depPath))) {
+            missing = true;
+            break;
+          }
+        }
+      }
+      if (!missing) {
+        for (const [, depPath] of depFileEntries) {
           if (!fs.existsSync(path.join(cacheDir, depPath))) {
             missing = true;
             break;
@@ -5677,6 +5996,14 @@ async function main() {
       }
       for (const [depPkg, depPath] of depEntries) {
         files['node_modules/' + depPkg + '/index.js'] = fs.readFileSync(path.join(cacheDir, depPath), 'utf8');
+      }
+      for (const [mountPath, depPath] of depFileEntries) {
+        files[mountPath] = fs.readFileSync(path.join(cacheDir, depPath), 'utf8');
+      }
+      if (c.extraFiles) {
+        for (const [mountPath, content] of Object.entries(c.extraFiles)) {
+          files[mountPath] = content;
+        }
       }
       let analyzeOpts;
       if (c.mode === 'node-cjs') {

@@ -5024,6 +5024,8 @@ const BROWSER_PATCH = {
         decodeURIComponent: { readType: 'GlobalDecodeURIComponent' },
         encodeURI:      { readType: 'GlobalEncodeURI' },
         decodeURI:      { readType: 'GlobalDecodeURI' },
+        escape:         { readType: 'GlobalEscape' },
+        unescape:       { readType: 'GlobalUnescape' },
       }),
       methods: {
         eval: {
@@ -7367,6 +7369,7 @@ const ES_CORE_TYPEDB = {
     GlobalEncodeURIComponent: { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURIComponent'] } },
     GlobalEncodeURI:          { call: { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] } },
     GlobalEscape:             { call: { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] } },
+    GlobalUnescape:           { call: { returnType: 'String', preservesLabelsFromArg: 0 } },
     GlobalParseInt:           { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
     GlobalParseFloat:         { call: { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] } },
     GlobalIsNaN:              { call: { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] } },
@@ -7829,6 +7832,7 @@ const ES_CORE_TYPEDB = {
     encodeURIComponent:   'GlobalEncodeURIComponent',
     encodeURI:            'GlobalEncodeURI',
     escape:               'GlobalEscape',
+    unescape:             'GlobalUnescape',
     parseInt:             'GlobalParseInt',
     parseFloat:           'GlobalParseFloat',
     isNaN:                'GlobalIsNaN',
@@ -8049,7 +8053,7 @@ const SHARED_WEB_TYPEDB = {
 const GLOBAL_METHOD_SKIP = new Set([
   'eval', 'Function', 'queueMicrotask', 'atob', 'btoa', 'structuredClone',
   'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI',
-  'escape', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+  'escape', 'unescape', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
 ]);
 
 const ES_GLOBAL_PROPS = {};
@@ -15731,6 +15735,7 @@ const NODE_PATCH = {
         encodeURI:          { returnType: 'String', sanitizer: true, sanitizes: ['@encodeURI'] },
         decodeURI:          { returnType: 'String', preservesLabelsFromArg: 0 },
         escape:             { returnType: 'String', sanitizer: true, sanitizes: ['@escape'] },
+        unescape:           { returnType: 'String', preservesLabelsFromArg: 0 },
         parseInt:           { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
         parseFloat:         { returnType: 'Number', sanitizer: true, sanitizes: ['@number'] },
         isNaN:              { returnType: 'Boolean', sanitizer: true, sanitizes: ['@number'] },
@@ -15976,8 +15981,8 @@ const NODE_PATCH = {
         win32:     { readType: 'NodePath' },
       },
       methods: {
-        join:       { returnType: 'String', preservesLabelsFromArgs: true },
-        resolve:    { returnType: 'String', preservesLabelsFromArgs: true },
+        join:       { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
+        resolve:    { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         normalize:  { returnType: 'String', preservesLabelsFromArg: 0 },
         dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
         basename:   { returnType: 'String', preservesLabelsFromArg: 0 },
@@ -23565,6 +23570,12 @@ function propagate(mode, facts) {
       return freeze(content);
     }
     return closeAtom(content);
+  }
+  if (mode === 'path-join') {
+    if (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE)) {
+      return freeze(new Set([C_PATH]));
+    }
+    return null;
   }
   return null;
 }
@@ -120136,6 +120147,7 @@ const GLOBAL_BUILTIN_NAMES = D.freezeSet([
   'parseInt', 'parseFloat', 'isNaN', 'isFinite',
   'structuredClone', 'atob', 'btoa',
   'decodeURI', 'decodeURIComponent', 'encodeURI', 'encodeURIComponent',
+  'escape', 'unescape',
   'RegExp', 'Array', 'fetch',
 ]);
 
@@ -120143,6 +120155,7 @@ const GLOBAL_CALLEE_TYPES = D.freezeSet([
   'GlobalAtob', 'GlobalBtoa',
   'GlobalDecodeURIComponent', 'GlobalDecodeURI',
   'GlobalEncodeURIComponent', 'GlobalEncodeURI',
+  'GlobalEscape', 'GlobalUnescape',
   'GlobalFetch',
 ]);
 
@@ -120741,6 +120754,37 @@ function createCoreGlobals(deps, hooks) {
         out = D.withFormula(out, SMT.mkApp('js.' + opName, [argF], { stringResult: true }));
       }
       return { state, value: out, mayThrow: true };
+    }
+
+    if ((callee && callee.typeName === 'GlobalEscape') ||
+        (callee && callee.typeName === 'GlobalUnescape') ||
+        ((effectiveName === 'escape' || effectiveName === 'unescape') && isWinThis)) {
+      const isEsc = (callee && callee.typeName === 'GlobalEscape') || effectiveName === 'escape';
+      const rawArg = effectiveArgs.length > 0 ? unwrapPromiseValue(effectiveArgs[0]) : D.concrete(undefined, undefined, loc);
+      if (!rawArg || rawArg.kind === D.V.BOTTOM) {
+        return { state, value: D.opaque([], 'String', loc) };
+      }
+      const cr = await coerceToStringArg(ctx, state, instr, rawArg, loc);
+      state = cr.state;
+      if (cr.threw) return { state, value: D.bottom(), threw: true, thrownValue: cr.thrownValue };
+      const arg = cr.value;
+      if (arg && arg.kind === D.V.CONCRETE && typeof arg.value === 'string') {
+        const resStr = isEsc ? escape(arg.value) : unescape(arg.value);
+        let out = D.concrete(resStr, 'string', loc, arg.labels);
+        if (arg.assumptionIds && arg.assumptionIds.length > 0) {
+          out = D.withAssumptionIds(out, arg.assumptionIds);
+        }
+        if (isEsc && arg.labels && arg.labels.size > 0) {
+          out = D.withSanitizedFor(out, ['@escape']);
+        }
+        return { state, value: out };
+      }
+      const reached = collectReachableHeapTaint(state, arg === rawArg ? [rawArg] : [rawArg, arg]);
+      let out = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+      if (isEsc && reached.labels && reached.labels.size > 0) {
+        out = D.withSanitizedFor(out, ['@escape']);
+      }
+      return { state, value: out };
     }
   
     if ((callee && callee.typeName === 'GlobalBtoa') || (effectiveName === 'btoa' && isWinThis)) {
@@ -123113,6 +123157,14 @@ function createCoreBuiltins(deps) {
     }
     // `valueOf` of any primitive-valued abstract value is the value itself.
     if (m === 'valueOf' && (tv.kind === D.V.INTERVAL || tv.kind === D.V.STR_PATTERN || tv.kind === D.V.ONE_OF)) {
+      return { state, value: tv };
+    }
+    // ECMA-262 §22.1.3.28 / §22.1.3.32: String.prototype.toString / valueOf
+    // return the primitive String value unchanged (preserving strPattern, formula, facts).
+    if ((m === 'valueOf' || m === 'toString') &&
+        ((tv.kind === D.V.OPAQUE && tv.typeName === 'String' && !(tv.typeNames && tv.typeNames.size > 1)) ||
+         tv.kind === D.V.STR_PATTERN ||
+         (tv.kind === D.V.ONE_OF && tv.typeName === 'string'))) {
       return { state, value: tv };
     }
     if (tv.kind === D.V.OPAQUE && tv.typeName === 'Boolean' && !(tv.typeNames && tv.typeNames.size > 1)) {
@@ -133857,25 +133909,102 @@ function createStringReplaceBuiltins(deps, helpers) {
         }
       }
 
+      let keepFreshExpando = false;
+      if (tv && tv.freshExpando && !replIsCallable && reOk && patParsed && patParsed.ast &&
+          replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+          !(replArg.labels && replArg.labels.size > 0)) {
+        const expAtomCs = RX.atomSet(patParsed.ast, patParsed.flags);
+        if (expAtomCs !== null) {
+          let matchesDigit = false;
+          for (let cp = 48; cp <= 57; cp++) {
+            if (RX.csHas(expAtomCs, cp)) { matchesDigit = true; break; }
+          }
+          if (!matchesDigit) keepFreshExpando = true;
+        }
+      }
+
+      // Exact prefix advancement for anchored start-of-string quantifier
+      // replacements (`s.replace(/^C+/, repl)` / `s.replace(/^C*/, repl)` without
+      // `/m` or `/y` and with a `$`-free concrete replacement): walk `tvStaticPrefix`
+      // while characters belong to `C`; if a character strictly inside `tvStaticPrefix`
+      // is outside `C`, the match boundary is fixed regardless of the unknown tail.
+      if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.m && !patParsed.flags.y &&
+          !replIsCallable && replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
+          replArg.value.indexOf('$') === -1) {
+        let rNode = patParsed.ast;
+        while (rNode && rNode.type === 'group' && !rNode.capture) rNode = rNode.body;
+        if (rNode && rNode.type === 'seq' && rNode.items.length === 2 &&
+            rNode.items[0].type === 'assert' && rNode.items[0].kind === 'start' &&
+            rNode.items[1].type === 'quant' && !rNode.items[1].lazy &&
+            rNode.items[1].max === Infinity && (rNode.items[1].min === 0 || rNode.items[1].min === 1)) {
+          const atomCs = RX.atomSet(rNode.items[1].body, patParsed.flags);
+          if (atomCs !== null) {
+            const uMode = !!(patParsed.flags.u || patParsed.flags.v);
+            let pos = 0;
+            let cnt = 0;
+            let hitEnd = false;
+            while (pos < tvStaticPrefix.length) {
+              if (uMode && pos === tvStaticPrefix.length - 1) {
+                const cu = tvStaticPrefix.charCodeAt(pos);
+                if (cu >= 0xD800 && cu <= 0xDBFF) { hitEnd = true; break; }
+              }
+              const cp = uMode ? tvStaticPrefix.codePointAt(pos) : tvStaticPrefix.charCodeAt(pos);
+              if (!RX.csHas(atomCs, cp)) break;
+              pos += (uMode && cp > 0xFFFF) ? 2 : 1;
+              cnt++;
+            }
+            if (!hitEnd && pos < tvStaticPrefix.length) {
+              if (cnt < rNode.items[1].min) {
+                return { state, value: tv };
+              }
+              const nextPre = replArg.value + tvStaticPrefix.slice(pos);
+              const nextSuf = (tv.strPattern && typeof tv.strPattern.suffix === 'string') ? tv.strPattern.suffix : '';
+              const outLbls = mergeLabelSets(tv.labels, replArg.labels);
+              const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+              if (replArg.assumptionIds) {
+                for (const id of replArg.assumptionIds) outChain.push(id);
+              }
+              let outVal = Object.freeze(Object.assign({},
+                D.opaque(outChain, 'String', loc, outLbls),
+                (nextPre || nextSuf) ? { strPattern: Object.freeze({ prefix: nextPre, suffix: nextSuf }) } : {},
+                keepFreshExpando ? { freshExpando: true } : {}
+              ));
+              let outFacts = (outLbls.size > 0 && replIsCleanString)
+                ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
+                : null;
+              if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
+              if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);
+              if (outFacts) outVal = D.withSanitizedFor(outVal, outFacts);
+              return { state, value: outVal };
+            }
+          }
+        }
+      }
+
       // Sound prefix preservation for regex/string replace when the pattern's
-      // mandatory leading literal character cannot appear anywhere inside
-      // `tvStaticPrefix` (e.g. stripping `#.*$` from `"https://api.example.com/..." + q`):
-      // any match must begin at or after `tvStaticPrefix.length`, so the static
-      // prefix is invariant. Uses `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case
-      // folding (`\u017f` 'ſ', `\u212a` 'K') is exact.
-      if (tvStaticPrefix && reOk && !replIsCallable) {
+      // mandatory leading literal character or character class cannot appear
+      // anywhere inside `tvStaticPrefix` (e.g. stripping `#.*$` or `/[\n\r\t]/g`
+      // from `"https://api.example.com/..." + q`): any match must begin at or
+      // after `tvStaticPrefix.length`, so the static prefix is invariant. Uses
+      // `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case folding is exact.
+      if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.y && !replIsCallable) {
         let firstSet = null;
         if (patParsed.ast.type !== 'alt') {
           const items = patParsed.ast.type === 'seq' ? patParsed.ast.items : [patParsed.ast];
-          if (items.length > 0 && items[0].type === 'char') {
+          if (items.length > 0 && (items[0].type === 'char' || items[0].type === 'class')) {
             firstSet = RX.atomSet(items[0], patParsed.flags);
           }
         }
         if (firstSet !== null) {
           let prefixCanMatch = false;
           if (patParsed.flags.u || patParsed.flags.v) {
-            for (const ch of tvStaticPrefix) {
-              if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+            const lastCu = tvStaticPrefix.charCodeAt(tvStaticPrefix.length - 1);
+            if (lastCu >= 0xD800 && lastCu <= 0xDBFF) {
+              prefixCanMatch = true;
+            } else {
+              for (const ch of tvStaticPrefix) {
+                if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+              }
             }
           } else {
             for (let pi = 0; pi < tvStaticPrefix.length; pi++) {
@@ -133890,9 +134019,10 @@ function createStringReplaceBuiltins(deps, helpers) {
             }
             let outVal = Object.freeze(Object.assign({},
               D.opaque(outChain, 'String', loc, outLbls),
-              { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) }
+              { strPattern: Object.freeze({ prefix: tvStaticPrefix, suffix: '' }) },
+              keepFreshExpando ? { freshExpando: true } : {}
             ));
-            let outFacts = (outLbls.size > 0 && replIsCleanString)
+            let outFacts = (outLbls.size > 0 && replIsCleanString && replArg.value.indexOf('$') === -1)
               ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
               : null;
             if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
@@ -133902,28 +134032,20 @@ function createStringReplaceBuiltins(deps, helpers) {
           }
         }
       }
-      if (tv && tv.freshExpando && !replIsCallable && reOk && patParsed && patParsed.ast &&
-          replArg && replArg.kind === D.V.CONCRETE && typeof replArg.value === 'string' &&
-          !(replArg.labels && replArg.labels.size > 0)) {
-        const atomCs = RX.atomSet(patParsed.ast, patParsed.flags);
-        if (atomCs !== null) {
-          let matchesDigit = false;
-          for (let cp = 48; cp <= 57; cp++) {
-            if (RX.csHas(atomCs, cp)) { matchesDigit = true; break; }
-          }
-          if (!matchesDigit) {
-            const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-            if (replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
-            const base = D.opaque(outChain, 'String', loc, tv.labels);
-            return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
-          }
-        }
+      if (keepFreshExpando) {
+        const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
+        if (replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
+        const base = D.opaque(outChain, 'String', loc, tv.labels);
+        return { state, value: Object.freeze(Object.assign({}, base, { freshExpando: true })) };
       }
-      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan) {
+      const cleanReplPreserves = !!(replIsCleanString && replArg.value.indexOf('$') === -1 &&
+        tvTainted && tvFacts && tvFacts.size > 0 && tv.kind !== D.V.CONCRETE &&
+        (patIsString || (reOk && !patReTampered)));
+      if (preservedExactSan || globalCleanRemoved || anchoredPrefixSan || cleanReplPreserves) {
         const outChain = tv.assumptionIds ? tv.assumptionIds.slice() : [];
         if (replArg && replArg.assumptionIds) for (const id of replArg.assumptionIds) outChain.push(id);
-        let outFacts = globalCleanRemoved
-          ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], true)
+        let outFacts = (globalCleanRemoved || cleanReplPreserves)
+          ? TF.replaceFacts(tvFacts, globalCleanRemoved, [replArg.value], !!globalCleanRemoved)
           : null;
         if (preservedExactSan) outFacts = TF.unionFacts(outFacts, preservedExactSan);
         if (anchoredPrefixSan) outFacts = TF.unionFacts(outFacts, anchoredPrefixSan);
