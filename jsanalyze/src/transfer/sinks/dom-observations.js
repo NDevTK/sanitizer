@@ -60,10 +60,15 @@ function createDomObservations(deps) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
-    const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
-      ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
+    const isSetAttrNS = instr.methodName === 'setAttributeNS';
+    const attrIdx = isSetAttrNS ? 1 : 0;
+    const argKey = (argValues.length > attrIdx && argValues[attrIdx] && argValues[attrIdx].kind === D.V.CONCRETE)
+      ? ('|' + typeof argValues[attrIdx].value + ':' + String(argValues[attrIdx].value))
       : '';
-    const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + arg0Key;
+    const nsKey = (isSetAttrNS && argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
+      ? ('|ns=' + typeof argValues[0].value + ':' + String(argValues[0].value))
+      : '';
+    const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + nsKey + argKey;
     const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
       if (thisValue && prev.target !== thisValue && !D.leq(thisValue, prev.target, ctx.typeDB)) {

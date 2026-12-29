@@ -1082,6 +1082,27 @@ function fromTrace(trace, options) {
     return types;
   }
 
+  function valueHasJavascriptScheme(val) {
+    if (!val) return false;
+    for (const vr of V.variants(val)) {
+      if (!vr) continue;
+      const strs = V.concreteStrings(vr);
+      for (let si = 0; si < strs.values.length; si++) {
+        if (HTML.isJavascriptUrl(strs.values[si])) return true;
+      }
+      if (!strs.complete) {
+        const pat = V.concatPattern(vr);
+        let pref = pat ? pat.prefix : '';
+        if (!pref) {
+          const fExpr = V.formulaExpr(vr);
+          if (fExpr) pref = SMT.extractStaticPrefix(fExpr);
+        }
+        if (pref && HTML.isJavascriptUrl(pref)) return true;
+      }
+    }
+    return false;
+  }
+
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
     const rawAttr = String(attrName || '').toLowerCase();
     const colonIdx = rawAttr.indexOf(':');
@@ -1093,6 +1114,11 @@ function fromTrace(trace, options) {
     // `targetType` so a disjunctive receiver (e.g. `HTMLElement | SVGUseElement`)
     // never hides a specific resource-loading element behind generic `HTMLElement`.
     const types = collectTargetElementTypes(targetType, target);
+
+    if ((attr === 'href' || attr === 'src' || attr === 'action' || attr === 'formaction' || attr === 'data') &&
+        valueHasJavascriptScheme(val)) {
+      needsUnsafeInlineScript = true;
+    }
 
     if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
@@ -1153,10 +1179,50 @@ function fromTrace(trace, options) {
     }
   }
 
+  function handleSetAttribute(targetType, target, methodKind, args, site) {
+    const isNS = methodKind === 'setAttributeNS';
+    const nsArg = isNS ? (args && args[0]) : null;
+    const nsConc = V.asConcrete(nsArg);
+    const nsUri = typeof nsConc === 'string' ? nsConc : null;
+    const attrArg = isNS ? (args && args[1]) : (args && args[0]);
+    const valArg = isNS ? (args && args[2]) : (args && args[1]);
+    const attrNames = [];
+    collectConcreteStrings(attrArg, attrNames);
+    for (const rawName of attrNames) {
+      const attrName = rawName.toLowerCase();
+      const colonIdx = attrName.indexOf(':');
+      const localName = colonIdx >= 0 ? attrName.slice(colonIdx + 1) : attrName;
+      if (localName.length > 2 && localName.slice(0, 2) === 'on') {
+        needsUnsafeInlineScript = true;
+      } else if (localName === 'style') {
+        needsUnsafeInlineStyle = true;
+        addCssValueOrigins(valArg, site, 'dom-style-attr', { declList: true });
+      } else {
+        routeElementUrl(targetType, attrName, valArg, site, target, nsUri);
+      }
+    }
+  }
+
   // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` ---
+  const untypedDomAttrCalls = [];
   for (const c of query.effects(trace)) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
+
+    if (eff.kind === 'dom-attr-write') {
+      // Typed DOM receivers are handled via `trace.domMutations` below; retain
+      // calls whose receiver includes an untyped opaque/top variant so resource
+      // origins, inline event handlers, and inline styles on untyped elements
+      // are never dropped.
+      const recvVars = c.thisArg ? V.variants(c.thisArg) : [];
+      const hasUntypedRecv = recvVars.length === 0 || recvVars.some(tv =>
+        !tv || tv.kind === V.KINDS.TOP ||
+        (tv.kind === V.KINDS.OPAQUE && V.typeNames(tv).length === 0));
+      if (hasUntypedRecv) {
+        untypedDomAttrCalls.push(c);
+      }
+      continue;
+    }
 
     if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && !eff.reqOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
@@ -1345,26 +1411,7 @@ function fromTrace(trace, options) {
       continue;
     }
     if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
-      const nsArg = m.kind === 'setAttributeNS' ? (m.args && m.args[0]) : null;
-      const nsConc = V.asConcrete(nsArg);
-      const nsUri = typeof nsConc === 'string' ? nsConc : null;
-      const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
-      const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
-      const attrNames = [];
-      collectConcreteStrings(attrArg, attrNames);
-      for (const rawName of attrNames) {
-        const attrName = rawName.toLowerCase();
-        const colonIdx = attrName.indexOf(':');
-        const localName = colonIdx >= 0 ? attrName.slice(colonIdx + 1) : attrName;
-        if (localName.length > 2 && localName.slice(0, 2) === 'on') {
-          needsUnsafeInlineScript = true;
-        } else if (localName === 'style') {
-          needsUnsafeInlineStyle = true;
-          addCssValueOrigins(valArg, m.site, 'dom-style-attr', { declList: true });
-        } else {
-          routeElementUrl(t, attrName, valArg, m.site, m.target, nsUri);
-        }
-      }
+      handleSetAttribute(t, m.target, m.kind, m.args, m.site);
       continue;
     }
     if (m.category === 'method' && t === 'CSSStyleDeclaration' && m.kind === 'setProperty') {
@@ -1435,6 +1482,14 @@ function fromTrace(trace, options) {
       }
     }
   }
+  for (let ui = 0; ui < untypedDomAttrCalls.length; ui++) {
+    const uc = untypedDomAttrCalls[ui];
+    const methodKind = (uc.resolved && uc.resolved.prop) ||
+      (uc.callee && uc.callee.methodName) || 'setAttribute';
+    if (methodKind === 'setAttribute' || methodKind === 'setAttributeNS') {
+      handleSetAttribute('', uc.thisArg, methodKind, uc.args, uc.site);
+    }
+  }
 
   // --- 3. Static & dynamic HTML & CSS resources pre-extracted on trace.htmlResources ---
   const hr = trace.htmlResources || null;
@@ -1478,19 +1533,32 @@ function fromTrace(trace, options) {
     const seenDynCss = new Set();
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
-        if (typeof c.css === 'string') {
-          if (seenInlineStyleCss.has(c.css)) continue;
+        if (typeof c.css === 'string' && !seenInlineStyleCss.has(c.css)) {
           seenInlineStyleCss.add(c.css);
           const { urls } = extractCssResources(c.css);
           for (const item of urls) {
             addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
           }
         }
+        if (c.dynamic) {
+          const dynLabels = Array.isArray(c.labels) && c.labels.length > 0 ? c.labels : null;
+          const srcTag = 'html-inline-style.dynamic';
+          const siteKey = c.site ? ((c.site.file || '') + ':' + (c.site.pos || 0)) : '';
+          const lblKey = dynLabels ? dynLabels.join(',') : '';
+          const dk = 'img-src|' + srcTag + '|' + siteKey + '|' + lblKey;
+          imgSrc.add('*');
+          if (!seenDynCss.has(dk)) {
+            seenDynCss.add(dk);
+            const ent = { origin: '*', site: c.site, source: srcTag };
+            if (dynLabels) ent.labels = dynLabels;
+            sources['img-src'].push(ent);
+          }
+        }
       } else if (c.dynamic && c.value) {
         addCssValueOrigins(c.value, c.site, c.source || 'dom-style-el', { fullRule: true });
       } else {
         // Per CSS Values §4.5 / CSP3, relative URLs inside an external
-        // stylesheet resolve against the stylesheet's URL, not the document.
+        // stylesheet resolve against the stylesheet's URL, not the document `<base href>`.
         let cssOpts = originOpts;
         if (c.baseUrl) {
           cssOpts = cssOptsByBase.get(c.baseUrl);
@@ -1504,6 +1572,8 @@ function fromTrace(trace, options) {
             };
             cssOptsByBase.set(c.baseUrl, cssOpts);
           }
+        } else if (c.source === 'css-file') {
+          cssOpts = baseUriOriginOpts;
         }
         if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
         if (c.dynamic) {

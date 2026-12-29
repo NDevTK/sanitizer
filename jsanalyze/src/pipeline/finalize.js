@@ -24,6 +24,65 @@ const {
 } = require('./prepare.js');
 const { checkAborted, checkBudget, finalizeProfilerStats, finalizeProbes } = require('./context.js');
 const { stampBlockControlTaint, expandControlTaintedFunctions } = require('../taint-sites.js');
+const BOUNDS = require('../bounds.js');
+
+function preserveSpecificStringsInJoin(a, b, joined) {
+  if (!joined || (!a && !b)) return joined;
+  const joinedVars = D.disjunctVariants(joined);
+  let hasAbsorber = false;
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (jv && (jv.kind === D.V.TOP || (jv.kind === D.V.OPAQUE && !jv.strPattern))) {
+      hasAbsorber = true;
+      break;
+    }
+  }
+  if (!hasAbsorber) return joined;
+  const seenKeys = new Set();
+  const outVars = [];
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (!jv) continue;
+    const k = D.variantKey(jv);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      outVars.push(jv);
+    }
+  }
+  let added = 0;
+  const limit = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  const collectFrom = (v) => {
+    if (!v || added >= limit) return;
+    const vs = D.disjunctVariants(v);
+    for (let i = 0; i < vs.length && added < limit; i++) {
+      const sv = vs[i];
+      if (!sv) continue;
+      const isSpecific = (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') ||
+        sv.kind === D.V.STR_PATTERN ||
+        (sv.kind === D.V.OPAQUE && !!sv.strPattern) ||
+        (sv.kind === D.V.ONE_OF && Array.isArray(sv.values) && sv.values.length > 0 &&
+          sv.values.every(x => typeof x === 'string'));
+      if (!isSpecific) continue;
+      const k = D.variantKey(sv);
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      outVars.push(sv);
+      added++;
+    }
+  };
+  collectFrom(a);
+  collectFrom(b);
+  if (added === 0) return joined;
+  return Object.freeze({
+    kind: D.V.DISJUNCT,
+    variants: Object.freeze(outVars),
+    typeName: joined.typeName || null,
+    typeNames: joined.typeNames || D.EMPTY_TYPE_NAMES,
+    labels: joined.labels || D.EMPTY_LABELS,
+    assumptionIds: joined.assumptionIds || Object.freeze([]),
+    sanitizedFor: joined.sanitizedFor,
+  });
+}
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -428,11 +487,18 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     if (c.site) c.site = remapLocation(c.site, inlineOrigin);
     let xhrExtraKey = '';
     const ceff = c.resolved && c.resolved.effect;
-    if (ceff && ceff.transport === 'XMLHttpRequest' &&
-        ceff.xhrOp === 'setRequestHeader' &&
-        Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
-        c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
-      xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+    if (ceff && ceff.kind === 'network-request') {
+      if (ceff.transport === 'XMLHttpRequest' &&
+          ceff.xhrOp === 'setRequestHeader' &&
+          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+      } else if (ceff.transport === 'NodeClientRequest' &&
+          ceff.reqOp === 'setHeader' &&
+          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+      }
     }
     const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
       '|' + ((c.callee && c.callee.typeName) || '') +
@@ -440,12 +506,23 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
       xhrExtraKey;
     const prev = mergedCallByKey.get(ck);
     if (prev) {
+      const preserveUrlArgIdx = (ceff && (ceff.kind === 'network-request' || ceff.kind === 'resource-load') &&
+        typeof ceff.urlArg === 'number') ? ceff.urlArg : -1;
+      const preserveMethodArgIdx = (ceff && ceff.kind === 'network-request' &&
+        ceff.transport === 'XMLHttpRequest' && !ceff.xhrOp) ? 0 : -1;
       const maxLen = Math.max((prev.args && prev.args.length) || 0, (c.args && c.args.length) || 0);
       const nextArgs = new Array(maxLen);
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = prev.args && ai < prev.args.length ? prev.args[ai] : null;
         const ca = c.args && ai < c.args.length ? c.args[ai] : null;
-        nextArgs[ai] = (pa && ca) ? joinSnappedValue(pa, ca, db) : (pa || ca);
+        if (pa && ca) {
+          const joinedArg = joinSnappedValue(pa, ca, db);
+          nextArgs[ai] = (ai === preserveUrlArgIdx || ai === preserveMethodArgIdx)
+            ? preserveSpecificStringsInJoin(pa, ca, joinedArg)
+            : joinedArg;
+        } else {
+          nextArgs[ai] = pa || ca;
+        }
       }
       prev.args = nextArgs;
       if (c.thisArg) {
@@ -503,10 +580,15 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const dedupDom = [];
   for (const d of ctx.domMutations) {
     if (d.site) d.site = remapLocation(d.site, inlineOrigin);
-    const arg0Key = (d.category === 'method' && Array.isArray(d.args) && d.args[0] && d.args[0].kind === D.V.CONCRETE)
-      ? ('|' + typeof d.args[0].value + ':' + String(d.args[0].value))
+    const isSetAttrNS = d.category === 'method' && (d.kind === 'setAttributeNS' || d.method === 'setAttributeNS');
+    const attrIdx = isSetAttrNS ? 1 : 0;
+    const argKey = (d.category === 'method' && Array.isArray(d.args) && d.args[attrIdx] && d.args[attrIdx].kind === D.V.CONCRETE)
+      ? ('|' + typeof d.args[attrIdx].value + ':' + String(d.args[attrIdx].value))
       : '';
-    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.category || '') + '|' + (d.targetType || '') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '') + arg0Key;
+    const nsKey = (isSetAttrNS && Array.isArray(d.args) && d.args[0] && d.args[0].kind === D.V.CONCRETE)
+      ? ('|ns=' + typeof d.args[0].value + ':' + String(d.args[0].value))
+      : '';
+    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.category || '') + '|' + (d.targetType || '') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '') + nsKey + argKey;
     const prev = mergedDomByKey.get(dk);
     if (prev) {
       if (d.value) {

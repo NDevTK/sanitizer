@@ -646,6 +646,161 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         const repSpan = exprSpanOf(span);
         const mark = fc.diagnostics.length;
 
+        // Case 2a-computed: dynamic computed property assignment (`el[prop] = val`,
+        // e.g. generic DOM setters like `e[t] = n`). Guard ONLY the observed sink
+        // property name(s) at this span so non-sink writes (`checked`, `disabled`,
+        // `value`, `className`, Symbol keys) pass through untouched.
+        if (isAssign && syn.left && syn.right &&
+            (isNav || isTaintedCssPropAssign || isTaintedSrcdoc || isTaintedMetaContent ||
+             isTaintedScriptBody || isTaintedStyleBody || isTaintedCssText)) {
+          const n = spanNode(span);
+          if (n && n.left && n.left.type === 'MemberExpression' && n.left.computed &&
+              HtmlTemplates.isPureStringLiteral(n.left.property) === null) {
+            if (n.right && isGuardedValue(n.right)) return;
+            const spanFlows = taintFlowsBySpan.get(spanKey) || [flow];
+            const ACTION_RANK = { nav: 1, css: 2, protocol: 3, origin: 4, blockTag: 5, block: 6 };
+            const URL_ASSIGN_PROPS = new Set([
+              'src', 'href', 'action', 'formaction', 'formAction', 'data',
+              'srcset', 'imagesrcset', 'imageSrcset', 'poster', 'ping', 'background', 'protocol',
+            ]);
+            const propActions = new Map();
+            let hasWildcardProp = false;
+            const recordPropAction = (p, action, tagReSrc) => {
+              const prev = propActions.get(p);
+              if (!prev) {
+                propActions.set(p, { action, tagReSrc: tagReSrc || null });
+                return;
+              }
+              if (ACTION_RANK[action] > ACTION_RANK[prev.action]) {
+                propActions.set(p, { action, tagReSrc: tagReSrc || null });
+              } else if (action === 'blockTag' && prev.action === 'blockTag' && tagReSrc && prev.tagReSrc !== tagReSrc) {
+                const parts = prev.tagReSrc.split('|');
+                if (parts.indexOf(tagReSrc) < 0) parts.push(tagReSrc);
+                prev.tagReSrc = parts.join('|');
+              }
+            };
+            for (let fi = 0; fi < spanFlows.length; fi++) {
+              const fl = spanFlows[fi];
+              if (!fl || !fl.sink) continue;
+              const fk = fl.sink.kind || '';
+              const fp = fl.sink.prop || '';
+              if (fp === 'setAttribute' || fp.startsWith('setAttribute(') ||
+                  fp === 'setAttributeNS' || fp.startsWith('setAttributeNS(') ||
+                  /\.arg\d+$/.test(fp)) {
+                continue;
+              }
+              if (!fp || fp === '*') {
+                hasWildcardProp = true;
+                break;
+              }
+              const ft = fl.sink.targetType || '';
+              const fe = fl.sink.elementTag || '';
+              if ((fk === 'html' && fp === 'srcdoc') || (fk === 'css' && fp === 'cssText')) {
+                recordPropAction(fp, 'block', null);
+              } else if (fk === 'url' && fp === 'content' && ft === 'HTMLMetaElement') {
+                recordPropAction(fp, 'blockTag', 'META');
+              } else if (fk === 'code' && (fp === 'textContent' || fp === 'text' || fp === 'innerText')) {
+                recordPropAction(fp, 'blockTag', 'SCRIPT');
+              } else if (fk === 'css' && (fp === 'textContent' || fp === 'innerText') &&
+                  (ft === 'HTMLStyleElement' || ft === 'SVGStyleElement' || fe === 'style')) {
+                recordPropAction(fp, 'blockTag', 'STYLE');
+              } else if (fk === 'css' && ft === 'CSSStyleDeclaration') {
+                recordPropAction(fp, 'css', null);
+              } else if (fk === 'navigation' && fp === 'protocol') {
+                recordPropAction(fp, 'protocol', null);
+              } else if (fk === 'navigation' || (fk === 'url' && URL_ASSIGN_PROPS.has(fp))) {
+                const hk = isActiveCodeUrlSink(ft, fe, fp) ? 'origin' : 'nav';
+                recordPropAction(fp, hk, null);
+              }
+            }
+            if (!hasWildcardProp && propActions.size > 0) {
+              if (!movable(span)) {
+                fc.diag('unconverted', 'await-in-expression', span,
+                  'computed property assignment left unchanged: contains await/yield',
+                  { sink: sliceSynExpr(fc, syn.left) });
+                return;
+              }
+              const wantAssignValue = !!(fc.scopes.link(n) && isValueUsed(fc, n));
+              const renderDynamicComputedAssign = (sliceFn) => {
+                const objNode = n.left.object;
+                const propNode = n.left.property;
+                const rhsText = sliceSynExpr(fc, syn.right, sliceFn);
+                const decls = [];
+                let objExpr = fc.text(objNode, sliceFn);
+                if (!isSimpleRef(objNode)) {
+                  const R = fc.fixed('__r');
+                  decls.push(R + '=' + objExpr);
+                  objExpr = R;
+                }
+                const K = fc.fixed('__k');
+                decls.push(K + '=' + fc.text(propNode, sliceFn));
+                const V = fc.fixed('__v');
+                decls.push(V + '=' + rhsText);
+                const KS = fc.fixed('__ks');
+                decls.push(KS + '=typeof ' + K + "==='symbol'?'':String(" + K + ')');
+
+                const blockedProps = [];
+                const blockedTagProps = [];
+                const byHelper = Object.create(null);
+                for (const [p, info] of propActions) {
+                  if (info.action === 'block') blockedProps.push(p);
+                  else if (info.action === 'blockTag') blockedTagProps.push({ prop: p, tagReSrc: info.tagReSrc });
+                  else {
+                    if (!byHelper[info.action]) byHelper[info.action] = [];
+                    byHelper[info.action].push(p);
+                  }
+                }
+                const branches = [];
+                if (blockedProps.length > 0) {
+                  const cond = blockedProps.map(p => KS + '===' + JSON.stringify(p)).join('||');
+                  branches.push('if(' + cond + '){}');
+                }
+                for (let bi = 0; bi < blockedTagProps.length; bi++) {
+                  const bt = blockedTagProps[bi];
+                  const cond = KS + '===' + JSON.stringify(bt.prop) + '&&' + objExpr + '&&/^(?:' + bt.tagReSrc + ')$/i.test(' + objExpr + ".tagName||'')";
+                  branches.push('if(' + cond + '){}');
+                }
+                const helperOrder = ['origin', 'protocol', 'css', 'nav'];
+                for (let hi = 0; hi < helperOrder.length; hi++) {
+                  const hk = helperOrder[hi];
+                  const plist = byHelper[hk];
+                  if (!plist || plist.length === 0) continue;
+                  const helperFn = fc.helper(hk);
+                  const cond = plist.map(p => KS + '===' + JSON.stringify(p)).join('||');
+                  const inVal = isPlusAssign ? ('String(' + objExpr + '[' + K + '])+' + V) : V;
+                  branches.push('if(' + cond + '){var ' + U + '=' + helperFn + '(' + inVal + ');if(' + U + '!==undefined)' + objExpr + '[' + K + ']=' + U + '}');
+                }
+                const passOp = isPlusAssign ? '+=' : '=';
+                const passStmt = wantAssignValue
+                  ? ('return ' + objExpr + '[' + K + ']' + passOp + V)
+                  : (objExpr + '[' + K + ']' + passOp + V);
+                const body = branches.join('else ') + 'else{' + passStmt + '}' + (wantAssignValue ? ';return ' + V : '');
+                return '(()=>{var ' + decls.join(',') + ';' + body + '})()';
+              };
+              handledSinkSpans.add(spanKey);
+              let diagHelper = null;
+              for (const hk of ['origin', 'protocol', 'css', 'nav']) {
+                for (const info of propActions.values()) {
+                  if (info.action === hk) { diagHelper = hk; break; }
+                }
+                if (diagHelper) break;
+              }
+              if (diagHelper) {
+                guardDiag(span, sliceSynExpr(fc, syn.left), diagHelper);
+              } else {
+                fc.diag('blocked', 'computed-sink', span, 'untrusted computed property write guarded', { sink: sliceSynExpr(fc, syn.left) });
+              }
+              pushSecRep({
+                start: repSpan.start,
+                end: repSpan.end,
+                replacement: renderDynamicComputedAssign(null),
+                compose: (_childEdits, sliceSpan) => renderDynamicComputedAssign(sliceSpan),
+              }, mark);
+              return;
+            }
+          }
+        }
+
         // Case 2a-block: tainted `iframe.srcdoc`, `meta.content`, `execCommand("insertHTML", ...)`,
         // `script.textContent` / `script.append(...)`, `style.textContent` / `style.append(...)`,
         // `style.cssText`, or `sheet.insertRule(...)` / `replace(...)` / `replaceSync(...)`.

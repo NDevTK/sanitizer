@@ -8,6 +8,68 @@
 
 const D = require('../../domain.js');
 const TDB = require('../../typedb.js');
+const BOUNDS = require('../../bounds.js');
+
+// Preserve observed concrete/strPattern URL and HTTP-method variants alongside
+// an absorbing `OPAQUE`/`TOP` variant when merging multiple calls to one
+// syntactic network-request or resource-load call site.
+function preserveSpecificStringsInJoin(a, b, joined) {
+  if (!joined || (!a && !b)) return joined;
+  const joinedVars = D.disjunctVariants(joined);
+  let hasAbsorber = false;
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (jv && (jv.kind === D.V.TOP || (jv.kind === D.V.OPAQUE && !jv.strPattern))) {
+      hasAbsorber = true;
+      break;
+    }
+  }
+  if (!hasAbsorber) return joined;
+  const seenKeys = new Set();
+  const outVars = [];
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (!jv) continue;
+    const k = D.variantKey(jv);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      outVars.push(jv);
+    }
+  }
+  let added = 0;
+  const limit = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  const collectFrom = (v) => {
+    if (!v || added >= limit) return;
+    const vs = D.disjunctVariants(v);
+    for (let i = 0; i < vs.length && added < limit; i++) {
+      const sv = vs[i];
+      if (!sv) continue;
+      const isSpecific = (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') ||
+        sv.kind === D.V.STR_PATTERN ||
+        (sv.kind === D.V.OPAQUE && !!sv.strPattern) ||
+        (sv.kind === D.V.ONE_OF && Array.isArray(sv.values) && sv.values.length > 0 &&
+          sv.values.every(x => typeof x === 'string'));
+      if (!isSpecific) continue;
+      const k = D.variantKey(sv);
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      outVars.push(sv);
+      added++;
+    }
+  };
+  collectFrom(a);
+  collectFrom(b);
+  if (added === 0) return joined;
+  return Object.freeze({
+    kind: D.V.DISJUNCT,
+    variants: Object.freeze(outVars),
+    typeName: joined.typeName || null,
+    typeNames: joined.typeNames || D.EMPTY_TYPE_NAMES,
+    labels: joined.labels || D.EMPTY_LABELS,
+    assumptionIds: joined.assumptionIds || Object.freeze([]),
+    sanitizedFor: joined.sanitizedFor,
+  });
+}
 
 function createCallSites(deps) {
   const { dbRoot, dbType } = deps;
@@ -470,7 +532,7 @@ function createCallSites(deps) {
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
-    const effType = (thisValue && thisValue.typeName) ||
+    let effType = (thisValue && thisValue.typeName) ||
       (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType) || null;
 
     // TypeDB-driven API classification (single source of truth for all consumers —
@@ -551,6 +613,10 @@ function createCallSites(deps) {
       }
       if (!resolvedMeta) resolvedMeta = EMPTY_RESOLVED_META;
     }
+    if (!effType && resolvedMeta && resolvedMeta.targetType &&
+        thisValue && thisValue.kind === D.V.DISJUNCT) {
+      effType = resolvedMeta.targetType;
+    }
 
     // Only snapshot deep heap fields on arguments for TypeDB effect calls
     // (`fetch`, `XMLHttpRequest`, `Request`, `sendBeacon`, etc.) where consumers
@@ -564,12 +630,19 @@ function createCallSites(deps) {
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
     let xhrExtraKey = '';
-    if (resolvedMeta.effect &&
-        resolvedMeta.effect.transport === 'XMLHttpRequest' &&
-        resolvedMeta.effect.xhrOp === 'setRequestHeader' &&
-        argValues.length > 0 && argValues[0] &&
-        argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
-      xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+    const ceff = resolvedMeta && resolvedMeta.effect;
+    if (ceff && ceff.kind === 'network-request') {
+      if (ceff.transport === 'XMLHttpRequest' &&
+          ceff.xhrOp === 'setRequestHeader' &&
+          argValues.length > 0 && argValues[0] &&
+          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+      } else if (ceff.transport === 'NodeClientRequest' &&
+          ceff.reqOp === 'setHeader' &&
+          argValues.length > 0 && argValues[0] &&
+          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+      }
     }
     const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
       '|' + (effType || '') +
@@ -586,6 +659,10 @@ function createCallSites(deps) {
       const snappedArgs = needsHeapSnapshot
         ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
         : argValues;
+      const preserveUrlArgIdx = (ceff && (ceff.kind === 'network-request' || ceff.kind === 'resource-load') &&
+        typeof ceff.urlArg === 'number') ? ceff.urlArg : -1;
+      const preserveMethodArgIdx = (ceff && ceff.kind === 'network-request' &&
+        ceff.transport === 'XMLHttpRequest' && !ceff.xhrOp) ? 0 : -1;
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
@@ -618,7 +695,10 @@ function createCallSites(deps) {
               prev._argAcc[ai] = null;
               prev._argSeen[ai] = null;
             }
-            prev.args[ai] = joinCallArgWithProps(basePa, ca);
+            const joinedArg = joinCallArgWithProps(basePa, ca);
+            prev.args[ai] = (ai === preserveUrlArgIdx || ai === preserveMethodArgIdx)
+              ? preserveSpecificStringsInJoin(basePa, ca, joinedArg)
+              : joinedArg;
           }
         } else if (ca && !pa) {
           prev.args[ai] = ca;

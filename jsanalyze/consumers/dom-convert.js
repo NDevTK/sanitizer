@@ -635,6 +635,57 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
   }
 
+  // Local ES module dependency graph (`import ... from './...'`,
+  // `export ... from './...'`, and static `import('./...')`) so locally
+  // imported modules stay attached to their importing HTML page's project
+  // (inheriting page DOM context, script kind `'module'`, and caller taint)
+  // instead of being orphaned into standalone classic-mode projects.
+  const localModuleDepsByFile = Object.create(null);
+  for (const curPath of Object.keys(pendingJs)) {
+    if (inertGeneratedJs.has(curPath) || vendoredPaths.has(curPath)) continue;
+    const src = pendingJs[curPath];
+    if (!src || !/(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/.test(src)) continue;
+    const curDir = dirOf(curPath);
+    let specs = null;
+    const parsedMod = parseFileOnce(src, curPath);
+    if (parsedMod && parsedMod.ast && Array.isArray(parsedMod.ast.body)) {
+      specs = [];
+      const pushLitSpec = (lit) => {
+        if (lit && lit.type === 'Literal' && typeof lit.value === 'string') {
+          specs.push({ spec: lit.value });
+        }
+      };
+      const body = parsedMod.ast.body;
+      for (let bi = 0; bi < body.length; bi++) {
+        const st = body[bi];
+        if (!st) continue;
+        if ((st.type === 'ImportDeclaration' || st.type === 'ExportNamedDeclaration' ||
+             st.type === 'ExportAllDeclaration') && st.source) {
+          pushLitSpec(st.source);
+        }
+      }
+      if (/\bimport\s*\(/.test(src)) {
+        AST.traverse(parsedMod.ast, (nd) => {
+          if (nd.type === 'ImportExpression' && nd.source) pushLitSpec(nd.source);
+        });
+      }
+    } else {
+      specs = AST.scanModuleSpecifiers(src, curPath);
+    }
+    for (const imp of specs) {
+      const spec = imp.spec;
+      if (!spec || /^[a-z][a-z0-9+.-]*:/i.test(spec)) continue;
+      const localDep = resolveRelativePath(curDir, spec);
+      if (!localDep || localDep === curPath) continue;
+      if (pendingJs[localDep] == null) continue;
+      noteScriptKind(localDep, 'module');
+      if (!localModuleDepsByFile[curPath]) localModuleDepsByFile[curPath] = [];
+      if (localModuleDepsByFile[curPath].indexOf(localDep) < 0) {
+        localModuleDepsByFile[curPath].push(localDep);
+      }
+    }
+  }
+
   // --- Stage 2: JS-side conversion with project-level scope ------------
   const projects = [];
   const seenInProject = new Set();
@@ -653,6 +704,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (visiting.has(top.p)) continue;
       visiting.add(top.p);
       stack.push({ p: top.p, expanded: true });
+      const localDeps = localModuleDepsByFile[top.p];
+      if (localDeps) {
+        for (let di = localDeps.length - 1; di >= 0; di--) {
+          if (projFiles[localDeps[di]] == null && !visiting.has(localDeps[di])) {
+            stack.push({ p: localDeps[di], expanded: false });
+          }
+        }
+      }
       const deps = vendoredDepsByFile[top.p];
       if (deps) {
         for (let di = deps.length - 1; di >= 0; di--) {

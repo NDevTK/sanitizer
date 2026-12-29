@@ -77923,6 +77923,65 @@ const {
 } = require('./prepare.js');
 const { checkAborted, checkBudget, finalizeProfilerStats, finalizeProbes } = require('./context.js');
 const { stampBlockControlTaint, expandControlTaintedFunctions } = require('../taint-sites.js');
+const BOUNDS = require('../bounds.js');
+
+function preserveSpecificStringsInJoin(a, b, joined) {
+  if (!joined || (!a && !b)) return joined;
+  const joinedVars = D.disjunctVariants(joined);
+  let hasAbsorber = false;
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (jv && (jv.kind === D.V.TOP || (jv.kind === D.V.OPAQUE && !jv.strPattern))) {
+      hasAbsorber = true;
+      break;
+    }
+  }
+  if (!hasAbsorber) return joined;
+  const seenKeys = new Set();
+  const outVars = [];
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (!jv) continue;
+    const k = D.variantKey(jv);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      outVars.push(jv);
+    }
+  }
+  let added = 0;
+  const limit = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  const collectFrom = (v) => {
+    if (!v || added >= limit) return;
+    const vs = D.disjunctVariants(v);
+    for (let i = 0; i < vs.length && added < limit; i++) {
+      const sv = vs[i];
+      if (!sv) continue;
+      const isSpecific = (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') ||
+        sv.kind === D.V.STR_PATTERN ||
+        (sv.kind === D.V.OPAQUE && !!sv.strPattern) ||
+        (sv.kind === D.V.ONE_OF && Array.isArray(sv.values) && sv.values.length > 0 &&
+          sv.values.every(x => typeof x === 'string'));
+      if (!isSpecific) continue;
+      const k = D.variantKey(sv);
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      outVars.push(sv);
+      added++;
+    }
+  };
+  collectFrom(a);
+  collectFrom(b);
+  if (added === 0) return joined;
+  return Object.freeze({
+    kind: D.V.DISJUNCT,
+    variants: Object.freeze(outVars),
+    typeName: joined.typeName || null,
+    typeNames: joined.typeNames || D.EMPTY_TYPE_NAMES,
+    labels: joined.labels || D.EMPTY_LABELS,
+    assumptionIds: joined.assumptionIds || Object.freeze([]),
+    sanitizedFor: joined.sanitizedFor,
+  });
+}
 
 // Iteratively join two trace-projected Values while preserving `.props` and
 // `.entries` snapshots on ObjectRef arguments (so multi-variant `fetch(url, init)`
@@ -78327,11 +78386,18 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
     if (c.site) c.site = remapLocation(c.site, inlineOrigin);
     let xhrExtraKey = '';
     const ceff = c.resolved && c.resolved.effect;
-    if (ceff && ceff.transport === 'XMLHttpRequest' &&
-        ceff.xhrOp === 'setRequestHeader' &&
-        Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
-        c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
-      xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+    if (ceff && ceff.kind === 'network-request') {
+      if (ceff.transport === 'XMLHttpRequest' &&
+          ceff.xhrOp === 'setRequestHeader' &&
+          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+      } else if (ceff.transport === 'NodeClientRequest' &&
+          ceff.reqOp === 'setHeader' &&
+          Array.isArray(c.args) && c.args.length > 0 && c.args[0] &&
+          c.args[0].kind === D.V.CONCRETE && typeof c.args[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + c.args[0].value.toLowerCase();
+      }
     }
     const ck = (c.site ? c.site.file + ':' + c.site.pos : '?') +
       '|' + ((c.callee && c.callee.typeName) || '') +
@@ -78339,12 +78405,23 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
       xhrExtraKey;
     const prev = mergedCallByKey.get(ck);
     if (prev) {
+      const preserveUrlArgIdx = (ceff && (ceff.kind === 'network-request' || ceff.kind === 'resource-load') &&
+        typeof ceff.urlArg === 'number') ? ceff.urlArg : -1;
+      const preserveMethodArgIdx = (ceff && ceff.kind === 'network-request' &&
+        ceff.transport === 'XMLHttpRequest' && !ceff.xhrOp) ? 0 : -1;
       const maxLen = Math.max((prev.args && prev.args.length) || 0, (c.args && c.args.length) || 0);
       const nextArgs = new Array(maxLen);
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = prev.args && ai < prev.args.length ? prev.args[ai] : null;
         const ca = c.args && ai < c.args.length ? c.args[ai] : null;
-        nextArgs[ai] = (pa && ca) ? joinSnappedValue(pa, ca, db) : (pa || ca);
+        if (pa && ca) {
+          const joinedArg = joinSnappedValue(pa, ca, db);
+          nextArgs[ai] = (ai === preserveUrlArgIdx || ai === preserveMethodArgIdx)
+            ? preserveSpecificStringsInJoin(pa, ca, joinedArg)
+            : joinedArg;
+        } else {
+          nextArgs[ai] = pa || ca;
+        }
       }
       prev.args = nextArgs;
       if (c.thisArg) {
@@ -78402,10 +78479,15 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   const dedupDom = [];
   for (const d of ctx.domMutations) {
     if (d.site) d.site = remapLocation(d.site, inlineOrigin);
-    const arg0Key = (d.category === 'method' && Array.isArray(d.args) && d.args[0] && d.args[0].kind === D.V.CONCRETE)
-      ? ('|' + typeof d.args[0].value + ':' + String(d.args[0].value))
+    const isSetAttrNS = d.category === 'method' && (d.kind === 'setAttributeNS' || d.method === 'setAttributeNS');
+    const attrIdx = isSetAttrNS ? 1 : 0;
+    const argKey = (d.category === 'method' && Array.isArray(d.args) && d.args[attrIdx] && d.args[attrIdx].kind === D.V.CONCRETE)
+      ? ('|' + typeof d.args[attrIdx].value + ':' + String(d.args[attrIdx].value))
       : '';
-    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.category || '') + '|' + (d.targetType || '') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '') + arg0Key;
+    const nsKey = (isSetAttrNS && Array.isArray(d.args) && d.args[0] && d.args[0].kind === D.V.CONCRETE)
+      ? ('|ns=' + typeof d.args[0].value + ':' + String(d.args[0].value))
+      : '';
+    const dk = (d.site ? d.site.file + ':' + d.site.pos : '?') + '|' + (d.category || '') + '|' + (d.targetType || '') + '|' + (d.kind || '') + '|' + (d.prop || d.method || '') + nsKey + argKey;
     const prev = mergedDomByKey.get(dk);
     if (prev) {
       if (d.value) {
@@ -187592,6 +187674,68 @@ module.exports = Object.freeze({
 
 const D = require('../../domain.js');
 const TDB = require('../../typedb.js');
+const BOUNDS = require('../../bounds.js');
+
+// Preserve observed concrete/strPattern URL and HTTP-method variants alongside
+// an absorbing `OPAQUE`/`TOP` variant when merging multiple calls to one
+// syntactic network-request or resource-load call site.
+function preserveSpecificStringsInJoin(a, b, joined) {
+  if (!joined || (!a && !b)) return joined;
+  const joinedVars = D.disjunctVariants(joined);
+  let hasAbsorber = false;
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (jv && (jv.kind === D.V.TOP || (jv.kind === D.V.OPAQUE && !jv.strPattern))) {
+      hasAbsorber = true;
+      break;
+    }
+  }
+  if (!hasAbsorber) return joined;
+  const seenKeys = new Set();
+  const outVars = [];
+  for (let i = 0; i < joinedVars.length; i++) {
+    const jv = joinedVars[i];
+    if (!jv) continue;
+    const k = D.variantKey(jv);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      outVars.push(jv);
+    }
+  }
+  let added = 0;
+  const limit = BOUNDS.MAX_EXACT_LOOP_ITERATIONS;
+  const collectFrom = (v) => {
+    if (!v || added >= limit) return;
+    const vs = D.disjunctVariants(v);
+    for (let i = 0; i < vs.length && added < limit; i++) {
+      const sv = vs[i];
+      if (!sv) continue;
+      const isSpecific = (sv.kind === D.V.CONCRETE && typeof sv.value === 'string') ||
+        sv.kind === D.V.STR_PATTERN ||
+        (sv.kind === D.V.OPAQUE && !!sv.strPattern) ||
+        (sv.kind === D.V.ONE_OF && Array.isArray(sv.values) && sv.values.length > 0 &&
+          sv.values.every(x => typeof x === 'string'));
+      if (!isSpecific) continue;
+      const k = D.variantKey(sv);
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      outVars.push(sv);
+      added++;
+    }
+  };
+  collectFrom(a);
+  collectFrom(b);
+  if (added === 0) return joined;
+  return Object.freeze({
+    kind: D.V.DISJUNCT,
+    variants: Object.freeze(outVars),
+    typeName: joined.typeName || null,
+    typeNames: joined.typeNames || D.EMPTY_TYPE_NAMES,
+    labels: joined.labels || D.EMPTY_LABELS,
+    assumptionIds: joined.assumptionIds || Object.freeze([]),
+    sanitizedFor: joined.sanitizedFor,
+  });
+}
 
 function createCallSites(deps) {
   const { dbRoot, dbType } = deps;
@@ -188054,7 +188198,7 @@ function createCallSites(deps) {
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
-    const effType = (thisValue && thisValue.typeName) ||
+    let effType = (thisValue && thisValue.typeName) ||
       (callee && callee.kind === D.V.BOUND_METHOD && callee.ownerType) || null;
 
     // TypeDB-driven API classification (single source of truth for all consumers —
@@ -188135,6 +188279,10 @@ function createCallSites(deps) {
       }
       if (!resolvedMeta) resolvedMeta = EMPTY_RESOLVED_META;
     }
+    if (!effType && resolvedMeta && resolvedMeta.targetType &&
+        thisValue && thisValue.kind === D.V.DISJUNCT) {
+      effType = resolvedMeta.targetType;
+    }
 
     // Only snapshot deep heap fields on arguments for TypeDB effect calls
     // (`fetch`, `XMLHttpRequest`, `Request`, `sendBeacon`, etc.) where consumers
@@ -188148,12 +188296,19 @@ function createCallSites(deps) {
     // matching `index.js` projection so hot library call sites don't accumulate
     // tens of thousands of redundant call records in memory.
     let xhrExtraKey = '';
-    if (resolvedMeta.effect &&
-        resolvedMeta.effect.transport === 'XMLHttpRequest' &&
-        resolvedMeta.effect.xhrOp === 'setRequestHeader' &&
-        argValues.length > 0 && argValues[0] &&
-        argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
-      xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+    const ceff = resolvedMeta && resolvedMeta.effect;
+    if (ceff && ceff.kind === 'network-request') {
+      if (ceff.transport === 'XMLHttpRequest' &&
+          ceff.xhrOp === 'setRequestHeader' &&
+          argValues.length > 0 && argValues[0] &&
+          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+      } else if (ceff.transport === 'NodeClientRequest' &&
+          ceff.reqOp === 'setHeader' &&
+          argValues.length > 0 && argValues[0] &&
+          argValues[0].kind === D.V.CONCRETE && typeof argValues[0].value === 'string') {
+        xhrExtraKey = '|hdr=' + argValues[0].value.toLowerCase();
+      }
     }
     const ck = (loc ? (loc.file + ':' + loc.pos) : '?') +
       '|' + (effType || '') +
@@ -188170,6 +188325,10 @@ function createCallSites(deps) {
       const snappedArgs = needsHeapSnapshot
         ? argValues.map(a => snapshotCallArg(state, a, new Set(), new Map()))
         : argValues;
+      const preserveUrlArgIdx = (ceff && (ceff.kind === 'network-request' || ceff.kind === 'resource-load') &&
+        typeof ceff.urlArg === 'number') ? ceff.urlArg : -1;
+      const preserveMethodArgIdx = (ceff && ceff.kind === 'network-request' &&
+        ceff.transport === 'XMLHttpRequest' && !ceff.xhrOp) ? 0 : -1;
       const maxLen = Math.max(prev.args.length, snappedArgs.length);
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = ai < prev.args.length ? prev.args[ai] : null;
@@ -188202,7 +188361,10 @@ function createCallSites(deps) {
               prev._argAcc[ai] = null;
               prev._argSeen[ai] = null;
             }
-            prev.args[ai] = joinCallArgWithProps(basePa, ca);
+            const joinedArg = joinCallArgWithProps(basePa, ca);
+            prev.args[ai] = (ai === preserveUrlArgIdx || ai === preserveMethodArgIdx)
+              ? preserveSpecificStringsInJoin(basePa, ca, joinedArg)
+              : joinedArg;
           }
         } else if (ca && !pa) {
           prev.args[ai] = ca;
@@ -188349,10 +188511,15 @@ function createDomObservations(deps) {
     ctx.epochs.pathObs = (ctx.epochs.pathObs || 0) + 1;
     ctx.epochs.pathPruned = (ctx.epochs.pathPruned || 0) + 1;
     ctx.epochs.sinkObs = (ctx.epochs.sinkObs || 0) + 1;
-    const arg0Key = (argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
-      ? ('|' + typeof argValues[0].value + ':' + String(argValues[0].value))
+    const isSetAttrNS = instr.methodName === 'setAttributeNS';
+    const attrIdx = isSetAttrNS ? 1 : 0;
+    const argKey = (argValues.length > attrIdx && argValues[attrIdx] && argValues[attrIdx].kind === D.V.CONCRETE)
+      ? ('|' + typeof argValues[attrIdx].value + ':' + String(argValues[attrIdx].value))
       : '';
-    const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + arg0Key;
+    const nsKey = (isSetAttrNS && argValues.length > 0 && argValues[0] && argValues[0].kind === D.V.CONCRETE)
+      ? ('|ns=' + typeof argValues[0].value + ':' + String(argValues[0].value))
+      : '';
+    const dk = (loc ? (loc.file + ':' + loc.pos) : '?') + '|m|' + domType + '|' + instr.methodName + nsKey + argKey;
     const prev = ctx.dedup.domMutationsByKey.get(dk);
     if (prev) {
       if (thisValue && prev.target !== thisValue && !D.leq(thisValue, prev.target, ctx.typeDB)) {
@@ -208803,6 +208970,27 @@ function fromTrace(trace, options) {
     return types;
   }
 
+  function valueHasJavascriptScheme(val) {
+    if (!val) return false;
+    for (const vr of V.variants(val)) {
+      if (!vr) continue;
+      const strs = V.concreteStrings(vr);
+      for (let si = 0; si < strs.values.length; si++) {
+        if (HTML.isJavascriptUrl(strs.values[si])) return true;
+      }
+      if (!strs.complete) {
+        const pat = V.concatPattern(vr);
+        let pref = pat ? pat.prefix : '';
+        if (!pref) {
+          const fExpr = V.formulaExpr(vr);
+          if (fExpr) pref = SMT.extractStaticPrefix(fExpr);
+        }
+        if (pref && HTML.isJavascriptUrl(pref)) return true;
+      }
+    }
+    return false;
+  }
+
   function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
     const rawAttr = String(attrName || '').toLowerCase();
     const colonIdx = rawAttr.indexOf(':');
@@ -208814,6 +209002,11 @@ function fromTrace(trace, options) {
     // `targetType` so a disjunctive receiver (e.g. `HTMLElement | SVGUseElement`)
     // never hides a specific resource-loading element behind generic `HTMLElement`.
     const types = collectTargetElementTypes(targetType, target);
+
+    if ((attr === 'href' || attr === 'src' || attr === 'action' || attr === 'formaction' || attr === 'data') &&
+        valueHasJavascriptScheme(val)) {
+      needsUnsafeInlineScript = true;
+    }
 
     if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
@@ -208874,10 +209067,50 @@ function fromTrace(trace, options) {
     }
   }
 
+  function handleSetAttribute(targetType, target, methodKind, args, site) {
+    const isNS = methodKind === 'setAttributeNS';
+    const nsArg = isNS ? (args && args[0]) : null;
+    const nsConc = V.asConcrete(nsArg);
+    const nsUri = typeof nsConc === 'string' ? nsConc : null;
+    const attrArg = isNS ? (args && args[1]) : (args && args[0]);
+    const valArg = isNS ? (args && args[2]) : (args && args[1]);
+    const attrNames = [];
+    collectConcreteStrings(attrArg, attrNames);
+    for (const rawName of attrNames) {
+      const attrName = rawName.toLowerCase();
+      const colonIdx = attrName.indexOf(':');
+      const localName = colonIdx >= 0 ? attrName.slice(colonIdx + 1) : attrName;
+      if (localName.length > 2 && localName.slice(0, 2) === 'on') {
+        needsUnsafeInlineScript = true;
+      } else if (localName === 'style') {
+        needsUnsafeInlineStyle = true;
+        addCssValueOrigins(valArg, site, 'dom-style-attr', { declList: true });
+      } else {
+        routeElementUrl(targetType, attrName, valArg, site, target, nsUri);
+      }
+    }
+  }
+
   // --- 1. Call sites: semantic-effect driven via `query.effects(trace)` ---
+  const untypedDomAttrCalls = [];
   for (const c of query.effects(trace)) {
     const eff = c.resolved && c.resolved.effect;
     if (!eff) continue;
+
+    if (eff.kind === 'dom-attr-write') {
+      // Typed DOM receivers are handled via `trace.domMutations` below; retain
+      // calls whose receiver includes an untyped opaque/top variant so resource
+      // origins, inline event handlers, and inline styles on untyped elements
+      // are never dropped.
+      const recvVars = c.thisArg ? V.variants(c.thisArg) : [];
+      const hasUntypedRecv = recvVars.length === 0 || recvVars.some(tv =>
+        !tv || tv.kind === V.KINDS.TOP ||
+        (tv.kind === V.KINDS.OPAQUE && V.typeNames(tv).length === 0));
+      if (hasUntypedRecv) {
+        untypedDomAttrCalls.push(c);
+      }
+      continue;
+    }
 
     if (eff.kind === 'network-request' && !eff.xhrOp && !eff.wsOp && !eff.reqOp && typeof eff.urlArg === 'number') {
       const arg = c.args && c.args[eff.urlArg];
@@ -209066,26 +209299,7 @@ function fromTrace(trace, options) {
       continue;
     }
     if (m.category === 'method' && (m.kind === 'setAttribute' || m.kind === 'setAttributeNS')) {
-      const nsArg = m.kind === 'setAttributeNS' ? (m.args && m.args[0]) : null;
-      const nsConc = V.asConcrete(nsArg);
-      const nsUri = typeof nsConc === 'string' ? nsConc : null;
-      const attrArg = m.kind === 'setAttributeNS' ? (m.args && m.args[1]) : (m.args && m.args[0]);
-      const valArg = m.kind === 'setAttributeNS' ? (m.args && m.args[2]) : (m.args && m.args[1]);
-      const attrNames = [];
-      collectConcreteStrings(attrArg, attrNames);
-      for (const rawName of attrNames) {
-        const attrName = rawName.toLowerCase();
-        const colonIdx = attrName.indexOf(':');
-        const localName = colonIdx >= 0 ? attrName.slice(colonIdx + 1) : attrName;
-        if (localName.length > 2 && localName.slice(0, 2) === 'on') {
-          needsUnsafeInlineScript = true;
-        } else if (localName === 'style') {
-          needsUnsafeInlineStyle = true;
-          addCssValueOrigins(valArg, m.site, 'dom-style-attr', { declList: true });
-        } else {
-          routeElementUrl(t, attrName, valArg, m.site, m.target, nsUri);
-        }
-      }
+      handleSetAttribute(t, m.target, m.kind, m.args, m.site);
       continue;
     }
     if (m.category === 'method' && t === 'CSSStyleDeclaration' && m.kind === 'setProperty') {
@@ -209156,6 +209370,14 @@ function fromTrace(trace, options) {
       }
     }
   }
+  for (let ui = 0; ui < untypedDomAttrCalls.length; ui++) {
+    const uc = untypedDomAttrCalls[ui];
+    const methodKind = (uc.resolved && uc.resolved.prop) ||
+      (uc.callee && uc.callee.methodName) || 'setAttribute';
+    if (methodKind === 'setAttribute' || methodKind === 'setAttributeNS') {
+      handleSetAttribute('', uc.thisArg, methodKind, uc.args, uc.site);
+    }
+  }
 
   // --- 3. Static & dynamic HTML & CSS resources pre-extracted on trace.htmlResources ---
   const hr = trace.htmlResources || null;
@@ -209199,19 +209421,32 @@ function fromTrace(trace, options) {
     const seenDynCss = new Set();
     for (const c of hr.cssTexts || []) {
       if (c.source === 'html-inline-style') {
-        if (typeof c.css === 'string') {
-          if (seenInlineStyleCss.has(c.css)) continue;
+        if (typeof c.css === 'string' && !seenInlineStyleCss.has(c.css)) {
           seenInlineStyleCss.add(c.css);
           const { urls } = extractCssResources(c.css);
           for (const item of urls) {
             addStaticOrigin(item.url, imgSrc, sources['img-src'], c.site, originOpts);
           }
         }
+        if (c.dynamic) {
+          const dynLabels = Array.isArray(c.labels) && c.labels.length > 0 ? c.labels : null;
+          const srcTag = 'html-inline-style.dynamic';
+          const siteKey = c.site ? ((c.site.file || '') + ':' + (c.site.pos || 0)) : '';
+          const lblKey = dynLabels ? dynLabels.join(',') : '';
+          const dk = 'img-src|' + srcTag + '|' + siteKey + '|' + lblKey;
+          imgSrc.add('*');
+          if (!seenDynCss.has(dk)) {
+            seenDynCss.add(dk);
+            const ent = { origin: '*', site: c.site, source: srcTag };
+            if (dynLabels) ent.labels = dynLabels;
+            sources['img-src'].push(ent);
+          }
+        }
       } else if (c.dynamic && c.value) {
         addCssValueOrigins(c.value, c.site, c.source || 'dom-style-el', { fullRule: true });
       } else {
         // Per CSS Values §4.5 / CSP3, relative URLs inside an external
-        // stylesheet resolve against the stylesheet's URL, not the document.
+        // stylesheet resolve against the stylesheet's URL, not the document `<base href>`.
         let cssOpts = originOpts;
         if (c.baseUrl) {
           cssOpts = cssOptsByBase.get(c.baseUrl);
@@ -209225,6 +209460,8 @@ function fromTrace(trace, options) {
             };
             cssOptsByBase.set(c.baseUrl, cssOpts);
           }
+        } else if (c.source === 'css-file') {
+          cssOpts = baseUriOriginOpts;
         }
         if (c.css) addCssTextOrigins(c.css, c.site, c.source || 'css', false, cssOpts);
         if (c.dynamic) {
@@ -210437,6 +210674,57 @@ async function convertProjectDetailed(filesOrTrace, options) {
     }
   }
 
+  // Local ES module dependency graph (`import ... from './...'`,
+  // `export ... from './...'`, and static `import('./...')`) so locally
+  // imported modules stay attached to their importing HTML page's project
+  // (inheriting page DOM context, script kind `'module'`, and caller taint)
+  // instead of being orphaned into standalone classic-mode projects.
+  const localModuleDepsByFile = Object.create(null);
+  for (const curPath of Object.keys(pendingJs)) {
+    if (inertGeneratedJs.has(curPath) || vendoredPaths.has(curPath)) continue;
+    const src = pendingJs[curPath];
+    if (!src || !/(?:^|[^A-Za-z0-9_$])(?:import|export)(?![A-Za-z0-9_$])/.test(src)) continue;
+    const curDir = dirOf(curPath);
+    let specs = null;
+    const parsedMod = parseFileOnce(src, curPath);
+    if (parsedMod && parsedMod.ast && Array.isArray(parsedMod.ast.body)) {
+      specs = [];
+      const pushLitSpec = (lit) => {
+        if (lit && lit.type === 'Literal' && typeof lit.value === 'string') {
+          specs.push({ spec: lit.value });
+        }
+      };
+      const body = parsedMod.ast.body;
+      for (let bi = 0; bi < body.length; bi++) {
+        const st = body[bi];
+        if (!st) continue;
+        if ((st.type === 'ImportDeclaration' || st.type === 'ExportNamedDeclaration' ||
+             st.type === 'ExportAllDeclaration') && st.source) {
+          pushLitSpec(st.source);
+        }
+      }
+      if (/\bimport\s*\(/.test(src)) {
+        AST.traverse(parsedMod.ast, (nd) => {
+          if (nd.type === 'ImportExpression' && nd.source) pushLitSpec(nd.source);
+        });
+      }
+    } else {
+      specs = AST.scanModuleSpecifiers(src, curPath);
+    }
+    for (const imp of specs) {
+      const spec = imp.spec;
+      if (!spec || /^[a-z][a-z0-9+.-]*:/i.test(spec)) continue;
+      const localDep = resolveRelativePath(curDir, spec);
+      if (!localDep || localDep === curPath) continue;
+      if (pendingJs[localDep] == null) continue;
+      noteScriptKind(localDep, 'module');
+      if (!localModuleDepsByFile[curPath]) localModuleDepsByFile[curPath] = [];
+      if (localModuleDepsByFile[curPath].indexOf(localDep) < 0) {
+        localModuleDepsByFile[curPath].push(localDep);
+      }
+    }
+  }
+
   // --- Stage 2: JS-side conversion with project-level scope ------------
   const projects = [];
   const seenInProject = new Set();
@@ -210455,6 +210743,14 @@ async function convertProjectDetailed(filesOrTrace, options) {
       if (visiting.has(top.p)) continue;
       visiting.add(top.p);
       stack.push({ p: top.p, expanded: true });
+      const localDeps = localModuleDepsByFile[top.p];
+      if (localDeps) {
+        for (let di = localDeps.length - 1; di >= 0; di--) {
+          if (projFiles[localDeps[di]] == null && !visiting.has(localDeps[di])) {
+            stack.push({ p: localDeps[di], expanded: false });
+          }
+        }
+      }
       const deps = vendoredDepsByFile[top.p];
       if (deps) {
         for (let di = deps.length - 1; di >= 0; di--) {
@@ -224268,6 +224564,161 @@ function convertJsFileOnce(jsSource, trace, filename, options, carry) {
         const isImport = syn.kind === 'import';
         const repSpan = exprSpanOf(span);
         const mark = fc.diagnostics.length;
+
+        // Case 2a-computed: dynamic computed property assignment (`el[prop] = val`,
+        // e.g. generic DOM setters like `e[t] = n`). Guard ONLY the observed sink
+        // property name(s) at this span so non-sink writes (`checked`, `disabled`,
+        // `value`, `className`, Symbol keys) pass through untouched.
+        if (isAssign && syn.left && syn.right &&
+            (isNav || isTaintedCssPropAssign || isTaintedSrcdoc || isTaintedMetaContent ||
+             isTaintedScriptBody || isTaintedStyleBody || isTaintedCssText)) {
+          const n = spanNode(span);
+          if (n && n.left && n.left.type === 'MemberExpression' && n.left.computed &&
+              HtmlTemplates.isPureStringLiteral(n.left.property) === null) {
+            if (n.right && isGuardedValue(n.right)) return;
+            const spanFlows = taintFlowsBySpan.get(spanKey) || [flow];
+            const ACTION_RANK = { nav: 1, css: 2, protocol: 3, origin: 4, blockTag: 5, block: 6 };
+            const URL_ASSIGN_PROPS = new Set([
+              'src', 'href', 'action', 'formaction', 'formAction', 'data',
+              'srcset', 'imagesrcset', 'imageSrcset', 'poster', 'ping', 'background', 'protocol',
+            ]);
+            const propActions = new Map();
+            let hasWildcardProp = false;
+            const recordPropAction = (p, action, tagReSrc) => {
+              const prev = propActions.get(p);
+              if (!prev) {
+                propActions.set(p, { action, tagReSrc: tagReSrc || null });
+                return;
+              }
+              if (ACTION_RANK[action] > ACTION_RANK[prev.action]) {
+                propActions.set(p, { action, tagReSrc: tagReSrc || null });
+              } else if (action === 'blockTag' && prev.action === 'blockTag' && tagReSrc && prev.tagReSrc !== tagReSrc) {
+                const parts = prev.tagReSrc.split('|');
+                if (parts.indexOf(tagReSrc) < 0) parts.push(tagReSrc);
+                prev.tagReSrc = parts.join('|');
+              }
+            };
+            for (let fi = 0; fi < spanFlows.length; fi++) {
+              const fl = spanFlows[fi];
+              if (!fl || !fl.sink) continue;
+              const fk = fl.sink.kind || '';
+              const fp = fl.sink.prop || '';
+              if (fp === 'setAttribute' || fp.startsWith('setAttribute(') ||
+                  fp === 'setAttributeNS' || fp.startsWith('setAttributeNS(') ||
+                  /\.arg\d+$/.test(fp)) {
+                continue;
+              }
+              if (!fp || fp === '*') {
+                hasWildcardProp = true;
+                break;
+              }
+              const ft = fl.sink.targetType || '';
+              const fe = fl.sink.elementTag || '';
+              if ((fk === 'html' && fp === 'srcdoc') || (fk === 'css' && fp === 'cssText')) {
+                recordPropAction(fp, 'block', null);
+              } else if (fk === 'url' && fp === 'content' && ft === 'HTMLMetaElement') {
+                recordPropAction(fp, 'blockTag', 'META');
+              } else if (fk === 'code' && (fp === 'textContent' || fp === 'text' || fp === 'innerText')) {
+                recordPropAction(fp, 'blockTag', 'SCRIPT');
+              } else if (fk === 'css' && (fp === 'textContent' || fp === 'innerText') &&
+                  (ft === 'HTMLStyleElement' || ft === 'SVGStyleElement' || fe === 'style')) {
+                recordPropAction(fp, 'blockTag', 'STYLE');
+              } else if (fk === 'css' && ft === 'CSSStyleDeclaration') {
+                recordPropAction(fp, 'css', null);
+              } else if (fk === 'navigation' && fp === 'protocol') {
+                recordPropAction(fp, 'protocol', null);
+              } else if (fk === 'navigation' || (fk === 'url' && URL_ASSIGN_PROPS.has(fp))) {
+                const hk = isActiveCodeUrlSink(ft, fe, fp) ? 'origin' : 'nav';
+                recordPropAction(fp, hk, null);
+              }
+            }
+            if (!hasWildcardProp && propActions.size > 0) {
+              if (!movable(span)) {
+                fc.diag('unconverted', 'await-in-expression', span,
+                  'computed property assignment left unchanged: contains await/yield',
+                  { sink: sliceSynExpr(fc, syn.left) });
+                return;
+              }
+              const wantAssignValue = !!(fc.scopes.link(n) && isValueUsed(fc, n));
+              const renderDynamicComputedAssign = (sliceFn) => {
+                const objNode = n.left.object;
+                const propNode = n.left.property;
+                const rhsText = sliceSynExpr(fc, syn.right, sliceFn);
+                const decls = [];
+                let objExpr = fc.text(objNode, sliceFn);
+                if (!isSimpleRef(objNode)) {
+                  const R = fc.fixed('__r');
+                  decls.push(R + '=' + objExpr);
+                  objExpr = R;
+                }
+                const K = fc.fixed('__k');
+                decls.push(K + '=' + fc.text(propNode, sliceFn));
+                const V = fc.fixed('__v');
+                decls.push(V + '=' + rhsText);
+                const KS = fc.fixed('__ks');
+                decls.push(KS + '=typeof ' + K + "==='symbol'?'':String(" + K + ')');
+
+                const blockedProps = [];
+                const blockedTagProps = [];
+                const byHelper = Object.create(null);
+                for (const [p, info] of propActions) {
+                  if (info.action === 'block') blockedProps.push(p);
+                  else if (info.action === 'blockTag') blockedTagProps.push({ prop: p, tagReSrc: info.tagReSrc });
+                  else {
+                    if (!byHelper[info.action]) byHelper[info.action] = [];
+                    byHelper[info.action].push(p);
+                  }
+                }
+                const branches = [];
+                if (blockedProps.length > 0) {
+                  const cond = blockedProps.map(p => KS + '===' + JSON.stringify(p)).join('||');
+                  branches.push('if(' + cond + '){}');
+                }
+                for (let bi = 0; bi < blockedTagProps.length; bi++) {
+                  const bt = blockedTagProps[bi];
+                  const cond = KS + '===' + JSON.stringify(bt.prop) + '&&' + objExpr + '&&/^(?:' + bt.tagReSrc + ')$/i.test(' + objExpr + ".tagName||'')";
+                  branches.push('if(' + cond + '){}');
+                }
+                const helperOrder = ['origin', 'protocol', 'css', 'nav'];
+                for (let hi = 0; hi < helperOrder.length; hi++) {
+                  const hk = helperOrder[hi];
+                  const plist = byHelper[hk];
+                  if (!plist || plist.length === 0) continue;
+                  const helperFn = fc.helper(hk);
+                  const cond = plist.map(p => KS + '===' + JSON.stringify(p)).join('||');
+                  const inVal = isPlusAssign ? ('String(' + objExpr + '[' + K + '])+' + V) : V;
+                  branches.push('if(' + cond + '){var ' + U + '=' + helperFn + '(' + inVal + ');if(' + U + '!==undefined)' + objExpr + '[' + K + ']=' + U + '}');
+                }
+                const passOp = isPlusAssign ? '+=' : '=';
+                const passStmt = wantAssignValue
+                  ? ('return ' + objExpr + '[' + K + ']' + passOp + V)
+                  : (objExpr + '[' + K + ']' + passOp + V);
+                const body = branches.join('else ') + 'else{' + passStmt + '}' + (wantAssignValue ? ';return ' + V : '');
+                return '(()=>{var ' + decls.join(',') + ';' + body + '})()';
+              };
+              handledSinkSpans.add(spanKey);
+              let diagHelper = null;
+              for (const hk of ['origin', 'protocol', 'css', 'nav']) {
+                for (const info of propActions.values()) {
+                  if (info.action === hk) { diagHelper = hk; break; }
+                }
+                if (diagHelper) break;
+              }
+              if (diagHelper) {
+                guardDiag(span, sliceSynExpr(fc, syn.left), diagHelper);
+              } else {
+                fc.diag('blocked', 'computed-sink', span, 'untrusted computed property write guarded', { sink: sliceSynExpr(fc, syn.left) });
+              }
+              pushSecRep({
+                start: repSpan.start,
+                end: repSpan.end,
+                replacement: renderDynamicComputedAssign(null),
+                compose: (_childEdits, sliceSpan) => renderDynamicComputedAssign(sliceSpan),
+              }, mark);
+              return;
+            }
+          }
+        }
 
         // Case 2a-block: tainted `iframe.srcdoc`, `meta.content`, `execCommand("insertHTML", ...)`,
         // `script.textContent` / `script.append(...)`, `style.textContent` / `style.append(...)`,
