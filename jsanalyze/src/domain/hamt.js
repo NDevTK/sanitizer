@@ -993,6 +993,11 @@ function overlayToTrie(overlay) {
   return trieSetMany(overlay._trie, overlay.own);
 }
 
+function overlayTrieOrNull(overlay) {
+  if (!overlay) return null;
+  return (!overlay.own || overlay.own.size === 0) ? (overlay._trie || null) : null;
+}
+
 function freezeOverlay(overlay) {
   if (!overlay) return EMPTY_FROZEN_OVERLAY;
   if (overlay._trie !== undefined && !overlay._mutable && (!overlay.own || overlay.own.size === 0)) {
@@ -1037,6 +1042,7 @@ function overlaySet(overlay, key, value) {
 
 function overlayDelete(overlay, key) {
   if (!overlay) return EMPTY_FROZEN_OVERLAY;
+  if (overlay._readLog !== undefined) noteFieldWritePoison(overlay, key, null);
   const baseTrie = overlayToTrie(overlay);
   const nextTrie = trieDelete(baseTrie, key);
   if (overlay._trie !== undefined && !overlay._mutable &&
@@ -1147,7 +1153,9 @@ function overlayGetRaw(overlay, key) {
 const AUX_META_DOM_SUBTREE = 1;
 const AUX_META_HAS_NON_WRITABLE = 2;
 const AUX_META_IS_SUMMARY = 4;
-const AUX_META_ALL = 7;
+const AUX_META_ARRAY_ANY = 8;
+const AUX_META_LENGTH_SHRUNK = 16;
+const AUX_META_ALL = 31;
 
 function createReadLog() {
   const rl = new Set();
@@ -1157,6 +1165,8 @@ function createReadLog() {
   rl._uwQueries = null;
   rl._uwQueryKeys = null;
   rl._uwWrites = null;
+  rl._arrPushWrites = null;
+  rl._recencyJoinWrites = null;
   rl._freshAllocs = null;
   return rl;
 }
@@ -1202,6 +1212,58 @@ function noteUntrackedWriteDelta(overlay, bucketKey, val, keyMeta, joinFn, typeD
       rl._uwWrites.set(bucketKey, { val: nextV, keyMeta: nextK });
     }
   }
+}
+
+function noteArrayPushWrite(overlay, objId, oldLo, pushedVal, joinFn, typeDB) {
+  if (!overlay || overlay._readLog === undefined || !objId || !pushedVal) return;
+  const rl = overlay._readLog;
+  if (!rl._arrPushWrites) rl._arrPushWrites = new Map();
+  const prev = rl._arrPushWrites.get(objId);
+  if (!prev) {
+    rl._arrPushWrites.set(objId, { oldLo, pushedVal });
+  } else {
+    const nextLo = oldLo < prev.oldLo ? oldLo : prev.oldLo;
+    const nextV = prev.pushedVal === pushedVal ? prev.pushedVal : joinFn(prev.pushedVal, pushedVal, typeDB);
+    if (nextLo !== prev.oldLo || nextV !== prev.pushedVal) {
+      rl._arrPushWrites.set(objId, { oldLo: nextLo, pushedVal: nextV });
+    }
+  }
+}
+
+function noteFieldWrite(overlay, objId, fieldKey, val, joinFn, typeDB) {
+  if (!overlay || overlay._readLog === undefined || !objId || typeof fieldKey !== 'string' || !val) return;
+  const rl = overlay._readLog;
+  if (rl._recencyJoinWrites && rl._recencyJoinWrites.has(objId)) {
+    rl._recencyJoinWrites.delete(objId);
+    rl.add(objId);
+    if (rl._full) rl._full.add(objId);
+  }
+  if (!rl._fieldWrites) rl._fieldWrites = new Map();
+  let fm = rl._fieldWrites.get(objId);
+  if (!fm) {
+    fm = new Map();
+    rl._fieldWrites.set(objId, fm);
+    fm.set(fieldKey, val);
+    return;
+  }
+  const prev = fm.get(fieldKey);
+  if (prev === undefined) {
+    fm.set(fieldKey, val);
+  } else if (prev !== val) {
+    fm.set(fieldKey, joinFn(prev, val, typeDB));
+  }
+}
+
+function noteFieldWritePoison(overlay, objId, fieldKey, keepRecencyJoin) {
+  if (!overlay || overlay._readLog === undefined || !objId) return;
+  const rl = overlay._readLog;
+  if (!keepRecencyJoin && rl._recencyJoinWrites && rl._recencyJoinWrites.has(objId)) {
+    rl._recencyJoinWrites.delete(objId);
+    rl.add(objId);
+    if (rl._full) rl._full.add(objId);
+  }
+  if (!rl._fieldWritePoison) rl._fieldWritePoison = new Set();
+  rl._fieldWritePoison.add(typeof fieldKey === 'string' ? (objId + '\x00' + fieldKey) : objId);
 }
 
 function noteFreshAllocBeforeRead(overlay, key) {
@@ -1606,6 +1668,7 @@ module.exports = {
   trieSize,
   trieForEachDiff,
   overlayToTrie,
+  overlayTrieOrNull,
   overlayFreeze: freezeOverlay,
   overlayEmpty: createEmptyOverlay,
   overlayChild,
@@ -1614,10 +1677,15 @@ module.exports = {
   AUX_META_DOM_SUBTREE,
   AUX_META_HAS_NON_WRITABLE,
   AUX_META_IS_SUMMARY,
+  AUX_META_ARRAY_ANY,
+  AUX_META_LENGTH_SHRUNK,
   AUX_META_ALL,
   noteAuxMetaRead,
   noteUntrackedWriteQuery,
   noteUntrackedWriteDelta,
+  noteArrayPushWrite,
+  noteFieldWrite,
+  noteFieldWritePoison,
   noteFreshAllocBeforeRead,
   overlayGet,
   overlayGetField,

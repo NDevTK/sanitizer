@@ -389,41 +389,66 @@ function collectLeakedRecencyIds(ctx, res, recencyAllocs, snap) {
   return leaked;
 }
 
-function foldHeapWithMap(heap, preHeap, foldMap, rewriter, typeDB) {
+function foldHeapWithMap(heap, preHeap, foldMap, rewriter, typeDB, liveRids, recJoinTracker, isExitState) {
   if (!heap) return heap;
   const rl = heap._readLog;
   const raw = D.overlayWithoutReadLog(heap);
   const delta = D.overlaysDelta(preHeap, raw).keys;
   const rewritten = new Map();
   let anyWork = false;
+  let nonDroppedDelta = false;
   for (const k of delta) {
     const c = D.overlayGetRaw(raw, k);
-    if (!c) continue;
+    if (!c) { nonDroppedDelta = true; continue; }
+    if (foldMap.has(k)) {
+      if (!liveRids || liveRids.has(k)) {
+        rewritten.set(k, rewriter.rewriteCell(c));
+        nonDroppedDelta = true;
+      }
+      anyWork = true;
+      continue;
+    }
+    nonDroppedDelta = true;
     const nc = rewriter.rewriteCell(c);
     if (nc !== c) {
       rewritten.set(k, nc);
       anyWork = true;
-    } else if (foldMap.has(k)) {
-      rewritten.set(k, c);
-      anyWork = true;
     }
   }
+  let anyDeletedRid = false;
   for (const rid of foldMap.keys()) {
-    if (!rewritten.has(rid)) {
-      const rc = D.overlayGetRaw(raw, rid);
-      if (rc) {
-        rewritten.set(rid, rewriter.rewriteCell(rc));
-        anyWork = true;
+    const isLive = !liveRids || liveRids.has(rid);
+    if (isLive) {
+      if (!rewritten.has(rid)) {
+        const rc = D.overlayGetRaw(raw, rid);
+        if (rc) {
+          rewritten.set(rid, rewriter.rewriteCell(rc));
+          anyWork = true;
+        }
       }
+    } else if (D.overlayGetRaw(raw, rid) !== undefined) {
+      anyWork = true;
+      anyDeletedRid = true;
     }
   }
   if (!anyWork) return heap;
   let nextRaw = raw;
   const updates = new Map();
   for (const [k, c] of rewritten) {
-    if (!foldMap.has(k)) updates.set(k, c);
+    if (!foldMap.has(k)) {
+      updates.set(k, c);
+      if (recJoinTracker && recJoinTracker.eligibleBases.has(k)) {
+        recJoinTracker.disqualified.add(k);
+      }
+    }
   }
   for (const [rid, baseId] of foldMap) {
+    if (liveRids && !liveRids.has(rid)) {
+      if (D.overlayGetRaw(nextRaw, rid) !== undefined) {
+        nextRaw = D.overlayDelete(nextRaw, rid);
+      }
+      continue;
+    }
     const rc = rewritten.get(rid);
     if (!rc) continue;
     const summaryRc = rc.isSummary ? rc : Object.freeze(Object.assign({}, rc, { isSummary: true }));
@@ -433,29 +458,68 @@ function foldHeapWithMap(heap, preHeap, foldMap, rewriter, typeDB) {
     const foldedBase = curBase
       ? D.joinObject(curBase, summaryRc, null, null, { typeDB }, D.join)
       : summaryRc;
+    if (recJoinTracker && recJoinTracker.eligible.has(rid) && !recJoinTracker.disqualified.has(baseId)) {
+      const origBase = D.overlayGetRaw(recJoinTracker.origPreCallHeap, baseId);
+      const prevRec = recJoinTracker.prevRecJoins && recJoinTracker.prevRecJoins.get(baseId);
+      if (origBase !== undefined && !updates.has(baseId) &&
+          (curBase === origBase || (prevRec && prevRec.exitSummaryCell))) {
+        const combinedSum = (prevRec && prevRec.exitSummaryCell)
+          ? D.joinObject(prevRec.exitSummaryCell, summaryRc, null, null, { typeDB }, D.join)
+          : summaryRc;
+        recJoinTracker.record(baseId, foldedBase, combinedSum, !!isExitState);
+      } else {
+        recJoinTracker.disqualified.add(baseId);
+      }
+    }
+    if (recJoinTracker && recJoinTracker.isRollover) {
+      if (updates.has(baseId) || curBase === undefined) {
+        recJoinTracker.disqualified.add(baseId);
+      } else {
+        recJoinTracker.rolloverSummary = summaryRc;
+      }
+    }
     updates.set(baseId, foldedBase);
     nextRaw = D.overlayDelete(nextRaw, rid);
   }
   if (updates.size > 0) {
     nextRaw = D.overlayMergeMap(nextRaw, updates);
+  } else if (!nonDroppedDelta && anyDeletedRid && preHeap) {
+    let preClean = true;
+    for (const rid of foldMap.keys()) {
+      if (D.overlayGetRaw(preHeap, rid) !== undefined) { preClean = false; break; }
+    }
+    if (preClean) nextRaw = preHeap;
   }
   if (rl !== undefined) {
-    foldReadLogWithMap(rl, foldMap, rewriter);
+    if (!recJoinTracker || (rl !== recJoinTracker.calleeReadLog && !recJoinTracker.isRollover)) {
+      foldReadLogWithMap(rl, foldMap, rewriter, liveRids);
+    }
     return D.overlayWithReadLog(nextRaw, rl);
   }
   return nextRaw;
 }
 
-function foldReadLogWithMap(rl, foldMap, rewriter) {
+function foldReadLogWithMap(rl, foldMap, rewriter, liveRids, recJoinAccepted, keepRidReadInLog) {
   if (!rl || !foldMap || foldMap.size === 0) return;
   for (const [rid, baseId] of foldMap) {
-    rl.delete(rid);
-    if (rl._full) rl._full.delete(rid);
-    if (rl._fields) rl._fields.delete(rid);
-    if (rl._auxMeta) rl._auxMeta.delete(rid);
-    if (rl._freshAllocs) rl._freshAllocs.delete(rid);
-    rl.add(baseId);
-    if (rl._full) rl._full.add(baseId);
+    if (keepRidReadInLog) {
+      rl.add(rid);
+      if (rl._full) rl._full.add(rid);
+    } else {
+      rl.delete(rid);
+      if (rl._full) rl._full.delete(rid);
+      if (rl._fields) rl._fields.delete(rid);
+      if (rl._auxMeta) rl._auxMeta.delete(rid);
+      if (rl._freshAllocs) rl._freshAllocs.delete(rid);
+      if (rl._arrPushWrites) rl._arrPushWrites.delete(rid);
+      if (rl._recencyJoinWrites) rl._recencyJoinWrites.delete(rid);
+    }
+    if (!liveRids || liveRids.has(rid)) {
+      rl.add(baseId);
+      if (rl._full && !(recJoinAccepted && recJoinAccepted.has(baseId))) {
+        rl._full.add(baseId);
+      }
+    }
   }
   if (rl._uwWrites && rl._uwWrites.size > 0) {
     for (const [bk, info] of rl._uwWrites) {
@@ -464,6 +528,38 @@ function foldReadLogWithMap(rl, foldMap, rewriter) {
       const nk = info.keyMeta ? rewriter.rewriteVal(info.keyMeta) : info.keyMeta;
       if (nv !== info.val || nk !== info.keyMeta) {
         rl._uwWrites.set(bk, { val: nv, keyMeta: nk });
+      }
+    }
+  }
+  if (rl._arrPushWrites && rl._arrPushWrites.size > 0) {
+    for (const [oid, info] of rl._arrPushWrites) {
+      if (!info || !info.pushedVal) continue;
+      const nv = rewriter.rewriteVal(info.pushedVal);
+      if (nv !== info.pushedVal) {
+        rl._arrPushWrites.set(oid, { oldLo: info.oldLo, pushedVal: nv });
+      }
+    }
+  }
+  if (rl._recencyJoinWrites && rl._recencyJoinWrites.size > 0) {
+    for (const [oid, info] of rl._recencyJoinWrites) {
+      if (!info) continue;
+      let changed = false;
+      const nExit = info.exitSummaryCell ? rewriter.rewriteCell(info.exitSummaryCell) : info.exitSummaryCell;
+      if (nExit !== info.exitSummaryCell) changed = true;
+      let nByPost = info.byPostCell;
+      if (info.byPostCell && info.byPostCell.size > 0) {
+        let mapDirty = false;
+        const rebuilt = new Map();
+        for (const [pc, sc] of info.byPostCell) {
+          const npc = rewriter.rewriteCell(pc);
+          const nsc = rewriter.rewriteCell(sc);
+          if (npc !== pc || nsc !== sc) mapDirty = true;
+          rebuilt.set(npc, nsc);
+        }
+        if (mapDirty) { nByPost = rebuilt; changed = true; }
+      }
+      if (changed) {
+        rl._recencyJoinWrites.set(oid, { byPostCell: nByPost, exitSummaryCell: nExit, allocFnId: info.allocFnId || null });
       }
     }
   }
@@ -596,13 +692,17 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
   const leaked = collectLeakedRecencyIds(ctx, res, recencyAllocs, snap);
   const foldMap = new Map();
   const canHoistMap = !!(hoistOpts && hoistOpts.callerRecencyPreHeap && hoistOpts.hoistedOut && res.returnValue);
+  const callPreHeap = (hoistOpts && hoistOpts.callPreHeap) || preCallHeap;
+  const callerRolled = hoistOpts && hoistOpts.callerRolledOverRecencyIds;
   for (const [rid, baseId] of recencyAllocs) {
     if (leaked.has(rid)) {
       if (ctx.alloc && ctx.alloc.leakedRecencyIds) ctx.alloc.leakedRecencyIds.add(rid);
       if (res.exitState) noteObjectAllocation(ctx, res.exitState, rid);
     } else if (canHoistMap &&
         isDirectlyReturnedObjId(res.returnValue, rid) &&
-        !D.overlayGetRaw(hoistOpts.callerRecencyPreHeap, rid)) {
+        !D.overlayGetRaw(hoistOpts.callerRecencyPreHeap, rid) &&
+        !(callPreHeap && D.overlayGetRaw(callPreHeap, rid) !== undefined) &&
+        !(callerRolled && callerRolled.has(rid))) {
       hoistOpts.hoistedOut.set(rid, baseId);
     } else {
       foldMap.set(rid, baseId);
@@ -620,12 +720,298 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
     }
   }
 
-  const foldState = (st) => {
+  const calleeRl = hoistOpts && hoistOpts.calleeReadLog;
+  let recJoinTracker = null;
+  if (calleeRl && !calleeRl._fullScan && callPreHeap) {
+    const eligible = new Map();
+    const eligibleBases = new Set();
+    let prevRecJoins = null;
+    for (const [rid, baseId] of foldMap) {
+      const notReadBase = !(calleeRl._full && calleeRl._full.has(baseId)) &&
+        !(calleeRl._fields && calleeRl._fields.has(baseId));
+      const onlyRecJoinOrUnread = !calleeRl.has(baseId) ||
+        (notReadBase && calleeRl._recencyJoinWrites && calleeRl._recencyJoinWrites.has(baseId));
+      if (onlyRecJoinOrUnread &&
+          !D.isDomCellKey(baseId) && !baseId.startsWith('builtin:') && !baseId.startsWith('env:') &&
+          D.overlayGetRaw(callPreHeap, baseId) !== undefined &&
+          D.overlayGetRaw(callPreHeap, rid) === undefined) {
+        eligible.set(rid, baseId);
+        eligibleBases.add(baseId);
+        if (calleeRl._recencyJoinWrites && calleeRl._recencyJoinWrites.has(baseId)) {
+          if (!prevRecJoins) prevRecJoins = new Map();
+          prevRecJoins.set(baseId, calleeRl._recencyJoinWrites.get(baseId));
+        }
+      }
+    }
+    if (eligible.size > 0) {
+      const records = new Map();
+      recJoinTracker = {
+        calleeReadLog: calleeRl,
+        origPreCallHeap: callPreHeap,
+        eligible,
+        eligibleBases,
+        prevRecJoins,
+        disqualified: new Set(),
+        records,
+        record(baseId, foldedBase, summaryRc, isExitState) {
+          let rec = records.get(baseId);
+          if (!rec) {
+            rec = { byPostCell: new Map(), summaryCells: new Set(), exitSummaryCell: null };
+            records.set(baseId, rec);
+          }
+          rec.byPostCell.set(foldedBase, summaryRc);
+          rec.summaryCells.add(summaryRc);
+          if (isExitState) rec.exitSummaryCell = summaryRc;
+        },
+      };
+    }
+  }
+
+  const cbReachRids = new Set();
+  const cbsForReach = ctx && ctx.events && ctx.events.registeredCallbacks;
+  if (Array.isArray(cbsForReach) && cbsForReach.length > 0) {
+    const markCbVal = (v) => {
+      if (!v || typeof v !== 'object') return;
+      for (const rid of foldMap.keys()) {
+        if (!cbReachRids.has(rid) && valueMentionsObjId(v, rid)) cbReachRids.add(rid);
+      }
+    };
+    for (let i = 0; i < cbsForReach.length && cbReachRids.size < foldMap.size; i++) {
+      const cb = cbsForReach[i];
+      if (!cb) continue;
+      if (cb.thisValue) markCbVal(cb.thisValue);
+      if (cb.firstParamValue) markCbVal(cb.firstParamValue);
+      if (cb.eventTarget) markCbVal(cb.eventTarget);
+      if (Array.isArray(cb.boundArgs)) {
+        for (let bi = 0; bi < cb.boundArgs.length; bi++) markCbVal(cb.boundArgs[bi]);
+      }
+      if (Array.isArray(cb.extraArgs)) {
+        for (let ei = 0; ei < cb.extraArgs.length; ei++) markCbVal(cb.extraArgs[ei]);
+      }
+      if (Array.isArray(cb.resolvedCaptures)) {
+        for (let ci = 0; ci < cb.resolvedCaptures.length; ci++) {
+          if (cb.resolvedCaptures[ci] && cb.resolvedCaptures[ci].value) markCbVal(cb.resolvedCaptures[ci].value);
+        }
+      }
+      if (Array.isArray(cb.rawCaptures)) {
+        for (let ci = 0; ci < cb.rawCaptures.length; ci++) {
+          const cap = cb.rawCaptures[ci];
+          if (!cap) continue;
+          if (cap.envCellId && foldMap.has(cap.envCellId)) cbReachRids.add(cap.envCellId);
+          if (cap.envCellIds) {
+            for (const eid of cap.envCellIds) if (foldMap.has(eid)) cbReachRids.add(eid);
+          }
+          if (cap.value) markCbVal(cap.value);
+        }
+      }
+    }
+  }
+
+  const collectLiveRidsForHeap = (heap, st, extraVals) => {
+    if (!heap) return null;
+    const rawH = D.overlayWithoutReadLog(heap);
+    const present = new Set();
+    for (const rid of foldMap.keys()) {
+      if (D.overlayGetRaw(rawH, rid) !== undefined) present.add(rid);
+    }
+    if (present.size === 0) return null;
+    const live = new Set();
+    const visitedCells = new Set();
+    const q = [];
+    const markId = (id) => {
+      if (typeof id !== 'string') return;
+      if (present.has(id)) {
+        if (!live.has(id)) {
+          live.add(id);
+          if (!visitedCells.has(id)) { visitedCells.add(id); q.push(id); }
+        }
+      } else if (id.endsWith(':proto')) {
+        const base = id.slice(0, -6);
+        if (present.has(base)) markId(base);
+      } else if (present.has(id + ':proto')) {
+        markId(id + ':proto');
+      }
+    };
+    for (const rid of cbReachRids) {
+      if (present.has(rid)) markId(rid);
+    }
+    if (live.size >= present.size) return live;
+    const seenVals = new Set();
+    const scanVal = (root) => {
+      if (!root || typeof root !== 'object' || live.size >= present.size || seenVals.has(root)) return;
+      const stk = [root];
+      while (stk.length > 0 && live.size < present.size) {
+        const v = stk.pop();
+        if (!v || typeof v !== 'object' || seenVals.has(v)) continue;
+        seenVals.add(v);
+        if (v.objId) markId(v.objId);
+        if (v.fnCell) markId(v.fnCell);
+        if (v._promiseBox && v._promiseBox.objId) markId(v._promiseBox.objId);
+        if (v.domCell) {
+          markId(v.domCell);
+          if (v.domCell.startsWith('celchild:cel:')) markId(v.domCell.slice('celchild:'.length));
+        }
+        if (v._proxyRevokeTarget) markId(v._proxyRevokeTarget);
+        if (live.size >= present.size) return;
+        if (v.boundCall) {
+          if (v.boundCall.callee) stk.push(v.boundCall.callee);
+          if (v.boundCall.target) stk.push(v.boundCall.target);
+          if (v.boundCall.thisArg) stk.push(v.boundCall.thisArg);
+          if (v.boundCall.boundThis) stk.push(v.boundCall.boundThis);
+          const bArgs = v.boundCall.boundArgs || v.boundCall.args;
+          if (Array.isArray(bArgs)) {
+            for (let bi = 0; bi < bArgs.length; bi++) stk.push(bArgs[bi]);
+          }
+        }
+        if (v.refinedProps && typeof v.refinedProps === 'object') {
+          for (const pk in v.refinedProps) {
+            if (pk !== '_epoch') stk.push(v.refinedProps[pk]);
+          }
+        }
+        if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
+          for (let vi = 0; vi < v.variants.length; vi++) if (v.variants[vi]) stk.push(v.variants[vi]);
+        } else if (v.kind === D.V.CLOSURE && Array.isArray(v.captures)) {
+          for (let ci = 0; ci < v.captures.length; ci++) {
+            const cap = v.captures[ci];
+            if (!cap) continue;
+            if (cap.envCellId) markId(cap.envCellId);
+            if (cap.envCellIds) {
+              for (const eid of cap.envCellIds) markId(eid);
+            }
+            if (cap.value) stk.push(cap.value);
+          }
+        } else if (v.kind === D.V.OPAQUE) {
+          if (v.resolutionValue) stk.push(v.resolutionValue);
+          if (v.rejectionValue) stk.push(v.rejectionValue);
+        }
+      }
+    };
+    if (Array.isArray(extraVals)) {
+      for (let i = 0; i < extraVals.length && live.size < present.size; i++) scanVal(extraVals[i]);
+    }
+    if (st && live.size < present.size) {
+      if (st.throws) {
+        if (st.throws.pending) scanVal(st.throws.pending);
+        if (st.throws.value) scanVal(st.throws.value);
+      }
+      if (calleeFn && Array.isArray(calleeFn.params)) {
+        for (let pi = 0; pi < calleeFn.params.length && live.size < present.size; pi++) {
+          if (calleeFn.params[pi] != null) scanVal(D.getReg(st, calleeFn.params[pi]));
+        }
+      }
+      if (calleeFn && calleeFn._paramAliasRegs) {
+        for (const pr of calleeFn._paramAliasRegs) {
+          if (live.size >= present.size) break;
+          scanVal(D.getReg(st, pr));
+        }
+      }
+      if (calleeFn && calleeFn._finalSlotRegs) {
+        for (const sk in calleeFn._finalSlotRegs) {
+          if (live.size >= present.size) break;
+          if (calleeFn._finalSlotRegs[sk] != null) scanVal(D.getReg(st, calleeFn._finalSlotRegs[sk]));
+        }
+      }
+      if (st.dynIdx && live.size < present.size) {
+        for (const dk in st.dynIdx) {
+          if (live.size >= present.size) break;
+          const de = st.dynIdx[dk];
+          if (!de) continue;
+          const sep = dk.indexOf('\0');
+          if (sep !== -1) {
+            const p0 = dk.slice(0, sep);
+            const p1 = dk.slice(sep + 1);
+            if (p0.startsWith('c:')) markId(p0.slice(2));
+            else if (p0.startsWith('rp:')) { const c0 = p0.indexOf(':', 3); if (c0 !== -1) markId(p0.slice(3, c0)); }
+            if (p1.startsWith('c:')) markId(p1.slice(2));
+            else if (p1.startsWith('rp:')) { const c1 = p1.indexOf(':', 3); if (c1 !== -1) markId(p1.slice(3, c1)); }
+          }
+          scanVal(de.val);
+          scanVal(de.obj);
+          scanVal(de.key);
+          if (Array.isArray(de.objIds)) {
+            for (let oi = 0; oi < de.objIds.length; oi++) markId(de.objIds[oi]);
+          }
+          if (Array.isArray(de.coveredObjIds)) {
+            for (let oi = 0; oi < de.coveredObjIds.length; oi++) markId(de.coveredObjIds[oi]);
+          }
+          if (Array.isArray(de.cells)) {
+            for (let oi = 0; oi < de.cells.length; oi++) markId(de.cells[oi]);
+          } else if (de.cells && typeof de.cells === 'object') {
+            for (const cid in de.cells) markId(cid);
+          }
+        }
+      }
+    }
+    const delta = D.overlaysDelta(exitBaseHeap, rawH).keys;
+    for (const k of delta) {
+      if (live.size >= present.size) break;
+      if (foldMap.has(k)) continue;
+      if (k.endsWith(':proto')) {
+        const base = k.slice(0, -6);
+        if (present.has(base)) markId(base);
+      } else if (present.has(k + ':proto')) {
+        markId(k + ':proto');
+      }
+      if (!visitedCells.has(k)) {
+        visitedCells.add(k);
+        q.push(k);
+      }
+    }
+    const maps = D.CELL_VALUE_MAPS;
+    for (let qi = 0; qi < q.length && live.size < present.size; qi++) {
+      const id = q[qi];
+      const c = D.overlayGetRaw(rawH, id);
+      if (!c) continue;
+      const preC = D.overlayGetRaw(exitBaseHeap, id);
+      if (c === preC) continue;
+      if (!preC || c.protos !== preC.protos || c.proto !== preC.proto) {
+        const ps = D.cellProtos(c);
+        for (let pi = 0; pi < ps.length; pi++) if (typeof ps[pi] === 'string') markId(ps[pi]);
+      }
+      if (Array.isArray(c.classChain) && (!preC || c.classChain !== preC.classChain)) {
+        for (let ci = 0; ci < c.classChain.length; ci++) if (typeof c.classChain[ci] === 'string') markId(c.classChain[ci]);
+      }
+      if (c.meta && (!preC || c.meta !== preC.meta)) {
+        const preMeta = preC && preC.meta;
+        const markLink = (lv) => {
+          if (!lv || lv.kind === D.V.BOTTOM) return;
+          if (lv.kind === D.V.CONCRETE && typeof lv.value === 'string') markId(lv.value);
+          else if (lv.kind === D.V.ONE_OF && lv.typeName === 'string' && Array.isArray(lv.values)) {
+            for (let li = 0; li < lv.values.length; li++) markId(lv.values[li]);
+          }
+        };
+        if (c.meta.domParentCell && (!preMeta || c.meta.domParentCell !== preMeta.domParentCell)) markLink(c.meta.domParentCell);
+        if (c.meta.domSubtreeChildren && (!preMeta || c.meta.domSubtreeChildren !== preMeta.domSubtreeChildren)) markLink(c.meta.domSubtreeChildren);
+      }
+      for (let mi = 0; mi < maps.length && live.size < present.size; mi++) {
+        const mn = maps[mi];
+        const m = c[mn];
+        if (!m) continue;
+        const preM = preC && preC[mn];
+        if (m === preM) continue;
+        for (const fk in m) {
+          const fv = m[fk];
+          if (preM && preM[fk] === fv) continue;
+          scanVal(fv);
+          if (live.size >= present.size) break;
+        }
+      }
+    }
+    return live;
+  };
+
+  const everFoldedRids = new Set(cbReachRids);
+  const recordFolded = (liveRids) => {
+    if (!liveRids) return;
+    for (const rid of liveRids) everFoldedRids.add(rid);
+  };
+
+  const foldState = (st, liveRids, isExitState) => {
     if (!st) return st;
     let cur = st;
     const origDynIdx = cur.dynIdx;
     if (cur.heap) {
-      const nH = foldHeapWithMap(cur.heap, exitBaseHeap, foldMap, rewriter, typeDB);
+      const nH = foldHeapWithMap(cur.heap, exitBaseHeap, foldMap, rewriter, typeDB, liveRids, recJoinTracker, isExitState);
       if (nH !== cur.heap) cur = D.withHeap(cur, nH);
     }
     if (cur.throws) {
@@ -672,22 +1058,102 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
       patched.thrownValue = nThr;
     }
   }
+  const hasExitVariants = !res.alwaysThrows &&
+    Array.isArray(res.exitVariants) && res.exitVariants.length > 0 &&
+    Array.isArray(res.exitVariantReturns) && res.exitVariantReturns.length === res.exitVariants.length;
+  let foldedEvs = res.exitVariants;
+  let anyEvDropped = false;
+  if (Array.isArray(res.exitVariants) && res.exitVariants.length > 0) {
+    let nEvs = null;
+    for (let vi = 0; vi < res.exitVariants.length; vi++) {
+      const ev = res.exitVariants[vi];
+      if (!ev) continue;
+      let evLive = null;
+      if (hasExitVariants && ev.heap) {
+        evLive = collectLiveRidsForHeap(ev.heap, ev, [res.exitVariantReturns[vi]]);
+        if (evLive) {
+          recordFolded(evLive);
+          if (evLive.size < foldMap.size) anyEvDropped = true;
+        }
+      } else if (ev.heap) {
+        for (const rid of foldMap.keys()) everFoldedRids.add(rid);
+      }
+      const nEv = foldState(ev, evLive, false);
+      if (nEv !== ev) {
+        if (!nEvs) nEvs = res.exitVariants.slice();
+        nEvs[vi] = nEv;
+      }
+    }
+    if (nEvs) {
+      patched = patched || Object.assign({}, res);
+      patched.exitVariants = nEvs;
+      foldedEvs = nEvs;
+    }
+  }
   if (res.exitState) {
-    const nES = foldState(res.exitState);
+    let nES;
+    if (hasExitVariants && anyEvDropped) {
+      const esRl = res.exitState.heap && res.exitState.heap._readLog;
+      let joinedH = null;
+      let seenEvH = null;
+      for (let vi = 0; vi < foldedEvs.length; vi++) {
+        const ev = foldedEvs[vi];
+        if (!ev || !ev.heap) continue;
+        const vh = D.overlayWithoutReadLog(ev.heap);
+        if (!joinedH) {
+          joinedH = vh;
+        } else if (vh !== joinedH) {
+          if (!seenEvH) seenEvH = new Set([joinedH]);
+          if (!seenEvH.has(vh)) {
+            seenEvH.add(vh);
+            joinedH = D.joinHeaps(joinedH, vh, typeDB);
+          }
+        }
+      }
+      if (recJoinTracker && joinedH) {
+        for (const [baseId, rec] of recJoinTracker.records) {
+          if (recJoinTracker.disqualified.has(baseId)) continue;
+          let combined = null;
+          for (const sc of rec.summaryCells) {
+            combined = combined ? D.joinObject(combined, sc, null, null, { typeDB }, D.join) : sc;
+          }
+          const jp = D.overlayGetRaw(joinedH, baseId);
+          if (combined && jp) {
+            rec.byPostCell.set(jp, combined);
+            rec.exitSummaryCell = combined;
+          }
+        }
+      }
+      const nextEsHeap = joinedH
+        ? (esRl !== undefined ? D.overlayWithReadLog(joinedH, esRl) : joinedH)
+        : res.exitState.heap;
+      let curEs = nextEsHeap !== res.exitState.heap ? D.withHeap(res.exitState, nextEsHeap) : res.exitState;
+      const esNoHeap = D.withHeap(curEs, null);
+      const foldedEsNoHeap = foldState(esNoHeap, null, false);
+      nES = foldedEsNoHeap === esNoHeap ? curEs : D.withHeap(foldedEsNoHeap, curEs.heap);
+    } else {
+      const esLive = collectLiveRidsForHeap(res.exitState.heap, res.exitState, [res.returnValue]);
+      recordFolded(esLive);
+      nES = foldState(res.exitState, esLive, true);
+    }
     if (nES !== res.exitState) {
       patched = patched || Object.assign({}, res);
       patched.exitState = nES;
     }
   }
   if (res.thrownState) {
-    const nTS = foldState(res.thrownState);
+    const tsLive = collectLiveRidsForHeap(res.thrownState.heap, res.thrownState, [res.thrownValue]);
+    recordFolded(tsLive);
+    const nTS = foldState(res.thrownState, tsLive, false);
     if (nTS !== res.thrownState) {
       patched = patched || Object.assign({}, res);
       patched.thrownState = nTS;
     }
   }
   if (res.thrownHeap) {
-    const nTH = foldHeapWithMap(res.thrownHeap, exitBaseHeap, foldMap, rewriter, typeDB);
+    const thLive = collectLiveRidsForHeap(res.thrownHeap, null, [res.thrownValue]);
+    recordFolded(thLive);
+    const nTH = foldHeapWithMap(res.thrownHeap, exitBaseHeap, foldMap, rewriter, typeDB, thLive, recJoinTracker, false);
     if (nTH !== res.thrownHeap) {
       patched = patched || Object.assign({}, res);
       patched.thrownHeap = nTH;
@@ -698,7 +1164,9 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
     for (let ti = 0; ti < res.thrownStates.length; ti++) {
       const ts = res.thrownStates[ti];
       if (!ts) continue;
-      const nT = foldState(ts);
+      const tLive = collectLiveRidsForHeap(ts.heap, ts, [res.thrownValue]);
+      recordFolded(tLive);
+      const nT = foldState(ts, tLive, false);
       if (nT !== ts) {
         if (!nTs) nTs = res.thrownStates.slice();
         nTs[ti] = nT;
@@ -707,22 +1175,6 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
     if (nTs) {
       patched = patched || Object.assign({}, res);
       patched.thrownStates = nTs;
-    }
-  }
-  if (Array.isArray(res.exitVariants) && res.exitVariants.length > 0) {
-    let nEvs = null;
-    for (let vi = 0; vi < res.exitVariants.length; vi++) {
-      const ev = res.exitVariants[vi];
-      if (!ev) continue;
-      const nEv = foldState(ev);
-      if (nEv !== ev) {
-        if (!nEvs) nEvs = res.exitVariants.slice();
-        nEvs[vi] = nEv;
-      }
-    }
-    if (nEvs) {
-      patched = patched || Object.assign({}, res);
-      patched.exitVariants = nEvs;
     }
   }
   if (Array.isArray(res.exitVariantReturns) && res.exitVariantReturns.length > 0) {
@@ -742,23 +1194,52 @@ function foldRecencyAllocs(ctx, calleeFn, res, recencyAllocs, preCallHeap, snap,
   }
 
   foldRegisteredCallbacks(ctx, foldMap, rewriter);
-  if (hoistOpts && hoistOpts.calleeReadLog) {
-    foldReadLogWithMap(hoistOpts.calleeReadLog, foldMap, rewriter);
+  let recJoinAccepted = null;
+  if (recJoinTracker && calleeRl) {
+    for (const [rid, baseId] of recJoinTracker.eligible) {
+      if (!everFoldedRids.has(rid)) continue;
+      if (recJoinTracker.disqualified.has(baseId)) {
+        if (calleeRl._recencyJoinWrites) calleeRl._recencyJoinWrites.delete(baseId);
+        continue;
+      }
+      const rec = recJoinTracker.records.get(baseId);
+      if (!rec || rec.byPostCell.size === 0) continue;
+      if (!rec.exitSummaryCell && rec.summaryCells.size > 0) {
+        let combined = null;
+        for (const sc of rec.summaryCells) {
+          combined = combined ? D.joinObject(combined, sc, null, null, { typeDB }, D.join) : sc;
+        }
+        rec.exitSummaryCell = combined;
+      }
+      if (!recJoinAccepted) recJoinAccepted = new Set();
+      recJoinAccepted.add(baseId);
+      if (!calleeRl._recencyJoinWrites) calleeRl._recencyJoinWrites = new Map();
+      const prevRec = recJoinTracker.prevRecJoins && recJoinTracker.prevRecJoins.get(baseId);
+      calleeRl._recencyJoinWrites.set(baseId, {
+        byPostCell: rec.byPostCell,
+        exitSummaryCell: rec.exitSummaryCell,
+        allocFnId: (prevRec && prevRec.allocFnId) || (calleeFn ? calleeFn.id : null),
+      });
+    }
+  }
+  if (calleeRl) {
+    foldReadLogWithMap(calleeRl, foldMap, rewriter, everFoldedRids, recJoinAccepted);
   }
 
   for (const [rid, baseId] of foldMap) {
+    const didFold = everFoldedRids.has(rid);
     if (ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(rid)) {
-      ctx.alloc.escapedObjIds.add(baseId);
+      if (didFold) ctx.alloc.escapedObjIds.add(baseId);
       ctx.alloc.escapedObjIds.delete(rid);
     }
     if (ctx.opaque && ctx.opaque.jsonEscapedObjIds && ctx.opaque.jsonEscapedObjIds.has(rid)) {
-      ctx.opaque.jsonEscapedObjIds.add(baseId);
+      if (didFold) ctx.opaque.jsonEscapedObjIds.add(baseId);
       ctx.opaque.jsonEscapedObjIds.delete(rid);
       if (ctx.opaque.jsonEscapedLastCell) ctx.opaque.jsonEscapedLastCell.delete(rid);
       ctx.opaque.jsonEscapedVer++;
     }
     if (ctx.opaque && ctx.opaque.jsonOrProtoEscapedObjIds && ctx.opaque.jsonOrProtoEscapedObjIds.has(rid)) {
-      ctx.opaque.jsonOrProtoEscapedObjIds.add(baseId);
+      if (didFold) ctx.opaque.jsonOrProtoEscapedObjIds.add(baseId);
       ctx.opaque.jsonOrProtoEscapedObjIds.delete(rid);
       if (ctx.opaque.jsonOrProtoEscapedLastCell) ctx.opaque.jsonOrProtoEscapedLastCell.delete(rid);
       ctx.opaque.jsonOrProtoEscapedVer++;
@@ -932,7 +1413,53 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   const ndi = origDynIdx ? foldDynIdxWithMap(origDynIdx, foldMap, rewriter) : null;
   const origDenseRel = nextState.denseRel;
   const diffBaseHeap = (ownerFrame && ownerFrame.recencyCleanHeaps && ownerFrame.recencyCleanHeaps.get(recentId)) || ownerPreHeap;
-  const nH = foldHeapWithMap(nextState.heap, diffBaseHeap, foldMap, rewriter, ctx.typeDB);
+  const curRl = nextState.heap && nextState.heap._readLog;
+  const curFramePreHeap = ctx && ctx.frame && ctx.frame.recencyPreHeap;
+  const keepRidReadInLog = !!(curFramePreHeap && D.overlayGetRaw(curFramePreHeap, recentId) !== undefined);
+  const canTrackRolloverJoin = !!(
+    curRl && !curRl._fullScan && curFramePreHeap &&
+    !(curRl._full && curRl._full.has(baseId)) &&
+    !(curRl._fields && curRl._fields.has(baseId)) &&
+    !D.isDomCellKey(baseId) && !baseId.startsWith('builtin:') && !baseId.startsWith('env:') &&
+    D.overlayGetRaw(curFramePreHeap, baseId) !== undefined
+  );
+  const rolloverTracker = canTrackRolloverJoin
+    ? {
+        isRollover: true,
+        eligible: new Map(),
+        eligibleBases: new Set([baseId]),
+        disqualified: new Set(),
+        rolloverSummary: null,
+      }
+    : null;
+  const nH = foldHeapWithMap(nextState.heap, diffBaseHeap, foldMap, rewriter, ctx.typeDB, null, rolloverTracker);
+  if (curRl && rolloverTracker) {
+    let accepted = null;
+    if (rolloverTracker.rolloverSummary && !rolloverTracker.disqualified.has(baseId)) {
+      accepted = new Set([baseId]);
+      if (!curRl._recencyJoinWrites) curRl._recencyJoinWrites = new Map();
+      const prev = curRl._recencyJoinWrites.get(baseId);
+      const nextSum = (prev && prev.exitSummaryCell)
+        ? D.joinObject(prev.exitSummaryCell, rolloverTracker.rolloverSummary, null, null, { typeDB: ctx.typeDB }, D.join)
+        : rolloverTracker.rolloverSummary;
+      const curFnId = ctx.step && ctx.step.currentFnId ? ctx.step.currentFnId : null;
+      curRl._recencyJoinWrites.set(baseId, {
+        byPostCell: null,
+        exitSummaryCell: nextSum,
+        allocFnId: (prev && prev.allocFnId) || curFnId,
+      });
+    } else if (curRl._recencyJoinWrites) {
+      curRl._recencyJoinWrites.delete(baseId);
+    }
+    foldReadLogWithMap(curRl, foldMap, rewriter, null, accepted, keepRidReadInLog);
+  } else if (curRl) {
+    if (nH === nextState.heap) {
+      foldReadLogWithMap(curRl, foldMap, rewriter, null, null, keepRidReadInLog);
+    } else if (keepRidReadInLog) {
+      curRl.add(recentId);
+      if (curRl._full) curRl._full.add(recentId);
+    }
+  }
   let nextDenseRel = origDenseRel;
   if (origDenseRel) {
     nextDenseRel = D.invalidateDenseRelForHeap(origDenseRel, nextState.heap, nH);
@@ -998,17 +1525,16 @@ function tryRolloverRecencyId(ctx, state, recentId, baseId, excludeReg, instr) {
   }
   if (nH !== nextState.heap) {
     nextState = D.deriveState(nextState, { heap: nH, dynIdx: ndi, denseRel: nextDenseRel });
-  } else {
-    if (nextState.heap && nextState.heap._readLog !== undefined) {
-      foldReadLogWithMap(nextState.heap._readLog, foldMap, rewriter);
-    }
-    if (ndi !== nextState.dynIdx || nextDenseRel !== nextState.denseRel) {
-      nextState = D.deriveState(nextState, { dynIdx: ndi, denseRel: nextDenseRel });
-    }
+  } else if (ndi !== nextState.dynIdx || nextDenseRel !== nextState.denseRel) {
+    nextState = D.deriveState(nextState, { dynIdx: ndi, denseRel: nextDenseRel });
   }
   if (ownerFrame) {
     if (!ownerFrame.recencyCleanHeaps) ownerFrame.recencyCleanHeaps = new Map();
     ownerFrame.recencyCleanHeaps.set(recentId, D.overlayFreeze(D.overlayWithoutReadLog(nH)));
+    if (ownerFrame !== ctx.frame) {
+      if (!ownerFrame.rolledOverRecencyIds) ownerFrame.rolledOverRecencyIds = new Set();
+      ownerFrame.rolledOverRecencyIds.add(recentId);
+    }
   }
   foldRegisteredCallbacks(ctx, foldMap, rewriter);
   if (ctx.alloc && ctx.alloc.escapedObjIds && ctx.alloc.escapedObjIds.has(recentId)) {

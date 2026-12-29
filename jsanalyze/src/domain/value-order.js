@@ -603,7 +603,9 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
         (!b.innerType || b.innerType === 'String')) return sanitizedForLeq(a, b, db);
     return false;
   }
-  const leqChild = (_memo || ignoreAssumptions) ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions) : leq;
+  const leqChild = _memo
+    ? (x, y, d) => leq(x, y, d, _memo, ignoreAssumptions)
+    : (ignoreAssumptions ? _leqIgnoreAsm : leq);
   if (a.kind === V.OBJECT && b.kind === V.OBJECT) {
     if (a.objId !== b.objId) return false;
     return sanitizedForLeq(a, b, db) && productFacetsLeq(a, b, db, leqChild, ignoreAssumptions, true);
@@ -661,6 +663,10 @@ function leq(a, b, db, _memo, ignoreAssumptions) {
   return false;
 }
 
+function _leqIgnoreAsm(x, y, d) {
+  return leq(x, y, d, null, true);
+}
+
 function equals(a, b) {
   if (a === b) return true;
   if (!a || a.kind === V.BOTTOM) return !b || b.kind === V.BOTTOM;
@@ -668,6 +674,10 @@ function equals(a, b) {
   const ak = a.kind;
   const bk = b.kind;
   if (ak !== bk && ak !== V.DISJUNCT && bk !== V.DISJUNCT) return false;
+  if (a.labels !== b.labels &&
+      ((a.labels ? a.labels.size : 0) !== (b.labels ? b.labels.size : 0))) {
+    return false;
+  }
   if (ak === V.CONCRETE && bk === V.CONCRETE) {
     const av = a.value;
     const bv = b.value;
@@ -699,19 +709,40 @@ function equals(a, b) {
       return true;
     }
   } else if (ak === V.OPAQUE && bk === V.OPAQUE) {
-    if ((a.valId || null) !== (b.valId || null) ||
+    if ((!a.typeNames && !b.typeNames && a.typeName !== b.typeName) ||
+        (a.valId || null) !== (b.valId || null) ||
         (a.domCell || null) !== (b.domCell || null) ||
         (a.entityId || null) !== (b.entityId || null) ||
-        (a.globalName || null) !== (b.globalName || null)) {
+        (a.globalName || null) !== (b.globalName || null) ||
+        !!a.strPattern !== !!b.strPattern ||
+        !!a.boundCall !== !!b.boundCall ||
+        !!a._promiseBox !== !!b._promiseBox) {
       return false;
     }
   } else if (ak === V.CLOSURE && bk === V.CLOSURE) {
     if (a.functionId !== b.functionId) return false;
   } else if (ak === V.INTERVAL && bk === V.INTERVAL) {
     if (a.lo !== b.lo || a.hi !== b.hi || (a.isInt === false) !== (b.isInt === false)) return false;
+    if (a.labels === b.labels && !a.sanitizedFor && !b.sanitizedFor &&
+        !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+        !a.execMatchPrefix && !b.execMatchPrefix && !a.ownKeyOf && !b.ownKeyOf &&
+        !a.forInOf && !b.forInOf && !a.keyFresh && !b.keyFresh) {
+      return true;
+    }
   } else if (ak === V.BOUND_METHOD && bk === V.BOUND_METHOD) {
     if (a.ownerType !== b.ownerType || a.namespaceName !== b.namespaceName || a.methodName !== b.methodName) {
       return false;
+    }
+  } else if (ak === V.DISJUNCT && bk === V.DISJUNCT) {
+    const avs = a.variants;
+    const bvs = b.variants;
+    if (avs && bvs && avs.length === bvs.length &&
+        a.labels === b.labels && a.sanitizedFor === b.sanitizedFor) {
+      let allSame = true;
+      for (let i = 0; i < avs.length; i++) {
+        if (avs[i] !== bvs[i]) { allSame = false; break; }
+      }
+      if (allSame) return true;
     }
   }
   return leq(a, b) && leq(b, a);

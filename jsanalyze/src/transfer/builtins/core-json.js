@@ -63,6 +63,7 @@ function createCoreJson(deps, hooks) {
       kind: 'Array',
       fields: Object.freeze(initArrFields),
       meta: Object.freeze(initArrMeta),
+      typeName: 'Array',
       isSummary: true,
       origin: loc,
     });

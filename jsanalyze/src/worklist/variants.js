@@ -628,11 +628,28 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
         if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
+        let _subDeadCtx = undefined;
+        const getSubDeadCtx = () => {
+          if (_subDeadCtx !== undefined) return _subDeadCtx;
+          if (entryHeap && keepDeadRegs !== true) {
+            if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+                list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+              list._reachCache = new WeakMap();
+              list._reachEntryHeap = entryHeap;
+              list._reachLiveRegs = liveRegs;
+              list._reachKeepDeadRegs = keepDeadRegs;
+            }
+            _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+          } else {
+            _subDeadCtx = null;
+          }
+          return _subDeadCtx;
+        };
         const joined = D.widenStates(existing, newState, widenOpts);
         const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
           joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
           joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
-        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, false, getSubDeadCtx())) {
           // Widening is a no-op on every semantic facet of (liveRegs, heap):
           // retain merged assumptionIds and widened path in place, and only
           // re-enqueue if the path condition itself actually weakened.
@@ -664,13 +681,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         let foldedRegs = nextW.regs;
         let foldedDeadChanged = false;
         let foldedHasRefProps = !!nextW._hasRefProps;
+        const subDeadCtx = getSubDeadCtx();
         for (let j = 0; j < list.length; j++) {
           if (j === i) continue;
           const peer = list[j];
           if (!peer) continue;
           if (!outerExactBucketMatches(peer, nextW, newOuterLen)) continue;
           if (!pathImplies(peer.path, nextW.path)) continue;
-          if (D.liveStateSubsumes(nextW, peer, liveRegs, typeDB, true, true)) {
+          if (D.liveStateSubsumes(nextW, peer, liveRegs, typeDB, true, true, true, subDeadCtx)) {
             if (peer.assumptionIds && peer.assumptionIds.length > 0) {
               if (!foldedIds) foldedIds = new Set(nextW.assumptionIds);
               for (const id of peer.assumptionIds) foldedIds.add(id);
@@ -908,6 +926,27 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   const subCandLen = subCandIndices
     ? subCandIndices.length
     : (usePathBuckets ? 0 : candLen);
+  let subWitness = list._subWitness;
+  if (!subWitness) {
+    subWitness = { reg: null, cell: null, disjoint: false };
+    list._subWitness = subWitness;
+  }
+  let fwdDeadCtx = null;
+  if (subCandLen > 0) {
+    if (entryHeap && keepDeadRegs !== true) {
+      if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+          list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+        list._reachCache = new WeakMap();
+        list._reachEntryHeap = entryHeap;
+        list._reachLiveRegs = liveRegs;
+        list._reachKeepDeadRegs = keepDeadRegs;
+        list._mergeWitness = null;
+      }
+      fwdDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache, subWitness };
+    } else {
+      fwdDeadCtx = { entryHeap: null, keepDeadRegs, reachCache: null, heapReachCache: null, subWitness };
+    }
+  }
   let newSubsumesMask = 0;
   let newSubsumesFlags = subCandLen > 30 ? new Uint8Array(subCandLen) : null;
   for (let ci = 0; ci < subCandLen; ci++) {
@@ -931,7 +970,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       else newSubsumesMask |= (1 << ci);
     }
     if (!exCoversNewPath) continue;
-    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true, true)) {
+    if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, true, true, inLoopBlock, fwdDeadCtx)) {
       const seen = new Set(existing.assumptionIds);
       const mergedIds = existing.assumptionIds.slice();
       let idsChanged = false;
@@ -962,6 +1001,10 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       // audit assumptionId-only changes.
       return { added: fromCleared || deadPropagate, variantIdx: i };
     }
+    if (subWitness.disjoint && newCoversExPath) {
+      if (newSubsumesFlags) newSubsumesFlags[ci] = 0;
+      else newSubsumesMask &= ~(1 << ci);
+    }
   }
   let subsumedIdx = -1;
   let subsumedRegs = newState.regs;
@@ -977,7 +1020,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const i = subCandIndices ? subCandIndices[ci] : ci;
       const existing = list[i];
       if (!existing) continue;
-      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true, inLoopBlock)) {
+      if (D.liveStateSubsumes(newState, existing, liveRegs, typeDB, true, true, inLoopBlock, fwdDeadCtx)) {
         if (existing.path !== newPath) anySubsumedPathChanged = true;
         if (subsumedFrom !== existing._fromBlock) subsumedFrom = null;
         if (existing._hasRefProps) subsumedHasRefProps = true;
@@ -1023,12 +1066,18 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       list._reachEntryHeap = entryHeap;
       list._reachLiveRegs = liveRegs;
       list._reachKeepDeadRegs = keepDeadRegs;
+      list._mergeWitness = null;
+    }
+    if (!list._mergeWitness) {
+      list._mergeWitness = { cell: null, unmergeable: null };
     }
     const mergeOpts = {
       liveRegs, keepDeadRegs, noMergeRegs, ctrlRegs, ctrlProps,
       singleUseReadRegs, entryHeap, ctrlLengthRegs, diagOut, typeDB,
+      inLoopBlock,
       reachCache: list._reachCache,
       heapReachCache,
+      mergeWitness: list._mergeWitness,
     };
     const cascadeMergeOpts = diagOut ? Object.assign({}, mergeOpts, { diagOut: null }) : mergeOpts;
     for (let ci = 0; ci < candLen; ci++) {

@@ -252,7 +252,7 @@ function createStringMatchBuiltins(deps, helpers) {
         }
       }
       if (isStatefulCell) {
-        state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc);
+        state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc, true);
       }
       const strF = strArg ? formulaForValue(ctx, strArg, loc) : null;
       if (parsed && parsed.ok && strF && strF.stringResult) {
@@ -281,7 +281,8 @@ function createStringMatchBuiltins(deps, helpers) {
     }
     if (m === 'test' && collectRegExpHeapCells(state, tv)) {
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
-      state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc);
+      const testUntampered = !(ctx.tamper.methodNames && ctx.tamper.methodNames.has('test'));
+      state = updateRegExpCellLastIndex(ctx, state, tv, 'test', weak, loc, testUntampered);
       return { state, value: D.opaque((strArg && strArg.assumptionIds) || [], 'Boolean', loc) };
     }
 
@@ -389,14 +390,32 @@ function createStringMatchBuiltins(deps, helpers) {
 
     const tvReInfo = m === 'exec' ? regexInfoOf(tv) : null;
 
-    if (m === 'exec' && !tvReInfo && collectRegExpHeapCells(state, tv)) {
+    if (m === 'exec' && !tvReInfo &&
+        (collectRegExpHeapCells(state, tv) || (tv.kind === D.V.OPAQUE && tv.typeName === 'RegExp'))) {
       const strArg = unwrapPromiseValue(effectiveArgs[0]);
-      state = updateRegExpCellLastIndex(ctx, state, tv, 'exec', weak, loc);
+      if (collectRegExpHeapCells(state, tv)) {
+        state = updateRegExpCellLastIndex(ctx, state, tv, 'exec', weak, loc);
+      }
       const strLabels = (strArg && strArg.labels) || D.EMPTY_LABELS;
       const chainIds = (strArg && strArg.assumptionIds) ? strArg.assumptionIds.slice() : [];
-      let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
-      if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(strArg)));
-      return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+      let fullVal = D.opaque(chainIds, 'String', loc, strLabels);
+      if (strLabels.size > 0) fullVal = D.withSanitizedFor(fullVal, TF.propagate('substring', TF.factsOfValue(strArg)));
+      const anyCapVal = D.disjunct([fullVal, D.concrete(undefined, undefined, loc)], loc);
+      const arr = allocArrayFromValues(ctx, state, instr, 'hre', [fullVal], null, loc, {
+        lengthVal: D.interval(1, Infinity, loc, undefined, true),
+        anyElem: anyCapVal,
+        widened: true,
+      });
+      state = arr.state;
+      const inputVal = (strArg && (strArg.typeName === 'String' || strArg.kind === D.V.STR_PATTERN ||
+          (strArg.kind === D.V.CONCRETE && typeof strArg.value === 'string')))
+        ? strArg
+        : D.opaque(chainIds, 'String', loc, strLabels);
+      state = writeHeapField(state, arr.ref.objId, 'index', D.interval(0, Infinity, loc, undefined, true));
+      state = writeHeapField(state, arr.ref.objId, 'input', inputVal);
+      state = writeHeapField(state, arr.ref.objId, 'groups',
+        D.disjunct([D.concrete(undefined, undefined, loc), D.opaque(chainIds, 'Object', loc, strLabels)], loc));
+      return { state, value: D.disjunct([arr.ref, D.concrete(null, 'null', loc)], loc) };
     }
 
     if (m === 'search' &&
@@ -498,9 +517,34 @@ function createStringMatchBuiltins(deps, helpers) {
         state = updateRegExpCellLastIndex(ctx, state, matchReArg, 'match', weak, loc);
         const strLabels = tv.labels || D.EMPTY_LABELS;
         const chainIds = tv.assumptionIds ? tv.assumptionIds.slice() : [];
-        let arrVal = D.opaque(chainIds, 'Array', loc, strLabels);
-        if (strLabels.size > 0) arrVal = D.withSanitizedFor(arrVal, TF.propagate('substring', TF.factsOfValue(tv)));
-        return { state, value: D.disjunct([arrVal, D.concrete(null, 'null', loc)], loc) };
+        let fullVal = D.opaque(chainIds, 'String', loc, strLabels);
+        if (strLabels.size > 0) fullVal = D.withSanitizedFor(fullVal, TF.propagate('substring', TF.factsOfValue(tv)));
+        const allGlobal = heapMatchRes.every(e =>
+          e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+          e.cell.fields.global.value === true
+        );
+        const allNonGlobal = heapMatchRes.every(e =>
+          e.cell.fields && e.cell.fields.global && e.cell.fields.global.kind === D.V.CONCRETE &&
+          e.cell.fields.global.value === false
+        );
+        const anyElem = allGlobal ? fullVal : D.disjunct([fullVal, D.concrete(undefined, undefined, loc)], loc);
+        const arr = allocArrayFromValues(ctx, state, instr, 'hrm', [fullVal], null, loc, {
+          lengthVal: D.interval(1, Infinity, loc, undefined, true),
+          anyElem,
+          widened: true,
+        });
+        state = arr.state;
+        if (!allGlobal) {
+          const idxV = allNonGlobal
+            ? D.interval(0, Infinity, loc, undefined, true)
+            : D.disjunct([D.interval(0, Infinity, loc, undefined, true), D.concrete(undefined, undefined, loc)], loc);
+          const inpV = allNonGlobal ? tv : D.disjunct([tv, D.concrete(undefined, undefined, loc)], loc);
+          state = writeHeapField(state, arr.ref.objId, 'index', idxV);
+          state = writeHeapField(state, arr.ref.objId, 'input', inpV);
+          state = writeHeapField(state, arr.ref.objId, 'groups',
+            D.disjunct([D.concrete(undefined, undefined, loc), D.opaque(chainIds, 'Object', loc, strLabels)], loc));
+        }
+        return { state, value: D.disjunct([arr.ref, D.concrete(null, 'null', loc)], loc) };
       }
     }
 
@@ -533,7 +577,8 @@ function createStringMatchBuiltins(deps, helpers) {
       // result is unknown — an array, an iterator, or null.
       if (reInfo && !reNative && strVal && strVal.kind === D.V.CONCRETE && typeof strVal.value === 'string') {
         if (!isMatchAll && reInfo.objId) {
-          state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc);
+          const canReset = !reTampered && !(ctx.tamper.methodNames && ctx.tamper.methodNames.has(m));
+          state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc, canReset);
         }
         return { state, value: D.opaque(strVal.assumptionIds || [], null, loc, strVal.labels) };
       }
@@ -567,7 +612,8 @@ function createStringMatchBuiltins(deps, helpers) {
           }
           if (targetGroupIdx >= 1) {
             if (reInfo && reInfo.objId) {
-              state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc);
+              const canReset = !reTampered && !(ctx.tamper.methodNames && ctx.tamper.methodNames.has(m));
+              state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc, canReset);
             }
             const namedAfter = rePattern.slice(openParenPos).match(/^\(\?<([A-Za-z_$][A-Za-z0-9_$]*)>/);
             const chainIds = strVal.assumptionIds ? strVal.assumptionIds.slice() : [];
@@ -732,7 +778,8 @@ function createStringMatchBuiltins(deps, helpers) {
         }
       }
       if (!isMatchAll && reInfo && reInfo.objId) {
-        state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc);
+        const canReset = !reTampered && !(ctx.tamper.methodNames && ctx.tamper.methodNames.has(m));
+        state = updateRegExpCellLastIndex(ctx, state, reTargetVal, m, weak, loc, canReset);
       }
       // (b1) Finite `OneOf` string folding (ReDoS-gated; skip stateful/tampered).
       if (!isMatchAll && reInfo && !reTampered &&
@@ -1006,8 +1053,7 @@ function createStringMatchBuiltins(deps, helpers) {
             const nmRe = (parsedReObj && parsedReObj.ok && parsedReObj.ast &&
                 typeof parsedReObj.pattern === 'string' &&
                 !RX.isStateful(parsedReObj) &&
-                !RX.containsKind(parsedReObj.ast, 'assert') &&
-                !RX.containsKind(parsedReObj.ast, 'look'))
+                !RX.containsKind(parsedReObj.ast, { assert: true, look: true, backref: true }))
               ? Object.freeze({ source: parsedReObj.pattern, flags: RX.flagsToString(parsedReObj.flags) })
               : null;
             if ((pre || nmRe) && matchSubjReg != null &&
@@ -1142,8 +1188,7 @@ function createStringMatchBuiltins(deps, helpers) {
           let idxValD = D.interval(0, Infinity, loc, undefined, true);
           const preD = (m0AffixD && m0AffixD.prefix) || '';
           const nmReD = (typeof parsedM.pattern === 'string' && !RX.isStateful(parsedM) &&
-              !RX.containsKind(parsedM.ast, 'assert') &&
-              !RX.containsKind(parsedM.ast, 'look'))
+              !RX.containsKind(parsedM.ast, { assert: true, look: true, backref: true }))
             ? Object.freeze({ source: parsedM.pattern, flags: RX.flagsToString(parsedM.flags) })
             : null;
           if ((preD || nmReD) && matchSubjRegD != null &&

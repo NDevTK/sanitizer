@@ -33,6 +33,7 @@ const {
   refineClosureCellIfRead,
   refineStringContains,
   refineStringNotContains,
+  resetStatefulRegExpLastIndexOnNoMatch,
   resolveDynRef,
 } = require("./closure-and-guards.js");
 const {
@@ -1411,6 +1412,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         }
       }
     } else if (def.methodName === 'test' || def.methodName === 'exec') {
+      state = resetStatefulRegExpLastIndexOnNoMatch(state, ctx, defs, def.dest, def.methodName);
       const parsed = parsedRegexOf(D.getReg(state, def.thisArg), state);
       if (parsed) {
         const negFacts = TF.factsFromNegatedRegexTest(parsed);
@@ -1418,7 +1420,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
           state = addGuardFacts(state, defs, def.args[0], negFacts);
         }
         if (parsed.ast && typeof parsed.pattern === 'string' && !RX.isStateful(parsed) &&
-            !RX.containsKind(parsed.ast, 'assert') && !RX.containsKind(parsed.ast, 'look')) {
+            !RX.containsKind(parsed.ast, { look: true, backref: true })) {
           const nmRe = Object.freeze({ source: parsed.pattern, flags: RX.flagsToString(parsed.flags) });
           const subjReg = def.args[0];
           const subjVal = D.getReg(state, subjReg);
@@ -1439,6 +1441,7 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
         }
         return state;
       }
+      return state;
     }
   }
 

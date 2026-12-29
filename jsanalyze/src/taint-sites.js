@@ -111,9 +111,24 @@ function collectInstrDataLabels(state, instr) {
       if (instr.properties) {
         for (const k in instr.properties) out = addRegLabelsFast(state, instr.properties[k], out);
       }
-      if (Array.isArray(instr.fields)) {
-        for (let i = 0; i < instr.fields.length; i++) {
-          if (Array.isArray(instr.fields[i])) out = addRegLabelsFast(state, instr.fields[i][1], out);
+      if (instr.fields && typeof instr.fields[Symbol.iterator] === 'function') {
+        for (const pair of instr.fields) {
+          if (Array.isArray(pair)) out = addRegLabelsFast(state, pair[1], out);
+        }
+      }
+      if (instr.getters && typeof instr.getters[Symbol.iterator] === 'function') {
+        for (const pair of instr.getters) {
+          if (Array.isArray(pair)) out = addRegLabelsFast(state, pair[1], out);
+        }
+      }
+      if (instr.setters && typeof instr.setters[Symbol.iterator] === 'function') {
+        for (const pair of instr.setters) {
+          if (Array.isArray(pair)) out = addRegLabelsFast(state, pair[1], out);
+        }
+      }
+      if (instr.meta && typeof instr.meta[Symbol.iterator] === 'function') {
+        for (const pair of instr.meta) {
+          if (Array.isArray(pair)) out = addRegLabelsFast(state, pair[1], out);
         }
       }
       if (Array.isArray(instr.entries)) {

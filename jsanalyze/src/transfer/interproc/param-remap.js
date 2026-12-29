@@ -226,7 +226,12 @@ function remapCellKeyOwners(cell, tokenMap, stripPrefix, hitOut, shrinkEpochOpt)
 }
 
 function remapFieldDeltaKeyOwners(delta, tokenMap, stripPrefix, hitOut, shrinkEpochOpt) {
-  if (!delta || !Array.isArray(delta.entries) || delta.entries.length === 0) return delta;
+  if (!delta) return delta;
+  if (delta.isRecencyJoinDelta && delta.summaryCell) {
+    const nc = remapCellKeyOwners(delta.summaryCell, tokenMap, stripPrefix, hitOut, shrinkEpochOpt);
+    return nc === delta.summaryCell ? delta : Object.freeze(Object.assign({}, delta, { summaryCell: nc }));
+  }
+  if (!Array.isArray(delta.entries) || delta.entries.length === 0) return delta;
   let newEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
@@ -763,7 +768,12 @@ function remapValIdInCell(cell, vidMap, stripPrefix, valMemo) {
 }
 
 function remapValIdInFieldDelta(delta, vidMap, stripPrefix, valMemo) {
-  if (!delta || !Array.isArray(delta.entries)) return delta;
+  if (!delta) return delta;
+  if (delta.isRecencyJoinDelta && delta.summaryCell) {
+    const nc = remapValIdInCell(delta.summaryCell, vidMap, stripPrefix, valMemo);
+    return nc === delta.summaryCell ? delta : Object.freeze(Object.assign({}, delta, { summaryCell: nc }));
+  }
+  if (!Array.isArray(delta.entries)) return delta;
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];

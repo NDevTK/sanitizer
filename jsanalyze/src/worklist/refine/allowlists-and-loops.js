@@ -1193,7 +1193,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
       const lenReadEp = (ctx && ctx.frame && ctx.frame.lenReadShrinkEpoch && d.dest != null) ? ctx.frame.lenReadShrinkEpoch.get(d.dest) : undefined;
       const lenEpFresh = (typeof lenReadEp === 'number' && lenReadEp === curShrinkEp);
       if (singleCell && singleCell.kind === 'Array') {
-        D.noteAuxMetaRead(state.heap, singleObj.objId, D.AUX_META_IS_SUMMARY);
+        D.noteAuxMetaRead(state.heap, singleObj.objId, D.AUX_META_IS_SUMMARY | D.AUX_META_LENGTH_SHRUNK);
       }
       const singleDenseNoHoles = !!(singleCell && singleCell.kind === 'Array' && !singleCell.isSummary &&
         singleCell.fields && singleCell.fields.length &&
@@ -1213,6 +1213,7 @@ function propagateNarrowedNumericTruthiness(state, defs, blocks, curBlockId, ctx
         const acv = D.overlayGet(state.heap, av.objId);
         if (!(acv && acv.kind === 'Array' && acv.fields && acv.fields.length &&
             !D.cellMeta(acv, 'hasDeletedProp') && !D.cellMeta(acv, 'hasHoles'))) return false;
+        D.noteAuxMetaRead(state.heap, av.objId, D.AUX_META_LENGTH_SHRUNK);
         if (D.cellMeta(acv, 'lengthShrunk')) {
           if (!lenEpFresh) return false;
           summaryNeedsShrinkEpoch = true;

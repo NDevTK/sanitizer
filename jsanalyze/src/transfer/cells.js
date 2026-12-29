@@ -141,6 +141,7 @@ function createCells(deps) {
   // --- Heap cell mutation primitives --------------------------------------
 
   function writeHeapCell(state, objId, cell, preserveNonSummary) {
+    D.noteFieldWritePoison(state.heap, objId, null);
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
       : cell;
@@ -199,6 +200,7 @@ function createCells(deps) {
 
   function replaceHeapCell(state, objId, cell, weak) {
     if (weak) return writeHeapCell(state, objId, cell, true);
+    D.noteFieldWritePoison(state.heap, objId, null);
     const prevCell = D.overlayGetRaw(state.heap, objId);
     const tagged = (D.isDomCellKey(objId) && cell && !cell.isDomCell)
       ? Object.freeze(Object.assign({}, cell, { isDomCell: true }))
@@ -227,10 +229,20 @@ function createCells(deps) {
     return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn, denseRel: nextDr });
   }
 
-  function writeHeapMap(state, objId, mapName, key, value, weak) {
-    const prevCell = (mapName === 'fields' && typeof key === 'string')
-      ? D.overlayGetField(state.heap, objId, key)
-      : D.overlayGet(state.heap, objId);
+  function writeHeapMap(state, objId, mapName, key, value, weak, skipNoteFieldWrite) {
+    const isStrongField = mapName === 'fields' && typeof key === 'string' && !weak;
+    const prevCell = isStrongField
+      ? D.overlayGetStruct(state.heap, objId)
+      : ((mapName === 'fields' && typeof key === 'string')
+        ? D.overlayGetField(state.heap, objId, key)
+        : D.overlayGet(state.heap, objId));
+    if (!skipNoteFieldWrite) {
+      if (isStrongField && value) {
+        D.noteFieldWrite(state.heap, objId, key, value, D.join, null);
+      } else if (mapName === 'fields' && typeof key === 'string') {
+        D.noteFieldWritePoison(state.heap, objId, key);
+      }
+    }
     let cell = prevCell;
     if (!cell) {
       const base = {
@@ -267,8 +279,8 @@ function createCells(deps) {
     return D.deriveState(state, { heap: newHeap, dynIdx: nextDyn, denseRel: nextDr });
   }
 
-  function writeHeapField(state, objId, field, value, weak) {
-    return writeHeapMap(state, objId, 'fields', field, value, weak);
+  function writeHeapField(state, objId, field, value, weak, skipNoteFieldWrite) {
+    return writeHeapMap(state, objId, 'fields', field, value, weak, skipNoteFieldWrite);
   }
 
   function writeHeapMeta(state, objId, key, value) {
@@ -410,7 +422,8 @@ function createCells(deps) {
       (!inRecReentry &&
        !ctx.alloc.escapedObjIds.has(objId) &&
        !(stateRegsMentionObjId && stateRegsMentionObjId(state, objId, excludeReg)));
-    const isDeadGcTag = !!(tag && (tag === 'rm' || tag === 'spl' || tag === 'as' ||
+    const isDeadGcTag = !!(tag && (tag === 'rm' || tag === 'rms' || tag === 'hre' || tag === 'hrm' ||
+      tag === 'spl' || tag === 'as' || tag === 'ov' || tag.startsWith('ov_') ||
       tag.startsWith('as_') || tag === 'ac' || tag === 'am' || tag === 'af' ||
       tag === 'tr' || tag === 'aw' || tag === 'ts' || tag === 'tsp' || tag === 'sp'));
     if (!canStrong && existing && !inRecReentry && isObjIdDeadGarbage &&

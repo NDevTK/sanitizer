@@ -23,6 +23,7 @@ const {
   overlayForEach,
   noteAuxMetaRead,
   AUX_META_IS_SUMMARY,
+  AUX_META_LENGTH_SHRUNK,
 } = require('./hamt.js');
 const { V, unionAssumptionIdArrays } = require('./product.js');
 const { CELL_VALUE_MAPS, cellMeta, cellProtos, joinObject, objectCellLeq } = require('./heap.js');
@@ -383,6 +384,7 @@ function collectSlotFieldTags(v, slotIdx, heap, out, objIdFilter) {
     if (!c) continue;
     noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
     if (c.kind === 'Array') {
+      noteAuxMetaRead(heap, vv.objId, AUX_META_LENGTH_SHRUNK);
       const isWidenedArr = !!(
         c.isSummary || cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource') ||
@@ -692,6 +694,14 @@ function callStackContains(state, frame, outFlags) {
           const bs = baseObjSiteForFieldTag(oid);
           if (bs && ancestorObjSites.has(bs)) return true;
         }
+        if (outFlags) {
+          const c = overlayGetRaw(state.heap, oid);
+          if (c && !c.isSummary && (c.kind === 'Object' || c.kind === 'object') && c.fields &&
+              !cellMeta(c, 'widened') && !cellMeta(c, 'computedWrite') &&
+              !cellMeta(c, 'any') && !cellMeta(c, 'opaqueSource')) {
+            outFlags.usedNonMonotoneFieldTag = true;
+          }
+        }
         return false;
       };
     }
@@ -726,6 +736,7 @@ function callStackContains(state, frame, outFlags) {
           if (ancestorFieldTags.has(t)) continue;
           if (t.endsWith('.@neArr')) continue;
           if (t.endsWith('.@wArr')) {
+            if (outFlags) outFlags.usedNonMonotoneFieldTag = true;
             const slotPrefix = t.slice(0, t.length - 6);
             if (!ancestorFieldTags.has(slotPrefix + '.@neArr')) continue;
             hasFreshFieldTag = true;
@@ -743,6 +754,7 @@ function callStackContains(state, frame, outFlags) {
             }
             if (strictNewObjTags && !(rootOnlyTags && rootOnlyTags.has(t)) &&
                 !(ancFieldPrefixes && ancFieldPrefixes.has(prefix))) {
+              if (outFlags) outFlags.usedNonMonotoneFieldTag = true;
               continue;
             }
           }
@@ -884,7 +896,7 @@ function callStackContains(state, frame, outFlags) {
           }
           hasFreshObj = true;
           if (!freshObjId) freshObjId = id;
-          if (rootHeap && !(frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0)) {
+          if (rootHeap && !(frame.hasOpaqueArg && ancestorHasOpaqueArg) && !(frame.nonEmptyArgObjSites && frame.nonEmptyArgObjSites.size === 0)) {
             if (outFlags) outFlags.usedRootHeap = true;
             const rc = overlayGetRaw(rootHeap, id);
             const rr = getRootReach();

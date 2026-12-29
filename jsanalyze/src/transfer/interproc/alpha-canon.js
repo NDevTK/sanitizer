@@ -315,33 +315,39 @@ function renameValFormulas(root, symMap, forFp, typeDB) {
   return walk(root);
 }
 
+function renameSingleCellFormulas(cell, symMap, typeDB) {
+  if (!cell) return cell;
+  let mapPatch = null;
+  for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+    const mName = D.CELL_VALUE_MAPS[mi];
+    const m = cell[mName];
+    if (!m) continue;
+    let sub = null;
+    for (const fk in m) {
+      const ov = m[fk];
+      const nv = renameValFormulas(ov, symMap, false, typeDB);
+      if (nv !== ov) {
+        if (!sub) sub = Object.create(null);
+        sub[fk] = nv;
+      }
+    }
+    if (sub) {
+      if (!mapPatch) mapPatch = Object.create(null);
+      mapPatch[mName] = sub;
+    }
+  }
+  return mapPatch ? D.cellPatchMaps(cell, mapPatch) : cell;
+}
+
 function renamePatchFormulas(patch, symMap, typeDB) {
   if (!patch || !symMap || symMap.size === 0) return patch;
   let nextPatch = null;
   for (const [cid, cell] of patch) {
     if (!cell) continue;
-    let mapPatch = null;
-    for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
-      const mName = D.CELL_VALUE_MAPS[mi];
-      const m = cell[mName];
-      if (!m) continue;
-      let sub = null;
-      for (const fk in m) {
-        const ov = m[fk];
-        const nv = renameValFormulas(ov, symMap, false, typeDB);
-        if (nv !== ov) {
-          if (!sub) sub = Object.create(null);
-          sub[fk] = nv;
-        }
-      }
-      if (sub) {
-        if (!mapPatch) mapPatch = Object.create(null);
-        mapPatch[mName] = sub;
-      }
-    }
-    if (mapPatch) {
+    const nc = renameSingleCellFormulas(cell, symMap, typeDB);
+    if (nc !== cell) {
       if (!nextPatch) nextPatch = new Map(patch);
-      nextPatch.set(cid, D.cellPatchMaps(cell, mapPatch));
+      nextPatch.set(cid, nc);
     }
   }
   return nextPatch || patch;
@@ -351,7 +357,16 @@ function renameFieldPatchFormulas(fPatch, symMap, typeDB) {
   if (!fPatch || !symMap || symMap.size === 0) return fPatch;
   let nextFP = null;
   for (const [cid, delta] of fPatch) {
-    if (!delta || !delta.entries) continue;
+    if (!delta) continue;
+    if (delta.isRecencyJoinDelta && delta.summaryCell) {
+      const nc = renameSingleCellFormulas(delta.summaryCell, symMap, typeDB);
+      if (nc !== delta.summaryCell) {
+        if (!nextFP) nextFP = new Map(fPatch);
+        nextFP.set(cid, Object.freeze(Object.assign({}, delta, { summaryCell: nc })));
+      }
+      continue;
+    }
+    if (!delta.entries) continue;
     let changed = false;
     const nextEntries = new Array(delta.entries.length);
     for (let ei = 0; ei < delta.entries.length; ei++) {

@@ -26,6 +26,7 @@ const {
 const { tagProtoPollutionRead } = require('./proto-provenance.js');
 const { NON_CALLABLE_JSON_OR_PROTO_TYPES } = require('./json-closure.js');
 const { createGetPropOpaque } = require('./get-prop-opaque.js');
+const { getSaveOnlyGetProps, isCleanOwnWritableDataProp } = require('../primitives.js');
 
 function createGetProp(deps, hooks) {
   const {
@@ -267,6 +268,52 @@ function createGetProp(deps, hooks) {
       }
       if (dynHit && dynHit.val && dynHit.val.kind !== D.V.BOTTOM) {
         return D.setReg(state, instr.dest, dynHit.val);
+      }
+    }
+    if (!instr.superProp && propNs === 'field' && typeof instr.propName === 'string' &&
+        state.heap && state.heap._readLog &&
+        obj && obj.kind === D.V.OBJECT && obj.objId &&
+        !D.isDomCellKey(obj.objId) && !obj.objId.startsWith('builtin:') && !obj.objId.startsWith('env:') &&
+        !(ctx && ctx.tamper && (ctx.tamper.hasProxy ||
+          (ctx.tamper.hasAccessor &&
+            (ctx.tamper.accessorPropWildcard || ctx.tamper.accessorPropNames.has('field\0' + instr.propName)))))) {
+      const bsoKey = obj.objId + '\x00' + instr.propName;
+      if (ctx && ctx.frame && ctx.frame.blockStrongOverwritten && ctx.frame.blockStrongOverwritten.has(bsoKey)) {
+        const sc = D.overlayGetStruct(state.heap, obj.objId);
+        if (isCleanOwnWritableDataProp(sc, instr.propName)) {
+          const fv = sc.fields[instr.propName];
+          if (fv && fv.kind !== D.V.BOTTOM) {
+            return D.setReg(state, instr.dest, fv);
+          }
+        }
+      } else if (ctx && ctx.frame && ctx.module && ctx.step.currentFnId != null) {
+        const soInfo = getSaveOnlyGetProps(getFunctionById(ctx.module, ctx.step.currentFnId));
+        if (soInfo && soInfo.getProps.has(instr)) {
+          const sc = D.overlayGetStruct(state.heap, obj.objId);
+          if (isCleanOwnWritableDataProp(sc, instr.propName)) {
+            const fv = sc.fields[instr.propName];
+            if (fv && fv.kind !== D.V.BOTTOM) {
+              if (!ctx.frame.saveOnlyRegOrigin) ctx.frame.saveOnlyRegOrigin = new Map();
+              const prevOrig = ctx.frame.saveOnlyRegOrigin.get(instr.dest);
+              if (prevOrig === undefined) {
+                ctx.frame.saveOnlyRegOrigin.set(instr.dest, { objId: obj.objId, prop: instr.propName });
+                const rl = state.heap._readLog;
+                if (!rl._saveOnlyFields) rl._saveOnlyFields = new Map();
+                let sf = rl._saveOnlyFields.get(obj.objId);
+                if (!sf) { sf = new Set(); rl._saveOnlyFields.set(obj.objId, sf); }
+                sf.add(instr.propName);
+                return D.setReg(state, instr.dest, fv);
+              }
+              if (prevOrig !== null && prevOrig.objId === obj.objId && prevOrig.prop === instr.propName) {
+                return D.setReg(state, instr.dest, fv);
+              }
+              if (prevOrig !== null) {
+                D.overlayGetField(state.heap, prevOrig.objId, prevOrig.prop);
+                ctx.frame.saveOnlyRegOrigin.set(instr.dest, null);
+              }
+            }
+          }
+        }
       }
     }
     // Accessor / Proxy path: only taken when some receiver variant

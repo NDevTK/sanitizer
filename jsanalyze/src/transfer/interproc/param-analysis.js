@@ -295,28 +295,30 @@ function getStaticParamReachInfo(fn, capturedKeys) {
             }
           }
           if (instr.fields) {
-            for (let fi = 0; fi < instr.fields.length; fi++) {
-              const pair = instr.fields[fi];
+            for (const pair of instr.fields) {
               if (Array.isArray(pair)) addParamUse(pair[1]);
             }
           }
           if (instr.getters) {
-            for (let fi = 0; fi < instr.getters.length; fi++) {
-              const pair = instr.getters[fi];
+            for (const pair of instr.getters) {
               if (Array.isArray(pair)) addParamUse(pair[1]);
             }
           }
           if (instr.setters) {
-            for (let fi = 0; fi < instr.setters.length; fi++) {
-              const pair = instr.setters[fi];
+            for (const pair of instr.setters) {
               if (Array.isArray(pair)) addParamUse(pair[1]);
             }
           }
           if (instr.meta) {
-            for (let fi = 0; fi < instr.meta.length; fi++) {
-              const pair = instr.meta[fi];
+            for (const pair of instr.meta) {
               if (Array.isArray(pair)) addParamUse(pair[1]);
             }
+          }
+          if (instr.elements) {
+            for (let ei = 0; ei < instr.elements.length; ei++) addParamUse(instr.elements[ei]);
+          }
+          if (instr.properties) {
+            for (const k in instr.properties) addParamUse(instr.properties[k]);
           }
           if (instr.spreads) {
             for (let si = 0; si < instr.spreads.length; si++) {

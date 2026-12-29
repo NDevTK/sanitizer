@@ -2259,6 +2259,17 @@ function runCaptureFixup(module, ctx) {
   }
   for (const fn of module.functions) {
     if (fn._perIterationSlotAllRegs) delete fn._perIterationSlotAllRegs;
+    if (fn._finalSlotRegs) {
+      let kept = 0;
+      for (const sk in fn._finalSlotRegs) {
+        if (!capturedSlotKeys.has(sk)) {
+          delete fn._finalSlotRegs[sk];
+        } else {
+          kept++;
+        }
+      }
+      if (kept === 0) fn._finalSlotRegs = null;
+    }
   }
 
   // Attach `liveBindings` — the register of every captured slot of the

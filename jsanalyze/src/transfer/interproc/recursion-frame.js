@@ -207,7 +207,7 @@ function buildRecursionFrame(args) {
   const isFiniteBoolTop = (v) => !!(v && v.kind === D.V.OPAQUE && v.typeName === 'Boolean' &&
     !(v.typeNames && v.typeNames.size > 1));
   const isUnboundedRecArg = (v) => !!(v && !isKnownSymbolVal(v) && !isFiniteBoolTop(v) && (
-    v.kind === D.V.OPAQUE || v.kind === D.V.TOP ||
+    v.kind === D.V.OPAQUE || v.kind === D.V.TOP || v.kind === D.V.STR_PATTERN ||
     (v.kind === D.V.INTERVAL && (!Number.isFinite(v.lo) || !Number.isFinite(v.hi)))
   ));
   const isUnboundedRecCell = (objId) => {
@@ -953,6 +953,7 @@ function buildRecursionFrame(args) {
   //      re-entry (`!activeRecursiveSameFn`, exact OO dual of `capScalarMap`).
   let hasFreshThisProgress = false;
   let thisProgressKey = null;
+  let hasCurThisSnap = false;
   const thisEntryHeap = (calleeUsesThis && thisValue && thisValue.kind === D.V.OBJECT &&
       thisValue.objId && !hasOpaqueArg && state && state.heap)
     ? D.overlayFreeze(D.overlayWithoutReadLog(state.heap))
@@ -1002,6 +1003,7 @@ function buildRecursionFrame(args) {
     }
     const curSnap = ancSnaps.length > 0 ? extractConcreteThisState(thisEntryHeap) : null;
     if (curSnap) {
+      hasCurThisSnap = curSnap.scalars.size > 0 || curSnap.arrTops.size > 0;
       // Rule 1: strict decrease below minimum ancestor string length or non-neg integer.
       for (const [fk, cv] of curSnap.scalars) {
         if (typeof cv === 'string') {
@@ -1183,6 +1185,7 @@ function buildRecursionFrame(args) {
     capScalarMap,
     hasFreshCapScalar,
     hasFreshThisProgress,
+    multiAncSensitive: !!(hasCurThisSnap || (capScalarMap && capScalarMap.size > 0)),
     thisProgressKey,
     thisEntryHeap,
     argVals: effArgsForCall ? effArgsForCall.slice() : [],

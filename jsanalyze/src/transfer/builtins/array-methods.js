@@ -104,7 +104,12 @@ function createArrayMethods(deps, helpers) {
             : (oldLo + k);
           retLen = D.interval(newLo, oldHi + k, loc, undefined, true);
           if (!nextMeta) nextMeta = Object.create(null);
-          if (pushedVal) nextMeta.any = nextMeta.any ? D.join(nextMeta.any, pushedVal, ctx.typeDB) : pushedVal;
+          if (pushedVal) {
+            nextMeta.any = nextMeta.any ? D.join(nextMeta.any, pushedVal, ctx.typeDB) : pushedVal;
+            if (oldHi === Infinity && D.cellMeta(cell, 'widened')) {
+              D.noteArrayPushWrite(state.heap, tv.objId, oldLo, pushedVal, D.join, ctx.typeDB);
+            }
+          }
           nextMeta.widened = D.concrete(true, 'boolean', loc);
         }
         nf.length = retLen;

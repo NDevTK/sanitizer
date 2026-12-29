@@ -1199,7 +1199,7 @@ function createAlloc(deps) {
     }
     const cellTypeName = instr.kind === 'Class'
       ? (instr.className || null)
-      : null;
+      : (instr.kind === 'Array' ? 'Array' : null);
     if (instr.kind === 'Array' && !meta.any && fields.length &&
         fields.length.kind === D.V.CONCRETE && typeof fields.length.value === 'number' &&
         Number.isInteger(fields.length.value) && fields.length.value > 0) {
@@ -1338,15 +1338,45 @@ function createAlloc(deps) {
         }
       }
     }
+    const summaryAllocCell = canStrongOverwrite
+      ? null
+      : Object.freeze(Object.assign({}, cell, { isSummary: true }));
     if (!canStrongOverwrite && existingCell) {
-      D.overlayGet(state.heap, objId);
+      const rl = state.heap && state.heap._readLog;
+      const canTrackDirectRecJoin = !!(
+        rl && !rl._fullScan &&
+        (instr.kind === 'Object' || instr.kind === 'object' ||
+         instr.kind === 'Array' || instr.kind === 'ClosureCell') &&
+        !(rl._full && rl._full.has(objId)) &&
+        !(rl._fields && rl._fields.has(objId)) &&
+        !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:') &&
+        objId.indexOf('#r') === -1 && objId.indexOf('#init') === -1 &&
+        ctx && ctx.frame && ctx.frame.recencyPreHeap &&
+        D.overlayGetRaw(ctx.frame.recencyPreHeap, objId) !== undefined
+      );
+      if (canTrackDirectRecJoin) {
+        rl.add(objId);
+        if (!rl._recencyJoinWrites) rl._recencyJoinWrites = new Map();
+        const prev = rl._recencyJoinWrites.get(objId);
+        const nextSum = (prev && prev.exitSummaryCell)
+          ? D.joinObject(prev.exitSummaryCell, summaryAllocCell, null, null, { typeDB: ctx.typeDB }, D.join)
+          : summaryAllocCell;
+        const curFnId = ctx.step && ctx.step.currentFnId ? ctx.step.currentFnId : null;
+        rl._recencyJoinWrites.set(objId, {
+          byPostCell: null,
+          exitSummaryCell: nextSum,
+          allocFnId: (prev && prev.allocFnId) || curFnId,
+        });
+      } else {
+        D.overlayGet(state.heap, objId);
+      }
     } else if (canStrongOverwrite && targetObjId === objId &&
         !D.isDomCellKey(objId) && !objId.startsWith('builtin:') && !objId.startsWith('env:')) {
       D.noteFreshAllocBeforeRead(state.heap, objId);
     }
     const finalCell = canStrongOverwrite
       ? cell
-      : D.joinObject(existingCell, Object.freeze(Object.assign({}, cell, { isSummary: true })), null, null, null, D.join);
+      : D.joinObject(existingCell, summaryAllocCell, null, null, null, D.join);
     const refTypeName = instr.kind === 'Class' ? 'class:' + (instr.className || 'anon')
       : (instr.kind || null);
     let ref = D.objectRef(targetObjId, refTypeName, loc, allocMeta.labels);

@@ -114,12 +114,18 @@ function containsAnchor(node) {
   return false;
 }
 
-// True iff the subtree contains any node kind in `kinds` (object map).
+// True iff the subtree contains any node kind in `kinds` (string, Set, or object map).
 function containsKind(node, kinds) {
+  if (!node || !kinds) return false;
+  const isStr = typeof kinds === 'string';
+  const isSet = !isStr && kinds instanceof Set;
   const stack = [node];
   while (stack.length > 0) {
     const cur = stack.pop();
-    if (kinds[cur.type]) return true;
+    if (!cur) continue;
+    if (isStr ? cur.type === kinds : (isSet ? kinds.has(cur.type) : !!kinds[cur.type])) {
+      return true;
+    }
     pushChildren(cur, stack);
   }
   return false;

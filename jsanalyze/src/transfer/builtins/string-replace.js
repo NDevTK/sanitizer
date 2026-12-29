@@ -671,22 +671,29 @@ function createStringReplaceBuiltins(deps, helpers) {
               // fast-reject without pretending it is a pure per-char escaper.
               allKnown = false;
             } else {
-              const baseRegs = D.overlayFlatten(state.regs);
-              const baseHeap = D.overlayFlatten(state.heap);
+              const preRegsRaw = D.overlayWithoutReadLog(state.regs);
+              const preHeapRaw = D.overlayWithoutReadLog(state.heap);
               const callbackMutated = (afterState, preEp) => {
                 if (epochsChanged(preEp, snapshotEpochs(ctx))) return true;
-                if (state.regs !== afterState.regs) {
-                  for (const [k, bv] of baseRegs) {
-                    if (D.overlayGet(afterState.regs, k) !== bv) return true;
+                const afterRegsRaw = D.overlayWithoutReadLog(afterState.regs);
+                if (preRegsRaw !== afterRegsRaw) {
+                  const rDelta = D.overlaysDelta(preRegsRaw, afterRegsRaw).keys;
+                  for (const k of rDelta) {
+                    const bv = D.overlayGetRaw(preRegsRaw, k);
+                    if (bv !== undefined && D.overlayGetRaw(afterRegsRaw, k) !== bv) return true;
                   }
                 }
-                if (state.heap !== afterState.heap) {
-                  for (const [k, bc] of baseHeap) {
-                    if (D.overlayGet(afterState.heap, k) !== bc) return true;
-                  }
-                  const aHeap = D.overlayFlatten(afterState.heap);
-                  for (const [k] of aHeap) {
-                    if (!baseHeap.has(k) && (k.startsWith('dom:') || k.startsWith('env:'))) return true;
+                const afterHeapRaw = D.overlayWithoutReadLog(afterState.heap);
+                if (preHeapRaw !== afterHeapRaw) {
+                  const hDelta = D.overlaysDelta(preHeapRaw, afterHeapRaw).keys;
+                  for (const k of hDelta) {
+                    const bc = D.overlayGetRaw(preHeapRaw, k);
+                    const ac = D.overlayGetRaw(afterHeapRaw, k);
+                    if (bc !== undefined) {
+                      if (ac !== bc) return true;
+                    } else if (ac !== undefined && (k.startsWith('dom:') || k.startsWith('env:'))) {
+                      return true;
+                    }
                   }
                 }
                 return false;

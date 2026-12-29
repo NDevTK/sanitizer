@@ -146,7 +146,9 @@ function replayAndRemapCalleeResult(args) {
       }
       if (calleeResult.writtenFieldPatch) {
         for (const delta of calleeResult.writtenFieldPatch.values()) {
-          if (delta && delta.entries) {
+          if (delta && delta.isRecencyJoinDelta && delta.summaryCell && delta.summaryCell.fields) {
+            for (const fk in delta.summaryCell.fields) dropFnCellsFromVal(delta.summaryCell.fields[fk]);
+          } else if (delta && delta.entries) {
             for (let ei = 0; ei < delta.entries.length; ei++) {
               if (delta.entries[ei].hasVal) dropFnCellsFromVal(delta.entries[ei].val);
             }

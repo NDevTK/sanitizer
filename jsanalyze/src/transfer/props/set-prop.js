@@ -13,7 +13,12 @@ const TDB = require('../../typedb.js');
 const TF = require('../../taint-facts.js');
 const { noteAccessorClosures } = require('../effects.js');
 const { profilerRecordPrecisionEvent, profilerRecordComputedWrite } = require('../../pipeline/context.js');
-const { noteArrayLengthShrunk } = require('../primitives.js');
+const {
+  getFunctionById,
+  getSaveOnlyGetProps,
+  isCleanOwnWritableDataProp,
+  noteArrayLengthShrunk,
+} = require('../primitives.js');
 const {
   PRIMITIVE_OPAQUE_TYPES,
   boundMethodCellKey,
@@ -274,7 +279,7 @@ function createSetProp(deps, hooks) {
     }
   }
 
-  function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore) {
+  function writePropCore(ctx, state, obj, propName, val, loc, forceWeak, propKind, receiverVal, defineOwnOnly, isSelfTagRestore, isSaveOnlyRestore) {
     markEscapedArgsValue(ctx, val);
     obj = unwrapPromiseValue(obj);
     const effReceiver = receiverVal !== undefined ? unwrapPromiseValue(receiverVal) : null;
@@ -871,12 +876,22 @@ function createSetProp(deps, hooks) {
         if (handledBySetter && handledBySetter.has(variant)) continue;
         if (variant && variant.kind === D.V.OBJECT) {
           const cell = typeof propName === 'string'
-            ? D.overlayGetField(newState.heap, variant.objId, propName)
+            ? D.overlayGetStruct(newState.heap, variant.objId)
             : D.overlayGet(newState.heap, variant.objId);
+          if (cell && typeof propName === 'string') {
+            D.noteAuxMetaRead(newState.heap, variant.objId, D.AUX_META_HAS_NON_WRITABLE);
+            if (propName === '__proto__' || cell.nonExtensible ||
+                hasOwn(BUILTIN_PROTO_NATIVE_OBJS, variant.objId)) {
+              D.overlayGetField(newState.heap, variant.objId, propName);
+            }
+          }
           if (cell && typeof propName === 'string' &&
               (cell.kind === 'Array' || variant.typeName === 'Array') &&
               /^\d+$/.test(propName)) {
             D.overlayGetField(newState.heap, variant.objId, 'length');
+          }
+          if (cell && cell.kind === 'TypedArray' && typeof propName === 'string' && /^\d+$/.test(propName)) {
+            D.overlayGetField(newState.heap, variant.objId, 'buffer');
           }
           // `o.__proto__ = p` invokes `Object.prototype.__proto__` setter when `o`
           // inherits from `Object.prototype` (updating `[[Prototype]]` for Object/null
@@ -1174,7 +1189,19 @@ function createSetProp(deps, hooks) {
         if (typeof variant.objId === 'string' && variant.objId.startsWith('builtin:')) {
           recordProtoPollutionWrite(ctx, variant.objId, variant, propName, null, effVal, loc);
         }
-        newState = writeHeapField(newState, variant.objId, propName, writeVal, cellWeak);
+        const skipNoteFw = !!(isSaveOnlyRestore && !cellWeak);
+        newState = writeHeapField(newState, variant.objId, propName, writeVal, cellWeak, skipNoteFw);
+        if (ctx && ctx.frame && newState.heap && newState.heap._readLog) {
+          const bsoKey = variant.objId + '\x00' + propName;
+          if (!skipNoteFw && !cellWeak && variants.length === 1 && !defineOwnOnly && !propKind &&
+              !D.isDomCellKey(variant.objId) && !variant.objId.startsWith('builtin:') && !variant.objId.startsWith('env:') &&
+              isCleanOwnWritableDataProp(cell, propName)) {
+            if (!ctx.frame.blockStrongOverwritten) ctx.frame.blockStrongOverwritten = new Set();
+            ctx.frame.blockStrongOverwritten.add(bsoKey);
+          } else if (ctx.frame.blockStrongOverwritten) {
+            ctx.frame.blockStrongOverwritten.delete(bsoKey);
+          }
+        }
         // ECMA-262 §10.1.9.1 / §17: assigning to an existing intrinsic
         // non-enumerable property of a built-in prototype (e.g.
         // `Object.prototype.constructor = x`) preserves `[[Enumerable]]: false`
@@ -1825,11 +1852,34 @@ function createSetProp(deps, hooks) {
     if (!instr.propKind) {
       for (const ov of D.disjunctVariants(obj)) globalVarAliasGap(ctx, ov, instr.propName, loc, true);
     }
+    let isSaveOnlyRestore = false;
+    if (!instr.superProp && !instr.propKind && !instr.isDefineField &&
+        typeof instr.propName === 'string' && state.heap && state.heap._readLog &&
+        ctx && ctx.frame && ctx.module && ctx.step.currentFnId != null) {
+      const soInfo = getSaveOnlyGetProps(getFunctionById(ctx.module, ctx.step.currentFnId));
+      if (soInfo && soInfo.restoreRegs.has(instr.value)) {
+        const orig = ctx.frame.saveOnlyRegOrigin ? ctx.frame.saveOnlyRegOrigin.get(instr.value) : null;
+        if (orig && obj && obj.kind === D.V.OBJECT && obj.objId === orig.objId &&
+            instr.propName === orig.prop &&
+            !D.isDomCellKey(obj.objId) && !obj.objId.startsWith('builtin:') && !obj.objId.startsWith('env:') &&
+            !(ctx.tamper && (ctx.tamper.hasProxy ||
+              (ctx.tamper.hasAccessor &&
+                (ctx.tamper.accessorPropWildcard || ctx.tamper.accessorPropNames.has('field\0' + instr.propName)))))) {
+          const rawC = D.overlayGetRaw(state.heap, obj.objId);
+          if (isCleanOwnWritableDataProp(rawC, instr.propName)) {
+            isSaveOnlyRestore = true;
+          }
+        }
+        if (!isSaveOnlyRestore && orig) {
+          D.overlayGetField(state.heap, orig.objId, orig.prop);
+        }
+      }
+    }
     const isLengthWrite = instr.propName === 'length' && !instr.propKind &&
       obj && obj.kind === D.V.OBJECT && obj.objId;
     const prePrefix = isLengthWrite && state.denseRel ? state.denseRel.prefix : null;
     const preCell = isLengthWrite && state.heap ? D.overlayGetRaw(state.heap, obj.objId) : null;
-    const res = writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField);
+    const res = writePropCore(ctx, state, obj, instr.propName, val, loc, false, instr.propKind, undefined, !!instr.isDefineField, false, isSaveOnlyRestore);
     if (!isLengthWrite) return res;
     if (res && typeof res.then === 'function') {
       return res.then((st) => maybeStampDenseOnLengthWrite(prePrefix, st, obj, instr.value, val, preCell));

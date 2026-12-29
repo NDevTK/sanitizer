@@ -1979,7 +1979,7 @@ function backslashEscapeReplaceFacts(facts, patParsed, replStr) {
   }
   const ast = patParsed.ast;
   const flags = patParsed.flags;
-  if (RX.containsKind(ast, 'assert') || RX.containsKind(ast, 'look') || RX.containsKind(ast, 'backref')) {
+  if (RX.containsKind(ast, { assert: true, look: true, backref: true })) {
     return null;
   }
   let escapedSet = null;

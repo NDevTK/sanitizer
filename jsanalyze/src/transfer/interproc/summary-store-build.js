@@ -15,6 +15,7 @@ const {
 } = require('./recursion-helpers.js');
 const { filterRebindableExitDynIdx } = require('./alpha-canon.js');
 const { stripCallerScopedKeyTags } = require('./param-remap.js');
+const { isCleanOwnWritableDataProp } = require('../primitives.js');
 
 // Cross-call-site caching is alias-safe whenever the callee does not
 // return an ObjectRef, Closure, DOM cell, or Promise resolution/rejection
@@ -84,6 +85,7 @@ function buildExitSplitSummaries(args, opts) {
   let splitSummaries = null;
   let splitAllCleanDelta = false;
   let splitHasHeapOrSiteRef = false;
+  let splitHasSiteRef = false;
   let splitHasDynIdx = false;
   let skipSplitStore = false;
   let skipSplitStoreReason = null;
@@ -107,7 +109,7 @@ function buildExitSplitSummaries(args, opts) {
       : cbsAfter !== cbsBefore ? 'split:callbacks'
       : 'split:noVariants';
   } else {
-    if (freshEnvSnapshot) splitHasHeapOrSiteRef = true;
+    if (freshEnvSnapshot) { splitHasHeapOrSiteRef = true; splitHasSiteRef = true; }
     if (!effThrownClean && (freshHasThrown || calleeResult.mayThrow)) {
       splitHasHeapOrSiteRef = true;
     }
@@ -127,12 +129,20 @@ function buildExitSplitSummaries(args, opts) {
         if (evExitDynIdx) {
           if (!siteSplitEligible) { allEvOk = false; break; }
           splitHasHeapOrSiteRef = true;
+          for (const edk in evExitDynIdx) {
+            const ede = evExitDynIdx[edk];
+            if (ede && !ede.specialOnly && hasCallScopedRef(ede.val)) {
+              splitHasSiteRef = true;
+              break;
+            }
+          }
         }
       }
       const vv = ervs[vi] || D.concrete(undefined, undefined, loc);
       if (hasCallScopedRef(vv)) {
         if (!siteSplitEligible) { allEvOk = false; break; }
         splitHasHeapOrSiteRef = true;
+        splitHasSiteRef = true;
       }
       let vEnvSnap = null;
       if (freshEnvSnapshot && calleeFn._finalSlotRegs) {
@@ -410,6 +420,7 @@ function buildExitSplitSummaries(args, opts) {
     splitSummaries,
     splitAllCleanDelta,
     splitHasHeapOrSiteRef,
+    splitHasSiteRef,
     splitHasDynIdx,
     skipSplitStore,
     skipSplitStoreReason,
@@ -529,6 +540,14 @@ function buildFpSnapshotsAndPatches(opts) {
   const rlUwWrites = calleeReadLog && calleeReadLog._uwWrites;
   const hasUwWrites = !!(rlUwWrites && rlUwWrites.size > 0);
   if (hasUwWrites) fpKeys.add('dom:__untracked_writes__');
+  const rlArrPushWrites = calleeReadLog && calleeReadLog._arrPushWrites;
+  if (rlArrPushWrites && rlArrPushWrites.size > 0) {
+    for (const pk of rlArrPushWrites.keys()) fpKeys.add(pk);
+  }
+  const rlRecencyJoinWrites = calleeReadLog && calleeReadLog._recencyJoinWrites;
+  if (rlRecencyJoinWrites && rlRecencyJoinWrites.size > 0) {
+    for (const pk of rlRecencyJoinWrites.keys()) fpKeys.add(pk);
+  }
   const snapKeys = [];
   for (const rk of fpKeys) {
     if (!(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
@@ -538,7 +557,9 @@ function buildFpSnapshotsAndPatches(opts) {
       if (isEligibleFreshKey(rk) &&
           D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
           !(writtenPatch && writtenPatch.has(rk)) &&
-          !(thrownPatch && thrownPatch.has(rk))) {
+          !(thrownPatch && thrownPatch.has(rk)) &&
+          !(rlArrPushWrites && rlArrPushWrites.has(rk)) &&
+          !(rlRecencyJoinWrites && rlRecencyJoinWrites.has(rk))) {
         if (!freshDeadGcKeys) freshDeadGcKeys = new Set();
         freshDeadGcKeys.add(rk);
         continue;
@@ -548,7 +569,9 @@ function buildFpSnapshotsAndPatches(opts) {
         D.overlayGetRaw(rawPreCallHeap, rk) === undefined &&
         !rk.startsWith('builtin:') && !rk.startsWith('dom:') && !rk.startsWith('env:') &&
         !(writtenPatch && writtenPatch.has(rk)) &&
-        !(thrownPatch && thrownPatch.has(rk))) {
+        !(thrownPatch && thrownPatch.has(rk)) &&
+        !(rlArrPushWrites && rlArrPushWrites.has(rk)) &&
+        !(rlRecencyJoinWrites && rlRecencyJoinWrites.has(rk))) {
       continue;
     }
     snapKeys.push(rk);
@@ -557,6 +580,8 @@ function buildFpSnapshotsAndPatches(opts) {
   const fullSnapMasks = [];
   let anyNonAllFullMask = false;
   const fieldSnapArr = [];
+  let recencyJoinChecks = null;
+  let saveOnlyFieldChecks = null;
   let uwReadSnap = null;
   const rlFull = calleeReadLog && calleeReadLog._full;
   const rlFields = calleeReadLog && calleeReadLog._fields;
@@ -647,12 +672,154 @@ function buildFpSnapshotsAndPatches(opts) {
         continue;
       }
     }
+    if (rlArrPushWrites && rlArrPushWrites.has(rk) && rlFull && !rlFull.has(rk) && rc &&
+        rc.kind === 'Array' && !(deletedKeys && deletedKeys.indexOf(rk) !== -1) &&
+        !(rlAux && (rlAux.get(rk) & D.AUX_META_ARRAY_ANY))) {
+      const rFields = rlFields && rlFields.get(rk);
+      let onlyNonIdxRead = true;
+      if (rFields && rFields.size > 0) {
+        for (const fn of rFields) {
+          if (/^(?:0|[1-9]\d*)$/.test(fn) && Number(fn) < 0xffffffff) {
+            onlyNonIdxRead = false;
+            break;
+          }
+        }
+      }
+      if (onlyNonIdxRead) {
+        const pushInfo = rlArrPushWrites.get(rk);
+        let ok = true;
+        let wDelta = null;
+        let tDelta = null;
+        let sbDeltas = null;
+        const normalTouched = !!(writtenPatch && writtenPatch.has(rk));
+        if (normalTouched || !alwaysThrows) {
+          const exitPost = normalTouched ? writtenPatch.get(rk) : (rawExitHeap ? D.overlayGetRaw(rawExitHeap, rk) : rc);
+          wDelta = D.buildArrPushDelta(rc, exitPost, pushInfo, ctx.typeDB);
+          if (!wDelta) ok = false;
+        }
+        const thrownTouched = !!(thrownPatch && thrownPatch.has(rk));
+        if (ok && (thrownTouched || (freshHasThrown && rawThrownHeap))) {
+          const thrownPost = thrownTouched ? thrownPatch.get(rk) : D.overlayGetRaw(rawThrownHeap, rk);
+          if (thrownPost !== rc) {
+            tDelta = D.buildArrPushDelta(rc, thrownPost, pushInfo, ctx.typeDB);
+            if (!tDelta) ok = false;
+          }
+        }
+        if (ok && splitSummaries) {
+          for (let bi = 0; bi < splitSummaries.length; bi++) {
+            const sb = splitSummaries[bi];
+            if (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1) { ok = false; break; }
+            const sbTouched = !!(sb.writtenPatch && sb.writtenPatch.has(rk));
+            if (sbTouched) {
+              const sbPost = sb.writtenPatch.get(rk);
+              const sd = D.buildArrPushDelta(rc, sbPost, pushInfo, ctx.typeDB);
+              if (!sd) { ok = false; break; }
+              if (!sbDeltas) sbDeltas = [];
+              sbDeltas.push({ sb, delta: sd });
+            }
+          }
+        }
+        if (ok) {
+          const pushFSet = rFields ? new Set(rFields) : new Set();
+          pushFSet.add('length');
+          const pushFNames = Object.freeze(Array.from(pushFSet).sort());
+          if (rc.fields && !readCellHasRefinedProps && ctx.gens.hasRefinements) {
+            for (let fi = 0; fi < pushFNames.length; fi++) {
+              const fk = pushFNames[fi];
+              if (Object.prototype.hasOwnProperty.call(rc.fields, fk) &&
+                  valHasRefinedProps(rc.fields[fk], preEp.mutCount)) {
+                readCellHasRefinedProps = true;
+                break;
+              }
+            }
+          }
+          const pushAuxMask = ((rlAux ? (rlAux.get(rk) || 0) : 0) & ~D.AUX_META_ARRAY_ANY) | D.AUX_META_IS_SUMMARY;
+          fieldSnapArr.push(rk, rc, pushFNames, pushAuxMask);
+          if (wDelta) {
+            if (writtenPatch) writtenPatch.delete(rk);
+            if (!writtenFieldPatch) writtenFieldPatch = new Map();
+            writtenFieldPatch.set(rk, wDelta);
+          }
+          if (tDelta) {
+            if (thrownPatch) thrownPatch.delete(rk);
+            if (!thrownFieldPatch) thrownFieldPatch = new Map();
+            thrownFieldPatch.set(rk, tDelta);
+          }
+          if (sbDeltas) {
+            for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+              const { sb, delta } = sbDeltas[si2];
+              sb.writtenPatch.delete(rk);
+              if (!sb.writtenFieldPatch) sb.writtenFieldPatch = new Map();
+              sb.writtenFieldPatch.set(rk, delta);
+            }
+          }
+          continue;
+        }
+      }
+    }
+    if (rlRecencyJoinWrites && rlRecencyJoinWrites.has(rk) && rlFull && !rlFull.has(rk) &&
+        !(rlFields && rlFields.has(rk)) && rc &&
+        D.overlayGetRaw(rawPreCallHeap, rk + '#r') === undefined &&
+        !(ctx && ctx.alloc && ctx.alloc.leakedRecencyIds && ctx.alloc.leakedRecencyIds.has(rk + '#r')) &&
+        !(deletedKeys && deletedKeys.indexOf(rk) !== -1)) {
+      const recInfo = rlRecencyJoinWrites.get(rk);
+      let ok = true;
+      let wDelta = null;
+      let tDelta = null;
+      let sbDeltas = null;
+      const normalTouched = !!(writtenPatch && writtenPatch.has(rk));
+      if (normalTouched) {
+        wDelta = D.buildRecencyJoinDelta(rc, writtenPatch.get(rk), recInfo, ctx.typeDB);
+        if (!wDelta) ok = false;
+      }
+      const thrownTouched = !!(thrownPatch && thrownPatch.has(rk));
+      if (ok && thrownTouched) {
+        tDelta = D.buildRecencyJoinDelta(rc, thrownPatch.get(rk), recInfo, ctx.typeDB);
+        if (!tDelta) ok = false;
+      }
+      if (ok && splitSummaries) {
+        for (let bi = 0; bi < splitSummaries.length; bi++) {
+          const sb = splitSummaries[bi];
+          if (sb.deletedKeys && sb.deletedKeys.indexOf(rk) !== -1) { ok = false; break; }
+          if (sb.writtenPatch && sb.writtenPatch.has(rk)) {
+            const sd = D.buildRecencyJoinDelta(rc, sb.writtenPatch.get(rk), recInfo, ctx.typeDB);
+            if (!sd) { ok = false; break; }
+            if (!sbDeltas) sbDeltas = [];
+            sbDeltas.push({ sb, delta: sd });
+          }
+        }
+      }
+      if (ok) {
+        if (!recencyJoinChecks) recencyJoinChecks = [];
+        recencyJoinChecks.push(rk, recInfo.allocFnId || null);
+        if (wDelta) {
+          if (writtenPatch) writtenPatch.delete(rk);
+          if (!writtenFieldPatch) writtenFieldPatch = new Map();
+          writtenFieldPatch.set(rk, wDelta);
+        }
+        if (tDelta) {
+          if (thrownPatch) thrownPatch.delete(rk);
+          if (!thrownFieldPatch) thrownFieldPatch = new Map();
+          thrownFieldPatch.set(rk, tDelta);
+        }
+        if (sbDeltas) {
+          for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+            const { sb, delta } = sbDeltas[si2];
+            sb.writtenPatch.delete(rk);
+            if (!sb.writtenFieldPatch) sb.writtenFieldPatch = new Map();
+            sb.writtenFieldPatch.set(rk, delta);
+          }
+        }
+        continue;
+      }
+    }
     let useFieldGranular = false;
     let fieldNames = null;
     let wDelta = null;
     let tDelta = null;
     let sbDeltas = null;
     if (rlFull && rlFields && !rlFull.has(rk) && rc &&
+        !(rlRecencyJoinWrites && rlRecencyJoinWrites.has(rk)) &&
         (rc.kind === 'Object' || rc.kind === 'object' || rc.kind === 'Array' ||
          rc.kind === 'Function' || rc.kind === 'Env' || rc.kind === 'Class' ||
          rc.kind === 'Arguments' || rc.kind === 'RegExp' ||
@@ -689,16 +856,367 @@ function buildFpSnapshotsAndPatches(opts) {
       }
       if (ok) {
         const fSet = rFields ? new Set(rFields) : new Set();
-        if (wDelta) for (let di = 0; di < wDelta.keys.length; di++) fSet.add(wDelta.keys[di]);
-        if (tDelta) for (let di = 0; di < tDelta.keys.length; di++) fSet.add(tDelta.keys[di]);
+        const rlFieldWrites = calleeReadLog && calleeReadLog._fieldWrites;
+        const rlFieldWritePoison = calleeReadLog && calleeReadLog._fieldWritePoison;
+        const fwMap = rlFieldWrites ? rlFieldWrites.get(rk) : null;
+        const cellFwPoisoned = !!(rlFieldWritePoison && rlFieldWritePoison.has(rk));
+        const postCell = (writtenPatch && writtenPatch.has(rk)) ? writtenPatch.get(rk) : rc;
+        const thrownCell = (thrownPatch && thrownPatch.has(rk)) ? thrownPatch.get(rk) : null;
+        const tEntryByKey = (tDelta && tDelta.entries.length > 0)
+          ? new Map(tDelta.entries.map(e => [e.key, e]))
+          : null;
+        let elidedAnyUnreadWrite = false;
+        let elidedKeys = null;
+        let joinWriteEntries = null;
+        let tJoinWriteKeys = null;
+        let sbJoinWriteByIdx = null;
+        const hasCleanOwnField = (c, fk) => !!(c && c.fields &&
+          Object.prototype.hasOwnProperty.call(c.fields, fk) &&
+          !(c.maybeAbsentFields && c.maybeAbsentFields.has(fk)) &&
+          !(c.absentOwn && c.absentOwn.has(fk)) &&
+          !(c.nonWritable && c.nonWritable.has(fk)));
+        const classifyUnreadField = (preV, curV, wV) => {
+          if (curV === preV) return 'unchanged';
+          if (D.equals(curV, wV) && !D.leq(preV, wV, ctx.typeDB, null, true)) return 'strong';
+          if (!D.equals(curV, wV) && D.equals(curV, D.join(preV, wV, ctx.typeDB))) return 'join';
+          return null;
+        };
+        const rlSaveOnly = calleeReadLog && calleeReadLog._saveOnlyFields && calleeReadLog._saveOnlyFields.get(rk);
+        let saveOnlyElidedKeys = null;
+        let sbStripKeysByIdx = null;
+        if (rlSaveOnly && rlSaveOnly.size > 0 && rc && postCell && !cellFwPoisoned) {
+          for (const sfk of rlSaveOnly) {
+            if (fSet.has(sfk)) continue;
+            const isKeyPoisoned = !!(rlFieldWritePoison && rlFieldWritePoison.has(rk + '\x00' + sfk));
+            if (isKeyPoisoned || !isCleanOwnWritableDataProp(rc, sfk) || !hasCleanOwnField(postCell, sfk)) {
+              fSet.add(sfk);
+              continue;
+            }
+            const preV = rc.fields[sfk];
+            const postV = postCell.fields[sfk];
+            const fwVal = fwMap ? fwMap.get(sfk) : undefined;
+            const fwUntainted = !!(fwVal && !(fwVal.labels && fwVal.labels.size > 0));
+            const fwSubsumedByPre = !!(fwVal && D.leq(fwVal, preV, ctx.typeDB, null, true));
+            const isIdentity = !fwSubsumedByPre && (postV === preV || D.equals(postV, preV));
+            const isJoinRestore = !isIdentity && !fwSubsumedByPre && fwUntainted &&
+              D.equals(postV, D.join(preV, fwVal, ctx.typeDB));
+            if (!isIdentity && !isJoinRestore) {
+              fSet.add(sfk);
+              continue;
+            }
+            let sbOk = true;
+            let pendingSoSbJoins = null;
+            let pendingSoSbStrips = null;
+            if (sbDeltas) {
+              for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+                const sbCell = sbDeltas[si2].sb.writtenPatch && sbDeltas[si2].sb.writtenPatch.get(rk);
+                if (!sbCell) continue;
+                if (!hasCleanOwnField(sbCell, sfk)) { sbOk = false; break; }
+                const sbV = sbCell.fields[sfk];
+                if (sbV === preV || D.equals(sbV, preV)) {
+                  if (sbDeltas[si2].delta.keys.indexOf(sfk) !== -1) {
+                    if (!pendingSoSbStrips) pendingSoSbStrips = [];
+                    pendingSoSbStrips.push(si2);
+                  }
+                } else if (isJoinRestore && fwUntainted && D.equals(sbV, D.join(preV, fwVal, ctx.typeDB))) {
+                  if (!pendingSoSbJoins) pendingSoSbJoins = [];
+                  pendingSoSbJoins.push({ si2, val: sbV });
+                } else {
+                  sbOk = false;
+                  break;
+                }
+              }
+            }
+            if (!sbOk) {
+              fSet.add(sfk);
+              continue;
+            }
+            let tOk = true;
+            let tSynthJoin = false;
+            if (freshHasThrown || !effThrownClean) {
+              if (thrownCell && thrownCell !== rc) {
+                if (!hasCleanOwnField(thrownCell, sfk)) {
+                  tOk = false;
+                } else if (thrownCell.fields[sfk] === preV || D.equals(thrownCell.fields[sfk], preV)) {
+                  if (fwUntainted) tSynthJoin = true;
+                  else if (fwVal) tOk = false;
+                } else if (fwUntainted &&
+                    (D.equals(thrownCell.fields[sfk], fwVal) ||
+                     D.equals(thrownCell.fields[sfk], D.join(preV, fwVal, ctx.typeDB)))) {
+                  tSynthJoin = true;
+                } else {
+                  tOk = false;
+                }
+              } else if (fwVal) {
+                if (fwUntainted) tSynthJoin = true;
+                else tOk = false;
+              }
+            }
+            if (!tOk) {
+              fSet.add(sfk);
+              continue;
+            }
+            if (!saveOnlyElidedKeys) saveOnlyElidedKeys = new Set();
+            saveOnlyElidedKeys.add(sfk);
+            if (!elidedKeys) elidedKeys = new Set();
+            elidedKeys.add(sfk);
+            elidedAnyUnreadWrite = true;
+            if (!saveOnlyFieldChecks) saveOnlyFieldChecks = [];
+            saveOnlyFieldChecks.push(rk, sfk);
+            if (isJoinRestore) {
+              const effFw = (postV && postV.assumptionIds && postV.assumptionIds.length > 0)
+                ? D.withAssumptionIds(fwVal, postV.assumptionIds)
+                : fwVal;
+              if (!joinWriteEntries) joinWriteEntries = new Map();
+              joinWriteEntries.set(sfk, effFw);
+            } else if (isIdentity && wDelta && wDelta.keys.indexOf(sfk) !== -1) {
+              const nextEntries = [];
+              const nextKeys = [];
+              for (let di = 0; di < wDelta.entries.length; di++) {
+                if (wDelta.entries[di].key === sfk) continue;
+                nextEntries.push(wDelta.entries[di]);
+                nextKeys.push(wDelta.entries[di].key);
+              }
+              wDelta = { entries: nextEntries, keys: nextKeys };
+            }
+            if (pendingSoSbJoins) {
+              if (!sbJoinWriteByIdx) sbJoinWriteByIdx = new Map();
+              for (let pi = 0; pi < pendingSoSbJoins.length; pi++) {
+                const { si2, val: sbV } = pendingSoSbJoins[pi];
+                let m = sbJoinWriteByIdx.get(si2);
+                if (!m) { m = new Map(); sbJoinWriteByIdx.set(si2, m); }
+                const sbFw = (sbV && sbV.assumptionIds && sbV.assumptionIds.length > 0)
+                  ? D.withAssumptionIds(fwVal, sbV.assumptionIds)
+                  : fwVal;
+                m.set(sfk, sbFw);
+              }
+            }
+            if (pendingSoSbStrips) {
+              if (!sbStripKeysByIdx) sbStripKeysByIdx = new Map();
+              for (let pi = 0; pi < pendingSoSbStrips.length; pi++) {
+                const si2 = pendingSoSbStrips[pi];
+                let s = sbStripKeysByIdx.get(si2);
+                if (!s) { s = new Set(); sbStripKeysByIdx.set(si2, s); }
+                s.add(sfk);
+              }
+            }
+            if (tSynthJoin && fwVal) {
+              if (!tJoinWriteKeys) tJoinWriteKeys = new Map();
+              tJoinWriteKeys.set(sfk, fwVal);
+            }
+          }
+        }
+        if (fwMap && fwMap.size > 0 && !cellFwPoisoned && rc && postCell &&
+            !rc.nonExtensible && !postCell.nonExtensible) {
+          for (const [fk, wVal] of fwMap) {
+            if (fSet.has(fk) || (saveOnlyElidedKeys && saveOnlyElidedKeys.has(fk))) continue;
+            const isKeyPoisoned = !!(rlFieldWritePoison && rlFieldWritePoison.has(rk + '\x00' + fk));
+            if (isKeyPoisoned || !wVal || !hasCleanOwnField(rc, fk) || !hasCleanOwnField(postCell, fk)) {
+              fSet.add(fk);
+              continue;
+            }
+            const preVal = rc.fields[fk];
+            const postVal = postCell.fields[fk];
+            let mainKind = null;
+            if (D.equals(postVal, wVal) && !D.leq(preVal, wVal, ctx.typeDB, null, true)) {
+              mainKind = 'strong';
+            } else if (!D.equals(postVal, wVal) && D.equals(postVal, D.join(preVal, wVal, ctx.typeDB))) {
+              // When postVal === preVal (e.g. preVal was already O:Boolean and wVal is false),
+              // if splitSummaries exist we cannot distinguish which split bucket wrote fk;
+              // without splitSummaries, emitting a synthetic isJoinWrite on wDelta (and on
+              // tDelta whenever the callee may throw) is sound and preserves cache hits.
+              if (postVal === preVal && splitSummaries) {
+                mainKind = null;
+              } else {
+                mainKind = 'join';
+              }
+            }
+            if (!mainKind) {
+              fSet.add(fk);
+              continue;
+            }
+            // Verify thrown delta (if it touches fk, or synthetic join on mayThrow) is compatible.
+            let tCompat = true;
+            let tNeedsJoin = false;
+            if (tEntryByKey && tEntryByKey.has(fk)) {
+              if (!thrownCell || !hasCleanOwnField(thrownCell, fk)) {
+                tCompat = false;
+              } else {
+                const tv = thrownCell.fields[fk];
+                if (D.equals(tv, wVal) || D.equals(tv, D.join(preVal, wVal, ctx.typeDB))) {
+                  tNeedsJoin = true;
+                } else {
+                  tCompat = false;
+                }
+              }
+            } else if (mainKind === 'join' && postVal === preVal && (freshHasThrown || !effThrownClean)) {
+              tNeedsJoin = true;
+            }
+            // Verify every split bucket delta (that touches fk) is compatible.
+            let sbCompat = tCompat;
+            let pendingSbJoins = null;
+            if (sbCompat && sbDeltas) {
+              for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+                const sd = sbDeltas[si2].delta;
+                if (sd.keys.indexOf(fk) === -1) continue;
+                const sbCell = sbDeltas[si2].sb.writtenPatch && sbDeltas[si2].sb.writtenPatch.get(rk);
+                if (!sbCell || !hasCleanOwnField(sbCell, fk)) { sbCompat = false; break; }
+                const skind = classifyUnreadField(preVal, sbCell.fields[fk], wVal);
+                if (skind === 'strong') continue;
+                if (skind === 'join') {
+                  if (!pendingSbJoins) pendingSbJoins = [];
+                  pendingSbJoins.push({ si2, val: sbCell.fields[fk] });
+                } else {
+                  sbCompat = false;
+                  break;
+                }
+              }
+            }
+            if (!sbCompat) {
+              fSet.add(fk);
+              continue;
+            }
+            const effWVal = (postVal.assumptionIds && postVal.assumptionIds.length > 0)
+              ? D.withAssumptionIds(wVal, postVal.assumptionIds)
+              : wVal;
+            if (!elidedKeys) elidedKeys = new Set();
+            elidedKeys.add(fk);
+            elidedAnyUnreadWrite = true;
+            if (mainKind === 'join') {
+              if (!joinWriteEntries) joinWriteEntries = new Map();
+              joinWriteEntries.set(fk, effWVal);
+            }
+            if (tNeedsJoin) {
+              if (!tJoinWriteKeys) tJoinWriteKeys = new Map();
+              tJoinWriteKeys.set(fk, effWVal);
+            }
+            if (pendingSbJoins) {
+              if (!sbJoinWriteByIdx) sbJoinWriteByIdx = new Map();
+              for (let pi = 0; pi < pendingSbJoins.length; pi++) {
+                const { si2, val: sbV } = pendingSbJoins[pi];
+                let m = sbJoinWriteByIdx.get(si2);
+                if (!m) { m = new Map(); sbJoinWriteByIdx.set(si2, m); }
+                const sbWVal = (sbV && sbV.assumptionIds && sbV.assumptionIds.length > 0)
+                  ? D.withAssumptionIds(wVal, sbV.assumptionIds)
+                  : effWVal;
+                m.set(fk, sbWVal);
+              }
+            }
+          }
+        } else if (fwMap && fwMap.size > 0) {
+          for (const fk of fwMap.keys()) fSet.add(fk);
+        }
+        if (wDelta) {
+          for (let di = 0; di < wDelta.keys.length; di++) {
+            const dk = wDelta.keys[di];
+            if (!(elidedKeys && elidedKeys.has(dk))) fSet.add(dk);
+          }
+        }
+        if (joinWriteEntries && joinWriteEntries.size > 0) {
+          const nextEntries = [];
+          const nextKeys = [];
+          const seenJk = new Set();
+          if (wDelta) {
+            for (let di = 0; di < wDelta.entries.length; di++) {
+              const ent = wDelta.entries[di];
+              if (joinWriteEntries.has(ent.key)) {
+                seenJk.add(ent.key);
+                nextEntries.push({
+                  key: ent.key,
+                  hasVal: true,
+                  val: joinWriteEntries.get(ent.key),
+                  ma: false,
+                  ao: false,
+                  isJoinWrite: true,
+                });
+                nextKeys.push(ent.key);
+              } else {
+                nextEntries.push(ent);
+                nextKeys.push(ent.key);
+              }
+            }
+          }
+          for (const [jk, jv] of joinWriteEntries) {
+            if (seenJk.has(jk)) continue;
+            nextEntries.push({
+              key: jk,
+              hasVal: true,
+              val: jv,
+              ma: false,
+              ao: false,
+              isJoinWrite: true,
+            });
+            nextKeys.push(jk);
+          }
+          wDelta = { entries: nextEntries, keys: nextKeys };
+        }
+        if (tJoinWriteKeys && tJoinWriteKeys.size > 0) {
+          const nextTEntries = [];
+          const nextTKeys = [];
+          const seenTk = new Set();
+          if (tDelta) {
+            for (let di = 0; di < tDelta.entries.length; di++) {
+              const ent = tDelta.entries[di];
+              if (tJoinWriteKeys.has(ent.key)) {
+                seenTk.add(ent.key);
+                nextTEntries.push({ key: ent.key, hasVal: true, val: tJoinWriteKeys.get(ent.key), ma: false, ao: false, isJoinWrite: true });
+                nextTKeys.push(ent.key);
+              } else {
+                nextTEntries.push(ent);
+                nextTKeys.push(ent.key);
+              }
+            }
+          }
+          for (const [tk, tv] of tJoinWriteKeys) {
+            if (seenTk.has(tk)) continue;
+            nextTEntries.push({ key: tk, hasVal: true, val: tv, ma: false, ao: false, isJoinWrite: true });
+            nextTKeys.push(tk);
+          }
+          tDelta = { entries: nextTEntries, keys: nextTKeys };
+        }
+        if (tDelta) {
+          for (let di = 0; di < tDelta.keys.length; di++) {
+            const dk = tDelta.keys[di];
+            if (!(elidedKeys && elidedKeys.has(dk))) fSet.add(dk);
+          }
+        }
         if (sbDeltas) {
           for (let si2 = 0; si2 < sbDeltas.length; si2++) {
+            const jm = sbJoinWriteByIdx ? sbJoinWriteByIdx.get(si2) : null;
+            const sm = sbStripKeysByIdx ? sbStripKeysByIdx.get(si2) : null;
+            if ((jm && jm.size > 0) || (sm && sm.size > 0)) {
+              const origSd = sbDeltas[si2].delta;
+              const nextEntries = [];
+              const nextKeys = [];
+              for (let di = 0; di < origSd.entries.length; di++) {
+                const ent = origSd.entries[di];
+                if (sm && sm.has(ent.key)) continue;
+                nextEntries.push((jm && jm.has(ent.key))
+                  ? { key: ent.key, hasVal: true, val: jm.get(ent.key), ma: false, ao: false, isJoinWrite: true }
+                  : ent);
+                nextKeys.push(ent.key);
+              }
+              sbDeltas[si2].delta = { entries: nextEntries, keys: nextKeys };
+            }
             const sks = sbDeltas[si2].delta.keys;
-            for (let di = 0; di < sks.length; di++) fSet.add(sks[di]);
+            for (let di = 0; di < sks.length; di++) {
+              const dk = sks[di];
+              if (!(elidedKeys && elidedKeys.has(dk))) fSet.add(dk);
+            }
           }
         }
         fieldNames = Object.freeze(Array.from(fSet).sort());
         useFieldGranular = true;
+        if (elidedAnyUnreadWrite) {
+          // Ensure nonWritable & isSummary structural flags are checked when unread writes are elided.
+          if (rlAux) {
+            const curM = rlAux.get(rk) || 0;
+            if ((curM & (D.AUX_META_HAS_NON_WRITABLE | D.AUX_META_IS_SUMMARY)) !==
+                (D.AUX_META_HAS_NON_WRITABLE | D.AUX_META_IS_SUMMARY)) {
+              rlAux.set(rk, curM | D.AUX_META_HAS_NON_WRITABLE | D.AUX_META_IS_SUMMARY);
+            }
+          }
+        }
       }
     }
     if (useFieldGranular) {
@@ -713,18 +1231,18 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      let auxMask = rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL;
+      let auxMask = rlAux ? ((rlAux.get(rk) || 0) | D.AUX_META_ARRAY_ANY) : D.AUX_META_ALL;
       if (wDelta || tDelta || sbDeltas) auxMask |= D.AUX_META_IS_SUMMARY;
       fieldSnapArr.push(rk, rc, fieldNames, auxMask);
       if (wDelta) {
-        writtenPatch.delete(rk);
+        if (writtenPatch) writtenPatch.delete(rk);
         if (wDelta.entries.length > 0) {
           if (!writtenFieldPatch) writtenFieldPatch = new Map();
           writtenFieldPatch.set(rk, wDelta);
         }
       }
       if (tDelta) {
-        thrownPatch.delete(rk);
+        if (thrownPatch) thrownPatch.delete(rk);
         if (tDelta.entries.length > 0) {
           if (!thrownFieldPatch) thrownFieldPatch = new Map();
           thrownFieldPatch.set(rk, tDelta);
@@ -778,7 +1296,7 @@ function buildFpSnapshotsAndPatches(opts) {
           }
         }
       }
-      const fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? (rlAux.get(rk) || 0) : D.AUX_META_ALL);
+      const fullAuxMask = isFullWritten ? D.AUX_META_ALL : (rlAux ? ((rlAux.get(rk) || 0) | D.AUX_META_ARRAY_ANY) : D.AUX_META_ALL);
       if (fullAuxMask !== D.AUX_META_ALL) anyNonAllFullMask = true;
       fullSnapArr.push(rk, rc);
       fullSnapMasks.push(fullAuxMask);
@@ -798,6 +1316,8 @@ function buildFpSnapshotsAndPatches(opts) {
     freshThrownWriteKeys,
     thrownFieldPatch,
     freshDeadGcKeys,
+    recencyJoinChecks,
+    saveOnlyFieldChecks,
     readCellHasRefinedProps,
   };
 }
@@ -885,12 +1405,14 @@ function checkProjectedPathInvariance(opts) {
               const auxMask = readSnapAuxMasks ? readSnapAuxMasks[(si - 1) >> 1] : D.AUX_META_ALL;
               const skipDh = !(auxMask & D.AUX_META_DOM_SUBTREE);
               const skipNw = !(auxMask & D.AUX_META_HAS_NON_WRITABLE);
+              const skipAny = !(auxMask & D.AUX_META_ARRAY_ANY);
+              const skipLs = !(auxMask & D.AUX_META_LENGTH_SHRUNK);
               for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
                 const mName = D.CELL_VALUE_MAPS[mi];
                 const m = rc[mName];
                 if (!m) continue;
                 for (const fk in m) {
-                  if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren' || fk === 'domExactChildren' || fk === 'domExactTag')) || (skipNw && fk === 'hasNonWritable'))) {
+                  if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren' || fk === 'domExactChildren' || fk === 'domExactTag')) || (skipNw && fk === 'hasNonWritable') || (skipAny && fk === 'any') || (skipLs && fk === 'lengthShrunk'))) {
                     continue;
                   }
                   dropInputValSyms(m[fk]);
@@ -906,6 +1428,8 @@ function checkProjectedPathInvariance(opts) {
               const auxMask = fieldReadSnap[fi + 3];
               const skipDh = !(auxMask & D.AUX_META_DOM_SUBTREE);
               const skipNw = !(auxMask & D.AUX_META_HAS_NON_WRITABLE);
+              const skipAny = !(auxMask & D.AUX_META_ARRAY_ANY);
+              const skipLs = !(auxMask & D.AUX_META_LENGTH_SHRUNK);
               if (!rc) continue;
               for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
                 const mName = D.CELL_VALUE_MAPS[mi];
@@ -915,7 +1439,7 @@ function checkProjectedPathInvariance(opts) {
                   for (let k = 0; k < fns.length; k++) dropInputValSyms(m[fns[k]]);
                 } else {
                   for (const fk in m) {
-                    if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren' || fk === 'domExactChildren' || fk === 'domExactTag')) || (skipNw && fk === 'hasNonWritable'))) {
+                    if (mName === 'meta' && ((skipDh && (fk === 'domSubtreeHtml' || fk === 'domChildCleared' || fk === 'domSubtreeChildren' || fk === 'domExactChildren' || fk === 'domExactTag')) || (skipNw && fk === 'hasNonWritable') || (skipAny && fk === 'any') || (skipLs && fk === 'lengthShrunk'))) {
                       continue;
                     }
                     dropInputValSyms(m[fk]);
@@ -981,7 +1505,17 @@ function checkProjectedPathInvariance(opts) {
           const fieldPatchLeaks = (fPatch) => {
             if (!fPatch) return false;
             for (const delta of fPatch.values()) {
-              if (!delta || !delta.entries) continue;
+              if (!delta) continue;
+              if (delta.isRecencyJoinDelta && delta.summaryCell) {
+                const cell = delta.summaryCell;
+                for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+                  const m = cell[D.CELL_VALUE_MAPS[mi]];
+                  if (!m) continue;
+                  for (const fk in m) if (valLeaks(m[fk])) return true;
+                }
+                continue;
+              }
+              if (!delta.entries) continue;
               for (let ei = 0; ei < delta.entries.length; ei++) {
                 const ent = delta.entries[ei];
                 if (ent.hasVal && valLeaks(ent.val)) return true;

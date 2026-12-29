@@ -64,8 +64,23 @@ function computeCtorReturn(ctorFn, exitSt) {
 
 function applyFieldDeltaMapToHeap(baseHeap, fPatch, typeDB) {
   if (!fPatch || fPatch.size === 0) return baseHeap;
+  const trackParentWrites = !!(baseHeap && baseHeap._readLog !== undefined);
   let updates = null;
   for (const [fk, delta] of fPatch) {
+    if (trackParentWrites) {
+      if (!delta || delta.isRecencyJoinDelta || delta.isUwDelta || delta.isArrPushDelta) {
+        D.noteFieldWritePoison(baseHeap, fk, null);
+      } else if (delta.entries) {
+        for (let di = 0; di < delta.entries.length; di++) {
+          const de = delta.entries[di];
+          if (de && (de.isJoinWrite || (de.hasVal && !de.ma && !de.ao)) && de.val) {
+            D.noteFieldWrite(baseHeap, fk, de.key, de.val, D.join, typeDB);
+          } else if (de) {
+            D.noteFieldWritePoison(baseHeap, fk, de.key);
+          }
+        }
+      }
+    }
     const curC = D.overlayGetRaw(baseHeap, fk);
     const nextC = D.applyCellFieldDeltaPatch(curC, delta, typeDB);
     if (nextC !== curC) {

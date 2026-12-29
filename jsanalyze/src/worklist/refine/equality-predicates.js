@@ -26,6 +26,7 @@ const {
   peelStringIdentityReg,
   refineClosureCellIfRead,
   refineKeyNotInheritedSpecial,
+  resetStatefulRegExpLastIndexOnNoMatch,
   strictEqVariantsDisjoint,
 } = require('./closure-and-guards.js');
 const {
@@ -694,7 +695,15 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
   }
 
   if ((op === '==' || op === '!=') && (lit === null || lit === undefined)) {
-    return refineLooseNullishEq(state, defs, varReg, varValue, op, taken, db);
+    let nextLoose = refineLooseNullishEq(state, defs, varReg, varValue, op, taken, db);
+    const isNullishBranch = (op === '==' && taken) || (op === '!=' && !taken);
+    if (isNullishBranch) {
+      const rvAfter = D.getReg(nextLoose, varReg);
+      if (rvAfter && rvAfter.kind !== D.V.BOTTOM) {
+        nextLoose = resetStatefulRegExpLastIndexOnNoMatch(nextLoose, ctx, defs, varReg, 'exec');
+      }
+    }
+    return nextLoose;
   }
 
   let looseAllSameType = false;
@@ -890,6 +899,13 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
   if (refined !== varValue) {
     state = D.refineReg(state, varReg, refined);
     state = refineClosureCellIfRead(state, defs, varReg, refined);
+  }
+  if (wantEq && refined && refined.kind !== D.V.BOTTOM) {
+    if (lit === null) {
+      state = resetStatefulRegExpLastIndexOnNoMatch(state, ctx, defs, varReg, 'exec');
+    } else if (lit === false) {
+      state = resetStatefulRegExpLastIndexOnNoMatch(state, ctx, defs, varReg, 'test');
+    }
   }
   // ECMA-262 §7.2.15 transitivity: if an immediate single-predecessor dominating
   // branch proved `varReg === peerReg` (e.g. `n === t ? 0 !== n || 1/n == 1/t`),

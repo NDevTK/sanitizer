@@ -1323,6 +1323,9 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     toPrimitive: null,
     getIndex: null,
     getProp: null,
+    regExpLastIndexCells: null,
+    taintReachPrev: null,
+    propTaintReachPrev: null,
   });
 
   // Sealed whole-program walk, call-stack, generator & summary-tracking tables
@@ -1398,9 +1401,12 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     slotReadLog: null,
     branchTestSyms: null,
     calleeCalledFns: null,
+    calleeCalledMemberKeys: null,
+    calleeCalledUnknownMemberFns: null,
     ancRootHeapUsedFns: null,
     ancRecFpUsedFns: null,
     ancNonCutoffStructFps: null,
+    ancExtraAncNeededFns: null,
     envCells: null,
     effectiveArgs: null,
     argsIds: null,
@@ -1412,12 +1418,19 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     deadGcObjIds: null,
     unaliasedObjIds: null,
     stackAllocObjIds: null,
+    recvAllocObjIds: null,
+    usedRecvAllowDeepFalse: false,
+    siteAllocDepthFns: null,
+    taintReachChecks: null,
     shrunkArrLength: false,
     lenReadShrinkEpoch: null,
     recencyPreHeap: null,
     recencyAllocs: null,
     recencyCleanHeaps: null,
+    rolledOverRecencyIds: null,
     discardReturn: false,
+    saveOnlyRegOrigin: null,
+    blockStrongOverwritten: null,
   });
 
   return Object.seal({

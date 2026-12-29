@@ -157,7 +157,37 @@ function createBuiltins(deps) {
 
   function handleArrayInstances(ctx, state, instr, tv, effectiveArgs, loc, weak, m) {
     if (tv.kind !== D.V.OBJECT || !tv.objId) return null;
-    const cell = D.overlayGet(state.heap, tv.objId);
+    let cell;
+    if (m === 'push' && tv.objId !== 'builtin:Array.prototype' && effectiveArgs.length >= 1 &&
+        !(instr && instr.spreadIndices && instr.spreadIndices.length > 0)) {
+      const raw = D.overlayGetRaw(state.heap, tv.objId);
+      const isPlainWidenedPush = !!(raw && raw.kind === 'Array' && (raw.typeName === 'Array' || raw.typeName === null) &&
+        !raw.getters && !raw.setters && !raw.symbols && !raw.symbolGetters && !raw.symbolSetters &&
+        !raw.entries && !(raw.maybeAbsentFields && raw.maybeAbsentFields.has('length')) &&
+        !raw.maybeAbsentEntries && !raw.absentOwn &&
+        !raw.nonEnum && !raw.nonEnumSymbols && !raw.nonWritable && !raw.nonConfig &&
+        !raw.protoUnknown && !raw.copiedFrom && !raw.cwCopiedFrom &&
+        !raw.denseBounded &&
+        raw.meta && raw.meta.widened && raw.meta.widened.kind === D.V.CONCRETE && raw.meta.widened.value === true &&
+        raw.fields && raw.fields.length &&
+        raw.fields.length.kind === D.V.INTERVAL && raw.fields.length.hi === Infinity);
+      let metaClean = isPlainWidenedPush;
+      if (metaClean) {
+        for (const mk in raw.meta) {
+          if (Object.prototype.hasOwnProperty.call(raw.meta, mk) && mk !== 'any' && mk !== 'widened') {
+            metaClean = false;
+            break;
+          }
+        }
+      }
+      if (metaClean) {
+        cell = D.overlayGetField(state.heap, tv.objId, 'length');
+      } else {
+        cell = D.overlayGet(state.heap, tv.objId);
+      }
+    } else {
+      cell = D.overlayGet(state.heap, tv.objId);
+    }
     if (cell && cell.kind === 'Proxy') {
       return handleArrayInstancesAsync(ctx, state, instr, tv, effectiveArgs, loc, weak, m, cell, false);
     }

@@ -246,19 +246,27 @@ const tests = [
           var box = { v: val };
           return box;
         }
-        // Prime baseId so subsequent calls allocate the #r recency singleton.
-        var seed = mk("seed");
-        function run(tainted) {
-          var b = mk("safe");
-          if (tainted) b.v = location.hash;
+        function run(mode, initVal) {
+          var b = mk(initVal);
+          if (mode === 0) return b;
+          if (mode === 1) b.v = location.hash;
           return b.v;
         }
-        var dirty = run(true);
-        var clean1 = run(false);
-        var clean2 = run(false);
-        document.getElementById("c1").innerHTML = clean1;
-        document.getElementById("c2").innerHTML = clean2;
-        document.getElementById("d").innerHTML = dirty;
+        function callRun(mode, initVal) {
+          return run(mode, initVal);
+        }
+        function driver() {
+          // Prime baseId at the same siteCtx so subsequent calls allocate the #r recency singleton.
+          var seed = callRun(0, "seed");
+          var dirty = callRun(1, "safe");
+          var clean1 = callRun(2, "safe");
+          var clean2 = callRun(3, "safe");
+          document.getElementById("c1").innerHTML = clean1;
+          document.getElementById("c2").innerHTML = clean2;
+          document.getElementById("d").innerHTML = dirty;
+          return seed;
+        }
+        driver();
       `, { typeDB: TDB });
       assertEqual(t1.partial, false, 'hoisted recency factory calls converge cleanly');
       assertEqual(t1.taintFlows.length, 1,

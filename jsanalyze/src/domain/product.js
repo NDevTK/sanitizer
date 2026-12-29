@@ -3197,6 +3197,25 @@ function resolveTypeDB(ctxOrDb) {
   return null;
 }
 
+const _optMergeFacetsCache = new WeakMap();
+const _opaqueOptLeqFacetsCache = new WeakMap();
+
+function getCachedFacets(v, byName, cache) {
+  let hit = cache.get(v);
+  if (hit !== undefined) return hit;
+  let list = null;
+  for (const k in v) {
+    if (v[k] == null) continue;
+    const f = byName[k];
+    if (f) {
+      if (!list) list = [k, f];
+      else list.push(k, f);
+    }
+  }
+  if (Object.isFrozen(v)) cache.set(v, list);
+  return list;
+}
+
 // Single source of truth for merging all auxiliary semantic facets across
 // `join`, `widen`, `disjunct`, and `mergeDuplicateVariant`.
 function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
@@ -3209,18 +3228,19 @@ function mergeProductFacets(a, b, mode, ctxOrDb, joinValFn) {
     assumptionIds: SEMANTIC_FACETS.assumptionIds.merge(a, b, m, db, joinValFn),
     provenance: SEMANTIC_FACETS.provenance.merge(a, b, m, db, joinValFn),
   };
-  if (a) {
-    for (const k in a) {
-      if (a[k] == null) continue;
-      const f = OPT_FACET_BY_NAME[k];
-      if (f) out[k] = f.merge(a, b, m, db, joinValFn);
+  const fa = a ? getCachedFacets(a, OPT_FACET_BY_NAME, _optMergeFacetsCache) : null;
+  if (fa !== null) {
+    for (let i = 0; i < fa.length; i += 2) {
+      out[fa[i]] = fa[i + 1].merge(a, b, m, db, joinValFn);
     }
   }
-  if (b) {
-    for (const k in b) {
-      if (b[k] == null || Object.prototype.hasOwnProperty.call(out, k)) continue;
-      const f = OPT_FACET_BY_NAME[k];
-      if (f) out[k] = f.merge(a, b, m, db, joinValFn);
+  const fb = b ? getCachedFacets(b, OPT_FACET_BY_NAME, _optMergeFacetsCache) : null;
+  if (fb !== null) {
+    for (let i = 0; i < fb.length; i += 2) {
+      const k = fb[i];
+      if (!Object.prototype.hasOwnProperty.call(out, k)) {
+        out[k] = fb[i + 1].merge(a, b, m, db, joinValFn);
+      }
     }
   }
   if (!Object.prototype.hasOwnProperty.call(out, 'jsonOrProto') &&
@@ -3262,15 +3282,17 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
         !idsSubsetSorted(a.assumptionIds, b.assumptionIds)) {
       return false;
     }
-    for (const k in b) {
-      if (b[k] == null) continue;
-      const f = OPAQUE_OPT_LEQ_BY_NAME[k];
-      if (f && !f.leq(a, b, db, leqValFn)) return false;
+    const fb = getCachedFacets(b, OPAQUE_OPT_LEQ_BY_NAME, _opaqueOptLeqFacetsCache);
+    if (fb !== null) {
+      for (let i = 0; i < fb.length; i += 2) {
+        if (!fb[i + 1].leq(a, b, db, leqValFn)) return false;
+      }
     }
-    for (const k in a) {
-      if (a[k] == null || b[k] != null) continue;
-      const f = OPAQUE_OPT_LEQ_BY_NAME[k];
-      if (f && !f.leq(a, b, db, leqValFn)) return false;
+    const fa = getCachedFacets(a, OPAQUE_OPT_LEQ_BY_NAME, _opaqueOptLeqFacetsCache);
+    if (fa !== null) {
+      for (let i = 0; i < fa.length; i += 2) {
+        if (b[fa[i]] == null && !fa[i + 1].leq(a, b, db, leqValFn)) return false;
+      }
     }
     return true;
   }
@@ -3287,29 +3309,32 @@ function productFacetsLeq(a, b, db, leqValFn, ignoreAssumptions, skipUniversal) 
   }
   if ((a.kind === V.CONCRETE || a.kind === V.ONE_OF || a.kind === V.INTERVAL) &&
       b.kind === V.OPAQUE) {
-    if (b.strPattern && !strPatternLeq(a, b)) return false;
-    if (b.sliceExcl && !SEMANTIC_FACETS.sliceExcl.leq(a, b)) return false;
-    if (b.notMatchRe && !SEMANTIC_FACETS.notMatchRe.leq(a, b)) return false;
-    if (b.execMatchPrefix && !SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) return false;
-    if (b.ownKeyOf && !SEMANTIC_FACETS.ownKeyOf.leq(a, b)) return false;
-    if (b.forInOf && !SEMANTIC_FACETS.forInOf.leq(a, b)) return false;
-    if (b.keyFresh && !SEMANTIC_FACETS.keyFresh.leq(a, b)) return false;
-    if (b.inBoundsOf && !SEMANTIC_FACETS.inBoundsOf.leq(a, b)) return false;
-    if (b.inBoundsNextOf && !SEMANTIC_FACETS.inBoundsNextOf.leq(a, b)) return false;
-    if (b.freshRandom && !SEMANTIC_FACETS.freshRandom.leq(a, b)) return false;
-    if (b.freshExpando && !SEMANTIC_FACETS.freshExpando.leq(a, b)) return false;
-    if (b.keyDerive) return false;
-    if (b.staticDataUrl && !SEMANTIC_FACETS.staticDataUrl.leq(a, b)) return false;
-    if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
-    if (b.jsonDepth && !SEMANTIC_FACETS.jsonDepth.leq(a, b)) return false;
-    if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
-    if (b.noStringProto && !SEMANTIC_FACETS.noStringProto.leq(a, b)) return false;
-    if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
-    if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
-    if (b.domExactLen && !SEMANTIC_FACETS.domExactLen.leq(a, b)) return false;
-    if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;
-    if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
-    if (b.validDateNow && !SEMANTIC_FACETS.validDateNow.leq(a, b)) return false;
+    const fb = getCachedFacets(b, OPT_FACET_BY_NAME, _optMergeFacetsCache);
+    if (fb !== null) {
+      if (b.strPattern && !strPatternLeq(a, b)) return false;
+      if (b.sliceExcl && !SEMANTIC_FACETS.sliceExcl.leq(a, b)) return false;
+      if (b.notMatchRe && !SEMANTIC_FACETS.notMatchRe.leq(a, b)) return false;
+      if (b.execMatchPrefix && !SEMANTIC_FACETS.execMatchPrefix.leq(a, b)) return false;
+      if (b.ownKeyOf && !SEMANTIC_FACETS.ownKeyOf.leq(a, b)) return false;
+      if (b.forInOf && !SEMANTIC_FACETS.forInOf.leq(a, b)) return false;
+      if (b.keyFresh && !SEMANTIC_FACETS.keyFresh.leq(a, b)) return false;
+      if (b.inBoundsOf && !SEMANTIC_FACETS.inBoundsOf.leq(a, b)) return false;
+      if (b.inBoundsNextOf && !SEMANTIC_FACETS.inBoundsNextOf.leq(a, b)) return false;
+      if (b.freshRandom && !SEMANTIC_FACETS.freshRandom.leq(a, b)) return false;
+      if (b.freshExpando && !SEMANTIC_FACETS.freshExpando.leq(a, b)) return false;
+      if (b.keyDerive) return false;
+      if (b.staticDataUrl && !SEMANTIC_FACETS.staticDataUrl.leq(a, b)) return false;
+      if (b.jsonDecoded && !SEMANTIC_FACETS.jsonDecoded.leq(a, b)) return false;
+      if (b.jsonDepth && !SEMANTIC_FACETS.jsonDepth.leq(a, b)) return false;
+      if (b.jsonOrProto && !SEMANTIC_FACETS.jsonOrProto.leq(a, b)) return false;
+      if (b.noStringProto && !SEMANTIC_FACETS.noStringProto.leq(a, b)) return false;
+      if (b.domHtml && !SEMANTIC_FACETS.domHtml.leq(a, b)) return false;
+      if (b.domEmpty && !SEMANTIC_FACETS.domEmpty.leq(a, b)) return false;
+      if (b.domExactLen && !SEMANTIC_FACETS.domExactLen.leq(a, b)) return false;
+      if (b.domMainDoc && !SEMANTIC_FACETS.domMainDoc.leq(a, b)) return false;
+      if (b.domSelfTag && !SEMANTIC_FACETS.domSelfTag.leq(a, b)) return false;
+      if (b.validDateNow && !SEMANTIC_FACETS.validDateNow.leq(a, b)) return false;
+    }
     return ignoreAssumptions ? true : SEMANTIC_FACETS.assumptionIds.leq(a, b, db, leqValFn);
   }
   return true;

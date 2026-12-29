@@ -765,6 +765,16 @@ function sameLabelsAndSan(a, b) {
   return sanitizedForEqual(a.sanitizedFor, b.sanitizedFor);
 }
 
+function sameLabelsAndSubsumedSan(sup, sub, db) {
+  const la = sup.labels || EMPTY_LABELS;
+  const lb = sub.labels || EMPTY_LABELS;
+  if (la !== lb && (la.size !== lb.size || !labelsLeq(la, lb))) return false;
+  const ka = sup._keySourceSym;
+  const kb = sub._keySourceSym;
+  if (ka && kb && ka !== kb) return false;
+  return sanitizedForLeq(sub, sup, db);
+}
+
 function sameMeta(a, b) {
   if (!!a.jsonDecoded !== !!b.jsonDecoded) return false;
   if (!!a.jsonOrProto !== !!b.jsonOrProto) return false;
@@ -856,8 +866,7 @@ function elemCoveredBy(u, x) {
 
 function opaqueSubsumesPrim(u, v, db) {
   if (u.typeNames && u.typeNames.size > 0) return false;
-  if (!sameLabelsAndSan(u, v)) return false;
-  if (!sanitizedForLeq(v, u, db)) return false;
+  if (!sameLabelsAndSubsumedSan(u, v, db)) return false;
   if (!SEMANTIC_FACETS.jsonDecoded.leq(v, u) || !SEMANTIC_FACETS.jsonOrProto.leq(v, u)) return false;
   const tn = u.typeName;
   if (v.kind === V.CONCRETE) {
@@ -1504,7 +1513,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           for (let pj = 0; pj < plainStrIdx.length; pj++) {
             const j = plainStrIdx[pj];
             if (dropped[j]) continue;
-            if (sameLabelsAndSan(unique[j], v) &&
+            if (sameLabelsAndSubsumedSan(unique[j], v, db) &&
                 SEMANTIC_FACETS.jsonDecoded.leq(v, unique[j]) &&
                 SEMANTIC_FACETS.jsonOrProto.leq(v, unique[j])) {
               unique[j] = absorbMeta(unique[j], v);
@@ -1521,7 +1530,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
             if (dropped[j]) continue;
             const u = unique[j];
             if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
-            if (sameLabelsAndSan(u, v) &&
+            if (sameLabelsAndSubsumedSan(u, v, db) &&
                 SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
                 SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
               unique[j] = absorbMeta(unique[j], v);
@@ -1544,7 +1553,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           const u = unique[j];
           if (u.typeNames && u.typeNames.size > 0) continue;
           if (u.typeName && u.typeName !== v.typeName) continue;
-          if (sameLabelsAndSan(u, v) &&
+          if (sameLabelsAndSubsumedSan(u, v, db) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
               SEMANTIC_FACETS.jsonOrProto.leq(v, u)) {
             unique[j] = absorbMeta(unique[j], v);
@@ -1556,10 +1565,10 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
       }
     }
     // Pass 0: exact subsumption by pure Opaque variants:
-    //   - `Opaque(String/Number/Boolean/BigInt)` subsumes same-labels/sanitizedFor
+    //   - `Opaque(String/Number/Boolean/BigInt)` subsumes same-labels/subsumed-sanitizedFor
     //     pure primitives of the matching JS type (when jsonDecoded/jsonOrProto
     //     closure holds).
-    //   - Untyped `Opaque(null)` subsumes same-labels/sanitizedFor pure
+    //   - Untyped `Opaque(null)` subsumes same-labels/subsumed-sanitizedFor pure
     //     `Opaque(String|Number|Boolean|Object|Array|Function)` (including plain-JS
     //     covariant `typeNames` sets with zero DOM/WebIDL subtypes) and pure
     //     primitives (when jsonDecoded/jsonOrProto closure holds).
@@ -1593,7 +1602,7 @@ function disjunct(variants, provenance, db, _memo, _preSortedUnique) {
           if (j === i || dropped[j]) continue;
           const u = unique[j];
           if (u.typeName || (u.typeNames && u.typeNames.size > 0)) continue;
-          if (sameLabelsAndSan(u, v) &&
+          if (sameLabelsAndSubsumedSan(u, v, db) &&
               SEMANTIC_FACETS.jsonDecoded.leq(v, u) &&
               SEMANTIC_FACETS.jsonOrProto.leq(v, u) &&
               SEMANTIC_FACETS.noStringProto.leq(v, u)) {

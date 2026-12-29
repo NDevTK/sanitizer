@@ -614,16 +614,34 @@ function capScalarMapSig(m) {
 
 const _recFrameBaseSigCache = new WeakMap();
 
-function slotCoverValSig(v) {
+function slotCoverValSig(v, ctx) {
   if (!v || v.kind === D.V.BOTTOM) return '';
   const vs = D.disjunctVariants(v);
   if (vs.length === 0) return '';
   const parts = [];
+  const asm = ctx && ctx.assumptions;
+  const recIds = ctx && ctx.alloc && ctx.alloc.recCutoffAssumptionIds;
   for (let i = 0; i < vs.length; i++) {
     const u = vs[i];
     if (!u || u.kind === D.V.BOTTOM) continue;
     const lblPart = (u.labels && u.labels.size > 0) ? ':L[' + Array.from(u.labels).sort().join(',') + ']' : '';
-    const asmPart = (u.assumptionIds && u.assumptionIds.length > 0) ? ':A[' + u.assumptionIds.join(',') + ']' : '';
+    let asmPart = '';
+    if (u.assumptionIds && u.assumptionIds.length > 0) {
+      if (asm) {
+        let kept = null;
+        for (let ai = 0; ai < u.assumptionIds.length; ai++) {
+          const id = u.assumptionIds[ai];
+          if (recIds && recIds.has(id)) continue;
+          const rec = asm.recordOf(id);
+          if (rec && (rec.severity !== 'soundness' || rec.reason === 'unimplemented')) continue;
+          if (!kept) kept = [];
+          kept.push(id);
+        }
+        if (kept) asmPart = ':A[' + kept.join(',') + ']';
+      } else {
+        asmPart = ':A[' + u.assumptionIds.join(',') + ']';
+      }
+    }
     const metaSuf = lblPart + asmPart;
     if (u.kind === D.V.TOP) {
       parts.push('T' + metaSuf);
@@ -654,19 +672,19 @@ function slotCoverValSig(v) {
   return parts.join('\x1e');
 }
 
-function recFrameSlotCoverageSig(sf) {
+function recFrameSlotCoverageSig(sf, ctx) {
   const parts = [];
-  if (sf.usesThis && sf.thisVal) parts.push('t=' + slotCoverValSig(sf.thisVal));
+  if (sf.usesThis && sf.thisVal) parts.push('t=' + slotCoverValSig(sf.thisVal, ctx));
   if (Array.isArray(sf.argVals) && sf.argVals.length > 0) {
     for (let i = 0; i < sf.argVals.length; i++) {
-      const s = slotCoverValSig(sf.argVals[i]);
+      const s = slotCoverValSig(sf.argVals[i], ctx);
       if (s) parts.push(i + '=' + s);
     }
   }
   return parts.join(';');
 }
 
-function recFrameBaseSig(sf) {
+function recFrameBaseSig(sf, ctx) {
   const cached = _recFrameBaseSigCache.get(sf);
   if (cached !== undefined) return cached;
   const sig =
@@ -675,7 +693,7 @@ function recFrameBaseSig(sf) {
     (sf.callSiteId != null ? String(sf.callSiteId) : '') + '|' +
     (sf.finiteTableKey || '') + '|' +
     (sf.concreteArgsKey || '') + '|' +
-    recFrameSlotCoverageSig(sf) + '|' +
+    recFrameSlotCoverageSig(sf, ctx) + '|' +
     (sf.argFnKey || '') + '|' +
     (sf.argBoolKey || '') + '|' +
     (Array.isArray(sf.argPrimArrRoles) ? sf.argPrimArrRoles.join(',') : '') + '|' +
@@ -693,13 +711,84 @@ function recFrameBaseSig(sf) {
   return sig;
 }
 
-function recFrameSig(ctx, sf, includeRootHeap, includeRecFp) {
-  let sig = recFrameBaseSig(sf);
+const _nonFirstRhSigCache = new WeakMap();
+
+function hasNonPrimVariantForSig(v) {
+  if (!v || v.kind === D.V.BOTTOM) return false;
+  const vs = D.disjunctVariants(v);
+  for (let i = 0; i < vs.length; i++) {
+    const x = vs[i];
+    if (!x) continue;
+    if (x.kind === D.V.OBJECT || x.kind === D.V.CLOSURE || x.kind === D.V.BOUND_METHOD ||
+        x.kind === D.V.OPAQUE || x.kind === D.V.TOP) return true;
+  }
+  return false;
+}
+
+function directArgCellStructSig(sf) {
+  const heap = sf && sf.rootHeap ? D.overlayWithoutReadLog(sf.rootHeap) : null;
+  if (!heap) return '';
+  const seen = new Set();
+  const parts = [];
+  const visitVal = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return;
+    const vs = D.disjunctVariants(v);
+    for (let i = 0; i < vs.length; i++) {
+      const vv = vs[i];
+      if (!vv || vv.kind !== D.V.OBJECT || !vv.objId || seen.has(vv.objId)) continue;
+      seen.add(vv.objId);
+      const ac = D.overlayGetRaw(heap, vv.objId);
+      if (!ac) { parts.push(vv.objId + ':0'); continue; }
+      const m = ac.meta || null;
+      const flags = (m && m.opaqueSource ? 1 : 0) |
+        (m && m.computedWrite ? 2 : 0) |
+        (m && m.any ? 4 : 0);
+      if (flags !== 0) {
+        parts.push(vv.objId + ':d' + flags);
+        continue;
+      }
+      let fSig = '';
+      if (ac.fields) {
+        const fks = Object.keys(ac.fields).sort();
+        const isArr = ac.kind === 'Array' || ac.kind === 'TypedArray' || ac.kind === 'Arguments';
+        const fp = [];
+        for (let fi = 0; fi < fks.length; fi++) {
+          const fk = fks[fi];
+          if (isArr && fk === 'length') continue;
+          fp.push(fk + (hasNonPrimVariantForSig(ac.fields[fk]) ? ':1' : ':0'));
+        }
+        fSig = fp.join(',');
+      }
+      parts.push(vv.objId + ':s[' + fSig + ']');
+    }
+  };
+  if (sf.usesThis && sf.thisVal) visitVal(sf.thisVal);
+  if (Array.isArray(sf.argVals)) {
+    for (let ai = 0; ai < sf.argVals.length; ai++) visitVal(sf.argVals[ai]);
+  }
+  if (parts.length > 1) parts.sort();
+  return parts.join(';');
+}
+
+function nonFirstRootHeapSig(sf) {
+  if (!sf || !sf.rootHeap) return '';
+  const cached = _nonFirstRhSigCache.get(sf);
+  if (cached !== undefined) return cached;
+  const fTags = D.extractFrameFieldTags(sf, sf.rootHeap);
+  const sig = sortedSetSig(fTags) + '\x1d' + directArgCellStructSig(sf);
+  _nonFirstRhSigCache.set(sf, sig);
+  return sig;
+}
+
+function recFrameSig(ctx, sf, includeRootHeap, includeRecFp, nonFirstRootHeap) {
+  let sig = recFrameBaseSig(sf, ctx);
   if (includeRecFp) {
     sig += '|w=' + (sf.widenedRec ? '1' : '0') + '|rf=' + (sf.recFp || sf.argsFp || '') + '|rp=' + (sf.recParamsFp || '');
   }
   if (includeRootHeap && sf.rootHeap) {
     sig += '|rh=' + getRootHeapId(ctx, sf.rootHeap);
+  } else if (nonFirstRootHeap && sf.rootHeap) {
+    sig += '|nrh=' + nonFirstRootHeapSig(sf);
   }
   return sig;
 }
@@ -727,17 +816,21 @@ function snapshotAncestorRecCutoffs(callStack) {
   return list;
 }
 
-function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns, recFpUsedFns) {
+function buildAncFrameSigsMap(ctx, callStack, calledFns, rootHeapUsedFns, recFpUsedFns, firstAncOnlyFns) {
   const map = new Map();
   if (!callStack || callStack.length === 0 || !calledFns || calledFns.size === 0) return map;
+  const seenRhFns = new Set();
   for (let i = 0; i < callStack.length; i++) {
     const f = callStack[i];
     if (!f || !calledFns.has(f.funcId)) continue;
+    let arr = map.get(f.funcId);
+    if (firstAncOnlyFns && firstAncOnlyFns.has(f.funcId) && arr && arr.length > 0) continue;
     const incRh = !!(rootHeapUsedFns && rootHeapUsedFns.has(f.funcId));
     const incRf = !!(recFpUsedFns && recFpUsedFns.has(f.funcId));
-    let arr = map.get(f.funcId);
+    const isFirstRh = !seenRhFns.has(f.funcId) && !!f.rootHeap;
+    if (isFirstRh) seenRhFns.add(f.funcId);
     if (!arr) { arr = []; map.set(f.funcId, arr); }
-    arr.push(recFrameSig(ctx, f, incRh, incRf));
+    arr.push(recFrameSig(ctx, f, incRh && isFirstRh, incRf, incRh && !isFirstRh));
   }
   return map;
 }
@@ -1139,12 +1232,14 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
   const effMask = auxMetaMask === undefined ? D.AUX_META_ALL : auxMetaMask;
   const skipDh = !(effMask & D.AUX_META_DOM_SUBTREE);
   const skipNw = !(effMask & D.AUX_META_HAS_NON_WRITABLE);
+  const skipAny = !(effMask & D.AUX_META_ARRAY_ANY);
+  const skipLs = !(effMask & D.AUX_META_LENGTH_SHRUNK);
   for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
     const mName = D.CELL_VALUE_MAPS[mi];
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const isMeta = mName === 'meta' && (skipDh || skipNw);
+    const isMeta = mName === 'meta' && (skipDh || skipNw || skipAny || skipLs);
     const isDhKey = (k) => k === 'domSubtreeHtml' || k === 'domChildCleared' || k === 'domSubtreeChildren' ||
       k === 'domExactChildren' || k === 'domExactTag';
     if (!ma || !mb) {
@@ -1152,14 +1247,14 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
       const m = ma || mb;
       for (const k in m) {
         if (!Object.prototype.hasOwnProperty.call(m, k)) continue;
-        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable')) continue;
+        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk')) continue;
         return false;
       }
       continue;
     }
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       if (ma[k] === mb[k]) continue;
       if (valueFlowMetaSig(ma[k]) !== valueFlowMetaSig(mb[k])) return false;
@@ -1167,7 +1262,7 @@ function cellsFlowMetaEqual(ca, cb, auxMetaMask) {
     if (isMeta) {
       for (const k in mb) {
         if (!Object.prototype.hasOwnProperty.call(mb, k) || Object.prototype.hasOwnProperty.call(ma, k)) continue;
-        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable')) continue;
+        if ((skipDh && isDhKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk')) continue;
         return false;
       }
     }
@@ -1279,6 +1374,9 @@ function paramCallabilityTag(v, db) {
 // escaped objects, caller registers, or the call stack.
 function applyWrittenPatchMap(heap, patchMap, freshWriteKeys, state, ctx, calleeFnId, deadGcObjIds) {
   if (!patchMap || patchMap.size === 0) return heap;
+  if (heap && heap._readLog !== undefined) {
+    for (const k of patchMap.keys()) D.noteFieldWritePoison(heap, k, null);
+  }
   if (!freshWriteKeys || freshWriteKeys.size === 0) return D.overlayMergeMap(heap, patchMap);
   const inRec = !!(calleeFnId && state && Array.isArray(state.callStack) &&
     state.callStack.some(fr => fr && fr.funcId === calleeFnId));

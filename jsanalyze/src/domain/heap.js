@@ -1174,33 +1174,70 @@ function joinObjectCore(a, b, pathA, pathB, opts, comb, isWidening, db) {
       sameAsA = false;
     }
   }
-  if (isWidening && isArrKind && fields && fields.length &&
-      fields.length.kind === V.INTERVAL && fields.length.hi === Infinity &&
-      !(cell.meta && cell.meta.widened)) {
-    let elemJoin = (cell.meta && cell.meta.any) || null;
+  if (isArrKind && fields && fields.length &&
+      fields.length.kind === V.INTERVAL && fields.length.hi === Infinity) {
+    const alreadyWidened = !!(cell.meta && cell.meta.widened);
     const lenLo = typeof fields.length.lo === 'number' ? fields.length.lo : 0;
-    for (const fk in fields) {
-      if (fk === 'length') continue;
-      if (/^(?:0|[1-9]\d*)$/.test(fk)) {
-        const idxNum = Number(fk);
-        const aHas = !!(a.fields && hasOwnProp(a.fields, fk));
-        const bHas = !!(b.fields && hasOwnProp(b.fields, fk));
-        if (aHas && bHas && idxNum < lenLo &&
-            !(a.maybeAbsentFields && a.maybeAbsentFields.has(fk)) &&
-            !(b.maybeAbsentFields && b.maybeAbsentFields.has(fk))) {
-          continue;
+    if (isWidening && !alreadyWidened) {
+      let elemJoin = (cell.meta && cell.meta.any) || null;
+      for (const fk in fields) {
+        if (fk === 'length') continue;
+        if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+          const idxNum = Number(fk);
+          const aHas = !!(a.fields && hasOwnProp(a.fields, fk));
+          const bHas = !!(b.fields && hasOwnProp(b.fields, fk));
+          if (aHas && bHas && idxNum < lenLo &&
+              !(a.maybeAbsentFields && a.maybeAbsentFields.has(fk)) &&
+              !(b.maybeAbsentFields && b.maybeAbsentFields.has(fk))) {
+            continue;
+          }
+          const fv = fields[fk];
+          if (fv && fv.kind !== V.BOTTOM) {
+            elemJoin = elemJoin ? widen(elemJoin, fv, db) : fv;
+          }
         }
-        const fv = fields[fk];
-        if (fv && fv.kind !== V.BOTTOM) {
-          elemJoin = elemJoin ? widen(elemJoin, fv, db) : fv;
+      }
+      const nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : Object.create(null);
+      nextMeta.widened = concrete(true, 'boolean', origin);
+      if (elemJoin) nextMeta.any = elemJoin;
+      cell.meta = Object.freeze(nextMeta);
+      sameAsA = false;
+    } else if (alreadyWidened) {
+      const aNoAny = !(a.meta && a.meta.any);
+      const bNoAny = !(b.meta && b.meta.any);
+      if (aNoAny || bNoAny) {
+        const prevAny = (cell.meta && cell.meta.any) || null;
+        let elemJoin = prevAny;
+        const foldSide = (sideFields) => {
+          if (!sideFields) return;
+          for (const fk in sideFields) {
+            if (fk === 'length') continue;
+            if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+              const idxNum = Number(fk);
+              const aHas = !!(a.fields && hasOwnProp(a.fields, fk));
+              const bHas = !!(b.fields && hasOwnProp(b.fields, fk));
+              if (aHas && bHas && idxNum < lenLo &&
+                  !(a.maybeAbsentFields && a.maybeAbsentFields.has(fk)) &&
+                  !(b.maybeAbsentFields && b.maybeAbsentFields.has(fk))) {
+                continue;
+              }
+              const fv = sideFields[fk];
+              if (fv && fv.kind !== V.BOTTOM) {
+                elemJoin = elemJoin ? comb(elemJoin, fv, db) : fv;
+              }
+            }
+          }
+        };
+        if (aNoAny) foldSide(a.fields);
+        if (bNoAny) foldSide(b.fields);
+        if (elemJoin && elemJoin !== prevAny) {
+          const nextMeta = Object.assign(Object.create(null), cell.meta);
+          nextMeta.any = elemJoin;
+          cell.meta = Object.freeze(nextMeta);
+          sameAsA = false;
         }
       }
     }
-    const nextMeta = cell.meta ? Object.assign(Object.create(null), cell.meta) : Object.create(null);
-    nextMeta.widened = concrete(true, 'boolean', origin);
-    if (elemJoin) nextMeta.any = elemJoin;
-    cell.meta = Object.freeze(nextMeta);
-    sameAsA = false;
   }
   if (!a.protoUnknown && !b.protoUnknown && !a.protos && !b.protos &&
       a.proto === b.proto && !!a.nullProto === !!b.nullProto) {
@@ -1742,12 +1779,17 @@ function objectCellLeqCore(ca, cb, db, ignoreAssumptions) {
 // Strict equivalence of two abstract values for variant merging: requires
 // both lattice equality AND identical symbolic formula so merging two
 // variants never drops a distinct SMT expression.
+function _isRedundantConstFormula(v, f) {
+  return !!(f && v && v.kind === V.CONCRETE && !formulaHasSym(f));
+}
+
 function valueEquivalentForMerge(a, b) {
   if (a === b) return true;
+  if (!a || !b) return (!a || a.kind === V.BOTTOM) && (!b || b.kind === V.BOTTOM);
+  if (a.kind !== b.kind && a.kind !== V.DISJUNCT && b.kind !== V.DISJUNCT) return false;
   if (!equals(a, b)) return false;
-  const redundantConstF = (v, f) => !!(f && v && v.kind === V.CONCRETE && !formulaHasSym(f));
-  const fa = (a && a.formula && !redundantConstF(a, a.formula)) ? a.formula : null;
-  const fb = (b && b.formula && !redundantConstF(b, b.formula)) ? b.formula : null;
+  const fa = (a.formula && !_isRedundantConstFormula(a, a.formula)) ? a.formula : null;
+  const fb = (b.formula && !_isRedundantConstFormula(b, b.formula)) ? b.formula : null;
   if (fa !== fb) {
     if (!fa || !fb) return false;
     if (!!fa.witnessOnly !== !!fb.witnessOnly) return false;
@@ -1795,7 +1837,9 @@ function valueMapEquivalentForMerge(ma, mb, checkAssumptions) {
 const AUX_META_DOM_SUBTREE = 1;
 const AUX_META_HAS_NON_WRITABLE = 2;
 const AUX_META_IS_SUMMARY = 4;
-const AUX_META_ALL = 7;
+const AUX_META_ARRAY_ANY = 8;
+const AUX_META_LENGTH_SHRUNK = 16;
+const AUX_META_ALL = 31;
 
 const _cellCacheFpMemos = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
 const _cellStructCacheFpMemos = Array.from({ length: AUX_META_ALL + 1 }, () => new WeakMap());
@@ -1961,15 +2005,19 @@ function cellCacheFingerprint(c, auxMetaMask) {
   let skipSummary = false;
   let skipDh = false;
   let skipNw = false;
+  let skipAny = false;
+  let skipLs = false;
   if (effMask !== AUX_META_ALL) {
     skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
     if (c.meta) {
       skipDh = !(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta);
       skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable');
+      skipAny = !(effMask & AUX_META_ARRAY_ANY) && Object.prototype.hasOwnProperty.call(c.meta, 'any');
+      skipLs = !(effMask & AUX_META_LENGTH_SHRUNK) && Object.prototype.hasOwnProperty.call(c.meta, 'lengthShrunk');
     }
   }
-  const metaSkip = skipDh || skipNw;
-  const memo = _cellCacheFpMemos[(skipDh ? AUX_META_DOM_SUBTREE : 0) | (skipNw ? AUX_META_HAS_NON_WRITABLE : 0) | (skipSummary ? AUX_META_IS_SUMMARY : 0)];
+  const metaSkip = skipDh || skipNw || skipAny || skipLs;
+  const memo = _cellCacheFpMemos[(skipDh ? AUX_META_DOM_SUBTREE : 0) | (skipNw ? AUX_META_HAS_NON_WRITABLE : 0) | (skipSummary ? AUX_META_IS_SUMMARY : 0) | (skipAny ? AUX_META_ARRAY_ANY : 0) | (skipLs ? AUX_META_LENGTH_SHRUNK : 0)];
   const hit = memo.get(c);
   if (hit !== undefined) return hit;
   const ps = cellProtos(c);
@@ -2042,12 +2090,14 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
   if (cellCacheFingerprint(ca, effMask) !== cellCacheFingerprint(cb, effMask)) return false;
   const skipDh = !(effMask & AUX_META_DOM_SUBTREE);
   const skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE);
+  const skipAny = !(effMask & AUX_META_ARRAY_ANY);
+  const skipLs = !(effMask & AUX_META_LENGTH_SHRUNK);
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const isMeta = mName === 'meta' && (skipDh || skipNw);
+    const isMeta = mName === 'meta' && (skipDh || skipNw || skipAny || skipLs);
     const ha = isMeta ? metaMapHashFiltered(ma, effMask) : valueMapHash(ma);
     const hb = isMeta ? metaMapHashFiltered(mb, effMask) : valueMapHash(mb);
     const caCount = ha ? ha.count : 0;
@@ -2057,7 +2107,7 @@ function cellsEquivalentForCache(ca, cb, auxMetaMask) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];
@@ -2116,6 +2166,18 @@ function metaMapHashFiltered(m, auxMetaMask) {
     h2 = (h2 - mapEntryHash2('hasNonWritable', m.hasNonWritable)) >>> 0;
     changed = true;
   }
+  if (!(auxMetaMask & AUX_META_ARRAY_ANY) && Object.prototype.hasOwnProperty.call(m, 'any')) {
+    count--;
+    h1 = (h1 - mapEntryHash1('any', m.any)) >>> 0;
+    h2 = (h2 - mapEntryHash2('any', m.any)) >>> 0;
+    changed = true;
+  }
+  if (!(auxMetaMask & AUX_META_LENGTH_SHRUNK) && Object.prototype.hasOwnProperty.call(m, 'lengthShrunk')) {
+    count--;
+    h1 = (h1 - mapEntryHash1('lengthShrunk', m.lengthShrunk)) >>> 0;
+    h2 = (h2 - mapEntryHash2('lengthShrunk', m.lengthShrunk)) >>> 0;
+    changed = true;
+  }
   return changed ? { count, h1, h2 } : base;
 }
 
@@ -2125,15 +2187,25 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
   let skipSummary = false;
   let skipDh = false;
   let skipNw = false;
+  const skipAnyFlag = !(effMask & AUX_META_ARRAY_ANY);
+  const skipNwFlag = !(effMask & AUX_META_HAS_NON_WRITABLE);
+  let skipAny = false;
+  let skipLs = false;
+  const hasSetNw = !!(c.nonWritable && c.nonWritable.size > 0);
   if (effMask !== AUX_META_ALL) {
     skipSummary = !(effMask & AUX_META_IS_SUMMARY) && !!c.isSummary;
     if (c.meta) {
       skipDh = !(effMask & AUX_META_DOM_SUBTREE) && hasAnyDomSubtreeAuxMeta(c.meta);
-      skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE) && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable');
+      skipNw = skipNwFlag && Object.prototype.hasOwnProperty.call(c.meta, 'hasNonWritable');
+      skipAny = skipAnyFlag && Object.prototype.hasOwnProperty.call(c.meta, 'any');
+      skipLs = !(effMask & AUX_META_LENGTH_SHRUNK) && Object.prototype.hasOwnProperty.call(c.meta, 'lengthShrunk');
+    }
+    if (!skipNw && skipNwFlag && hasSetNw) {
+      skipNw = true;
     }
   }
-  const metaSkip = skipDh || skipNw;
-  const memo = _cellStructCacheFpMemos[(skipDh ? AUX_META_DOM_SUBTREE : 0) | (skipNw ? AUX_META_HAS_NON_WRITABLE : 0) | (skipSummary ? AUX_META_IS_SUMMARY : 0)];
+  const metaSkip = skipDh || skipNw || skipAny || skipLs;
+  const memo = _cellStructCacheFpMemos[(skipDh ? AUX_META_DOM_SUBTREE : 0) | (skipNw ? AUX_META_HAS_NON_WRITABLE : 0) | (skipSummary ? AUX_META_IS_SUMMARY : 0) | (skipAny ? AUX_META_ARRAY_ANY : 0) | (skipLs ? AUX_META_LENGTH_SHRUNK : 0)];
   const hit = memo.get(c);
   if (hit !== undefined) return hit;
   const ps = cellProtos(c);
@@ -2159,6 +2231,7 @@ function cellStructCacheFingerprint(c, auxMetaMask) {
     protoTag,
     setCacheTag(c.maybeAbsentEntries),
     setCacheTag(c.nonEnumSymbols),
+    (!skipNw && hasSetNw) ? setCacheTag(c.nonWritable) : '',
   ];
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
@@ -2195,16 +2268,19 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
   if (!cellProtosEqual(ca, cb)) return false;
   if (!setsEqualForCache(ca.maybeAbsentEntries, cb.maybeAbsentEntries)) return false;
   if (!setsEqualForCache(ca.nonEnumSymbols, cb.nonEnumSymbols)) return false;
-  if (cellStructCacheFingerprint(ca, effMask) !== cellStructCacheFingerprint(cb, effMask)) return false;
+  const skipAny = !(effMask & AUX_META_ARRAY_ANY);
   const skipDh = !(effMask & AUX_META_DOM_SUBTREE);
   const skipNw = !(effMask & AUX_META_HAS_NON_WRITABLE);
+  const skipLs = !(effMask & AUX_META_LENGTH_SHRUNK);
+  if (!skipNw && !setsEqualForCache(ca.nonWritable, cb.nonWritable)) return false;
+  if (cellStructCacheFingerprint(ca, effMask) !== cellStructCacheFingerprint(cb, effMask)) return false;
   for (let mi = 0; mi < CELL_VALUE_MAPS.length; mi++) {
     const mName = CELL_VALUE_MAPS[mi];
     if (mName === 'fields') continue;
     const ma = ca[mName];
     const mb = cb[mName];
     if (ma === mb) continue;
-    const isMeta = mName === 'meta' && (skipDh || skipNw);
+    const isMeta = mName === 'meta' && (skipDh || skipNw || skipAny || skipLs);
     const ha = isMeta ? metaMapHashFiltered(ma, effMask) : valueMapHash(ma);
     const hb = isMeta ? metaMapHashFiltered(mb, effMask) : valueMapHash(mb);
     const caCount = ha ? ha.count : 0;
@@ -2214,7 +2290,7 @@ function cellStructEquivForFieldCache(ca, cb, auxMetaMask) {
     if (ha.h1 !== hb.h1 || ha.h2 !== hb.h2) return false;
     for (const k in ma) {
       if (!Object.prototype.hasOwnProperty.call(ma, k)) continue;
-      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable'))) continue;
+      if (isMeta && ((skipDh && isDomSubtreeAuxMetaKey(k)) || (skipNw && k === 'hasNonWritable') || (skipAny && k === 'any') || (skipLs && k === 'lengthShrunk'))) continue;
       if (!Object.prototype.hasOwnProperty.call(mb, k)) return false;
       const va = ma[k];
       const vb = mb[k];
@@ -2515,9 +2591,179 @@ function applyUwDeltaToCell(curCell, delta, typeDB) {
   return Object.freeze(base);
 }
 
+function isPlainWidenedArrayCellForPushDelta(c) {
+  if (!c || c.kind !== 'Array' || (c.typeName !== 'Array' && c.typeName !== null)) return false;
+  if (c.getters || c.setters || c.symbols || c.symbolGetters || c.symbolSetters ||
+      c.entries || (c.maybeAbsentFields && c.maybeAbsentFields.has('length')) ||
+      c.maybeAbsentEntries || c.absentOwn ||
+      c.nonEnum || c.nonEnumSymbols || c.nonWritable || c.nonConfig ||
+      c.protoUnknown || c.copiedFrom || c.cwCopiedFrom ||
+      c.denseBounded) {
+    return false;
+  }
+  const m = c.meta;
+  if (!m || !m.widened || m.widened.kind !== V.CONCRETE || m.widened.value !== true) return false;
+  for (const mk in m) {
+    if (!Object.prototype.hasOwnProperty.call(m, mk)) continue;
+    if (mk !== 'any' && mk !== 'widened' && mk !== 'lengthShrunk') return false;
+  }
+  const f = c.fields;
+  if (!f || !f.length) return false;
+  return true;
+}
+
+function buildArrPushDelta(preCell, postCell, pushInfo, typeDB) {
+  if (!pushInfo || !pushInfo.pushedVal) return null;
+  if (!isPlainWidenedArrayCellForPushDelta(preCell) || !isPlainWidenedArrayCellForPushDelta(postCell)) {
+    return null;
+  }
+  if (preCell.builtinBase !== postCell.builtinBase ||
+      !!preCell.isSummary !== !!postCell.isSummary ||
+      !!preCell.denseUpToLength !== !!postCell.denseUpToLength ||
+      !setsEqualForCache(preCell.maybeAbsentFields, postCell.maybeAbsentFields) ||
+      !classChainsEqual(preCell.classChain, postCell.classChain) ||
+      !cellProtosEqual(preCell, postCell)) {
+    return null;
+  }
+  const preLs = preCell.meta.lengthShrunk;
+  const postLs = postCell.meta.lengthShrunk;
+  if (preLs !== postLs &&
+      (preLs ? valueFingerprint(preLs, true) : '\x00') !== (postLs ? valueFingerprint(postLs, true) : '\x00')) {
+    return null;
+  }
+  const oldLo = pushInfo.oldLo;
+  const pushedVal = pushInfo.pushedVal;
+  const preAny = preCell.meta.any || null;
+  const postAny = postCell.meta.any || null;
+  const expectAny = preAny ? (preAny === pushedVal ? preAny : join(preAny, pushedVal, typeDB)) : pushedVal;
+  if (!postAny || (postAny !== expectAny && valueFingerprint(postAny, true) !== valueFingerprint(expectAny, true))) {
+    return null;
+  }
+  const preF = preCell.fields;
+  const postF = postCell.fields;
+  for (const fk in preF) {
+    if (!Object.prototype.hasOwnProperty.call(preF, fk)) continue;
+    if (fk === 'length') continue;
+    if (!Object.prototype.hasOwnProperty.call(postF, fk)) return null;
+    if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+      const idx = Number(fk);
+      if (idx >= oldLo && idx < 0xffffffff) {
+        const expV = preF[fk] === pushedVal ? preF[fk] : join(preF[fk], pushedVal, typeDB);
+        const gotV = postF[fk];
+        if (gotV !== expV && valueFingerprint(gotV, true) !== valueFingerprint(expV, true)) return null;
+        continue;
+      }
+    }
+    if (postF[fk] !== preF[fk]) return null;
+  }
+  for (const fk in postF) {
+    if (!Object.prototype.hasOwnProperty.call(postF, fk)) continue;
+    if (fk === 'length' || Object.prototype.hasOwnProperty.call(preF, fk)) continue;
+    if (fk === '0' && oldLo === 0) {
+      const gotV = postF['0'];
+      if (gotV !== pushedVal && valueFingerprint(gotV, true) !== valueFingerprint(pushedVal, true)) return null;
+      continue;
+    }
+    return null;
+  }
+  return Object.freeze({
+    isArrPushDelta: true,
+    oldLo,
+    postTypeName: postCell.typeName,
+    entries: Object.freeze([
+      Object.freeze({ key: 'any', hasVal: true, val: pushedVal }),
+      Object.freeze({ key: 'length', hasVal: true, val: postF.length }),
+    ]),
+    keys: Object.freeze(['length']),
+  });
+}
+
+function applyArrPushDeltaToCell(curCell, delta, typeDB, isThrown) {
+  if (!curCell || !delta || !delta.entries || delta.entries.length < 2) return curCell;
+  const pushedVal = delta.entries[0].val;
+  const postLen = delta.entries[1].val;
+  const oldLo = delta.oldLo;
+  const curF = curCell.fields || null;
+  const curM = curCell.meta || null;
+  let nextFields = null;
+  const ensureFields = () => {
+    if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
+    return nextFields;
+  };
+  if (curF) {
+    for (const fk in curF) {
+      if (!Object.prototype.hasOwnProperty.call(curF, fk) || fk === 'length') continue;
+      if (/^(?:0|[1-9]\d*)$/.test(fk)) {
+        const idx = Number(fk);
+        if (idx >= oldLo && idx < 0xffffffff) {
+          const curV = curF[fk];
+          const jv = curV === pushedVal ? curV : join(curV, pushedVal, typeDB);
+          if (jv !== curV) ensureFields()[fk] = jv;
+        }
+      }
+    }
+  }
+  if (oldLo === 0 && !(curF && Object.prototype.hasOwnProperty.call(curF, '0'))) {
+    ensureFields()['0'] = pushedVal;
+  }
+  const curLen = curF && curF.length;
+  const nextLen = isThrown
+    ? (curLen ? (curLen === postLen ? curLen : join(curLen, postLen, typeDB)) : postLen)
+    : postLen;
+  if (nextLen !== curLen) {
+    ensureFields().length = nextLen;
+  }
+  let nextMeta = null;
+  const curAny = curM && curM.any;
+  const nextAny = curAny ? (curAny === pushedVal ? curAny : join(curAny, pushedVal, typeDB)) : pushedVal;
+  if (nextAny !== curAny) {
+    nextMeta = Object.assign(Object.create(null), curM);
+    nextMeta.any = nextAny;
+  }
+  const typeChanged = !isThrown && delta.postTypeName !== undefined && curCell.typeName !== delta.postTypeName;
+  if (!nextFields && !nextMeta && !typeChanged) return curCell;
+  const out = Object.assign({}, curCell);
+  if (typeChanged) out.typeName = delta.postTypeName;
+  if (nextFields) {
+    out.fields = Object.freeze(nextFields);
+    if (out.copiedFrom) {
+      delete out.copiedFrom;
+      out.copiedFromBroken = true;
+    }
+  }
+  if (nextMeta) out.meta = Object.freeze(nextMeta);
+  return Object.freeze(out);
+}
+
+function buildRecencyJoinDelta(preCell, postCell, recInfo, typeDB) {
+  if (!preCell || !postCell || !recInfo) return null;
+  let summaryCell = recInfo.byPostCell ? recInfo.byPostCell.get(postCell) : undefined;
+  if (!summaryCell && recInfo.exitSummaryCell) {
+    summaryCell = recInfo.exitSummaryCell;
+  }
+  if (!summaryCell) return null;
+  const expected = joinObject(preCell, summaryCell, null, null, { typeDB }, join);
+  if (expected !== postCell && !cellsEquivalentForCache(expected, postCell)) {
+    return null;
+  }
+  return Object.freeze({
+    isRecencyJoinDelta: true,
+    summaryCell,
+    entries: Object.freeze([]),
+    keys: Object.freeze([]),
+  });
+}
+
 function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
-  if (!delta || !delta.entries || delta.entries.length === 0) return curCell;
+  if (!delta) return curCell;
+  if (delta.isRecencyJoinDelta && delta.summaryCell) {
+    return curCell
+      ? joinObject(curCell, delta.summaryCell, null, null, { typeDB }, join)
+      : delta.summaryCell;
+  }
+  if (!delta.entries || delta.entries.length === 0) return curCell;
   if (delta.isUwDelta) return applyUwDeltaToCell(curCell, delta, typeDB);
+  if (delta.isArrPushDelta) return applyArrPushDeltaToCell(curCell, delta, typeDB, false);
   if (!curCell) return curCell;
   let nextFields = null;
   let nextMa = null;
@@ -2529,6 +2775,26 @@ function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
     const e = delta.entries[i];
     const k = e.key;
     const hadCur = !!(curF && Object.prototype.hasOwnProperty.call(curF, k));
+    if (e.isJoinWrite) {
+      const nextV = hadCur ? join(curF[k], e.val, typeDB) : e.val;
+      if (!hadCur || nextV !== curF[k]) {
+        if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
+        nextFields[k] = nextV;
+      }
+      if (!hadCur) {
+        const curM = !!(curMa && curMa.has(k));
+        if (!curM) {
+          if (!nextMa) nextMa = new Set(curMa || []);
+          nextMa.add(k);
+        }
+        const curA = !!(curAo && curAo.has(k));
+        if (curA) {
+          if (!nextAo) nextAo = new Set(curAo || []);
+          nextAo.delete(k);
+        }
+      }
+      continue;
+    }
     if (e.hasVal) {
       if (!hadCur || curF[k] !== e.val) {
         if (!nextFields) nextFields = Object.assign(Object.create(null), curF);
@@ -2573,11 +2839,24 @@ function applyCellFieldDeltaPatch(curCell, delta, typeDB) {
 }
 
 function applyThrownFieldDeltaPatch(curCell, delta, typeDB) {
-  if (!delta || !delta.entries || delta.entries.length === 0) {
+  if (!delta) {
+    return { cell: curCell, weakened: false };
+  }
+  if (delta.isRecencyJoinDelta && delta.summaryCell) {
+    const nextCell = curCell
+      ? joinObject(curCell, delta.summaryCell, null, null, { typeDB }, join)
+      : delta.summaryCell;
+    return { cell: nextCell, weakened: nextCell !== curCell };
+  }
+  if (!delta.entries || delta.entries.length === 0) {
     return { cell: curCell, weakened: false };
   }
   if (delta.isUwDelta) {
     const nextCell = applyUwDeltaToCell(curCell, delta, typeDB);
+    return { cell: nextCell, weakened: nextCell !== curCell };
+  }
+  if (delta.isArrPushDelta) {
+    const nextCell = applyArrPushDeltaToCell(curCell, delta, typeDB, true);
     return { cell: nextCell, weakened: nextCell !== curCell };
   }
   if (!curCell) {
@@ -2662,6 +2941,8 @@ module.exports = {
   cellsFieldsEquivForCache,
   buildCellFieldDeltaPatch,
   buildUwWriteDelta,
+  buildArrPushDelta,
+  buildRecencyJoinDelta,
   applyCellFieldDeltaPatch,
   applyThrownFieldDeltaPatch,
 };

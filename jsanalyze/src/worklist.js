@@ -3001,6 +3001,7 @@ class WorklistSession {
         ctx.step.inLoopBlock = allLoopBlocks.has(blockId);
         ctx.step.stateAssumptionIds = state.assumptionIds || [];
         ctx.frame.activeForInKey = activeForInKey;
+        ctx.frame.blockStrongOverwritten = null;
 
         bKey = makeKey(blockId, variantIdx);
         let curBlkLive = 0;
@@ -3095,6 +3096,14 @@ class WorklistSession {
               mutCountBefore = ctx.epochs.mutCount || 0;
               dropRefinements = false;
               op = instr.op;
+              if (ctx.frame.blockStrongOverwritten &&
+                  (activeStates !== null ||
+                   (op !== OP.GET_PROP && op !== OP.SET_PROP && op !== OP.GET_INDEX &&
+                    op !== OP.CONST && op !== OP.UN_OP && op !== OP.BIN_OP &&
+                    op !== OP.GET_THIS && op !== OP.GET_GLOBAL && op !== OP.ALLOC &&
+                    op !== OP.FUNC && op !== OP.CALL))) {
+                ctx.frame.blockStrongOverwritten = null;
+              }
               if (op === OP.CALL || op === OP.NEW) {
                 const calleeVal = D.getReg(curState, op === OP.CALL ? instr.callee : instr.ctor);
                 const opaqueCallee = !calleeVal || calleeVal.kind === D.V.TOP ||
@@ -3394,6 +3403,11 @@ class WorklistSession {
             ctx.step.preservedOpaqueDynKey = null;
             const splits = ctx.step.callSplitStates;
             ctx.step.callSplitStates = null;
+            if (ctx.frame.blockStrongOverwritten &&
+                (op === OP.CALL || op === OP.NEW || (ctx.epochs.userInvoke || 0) !== userInvokeBefore ||
+                 (splits && splits.length >= 2) || activeStates !== null)) {
+              ctx.frame.blockStrongOverwritten = null;
+            }
             if (ctx.taintEnabled !== false) {
               if (splits && splits.length >= 2) {
                 for (let si = 0; si < splits.length; si++) {

@@ -219,7 +219,21 @@ function tryStoreAlphaSummary(ctx, calleeFn, cacheEntry, ac, allowPure, allowFp,
     if (!fPatch) return 0;
     let status = 0;
     for (const delta of fPatch.values()) {
-      if (!delta || !delta.entries) continue;
+      if (!delta) continue;
+      if (delta.isRecencyJoinDelta && delta.summaryCell) {
+        const cell = delta.summaryCell;
+        for (let mi = 0; mi < D.CELL_VALUE_MAPS.length; mi++) {
+          const m = cell[D.CELL_VALUE_MAPS[mi]];
+          if (!m) continue;
+          for (const fk in m) {
+            const cs = classifyValAlpha(m[fk]);
+            if (cs === -1) return -1;
+            if (cs === 1) status = 1;
+          }
+        }
+        continue;
+      }
+      if (!delta.entries) continue;
       for (let ei = 0; ei < delta.entries.length; ei++) {
         const ent = delta.entries[ei];
         if (ent.hasVal) {

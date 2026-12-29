@@ -389,7 +389,7 @@ function createProps(deps) {
       return false;
     }
     const shrunk = !!D.cellMeta(cell, 'lengthShrunk');
-    if (heap) D.noteAuxMetaRead(heap, objId, D.AUX_META_IS_SUMMARY);
+    if (heap) D.noteAuxMetaRead(heap, objId, D.AUX_META_IS_SUMMARY | D.AUX_META_LENGTH_SHRUNK);
     if (!cell.isSummary) {
       for (const rawTok of keyVal.inBoundsOf) {
         if (stripValidInBoundsShrinkEpoch(ctx, rawTok, shrunk) === objId) return true;

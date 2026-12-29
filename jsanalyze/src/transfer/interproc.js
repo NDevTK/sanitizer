@@ -295,9 +295,12 @@ function createInterproc(deps) {
       addFnCtrlTaint(ctx, calleeFn.id, ctx.step.activeCtrlTaintLabels);
     }
     const parentCalledFns = ctx.frame.calleeCalledFns || null;
+    const parentCalledMemberKeys = ctx.frame.calleeCalledMemberKeys || null;
+    const parentCalledUnknownMemberFns = ctx.frame.calleeCalledUnknownMemberFns || null;
     const parentRootHeapUsedFns = ctx.frame.ancRootHeapUsedFns || null;
     const parentRecFpUsedFns = ctx.frame.ancRecFpUsedFns || null;
     const parentNonCutoffStructFps = ctx.frame.ancNonCutoffStructFps || null;
+    const parentExtraAncNeededFns = ctx.frame.ancExtraAncNeededFns || null;
     if (parentCalledFns) parentCalledFns.add(calleeFn.id);
     let calleeInit = D.createStateSharingHeap(state);
     // Interprocedural path-sensitivity (Phase D / Wave 11):
@@ -498,11 +501,12 @@ function createInterproc(deps) {
       }
       return D.widen(pa, ca, ctx.typeDB);
     };
+    let didWidenAny = false;
+    let didWidenNonOpaque = false;
     if (prevRecFrame && prevRecFrame.argVals) {
       const prevArgs = prevRecFrame.argVals;
       const maxLen = Math.max(prevArgs.length, effectiveArgs ? effectiveArgs.length : 0);
       const widenedArgs = [];
-      let didWidenAny = false;
       for (let ai = 0; ai < maxLen; ai++) {
         const pa = prevArgs[ai] || D.concrete(undefined, undefined, loc);
         const ca = (effectiveArgs && effectiveArgs[ai]) || D.concrete(undefined, undefined, loc);
@@ -516,8 +520,14 @@ function createInterproc(deps) {
         // loaders or static dispatch tables).
         if (isScalarWideningCandidate(pa) && isScalarWideningCandidate(ca) && !D.equals(pa, ca) &&
             !isFiniteTableDispatchKey(calleeFn, calleeInit, state, ai, ca, parentRootHeapUsedFns)) {
-          widenedArgs.push(widenScalarPair(pa, ca));
+          const wv = widenScalarPair(pa, ca);
+          widenedArgs.push(wv);
           didWidenAny = true;
+          const wvMadeOpaque = !!(wv && (wv.kind === D.V.OPAQUE || wv.kind === D.V.TOP));
+          if (ca.kind !== D.V.OPAQUE && ca.kind !== D.V.TOP &&
+              !(ca.kind === D.V.CONCRETE && ca.value === undefined && !wvMadeOpaque)) {
+            didWidenNonOpaque = true;
+          }
         } else {
           widenedArgs.push(ca);
         }
@@ -721,6 +731,7 @@ function createInterproc(deps) {
       ({ activeForInKey, argObjIds, cutoffRecRoot, enclosingSccHead, existingRecRoot, recFp, recFpParts, recMemberKey, recursionFrame } = buildRecursionFrame({
         buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, prevRecFrame, state, staticUsedParams, thisValue,
       }));
+      if (parentCalledMemberKeys && recMemberKey) parentCalledMemberKeys.add(recMemberKey);
       // Exact OO dual of `capScalarMap`: on a recursive method call (`prevRecFrame`)
       // where receiver `this` did not satisfy well-founded decreasing or finite-table
       // progress, widen non-subsumed scalar fields on `this` into finite lattice
@@ -760,8 +771,8 @@ function createInterproc(deps) {
         }
       }
       if (isRecursive) {
-        csFlags = (parentRootHeapUsedFns || parentRecFpUsedFns || parentNonCutoffStructFps || (ctx && ctx.profiler))
-          ? { usedRootHeap: false, usedRecFp: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
+        csFlags = (parentRootHeapUsedFns || parentRecFpUsedFns || parentNonCutoffStructFps || parentExtraAncNeededFns || (ctx && ctx.profiler))
+          ? { usedRootHeap: false, usedRecFp: false, usedNonMonotoneFieldTag: false, nonCutoffStructFull: null, nonCutoffStructNoCaps: null, recordReason: !!(ctx && ctx.profiler), nonCutoffReason: null }
           : null;
         isStackCutoff = D.callStackContains(state, recursionFrame, csFlags);
         if (csFlags && csFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
@@ -771,6 +782,81 @@ function createInterproc(deps) {
           if (!ncSet) { ncSet = new Set(); parentNonCutoffStructFps.set(calleeFn.id, ncSet); }
           ncSet.add('f:' + csFlags.nonCutoffStructFull);
           if (csFlags.nonCutoffStructNoCaps != null) ncSet.add('p:' + csFlags.nonCutoffStructNoCaps);
+        }
+        if (parentExtraAncNeededFns) {
+          if (!isStackCutoff) {
+            parentExtraAncNeededFns.add(calleeFn.id);
+          } else {
+            let firstAnc = null;
+            let sameFnCount = 0;
+            if (state && state.callStack) {
+              for (let si = 0; si < state.callStack.length; si++) {
+                const sf = state.callStack[si];
+                if (!sf || sf.funcId !== calleeFn.id) continue;
+                if (recursionFrame.isConstruct && !sf.isConstruct) continue;
+                if (!firstAnc) firstAnc = sf;
+                sameFnCount++;
+              }
+            }
+            let checkScalars = recursionFrame.argScalars;
+            let checkFrame = recursionFrame;
+            if (didWidenAny && !didWidenNonOpaque && sameFnCount > 1) {
+              const uwScalars = new Set();
+              const addUwScalars = (v) => {
+                if (!v || v.kind === D.V.BOTTOM) return;
+                const vs = D.disjunctVariants(v);
+                for (let vi = 0; vi < vs.length; vi++) {
+                  const u = vs[vi];
+                  if (u && u.kind === D.V.CONCRETE &&
+                      (typeof u.value === 'string' || typeof u.value === 'number' || typeof u.value === 'boolean')) {
+                    uwScalars.add(typeof u.value + ':' + String(u.value));
+                  }
+                }
+              };
+              if (recursionFrame.usesThis && thisValue) addUwScalars(thisValue);
+              if (effectiveArgs) {
+                for (let ai = 0; ai < effectiveArgs.length; ai++) {
+                  if (!isArgDeadForRec(ai)) addUwScalars(effectiveArgs[ai]);
+                }
+              }
+              checkScalars = uwScalars;
+              checkFrame = Object.assign({}, recursionFrame, {
+                argScalars: uwScalars,
+                argVals: effectiveArgs ? effectiveArgs.slice() : [],
+              });
+            }
+            let hasStrScalar = false;
+            if (checkScalars && checkScalars.size > 0) {
+              for (const s of checkScalars) {
+                if (s.startsWith('string:')) { hasStrScalar = true; break; }
+              }
+            }
+            const hasSplitArg0Cand = !!(
+              effArgsForCall && effArgsForCall.length === 1 &&
+              effArgsForCall[0] && effArgsForCall[0].kind === D.V.DISJUNCT &&
+              Array.isArray(effArgsForCall[0].variants) && effArgsForCall[0].variants.length >= 2
+            );
+            let firstOk = !!(
+              firstAnc &&
+              existingRecRoot === firstAnc &&
+              !didWidenNonOpaque &&
+              !(csFlags && csFlags.usedNonMonotoneFieldTag) &&
+              !(csFlags && csFlags.usedRecFp) &&
+              !recursionFrame.multiAncSensitive &&
+              !(recursionFrame.argPrimArrRoles && recursionFrame.argPrimArrRoles.indexOf(2) !== -1) &&
+              (!recursionFrame.argObjIds || recursionFrame.argObjIds.size === 0 || (firstAnc.hasOpaqueArg && recursionFrame.hasOpaqueArg)) &&
+              !hasStrScalar &&
+              !hasSplitArg0Cand
+            );
+            if (firstOk && sameFnCount > 1) {
+              const fFlags = { usedRootHeap: false, usedRecFp: false, usedNonMonotoneFieldTag: false };
+              const cutByFirst = D.callStackContains({ callStack: [firstAnc], heap: state.heap }, checkFrame, fFlags);
+              if (fFlags.usedRootHeap && parentRootHeapUsedFns) parentRootHeapUsedFns.add(calleeFn.id);
+              if (fFlags.usedRecFp && parentRecFpUsedFns) parentRecFpUsedFns.add(calleeFn.id);
+              if (!cutByFirst || fFlags.usedNonMonotoneFieldTag || fFlags.usedRecFp) firstOk = false;
+            }
+            if (!firstOk) parentExtraAncNeededFns.add(calleeFn.id);
+          }
         }
       }
     } else {
@@ -822,7 +908,7 @@ function createInterproc(deps) {
             ctx, state: baseSt, calleeFn, calleeVariant, thisValue,
             effArgsForCall: [objPart], loc,
             argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
-            collectReachableHeapTaint, markMayThrow,
+            collectReachableHeapTaint, markMayThrow, parentExtraAncNeededFns,
           });
           const preNonObjSt = arg0Reg != null ? D.refineReg(baseSt, arg0Reg, nonObjPart) : baseSt;
           const subOpts = callOpts ? Object.assign({}, callOpts, { _splitRecCutoff: true }) : { _splitRecCutoff: true };
@@ -900,9 +986,10 @@ function createInterproc(deps) {
         }
       }
       return handleRecursionCutoff({
-        ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
+        ctx, state, calleeFn, calleeVariant, thisValue,
+        effArgsForCall: didWidenAny ? effectiveArgs : effArgsForCall, loc,
         argObjIds, existingRecRoot: cutoffRecRoot || existingRecRoot, enclosingSccHead, recMemberKey,
-        collectReachableHeapTaint, markMayThrow,
+        collectReachableHeapTaint, markMayThrow, parentExtraAncNeededFns,
       });
     }
     effectiveArgs = effArgsForCall;
@@ -924,8 +1011,11 @@ function createInterproc(deps) {
       ...summaryMeta,
       activeForInKey, allocChildSym, calleeFn, callerShadowsLiveSlot, ctx,
       enclosingSccHead, existingRecRoot, instr, isObjIdDeadGarbage, isRecursive,
-      loc, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, state,
+      loc, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, parentScopeFromSym, recMemberKey, state,
     });
+    if (cacheHit && !recMemberKey && parentCalledUnknownMemberFns) {
+      parentCalledUnknownMemberFns.add(calleeFn.id);
+    }
 
     if ((!calleeFn.params || calleeFn.params.length === 0) &&
         (!effectiveArgs || effectiveArgs.length === 0)) {
@@ -953,6 +1043,7 @@ function createInterproc(deps) {
         ({ enclosingSccHead, existingRecRoot, recMemberKey, recursionFrame } = buildRecursionFrame({
           buildArgsFingerprintParts, calleeFn, calleeInit, calleeVariant, capScalarMap, closureCaptures, collectReachableHeapTaint, ctx, effArgsForCall, finiteTableKey, hasFreshCapScalar, instr, isArgDeadForRec, isRecursive, parentRootHeapUsedFns, precomputedForInKey: activeForInKey, precomputedRecFpParts: recFpParts, prevRecFrame, state, staticUsedParams, thisValue,
         }));
+        if (parentCalledMemberKeys && recMemberKey) parentCalledMemberKeys.add(recMemberKey);
       }
       calleeInit = D.pushCallStack(calleeInit, recursionFrame);
       calleeEnvCellId = currentEnvCellId(calleeInit, calleeFn.id);
@@ -995,7 +1086,7 @@ function createInterproc(deps) {
       };
       const walkOut = runCalleeWalkAndFixpoint({
         ...summaryMeta,
-        activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
+        activeForInKey, buildMergedLiveSlots, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeShrunkArrLength, calleeStackAllocObjIds, callerPath, callerShadowsLiveSlot, callerWantsExitSplits, closureCaptures, ctx, discardReturn, effectiveArgs, enclosingSccHead, entryCanonToVid, existingRecRoot, genYieldBag, getAnalyseFunction, getCapturedSlotKeySet, hasDiscriminatedExitSplits, hasParamCallabilitySplit, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, origCallerEffectiveArgs, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentRecFpUsedFns, parentRootHeapUsedFns, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisValue,
       });
       if (walkOut && typeof walkOut.then === 'function') {
         return walkOut.then(applyWalkOut);
@@ -1099,8 +1190,23 @@ function createInterproc(deps) {
     // the caller's heap reference unchanged.
     const applyFieldDeltaMapToHeap = (baseHeap, fPatch) => {
       if (!fPatch || fPatch.size === 0) return baseHeap;
+      const trackParentWrites = !!(baseHeap && baseHeap._readLog !== undefined);
       let updates = null;
       for (const [fk, delta] of fPatch) {
+        if (trackParentWrites) {
+          if (!delta || delta.isRecencyJoinDelta || delta.isUwDelta || delta.isArrPushDelta) {
+            D.noteFieldWritePoison(baseHeap, fk, null, !!(delta && delta.isRecencyJoinDelta));
+          } else if (delta.entries) {
+            for (let di = 0; di < delta.entries.length; di++) {
+              const de = delta.entries[di];
+              if (de && (de.isJoinWrite || (de.hasVal && !de.ma && !de.ao)) && de.val) {
+                D.noteFieldWrite(baseHeap, fk, de.key, de.val, D.join, ctx.typeDB);
+              } else if (de) {
+                D.noteFieldWritePoison(baseHeap, fk, de.key);
+              }
+            }
+          }
+        }
         const curC = D.overlayGetRaw(baseHeap, fk);
         const nextC = D.applyCellFieldDeltaPatch(curC, delta, ctx.typeDB);
         if (nextC !== curC) {

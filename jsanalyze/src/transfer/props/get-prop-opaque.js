@@ -868,7 +868,17 @@ function createGetPropOpaque(deps, hooks) {
             }
           }
         }
-        let v = D.opaque(chainIds, resultType, loc, resultLabels);
+        const isNonNegIntLen = resultType === 'Number' && instr.propName === 'length' &&
+          (!obj.typeNames || obj.typeNames.size <= 1) &&
+          (obj.typeName === 'String' || obj.typeName === 'Array' ||
+           obj.typeName === 'NodeList' || obj.typeName === 'HTMLCollection' ||
+           obj.typeName === 'NamedNodeMap' || obj.typeName === 'DOMTokenList');
+        let v = isNonNegIntLen
+          ? D.interval(0, Infinity, loc, resultLabels, true)
+          : D.opaque(chainIds, resultType, loc, resultLabels);
+        if (isNonNegIntLen && chainIds.length > 0) {
+          v = D.withAssumptionIds(v, chainIds);
+        }
         if (resultType === 'Symbol' && TDB.builtinNameOf(db, obj) === 'Symbol') {
           v = Object.freeze(Object.assign({}, v, { symbolName: instr.propName }));
         }

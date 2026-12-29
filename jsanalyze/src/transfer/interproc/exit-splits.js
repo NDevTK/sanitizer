@@ -143,10 +143,25 @@ function computeFreshExitSplits(args) {
         }
       }
       if (ci.fields) {
-        for (let ki = 0; ki < ci.fields.length; ki++) {
-          const pair = ci.fields[ki];
-          if (Array.isArray(pair) && pair[1] === argReg) return true;
+        if (typeof ci.fields.values === 'function') {
+          for (const vReg of ci.fields.values()) {
+            if (vReg === argReg) return true;
+          }
+        } else if (Array.isArray(ci.fields)) {
+          for (let ki = 0; ki < ci.fields.length; ki++) {
+            const pair = ci.fields[ki];
+            if (Array.isArray(pair) && pair[1] === argReg) return true;
+          }
         }
+      }
+      if (ci.getters && typeof ci.getters.values === 'function') {
+        for (const vReg of ci.getters.values()) if (vReg === argReg) return true;
+      }
+      if (ci.setters && typeof ci.setters.values === 'function') {
+        for (const vReg of ci.setters.values()) if (vReg === argReg) return true;
+      }
+      if (ci.meta && typeof ci.meta.values === 'function') {
+        for (const vReg of ci.meta.values()) if (vReg === argReg) return true;
       }
       if (ci.entries) {
         for (let ki = 0; ki < ci.entries.length; ki++) {

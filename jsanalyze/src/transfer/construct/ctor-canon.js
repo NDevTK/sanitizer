@@ -285,8 +285,14 @@ function remapObjIdInCell(cell, fromId, toId, sharedMemo) {
 }
 
 function remapObjIdInFieldDelta(delta, fromId, toId, sharedMemo) {
-  if (!delta || !Array.isArray(delta.entries) || fromId === toId) return delta;
+  if (!delta || fromId === toId) return delta;
   const memo = sharedMemo || new Map();
+  if (delta.isRecencyJoinDelta && delta.summaryCell) {
+    const nc = remapObjIdInCell(delta.summaryCell, fromId, toId, memo);
+    if (nc === UNMAPPABLE) return UNMAPPABLE;
+    return nc === delta.summaryCell ? delta : Object.freeze(Object.assign({}, delta, { summaryCell: nc }));
+  }
+  if (!Array.isArray(delta.entries)) return delta;
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];
@@ -736,8 +742,14 @@ function remapObjIdsInCell(cell, idMap, sharedMemo) {
 }
 
 function remapObjIdsInFieldDelta(delta, idMap, sharedMemo) {
-  if (!delta || !Array.isArray(delta.entries) || !idMap || idMap.size === 0) return delta;
+  if (!delta || !idMap || idMap.size === 0) return delta;
   const memo = sharedMemo || new Map();
+  if (delta.isRecencyJoinDelta && delta.summaryCell) {
+    const nc = remapObjIdsInCell(delta.summaryCell, idMap, memo);
+    if (nc === UNMAPPABLE) return UNMAPPABLE;
+    return nc === delta.summaryCell ? delta : Object.freeze(Object.assign({}, delta, { summaryCell: nc }));
+  }
+  if (!Array.isArray(delta.entries)) return delta;
   let nextEntries = null;
   for (let i = 0; i < delta.entries.length; i++) {
     const e = delta.entries[i];

@@ -11,6 +11,7 @@ const { OP } = require('../../ir.js');
 const D = require('../../domain.js');
 const { REASONS } = require('../../assumptions.js');
 const { effectSummaryOf } = require('../effects.js');
+const { collectReachableHeapTaintForCutoff } = require('../primitives.js');
 const { buildComputedWriteMetaPatch } = require('../props/helpers.js');
 const { valueMayBeCallable } = require('../props/json-closure.js');
 const {
@@ -29,7 +30,7 @@ function handleRecursionCutoff(args) {
   let {
     ctx, state, calleeFn, calleeVariant, thisValue, effArgsForCall, loc,
     argObjIds, existingRecRoot, enclosingSccHead, recMemberKey,
-    collectReachableHeapTaint, markMayThrow,
+    markMayThrow, parentExtraAncNeededFns,
   } = args;
   if (ctx.gens.hasRefinements) {
     let hasRp = !!(thisValue && thisValue.refinedProps);
@@ -47,19 +48,32 @@ function handleRecursionCutoff(args) {
     loc
   );
   if (ctx.alloc && ctx.alloc.recCutoffAssumptionIds) ctx.alloc.recCutoffAssumptionIds.add(a.id);
-  const taintRoots = [];
-  if (thisValue) taintRoots.push(thisValue);
-  if (effArgsForCall) {
-    for (let ai = 0; ai < effArgsForCall.length; ai++) {
-      const av = effArgsForCall[ai];
-      if (!av || av.kind === D.V.BOTTOM) continue;
-      const readProps = collectParamReadPropsAtCall(ctx, state, calleeFn, calleeVariant, ai, av);
-      projectArgTaintRootsByReadProps(state, av, readProps, taintRoots);
+  let _reachedCache = null;
+  let _recChainCache = null;
+  let _recTaintCache = null;
+  const getReached = () => {
+    if (_reachedCache) return _reachedCache;
+    const taintRoots = [];
+    if (thisValue) taintRoots.push(thisValue);
+    if (effArgsForCall) {
+      for (let ai = 0; ai < effArgsForCall.length; ai++) {
+        const av = effArgsForCall[ai];
+        if (!av || av.kind === D.V.BOTTOM) continue;
+        const readProps = collectParamReadPropsAtCall(ctx, state, calleeFn, calleeVariant, ai, av);
+        projectArgTaintRootsByReadProps(state, av, readProps, taintRoots);
+      }
     }
-  }
-  const reached = collectReachableHeapTaint(state, taintRoots);
-  const recChain = [a.id, ...reached.chainIds];
-  const recTaint = D.opaque(recChain, null, loc, reached.labels);
+    _reachedCache = collectReachableHeapTaintForCutoff(ctx, state, taintRoots);
+    return _reachedCache;
+  };
+  const getRecChain = () => {
+    if (!_recChainCache) _recChainCache = [a.id, ...getReached().chainIds];
+    return _recChainCache;
+  };
+  const getRecTaint = () => {
+    if (!_recTaintCache) _recTaintCache = D.opaque(getRecChain(), null, loc, getReached().labels);
+    return _recTaintCache;
+  };
   let retSpec = calleeFn._returnSpec;
   if (retSpec === undefined) {
     retSpec = null;
@@ -142,23 +156,17 @@ function handleRecursionCutoff(args) {
         }
         return { ok: true, value: outV };
       };
-      const restCleanBefore = (targetBid, targetIdx) => {
-        if (!restReg || restMutated) return false;
-        if (restMutOrEscapeBlocks.size === 0) return true;
-        for (let ri = 0; ri < restReadSites.length; ri++) {
-          const rs = restReadSites[ri];
-          if (rs.bid === targetBid && rs.idx < targetIdx) return false;
-        }
-        // BFS backwards from predecessors of targetBid to verify no escape
-        // block can reach targetBid before targetIdx.
-        const predsOf = new Map();
+      let _predsOf = null;
+      const getPredsOf = () => {
+        if (_predsOf) return _predsOf;
+        _predsOf = new Map();
         for (const [bid, blk] of calleeFn.cfg.blocks) {
           const t = blk.terminator;
           if (!t) continue;
           const addE = (to) => {
             if (to == null) return;
-            let arr = predsOf.get(to);
-            if (!arr) { arr = []; predsOf.set(to, arr); }
+            let arr = _predsOf.get(to);
+            if (!arr) { arr = []; _predsOf.set(to, arr); }
             arr.push(bid);
           };
           if (t.op === OP.JUMP) addE(t.target);
@@ -168,6 +176,89 @@ function handleRecursionCutoff(args) {
             addE(t.defaultTarget);
           }
         }
+        return _predsOf;
+      };
+      const unwrapCopies = (startReg) => {
+        let r = startReg;
+        const seen = new Set();
+        while (r != null && !seen.has(r)) {
+          seen.add(r);
+          const d = defsByReg.get(r);
+          if (d && (defCounts.get(r) || 0) === 1 && d.ins.op === OP.COPY && d.ins.src != null) {
+            r = d.ins.src;
+            continue;
+          }
+          break;
+        }
+        return r;
+      };
+      const matchDefaultParamPhi = (phiDef) => {
+        if (!phiDef || phiDef.ins.op !== OP.PHI) return -1;
+        const inc = phiDef.ins.incoming;
+        if (!Array.isArray(inc) || inc.length !== 2) return -1;
+        const predsOf = getPredsOf();
+        const phiPreds = predsOf.get(phiDef.bid);
+        if (!phiPreds || phiPreds.length !== 2) return -1;
+        const entryBid = calleeFn.cfg.entry;
+        for (let di = 0; di < 2; di++) {
+          const directInc = inc[di];
+          const defInc = inc[1 - di];
+          if (!directInc || !defInc || directInc.pred == null || defInc.pred == null) continue;
+          if ((phiPreds[0] !== directInc.pred || phiPreds[1] !== defInc.pred) &&
+              (phiPreds[0] !== defInc.pred || phiPreds[1] !== directInc.pred)) continue;
+          const pReg = unwrapCopies(directInc.value);
+          const pIdx = calleeFn.params.indexOf(pReg);
+          if (pIdx < 0 || pIdx === calleeFn.restParamIndex || (defCounts.get(pReg) || 0) !== 0) continue;
+          const directBlk = calleeFn.cfg.blocks.get(directInc.pred);
+          if (!directBlk || !directBlk.terminator || directBlk.terminator.op !== OP.BRANCH) continue;
+          const condReg = directBlk.terminator.cond;
+          const condDef = defsByReg.get(condReg);
+          if (!condDef || (defCounts.get(condReg) || 0) !== 1 || condDef.ins.op !== OP.BIN_OP) continue;
+          const bop = condDef.ins.operator;
+          if (bop !== '===' && bop !== '!==') continue;
+          const lReg = unwrapCopies(condDef.ins.left);
+          const rReg = unwrapCopies(condDef.ins.right);
+          let undefReg = null;
+          if (lReg === pReg) undefReg = condDef.ins.right;
+          else if (rReg === pReg) undefReg = condDef.ins.left;
+          else continue;
+          const uc = evalConstPrim(undefReg);
+          if (!uc.ok || uc.value !== undefined) continue;
+          const nonUndefTarget = bop === '===' ? directBlk.terminator.falseTarget : directBlk.terminator.trueTarget;
+          const undefTarget = bop === '===' ? directBlk.terminator.trueTarget : directBlk.terminator.falseTarget;
+          if (nonUndefTarget !== phiDef.bid || undefTarget == null || undefTarget === phiDef.bid) continue;
+          const uPreds = predsOf.get(undefTarget);
+          if (!uPreds || uPreds.length !== 1 || uPreds[0] !== directInc.pred) continue;
+          // Verify `defInc.pred` is strictly dominated by `undefTarget` (cannot
+          // be reached from function entry or any block outside `undefTarget`).
+          let domOk = true;
+          if (defInc.pred !== undefTarget) {
+            const seenB = new Set([undefTarget, phiDef.bid]);
+            const q = [defInc.pred];
+            for (let qi = 0; qi < q.length; qi++) {
+              const curB = q[qi];
+              if (seenB.has(curB)) continue;
+              seenB.add(curB);
+              if (curB === entryBid) { domOk = false; break; }
+              const ps = predsOf.get(curB);
+              if (!ps || ps.length === 0) { domOk = false; break; }
+              for (let pi = 0; pi < ps.length; pi++) q.push(ps[pi]);
+            }
+          }
+          if (domOk) return pIdx;
+        }
+        return -1;
+      };
+      const restCleanBefore = (targetBid, targetIdx) => {
+        if (!restReg || restMutated) return false;
+        if (restMutOrEscapeBlocks.size === 0) return true;
+        for (let ri = 0; ri < restReadSites.length; ri++) {
+          const rs = restReadSites[ri];
+          if (rs.bid === targetBid && rs.idx < targetIdx) return false;
+        }
+        // BFS backwards from predecessors of targetBid to verify no escape
+        // block can reach targetBid before targetIdx.
+        const predsOf = getPredsOf();
         const seen = new Set([targetBid]);
         const queue = (predsOf.get(targetBid) || []).slice();
         for (let qi = 0; qi < queue.length; qi++) {
@@ -202,9 +293,39 @@ function handleRecursionCutoff(args) {
           while (cur != null && !seenCopy.has(cur)) {
             seenCopy.add(cur);
             const d = defsByReg.get(cur);
-            if (d && (defCounts.get(cur) || 0) === 1 && d.ins.op === OP.COPY && d.ins.src != null) {
+            if (!d || (defCounts.get(cur) || 0) !== 1) break;
+            if (d.ins.op === OP.COPY && d.ins.src != null) {
               cur = d.ins.src;
               continue;
+            }
+            if (d.ins.op === OP.PHI && Array.isArray(d.ins.incoming) && d.ins.incoming.length > 0) {
+              // Unwrap loop-invariant PHIs whose every incoming edge is either
+              // a self-cycle back to `cur` (directly or via COPY/self-PHI) or
+              // the same single value `uniq`.
+              let uniq = null;
+              let okPhi = true;
+              for (let pi = 0; pi < d.ins.incoming.length; pi++) {
+                let iv = d.ins.incoming[pi] && d.ins.incoming[pi].value;
+                if (iv == null) { okPhi = false; break; }
+                iv = unwrapCopies(iv);
+                if (iv === cur) continue;
+                const ivd = defsByReg.get(iv);
+                if (ivd && (defCounts.get(iv) || 0) === 1 && ivd.ins.op === OP.PHI &&
+                    Array.isArray(ivd.ins.incoming) && ivd.ins.incoming.length > 0) {
+                  let allSelfOrCur = true;
+                  for (let ji = 0; ji < ivd.ins.incoming.length; ji++) {
+                    const jv = unwrapCopies(ivd.ins.incoming[ji] && ivd.ins.incoming[ji].value);
+                    if (jv !== iv && jv !== cur) { allSelfOrCur = false; break; }
+                  }
+                  if (allSelfOrCur) continue;
+                }
+                if (uniq === null) uniq = iv;
+                else if (uniq !== iv) { okPhi = false; break; }
+              }
+              if (okPhi && uniq !== null) {
+                cur = uniq;
+                continue;
+              }
             }
             break;
           }
@@ -214,13 +335,21 @@ function handleRecursionCutoff(args) {
             if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'param', index: pIdx }); }
             continue;
           }
+          const d = defsByReg.get(cur);
+          if (d && (defCounts.get(cur) || 0) === 1 && d.ins.op === OP.PHI) {
+            const defParamIdx = matchDefaultParamPhi(d);
+            if (defParamIdx >= 0) {
+              const k = 'pnu:' + defParamIdx;
+              if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'paramNonUndef', index: defParamIdx }); }
+              continue;
+            }
+          }
           const cp = evalConstPrim(cur);
           if (cp.ok) {
             const k = 'c:' + typeof cp.value + ':' + String(cp.value);
             if (!seenKeys.has(k)) { seenKeys.add(k); items.push({ kind: 'const', value: cp.value }); }
             continue;
           }
-          const d = defsByReg.get(cur);
           if (restReg && d && (defCounts.get(cur) || 0) === 1 &&
               d.ins.op === OP.GET_INDEX && d.ins.object === restReg) {
             const kc = evalConstPrim(d.ins.key);
@@ -242,7 +371,7 @@ function handleRecursionCutoff(args) {
         }
       }
       if (ok && hasReturn && items.length > 0 &&
-          (items.some(it => it.kind === 'param') ||
+          (items.some(it => it.kind === 'param' || it.kind === 'paramNonUndef') ||
            items.every(it => it.kind === 'const' && it.value === undefined))) {
         retSpec = items;
       }
@@ -326,7 +455,62 @@ function handleRecursionCutoff(args) {
       }
     }
   }
-  const hasRetSpec = !!(retSpec && retSpec.length > 0);
+  const isDefinitelyNotUndefinedVal = (v) => {
+    if (!v || v.kind === D.V.BOTTOM) return false;
+    const vs = D.disjunctVariants(v);
+    let sawNonBot = false;
+    const isNonUndefTn = (tn) => !!tn && (
+      tn === 'String' || tn === 'Number' || tn === 'Boolean' ||
+      tn === 'BigInt' || tn === 'Symbol' || tn === 'Function' ||
+      tn.startsWith('Global') || D.isTruthyOpaqueType(tn)
+    );
+    for (let i = 0; i < vs.length; i++) {
+      const u = vs[i];
+      if (!u || u.kind === D.V.BOTTOM) continue;
+      sawNonBot = true;
+      if (u.kind === D.V.CONCRETE) {
+        if (u.value === undefined) return false;
+        continue;
+      }
+      if (u.kind === D.V.ONE_OF) {
+        if (!Array.isArray(u.values) || u.values.length === 0) return false;
+        for (let j = 0; j < u.values.length; j++) {
+          if (u.values[j] === undefined) return false;
+        }
+        continue;
+      }
+      if (u.kind === D.V.OBJECT || u.kind === D.V.CLOSURE || u.kind === D.V.BOUND_METHOD ||
+          u.kind === D.V.KEY_LIST || u.kind === D.V.INTERVAL || u.kind === D.V.STR_PATTERN) {
+        continue;
+      }
+      if (u.kind === D.V.OPAQUE) {
+        if (u.boundCall || u.strPattern || D.truthiness(u) === true) continue;
+        if (u.typeNames && u.typeNames.size > 0) {
+          let allOk = true;
+          for (const tn of u.typeNames) { if (!isNonUndefTn(tn)) { allOk = false; break; } }
+          if (allOk) continue;
+        } else if (isNonUndefTn(u.typeName)) {
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    return sawNonBot;
+  };
+  let hasRetSpec = !!(retSpec && retSpec.length > 0);
+  if (hasRetSpec) {
+    for (let ri = 0; ri < retSpec.length; ri++) {
+      const it = retSpec[ri];
+      if (it.kind === 'paramNonUndef') {
+        const av = (effArgsForCall && it.index < effArgsForCall.length)
+          ? effArgsForCall[it.index] : null;
+        if (!isDefinitelyNotUndefinedVal(av)) { hasRetSpec = false; break; }
+      }
+    }
+  }
+  const recEff = effectSummaryOf(ctx, calleeFn);
+  const mayMutateArgObj = !!(recEff && recEff.mutatesHeap && argObjIds.size > 0);
   // Soundness check for Tarski pass-1/pass-2+ substitution: replacing a cut-off
   // recursive call `f(cutArgs)` with `⊥` (Pass 1) and then `cutoffSummary.ret`
   // (Pass 2+, computed from walked frames of `f`) is only sound when every
@@ -339,7 +523,7 @@ function handleRecursionCutoff(args) {
   // walked frames never read those fields, so returning a closed Tarski object
   // drops `.y` to `undefined`; fall back directly to sound `recTaint`.
   let hasUncoveredCutInput = false;
-  if (rf && !rf.topFallback && !hasRetSpec && rf.headFrame && rf.headFrame.rootHeap &&
+  if (rf && !rf.topFallback && (!hasRetSpec || mayMutateArgObj) && rf.headFrame && rf.headFrame.rootHeap &&
       state && state.heap && Array.isArray(state.callStack)) {
     const headHeapRaw = D.overlayWithoutReadLog(rf.headFrame.rootHeap);
     const sameFnAncs = [];
@@ -395,6 +579,7 @@ function handleRecursionCutoff(args) {
       }
       return true;
     };
+    let usedInnerAncCoverage = false;
     const isSlotObjCovered = (slotIdx, cc) => {
       for (let ai = 0; ai < sameFnAncs.length; ai++) {
         const af = sameFnAncs[ai];
@@ -406,10 +591,16 @@ function handleRecursionCutoff(args) {
         for (let vi = 0; vi < avs.length; vi++) {
           const avv = avs[vi];
           if (!avv) continue;
-          if (avv.kind === D.V.OPAQUE || avv.kind === D.V.TOP) return true;
+          if (avv.kind === D.V.OPAQUE || avv.kind === D.V.TOP) {
+            if (ai > 0) usedInnerAncCoverage = true;
+            return true;
+          }
           if (avv.kind === D.V.OBJECT && avv.objId) {
             const ac = afHeap ? D.overlayGetRaw(afHeap, avv.objId) : null;
-            if (cellStructCoveredBy(cc, ac)) return true;
+            if (cellStructCoveredBy(cc, ac)) {
+              if (ai > 0) usedInnerAncCoverage = true;
+              return true;
+            }
           }
         }
       }
@@ -439,14 +630,17 @@ function handleRecursionCutoff(args) {
         checkCutSlot(ai, effArgsForCall[ai]);
       }
     }
+    if (parentExtraAncNeededFns && (hasUncoveredCutInput || usedInnerAncCoverage)) {
+      parentExtraAncNeededFns.add(calleeFn.id);
+    }
   }
   const cutoffNeedsUnderApprox = !!(rf && !rf.topFallback && !hasUncoveredCutInput && (rf.pass === 1 || !cutoffSummary));
-  let recRet = recTaint;
+  let recRet;
   if (hasRetSpec) {
     const retParts = [];
     for (let ri = 0; ri < retSpec.length; ri++) {
       const it = retSpec[ri];
-      if (it.kind === 'param') {
+      if (it.kind === 'param' || it.kind === 'paramNonUndef') {
         const av = (effArgsForCall && it.index < effArgsForCall.length)
           ? effArgsForCall[it.index]
           : D.concrete(undefined, undefined, loc);
@@ -455,25 +649,28 @@ function handleRecursionCutoff(args) {
         retParts.push(D.concrete(it.value, it.value === null ? 'null' : typeof it.value, loc));
       }
     }
-    if (retParts.length > 0) recRet = D.joinMany(retParts, ctx.typeDB);
+    recRet = retParts.length > 0 ? D.joinMany(retParts, ctx.typeDB) : getRecTaint();
   } else if (cutoffNeedsUnderApprox) {
     rf.cutoffUsedRet = true;
     recRet = D.bottom();
   } else if (rf && !rf.topFallback && !hasUncoveredCutInput && rf.pass >= 2 && cutoffSummary) {
     if (cutoffSummary.ret && cutoffSummary.ret.kind !== D.V.BOTTOM) {
-      const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, recChain, reached.labels);
+      const mat = materializeRecSummaryVal(state, cutoffSummary.ret, cutoffSummary.cells, getRecChain(), getReached().labels);
       state = mat.state;
       recRet = mat.value;
     } else if (!cutoffSummary.hadNormalReturn) {
       recRet = D.bottom();
+    } else {
+      recRet = getRecTaint();
     }
+  } else {
+    recRet = getRecTaint();
   }
   // Soundly over-approximate mutations to freshly allocated empty Array/Object
   // output accumulators passed into a truncated recursive call (e.g.
   // recursive-descent parsers `blockTokens(src, [])` pushing into `outArr`,
   // or deep-clone/extend helpers `extend({}, src)`).
-  const recEff = effectSummaryOf(ctx, calleeFn);
-  if (recEff && recEff.mutatesHeap && argObjIds.size > 0) {
+  if (mayMutateArgObj) {
     const applyEmptyAccWrite = (oid, writeVal, writeKeyVal, protoMut, symMut, callableKeyVal) => {
       if (typeof oid === 'string' && oid.startsWith('builtin:')) return false;
       const c = D.overlayGet(state.heap, oid);
@@ -601,7 +798,7 @@ function handleRecursionCutoff(args) {
       forEachMutableArgOid((pi, oid) => {
         if (applyEmptyAccWrite(oid, null, null, null, null, undefined)) { rf.cutoffUsedArgObj = true; return false; }
       });
-    } else if (rf && !rf.topFallback && rf.pass >= 2 && cutoffSummary) {
+    } else if (rf && !rf.topFallback && !hasUncoveredCutInput && rf.pass >= 2 && cutoffSummary) {
       forEachMutableArgOid((pi, oid) => {
         const c = D.overlayGet(state.heap, oid);
         if (!c || c.frozen) return;
@@ -616,7 +813,7 @@ function handleRecursionCutoff(args) {
         const pm = cutoffSummary.argProtoMutated ? cutoffSummary.argProtoMutated.get(pi) : null;
         let matPm = pm;
         if (pm && !pm.protoUnbounded && pm.protoOpaque && pm.protoOpaque.kind !== D.V.BOTTOM) {
-          const matPO = materializeRecSummaryVal(state, pm.protoOpaque, cutoffSummary.cells, recChain, reached.labels);
+          const matPO = materializeRecSummaryVal(state, pm.protoOpaque, cutoffSummary.cells, getRecChain(), getReached().labels);
           state = matPO.state;
           matPm = { protoIds: pm.protoIds, protoUnknown: pm.protoUnknown, protoUnbounded: false, protoOpaque: matPO.value };
         }
@@ -627,27 +824,27 @@ function handleRecursionCutoff(args) {
           if (sm.syms) {
             for (const [sk, sv] of sm.syms) {
               if (!sv || sv.kind === D.V.BOTTOM) continue;
-              const ms = materializeRecSummaryVal(state, sv, cutoffSummary.cells, recChain, reached.labels);
+              const ms = materializeRecSummaryVal(state, sv, cutoffSummary.cells, getRecChain(), getReached().labels);
               state = ms.state;
               matSyms.set(sk, ms.value);
             }
           }
           let matAnySym = null;
           if (sm.anySymbol && sm.anySymbol.kind !== D.V.BOTTOM) {
-            const ma = materializeRecSummaryVal(state, sm.anySymbol, cutoffSummary.cells, recChain, reached.labels);
+            const ma = materializeRecSummaryVal(state, sm.anySymbol, cutoffSummary.cells, getRecChain(), getReached().labels);
             state = ma.state;
             matAnySym = ma.value;
           }
           matSm = { syms: matSyms, anySymbol: matAnySym };
         }
         if (!seenKinds || !seenKinds.has(normKind)) {
-          applyEmptyAccWrite(oid, recTaint, null, matPm, matSm, undefined);
+          applyEmptyAccWrite(oid, getRecTaint(), null, matPm, matSm, undefined);
         } else if ((cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) || matPm || matSm) {
           let matVal = null;
           let wk = null;
           let cwk = undefined;
           if (cutoffSummary.argWrites && cutoffSummary.argWrites.has(pi)) {
-            const matW = materializeRecSummaryVal(state, cutoffSummary.argWrites.get(pi), cutoffSummary.cells, recChain, reached.labels);
+            const matW = materializeRecSummaryVal(state, cutoffSummary.argWrites.get(pi), cutoffSummary.cells, getRecChain(), getReached().labels);
             state = matW.state;
             matVal = matW.value;
             wk = cutoffSummary.argWriteKeys ? cutoffSummary.argWriteKeys.get(pi) : null;
@@ -658,7 +855,7 @@ function handleRecursionCutoff(args) {
       });
     } else {
       forEachMutableArgOid((pi, oid) => {
-        applyEmptyAccWrite(oid, recTaint, null, null, null, undefined);
+        applyEmptyAccWrite(oid, getRecTaint(), null, null, null, undefined);
       });
     }
   }

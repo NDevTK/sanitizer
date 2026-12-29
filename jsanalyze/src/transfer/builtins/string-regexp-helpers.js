@@ -389,7 +389,7 @@ function createStringRegexpHelpers(deps) {
     return collectRegExpHeapCellsSingle(state, v);
   }
 
-  function updateRegExpCellLastIndex(ctx, state, reVal, op, weak, loc) {
+  function updateRegExpCellLastIndex(ctx, state, reVal, op, weak, loc, allowNoMatchReset) {
     const entries = collectRegExpHeapCells(state, reVal);
     if (!entries) return state;
     const multiWeak = weak || entries.length > 1;
@@ -428,6 +428,24 @@ function createStringRegexpHelpers(deps) {
       if (!next) continue;
       const finalVal = multiWeak ? D.join(prev, next, ctx.typeDB) : next;
       state = writeHeapField(state, objId, 'lastIndex', finalVal);
+      if (allowNoMatchReset && !multiWeak && (op === 'test' || op === 'exec') &&
+          (isGlobal === true || isSticky === true) &&
+          finalVal.kind === D.V.INTERVAL &&
+          !cell.isSummary && !D.cellMeta(cell, 'widened') && !D.cellMeta(cell, 'computedWrite') &&
+          !D.cellMeta(cell, 'hasAccessor') &&
+          !(cell.nonWritable && cell.nonWritable.has('lastIndex')) &&
+          !(cell.setters && Object.prototype.hasOwnProperty.call(cell.setters, 'lastIndex')) &&
+          ctx && ctx.caches && ctx.step && ctx.step.currentInstr && ctx.step.currentInstr._id != null) {
+        const afterCell = D.overlayGetRaw(state.heap, objId);
+        if (afterCell) {
+          if (!ctx.caches.regExpLastIndexCells) ctx.caches.regExpLastIndexCells = new WeakMap();
+          ctx.caches.regExpLastIndexCells.set(afterCell, Object.freeze({
+            objId,
+            instrId: ctx.step.currentInstr._id,
+            op,
+          }));
+        }
+      }
     }
     return state;
   }

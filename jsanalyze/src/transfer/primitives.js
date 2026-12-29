@@ -186,6 +186,828 @@ function collectReachableHeapTaint(state, values) {
   return { labels, chainIds };
 }
 
+function taintReachFingerprint(reached, ctx, includeAllChains, baseLabels, baseChains) {
+  let lk = '';
+  const hasRL = !!(reached && reached.labels && reached.labels.size > 0);
+  const hasBL = !!(baseLabels && baseLabels.size > 0);
+  if (hasRL || hasBL) {
+    if (hasRL && !hasBL) {
+      lk = reached.labels.size === 1
+        ? reached.labels.values().next().value
+        : Array.from(reached.labels).sort().join('\x01');
+    } else if (hasBL && !hasRL) {
+      lk = baseLabels.size === 1
+        ? baseLabels.values().next().value
+        : Array.from(baseLabels).sort().join('\x01');
+    } else {
+      const merged = new Set(baseLabels);
+      for (const l of reached.labels) merged.add(l);
+      lk = merged.size === 1
+        ? merged.values().next().value
+        : Array.from(merged).sort().join('\x01');
+    }
+  }
+  let ck = '';
+  const rChains = reached && reached.chainIds && reached.chainIds.length > 0 ? reached.chainIds : null;
+  const bChains = baseChains && baseChains.length > 0 ? baseChains : null;
+  if (rChains || bChains) {
+    let ids = rChains && bChains ? bChains.concat(rChains) : (rChains || bChains);
+    if (!includeAllChains && ctx && ctx.assumptions) {
+      const recIds = ctx.alloc && ctx.alloc.recCutoffAssumptionIds;
+      let filtered = null;
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        if (recIds && recIds.has(id)) continue;
+        const rec = ctx.assumptions.recordOf(id);
+        if (rec && (rec.severity !== 'soundness' || rec.reason === 'unimplemented')) continue;
+        if (!filtered) filtered = [];
+        filtered.push(id);
+      }
+      ids = filtered || [];
+    }
+    if (ids.length === 1) {
+      ck = String(ids[0]);
+    } else if (ids.length > 1) {
+      ck = Array.from(new Set(ids)).sort((a, b) => a - b).join(',');
+    }
+  }
+  const sk = (reached && reached.hitStops && reached.hitStops.length > 0)
+    ? ('\x03' + reached.hitStops.join('\x01'))
+    : '';
+  return lk + '\x02' + ck + sk;
+}
+
+const _EMPTY_CELL_TAINT = Object.freeze({
+  labels: D.EMPTY_LABELS,
+  chainIds: null,
+  childObjIds: null,
+  childDomIds: null,
+});
+const _cellTaintInfoCache = new WeakMap();
+const _domCellTaintInfoCache = new WeakMap();
+const _trieTaintReachCache = new WeakMap();
+const _propTaintReachCache = new WeakMap();
+const _trieMutDiffCache = new WeakMap();
+
+function getCellTaintInfo(cell, isDom) {
+  if (!cell) return _EMPTY_CELL_TAINT;
+  const frozen = Object.isFrozen(cell);
+  const cache = isDom ? _domCellTaintInfoCache : _cellTaintInfoCache;
+  if (frozen) {
+    const cached = cache.get(cell);
+    if (cached !== undefined) return cached;
+  }
+  let labels = D.EMPTY_LABELS;
+  let chainSet = null;
+  let chainIds = null;
+  let objSet = null;
+  let childObjIds = null;
+  let domSet = null;
+  let childDomIds = null;
+  const work = [];
+  D.forEachCellValue(cell, (fv, mapName, k) => {
+    if (!isDom && mapName === 'fields' && k === 'length' && cell.kind === 'Array') return;
+    if (fv) work.push(fv);
+  });
+  while (work.length > 0) {
+    const cur = work.pop();
+    if (!cur || cur.kind === D.V.BOTTOM) continue;
+    if (cur.kind === D.V.DISJUNCT) {
+      for (let i = 0; i < cur.variants.length; i++) work.push(cur.variants[i]);
+      continue;
+    }
+    if (cur.labels && cur.labels.size > 0) {
+      labels = mergeLabelSets(labels, cur.labels);
+    }
+    if (cur.assumptionIds && cur.assumptionIds.length > 0) {
+      if (!chainSet) { chainSet = new Set(); chainIds = []; }
+      for (let i = 0; i < cur.assumptionIds.length; i++) {
+        const id = cur.assumptionIds[i];
+        if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+      }
+    }
+    if (cur.resolutionValue) work.push(cur.resolutionValue);
+    if (cur.kind === D.V.OBJECT && cur.objId) {
+      if (!objSet) { objSet = new Set(); childObjIds = []; }
+      if (!objSet.has(cur.objId)) { objSet.add(cur.objId); childObjIds.push(cur.objId); }
+    } else if (cur.kind === D.V.OPAQUE && cur.domCell) {
+      if (!domSet) { domSet = new Set(); childDomIds = []; }
+      if (!domSet.has(cur.domCell)) { domSet.add(cur.domCell); childDomIds.push(cur.domCell); }
+    }
+  }
+  const info = (labels.size === 0 && !chainIds && !childObjIds && !childDomIds)
+    ? _EMPTY_CELL_TAINT
+    : Object.freeze({
+        labels,
+        chainIds: chainIds ? Object.freeze(chainIds) : null,
+        childObjIds: childObjIds ? Object.freeze(childObjIds) : null,
+        childDomIds: childDomIds ? Object.freeze(childDomIds) : null,
+      });
+  if (frozen) cache.set(cell, info);
+  return info;
+}
+
+function taintInfoEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.labels.size !== b.labels.size) return false;
+  if ((a.chainIds ? a.chainIds.length : 0) !== (b.chainIds ? b.chainIds.length : 0)) return false;
+  if ((a.childObjIds ? a.childObjIds.length : 0) !== (b.childObjIds ? b.childObjIds.length : 0)) return false;
+  if ((a.childDomIds ? a.childDomIds.length : 0) !== (b.childDomIds ? b.childDomIds.length : 0)) return false;
+  if (a.labels.size > 0) {
+    for (const l of a.labels) if (!b.labels.has(l)) return false;
+  }
+  if (a.chainIds) {
+    for (let i = 0; i < a.chainIds.length; i++) if (a.chainIds[i] !== b.chainIds[i]) return false;
+  }
+  if (a.childObjIds) {
+    for (let i = 0; i < a.childObjIds.length; i++) if (a.childObjIds[i] !== b.childObjIds[i]) return false;
+  }
+  if (a.childDomIds) {
+    for (let i = 0; i < a.childDomIds.length; i++) if (a.childDomIds[i] !== b.childDomIds[i]) return false;
+  }
+  return true;
+}
+
+function collectReachableHeapTaintRaw(heap, rootIds, stopIds, cacheKey, ctx) {
+  if (!heap || !Array.isArray(rootIds) || rootIds.length === 0) {
+    return { labels: D.EMPTY_LABELS, chainIds: [] };
+  }
+  const trie = D.overlayTrieOrNull(heap);
+  const canCache = !!(trie && (cacheKey || !stopIds || Array.isArray(stopIds)));
+  let trieMap = null;
+  let key = cacheKey || null;
+  if (canCache) {
+    if (!key) {
+      key = rootIds.join('\x01') + '\x02' + (Array.isArray(stopIds) && stopIds.length > 0 ? stopIds.join('\x01') : '');
+    }
+    trieMap = _trieTaintReachCache.get(trie);
+    if (trieMap) {
+      const hit = trieMap.get(key);
+      if (hit !== undefined) return hit;
+    }
+    if (ctx && ctx.caches && ctx.caches.taintReachPrev) {
+      const prev = ctx.caches.taintReachPrev.get(key);
+      if (prev && prev.trie !== trie) {
+        const same = D.trieForEachDiff(prev.trie, trie, (k, c1, c2) => {
+          if (!prev.visited.has(k)) return true;
+          const isDom1 = D.isDomCellKey(k) || !!(c1 && c1.isDomCell);
+          const isDom2 = D.isDomCellKey(k) || !!(c2 && c2.isDomCell);
+          if (isDom1 !== isDom2) return false;
+          return taintInfoEqual(getCellTaintInfo(c1, isDom1), getCellTaintInfo(c2, isDom2));
+        });
+        if (same) {
+          prev.trie = trie;
+          if (!trieMap) {
+            trieMap = new Map();
+            _trieTaintReachCache.set(trie, trieMap);
+          }
+          trieMap.set(key, prev.out);
+          return prev.out;
+        }
+      }
+    }
+  }
+  let labels = D.EMPTY_LABELS;
+  let chainSet = null;
+  const chainIds = [];
+  let hitStops = null;
+  const stopSet = Array.isArray(stopIds) && stopIds.length > 0
+    ? new Set(stopIds)
+    : (stopIds && typeof stopIds.has === 'function' ? stopIds : null);
+  const visitedCells = new Set();
+  const cellStack = [];
+  for (let i = 0; i < rootIds.length; i++) {
+    const cid = rootIds[i];
+    if (!cid || visitedCells.has(cid)) continue;
+    if (stopSet && stopSet.has(cid)) {
+      if (!hitStops) hitStops = new Set();
+      hitStops.add(cid);
+      continue;
+    }
+    visitedCells.add(cid);
+    cellStack.push(cid);
+  }
+  while (cellStack.length > 0) {
+    const cid = cellStack.pop();
+    const cell = D.overlayGetRaw(heap, cid);
+    if (!cell) continue;
+    const isDom = D.isDomCellKey(cid) || !!cell.isDomCell;
+    const info = getCellTaintInfo(cell, isDom);
+    if (info === _EMPTY_CELL_TAINT) continue;
+    if (info.labels.size > 0) {
+      labels = mergeLabelSets(labels, info.labels);
+    }
+    if (info.chainIds) {
+      if (!chainSet) chainSet = new Set();
+      for (let i = 0; i < info.chainIds.length; i++) {
+        const id = info.chainIds[i];
+        if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+      }
+    }
+    if (info.childObjIds) {
+      for (let i = 0; i < info.childObjIds.length; i++) {
+        const ch = info.childObjIds[i];
+        if (stopSet && stopSet.has(ch)) {
+          if (!hitStops) hitStops = new Set();
+          hitStops.add(ch);
+          continue;
+        }
+        if (!visitedCells.has(ch)) {
+          visitedCells.add(ch);
+          cellStack.push(ch);
+        }
+      }
+    }
+    if (info.childDomIds) {
+      for (let i = 0; i < info.childDomIds.length; i++) {
+        const ch = info.childDomIds[i];
+        if (stopSet && stopSet.has(ch)) {
+          if (!hitStops) hitStops = new Set();
+          hitStops.add(ch);
+          continue;
+        }
+        if (!visitedCells.has(ch)) {
+          visitedCells.add(ch);
+          cellStack.push(ch);
+        }
+      }
+    }
+  }
+  const out = Object.freeze({
+    labels,
+    chainIds: Object.freeze(chainIds),
+    hitStops: hitStops ? Object.freeze(Array.from(hitStops).sort()) : null,
+  });
+  if (canCache && key) {
+    if (!trieMap) {
+      trieMap = new Map();
+      _trieTaintReachCache.set(trie, trieMap);
+    }
+    trieMap.set(key, out);
+    if (ctx && ctx.caches) {
+      if (!ctx.caches.taintReachPrev) ctx.caches.taintReachPrev = new Map();
+      ctx.caches.taintReachPrev.set(key, { trie, visited: visitedCells, out });
+    }
+  }
+  return out;
+}
+
+function recordTaintReachCheck(ctx, roots, stopIds, baseLabels, baseChains) {
+  if (!ctx || !ctx.frame || !Array.isArray(roots) || roots.length === 0) return;
+  const rArr = roots.length > 1 ? Array.from(new Set(roots)).sort() : roots.slice();
+  const sArr = (Array.isArray(stopIds) && stopIds.length > 0)
+    ? Array.from(new Set(stopIds)).sort()
+    : null;
+  const key = rArr.join('\x01') + '\x02' + (sArr ? sArr.join('\x01') : '');
+  if (!ctx.frame.taintReachChecks) ctx.frame.taintReachChecks = new Map();
+  const normBL = (baseLabels && baseLabels.size > 0) ? D.freezeSet(new Set(baseLabels)) : null;
+  const normBC = (Array.isArray(baseChains) && baseChains.length > 0) ? Array.from(new Set(baseChains)) : null;
+  const prev = ctx.frame.taintReachChecks.get(key);
+  if (!prev) {
+    ctx.frame.taintReachChecks.set(key, { key, roots: rArr, stopIds: sArr, baseLabels: normBL, baseChains: normBC });
+  } else {
+    // Sound lattice meet: when two cutoffs in the same activation query the
+    // same `(roots, stopIds)` subgraph with different fixed direct/mutated
+    // base sets `A` and `B`, intersecting `A ∩ B` guarantees that equality
+    // under `(A ∩ B) ∪ X` implies equality under both `A ∪ X` and `B ∪ X`.
+    let nextBL = null;
+    if (prev.baseLabels && normBL) {
+      const inter = new Set();
+      for (const l of prev.baseLabels) {
+        if (normBL.has(l)) inter.add(l);
+      }
+      if (inter.size > 0) nextBL = D.freezeSet(inter);
+    }
+    let nextBC = null;
+    if (prev.baseChains && normBC) {
+      const nbSet = new Set(normBC);
+      const inter = [];
+      for (let i = 0; i < prev.baseChains.length; i++) {
+        if (nbSet.has(prev.baseChains[i])) inter.push(prev.baseChains[i]);
+      }
+      if (inter.length > 0) nextBC = inter;
+    }
+    if (nextBL !== prev.baseLabels || nextBC !== prev.baseChains) {
+      ctx.frame.taintReachChecks.set(key, { key, roots: rArr, stopIds: sArr, baseLabels: nextBL, baseChains: nextBC });
+    }
+  }
+}
+
+function markMutatedPreCellRead(targetHeap, rawPreHeap, curHeap, mid) {
+  if (!targetHeap || targetHeap._readLog === undefined) return;
+  const rl = targetHeap._readLog;
+  if (rl._full && rl._full.has(mid)) return;
+  const curC = D.overlayGetRaw(curHeap, mid);
+  const preC = D.overlayGetRaw(rawPreHeap, mid);
+  const fwMap = rl._fieldWrites ? rl._fieldWrites.get(mid) : null;
+  const fwPoison = rl._fieldWritePoison;
+  if (!curC || !preC || !fwMap || fwMap.size === 0 || (fwPoison && fwPoison.has(mid)) ||
+      !D.cellStructEquivForFieldCache(preC, curC)) {
+    D.overlayGet(targetHeap, mid);
+    return;
+  }
+  const preF = preC.fields || null;
+  const curF = curC.fields || null;
+  if (preC.maybeAbsentFields !== curC.maybeAbsentFields || preC.absentOwn !== curC.absentOwn ||
+      preC.nonEnum !== curC.nonEnum || preC.nonConfig !== curC.nonConfig) {
+    D.overlayGet(targetHeap, mid);
+    return;
+  }
+  if (preF) {
+    for (const k in preF) {
+      if (Object.prototype.hasOwnProperty.call(preF, k) &&
+          !(curF && Object.prototype.hasOwnProperty.call(curF, k))) {
+        D.overlayGet(targetHeap, mid);
+        return;
+      }
+    }
+  }
+  D.overlayGetStruct(targetHeap, mid);
+  if (curF) {
+    for (const fk in curF) {
+      if (!Object.prototype.hasOwnProperty.call(curF, fk)) continue;
+      const curV = curF[fk];
+      const hadPre = !!(preF && Object.prototype.hasOwnProperty.call(preF, fk));
+      const preV = hadPre ? preF[fk] : undefined;
+      if (hadPre && curV !== preV && fwMap.has(fk) &&
+          !(fwPoison && fwPoison.has(mid + '\x00' + fk)) &&
+          D.equals(curV, fwMap.get(fk)) &&
+          !D.leq(preV, curV, null, null, true)) {
+        continue;
+      }
+      D.overlayGetField(targetHeap, mid, fk);
+    }
+  }
+}
+
+function collectReachableHeapTaintForCutoff(ctx, state, values) {
+  const rawPreHeap = ctx && ctx.frame && ctx.frame.recencyPreHeap;
+  if (!rawPreHeap || !state || !state.heap || state.heap._readLog === undefined) {
+    return collectReachableHeapTaint(state, values);
+  }
+  let labels = D.EMPTY_LABELS;
+  let fixedLabels = D.EMPTY_LABELS;
+  const chainSet = new Set();
+  const chainIds = [];
+  const fixedChainSet = new Set();
+  const fixedChainIds = [];
+  const visitedCells = new Set();
+  const boundaryUnmutated = new Set();
+  const mutatedPreCells = new Set();
+  const stopCells = new Set();
+  const cellCids = [];
+  const cellFromMut = [];
+  const cellIsDom = [];
+  const workVals = [];
+  for (let i = 0; i < values.length; i++) {
+    if (values[i]) workVals.push(values[i]);
+  }
+  while (workVals.length > 0) {
+    const cur = workVals.pop();
+    if (!cur || cur.kind === D.V.BOTTOM) continue;
+    if (cur.kind === D.V.DISJUNCT) {
+      for (let i = 0; i < cur.variants.length; i++) workVals.push(cur.variants[i]);
+      continue;
+    }
+    if (cur.labels && cur.labels.size > 0) {
+      labels = mergeLabelSets(labels, cur.labels);
+      fixedLabels = mergeLabelSets(fixedLabels, cur.labels);
+    }
+    if (cur.assumptionIds) {
+      for (let i = 0; i < cur.assumptionIds.length; i++) {
+        const id = cur.assumptionIds[i];
+        if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+        if (!fixedChainSet.has(id)) { fixedChainSet.add(id); fixedChainIds.push(id); }
+      }
+    }
+    if (cur.resolutionValue) workVals.push(cur.resolutionValue);
+    if (cur.kind === D.V.OBJECT && cur.objId) {
+      cellCids.push(cur.objId);
+      cellFromMut.push(true);
+      cellIsDom.push(false);
+    } else if (cur.kind === D.V.OPAQUE && cur.domCell) {
+      cellCids.push(cur.domCell);
+      cellFromMut.push(true);
+      cellIsDom.push(true);
+    }
+  }
+  while (cellCids.length > 0) {
+    const cid = cellCids.pop();
+    const fromMut = cellFromMut.pop();
+    const isDomRef = cellIsDom.pop();
+    const alreadyVis = visitedCells.has(cid);
+    if (alreadyVis && !fromMut) continue;
+    const curC = D.overlayGetRaw(state.heap, cid);
+    const preC = D.overlayGetRaw(rawPreHeap, cid);
+    let unchanged = curC === preC;
+    if (!unchanged && curC !== undefined && preC !== undefined) {
+      const isDom0 = isDomRef || D.isDomCellKey(cid) || !!curC.isDomCell;
+      if (getCellTaintInfo(curC, isDom0) === _EMPTY_CELL_TAINT &&
+          getCellTaintInfo(preC, isDom0) === _EMPTY_CELL_TAINT) {
+        unchanged = true;
+      }
+    }
+    let childFromMut = !unchanged;
+    if (unchanged) {
+      if (fromMut) {
+        if (cid.indexOf('#r') !== -1) {
+          D.overlayGet(state.heap, cid);
+          childFromMut = true;
+        } else {
+          boundaryUnmutated.add(cid);
+        }
+      }
+    } else if (preC !== undefined) {
+      stopCells.add(cid);
+      mutatedPreCells.add(cid);
+    }
+    if (alreadyVis) continue;
+    visitedCells.add(cid);
+    if (!curC) continue;
+    const isDom = isDomRef || D.isDomCellKey(cid) || !!curC.isDomCell;
+    const info = getCellTaintInfo(curC, isDom);
+    if (info === _EMPTY_CELL_TAINT) continue;
+    if (info.labels.size > 0) {
+      labels = mergeLabelSets(labels, info.labels);
+      if (childFromMut) fixedLabels = mergeLabelSets(fixedLabels, info.labels);
+    }
+    if (info.chainIds) {
+      for (let i = 0; i < info.chainIds.length; i++) {
+        const id = info.chainIds[i];
+        if (!chainSet.has(id)) { chainSet.add(id); chainIds.push(id); }
+        if (childFromMut && !fixedChainSet.has(id)) { fixedChainSet.add(id); fixedChainIds.push(id); }
+      }
+    }
+    if (info.childObjIds) {
+      for (let i = 0; i < info.childObjIds.length; i++) {
+        const ch = info.childObjIds[i];
+        if (childFromMut || !visitedCells.has(ch)) {
+          cellCids.push(ch);
+          cellFromMut.push(childFromMut);
+          cellIsDom.push(false);
+        }
+      }
+    }
+    if (info.childDomIds) {
+      for (let i = 0; i < info.childDomIds.length; i++) {
+        const ch = info.childDomIds[i];
+        if (childFromMut || !visitedCells.has(ch)) {
+          cellCids.push(ch);
+          cellFromMut.push(childFromMut);
+          cellIsDom.push(true);
+        }
+      }
+    }
+  }
+  for (const mid of mutatedPreCells) {
+    markMutatedPreCellRead(state.heap, rawPreHeap, state.heap, mid);
+  }
+  if (boundaryUnmutated.size > 0) {
+    recordTaintReachCheck(
+      ctx,
+      Array.from(boundaryUnmutated),
+      stopCells.size > 0 ? Array.from(stopCells) : null,
+      fixedLabels.size > 0 ? fixedLabels : null,
+      fixedChainIds.length > 0 ? fixedChainIds : null
+    );
+  }
+  return { labels, chainIds };
+}
+
+function applyPropagatedTaintReach(ctx, parentStateHeap, parentPreHeap, rawChildPreHeap, entry, baseLabels, baseChains) {
+  if (entry.mutatedPreCells) {
+    for (let i = 0; i < entry.mutatedPreCells.length; i++) {
+      markMutatedPreCellRead(parentStateHeap, parentPreHeap, rawChildPreHeap, entry.mutatedPreCells[i]);
+    }
+  }
+  if (entry.boundaryUnmutated && entry.boundaryUnmutated.length > 0) {
+    let effLabels = (baseLabels && baseLabels.size > 0) ? baseLabels : D.EMPTY_LABELS;
+    if (entry.mutLabels && entry.mutLabels.size > 0) {
+      effLabels = mergeLabelSets(effLabels, entry.mutLabels);
+    }
+    let effChains = null;
+    const hasBaseC = Array.isArray(baseChains) && baseChains.length > 0;
+    const hasMutC = entry.mutChainIds && entry.mutChainIds.length > 0;
+    if (hasBaseC && hasMutC) effChains = baseChains.concat(entry.mutChainIds);
+    else if (hasBaseC) effChains = baseChains;
+    else if (hasMutC) effChains = entry.mutChainIds;
+    recordTaintReachCheck(
+      ctx,
+      entry.boundaryUnmutated,
+      entry.parentStopCells,
+      effLabels.size > 0 ? effLabels : null,
+      effChains
+    );
+  }
+}
+
+function propagateTaintReachCheckToParent(ctx, parentStateHeap, rawChildPreHeap, roots, stopIds, baseLabels, baseChains, checkKey) {
+  if (!ctx || !ctx.frame || !parentStateHeap || parentStateHeap._readLog === undefined) return;
+  if (!rawChildPreHeap || !Array.isArray(roots) || roots.length === 0) return;
+  const parentPreHeap = ctx.frame.recencyPreHeap;
+  const childStopSet = (Array.isArray(stopIds) && stopIds.length > 0) ? new Set(stopIds) : null;
+  if (!parentPreHeap) {
+    const visited = new Set();
+    const cellStack = [];
+    for (let i = 0; i < roots.length; i++) {
+      const cid = roots[i];
+      if (!cid || visited.has(cid) || (childStopSet && childStopSet.has(cid))) continue;
+      visited.add(cid);
+      cellStack.push(cid);
+    }
+    while (cellStack.length > 0) {
+      const cid = cellStack.pop();
+      D.overlayGet(parentStateHeap, cid);
+      const cell = D.overlayGetRaw(rawChildPreHeap, cid);
+      if (!cell) continue;
+      const isDom = D.isDomCellKey(cid) || !!cell.isDomCell;
+      const info = getCellTaintInfo(cell, isDom);
+      if (info === _EMPTY_CELL_TAINT) continue;
+      if (info.childObjIds) {
+        for (let i = 0; i < info.childObjIds.length; i++) {
+          const ch = info.childObjIds[i];
+          if (!visited.has(ch) && !(childStopSet && childStopSet.has(ch))) {
+            visited.add(ch);
+            cellStack.push(ch);
+          }
+        }
+      }
+      if (info.childDomIds) {
+        for (let i = 0; i < info.childDomIds.length; i++) {
+          const ch = info.childDomIds[i];
+          if (!visited.has(ch) && !(childStopSet && childStopSet.has(ch))) {
+            visited.add(ch);
+            cellStack.push(ch);
+          }
+        }
+      }
+    }
+    return;
+  }
+  const childPreTrie = D.overlayTrieOrNull(rawChildPreHeap);
+  const parentPreTrie = D.overlayTrieOrNull(parentPreHeap);
+  let propCacheMap = null;
+  let propKey = checkKey || null;
+  if (childPreTrie && parentPreTrie) {
+    if (childPreTrie === parentPreTrie) {
+      let anyRecent = false;
+      const fastRoots = [];
+      for (let i = 0; i < roots.length; i++) {
+        const cid = roots[i];
+        if (!cid || (childStopSet && childStopSet.has(cid))) continue;
+        if (cid.indexOf('#r') !== -1) { anyRecent = true; break; }
+        fastRoots.push(cid);
+      }
+      if (!anyRecent) {
+        if (fastRoots.length > 0) {
+          let fastStops = null;
+          if (childStopSet) {
+            for (const sid of childStopSet) {
+              if (D.overlayGetRaw(parentPreHeap, sid) !== undefined) {
+                if (!fastStops) fastStops = [];
+                fastStops.push(sid);
+              }
+            }
+          }
+          recordTaintReachCheck(
+            ctx,
+            fastRoots,
+            fastStops,
+            (baseLabels && baseLabels.size > 0) ? baseLabels : null,
+            (Array.isArray(baseChains) && baseChains.length > 0) ? baseChains : null
+          );
+        }
+        return;
+      }
+    }
+    if (!propKey) {
+      propKey = roots.join('\x01') + '\x02' + (Array.isArray(stopIds) && stopIds.length > 0 ? stopIds.join('\x01') : '');
+    }
+    let byParent = _propTaintReachCache.get(childPreTrie);
+    if (byParent) {
+      propCacheMap = byParent.get(parentPreTrie);
+      if (propCacheMap) {
+        const cached = propCacheMap.get(propKey);
+        if (cached !== undefined) {
+          applyPropagatedTaintReach(ctx, parentStateHeap, parentPreHeap, rawChildPreHeap, cached, baseLabels, baseChains);
+          return;
+        }
+      }
+    }
+    if (ctx && ctx.caches && ctx.caches.propTaintReachPrev) {
+      const pMap = ctx.caches.propTaintReachPrev.get(parentPreTrie);
+      const prev = pMap ? pMap.get(propKey) : null;
+      if (prev && prev.childTrie !== childPreTrie) {
+        const same = D.trieForEachDiff(prev.childTrie, childPreTrie, (k, c1, c2) => {
+          if (!prev.visited.has(k)) return true;
+          const preC = D.overlayGetRaw(parentPreHeap, k);
+          if (!c1 || !c2 || !preC) return false;
+          const isDom1 = D.isDomCellKey(k) || !!c1.isDomCell;
+          const isDom2 = D.isDomCellKey(k) || !!c2.isDomCell;
+          if (isDom1 !== isDom2) return false;
+          return getCellTaintInfo(c1, isDom1) === _EMPTY_CELL_TAINT &&
+            getCellTaintInfo(c2, isDom2) === _EMPTY_CELL_TAINT &&
+            getCellTaintInfo(preC, isDom1) === _EMPTY_CELL_TAINT;
+        });
+        if (same) {
+          prev.childTrie = childPreTrie;
+          if (!byParent) { byParent = new WeakMap(); _propTaintReachCache.set(childPreTrie, byParent); }
+          if (!propCacheMap) { propCacheMap = new Map(); byParent.set(parentPreTrie, propCacheMap); }
+          propCacheMap.set(propKey, prev.computed);
+          applyPropagatedTaintReach(ctx, parentStateHeap, parentPreHeap, rawChildPreHeap, prev.computed, baseLabels, baseChains);
+          return;
+        }
+      }
+    }
+    // O(K log N) zero-unstopped-mutation fast path: if no pre-existing cell
+    // outside `childStopSet` changed taint info between `parentPreTrie` and
+    // `childPreTrie` and every root is unchanged and non-recent, no reachable
+    // cell can be mutated.
+    let diffByParent = _trieMutDiffCache.get(childPreTrie);
+    let mutKeys = diffByParent ? diffByParent.get(parentPreTrie) : undefined;
+    if (mutKeys === undefined) {
+      const list = [];
+      D.trieForEachDiff(parentPreTrie, childPreTrie, (k, preC, curC) => {
+        if (preC === undefined) return true;
+        if (curC !== undefined) {
+          const isDom = D.isDomCellKey(k) || !!curC.isDomCell;
+          if (!!curC.isDomCell === !!preC.isDomCell &&
+              getCellTaintInfo(curC, isDom) === _EMPTY_CELL_TAINT &&
+              getCellTaintInfo(preC, isDom) === _EMPTY_CELL_TAINT) {
+            return true;
+          }
+        }
+        list.push(k);
+        return true;
+      });
+      mutKeys = list.length > 0 ? Object.freeze(list) : null;
+      if (!diffByParent) { diffByParent = new WeakMap(); _trieMutDiffCache.set(childPreTrie, diffByParent); }
+      diffByParent.set(parentPreTrie, mutKeys);
+    }
+    let hasUnstoppedMut = false;
+    if (mutKeys) {
+      for (let mi = 0; mi < mutKeys.length; mi++) {
+        if (!(childStopSet && childStopSet.has(mutKeys[mi]))) {
+          hasUnstoppedMut = true;
+          break;
+        }
+      }
+    }
+    if (!hasUnstoppedMut) {
+      let fastOk = true;
+      const fastRoots = [];
+      for (let i = 0; i < roots.length; i++) {
+        const cid = roots[i];
+        if (!cid || (childStopSet && childStopSet.has(cid))) continue;
+        if (cid.indexOf('#r') !== -1) { fastOk = false; break; }
+        const curC = D.overlayGetRaw(rawChildPreHeap, cid);
+        const preC = D.overlayGetRaw(parentPreHeap, cid);
+        if (curC !== preC) {
+          if (!curC || !preC) { fastOk = false; break; }
+          const isDom0 = D.isDomCellKey(cid) || !!curC.isDomCell;
+          if (getCellTaintInfo(curC, isDom0) !== _EMPTY_CELL_TAINT ||
+              getCellTaintInfo(preC, isDom0) !== _EMPTY_CELL_TAINT) {
+            fastOk = false;
+            break;
+          }
+        }
+        fastRoots.push(cid);
+      }
+      if (fastOk) {
+        let fastStops = null;
+        if (childStopSet) {
+          for (const sid of childStopSet) {
+            if (D.overlayGetRaw(parentPreHeap, sid) !== undefined) {
+              if (!fastStops) fastStops = [];
+              fastStops.push(sid);
+            }
+          }
+        }
+        const fastComputed = Object.freeze({
+          boundaryUnmutated: fastRoots.length > 0 ? Object.freeze(fastRoots) : null,
+          mutatedPreCells: null,
+          parentStopCells: fastStops ? Object.freeze(fastStops) : null,
+          mutLabels: D.EMPTY_LABELS,
+          mutChainIds: null,
+        });
+        if (!byParent) { byParent = new WeakMap(); _propTaintReachCache.set(childPreTrie, byParent); }
+        if (!propCacheMap) { propCacheMap = new Map(); byParent.set(parentPreTrie, propCacheMap); }
+        propCacheMap.set(propKey, fastComputed);
+        applyPropagatedTaintReach(ctx, parentStateHeap, parentPreHeap, rawChildPreHeap, fastComputed, baseLabels, baseChains);
+        return;
+      }
+    }
+  }
+  let mutLabels = D.EMPTY_LABELS;
+  let mutChainSet = null;
+  let mutChainIds = null;
+  const visitedCells = new Set();
+  const boundaryUnmutated = new Set();
+  const mutatedPreCells = new Set();
+  const parentStopCells = new Set();
+  if (childStopSet) {
+    for (const sid of childStopSet) {
+      if (D.overlayGetRaw(parentPreHeap, sid) !== undefined) parentStopCells.add(sid);
+    }
+  }
+  const cellCids = [];
+  const cellFromMut = [];
+  for (let i = 0; i < roots.length; i++) {
+    const cid = roots[i];
+    if (cid && !(childStopSet && childStopSet.has(cid))) {
+      cellCids.push(cid);
+      cellFromMut.push(true);
+    }
+  }
+  while (cellCids.length > 0) {
+    const cid = cellCids.pop();
+    const fromMut = cellFromMut.pop();
+    const alreadyVis = visitedCells.has(cid);
+    if (alreadyVis && !fromMut) continue;
+    const curC = D.overlayGetRaw(rawChildPreHeap, cid);
+    const preC = D.overlayGetRaw(parentPreHeap, cid);
+    let unchanged = curC === preC;
+    if (!unchanged && curC !== undefined && preC !== undefined) {
+      const isDom0 = D.isDomCellKey(cid) || !!curC.isDomCell;
+      if (getCellTaintInfo(curC, isDom0) === _EMPTY_CELL_TAINT &&
+          getCellTaintInfo(preC, isDom0) === _EMPTY_CELL_TAINT) {
+        unchanged = true;
+      }
+    }
+    let childFromMut = !unchanged;
+    if (unchanged) {
+      if (fromMut) {
+        if (cid.indexOf('#r') !== -1) {
+          mutatedPreCells.add(cid);
+          childFromMut = true;
+        } else {
+          boundaryUnmutated.add(cid);
+        }
+      }
+    } else if (preC !== undefined) {
+      parentStopCells.add(cid);
+      mutatedPreCells.add(cid);
+    }
+    if (alreadyVis) continue;
+    visitedCells.add(cid);
+    if (!curC) continue;
+    const isDom = D.isDomCellKey(cid) || !!curC.isDomCell;
+    const info = getCellTaintInfo(curC, isDom);
+    if (info === _EMPTY_CELL_TAINT) continue;
+    if (childFromMut) {
+      if (info.labels.size > 0) {
+        mutLabels = mergeLabelSets(mutLabels, info.labels);
+      }
+      if (info.chainIds) {
+        if (!mutChainSet) { mutChainSet = new Set(); mutChainIds = []; }
+        for (let i = 0; i < info.chainIds.length; i++) {
+          const id = info.chainIds[i];
+          if (!mutChainSet.has(id)) { mutChainSet.add(id); mutChainIds.push(id); }
+        }
+      }
+    }
+    if (info.childObjIds) {
+      for (let i = 0; i < info.childObjIds.length; i++) {
+        const ch = info.childObjIds[i];
+        if (!(childStopSet && childStopSet.has(ch)) && (childFromMut || !visitedCells.has(ch))) {
+          cellCids.push(ch);
+          cellFromMut.push(childFromMut);
+        }
+      }
+    }
+    if (info.childDomIds) {
+      for (let i = 0; i < info.childDomIds.length; i++) {
+        const ch = info.childDomIds[i];
+        if (!(childStopSet && childStopSet.has(ch)) && (childFromMut || !visitedCells.has(ch))) {
+          cellCids.push(ch);
+          cellFromMut.push(childFromMut);
+        }
+      }
+    }
+  }
+  const computed = Object.freeze({
+    boundaryUnmutated: boundaryUnmutated.size > 0 ? Object.freeze(Array.from(boundaryUnmutated)) : null,
+    mutatedPreCells: mutatedPreCells.size > 0 ? Object.freeze(Array.from(mutatedPreCells)) : null,
+    parentStopCells: parentStopCells.size > 0 ? Object.freeze(Array.from(parentStopCells)) : null,
+    mutLabels,
+    mutChainIds: (mutChainIds && mutChainIds.length > 0) ? Object.freeze(mutChainIds) : null,
+  });
+  if (childPreTrie && parentPreTrie && propKey) {
+    let byParent = _propTaintReachCache.get(childPreTrie);
+    if (!byParent) { byParent = new WeakMap(); _propTaintReachCache.set(childPreTrie, byParent); }
+    if (!propCacheMap) { propCacheMap = new Map(); byParent.set(parentPreTrie, propCacheMap); }
+    propCacheMap.set(propKey, computed);
+    if (ctx && ctx.caches) {
+      if (!ctx.caches.propTaintReachPrev) ctx.caches.propTaintReachPrev = new WeakMap();
+      let pMap = ctx.caches.propTaintReachPrev.get(parentPreTrie);
+      if (!pMap) { pMap = new Map(); ctx.caches.propTaintReachPrev.set(parentPreTrie, pMap); }
+      pMap.set(propKey, { childTrie: childPreTrie, visited: visitedCells, computed });
+    }
+  }
+  applyPropagatedTaintReach(ctx, parentStateHeap, parentPreHeap, rawChildPreHeap, computed, baseLabels, baseChains);
+}
+
 // --- Interprocedural hook -----------------------------------------------
 
 // Interprocedural function analysis callback injected onto `ctx` by the
@@ -612,7 +1434,7 @@ function getCapturedSlotKeySet(ctx) {
   return set;
 }
 
-function siteContextSuffix(state, includeRoot) {
+function siteContextSuffix(state, includeRoot, ctx) {
   let cs = '';
   if (!state || !state.callStack || state.callStack.length === 0) return cs;
   const top = state.callStack[state.callStack.length - 1];
@@ -636,7 +1458,10 @@ function siteContextSuffix(state, includeRoot) {
   }
   if (!(top && top.isRecursive) && state.callStack.length >= 2) {
     const parent = state.callStack[state.callStack.length - 2];
-    const parentCs = (parent && !parent.isRecursive &&
+    const parentInRecFp = !!(parent && (parent.isRecursive ||
+      (parent.hasOpaqueArg && parent.inLoop) ||
+      (parent.recFixpoint && (parent.recFixpoint.pass > 1 || parent.recFixpoint.cutoffHit))));
+    const parentCs = (parent && !parentInRecFp &&
       parent.callSiteId != null && !String(parent.callSiteId).startsWith('cb:'))
       ? parent.callSiteId : null;
     if (parentCs != null && parentCs !== topCs && (inCallback || parentCs !== rootCs)) {
@@ -679,34 +1504,42 @@ function siteContextSuffix(state, includeRoot) {
   // allocate disjoint local arrays/instances so recursive tree builders
   // never alias parent and child cells. Opaque or fixpoint recursions omit
   // `@d` so all depths share a finite cell and converge in few passes.
-  if (!inCallback && top && top.funcId && !top.hasOpaqueArg && state.callStack.length >= 2) {
-    let sameFnDepth = 0;
+  if (!inCallback && top && top.funcId && !top.hasOpaqueArg) {
     let blocked = !!(top.recFixpoint && (top.recFixpoint.pass > 1 || top.recFixpoint.cutoffHit));
     if (!blocked) {
-      for (let i = state.callStack.length - 2; i >= 0; i--) {
-        const f = state.callStack[i];
-        if (f && f.funcId === top.funcId) {
-          if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
-            blocked = true;
-            break;
+      if (ctx && ctx.frame) {
+        if (!ctx.frame.siteAllocDepthFns) ctx.frame.siteAllocDepthFns = new Set();
+        ctx.frame.siteAllocDepthFns.add(top.funcId);
+      }
+      if (state.callStack.length >= 2) {
+        let sameFnDepth = 0;
+        for (let i = state.callStack.length - 2; i >= 0; i--) {
+          const f = state.callStack[i];
+          if (f && f.funcId === top.funcId) {
+            if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
+              blocked = true;
+              break;
+            }
+            sameFnDepth++;
           }
-          sameFnDepth++;
         }
+        if (sameFnDepth > 0 && !blocked) cs += '@d' + sameFnDepth;
       }
     }
-    if (sameFnDepth > 0 && !blocked) cs += '@d' + sameFnDepth;
   }
   return cs;
 }
 
 // Compute the exact subset of the caller's `state.callStack` that `siteObjId` /
-// `currentEnvCellId` inside `calleeFn` (or any transitive callee in `calledFns`)
-// can observe once `calleeFrame` is pushed: `inCallback`, `rootCs`, `parentCs`
-// (caller's top frame only when non-recursive), `allowDeep`,
-// `isRecursive`, and non-opaque recursion depths of `calleeFnId`/`calledFns`.
-// Excludes irrelevant caller fields (`callerGrandparent`, `callerThisVal`)
-// that previously caused spurious `siteCtxDiff` misses.
-function calleeSiteContextKey(state, calleeFnId, calledFns) {
+// `currentEnvCellId` inside `calleeFn` (or any transitive callee) can observe
+// once `calleeFrame` is pushed: `inCallback`, `rootCs`, `parentCs` (caller's
+// top frame only when non-recursive, not an opaque in-loop frame, and not in
+// an active recursion fixpoint), `allowDeep`, `isRecursive`, and non-opaque
+// recursion depths ONLY for functions in `depthFns` (functions that actually
+// evaluated concrete `@d` depth sensitivity during the walk). Excludes
+// irrelevant caller fields (`callerGrandparent`, `callerThisVal`, and non-
+// allocating or opaque-arg callees) that previously caused spurious `siteCtxDiff`.
+function calleeSiteContextKey(state, calleeFnId, depthFns) {
   if (!state || !state.callStack || state.callStack.length === 0) return '';
   const cs = state.callStack;
   const len = cs.length;
@@ -731,7 +1564,7 @@ function calleeSiteContextKey(state, calleeFnId, calledFns) {
     }
     if (f.funcId) {
       if (f.funcId === calleeFnId) isRec = true;
-      if (!inCallback && (f.funcId === calleeFnId || (calledFns && calledFns.has(f.funcId)))) {
+      if (!inCallback && depthFns && depthFns.has(f.funcId)) {
         if (!recDepthMap) recDepthMap = new Map();
         const cur = recDepthMap.get(f.funcId);
         if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
@@ -743,7 +1576,10 @@ function calleeSiteContextKey(state, calleeFnId, calledFns) {
     }
   }
   const callerTop = cs[len - 1];
-  const parentCs = (!isRec && callerTop && !callerTop.isRecursive &&
+  const callerInRecFp = !!(callerTop && (callerTop.isRecursive ||
+    (callerTop.hasOpaqueArg && callerTop.inLoop) ||
+    (callerTop.recFixpoint && (callerTop.recFixpoint.pass > 1 || callerTop.recFixpoint.cutoffHit))));
+  const parentCs = (!isRec && callerTop && !callerInRecFp &&
     callerTop.callSiteId != null && !String(callerTop.callSiteId).startsWith('cb:'))
     ? callerTop.callSiteId : null;
   if (inCallback) {
@@ -774,7 +1610,7 @@ function currentEnvCellId(state, fnId, ctx) {
     if (top && typeof top.forInKey === 'string') keySuffix = '#k:' + top.forInKey;
     else if (top && typeof top.finiteTableKey === 'string') keySuffix = '#t:' + top.finiteTableKey;
   }
-  return 'env:' + fnId + keySuffix + siteContextSuffix(state, true);
+  return 'env:' + fnId + keySuffix + siteContextSuffix(state, true, ctx);
 }
 
 // --- Site-keyed object id allocator (1-CFA) -----------------------------
@@ -895,20 +1731,22 @@ function stackHasObjId(callStack, id, heap) {
   return false;
 }
 
-function receiverReachableHasObjId(state, thisVal, targetId) {
-  if (!state || !state.heap || !thisVal || !targetId) return false;
+function receiverReachableHasObjIdInHeap(heap, thisValOrIds, targetId) {
+  if (!heap || !thisValOrIds || !targetId) return false;
   const queue = [];
   const seen = new Set();
+  const pushId = (oid) => {
+    if (!oid) return false;
+    if (oid === targetId) return true;
+    if (!seen.has(oid) && seen.size < 24) {
+      seen.add(oid);
+      queue.push(oid);
+    }
+    return false;
+  };
   const pushVal = (v) => {
     if (!v || typeof v !== 'object') return false;
-    if (v.kind === D.V.OBJECT && v.objId) {
-      if (v.objId === targetId) return true;
-      if (!seen.has(v.objId) && seen.size < 24) {
-        seen.add(v.objId);
-        queue.push(v.objId);
-      }
-      return false;
-    }
+    if (v.kind === D.V.OBJECT && v.objId) return pushId(v.objId);
     if (v.kind === D.V.DISJUNCT && Array.isArray(v.variants)) {
       for (let i = 0; i < v.variants.length; i++) {
         if (pushVal(v.variants[i])) return true;
@@ -916,34 +1754,39 @@ function receiverReachableHasObjId(state, thisVal, targetId) {
     }
     return false;
   };
-  if (pushVal(thisVal)) return true;
+  if (Array.isArray(thisValOrIds)) {
+    for (let i = 0; i < thisValOrIds.length; i++) {
+      if (pushId(thisValOrIds[i])) return true;
+    }
+  } else if (pushVal(thisValOrIds)) {
+    return true;
+  }
+  if (D.overlayGetRaw(heap, targetId) === undefined) return false;
   let head = 0;
   let depthLimit = queue.length;
   let depth = 0;
   while (head < queue.length && depth < 3) {
     const cid = queue[head++];
-    const cell = D.overlayGet(state.heap, cid);
-    if (cell) {
-      if (D.cellMeta(cell, 'widened')) {
-        if (head === depthLimit) {
-          depth++;
-          depthLimit = queue.length;
-        }
-        continue;
+    const cell = D.overlayGetRaw(heap, cid);
+    if (!cell || D.cellMeta(cell, 'widened')) {
+      if (head === depthLimit) {
+        depth++;
+        depthLimit = queue.length;
       }
-      if (cell.fields) {
-        for (const fk in cell.fields) {
-          if (pushVal(cell.fields[fk])) return true;
-        }
+      continue;
+    }
+    if (cell.fields) {
+      for (const fk in cell.fields) {
+        if (pushVal(cell.fields[fk])) return true;
       }
-      if (cell.meta) {
-        if (cell.meta.any && pushVal(cell.meta.any)) return true;
-        if (cell.meta.computedWrite && pushVal(cell.meta.computedWrite)) return true;
-      }
-      if (cell.symbols) {
-        for (const sk in cell.symbols) {
-          if (pushVal(cell.symbols[sk])) return true;
-        }
+    }
+    if (cell.meta) {
+      if (cell.meta.any && pushVal(cell.meta.any)) return true;
+      if (cell.meta.computedWrite && pushVal(cell.meta.computedWrite)) return true;
+    }
+    if (cell.symbols) {
+      for (const sk in cell.symbols) {
+        if (pushVal(cell.symbols[sk])) return true;
       }
     }
     if (head === depthLimit) {
@@ -952,6 +1795,44 @@ function receiverReachableHasObjId(state, thisVal, targetId) {
     }
   }
   return false;
+}
+
+function receiverReachableHasObjId(state, thisVal, targetId) {
+  if (!state || !state.heap || !thisVal || !targetId) return false;
+  return receiverReachableHasObjIdInHeap(state.heap, thisVal, targetId);
+}
+
+function recvAllocMask(heap, thisObjIds, baseId) {
+  if (!heap || !thisObjIds || thisObjIds.length === 0 || !baseId) return 0;
+  let mask = 0;
+  if (receiverReachableHasObjIdInHeap(heap, thisObjIds, baseId)) mask |= 1;
+  if (receiverReachableHasObjIdInHeap(heap, thisObjIds, baseId + '~1')) mask |= 2;
+  if (receiverReachableHasObjIdInHeap(heap, thisObjIds, baseId + '~2')) mask |= 4;
+  if (receiverReachableHasObjIdInHeap(heap, thisObjIds, baseId + '~3')) mask |= 8;
+  return mask;
+}
+
+function recordRecvAllocCheck(ctx, baseId, thisValOrIds) {
+  if (!ctx || !ctx.frame || !baseId || !thisValOrIds) return;
+  let tids = null;
+  if (Array.isArray(thisValOrIds)) {
+    tids = thisValOrIds;
+  } else if (thisValOrIds.kind === D.V.OBJECT && thisValOrIds.objId) {
+    tids = [thisValOrIds.objId];
+  } else if (thisValOrIds.kind === D.V.DISJUNCT && Array.isArray(thisValOrIds.variants)) {
+    for (let i = 0; i < thisValOrIds.variants.length; i++) {
+      const v = thisValOrIds.variants[i];
+      if (v && v.kind === D.V.OBJECT && v.objId) {
+        if (!tids) tids = [];
+        tids.push(v.objId);
+      }
+    }
+  }
+  if (!tids || tids.length === 0) return;
+  if (!ctx.frame.recvAllocObjIds) ctx.frame.recvAllocObjIds = new Map();
+  let s = ctx.frame.recvAllocObjIds.get(baseId);
+  if (!s) { s = new Set(); ctx.frame.recvAllocObjIds.set(baseId, s); }
+  for (let i = 0; i < tids.length; i++) s.add(tids[i]);
 }
 
 // Bounded 1-Arg-Kind Type Sensitivity (Smaragdakis et al., POPL 2011):
@@ -972,9 +1853,12 @@ function param0KindSuffix(ctx, state) {
   if (vars.length === 0) return '';
   let allArr = true;
   let allObj = true;
+  let hasNonNullish = false;
   for (let i = 0; i < vars.length; i++) {
     const v = vars[i];
     if (!v || v.kind === D.V.BOTTOM) continue;
+    if (v.kind === D.V.CONCRETE && (v.value === null || v.value === undefined)) continue;
+    hasNonNullish = true;
     let isArr = false;
     let isObj = false;
     if (v.kind === D.V.OBJECT && v.objId) {
@@ -995,6 +1879,7 @@ function param0KindSuffix(ctx, state) {
     if (!isObj) allObj = false;
     if (!allArr && !allObj) return '';
   }
+  if (!hasNonNullish) return '';
   if (allArr) return '#ak:A';
   if (allObj) return '#ak:O';
   return '';
@@ -1026,7 +1911,7 @@ function siteObjId(ctx, state, instr, tag) {
       if (ak) keySuffix += ak;
     }
   }
-  let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot);
+  let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot, ctx);
   // Bounded 1-Closure-Env Sensitivity: inside a closure that captures a
   // context-qualified mutable closure cell (`O:cc:...@c...@p...`), tag
   // internal allocations (`u = []`, `a = []`, `t = [e, ...]`, `arguments`)
@@ -1110,10 +1995,17 @@ function siteObjId(ctx, state, instr, tag) {
       effTag !== 'cel' && effTag !== 'prom' && effTag !== 'thn') {
     const hasStack = !!(state && state.callStack && state.callStack.length > 0);
     const top = hasStack ? state.callStack[state.callStack.length - 1] : null;
+    const inLoopSite = !!(ctx && ctx.step && ctx.step.inLoopBlock);
+    const allowDeep = hasStack ? callStackAllowsDeepPeerSlots(state.callStack, inLoopSite) : true;
+    const hasRecvTarget = !!(top && !top.isRecursive && top.usesThis && top.thisVal);
+    const useRecvCheck = !!(allowDeep && hasRecvTarget);
     const checkRecv = !!(
       (isFreshCopyTag && (!top || !top.isRecursive)) ||
-      (top && !top.isRecursive && top.usesThis && top.thisVal && effTag === 'a')
+      (useRecvCheck && effTag === 'a')
     );
+    if (!allowDeep && hasRecvTarget && (effTag === 'a' || isFreshCopyTag) && ctx && ctx.frame) {
+      ctx.frame.usedRecvAllowDeepFalse = true;
+    }
     if (checkRecv) wantBirthHeap = true;
     const baseId = id;
     const excludeReg = (instr && instr.dest) ? instr.dest : null;
@@ -1123,8 +2015,11 @@ function siteObjId(ctx, state, instr, tag) {
       : null;
     const stopInstrIdx = blockLiveInfo ? blockLiveInfo.instrIdx.get(instr) : undefined;
     const isSlotLive = (cand) => (top && frameHasObjId(top, cand)) ||
-      (top && top.usesThis && top.thisVal && receiverReachableHasObjId(state, top.thisVal, cand)) ||
+      (useRecvCheck && receiverReachableHasObjId(state, top.thisVal, cand)) ||
       (isFreshCopyTag && stateRegsMentionObjId(state, cand, excludeReg, blockLiveInfo, stopInstrIdx));
+    if (checkRecv && useRecvCheck && ctx) {
+      recordRecvAllocCheck(ctx, baseId, top.thisVal);
+    }
     if (checkRecv && isSlotLive(id)) {
       let picked = id + '~3';
       for (let slot = 1; slot <= 3; slot++) {
@@ -1136,8 +2031,6 @@ function siteObjId(ctx, state, instr, tag) {
       }
       id = picked;
     } else if (hasStack) {
-      const inLoopSite = !!(ctx && ctx.step && ctx.step.inLoopBlock);
-      const allowDeep = callStackAllowsDeepPeerSlots(state.callStack, inLoopSite);
       if (allowDeep || !inLoopSite) {
         const rawHeap = (allowDeep && state.heap) ? D.overlayWithoutReadLog(state.heap) : null;
         const maxSlots = allowDeep ? 3 : 1;
@@ -1885,8 +2778,145 @@ function noteObjectAllocation(ctx, state, objId) {
   }
 }
 
+// True iff `cell` is a non-summary, non-Proxy, extensible plain object cell
+// whose `prop` is a definite own writable data property with no getters/setters.
+function isCleanOwnWritableDataProp(cell, prop) {
+  return !!(cell &&
+    (cell.kind === 'Object' || cell.kind === 'object') &&
+    !cell.isSummary && !cell.nonExtensible &&
+    !D.cellMeta(cell, 'hasAccessor') &&
+    !(cell.getters && hasOwn(cell.getters, prop)) &&
+    !(cell.setters && hasOwn(cell.setters, prop)) &&
+    cell.fields && hasOwn(cell.fields, prop) &&
+    !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(prop)) &&
+    !(cell.absentOwn && cell.absentOwn.has(prop)) &&
+    !(cell.nonWritable && cell.nonWritable.has(prop)));
+}
+
+// Statically identify `OP.GET_PROP` instructions whose destination register is
+// used exclusively as the `value` operand of `OP.SET_PROP` with the exact same
+// property name (the save-and-restore pattern `const s = o.p; o.p = x; ...; o.p = s`).
+function getSaveOnlyGetProps(fn) {
+  if (!fn || !fn.cfg || !fn.cfg.blocks) return null;
+  if (fn._saveOnlyGetProps !== undefined) return fn._saveOnlyGetProps;
+  if (fn.hasDirectEval || fn.hasWith) {
+    fn._saveOnlyGetProps = null;
+    return null;
+  }
+  const cands = new Map();
+  for (const [, blk] of fn.cfg.blocks) {
+    const ins = blk && blk.instructions;
+    if (!Array.isArray(ins)) continue;
+    for (let i = 0; i < ins.length; i++) {
+      const it = ins[i];
+      if (!it || it.op !== OP.GET_PROP || it.superProp || it.propKind != null ||
+          typeof it.propName !== 'string' || typeof it.dest !== 'string' ||
+          it.dest.startsWith('__')) continue;
+      if (cands.has(it.dest)) {
+        cands.get(it.dest).valid = false;
+      } else {
+        cands.set(it.dest, { instr: it, propName: it.propName, usedCount: 0, valid: true });
+      }
+    }
+  }
+  if (cands.size === 0) {
+    fn._saveOnlyGetProps = null;
+    return null;
+  }
+  const kill = (r) => {
+    if (typeof r === 'string') {
+      const c = cands.get(r);
+      if (c) c.valid = false;
+    }
+  };
+  if (Array.isArray(fn.params)) {
+    for (let i = 0; i < fn.params.length; i++) kill(fn.params[i]);
+  }
+  if (fn._finalSlotRegs) {
+    for (const sk in fn._finalSlotRegs) kill(fn._finalSlotRegs[sk]);
+  }
+  if (fn._finalScope) {
+    for (const vn in fn._finalScope) kill(fn._finalScope[vn]);
+  }
+  const scanAnyKill = (root) => {
+    if (root == null) return;
+    if (typeof root === 'string') { kill(root); return; }
+    if (typeof root !== 'object') return;
+    const stk = [root];
+    const seen = new Set();
+    while (stk.length > 0) {
+      const cur = stk.pop();
+      if (cur == null) continue;
+      if (typeof cur === 'string') { kill(cur); continue; }
+      if (typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      if (Array.isArray(cur)) {
+        for (let i = 0; i < cur.length; i++) stk.push(cur[i]);
+      } else if (cur instanceof Map) {
+        for (const [mk, mv] of cur) { stk.push(mk); stk.push(mv); }
+      } else if (cur instanceof Set) {
+        for (const mv of cur) stk.push(mv);
+      } else {
+        for (const k in cur) {
+          if (k === '_id' || k === 'op' || k === 'loc' || k === 'propName' || k === 'operator' ||
+              k === 'methodName' || k === 'blockId' || k === 'pred' || k === 'target' ||
+              k === 'trueTarget' || k === 'falseTarget' || k === 'funcId' || k === 'name') continue;
+          stk.push(cur[k]);
+        }
+      }
+    }
+  };
+  for (const [, blk] of fn.cfg.blocks) {
+    const ins = blk && blk.instructions;
+    if (Array.isArray(ins)) {
+      for (let i = 0; i < ins.length; i++) {
+        const it = ins[i];
+        if (!it) continue;
+        const isPlainSet = it.op === OP.SET_PROP && !it.superProp &&
+          it.propKind == null && typeof it.propName === 'string';
+        if (isPlainSet && typeof it.value === 'string') {
+          const vc = cands.get(it.value);
+          if (vc) {
+            if (vc.propName === it.propName && it.object !== it.value) {
+              vc.usedCount++;
+            } else {
+              vc.valid = false;
+            }
+          }
+        }
+        for (const k in it) {
+          if (k === 'dest' || k === '_id' || k === 'op' || k === 'loc' || k === 'propName' ||
+              k === 'operator' || k === 'methodName' || k === 'funcId' || k === 'name' ||
+              k === 'isDefineField' || k === 'superProp' || k === 'propKind') continue;
+          if (isPlainSet && k === 'value') continue;
+          scanAnyKill(it[k]);
+        }
+      }
+    }
+    if (blk && blk.terminator) {
+      scanAnyKill(blk.terminator);
+    }
+  }
+  let getProps = null;
+  let restoreRegs = null;
+  for (const [reg, c] of cands) {
+    if (!c.valid || c.usedCount < 1) continue;
+    if (!getProps) {
+      getProps = new Map();
+      restoreRegs = new Map();
+    }
+    getProps.set(c.instr, c.propName);
+    restoreRegs.set(reg, c.propName);
+  }
+  const out = getProps ? Object.freeze({ getProps, restoreRegs }) : null;
+  fn._saveOnlyGetProps = out;
+  return out;
+}
+
 module.exports = {
   ERROR_CTORS,
+  isCleanOwnWritableDataProp,
+  getSaveOnlyGetProps,
   CLASS_PROTO_SUFFIX,
   DEFAULT_ITERATOR_METHOD,
   RAW_TEXT_DOM_TYPES,
@@ -1901,6 +2931,10 @@ module.exports = {
   unwrapPromiseVariant,
   unwrapPromiseValue,
   collectReachableHeapTaint,
+  collectReachableHeapTaintRaw,
+  taintReachFingerprint,
+  collectReachableHeapTaintForCutoff,
+  propagateTaintReachCheckToParent,
   getAnalyseFunction,
   getFunctionById,
   accessorClosures,
@@ -1919,6 +2953,8 @@ module.exports = {
   currentEnvCellId,
   callStackAllowsDeepPeerSlots,
   stackHasObjId,
+  recvAllocMask,
+  recordRecvAllocCheck,
   siteObjId,
   nextObjId,
   markMayThrow,

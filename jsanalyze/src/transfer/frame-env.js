@@ -28,9 +28,12 @@ const FRAME_ENV_KEYS = Object.freeze([
   'slotReadLog',
   'branchTestSyms',
   'calleeCalledFns',
+  'calleeCalledMemberKeys',
+  'calleeCalledUnknownMemberFns',
   'ancRootHeapUsedFns',
   'ancRecFpUsedFns',
   'ancNonCutoffStructFps',
+  'ancExtraAncNeededFns',
   'envCells',
   'effectiveArgs',
   'argsIds',
@@ -42,12 +45,19 @@ const FRAME_ENV_KEYS = Object.freeze([
   'deadGcObjIds',
   'unaliasedObjIds',
   'stackAllocObjIds',
+  'recvAllocObjIds',
+  'usedRecvAllowDeepFalse',
+  'siteAllocDepthFns',
+  'taintReachChecks',
   'shrunkArrLength',
   'lenReadShrinkEpoch',
   'recencyPreHeap',
   'recencyAllocs',
   'recencyCleanHeaps',
+  'rolledOverRecencyIds',
   'discardReturn',
+  'saveOnlyRegOrigin',
+  'blockStrongOverwritten',
 ]);
 
 /**
@@ -62,9 +72,12 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Set<string> | null | undefined} slotReadLog
  * @property {Set<string> | null | undefined} branchTestSyms
  * @property {Set<string> | null | undefined} calleeCalledFns
+ * @property {Set<string> | null | undefined} calleeCalledMemberKeys
+ * @property {Set<string> | null | undefined} calleeCalledUnknownMemberFns
  * @property {Set<string> | null | undefined} ancRootHeapUsedFns
  * @property {Set<string> | null | undefined} ancRecFpUsedFns
  * @property {Map<string, Set<string>> | null | undefined} ancNonCutoffStructFps
+ * @property {Set<string> | null | undefined} ancExtraAncNeededFns
  * @property {object | null | undefined} envCells
  * @property {Array<object> | null | undefined} effectiveArgs
  * @property {Array<string> | null | undefined} argsIds
@@ -76,11 +89,16 @@ const FRAME_ENV_KEYS = Object.freeze([
  * @property {Set<string> | null | undefined} deadGcObjIds
  * @property {Set<string> | null | undefined} unaliasedObjIds
  * @property {Set<string> | null | undefined} stackAllocObjIds
+ * @property {Map<string, Set<string>> | null | undefined} recvAllocObjIds
+ * @property {boolean} usedRecvAllowDeepFalse
+ * @property {Set<string> | null | undefined} siteAllocDepthFns
+ * @property {Map<string, { roots: Array<string>, stopIds: Array<string> | null }> | null | undefined} taintReachChecks
  * @property {boolean} shrunkArrLength
  * @property {Map<string, number> | null | undefined} lenReadShrinkEpoch
  * @property {object | null | undefined} recencyPreHeap
  * @property {Map<string, string> | null | undefined} recencyAllocs
  * @property {Map<string, object> | null | undefined} recencyCleanHeaps
+ * @property {Set<string> | null | undefined} rolledOverRecencyIds
  * @property {boolean} discardReturn
  * @property {boolean} _ownsFrameArgs
  */
@@ -112,9 +130,12 @@ function pushFrameEnv(ctx, patch) {
     slotReadLog: frame.slotReadLog,
     branchTestSyms: frame.branchTestSyms,
     calleeCalledFns: frame.calleeCalledFns,
+    calleeCalledMemberKeys: frame.calleeCalledMemberKeys,
+    calleeCalledUnknownMemberFns: frame.calleeCalledUnknownMemberFns,
     ancRootHeapUsedFns: frame.ancRootHeapUsedFns,
     ancRecFpUsedFns: frame.ancRecFpUsedFns,
     ancNonCutoffStructFps: frame.ancNonCutoffStructFps,
+    ancExtraAncNeededFns: frame.ancExtraAncNeededFns,
     envCells: frame.envCells,
     effectiveArgs: frame.effectiveArgs,
     argsIds: frame.argsIds,
@@ -126,12 +147,19 @@ function pushFrameEnv(ctx, patch) {
     deadGcObjIds: frame.deadGcObjIds,
     unaliasedObjIds: frame.unaliasedObjIds,
     stackAllocObjIds: frame.stackAllocObjIds,
+    recvAllocObjIds: frame.recvAllocObjIds,
+    usedRecvAllowDeepFalse: !!frame.usedRecvAllowDeepFalse,
+    siteAllocDepthFns: frame.siteAllocDepthFns,
+    taintReachChecks: frame.taintReachChecks,
     shrunkArrLength: !!frame.shrunkArrLength,
     lenReadShrinkEpoch: frame.lenReadShrinkEpoch,
     recencyPreHeap: frame.recencyPreHeap,
     recencyAllocs: frame.recencyAllocs,
     recencyCleanHeaps: frame.recencyCleanHeaps,
+    rolledOverRecencyIds: frame.rolledOverRecencyIds,
     discardReturn: !!frame.discardReturn,
+    saveOnlyRegOrigin: frame.saveOnlyRegOrigin,
+    blockStrongOverwritten: frame.blockStrongOverwritten,
     _ownsFrameArgs: ownsFrameArgs,
   };
   if (patch) {

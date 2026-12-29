@@ -1778,23 +1778,23 @@ function computeSingleUseReadRegs(cfg, fn) {
             }
           }
           if (instr.fields) {
-            for (let i = 0; i < instr.fields.length; i++) {
-              if (Array.isArray(instr.fields[i])) noteUse(instr.fields[i][1], false);
+            for (const pair of instr.fields) {
+              if (Array.isArray(pair)) noteUse(pair[1], false);
             }
           }
           if (instr.getters) {
-            for (let i = 0; i < instr.getters.length; i++) {
-              if (Array.isArray(instr.getters[i])) noteUse(instr.getters[i][1], false);
+            for (const pair of instr.getters) {
+              if (Array.isArray(pair)) noteUse(pair[1], false);
             }
           }
           if (instr.setters) {
-            for (let i = 0; i < instr.setters.length; i++) {
-              if (Array.isArray(instr.setters[i])) noteUse(instr.setters[i][1], false);
+            for (const pair of instr.setters) {
+              if (Array.isArray(pair)) noteUse(pair[1], false);
             }
           }
           if (instr.meta) {
-            for (let i = 0; i < instr.meta.length; i++) {
-              if (Array.isArray(instr.meta[i])) noteUse(instr.meta[i][1], false);
+            for (const pair of instr.meta) {
+              if (Array.isArray(pair)) noteUse(pair[1], false);
             }
           }
           if (instr.spreads) {

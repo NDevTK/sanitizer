@@ -1209,13 +1209,14 @@ function computeBinOp(op, a, b, loc, db, ctx) {
       if (intervalResult) {
         const resultLo = intervalResult.lo;
         const resultHi = intervalResult.hi;
-        if (labels && labels.size > 0) {
-          return attach(D.opaque(chainIds, 'Number', loc, labels));
-        }
+        let out;
         if (resultLo === resultHi && Number.isFinite(resultLo)) {
-          return attach(D.concrete(resultLo, undefined, loc));
+          out = D.concrete(resultLo, 'number', loc, labels);
+        } else {
+          out = D.interval(resultLo, resultHi, loc, labels, bothInt);
         }
-        return attach(D.interval(resultLo, resultHi, loc, undefined, bothInt));
+        if (chainIds && chainIds.length > 0) out = D.withAssumptionIds(out, chainIds);
+        return attach(out);
       }
       if (isNumericOp || op === '+') {
         return attach(D.opaque(chainIds, 'Number', loc, labels));
