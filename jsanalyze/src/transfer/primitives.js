@@ -1540,6 +1540,7 @@ function siteContextSuffix(state, includeRoot, ctx) {
     ? top.callSiteId : null;
   if (topCs != null) cs = '@c' + topCs;
   if (!includeRoot) return cs;
+  if (ctx && ctx.frame) ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 3;
   let inCallback = false;
   let rootCs = null;
   for (let i = 0; i < state.callStack.length; i++) {
@@ -1556,6 +1557,9 @@ function siteContextSuffix(state, includeRoot, ctx) {
   }
   if (!(top && top.isRecursive) && state.callStack.length >= 2) {
     const parent = state.callStack[state.callStack.length - 2];
+    if (parent && parent.hasOpaqueArg && !parent.isRecursive && ctx && ctx.frame) {
+      ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 16;
+    }
     const parentInRecFp = !!(parent && (parent.isRecursive ||
       (parent.hasOpaqueArg && parent.inLoop) ||
       (parent.recFixpoint && (parent.recFixpoint.pass > 1 || parent.recFixpoint.cutoffHit))));
@@ -1608,16 +1612,25 @@ function siteContextSuffix(state, includeRoot, ctx) {
 }
 
 // Compute the exact subset of the caller's `state.callStack` that `siteObjId` /
-// `currentEnvCellId` inside `calleeFn` (or any transitive callee) can observe
-// once `calleeFrame` is pushed: `inCallback`, `rootCs`, `parentCs` (caller's
-// top frame only when non-recursive, not an opaque in-loop frame, and not in
-// an active recursion fixpoint), `allowDeep`, `isRecursive`, and non-opaque
-// recursion depths ONLY for functions in `depthFns` (functions that actually
-// evaluated concrete `@d` depth sensitivity during the walk). Excludes
-// irrelevant caller fields (`callerGrandparent`, `callerThisVal`, and non-
-// allocating or opaque-arg callees) that previously caused spurious `siteCtxDiff`.
-function calleeSiteContextKey(state, calleeFnId, depthFns) {
+// `currentEnvCellId` inside `calleeFn` (or any transitive callee) actually
+// observed once `calleeFrame` is pushed:
+//   - bit 1 (DIRECT_ROOT): `calleeFn` itself directly allocated with
+//     `includeRoot=true`, so it can observe `parentCs` (the caller's top frame).
+//     Sub-callees observe `calleeFn`'s own call site (already in `siteCacheKey`),
+//     never `callerTop.callSiteId`.
+//   - bit 2 (ANY_ROOT): `calleeFn` or a transitive callee allocated with
+//     `includeRoot=true`, so it can observe `inCallback`, `rootCs`, and `isRec`.
+//   - bit 4 (ALLOW_DEEP): an allocation took an `allowDeep`-dependent peer-slot
+//     or in-loop skip branch not solely determined by `stackAllocChecks`/`recvAllocChecks`.
+//   - `depthFns`: functions that evaluated concrete `@d` depth sensitivity.
+function calleeSiteContextKey(state, calleeFnId, depthFns, flags) {
   if (!state || !state.callStack || state.callStack.length === 0) return '';
+  const fMask = flags === undefined ? 7 : flags;
+  const needParent = !!(fMask & 1);
+  const needRoot = !!(fMask & 2);
+  const needAllowDeep = !!(fMask & 4);
+  const needDepth = !!(depthFns && depthFns.size > 0);
+  if (!needParent && !needRoot && !needAllowDeep && !needDepth) return '';
   const cs = state.callStack;
   const len = cs.length;
   let inCallback = false;
@@ -1628,20 +1641,20 @@ function calleeSiteContextKey(state, calleeFnId, depthFns) {
   for (let i = 0; i < len; i++) {
     const f = cs[i];
     if (!f) continue;
-    if (allowDeep && ((f.hasOpaqueArg && (f.isRecursive || f.inLoop)) ||
+    if (needAllowDeep && allowDeep && ((f.hasOpaqueArg && (f.isRecursive || f.inLoop)) ||
         (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit)))) {
       allowDeep = false;
     }
     if (!inCallback && f.callSiteId != null) {
       if (String(f.callSiteId).startsWith('cb:')) {
         inCallback = true;
-      } else if (rootCs === null && !f.isRecursive) {
+      } else if (needRoot && rootCs === null && !f.isRecursive) {
         rootCs = f.callSiteId;
       }
     }
     if (f.funcId) {
-      if (f.funcId === calleeFnId) isRec = true;
-      if (!inCallback && depthFns && depthFns.has(f.funcId)) {
+      if ((needRoot || needParent) && f.funcId === calleeFnId) isRec = true;
+      if (!inCallback && needDepth && depthFns.has(f.funcId)) {
         if (!recDepthMap) recDepthMap = new Map();
         const cur = recDepthMap.get(f.funcId);
         if (f.hasOpaqueArg || (f.recFixpoint && (f.recFixpoint.pass > 1 || f.recFixpoint.cutoffHit))) {
@@ -1652,20 +1665,26 @@ function calleeSiteContextKey(state, calleeFnId, depthFns) {
       }
     }
   }
-  const callerTop = cs[len - 1];
-  const callerInRecFp = !!(callerTop && (callerTop.isRecursive ||
-    (callerTop.hasOpaqueArg && callerTop.inLoop) ||
-    (callerTop.recFixpoint && (callerTop.recFixpoint.pass > 1 || callerTop.recFixpoint.cutoffHit))));
-  const parentCs = (!isRec && callerTop && !callerInRecFp &&
-    callerTop.callSiteId != null && !String(callerTop.callSiteId).startsWith('cb:'))
-    ? callerTop.callSiteId : null;
+  let parentCs = null;
+  if (needParent && !isRec) {
+    const callerTop = cs[len - 1];
+    const callerInRecFp = !!(callerTop && (callerTop.isRecursive ||
+      (callerTop.hasOpaqueArg && callerTop.inLoop) ||
+      (callerTop.recFixpoint && (callerTop.recFixpoint.pass > 1 || callerTop.recFixpoint.cutoffHit))));
+    if (callerTop && !callerInRecFp &&
+        callerTop.callSiteId != null && !String(callerTop.callSiteId).startsWith('cb:')) {
+      parentCs = callerTop.callSiteId;
+    }
+  }
   if (inCallback) {
-    return 'cb' + (parentCs !== null ? ('|p' + parentCs) : '') +
-      (allowDeep ? '|1' : '|0') + (isRec ? '|R' : '');
+    return ((needRoot || needParent || needDepth) ? 'cb' : '') +
+      (parentCs !== null ? ('|p' + parentCs) : '') +
+      (needAllowDeep ? (allowDeep ? '|1' : '|0') : '') +
+      (isRec ? '|R' : '');
   }
   let key = (rootCs !== null ? ('r' + rootCs) : '') +
     (parentCs !== null && parentCs !== rootCs ? ('|p' + parentCs) : '') +
-    (allowDeep ? '|1' : '|0') +
+    (needAllowDeep ? (allowDeep ? '|1' : '|0') : '') +
     (isRec ? '|R' : '');
   if (recDepthMap && recDepthMap.size > 0) {
     const keys = Array.from(recDepthMap.keys()).sort();
@@ -1968,44 +1987,39 @@ function siteObjId(ctx, state, instr, tag) {
     ? ('i' + instr._id)
     : ('u' + (++ctx.nextObjId));
   const effTag = tag || 'a';
-  const includeRoot = (effTag !== 'fn' && effTag !== 'args');
+  // Bounded 1-Closure-Env Sensitivity: inside a closure that captures a
+  // context-qualified mutable closure cell (`O:cc:...@c...@p...`), the
+  // capture-cell owner tag (`@e:<site>_<c>_<p>`) already uniquely identifies
+  // the closure instance across shared dispatch sites. Omit redundant outer
+  // `@r`/`@p`/`@t:`, inherited caller `forInKey`, and `#ak:[AO]` suffixes so
+  // one closure instance does not split into Cartesian duplicate ObjIds.
+  const topStack = (state && state.callStack && state.callStack.length > 0)
+    ? state.callStack[state.callStack.length - 1]
+    : null;
+  const envTag = (effTag !== 'cc' && topStack) ? frameEnvTag(topStack) : null;
+  const includeRoot = (effTag !== 'fn' && effTag !== 'args' && !envTag);
   let keySuffix = '';
   if (effTag === 'a' || effTag === 'n' || effTag === 'spl' || effTag === 'rm') {
-    if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
     let fk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
-    if (fk === null && state && state.callStack && state.callStack.length > 0) {
-      const top = state.callStack[state.callStack.length - 1];
-      if (top && typeof top.forInKey === 'string') fk = top.forInKey;
+    if (fk === null && !envTag && topStack) {
+      if (ctx && ctx.epochs) ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
+      if (typeof topStack.forInKey === 'string') fk = topStack.forInKey;
     }
     if (fk !== null) {
       keySuffix = '#k:' + fk.replace(/[@~\r\n]/g, '_');
-    } else if (state && state.callStack && state.callStack.length > 0) {
-      const top = state.callStack[state.callStack.length - 1];
-      if (top && typeof top.finiteTableKey === 'string') keySuffix = '#t:' + top.finiteTableKey;
+    } else if (!envTag && topStack && typeof topStack.finiteTableKey === 'string') {
+      keySuffix = '#t:' + topStack.finiteTableKey;
     }
-    if (effTag === 'a') {
+    if (!envTag && effTag === 'a') {
       const ak = param0KindSuffix(ctx, state);
       if (ak) keySuffix += ak;
     }
   }
   let id = 'O:' + effTag + ':' + site + keySuffix + siteContextSuffix(state, includeRoot, ctx);
-  // Bounded 1-Closure-Env Sensitivity: inside a closure that captures a
-  // context-qualified mutable closure cell (`O:cc:...@c...@p...`), tag
-  // internal allocations (`u = []`, `a = []`, `t = [e, ...]`, `arguments`)
-  // with at most ONE capture-cell owner tag (`@e:<site>_<c>_<p>`) from
-  // `top.capVals` so distinct closure instances (`done` vs `fail` vs `ready`,
-  // or distinct factory-created stores/queues) never alias freshly allocated
-  // backing cells when invoked via shared dispatch call sites, while keeping
-  // the abstract heap strictly finite.
-  if (effTag !== 'cc' && id.indexOf('@e:') === -1 &&
-      state && state.callStack && state.callStack.length > 0) {
-    const top = state.callStack[state.callStack.length - 1];
-    const envTag = frameEnvTag(top);
-    if (envTag) {
-      id += '@e:' + envTag;
-      if (ctx && ctx.walk && ctx.walk.closureEnvAllocLog) {
-        ctx.walk.closureEnvAllocLog.push(id);
-      }
+  if (envTag && id.indexOf('@e:') === -1) {
+    id += '@e:' + envTag;
+    if (ctx && ctx.walk && ctx.walk.closureEnvAllocLog) {
+      ctx.walk.closureEnvAllocLog.push(id);
     }
   }
   // ECMA-262 §10.1.12 / §10.4.2.2: a freshly allocated JS object/array/instance
@@ -2024,6 +2038,9 @@ function siteObjId(ctx, state, instr, tag) {
     const top = hasStack ? state.callStack[state.callStack.length - 1] : null;
     const inLoopSite = !!(ctx && ctx.step && ctx.step.inLoopBlock);
     const allowDeep = hasStack ? callStackAllowsDeepPeerSlots(state.callStack, inLoopSite) : true;
+    if (top && top.hasOpaqueArg && !top.isRecursive && !inLoopSite && ctx && ctx.frame) {
+      ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 8;
+    }
     const hasRecvTarget = !!(top && !top.isRecursive && top.usesThis && top.thisVal);
     const useRecvCheck = !!(allowDeep && hasRecvTarget);
     const checkRecv = !!(
@@ -2048,6 +2065,9 @@ function siteObjId(ctx, state, instr, tag) {
       recordRecvAllocCheck(ctx, baseId, top.thisVal);
     }
     if (checkRecv && isSlotLive(id)) {
+      if (useRecvCheck && ctx && ctx.frame) {
+        ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 4;
+      }
       let picked = id + '~3';
       for (let slot = 1; slot <= 3; slot++) {
         const cand = id + '~' + slot;
@@ -2076,6 +2096,9 @@ function siteObjId(ctx, state, instr, tag) {
           if (!ctx.frame.stackAllocObjIds) ctx.frame.stackAllocObjIds = new Set();
           ctx.frame.stackAllocObjIds.add(inLoopSite ? ('\x01' + baseId) : baseId);
         }
+      } else if (ctx && ctx.frame) {
+        ctx.frame.usedRecvAllowDeepFalse = true;
+        ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 4;
       }
     }
   }

@@ -453,6 +453,58 @@ const tests = [
       assertEqual(tr.taintFlows.length, 2, 'exactly r4 and sloppyAlias must flow; clean r1/r2/r3 must stay exact');
     },
   },
+  {
+    name: 'siteCtxFlags and canonical @e: closure-env naming reuse summaries across parents without aliasing distinct closure instances',
+    async fn() {
+      const code = `
+        function makeQueue() {
+          var q = [];
+          var last = '';
+          return {
+            pushFluent: function(v) {
+              var pair = [v, 'ok'];
+              q.push(pair);
+              last = pair[0];
+              return this;
+            },
+            readLast: function() { return last; },
+          };
+        }
+        function callFromA(obj, v) { return obj.pushFluent(v); }
+        function callFromB(obj, v) { return obj.pushFluent(v); }
+        var qClean = makeQueue();
+        var qTainted = makeQueue();
+        callFromA(qClean, 'safe');
+        callFromB(qClean, 'safe');
+        callFromA(qTainted, location.hash);
+        document.getElementById('clean-q').innerHTML = qClean.readLast();
+        document.getElementById('vuln-q').innerHTML = qTainted.readLast();
+
+        // Dead local constructor with shape split (#s0/#s1) must not block site-free reuse.
+        function Box(flag) {
+          if (flag) { this.a = 1; } else { this.b = 2; }
+        }
+        function touchDeadBox(flag, el) {
+          var b = new Box(flag);
+          el.textContent = b.a ? 'yes' : 'no';
+        }
+        var outEl = document.getElementById('box-out');
+        function wrap1(f) { touchDeadBox(f, outEl); }
+        function wrap2(f) { touchDeadBox(f, outEl); }
+        wrap1(Math.random() > 0.5);
+        wrap2(Math.random() > 0.5);
+      `;
+      const tr = await api.analyze(code, { z3: false, profile: true });
+      assertEqual(tr.partial, false, 'siteCtxFlags and @e: test must complete cleanly');
+      assertEqual(tr.taintFlows.length, 1, 'only qTainted must flow to innerHTML; qClean must remain distinct and clean');
+      const pushHot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'pushFluent');
+      assert(!pushHot || !pushHot.missReasons || !pushHot.missReasons.siteCtxDiff,
+        'canonical @e: fluent pushFluent should avoid spurious siteCtxDiff misses, got ' + JSON.stringify(pushHot && pushHot.missReasons));
+      const boxHot = (tr.stats && tr.stats.hotspots || []).find(h => h.name === 'touchDeadBox');
+      assert(!boxHot || !boxHot.missReasons || !boxHot.missReasons.siteCtxDiff,
+        'dead #s-split touchDeadBox should avoid spurious siteCtxDiff misses, got ' + JSON.stringify(boxHot && boxHot.missReasons));
+    },
+  },
 ];
 
 module.exports = { tests };

@@ -1469,6 +1469,11 @@ function createAlloc(deps) {
       const topFrame = state.callStack && state.callStack.length > 0
         ? state.callStack[state.callStack.length - 1]
         : null;
+      const fnId = instr.functionId;
+      if (!ctx.step.inLoopBlock && topFrame && ctx.frame &&
+          (!ctx.alloc.multiAllocFnCells.has(fnCell) || (fnId && !ctx.alloc.multiInstFnIds.has(fnId)))) {
+        ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | 8;
+      }
       const inAnyLoop = !!(ctx.step.inLoopBlock || (topFrame && topFrame.inLoop));
       const curFrameId = topFrame ? topFrame._frameId : 0;
       if (inAnyLoop || ctx.alloc.multiAllocFnCells.has(fnCell)) {
@@ -1484,7 +1489,6 @@ function createAlloc(deps) {
           ctx.alloc.singletonFnCells.add(fnCell);
         }
       }
-      const fnId = instr.functionId;
       if (fnId && !ctx.alloc.multiInstFnIds.has(fnId)) {
         if (inAnyLoop) {
           ctx.alloc.multiInstFnIds.add(fnId);

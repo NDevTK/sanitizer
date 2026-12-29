@@ -110,7 +110,7 @@ function lookupCallSummary(args) {
           return false;
         }
       }
-      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== calleeSiteContextKey(state, calleeFn.id, e.siteAllocDepthFns)) {
+      if (e.requiredSiteCtx != null && e.requiredSiteCtx !== calleeSiteContextKey(state, calleeFn.id, e.siteAllocDepthFns, e.siteCtxFlags)) {
         if (trackMiss) {
           lastGuardReason = 'siteCtxDiff';
           if (needGuardDetail) lastGuardDetail = 'siteCtx:' + e.requiredSiteCtx;
@@ -1178,7 +1178,7 @@ function lookupCallSummary(args) {
             }
           }
           if (pm.siteCtxSuffix !== null) {
-            const curSiteCtx = calleeSiteContextKey(state, calleeFn.id, pm.siteAllocDepthFns);
+            const curSiteCtx = calleeSiteContextKey(state, calleeFn.id, pm.siteAllocDepthFns, pm.siteCtxFlags);
             if (pm.siteCtxSuffix !== curSiteCtx) {
               if (needPassDetail) lastPassFailDetail = 'siteCtxSuffix:' + pm.siteCtxSuffix + '->' + curSiteCtx;
               return false;
@@ -1806,6 +1806,10 @@ function lookupCallSummary(args) {
     if (calleeResult.siteAllocDepthFns && calleeResult.siteAllocDepthFns.size > 0 && ctx && ctx.frame) {
       if (!ctx.frame.siteAllocDepthFns) ctx.frame.siteAllocDepthFns = new Set();
       for (const fid of calleeResult.siteAllocDepthFns) ctx.frame.siteAllocDepthFns.add(fid);
+    }
+    if (calleeResult.siteCtxFlags && ctx && ctx.frame) {
+      const propSiteCtx = (calleeResult.siteCtxFlags & 14) | ((calleeResult.siteCtxFlags & 16) >> 1);
+      if (propSiteCtx) ctx.frame.siteCtxFlags = (ctx.frame.siteCtxFlags || 0) | propSiteCtx;
     }
     if (calleeResult.taintReachChecks && calleeResult.taintReachChecks.length > 0 && parentReadLog !== undefined) {
       for (let ti = 0; ti < calleeResult.taintReachChecks.length; ti++) {

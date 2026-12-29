@@ -873,12 +873,17 @@ function buildRecursionFrame(args) {
   }
   let activeForInKey;
   if (precomputedForInKey !== undefined) {
-    activeForInKey = precomputedForInKey;
+    activeForInKey = (typeof precomputedForInKey === 'string' && !precomputedForInKey.startsWith('cs:'))
+      ? precomputedForInKey
+      : null;
   } else {
-    activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
+    const rawFk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
+    activeForInKey = (rawFk && !rawFk.startsWith('cs:')) ? rawFk : null;
     if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
       const topFrame = state.callStack[state.callStack.length - 1];
-      if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
+      if (topFrame && typeof topFrame.forInKey === 'string' && !topFrame.forInKey.startsWith('cs:')) {
+        activeForInKey = topFrame.forInKey;
+      }
     }
   }
   const primOrArrRole = (v) => {
@@ -1154,6 +1159,12 @@ function buildRecursionFrame(args) {
       thisVal: thisValue || null,
     };
   }
+  const fluentReturnThis = !!(
+    calleeEff.returnsOnlyThis && !calleeEff.observesThis &&
+    !calleeFn.hasDirectEval && !calleeFn.isArrow && !calleeFn.isAsync && !calleeFn.isGenerator &&
+    calleeFn.thisReg == null && !calleeFn.hasExplicitSuper
+  );
+  const effUsesThis = !!(calleeEff.usesThis && !fluentReturnThis);
   const recursionFrame = {
     _frameId: (ctx.epochs.recFrameId = (ctx.epochs.recFrameId || 0) + 1),
     funcId: calleeFn.id,
@@ -1192,10 +1203,10 @@ function buildRecursionFrame(args) {
     argVals: effArgsForCall ? effArgsForCall.slice() : [],
     thisVal: thisValue || null,
     capVals,
-    usesThis: !!(calleeEff.usesThis),
+    usesThis: effUsesThis,
     argFieldTags: (isRecursive && argObjIds.size > 0 && state && state.heap)
       ? D.extractFrameFieldTags({
-          usesThis: !!(calleeEff.usesThis),
+          usesThis: effUsesThis,
           thisVal: thisValue || null,
           argVals: effArgsForCall || [],
         }, state.heap)

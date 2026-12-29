@@ -916,10 +916,13 @@ function createInterproc(deps) {
     } else {
       recFpParts = buildArgsFingerprintParts(calleeFn, calleeInit, closureCaptures, thisValue, effArgsForCall, true, staticUsedParams);
       recFp = recFpParts.full;
-      activeForInKey = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
+      const rawFk = (ctx && ctx.frame && typeof ctx.frame.activeForInKey === 'string') ? ctx.frame.activeForInKey : null;
+      activeForInKey = (rawFk && !rawFk.startsWith('cs:')) ? rawFk : null;
       if (activeForInKey === null && state && state.callStack && state.callStack.length > 0) {
         const topFrame = state.callStack[state.callStack.length - 1];
-        if (topFrame && typeof topFrame.forInKey === 'string') activeForInKey = topFrame.forInKey;
+        if (topFrame && typeof topFrame.forInKey === 'string' && !topFrame.forInKey.startsWith('cs:')) {
+          activeForInKey = topFrame.forInKey;
+        }
       }
     }
     if (isStackCutoff) {

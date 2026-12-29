@@ -606,6 +606,7 @@ const tests = [
           recvAllocObjIds: null,
           usedRecvAllowDeepFalse: false,
           siteAllocDepthFns: null,
+          siteCtxFlags: 0,
           taintReachChecks: null,
           shrunkArrLength: false,
           lenReadShrinkEpoch: null,
