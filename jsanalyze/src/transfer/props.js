@@ -1284,11 +1284,14 @@ function createProps(deps) {
     const dedup = ctx.step && ctx.step.propProtoDedup;
     const useDedup = !!(dedup && dedup.heap === state.heap &&
       dedup.propName === propName && dedup.mapName === targetMap && dedup.loc === loc);
-    if (useDedup && dedup.builtinProto.has(typeName)) {
+    if (useDedup && dedup.builtinProto && dedup.builtinProto.has(typeName)) {
       return dedup.builtinProto.get(typeName);
     }
     const cacheRet = (val) => {
-      if (useDedup) dedup.builtinProto.set(typeName, val);
+      if (useDedup) {
+        if (!dedup.builtinProto) dedup.builtinProto = new Map();
+        dedup.builtinProto.set(typeName, val);
+      }
       return val;
     };
     const chain = builtinProtoChain(ctx.typeDB, typeName);

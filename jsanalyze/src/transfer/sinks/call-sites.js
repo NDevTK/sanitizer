@@ -529,6 +529,8 @@ function createCallSites(deps) {
     returnType: null,
   });
 
+  const _boundCallMetaCache = new WeakMap();
+
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
@@ -542,6 +544,70 @@ function createCallSites(deps) {
     if (callee && callee.kind === D.V.CLOSURE) {
       allUserClosures = true;
       resolvedMeta = USER_CLOSURE_RESOLVED_META;
+    } else if (!isConstruct && callee && callee.kind === D.V.BOUND_METHOD &&
+        !callee.typeName && !callee.globalName &&
+        ctx.typeDB && (!thisValue || (thisValue.kind !== D.V.DISJUNCT && thisValue.typeName !== 'Node')) &&
+        !(thisValue && ((thisValue.kind === D.V.OPAQUE && !thisValue.typeName) || thisValue.kind === D.V.TOP))) {
+      const bmOwner = callee.ownerType || '';
+      const bmMethod = callee.methodName || '';
+      const tvType = (thisValue && thisValue.typeName) || '';
+      const bmKey = bmOwner + '\0' + bmMethod + '\0' + tvType + '\0' + (instr.methodName || '');
+      let byDb = _boundCallMetaCache.get(ctx.typeDB);
+      if (!byDb) { byDb = new Map(); _boundCallMetaCache.set(ctx.typeDB, byDb); }
+      const cached = byDb.get(bmKey);
+      if (cached !== undefined) {
+        if (cached && cached._dynamicReturn) {
+          const argStrings = argValues.map(a =>
+            (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+          const rt = TDB.resolveReturnType(cached.desc, argStrings) || null;
+          resolvedMeta = Object.freeze({
+            isUserClosure: false,
+            targetType: cached.targetType,
+            prop: cached.prop,
+            effect: cached.effect,
+            returnType: rt,
+          });
+        } else {
+          resolvedMeta = cached;
+        }
+      } else {
+        const res = resolveCallDescriptor(ctx.typeDB, instr, callee, thisValue || null, false);
+        if (res && res.desc && (res.targetType || res.desc.effect)) {
+          const hasDynRt = !!(res.desc.returnType && typeof res.desc.returnType === 'object');
+          if (hasDynRt) {
+            const stub = {
+              _dynamicReturn: true,
+              desc: res.desc,
+              targetType: res.targetType || null,
+              prop: res.prop || null,
+              effect: res.desc.effect || null,
+            };
+            byDb.set(bmKey, stub);
+            const argStrings = argValues.map(a =>
+              (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+            resolvedMeta = Object.freeze({
+              isUserClosure: false,
+              targetType: stub.targetType,
+              prop: stub.prop,
+              effect: stub.effect,
+              returnType: TDB.resolveReturnType(res.desc, argStrings) || null,
+            });
+          } else {
+            const rt = res.desc.returnType ? (TDB.resolveReturnType(res.desc, []) || null) : null;
+            resolvedMeta = Object.freeze({
+              isUserClosure: false,
+              targetType: res.targetType || null,
+              prop: res.prop || null,
+              effect: res.desc.effect || null,
+              returnType: rt,
+            });
+            byDb.set(bmKey, resolvedMeta);
+          }
+        } else {
+          resolvedMeta = EMPTY_RESOLVED_META;
+          byDb.set(bmKey, resolvedMeta);
+        }
+      }
     } else {
       const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
       allUserClosures = calleeVariants.length > 0 &&
@@ -554,8 +620,14 @@ function createCallSites(deps) {
         let prop = null;
         let effect = null;
         let returnType = null;
-        const argStrings = argValues.map(a =>
-          (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+        let argStrings = null;
+        const getArgStrings = () => {
+          if (argStrings === null) {
+            argStrings = argValues.map(a =>
+              (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+          }
+          return argStrings;
+        };
         for (let ci = 0; ci < calleeVariants.length; ci++) {
           const cv = calleeVariants[ci];
           if (cv && cv.kind === D.V.CLOSURE) continue;
@@ -567,7 +639,7 @@ function createCallSites(deps) {
               if (!prop) prop = res.prop || null;
               if (!effect && res.desc.effect) effect = res.desc.effect;
               if (!returnType && res.desc.returnType) {
-                returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+                returnType = TDB.resolveReturnType(res.desc, getArgStrings()) || null;
               }
               continue;
             }
@@ -592,7 +664,7 @@ function createCallSites(deps) {
                     if (!prop) prop = instr.methodName;
                     if (!effect && d.effect) effect = d.effect;
                     if (!returnType && d.returnType) {
-                      returnType = TDB.resolveReturnType(d, argStrings) || null;
+                      returnType = TDB.resolveReturnType(d, getArgStrings()) || null;
                     }
                     break;
                   }

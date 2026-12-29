@@ -306,6 +306,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let _subDeadCtx = undefined;
   const getSubDeadCtx = () => {
     if (_subDeadCtx !== undefined) return _subDeadCtx;
+    const widenWitness = (latchJoin || wideningJoin)
+      ? (list._widenSubWitness || (list._widenSubWitness = { reg: null, cell: null, disjoint: false }))
+      : null;
     if (entryHeap && keepDeadRegs !== true) {
       if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
           list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
@@ -315,7 +318,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         list._reachKeepDeadRegs = keepDeadRegs;
         list._mergeWitness = null;
       }
-      _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+      _subDeadCtx = widenWitness
+        ? { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache, subWitness: widenWitness }
+        : { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+    } else if (widenWitness) {
+      _subDeadCtx = { entryHeap: null, keepDeadRegs, reachCache: null, heapReachCache: null, subWitness: widenWitness };
     } else {
       _subDeadCtx = null;
     }

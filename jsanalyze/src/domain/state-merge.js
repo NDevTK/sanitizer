@@ -9,11 +9,10 @@ const {
   trieGet,
   trieSize,
   trieForEachDiff,
+  trieForEachLeftDiff,
   overlayToTrie,
-  overlayGet,
   overlayGetRaw,
   overlayMergeMap,
-  overlaysDelta,
 } = require('./hamt.js');
 const {
   V,
@@ -2663,28 +2662,28 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
   }
   let own = null;
   let changed = false;
-  if (deadFilter instanceof Set) {
-    const ta = overlayToTrie(existing.regs);
-    const tb = overlayToTrie(incoming.regs);
-    if (ta === tb) return { regs: existing.regs, changed: false };
-    const mergeKey = (k, va, vb) => {
-      if (va === vb || !vb || vb.kind === V.BOTTOM) return;
-      if (!va || va.kind === V.BOTTOM) {
+  const ta = overlayToTrie(existing.regs);
+  const tb = overlayToTrie(incoming.regs);
+  if (ta === tb) return { regs: existing.regs, changed: false };
+  const mergeKey = (k, va, vb) => {
+    if (va === vb || !vb || vb.kind === V.BOTTOM) return;
+    if (!va || va.kind === V.BOTTOM) {
+      if (!own) own = new Map();
+      own.set(k, vb);
+      changed = true;
+    } else {
+      if (leq(vb, va)) return;
+      const joined = join(va, vb);
+      if (!leq(joined, va)) {
         if (!own) own = new Map();
-        own.set(k, vb);
+        own.set(k, joined);
         changed = true;
-      } else {
-        if (leq(vb, va)) return;
-        const joined = join(va, vb);
-        if (!leq(joined, va)) {
-          if (!own) own = new Map();
-          own.set(k, joined);
-          changed = true;
-        }
       }
-    };
+    }
+  };
+  if (deadFilter instanceof Set) {
     if (deadFilter.size > 12 && deadFilter.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
-      trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+      trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
         if (!deadFilter.has(k) || (liveRegs && liveRegs.has(k))) return true;
         mergeKey(k, rawA, rawB);
         return true;
@@ -2698,26 +2697,11 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
     if (!own) return { regs: existing.regs, changed: false };
     return { regs: overlayMergeMap(existing.regs, own), changed };
   }
-  const delta = overlaysDelta(existing.regs, incoming.regs);
-  for (const k of delta.keys) {
-    if (liveRegs && liveRegs.has(k)) continue;
-    const va = overlayGet(existing.regs, k);
-    const vb = overlayGet(incoming.regs, k);
-    if (!vb || vb.kind === V.BOTTOM) continue;
-    if (!va || va.kind === V.BOTTOM) {
-      if (!own) own = new Map();
-      own.set(k, vb);
-      changed = true;
-    } else {
-      if (leq(vb, va)) continue;
-      const joined = join(va, vb);
-      if (!leq(joined, va)) {
-        if (!own) own = new Map();
-        own.set(k, joined);
-        changed = true;
-      }
-    }
-  }
+  trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
+    if (liveRegs && liveRegs.has(k)) return true;
+    mergeKey(k, rawA, rawB);
+    return true;
+  });
   if (!own) return { regs: existing.regs, changed: false };
   return { regs: overlayMergeMap(existing.regs, own), changed };
 }
@@ -3040,7 +3024,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   }
   if (ta !== tb) {
     if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
-      const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+      const okRegs = trieForEachLeftDiff(ta, tb, (k, rawA, rawB) => {
         if (!liveRegs.has(k)) return true;
         const va = rawA || bottom();
         const vb = rawB || bottom();
@@ -3063,7 +3047,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
     }
   }
   if (ha !== hb) {
-    const okHeap = trieForEachDiff(ha, hb, (k, ca, cb) => {
+    const okHeap = trieForEachLeftDiff(ha, hb, (k, ca, cb) => {
       if (!ca || ca === cb) return true;
       if (!cb) return isDeadSubCell(k, ca, cb) || noteCellFail(k, ca, cb);
       if (ca.kind && cb.kind && !cellKindsMatch(ca.kind, cb.kind)) return isDeadSubCell(k, ca, cb) || noteCellFail(k, ca, cb);

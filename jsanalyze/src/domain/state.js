@@ -8,7 +8,7 @@
 const {
   trieGet,
   trieSize,
-  trieForEachDiff,
+  trieForEachLeftDiff,
   overlayEmpty,
   overlayFreeze,
   overlayChild,
@@ -1722,7 +1722,7 @@ function joinStatesCore(a, b, combine, opts) {
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
         if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
-          trieForEachDiff(ta, tb, (name, rawA, rawB) => {
+          trieForEachLeftDiff(tb, ta, (name, rawB, rawA) => {
             if (!liveRegs.has(name)) return true;
             const va = rawA || bottom();
             const vb = rawB || bottom();
@@ -1753,7 +1753,7 @@ function joinStatesCore(a, b, combine, opts) {
       const ta = overlayToTrie(a.regs);
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
-        trieForEachDiff(ta, tb, (name, rawA, rawB) => {
+        trieForEachLeftDiff(tb, ta, (name, rawB, rawA) => {
           const va = rawA || bottom();
           const vb = rawB || bottom();
           if (va === vb) return true;
@@ -1776,11 +1776,8 @@ function joinStatesCore(a, b, combine, opts) {
     const hb = overlayToTrie(b.heap);
     let newHeapOwn = null;
     if (ha !== hb) {
-      trieForEachDiff(ha, hb, (id, oa, ob) => {
-        let joined;
-        if (!oa) joined = ob;
-        else if (!ob) joined = oa;
-        else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
+      trieForEachLeftDiff(hb, ha, (id, ob, oa) => {
+        const joined = !oa ? ob : joinObject(oa, ob, a.path, b.path, opts, combine);
         if (joined !== oa) {
           if (!newHeapOwn) newHeapOwn = new Map();
           newHeapOwn.set(id, joined);
@@ -1842,11 +1839,8 @@ function joinHeaps(heapA, heapB, db) {
   if (ha !== hb) {
     const opts = db ? { typeDB: db } : undefined;
     let newHeapOwn = null;
-    trieForEachDiff(ha, hb, (id, oa, ob) => {
-      let joined;
-      if (!oa) joined = ob;
-      else if (!ob) joined = oa;
-      else joined = joinObject(oa, ob, null, null, opts, join);
+    trieForEachLeftDiff(hb, ha, (id, ob, oa) => {
+      const joined = !oa ? ob : joinObject(oa, ob, null, null, opts, join);
       if (joined !== oa) {
         if (!newHeapOwn) newHeapOwn = new Map();
         newHeapOwn.set(id, joined);
@@ -1889,7 +1883,7 @@ function stateLeq(a, b, db) {
     const tb = overlayToTrie(b.regs);
     if (ta !== tb) {
       let ok = true;
-      trieForEachDiff(ta, tb, (_k, rawA, rawB) => {
+      trieForEachLeftDiff(ta, tb, (_k, rawA, rawB) => {
         const va = rawA || bottom();
         const vb = rawB || bottom();
         if (!leq(va, vb, db)) { ok = false; return false; }
@@ -1903,7 +1897,7 @@ function stateLeq(a, b, db) {
     const hb = overlayToTrie(b.heap);
     if (ha !== hb) {
       let ok = true;
-      trieForEachDiff(ha, hb, (_k, ca, cb) => {
+      trieForEachLeftDiff(ha, hb, (_k, ca, cb) => {
         if (!ca) return true;
         if (!cb || !objectCellLeq(ca, cb, db)) { ok = false; return false; }
         return true;

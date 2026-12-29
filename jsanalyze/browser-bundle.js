@@ -6894,6 +6894,7 @@ module.exports = {
   overlayWithoutReadLog: hamt.overlayWithoutReadLog,
   overlayTrieOrNull: hamt.overlayTrieOrNull,
   trieForEachDiff: hamt.trieForEachDiff,
+  trieForEachLeftDiff: hamt.trieForEachLeftDiff,
   overlayHas: hamt.overlayHas,
   overlaySet: hamt.overlaySet,
   overlayDelete: hamt.overlayDelete,
@@ -40615,6 +40616,207 @@ function trieForEachDiff(rootA, rootB, visitor) {
   }
 }
 
+// Look up `key` (with precomputed 32-bit FNV-1a hash `h`) starting at subtrie
+// `node` located at bit depth `shift` in O(log_32 N) with zero string hashing.
+function trieGetFromNode(node, key, h, shift) {
+  let cur = node;
+  let sh = shift;
+  while (cur) {
+    if (cur.tag === TAG_LEAF) return cur.key === key ? cur.val : undefined;
+    if (cur.tag === TAG_COLLISION) {
+      const entries = cur.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return entries[i][1];
+      }
+      return undefined;
+    }
+    const bit = 1 << ((h >>> sh) & 31);
+    if ((cur.bitmap & bit) === 0) return undefined;
+    cur = cur.children[bitIndex(cur.bitmap, bit)];
+    sh += 5;
+  }
+  return undefined;
+}
+
+// trieForEachLeftDiff(rootA, rootB, visitor) — asymmetric HAMT diff visiting
+// ONLY keys present in `rootA` whose value differs from `rootB` (`valA !== valB`,
+// where `valB` may be `undefined`). Skips every `rootB`-only subtree in O(1)
+// via `bmA` bitmask iteration and resolves `LEAF vs BRANCH` via a single
+// O(log_32 N) `trieGetFromNode` without walking `rootB`.
+function trieForEachLeftDiff(rootA, rootB, visitor) {
+  if (!rootA || rootA === rootB) return true;
+  if (!rootB) return visitSubtreeDiff(rootA, false, visitor);
+  if (rootA.tag === TAG_LEAF) {
+    const vb = trieGetFromNode(rootB, rootA.key, rootA.hash, 0);
+    return rootA.val === vb || visitor(rootA.key, rootA.val, vb) !== false;
+  }
+  const base = _diffTop;
+  let top = base;
+  _diffStack[top++] = rootA;
+  _diffStack[top++] = rootB;
+  _diffStack[top++] = 0;
+  try {
+    while (top > base) {
+      const shift = _diffStack[--top];
+      _diffStack[top] = null;
+      const b = _diffStack[--top];
+      _diffStack[top] = null;
+      const a = _diffStack[--top];
+      _diffStack[top] = null;
+      if (!a || a === b) continue;
+      if (!b) {
+        _diffTop = top;
+        if (!visitSubtreeDiff(a, false, visitor)) return false;
+        continue;
+      }
+      if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+        const bmA = a.bitmap;
+        const bmB = b.bitmap;
+        const ca = a.children;
+        const cb = b.children;
+        const nextShift = shift + 5;
+        if (bmA === bmB) {
+          for (let i = 0; i < ca.length; i++) {
+            const childA = ca[i];
+            const childB = cb[i];
+            if (childA === childB) continue;
+            if (childA.tag === TAG_LEAF) {
+              if (childB.tag === TAG_LEAF) {
+                if (childA.key === childB.key) {
+                  if (childA.val !== childB.val) {
+                    _diffTop = top;
+                    if (visitor(childA.key, childA.val, childB.val) === false) return false;
+                  }
+                } else {
+                  _diffTop = top;
+                  if (visitor(childA.key, childA.val, undefined) === false) return false;
+                }
+              } else {
+                const vb = trieGetFromNode(childB, childA.key, childA.hash, nextShift);
+                if (childA.val !== vb) {
+                  _diffTop = top;
+                  if (visitor(childA.key, childA.val, vb) === false) return false;
+                }
+              }
+            } else {
+              _diffStack[top++] = childA;
+              _diffStack[top++] = childB;
+              _diffStack[top++] = nextShift;
+            }
+          }
+          continue;
+        }
+        let mask = bmA | 0;
+        let ia = 0;
+        while (mask !== 0) {
+          const bit = mask & -mask;
+          mask ^= bit;
+          const childA = ca[ia++];
+          if ((bmB & bit) === 0) {
+            if (childA.tag === TAG_LEAF) {
+              _diffTop = top;
+              if (visitor(childA.key, childA.val, undefined) === false) return false;
+            } else {
+              _diffTop = top;
+              if (!visitSubtreeDiff(childA, false, visitor)) return false;
+            }
+            continue;
+          }
+          const childB = cb[bitIndex(bmB, bit)];
+          if (childA === childB) continue;
+          if (childA.tag === TAG_LEAF) {
+            if (childB.tag === TAG_LEAF) {
+              if (childA.key === childB.key) {
+                if (childA.val !== childB.val) {
+                  _diffTop = top;
+                  if (visitor(childA.key, childA.val, childB.val) === false) return false;
+                }
+              } else {
+                _diffTop = top;
+                if (visitor(childA.key, childA.val, undefined) === false) return false;
+              }
+            } else {
+              const vb = trieGetFromNode(childB, childA.key, childA.hash, nextShift);
+              if (childA.val !== vb) {
+                _diffTop = top;
+                if (visitor(childA.key, childA.val, vb) === false) return false;
+              }
+            }
+          } else {
+            _diffStack[top++] = childA;
+            _diffStack[top++] = childB;
+            _diffStack[top++] = nextShift;
+          }
+        }
+        continue;
+      }
+      if (a.tag === TAG_LEAF) {
+        const vb = trieGetFromNode(b, a.key, a.hash, shift);
+        if (a.val !== vb) {
+          _diffTop = top;
+          if (visitor(a.key, a.val, vb) === false) return false;
+        }
+        continue;
+      }
+      if (a.tag === TAG_BRANCH && b.tag === TAG_LEAF) {
+        _diffTop = top;
+        const bKey = b.key;
+        const bVal = b.val;
+        const subBase = _subTop;
+        let subTop = subBase;
+        _subStack[subTop++] = a;
+        try {
+          while (subTop > subBase) {
+            const n = _subStack[--subTop];
+            _subStack[subTop] = null;
+            if (!n) continue;
+            if (n.tag === TAG_LEAF) {
+              _subTop = subTop;
+              if (n.key === bKey) {
+                if (n.val !== bVal && visitor(bKey, n.val, bVal) === false) return false;
+              } else {
+                if (visitor(n.key, n.val, undefined) === false) return false;
+              }
+            } else if (n.tag === TAG_COLLISION) {
+              _subTop = subTop;
+              const entries = n.entries;
+              for (let i = 0; i < entries.length; i++) {
+                const ek = entries[i][0];
+                const ev = entries[i][1];
+                if (ek === bKey) {
+                  if (ev !== bVal && visitor(bKey, ev, bVal) === false) return false;
+                } else {
+                  if (visitor(ek, ev, undefined) === false) return false;
+                }
+              }
+            } else {
+              const ch = n.children;
+              for (let i = 0; i < ch.length; i++) _subStack[subTop++] = ch[i];
+            }
+          }
+        } finally {
+          for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+          _subTop = subBase;
+        }
+        continue;
+      }
+      // Collision node on either side: collect only keys present in `a`.
+      _diffTop = top;
+      const keys = new Set();
+      collectSubtreeKeys(a, keys);
+      for (const k of keys) {
+        const va = trieGet(rootA, k);
+        const vb = trieGet(rootB, k);
+        if (va !== vb && visitor(k, va, vb) === false) return false;
+      }
+    }
+    return true;
+  } finally {
+    for (let i = base; i < top; i++) _diffStack[i] = null;
+    _diffTop = base;
+  }
+}
+
 function trieEqual(rootA, rootB, valEq) {
   if (rootA === rootB) return true;
   if (nodeSize(rootA) !== nodeSize(rootB)) return false;
@@ -41434,6 +41636,7 @@ module.exports = {
   trieGet,
   trieSize,
   trieForEachDiff,
+  trieForEachLeftDiff,
   overlayToTrie,
   overlayTrieOrNull,
   overlayFreeze: freezeOverlay,
@@ -49743,11 +49946,10 @@ const {
   trieGet,
   trieSize,
   trieForEachDiff,
+  trieForEachLeftDiff,
   overlayToTrie,
-  overlayGet,
   overlayGetRaw,
   overlayMergeMap,
-  overlaysDelta,
 } = require('./hamt.js');
 const {
   V,
@@ -52397,28 +52599,28 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
   }
   let own = null;
   let changed = false;
-  if (deadFilter instanceof Set) {
-    const ta = overlayToTrie(existing.regs);
-    const tb = overlayToTrie(incoming.regs);
-    if (ta === tb) return { regs: existing.regs, changed: false };
-    const mergeKey = (k, va, vb) => {
-      if (va === vb || !vb || vb.kind === V.BOTTOM) return;
-      if (!va || va.kind === V.BOTTOM) {
+  const ta = overlayToTrie(existing.regs);
+  const tb = overlayToTrie(incoming.regs);
+  if (ta === tb) return { regs: existing.regs, changed: false };
+  const mergeKey = (k, va, vb) => {
+    if (va === vb || !vb || vb.kind === V.BOTTOM) return;
+    if (!va || va.kind === V.BOTTOM) {
+      if (!own) own = new Map();
+      own.set(k, vb);
+      changed = true;
+    } else {
+      if (leq(vb, va)) return;
+      const joined = join(va, vb);
+      if (!leq(joined, va)) {
         if (!own) own = new Map();
-        own.set(k, vb);
+        own.set(k, joined);
         changed = true;
-      } else {
-        if (leq(vb, va)) return;
-        const joined = join(va, vb);
-        if (!leq(joined, va)) {
-          if (!own) own = new Map();
-          own.set(k, joined);
-          changed = true;
-        }
       }
-    };
+    }
+  };
+  if (deadFilter instanceof Set) {
     if (deadFilter.size > 12 && deadFilter.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
-      trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+      trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
         if (!deadFilter.has(k) || (liveRegs && liveRegs.has(k))) return true;
         mergeKey(k, rawA, rawB);
         return true;
@@ -52432,26 +52634,11 @@ function mergeDeadRegs(existing, incoming, liveRegs, deadFilter) {
     if (!own) return { regs: existing.regs, changed: false };
     return { regs: overlayMergeMap(existing.regs, own), changed };
   }
-  const delta = overlaysDelta(existing.regs, incoming.regs);
-  for (const k of delta.keys) {
-    if (liveRegs && liveRegs.has(k)) continue;
-    const va = overlayGet(existing.regs, k);
-    const vb = overlayGet(incoming.regs, k);
-    if (!vb || vb.kind === V.BOTTOM) continue;
-    if (!va || va.kind === V.BOTTOM) {
-      if (!own) own = new Map();
-      own.set(k, vb);
-      changed = true;
-    } else {
-      if (leq(vb, va)) continue;
-      const joined = join(va, vb);
-      if (!leq(joined, va)) {
-        if (!own) own = new Map();
-        own.set(k, joined);
-        changed = true;
-      }
-    }
-  }
+  trieForEachLeftDiff(tb, ta, (k, rawB, rawA) => {
+    if (liveRegs && liveRegs.has(k)) return true;
+    mergeKey(k, rawA, rawB);
+    return true;
+  });
   if (!own) return { regs: existing.regs, changed: false };
   return { regs: overlayMergeMap(existing.regs, own), changed };
 }
@@ -52774,7 +52961,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
   }
   if (ta !== tb) {
     if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
-      const okRegs = trieForEachDiff(ta, tb, (k, rawA, rawB) => {
+      const okRegs = trieForEachLeftDiff(ta, tb, (k, rawA, rawB) => {
         if (!liveRegs.has(k)) return true;
         const va = rawA || bottom();
         const vb = rawB || bottom();
@@ -52797,7 +52984,7 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
     }
   }
   if (ha !== hb) {
-    const okHeap = trieForEachDiff(ha, hb, (k, ca, cb) => {
+    const okHeap = trieForEachLeftDiff(ha, hb, (k, ca, cb) => {
       if (!ca || ca === cb) return true;
       if (!cb) return isDeadSubCell(k, ca, cb) || noteCellFail(k, ca, cb);
       if (ca.kind && cb.kind && !cellKindsMatch(ca.kind, cb.kind)) return isDeadSubCell(k, ca, cb) || noteCellFail(k, ca, cb);
@@ -52917,7 +53104,7 @@ module.exports = {
 const {
   trieGet,
   trieSize,
-  trieForEachDiff,
+  trieForEachLeftDiff,
   overlayEmpty,
   overlayFreeze,
   overlayChild,
@@ -54631,7 +54818,7 @@ function joinStatesCore(a, b, combine, opts) {
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
         if (liveRegs.size > 12 && liveRegs.size * 2 > Math.max(trieSize(ta), trieSize(tb))) {
-          trieForEachDiff(ta, tb, (name, rawA, rawB) => {
+          trieForEachLeftDiff(tb, ta, (name, rawB, rawA) => {
             if (!liveRegs.has(name)) return true;
             const va = rawA || bottom();
             const vb = rawB || bottom();
@@ -54662,7 +54849,7 @@ function joinStatesCore(a, b, combine, opts) {
       const ta = overlayToTrie(a.regs);
       const tb = overlayToTrie(b.regs);
       if (ta !== tb) {
-        trieForEachDiff(ta, tb, (name, rawA, rawB) => {
+        trieForEachLeftDiff(tb, ta, (name, rawB, rawA) => {
           const va = rawA || bottom();
           const vb = rawB || bottom();
           if (va === vb) return true;
@@ -54685,11 +54872,8 @@ function joinStatesCore(a, b, combine, opts) {
     const hb = overlayToTrie(b.heap);
     let newHeapOwn = null;
     if (ha !== hb) {
-      trieForEachDiff(ha, hb, (id, oa, ob) => {
-        let joined;
-        if (!oa) joined = ob;
-        else if (!ob) joined = oa;
-        else joined = joinObject(oa, ob, a.path, b.path, opts, combine);
+      trieForEachLeftDiff(hb, ha, (id, ob, oa) => {
+        const joined = !oa ? ob : joinObject(oa, ob, a.path, b.path, opts, combine);
         if (joined !== oa) {
           if (!newHeapOwn) newHeapOwn = new Map();
           newHeapOwn.set(id, joined);
@@ -54751,11 +54935,8 @@ function joinHeaps(heapA, heapB, db) {
   if (ha !== hb) {
     const opts = db ? { typeDB: db } : undefined;
     let newHeapOwn = null;
-    trieForEachDiff(ha, hb, (id, oa, ob) => {
-      let joined;
-      if (!oa) joined = ob;
-      else if (!ob) joined = oa;
-      else joined = joinObject(oa, ob, null, null, opts, join);
+    trieForEachLeftDiff(hb, ha, (id, ob, oa) => {
+      const joined = !oa ? ob : joinObject(oa, ob, null, null, opts, join);
       if (joined !== oa) {
         if (!newHeapOwn) newHeapOwn = new Map();
         newHeapOwn.set(id, joined);
@@ -54798,7 +54979,7 @@ function stateLeq(a, b, db) {
     const tb = overlayToTrie(b.regs);
     if (ta !== tb) {
       let ok = true;
-      trieForEachDiff(ta, tb, (_k, rawA, rawB) => {
+      trieForEachLeftDiff(ta, tb, (_k, rawA, rawB) => {
         const va = rawA || bottom();
         const vb = rawB || bottom();
         if (!leq(va, vb, db)) { ok = false; return false; }
@@ -54812,7 +54993,7 @@ function stateLeq(a, b, db) {
     const hb = overlayToTrie(b.heap);
     if (ha !== hb) {
       let ok = true;
-      trieForEachDiff(ha, hb, (_k, ca, cb) => {
+      trieForEachLeftDiff(ha, hb, (_k, ca, cb) => {
         if (!ca) return true;
         if (!cb || !objectCellLeq(ca, cb, db)) { ok = false; return false; }
         return true;
@@ -111273,11 +111454,14 @@ function createProps(deps) {
     const dedup = ctx.step && ctx.step.propProtoDedup;
     const useDedup = !!(dedup && dedup.heap === state.heap &&
       dedup.propName === propName && dedup.mapName === targetMap && dedup.loc === loc);
-    if (useDedup && dedup.builtinProto.has(typeName)) {
+    if (useDedup && dedup.builtinProto && dedup.builtinProto.has(typeName)) {
       return dedup.builtinProto.get(typeName);
     }
     const cacheRet = (val) => {
-      if (useDedup) dedup.builtinProto.set(typeName, val);
+      if (useDedup) {
+        if (!dedup.builtinProto) dedup.builtinProto = new Map();
+        dedup.builtinProto.set(typeName, val);
+      }
       return val;
     };
     const chain = builtinProtoChain(ctx.typeDB, typeName);
@@ -180101,8 +180285,8 @@ function createGetProp(deps, hooks) {
           propName: instr.propName,
           mapName: propNs === 'symbol' ? 'symbols' : 'fields',
           loc,
-          builtinProto: new Map(),
-          protoChain: new Map(),
+          builtinProto: null,
+          protoChain: null,
         };
       }
       const rawOrder = [];
@@ -180266,7 +180450,7 @@ function createGetProp(deps, hooks) {
         }
         dedupKey = dk;
       }
-      if (dedup.protoChain.has(dedupKey)) return dedup.protoChain.get(dedupKey);
+      if (dedup.protoChain && dedup.protoChain.has(dedupKey)) return dedup.protoChain.get(dedupKey);
     }
     const db = ctx ? ctx.typeDB : null;
     const visited = new Set();
@@ -180407,7 +180591,10 @@ function createGetProp(deps, hooks) {
           anyMissedBuiltin,
         }
       : { found: false, endsAtNull: allEndAtNull, anyMissedNull, anyMissedBuiltin };
-    if (dedupKey !== null) dedup.protoChain.set(dedupKey, out);
+    if (dedupKey !== null) {
+      if (!dedup.protoChain) dedup.protoChain = new Map();
+      dedup.protoChain.set(dedupKey, out);
+    }
     return out;
   }
 
@@ -180831,6 +181018,16 @@ function createGetProp(deps, hooks) {
           (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
           /^\d+$/.test(instr.propName)) {
         D.overlayGetField(state.heap, obj.objId, 'length');
+      }
+      // Fast path (ECMA-262 §10.1.8.1): a definite, non-TypedArray, enumerable
+      // own data property shadows every prototype member and needs neither
+      // `classPrototypeCells` nor the `lookupAfterOwn` closure allocation.
+      if (cell && cell.fields && cell.kind !== 'TypedArray' &&
+          !(cell.absentOwn && cell.absentOwn.has(instr.propName)) &&
+          !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(instr.propName)) &&
+          !(cell.nonEnum && cell.nonEnum.has(instr.propName)) &&
+          hasOwn(cell.fields, instr.propName) && cell.fields[instr.propName] !== undefined) {
+        return cell.fields[instr.propName];
       }
       if (instr.propName === '__proto__' && (!cell || !hasOwn(cell.fields, '__proto__'))) {
         if (obj.objId === 'builtin:Object.prototype') {
@@ -189085,6 +189282,8 @@ function createCallSites(deps) {
     returnType: null,
   });
 
+  const _boundCallMetaCache = new WeakMap();
+
   function recordCallSite(ctx, instr, callee, thisValue, argValues, loc, state, isConstruct) {
     if (!ctx.calls) return;
     const effMethod = instr.methodName || (callee && callee.kind === D.V.BOUND_METHOD && callee.methodName) || null;
@@ -189098,6 +189297,70 @@ function createCallSites(deps) {
     if (callee && callee.kind === D.V.CLOSURE) {
       allUserClosures = true;
       resolvedMeta = USER_CLOSURE_RESOLVED_META;
+    } else if (!isConstruct && callee && callee.kind === D.V.BOUND_METHOD &&
+        !callee.typeName && !callee.globalName &&
+        ctx.typeDB && (!thisValue || (thisValue.kind !== D.V.DISJUNCT && thisValue.typeName !== 'Node')) &&
+        !(thisValue && ((thisValue.kind === D.V.OPAQUE && !thisValue.typeName) || thisValue.kind === D.V.TOP))) {
+      const bmOwner = callee.ownerType || '';
+      const bmMethod = callee.methodName || '';
+      const tvType = (thisValue && thisValue.typeName) || '';
+      const bmKey = bmOwner + '\0' + bmMethod + '\0' + tvType + '\0' + (instr.methodName || '');
+      let byDb = _boundCallMetaCache.get(ctx.typeDB);
+      if (!byDb) { byDb = new Map(); _boundCallMetaCache.set(ctx.typeDB, byDb); }
+      const cached = byDb.get(bmKey);
+      if (cached !== undefined) {
+        if (cached && cached._dynamicReturn) {
+          const argStrings = argValues.map(a =>
+            (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+          const rt = TDB.resolveReturnType(cached.desc, argStrings) || null;
+          resolvedMeta = Object.freeze({
+            isUserClosure: false,
+            targetType: cached.targetType,
+            prop: cached.prop,
+            effect: cached.effect,
+            returnType: rt,
+          });
+        } else {
+          resolvedMeta = cached;
+        }
+      } else {
+        const res = resolveCallDescriptor(ctx.typeDB, instr, callee, thisValue || null, false);
+        if (res && res.desc && (res.targetType || res.desc.effect)) {
+          const hasDynRt = !!(res.desc.returnType && typeof res.desc.returnType === 'object');
+          if (hasDynRt) {
+            const stub = {
+              _dynamicReturn: true,
+              desc: res.desc,
+              targetType: res.targetType || null,
+              prop: res.prop || null,
+              effect: res.desc.effect || null,
+            };
+            byDb.set(bmKey, stub);
+            const argStrings = argValues.map(a =>
+              (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+            resolvedMeta = Object.freeze({
+              isUserClosure: false,
+              targetType: stub.targetType,
+              prop: stub.prop,
+              effect: stub.effect,
+              returnType: TDB.resolveReturnType(res.desc, argStrings) || null,
+            });
+          } else {
+            const rt = res.desc.returnType ? (TDB.resolveReturnType(res.desc, []) || null) : null;
+            resolvedMeta = Object.freeze({
+              isUserClosure: false,
+              targetType: res.targetType || null,
+              prop: res.prop || null,
+              effect: res.desc.effect || null,
+              returnType: rt,
+            });
+            byDb.set(bmKey, resolvedMeta);
+          }
+        } else {
+          resolvedMeta = EMPTY_RESOLVED_META;
+          byDb.set(bmKey, resolvedMeta);
+        }
+      }
     } else {
       const calleeVariants = callee ? D.disjunctVariants(callee) : [null];
       allUserClosures = calleeVariants.length > 0 &&
@@ -189110,8 +189373,14 @@ function createCallSites(deps) {
         let prop = null;
         let effect = null;
         let returnType = null;
-        const argStrings = argValues.map(a =>
-          (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+        let argStrings = null;
+        const getArgStrings = () => {
+          if (argStrings === null) {
+            argStrings = argValues.map(a =>
+              (a && a.kind === D.V.CONCRETE && typeof a.value === 'string') ? a.value : null);
+          }
+          return argStrings;
+        };
         for (let ci = 0; ci < calleeVariants.length; ci++) {
           const cv = calleeVariants[ci];
           if (cv && cv.kind === D.V.CLOSURE) continue;
@@ -189123,7 +189392,7 @@ function createCallSites(deps) {
               if (!prop) prop = res.prop || null;
               if (!effect && res.desc.effect) effect = res.desc.effect;
               if (!returnType && res.desc.returnType) {
-                returnType = TDB.resolveReturnType(res.desc, argStrings) || null;
+                returnType = TDB.resolveReturnType(res.desc, getArgStrings()) || null;
               }
               continue;
             }
@@ -189148,7 +189417,7 @@ function createCallSites(deps) {
                     if (!prop) prop = instr.methodName;
                     if (!effect && d.effect) effect = d.effect;
                     if (!returnType && d.returnType) {
-                      returnType = TDB.resolveReturnType(d, argStrings) || null;
+                      returnType = TDB.resolveReturnType(d, getArgStrings()) || null;
                     }
                     break;
                   }
@@ -197478,6 +197747,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
   let _subDeadCtx = undefined;
   const getSubDeadCtx = () => {
     if (_subDeadCtx !== undefined) return _subDeadCtx;
+    const widenWitness = (latchJoin || wideningJoin)
+      ? (list._widenSubWitness || (list._widenSubWitness = { reg: null, cell: null, disjoint: false }))
+      : null;
     if (entryHeap && keepDeadRegs !== true) {
       if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
           list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
@@ -197487,7 +197759,11 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         list._reachKeepDeadRegs = keepDeadRegs;
         list._mergeWitness = null;
       }
-      _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+      _subDeadCtx = widenWitness
+        ? { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache, subWitness: widenWitness }
+        : { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+    } else if (widenWitness) {
+      _subDeadCtx = { entryHeap: null, keepDeadRegs, reachCache: null, heapReachCache: null, subWitness: widenWitness };
     } else {
       _subDeadCtx = null;
     }

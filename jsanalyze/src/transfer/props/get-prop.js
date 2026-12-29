@@ -590,8 +590,8 @@ function createGetProp(deps, hooks) {
           propName: instr.propName,
           mapName: propNs === 'symbol' ? 'symbols' : 'fields',
           loc,
-          builtinProto: new Map(),
-          protoChain: new Map(),
+          builtinProto: null,
+          protoChain: null,
         };
       }
       const rawOrder = [];
@@ -755,7 +755,7 @@ function createGetProp(deps, hooks) {
         }
         dedupKey = dk;
       }
-      if (dedup.protoChain.has(dedupKey)) return dedup.protoChain.get(dedupKey);
+      if (dedup.protoChain && dedup.protoChain.has(dedupKey)) return dedup.protoChain.get(dedupKey);
     }
     const db = ctx ? ctx.typeDB : null;
     const visited = new Set();
@@ -896,7 +896,10 @@ function createGetProp(deps, hooks) {
           anyMissedBuiltin,
         }
       : { found: false, endsAtNull: allEndAtNull, anyMissedNull, anyMissedBuiltin };
-    if (dedupKey !== null) dedup.protoChain.set(dedupKey, out);
+    if (dedupKey !== null) {
+      if (!dedup.protoChain) dedup.protoChain = new Map();
+      dedup.protoChain.set(dedupKey, out);
+    }
     return out;
   }
 
@@ -1320,6 +1323,16 @@ function createGetProp(deps, hooks) {
           (cell.kind === 'Array' || cell.kind === 'Arguments' || cell.kind === 'TypedArray') &&
           /^\d+$/.test(instr.propName)) {
         D.overlayGetField(state.heap, obj.objId, 'length');
+      }
+      // Fast path (ECMA-262 §10.1.8.1): a definite, non-TypedArray, enumerable
+      // own data property shadows every prototype member and needs neither
+      // `classPrototypeCells` nor the `lookupAfterOwn` closure allocation.
+      if (cell && cell.fields && cell.kind !== 'TypedArray' &&
+          !(cell.absentOwn && cell.absentOwn.has(instr.propName)) &&
+          !(cell.maybeAbsentFields && cell.maybeAbsentFields.has(instr.propName)) &&
+          !(cell.nonEnum && cell.nonEnum.has(instr.propName)) &&
+          hasOwn(cell.fields, instr.propName) && cell.fields[instr.propName] !== undefined) {
+        return cell.fields[instr.propName];
       }
       if (instr.propName === '__proto__' && (!cell || !hasOwn(cell.fields, '__proto__'))) {
         if (obj.objId === 'builtin:Object.prototype') {

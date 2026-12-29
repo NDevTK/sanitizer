@@ -868,6 +868,207 @@ function trieForEachDiff(rootA, rootB, visitor) {
   }
 }
 
+// Look up `key` (with precomputed 32-bit FNV-1a hash `h`) starting at subtrie
+// `node` located at bit depth `shift` in O(log_32 N) with zero string hashing.
+function trieGetFromNode(node, key, h, shift) {
+  let cur = node;
+  let sh = shift;
+  while (cur) {
+    if (cur.tag === TAG_LEAF) return cur.key === key ? cur.val : undefined;
+    if (cur.tag === TAG_COLLISION) {
+      const entries = cur.entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return entries[i][1];
+      }
+      return undefined;
+    }
+    const bit = 1 << ((h >>> sh) & 31);
+    if ((cur.bitmap & bit) === 0) return undefined;
+    cur = cur.children[bitIndex(cur.bitmap, bit)];
+    sh += 5;
+  }
+  return undefined;
+}
+
+// trieForEachLeftDiff(rootA, rootB, visitor) — asymmetric HAMT diff visiting
+// ONLY keys present in `rootA` whose value differs from `rootB` (`valA !== valB`,
+// where `valB` may be `undefined`). Skips every `rootB`-only subtree in O(1)
+// via `bmA` bitmask iteration and resolves `LEAF vs BRANCH` via a single
+// O(log_32 N) `trieGetFromNode` without walking `rootB`.
+function trieForEachLeftDiff(rootA, rootB, visitor) {
+  if (!rootA || rootA === rootB) return true;
+  if (!rootB) return visitSubtreeDiff(rootA, false, visitor);
+  if (rootA.tag === TAG_LEAF) {
+    const vb = trieGetFromNode(rootB, rootA.key, rootA.hash, 0);
+    return rootA.val === vb || visitor(rootA.key, rootA.val, vb) !== false;
+  }
+  const base = _diffTop;
+  let top = base;
+  _diffStack[top++] = rootA;
+  _diffStack[top++] = rootB;
+  _diffStack[top++] = 0;
+  try {
+    while (top > base) {
+      const shift = _diffStack[--top];
+      _diffStack[top] = null;
+      const b = _diffStack[--top];
+      _diffStack[top] = null;
+      const a = _diffStack[--top];
+      _diffStack[top] = null;
+      if (!a || a === b) continue;
+      if (!b) {
+        _diffTop = top;
+        if (!visitSubtreeDiff(a, false, visitor)) return false;
+        continue;
+      }
+      if (a.tag === TAG_BRANCH && b.tag === TAG_BRANCH) {
+        const bmA = a.bitmap;
+        const bmB = b.bitmap;
+        const ca = a.children;
+        const cb = b.children;
+        const nextShift = shift + 5;
+        if (bmA === bmB) {
+          for (let i = 0; i < ca.length; i++) {
+            const childA = ca[i];
+            const childB = cb[i];
+            if (childA === childB) continue;
+            if (childA.tag === TAG_LEAF) {
+              if (childB.tag === TAG_LEAF) {
+                if (childA.key === childB.key) {
+                  if (childA.val !== childB.val) {
+                    _diffTop = top;
+                    if (visitor(childA.key, childA.val, childB.val) === false) return false;
+                  }
+                } else {
+                  _diffTop = top;
+                  if (visitor(childA.key, childA.val, undefined) === false) return false;
+                }
+              } else {
+                const vb = trieGetFromNode(childB, childA.key, childA.hash, nextShift);
+                if (childA.val !== vb) {
+                  _diffTop = top;
+                  if (visitor(childA.key, childA.val, vb) === false) return false;
+                }
+              }
+            } else {
+              _diffStack[top++] = childA;
+              _diffStack[top++] = childB;
+              _diffStack[top++] = nextShift;
+            }
+          }
+          continue;
+        }
+        let mask = bmA | 0;
+        let ia = 0;
+        while (mask !== 0) {
+          const bit = mask & -mask;
+          mask ^= bit;
+          const childA = ca[ia++];
+          if ((bmB & bit) === 0) {
+            if (childA.tag === TAG_LEAF) {
+              _diffTop = top;
+              if (visitor(childA.key, childA.val, undefined) === false) return false;
+            } else {
+              _diffTop = top;
+              if (!visitSubtreeDiff(childA, false, visitor)) return false;
+            }
+            continue;
+          }
+          const childB = cb[bitIndex(bmB, bit)];
+          if (childA === childB) continue;
+          if (childA.tag === TAG_LEAF) {
+            if (childB.tag === TAG_LEAF) {
+              if (childA.key === childB.key) {
+                if (childA.val !== childB.val) {
+                  _diffTop = top;
+                  if (visitor(childA.key, childA.val, childB.val) === false) return false;
+                }
+              } else {
+                _diffTop = top;
+                if (visitor(childA.key, childA.val, undefined) === false) return false;
+              }
+            } else {
+              const vb = trieGetFromNode(childB, childA.key, childA.hash, nextShift);
+              if (childA.val !== vb) {
+                _diffTop = top;
+                if (visitor(childA.key, childA.val, vb) === false) return false;
+              }
+            }
+          } else {
+            _diffStack[top++] = childA;
+            _diffStack[top++] = childB;
+            _diffStack[top++] = nextShift;
+          }
+        }
+        continue;
+      }
+      if (a.tag === TAG_LEAF) {
+        const vb = trieGetFromNode(b, a.key, a.hash, shift);
+        if (a.val !== vb) {
+          _diffTop = top;
+          if (visitor(a.key, a.val, vb) === false) return false;
+        }
+        continue;
+      }
+      if (a.tag === TAG_BRANCH && b.tag === TAG_LEAF) {
+        _diffTop = top;
+        const bKey = b.key;
+        const bVal = b.val;
+        const subBase = _subTop;
+        let subTop = subBase;
+        _subStack[subTop++] = a;
+        try {
+          while (subTop > subBase) {
+            const n = _subStack[--subTop];
+            _subStack[subTop] = null;
+            if (!n) continue;
+            if (n.tag === TAG_LEAF) {
+              _subTop = subTop;
+              if (n.key === bKey) {
+                if (n.val !== bVal && visitor(bKey, n.val, bVal) === false) return false;
+              } else {
+                if (visitor(n.key, n.val, undefined) === false) return false;
+              }
+            } else if (n.tag === TAG_COLLISION) {
+              _subTop = subTop;
+              const entries = n.entries;
+              for (let i = 0; i < entries.length; i++) {
+                const ek = entries[i][0];
+                const ev = entries[i][1];
+                if (ek === bKey) {
+                  if (ev !== bVal && visitor(bKey, ev, bVal) === false) return false;
+                } else {
+                  if (visitor(ek, ev, undefined) === false) return false;
+                }
+              }
+            } else {
+              const ch = n.children;
+              for (let i = 0; i < ch.length; i++) _subStack[subTop++] = ch[i];
+            }
+          }
+        } finally {
+          for (let i = subBase; i < subTop; i++) _subStack[i] = null;
+          _subTop = subBase;
+        }
+        continue;
+      }
+      // Collision node on either side: collect only keys present in `a`.
+      _diffTop = top;
+      const keys = new Set();
+      collectSubtreeKeys(a, keys);
+      for (const k of keys) {
+        const va = trieGet(rootA, k);
+        const vb = trieGet(rootB, k);
+        if (va !== vb && visitor(k, va, vb) === false) return false;
+      }
+    }
+    return true;
+  } finally {
+    for (let i = base; i < top; i++) _diffStack[i] = null;
+    _diffTop = base;
+  }
+}
+
 function trieEqual(rootA, rootB, valEq) {
   if (rootA === rootB) return true;
   if (nodeSize(rootA) !== nodeSize(rootB)) return false;
@@ -1687,6 +1888,7 @@ module.exports = {
   trieGet,
   trieSize,
   trieForEachDiff,
+  trieForEachLeftDiff,
   overlayToTrie,
   overlayTrieOrNull,
   overlayFreeze: freezeOverlay,

@@ -241,6 +241,7 @@ module.exports = {
   overlayWithoutReadLog: hamt.overlayWithoutReadLog,
   overlayTrieOrNull: hamt.overlayTrieOrNull,
   trieForEachDiff: hamt.trieForEachDiff,
+  trieForEachLeftDiff: hamt.trieForEachLeftDiff,
   overlayHas: hamt.overlayHas,
   overlaySet: hamt.overlaySet,
   overlayDelete: hamt.overlayDelete,
