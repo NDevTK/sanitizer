@@ -919,36 +919,64 @@ function pruneDeadDenseRel(dr, liveRegs) {
 
 function joinElemMaps(am, bm, combine, db) {
   if (!am || !bm) return null;
+  if (am === bm) return am;
   let next = null;
+  let sameAsA = true;
+  let sameAsB = true;
+  let count = 0;
   for (const ek in am) {
-    if (!hasOwn.call(bm, ek)) continue;
+    if (!hasOwn.call(bm, ek)) {
+      sameAsA = false;
+      continue;
+    }
     const ea = am[ek];
     const eb = bm[ek];
-    if (!ea || !eb) continue;
+    if (!ea || !eb) {
+      sameAsA = false;
+      sameAsB = false;
+      continue;
+    }
+    let res;
     if (ea === eb) {
-      if (!next) next = Object.create(null);
-      next[ek] = ea;
-      continue;
-    }
-    const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
-    const eRegs = intersectSortedStrArr(ea.elemRegs, eb.elemRegs);
-    let jVal;
-    if (ea.val === eb.val) {
-      jVal = ea.val;
-    } else if (typeof combine === 'function') {
-      jVal = combine(ea.val, eb.val, db);
+      res = ea;
     } else {
-      continue;
+      const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
+      const eRegs = intersectSortedStrArr(ea.elemRegs, eb.elemRegs);
+      let jVal;
+      if (ea.val === eb.val) {
+        jVal = ea.val;
+      } else if (typeof combine === 'function') {
+        jVal = combine(ea.val, eb.val, db);
+      } else {
+        sameAsA = false;
+        sameAsB = false;
+        continue;
+      }
+      if (!jVal || jVal.kind === V.BOTTOM) {
+        sameAsA = false;
+        sameAsB = false;
+        continue;
+      }
+      if (jVal === ea.val && wIds === ea.watchIds && eRegs === ea.elemRegs) {
+        res = ea;
+      } else if (jVal === eb.val && wIds === eb.watchIds && eRegs === eb.elemRegs) {
+        res = eb;
+      } else {
+        res = Object.freeze({ val: jVal, elemRegs: eRegs, watchIds: wIds });
+      }
     }
-    if (!jVal || jVal.kind === V.BOTTOM) continue;
+    if (res !== ea) sameAsA = false;
+    if (res !== eb) sameAsB = false;
     if (!next) next = Object.create(null);
-    if (jVal === ea.val && wIds === ea.watchIds && eRegs === ea.elemRegs) {
-      next[ek] = ea;
-    } else if (jVal === eb.val && wIds === eb.watchIds && eRegs === eb.elemRegs) {
-      next[ek] = eb;
-    } else {
-      next[ek] = Object.freeze({ val: jVal, elemRegs: eRegs, watchIds: wIds });
-    }
+    next[ek] = res;
+    count++;
+  }
+  if (!next) return null;
+  if (sameAsA) return am;
+  if (sameAsB) {
+    let bCount = 0;
+    for (const _ in bm) bCount++;
+    if (bCount === count) return bm;
   }
   return next;
 }
@@ -975,14 +1003,24 @@ function joinDenseRel(a, b, stateA, stateB, combine, db) {
   let nextP = null;
   const ap = a && a.prefix;
   const bp = b && b.prefix;
-  if (ap || bp) {
+  if (ap === bp) {
+    nextP = ap || null;
+  } else if (ap || bp) {
+    let samePA = !!ap;
+    let samePB = !!bp;
+    let pCount = 0;
     if (ap) {
       for (const oid in ap) {
         const r = ap[oid];
-        if ((bp && bp[oid] === r) ||
+        const bpMatch = !!(bp && bp[oid] === r);
+        if (bpMatch ||
             (typeof r === 'string' && !r.endsWith('+1') && isConcreteZeroReg(stateB, r))) {
           if (!nextP) nextP = Object.create(null);
           nextP[oid] = r;
+          pCount++;
+          if (!bpMatch) samePB = false;
+        } else {
+          samePA = false;
         }
       }
     }
@@ -993,32 +1031,73 @@ function joinDenseRel(a, b, stateA, stateB, combine, db) {
         if (typeof r === 'string' && !r.endsWith('+1') && isConcreteZeroReg(stateA, r)) {
           if (!nextP) nextP = Object.create(null);
           nextP[oid] = r;
+          pCount++;
+          samePA = false;
+        } else {
+          samePB = false;
         }
+      }
+    }
+    if (nextP) {
+      if (samePA) nextP = ap;
+      else if (samePB) {
+        let bCount = 0;
+        for (const _ in bp) bCount++;
+        if (bCount === pCount) nextP = bp;
       }
     }
   }
   let nextI = null;
-  if (a && a.inc && b && b.inc) {
-    for (const bk in a.inc) {
-      if (b.inc[bk] === a.inc[bk]) {
+  const ai = a && a.inc;
+  const bi = b && b.inc;
+  if (ai === bi) {
+    nextI = ai || null;
+  } else if (ai && bi) {
+    let sameIA = true;
+    let sameIB = true;
+    let iCount = 0;
+    for (const bk in ai) {
+      if (bi[bk] === ai[bk]) {
         if (!nextI) nextI = Object.create(null);
-        nextI[bk] = a.inc[bk];
+        nextI[bk] = ai[bk];
+        iCount++;
+      } else {
+        sameIA = false;
+      }
+    }
+    if (nextI) {
+      if (sameIA) nextI = ai;
+      else {
+        let bCount = 0;
+        for (const _ in bi) bCount++;
+        if (bCount !== iCount) sameIB = false;
+        if (sameIB) nextI = bi;
       }
     }
   }
   let nextL = null;
   const al = a && a.lenReg;
   const bl = b && b.lenReg;
-  if (al || bl) {
+  if (al === bl) {
+    nextL = al || null;
+  } else if (al || bl) {
+    let sameLA = !!al;
+    let sameLB = !!bl;
+    let lCount = 0;
     if (al) {
       for (const r in al) {
         const ea = al[r];
         const eb = bl && bl[r];
-        if ((eb && eb.objId === ea.objId && eb.delta === ea.delta) ||
+        const ebMatch = !!(eb && eb.objId === ea.objId && eb.delta === ea.delta);
+        if (ebMatch ||
             (ea.delta === 0 && stateB && stateB.regs &&
               cannotBePositiveNumber(overlayGetRaw(stateB.regs, r)))) {
           if (!nextL) nextL = Object.create(null);
           nextL[r] = ea;
+          lCount++;
+          if (!ebMatch || eb !== ea) sameLB = false;
+        } else {
+          sameLA = false;
         }
       }
     }
@@ -1030,47 +1109,97 @@ function joinDenseRel(a, b, stateA, stateB, combine, db) {
             cannotBePositiveNumber(overlayGetRaw(stateA.regs, r))) {
           if (!nextL) nextL = Object.create(null);
           nextL[r] = eb;
+          lCount++;
+          sameLA = false;
+        } else {
+          sameLB = false;
         }
+      }
+    }
+    if (nextL) {
+      if (sameLA) nextL = al;
+      else if (sameLB) {
+        let bCount = 0;
+        for (const _ in bl) bCount++;
+        if (bCount === lCount) nextL = bl;
       }
     }
   }
   let nextT = null;
   const at = a && a.tail;
   const bt = b && b.tail;
-  if (at && bt) {
+  if (at === bt) {
+    nextT = at || null;
+  } else if (at && bt) {
+    let sameTA = true;
+    let sameTB = true;
+    let tCount = 0;
     for (const tk in at) {
-      if (!hasOwn.call(bt, tk)) continue;
+      if (!hasOwn.call(bt, tk)) {
+        sameTA = false;
+        continue;
+      }
       const ea = at[tk];
       const eb = bt[tk];
-      if (!ea || !eb) continue;
+      if (!ea || !eb) {
+        sameTA = false;
+        sameTB = false;
+        continue;
+      }
+      let res;
       if (ea === eb) {
-        if (!nextT) nextT = Object.create(null);
-        nextT[tk] = ea;
-        continue;
-      }
-      const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
-      const wRegs = unionSortedStrArr(ea.watchRegs, eb.watchRegs);
-      let jVal;
-      if (ea.val === eb.val) {
-        jVal = ea.val;
-      } else if (typeof combine === 'function') {
-        jVal = combine(ea.val, eb.val, db);
+        res = ea;
       } else {
-        continue;
+        const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
+        const wRegs = unionSortedStrArr(ea.watchRegs, eb.watchRegs);
+        let jVal;
+        if (ea.val === eb.val) {
+          jVal = ea.val;
+        } else if (typeof combine === 'function') {
+          jVal = combine(ea.val, eb.val, db);
+        } else {
+          sameTA = false;
+          sameTB = false;
+          continue;
+        }
+        if (!jVal || jVal.kind === V.BOTTOM) {
+          sameTA = false;
+          sameTB = false;
+          continue;
+        }
+        if (jVal === ea.val && wIds === ea.watchIds && wRegs === ea.watchRegs) {
+          res = ea;
+        } else if (jVal === eb.val && wIds === eb.watchIds && wRegs === eb.watchRegs) {
+          res = eb;
+        } else {
+          res = Object.freeze({ val: jVal, watchIds: wIds, watchRegs: wRegs });
+        }
       }
-      if (!jVal || jVal.kind === V.BOTTOM) continue;
+      if (res !== ea) sameTA = false;
+      if (res !== eb) sameTB = false;
       if (!nextT) nextT = Object.create(null);
-      if (jVal === ea.val && wIds === ea.watchIds && wRegs === ea.watchRegs) {
-        nextT[tk] = ea;
-      } else if (jVal === eb.val && wIds === eb.watchIds && wRegs === eb.watchRegs) {
-        nextT[tk] = eb;
-      } else {
-        nextT[tk] = Object.freeze({ val: jVal, watchIds: wIds, watchRegs: wRegs });
+      nextT[tk] = res;
+      tCount++;
+    }
+    if (nextT) {
+      if (sameTA) nextT = at;
+      else if (sameTB) {
+        let bCount = 0;
+        for (const _ in bt) bCount++;
+        if (bCount === tCount) nextT = bt;
       }
     }
   }
   const nextE = joinElemMaps(a && a.elem, b && b.elem, combine, db);
   const nextPE = joinElemMaps(a && a.prevElem, b && b.prevElem, combine, db);
+  if (a && nextP === a.prefix && nextI === a.inc && nextL === a.lenReg &&
+      nextT === a.tail && nextE === a.elem && nextPE === a.prevElem) {
+    return a;
+  }
+  if (b && nextP === b.prefix && nextI === b.inc && nextL === b.lenReg &&
+      nextT === b.tail && nextE === b.elem && nextPE === b.prevElem) {
+    return b;
+  }
   return freezeDenseRel(nextP, nextI, nextL, nextT, nextE, nextPE);
 }
 

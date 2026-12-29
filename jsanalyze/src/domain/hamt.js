@@ -1069,10 +1069,11 @@ function overlayFromMap(map) {
 
 // Prune an overlay to retain only keys present in `keepSet`.
 // Preserves structural HAMT sharing by deleting individual dead keys when
-// dead keys are fewer than kept keys, and rebuilds directly from `keepSet`
-// when dead keys outnumber kept keys. Returns the frozen overlay unchanged
-// when no dead keys are present.
-function overlayPruneKeys(overlay, keepSet) {
+// dead keys are fewer than kept keys, patching `templateOverlay` (guaranteed
+// to hold only keys in `keepSet`) when supplied, or rebuilding directly from
+// `keepSet` when dead keys outnumber kept keys. Returns the frozen overlay
+// unchanged when no dead keys are present.
+function overlayPruneKeys(overlay, keepSet, templateOverlay) {
   if (!overlay || !keepSet) return overlay;
   const t = overlayToTrie(overlay);
   if (!t) return overlay;
@@ -1083,7 +1084,25 @@ function overlayPruneKeys(overlay, keepSet) {
       ? makeFrozenOverlay(null, overlay._readLog)
       : EMPTY_FROZEN_OVERLAY;
   }
+  if (templateOverlay && overlayToTrie(templateOverlay) === t && templateOverlay._readLog === overlay._readLog) {
+    return templateOverlay;
+  }
+  const patchFromTemplate = () => {
+    const baseT = overlayToTrie(templateOverlay);
+    let next = baseT;
+    for (const k of keepSet) {
+      const v = trieGet(t, k);
+      const tv = trieGet(baseT, k);
+      if (v === tv) continue;
+      next = (v === undefined && !trieHas(t, k)) ? trieDelete(next, k) : trieSet(next, k, v);
+    }
+    if (next === baseT && templateOverlay._readLog === overlay._readLog) {
+      return templateOverlay;
+    }
+    return makeFrozenOverlay(next, overlay._readLog);
+  };
   if (curSize > keepSet.size * 2) {
+    if (templateOverlay) return patchFromTemplate();
     let kept = null;
     for (const k of keepSet) {
       const v = trieGet(t, k);
@@ -1120,6 +1139,7 @@ function overlayPruneKeys(overlay, keepSet) {
     }
     return makeFrozenOverlay(next, overlay._readLog);
   }
+  if (templateOverlay) return patchFromTemplate();
   const kept = new Map();
   trieForEach(t, (v, k) => {
     if (keepSet.has(k)) kept.set(k, v);

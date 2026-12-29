@@ -112,6 +112,7 @@ module.exports = {
   extractFrameFieldTags: stateMod.extractFrameFieldTags,
   frameStructFps: stateMod.frameStructFps,
   setReg: stateMod.setReg,
+  setRegsBatch: stateMod.setRegsBatch,
   refineReg: stateMod.refineReg,
   getReg: stateMod.getReg,
   getThrows: stateMod.getThrows,

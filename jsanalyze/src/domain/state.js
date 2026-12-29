@@ -1184,6 +1184,49 @@ function setReg(state, register, value) {
   );
 }
 
+function setRegsBatch(state, regMap, anyRefProps) {
+  if (!regMap || regMap.size === 0) return state;
+  if (!state._frozen) {
+    let own = state.regs.own;
+    if (!own) { own = new Map(); state.regs.own = own; }
+    for (const [k, v] of regMap) {
+      own.set(k, v);
+      if (v && v.refinedProps) state._hasRefProps = true;
+      if (state.dynIdx) state.dynIdx = invalidateDynIdxForReg(state.dynIdx, k);
+      if (state.denseRel) state.denseRel = invalidateDenseRelForReg(state.denseRel, k);
+    }
+    return state;
+  }
+  const newRegs = overlayMergeMap(state.regs, regMap);
+  let nextDyn = state.dynIdx || null;
+  let nextDr = state.denseRel || null;
+  let hasRef = !!(state._hasRefProps || anyRefProps);
+  for (const [k, v] of regMap) {
+    if (!hasRef && v && v.refinedProps) hasRef = true;
+    if (nextDyn) nextDyn = invalidateDynIdxForReg(nextDyn, k);
+    if (nextDr) nextDr = invalidateDenseRelForReg(nextDr, k);
+  }
+  if (newRegs === state.regs && nextDyn === (state.dynIdx || null) &&
+      nextDr === (state.denseRel || null) && hasRef === !!state._hasRefProps) {
+    return state;
+  }
+  return new State(
+    newRegs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    nextDyn,
+    nextDr,
+    hasRef,
+    true,
+    undefined
+  );
+}
+
 // Narrow an existing register's abstract value on a branch guard (e.g.
 // `e != "__proto__"`, `typeof x === "object"`). Because branch refinement adds
 // a predicate about the *same* runtime value rather than reassigning the
@@ -2005,6 +2048,7 @@ module.exports = {
   extractFrameFieldTags,
   frameStructFps,
   setReg,
+  setRegsBatch,
   refineReg,
   getReg,
   getThrows,

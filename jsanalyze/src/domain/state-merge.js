@@ -2955,7 +2955,8 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
     subWitness.reg = k;
     if (va && vb && (
         (va.kind === V.CONCRETE && vb.kind === V.CONCRETE && !Object.is(va.value, vb.value)) ||
-        (va.kind === V.OBJECT && vb.kind === V.OBJECT && va.objId !== vb.objId))) {
+        (va.kind === V.OBJECT && vb.kind === V.OBJECT && va.objId !== vb.objId) ||
+        !leq(vb, va, db, null, ignoreAssumptions))) {
       subWitness.disjoint = true;
     }
     return false;

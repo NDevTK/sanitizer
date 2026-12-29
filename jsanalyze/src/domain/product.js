@@ -555,7 +555,10 @@ function mergeTaintFacts(a, b) {
       out.add(tok);
     }
   }
-  return out.size > 0 ? freezeSet(out) : null;
+  if (out.size === 0) return null;
+  if (sa && out.size === sa.size && sanitizedForEqual(out, sa)) return sa;
+  if (sb && out.size === sb.size && sanitizedForEqual(out, sb)) return sb;
+  return freezeSet(out);
 }
 
 function mergeSanitizedFor(a, b, db) {

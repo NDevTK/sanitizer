@@ -303,6 +303,24 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (pcChanged && list._pathBuckets) list._pathBuckets = null;
     return { added: !sameCore || pcChanged || metaChanged || existing._fromBlock !== nextFrom, variantIdx: 0 };
   }
+  let _subDeadCtx = undefined;
+  const getSubDeadCtx = () => {
+    if (_subDeadCtx !== undefined) return _subDeadCtx;
+    if (entryHeap && keepDeadRegs !== true) {
+      if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+          list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+        list._reachCache = new WeakMap();
+        list._reachEntryHeap = entryHeap;
+        list._reachLiveRegs = liveRegs;
+        list._reachKeepDeadRegs = keepDeadRegs;
+        list._mergeWitness = null;
+      }
+      _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+    } else {
+      _subDeadCtx = null;
+    }
+    return _subDeadCtx;
+  };
   // Pure back-edge latch join (`continue`-merge block whose outgoing paths
   // all feed directly into a non-exact widening loop back-edge): collapse all
   // intra-iteration `continue` arrivals via widening into one variant before
@@ -326,7 +344,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       }
       if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
       if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
-      if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true)) {
+      if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
         const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = existing.path !== mergedPath &&
           !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -348,7 +366,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
         joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
         joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
-      if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+      if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, true, getSubDeadCtx())) {
         const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = existing.path !== mergedPath &&
           !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -701,24 +719,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
         if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
-        let _subDeadCtx = undefined;
-        const getSubDeadCtx = () => {
-          if (_subDeadCtx !== undefined) return _subDeadCtx;
-          if (entryHeap && keepDeadRegs !== true) {
-            if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
-                list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
-              list._reachCache = new WeakMap();
-              list._reachEntryHeap = entryHeap;
-              list._reachLiveRegs = liveRegs;
-              list._reachKeepDeadRegs = keepDeadRegs;
-            }
-            _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
-          } else {
-            _subDeadCtx = null;
-          }
-          return _subDeadCtx;
-        };
-        if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, false, getSubDeadCtx())) {
+        if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
           const mergedPath = D.widenPaths(existing.path, newState.path);
           const pcChanged = existing.path !== mergedPath &&
             !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -740,7 +741,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
           joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
           joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
-        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, false, getSubDeadCtx())) {
+        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, true, getSubDeadCtx())) {
           // Widening is a no-op on every semantic facet of (liveRegs, heap):
           // retain merged assumptionIds and widened path in place, and only
           // re-enqueue if the path condition itself actually weakened.
@@ -1352,7 +1353,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         nextState.dynIdx === existing.dynIdx &&
         nextState.denseRel === existing.denseRel;
       const added = pcChanged || fromCleared || deadPropagate ||
-        (!sameCore && !D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true, true));
+        (!sameCore && !D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true, true, inLoopBlock, getSubDeadCtx()));
       let finalState = nextState;
       let capGen = variantGenList
         ? mergeWidenGen(capTargetIdx < variantGenList.length ? variantGenList[capTargetIdx] : null, inWidenGen)
@@ -1363,13 +1364,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         let capIds = null;
         let capFrom = finalState._fromBlock;
         let capRefProps = !!finalState._hasRefProps;
+        const capDeadCtx = getSubDeadCtx();
         for (let bi = 0; bi < scanLen; bi++) {
           const idx = scanArr ? scanArr[bi] : bi;
           if (idx === capTargetIdx) continue;
           const peer = list[idx];
           if (!peer) continue;
           if (!pathImplies(peer.path, finalState.path)) continue;
-          if (!D.liveStateSubsumes(finalState, peer, liveRegs, typeDB, true, true)) continue;
+          if (!D.liveStateSubsumes(finalState, peer, liveRegs, typeDB, true, true, inLoopBlock, capDeadCtx)) continue;
           if (capFrom !== peer._fromBlock) capFrom = null;
           if (peer._hasRefProps) capRefProps = true;
           if (variantGenList) {

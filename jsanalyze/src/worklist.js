@@ -1151,6 +1151,7 @@ class WorklistSession {
     this.suspendedBlocks = null;
     this.blockSliceSteps = null;
     this.blockSliceMs = null;
+    this.blockPruneTemplates = null;
 
     // Loop-narrowing containers — only allocated when the function has those loop shapes.
     this.loopBackEdgeStates = hasUniversalGuards ? new Map() : null;
@@ -1988,9 +1989,9 @@ class WorklistSession {
       );
       const existingIds = stamped.assumptionIds || [];
       if (existingIds.indexOf(widenA.id) < 0) {
-        stamped = Object.freeze(Object.assign({}, stamped, {
+        stamped = D.deriveState(stamped, {
           assumptionIds: Object.freeze(existingIds.concat([widenA.id])),
-        }));
+        });
       }
     }
     const extraNoMerge = loopNoMergeRegs.get(blockId);
@@ -2452,9 +2453,15 @@ class WorklistSession {
         }
       }
       if (isJoinOrHeader || D.overlaySize(stamped.regs) > keepSet.size * 2 + 16) {
-        const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet);
+        const useBaseTmpl = keepSet === baseKeep;
+        const tmpl = (useBaseTmpl && this.blockPruneTemplates) ? this.blockPruneTemplates.get(blockId) : null;
+        const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet, tmpl || null);
+        if (useBaseTmpl && !tmpl && prunedRegs) {
+          if (!this.blockPruneTemplates) this.blockPruneTemplates = new Map();
+          this.blockPruneTemplates.set(blockId, prunedRegs);
+        }
         if (prunedRegs !== stamped.regs) {
-          stamped = D.deriveState(stamped, { regs: prunedRegs });
+          stamped = D.deriveState(stamped, { regs: prunedRegs, _hasRefProps: !!stamped._hasRefProps });
         }
       }
     }

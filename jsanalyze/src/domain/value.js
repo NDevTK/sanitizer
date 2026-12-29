@@ -2697,13 +2697,24 @@ function widen(a, b, db, _memo, thresholds) {
   if (a.kind === V.TOP || b.kind === V.TOP) {
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
   }
-  if (a.kind === V.OPAQUE && b.kind !== V.DISJUNCT &&
+  if (a.kind === V.OPAQUE &&
       !a.strPattern && !a.formula && !a.refinedProps && !a.notMatchRe &&
       !a.sliceExcl && !a.execMatchPrefix && !a.freshExpando &&
       !a.resolutionValue && !a.rejectionValue && !a.boundCall && !a.entityId &&
       !a.jsonDecoded && !a.jsonOrProto &&
       leq(b, a, db, null, false)) {
-    return a;
+    if (b.kind !== V.DISJUNCT) return a;
+    let bHasMeta = !!(b._via && b._via.length > 0) || !!(b._protoPath && b._protoPath.length > 0) || !!b._keySourceSym;
+    if (!bHasMeta && Array.isArray(b.variants)) {
+      for (let i = 0; i < b.variants.length; i++) {
+        const bv = b.variants[i];
+        if (bv && ((bv._via && bv._via.length > 0) || (bv._protoPath && bv._protoPath.length > 0) || bv._keySourceSym)) {
+          bHasMeta = true;
+          break;
+        }
+      }
+    }
+    if (!bHasMeta) return a;
   }
 
   // Disjunct widening
@@ -2977,8 +2988,7 @@ function widen(a, b, db, _memo, thresholds) {
                 typeChainIncludes(db, vi.typeName, vj.typeName) &&
                 labelsLeq(vi, vj)) {
               const facets = mergeProductFacets(vi, vj, 'widen', db, widenRec);
-              const base = opaque(facets.assumptionIds || [], vj.typeName, facets.provenance, facets.labels);
-              otherClos[j] = attachProductFacets(base, facets);
+              otherClos[j] = attachProductFacets(vj, facets);
               dropped.add(i);
               break;
             }
@@ -3269,20 +3279,52 @@ function widen(a, b, db, _memo, thresholds) {
     );
     if (superType && !blockedObjFold) {
       const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
-      const base = opaque(facets.assumptionIds || [], superType, facets.provenance, facets.labels);
-      return attachProductFacets(base, facets);
+      return attachProductFacets(supVal, facets);
     }
   }
+
+  const reusePlainPrimOpaque = (side, other, expectedType, mergedSan, allowVia) => {
+    if (side.kind !== V.OPAQUE || side.typeName !== expectedType) return null;
+    if (side.strPattern || side.formula || side.refinedProps || side.notMatchRe ||
+        side.sliceExcl || side.execMatchPrefix || side.freshExpando ||
+        side.resolutionValue || side.rejectionValue || side.boundCall || side.entityId ||
+        side.jsonDecoded || side.jsonOrProto || side.typeNames ||
+        side.domCell || side.innerType || side.globalName || side.symbolName ||
+        side.inBoundsOf || side.inBoundsNextOf || side.ownKeyOf || side.forInOf || side.keyFresh) {
+      return null;
+    }
+    if (mergedLabels !== (side.labels || EMPTY_LABELS)) return null;
+    const expectedSan = carriesFacts(side, mergedLabels) ? mergedSan : null;
+    if (!sanitizedForEqual(side.sanitizedFor, expectedSan)) return null;
+    if (mergedIds && mergedIds.length !== (side.assumptionIds ? side.assumptionIds.length : 0)) return null;
+    if (allowVia) {
+      if ((other._via && other._via.length > 0 && other._via !== side._via) ||
+          (other._protoPath && other._protoPath !== side._protoPath) ||
+          (other._keySourceSym && other._keySourceSym !== side._keySourceSym)) {
+        return null;
+      }
+    } else {
+      if (side._via || side._protoPath || side._keySourceSym) return null;
+    }
+    if (mergedLabels.size > 0 && mergeProvenance(side, other) !== side.provenance) return null;
+    return side;
+  };
 
   // String / Boolean widening with plain primitive Opaque
   if (isStringSide(a) && isStringSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
+    const reused = reusePlainPrimOpaque(a, b, 'String', mergedSan, true) ||
+      reusePlainPrimOpaque(b, a, 'String', mergedSan, true);
+    if (reused) return reused;
     const widened = attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     return attachWidenKeyAndVia(widened, a, b);
   }
   if (isBoolSide(a) && isBoolSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+      const reused = reusePlainPrimOpaque(a, b, 'Boolean', mergedSan, true) ||
+        reusePlainPrimOpaque(b, a, 'Boolean', mergedSan, true);
+      if (reused) return reused;
       return attachWidenKeyAndVia(
         attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan),
         a, b
@@ -3295,6 +3337,9 @@ function widen(a, b, db, _memo, thresholds) {
   if (isBigIntSide(a) && isBigIntSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+      const reused = reusePlainPrimOpaque(a, b, 'BigInt', mergedSan, false) ||
+        reusePlainPrimOpaque(b, a, 'BigInt', mergedSan, false);
+      if (reused) return reused;
       return attachMeta(opaque(mergedIds || [], 'BigInt', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     }
     if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && a.value === b.value) {
@@ -3311,12 +3356,14 @@ function widen(a, b, db, _memo, thresholds) {
   // Numeric widening (including plain Opaque('Number') and NaN)
   if (isNumSide(a) && isNumSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
+    const reused = reusePlainPrimOpaque(a, b, 'Number', mergedSan, false) ||
+      reusePlainPrimOpaque(b, a, 'Number', mergedSan, false);
+    if (reused) return reused;
     return attachMeta(opaque(mergedIds || [], 'Number', mergeProvenance(a, b), mergedLabels), null, mergedSan);
   }
   const aRange = numericRange(a);
   const bRange = numericRange(b);
   if (aRange && bRange) {
-    const prov = mergeProvenance(a, b);
     const bothInt = aRange.isInt && bRange.isInt;
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) return join(a, b);
     let widenedLo = aRange.lo;
@@ -3343,7 +3390,20 @@ function widen(a, b, db, _memo, thresholds) {
     const outInt = bothInt &&
       (!Number.isFinite(widenedLo) || Number.isInteger(widenedLo)) &&
       (!Number.isFinite(widenedHi) || Number.isInteger(widenedHi));
-    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, outInt), mergedIds, mergeSanitizedFor(a, b, db));
+    const mergedSan = mergeSanitizedFor(a, b, db);
+    if (b.kind === V.INTERVAL && b.lo === widenedLo && b.hi === widenedHi &&
+        (b.isInt !== false) === outInt &&
+        !b.formula && !b.inBoundsOf && !b.inBoundsNextOf &&
+        !b.ownKeyOf && !b.forInOf && !b.keyFresh && !b.execMatchPrefix &&
+        !b._via && !b._protoPath &&
+        mergedLabels === (b.labels || EMPTY_LABELS) &&
+        sanitizedForEqual(b.sanitizedFor, carriesFacts(b, mergedLabels) ? mergedSan : null) &&
+        (!mergedIds || mergedIds.length === (b.assumptionIds ? b.assumptionIds.length : 0)) &&
+        (mergedLabels.size === 0 || mergeProvenance(a, b) === b.provenance)) {
+      return b;
+    }
+    const prov = mergeProvenance(a, b);
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, outInt), mergedIds, mergedSan);
   }
   if (isNumSide(a) && isNumSide(b)) {
     // One side is Concrete(NaN) and the other is finite number / Interval -> Opaque('Number').
@@ -3707,9 +3767,24 @@ function join(a, b, db, _memo) {
 
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) {
+      const bmSan = mergedLabels.size > 0 ? mergeSanitizedFor(a, b, db) : null;
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(a.sanitizedFor, bmSan) &&
+          !a.formula &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0)) &&
+          (mergedLabels.size === 0 || a.provenance === b.provenance || !b.provenance || b.provenance.length === 0)) {
+        return a;
+      }
+      if (mergedLabels === (b.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(b.sanitizedFor, bmSan) &&
+          !b.formula &&
+          (!mergedIds || mergedIds.length === (b.assumptionIds ? b.assumptionIds.length : 0)) &&
+          (mergedLabels.size === 0 || a.provenance === b.provenance || !a.provenance || a.provenance.length === 0)) {
+        return b;
+      }
       return attachMeta(
         boundMethod(a.ownerType, a.methodName, mergeProvenance(a, b), mergedLabels, mergedIds || [], a.namespaceName),
-        null, mergedLabels.size > 0 ? mergeSanitizedFor(a, b, db) : null
+        null, bmSan
       );
     }
     return disjunct([a, b], mergeProvenance(a, b));
@@ -3769,6 +3844,25 @@ function join(a, b, db, _memo) {
     }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
     const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
+    const isPlainOpaqueForReuse = (v) =>
+      (v.typeName || null) === tn &&
+      !v.innerType && !v.globalName && !v.symbolName &&
+      !v._promiseBox && !v._proxyRevokeTarget &&
+      !v.resolutionValue && !v.rejectionValue &&
+      !v.domSelfTag && !v.elementTag &&
+      !v.props && !v.entries && !v.blobContent && !v.anyElement;
+    if (isPlainOpaqueForReuse(a)) {
+      const reusedA = attachProductFacets(a, facets);
+      if (reusedA === a) return a;
+      if (isPlainOpaqueForReuse(b)) {
+        const reusedB = attachProductFacets(b, facets);
+        if (reusedB === b) return b;
+      }
+      return reusedA;
+    }
+    if (isPlainOpaqueForReuse(b)) {
+      return attachProductFacets(b, facets);
+    }
     const base = opaque(facets.assumptionIds || [], tn, facets.provenance, facets.labels);
     return attachProductFacets(base, facets);
   }
@@ -3778,6 +3872,17 @@ function join(a, b, db, _memo) {
 
   const hasLabels = mergedLabels.size > 0;
   const attachNumMeta = (val, ids, san) => attachWidenKeyAndVia(attachMeta(val, ids, san), a, b);
+  const canReuseNumSide = (side, other, san) =>
+    mergedLabels === (side.labels || EMPTY_LABELS) &&
+    sanitizedForEqual(side.sanitizedFor, hasLabels ? san : null) &&
+    !side.formula &&
+    !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+    !a.ownKeyOf && !b.ownKeyOf && !a.forInOf && !b.forInOf &&
+    !a.keyFresh && !b.keyFresh &&
+    !a.execMatchPrefix && !b.execMatchPrefix &&
+    !a._via && !b._via && !a._protoPath && !b._protoPath &&
+    (!mergedIds || mergedIds.length === (side.assumptionIds ? side.assumptionIds.length : 0)) &&
+    (!hasLabels || side.provenance === other.provenance || !other.provenance || other.provenance.length === 0);
   if ((a.inBoundsOf && a.inBoundsOf.size > 0) !== (b.inBoundsOf && b.inBoundsOf.size > 0)) {
     const isNegPlain = (v) => {
       if (!v || (v.inBoundsOf && v.inBoundsOf.size > 0) || (v.inBoundsNextOf && v.inBoundsNextOf.size > 0)) return false;
@@ -3824,9 +3929,11 @@ function join(a, b, db, _memo) {
       if (a.typeName === 'string' && typeof b.value === 'string' &&
           (a.values.length === 0 || typeof a.values[0] === 'string')) {
         const nextVals = insertSortedString(a.values, b.value);
+        if (nextVals === a.values && canReuseNumSide(a, b, san)) return a;
         return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
-      if (a.values.length > 8 && _oneOfHasValue(a, b.value)) {
+      if (_oneOfHasValue(a, b.value)) {
+        if (canReuseNumSide(a, b, san)) return a;
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: a.values, typeName: a.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -3842,9 +3949,11 @@ function join(a, b, db, _memo) {
       if (b.typeName === 'string' && typeof a.value === 'string' &&
           (b.values.length === 0 || typeof b.values[0] === 'string')) {
         const nextVals = insertSortedString(b.values, a.value);
+        if (nextVals === b.values && canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
-      if (b.values.length > 8 && _oneOfHasValue(b, a.value)) {
+      if (_oneOfHasValue(b, a.value)) {
+        if (canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: b.values, typeName: b.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -3858,6 +3967,8 @@ function join(a, b, db, _memo) {
     if (a.typeName && a.typeName === b.typeName) {
       const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
       if (a.values === b.values) {
+        if (canReuseNumSide(a, b, san)) return a;
+        if (canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: a.values, typeName: a.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -3867,14 +3978,18 @@ function join(a, b, db, _memo) {
           (a.values.length === 0 || typeof a.values[0] === 'string') &&
           (b.values.length === 0 || typeof b.values[0] === 'string')) {
         const nextVals = mergeSortedStrings(a.values, b.values);
+        if (nextVals === a.values && canReuseNumSide(a, b, san)) return a;
+        if (nextVals === b.values && canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
-      if (a.values.length === b.values.length && a.values.length > 8) {
+      if (a.values.length === b.values.length) {
         let sameVals = true;
         for (let i = 0; i < a.values.length; i++) {
           if (!Object.is(a.values[i], b.values[i])) { sameVals = false; break; }
         }
         if (sameVals) {
+          if (canReuseNumSide(a, b, san)) return a;
+          if (canReuseNumSide(b, a, san)) return b;
           return attachNumMeta(Object.freeze({
             kind: V.ONE_OF, values: a.values, typeName: a.typeName,
             provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -3888,19 +4003,40 @@ function join(a, b, db, _memo) {
 
   // Interval merges (guard NaN; preserve isInt only when both sides are integer-valued).
   if (a.kind === V.INTERVAL || b.kind === V.INTERVAL) {
-    const toRange = (v) => {
-      if (v.kind === V.INTERVAL) return { lo: v.lo, hi: v.hi, isInt: v.isInt !== false };
-      if (v.kind === V.CONCRETE && typeof v.value === 'number' && !Number.isNaN(v.value)) {
-        return { lo: v.value, hi: v.value, isInt: Number.isInteger(v.value) };
+    let aLo, aHi, aInt, aOk = false;
+    if (a.kind === V.INTERVAL) {
+      aLo = a.lo; aHi = a.hi; aInt = a.isInt !== false; aOk = true;
+    } else if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value)) {
+      aLo = a.value; aHi = a.value; aInt = Number.isInteger(a.value); aOk = true;
+    } else if (a.kind === V.ONE_OF) {
+      const ar = numericRange(a);
+      if (ar) { aLo = ar.lo; aHi = ar.hi; aInt = ar.isInt; aOk = true; }
+    }
+    let bLo, bHi, bInt, bOk = false;
+    if (aOk) {
+      if (b.kind === V.INTERVAL) {
+        bLo = b.lo; bHi = b.hi; bInt = b.isInt !== false; bOk = true;
+      } else if (b.kind === V.CONCRETE && typeof b.value === 'number' && !Number.isNaN(b.value)) {
+        bLo = b.value; bHi = b.value; bInt = Number.isInteger(b.value); bOk = true;
+      } else if (b.kind === V.ONE_OF) {
+        const br = numericRange(b);
+        if (br) { bLo = br.lo; bHi = br.hi; bInt = br.isInt; bOk = true; }
       }
-      return v.kind === V.ONE_OF ? numericRange(v) : null;
-    };
-    const ar = toRange(a);
-    const br = toRange(b);
-    if (ar && br) {
+    }
+    if (aOk && bOk) {
+      const outLo = aLo < bLo ? aLo : bLo;
+      const outHi = aHi > bHi ? aHi : bHi;
+      const outInt = aInt && bInt;
+      const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (a.kind === V.INTERVAL && aLo === outLo && aHi === outHi && aInt === outInt && canReuseNumSide(a, b, san)) {
+        return a;
+      }
+      if (b.kind === V.INTERVAL && bLo === outLo && bHi === outHi && bInt === outInt && canReuseNumSide(b, a, san)) {
+        return b;
+      }
       return attachNumMeta(
-        interval(Math.min(ar.lo, br.lo), Math.max(ar.hi, br.hi), mergeProvenance(a, b), mergedLabels, ar.isInt && br.isInt),
-        mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null
+        interval(outLo, outHi, mergeProvenance(a, b), mergedLabels, outInt),
+        mergedIds, san
       );
     }
   }

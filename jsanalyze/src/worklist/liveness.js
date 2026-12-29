@@ -1646,14 +1646,7 @@ function bakePhis(targetBlock, predState, fromBlock) {
     }
   }
   if (batchMap) {
-    if (!state.dynIdx && !state.denseRel && state._frozen) {
-      const nextRegs = D.overlayMergeMap(state.regs, batchMap);
-      if (nextRegs !== state.regs || (anyRefProps && !state._hasRefProps)) {
-        state = D.deriveState(state, { regs: nextRegs, _hasRefProps: !!(state._hasRefProps || anyRefProps) });
-      }
-    } else {
-      for (const [k, v] of batchMap) state = D.setReg(state, k, v);
-    }
+    state = D.setRegsBatch(state, batchMap, anyRefProps);
   } else if (singleDest !== null) {
     state = D.setReg(state, singleDest, singleVal);
   }

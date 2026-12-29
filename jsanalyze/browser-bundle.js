@@ -6765,6 +6765,7 @@ module.exports = {
   extractFrameFieldTags: stateMod.extractFrameFieldTags,
   frameStructFps: stateMod.frameStructFps,
   setReg: stateMod.setReg,
+  setRegsBatch: stateMod.setRegsBatch,
   refineReg: stateMod.refineReg,
   getReg: stateMod.getReg,
   getThrows: stateMod.getThrows,
@@ -30615,6 +30616,7 @@ class WorklistSession {
     this.suspendedBlocks = null;
     this.blockSliceSteps = null;
     this.blockSliceMs = null;
+    this.blockPruneTemplates = null;
 
     // Loop-narrowing containers — only allocated when the function has those loop shapes.
     this.loopBackEdgeStates = hasUniversalGuards ? new Map() : null;
@@ -31452,9 +31454,9 @@ class WorklistSession {
       );
       const existingIds = stamped.assumptionIds || [];
       if (existingIds.indexOf(widenA.id) < 0) {
-        stamped = Object.freeze(Object.assign({}, stamped, {
+        stamped = D.deriveState(stamped, {
           assumptionIds: Object.freeze(existingIds.concat([widenA.id])),
-        }));
+        });
       }
     }
     const extraNoMerge = loopNoMergeRegs.get(blockId);
@@ -31916,9 +31918,15 @@ class WorklistSession {
         }
       }
       if (isJoinOrHeader || D.overlaySize(stamped.regs) > keepSet.size * 2 + 16) {
-        const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet);
+        const useBaseTmpl = keepSet === baseKeep;
+        const tmpl = (useBaseTmpl && this.blockPruneTemplates) ? this.blockPruneTemplates.get(blockId) : null;
+        const prunedRegs = D.overlayPruneKeys(stamped.regs, keepSet, tmpl || null);
+        if (useBaseTmpl && !tmpl && prunedRegs) {
+          if (!this.blockPruneTemplates) this.blockPruneTemplates = new Map();
+          this.blockPruneTemplates.set(blockId, prunedRegs);
+        }
         if (prunedRegs !== stamped.regs) {
-          stamped = D.deriveState(stamped, { regs: prunedRegs });
+          stamped = D.deriveState(stamped, { regs: prunedRegs, _hasRefProps: !!stamped._hasRefProps });
         }
       }
     }
@@ -36264,36 +36272,64 @@ function pruneDeadDenseRel(dr, liveRegs) {
 
 function joinElemMaps(am, bm, combine, db) {
   if (!am || !bm) return null;
+  if (am === bm) return am;
   let next = null;
+  let sameAsA = true;
+  let sameAsB = true;
+  let count = 0;
   for (const ek in am) {
-    if (!hasOwn.call(bm, ek)) continue;
+    if (!hasOwn.call(bm, ek)) {
+      sameAsA = false;
+      continue;
+    }
     const ea = am[ek];
     const eb = bm[ek];
-    if (!ea || !eb) continue;
+    if (!ea || !eb) {
+      sameAsA = false;
+      sameAsB = false;
+      continue;
+    }
+    let res;
     if (ea === eb) {
-      if (!next) next = Object.create(null);
-      next[ek] = ea;
-      continue;
-    }
-    const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
-    const eRegs = intersectSortedStrArr(ea.elemRegs, eb.elemRegs);
-    let jVal;
-    if (ea.val === eb.val) {
-      jVal = ea.val;
-    } else if (typeof combine === 'function') {
-      jVal = combine(ea.val, eb.val, db);
+      res = ea;
     } else {
-      continue;
+      const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
+      const eRegs = intersectSortedStrArr(ea.elemRegs, eb.elemRegs);
+      let jVal;
+      if (ea.val === eb.val) {
+        jVal = ea.val;
+      } else if (typeof combine === 'function') {
+        jVal = combine(ea.val, eb.val, db);
+      } else {
+        sameAsA = false;
+        sameAsB = false;
+        continue;
+      }
+      if (!jVal || jVal.kind === V.BOTTOM) {
+        sameAsA = false;
+        sameAsB = false;
+        continue;
+      }
+      if (jVal === ea.val && wIds === ea.watchIds && eRegs === ea.elemRegs) {
+        res = ea;
+      } else if (jVal === eb.val && wIds === eb.watchIds && eRegs === eb.elemRegs) {
+        res = eb;
+      } else {
+        res = Object.freeze({ val: jVal, elemRegs: eRegs, watchIds: wIds });
+      }
     }
-    if (!jVal || jVal.kind === V.BOTTOM) continue;
+    if (res !== ea) sameAsA = false;
+    if (res !== eb) sameAsB = false;
     if (!next) next = Object.create(null);
-    if (jVal === ea.val && wIds === ea.watchIds && eRegs === ea.elemRegs) {
-      next[ek] = ea;
-    } else if (jVal === eb.val && wIds === eb.watchIds && eRegs === eb.elemRegs) {
-      next[ek] = eb;
-    } else {
-      next[ek] = Object.freeze({ val: jVal, elemRegs: eRegs, watchIds: wIds });
-    }
+    next[ek] = res;
+    count++;
+  }
+  if (!next) return null;
+  if (sameAsA) return am;
+  if (sameAsB) {
+    let bCount = 0;
+    for (const _ in bm) bCount++;
+    if (bCount === count) return bm;
   }
   return next;
 }
@@ -36320,14 +36356,24 @@ function joinDenseRel(a, b, stateA, stateB, combine, db) {
   let nextP = null;
   const ap = a && a.prefix;
   const bp = b && b.prefix;
-  if (ap || bp) {
+  if (ap === bp) {
+    nextP = ap || null;
+  } else if (ap || bp) {
+    let samePA = !!ap;
+    let samePB = !!bp;
+    let pCount = 0;
     if (ap) {
       for (const oid in ap) {
         const r = ap[oid];
-        if ((bp && bp[oid] === r) ||
+        const bpMatch = !!(bp && bp[oid] === r);
+        if (bpMatch ||
             (typeof r === 'string' && !r.endsWith('+1') && isConcreteZeroReg(stateB, r))) {
           if (!nextP) nextP = Object.create(null);
           nextP[oid] = r;
+          pCount++;
+          if (!bpMatch) samePB = false;
+        } else {
+          samePA = false;
         }
       }
     }
@@ -36338,32 +36384,73 @@ function joinDenseRel(a, b, stateA, stateB, combine, db) {
         if (typeof r === 'string' && !r.endsWith('+1') && isConcreteZeroReg(stateA, r)) {
           if (!nextP) nextP = Object.create(null);
           nextP[oid] = r;
+          pCount++;
+          samePA = false;
+        } else {
+          samePB = false;
         }
+      }
+    }
+    if (nextP) {
+      if (samePA) nextP = ap;
+      else if (samePB) {
+        let bCount = 0;
+        for (const _ in bp) bCount++;
+        if (bCount === pCount) nextP = bp;
       }
     }
   }
   let nextI = null;
-  if (a && a.inc && b && b.inc) {
-    for (const bk in a.inc) {
-      if (b.inc[bk] === a.inc[bk]) {
+  const ai = a && a.inc;
+  const bi = b && b.inc;
+  if (ai === bi) {
+    nextI = ai || null;
+  } else if (ai && bi) {
+    let sameIA = true;
+    let sameIB = true;
+    let iCount = 0;
+    for (const bk in ai) {
+      if (bi[bk] === ai[bk]) {
         if (!nextI) nextI = Object.create(null);
-        nextI[bk] = a.inc[bk];
+        nextI[bk] = ai[bk];
+        iCount++;
+      } else {
+        sameIA = false;
+      }
+    }
+    if (nextI) {
+      if (sameIA) nextI = ai;
+      else {
+        let bCount = 0;
+        for (const _ in bi) bCount++;
+        if (bCount !== iCount) sameIB = false;
+        if (sameIB) nextI = bi;
       }
     }
   }
   let nextL = null;
   const al = a && a.lenReg;
   const bl = b && b.lenReg;
-  if (al || bl) {
+  if (al === bl) {
+    nextL = al || null;
+  } else if (al || bl) {
+    let sameLA = !!al;
+    let sameLB = !!bl;
+    let lCount = 0;
     if (al) {
       for (const r in al) {
         const ea = al[r];
         const eb = bl && bl[r];
-        if ((eb && eb.objId === ea.objId && eb.delta === ea.delta) ||
+        const ebMatch = !!(eb && eb.objId === ea.objId && eb.delta === ea.delta);
+        if (ebMatch ||
             (ea.delta === 0 && stateB && stateB.regs &&
               cannotBePositiveNumber(overlayGetRaw(stateB.regs, r)))) {
           if (!nextL) nextL = Object.create(null);
           nextL[r] = ea;
+          lCount++;
+          if (!ebMatch || eb !== ea) sameLB = false;
+        } else {
+          sameLA = false;
         }
       }
     }
@@ -36375,47 +36462,97 @@ function joinDenseRel(a, b, stateA, stateB, combine, db) {
             cannotBePositiveNumber(overlayGetRaw(stateA.regs, r))) {
           if (!nextL) nextL = Object.create(null);
           nextL[r] = eb;
+          lCount++;
+          sameLA = false;
+        } else {
+          sameLB = false;
         }
+      }
+    }
+    if (nextL) {
+      if (sameLA) nextL = al;
+      else if (sameLB) {
+        let bCount = 0;
+        for (const _ in bl) bCount++;
+        if (bCount === lCount) nextL = bl;
       }
     }
   }
   let nextT = null;
   const at = a && a.tail;
   const bt = b && b.tail;
-  if (at && bt) {
+  if (at === bt) {
+    nextT = at || null;
+  } else if (at && bt) {
+    let sameTA = true;
+    let sameTB = true;
+    let tCount = 0;
     for (const tk in at) {
-      if (!hasOwn.call(bt, tk)) continue;
+      if (!hasOwn.call(bt, tk)) {
+        sameTA = false;
+        continue;
+      }
       const ea = at[tk];
       const eb = bt[tk];
-      if (!ea || !eb) continue;
+      if (!ea || !eb) {
+        sameTA = false;
+        sameTB = false;
+        continue;
+      }
+      let res;
       if (ea === eb) {
-        if (!nextT) nextT = Object.create(null);
-        nextT[tk] = ea;
-        continue;
-      }
-      const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
-      const wRegs = unionSortedStrArr(ea.watchRegs, eb.watchRegs);
-      let jVal;
-      if (ea.val === eb.val) {
-        jVal = ea.val;
-      } else if (typeof combine === 'function') {
-        jVal = combine(ea.val, eb.val, db);
+        res = ea;
       } else {
-        continue;
+        const wIds = unionSortedStrArr(ea.watchIds, eb.watchIds);
+        const wRegs = unionSortedStrArr(ea.watchRegs, eb.watchRegs);
+        let jVal;
+        if (ea.val === eb.val) {
+          jVal = ea.val;
+        } else if (typeof combine === 'function') {
+          jVal = combine(ea.val, eb.val, db);
+        } else {
+          sameTA = false;
+          sameTB = false;
+          continue;
+        }
+        if (!jVal || jVal.kind === V.BOTTOM) {
+          sameTA = false;
+          sameTB = false;
+          continue;
+        }
+        if (jVal === ea.val && wIds === ea.watchIds && wRegs === ea.watchRegs) {
+          res = ea;
+        } else if (jVal === eb.val && wIds === eb.watchIds && wRegs === eb.watchRegs) {
+          res = eb;
+        } else {
+          res = Object.freeze({ val: jVal, watchIds: wIds, watchRegs: wRegs });
+        }
       }
-      if (!jVal || jVal.kind === V.BOTTOM) continue;
+      if (res !== ea) sameTA = false;
+      if (res !== eb) sameTB = false;
       if (!nextT) nextT = Object.create(null);
-      if (jVal === ea.val && wIds === ea.watchIds && wRegs === ea.watchRegs) {
-        nextT[tk] = ea;
-      } else if (jVal === eb.val && wIds === eb.watchIds && wRegs === eb.watchRegs) {
-        nextT[tk] = eb;
-      } else {
-        nextT[tk] = Object.freeze({ val: jVal, watchIds: wIds, watchRegs: wRegs });
+      nextT[tk] = res;
+      tCount++;
+    }
+    if (nextT) {
+      if (sameTA) nextT = at;
+      else if (sameTB) {
+        let bCount = 0;
+        for (const _ in bt) bCount++;
+        if (bCount === tCount) nextT = bt;
       }
     }
   }
   const nextE = joinElemMaps(a && a.elem, b && b.elem, combine, db);
   const nextPE = joinElemMaps(a && a.prevElem, b && b.prevElem, combine, db);
+  if (a && nextP === a.prefix && nextI === a.inc && nextL === a.lenReg &&
+      nextT === a.tail && nextE === a.elem && nextPE === a.prevElem) {
+    return a;
+  }
+  if (b && nextP === b.prefix && nextI === b.inc && nextL === b.lenReg &&
+      nextT === b.tail && nextE === b.elem && nextPE === b.prevElem) {
+    return b;
+  }
   return freezeDenseRel(nextP, nextI, nextL, nextT, nextE, nextPE);
 }
 
@@ -40670,10 +40807,11 @@ function overlayFromMap(map) {
 
 // Prune an overlay to retain only keys present in `keepSet`.
 // Preserves structural HAMT sharing by deleting individual dead keys when
-// dead keys are fewer than kept keys, and rebuilds directly from `keepSet`
-// when dead keys outnumber kept keys. Returns the frozen overlay unchanged
-// when no dead keys are present.
-function overlayPruneKeys(overlay, keepSet) {
+// dead keys are fewer than kept keys, patching `templateOverlay` (guaranteed
+// to hold only keys in `keepSet`) when supplied, or rebuilding directly from
+// `keepSet` when dead keys outnumber kept keys. Returns the frozen overlay
+// unchanged when no dead keys are present.
+function overlayPruneKeys(overlay, keepSet, templateOverlay) {
   if (!overlay || !keepSet) return overlay;
   const t = overlayToTrie(overlay);
   if (!t) return overlay;
@@ -40684,7 +40822,25 @@ function overlayPruneKeys(overlay, keepSet) {
       ? makeFrozenOverlay(null, overlay._readLog)
       : EMPTY_FROZEN_OVERLAY;
   }
+  if (templateOverlay && overlayToTrie(templateOverlay) === t && templateOverlay._readLog === overlay._readLog) {
+    return templateOverlay;
+  }
+  const patchFromTemplate = () => {
+    const baseT = overlayToTrie(templateOverlay);
+    let next = baseT;
+    for (const k of keepSet) {
+      const v = trieGet(t, k);
+      const tv = trieGet(baseT, k);
+      if (v === tv) continue;
+      next = (v === undefined && !trieHas(t, k)) ? trieDelete(next, k) : trieSet(next, k, v);
+    }
+    if (next === baseT && templateOverlay._readLog === overlay._readLog) {
+      return templateOverlay;
+    }
+    return makeFrozenOverlay(next, overlay._readLog);
+  };
   if (curSize > keepSet.size * 2) {
+    if (templateOverlay) return patchFromTemplate();
     let kept = null;
     for (const k of keepSet) {
       const v = trieGet(t, k);
@@ -40721,6 +40877,7 @@ function overlayPruneKeys(overlay, keepSet) {
     }
     return makeFrozenOverlay(next, overlay._readLog);
   }
+  if (templateOverlay) return patchFromTemplate();
   const kept = new Map();
   trieForEach(t, (v, k) => {
     if (keepSet.has(k)) kept.set(k, v);
@@ -46630,7 +46787,10 @@ function mergeTaintFacts(a, b) {
       out.add(tok);
     }
   }
-  return out.size > 0 ? freezeSet(out) : null;
+  if (out.size === 0) return null;
+  if (sa && out.size === sa.size && sanitizedForEqual(out, sa)) return sa;
+  if (sb && out.size === sb.size && sanitizedForEqual(out, sb)) return sb;
+  return freezeSet(out);
 }
 
 function mergeSanitizedFor(a, b, db) {
@@ -52520,7 +52680,8 @@ function liveStateSubsumes(bigger, smaller, liveRegs, db, ignoreAssumptions, pat
     subWitness.reg = k;
     if (va && vb && (
         (va.kind === V.CONCRETE && vb.kind === V.CONCRETE && !Object.is(va.value, vb.value)) ||
-        (va.kind === V.OBJECT && vb.kind === V.OBJECT && va.objId !== vb.objId))) {
+        (va.kind === V.OBJECT && vb.kind === V.OBJECT && va.objId !== vb.objId) ||
+        !leq(vb, va, db, null, ignoreAssumptions))) {
       subWitness.disjoint = true;
     }
     return false;
@@ -53923,6 +54084,49 @@ function setReg(state, register, value) {
   );
 }
 
+function setRegsBatch(state, regMap, anyRefProps) {
+  if (!regMap || regMap.size === 0) return state;
+  if (!state._frozen) {
+    let own = state.regs.own;
+    if (!own) { own = new Map(); state.regs.own = own; }
+    for (const [k, v] of regMap) {
+      own.set(k, v);
+      if (v && v.refinedProps) state._hasRefProps = true;
+      if (state.dynIdx) state.dynIdx = invalidateDynIdxForReg(state.dynIdx, k);
+      if (state.denseRel) state.denseRel = invalidateDenseRelForReg(state.denseRel, k);
+    }
+    return state;
+  }
+  const newRegs = overlayMergeMap(state.regs, regMap);
+  let nextDyn = state.dynIdx || null;
+  let nextDr = state.denseRel || null;
+  let hasRef = !!(state._hasRefProps || anyRefProps);
+  for (const [k, v] of regMap) {
+    if (!hasRef && v && v.refinedProps) hasRef = true;
+    if (nextDyn) nextDyn = invalidateDynIdxForReg(nextDyn, k);
+    if (nextDr) nextDr = invalidateDenseRelForReg(nextDr, k);
+  }
+  if (newRegs === state.regs && nextDyn === (state.dynIdx || null) &&
+      nextDr === (state.denseRel || null) && hasRef === !!state._hasRefProps) {
+    return state;
+  }
+  return new State(
+    newRegs,
+    state.heap,
+    state.path || null,
+    state.effects || EMPTY_EFFECTS,
+    state.assumptionIds,
+    state.callStack,
+    state.throws || EMPTY_THROWS,
+    state.mutationEpoch || null,
+    nextDyn,
+    nextDr,
+    hasRef,
+    true,
+    undefined
+  );
+}
+
 // Narrow an existing register's abstract value on a branch guard (e.g.
 // `e != "__proto__"`, `typeof x === "object"`). Because branch refinement adds
 // a predicate about the *same* runtime value rather than reassigning the
@@ -54744,6 +54948,7 @@ module.exports = {
   extractFrameFieldTags,
   frameStructFps,
   setReg,
+  setRegsBatch,
   refineReg,
   getReg,
   getThrows,
@@ -60103,13 +60308,24 @@ function widen(a, b, db, _memo, thresholds) {
   if (a.kind === V.TOP || b.kind === V.TOP) {
     return attachMeta(top(mergeProvenance(a, b), mergedLabels, mergedIds), null, mergeSanitizedFor(a, b, db));
   }
-  if (a.kind === V.OPAQUE && b.kind !== V.DISJUNCT &&
+  if (a.kind === V.OPAQUE &&
       !a.strPattern && !a.formula && !a.refinedProps && !a.notMatchRe &&
       !a.sliceExcl && !a.execMatchPrefix && !a.freshExpando &&
       !a.resolutionValue && !a.rejectionValue && !a.boundCall && !a.entityId &&
       !a.jsonDecoded && !a.jsonOrProto &&
       leq(b, a, db, null, false)) {
-    return a;
+    if (b.kind !== V.DISJUNCT) return a;
+    let bHasMeta = !!(b._via && b._via.length > 0) || !!(b._protoPath && b._protoPath.length > 0) || !!b._keySourceSym;
+    if (!bHasMeta && Array.isArray(b.variants)) {
+      for (let i = 0; i < b.variants.length; i++) {
+        const bv = b.variants[i];
+        if (bv && ((bv._via && bv._via.length > 0) || (bv._protoPath && bv._protoPath.length > 0) || bv._keySourceSym)) {
+          bHasMeta = true;
+          break;
+        }
+      }
+    }
+    if (!bHasMeta) return a;
   }
 
   // Disjunct widening
@@ -60383,8 +60599,7 @@ function widen(a, b, db, _memo, thresholds) {
                 typeChainIncludes(db, vi.typeName, vj.typeName) &&
                 labelsLeq(vi, vj)) {
               const facets = mergeProductFacets(vi, vj, 'widen', db, widenRec);
-              const base = opaque(facets.assumptionIds || [], vj.typeName, facets.provenance, facets.labels);
-              otherClos[j] = attachProductFacets(base, facets);
+              otherClos[j] = attachProductFacets(vj, facets);
               dropped.add(i);
               break;
             }
@@ -60675,20 +60890,52 @@ function widen(a, b, db, _memo, thresholds) {
     );
     if (superType && !blockedObjFold) {
       const facets = mergeProductFacets(a, b, 'widen', db, widenRec);
-      const base = opaque(facets.assumptionIds || [], superType, facets.provenance, facets.labels);
-      return attachProductFacets(base, facets);
+      return attachProductFacets(supVal, facets);
     }
   }
+
+  const reusePlainPrimOpaque = (side, other, expectedType, mergedSan, allowVia) => {
+    if (side.kind !== V.OPAQUE || side.typeName !== expectedType) return null;
+    if (side.strPattern || side.formula || side.refinedProps || side.notMatchRe ||
+        side.sliceExcl || side.execMatchPrefix || side.freshExpando ||
+        side.resolutionValue || side.rejectionValue || side.boundCall || side.entityId ||
+        side.jsonDecoded || side.jsonOrProto || side.typeNames ||
+        side.domCell || side.innerType || side.globalName || side.symbolName ||
+        side.inBoundsOf || side.inBoundsNextOf || side.ownKeyOf || side.forInOf || side.keyFresh) {
+      return null;
+    }
+    if (mergedLabels !== (side.labels || EMPTY_LABELS)) return null;
+    const expectedSan = carriesFacts(side, mergedLabels) ? mergedSan : null;
+    if (!sanitizedForEqual(side.sanitizedFor, expectedSan)) return null;
+    if (mergedIds && mergedIds.length !== (side.assumptionIds ? side.assumptionIds.length : 0)) return null;
+    if (allowVia) {
+      if ((other._via && other._via.length > 0 && other._via !== side._via) ||
+          (other._protoPath && other._protoPath !== side._protoPath) ||
+          (other._keySourceSym && other._keySourceSym !== side._keySourceSym)) {
+        return null;
+      }
+    } else {
+      if (side._via || side._protoPath || side._keySourceSym) return null;
+    }
+    if (mergedLabels.size > 0 && mergeProvenance(side, other) !== side.provenance) return null;
+    return side;
+  };
 
   // String / Boolean widening with plain primitive Opaque
   if (isStringSide(a) && isStringSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
+    const reused = reusePlainPrimOpaque(a, b, 'String', mergedSan, true) ||
+      reusePlainPrimOpaque(b, a, 'String', mergedSan, true);
+    if (reused) return reused;
     const widened = attachMeta(opaque(mergedIds || [], 'String', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     return attachWidenKeyAndVia(widened, a, b);
   }
   if (isBoolSide(a) && isBoolSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+      const reused = reusePlainPrimOpaque(a, b, 'Boolean', mergedSan, true) ||
+        reusePlainPrimOpaque(b, a, 'Boolean', mergedSan, true);
+      if (reused) return reused;
       return attachWidenKeyAndVia(
         attachMeta(opaque(mergedIds || [], 'Boolean', mergeProvenance(a, b), mergedLabels), null, mergedSan),
         a, b
@@ -60701,6 +60948,9 @@ function widen(a, b, db, _memo, thresholds) {
   if (isBigIntSide(a) && isBigIntSide(b)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
     if (a.kind === V.OPAQUE || b.kind === V.OPAQUE) {
+      const reused = reusePlainPrimOpaque(a, b, 'BigInt', mergedSan, false) ||
+        reusePlainPrimOpaque(b, a, 'BigInt', mergedSan, false);
+      if (reused) return reused;
       return attachMeta(opaque(mergedIds || [], 'BigInt', mergeProvenance(a, b), mergedLabels), null, mergedSan);
     }
     if (a.kind === V.CONCRETE && b.kind === V.CONCRETE && a.value === b.value) {
@@ -60717,12 +60967,14 @@ function widen(a, b, db, _memo, thresholds) {
   // Numeric widening (including plain Opaque('Number') and NaN)
   if (isNumSide(a) && isNumSide(b) && (a.kind === V.OPAQUE || b.kind === V.OPAQUE)) {
     const mergedSan = mergeSanitizedFor(a, b, db);
+    const reused = reusePlainPrimOpaque(a, b, 'Number', mergedSan, false) ||
+      reusePlainPrimOpaque(b, a, 'Number', mergedSan, false);
+    if (reused) return reused;
     return attachMeta(opaque(mergedIds || [], 'Number', mergeProvenance(a, b), mergedLabels), null, mergedSan);
   }
   const aRange = numericRange(a);
   const bRange = numericRange(b);
   if (aRange && bRange) {
-    const prov = mergeProvenance(a, b);
     const bothInt = aRange.isInt && bRange.isInt;
     if (aRange.lo === bRange.lo && aRange.hi === bRange.hi) return join(a, b);
     let widenedLo = aRange.lo;
@@ -60749,7 +61001,20 @@ function widen(a, b, db, _memo, thresholds) {
     const outInt = bothInt &&
       (!Number.isFinite(widenedLo) || Number.isInteger(widenedLo)) &&
       (!Number.isFinite(widenedHi) || Number.isInteger(widenedHi));
-    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, outInt), mergedIds, mergeSanitizedFor(a, b, db));
+    const mergedSan = mergeSanitizedFor(a, b, db);
+    if (b.kind === V.INTERVAL && b.lo === widenedLo && b.hi === widenedHi &&
+        (b.isInt !== false) === outInt &&
+        !b.formula && !b.inBoundsOf && !b.inBoundsNextOf &&
+        !b.ownKeyOf && !b.forInOf && !b.keyFresh && !b.execMatchPrefix &&
+        !b._via && !b._protoPath &&
+        mergedLabels === (b.labels || EMPTY_LABELS) &&
+        sanitizedForEqual(b.sanitizedFor, carriesFacts(b, mergedLabels) ? mergedSan : null) &&
+        (!mergedIds || mergedIds.length === (b.assumptionIds ? b.assumptionIds.length : 0)) &&
+        (mergedLabels.size === 0 || mergeProvenance(a, b) === b.provenance)) {
+      return b;
+    }
+    const prov = mergeProvenance(a, b);
+    return attachMeta(makeNumericRange(widenedLo, widenedHi, prov, mergedLabels, outInt), mergedIds, mergedSan);
   }
   if (isNumSide(a) && isNumSide(b)) {
     // One side is Concrete(NaN) and the other is finite number / Interval -> Opaque('Number').
@@ -61113,9 +61378,24 @@ function join(a, b, db, _memo) {
 
   if (a.kind === V.BOUND_METHOD && b.kind === V.BOUND_METHOD) {
     if (a.ownerType === b.ownerType && a.namespaceName === b.namespaceName && a.methodName === b.methodName) {
+      const bmSan = mergedLabels.size > 0 ? mergeSanitizedFor(a, b, db) : null;
+      if (mergedLabels === (a.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(a.sanitizedFor, bmSan) &&
+          !a.formula &&
+          (!mergedIds || mergedIds.length === (a.assumptionIds ? a.assumptionIds.length : 0)) &&
+          (mergedLabels.size === 0 || a.provenance === b.provenance || !b.provenance || b.provenance.length === 0)) {
+        return a;
+      }
+      if (mergedLabels === (b.labels || EMPTY_LABELS) &&
+          sanitizedForEqual(b.sanitizedFor, bmSan) &&
+          !b.formula &&
+          (!mergedIds || mergedIds.length === (b.assumptionIds ? b.assumptionIds.length : 0)) &&
+          (mergedLabels.size === 0 || a.provenance === b.provenance || !a.provenance || a.provenance.length === 0)) {
+        return b;
+      }
       return attachMeta(
         boundMethod(a.ownerType, a.methodName, mergeProvenance(a, b), mergedLabels, mergedIds || [], a.namespaceName),
-        null, mergedLabels.size > 0 ? mergeSanitizedFor(a, b, db) : null
+        null, bmSan
       );
     }
     return disjunct([a, b], mergeProvenance(a, b));
@@ -61175,6 +61455,25 @@ function join(a, b, db, _memo) {
     }
     const tn = (a.typeName && b.typeName && a.typeName === b.typeName) ? a.typeName : null;
     const facets = mergeProductFacets(a, b, 'join', db, (x, y) => join(x, y, db, _memo));
+    const isPlainOpaqueForReuse = (v) =>
+      (v.typeName || null) === tn &&
+      !v.innerType && !v.globalName && !v.symbolName &&
+      !v._promiseBox && !v._proxyRevokeTarget &&
+      !v.resolutionValue && !v.rejectionValue &&
+      !v.domSelfTag && !v.elementTag &&
+      !v.props && !v.entries && !v.blobContent && !v.anyElement;
+    if (isPlainOpaqueForReuse(a)) {
+      const reusedA = attachProductFacets(a, facets);
+      if (reusedA === a) return a;
+      if (isPlainOpaqueForReuse(b)) {
+        const reusedB = attachProductFacets(b, facets);
+        if (reusedB === b) return b;
+      }
+      return reusedA;
+    }
+    if (isPlainOpaqueForReuse(b)) {
+      return attachProductFacets(b, facets);
+    }
     const base = opaque(facets.assumptionIds || [], tn, facets.provenance, facets.labels);
     return attachProductFacets(base, facets);
   }
@@ -61184,6 +61483,17 @@ function join(a, b, db, _memo) {
 
   const hasLabels = mergedLabels.size > 0;
   const attachNumMeta = (val, ids, san) => attachWidenKeyAndVia(attachMeta(val, ids, san), a, b);
+  const canReuseNumSide = (side, other, san) =>
+    mergedLabels === (side.labels || EMPTY_LABELS) &&
+    sanitizedForEqual(side.sanitizedFor, hasLabels ? san : null) &&
+    !side.formula &&
+    !a.inBoundsOf && !b.inBoundsOf && !a.inBoundsNextOf && !b.inBoundsNextOf &&
+    !a.ownKeyOf && !b.ownKeyOf && !a.forInOf && !b.forInOf &&
+    !a.keyFresh && !b.keyFresh &&
+    !a.execMatchPrefix && !b.execMatchPrefix &&
+    !a._via && !b._via && !a._protoPath && !b._protoPath &&
+    (!mergedIds || mergedIds.length === (side.assumptionIds ? side.assumptionIds.length : 0)) &&
+    (!hasLabels || side.provenance === other.provenance || !other.provenance || other.provenance.length === 0);
   if ((a.inBoundsOf && a.inBoundsOf.size > 0) !== (b.inBoundsOf && b.inBoundsOf.size > 0)) {
     const isNegPlain = (v) => {
       if (!v || (v.inBoundsOf && v.inBoundsOf.size > 0) || (v.inBoundsNextOf && v.inBoundsNextOf.size > 0)) return false;
@@ -61230,9 +61540,11 @@ function join(a, b, db, _memo) {
       if (a.typeName === 'string' && typeof b.value === 'string' &&
           (a.values.length === 0 || typeof a.values[0] === 'string')) {
         const nextVals = insertSortedString(a.values, b.value);
+        if (nextVals === a.values && canReuseNumSide(a, b, san)) return a;
         return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
-      if (a.values.length > 8 && _oneOfHasValue(a, b.value)) {
+      if (_oneOfHasValue(a, b.value)) {
+        if (canReuseNumSide(a, b, san)) return a;
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: a.values, typeName: a.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -61248,9 +61560,11 @@ function join(a, b, db, _memo) {
       if (b.typeName === 'string' && typeof a.value === 'string' &&
           (b.values.length === 0 || typeof b.values[0] === 'string')) {
         const nextVals = insertSortedString(b.values, a.value);
+        if (nextVals === b.values && canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
-      if (b.values.length > 8 && _oneOfHasValue(b, a.value)) {
+      if (_oneOfHasValue(b, a.value)) {
+        if (canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: b.values, typeName: b.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -61264,6 +61578,8 @@ function join(a, b, db, _memo) {
     if (a.typeName && a.typeName === b.typeName) {
       const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
       if (a.values === b.values) {
+        if (canReuseNumSide(a, b, san)) return a;
+        if (canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(Object.freeze({
           kind: V.ONE_OF, values: a.values, typeName: a.typeName,
           provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -61273,14 +61589,18 @@ function join(a, b, db, _memo) {
           (a.values.length === 0 || typeof a.values[0] === 'string') &&
           (b.values.length === 0 || typeof b.values[0] === 'string')) {
         const nextVals = mergeSortedStrings(a.values, b.values);
+        if (nextVals === a.values && canReuseNumSide(a, b, san)) return a;
+        if (nextVals === b.values && canReuseNumSide(b, a, san)) return b;
         return attachNumMeta(oneOfSortedStrings(nextVals, mergeProvenance(a, b), mergedLabels), mergedIds, san);
       }
-      if (a.values.length === b.values.length && a.values.length > 8) {
+      if (a.values.length === b.values.length) {
         let sameVals = true;
         for (let i = 0; i < a.values.length; i++) {
           if (!Object.is(a.values[i], b.values[i])) { sameVals = false; break; }
         }
         if (sameVals) {
+          if (canReuseNumSide(a, b, san)) return a;
+          if (canReuseNumSide(b, a, san)) return b;
           return attachNumMeta(Object.freeze({
             kind: V.ONE_OF, values: a.values, typeName: a.typeName,
             provenance: mergeProvenance(a, b), labels: mergedLabels,
@@ -61294,19 +61614,40 @@ function join(a, b, db, _memo) {
 
   // Interval merges (guard NaN; preserve isInt only when both sides are integer-valued).
   if (a.kind === V.INTERVAL || b.kind === V.INTERVAL) {
-    const toRange = (v) => {
-      if (v.kind === V.INTERVAL) return { lo: v.lo, hi: v.hi, isInt: v.isInt !== false };
-      if (v.kind === V.CONCRETE && typeof v.value === 'number' && !Number.isNaN(v.value)) {
-        return { lo: v.value, hi: v.value, isInt: Number.isInteger(v.value) };
+    let aLo, aHi, aInt, aOk = false;
+    if (a.kind === V.INTERVAL) {
+      aLo = a.lo; aHi = a.hi; aInt = a.isInt !== false; aOk = true;
+    } else if (a.kind === V.CONCRETE && typeof a.value === 'number' && !Number.isNaN(a.value)) {
+      aLo = a.value; aHi = a.value; aInt = Number.isInteger(a.value); aOk = true;
+    } else if (a.kind === V.ONE_OF) {
+      const ar = numericRange(a);
+      if (ar) { aLo = ar.lo; aHi = ar.hi; aInt = ar.isInt; aOk = true; }
+    }
+    let bLo, bHi, bInt, bOk = false;
+    if (aOk) {
+      if (b.kind === V.INTERVAL) {
+        bLo = b.lo; bHi = b.hi; bInt = b.isInt !== false; bOk = true;
+      } else if (b.kind === V.CONCRETE && typeof b.value === 'number' && !Number.isNaN(b.value)) {
+        bLo = b.value; bHi = b.value; bInt = Number.isInteger(b.value); bOk = true;
+      } else if (b.kind === V.ONE_OF) {
+        const br = numericRange(b);
+        if (br) { bLo = br.lo; bHi = br.hi; bInt = br.isInt; bOk = true; }
       }
-      return v.kind === V.ONE_OF ? numericRange(v) : null;
-    };
-    const ar = toRange(a);
-    const br = toRange(b);
-    if (ar && br) {
+    }
+    if (aOk && bOk) {
+      const outLo = aLo < bLo ? aLo : bLo;
+      const outHi = aHi > bHi ? aHi : bHi;
+      const outInt = aInt && bInt;
+      const san = hasLabels ? mergeSanitizedFor(a, b, db) : null;
+      if (a.kind === V.INTERVAL && aLo === outLo && aHi === outHi && aInt === outInt && canReuseNumSide(a, b, san)) {
+        return a;
+      }
+      if (b.kind === V.INTERVAL && bLo === outLo && bHi === outHi && bInt === outInt && canReuseNumSide(b, a, san)) {
+        return b;
+      }
       return attachNumMeta(
-        interval(Math.min(ar.lo, br.lo), Math.max(ar.hi, br.hi), mergeProvenance(a, b), mergedLabels, ar.isInt && br.isInt),
-        mergedIds, hasLabels ? mergeSanitizedFor(a, b, db) : null
+        interval(outLo, outHi, mergeProvenance(a, b), mergedLabels, outInt),
+        mergedIds, san
       );
     }
   }
@@ -194360,14 +194701,7 @@ function bakePhis(targetBlock, predState, fromBlock) {
     }
   }
   if (batchMap) {
-    if (!state.dynIdx && !state.denseRel && state._frozen) {
-      const nextRegs = D.overlayMergeMap(state.regs, batchMap);
-      if (nextRegs !== state.regs || (anyRefProps && !state._hasRefProps)) {
-        state = D.deriveState(state, { regs: nextRegs, _hasRefProps: !!(state._hasRefProps || anyRefProps) });
-      }
-    } else {
-      for (const [k, v] of batchMap) state = D.setReg(state, k, v);
-    }
+    state = D.setRegsBatch(state, batchMap, anyRefProps);
   } else if (singleDest !== null) {
     state = D.setReg(state, singleDest, singleVal);
   }
@@ -196592,6 +196926,24 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     if (pcChanged && list._pathBuckets) list._pathBuckets = null;
     return { added: !sameCore || pcChanged || metaChanged || existing._fromBlock !== nextFrom, variantIdx: 0 };
   }
+  let _subDeadCtx = undefined;
+  const getSubDeadCtx = () => {
+    if (_subDeadCtx !== undefined) return _subDeadCtx;
+    if (entryHeap && keepDeadRegs !== true) {
+      if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
+          list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
+        list._reachCache = new WeakMap();
+        list._reachEntryHeap = entryHeap;
+        list._reachLiveRegs = liveRegs;
+        list._reachKeepDeadRegs = keepDeadRegs;
+        list._mergeWitness = null;
+      }
+      _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
+    } else {
+      _subDeadCtx = null;
+    }
+    return _subDeadCtx;
+  };
   // Pure back-edge latch join (`continue`-merge block whose outgoing paths
   // all feed directly into a non-exact widening loop back-edge): collapse all
   // intra-iteration `continue` arrivals via widening into one variant before
@@ -196615,7 +196967,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       }
       if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
       if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
-      if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true)) {
+      if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
         const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = existing.path !== mergedPath &&
           !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -196637,7 +196989,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
         joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
         joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
-      if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true)) {
+      if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, true, getSubDeadCtx())) {
         const mergedPath = D.widenPaths(existing.path, newState.path);
         const pcChanged = existing.path !== mergedPath &&
           !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -196990,24 +197342,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         if (!existing || existing._fromBlock !== newState._fromBlock) continue;
         if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
         if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
-        let _subDeadCtx = undefined;
-        const getSubDeadCtx = () => {
-          if (_subDeadCtx !== undefined) return _subDeadCtx;
-          if (entryHeap && keepDeadRegs !== true) {
-            if (!list._reachCache || list._reachEntryHeap !== entryHeap ||
-                list._reachLiveRegs !== liveRegs || list._reachKeepDeadRegs !== keepDeadRegs) {
-              list._reachCache = new WeakMap();
-              list._reachEntryHeap = entryHeap;
-              list._reachLiveRegs = liveRegs;
-              list._reachKeepDeadRegs = keepDeadRegs;
-            }
-            _subDeadCtx = { entryHeap, keepDeadRegs, reachCache: list._reachCache, heapReachCache };
-          } else {
-            _subDeadCtx = null;
-          }
-          return _subDeadCtx;
-        };
-        if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, false, getSubDeadCtx())) {
+        if (D.liveStateSubsumes(existing, newState, liveRegs, typeDB, false, true, true, getSubDeadCtx())) {
           const mergedPath = D.widenPaths(existing.path, newState.path);
           const pcChanged = existing.path !== mergedPath &&
             !(existing.path && mergedPath && SMT.astEquals(SMT.astOf(existing.path), SMT.astOf(mergedPath)));
@@ -197029,7 +197364,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         const sameCore = joined.regs === existing.regs && joined.heap === existing.heap &&
           joined.throws === existing.throws && joined.mutationEpoch === existing.mutationEpoch &&
           joined.dynIdx === existing.dynIdx && joined.denseRel === existing.denseRel;
-        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, false, getSubDeadCtx())) {
+        if (sameCore || D.liveStateSubsumes(existing, joined, liveRegs, typeDB, true, true, true, getSubDeadCtx())) {
           // Widening is a no-op on every semantic facet of (liveRegs, heap):
           // retain merged assumptionIds and widened path in place, and only
           // re-enqueue if the path condition itself actually weakened.
@@ -197641,7 +197976,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         nextState.dynIdx === existing.dynIdx &&
         nextState.denseRel === existing.denseRel;
       const added = pcChanged || fromCleared || deadPropagate ||
-        (!sameCore && !D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true, true));
+        (!sameCore && !D.liveStateSubsumes(existing, nextState, liveRegs, typeDB, true, true, inLoopBlock, getSubDeadCtx()));
       let finalState = nextState;
       let capGen = variantGenList
         ? mergeWidenGen(capTargetIdx < variantGenList.length ? variantGenList[capTargetIdx] : null, inWidenGen)
@@ -197652,13 +197987,14 @@ function insertVariant(blockVariants, blockId, newState, opts) {
         let capIds = null;
         let capFrom = finalState._fromBlock;
         let capRefProps = !!finalState._hasRefProps;
+        const capDeadCtx = getSubDeadCtx();
         for (let bi = 0; bi < scanLen; bi++) {
           const idx = scanArr ? scanArr[bi] : bi;
           if (idx === capTargetIdx) continue;
           const peer = list[idx];
           if (!peer) continue;
           if (!pathImplies(peer.path, finalState.path)) continue;
-          if (!D.liveStateSubsumes(finalState, peer, liveRegs, typeDB, true, true)) continue;
+          if (!D.liveStateSubsumes(finalState, peer, liveRegs, typeDB, true, true, inLoopBlock, capDeadCtx)) continue;
           if (capFrom !== peer._fromBlock) capFrom = null;
           if (peer._hasRefProps) capRefProps = true;
           if (variantGenList) {
