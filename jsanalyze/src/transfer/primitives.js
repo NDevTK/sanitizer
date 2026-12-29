@@ -2044,7 +2044,7 @@ function siteObjId(ctx, state, instr, tag) {
     const hasRecvTarget = !!(top && !top.isRecursive && top.usesThis && top.thisVal);
     const useRecvCheck = !!(allowDeep && hasRecvTarget);
     const checkRecv = !!(
-      (isFreshCopyTag && (!top || !top.isRecursive)) ||
+      (isFreshCopyTag && (allowDeep || !inLoopSite) && (!top || !top.isRecursive)) ||
       (useRecvCheck && effTag === 'a')
     );
     if (!allowDeep && hasRecvTarget && (effTag === 'a' || isFreshCopyTag) && ctx && ctx.frame) {

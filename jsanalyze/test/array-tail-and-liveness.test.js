@@ -279,6 +279,74 @@ const tests = [
       assertEqual(r.taintFlows.length, 1, 'tainted element concatenated into bag[k] must flow to join()');
     },
   },
+  {
+    name: 'Opaque-loop slice reassignment and .length check converge without peer-slot cascade while keeping Object.keys(x).length refinement',
+    async fn() {
+      const r = await analyze([
+        'function processLines(src) {',
+        '  let e = src.split("\\n");',
+        '  let out = "";',
+        '  while (e.length > 0) {',
+        '    let l = 0;',
+        '    for (; l < e.length; l++) {',
+        '      if (e[l].startsWith(">")) break;',
+        '    }',
+        '    const chunk = e.slice(0, l);',
+        '    e = e.slice(l);',
+        '    out += chunk.join("\\n");',
+        '    if (e.length === 0) break;',
+        '  }',
+        '  return out;',
+        '}',
+        'document.getElementById("out").innerHTML = processLines(location.hash);',
+        // Verify Object.keys(x).length refinement still prunes impossible branch on empty object.
+        'const empty = {};',
+        'if (Object.keys(empty).length > 0) {',
+        '  document.getElementById("dead").innerHTML = location.search;',
+        '}',
+      ].join('\n'), { profile: true });
+      assertEqual(r.partial, false, 'processLines should converge without hitting budget');
+      assertEqual(r.taintFlows.length, 1, 'only processLines(location.hash) must flow; Object.keys(empty).length > 0 stays pruned');
+      const procHot = (r.stats && r.stats.hotspots || []).find(h => h.name === 'processLines');
+      assert(procHot && procHot.steps <= 100,
+        'processLines should converge rapidly without ~1..~3 peer-slot cascade, got steps=' + (procHot && procHot.steps));
+      const maxDW = (r.stats && r.stats.worklist && r.stats.worklist.maxDisjunctWidth) || 0;
+      assert(maxDW <= 3,
+        'processLines should avoid ~1..~3 peer-slot disjunct explosion, got maxDisjunctWidth=' + maxDW);
+    },
+  },
+
+  {
+    name: 'Opaque-loop factory calls fold recency #r cells at callee exit without hoisting into caller loop',
+    async fn() {
+      const r = await analyze([
+        'function makeTok(kind, raw) { return { type: kind, raw: raw }; }',
+        'function makeAlt(raw) { return { type: "alt", raw: raw }; }',
+        'function parseLoop(s) {',
+        '  const toks = [];',
+        '  let cur = s;',
+        '  while (cur.length > 0) {',
+        '    if (cur.startsWith("#")) {',
+        '      toks.push(makeTok("h", cur));',
+        '    } else {',
+        '      toks.push(makeAlt("static"));',
+        '    }',
+        '    cur = cur.slice(1);',
+        '  }',
+        '  return toks;',
+        '}',
+        'const out = parseLoop(location.hash);',
+        'for (let i = 0; i < out.length; i++) {',
+        '  if (out[i].type === "h") document.getElementById("v").innerHTML = out[i].raw;',
+        '  if (out[i].type === "alt") document.getElementById("s").innerHTML = out[i].raw;',
+        '}',
+      ].join('\n'), { profile: true });
+      assertEqual(r.partial, false, 'parseLoop should converge full');
+      assertEqual(r.taintFlows.length, 1, 'only type==="h" token carries tainted raw; static alt token remains clean');
+      const mr = (r.stats && r.stats.worklist && r.stats.worklist.summaryMissReasons) || {};
+      assertEqual(mr.hoistedRecencyDiff || 0, 0, 'opaque loop must not hoist callee #r cells and trigger hoistedRecencyDiff');
+    },
+  },
 ];
 
 module.exports = { tests };

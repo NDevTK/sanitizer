@@ -109217,7 +109217,7 @@ function siteObjId(ctx, state, instr, tag) {
     const hasRecvTarget = !!(top && !top.isRecursive && top.usesThis && top.thisVal);
     const useRecvCheck = !!(allowDeep && hasRecvTarget);
     const checkRecv = !!(
-      (isFreshCopyTag && (!top || !top.isRecursive)) ||
+      (isFreshCopyTag && (allowDeep || !inLoopSite) && (!top || !top.isRecursive)) ||
       (useRecvCheck && effTag === 'a')
     );
     if (!allowDeep && hasRecvTarget && (effTag === 'a' || isFreshCopyTag) && ctx && ctx.frame) {
@@ -119731,7 +119731,7 @@ function createArrayMethods(deps, helpers) {
             }
           }
         }
-        const srcBaseM2 = (!weak && tv.objId) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+        const srcBaseM2 = (!weak && tv.objId && !(ctx && ctx.step && ctx.step.inLoopBlock)) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
         const sliceTag2 = srcBaseM2 ? ('as_' + srcBaseM2[1]) : 'as';
         let maxSliceLen = info.exactLen !== null ? info.exactLen : null;
         if (maxSliceLen === null && info.fields && info.fields.length) {
@@ -150524,7 +150524,7 @@ const { snapshotEpochs, epochCacheTag } = require('../effects.js');
 const { projectPathKeyForSyms, rebindDynIdx, filterRebindableExitDynIdx } = require('./alpha-canon.js');
 const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
-const { propagateTaintReachCheckToParent, recvAllocMask } = require('../primitives.js');
+const { callStackAllowsDeepPeerSlots, propagateTaintReachCheckToParent, recvAllocMask } = require('../primitives.js');
 
 // Visit every value in cell `c` that differs from its pre-call snapshot `preC`
 // across all `D.CELL_VALUE_MAPS`. Skips compartments with identical references
@@ -150582,6 +150582,7 @@ function forEachCellDiffValue(c, preC, fn) {
 function runCalleeWalkAndFixpoint(args) {
   let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryDynSrcKeyByKey, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, siteCacheKeyNoFk, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
   const userInvokeStart = ctx.epochs.userInvoke || 0;
+  const callerInLoopBlock = !!(ctx && ctx.step && ctx.step.inLoopBlock);
   const incomingResume = ctx.walk.resumeCallIn;
   ctx.walk.resumeCallIn = null;
   let ownRecFixpoint = recursionFrame.recFixpoint;
@@ -151346,13 +151347,19 @@ function runCalleeWalkAndFixpoint(args) {
       if (ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.size > 0 && res) {
         const noActiveRec = !ownRecFixpoint ||
           (!ownRecFixpoint.cutoffHit && !ownRecFixpoint.delegatedTo && ownRecFixpoint.pass === 1);
-        const canHoist = !!(
+        const wouldHoist = !!(
           savedCallFrame && savedCallFrame.recencyPreHeap &&
           noActiveRec && !isRecursive && !existingRecRoot && !enclosingSccHead &&
           !res.alwaysThrows && !(res.thrownStates && res.thrownStates.length > 0) &&
           (!Array.isArray(res.exitVariants) || res.exitVariants.length <= 2) &&
           res.returnValue
         );
+        const callerAllowsHoist = !state.callStack || state.callStack.length === 0 ||
+          callStackAllowsDeepPeerSlots(state.callStack, callerInLoopBlock);
+        if (wouldHoist && !callerAllowsHoist) {
+          ctx.frame.usedRecvAllowDeepFalse = true;
+        }
+        const canHoist = wouldHoist && callerAllowsHoist;
         const hoistedOut = canHoist ? new Map() : null;
         res = foldRecencyAllocs(
           ctx, calleeFn, res, ctx.frame.recencyAllocs,
@@ -194919,12 +194926,16 @@ function computeBlockLiveIn(fn, defs) {
                     pChildPred = pInPred;
                   } else if (pd.op === OP.GET_PROP) {
                     pNext.push(pd.object);
-                    pChildPred = (pInPred && (pd.propName === 'length' || pd.propName === 'protocol' || pd.propName === 'origin')) ? 1 : 0;
+                    pChildPred = (pInPred && (pd.propName === 'protocol' || pd.propName === 'origin'))
+                      ? 1
+                      : (pInPred && pd.propName === 'length') ? 2 : 0;
                   } else if (pd.op === OP.GET_INDEX) {
                     pNext.push(pd.object, pd.key);
                     pChildPred = 0;
                   } else if (pd.op === OP.CALL) {
-                    if (pInPred || callCanAffectLiveOrCell(pd, isDirectLiveOut)) {
+                    const isLenRefinableCall = pInPred === 2 &&
+                      (!pd.methodName || pd.methodName === 'keys' || pd.methodName === 'values' || pd.methodName === 'entries');
+                    if (pInPred === 1 || isLenRefinableCall || callCanAffectLiveOrCell(pd, isDirectLiveOut)) {
                       pNext.push(pd.callee, pd.thisArg);
                       if (pd.args) for (const a of pd.args) pNext.push(a);
                     }
@@ -194934,7 +194945,7 @@ function computeBlockLiveIn(fn, defs) {
                     const nr = pNext[pi];
                     if (typeof nr === 'string') {
                       const prevMode = pVisited.get(nr);
-                      if (prevMode === undefined || (pChildPred && !prevMode)) {
+                      if (prevMode === undefined || (pChildPred === 1 && prevMode !== 1) || (pChildPred === 2 && prevMode === 0)) {
                         pVisited.set(nr, pChildPred);
                         pStack.push(nr, pChildPred);
                       }
@@ -194956,12 +194967,16 @@ function computeBlockLiveIn(fn, defs) {
           childPred = inPred;
         } else if (d.op === OP.GET_PROP) {
           next.push(d.object);
-          childPred = (inPred && (d.propName === 'length' || d.propName === 'protocol' || d.propName === 'origin')) ? 1 : 0;
+          childPred = (inPred && (d.propName === 'protocol' || d.propName === 'origin'))
+            ? 1
+            : (inPred && d.propName === 'length') ? 2 : 0;
         } else if (d.op === OP.GET_INDEX) {
           next.push(d.object, d.key);
           childPred = 0;
         } else if (d.op === OP.CALL) {
-          if (inPred || callCanAffectLiveOrCell(d, isDirectLiveOut)) {
+          const isLenRefinableCall = inPred === 2 &&
+            (!d.methodName || d.methodName === 'keys' || d.methodName === 'values' || d.methodName === 'entries');
+          if (inPred === 1 || isLenRefinableCall || callCanAffectLiveOrCell(d, isDirectLiveOut)) {
             next.push(d.callee, d.thisArg);
             if (d.args) for (const a of d.args) next.push(a);
           }
@@ -194971,7 +194986,7 @@ function computeBlockLiveIn(fn, defs) {
           const nr = next[i];
           if (typeof nr === 'string') {
             const prevMode = visited.get(nr);
-            if (prevMode === undefined || (childPred && !prevMode)) {
+            if (prevMode === undefined || (childPred === 1 && prevMode !== 1) || (childPred === 2 && prevMode === 0)) {
               visited.set(nr, childPred);
               stack.push(nr, childPred);
             }
@@ -195300,7 +195315,10 @@ function computeControlRelevant(fn, defs) {
       const r = stk.pop();
       if (seen.has(r)) continue;
       seen.add(r);
-      if (!def.has(r)) s.add(r);
+      if (!def.has(r)) {
+        s.add(r);
+        continue;
+      }
       const d = defs.get(r);
       if (!d || d.op === OP.PHI) continue;
       if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !isBuiltinGlobalProtoRead(d)) {

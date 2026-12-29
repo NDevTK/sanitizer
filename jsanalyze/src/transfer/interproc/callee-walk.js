@@ -42,7 +42,7 @@ const { snapshotEpochs, epochCacheTag } = require('../effects.js');
 const { projectPathKeyForSyms, rebindDynIdx, filterRebindableExitDynIdx } = require('./alpha-canon.js');
 const { storeCallSummary, promoteConvergedPassCache } = require('./summary-store.js');
 const { foldRecencyAllocs } = require('./recency-fold.js');
-const { propagateTaintReachCheckToParent, recvAllocMask } = require('../primitives.js');
+const { callStackAllowsDeepPeerSlots, propagateTaintReachCheckToParent, recvAllocMask } = require('../primitives.js');
 
 // Visit every value in cell `c` that differs from its pre-call snapshot `preC`
 // across all `D.CELL_VALUE_MAPS`. Skips compartments with identical references
@@ -100,6 +100,7 @@ function forEachCellDiffValue(c, preC, fn) {
 function runCalleeWalkAndFixpoint(args) {
   let { activeForInKey, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, buildMergedLiveSlots, cacheAllowed, cacheArgsFp, callNewTarget, calleeDeadGcObjIds, calleeEnvCellId, calleeFn, calleeInit, calleeResult, calleeSameValPairs, calleeShrunkArrLength, calleeStackAllocObjIds, calleeThisDynKey, callerFinalSlots, callerFn, callerLiveBindings, callerPath, callerShadowsLiveSlot, callerThisArgReg, callerThisDynKey, callerWantsExitSplits, canParamMask, closureCaptures, ctx, discardReturn, eff, effectiveArgs, enclosingSccHead, entryCanonToVid, entryDynEntryByKey, entryDynKeys, entryDynSrcKeyByKey, entryKeyOwnerRel, entryParamSregBindings, epochKey, existingRecRoot, extraArgsTag, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, genYieldBag, getAlphaCanon, getAnalyseFunction, getCallerCapturedKeys, getCapturedSlotKeySet, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, isArgDeadForRec, isEmptyOverlayOver, isRecursive, loc, nextEnvCells, noThisSafe, origCallerEffectiveArgs, paramToCallerDyn, parentBranchTestSyms, parentCalledFns, parentCalledMemberKeys, parentCalledUnknownMemberFns, parentExtraAncNeededFns, parentNonCutoffStructFps, parentReadLog, parentRecFpUsedFns, parentRootHeapUsedFns, parentSlotReadLog, pathKey, preEp, pureAnyPathKey, pureCacheKey, rawPreCallHeap, readLiveSlotFrame, recFpParts, recMemberKey, recursionFrame, restEntryCell, restEntryObjId, siteCacheKey, siteCacheKeyNoFk, slotFilterKeys, splitChangedParamIndices, splitDiscPropPairs, spreadTail, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle } = args;
   const userInvokeStart = ctx.epochs.userInvoke || 0;
+  const callerInLoopBlock = !!(ctx && ctx.step && ctx.step.inLoopBlock);
   const incomingResume = ctx.walk.resumeCallIn;
   ctx.walk.resumeCallIn = null;
   let ownRecFixpoint = recursionFrame.recFixpoint;
@@ -864,13 +865,19 @@ function runCalleeWalkAndFixpoint(args) {
       if (ctx.frame.recencyAllocs && ctx.frame.recencyAllocs.size > 0 && res) {
         const noActiveRec = !ownRecFixpoint ||
           (!ownRecFixpoint.cutoffHit && !ownRecFixpoint.delegatedTo && ownRecFixpoint.pass === 1);
-        const canHoist = !!(
+        const wouldHoist = !!(
           savedCallFrame && savedCallFrame.recencyPreHeap &&
           noActiveRec && !isRecursive && !existingRecRoot && !enclosingSccHead &&
           !res.alwaysThrows && !(res.thrownStates && res.thrownStates.length > 0) &&
           (!Array.isArray(res.exitVariants) || res.exitVariants.length <= 2) &&
           res.returnValue
         );
+        const callerAllowsHoist = !state.callStack || state.callStack.length === 0 ||
+          callStackAllowsDeepPeerSlots(state.callStack, callerInLoopBlock);
+        if (wouldHoist && !callerAllowsHoist) {
+          ctx.frame.usedRecvAllowDeepFalse = true;
+        }
+        const canHoist = wouldHoist && callerAllowsHoist;
         const hoistedOut = canHoist ? new Map() : null;
         res = foldRecencyAllocs(
           ctx, calleeFn, res, ctx.frame.recencyAllocs,

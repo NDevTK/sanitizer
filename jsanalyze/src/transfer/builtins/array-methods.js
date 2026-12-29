@@ -1324,7 +1324,7 @@ function createArrayMethods(deps, helpers) {
             }
           }
         }
-        const srcBaseM2 = (!weak && tv.objId) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
+        const srcBaseM2 = (!weak && tv.objId && !(ctx && ctx.step && ctx.step.inLoopBlock)) ? /^O:[^:]+:(i\d+|u\d+)/.exec(tv.objId) : null;
         const sliceTag2 = srcBaseM2 ? ('as_' + srcBaseM2[1]) : 'as';
         let maxSliceLen = info.exactLen !== null ? info.exactLen : null;
         if (maxSliceLen === null && info.fields && info.fields.length) {

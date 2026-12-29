@@ -797,12 +797,16 @@ function computeBlockLiveIn(fn, defs) {
                     pChildPred = pInPred;
                   } else if (pd.op === OP.GET_PROP) {
                     pNext.push(pd.object);
-                    pChildPred = (pInPred && (pd.propName === 'length' || pd.propName === 'protocol' || pd.propName === 'origin')) ? 1 : 0;
+                    pChildPred = (pInPred && (pd.propName === 'protocol' || pd.propName === 'origin'))
+                      ? 1
+                      : (pInPred && pd.propName === 'length') ? 2 : 0;
                   } else if (pd.op === OP.GET_INDEX) {
                     pNext.push(pd.object, pd.key);
                     pChildPred = 0;
                   } else if (pd.op === OP.CALL) {
-                    if (pInPred || callCanAffectLiveOrCell(pd, isDirectLiveOut)) {
+                    const isLenRefinableCall = pInPred === 2 &&
+                      (!pd.methodName || pd.methodName === 'keys' || pd.methodName === 'values' || pd.methodName === 'entries');
+                    if (pInPred === 1 || isLenRefinableCall || callCanAffectLiveOrCell(pd, isDirectLiveOut)) {
                       pNext.push(pd.callee, pd.thisArg);
                       if (pd.args) for (const a of pd.args) pNext.push(a);
                     }
@@ -812,7 +816,7 @@ function computeBlockLiveIn(fn, defs) {
                     const nr = pNext[pi];
                     if (typeof nr === 'string') {
                       const prevMode = pVisited.get(nr);
-                      if (prevMode === undefined || (pChildPred && !prevMode)) {
+                      if (prevMode === undefined || (pChildPred === 1 && prevMode !== 1) || (pChildPred === 2 && prevMode === 0)) {
                         pVisited.set(nr, pChildPred);
                         pStack.push(nr, pChildPred);
                       }
@@ -834,12 +838,16 @@ function computeBlockLiveIn(fn, defs) {
           childPred = inPred;
         } else if (d.op === OP.GET_PROP) {
           next.push(d.object);
-          childPred = (inPred && (d.propName === 'length' || d.propName === 'protocol' || d.propName === 'origin')) ? 1 : 0;
+          childPred = (inPred && (d.propName === 'protocol' || d.propName === 'origin'))
+            ? 1
+            : (inPred && d.propName === 'length') ? 2 : 0;
         } else if (d.op === OP.GET_INDEX) {
           next.push(d.object, d.key);
           childPred = 0;
         } else if (d.op === OP.CALL) {
-          if (inPred || callCanAffectLiveOrCell(d, isDirectLiveOut)) {
+          const isLenRefinableCall = inPred === 2 &&
+            (!d.methodName || d.methodName === 'keys' || d.methodName === 'values' || d.methodName === 'entries');
+          if (inPred === 1 || isLenRefinableCall || callCanAffectLiveOrCell(d, isDirectLiveOut)) {
             next.push(d.callee, d.thisArg);
             if (d.args) for (const a of d.args) next.push(a);
           }
@@ -849,7 +857,7 @@ function computeBlockLiveIn(fn, defs) {
           const nr = next[i];
           if (typeof nr === 'string') {
             const prevMode = visited.get(nr);
-            if (prevMode === undefined || (childPred && !prevMode)) {
+            if (prevMode === undefined || (childPred === 1 && prevMode !== 1) || (childPred === 2 && prevMode === 0)) {
               visited.set(nr, childPred);
               stack.push(nr, childPred);
             }
@@ -1178,7 +1186,10 @@ function computeControlRelevant(fn, defs) {
       const r = stk.pop();
       if (seen.has(r)) continue;
       seen.add(r);
-      if (!def.has(r)) s.add(r);
+      if (!def.has(r)) {
+        s.add(r);
+        continue;
+      }
       const d = defs.get(r);
       if (!d || d.op === OP.PHI) continue;
       if (d.op === OP.GET_PROP && typeof d.propName === 'string' && !isBuiltinGlobalProtoRead(d)) {
