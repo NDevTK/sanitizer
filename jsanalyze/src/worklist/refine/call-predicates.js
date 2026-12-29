@@ -204,22 +204,29 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       }
       // 2. Prefix check (`s.startsWith(prefix)`): the facts are whatever
       //    the URL-prefix automaton decides for a string beginning with
-      //    `prefix` and continuing arbitrarily.
-      if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
+      //    `prefix` and continuing arbitrarily, plus POSIX root-prefix
+      //    containment (`C_PATH`) when `s` carries `T_PATH_CANON`.
+      if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1 &&
+          !(def.spreadIndices && def.spreadIndices.length > 0)) {
         const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
         const posZero = !posArg ||
           (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
         if (posZero) {
           const prefVal = D.getReg(state, def.args[0]);
+          const recvVal = D.getReg(state, def.thisArg);
           if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
               (!prefVal.labels || prefVal.labels.size === 0) &&
-              isStringReceiver(D.getReg(state, def.thisArg))) {
+              isStringReceiver(recvVal)) {
             const prefixFacts = TF.factsFromUrlPrefixStates(
               new Set([TF.urlRun('0', prefVal.value)]),
               TF.urlPrefixIsAscii(prefVal.value)
             );
-            if (prefixFacts) {
-              const next = addGuardFacts(state, defs, def.thisArg, prefixFacts);
+            const pathFacts = TF.factsFromPathPrefix(prefVal.value, recvVal);
+            const combined = (prefixFacts && pathFacts)
+              ? TF.unionFacts(prefixFacts, pathFacts)
+              : (prefixFacts || pathFacts);
+            if (combined) {
+              const next = addGuardFacts(state, defs, def.thisArg, combined);
               if (next !== state) return next;
             }
           }

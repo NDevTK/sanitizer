@@ -435,17 +435,116 @@ function createStringReplaceBuiltins(deps, helpers) {
         tvStaticPrefix = pre;
       }
       const regexLiteral = literalOfRegex();
+      const evalRegexFirstSet = (rootNode, flags) => {
+        const resMap = new Map();
+        const work = [{ node: rootNode, expanded: false }];
+        while (work.length > 0) {
+          const top = work.pop();
+          const n = top.node;
+          if (!n) return null;
+          if (n.type === 'empty') {
+            resMap.set(n, { cs: [], nullable: true });
+            continue;
+          }
+          if (n.type === 'char' || n.type === 'class' || n.type === 'dot') {
+            const cs = RX.atomSet(n, flags);
+            if (cs === null) return null;
+            resMap.set(n, { cs, nullable: false });
+            continue;
+          }
+          if (n.type === 'group') {
+            if (!n.body) { resMap.set(n, { cs: [], nullable: true }); continue; }
+            if (!top.expanded) {
+              work.push({ node: n, expanded: true });
+              work.push({ node: n.body, expanded: false });
+            } else {
+              const sub = resMap.get(n.body);
+              if (!sub) return null;
+              resMap.set(n, sub);
+            }
+            continue;
+          }
+          if (n.type === 'quant') {
+            if (n.max === 0) { resMap.set(n, { cs: [], nullable: true }); continue; }
+            if (!n.body) return null;
+            if (!top.expanded) {
+              work.push({ node: n, expanded: true });
+              work.push({ node: n.body, expanded: false });
+            } else {
+              const sub = resMap.get(n.body);
+              if (!sub) return null;
+              resMap.set(n, { cs: sub.cs, nullable: n.min === 0 || sub.nullable });
+            }
+            continue;
+          }
+          if (n.type === 'seq') {
+            const items = n.items || [];
+            const idx = top.seqIdx || 0;
+            const acc = top.acc || [];
+            if (idx > 0) {
+              const sub = resMap.get(items[idx - 1]);
+              if (!sub) return null;
+              const nextAcc = sub.cs.length > 0
+                ? (acc.length === 0 ? sub.cs : RX.csUnion(acc, sub.cs))
+                : acc;
+              if (!sub.nullable) {
+                resMap.set(n, { cs: nextAcc, nullable: false });
+                continue;
+              }
+              if (idx >= items.length) {
+                resMap.set(n, { cs: nextAcc, nullable: true });
+                continue;
+              }
+              work.push({ node: n, seqIdx: idx + 1, acc: nextAcc });
+              work.push({ node: items[idx], expanded: false });
+            } else {
+              if (items.length === 0) {
+                resMap.set(n, { cs: [], nullable: true });
+                continue;
+              }
+              work.push({ node: n, seqIdx: 1, acc: [] });
+              work.push({ node: items[0], expanded: false });
+            }
+            continue;
+          }
+          if (n.type === 'alt') {
+            const alts = n.alts || [];
+            if (!top.expanded) {
+              work.push({ node: n, expanded: true });
+              for (let k = alts.length - 1; k >= 0; k--) {
+                work.push({ node: alts[k], expanded: false });
+              }
+            } else {
+              let acc = [];
+              let nullable = false;
+              for (let k = 0; k < alts.length; k++) {
+                const sub = resMap.get(alts[k]);
+                if (!sub) return null;
+                if (sub.cs.length > 0) acc = acc.length === 0 ? sub.cs : RX.csUnion(acc, sub.cs);
+                if (sub.nullable) nullable = true;
+              }
+              resMap.set(n, { cs: acc, nullable });
+            }
+            continue;
+          }
+          return null;
+        }
+        return resMap.get(rootNode) || null;
+      };
       // Sound no-op short-circuit for anchored-prefix regexes on strings with a
-      // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`):
-      // if the prefix already disagrees with `^LIT`, the pattern can never match.
+      // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`
+      // or `("javascript:..." + q).replace(/^(https?|ftp|wss?)?:+[\/\\]*/i, "$1://")`):
+      // if the prefix already disagrees with `^LIT` or its first character lies
+      // outside the pattern's non-nullable FIRST character set, the pattern can
+      // never match anywhere in the string.
       // Respect `/iu`/`/iv` Unicode case folding (e.g. `\u017f` 'ſ' -> 's', `\u212a` 'K' -> 'k').
-      if (tvStaticPrefix && reOk && !patParsed.flags.m) {
+      if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.m) {
+        let provablyDisagrees = false;
         const alts = RX.topAlternatives(patParsed.ast, patParsed.flags);
         if (alts.length === 1 && alts[0].start && !alts[0].end) {
           const ci = patParsed.flags.i;
           const unicodeFold = ci && (patParsed.flags.u || patParsed.flags.v);
           const lang = RX.enumerateLanguage(alts[0].body, unicodeFold ? RX.REGEX_FINITE_LANGUAGE_LIMIT : 1, unicodeFold ? patParsed.flags : undefined);
-          let provablyDisagrees = false;
           if (unicodeFold) {
             if (lang && lang.length > 0 && lang.every(lit => tvStaticPrefix.length >= lit.length && !tvStaticPrefix.startsWith(lit))) {
               provablyDisagrees = true;
@@ -462,11 +561,31 @@ function createStringReplaceBuiltins(deps, helpers) {
               }
             }
           }
-          if (provablyDisagrees) {
-            return (!replIsCallable && replArg)
-              ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
-              : { state, value: tv };
+        }
+        if (!provablyDisagrees) {
+          let anchRoot = patParsed.ast;
+          while (anchRoot && anchRoot.type === 'group') anchRoot = anchRoot.body;
+          if (anchRoot && anchRoot.type === 'seq' && anchRoot.items && anchRoot.items.length >= 2 &&
+              anchRoot.items[0].type === 'assert' && anchRoot.items[0].kind === 'start') {
+            const bodyNode = anchRoot.items.length === 2
+              ? anchRoot.items[1]
+              : { type: 'seq', items: anchRoot.items.slice(1) };
+            const firstInfo = evalRegexFirstSet(bodyNode, patParsed.flags);
+            if (firstInfo && !firstInfo.nullable) {
+              const uMode = !!(patParsed.flags.u || patParsed.flags.v);
+              const firstSurrogateSplit = uMode && tvStaticPrefix.length === 1 &&
+                tvStaticPrefix.charCodeAt(0) >= 0xD800 && tvStaticPrefix.charCodeAt(0) <= 0xDBFF;
+              if (!firstSurrogateSplit) {
+                const firstCp = uMode ? tvStaticPrefix.codePointAt(0) : tvStaticPrefix.charCodeAt(0);
+                if (!RX.csHas(firstInfo.cs, firstCp)) provablyDisagrees = true;
+              }
+            }
           }
+        }
+        if (provablyDisagrees) {
+          return (!replIsCallable && replArg)
+            ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+            : { state, value: tv };
         }
       }
       // "Every occurrence is replaced": `replaceAll(string)` or a global,
@@ -1095,34 +1214,28 @@ function createStringReplaceBuiltins(deps, helpers) {
         }
       }
 
-      // Sound prefix preservation for regex/string replace when the pattern's
-      // mandatory leading literal character or character class cannot appear
-      // anywhere inside `tvStaticPrefix` (e.g. stripping `#.*$` or `/[\n\r\t]/g`
-      // from `"https://api.example.com/..." + q`): any match must begin at or
-      // after `tvStaticPrefix.length`, so the static prefix is invariant. Uses
-      // `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case folding is exact.
+      // Sound prefix preservation for unanchored regex replacements when the
+      // pattern's non-nullable FIRST character set cannot appear anywhere inside
+      // `tvStaticPrefix` (e.g. `/[\n\r\t]+/g` on `"javascript:alert(" + q`):
+      // any match begins at or after `tvStaticPrefix.length`, so `tvStaticPrefix`
+      // is invariant.
       if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.y && !replIsCallable) {
-        let firstSet = null;
-        if (patParsed.ast.type !== 'alt') {
-          const items = patParsed.ast.type === 'seq' ? patParsed.ast.items : [patParsed.ast];
-          if (items.length > 0 && (items[0].type === 'char' || items[0].type === 'class')) {
-            firstSet = RX.atomSet(items[0], patParsed.flags);
-          }
-        }
-        if (firstSet !== null) {
+        const firstInfo = evalRegexFirstSet(patParsed.ast, patParsed.flags);
+        if (firstInfo && !firstInfo.nullable) {
+          const uMode = !!(patParsed.flags.u || patParsed.flags.v);
           let prefixCanMatch = false;
-          if (patParsed.flags.u || patParsed.flags.v) {
+          if (uMode) {
             const lastCu = tvStaticPrefix.charCodeAt(tvStaticPrefix.length - 1);
             if (lastCu >= 0xD800 && lastCu <= 0xDBFF) {
               prefixCanMatch = true;
             } else {
               for (const ch of tvStaticPrefix) {
-                if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+                if (RX.csHas(firstInfo.cs, ch.codePointAt(0))) { prefixCanMatch = true; break; }
               }
             }
           } else {
             for (let pi = 0; pi < tvStaticPrefix.length; pi++) {
-              if (RX.csHas(firstSet, tvStaticPrefix.charCodeAt(pi))) { prefixCanMatch = true; break; }
+              if (RX.csHas(firstInfo.cs, tvStaticPrefix.charCodeAt(pi))) { prefixCanMatch = true; break; }
             }
           }
           if (!prefixCanMatch) {

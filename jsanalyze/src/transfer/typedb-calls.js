@@ -639,6 +639,168 @@ function createTypedbCalls(deps) {
     );
   }
 
+  // Pure JS Node.js `path.posix` concrete folder (zero OS calls, browser-safe).
+  // Only folds clean (untainted) concrete string arguments; `resolve` requires at
+  // least one absolute (`/...`) segment so results never depend on `process.cwd()`.
+  function isCleanConcreteStr(v) {
+    return !!(v && v.kind === D.V.CONCRETE && typeof v.value === 'string' &&
+      (!v.labels || v.labels.size === 0));
+  }
+
+  function posixNormalizeSegments(p, allowAboveRoot) {
+    const parts = [];
+    let segStart = 0;
+    const n = p.length;
+    for (let i = 0; i <= n; i++) {
+      if (i === n || p.charCodeAt(i) === 47) {
+        if (i > segStart) {
+          const seg = p.slice(segStart, i);
+          if (seg === '..') {
+            if (parts.length > 0 && parts[parts.length - 1] !== '..') {
+              parts.pop();
+            } else if (allowAboveRoot) {
+              parts.push('..');
+            }
+          } else if (seg !== '.') {
+            parts.push(seg);
+          }
+        }
+        segStart = i + 1;
+      }
+    }
+    return parts.join('/');
+  }
+
+  function posixNormalize(p) {
+    if (p.length === 0) return '.';
+    const isAbs = p.charCodeAt(0) === 47;
+    const trailingSlash = p.charCodeAt(p.length - 1) === 47;
+    let res = posixNormalizeSegments(p, !isAbs);
+    if (res.length === 0) {
+      if (isAbs) return '/';
+      return trailingSlash ? './' : '.';
+    }
+    if (trailingSlash) res += '/';
+    return isAbs ? '/' + res : res;
+  }
+
+  function posixJoin(args) {
+    if (args.length === 0) return '.';
+    let joined;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a.length > 0) joined = joined === undefined ? a : joined + '/' + a;
+    }
+    return joined === undefined ? '.' : posixNormalize(joined);
+  }
+
+  function posixResolve(args) {
+    let resolvedPath = '';
+    let resolvedAbsolute = false;
+    for (let i = args.length - 1; i >= 0 && !resolvedAbsolute; i--) {
+      const a = args[i];
+      if (a.length === 0) continue;
+      resolvedPath = resolvedPath.length > 0 ? a + '/' + resolvedPath : a;
+      resolvedAbsolute = a.charCodeAt(0) === 47;
+    }
+    if (!resolvedAbsolute) return null;
+    const norm = posixNormalizeSegments(resolvedPath, false);
+    return norm.length > 0 ? '/' + norm : '/';
+  }
+
+  function posixDirname(p) {
+    if (p.length === 0) return '.';
+    const hasRoot = p.charCodeAt(0) === 47;
+    let end = -1;
+    let matchedSlash = true;
+    for (let i = p.length - 1; i >= 1; --i) {
+      if (p.charCodeAt(i) === 47) {
+        if (!matchedSlash) { end = i; break; }
+      } else {
+        matchedSlash = false;
+      }
+    }
+    if (end === -1) return hasRoot ? '/' : '.';
+    if (hasRoot && end === 1) return '//';
+    return p.slice(0, end);
+  }
+
+  function posixBasename(p, suffix) {
+    let start = 0;
+    let end = -1;
+    let matchedSlash = true;
+    for (let i = p.length - 1; i >= 0; --i) {
+      if (p.charCodeAt(i) === 47) {
+        if (!matchedSlash) { start = i + 1; break; }
+      } else if (end === -1) {
+        matchedSlash = false;
+        end = i + 1;
+      }
+    }
+    if (end === -1) return '';
+    let base = p.slice(start, end);
+    if (typeof suffix === 'string' && suffix.length > 0 &&
+        suffix.length <= base.length && base.endsWith(suffix)) {
+      base = base.slice(0, base.length - suffix.length);
+    }
+    return base;
+  }
+
+  function posixExtname(p) {
+    let startDot = -1;
+    let startPart = 0;
+    let end = -1;
+    let matchedSlash = true;
+    let preDotState = 0;
+    for (let i = p.length - 1; i >= 0; --i) {
+      const code = p.charCodeAt(i);
+      if (code === 47) {
+        if (!matchedSlash) { startPart = i + 1; break; }
+        continue;
+      }
+      if (end === -1) { matchedSlash = false; end = i + 1; }
+      if (code === 46) {
+        if (startDot === -1) startDot = i;
+        else if (preDotState !== 1) preDotState = 1;
+      } else if (startDot !== -1) {
+        preDotState = -1;
+      }
+    }
+    if (startDot === -1 || end === -1 || preDotState === 0 ||
+        (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
+      return '';
+    }
+    return p.slice(startDot, end);
+  }
+
+  function foldNodePathPosixCall(methodName, argValues) {
+    if (methodName === 'join' || methodName === 'resolve') {
+      const strs = [];
+      for (let i = 0; i < argValues.length; i++) {
+        if (!isCleanConcreteStr(argValues[i])) return null;
+        strs.push(argValues[i].value);
+      }
+      return methodName === 'join' ? posixJoin(strs) : posixResolve(strs);
+    }
+    if (argValues.length < 1 || !isCleanConcreteStr(argValues[0])) return null;
+    const p = argValues[0].value;
+    if (methodName === 'normalize') return posixNormalize(p);
+    if (methodName === 'dirname') return posixDirname(p);
+    if (methodName === 'extname') return posixExtname(p);
+    if (methodName === 'isAbsolute') return p.length > 0 && p.charCodeAt(0) === 47;
+    if (methodName === 'basename') {
+      let ext;
+      if (argValues.length >= 2) {
+        const a1 = argValues[1];
+        if (!a1 || a1.kind !== D.V.CONCRETE || (a1.labels && a1.labels.size > 0)) return null;
+        if (a1.value !== undefined && typeof a1.value !== 'string') return null;
+        ext = a1.value;
+      }
+      return posixBasename(p, ext);
+    }
+    return null;
+  }
+
   // --- TypeDB call return & write-effect modelling -------------------------
   function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, callee, isConstruct) {
     const db = ctx.typeDB;
@@ -683,6 +845,13 @@ function createTypedbCalls(deps) {
 
     // Selector, HTML-schema, & tag-name narrowing for DOM queries:
     const callName = resolved.prop || instr.methodName || instr.calleeName || '';
+    if (resolved.targetType === 'NodePath' && !isConstruct) {
+      const folded = foldNodePathPosixCall(callName, argValues);
+      if (folded !== null) {
+        const resKind = typeof folded === 'boolean' ? 'boolean' : 'string';
+        return { value: D.concrete(folded, resKind, loc), desc, chainIds: [], callName };
+      }
+    }
     const domIdx = ctx.htmlDomIndex || null;
     let multiReturnTypes = null;
     let inferredInnerTypes = null;
@@ -1032,7 +1201,11 @@ function createTypedbCalls(deps) {
         }
         // Note: decoders (`decodeURIComponent`, `decodeURI`, `atob`)
         // intentionally drop `sanitizedFor` because decoding undoes
-        // prior escaping.
+        // prior escaping. Canonicalizers (`path.normalize`) establish
+        // `T_PATH_CANON` (preserving `C_PATH` if already proven).
+        if (desc.facts === 'path-canon' && resultLabels.size > 0) {
+          resultSanitizedFor = TF.propagate('path-canon', arg ? TF.factsOfValue(arg) : null);
+        }
       } else if (sanContributors.length > 0 && resultLabels.size > 0) {
         // Intersect `sanitizedFor` across all tainted contributors so
         // `"safe-".concat(encodeURIComponent(h))` stays safe for html
@@ -1050,16 +1223,19 @@ function createTypedbCalls(deps) {
           }
         }
         // Facts survive a call only as far as the TypeDB method descriptor
-        // declares (`facts: 'identity' | 'case' | 'trim' | 'repeat' | 'substring'`);
+        // declares (`facts: 'identity' | 'case' | 'trim' | 'repeat' | 'substring' | 'path-join' | 'path-canon'`);
         // the default is to drop them.
-        if (carrier && carrier.sanitizedFor && carrier.sanitizedFor.size > 0) {
+        if (carrier) {
           let factMode = desc.facts || null;
           if (factMode === 'repeat' && argValues.length >= 1 &&
               argValues[0] && argValues[0].kind === D.V.CONCRETE &&
               Number(argValues[0].value) === 1) {
             factMode = 'identity';
           }
-          resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+          if ((carrier.sanitizedFor && carrier.sanitizedFor.size > 0) ||
+              factMode === 'path-join' || factMode === 'path-canon') {
+            resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+          }
         }
       }
     }

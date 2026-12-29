@@ -4035,6 +4035,174 @@ const CORPUS_CASES = [
       return extracted ? null : 'url-parse 1.5.10 did not invoke extractProtocol (vacuous)';
     },
   },
+  // ---------------------------------------------------------------------------
+  // #58: Browser UMD `url-parse` 1.5.7 vs 1.5.10 (CVE-2022-0691 DOM-XSS)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-browser-url-parse-1.5.7-vuln',
+    bundle: 'cve-ab/url-parse-1.5.7.umd.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var raw = "\\x01javascript:alert(" + location.hash.slice(1); var u = new URLParse(raw, "https://trusted.example"); if (u.protocol === "https:" && u.hostname === "trusted.example") { location.href = raw; }',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'navigation');
+      return hit ? null : 'expected navigation sink flow via url-parse 1.5.7 UMD leading C0 control bypass (CVE-2022-0691)';
+    },
+  },
+  {
+    id: 'cve-browser-url-parse-1.5.10-patch',
+    bundle: 'cve-ab/url-parse-1.5.10.umd.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var raw = "\\x01javascript:alert(" + location.hash.slice(1); var u = new URLParse(raw, "https://trusted.example"); if (u.protocol === "https:" && u.hostname === "trusted.example") { location.href = raw; }',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const parsed = trace.calls.some(c =>
+        c.site && c.site.file === 'url-parse-1.5.10.umd.js' &&
+        c.callee && c.callee.methodName === 'replace'
+      );
+      return parsed ? null : 'url-parse 1.5.10 UMD did not execute protocol extraction (vacuous)';
+    },
+  },
+  // ---------------------------------------------------------------------------
+  // #59: `ansi_up` 4.0.4 vs 5.0.0 (CVE-2021-3377 HTML attribute quote breakout)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-ansi-up-4.0.4-vuln',
+    bundle: 'cve-ab/ansi_up-4.0.4.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var au = new AnsiUp(); document.getElementById("out").innerHTML = "<a href=\\"https://example.com/?q=" + au.escape_txt_for_html(location.hash.slice(1)) + "\\">x</a>";',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'html');
+      const opaque = trace.assumptions.filter(a => a.reason === 'opaque-call').length;
+      if (!hit) return 'expected html attribute breakout flow in ansi_up 4.0.4 (CVE-2021-3377)';
+      return opaque === 0 ? null : 'unexpected opaque calls in ansi_up 4.0.4: ' + opaque;
+    },
+  },
+  {
+    id: 'cve-ansi-up-5.0.0-patch',
+    bundle: 'cve-ab/ansi_up-5.0.0.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var au = new AnsiUp(); document.getElementById("out").innerHTML = "<a href=\\"https://example.com/?q=" + au.escape_txt_for_html(location.hash.slice(1)) + "\\">x</a>";',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const escaped = trace.calls.some(c =>
+        c.site && c.site.file === 'ansi_up-5.0.0.js' &&
+        c.callee && c.callee.methodName === 'replace'
+      );
+      const opaque = trace.assumptions.filter(a => a.reason === 'opaque-call').length;
+      if (!escaped) return 'ansi_up 5.0.0 did not invoke escape_txt_for_html replace (vacuous)';
+      return opaque === 0 ? null : 'unexpected opaque calls in ansi_up 5.0.0: ' + opaque;
+    },
+  },
+  // ---------------------------------------------------------------------------
+  // #60: Node.js `sirv` 3.0.1 vs 3.0.2 (sibling-directory path traversal)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-node-sirv-3.0.1-vuln',
+    mode: 'node-cjs',
+    pkgName: 'sirv',
+    bundle: 'cve-ab/sirv-3.0.1.js',
+    deps: {
+      '@polka/url': 'cve-ab/polka-url-1.0.0-next.25.js',
+      'mrmime': 'cve-ab/mrmime-2.0.1.js',
+    },
+    depFiles: {
+      'node_modules/totalist/sync/index.js': 'cve-ab/totalist-3.0.1-sync.js',
+    },
+    appJs: 'const http = require("http"); const sirv = require("sirv"); const serve = sirv("/srv/public", { dev: true }); http.createServer((req, res) => { serve(req, res, () => { res.statusCode = 404; res.end("Not found"); }); });',
+    expectedMinFlows: 3,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const hasReadStream = trace.taintFlows.some(f =>
+        f.sink && f.sink.kind === 'path' && f.sink.prop === 'createReadStream.arg0' &&
+        f.sink.location && f.sink.location.file === 'node_modules/sirv/index.js'
+      );
+      return hasReadStream ? null : 'expected path traversal flow into fs.createReadStream in sirv 3.0.1';
+    },
+  },
+  {
+    id: 'cve-node-sirv-3.0.2-patch',
+    mode: 'node-cjs',
+    pkgName: 'sirv',
+    bundle: 'cve-ab/sirv-3.0.2.js',
+    deps: {
+      '@polka/url': 'cve-ab/polka-url-1.0.0-next.25.js',
+      'mrmime': 'cve-ab/mrmime-2.0.1.js',
+    },
+    depFiles: {
+      'node_modules/totalist/sync/index.js': 'cve-ab/totalist-3.0.1-sync.js',
+    },
+    appJs: 'const http = require("http"); const sirv = require("sirv"); const serve = sirv("/srv/public", { dev: true }); http.createServer((req, res) => { serve(req, res, () => { res.statusCode = 404; res.end("Not found"); }); });',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 20000 },
+    verify: (trace) => {
+      const checked = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/sirv/index.js' &&
+        c.callee && c.callee.methodName === 'startsWith'
+      );
+      const readCalled = trace.calls.some(c =>
+        c.site && c.site.file === 'node_modules/sirv/index.js' &&
+        c.callee && c.callee.methodName === 'createReadStream'
+      );
+      if (!checked) return 'sirv 3.0.2 did not execute viaLocal startsWith containment check (vacuous)';
+      return readCalled ? null : 'sirv 3.0.2 did not reach fs.createReadStream inside guarded branch (vacuous)';
+    },
+  },
+  // ---------------------------------------------------------------------------
+  // #61: Browser `urijs` 1.19.8 vs 1.19.11 (47KB minified, CVE-2022-0613/0624)
+  // ---------------------------------------------------------------------------
+  {
+    id: 'cve-browser-urijs-1.19.8-vuln',
+    bundle: 'cve-ab/urijs-1.19.8.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var raw = "\\x01javascript:alert(" + location.hash.slice(1); var u = URI(raw); if (u.protocol() === "" || u.protocol() === "https") { location.href = raw; }',
+    expectedMinFlows: 1,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const hit = trace.taintFlows.some(f => f.sink && f.sink.kind === 'navigation');
+      const opaque = trace.assumptions.filter(a => a.reason === 'opaque-call').length;
+      if (!hit) return 'expected navigation sink flow via urijs 1.19.8 leading C0 control bypass (CVE-2022-0613)';
+      return opaque === 0 ? null : 'unexpected opaque calls in urijs 1.19.8: ' + opaque;
+    },
+  },
+  {
+    id: 'cve-browser-urijs-1.19.11-patch',
+    bundle: 'cve-ab/urijs-1.19.11.min.js',
+    bodyHtml: '<div id="out"></div>',
+    appJs: 'var raw = "\\x01javascript:alert(" + location.hash.slice(1); var u = URI(raw); if (u.protocol() === "" || u.protocol() === "https") { location.href = raw; }',
+    expectedMaxFlows: 0,
+    allowPartial: false,
+    options: { z3: false },
+    budget: { timeoutMs: 25000 },
+    verify: (trace) => {
+      const parsed = trace.calls.some(c =>
+        c.site && c.site.file === 'urijs-1.19.11.min.js' &&
+        c.callee && c.callee.methodName === 'replace'
+      );
+      const opaque = trace.assumptions.filter(a => a.reason === 'opaque-call').length;
+      if (!parsed) return 'urijs 1.19.11 did not execute URI.parse regex stripping (vacuous)';
+      return opaque === 0 ? null : 'unexpected opaque calls in urijs 1.19.11: ' + opaque;
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -5774,6 +5942,153 @@ const CORPUS_ORACLE_PAIRS = [
       }
       if (pNoBase.protocol !== 'javascript:') {
         return 'url-parse 1.5.10 without base did not extract javascript: protocol in V8: ' + JSON.stringify(pNoBase.protocol);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-browser-url-parse-umd',
+    bundles: [
+      'cve-ab/url-parse-1.5.7.umd.js',
+      'cve-ab/url-parse-1.5.10.umd.js',
+    ],
+    run(cacheDir) {
+      const loadUmd = (file) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        const win = { location: { href: 'https://trusted.example/' }, escape, unescape };
+        win.window = win;
+        win.self = win;
+        const ctx = vm.createContext(win);
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        return ctx.URLParse;
+      };
+      const UP7 = loadUmd('cve-ab/url-parse-1.5.7.umd.js');
+      const UP10 = loadUmd('cve-ab/url-parse-1.5.10.umd.js');
+      const raw = '\x01javascript:alert(1)';
+      const v = new UP7(raw, 'https://trusted.example');
+      const p = new UP10(raw, 'https://trusted.example');
+      if (v.protocol !== 'https:' || v.hostname !== 'trusted.example') {
+        return 'url-parse 1.5.7 UMD did not misparse leading C0 URL in V8: ' + JSON.stringify({ protocol: v.protocol, hostname: v.hostname });
+      }
+      if (p.protocol !== 'javascript:') {
+        return 'url-parse 1.5.10 UMD did not detect javascript: protocol in V8: ' + JSON.stringify(p.protocol);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-ansi-up',
+    bundles: [
+      'cve-ab/ansi_up-4.0.4.js',
+      'cve-ab/ansi_up-5.0.0.js',
+    ],
+    run(cacheDir) {
+      const loadAnsiUp = (file) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        const ctx = vm.createContext({});
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        return new ctx.AnsiUp();
+      };
+      const v = loadAnsiUp('cve-ab/ansi_up-4.0.4.js');
+      const p = loadAnsiUp('cve-ab/ansi_up-5.0.0.js');
+      const payload = '" onmouseover="alert(1)';
+      const vOut = v.escape_txt_for_html(payload);
+      const pOut = p.escape_txt_for_html(payload);
+      if (vOut.indexOf('"') === -1) {
+        return 'ansi_up 4.0.4 unexpectedly escaped double quotes in V8: ' + JSON.stringify(vOut);
+      }
+      if (pOut.indexOf('"') !== -1 || pOut.indexOf('&quot;') === -1) {
+        return 'ansi_up 5.0.0 did not escape double quotes to &quot; in V8: ' + JSON.stringify(pOut);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-node-sirv',
+    bundles: [
+      'cve-ab/sirv-3.0.1.js',
+      'cve-ab/sirv-3.0.2.js',
+      'cve-ab/polka-url-1.0.0-next.25.js',
+      'cve-ab/totalist-3.0.1-sync.js',
+      'cve-ab/mrmime-2.0.1.js',
+    ],
+    run(cacheDir) {
+      const posixPath = require('path').posix;
+      const loadCjs = (file, req) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        const m = { exports: {} };
+        const ctx = vm.createContext({ module: m, exports: m.exports, require: req, Buffer, console });
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        return m.exports;
+      };
+      const nodeQs = require('querystring');
+      const polkaUrl = loadCjs('cve-ab/polka-url-1.0.0-next.25.js', (id) => {
+        if (id === 'querystring' || id === 'node:querystring') return nodeQs;
+        throw new Error('unexpected require: ' + id);
+      });
+      const mrmime = loadCjs('cve-ab/mrmime-2.0.1.js', () => { throw new Error('unexpected'); });
+      const runSirv = (sirvFile) => {
+        const readPaths = [];
+        const fakeFs = {
+          existsSync: (p) => p === '/srv/public-secret/key',
+          statSync: () => ({ isDirectory: () => false, size: 6, mtime: new Date(0) }),
+          readdirSync: () => [],
+          createReadStream: (p) => { readPaths.push(p); return { pipe() {} }; },
+        };
+        const totalistSync = loadCjs('cve-ab/totalist-3.0.1-sync.js', (id) => {
+          if (id === 'fs' || id === 'node:fs') return fakeFs;
+          if (id === 'path' || id === 'node:path') return posixPath;
+          throw new Error('unexpected require: ' + id);
+        });
+        const sirv = loadCjs(sirvFile, (id) => {
+          if (id === 'node:fs' || id === 'fs') return fakeFs;
+          if (id === 'node:path' || id === 'path') return posixPath;
+          if (id === '@polka/url') return polkaUrl;
+          if (id === 'totalist/sync') return totalistSync;
+          if (id === 'mrmime') return mrmime;
+          throw new Error('unexpected require: ' + id);
+        });
+        const mw = sirv('/srv/public', { dev: true });
+        let calledNext = false;
+        const req = { url: '/../public-secret/key', headers: {} };
+        const res = { getHeader() {}, writeHead() {}, setHeader() {}, end() {} };
+        mw(req, res, () => { calledNext = true; });
+        return { readPaths, calledNext };
+      };
+      const v = runSirv('cve-ab/sirv-3.0.1.js');
+      const p = runSirv('cve-ab/sirv-3.0.2.js');
+      if (v.readPaths[0] !== '/srv/public-secret/key') {
+        return 'sirv 3.0.1 did not traverse into sibling directory /srv/public-secret/key in V8: ' + JSON.stringify(v);
+      }
+      if (p.readPaths.length !== 0 || !p.calledNext) {
+        return 'sirv 3.0.2 did not block sibling-directory traversal in V8: ' + JSON.stringify(p);
+      }
+      return null;
+    },
+  },
+  {
+    id: 'oracle-cve-browser-urijs',
+    bundles: [
+      'cve-ab/urijs-1.19.8.min.js',
+      'cve-ab/urijs-1.19.11.min.js',
+    ],
+    run(cacheDir) {
+      const loadUri = (file) => {
+        const src = fs.readFileSync(path.join(cacheDir, file), 'utf8');
+        const ctx = vm.createContext({ console });
+        vm.runInContext(src, ctx, { filename: file, timeout: 2000 });
+        return ctx.URI;
+      };
+      const URI8 = loadUri('cve-ab/urijs-1.19.8.min.js');
+      const URI11 = loadUri('cve-ab/urijs-1.19.11.min.js');
+      const raw = '\x01javascript:alert(1)';
+      const v = URI8(raw);
+      const p = URI11(raw);
+      if (v.protocol() !== '') {
+        return 'urijs 1.19.8 did not leave empty protocol on leading C0 URL in V8: ' + JSON.stringify(v.protocol());
+      }
+      if (p.protocol() !== 'javascript') {
+        return 'urijs 1.19.11 did not extract javascript protocol in V8: ' + JSON.stringify(p.protocol());
       }
       return null;
     },

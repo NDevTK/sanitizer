@@ -771,6 +771,10 @@ function createGetPropOpaque(deps, hooks) {
         }
         const resultType = desc.readType || null;
         const existingLabels = obj.labels || D.EMPTY_LABELS;
+        if (desc.concreteValue !== undefined && !desc.source && existingLabels.size === 0 &&
+            !(obj.assumptionIds && obj.assumptionIds.length > 0)) {
+          return D.concrete(desc.concreteValue, typeof desc.concreteValue, loc);
+        }
         let resultLabels = existingLabels;
         const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
         let resultFormula = null;

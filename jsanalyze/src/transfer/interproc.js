@@ -289,6 +289,22 @@ function createInterproc(deps) {
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
   function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
+    // ECMA-262 §10.2.1.2 (OrdinaryCallBindThis):
+    // Strict non-arrow functions receive `thisValue` verbatim (an omitted
+    // receiver in a plain call binds `this` to `undefined`, never `globalThis`).
+    // Non-strict functions coerce nullish `thisValue` (`null` / `undefined`)
+    // to `globalThis` (applied when `thisValue` is `null` downstream).
+    if (calleeFn && !calleeFn.isArrow) {
+      if (calleeFn._strict) {
+        if (!thisValue) {
+          thisValue = D.concrete(undefined, undefined, loc);
+        }
+      } else if (thisValue && thisValue.kind === D.V.CONCRETE &&
+          (thisValue.value === null || thisValue.value === undefined) &&
+          (!thisValue.labels || thisValue.labels.size === 0)) {
+        thisValue = null;
+      }
+    }
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
     recordFnCallEdge(ctx, ctx.step.currentFnId, calleeFn.id);
     if (ctx.step.activeCtrlTaintLabels) {
@@ -352,7 +368,17 @@ function createInterproc(deps) {
     }
     // Lexical `this` and `new.target` registers (captured by nested arrow functions).
     if (calleeFn.thisReg != null) {
-      calleeInit = D.setReg(calleeInit, calleeFn.thisReg, thisValue || D.opaque([], null, loc));
+      let boundLexThis = thisValue;
+      if (!boundLexThis) {
+        if (calleeFn._strict) {
+          boundLexThis = D.concrete(undefined, undefined, loc);
+        } else {
+          const globalType = (ctx.typeDB && TDB.lookupType(ctx.typeDB, 'NodeGlobal') && !TDB.lookupType(ctx.typeDB, 'Window'))
+            ? 'NodeGlobal' : 'Window';
+          boundLexThis = D.withDomCell(D.opaque([], globalType, loc), 'dom:global:window');
+        }
+      }
+      calleeInit = D.setReg(calleeInit, calleeFn.thisReg, boundLexThis);
     }
     const isSuperCtorCall = !!(instr && instr.isSuperCtorCall);
     const callNewTarget = isSuperCtorCall

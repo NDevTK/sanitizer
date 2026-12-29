@@ -16256,14 +16256,34 @@ const NODE_PATCH = {
     },
     NodePath: {
       props: {
-        sep:       { readType: 'String' },
-        delimiter: { readType: 'String' },
+        sep:       { readType: 'String', concreteValue: '/' },
+        delimiter: { readType: 'String', concreteValue: ':' },
         posix:     { readType: 'NodePath' },
-        win32:     { readType: 'NodePath' },
+        win32:     { readType: 'NodePathWin32' },
       },
       methods: {
         join:       { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
         resolve:    { returnType: 'String', preservesLabelsFromArgs: true, facts: 'path-join' },
+        normalize:  { returnType: 'String', preservesLabelsFromArg: 0, facts: 'path-canon' },
+        dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
+        basename:   { returnType: 'String', preservesLabelsFromArg: 0 },
+        extname:    { returnType: 'String', preservesLabelsFromArg: 0 },
+        relative:   { returnType: 'String', preservesLabelsFromArgs: true },
+        format:     { returnType: 'String', preservesLabelsFromArg: 0 },
+        parse:      { returnType: 'Object', preservesLabelsFromArg: 0 },
+        isAbsolute: { returnType: 'Boolean' },
+      },
+    },
+    NodePathWin32: {
+      props: {
+        sep:       { readType: 'String', concreteValue: '\\' },
+        delimiter: { readType: 'String', concreteValue: ';' },
+        posix:     { readType: 'NodePath' },
+        win32:     { readType: 'NodePathWin32' },
+      },
+      methods: {
+        join:       { returnType: 'String', preservesLabelsFromArgs: true },
+        resolve:    { returnType: 'String', preservesLabelsFromArgs: true },
         normalize:  { returnType: 'String', preservesLabelsFromArg: 0 },
         dirname:    { returnType: 'String', preservesLabelsFromArg: 0 },
         basename:   { returnType: 'String', preservesLabelsFromArg: 0 },
@@ -16467,8 +16487,8 @@ const NODE_PATCH = {
     'node:path':           'NodePath',
     'path/posix':          'NodePath',
     'node:path/posix':     'NodePath',
-    'path/win32':          'NodePath',
-    'node:path/win32':     'NodePath',
+    'path/win32':          'NodePathWin32',
+    'node:path/win32':     'NodePathWin32',
     'url':                 'NodeUrl',
     'node:url':            'NodeUrl',
     'os':                  'NodeOs',
@@ -22151,7 +22171,7 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
@@ -22491,6 +22511,45 @@ function factsFromUrlPrefixStates(states, asciiDecided) {
   const tokens = [U_PREFIX + after];
   if (asciiDecided === true) tokens.push(U_ASCII);
   return closeAtom(tokens);
+}
+
+// POSIX path containment theorem: if `valOrFacts` was canonicalized by
+// `path.posix.{resolve,join,normalize}` (`T_PATH_CANON` — so any leading-slash
+// result has zero `.` / `..` / empty segments) and passes a prefix check
+// against a clean concrete directory prefix `prefix` of the form `/<seg>+/`
+// (length >= 3, starts and ends with `/`, no `\\`, `\0`, `//`, `.`, or `..`
+// segments), then every concrete value of `valOrFacts` lies strictly inside
+// `prefix` and is safe at a `path` sink (`C_PATH`).
+function factsFromPathPrefix(prefix, valOrFacts) {
+  if (typeof prefix !== 'string' || prefix.length < 3) return null;
+  if (prefix.charCodeAt(0) !== 47 || prefix.charCodeAt(prefix.length - 1) !== 47) return null;
+  if (prefix.indexOf('\\') !== -1 || prefix.indexOf('\0') !== -1 || prefix.indexOf('//') !== -1) return null;
+  const inner = prefix.slice(1, -1);
+  if (inner.length === 0) return null;
+  let segStart = 0;
+  for (let i = 0; i <= inner.length; i++) {
+    if (i === inner.length || inner.charCodeAt(i) === 47) {
+      const segLen = i - segStart;
+      if (segLen === 0) return null;
+      if (segLen === 1 && inner.charCodeAt(segStart) === 46) return null;
+      if (segLen === 2 && inner.charCodeAt(segStart) === 46 && inner.charCodeAt(segStart + 1) === 46) return null;
+      segStart = i + 1;
+    }
+  }
+  if (!valOrFacts) return null;
+  if (valOrFacts instanceof Set) {
+    return valOrFacts.has(T_PATH_CANON) ? freeze(new Set([C_PATH])) : null;
+  }
+  const variants = D.disjunctVariants(valOrFacts);
+  let sawTainted = false;
+  for (let i = 0; i < variants.length; i++) {
+    const vv = variants[i];
+    if (!isLabelled(vv)) continue;
+    sawTainted = true;
+    const vf = factsOfValue(vv);
+    if (!vf || !vf.has(T_PATH_CANON)) return null;
+  }
+  return sawTainted ? freeze(new Set([C_PATH])) : null;
 }
 
 // Facts a successful regex guard establishes about its WHOLE subject.
@@ -23357,7 +23416,12 @@ function concatPair(db, da, dbb) {
     };
     if (pieceLacks(da, ta, fa) && pieceLacks(dbb, tb, fb)) out.add(wTok);
   }
-  if (attackerNum || ((!ta || (fa && fa.has(C_PATH))) && (!tb || (fb && fb.has(C_PATH))))) {
+  const pathSegOk = (f) => !!(f && (f.has(T_PATH_SEG) || f.has(T_NUM) || f.has(T_SHELL_SAFE)));
+  const safePathSuffixLit = (d) =>
+    d.k === 'lit' && !/(?:^|\/)\.\.?(?:\/|$)|[\\\0]/.test(d.text);
+  if (attackerNum ||
+      ((!ta || pathSegOk(fa)) && (!tb || pathSegOk(fb))) ||
+      (ta && fa && fa.has(C_PATH) && !tb && safePathSuffixLit(dbb))) {
     out.add(C_PATH);
   }
   if (attackerNum || ((!ta || (fa && fa.has(C_COMMAND))) && (!tb || (fb && fb.has(C_COMMAND))))) {
@@ -23786,6 +23850,18 @@ function carrier(a, b, facts) {
 // Anything else drops every fact.
 function propagate(mode, facts) {
   facts = storedFacts(facts);
+  if (mode === 'path-join') {
+    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+      return freeze(new Set([C_PATH, T_PATH_CANON]));
+    }
+    return freeze(new Set([T_PATH_CANON]));
+  }
+  if (mode === 'path-canon') {
+    if (facts && facts.has(C_PATH)) {
+      return freeze(new Set([C_PATH, T_PATH_CANON]));
+    }
+    return freeze(new Set([T_PATH_CANON]));
+  }
   if (!facts || facts.size === 0) return null;
   if (mode === 'identity') return facts;
   if (mode === 'case') {
@@ -23794,8 +23870,11 @@ function propagate(mode, facts) {
     const dropUrl = ust !== null && !facts.has(U_ASCII) &&
       (ust === 'O' || ust === 'S' || ust === 'W' || ust === 'Wo' || ust === '/' ||
        ust === 'a0' || ust === 'a1' || ust === 'hE' || ust === 'h1' || ust === 'h0');
-    if (!hasMarkup && !dropUrl) return facts;
+    const dropPrefixPath = facts.has(C_PATH) &&
+      !facts.has(T_PATH_SEG) && !facts.has(T_NUM) && !facts.has(T_SHELL_SAFE);
+    if (!hasMarkup && !dropUrl && !dropPrefixPath) return facts;
     const out = new Set(facts);
+    if (dropPrefixPath) out.delete(C_PATH);
     if (hasMarkup) {
       out.delete(T_MARKUP);
       // 'html' may have rested on the markup fact alone.
@@ -23875,12 +23954,6 @@ function propagate(mode, facts) {
       return freeze(content);
     }
     return closeAtom(content);
-  }
-  if (mode === 'path-join') {
-    if (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE)) {
-      return freeze(new Set([C_PATH]));
-    }
-    return null;
   }
   return null;
 }
@@ -24382,16 +24455,16 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_IDENT_WS, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_CANON, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
   T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH,
   // URL automaton
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary,
   // HTML tokenizer
   HTML_DATA, htmlRun, htmlHole, htmlSer, htmlDe, attrClass,
   // construction
-  closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
+  closeAtom, factsFromLiterals, factsFromUrlPrefixStates, factsFromPathPrefix,
   factsFromRegexGuard, factsFromNegatedRegexTest, factsFromNegatedRegexValue, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
   ENCODE_URI_COMPONENT_SET, ENCODE_URI_SET,
   // values
@@ -44012,6 +44085,7 @@ const T_WS = '!ws';
 const T_NUM = 'num';
 const T_IDENT_WS = 'ident-ws';
 const T_PATH_SEG = 'path-seg';
+const T_PATH_CANON = 'path-canon';
 const T_SHELL_SAFE = 'shell-safe';
 // POSIX /bin/sh (§2.2) word-quoting & escaping facts:
 //   * `sh-dquot-esc`: every `"`, `\`, `$`, and `` ` `` is backslash-escaped
@@ -45735,7 +45809,7 @@ function classifyShellTailLiteral(text, afterSpace) {
 
 module.exports = Object.freeze({
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
@@ -101390,6 +101464,22 @@ function createInterproc(deps) {
   // Walk a resolved user function with the given `thisValue` and
   // expanded `effectiveArgs`, returning `{ state, value }`.
   function invokeUserFunction(ctx, state, instr, calleeVariant, calleeFn, thisValue, effectiveArgs, loc, callOpts) {
+    // ECMA-262 §10.2.1.2 (OrdinaryCallBindThis):
+    // Strict non-arrow functions receive `thisValue` verbatim (an omitted
+    // receiver in a plain call binds `this` to `undefined`, never `globalThis`).
+    // Non-strict functions coerce nullish `thisValue` (`null` / `undefined`)
+    // to `globalThis` (applied when `thisValue` is `null` downstream).
+    if (calleeFn && !calleeFn.isArrow) {
+      if (calleeFn._strict) {
+        if (!thisValue) {
+          thisValue = D.concrete(undefined, undefined, loc);
+        }
+      } else if (thisValue && thisValue.kind === D.V.CONCRETE &&
+          (thisValue.value === null || thisValue.value === undefined) &&
+          (!thisValue.labels || thisValue.labels.size === 0)) {
+        thisValue = null;
+      }
+    }
     ctx.epochs.userInvoke = (ctx.epochs.userInvoke || 0) + 1;
     recordFnCallEdge(ctx, ctx.step.currentFnId, calleeFn.id);
     if (ctx.step.activeCtrlTaintLabels) {
@@ -101453,7 +101543,17 @@ function createInterproc(deps) {
     }
     // Lexical `this` and `new.target` registers (captured by nested arrow functions).
     if (calleeFn.thisReg != null) {
-      calleeInit = D.setReg(calleeInit, calleeFn.thisReg, thisValue || D.opaque([], null, loc));
+      let boundLexThis = thisValue;
+      if (!boundLexThis) {
+        if (calleeFn._strict) {
+          boundLexThis = D.concrete(undefined, undefined, loc);
+        } else {
+          const globalType = (ctx.typeDB && TDB.lookupType(ctx.typeDB, 'NodeGlobal') && !TDB.lookupType(ctx.typeDB, 'Window'))
+            ? 'NodeGlobal' : 'Window';
+          boundLexThis = D.withDomCell(D.opaque([], globalType, loc), 'dom:global:window');
+        }
+      }
+      calleeInit = D.setReg(calleeInit, calleeFn.thisReg, boundLexThis);
     }
     const isSuperCtorCall = !!(instr && instr.isSuperCtorCall);
     const callNewTarget = isSuperCtorCall
@@ -112071,6 +112171,168 @@ function createTypedbCalls(deps) {
     );
   }
 
+  // Pure JS Node.js `path.posix` concrete folder (zero OS calls, browser-safe).
+  // Only folds clean (untainted) concrete string arguments; `resolve` requires at
+  // least one absolute (`/...`) segment so results never depend on `process.cwd()`.
+  function isCleanConcreteStr(v) {
+    return !!(v && v.kind === D.V.CONCRETE && typeof v.value === 'string' &&
+      (!v.labels || v.labels.size === 0));
+  }
+
+  function posixNormalizeSegments(p, allowAboveRoot) {
+    const parts = [];
+    let segStart = 0;
+    const n = p.length;
+    for (let i = 0; i <= n; i++) {
+      if (i === n || p.charCodeAt(i) === 47) {
+        if (i > segStart) {
+          const seg = p.slice(segStart, i);
+          if (seg === '..') {
+            if (parts.length > 0 && parts[parts.length - 1] !== '..') {
+              parts.pop();
+            } else if (allowAboveRoot) {
+              parts.push('..');
+            }
+          } else if (seg !== '.') {
+            parts.push(seg);
+          }
+        }
+        segStart = i + 1;
+      }
+    }
+    return parts.join('/');
+  }
+
+  function posixNormalize(p) {
+    if (p.length === 0) return '.';
+    const isAbs = p.charCodeAt(0) === 47;
+    const trailingSlash = p.charCodeAt(p.length - 1) === 47;
+    let res = posixNormalizeSegments(p, !isAbs);
+    if (res.length === 0) {
+      if (isAbs) return '/';
+      return trailingSlash ? './' : '.';
+    }
+    if (trailingSlash) res += '/';
+    return isAbs ? '/' + res : res;
+  }
+
+  function posixJoin(args) {
+    if (args.length === 0) return '.';
+    let joined;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a.length > 0) joined = joined === undefined ? a : joined + '/' + a;
+    }
+    return joined === undefined ? '.' : posixNormalize(joined);
+  }
+
+  function posixResolve(args) {
+    let resolvedPath = '';
+    let resolvedAbsolute = false;
+    for (let i = args.length - 1; i >= 0 && !resolvedAbsolute; i--) {
+      const a = args[i];
+      if (a.length === 0) continue;
+      resolvedPath = resolvedPath.length > 0 ? a + '/' + resolvedPath : a;
+      resolvedAbsolute = a.charCodeAt(0) === 47;
+    }
+    if (!resolvedAbsolute) return null;
+    const norm = posixNormalizeSegments(resolvedPath, false);
+    return norm.length > 0 ? '/' + norm : '/';
+  }
+
+  function posixDirname(p) {
+    if (p.length === 0) return '.';
+    const hasRoot = p.charCodeAt(0) === 47;
+    let end = -1;
+    let matchedSlash = true;
+    for (let i = p.length - 1; i >= 1; --i) {
+      if (p.charCodeAt(i) === 47) {
+        if (!matchedSlash) { end = i; break; }
+      } else {
+        matchedSlash = false;
+      }
+    }
+    if (end === -1) return hasRoot ? '/' : '.';
+    if (hasRoot && end === 1) return '//';
+    return p.slice(0, end);
+  }
+
+  function posixBasename(p, suffix) {
+    let start = 0;
+    let end = -1;
+    let matchedSlash = true;
+    for (let i = p.length - 1; i >= 0; --i) {
+      if (p.charCodeAt(i) === 47) {
+        if (!matchedSlash) { start = i + 1; break; }
+      } else if (end === -1) {
+        matchedSlash = false;
+        end = i + 1;
+      }
+    }
+    if (end === -1) return '';
+    let base = p.slice(start, end);
+    if (typeof suffix === 'string' && suffix.length > 0 &&
+        suffix.length <= base.length && base.endsWith(suffix)) {
+      base = base.slice(0, base.length - suffix.length);
+    }
+    return base;
+  }
+
+  function posixExtname(p) {
+    let startDot = -1;
+    let startPart = 0;
+    let end = -1;
+    let matchedSlash = true;
+    let preDotState = 0;
+    for (let i = p.length - 1; i >= 0; --i) {
+      const code = p.charCodeAt(i);
+      if (code === 47) {
+        if (!matchedSlash) { startPart = i + 1; break; }
+        continue;
+      }
+      if (end === -1) { matchedSlash = false; end = i + 1; }
+      if (code === 46) {
+        if (startDot === -1) startDot = i;
+        else if (preDotState !== 1) preDotState = 1;
+      } else if (startDot !== -1) {
+        preDotState = -1;
+      }
+    }
+    if (startDot === -1 || end === -1 || preDotState === 0 ||
+        (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
+      return '';
+    }
+    return p.slice(startDot, end);
+  }
+
+  function foldNodePathPosixCall(methodName, argValues) {
+    if (methodName === 'join' || methodName === 'resolve') {
+      const strs = [];
+      for (let i = 0; i < argValues.length; i++) {
+        if (!isCleanConcreteStr(argValues[i])) return null;
+        strs.push(argValues[i].value);
+      }
+      return methodName === 'join' ? posixJoin(strs) : posixResolve(strs);
+    }
+    if (argValues.length < 1 || !isCleanConcreteStr(argValues[0])) return null;
+    const p = argValues[0].value;
+    if (methodName === 'normalize') return posixNormalize(p);
+    if (methodName === 'dirname') return posixDirname(p);
+    if (methodName === 'extname') return posixExtname(p);
+    if (methodName === 'isAbsolute') return p.length > 0 && p.charCodeAt(0) === 47;
+    if (methodName === 'basename') {
+      let ext;
+      if (argValues.length >= 2) {
+        const a1 = argValues[1];
+        if (!a1 || a1.kind !== D.V.CONCRETE || (a1.labels && a1.labels.size > 0)) return null;
+        if (a1.value !== undefined && typeof a1.value !== 'string') return null;
+        ext = a1.value;
+      }
+      return posixBasename(p, ext);
+    }
+    return null;
+  }
+
   // --- TypeDB call return & write-effect modelling -------------------------
   function resolveCallReturnViaDB(ctx, state, instr, thisValue, argValues, loc, callee, isConstruct) {
     const db = ctx.typeDB;
@@ -112115,6 +112377,13 @@ function createTypedbCalls(deps) {
 
     // Selector, HTML-schema, & tag-name narrowing for DOM queries:
     const callName = resolved.prop || instr.methodName || instr.calleeName || '';
+    if (resolved.targetType === 'NodePath' && !isConstruct) {
+      const folded = foldNodePathPosixCall(callName, argValues);
+      if (folded !== null) {
+        const resKind = typeof folded === 'boolean' ? 'boolean' : 'string';
+        return { value: D.concrete(folded, resKind, loc), desc, chainIds: [], callName };
+      }
+    }
     const domIdx = ctx.htmlDomIndex || null;
     let multiReturnTypes = null;
     let inferredInnerTypes = null;
@@ -112464,7 +112733,11 @@ function createTypedbCalls(deps) {
         }
         // Note: decoders (`decodeURIComponent`, `decodeURI`, `atob`)
         // intentionally drop `sanitizedFor` because decoding undoes
-        // prior escaping.
+        // prior escaping. Canonicalizers (`path.normalize`) establish
+        // `T_PATH_CANON` (preserving `C_PATH` if already proven).
+        if (desc.facts === 'path-canon' && resultLabels.size > 0) {
+          resultSanitizedFor = TF.propagate('path-canon', arg ? TF.factsOfValue(arg) : null);
+        }
       } else if (sanContributors.length > 0 && resultLabels.size > 0) {
         // Intersect `sanitizedFor` across all tainted contributors so
         // `"safe-".concat(encodeURIComponent(h))` stays safe for html
@@ -112482,16 +112755,19 @@ function createTypedbCalls(deps) {
           }
         }
         // Facts survive a call only as far as the TypeDB method descriptor
-        // declares (`facts: 'identity' | 'case' | 'trim' | 'repeat' | 'substring'`);
+        // declares (`facts: 'identity' | 'case' | 'trim' | 'repeat' | 'substring' | 'path-join' | 'path-canon'`);
         // the default is to drop them.
-        if (carrier && carrier.sanitizedFor && carrier.sanitizedFor.size > 0) {
+        if (carrier) {
           let factMode = desc.facts || null;
           if (factMode === 'repeat' && argValues.length >= 1 &&
               argValues[0] && argValues[0].kind === D.V.CONCRETE &&
               Number(argValues[0].value) === 1) {
             factMode = 'identity';
           }
-          resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+          if ((carrier.sanitizedFor && carrier.sanitizedFor.size > 0) ||
+              factMode === 'path-join' || factMode === 'path-canon') {
+            resultSanitizedFor = TF.propagate(factMode, TF.factsOfValue(carrier));
+          }
         }
       }
     }
@@ -133202,6 +133478,27 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             }
           }
         }
+        // ECMA-262 §22.1.3.22 / §22.1.3.25: `s.slice(s0, end)` / `s.substring(s0, end)`
+        // where `0 <= s0 < pre.length` and every possible `end` satisfies `end >= pre.length`
+        // (e.g. `c = s.indexOf('#'); if (c > -1) s = s.substring(0, c)` when `'#'` is absent
+        // from `pre`) preserves `pre.slice(s0)` as the result's static prefix.
+        if (tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0 &&
+            a1 && a1.kind === D.V.INTERVAL && typeof a1.lo === 'number' && a1.lo >= tv.strPattern.prefix.length) {
+          const pre = tv.strPattern.prefix;
+          const a0Undef = !a0 || (a0.kind === D.V.CONCRETE && a0.value === undefined);
+          if (a0Undef || (a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'number')) {
+            const raw0 = a0Undef ? 0 : a0.value;
+            const s0 = Number.isNaN(raw0) ? 0 : Math.trunc(raw0);
+            const eff0 = (m === 'substring' && s0 < 0) ? 0 : s0;
+            if (Number.isFinite(eff0) && eff0 >= 0 && eff0 < pre.length) {
+              let out = buildSliceOpaque({ prefix: pre.slice(eff0), suffix: '' }, null, null);
+              if (a1.labels && a1.labels.size > 0) {
+                out = D.withLabels(out, mergeLabelSets(out.labels, a1.labels));
+              }
+              return { state, value: out };
+            }
+          }
+        }
       }
       if (m === 'substr' && tv.kind === D.V.OPAQUE &&
           tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
@@ -133647,6 +133944,25 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
           }
           return { state, value: D.withFormula(D.concrete(-1, 'number', loc), SMT.mkConst(-1)) };
+        }
+        if (m === 'indexOf' && ns.length > 0 &&
+            tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
+          const pre = tv.strPattern.prefix;
+          let pos = null;
+          if (arg1Undef) {
+            pos = 0;
+          } else if (arg1 && arg1.kind === D.V.CONCRETE && typeof arg1.value === 'number') {
+            const p = Number.isNaN(arg1.value) ? 0 : Math.trunc(arg1.value);
+            pos = p < 0 ? 0 : p;
+          }
+          if (pos !== null && pos <= pre.length && pre.indexOf(ns, pos) === -1) {
+            const minIdx = Math.max(pos, pre.length - ns.length + 1);
+            if (minIdx > 0) {
+              const notFound = D.concrete(-1, 'number', loc);
+              const foundAfter = D.interval(minIdx, Infinity, loc, undefined, true);
+              return { state, value: D.disjunct([notFound, foundAfter], loc) };
+            }
+          }
         }
       }
     }
@@ -134105,17 +134421,116 @@ function createStringReplaceBuiltins(deps, helpers) {
         tvStaticPrefix = pre;
       }
       const regexLiteral = literalOfRegex();
+      const evalRegexFirstSet = (rootNode, flags) => {
+        const resMap = new Map();
+        const work = [{ node: rootNode, expanded: false }];
+        while (work.length > 0) {
+          const top = work.pop();
+          const n = top.node;
+          if (!n) return null;
+          if (n.type === 'empty') {
+            resMap.set(n, { cs: [], nullable: true });
+            continue;
+          }
+          if (n.type === 'char' || n.type === 'class' || n.type === 'dot') {
+            const cs = RX.atomSet(n, flags);
+            if (cs === null) return null;
+            resMap.set(n, { cs, nullable: false });
+            continue;
+          }
+          if (n.type === 'group') {
+            if (!n.body) { resMap.set(n, { cs: [], nullable: true }); continue; }
+            if (!top.expanded) {
+              work.push({ node: n, expanded: true });
+              work.push({ node: n.body, expanded: false });
+            } else {
+              const sub = resMap.get(n.body);
+              if (!sub) return null;
+              resMap.set(n, sub);
+            }
+            continue;
+          }
+          if (n.type === 'quant') {
+            if (n.max === 0) { resMap.set(n, { cs: [], nullable: true }); continue; }
+            if (!n.body) return null;
+            if (!top.expanded) {
+              work.push({ node: n, expanded: true });
+              work.push({ node: n.body, expanded: false });
+            } else {
+              const sub = resMap.get(n.body);
+              if (!sub) return null;
+              resMap.set(n, { cs: sub.cs, nullable: n.min === 0 || sub.nullable });
+            }
+            continue;
+          }
+          if (n.type === 'seq') {
+            const items = n.items || [];
+            const idx = top.seqIdx || 0;
+            const acc = top.acc || [];
+            if (idx > 0) {
+              const sub = resMap.get(items[idx - 1]);
+              if (!sub) return null;
+              const nextAcc = sub.cs.length > 0
+                ? (acc.length === 0 ? sub.cs : RX.csUnion(acc, sub.cs))
+                : acc;
+              if (!sub.nullable) {
+                resMap.set(n, { cs: nextAcc, nullable: false });
+                continue;
+              }
+              if (idx >= items.length) {
+                resMap.set(n, { cs: nextAcc, nullable: true });
+                continue;
+              }
+              work.push({ node: n, seqIdx: idx + 1, acc: nextAcc });
+              work.push({ node: items[idx], expanded: false });
+            } else {
+              if (items.length === 0) {
+                resMap.set(n, { cs: [], nullable: true });
+                continue;
+              }
+              work.push({ node: n, seqIdx: 1, acc: [] });
+              work.push({ node: items[0], expanded: false });
+            }
+            continue;
+          }
+          if (n.type === 'alt') {
+            const alts = n.alts || [];
+            if (!top.expanded) {
+              work.push({ node: n, expanded: true });
+              for (let k = alts.length - 1; k >= 0; k--) {
+                work.push({ node: alts[k], expanded: false });
+              }
+            } else {
+              let acc = [];
+              let nullable = false;
+              for (let k = 0; k < alts.length; k++) {
+                const sub = resMap.get(alts[k]);
+                if (!sub) return null;
+                if (sub.cs.length > 0) acc = acc.length === 0 ? sub.cs : RX.csUnion(acc, sub.cs);
+                if (sub.nullable) nullable = true;
+              }
+              resMap.set(n, { cs: acc, nullable });
+            }
+            continue;
+          }
+          return null;
+        }
+        return resMap.get(rootNode) || null;
+      };
       // Sound no-op short-circuit for anchored-prefix regexes on strings with a
-      // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`):
-      // if the prefix already disagrees with `^LIT`, the pattern can never match.
+      // known static prefix (e.g. `("https://api.example.com/" + q).replace(/^\/\//, proto + "//")`
+      // or `("javascript:..." + q).replace(/^(https?|ftp|wss?)?:+[\/\\]*/i, "$1://")`):
+      // if the prefix already disagrees with `^LIT` or its first character lies
+      // outside the pattern's non-nullable FIRST character set, the pattern can
+      // never match anywhere in the string.
       // Respect `/iu`/`/iv` Unicode case folding (e.g. `\u017f` 'ſ' -> 's', `\u212a` 'K' -> 'k').
-      if (tvStaticPrefix && reOk && !patParsed.flags.m) {
+      if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.m) {
+        let provablyDisagrees = false;
         const alts = RX.topAlternatives(patParsed.ast, patParsed.flags);
         if (alts.length === 1 && alts[0].start && !alts[0].end) {
           const ci = patParsed.flags.i;
           const unicodeFold = ci && (patParsed.flags.u || patParsed.flags.v);
           const lang = RX.enumerateLanguage(alts[0].body, unicodeFold ? RX.REGEX_FINITE_LANGUAGE_LIMIT : 1, unicodeFold ? patParsed.flags : undefined);
-          let provablyDisagrees = false;
           if (unicodeFold) {
             if (lang && lang.length > 0 && lang.every(lit => tvStaticPrefix.length >= lit.length && !tvStaticPrefix.startsWith(lit))) {
               provablyDisagrees = true;
@@ -134132,11 +134547,31 @@ function createStringReplaceBuiltins(deps, helpers) {
               }
             }
           }
-          if (provablyDisagrees) {
-            return (!replIsCallable && replArg)
-              ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
-              : { state, value: tv };
+        }
+        if (!provablyDisagrees) {
+          let anchRoot = patParsed.ast;
+          while (anchRoot && anchRoot.type === 'group') anchRoot = anchRoot.body;
+          if (anchRoot && anchRoot.type === 'seq' && anchRoot.items && anchRoot.items.length >= 2 &&
+              anchRoot.items[0].type === 'assert' && anchRoot.items[0].kind === 'start') {
+            const bodyNode = anchRoot.items.length === 2
+              ? anchRoot.items[1]
+              : { type: 'seq', items: anchRoot.items.slice(1) };
+            const firstInfo = evalRegexFirstSet(bodyNode, patParsed.flags);
+            if (firstInfo && !firstInfo.nullable) {
+              const uMode = !!(patParsed.flags.u || patParsed.flags.v);
+              const firstSurrogateSplit = uMode && tvStaticPrefix.length === 1 &&
+                tvStaticPrefix.charCodeAt(0) >= 0xD800 && tvStaticPrefix.charCodeAt(0) <= 0xDBFF;
+              if (!firstSurrogateSplit) {
+                const firstCp = uMode ? tvStaticPrefix.codePointAt(0) : tvStaticPrefix.charCodeAt(0);
+                if (!RX.csHas(firstInfo.cs, firstCp)) provablyDisagrees = true;
+              }
+            }
           }
+        }
+        if (provablyDisagrees) {
+          return (!replIsCallable && replArg)
+            ? finishNoOpReplace(coerceStringArgForNoOp(ctx, state, instr, replArg, loc), tv)
+            : { state, value: tv };
         }
       }
       // "Every occurrence is replaced": `replaceAll(string)` or a global,
@@ -134765,34 +135200,28 @@ function createStringReplaceBuiltins(deps, helpers) {
         }
       }
 
-      // Sound prefix preservation for regex/string replace when the pattern's
-      // mandatory leading literal character or character class cannot appear
-      // anywhere inside `tvStaticPrefix` (e.g. stripping `#.*$` or `/[\n\r\t]/g`
-      // from `"https://api.example.com/..." + q`): any match must begin at or
-      // after `tvStaticPrefix.length`, so the static prefix is invariant. Uses
-      // `RX.atomSet` so `/i`, `/iu`, `/iv` Unicode case folding is exact.
+      // Sound prefix preservation for unanchored regex replacements when the
+      // pattern's non-nullable FIRST character set cannot appear anywhere inside
+      // `tvStaticPrefix` (e.g. `/[\n\r\t]+/g` on `"javascript:alert(" + q`):
+      // any match begins at or after `tvStaticPrefix.length`, so `tvStaticPrefix`
+      // is invariant.
       if (tvStaticPrefix && reOk && !patReTampered && !patParsed.flags.y && !replIsCallable) {
-        let firstSet = null;
-        if (patParsed.ast.type !== 'alt') {
-          const items = patParsed.ast.type === 'seq' ? patParsed.ast.items : [patParsed.ast];
-          if (items.length > 0 && (items[0].type === 'char' || items[0].type === 'class')) {
-            firstSet = RX.atomSet(items[0], patParsed.flags);
-          }
-        }
-        if (firstSet !== null) {
+        const firstInfo = evalRegexFirstSet(patParsed.ast, patParsed.flags);
+        if (firstInfo && !firstInfo.nullable) {
+          const uMode = !!(patParsed.flags.u || patParsed.flags.v);
           let prefixCanMatch = false;
-          if (patParsed.flags.u || patParsed.flags.v) {
+          if (uMode) {
             const lastCu = tvStaticPrefix.charCodeAt(tvStaticPrefix.length - 1);
             if (lastCu >= 0xD800 && lastCu <= 0xDBFF) {
               prefixCanMatch = true;
             } else {
               for (const ch of tvStaticPrefix) {
-                if (RX.csHas(firstSet, ch.codePointAt(0))) { prefixCanMatch = true; break; }
+                if (RX.csHas(firstInfo.cs, ch.codePointAt(0))) { prefixCanMatch = true; break; }
               }
             }
           } else {
             for (let pi = 0; pi < tvStaticPrefix.length; pi++) {
-              if (RX.csHas(firstSet, tvStaticPrefix.charCodeAt(pi))) { prefixCanMatch = true; break; }
+              if (RX.csHas(firstInfo.cs, tvStaticPrefix.charCodeAt(pi))) { prefixCanMatch = true; break; }
             }
           }
           if (!prefixCanMatch) {
@@ -175823,6 +176252,10 @@ function createGetPropOpaque(deps, hooks) {
         }
         const resultType = desc.readType || null;
         const existingLabels = obj.labels || D.EMPTY_LABELS;
+        if (desc.concreteValue !== undefined && !desc.source && existingLabels.size === 0 &&
+            !(obj.assumptionIds && obj.assumptionIds.length > 0)) {
+          return D.concrete(desc.concreteValue, typeof desc.concreteValue, loc);
+        }
         let resultLabels = existingLabels;
         const chainIds = obj.assumptionIds ? obj.assumptionIds.slice() : [];
         let resultFormula = null;
@@ -198066,22 +198499,29 @@ function refineCallPredicates(state, def, defs, curTaken, db, ctx) {
       }
       // 2. Prefix check (`s.startsWith(prefix)`): the facts are whatever
       //    the URL-prefix automaton decides for a string beginning with
-      //    `prefix` and continuing arbitrarily.
-      if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1) {
+      //    `prefix` and continuing arbitrarily, plus POSIX root-prefix
+      //    containment (`C_PATH`) when `s` carries `T_PATH_CANON`.
+      if (def.methodName === 'startsWith' && def.thisArg != null && def.args && def.args.length >= 1 &&
+          !(def.spreadIndices && def.spreadIndices.length > 0)) {
         const posArg = def.args.length >= 2 ? D.getReg(state, def.args[1]) : null;
         const posZero = !posArg ||
           (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
         if (posZero) {
           const prefVal = D.getReg(state, def.args[0]);
+          const recvVal = D.getReg(state, def.thisArg);
           if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
               (!prefVal.labels || prefVal.labels.size === 0) &&
-              isStringReceiver(D.getReg(state, def.thisArg))) {
+              isStringReceiver(recvVal)) {
             const prefixFacts = TF.factsFromUrlPrefixStates(
               new Set([TF.urlRun('0', prefVal.value)]),
               TF.urlPrefixIsAscii(prefVal.value)
             );
-            if (prefixFacts) {
-              const next = addGuardFacts(state, defs, def.thisArg, prefixFacts);
+            const pathFacts = TF.factsFromPathPrefix(prefVal.value, recvVal);
+            const combined = (prefixFacts && pathFacts)
+              ? TF.unionFacts(prefixFacts, pathFacts)
+              : (prefixFacts || pathFacts);
+            if (combined) {
+              const next = addGuardFacts(state, defs, def.thisArg, combined);
               if (next !== state) return next;
             }
           }
@@ -204083,6 +204523,37 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
       : extractExactConcreteCollectionValues(state, D.getReg(state, varDef.thisArg), varDef.methodName);
     if (allowed !== null) {
       state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
+    }
+  }
+  // String prefix check via `s.indexOf(prefix) === 0` (and false branch of `!== 0`):
+  // equivalent to `s.startsWith(prefix)` when receiver is a string, `String.prototype.indexOf`
+  // is untampered, and optional `fromIndex` is 0/undefined.
+  if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
+      varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
+      !(varDef.spreadIndices && varDef.spreadIndices.length > 0) &&
+      lit === 0 && ((isEq && taken) || (isNeq && !taken)) &&
+      !calleeIsUserFunction(state, varDef) && !builtinMethodTampered(ctx, state, varDef)) {
+    const posArg = varDef.args.length >= 2 ? D.getReg(state, varDef.args[1]) : null;
+    const posZero = !posArg ||
+      (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
+    if (posZero) {
+      const prefVal = D.getReg(state, varDef.args[0]);
+      const recvVal = D.getReg(state, varDef.thisArg);
+      if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
+          (!prefVal.labels || prefVal.labels.size === 0) &&
+          isStringReceiver(recvVal)) {
+        const prefixFacts = TF.factsFromUrlPrefixStates(
+          new Set([TF.urlRun('0', prefVal.value)]),
+          TF.urlPrefixIsAscii(prefVal.value)
+        );
+        const pathFacts = TF.factsFromPathPrefix(prefVal.value, recvVal);
+        const combined = (prefixFacts && pathFacts)
+          ? TF.unionFacts(prefixFacts, pathFacts)
+          : (prefixFacts || pathFacts);
+        if (combined) {
+          state = addGuardFacts(state, defs, varDef.thisArg, combined);
+        }
+      }
     }
   }
   if (varDef && varDef.op === OP.UN_OP && varDef.operator === 'typeof' &&

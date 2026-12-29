@@ -87,7 +87,7 @@ const RX = require("./regex.js");
 const DEFAULT_TYPEDB = require("./default-typedb.js");
 const {
   CHAR_TOKENS, WS_CHARS, PRINTABLE_ASCII_SET, charToken, inertAsText, isContentToken, findPrefixed,
-  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_SHELL_SAFE,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_SEG, T_PATH_CANON, T_SHELL_SAFE,
   T_SH_DQUOT_ESC, T_SH_WORD, SH_SQUOT_OPEN, SH_DQUOT_OPEN,
   SH_CMD_SQUOT_OPEN, SH_CMD_DQUOT_OPEN, SH_ARG_END, SH_ARG_SPACE,
   T_CSS_SAFE, CSS_SAFE_VALUE_RE,
@@ -427,6 +427,45 @@ function factsFromUrlPrefixStates(states, asciiDecided) {
   const tokens = [U_PREFIX + after];
   if (asciiDecided === true) tokens.push(U_ASCII);
   return closeAtom(tokens);
+}
+
+// POSIX path containment theorem: if `valOrFacts` was canonicalized by
+// `path.posix.{resolve,join,normalize}` (`T_PATH_CANON` — so any leading-slash
+// result has zero `.` / `..` / empty segments) and passes a prefix check
+// against a clean concrete directory prefix `prefix` of the form `/<seg>+/`
+// (length >= 3, starts and ends with `/`, no `\\`, `\0`, `//`, `.`, or `..`
+// segments), then every concrete value of `valOrFacts` lies strictly inside
+// `prefix` and is safe at a `path` sink (`C_PATH`).
+function factsFromPathPrefix(prefix, valOrFacts) {
+  if (typeof prefix !== 'string' || prefix.length < 3) return null;
+  if (prefix.charCodeAt(0) !== 47 || prefix.charCodeAt(prefix.length - 1) !== 47) return null;
+  if (prefix.indexOf('\\') !== -1 || prefix.indexOf('\0') !== -1 || prefix.indexOf('//') !== -1) return null;
+  const inner = prefix.slice(1, -1);
+  if (inner.length === 0) return null;
+  let segStart = 0;
+  for (let i = 0; i <= inner.length; i++) {
+    if (i === inner.length || inner.charCodeAt(i) === 47) {
+      const segLen = i - segStart;
+      if (segLen === 0) return null;
+      if (segLen === 1 && inner.charCodeAt(segStart) === 46) return null;
+      if (segLen === 2 && inner.charCodeAt(segStart) === 46 && inner.charCodeAt(segStart + 1) === 46) return null;
+      segStart = i + 1;
+    }
+  }
+  if (!valOrFacts) return null;
+  if (valOrFacts instanceof Set) {
+    return valOrFacts.has(T_PATH_CANON) ? freeze(new Set([C_PATH])) : null;
+  }
+  const variants = D.disjunctVariants(valOrFacts);
+  let sawTainted = false;
+  for (let i = 0; i < variants.length; i++) {
+    const vv = variants[i];
+    if (!isLabelled(vv)) continue;
+    sawTainted = true;
+    const vf = factsOfValue(vv);
+    if (!vf || !vf.has(T_PATH_CANON)) return null;
+  }
+  return sawTainted ? freeze(new Set([C_PATH])) : null;
 }
 
 // Facts a successful regex guard establishes about its WHOLE subject.
@@ -1293,7 +1332,12 @@ function concatPair(db, da, dbb) {
     };
     if (pieceLacks(da, ta, fa) && pieceLacks(dbb, tb, fb)) out.add(wTok);
   }
-  if (attackerNum || ((!ta || (fa && fa.has(C_PATH))) && (!tb || (fb && fb.has(C_PATH))))) {
+  const pathSegOk = (f) => !!(f && (f.has(T_PATH_SEG) || f.has(T_NUM) || f.has(T_SHELL_SAFE)));
+  const safePathSuffixLit = (d) =>
+    d.k === 'lit' && !/(?:^|\/)\.\.?(?:\/|$)|[\\\0]/.test(d.text);
+  if (attackerNum ||
+      ((!ta || pathSegOk(fa)) && (!tb || pathSegOk(fb))) ||
+      (ta && fa && fa.has(C_PATH) && !tb && safePathSuffixLit(dbb))) {
     out.add(C_PATH);
   }
   if (attackerNum || ((!ta || (fa && fa.has(C_COMMAND))) && (!tb || (fb && fb.has(C_COMMAND))))) {
@@ -1722,6 +1766,18 @@ function carrier(a, b, facts) {
 // Anything else drops every fact.
 function propagate(mode, facts) {
   facts = storedFacts(facts);
+  if (mode === 'path-join') {
+    if (facts && (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE))) {
+      return freeze(new Set([C_PATH, T_PATH_CANON]));
+    }
+    return freeze(new Set([T_PATH_CANON]));
+  }
+  if (mode === 'path-canon') {
+    if (facts && facts.has(C_PATH)) {
+      return freeze(new Set([C_PATH, T_PATH_CANON]));
+    }
+    return freeze(new Set([T_PATH_CANON]));
+  }
   if (!facts || facts.size === 0) return null;
   if (mode === 'identity') return facts;
   if (mode === 'case') {
@@ -1730,8 +1786,11 @@ function propagate(mode, facts) {
     const dropUrl = ust !== null && !facts.has(U_ASCII) &&
       (ust === 'O' || ust === 'S' || ust === 'W' || ust === 'Wo' || ust === '/' ||
        ust === 'a0' || ust === 'a1' || ust === 'hE' || ust === 'h1' || ust === 'h0');
-    if (!hasMarkup && !dropUrl) return facts;
+    const dropPrefixPath = facts.has(C_PATH) &&
+      !facts.has(T_PATH_SEG) && !facts.has(T_NUM) && !facts.has(T_SHELL_SAFE);
+    if (!hasMarkup && !dropUrl && !dropPrefixPath) return facts;
     const out = new Set(facts);
+    if (dropPrefixPath) out.delete(C_PATH);
     if (hasMarkup) {
       out.delete(T_MARKUP);
       // 'html' may have rested on the markup fact alone.
@@ -1811,12 +1870,6 @@ function propagate(mode, facts) {
       return freeze(content);
     }
     return closeAtom(content);
-  }
-  if (mode === 'path-join') {
-    if (facts.has(C_PATH) || facts.has(T_PATH_SEG) || facts.has(T_NUM) || facts.has(T_SHELL_SAFE)) {
-      return freeze(new Set([C_PATH]));
-    }
-    return null;
   }
   return null;
 }
@@ -2318,16 +2371,16 @@ function isInertAtSink(db, sinkInfo, targetType, value) {
 module.exports = {
   // tokens
   CHAR_TOKENS, charToken, isContentToken,
-  T_WS, T_NUM, T_IDENT_WS, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
+  T_WS, T_NUM, T_IDENT_WS, T_PATH_CANON, T_JS_BS_EVEN, T_JS_SQUOT_ESC, T_JS_DQUOT_ESC, J_PREFIX,
   T_ENT, T_ATOM, T_MARKUP, U_PREFIX, U_ASCII, H_PREFIX,
-  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS,
+  C_HTML, C_URL, C_NAV, C_ORIGIN, C_CODE, C_CODE_PARAM, C_CSS, C_PATH,
   // URL automaton
   urlStep, urlRun, urlRunAscii, urlPrefixIsAscii, urlStepSet, urlHole, urlTrusted,
   urlFinalSchemeSafe, urlFinalOriginSafe, urlAfterArbitrary,
   // HTML tokenizer
   HTML_DATA, htmlRun, htmlHole, htmlSer, htmlDe, attrClass,
   // construction
-  closeAtom, factsFromLiterals, factsFromUrlPrefixStates,
+  closeAtom, factsFromLiterals, factsFromUrlPrefixStates, factsFromPathPrefix,
   factsFromRegexGuard, factsFromNegatedRegexTest, factsFromNegatedRegexValue, factsFromRegexNode, NAMED_FACTS, NUM_ATOM,
   ENCODE_URI_COMPONENT_SET, ENCODE_URI_SET,
   // values

@@ -661,6 +661,37 @@ function refineEqualityBinOp(state, def, defs, op, taken, db, blocks, ctx) {
       state = refineByConcreteAllowlist(state, defs, varDef.args[0], allowed);
     }
   }
+  // String prefix check via `s.indexOf(prefix) === 0` (and false branch of `!== 0`):
+  // equivalent to `s.startsWith(prefix)` when receiver is a string, `String.prototype.indexOf`
+  // is untampered, and optional `fromIndex` is 0/undefined.
+  if (varDef && varDef.op === OP.CALL && varDef.methodName === 'indexOf' &&
+      varDef.thisArg != null && varDef.args && varDef.args.length >= 1 &&
+      !(varDef.spreadIndices && varDef.spreadIndices.length > 0) &&
+      lit === 0 && ((isEq && taken) || (isNeq && !taken)) &&
+      !calleeIsUserFunction(state, varDef) && !builtinMethodTampered(ctx, state, varDef)) {
+    const posArg = varDef.args.length >= 2 ? D.getReg(state, varDef.args[1]) : null;
+    const posZero = !posArg ||
+      (posArg.kind === D.V.CONCRETE && (posArg.value === 0 || posArg.value === undefined));
+    if (posZero) {
+      const prefVal = D.getReg(state, varDef.args[0]);
+      const recvVal = D.getReg(state, varDef.thisArg);
+      if (prefVal && prefVal.kind === D.V.CONCRETE && typeof prefVal.value === 'string' &&
+          (!prefVal.labels || prefVal.labels.size === 0) &&
+          isStringReceiver(recvVal)) {
+        const prefixFacts = TF.factsFromUrlPrefixStates(
+          new Set([TF.urlRun('0', prefVal.value)]),
+          TF.urlPrefixIsAscii(prefVal.value)
+        );
+        const pathFacts = TF.factsFromPathPrefix(prefVal.value, recvVal);
+        const combined = (prefixFacts && pathFacts)
+          ? TF.unionFacts(prefixFacts, pathFacts)
+          : (prefixFacts || pathFacts);
+        if (combined) {
+          state = addGuardFacts(state, defs, varDef.thisArg, combined);
+        }
+      }
+    }
+  }
   if (varDef && varDef.op === OP.UN_OP && varDef.operator === 'typeof' &&
       typeof lit === 'string') {
     return refineTypeofEquality(state, defs, varReg, varValue, varDef, lit, isEq, isNeq, taken, db, ctx);

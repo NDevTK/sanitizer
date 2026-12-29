@@ -816,6 +816,27 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             }
           }
         }
+        // ECMA-262 §22.1.3.22 / §22.1.3.25: `s.slice(s0, end)` / `s.substring(s0, end)`
+        // where `0 <= s0 < pre.length` and every possible `end` satisfies `end >= pre.length`
+        // (e.g. `c = s.indexOf('#'); if (c > -1) s = s.substring(0, c)` when `'#'` is absent
+        // from `pre`) preserves `pre.slice(s0)` as the result's static prefix.
+        if (tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0 &&
+            a1 && a1.kind === D.V.INTERVAL && typeof a1.lo === 'number' && a1.lo >= tv.strPattern.prefix.length) {
+          const pre = tv.strPattern.prefix;
+          const a0Undef = !a0 || (a0.kind === D.V.CONCRETE && a0.value === undefined);
+          if (a0Undef || (a0 && a0.kind === D.V.CONCRETE && typeof a0.value === 'number')) {
+            const raw0 = a0Undef ? 0 : a0.value;
+            const s0 = Number.isNaN(raw0) ? 0 : Math.trunc(raw0);
+            const eff0 = (m === 'substring' && s0 < 0) ? 0 : s0;
+            if (Number.isFinite(eff0) && eff0 >= 0 && eff0 < pre.length) {
+              let out = buildSliceOpaque({ prefix: pre.slice(eff0), suffix: '' }, null, null);
+              if (a1.labels && a1.labels.size > 0) {
+                out = D.withLabels(out, mergeLabelSets(out.labels, a1.labels));
+              }
+              return { state, value: out };
+            }
+          }
+        }
       }
       if (m === 'substr' && tv.kind === D.V.OPAQUE &&
           tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
@@ -1261,6 +1282,25 @@ function createStringRegexpBuiltins(deps, helpers, stringReplace, stringMatch) {
             return { state, value: D.withFormula(D.concrete(false, 'boolean', loc), SMT.mkConst(false)) };
           }
           return { state, value: D.withFormula(D.concrete(-1, 'number', loc), SMT.mkConst(-1)) };
+        }
+        if (m === 'indexOf' && ns.length > 0 &&
+            tv.strPattern && typeof tv.strPattern.prefix === 'string' && tv.strPattern.prefix.length > 0) {
+          const pre = tv.strPattern.prefix;
+          let pos = null;
+          if (arg1Undef) {
+            pos = 0;
+          } else if (arg1 && arg1.kind === D.V.CONCRETE && typeof arg1.value === 'number') {
+            const p = Number.isNaN(arg1.value) ? 0 : Math.trunc(arg1.value);
+            pos = p < 0 ? 0 : p;
+          }
+          if (pos !== null && pos <= pre.length && pre.indexOf(ns, pos) === -1) {
+            const minIdx = Math.max(pos, pre.length - ns.length + 1);
+            if (minIdx > 0) {
+              const notFound = D.concrete(-1, 'number', loc);
+              const foundAfter = D.interval(minIdx, Infinity, loc, undefined, true);
+              return { state, value: D.disjunct([notFound, foundAfter], loc) };
+            }
+          }
         }
       }
     }
