@@ -285,6 +285,7 @@ function runCalleeWalkAndFixpoint(args) {
   let sinkObsBefore = ctx.epochs.sinkObs || 0;
   let siteAllocBefore = ctx.epochs.siteAlloc || 0;
   let forInKeyUsedBefore = ctx.epochs.forInKeyUsed || 0;
+  let closureEnvAllocBefore = ctx.walk && ctx.walk.closureEnvAllocLog ? ctx.walk.closureEnvAllocLog.length : 0;
   const dispatchedEventBefore = activeResume ? activeResume.startDispatchedEvent : (ctx.epochs.dispatchedEvent || 0);
   const channelMsgBefore = activeResume ? activeResume.startChannelMsg : (ctx.epochs.channelMsg || 0);
   const generatorMetaBefore = activeResume ? activeResume.startGeneratorMeta : (ctx.epochs.generatorMeta || 0);
@@ -1140,6 +1141,7 @@ function runCalleeWalkAndFixpoint(args) {
       sinkObsBefore = ctx.epochs.sinkObs || 0;
       siteAllocBefore = ctx.epochs.siteAlloc || 0;
       forInKeyUsedBefore = ctx.epochs.forInKeyUsed || 0;
+      closureEnvAllocBefore = ctx.walk && ctx.walk.closureEnvAllocLog ? ctx.walk.closureEnvAllocLog.length : 0;
       return true;
     };
     const finishFixpointPass = (passWalkRes) => {
@@ -2670,9 +2672,18 @@ function runCalleeWalkAndFixpoint(args) {
   );
   const allocFreeWalk = (ctx.epochs.siteAlloc || 0) === siteAllocBefore;
   const forInKeyFreeWalk = (ctx.epochs.forInKeyUsed || 0) === forInKeyUsedBefore;
+  const ceLog = ctx.walk && ctx.walk.closureEnvAllocLog;
+  let walkClosureEnvAllocs = null;
+  if (completedResume) {
+    walkClosureEnvAllocs = true;
+  } else if (ceLog && ceLog.length > closureEnvAllocBefore) {
+    walkClosureEnvAllocs = new Set();
+    for (let ci = closureEnvAllocBefore; ci < ceLog.length; ci++) walkClosureEnvAllocs.add(ceLog[ci]);
+  }
   const headPromotionCtx = storeCallSummary({
-    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeExtraAncNeededFns, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeTaintReachChecks, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle
+    isEmptyOverlayOver, readLiveSlotFrame, activeForInKey, allocFreeWalk, ancestorCutoffsClean, baseCacheKey, baseEpochKey, buildAlphaCanonFor, buildMaskedArgsFp, buildMaskedEpochKey, cacheAllowed: cacheAllowed && !calleeHoistedRolledOver && !(activeResume && activeResume._epochShiftedDuringPause) && (ctx.walk.currentScriptReads || 0) === currentScriptReadsBefore && (ctx.alloc.nextExactHoleId || 0) === exactHoleIdBefore, cacheArgsFp, cachedExitDynIdx, calleeBranchSyms, calleeCalledFns, calleeCalledMemberKeys, calleeCalledUnknownMemberFns, calleeDeadGcObjIds, calleeExtraAncNeededFns, calleeFn, calleeHitEntryDynKeys, calleeHoistedRecency, calleeInit, calleeNonCutoffStructFps, calleeReadLog, calleeRecFpUsedFns, calleeResult, calleeRootHeapUsedFns, calleeShrunkArrLength, calleeSlotReadLog, calleeStackAllocObjIds, calleeRecvAllocObjIds, calleeUsedRecvAllowDeepFalse, calleeSiteAllocDepthFns, calleeTaintReachChecks, calleeUnaliasedObjIds, calleeThisDynKey, callerPath, callerThisArgReg, callerThisDynKey, canParamMask, cbsAfter, cbsBefore, closureCaptures, ctx, deferredOwnRecFixpoint, eff, effectiveArgs, entryDynEntryByKey, epochKey, exactNoOpFlowReplay, extraArgsTag, flowsAfter, flowsBefore, forInKeyFreeWalk, fpAnyPBaseKey, fpAnyPSiteKey, fpAnyPSiteKeyNoFk, fpBaseKey, fpSiteKey, fpSiteKeyNoFk, freshEnvSnapshot, freshExitPath, freshHasThrown, freshParamAddedSan, freshParamTruth, freshThrownPath, getAlphaCanon, getDeltaKeys, getFlowInputKey, getStructCanon, hasDiscriminatedExitSplits, hasParamCallabilitySplit, heapTag, instr, loc, mergedLiveSlots, noThisSafe, ownRecFixpoint: canPromoteOwnRec ? ownRecFixpoint : null, paramToCallerDyn, passCacheHasCutoff, passCacheHitList, passCacheStoreRf, pathKey, pathObsBefore, pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey, pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, rebindDynIdx, recFpParts, recordedIntoHeadRf, sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, splitChangedParamIndices, splitDiscPropPairs, state, staticUsedParams, thisObjIdForDyn, thisValue, valHasRefinedProps, valueHasHeapHandle, walkClosureEnvAllocs
   });
+  if (ceLog && closureEnvAllocBefore === 0 && ceLog.length > 0) ceLog.length = 0;
   if (canPromoteOwnRec) {
     const headObsReplayList = (!ancestorCutoffsClean && Array.isArray(passCacheHitList))
       ? passCacheHitList.filter(h => h && !h.cutoffInc && h.obsInc && (h.obsSnap || h.sccObsSnap))

@@ -526,14 +526,14 @@ function leaveJobResult(ctx, entryState, result) {
 //                            invalidate a source replay their `invDelta` via
 //                            summary `ctxSideEffects` instead.
 
-// Called by the worklist when a job starts.
+// Called by the worklist when a job starts. Job-sensitive summaries are
+// stamped with `requiredJobKey` and validated in `mutCountOk`, so summaries
+// from other jobs stay cached across cooperative slice switches without
+// ever matching across jobs.
 function beginJob(ctx, jobKey) {
   const g = ctx.gens;
   g.jobKey = jobKey;
   g.jobInvalidated = new Set();
-  for (const fn of g.jobSensitiveFns) {
-    if (fn._summaryCache && fn._summaryCache.size > 0) fn._summaryCache.clear();
-  }
 }
 
 function markStackJobSensitive(ctx) {

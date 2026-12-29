@@ -651,6 +651,10 @@ function createHoistedFunctionShell(ctx, node, loc) {
   fn.isGenerator = !!node.generator;
   fn.location = loc;
   fn._astNode = node;
+  if (ctx._analyzedFnNodes && ctx._analyzedFnNodes.has(node) &&
+      !(ctx._fnsWithInnerFn && ctx._fnsWithInnerFn.has(node))) {
+    fn._noInnerFn = true;
+  }
   // Strictness is lexical: inherited from where the function is written,
   // or switched on by its own directive prologue.
   fn._strict = !!ctx._strict ||
@@ -1650,7 +1654,11 @@ function createClassesModules(hooks) {
     fn = shell.fn;
     dest = shell.dest;
     if (opts) {
-      if (opts.origNode) fn._astNode = opts.origNode;
+      if (opts.origNode) {
+        fn._astNode = opts.origNode;
+        fn._noInnerFn = !!(ctx._analyzedFnNodes && ctx._analyzedFnNodes.has(opts.origNode) &&
+          !(ctx._fnsWithInnerFn && ctx._fnsWithInnerFn.has(opts.origNode)));
+      }
       if (opts.isArrow) fn.isArrow = true;
       if (opts.isNamedExpr) fn._isNamedExpr = true;
       if (opts.superBindingName) fn._superBindingName = opts.superBindingName;

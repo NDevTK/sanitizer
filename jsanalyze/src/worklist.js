@@ -908,6 +908,141 @@ function ensureFnWorklistMeta(fn, cfg, isTopFn, cfgInfo) {
   return meta;
 }
 
+function isPurePrimitiveKind(val, kind) {
+  if (!val || typeof val !== 'object' || val.kind === D.V.BOTTOM) return false;
+  const vs = D.disjunctVariants(val);
+  if (vs.length === 0) return false;
+  for (let i = 0; i < vs.length; i++) {
+    const v = vs[i];
+    if (!v) return false;
+    if (kind === 'string') {
+      if (v.kind === D.V.CONCRETE) { if (typeof v.value !== 'string') return false; }
+      else if (v.kind === D.V.STR_PATTERN) continue;
+      else if (v.kind === D.V.ONE_OF) {
+        if (!Array.isArray(v.values) || v.values.length === 0) return false;
+        for (let j = 0; j < v.values.length; j++) if (typeof v.values[j] !== 'string') return false;
+      } else if (v.kind === D.V.OPAQUE) {
+        if (v.typeName !== 'String' || (v.typeNames && (v.typeNames.size !== 1 || !v.typeNames.has('String')))) return false;
+      } else {
+        return false;
+      }
+    } else if (kind === 'prim') {
+      if (v.kind === D.V.CONCRETE) {
+        const t = typeof v.value;
+        if (t !== 'string' && t !== 'number' && t !== 'boolean') return false;
+      } else if (v.kind === D.V.STR_PATTERN || v.kind === D.V.INTERVAL) {
+        continue;
+      } else if (v.kind === D.V.ONE_OF) {
+        if (!Array.isArray(v.values) || v.values.length === 0) return false;
+        for (let j = 0; j < v.values.length; j++) {
+          const t = typeof v.values[j];
+          if (t !== 'string' && t !== 'number' && t !== 'boolean') return false;
+        }
+      } else if (v.kind === D.V.OPAQUE) {
+        const tn = v.typeName;
+        if ((tn !== 'String' && tn !== 'Number' && tn !== 'Boolean') ||
+            (v.typeNames && (v.typeNames.size !== 1 || !v.typeNames.has(tn)))) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isPlainTailCell(c, forWrite) {
+  if (!c || c.isDomCell) return false;
+  if (c.kind !== 'Object' && c.kind !== 'Array' && c.kind !== 'object') return false;
+  if (c.proto !== undefined || c.protos || c.protoUnknown) return false;
+  if (c.getters || D.cellMeta(c, 'proxy')) return false;
+  if (forWrite && (c.setters || D.cellMeta(c, 'hasNonWritable'))) return false;
+  return true;
+}
+
+function isProtoCleanForTail(heap, protoId, methodName) {
+  const p = heap ? D.overlayGetRaw(heap, protoId) : null;
+  if (!p) return true;
+  if (D.cellMeta(p, 'computedWrite') || D.cellMeta(p, 'widened') ||
+      D.cellMeta(p, 'any') || D.cellMeta(p, 'opaqueSource')) {
+    return false;
+  }
+  if (methodName) {
+    if (p.fields && Object.prototype.hasOwnProperty.call(p.fields, methodName)) return false;
+    if (p.getters && Object.prototype.hasOwnProperty.call(p.getters, methodName)) return false;
+    if (p.setters && Object.prototype.hasOwnProperty.call(p.setters, methodName)) return false;
+  } else {
+    if ((p.getters && Object.keys(p.getters).length > 0) ||
+        (p.setters && Object.keys(p.setters).length > 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeTailLatchBucketKey(state, tailSpec) {
+  if (!state || !state.heap || !tailSpec) return null;
+  const heap = state.heap;
+  if (!isProtoCleanForTail(heap, 'builtin:Object.prototype', null)) return null;
+  const parts = [];
+  const resolveChain = (reg, propChain) => {
+    let v = D.getReg(state, reg);
+    for (let i = 0; i < propChain.length; i++) {
+      if (!v || v.kind !== D.V.OBJECT || !v.objId) return null;
+      const c = D.overlayGetRaw(heap, v.objId);
+      if (!isPlainTailCell(c, false) || !c.fields ||
+          !Object.prototype.hasOwnProperty.call(c.fields, propChain[i])) {
+        return null;
+      }
+      parts.push(v.objId);
+      v = c.fields[propChain[i]];
+    }
+    return v;
+  };
+  for (let i = 0; i < tailSpec.calls.length; i++) {
+    const tc = tailSpec.calls[i];
+    const recv = resolveChain(tc.reg, tc.propChain);
+    if (!recv) return null;
+    if (tc.isArrayPush) {
+      if (recv.kind !== D.V.OBJECT || !recv.objId) return null;
+      const c = D.overlayGetRaw(heap, recv.objId);
+      if (!isPlainTailCell(c, true) || c.kind !== 'Array') return null;
+      if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, 'push')) return null;
+      if (!isProtoCleanForTail(heap, 'builtin:Array.prototype', 'push')) return null;
+      parts.push('A:' + recv.objId);
+    } else {
+      if (!isPurePrimitiveKind(recv, 'string')) return null;
+      if (!isProtoCleanForTail(heap, 'builtin:String.prototype', tc.method)) return null;
+      parts.push('S');
+    }
+  }
+  for (let i = 0; i < tailSpec.setProps.length; i++) {
+    const sp = tailSpec.setProps[i];
+    const target = resolveChain(sp.reg, sp.propChain);
+    if (!target || target.kind !== D.V.OBJECT || !target.objId) return null;
+    const c = D.overlayGetRaw(heap, target.objId);
+    if (!isPlainTailCell(c, true)) return null;
+    if (!isProtoCleanForTail(heap, 'builtin:Object.prototype', sp.propName)) return null;
+    parts.push('W:' + target.objId);
+  }
+  for (let i = 0; i < tailSpec.getProps.length; i++) {
+    const gp = tailSpec.getProps[i];
+    const target = resolveChain(gp.reg, gp.propChain);
+    if (!target) return null;
+    if (target.kind === D.V.OBJECT && target.objId) {
+      const c = D.overlayGetRaw(heap, target.objId);
+      if (!isPlainTailCell(c, false)) return null;
+      parts.push('R:' + target.objId);
+    } else if (isPurePrimitiveKind(target, 'prim')) {
+      parts.push('P');
+    } else {
+      return null;
+    }
+  }
+  return parts.join('|');
+}
+
 class WorklistSession {
   constructor(module, fn, initialState, ctx, opts) {
     const cfg = fn.cfg;
@@ -1382,6 +1517,7 @@ class WorklistSession {
       charScannerEdgeMap,
       indexOfReplaceLoops,
       pureBackEdgeLatches,
+      straightLineLatchTails,
       allLoopBlocks,
       loopBlocksOfHeader,
       enclosingLoopHeaders,
@@ -1851,6 +1987,7 @@ class WorklistSession {
     }
     let latchJoin = false;
     let latchHdrBid = null;
+    let latchTailKey = null;
     let exactLatchJoin = false;
     let exactLatchShrinkSpec = null;
     if (!isBackEdge && widenAllowed && pureBackEdgeLatches.has(blockId)) {
@@ -1991,6 +2128,84 @@ class WorklistSession {
           if (hdrKeysReg) blockNoMerge.add(hdrKeysReg);
         } else if (hdrShrinkLock && hdrShrinkLen !== null && !exactShrinkSpec) {
           exactLatchShrinkSpec = { cand: hdrShrinkLock, len: hdrShrinkLen };
+        }
+      }
+    } else if (!isBackEdge && widenAllowed && straightLineLatchTails && straightLineLatchTails.has(blockId)) {
+      const tailSpec = straightLineLatchTails.get(blockId);
+      const hdrBid = tailSpec.hdrBid;
+      const hdrBlk = cfg.blocks.get(hdrBid);
+      let hdrIsExactNow = false;
+      if (hdrBlk && hdrBlk._exactForInIdx) {
+        const iv = D.getReg(baked, hdrBlk._exactForInIdx.idxReg);
+        const lv = hdrBlk._exactForInIdx.lenReg ? D.getReg(baked, hdrBlk._exactForInIdx.lenReg) : null;
+        if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' &&
+            (!hdrBlk._exactForInIdx.lenReg || isBoundedLoopLen(lv))) {
+          hdrIsExactNow = true;
+        }
+      } else if (exactArrLoops.has(hdrBid)) {
+        const em = exactArrLoops.get(hdrBid);
+        const iv = D.getReg(baked, em.idxReg);
+        const lv = D.getReg(baked, em.lenReg);
+        if (iv && iv.kind === D.V.CONCRETE && typeof iv.value === 'number' && isBoundedLoopLen(lv)) {
+          hdrIsExactNow = true;
+        }
+      } else if (this.shrinkLoopStates && this.shrinkLoopStates.has(hdrBid)) {
+        const sls = this.shrinkLoopStates.get(hdrBid);
+        const tailWritesProp = (prop) => {
+          for (let si = 0; si < tailSpec.setProps.length; si++) {
+            if (tailSpec.setProps[si].propName === prop) return true;
+          }
+          return false;
+        };
+        const tailHasConcreteStrRecv = (maxLen) => {
+          for (let ci = 0; ci < tailSpec.calls.length; ci++) {
+            const tc = tailSpec.calls[ci];
+            if (tc.isArrayPush) continue;
+            let rv = D.getReg(baked, tc.reg);
+            for (let pi = 0; pi < tc.propChain.length && rv && rv.kind === D.V.OBJECT && rv.objId; pi++) {
+              const rc = baked.heap ? D.overlayGetRaw(baked.heap, rv.objId) : null;
+              rv = rc && rc.fields ? rc.fields[tc.propChain[pi]] : null;
+            }
+            if (rv && rv.kind === D.V.CONCRETE && typeof rv.value === 'string' && rv.value.length <= maxLen) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const candStillExact = (c) => {
+          if (!c || c.dead || c.initLen > MAX_EXACT_ITERS) return false;
+          if (c.kind === 'field') {
+            const curLen = readShrinkMeasure(baked, c);
+            return curLen !== null && curLen >= 0 &&
+              (curLen < c.initLen || (curLen <= c.initLen && tailWritesProp(c.prop)));
+          }
+          if (c.kind === 'reg') {
+            const curLen = readShrinkMeasure(baked, c);
+            if (curLen !== null && curLen >= 0 && curLen < c.initLen) return true;
+            if (tailHasConcreteStrRecv(c.initLen)) return true;
+            if (curLen !== null && curLen >= 0 && curLen <= c.initLen && tailSpec.calls.length > 0) return true;
+            return false;
+          }
+          return false;
+        };
+        if (sls.locked) {
+          if (candStillExact(sls.locked)) hdrIsExactNow = true;
+        } else {
+          for (let ci = 0; ci < sls.cands.length; ci++) {
+            if (candStillExact(sls.cands[ci])) { hdrIsExactNow = true; break; }
+          }
+        }
+      }
+      if (!hdrIsExactNow && this.concreteLoopStates && this.concreteLoopStates.has(hdrBid)) {
+        const hcls = this.concreteLoopStates.get(hdrBid);
+        if (hcls && !hcls.disabled && baked.path === hcls.entryPath) hdrIsExactNow = true;
+      }
+      if (!hdrIsExactNow) {
+        const bucketKey = computeTailLatchBucketKey(baked, tailSpec);
+        if (bucketKey !== null) {
+          latchJoin = true;
+          latchHdrBid = hdrBid;
+          latchTailKey = bucketKey;
         }
       }
     }
@@ -2223,6 +2438,7 @@ class WorklistSession {
     insertOpts.noMergeRegs = blockNoMerge;
     insertOpts.ctrlRegs = ctrlAfterPhis.get(blockId);
     insertOpts.latchJoin = latchJoin;
+    insertOpts.latchTailKey = latchTailKey;
     insertOpts.exitJoin = exitJoin;
     insertOpts.exactShrinkSpec = exactShrinkSpec;
     insertOpts.outerShrinkCand = outerShrinkCand;
@@ -2681,9 +2897,6 @@ class WorklistSession {
         this.sessJobInvalidated = ctx.gens.jobInvalidated;
         this.sessJobStarted = true;
       } else if (ctx.gens.jobKey !== this.jobKey || ctx.gens.jobInvalidated !== this.sessJobInvalidated) {
-        for (const sfn of ctx.gens.jobSensitiveFns) {
-          if (sfn._summaryCache && sfn._summaryCache.size > 0) sfn._summaryCache.clear();
-        }
         ctx.gens.jobKey = this.jobKey;
         ctx.gens.jobInvalidated = this.sessJobInvalidated;
       }

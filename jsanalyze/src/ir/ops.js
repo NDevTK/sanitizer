@@ -154,6 +154,8 @@ function createIrContext(module, filename, fn, scope, entry, opts) {
     _preAllocatedModuleExportCells: null,
     _boxedByScope: o.boxedByScope || null,
     _argumentsInfo: o.argumentsInfo || null,
+    _analyzedFnNodes: o.analyzedFnNodes || null,
+    _fnsWithInnerFn: o.fnsWithInnerFn || null,
     _strict: !!o.strict,
     _work: [],
   };
@@ -244,16 +246,36 @@ function instrMayThrowAtRuntime(instr) {
 // `attachLiveBindings` gives them the same `liveBindings` map, and the
 // closure they invoke sees the current value of its captured variables
 // rather than the creation-time snapshot.
-const IMPLICIT_CALL_OPS = new Set([
-  OP.GET_PROP, OP.GET_INDEX, OP.SET_PROP, OP.SET_INDEX,
-  OP.DELETE_PROP, OP.DELETE_INDEX, OP.BIN_OP, OP.UN_OP,
-  OP.CAST, OP.ALLOC, OP.YIELD,
-]);
+//
+// Per ECMA-262, strict equality (`===`/`!==`), logical NOT (`!`), `typeof`,
+// `void`, and plain object/array allocations without spreads, computed keys,
+// or rest destructuring never coerce or invoke user code.
+function instrMayImplicitlyCall(instr) {
+  switch (instr.op) {
+    case OP.GET_PROP:
+    case OP.GET_INDEX:
+    case OP.SET_PROP:
+    case OP.SET_INDEX:
+    case OP.DELETE_PROP:
+    case OP.DELETE_INDEX:
+    case OP.CAST:
+    case OP.YIELD:
+      return true;
+    case OP.BIN_OP:
+      return instr.operator !== '===' && instr.operator !== '!==';
+    case OP.UN_OP:
+      return instr.operator !== '!' && instr.operator !== 'typeof' && instr.operator !== 'void';
+    case OP.ALLOC:
+      return !!(instr.spreads || instr.computed || instr.restSource);
+    default:
+      return false;
+  }
+}
 
 function emit(module, block, instr, loc) {
   instr._id = module.nextInstrId++;
   if (loc) module.sourceMap.set(instr._id, loc);
-  if (module._implicitCallSink && IMPLICIT_CALL_OPS.has(instr.op)) module._implicitCallSink(instr);
+  if (module._implicitCallSink && instrMayImplicitlyCall(instr)) module._implicitCallSink(instr);
   if (TERMINATOR_KINDS.has(instr.op)) {
     if (block.terminator) {
       throw new Error(
@@ -343,10 +365,11 @@ function validateModule(module) {
   const writtenRegArr = new Uint8Array(maxRegHint);
   let writtenRegs = null;
   const markWrittenReg = (dest) => {
-    if (typeof dest === 'string' && dest.length >= 2 && dest.charCodeAt(0) === 114) {
+    if (typeof dest === 'string' && dest.length >= 3 &&
+        dest.charCodeAt(0) === 37 && dest.charCodeAt(1) === 114) {
       let n = 0;
       let ok = true;
-      for (let ci = 1; ci < dest.length; ci++) {
+      for (let ci = 2; ci < dest.length; ci++) {
         const d = dest.charCodeAt(ci) - 48;
         if (d < 0 || d > 9) { ok = false; break; }
         n = n * 10 + d;

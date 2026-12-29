@@ -714,8 +714,18 @@ function createStructCanonGetter(args) {
       return excludedOids;
     };
     const scanLiveRp = !!(liveRpTag && liveRpTag.length > 0 && ctx && ctx.gens && ctx.gens.hasRefinements);
-    const preScanExcluded = (v) => {
+    let preScanSeenCc = null;
+    const preScanExcluded = (v, ccDepth) => {
       if (!v || typeof v !== 'object' || v.kind === D.V.BOTTOM) return;
+      if (ccDepth === 0 && v.kind === D.V.OBJECT && !v._promiseBox && !v.domCell && !v.boundCall && v.objId) {
+        const c = D.overlayGetRaw(rawPreCallHeap, v.objId);
+        if (c && c.kind === 'ClosureCell' && c.fields && c.fields.v &&
+            !(preScanSeenCc && preScanSeenCc.has(v.objId))) {
+          if (!preScanSeenCc) preScanSeenCc = new Set();
+          preScanSeenCc.add(v.objId);
+          preScanExcluded(c.fields.v, 1);
+        }
+      }
       if (!scanLiveRp && !v.boundCall && v.kind !== D.V.DISJUNCT && v.kind !== D.V.CLOSURE &&
           !v.resolutionValue && !v.rejectionValue) return;
       collectExcludedSideFacetIds(v, ensureExcluded(), ctx, scanLiveRp);
@@ -724,17 +734,17 @@ function createStructCanonGetter(args) {
       const selfVal = D.getReg(calleeInit, calleeFn.selfReg);
       if (selfVal && selfVal.kind !== D.V.BOTTOM) collectAllIdsFromValue(selfVal, ensureExcluded());
     }
-    if (includeThis) preScanExcluded(thisValue);
+    if (includeThis) preScanExcluded(thisValue, 0);
     if (paramVals) {
-      for (let i = 0; i < paramCount; i++) if (paramVals[i]) preScanExcluded(paramVals[i]);
+      for (let i = 0; i < paramCount; i++) if (paramVals[i]) preScanExcluded(paramVals[i], 0);
     }
     if (extraLen > 0) {
       for (let i = 0; i < extraLen; i++) {
-        if (!isArgDeadForRec(paramCount + i)) preScanExcluded(effectiveArgs[paramCount + i]);
+        if (!isArgDeadForRec(paramCount + i)) preScanExcluded(effectiveArgs[paramCount + i], 0);
       }
     }
     if (capVals) {
-      for (let ci = 0; ci < nCaps; ci++) if (capVals[ci]) preScanExcluded(capVals[ci]);
+      for (let ci = 0; ci < nCaps; ci++) if (capVals[ci]) preScanExcluded(capVals[ci], 0);
     }
 
     const oidToCanon = new Map();
@@ -838,11 +848,33 @@ function createStructCanonGetter(args) {
       return 'X|' + v.kind;
     };
 
-    const scanVal = (root) => {
+    // Unbox 1 hop of mutable ClosureCell boxes (`{ v: val }`) so captured
+    // mutable objects/arrays receive the same structural canonicalization as
+    // immutable captures. Record `(ccIdx, childTag)` entries into `ccTags` so
+    // `stArgsFp` preserves exact kind, singleton status, and aliasing.
+    let unboxedCcSet = null;
+    let ccTags = null;
+    const scanVal = (root, allowCcUnbox, ownerCcIdx) => {
       if (!root || typeof root !== 'object' || root.kind === D.V.BOTTOM) return false;
       if (root.kind === D.V.OBJECT && !root.resolutionValue && !root.rejectionValue) {
         if (root._promiseBox || root.domCell || root.boundCall || !root.objId) return false;
-        return tryAddObj(root.objId);
+        const ok = tryAddObj(root.objId);
+        if (!ok) return false;
+        if (ownerCcIdx >= 0) {
+          if (!ccTags) ccTags = [];
+          ccTags.push(ownerCcIdx + ':' + oidToTag.get(root.objId));
+        }
+        if (allowCcUnbox) {
+          const cIdx = oidToCanonIdx.get(root.objId);
+          const cell = cIdx !== undefined ? canonCells[cIdx] : null;
+          if (cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v &&
+              !(unboxedCcSet && unboxedCcSet.has(cIdx))) {
+            if (!unboxedCcSet) unboxedCcSet = new Set();
+            unboxedCcSet.add(cIdx);
+            scanVal(cell.fields.v, false, cIdx);
+          }
+        }
+        return true;
       }
       if (root.kind === D.V.CLOSURE && !(multiInstFnIds && multiInstFnIds.has(root.functionId))) {
         return false;
@@ -860,11 +892,33 @@ function createStructCanonGetter(args) {
         seen.add(v);
         if (v.kind === D.V.OBJECT) {
           if (!v._promiseBox && !v.domCell && !v.boundCall && v.objId) {
-            if (tryAddObj(v.objId)) hit = true;
+            if (tryAddObj(v.objId)) {
+              hit = true;
+              if (ownerCcIdx >= 0) {
+                if (!ccTags) ccTags = [];
+                ccTags.push(ownerCcIdx + ':' + oidToTag.get(v.objId));
+              }
+              if (allowCcUnbox) {
+                const cIdx = oidToCanonIdx.get(v.objId);
+                const cell = cIdx !== undefined ? canonCells[cIdx] : null;
+                if (cell && cell.kind === 'ClosureCell' && cell.fields && cell.fields.v &&
+                    !(unboxedCcSet && unboxedCcSet.has(cIdx))) {
+                  if (!unboxedCcSet) unboxedCcSet = new Set();
+                  unboxedCcSet.add(cIdx);
+                  scanVal(cell.fields.v, false, cIdx);
+                }
+              }
+            }
           }
         } else if (v.kind === D.V.CLOSURE) {
           if (!(multiInstFnIds && multiInstFnIds.has(v.functionId))) continue;
-          if (v.fnCell && tryAddFnCell(v.fnCell)) hit = true;
+          if (v.fnCell && tryAddFnCell(v.fnCell)) {
+            hit = true;
+            if (ownerCcIdx >= 0) {
+              if (!ccTags) ccTags = [];
+              ccTags.push(ownerCcIdx + ':' + oidToTag.get(v.fnCell));
+            }
+          }
           if (Array.isArray(v.captures)) {
             for (let ci = v.captures.length - 1; ci >= 0; ci--) {
               const cap = v.captures[ci];
@@ -873,7 +927,13 @@ function createStructCanonGetter(args) {
                 const colon = cap.slotKey.indexOf(':');
                 if (colon > 0) {
                   const declFnId = cap.slotKey.slice(0, colon);
-                  if (declFnId !== calleeFn.id && tryAddEnvCell(cap.envCellId, declFnId)) hit = true;
+                  if (declFnId !== calleeFn.id && tryAddEnvCell(cap.envCellId, declFnId)) {
+                    hit = true;
+                    if (ownerCcIdx >= 0) {
+                      if (!ccTags) ccTags = [];
+                      ccTags.push(ownerCcIdx + ':' + envToTag.get(cap.envCellId));
+                    }
+                  }
                 }
               }
               if (cap.value) stack.push(cap.value);
@@ -906,12 +966,12 @@ function createStructCanonGetter(args) {
 
     const paramHits = paramCount > 0 ? new Uint8Array(paramCount) : null;
     for (let i = 0; i < paramCount; i++) {
-      if (paramVals[i] && scanVal(paramVals[i])) paramHits[i] = 1;
+      if (paramVals[i] && scanVal(paramVals[i], true, -1)) paramHits[i] = 1;
     }
     const extraHits = extraLen > 0 ? new Uint8Array(extraLen) : null;
     let anyExtraHit = false;
     for (let i = 0; i < extraLen; i++) {
-      if (!isArgDeadForRec(paramCount + i) && scanVal(effectiveArgs[paramCount + i])) {
+      if (!isArgDeadForRec(paramCount + i) && scanVal(effectiveArgs[paramCount + i], true, -1)) {
         extraHits[i] = 1;
         anyExtraHit = true;
       }
@@ -919,12 +979,12 @@ function createStructCanonGetter(args) {
     const capHits = nCaps > 0 ? new Uint8Array(nCaps) : null;
     let anyCapHit = false;
     for (let ci = 0; ci < nCaps; ci++) {
-      if (capVals[ci] && scanVal(capVals[ci])) {
+      if (capVals[ci] && scanVal(capVals[ci], true, -1)) {
         capHits[ci] = 1;
         anyCapHit = true;
       }
     }
-    const thisHit = includeThis ? scanVal(thisValue) : false;
+    const thisHit = includeThis ? scanVal(thisValue, true, -1) : false;
 
     if (canonOids.length === 0) return null;
 
@@ -960,6 +1020,9 @@ function createStructCanonGetter(args) {
     }
     if (includeThis) {
       parts.push(thisHit ? ('|t=' + fpCanon(thisValue)) : recFpParts.thisPart);
+    }
+    if (ccTags && ccTags.length > 0) {
+      parts.push('|cc=', ccTags.join(','));
     }
     if (extraArgsTag) parts.push(extraArgsTag);
     const stArgsFp = parts.join('');

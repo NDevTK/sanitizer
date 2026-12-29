@@ -209,9 +209,57 @@ function functionScopeNames(fn) {
   return names;
 }
 
+const EMPTY_SET = new Set();
+
+function materializeScopeNames(s) {
+  if (s.names !== null) return s.names;
+  const node = s.node;
+  let names;
+  switch (s.kind) {
+    case 'fn':
+      names = functionScopeNames(node);
+      break;
+    case 'class':
+      names = new Set([node.id.name]);
+      break;
+    case 'static':
+      names = new Set();
+      collectDeclarations(node.body || [], names, names, names);
+      break;
+    case 'block':
+      names = new Set();
+      collectDirectLexical(node.body || [], names);
+      break;
+    case 'switch':
+      names = new Set();
+      for (const c of node.cases || []) {
+        if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, names);
+      }
+      break;
+    case 'for':
+      names = new Set();
+      for (const d of node.init.declarations || []) if (d) patternNames(d.id, names);
+      break;
+    case 'forin':
+      names = new Set();
+      for (const d of node.left.declarations || []) if (d) patternNames(d.id, names);
+      break;
+    case 'catch':
+      names = new Set();
+      patternNames(node.param, names);
+      break;
+    default:
+      names = EMPTY_SET;
+      break;
+  }
+  s.names = names;
+  return names;
+}
+
 function shadowed(scope, name) {
   for (let s = scope; s; s = s.parent) {
-    if (s.names.has(name)) return true;
+    const names = s.names !== null ? s.names : materializeScopeNames(s);
+    if (names.has(name)) return true;
   }
   return false;
 }
@@ -253,111 +301,173 @@ function aliasGlobalObjectVars(asts) {
 
   // Walk every script; `scope` is the chain of enclosing function and
   // lexical scopes (the top level contributes its direct lexical names
-  // only — its `var`s are the aliases themselves).
-  const topScope = { names: topLexical, parent: null };
-  const stack = [];
-  for (let i = scripts.length - 1; i >= 0; i--) {
-    stack.push({ node: scripts[i], rootAst: scripts[i], scope: topScope, thisIsGlobal: true });
-  }
-  while (stack.length > 0) {
-    const { node, rootAst, scope, thisIsGlobal } = stack.pop();
-    let childScope = scope;
-    let childThis = thisIsGlobal;
-    let scopeKeys = null;
-    let thisKeys = null;
+  // only — its `var`s are the aliases themselves). Scope binding sets
+  // are materialized lazily on first shadow check.
+  const topScope = { names: topLexical, parent: null, node: null, kind: null };
+  const RESTORE_TAG = Symbol('restore');
+  for (let si = 0; si < scripts.length; si++) {
+    const rootAst = scripts[si];
+    let scope = topScope;
+    let thisIsGlobal = true;
+    const stack = [rootAst];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node._tag === RESTORE_TAG) {
+        scope = node.scope;
+        thisIsGlobal = node.thisIsGlobal;
+        continue;
+      }
+      let childScope = scope;
+      let childThis = thisIsGlobal;
+      let scopeKeys = null;
+      let thisKeys = null;
 
-    if (FUNCTION_TYPES.has(node.type)) {
-      childScope = { names: functionScopeNames(node), parent: scope };
-      scopeKeys = 'fn';
-      if (node.type !== 'ArrowFunctionExpression') {
+      const nt = node.type;
+      if (nt === 'FunctionDeclaration' || nt === 'FunctionExpression' || nt === 'ArrowFunctionExpression') {
+        childScope = { names: null, parent: scope, node, kind: 'fn' };
+        scopeKeys = 'fn';
+        if (nt !== 'ArrowFunctionExpression') {
+          childThis = false;
+          thisKeys = 'fn';
+        }
+      } else if (nt === 'ClassExpression') {
+        if (node.id && node.id.name) {
+          childScope = { names: null, parent: scope, node, kind: 'class' };
+          scopeKeys = 'class';
+        }
+      } else if (nt === 'PropertyDefinition') {
         childThis = false;
-        thisKeys = 'fn';
+        thisKeys = 'value';
+      } else if (nt === 'StaticBlock') {
+        if (Array.isArray(node.body) && node.body.length > 0) {
+          childScope = { names: null, parent: scope, node, kind: 'static' };
+        }
+        childThis = false;
+      } else if (nt === 'BlockStatement') {
+        if (Array.isArray(node.body) && node.body.length > 0) {
+          childScope = { names: null, parent: scope, node, kind: 'block' };
+        }
+      } else if (nt === 'SwitchStatement') {
+        if (Array.isArray(node.cases) && node.cases.length > 0) {
+          childScope = { names: null, parent: scope, node, kind: 'switch' };
+        }
+      } else if (nt === 'ForStatement') {
+        if (isNode(node.init) && node.init.type === 'VariableDeclaration' && node.init.kind !== 'var') {
+          childScope = { names: null, parent: scope, node, kind: 'for' };
+        }
+      } else if (nt === 'ForInStatement' || nt === 'ForOfStatement') {
+        if (isNode(node.left) && node.left.type === 'VariableDeclaration' && node.left.kind !== 'var') {
+          childScope = { names: null, parent: scope, node, kind: 'forin' };
+        }
+      } else if (nt === 'CatchClause') {
+        if (isNode(node.param)) {
+          childScope = { names: null, parent: scope, node, kind: 'catch' };
+        }
       }
-    } else if (node.type === 'ClassExpression') {
-      if (node.id && node.id.name) {
-        childScope = { names: new Set([node.id.name]), parent: scope };
-        scopeKeys = 'class';
-      }
-    } else if (node.type === 'PropertyDefinition') {
-      childThis = false;
-      thisKeys = 'value';
-    } else if (node.type === 'StaticBlock') {
-      const names = new Set();
-      collectDeclarations(node.body || [], names, names, names);
-      if (names.size > 0) childScope = { names, parent: scope };
-      childThis = false;
-    } else if (node.type === 'BlockStatement') {
-      const names = new Set();
-      collectDirectLexical(node.body || [], names);
-      if (names.size > 0) childScope = { names, parent: scope };
-    } else if (node.type === 'SwitchStatement') {
-      const names = new Set();
-      for (const c of node.cases || []) {
-        if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, names);
-      }
-      if (names.size > 0) childScope = { names, parent: scope };
-    } else if (node.type === 'ForStatement') {
-      if (isNode(node.init) && node.init.type === 'VariableDeclaration' && node.init.kind !== 'var') {
-        const names = new Set();
-        for (const d of node.init.declarations || []) if (d) patternNames(d.id, names);
-        if (names.size > 0) childScope = { names, parent: scope };
-      }
-    } else if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
-      if (isNode(node.left) && node.left.type === 'VariableDeclaration' && node.left.kind !== 'var') {
-        const names = new Set();
-        for (const d of node.left.declarations || []) if (d) patternNames(d.id, names);
-        if (names.size > 0) childScope = { names, parent: scope };
-      }
-    } else if (node.type === 'CatchClause') {
-      if (isNode(node.param)) {
-        const names = new Set();
-        patternNames(node.param, names);
-        if (names.size > 0) childScope = { names, parent: scope };
-      }
-    }
 
-    const keys = childKeys(node);
-    for (let ki = 0; ki < keys.length; ki++) {
-      const k = keys[ki];
-      const v = node[k];
-      if (!v) continue;
-      const list = Array.isArray(v) ? v : null;
-      const count = list ? list.length : 1;
-      for (let i = count - 1; i >= 0; i--) {
-        const child = list ? list[i] : v;
-        if (!isNode(child)) continue;
-        // Function params/body belong to the function's scope; named
-        // ClassExpression id shadows inside superClass and body.
-        let useChildScope = childScope !== scope;
-        if (scopeKeys === 'fn') useChildScope = (k === 'params' || k === 'body');
-        else if (scopeKeys === 'class') useChildScope = (k === 'superClass' || k === 'body');
-        const cScope = useChildScope ? childScope : scope;
-
-        let useChildThis = childThis !== thisIsGlobal;
-        if (thisKeys === 'fn') useChildThis = (k === 'params' || k === 'body');
-        else if (thisKeys === 'value') useChildThis = (k === 'value');
-        const cThis = useChildThis ? childThis : thisIsGlobal;
-
-        if (child.type === 'MemberExpression' &&
-            !(node.type === 'UnaryExpression' && node.operator === 'delete')) {
-          const alias = aliasFor(child, cScope, cThis, globalVars);
-          if (alias) {
-            if (list) {
-              undoLog.push(list, i, child);
-              list[i] = alias;
-            } else {
-              undoLog.push(node, k, child);
-              node[k] = alias;
+      const keys = childKeys(node);
+      const isDelete = nt === 'UnaryExpression' && node.operator === 'delete';
+      const isAssign = nt === 'AssignmentExpression';
+      if (childScope === scope && childThis === thisIsGlobal) {
+        for (let ki = 0; ki < keys.length; ki++) {
+          const k = keys[ki];
+          const v = node[k];
+          if (!v) continue;
+          if (Array.isArray(v)) {
+            for (let i = v.length - 1; i >= 0; i--) {
+              const child = v[i];
+              if (!child || typeof child !== 'object' || typeof child.type !== 'string') continue;
+              if (child.type === 'MemberExpression' && !isDelete) {
+                const alias = aliasFor(child, scope, thisIsGlobal, globalVars);
+                if (alias) {
+                  undoLog.push(v, i, child);
+                  v[i] = alias;
+                  mutatedAsts.add(rootAst);
+                  if (isAssign && k === 'left') published.add(alias.name);
+                  continue;
+                }
+              }
+              if (childKeys(child).length > 0) stack.push(child);
             }
-            mutatedAsts.add(rootAst);
-            // `window.api = …` is how a script publishes something for
-            // other scripts; remember that it was spelled that way.
-            if (node.type === 'AssignmentExpression' && k === 'left') published.add(alias.name);
-            continue;
+          } else if (typeof v === 'object' && typeof v.type === 'string') {
+            if (v.type === 'MemberExpression' && !isDelete) {
+              const alias = aliasFor(v, scope, thisIsGlobal, globalVars);
+              if (alias) {
+                undoLog.push(node, k, v);
+                node[k] = alias;
+                mutatedAsts.add(rootAst);
+                if (isAssign && k === 'left') published.add(alias.name);
+                continue;
+              }
+            }
+            if (childKeys(v).length > 0) stack.push(v);
           }
         }
-        if (childKeys(child).length > 0) {
-          stack.push({ node: child, rootAst, scope: cScope, thisIsGlobal: cThis });
+        continue;
+      }
+
+      // Scope or `thisIsGlobal` changes for some or all children of `node`.
+      const prevScope = scope;
+      const prevThis = thisIsGlobal;
+      const restore = { _tag: RESTORE_TAG, scope: prevScope, thisIsGlobal: prevThis };
+      let pushedUniform = false;
+      if (scopeKeys === null && thisKeys === null) {
+        stack.push(restore);
+        scope = childScope;
+        thisIsGlobal = childThis;
+        pushedUniform = true;
+      }
+      for (let ki = 0; ki < keys.length; ki++) {
+        const k = keys[ki];
+        const v = node[k];
+        if (!v) continue;
+        let cScope = prevScope;
+        if (childScope !== prevScope) {
+          if (scopeKeys === null) cScope = childScope;
+          else if (scopeKeys === 'fn') cScope = (k === 'params' || k === 'body') ? childScope : prevScope;
+          else if (scopeKeys === 'class') cScope = (k === 'superClass' || k === 'body') ? childScope : prevScope;
+        }
+        let cThis = prevThis;
+        if (childThis !== prevThis) {
+          if (thisKeys === null) cThis = childThis;
+          else if (thisKeys === 'fn') cThis = (k === 'params' || k === 'body') ? childThis : prevThis;
+          else if (thisKeys === 'value') cThis = (k === 'value') ? childThis : prevThis;
+        }
+        const needWrap = !pushedUniform && (cScope !== prevScope || cThis !== prevThis);
+        const list = Array.isArray(v) ? v : null;
+        const count = list ? list.length : 1;
+        let anyPushed = false;
+        const markBefore = stack.length;
+        if (needWrap) stack.push(restore);
+        for (let i = count - 1; i >= 0; i--) {
+          const child = list ? list[i] : v;
+          if (!isNode(child)) continue;
+          if (child.type === 'MemberExpression' && !isDelete) {
+            const alias = aliasFor(child, cScope, cThis, globalVars);
+            if (alias) {
+              if (list) {
+                undoLog.push(list, i, child);
+                list[i] = alias;
+              } else {
+                undoLog.push(node, k, child);
+                node[k] = alias;
+              }
+              mutatedAsts.add(rootAst);
+              if (isAssign && k === 'left') published.add(alias.name);
+              continue;
+            }
+          }
+          if (childKeys(child).length > 0) {
+            stack.push(child);
+            anyPushed = true;
+          }
+        }
+        if (needWrap) {
+          if (anyPushed) {
+            stack.push({ _tag: RESTORE_TAG, scope: cScope, thisIsGlobal: cThis });
+          } else {
+            stack.length = markBefore;
+          }
         }
       }
     }
@@ -368,12 +478,13 @@ function aliasGlobalObjectVars(asts) {
 function aliasFor(member, scope, thisIsGlobal, globalVars) {
   const obj = member.object;
   if (!isNode(obj)) return null;
-  const viaGlobal = obj.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(obj.name) &&
-    !shadowed(scope, obj.name) && !globalVars.has(obj.name);
+  const isGlobalIdent = obj.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(obj.name) &&
+    !globalVars.has(obj.name);
   const viaThis = obj.type === 'ThisExpression' && thisIsGlobal;
-  if (!viaGlobal && !viaThis) return null;
+  if (!isGlobalIdent && !viaThis) return null;
   const name = staticMemberName(member);
   if (name === null || !globalVars.has(name) || EVENT_HANDLER_NAME.test(name)) return null;
+  if (isGlobalIdent && shadowed(scope, obj.name)) return null;
   if (shadowed(scope, name)) return null;
   return {
     type: 'Identifier', name,

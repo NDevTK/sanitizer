@@ -204,7 +204,8 @@ function visitCellObjIds(rc, onSet, onId) {
 
 function putMapSlot(map, k, entry, appendList) {
   const prev = map.get(k);
-  if (!appendList && !Array.isArray(prev)) { map.set(k, entry); return; }
+  const needList = appendList || (entry && entry.requiredJobKey !== undefined);
+  if (!needList && !Array.isArray(prev)) { map.set(k, entry); return; }
   const preferFront = !!(entry && entry.hoistedRecency && entry.hoistedRecency.length > 0);
   if (Array.isArray(prev)) {
     if (preferFront) prev.unshift(entry);
@@ -775,6 +776,7 @@ function promoteConvergedPassCache(rf, headCtx, headObsReplayList, ctx) {
       const { w, promoted } = prepared[wi];
       if (w.kind === 'map') {
         const needList = !!(w.appendList ||
+          promoted.requiredJobKey !== undefined ||
           promoted.requiredSiteCtx != null ||
           promoted.requiredTopInLoop != null ||
           (promoted.taintReachChecks && promoted.taintReachChecks.length > 0) ||
@@ -809,7 +811,7 @@ function storeCallSummary(args) {
     pathPrunedBefore, preEp, projectPathKeyForSyms, pureAnyPathKey,
     pureCacheKey, rawExitHeap, rawPreCallHeap, rawThrownHeap, recordedIntoHeadRf,
     sideEffBefore, sinkObsBefore, siteCacheKey, siteCacheKeyNoFk, state, thisValue,
-    valHasRefinedProps,
+    valHasRefinedProps, walkClosureEnvAllocs,
   } = args;
   let requiredEntryDynIdx = null;
   let unhitEntryDynIdx = null;
@@ -1299,6 +1301,9 @@ function storeCallSummary(args) {
         exitDynIdx: cachedExitDynIdx,
         ctxSideEffects,
       };
+      if (ctx && ctx.gens && ctx.gens.jobSensitiveFns && ctx.gens.jobSensitiveFns.has(calleeFn)) {
+        cacheEntry.requiredJobKey = ctx.gens.jobKey || '';
+      }
       if (exactNoOpFlowReplay) {
         cacheEntry.exactFlowOnly = true;
         cacheEntry.exactFlowRollbackEpoch = ctx.epochs.recRollback || 0;
@@ -1952,8 +1957,20 @@ function storeCallSummary(args) {
             const thisOidsFor1Obj = (!allocFreeWalk && !siteFreeCtx && eff && eff.usesThis && thisValue)
               ? (() => { const s = new Set(); collectValObjIds(thisValue, s); return s; })()
               : null;
-            const capOidsForClosureEnv = (!allocFreeWalk && !siteFreeCtx &&
-                Array.isArray(closureCaptures) && closureCaptures.length > 0)
+            let hasClosureEnvOutput = false;
+            if (!allocFreeWalk && !siteFreeCtx && Array.isArray(closureCaptures) && closureCaptures.length > 0) {
+              for (const oid of outputIds) {
+                if (typeof oid !== 'string' || oid.indexOf('@e:') === -1) continue;
+                if (walkClosureEnvAllocs === true ||
+                    (walkClosureEnvAllocs && walkClosureEnvAllocs.has(oid)) ||
+                    D.overlayGetRaw(rawPreCallHeap, oid) === undefined ||
+                    (mutatedKeysSet.has(oid) && !sc.oidToCanon.has(oid))) {
+                  hasClosureEnvOutput = true;
+                  break;
+                }
+              }
+            }
+            const capOidsForClosureEnv = hasClosureEnvOutput
               ? (() => {
                   for (let ci = 0; ci < closureCaptures.length; ci++) {
                     const cap = closureCaptures[ci];

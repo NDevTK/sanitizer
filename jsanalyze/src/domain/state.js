@@ -382,15 +382,21 @@ function collectSlotFieldTags(v, slotIdx, heap, out, objIdFilter) {
     if (!vv || vv.kind !== V.OBJECT || !vv.objId) continue;
     const c = overlayGetRaw(heap, vv.objId);
     if (!c) continue;
-    noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
     if (c.kind === 'Array') {
-      noteAuxMetaRead(heap, vv.objId, AUX_META_LENGTH_SHRUNK);
-      const isWidenedArr = !!(
-        c.isSummary || cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
+      let isWidenedArr = !!(
+        cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource') ||
-        cellMeta(c, 'lengthShrunk') ||
         (c.maybeAbsentFields && c.maybeAbsentFields.size > 0)
       );
+      if (!isWidenedArr) {
+        noteAuxMetaRead(heap, vv.objId, AUX_META_LENGTH_SHRUNK);
+        if (cellMeta(c, 'lengthShrunk')) {
+          isWidenedArr = true;
+        } else {
+          noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
+          if (c.isSummary) isWidenedArr = true;
+        }
+      }
       if (isWidenedArr) {
         out.add(slotIdx + '.@wArr');
       } else {
@@ -404,11 +410,13 @@ function collectSlotFieldTags(v, slotIdx, heap, out, objIdFilter) {
       continue;
     }
     if (objIdFilter && !objIdFilter(vv.objId)) continue;
-    if (c.isSummary || (c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
+    if ((c.kind !== 'Object' && c.kind !== 'object') || !c.fields ||
         cellMeta(c, 'widened') || cellMeta(c, 'computedWrite') ||
         cellMeta(c, 'any') || cellMeta(c, 'opaqueSource')) {
       continue;
     }
+    noteAuxMetaRead(heap, vv.objId, AUX_META_IS_SUMMARY);
+    if (c.isSummary) continue;
     for (const fk in c.fields) {
       if (/^\d+$/.test(fk)) continue;
       const tag = finiteFieldKindTag(c.fields[fk]);
@@ -906,13 +914,15 @@ function callStackContains(state, frame, outFlags) {
               (rcLen.kind === V.INTERVAL && !Number.isFinite(rcLen.hi)) ||
               rcLen.kind === V.OPAQUE || rcLen.kind === V.TOP
             ));
-            if (rc && state && state.heap) noteAuxMetaRead(state.heap, id, AUX_META_IS_SUMMARY);
-            if (rc && !rc.isSummary && rc.kind !== 'TypedArray' && rc.kind !== 'Arguments' &&
+            if (rc && rc.kind !== 'TypedArray' && rc.kind !== 'Arguments' &&
                 (!rr || rr.has(id)) && !rcUnboundedArr && !cellMeta(rc, 'widened') &&
                 !cellMeta(rc, 'computedWrite') && !cellMeta(rc, 'any') && !cellMeta(rc, 'opaqueSource') &&
                 rc.fields && Object.keys(rc.fields).length > 0) {
-              hasFreshPreExistingObj = true;
-              if (!freshPreObjId) freshPreObjId = id;
+              if (state && state.heap) noteAuxMetaRead(state.heap, id, AUX_META_IS_SUMMARY);
+              if (!rc.isSummary) {
+                hasFreshPreExistingObj = true;
+                if (!freshPreObjId) freshPreObjId = id;
+              }
             }
           }
         }

@@ -414,6 +414,8 @@ function collectModuleLocalExports(bodyNodes) {
 function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
   const boxedByScope = new Map();
   const argumentsInfo = new Map();
+  const analyzedFnNodes = new Set();
+  const fnsWithInnerFn = new Set();
   const moduleExportedLocals = isEsModuleGroup ? new Map() : null;
   const moduleVarInits = isEsModuleGroup ? new Map() : null;
   const argumentsInfoOf = (fnNode) => {
@@ -715,6 +717,13 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
       case 'FunctionDeclaration':
       case 'FunctionExpression':
       case 'ArrowFunctionExpression': {
+        for (let fi = scopeStack.length - 1; fi >= 0; fi--) {
+          if (scopeStack[fi].isFn && !scopeStack[fi].isParamBody) {
+            fnsWithInnerFn.add(scopeStack[fi].node);
+            break;
+          }
+        }
+        analyzedFnNodes.add(n);
         const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
         const hasBlockBody = !!(n.body && n.body.type === 'BlockStatement' && Array.isArray(n.body.body));
         const strict = curStrict() || (hasBlockBody && hasUseStrictDirective(n.body.body));
@@ -751,6 +760,12 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
         continue;
       }
       case 'StaticBlock': {
+        for (let fi = scopeStack.length - 1; fi >= 0; fi--) {
+          if (scopeStack[fi].isFn && !scopeStack[fi].isParamBody) {
+            fnsWithInnerFn.add(scopeStack[fi].node);
+            break;
+          }
+        }
         const nextDepth = scopeStack[scopeStack.length - 1].fnDepth + 1;
         scopeStack.push({ node: n, isFn: true, fnDepth: nextDepth, bindings: new Map(), strict: true });
         if (Array.isArray(n.body)) hoistBodyIntoCurrent(n.body, true);
@@ -895,6 +910,12 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
       }
       case 'ClassDeclaration':
       case 'ClassExpression': {
+        for (let fi = scopeStack.length - 1; fi >= 0; fi--) {
+          if (scopeStack[fi].isFn && !scopeStack[fi].isParamBody) {
+            fnsWithInnerFn.add(scopeStack[fi].node);
+            break;
+          }
+        }
         if (n.type === 'ClassDeclaration' && n.id) stack.push({ kind: 'mark_init', id: n.id });
         stack.push({ kind: 'pop_scope' });
         if (n.body) stack.push({ kind: 'node', node: n.body });
@@ -1013,7 +1034,7 @@ function analyzeScopes(roots, topScopeKey, isEsModuleGroup) {
     }
   }
 
-  return { boxedByScope, argumentsInfo };
+  return { boxedByScope, argumentsInfo, analyzedFnNodes, fnsWithInnerFn };
 }
 
 // Walk frames innermost-outward; return the register only.
@@ -1951,6 +1972,7 @@ function collectAssignedNamesFromExpression(node, out) {
 // the dominant case. For correct mutation-across-closure
 // modeling a future refinement would introduce "cell" boxes.
 function recordCallInstr(ctx, instr) {
+  if (ctx.fn && ctx.fn._noInnerFn) return;
   if (!ctx._callInstrs) ctx._callInstrs = [];
   ctx._callInstrs.push({
     instr,
@@ -2044,7 +2066,7 @@ function hasActiveLoop(ctx) {
 // Record all non-TDZ slot registers from a single scope frame
 // onto `fn._finalSlotRegs` before that frame is popped.
 function recordDyingFrameSlots(fn, frame, skipNames, inLoop) {
-  if (!fn || !frame) return;
+  if (!fn || !frame || fn._noInnerFn) return;
   if (!fn._finalSlotRegs) fn._finalSlotRegs = Object.create(null);
   const slots = fn._finalSlotRegs;
   const prefix = fn.id + ':' + frame.id + ':';
@@ -2072,7 +2094,7 @@ function recordDyingFrameSlots(fn, frame, skipNames, inLoop) {
 // Record all non-TDZ slot registers across every remaining frame
 // in `scope` onto `fn._finalSlotRegs`.
 function recordFinalSlotRegs(fn, scope) {
-  if (!fn || !scope) return;
+  if (!fn || !scope || fn._noInnerFn) return;
   for (const frame of scope.frames) {
     recordDyingFrameSlots(fn, frame);
   }
@@ -2084,7 +2106,7 @@ const EXIT_SLOT_FALLBACK = Symbol.for('jsanalyze.exitSlotFallback');
 // `OP.RETURN` terminator so `runCaptureFixup` can synthesize canonical
 // exit-slot copies when early returns disagree with `fn._finalSlotRegs`.
 function snapshotReturnSlotRegs(fn, scope) {
-  if (!fn || !scope) return null;
+  if (!fn || !scope || fn._noInnerFn) return null;
   let map = null;
   for (const frame of scope.frames) {
     const prefix = fn.id + ':' + frame.id + ':';

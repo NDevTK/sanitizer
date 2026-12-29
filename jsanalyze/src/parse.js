@@ -85,12 +85,23 @@ function mkUpdate(operator, argument, prefix, tok) {
 
 function mkMember(object, property, computed, endRef) {
   return span({
-    type: 'MemberExpression', object, property, computed: !!computed, optional: false,
+    type: 'MemberExpression',
+    object,
+    property,
+    computed: !!computed,
+    optional: false,
+    _hasOptional: !!(object && !object._paren && object._hasOptional),
   }, object, endRef);
 }
 
 function mkCall(callee, args, endRef) {
-  return span({ type: 'CallExpression', callee, arguments: args, optional: false }, callee, endRef);
+  return span({
+    type: 'CallExpression',
+    callee,
+    arguments: args,
+    optional: false,
+    _hasOptional: !!(callee && !callee._paren && callee._hasOptional),
+  }, callee, endRef);
 }
 
 function mkNew(callee, args, newTok, endRef) {
@@ -318,23 +329,31 @@ function isInlineCandStringNode(n) {
 function isInlineCandidateCall(callee, args) {
   if (!args || args.length < 1 || !isInlineCandStringNode(args[0])) return false;
   if (!callee || typeof callee !== 'object') return false;
-  if (callee.type === 'Identifier') return INLINE_CAND_CALLEES.has(callee.name);
-  if (callee.type === 'MemberExpression' && callee.object &&
+  let name = null;
+  if (callee.type === 'Identifier') {
+    if (INLINE_CAND_CALLEES.has(callee.name)) name = callee.name;
+  } else if (callee.type === 'MemberExpression' && callee.object &&
       callee.object.type === 'Identifier' && INLINE_CAND_GLOBALS.has(callee.object.name)) {
     const p = callee.property;
+    let prop = null;
     if (!callee.computed) {
-      return !!(p && p.type === 'Identifier' && INLINE_CAND_CALLEES.has(p.name));
-    }
-    if (p && p.type === 'Literal' && typeof p.value === 'string') {
-      return INLINE_CAND_CALLEES.has(p.value);
-    }
-    if (p && p.type === 'TemplateLiteral' && p.expressions && p.expressions.length === 0 &&
+      if (p && p.type === 'Identifier') prop = p.name;
+    } else if (p && p.type === 'Literal' && typeof p.value === 'string') {
+      prop = p.value;
+    } else if (p && p.type === 'TemplateLiteral' && p.expressions && p.expressions.length === 0 &&
         p.quasis && p.quasis.length === 1 && p.quasis[0] && p.quasis[0].value &&
         typeof p.quasis[0].value.cooked === 'string') {
-      return INLINE_CAND_CALLEES.has(p.quasis[0].value.cooked);
+      prop = p.quasis[0].value.cooked;
+    }
+    if (prop !== null && INLINE_CAND_CALLEES.has(prop)) name = prop;
+  }
+  if (name === null) return false;
+  if (name === 'Function') {
+    for (let i = 1; i < args.length; i++) {
+      if (!isInlineCandStringNode(args[i])) return false;
     }
   }
-  return false;
+  return true;
 }
 
 function parse(source, filename, options) {
@@ -1118,6 +1137,7 @@ function parse(source, filename, options) {
     if (optional) {
       const call = mkCall(callee, args, closeTok);
       call.optional = true;
+      call._hasOptional = true;
       return call;
     }
     if (f.news !== null && f.news.length > 0) {
@@ -1242,6 +1262,7 @@ function parse(source, filename, options) {
         const prop = memberName(cur);
         base = mkMember(base, prop, false, prop);
         base.optional = true;
+        base._hasOptional = true;
         continue;
       }
       // Postfix `++` / `--`: per spec `[no LineTerminator here]`, and
@@ -1285,7 +1306,10 @@ function parse(source, filename, options) {
     frames.pop();
     const op = top();
     const mem = mkMember(op.base, v, true, closeTok);
-    if (f.optional) mem.optional = true;
+    if (f.optional) {
+      mem.optional = true;
+      mem._hasOptional = true;
+    }
     op.base = mem;
     postfix(op);
   }

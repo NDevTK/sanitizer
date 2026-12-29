@@ -716,6 +716,9 @@ function describeCellDiffForProfile(cellId, curCell, cachedCell, fieldNames) {
   if (!!curCell.nullProto !== !!cachedCell.nullProto) {
     return Object.freeze({ cellId, diff: 'nullProto:' + !!cachedCell.nullProto + '->' + !!curCell.nullProto });
   }
+  if (!!curCell.isSummary !== !!cachedCell.isSummary) {
+    return Object.freeze({ cellId, diff: 'isSummary:' + !!cachedCell.isSummary + '->' + !!curCell.isSummary });
+  }
   const cm = curCell.meta || null;
   const pm = cachedCell.meta || null;
   if (cm !== pm) {
@@ -1345,6 +1348,7 @@ function createAnalysisContext(module, options, env, analyseFunction) {
     reachedBlocks: new Set(),
     fnStack: [],
     fnActStack: [],
+    closureEnvAllocLog: [],
     fnParamSregMap: null,
     callerRegsStack: [],
     valIdBaseHeap: null,

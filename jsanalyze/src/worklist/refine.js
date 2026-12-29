@@ -428,8 +428,6 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (typeof propName !== 'string') return curState;
     const cell = D.overlayGetField(curState.heap, objVal.objId, propName);
     if (!cell || !cell.fields || cell.isDomCell) return curState;
-    D.noteAuxMetaRead(curState.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
-    if (cell.isSummary) return curState;
     if (cell.kind !== 'Array' && cell.kind !== 'Object' && cell.kind !== 'object') return curState;
     if (cell.proto !== undefined || cell.protos || cell.protoUnknown) return curState;
     if (D.cellMeta(cell, 'any') || D.cellMeta(cell, 'widened') ||
@@ -457,6 +455,8 @@ function refineStep(state, condReg, defs, taken, db, fromBlock, blocks, curBlock
     if (cell.getters && Object.prototype.hasOwnProperty.call(cell.getters, propName)) return curState;
     if (!Object.prototype.hasOwnProperty.call(cell.fields, propName)) return curState;
     if (!cell.maybeAbsentFields || !cell.maybeAbsentFields.has(propName)) return curState;
+    D.noteAuxMetaRead(curState.heap, objVal.objId, D.AUX_META_IS_SUMMARY);
+    if (cell.isSummary) return curState;
     const fv = cell.fields[propName];
     if (branchTaken) {
       const narrowedFv = narrowValByTruthiness(fv, true);

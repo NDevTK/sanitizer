@@ -8,6 +8,7 @@
 
 const D = require('../../domain.js');
 const SMT = require('../../smt.js');
+const GEN = require('../../generations.js');
 const { REASONS } = require('../../assumptions.js');
 const { noteArrayLengthShrunk, calleeSiteContextKey, callStackAllowsDeepPeerSlots, findHeapCellMentioningObjId, recvAllocMask, recordRecvAllocCheck, collectReachableHeapTaintRaw, taintReachFingerprint, propagateTaintReachCheckToParent, isCleanOwnWritableDataProp } = require('../primitives.js');
 const { profilerRecordSummaryHit, profilerRecordSummaryMiss, profilerNeedsMissDetail, describeCellDiffForProfile } = require('../../pipeline/context.js');
@@ -98,6 +99,16 @@ function lookupCallSummary(args) {
           if (needGuardDetail) lastGuardDetail = 'mutCount:' + e.requiredMutCount + '->' + preEp.mutCount;
         }
         return false;
+      }
+      if (e.requiredJobKey !== undefined) {
+        const curJobKey = (ctx && ctx.gens && ctx.gens.jobKey) || '';
+        if (e.requiredJobKey !== curJobKey) {
+          if (trackMiss) {
+            lastGuardReason = 'jobKeyDiff';
+            if (needGuardDetail) lastGuardDetail = 'jobKey:' + e.requiredJobKey + '->' + curJobKey;
+          }
+          return false;
+        }
       }
       if (e.requiredSiteCtx != null && e.requiredSiteCtx !== calleeSiteContextKey(state, calleeFn.id, e.siteAllocDepthFns)) {
         if (trackMiss) {
@@ -861,7 +872,7 @@ function lookupCallSummary(args) {
                 : D.cellsEquivalentForCache(ca, cb, spec.auxMask);
               if (!eq) {
                 if (trackMiss) {
-                  missReason = 'structCellDiff';
+                  if (!missReason) missReason = 'structCellDiff';
                   if (needHeapDetail && !missDetail) {
                     missDetail = describeCellDiffForProfile(sc.canonOids[ci], ca, cb, spec.kind === 'field' ? spec.fieldNames : null);
                   }
@@ -1375,6 +1386,9 @@ function lookupCallSummary(args) {
     else profilerRecordSummaryMiss(ctx.profiler, calleeFn, missReason, { argsFp: cacheArgsFp, epochKey, pathKey, siteId: instr._id, forInKey: activeForInKey || null, heapTag }, missDetail);
   }
   if (cacheHit) {
+    if (calleeResult && calleeResult.requiredJobKey !== undefined) {
+      GEN.noteSourceRead(ctx);
+    }
     if (calleeResult && !calleeResult.forInKeyFree && ctx && ctx.epochs) {
       ctx.epochs.forInKeyUsed = (ctx.epochs.forInKeyUsed || 0) + 1;
     }

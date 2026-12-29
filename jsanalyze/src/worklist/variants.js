@@ -152,6 +152,9 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       list.push(newState);
     }
     if (opts) {
+      if (opts.latchTailKey != null) {
+        list._latchTailKeys = [opts.latchTailKey];
+      }
       if (opts.bodyConcreteStep && !opts.wideningJoin && !opts.exactForInIdxReg &&
           !opts.exitJoin && !opts.latchJoin && !opts.exactLatchShrinkSpec &&
           !opts.exactShrinkSpec && !opts.exactConcreteStep) {
@@ -174,6 +177,7 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     ctrlProps = null,
     singleUseReadRegs = null,
     latchJoin = false,
+    latchTailKey = null,
     exitJoin = false,
     exactShrinkSpec = null,
     outerShrinkCand = null,
@@ -270,9 +274,16 @@ function insertVariant(blockVariants, blockId, newState, opts) {
     const widenOpts = (liveRegs || typeDB || thresholdsByReg)
       ? { liveRegs: liveRegs || null, typeDB: typeDB || null, thresholdsByReg }
       : undefined;
+    const tailKeys = latchTailKey != null ? (list._latchTailKeys || null) : null;
     for (let i = 0; i < list.length; i++) {
       const existing = list[i];
       if (!existing) continue;
+      if (latchTailKey != null) {
+        if (!tailKeys || tailKeys[i] !== latchTailKey) continue;
+        if (!!(existing.path && existing.path.incompatible) !== !!(newState.path && newState.path.incompatible)) {
+          continue;
+        }
+      }
       if (!outerExactBucketMatches(existing, newState, newOuterLen)) continue;
       if (D.prevElemSpecialMask(existing.denseRel) !== newPrevMask) continue;
       const joined = D.widenStates(existing, newState, widenOpts);
@@ -301,6 +312,10 @@ function insertVariant(blockVariants, blockId, newState, opts) {
       return { added: true, variantIdx: i };
     }
     list.push(newState);
+    if (latchTailKey != null) {
+      if (!list._latchTailKeys) list._latchTailKeys = new Array(list.length);
+      list._latchTailKeys[list.length - 1] = latchTailKey;
+    }
     return { added: true, variantIdx: list.length - 1 };
   }
   // Exact structurally-finite `for (k in obj)` back-edge join: collapse

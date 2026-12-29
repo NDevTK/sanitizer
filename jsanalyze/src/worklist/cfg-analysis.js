@@ -1601,6 +1601,178 @@ function getFnCfgAnalysis(fn, cfg) {
       }
     }
   }
+  // Identify guarded straight-line pre-latch tails: unconditional OP.JUMP
+  // blocks whose instructions are restricted to pure ops, plain Object/Array
+  // allocations, plain property reads/writes, and verified pure String/Array.push
+  // method calls, flowing directly into a `pureBackEdgeLatch`. At runtime,
+  // when the target loop header is widening (`!hdrIsExactNow`), arrivals with
+  // identical path conditions and verified non-DOM/non-proxy dispatch targets
+  // coalesce before executing the tail instead of repeating N copies only to
+  // widen immediately at the latch.
+  const SAFE_TAIL_STRING_METHODS = new Set([
+    'slice', 'substring', 'substr', 'trim', 'trimStart', 'trimEnd',
+    'toLowerCase', 'toUpperCase', 'charAt', 'charCodeAt', 'indexOf',
+    'lastIndexOf', 'startsWith', 'endsWith', 'includes', 'concat',
+  ]);
+  const straightLineLatchTails = new Map(); // bid -> { hdrBid, calls, setProps, getProps }
+  {
+    const traceLocalChain = (reg, localDefs) => {
+      let cur = reg;
+      const chain = [];
+      const seen = new Set();
+      while (cur != null && !seen.has(cur)) {
+        seen.add(cur);
+        const def = localDefs.get(cur);
+        if (!def) return { reg: cur, propChain: chain.reverse(), isLocalAlloc: false };
+        if (def.op === OP.COPY && def.src != null) { cur = def.src; continue; }
+        if (def.op === OP.ALLOC) return { reg: null, propChain: null, isLocalAlloc: true };
+        if (def.op === OP.GET_PROP && def.object != null && typeof def.propName === 'string') {
+          chain.push(def.propName);
+          cur = def.object;
+          continue;
+        }
+        return null;
+      }
+      return null;
+    };
+    const buildTailSpec = (blk, hdrBid) => {
+      const ins = blk && blk.instructions;
+      if (!Array.isArray(ins) || ins.length === 0) return null;
+      const localDefs = new Map();
+      for (let ii = 0; ii < ins.length; ii++) {
+        const it = ins[ii];
+        if (!it) continue;
+        if (it.dest != null) localDefs.set(it.dest, it);
+      }
+      const calls = [];
+      const setProps = [];
+      const getProps = [];
+      const coveredGetPropIdx = new Set();
+      for (let ii = 0; ii < ins.length; ii++) {
+        const it = ins[ii];
+        if (!it) continue;
+        const op = it.op;
+        if (op === OP.PHI || op === OP.CONST || op === OP.COPY || op === OP.UN_OP || op === OP.BIN_OP) {
+          continue;
+        }
+        if (op === OP.ALLOC) {
+          if ((it.kind !== 'Object' && it.kind !== 'Array') || it.spreads || it.computed || it.restSource) {
+            return null;
+          }
+          if (Array.isArray(it.entries)) {
+            for (let ei = 0; ei < it.entries.length; ei++) {
+              const e = it.entries[ei];
+              if (e && (e.accessorKind || e.key === '__proto__')) return null;
+            }
+          }
+          continue;
+        }
+        if (op === OP.GET_PROP) {
+          if (typeof it.propName !== 'string' || !it.object) return null;
+          continue;
+        }
+        if (op === OP.SET_PROP) {
+          if (typeof it.propName !== 'string' || it.propName === '__proto__' || !it.object) return null;
+          const tr = traceLocalChain(it.object, localDefs);
+          if (!tr) return null;
+          if (!tr.isLocalAlloc) setProps.push({ reg: tr.reg, propChain: tr.propChain, propName: it.propName });
+          continue;
+        }
+        if (op === OP.CALL) {
+          if (it.spreadAt || !it.callee || !it.thisArg) return null;
+          const cDef = localDefs.get(it.callee);
+          if (!cDef || cDef.op !== OP.GET_PROP || cDef.object !== it.thisArg || typeof cDef.propName !== 'string') {
+            return null;
+          }
+          const isArrayPush = cDef.propName === 'push';
+          if (!isArrayPush && !SAFE_TAIL_STRING_METHODS.has(cDef.propName)) return null;
+          const tr = traceLocalChain(it.thisArg, localDefs);
+          if (!tr) return null;
+          if (!tr.isLocalAlloc) {
+            calls.push({ reg: tr.reg, propChain: tr.propChain, method: cDef.propName, isArrayPush });
+          }
+          const cDefIdx = ins.indexOf(cDef);
+          if (cDefIdx >= 0) coveredGetPropIdx.add(cDefIdx);
+          continue;
+        }
+        return null;
+      }
+      for (let ii = 0; ii < ins.length; ii++) {
+        if (coveredGetPropIdx.has(ii)) continue;
+        const it = ins[ii];
+        if (!it || it.op !== OP.GET_PROP) continue;
+        const tr = traceLocalChain(it.object, localDefs);
+        if (!tr) return null;
+        if (!tr.isLocalAlloc) getProps.push({ reg: tr.reg, propChain: tr.propChain });
+      }
+      return { hdrBid, calls, setProps, getProps };
+    };
+    // Pass 1: blocks jumping directly into a `pureBackEdgeLatch` or directly
+    // back to a loop header via a back-edge.
+    for (const [bid, blk] of cfg.blocks) {
+      if (pureBackEdgeLatches.has(bid) || backPreds.has(bid)) continue;
+      if (!blk || !blk.preds || blk.preds.length === 0) continue;
+      const term = blk.terminator;
+      if (!term || term.op !== OP.JUMP || term.target == null) continue;
+      let hdrBid = null;
+      if (pureBackEdgeLatches.has(term.target)) {
+        hdrBid = pureBackEdgeLatches.get(term.target);
+      } else if (backPreds.has(term.target) && backPreds.get(term.target).has(bid)) {
+        hdrBid = term.target;
+      }
+      if (hdrBid == null) continue;
+      const spec = buildTailSpec(blk, hdrBid);
+      if (spec) straightLineLatchTails.set(bid, spec);
+    }
+    // Pass 2: pure Phi/Copy/Const/UnOp/BinOp blocks jumping unconditionally into a tail block.
+    let tailChanged = true;
+    while (tailChanged) {
+      tailChanged = false;
+      for (const [bid, blk] of cfg.blocks) {
+        if (pureBackEdgeLatches.has(bid) || straightLineLatchTails.has(bid) || backPreds.has(bid)) continue;
+        if (!blk || !blk.preds || blk.preds.length === 0) continue;
+        if (!isPureLatchBlock(blk)) continue;
+        const term = blk.terminator;
+        if (!term || term.op !== OP.JUMP || term.target == null) continue;
+        const nextSpec = straightLineLatchTails.get(term.target);
+        if (!nextSpec) continue;
+        const localDefs = new Map();
+        const ins = blk.instructions || [];
+        for (let ii = 0; ii < ins.length; ii++) {
+          if (ins[ii] && ins[ii].dest != null) localDefs.set(ins[ii].dest, ins[ii]);
+        }
+        const remapReg = (r) => {
+          let cur = r;
+          const seen = new Set();
+          while (cur != null && !seen.has(cur)) {
+            seen.add(cur);
+            const d = localDefs.get(cur);
+            if (!d) return cur;
+            if (d.op === OP.COPY && d.src != null) { cur = d.src; continue; }
+            return null;
+          }
+          return null;
+        };
+        let ok = true;
+        const remapList = (list) => {
+          const out = new Array(list.length);
+          for (let i = 0; i < list.length; i++) {
+            const nr = remapReg(list[i].reg);
+            if (nr == null) { ok = false; return null; }
+            out[i] = nr === list[i].reg ? list[i] : Object.assign({}, list[i], { reg: nr });
+          }
+          return out;
+        };
+        const calls = remapList(nextSpec.calls);
+        const setProps = ok ? remapList(nextSpec.setProps) : null;
+        const getProps = ok ? remapList(nextSpec.getProps) : null;
+        if (ok) {
+          straightLineLatchTails.set(bid, { hdrBid: nextSpec.hdrBid, calls, setProps, getProps });
+          tailChanged = true;
+        }
+      }
+    }
+  }
   const singleUseReadRegs = computeSingleUseReadRegs(cfg, fn);
   // Forward-DAG topological depth (`topoLevel`) ignoring back-edges.
   // Computed in ascending RPO order so every forward edge `p -> b` satisfies
@@ -1692,6 +1864,7 @@ function getFnCfgAnalysis(fn, cfg) {
     indexOfReplaceLoops,
     indexOfReplaceTailSlices,
     pureBackEdgeLatches,
+    straightLineLatchTails,
     singleUseReadRegs,
     allLoopBlocks,
     loopBlocksOfHeader,

@@ -153,10 +153,12 @@ function buildModule(source, filename, opts) {
   const ctx = createIrContext(module, filename, topFn, scope, entry, {
     boxedByScope: scopeFacts.boxedByScope,
     argumentsInfo: scopeFacts.argumentsInfo,
+    analyzedFnNodes: scopeFacts.analyzedFnNodes,
+    fnsWithInnerFn: scopeFacts.fnsWithInnerFn,
     importMap: (opts && opts.importMap) || null,
     strict: isEsMod || isStrictProgram(ast.body),
   });
-  module._implicitCallSink = (instr) => recordCallInstr(ctx, instr);   // [engine-model E19]
+  module._implicitCallSink = (instr) => { if (!ctx.fn || !ctx.fn._noInnerFn) recordCallInstr(ctx, instr); };   // [engine-model E19]
 
   lowerProgram(ctx, ast);
   const outMod = finalizeModule(module, ctx, entry);
@@ -228,7 +230,7 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
       strict: false,
     }
   );
-  module._implicitCallSink = (instr) => recordCallInstr(ctx, instr);   // [engine-model E19]
+  module._implicitCallSink = (instr) => { if (!ctx.fn || !ctx.fn._noInnerFn) recordCallInstr(ctx, instr); };   // [engine-model E19]
 
   // Parse all files first so cross-file top-level declarations
   // (var, let, const, class, function) share a single hoisted
@@ -317,6 +319,8 @@ function buildProjectModule(files, orderedNames, moduleName, opts) {
   );
   ctx._boxedByScope = scopeFacts.boxedByScope;
   ctx._argumentsInfo = scopeFacts.argumentsInfo;
+  ctx._analyzedFnNodes = scopeFacts.analyzedFnNodes;
+  ctx._fnsWithInnerFn = scopeFacts.fnsWithInnerFn;
 
   const lowerCjsFilesIntoModule = (cjsParsed) => {
     module._cjsModules = new Map();
@@ -518,6 +522,15 @@ function simplifyDerivedNotPhis(module) {
   for (let fi = 0; fi < module.functions.length; fi++) {
     const fn = module.functions[fi];
     if (!fn || !fn.cfg || !fn.cfg.blocks) continue;
+    let hasMultiPhi = false;
+    for (const [, block] of fn.cfg.blocks) {
+      const ins = block && block.instructions;
+      if (Array.isArray(ins) && ins.length >= 2 && ins[0].op === OP.PHI && ins[1].op === OP.PHI) {
+        hasMultiPhi = true;
+        break;
+      }
+    }
+    if (!hasMultiPhi) continue;
     const notArgOf = new Map();
     const constValOf = new Map();
     for (const [, block] of fn.cfg.blocks) {

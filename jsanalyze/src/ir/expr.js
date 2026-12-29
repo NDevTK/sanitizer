@@ -185,6 +185,7 @@ function assignTargetBase(memberNode) {
 // walked once in total rather than once per link.
 const _plainChainLinks = new WeakSet();
 function unwindOptionalChain(node) {
+  if (node._hasOptional === false) return null;
   if (_plainChainLinks.has(node)) return null;
   const links = [];
   let hasOpt = false;
@@ -617,8 +618,8 @@ function createExpr(hooks) {
         case 'emit_call': {
           // Pop nArgs from results (these were pushed left-to-right, so
           // in task execution order they come off in reverse).
-          const argRegs = [];
-          for (let i = 0; i < task.nArgs; i++) argRegs.unshift(results.pop());
+          const argRegs = new Array(task.nArgs);
+          for (let i = task.nArgs - 1; i >= 0; i--) argRegs[i] = results.pop();
           let thisReg = null;
           if (task.hasThis) thisReg = results.pop();
           const calleeReg = results.pop();
@@ -644,8 +645,8 @@ function createExpr(hooks) {
           break;
         }
         case 'emit_with_call': {
-          const argRegs = [];
-          for (let i = 0; i < task.nArgs; i++) argRegs.unshift(results.pop());
+          const argRegs = new Array(task.nArgs);
+          for (let i = task.nArgs - 1; i >= 0; i--) argRegs[i] = results.pop();
           const withThisReg = results.pop();
           const fromWithReg = results.pop();
           const calleeReg = results.pop();
@@ -766,8 +767,8 @@ function createExpr(hooks) {
           break;
         }
         case 'emit_new': {
-          const argRegs = [];
-          for (let i = 0; i < task.nArgs; i++) argRegs.unshift(results.pop());
+          const argRegs = new Array(task.nArgs);
+          for (let i = task.nArgs - 1; i >= 0; i--) argRegs[i] = results.pop();
           const ctorReg = results.pop();
           const dest = newRegister(ctx.module);
           const newInstr = {
@@ -1203,8 +1204,8 @@ function createExpr(hooks) {
           break;
         }
         case 'emit_template': {
-          const exprRegs = [];
-          for (let i = 0; i < task.nExprs; i++) exprRegs.unshift(results.pop());
+          const exprRegs = new Array(task.nExprs);
+          for (let i = task.nExprs - 1; i >= 0; i--) exprRegs[i] = results.pop();
           const quasiRegs = task.quasiValues.map(v => {
             const r = newRegister(ctx.module);
             emit(ctx.module, ctx.currentBlock, {
@@ -1237,9 +1238,10 @@ function createExpr(hooks) {
           break;
         }
         case 'emit_array_alloc': {
-          const visitCount = task.kinds.filter(k => k !== 'hole').length;
-          const popped = [];
-          for (let i = 0; i < visitCount; i++) popped.unshift(results.pop());
+          let visitCount = 0;
+          for (let i = 0; i < task.kinds.length; i++) if (task.kinds[i] !== 'hole') visitCount++;
+          const popped = new Array(visitCount);
+          for (let i = visitCount - 1; i >= 0; i--) popped[i] = results.pop();
           let pIdx = 0;
           const fields = new Map();
           const spreadSources = [];  // [ { position, reg } ]
@@ -1296,12 +1298,13 @@ function createExpr(hooks) {
           break;
         }
         case 'emit_object_alloc': {
-          const totalPops = task.kinds.reduce((n, k) => {
-            if (k === 'computed' || k === 'computed_get' || k === 'computed_set') return n + 2;
-            return n + 1;
-          }, 0);
-          const popped = [];
-          for (let i = 0; i < totalPops; i++) popped.unshift(results.pop());
+          let totalPops = 0;
+          for (let i = 0; i < task.kinds.length; i++) {
+            const k = task.kinds[i];
+            totalPops += (k === 'computed' || k === 'computed_get' || k === 'computed_set') ? 2 : 1;
+          }
+          const popped = new Array(totalPops);
+          for (let i = totalPops - 1; i >= 0; i--) popped[i] = results.pop();
           let pIdx = 0;
           const fields = new Map();
           const getters = new Map();

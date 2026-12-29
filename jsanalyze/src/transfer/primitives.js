@@ -1976,6 +1976,9 @@ function siteObjId(ctx, state, instr, tag) {
             envTag = Array.from(distinctTags).sort()[0];
           }
           id += '@e:' + envTag;
+          if (ctx && ctx.walk && ctx.walk.closureEnvAllocLog) {
+            ctx.walk.closureEnvAllocLog.push(id);
+          }
           break;
         }
       }

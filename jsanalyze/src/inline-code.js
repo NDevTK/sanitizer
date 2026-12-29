@@ -243,11 +243,136 @@ function functionScopeInfo(fn) {
   return { paramNames, bodyNames, existingVars };
 }
 
+const EMPTY_SET = new Set();
+
+function ensureFnInfo(box) {
+  if (box.info === null) box.info = functionScopeInfo(box.node);
+  return box.info;
+}
+
+function ensureStaticInfo(box) {
+  if (box.names === null) {
+    const names = new Set();
+    const sbVars = new Set();
+    collectDeclarations(box.node.body || [], sbVars, names, sbVars);
+    for (const v of sbVars) names.add(v);
+    box.names = names;
+    box.sbVars = sbVars;
+  }
+  return box;
+}
+
+function materializeScopeNames(s) {
+  if (s.names !== null) return s.names;
+  const box = s.box;
+  let names;
+  switch (s.kind) {
+    case 'fn_param':
+      names = ensureFnInfo(box).paramNames;
+      break;
+    case 'fn_body':
+      names = ensureFnInfo(box).bodyNames;
+      break;
+    case 'static':
+      names = ensureStaticInfo(box).names;
+      break;
+    case 'eval_wrapper':
+      if (box.names === null) {
+        const ns = new Set();
+        if (isNode(box.node.body) && box.node.body.type === 'BlockStatement') {
+          collectDirectLexical(box.node.body.body || [], ns);
+        }
+        box.names = ns;
+      }
+      names = box.names;
+      break;
+    case 'class':
+      if (box.names === null) box.names = new Set([box.node.id.name]);
+      names = box.names;
+      break;
+    case 'block':
+      if (box.names === null) {
+        const ns = new Set();
+        collectDirectLexical(box.node.body || [], ns);
+        box.names = ns;
+      }
+      names = box.names;
+      break;
+    case 'switch':
+      if (box.names === null) {
+        const ns = new Set();
+        for (const c of box.node.cases || []) {
+          if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, ns);
+        }
+        box.names = ns;
+      }
+      names = box.names;
+      break;
+    case 'for':
+      if (box.names === null) {
+        const ns = new Set();
+        for (const d of box.node.init.declarations || []) if (d) patternNames(d.id, ns);
+        box.names = ns;
+      }
+      names = box.names;
+      break;
+    case 'forin':
+      if (box.names === null) {
+        const ns = new Set();
+        for (const d of box.node.left.declarations || []) if (d) patternNames(d.id, ns);
+        box.names = ns;
+      }
+      names = box.names;
+      break;
+    case 'catch':
+      if (box.names === null) {
+        const ns = new Set();
+        patternNames(box.node.param, ns);
+        box.names = ns;
+      }
+      names = box.names;
+      break;
+    default:
+      names = EMPTY_SET;
+      break;
+  }
+  s.names = names;
+  return names;
+}
+
+function getVarHostExisting(varHost) {
+  if (varHost.existing !== null) return varHost.existing;
+  if (varHost.fnBox) {
+    varHost.existing = ensureFnInfo(varHost.fnBox).existingVars;
+  } else if (varHost.staticBox) {
+    varHost.existing = ensureStaticInfo(varHost.staticBox).sbVars;
+  } else {
+    varHost.existing = new Set();
+  }
+  return varHost.existing;
+}
+
 function isShadowed(scope, name) {
   for (let s = scope; s; s = s.parent) {
-    if (s.names.has(name)) return true;
+    const names = s.names !== null ? s.names : materializeScopeNames(s);
+    if (names.has(name)) return true;
   }
   return false;
+}
+
+function syntacticInlineCalleeName(callee) {
+  if (!isNode(callee)) return null;
+  if (callee.type === 'Identifier') {
+    return INLINE_CALLEE_NAMES.has(callee.name) ? callee.name : null;
+  }
+  if (callee.type === 'MemberExpression' && isNode(callee.object) &&
+      callee.object.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(callee.object.name)) {
+    const prop = !callee.computed
+      ? (isNode(callee.property) && callee.property.type === 'Identifier' ? callee.property.name : null)
+      : stringLiteral(callee.property);
+    return (prop !== null && INLINE_CALLEE_NAMES.has(prop)) ? prop : null;
+  }
+  return null;
 }
 
 // The global function a callee expression names: `eval`,
@@ -256,19 +381,21 @@ function isShadowed(scope, name) {
 function globalCalleeInfo(callee, scope) {
   if (!isNode(callee)) return null;
   if (callee.type === 'Identifier') {
+    if (!INLINE_CALLEE_NAMES.has(callee.name)) return null;
     if (isShadowed(scope, callee.name)) return null;
     return { name: callee.name, indirect: false };
   }
   if (callee.type === 'MemberExpression' && isNode(callee.object) &&
-      callee.object.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(callee.object.name) &&
-      !isShadowed(scope, callee.object.name)) {
+      callee.object.type === 'Identifier' && GLOBAL_OBJECT_NAMES.has(callee.object.name)) {
+    let prop = null;
     if (!callee.computed && isNode(callee.property) && callee.property.type === 'Identifier') {
-      return { name: callee.property.name, indirect: true };
+      prop = callee.property.name;
+    } else if (callee.computed) {
+      prop = stringLiteral(callee.property);
     }
-    if (callee.computed) {
-      const prop = stringLiteral(callee.property);
-      if (prop !== null) return { name: prop, indirect: true };
-    }
+    if (prop === null || !INLINE_CALLEE_NAMES.has(prop)) return null;
+    if (isShadowed(scope, callee.object.name)) return null;
+    return { name: prop, indirect: true };
   }
   return null;
 }
@@ -641,9 +768,10 @@ function hoistVarsFromEval(stmts, varHost, at) {
   // they are flushed onto varHost.host after the AST walk finishes so parent
   // arrays and concise arrow bodies are never mutated mid-traversal.
   const toDeclare = [];
+  const existingVars = getVarHostExisting(varHost);
   for (const name of hoistedNames) {
-    if (!varHost.existing.has(name)) {
-      varHost.existing.add(name);
+    if (!existingVars.has(name)) {
+      existingVars.add(name);
       toDeclare.push(name);
     }
   }
@@ -896,103 +1024,87 @@ function inlineLiteralCode(asts, opts) {
     let paramLocalScope = localScope;
     let mode = 'all';
 
-    if (FUNCTION_TYPES.has(node.type)) {
+    const nt = node.type;
+    if (nt === 'FunctionDeclaration' || nt === 'FunctionExpression' || nt === 'ArrowFunctionExpression') {
       if (node._evalWrapper) {
         // An expression-position eval wrapper arrow inherits the enclosing
         // varHost so nested direct evals hoist to the real enclosing scope.
-        const names = new Set();
-        if (isNode(node.body) && node.body.type === 'BlockStatement') {
-          collectDirectLexical(node.body.body || [], names);
-        }
-        if (names.size > 0) {
-          bodyScope = { names, parent: scope };
-          bodyLocalScope = { names, parent: localScope };
+        if (isNode(node.body) && node.body.type === 'BlockStatement' &&
+            Array.isArray(node.body.body) && node.body.body.length > 0) {
+          const box = { node, names: null };
+          bodyScope = { names: null, parent: scope, kind: 'eval_wrapper', box };
+          bodyLocalScope = { names: null, parent: localScope, kind: 'eval_wrapper', box };
         }
         mode = 'fn';
       } else {
-        const info = functionScopeInfo(node);
-        paramScope = { names: info.paramNames, parent: scope };
-        paramLocalScope = { names: info.paramNames, parent: localScope };
-        bodyScope = { names: info.bodyNames, parent: scope };
-        bodyLocalScope = { names: info.bodyNames, parent: localScope };
+        const fnBox = { node, info: null };
+        paramScope = { names: null, parent: scope, kind: 'fn_param', box: fnBox };
+        paramLocalScope = { names: null, parent: localScope, kind: 'fn_param', box: fnBox };
+        bodyScope = { names: null, parent: scope, kind: 'fn_body', box: fnBox };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'fn_body', box: fnBox };
         bodyVarHost = {
           host: isNode(node.body) && node.body.type === 'BlockStatement' ? node.body : node,
           rootAst,
-          existing: info.existingVars,
+          existing: null,
+          fnBox,
           pendingDecls: [],
           hostsToFlush,
         };
         bodyInFunction = true;
-        bodyInNonArrow = node.type !== 'ArrowFunctionExpression';
+        bodyInNonArrow = nt !== 'ArrowFunctionExpression';
         bodyInStrict = inStrict || (isNode(node.body) && node.body.type === 'BlockStatement' &&
           hasUseStrictDirective(node.body.body));
         mode = 'fn';
       }
-    } else if (node.type === 'ClassExpression' || node.type === 'ClassDeclaration') {
+    } else if (nt === 'ClassExpression' || nt === 'ClassDeclaration') {
       bodyInStrict = true;
-      if (node.type === 'ClassExpression' && node.id && node.id.name) {
-        const clsNames = new Set([node.id.name]);
-        bodyScope = { names: clsNames, parent: scope };
-        bodyLocalScope = { names: clsNames, parent: localScope };
+      if (nt === 'ClassExpression' && node.id && node.id.name) {
+        const box = { node, names: null };
+        bodyScope = { names: null, parent: scope, kind: 'class', box };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'class', box };
       }
       mode = 'class';
-    } else if (node.type === 'PropertyDefinition') {
+    } else if (nt === 'PropertyDefinition') {
       mode = 'propdef';
-    } else if (node.type === 'StaticBlock') {
-      const names = new Set();
-      const sbVars = new Set();
-      collectDeclarations(node.body || [], sbVars, names, sbVars);
-      for (const v of sbVars) names.add(v);
-      if (names.size > 0) {
-        bodyScope = { names, parent: scope };
-        bodyLocalScope = { names, parent: localScope };
+    } else if (nt === 'StaticBlock') {
+      const staticBox = { node, names: null, sbVars: null };
+      if (Array.isArray(node.body) && node.body.length > 0) {
+        bodyScope = { names: null, parent: scope, kind: 'static', box: staticBox };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'static', box: staticBox };
       }
-      bodyVarHost = { host: node, rootAst, existing: sbVars, pendingDecls: [], hostsToFlush };
+      bodyVarHost = { host: node, rootAst, existing: null, staticBox, pendingDecls: [], hostsToFlush };
       bodyInFunction = true;
       bodyInNonArrow = true;
       bodyInStrict = true;
-    } else if (node.type === 'BlockStatement') {
-      const names = new Set();
-      collectDirectLexical(node.body || [], names);
-      if (names.size > 0) {
-        bodyScope = { names, parent: scope };
-        bodyLocalScope = { names, parent: localScope };
+    } else if (nt === 'BlockStatement') {
+      if (Array.isArray(node.body) && node.body.length > 0) {
+        const box = { node, names: null };
+        bodyScope = { names: null, parent: scope, kind: 'block', box };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'block', box };
       }
-    } else if (node.type === 'SwitchStatement') {
-      const names = new Set();
-      for (const c of node.cases || []) {
-        if (c && Array.isArray(c.consequent)) collectDirectLexical(c.consequent, names);
+    } else if (nt === 'SwitchStatement') {
+      if (Array.isArray(node.cases) && node.cases.length > 0) {
+        const box = { node, names: null };
+        bodyScope = { names: null, parent: scope, kind: 'switch', box };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'switch', box };
       }
-      if (names.size > 0) {
-        bodyScope = { names, parent: scope };
-        bodyLocalScope = { names, parent: localScope };
-      }
-    } else if (node.type === 'ForStatement') {
+    } else if (nt === 'ForStatement') {
       if (isNode(node.init) && node.init.type === 'VariableDeclaration' && node.init.kind !== 'var') {
-        const names = new Set();
-        for (const d of node.init.declarations || []) if (d) patternNames(d.id, names);
-        if (names.size > 0) {
-          bodyScope = { names, parent: scope };
-          bodyLocalScope = { names, parent: localScope };
-        }
+        const box = { node, names: null };
+        bodyScope = { names: null, parent: scope, kind: 'for', box };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'for', box };
       }
-    } else if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+    } else if (nt === 'ForInStatement' || nt === 'ForOfStatement') {
       if (isNode(node.left) && node.left.type === 'VariableDeclaration' && node.left.kind !== 'var') {
-        const names = new Set();
-        for (const d of node.left.declarations || []) if (d) patternNames(d.id, names);
-        if (names.size > 0) {
-          bodyScope = { names, parent: scope };
-          bodyLocalScope = { names, parent: localScope };
-        }
+        const box = { node, names: null };
+        bodyScope = { names: null, parent: scope, kind: 'forin', box };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'forin', box };
       }
-    } else if (node.type === 'CatchClause') {
+    } else if (nt === 'CatchClause') {
       if (isNode(node.param)) {
-        const names = new Set();
-        patternNames(node.param, names);
-        if (names.size > 0) {
-          bodyScope = { names, parent: scope };
-          bodyLocalScope = { names, parent: localScope };
-        }
+        const box = { node, names: null };
+        bodyScope = { names: null, parent: scope, kind: 'catch', box };
+        bodyLocalScope = { names: null, parent: localScope, kind: 'catch', box };
       }
     }
 
@@ -1041,10 +1153,22 @@ function inlineLiteralCode(asts, opts) {
         let child = list ? list[i] : v;
         if (!isNode(child)) continue;
         const ct = child.type;
-        const maybeInline = (ct === 'CallExpression' || ct === 'NewExpression')
-          ? !child.codeInlined
-          : (ct === 'ExpressionStatement' && isNode(child.expression) &&
-              child.expression.type === 'CallExpression' && !child.expression.codeInlined);
+        let maybeInline = false;
+        if (ct === 'CallExpression' || ct === 'NewExpression') {
+          if (!child.codeInlined && child.arguments && child.arguments.length >= 1 &&
+              syntacticInlineCalleeName(child.callee) !== null &&
+              stringLiteral(child.arguments[0]) !== null) {
+            maybeInline = true;
+          }
+        } else if (ct === 'ExpressionStatement' && isNode(child.expression) &&
+            child.expression.type === 'CallExpression' && !child.expression.codeInlined) {
+          const call = child.expression;
+          if (call.arguments && call.arguments.length >= 1 &&
+              syntacticInlineCalleeName(call.callee) === 'eval' &&
+              stringLiteral(call.arguments[0]) !== null) {
+            maybeInline = true;
+          }
+        }
         if (maybeInline) {
           if (!ctx) {
             ctx = {
