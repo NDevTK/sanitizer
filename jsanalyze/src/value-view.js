@@ -393,6 +393,57 @@ function blobContent(v) {
 }
 
 /**
+ * Extract dynamic entry metadata (`anyEntryKey`, `anyEntryValue`, `taintedEntries`)
+ * from a live `Headers`, `FormData`, or `URLSearchParams` snapshot, or `null`
+ * if all entries are statically keyed.
+ * @param {object | null | undefined} v
+ * @returns {{ keyValue: object | null, value: object | null, tainted: boolean } | null}
+ */
+function dynamicEntries(v) {
+  const vs = variants(v);
+  if (vs.length === 0) return null;
+  const keyVals = [];
+  const valVals = [];
+  let tainted = false;
+  let found = false;
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (!cur || cur.kind !== KINDS.OBJECT) continue;
+    if (cur.anyEntryKey != null) { keyVals.push(cur.anyEntryKey); found = true; }
+    if (cur.anyEntryValue != null) { valVals.push(cur.anyEntryValue); found = true; }
+    if (cur.taintedEntries) { tainted = true; found = true; }
+  }
+  if (!found) return null;
+  const keyValue = keyVals.length === 0 ? null
+    : (keyVals.length === 1 ? keyVals[0] : Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(keyVals) }));
+  const value = valVals.length === 0 ? null
+    : (valVals.length === 1 ? valVals[0] : Object.freeze({ kind: KINDS.DISJUNCT, variants: Object.freeze(valVals) }));
+  return Object.freeze({ keyValue, value, tainted });
+}
+
+/**
+ * Collect sorted unique assumption IDs attached to `v` and its disjunct variants.
+ * @param {object | null | undefined} v
+ * @returns {number[]}
+ */
+function assumptionIds(v) {
+  if (!v || typeof v !== 'object') return [];
+  const seen = new Set();
+  if (Array.isArray(v.assumptionIds)) {
+    for (let i = 0; i < v.assumptionIds.length; i++) seen.add(v.assumptionIds[i]);
+  }
+  const vs = variants(v);
+  for (let i = 0; i < vs.length; i++) {
+    const cur = vs[i];
+    if (cur && Array.isArray(cur.assumptionIds)) {
+      for (let j = 0; j < cur.assumptionIds.length; j++) seen.add(cur.assumptionIds[j]);
+    }
+  }
+  if (seen.size === 0) return [];
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+/**
  * Extract the projected widened element summary (`anyElement`) of an Array
  * call-argument snapshot (populated when an array has widened or computed
  * index writes). Returns a single `Value`, a flat disjunct across variants,
@@ -553,37 +604,64 @@ function hasInternalKey(obj) {
   return false;
 }
 
-function projectValue(v) {
+function remapProvenance(provs, inlineOrigin) {
+  if (!inlineOrigin || !Array.isArray(provs) || provs.length === 0) return provs;
+  let changed = false;
+  for (let i = 0; i < provs.length; i++) {
+    const p = provs[i];
+    if (p && p.file && inlineOrigin[p.file]) { changed = true; break; }
+  }
+  if (!changed) return provs;
+  const out = new Array(provs.length);
+  for (let i = 0; i < provs.length; i++) {
+    const p = provs[i];
+    out[i] = (p && p.file && inlineOrigin[p.file])
+      ? Object.freeze(Object.assign({}, p, { file: inlineOrigin[p.file] }))
+      : p;
+  }
+  return Object.freeze(out);
+}
+
+function projectValue(v, inlineOrigin) {
   if (!v || typeof v !== 'object' || v.kind === KINDS.BOTTOM) {
     return { kind: KINDS.OPAQUE, assumptionIds: [], provenance: [] };
   }
+  const hasOriginMap = !!(inlineOrigin && typeof inlineOrigin === 'object');
   if (v.kind === KINDS.TOP) {
-    const cachedTop = _projectedLeafCache.get(v);
-    if (cachedTop !== undefined) return cachedTop;
+    const remappedTopProv = hasOriginMap ? remapProvenance(v.provenance, inlineOrigin) : v.provenance;
+    if (remappedTopProv === v.provenance) {
+      const cachedTop = _projectedLeafCache.get(v);
+      if (cachedTop !== undefined) return cachedTop;
+    }
     const outTop = Object.freeze({
       kind: KINDS.OPAQUE,
       assumptionIds: Array.isArray(v.assumptionIds) ? v.assumptionIds : [],
-      provenance: Array.isArray(v.provenance) ? v.provenance : [],
+      provenance: Array.isArray(remappedTopProv) ? remappedTopProv : [],
       labels: v.labels,
     });
-    if (Object.isFrozen(v)) _projectedLeafCache.set(v, outTop);
+    if (remappedTopProv === v.provenance && Object.isFrozen(v)) _projectedLeafCache.set(v, outTop);
     return outTop;
   }
   if (v.kind !== KINDS.DISJUNCT && !v.props && !v.entries &&
-      !v.resolutionValue && !v.rejectionValue && !v.blobContent && !v.anyElement) {
-    const cachedLeaf = _projectedLeafCache.get(v);
-    if (cachedLeaf !== undefined) return cachedLeaf;
+      !v.resolutionValue && !v.rejectionValue && !v.blobContent &&
+      !v.anyElement && !v.anyEntryValue && !v.anyEntryKey) {
+    const remappedLeafProv = hasOriginMap ? remapProvenance(v.provenance, inlineOrigin) : v.provenance;
+    const provChanged = remappedLeafProv !== v.provenance;
+    if (!provChanged) {
+      const cachedLeaf = _projectedLeafCache.get(v);
+      if (cachedLeaf !== undefined) return cachedLeaf;
+    }
     let outLeaf = v;
-    if (hasInternalKey(v)) {
+    if (provChanged || hasInternalKey(v)) {
       const stripped = {};
       for (const k in v) {
         if (Object.prototype.hasOwnProperty.call(v, k) && !INTERNAL_VALUE_KEYS.has(k)) {
-          stripped[k] = v[k];
+          stripped[k] = k === 'provenance' ? remappedLeafProv : v[k];
         }
       }
       outLeaf = Object.freeze(stripped);
     }
-    if (Object.isFrozen(v)) _projectedLeafCache.set(v, outLeaf);
+    if (!provChanged && Object.isFrozen(v)) _projectedLeafCache.set(v, outLeaf);
     return outLeaf;
   }
   const hasInternal = hasInternalKey;
@@ -608,10 +686,11 @@ function projectValue(v) {
       continue;
     }
     if (cur.kind === KINDS.TOP) {
+      const tp = hasOriginMap ? remapProvenance(cur.provenance, inlineOrigin) : cur.provenance;
       memo.set(cur, Object.freeze({
         kind: KINDS.OPAQUE,
         assumptionIds: Array.isArray(cur.assumptionIds) ? cur.assumptionIds : [],
-        provenance: Array.isArray(cur.provenance) ? cur.provenance : [],
+        provenance: Array.isArray(tp) ? tp : [],
         labels: cur.labels,
       }));
       stack.pop();
@@ -662,12 +741,21 @@ function projectValue(v) {
           !memo.has(cur.anyElement) && !visiting.has(cur.anyElement)) {
         stack.push({ node: cur.anyElement, phase: 0 });
       }
+      if (cur.anyEntryValue && typeof cur.anyEntryValue === 'object' &&
+          !memo.has(cur.anyEntryValue) && !visiting.has(cur.anyEntryValue)) {
+        stack.push({ node: cur.anyEntryValue, phase: 0 });
+      }
+      if (cur.anyEntryKey && typeof cur.anyEntryKey === 'object' &&
+          !memo.has(cur.anyEntryKey) && !visiting.has(cur.anyEntryKey)) {
+        stack.push({ node: cur.anyEntryKey, phase: 0 });
+      }
       continue;
     }
 
     stack.pop();
     visiting.delete(cur);
-    let changed = hasInternal(cur);
+    const nextProv = hasOriginMap ? remapProvenance(cur.provenance, inlineOrigin) : cur.provenance;
+    let changed = hasInternal(cur) || nextProv !== cur.provenance;
 
     let nextVariants = cur.variants;
     if (cur.kind === KINDS.DISJUNCT && Array.isArray(cur.variants)) {
@@ -744,6 +832,16 @@ function projectValue(v) {
       const proj = memo.get(cur.anyElement);
       if (proj !== cur.anyElement) { nextAnyElem = proj; changed = true; }
     }
+    let nextAnyEntVal = cur.anyEntryValue;
+    if (cur.anyEntryValue && typeof cur.anyEntryValue === 'object' && memo.has(cur.anyEntryValue)) {
+      const proj = memo.get(cur.anyEntryValue);
+      if (proj !== cur.anyEntryValue) { nextAnyEntVal = proj; changed = true; }
+    }
+    let nextAnyEntKey = cur.anyEntryKey;
+    if (cur.anyEntryKey && typeof cur.anyEntryKey === 'object' && memo.has(cur.anyEntryKey)) {
+      const proj = memo.get(cur.anyEntryKey);
+      if (proj !== cur.anyEntryKey) { nextAnyEntKey = proj; changed = true; }
+    }
 
     if (!changed) {
       memo.set(cur, cur);
@@ -755,10 +853,13 @@ function projectValue(v) {
         if (k === 'variants') out[k] = nextVariants;
         else if (k === 'props') out[k] = nextProps;
         else if (k === 'entries') out[k] = nextEntries;
+        else if (k === 'provenance') out[k] = nextProv;
         else if (k === 'resolutionValue') out[k] = nextRes;
         else if (k === 'rejectionValue') out[k] = nextRej;
         else if (k === 'blobContent') out[k] = nextBlob;
         else if (k === 'anyElement') out[k] = nextAnyElem;
+        else if (k === 'anyEntryValue') out[k] = nextAnyEntVal;
+        else if (k === 'anyEntryKey') out[k] = nextAnyEntKey;
         else out[k] = cur[k];
       }
       memo.set(cur, Object.freeze(out));
@@ -776,6 +877,7 @@ module.exports = Object.freeze({
   concretePrimitives,
   concreteStrings,
   labels,
+  assumptionIds,
   isTainted,
   typeNames,
   hasType,
@@ -784,6 +886,7 @@ module.exports = Object.freeze({
   hasSafeCssHoles,
   hasNoCssResources,
   entries,
+  dynamicEntries,
   blobContent,
   anyElement,
   prop,

@@ -735,21 +735,74 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
           if (hasMetaPatch) patch.meta = metaPatch;
           const nc = D.cellPatchMaps(mCell, patch);
           state = replaceHeapCell(state, tv.objId, nc, weak);
-          // Propagate taint from `u.searchParams.set/append(...)` back to the owning `URL` object.
-          const ownerIdVal = D.cellMeta(mCell, 'ownerUrl');
-          if (ownerIdVal && ownerIdVal.kind === D.V.CONCRETE && typeof ownerIdVal.value === 'string') {
-            const ownerCell = D.overlayGet(state.heap, ownerIdVal.value);
-            if (ownerCell && ownerCell.fields) {
-              const prevHref = ownerCell.fields.href || D.opaque([], 'String', loc);
-              const prevSearch = ownerCell.fields.search || D.opaque([], 'String', loc);
-              const reached = collectReachableHeapTaint(state, [prevHref, keyArg, valArg]);
-              const nextHref = D.opaque(reached.chainIds, 'String', loc, reached.labels);
-              const searchReached = collectReachableHeapTaint(state, [prevSearch, keyArg, valArg]);
-              const nextSearch = D.opaque(searchReached.chainIds, 'String', loc, searchReached.labels);
-              state = writeHeapField(state, ownerIdVal.value, 'href', nextHref);
-              state = writeHeapField(state, ownerIdVal.value, 'search', nextSearch);
+          const syncOwnerUrlFromSearchParams = (curState, spCell, extraVals) => {
+            const ownerIdVal = D.cellMeta(spCell, 'ownerUrl');
+            if (!ownerIdVal || ownerIdVal.kind !== D.V.CONCRETE || typeof ownerIdVal.value !== 'string') return curState;
+            const ownerCell = D.overlayGet(curState.heap, ownerIdVal.value);
+            if (!ownerCell || !ownerCell.fields) return curState;
+            const prevHref = ownerCell.fields.href || D.opaque([], 'String', loc);
+            const prevSearch = ownerCell.fields.search || D.opaque([], 'String', loc);
+            const ser = (!weak && serializeUrlSearchParamsValue)
+              ? serializeUrlSearchParamsValue(curState, tv, loc)
+              : null;
+            let nextSearch;
+            if (ser && ser.kind === D.V.CONCRETE && typeof ser.value === 'string') {
+              const sStr = ser.value ? ('?' + ser.value) : '';
+              nextSearch = D.withFormula(D.concrete(sStr, 'string', loc, ser.labels), SMT.mkConst(sStr));
+              if (ser.assumptionIds && ser.assumptionIds.length > 0) {
+                nextSearch = D.withAssumptionIds(nextSearch, ser.assumptionIds);
+              }
+            } else {
+              const searchReached = collectReachableHeapTaint(curState, [prevSearch].concat(extraVals));
+              nextSearch = D.opaque(searchReached.chainIds, 'String', loc, searchReached.labels);
             }
-          }
+            let nextHref = null;
+            if (prevHref.kind === D.V.CONCRETE && typeof prevHref.value === 'string') {
+              const hIdx = prevHref.value.indexOf('#');
+              const beforeHash = hIdx >= 0 ? prevHref.value.slice(0, hIdx) : prevHref.value;
+              const hashPart = hIdx >= 0 ? prevHref.value.slice(hIdx) : '';
+              const qIdx = beforeHash.indexOf('?');
+              const basePart = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+              if (nextSearch.kind === D.V.CONCRETE && typeof nextSearch.value === 'string') {
+                const fullHref = basePart + nextSearch.value + hashPart;
+                const mergedLbls = mergeLabelSets(prevHref.labels, nextSearch.labels);
+                nextHref = D.withFormula(D.concrete(fullHref, 'string', loc, mergedLbls), SMT.mkConst(fullHref));
+                const ids = (prevHref.assumptionIds || []).concat(nextSearch.assumptionIds || []);
+                if (ids.length > 0) nextHref = D.withAssumptionIds(nextHref, ids);
+              } else {
+                const reached = collectReachableHeapTaint(curState, [prevHref].concat(extraVals));
+                nextHref = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+                if (basePart || hashPart) {
+                  nextHref = Object.freeze(Object.assign({}, nextHref, {
+                    strPattern: Object.freeze({ prefix: basePart, suffix: hashPart }),
+                  }));
+                }
+              }
+            } else {
+              let prevPre = (prevHref.strPattern && typeof prevHref.strPattern.prefix === 'string')
+                ? prevHref.strPattern.prefix : '';
+              if (!prevPre && ownerCell.fields.origin && ownerCell.fields.origin.kind === D.V.CONCRETE &&
+                  typeof ownerCell.fields.origin.value === 'string' && ownerCell.fields.origin.value !== 'null') {
+                const pth = (ownerCell.fields.pathname && ownerCell.fields.pathname.kind === D.V.CONCRETE &&
+                  typeof ownerCell.fields.pathname.value === 'string') ? ownerCell.fields.pathname.value : '/';
+                prevPre = ownerCell.fields.origin.value + pth;
+              }
+              const cut = prevPre ? prevPre.search(/[?#]/) : -1;
+              const lockedPre = cut >= 0 ? prevPre.slice(0, cut) : prevPre;
+              const reached = collectReachableHeapTaint(curState, [prevHref].concat(extraVals));
+              nextHref = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+              if (lockedPre) {
+                nextHref = Object.freeze(Object.assign({}, nextHref, {
+                  strPattern: Object.freeze({ prefix: lockedPre, suffix: '' }),
+                }));
+              }
+            }
+            curState = writeHeapField(curState, ownerIdVal.value, 'href', nextHref);
+            curState = writeHeapField(curState, ownerIdVal.value, 'search', nextSearch);
+            return curState;
+          };
+          // Propagate query updates from `u.searchParams.set/append(...)` back to the owning `URL` object.
+          state = syncOwnerUrlFromSearchParams(state, mCell, [keyArg, valArg]);
           return { state, value: D.concrete(undefined, undefined, loc) };
         }
         if (m === 'delete') {
@@ -827,10 +880,56 @@ function constructLiveUrl(ctx, state, instr, urlArg, baseArg, loc, isParse) {
               if (ownerCell && ownerCell.fields) {
                 const prevHref = ownerCell.fields.href || D.opaque([], 'String', loc);
                 const prevSearch = ownerCell.fields.search || D.opaque([], 'String', loc);
-                const reached = collectReachableHeapTaint(state, [prevHref]);
-                const searchReached = collectReachableHeapTaint(state, [prevSearch]);
-                state = writeHeapField(state, ownerIdVal.value, 'href', D.opaque(reached.chainIds, 'String', loc, reached.labels));
-                state = writeHeapField(state, ownerIdVal.value, 'search', D.opaque(searchReached.chainIds, 'String', loc, searchReached.labels));
+                const ser = (!weak && serializeUrlSearchParamsValue)
+                  ? serializeUrlSearchParamsValue(state, tv, loc)
+                  : null;
+                let nextSearch;
+                if (ser && ser.kind === D.V.CONCRETE && typeof ser.value === 'string') {
+                  const sStr = ser.value ? ('?' + ser.value) : '';
+                  nextSearch = D.withFormula(D.concrete(sStr, 'string', loc, ser.labels), SMT.mkConst(sStr));
+                  if (ser.assumptionIds && ser.assumptionIds.length > 0) {
+                    nextSearch = D.withAssumptionIds(nextSearch, ser.assumptionIds);
+                  }
+                } else {
+                  const searchReached = collectReachableHeapTaint(state, [prevSearch]);
+                  nextSearch = D.opaque(searchReached.chainIds, 'String', loc, searchReached.labels);
+                }
+                let nextHref;
+                if (prevHref.kind === D.V.CONCRETE && typeof prevHref.value === 'string') {
+                  const hIdx = prevHref.value.indexOf('#');
+                  const beforeHash = hIdx >= 0 ? prevHref.value.slice(0, hIdx) : prevHref.value;
+                  const hashPart = hIdx >= 0 ? prevHref.value.slice(hIdx) : '';
+                  const qIdx = beforeHash.indexOf('?');
+                  const basePart = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+                  if (nextSearch.kind === D.V.CONCRETE && typeof nextSearch.value === 'string') {
+                    const fullHref = basePart + nextSearch.value + hashPart;
+                    nextHref = D.withFormula(D.concrete(fullHref, 'string', loc, mergeLabelSets(prevHref.labels, nextSearch.labels)), SMT.mkConst(fullHref));
+                    const ids = (prevHref.assumptionIds || []).concat(nextSearch.assumptionIds || []);
+                    if (ids.length > 0) nextHref = D.withAssumptionIds(nextHref, ids);
+                  } else {
+                    const reached = collectReachableHeapTaint(state, [prevHref]);
+                    nextHref = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+                    if (basePart || hashPart) {
+                      nextHref = Object.freeze(Object.assign({}, nextHref, {
+                        strPattern: Object.freeze({ prefix: basePart, suffix: hashPart }),
+                      }));
+                    }
+                  }
+                } else {
+                  let prevPre = (prevHref.strPattern && typeof prevHref.strPattern.prefix === 'string')
+                    ? prevHref.strPattern.prefix : '';
+                  const cut = prevPre ? prevPre.search(/[?#]/) : -1;
+                  const lockedPre = cut >= 0 ? prevPre.slice(0, cut) : prevPre;
+                  const reached = collectReachableHeapTaint(state, [prevHref]);
+                  nextHref = D.opaque(reached.chainIds, 'String', loc, reached.labels);
+                  if (lockedPre) {
+                    nextHref = Object.freeze(Object.assign({}, nextHref, {
+                      strPattern: Object.freeze({ prefix: lockedPre, suffix: '' }),
+                    }));
+                  }
+                }
+                state = writeHeapField(state, ownerIdVal.value, 'href', nextHref);
+                state = writeHeapField(state, ownerIdVal.value, 'search', nextSearch);
               }
             }
           }

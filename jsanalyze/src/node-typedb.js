@@ -555,6 +555,29 @@ const NODE_PATCH = {
         },
       },
     },
+    NodeHttps: {
+      methods: {
+        createServer: {
+          callbackArgs: [0, 1],
+          callbackParamTypes: ['NodeIncomingMessage', 'NodeServerResponse'],
+          returnType: 'NodeHttpServer',
+        },
+        request: {
+          args: [{ sink: 'url', severity: 'high' }],
+          callbackArgs: [1, 2],
+          callbackParamTypes: ['NodeIncomingMessage'],
+          returnType: 'NodeWritableStream',
+          effect: { kind: 'network-request', transport: 'https.request', urlArg: 0, initArg: 1 },
+        },
+        get: {
+          args: [{ sink: 'url', severity: 'high' }],
+          callbackArgs: [1, 2],
+          callbackParamTypes: ['NodeIncomingMessage'],
+          returnType: 'NodeWritableStream',
+          effect: { kind: 'network-request', transport: 'https.get', urlArg: 0, initArg: 1 },
+        },
+      },
+    },
     NodePath: {
       props: {
         sep:       { readType: 'String' },
@@ -762,8 +785,8 @@ const NODE_PATCH = {
     'node:vm':             'NodeVm',
     'http':                'NodeHttp',
     'node:http':           'NodeHttp',
-    'https':               'NodeHttp',
-    'node:https':          'NodeHttp',
+    'https':               'NodeHttps',
+    'node:https':          'NodeHttps',
     'path':                'NodePath',
     'node:path':           'NodePath',
     'path/posix':          'NodePath',

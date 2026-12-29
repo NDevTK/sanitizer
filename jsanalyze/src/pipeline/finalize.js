@@ -478,13 +478,13 @@ function mergeUnitIntoTrace(filename, module, ctx, result, trace, workingFiles, 
   for (const entry of dedupCalls) {
     if (Array.isArray(entry.args)) {
       for (let ai = 0; ai < entry.args.length; ai++) {
-        if (entry.args[ai]) entry.args[ai] = ValueView.projectValue(entry.args[ai]);
+        if (entry.args[ai]) entry.args[ai] = ValueView.projectValue(entry.args[ai], inlineOrigin);
       }
     }
-    if (entry.thisArg) entry.thisArg = ValueView.projectValue(entry.thisArg);
+    if (entry.thisArg) entry.thisArg = ValueView.projectValue(entry.thisArg, inlineOrigin);
     if (entry.callee && entry.callee.value) {
       entry.callee = Object.assign({}, entry.callee, {
-        value: ValueView.projectValue(entry.callee.value),
+        value: ValueView.projectValue(entry.callee.value, inlineOrigin),
       });
     }
   }
@@ -741,6 +741,7 @@ function collectDynamicHtmlWriteResources(trace) {
     const tmpHr = {
       directives: [],
       cssTexts: [],
+      hasInlineScript: false,
       hasSpeculationRules: false,
       hasInlineStyle: false,
       hasInlineHandler: false,
@@ -753,6 +754,7 @@ function collectDynamicHtmlWriteResources(trace) {
       siteOverride: site || null,
       sourceLabel,
     });
+    if (tmpHr.hasInlineScript) hr.hasInlineScript = true;
     if (tmpHr.hasSpeculationRules) hr.hasSpeculationRules = true;
     if (tmpHr.hasInlineStyle) hr.hasInlineStyle = true;
     if (tmpHr.hasInlineHandler) hr.hasInlineHandler = true;
@@ -853,8 +855,9 @@ function collectDynamicHtmlWriteResources(trace) {
     if (!eff || eff.kind !== 'html-write') continue;
     if (!eff.inlineHtml && eff.method !== 'createContextualFragment') continue;
     const htmlArg = typeof eff.htmlArg === 'number' ? (c.args && c.args[eff.htmlArg]) : null;
-    const isDocWrite = eff.method === 'document.write' || eff.method === 'document.writeln';
-    ingestHtmlValue(htmlArg, !isDocWrite, c.site, eff.method || 'html-write', null, null);
+    const scriptsExecutable = eff.method === 'document.write' || eff.method === 'document.writeln' ||
+      eff.method === 'createContextualFragment';
+    ingestHtmlValue(htmlArg, !scriptsExecutable, c.site, eff.method || 'html-write', null, null);
   }
   for (const m of trace.domMutations || []) {
     if (!m || !/Iframe|Frame/i.test(m.targetType || '')) continue;

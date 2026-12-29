@@ -83,7 +83,7 @@ function matchFetchApi(callInfo) {
   };
 }
 
-function buildNodeHttpOptionsUrl(optObj) {
+function buildNodeHttpOptionsUrl(optObj, defaultProtocol) {
   if (!optObj || optObj.kind !== V.KINDS.OBJECT) return null;
   const hostVal = readInitFieldRaw(optObj, 'host');
   const hostnameVal = readInitFieldRaw(optObj, 'hostname');
@@ -91,7 +91,7 @@ function buildNodeHttpOptionsUrl(optObj) {
   const protoVal = readInitFieldRaw(optObj, 'protocol');
   const portVal = readInitFieldRaw(optObj, 'port');
   const pathVal = readInitFieldRaw(optObj, 'path');
-  const protoStr = concreteString(protoVal) || 'http:';
+  const protoStr = concreteString(protoVal) || defaultProtocol || 'http:';
   const hostStr = concreteString(hostVal);
   const hostnameStr = concreteString(hostnameVal);
   const portRaw = portVal ? V.asConcrete(portVal) : undefined;
@@ -111,6 +111,65 @@ function buildNodeHttpOptionsUrl(optObj) {
     : { concrete: null, pattern: full };
 }
 
+function makeSyntheticDisjunct(variants) {
+  const labelSet = new Set();
+  const idSet = new Set();
+  for (let i = 0; i < variants.length; i++) {
+    const v = variants[i];
+    if (!v) continue;
+    for (const l of valueLabels(v)) labelSet.add(l);
+    for (const id of V.assumptionIds(v)) idSet.add(id);
+  }
+  return Object.freeze({
+    kind: V.KINDS.DISJUNCT,
+    variants: Object.freeze(variants.slice()),
+    labels: labelSet,
+    assumptionIds: Array.from(idSet).sort((a, b) => a - b),
+  });
+}
+
+function collectAssumptionIdsDeep(values) {
+  const seen = new Set();
+  const visited = new Set();
+  const stack = [];
+  for (let i = 0; i < values.length; i++) {
+    if (values[i] && typeof values[i] === 'object') stack.push(values[i]);
+  }
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || visited.has(cur)) continue;
+    visited.add(cur);
+    for (const id of V.assumptionIds(cur)) seen.add(id);
+    const vs = V.variants(cur);
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
+      if (!v || v === cur) continue;
+      if (!visited.has(v)) stack.push(v);
+    }
+    const ps = V.props(cur);
+    if (ps) {
+      for (const k in ps) {
+        if (ps[k] && typeof ps[k] === 'object' && !visited.has(ps[k])) stack.push(ps[k]);
+      }
+    }
+    const ents = V.entries(cur);
+    if (ents) {
+      for (let i = 0; i < ents.length; i++) {
+        const ev = ents[i] && ents[i].value;
+        if (ev && typeof ev === 'object' && !visited.has(ev)) stack.push(ev);
+      }
+    }
+    const dyn = V.dynamicEntries(cur);
+    if (dyn) {
+      if (dyn.keyValue && !visited.has(dyn.keyValue)) stack.push(dyn.keyValue);
+      if (dyn.value && !visited.has(dyn.value)) stack.push(dyn.value);
+    }
+    const bc = V.blobContent(cur);
+    if (bc && !visited.has(bc)) stack.push(bc);
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
 async function trace(inputOrTrace, options) {
   const t = await resolveTrace(inputOrTrace, options, 'fetch-trace.trace');
   return fromTrace(t, options);
@@ -123,10 +182,10 @@ function fromTrace(t, options) {
   }
 
   // Correlate XMLHttpRequest.setRequestHeader/send per `open()` epoch and
-  // WebSocket.send payloads with `new WebSocket(url)` by owning `objId`.
+  // WebSocket.send payloads with `new WebSocket(url)` by owning `objId` / site.
   const networkCalls = query.effects(t, 'network-request');
   const xhrEpochByOpenCall = new Map();
-  const activeXhrEpochByObjId = new Map();
+  const activeXhrEpochsByObjId = new Map();
   const wsBodiesBySiteKey = new Map();
   for (const c of networkCalls) {
     const eff = c && c.resolved && c.resolved.effect;
@@ -160,56 +219,83 @@ function fromTrace(t, options) {
       }
     }
     if (objIds.length === 0) continue;
+    const curPath = (c.pathFormula && c.pathFormula.expr) || null;
     if (!eff.xhrOp) {
       const epoch = {
+        openPath: curPath,
         headers: Object.create(null),
         lowerKeyToCanon: Object.create(null),
         headerPaths: Object.create(null),
         headerPathSets: Object.create(null),
-        body: null,
+        bodies: [],
+        extraValues: [],
       };
       xhrEpochByOpenCall.set(c, epoch);
-      for (const oid of objIds) activeXhrEpochByObjId.set(oid, epoch);
+      for (const oid of objIds) {
+        const prevList = activeXhrEpochsByObjId.get(oid) || [];
+        // Keep mutually-exclusive branch epochs alive so `if (c) x.open(a); else x.open(b); x.send(p);`
+        // correlates headers/body to BOTH branches, while sequential `open()` calls start a new epoch.
+        const nextList = [];
+        for (let ei = 0; ei < prevList.length; ei++) {
+          const pe = prevList[ei];
+          if (curPath && pe.openPath && pathsMutuallyExclusive(pe.openPath, curPath)) {
+            nextList.push(pe);
+          }
+        }
+        nextList.push(epoch);
+        activeXhrEpochsByObjId.set(oid, nextList);
+      }
       continue;
     }
     const seenEpochs = new Set();
     for (const oid of objIds) {
-      const epoch = activeXhrEpochByObjId.get(oid);
-      if (!epoch || seenEpochs.has(epoch)) continue;
-      seenEpochs.add(epoch);
-      if (eff.xhrOp === 'setRequestHeader') {
-        const keyStrs = V.concreteStrings(args[0]);
-        const vStr = formatFieldValue(args[1], false);
-        if (keyStrs.values.length > 0 && vStr != null) {
-          const curPath = (c.pathFormula && c.pathFormula.expr) || null;
-          for (let ki = 0; ki < keyStrs.values.length; ki++) {
-            const k = keyStrs.values[ki];
-            const lk = k.toLowerCase();
-            const prevPaths = epoch.headerPaths[lk];
-            const exclusive = !!(curPath && Array.isArray(prevPaths) &&
-              prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
-            if (exclusive && epoch.lowerKeyToCanon[lk]) {
-              const canon = epoch.lowerKeyToCanon[lk];
-              epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
-            } else {
-              appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
-            }
-            if (!epoch.headerPaths[lk]) {
-              epoch.headerPaths[lk] = [];
-              epoch.headerPathSets[lk] = new Set();
-            }
-            const pKey = curPath || '';
-            if (!epoch.headerPathSets[lk].has(pKey)) {
-              epoch.headerPathSets[lk].add(pKey);
-              epoch.headerPaths[lk].push(curPath);
+      const epochList = activeXhrEpochsByObjId.get(oid);
+      if (!epochList || epochList.length === 0) continue;
+      for (let ei = 0; ei < epochList.length; ei++) {
+        const epoch = epochList[ei];
+        if (!epoch || seenEpochs.has(epoch)) continue;
+        if (curPath && epoch.openPath && pathsMutuallyExclusive(epoch.openPath, curPath)) continue;
+        seenEpochs.add(epoch);
+        if (eff.xhrOp === 'setRequestHeader') {
+          if (args[0]) epoch.extraValues.push(args[0]);
+          if (args[1]) epoch.extraValues.push(args[1]);
+          const keyStrs = V.concreteStrings(args[0]);
+          const vStr = formatFieldValue(args[1], false);
+          if (keyStrs.values.length > 0 && vStr != null) {
+            for (let ki = 0; ki < keyStrs.values.length; ki++) {
+              const k = keyStrs.values[ki];
+              const lk = k.toLowerCase();
+              const prevPaths = epoch.headerPaths[lk];
+              const exclusive = !!(curPath && Array.isArray(prevPaths) &&
+                prevPaths.length > 0 && prevPaths.every(pp => pp && pathsMutuallyExclusive(pp, curPath)));
+              if (exclusive && epoch.lowerKeyToCanon[lk]) {
+                const canon = epoch.lowerKeyToCanon[lk];
+                epoch.headers[canon] = mergeDistinctParts(epoch.headers[canon], vStr, ' | ');
+              } else {
+                appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, k, vStr);
+              }
+              if (!epoch.headerPaths[lk]) {
+                epoch.headerPaths[lk] = [];
+                epoch.headerPathSets[lk] = new Set();
+              }
+              const pKey = curPath || '';
+              if (!epoch.headerPathSets[lk].has(pKey)) {
+                epoch.headerPathSets[lk].add(pKey);
+                epoch.headerPaths[lk].push(curPath);
+              }
             }
           }
-        }
-      } else if (eff.xhrOp === 'send') {
-        if (args.length > 0 && args[0]) {
-          const prim = V.concretePrimitives(args[0]);
-          const isOnlyNullish = prim.complete && prim.values.every(x => x === null || x === undefined);
-          if (!isOnlyNullish) epoch.body = args[0];
+          if (!keyStrs.complete && args[0] && vStr != null) {
+            appendCaseInsensitiveHeader(epoch.headers, epoch.lowerKeyToCanon, '<dynamic>', vStr);
+          }
+        } else if (eff.xhrOp === 'send') {
+          if (args.length > 0 && args[0]) {
+            const prim = V.concretePrimitives(args[0]);
+            const isOnlyNullish = prim.complete && prim.values.every(x => x === null || x === undefined);
+            if (!isOnlyNullish && epoch.bodies.indexOf(args[0]) < 0) {
+              epoch.bodies.push(args[0]);
+            }
+          }
         }
       }
     }
@@ -249,7 +335,8 @@ function fromTrace(t, options) {
       const rawUrlArg = targetUrlArgs[uai];
       const rawVars = V.variants(rawUrlArg);
       const isReqObj = rawVars.some(rv => rv.kind === V.KINDS.OBJECT && V.hasType(rv, 'Request'));
-      const isNodeHttpApi = desc.api === 'http.request' || desc.api === 'http.get';
+      const isNodeHttpsApi = desc.api === 'https.request' || desc.api === 'https.get';
+      const isNodeHttpApi = isNodeHttpsApi || desc.api === 'http.request' || desc.api === 'http.get';
       let urlValue = rawUrlArg;
       const reqMethods = [];
       let anyReqDynamicMethod = false;
@@ -287,7 +374,7 @@ function fromTrace(t, options) {
           const u = readInitFieldRaw(rv, 'href');
           if (u) unwrappedUrls.push(u);
         } else if (isNodeHttpApi && rv.kind === V.KINDS.OBJECT && !nodeOptsUrl) {
-          const built = buildNodeHttpOptionsUrl(rv);
+          const built = buildNodeHttpOptionsUrl(rv, isNodeHttpsApi ? 'https:' : 'http:');
           if (built) {
             nodeOptsObj = rv;
             nodeOptsUrl = built;
@@ -305,7 +392,7 @@ function fromTrace(t, options) {
       if (anyUnwrapped && unwrappedUrls.length > 0) {
         urlValue = unwrappedUrls.length === 1
           ? unwrappedUrls[0]
-          : { kind: V.KINDS.DISJUNCT, variants: unwrappedUrls, labels: mergedUrlLabelSet };
+          : makeSyntheticDisjunct(unwrappedUrls);
       }
       const url = nodeOptsUrl ? nodeOptsUrl.concrete : concreteString(urlValue);
       const urlPattern = nodeOptsUrl ? nodeOptsUrl.pattern : (url != null ? null : extractUrlPattern(urlValue));
@@ -350,6 +437,10 @@ function fromTrace(t, options) {
             if (V.variants(rawM).some(v => v.kind === V.KINDS.CONCRETE && v.value === undefined)) {
               anyOmitsMethod = true;
             }
+          } else if (iv.kind === V.KINDS.OPAQUE || iv.kind === V.KINDS.TOP) {
+            // An opaque/unknown init argument may specify any HTTP method or omit it (default GET).
+            anyDynMethod = true;
+            anyOmitsMethod = true;
           } else if (iv.kind === V.KINDS.OBJECT || (iv.kind === V.KINDS.CONCRETE && (iv.value === undefined || iv.value === null))) {
             anyOmitsMethod = true;
           }
@@ -369,6 +460,7 @@ function fromTrace(t, options) {
       }
       if (desc.api === 'Beacon') method = 'POST';
 
+      const xhrEpoch = desc.api === 'XMLHttpRequest' ? xhrEpochByOpenCall.get(c) : null;
       let headers = isReqObj ? canonicalizeHeaders(readInitFieldRaw(rawUrlArg, 'headers')) : null;
       if (effectiveInitArg != null) {
         const h = readInitFieldRaw(effectiveInitArg, 'headers');
@@ -382,11 +474,8 @@ function fromTrace(t, options) {
           );
           if (allExplicitNonNullish) headers = null;
         }
-      } else if (desc.api === 'XMLHttpRequest') {
-        const epoch = xhrEpochByOpenCall.get(c);
-        if (epoch && Object.keys(epoch.headers).length > 0) {
-          headers = Object.assign(Object.create(null), epoch.headers);
-        }
+      } else if (xhrEpoch && Object.keys(xhrEpoch.headers).length > 0) {
+        headers = Object.assign(Object.create(null), xhrEpoch.headers);
       }
 
       let bodyValue = isReqObj ? readInitFieldRaw(rawUrlArg, 'body') : null;
@@ -395,20 +484,26 @@ function fromTrace(t, options) {
         if (initBody != null) bodyValue = initBody;
       } else if (desc.bodyArgIdx != null) {
         bodyValue = args[desc.bodyArgIdx] || null;
-      } else if (desc.api === 'XMLHttpRequest') {
-        const epoch = xhrEpochByOpenCall.get(c);
-        if (epoch && epoch.body != null) bodyValue = epoch.body;
+      } else if (xhrEpoch && xhrEpoch.bodies.length > 0) {
+        bodyValue = xhrEpoch.bodies.length === 1
+          ? xhrEpoch.bodies[0]
+          : makeSyntheticDisjunct(xhrEpoch.bodies);
       } else if (desc.api === 'WebSocket' && c.site) {
         const wsKey = (c.site.file || '') + ':' + c.site.pos + ':' + c.site.endPos;
         const payloads = wsBodiesBySiteKey.get(wsKey);
         if (payloads && payloads.length === 1) {
           bodyValue = payloads[0];
         } else if (payloads && payloads.length > 1) {
-          bodyValue = { kind: V.KINDS.DISJUNCT, variants: payloads };
+          bodyValue = makeSyntheticDisjunct(payloads);
         }
       }
       const body = extractBodyString(bodyValue);
       const bodyFields = canonicalizeBodyFields(bodyValue) || parseStringBodyFields(body, bodyValue, headers);
+      const assumptionSources = [rawUrlArg, urlValue, effectiveInitArg, bodyValue, c.thisArg, c.callee && c.callee.value];
+      if (xhrEpoch && xhrEpoch.extraValues.length > 0) {
+        for (let xi = 0; xi < xhrEpoch.extraValues.length; xi++) assumptionSources.push(xhrEpoch.extraValues[xi]);
+      }
+      const assumptionIds = collectAssumptionIdsDeep(assumptionSources);
 
       out.push({
         api: desc.api,
@@ -424,6 +519,7 @@ function fromTrace(t, options) {
         site: c.site,
         reachable: c.reachability !== 'unreachable',
         urlLabels,
+        assumptionIds,
       });
     }
   }
@@ -926,14 +1022,24 @@ function canonicalizeHeadersVariant(hv) {
   if (!hv || hv.kind !== V.KINDS.OBJECT) return null;
   const out = Object.create(null);
   const lowerToCanon = Object.create(null);
-  const headerEntries = V.hasType(hv, 'Headers') ? V.entries(hv) : null;
-  if (headerEntries) {
-    for (const ent of headerEntries) {
-      if (!ent || typeof ent.key !== 'string') continue;
-      const valStr = formatFieldValue(ent.value, false);
-      if (valStr != null) {
-        appendCaseInsensitiveHeader(out, lowerToCanon, ent.key, valStr);
+  const isHeaders = V.hasType(hv, 'Headers');
+  const headerEntries = isHeaders ? V.entries(hv) : null;
+  const headerDyn = isHeaders ? V.dynamicEntries(hv) : null;
+  if (isHeaders && (headerEntries || headerDyn)) {
+    if (headerEntries) {
+      for (const ent of headerEntries) {
+        if (!ent || typeof ent.key !== 'string') continue;
+        const valStr = formatFieldValue(ent.value, false);
+        if (valStr != null) {
+          appendCaseInsensitiveHeader(out, lowerToCanon, ent.key, valStr);
+        }
       }
+    }
+    if (headerDyn) {
+      const dynVal = headerDyn.value
+        ? formatFieldValue(headerDyn.value, true)
+        : (headerDyn.tainted ? '<tainted:network>' : '<dynamic>');
+      appendCaseInsensitiveHeader(out, lowerToCanon, '<dynamic>', dynVal || '<dynamic>');
     }
     return Object.keys(out).length > 0 ? out : null;
   }
@@ -994,15 +1100,30 @@ function canonicalizeBodyFieldsVariant(bv) {
   if (!bv || bv.kind !== V.KINDS.OBJECT) return null;
   if (!V.hasType(bv, 'FormData') && !V.hasType(bv, 'URLSearchParams')) return null;
   const ents = V.entries(bv);
-  if (!ents) return null;
+  const dyn = V.dynamicEntries(bv);
+  if (!ents && !dyn) return null;
   const out = Object.create(null);
-  for (const ent of ents) {
-    if (!ent || typeof ent.key !== 'string') continue;
-    const formatted = formatFieldValue(ent.value, true);
-    if (ent.key in out) {
-      out[ent.key] = mergeDistinctParts(out[ent.key], formatted, ', ');
+  if (ents) {
+    for (const ent of ents) {
+      if (!ent || typeof ent.key !== 'string') continue;
+      const formatted = formatFieldValue(ent.value, true);
+      if (ent.key in out) {
+        out[ent.key] = mergeDistinctParts(out[ent.key], formatted, ', ');
+      } else {
+        out[ent.key] = formatted;
+      }
+    }
+  }
+  if (dyn) {
+    const fallbackLabel = V.hasType(bv, 'URLSearchParams') ? '<tainted:url>' : '<tainted:postMessage>';
+    const formatted = dyn.value
+      ? formatFieldValue(dyn.value, true)
+      : (dyn.tainted ? fallbackLabel : '<dynamic>');
+    const valStr = formatted || '<dynamic>';
+    if ('<dynamic>' in out) {
+      out['<dynamic>'] = mergeDistinctParts(out['<dynamic>'], valStr, ', ');
     } else {
-      out[ent.key] = formatted;
+      out['<dynamic>'] = valStr;
     }
   }
   return Object.keys(out).length > 0 ? out : null;

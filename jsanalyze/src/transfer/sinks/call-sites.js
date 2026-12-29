@@ -115,9 +115,13 @@ function createCallSites(deps) {
               anyElementVal = anyElementVal ? D.join(anyElementVal, mCW) : mCW;
             }
           }
-          if (!cell || (!cell.fields && !cell.entries && !blobContentVal && !anyElementVal)) { fr.deliver(val); continue; }
-          active.add(val.objId);
           const isPairKind = cell.kind === 'Headers' || cell.kind === 'FormData' || cell.kind === 'URLSearchParams';
+          const pairAnyVal = isPairKind ? D.cellMeta(cell, 'any') : null;
+          const pairKeysVal = isPairKind ? D.cellMeta(cell, 'keys') : null;
+          const pairTainted = isPairKind ? !!D.cellMeta(cell, 'tainted') : false;
+          const hasPairDyn = !!(pairAnyVal || pairKeysVal || pairTainted);
+          if (!cell || (!cell.fields && !cell.entries && !blobContentVal && !anyElementVal && !hasPairDyn)) { fr.deliver(val); continue; }
+          active.add(val.objId);
           const fieldKeys = cell.fields ? Object.keys(cell.fields) : [];
           const entryKeys = (isPairKind && cell.entries) ? Object.keys(cell.entries) : [];
           const props = Object.create(null);
@@ -129,9 +133,26 @@ function createCallSites(deps) {
             entries,
             blobContent: null,
             anyElement: null,
+            anyEntryValue: null,
+            anyEntryKey: null,
+            taintedEntries: pairTainted,
             deliver: fr.deliver,
           };
           stack.push(finishFrame);
+          if (pairAnyVal && pairAnyVal.kind !== D.V.BOTTOM) {
+            stack.push({
+              kind: 'eval',
+              val: pairAnyVal,
+              deliver: (snappedVal) => { finishFrame.anyEntryValue = snappedVal; },
+            });
+          }
+          if (pairKeysVal && pairKeysVal.kind !== D.V.BOTTOM) {
+            stack.push({
+              kind: 'eval',
+              val: pairKeysVal,
+              deliver: (snappedVal) => { finishFrame.anyEntryKey = snappedVal; },
+            });
+          }
           if (anyElementVal) {
             stack.push({
               kind: 'eval',
@@ -195,6 +216,9 @@ function createCallSites(deps) {
         if (fr.entries) extra.entries = Object.freeze(fr.entries);
         if (fr.blobContent) extra.blobContent = fr.blobContent;
         if (fr.anyElement) extra.anyElement = fr.anyElement;
+        if (fr.anyEntryValue) extra.anyEntryValue = fr.anyEntryValue;
+        if (fr.anyEntryKey) extra.anyEntryKey = fr.anyEntryKey;
+        if (fr.taintedEntries) extra.taintedEntries = true;
         const out = Object.freeze(Object.assign({}, fr.val, extra));
         cache.set(fr.val.objId, out);
         fr.deliver(out);

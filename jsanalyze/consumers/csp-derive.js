@@ -361,7 +361,7 @@ function resolveDocumentBaseHref(trace, contextUrl) {
   const hr = trace && trace.htmlResources;
   if (!hr || !Array.isArray(hr.directives)) return null;
   for (const d of hr.directives) {
-    if (d && d.directive === 'base-uri' && typeof d.url === 'string' && d.url.trim()) {
+    if (d && !d.fromSrcdoc && d.directive === 'base-uri' && typeof d.url === 'string' && d.url.trim()) {
       const raw = d.url.replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
       if (!raw) continue;
       const baseForBase = contextUrl ? tryParseUrl(contextUrl) : null;
@@ -1003,10 +1003,12 @@ function fromTrace(trace, options) {
 
   const TAG_TO_WEBIDL_TYPE = Object.freeze({
     script: 'HTMLScriptElement',
+    style: 'HTMLStyleElement',
     iframe: 'HTMLIFrameElement',
     frame: 'HTMLFrameElement',
     img: 'HTMLImageElement',
     image: 'SVGImageElement',
+    feimage: 'SVGFEImageElement',
     input: 'HTMLInputElement',
     video: 'HTMLVideoElement',
     audio: 'HTMLAudioElement',
@@ -1062,16 +1064,7 @@ function fromTrace(trace, options) {
     }
   }
 
-  function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
-    const rawAttr = String(attrName || '').toLowerCase();
-    const colonIdx = rawAttr.indexOf(':');
-    const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
-    const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
-      nsUri === 'http://www.w3.org/1999/xlink';
-
-    // Collect all concrete element types across `target` variants alongside
-    // `targetType` so a disjunctive receiver (e.g. `HTMLElement | SVGUseElement`)
-    // never hides a specific resource-loading element behind generic `HTMLElement`.
+  function collectTargetElementTypes(targetType, target) {
     const types = [];
     const seenTypes = new Set();
     const pushType = (tn) => {
@@ -1086,6 +1079,20 @@ function fromTrace(trace, options) {
       pushInferredTypesFromTarget(target, pushType);
     }
     if (types.length === 0) types.push('');
+    return types;
+  }
+
+  function routeElementUrl(targetType, attrName, val, site, target, nsUri) {
+    const rawAttr = String(attrName || '').toLowerCase();
+    const colonIdx = rawAttr.indexOf(':');
+    const attr = colonIdx >= 0 ? rawAttr.slice(colonIdx + 1) : rawAttr;
+    const isXlink = (colonIdx >= 0 && rawAttr.slice(0, colonIdx) === 'xlink') ||
+      nsUri === 'http://www.w3.org/1999/xlink';
+
+    // Collect all concrete element types across `target` variants alongside
+    // `targetType` so a disjunctive receiver (e.g. `HTMLElement | SVGUseElement`)
+    // never hides a specific resource-loading element behind generic `HTMLElement`.
+    const types = collectTargetElementTypes(targetType, target);
 
     if (attr === 'srcset' || attr === 'imagesrcset') {
       addSrcsetValue(val, site);
@@ -1130,8 +1137,14 @@ function fromTrace(trace, options) {
         routeOnce('form-action', formAction, sources['form-action'], originOpts);
       } else if (attr === 'poster' && (isGenericEl || /Video/i.test(t))) {
         routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
+      } else if (attr === 'background' && (isGenericEl || /Body|Table/i.test(t))) {
+        routeOnce('img-src', imgSrc, sources['img-src'], originOpts);
       } else if (attr === 'srcdoc' && (isGenericEl || /Iframe|Frame/i.test(t))) {
-        needsUnsafeInlineScript = true;
+        // Static concrete srcdoc values are parsed into trace.htmlResources in finalize.js;
+        // only dynamic/opaque srcdoc values require conservative unsafe-inline-script.
+        if (!V.concreteStrings(val).complete) {
+          needsUnsafeInlineScript = true;
+        }
       }
     }
   }
@@ -1260,14 +1273,16 @@ function fromTrace(trace, options) {
       const prop = m.kind;
       const val = m.args && m.args[0];
       if (prop === 'src' || prop === 'srcset' || prop === 'imageSrcset' || prop === 'imagesrcset' ||
-          prop === 'href' || prop === 'data' ||
+          prop === 'href' || prop === 'data' || prop === 'background' ||
           prop === 'action' || prop === 'formaction' || prop === 'formAction' ||
           prop === 'poster' || prop === 'ping' || prop === 'srcdoc') {
         routeElementUrl(t, prop, val, m.site, m.target, null);
       } else if (prop === 'textContent' || prop === 'text' || prop === 'innerText') {
-        if (/Script/i.test(t)) {
+        const elTypes = collectTargetElementTypes(t, m.target);
+        if (elTypes.some(tn => /Script/i.test(tn))) {
           needsUnsafeInlineScript = true;
-        } else if (/Style/i.test(t)) {
+        }
+        if (elTypes.some(tn => /Style/i.test(tn))) {
           needsUnsafeInlineStyle = true;
           addCssValueOrigins(val, m.site, 'dom-style-el', { fullRule: true });
         }
@@ -1309,49 +1324,57 @@ function fromTrace(trace, options) {
       const valArg = m.args && m.args[1];
       const propNames = [];
       collectConcreteStrings(propArg, propNames);
-      let checkedCustomProp = false;
+      const extractResourceHintsFromCssVal = () => {
+        if (!valArg) return;
+        const strs = V.concreteStrings(valArg);
+        for (const sv of strs.values) {
+          if (CSS_RESOURCE_HINT_RE.test(sv)) {
+            addCssTextOrigins(sv, m.site, 'dom-style', false, originOpts);
+          }
+        }
+        if (!strs.complete) {
+          let hasDynResourceHint = false;
+          for (const vv of V.variants(valArg)) {
+            if (!vv) continue;
+            const pat = V.concatPattern(vv);
+            if (pat && Array.isArray(pat.literals)) {
+              for (let li = 0; li < pat.literals.length; li++) {
+                if (CSS_RESOURCE_HINT_RE.test(pat.literals[li])) {
+                  hasDynResourceHint = true;
+                  break;
+                }
+              }
+            }
+            if (hasDynResourceHint) break;
+          }
+          if (hasDynResourceHint) {
+            addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
+          }
+        }
+      };
+      let checkedHint = false;
       for (const pn of propNames) {
         const lpn = pn.toLowerCase();
         if (CSS_URL_STYLE_PROPS.has(lpn)) {
           addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
-        } else if (!checkedCustomProp && pn.startsWith('--') && valArg) {
-          checkedCustomProp = true;
-          // Extract explicit url()/image-set()/src() origins from CSS custom properties
-          // (both concrete strings and dynamic concat/strPattern variants) without
-          // wildcarding arbitrary non-URL custom properties (colors, lengths, etc.).
-          const strs = V.concreteStrings(valArg);
-          for (const sv of strs.values) {
-            if (CSS_RESOURCE_HINT_RE.test(sv)) {
-              addCssTextOrigins(sv, m.site, 'dom-style', false, originOpts);
-            }
-          }
-          if (!strs.complete) {
-            let hasDynResourceHint = false;
-            for (const vv of V.variants(valArg)) {
-              if (!vv) continue;
-              const pat = V.concatPattern(vv);
-              if (pat && Array.isArray(pat.literals)) {
-                for (let li = 0; li < pat.literals.length; li++) {
-                  if (CSS_RESOURCE_HINT_RE.test(pat.literals[li])) {
-                    hasDynResourceHint = true;
-                    break;
-                  }
-                }
-              }
-              if (hasDynResourceHint) break;
-            }
-            if (hasDynResourceHint) {
-              addCssValueOrigins(valArg, m.site, 'dom-style', { urlProp: true });
-            }
-          }
+        } else if (!checkedHint && pn.startsWith('--')) {
+          checkedHint = true;
+          extractResourceHintsFromCssVal();
         }
+      }
+      if (propNames.length === 0 && !checkedHint && valArg) {
+        // Dynamic property name (`el.style.setProperty(prop, 'url(https://...)')`):
+        // extract explicit url()/image-set()/src() origins without wildcarding non-URL values.
+        extractResourceHintsFromCssVal();
       }
       continue;
     }
     if (m.category === 'method' && TEXT_INSERT_METHODS.has(m.kind)) {
-      if (/Script/i.test(t)) {
+      const elTypes = collectTargetElementTypes(t, m.target);
+      if (elTypes.some(tn => /Script/i.test(tn))) {
         needsUnsafeInlineScript = true;
-      } else if (/Style/i.test(t)) {
+      }
+      if (elTypes.some(tn => /Style/i.test(tn))) {
         needsUnsafeInlineStyle = true;
         for (const arg of m.args || []) {
           if (!arg) continue;
@@ -1368,7 +1391,11 @@ function fromTrace(trace, options) {
   // --- 3. Static & dynamic HTML & CSS resources pre-extracted on trace.htmlResources ---
   const hr = trace.htmlResources || null;
   if (hr) {
-    if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasSrcdoc || hr.hasDynamicHtmlWrite) {
+    // Static `<iframe srcdoc="...">` markup is recursively walked by prepare.js into
+    // `hasInlineScript` / `hasInlineHandler` / `hasJavascriptUrl` / `hasInlineStyle`;
+    // dynamic `iframe.srcdoc = ...` sets `hasDynamicHtmlWrite`. Per CSP3 §3.1, an
+    // inert `srcdoc` with no inline script/handler does not require `unsafe-inline`.
+    if (hr.hasInlineScript || hr.hasInlineHandler || hr.hasJavascriptUrl || hr.hasDynamicHtmlWrite) {
       needsUnsafeInlineScript = true;
     }
     if (hr.hasSpeculationRules) {
@@ -1819,17 +1846,38 @@ function extractLockedOriginFromFormula(expr, originOpts) {
 
   const items = flattenSmtConcatAst(cur);
   if (items.length === 0) return null;
+  const isAuthorityTerminatedTail = (tail) => typeof tail === 'string' && tail.length > 0 &&
+    ((tail[0] === '/' && tail[1] !== '/' && tail[1] !== '\\') || tail[0] === '?' || tail[0] === '#');
+
   if (items[0].lit !== undefined) {
     const fromLit = extractLockedOriginFromPrefix(items[0].lit, originOpts);
     if (fromLit) return fromLit;
     // `str.++("http", __sameOriginBase_N, "/path...")`
     if (items.length >= 3 && items[0].lit === 'http' &&
         items[1].sym && items[1].sym.startsWith('__sameOriginBase_') &&
-        items[2].lit !== undefined) {
-      const tail = items[2].lit;
-      if ((tail.length >= 1 && tail[0] === '/' && tail[1] !== '/' && tail[1] !== '\\') ||
-          tail[0] === '?' || tail[0] === '#') {
-        return resolveSelfOrigin(tail, originOpts);
+        items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit)) {
+      return resolveSelfOrigin(items[2].lit, originOpts);
+    }
+    // `str.++("wss://", Location.host, "/ws")` / `str.++("https://", Location.hostname, ":8443/api")`
+    if (items.length >= 2 && /^(?:https?|wss?):\/\/$/i.test(items[0].lit) && items[1].sym) {
+      const parsedCtx = originOpts && originOpts.parsedContext;
+      const schemePrefix = items[0].lit.toLowerCase();
+      if (parsedCtx && /^Location\.host(?:_\d+)?$/.test(items[1].sym) && parsedCtx.host) {
+        if (items.length === 2 || (items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit))) {
+          const orig = originOf(schemePrefix + parsedCtx.host + '/', originOpts);
+          if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+        }
+      } else if (parsedCtx && /^Location\.hostname(?:_\d+)?$/.test(items[1].sym) && parsedCtx.hostname) {
+        if (items.length === 2 || (items[2].lit !== undefined && isAuthorityTerminatedTail(items[2].lit))) {
+          const orig = originOf(schemePrefix + parsedCtx.hostname + '/', originOpts);
+          if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+        } else if (items[2].lit !== undefined) {
+          const portM = /^:(\d+)([/?#]|$)/.exec(items[2].lit);
+          if (portM && (portM[2] !== '' || items.length === 3)) {
+            const orig = originOf(schemePrefix + parsedCtx.hostname + ':' + portM[1] + '/', originOpts);
+            if (orig) return (parsedCtx.origin && orig === parsedCtx.origin) ? "'self'" : orig;
+          }
+        }
       }
     }
     return null;
@@ -1838,8 +1886,7 @@ function extractLockedOriginFromFormula(expr, originOpts) {
     const sym = items[0].sym;
     const nextLit = items.length >= 2 && items[1].lit !== undefined ? items[1].lit : null;
     if (/^(?:Location\.origin|Window\.origin)(?:_\d+)?$/.test(sym)) {
-      if (nextLit && ((nextLit[0] === '/' && nextLit[1] !== '/' && nextLit[1] !== '\\') ||
-          nextLit[0] === '?' || nextLit[0] === '#')) {
+      if (nextLit && isAuthorityTerminatedTail(nextLit)) {
         return resolveSelfOrigin(nextLit, originOpts);
       }
       return null;
@@ -1854,6 +1901,12 @@ function extractLockedOriginFromFormula(expr, originOpts) {
     if (/^Location\.protocol(?:_\d+)?$/.test(sym)) {
       if (nextLit && /^\/\/[^/?#\\@\u0000-\u0020]+[/?#]/.test(nextLit)) {
         return originOf(nextLit, originOpts);
+      }
+      if (nextLit === '//' && items.length >= 3 && items[2].sym &&
+          /^Location\.host(?:_\d+)?$/.test(items[2].sym)) {
+        if (items.length === 3 || (items[3].lit !== undefined && isAuthorityTerminatedTail(items[3].lit))) {
+          return resolveSelfOrigin(items.length === 3 ? '/' : items[3].lit, originOpts);
+        }
       }
       return null;
     }

@@ -1063,7 +1063,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           htmlResources.hasSrcdoc = true;
           if (attrs.srcdoc && !queuedSrcdocs.has(String(attrs.srcdoc))) {
             queuedSrcdocs.add(String(attrs.srcdoc));
-            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false, siteOverride: site });
+            htmlQueue.push({ file: hf.file, content: String(attrs.srcdoc), tokens: null, isFragment: false, siteOverride: site, fromSrcdoc: true });
           }
         }
       } else if (tag === 'object' && attrs.data) {
@@ -1080,7 +1080,7 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
           htmlResources.directives.push({ directive: 'img-src', url: attrs.src, site, source: srcLabel });
         }
       } else if (tag === 'base' && attrs.href) {
-        htmlResources.directives.push({ directive: 'base-uri', url: attrs.href, site, source: srcLabel });
+        htmlResources.directives.push({ directive: 'base-uri', url: attrs.href, site, source: srcLabel, fromSrcdoc: !!hf.fromSrcdoc });
       } else if (tag === 'audio' || tag === 'video' || tag === 'source' || tag === 'track') {
         if (attrs.src) {
           htmlResources.directives.push({ directive: 'media-src', url: attrs.src, site, source: srcLabel });
@@ -1093,6 +1093,9 @@ function collectHtmlResources(initialFile, initialTokens, htmlResources, opts) {
         if (attrs.poster) {
           htmlResources.directives.push({ directive: 'img-src', url: attrs.poster, site, source: srcLabel });
         }
+      } else if ((tag === 'body' || tag === 'table' || tag === 'tbody' || tag === 'thead' ||
+          tag === 'tfoot' || tag === 'tr' || tag === 'td' || tag === 'th') && attrs.background) {
+        htmlResources.directives.push({ directive: 'img-src', url: attrs.background, site, source: srcLabel });
       }
     }
   }

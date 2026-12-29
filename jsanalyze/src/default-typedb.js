@@ -440,7 +440,7 @@ const BROWSER_PATCH = {
           effect: { kind: 'dom-element-create', tagArg: 0 },
         },
         createElementNS: {
-          returnType: { fromArg: 1, map: { use: 'SVGUseElement', image: 'SVGImageElement' }, default: 'HTMLElement' },
+          returnType: { fromArg: 1, map: { use: 'SVGUseElement', image: 'SVGImageElement', feimage: 'SVGFEImageElement', feImage: 'SVGFEImageElement' }, default: 'HTMLElement' },
           effect: { kind: 'dom-element-create', tagArg: 1 },
         },
         createTextNode:    { args: [{}], returnType: 'Node', preservesLabelsFromArg: 0, smtOp: 'identityArg0', effect: { kind: 'dom-text-create', textArg: 0 } },
@@ -786,7 +786,9 @@ const BROWSER_PATCH = {
         FontFace:       { readType: 'GlobalFontFaceCtor' },
         Image:          { readType: 'GlobalImageCtor' },
         Audio:          { readType: 'GlobalAudioCtor' },
-        AudioContext:   { readType: 'GlobalAudioContextCtor' },
+        AudioContext:        { readType: 'GlobalAudioContextCtor' },
+        OfflineAudioContext: { readType: 'GlobalAudioContextCtor' },
+        webkitAudioContext:  { readType: 'GlobalAudioContextCtor' },
         MutationObserver:    { readType: 'GlobalMutationObserverCtor' },
         customElements:      { readType: 'CustomElementRegistry', domIdentity: 'singleton' },
         CustomElementRegistry: { readType: 'GlobalCustomElementRegistryCtor' },
@@ -2060,6 +2062,12 @@ const BROWSER_PATCH = {
         href: { readType: 'String' },
       },
     },
+    SVGFEImageElement: {
+      extends: 'Element',
+      props: {
+        href: { readType: 'String' },
+      },
+    },
   },
 
   // Browser-specific root bindings (ES & shared-Web roots live in es-typedb.js).
@@ -2128,6 +2136,8 @@ const BROWSER_PATCH = {
     CSSStyleSheet:       'GlobalCSSStyleSheetCtor',
     CSS:                 'GlobalCSS',
     AudioContext:        'GlobalAudioContextCtor',
+    OfflineAudioContext: 'GlobalAudioContextCtor',
+    webkitAudioContext:  'GlobalAudioContextCtor',
     URL:                 'GlobalURLCtor',
     URLSearchParams:     'GlobalURLSearchParamsCtor',
     URLPattern:          'GlobalURLPatternCtor',
